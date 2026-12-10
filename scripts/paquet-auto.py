@@ -168,10 +168,11 @@ toutes, même si les premières consomment tout leur temps mural.
 une cible avancée ne rejoue plus les séries dont la **portée de test** n'a pas
 changé. La portée est le contenu des modules directs, de leurs imports de
 dépôt suivis récursivement, du support de tests importé (`tests/__init__.py`
-compris), des migrations et des fichiers de configuration du projet ; son
+compris) et de tous les fichiers suivis non-Python (workflows, scripts,
+données, migrations) qu'un test peut lire ou exécuter sans les importer ; son
 condensé, l'hôte et les entrées d'exécution forment la clé d'un cache privé
 sous l'état local (`paquet-series`). Une portée illisible (import dynamique
-non résolu dans le harnais de test, parse error, arbre hors dépôt) n'est
+dans `tests/` ou `src/`, parse error, arbre modifié ou hors dépôt) n'est
 **jamais** réutilisée : la série est rejouée.
 
 #4887/#7740 : sous cette borne, une série directe ne prend plus une part égale
@@ -1281,11 +1282,11 @@ SERIES_CACHE_SCHEMA = "ameesh-paquet-series/1"
 SERIES_CACHE_MAX_AGE_S = 7 * 24 * 3600
 SERIES_CACHE_MAX_FILES = 2000
 SERIES_CACHE_MAX_OUTPUT = 65536
-#: Fichiers de configuration et de schéma qui changent une série sans être
-#: importés : leur contenu entre toujours dans la portée.
-SERIES_ALWAYS_FILES = ("pyproject.toml", "setup.cfg", "tox.ini", "pytest.ini",
-                       "Makefile", ".python-version")
-SERIES_ALWAYS_DIRS = ("migrations", "src/*/migrations")
+#: Répertoires de service d'un arbre de banc : leur contenu n'est pas le
+#: dépôt et ne fait pas partie d'une portée.
+SERIES_SKIP_DIRS = frozenset({".git", "__pycache__", ".pytest_cache",
+                              ".mypy_cache", ".ruff_cache", ".venv", "venv",
+                              "node_modules"})
 #: Appels qui chargent du code hors graphe d'imports : portée illisible.
 SERIES_DYNAMIC_IMPORTS = frozenset({
     "__import__", "import_module", "spec_from_file_location", "module_from_spec"})
@@ -1336,16 +1337,14 @@ SERIES_IMPORT_RE = re.compile(
     re.MULTILINE)
 
 
-def _source_references(source: Path, prefix: Path, *,
-                       strict: bool = True) -> list[str] | None:
+def _source_references(source: Path, prefix: Path) -> list[str] | None:
     """Les modules cités par `source` ; None si la lecture n'est pas sûre.
 
     Un import dynamique (`importlib`, `__import__`, chargement par chemin)
-    peut lire un fichier que le graphe ne montre pas. Dans le harnais de test
-    (`tests/`), la portée est dite illisible et la série sera rejouée, jamais
-    servie par le cache. Dans le code applicatif (`src/`), ces chargements
-    sont des greffons alimentés par la configuration ou des fichiers
-    temporaires : ils ne sont pas suivis, la ci-full tranche.
+    peut lire un fichier que le graphe ne montre pas : dans le harnais de
+    test comme dans le code applicatif (`src/ameesh/mesh_cli`,
+    `DISCOVERY_SOURCES`, veille, relais, capacité, sandbox), la portée est
+    dite illisible et la série sera rejouée, jamais servie par le cache.
 
     Les imports sont lus par expression régulière (lignes `import`/`from`),
     pas par `ast` : la portée d'une série parcourt plusieurs centaines de
@@ -1357,7 +1356,7 @@ def _source_references(source: Path, prefix: Path, *,
         text = source.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return None
-    if strict and re.search(
+    if re.search(
             r"\b(?:__import__|import_module|spec_from_file_location|"
             r"module_from_spec)\s*\(", text):
         return None
@@ -1384,14 +1383,63 @@ def _source_references(source: Path, prefix: Path, *,
     return found
 
 
+def _non_python_entries(prefix: Path) -> list[tuple[str, str]] | None:
+    """#10223 : (chemin, condensé) des fichiers non-Python de l'arbre.
+
+    Un test lit ou exécute des fichiers qu'il n'importe pas : workflows,
+    scripts de déploiement, empreintes, consignes, données, migrations hors
+    glob. Tous les fichiers suivis non-Python entrent dans la portée ; leurs
+    `.py` sont suivis par le graphe d'imports. `git ls-files -s` donne le
+    condensé de blob sans lire le contenu ; un arbre modifié (blobs périmés)
+    est illisible. Hors dépôt git (banc), l'arbre est parcouru et condensé.
+    """
+    import hashlib
+    proc = git(prefix, "ls-files", "-s", "-z", check=False)
+    if proc.returncode == 0:
+        status = git(prefix, "status", "--porcelain", "-z",
+                     "--untracked-files=no", check=False)
+        if status.returncode != 0 or status.stdout:
+            return None
+        entries: list[tuple[str, str]] = []
+        for record in proc.stdout.split(b"\0"):
+            if not record:
+                continue
+            meta, tab, raw = record.partition(b"\t")
+            fields = meta.split(b" ")
+            if not tab or len(fields) != 3:
+                return None
+            mode, blob, _stage = fields
+            if mode == b"160000":  # sous-module : son contenu n'est pas suivi
+                return None
+            relative = raw.decode("utf-8", "surrogateescape")
+            if relative.endswith(".py"):
+                continue
+            entries.append((relative, blob.decode("ascii")))
+        return entries
+    entries = []
+    for path in sorted(prefix.rglob("*")):
+        relative = path.relative_to(prefix)
+        if any(part in SERIES_SKIP_DIRS for part in relative.parts):
+            continue
+        if not path.is_file() or relative.as_posix().endswith(".py"):
+            continue
+        try:
+            data = path.read_bytes()
+        except OSError:
+            return None
+        entries.append((relative.as_posix(), hashlib.sha256(data).hexdigest()))
+    return entries
+
+
 def series_scope_digest(prefix: Path, modules: list[str]) -> str | None:
     """#10223 : le condensé du contenu qu'une série peut lire.
 
     Modules directs, imports de dépôt suivis récursivement, support de tests
-    importé (`tests/__init__.py` compris), migrations et configuration du
-    projet. Deux arbres qui donnent le même condensé ont la même portée pour
-    ces modules : un vert de l'un vaut pour l'autre. None dès qu'un fichier,
-    un import ou un chemin du harnais de test sort du connu.
+    importé (`tests/__init__.py` compris), et tous les fichiers suivis
+    non-Python de l'arbre (workflows, scripts, données, migrations). Deux
+    arbres qui donnent le même condensé ont la même portée : un vert de l'un
+    vaut pour l'autre. None dès qu'un fichier, un import dynamique ou un
+    chemin sort du connu.
     """
     import hashlib
     if not prefix.is_dir() or not modules:
@@ -1399,6 +1447,9 @@ def series_scope_digest(prefix: Path, modules: list[str]) -> str | None:
     try:
         root = prefix.resolve()
     except OSError:
+        return None
+    tree_entries = _non_python_entries(root)
+    if tree_entries is None:
         return None
     pending: list[Path] = []
     sources: dict[str, Path | None] = {}
@@ -1421,16 +1472,12 @@ def series_scope_digest(prefix: Path, modules: list[str]) -> str | None:
     tests_init = prefix / "tests" / "__init__.py"
     if tests_init.is_file():
         pending.append(tests_init)
-    for pattern in SERIES_ALWAYS_DIRS:
-        for directory in prefix.glob(pattern):
-            if directory.is_dir():
-                pending.extend(path for path in directory.rglob("*")
-                               if path.is_file())
-    for rel in SERIES_ALWAYS_FILES:
-        path = prefix / rel
-        if path.is_file():
-            pending.append(path)
     digest = hashlib.sha256()
+    for relative, content in sorted(tree_entries):
+        digest.update(b"data\0")
+        digest.update(relative.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(content.encode("ascii"))
     seen: set[Path] = set()
     while pending:
         path = pending.pop()
@@ -1449,8 +1496,7 @@ def series_scope_digest(prefix: Path, modules: list[str]) -> str | None:
         digest.update(b"\0")
         digest.update(hashlib.sha256(data).digest())
         if resolved.suffix == ".py":
-            references = _source_references(
-                resolved, root, strict=relative.startswith("tests/"))
+            references = _source_references(resolved, root)
             if references is None:
                 return None
             for module in references:
