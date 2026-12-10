@@ -234,7 +234,10 @@ class HostsFileTest(unittest.TestCase):
         # avec l'hôte. Retour à 0,5, la valeur de #10055 ; h-13 montre que 0,95
         # met ci-2 au mur ; ces valeurs sont remesurées quand le placement des
         # VM change (docs/EXPLOITATION.md).
-        expected = {"ameesh-ci-1": 1.0, "ameesh-ci-2": 0.5, "ameesh-ci-3": 1.0}
+        # #10163 : ci-3 passe sur EPYC 7401P le 09/12 ; à 1,0, ses parts durent
+        # 48-57 min (psql 5/12 à l'échéance) contre 24-30 sur ci-1 : 0,5,
+        # comme ci-2 sur le même CPU.
+        expected = {"ameesh-ci-1": 1.0, "ameesh-ci-2": 0.5, "ameesh-ci-3": 0.5}
         for host, speed in slots:
             self.assertEqual(speed, expected[host])
 
