@@ -1663,9 +1663,13 @@ def contract_fallback(prepared: Prepared, params, *, head: str, base: str,
         queues, durations = _importer_queues(prepared, head, changes,
                                              tree_modules, deadline=deadline)
         #: #10084 : les témoins directs d'abord, sous leur propre budget ; les
-        #: importateurs bon marché se partagent ensuite le leur.
+        #: importateurs bon marché se partagent ensuite le leur. Un témoin qui
+        #: est aussi un contrat est promu dans la part du lot (B impl-11) :
+        #: laissé dans la dernière part, il pouvait ne pas être joué avant
+        #: l'échéance sans figurer dans `witnesses_skipped`.
         witnesses, witnesses_skipped = _witnesses(
-            prepared, head, base, queues, durations, taken, deadline=deadline)
+            prepared, head, base, queues, durations, set(changed_tests),
+            deadline=deadline)
         if queues:
             importers, importers_skipped = _budget_importers(
                 queues, durations, taken | set(witnesses),

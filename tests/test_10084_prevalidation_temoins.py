@@ -91,6 +91,10 @@ class WitnessFallbackTest(unittest.TestCase):
         durations["test_other"] = 0.2
         # nomme la fonction sans importer le fichier : pas un témoin
         self.repo.write("tests/test_namesake.py", "review_gate = 1\n")
+        for path, text, seconds in getattr(self, "EXTRA", ()):
+            self.repo.write(path, text)
+            if seconds is not None:
+                durations[path.rsplit("/", 1)[-1][:-3]] = seconds
         self.repo.write("tests/parts/durees.json",
                         json.dumps({"psycopg": durations}))
         self.repo.write("src/ameesh/gate.py", GATE_BASE)
@@ -147,6 +151,50 @@ class WitnessFallbackTest(unittest.TestCase):
         text = " ".join(report["detail"])
         self.assertIn("1 témoin(s)", text)
         self.assertIn("test_witness_slow (500.0 s)", text)
+
+
+class ContractWitnessTest(unittest.TestCase):
+    """B impl-11 : un témoin direct qui est aussi un contrat passe dans la
+    part du lot, une seule fois ; hors budget, il est nommé."""
+
+    EXTRA = (("tests/parts/toujours.txt",
+              "test_cluster\ntest_contract_witness\n", None),
+             ("tests/test_contract_witness.py",
+              "from ameesh.gate import review_gate\n", 10.0))
+    setUp = WitnessFallbackTest.setUp
+    fallback = WitnessFallbackTest.fallback
+
+    def test_a_contract_witness_plays_in_the_lot_part_once(self):
+        got, plan = self.fallback()
+        self.assertIn("test_contract_witness", got["contracts"])
+        self.assertEqual(got["witnesses"],
+                         ["test_contract_witness", "test_witness"])
+        parts = plan["parts"]["psycopg"]
+        self.assertEqual(parts[0]["label"], "psycopg lot")
+        self.assertIn("test_contract_witness", parts[0]["modules"])
+        self.assertEqual(
+            pv.planned_modules(plan).count("test_contract_witness"), 1)
+        for part in parts[1:]:
+            self.assertNotIn("test_contract_witness", part["modules"])
+
+
+class ContractWitnessOverBudgetTest(unittest.TestCase):
+    """Hors budget, un témoin-contrat reste dans la part des contrats et il
+    est nommé dans `witnesses_skipped`."""
+
+    EXTRA = (ContractWitnessTest.EXTRA[0],
+             ("tests/test_contract_witness.py",
+              "from ameesh.gate import review_gate\n", 500.0))
+    setUp = WitnessFallbackTest.setUp
+    fallback = WitnessFallbackTest.fallback
+
+    def test_a_contract_witness_over_budget_is_named(self):
+        got, plan = self.fallback()
+        self.assertIn({"module": "test_contract_witness", "seconds": 500.0},
+                      got["witnesses_skipped"])
+        self.assertNotIn("test_contract_witness", got["witnesses"])
+        self.assertIn("test_contract_witness",
+                      plan["parts"]["psycopg"][-1]["modules"])
 
 
 class ChangedSymbolsTest(unittest.TestCase):
