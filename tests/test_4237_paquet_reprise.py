@@ -775,6 +775,7 @@ class PilotRecomposeTest(HoraireBase):
         # #10164 : #10116 restait validated après son retrait par le pilote ;
         # le retrait renvoie en build avec sa trace, comme la ci-full rouge.
         self.frozen(ph.MARK_CI + HEAD)
+        self.shell.recomposed_head = HEAD2
         self.shell.items[3801] = {"id": 3801, "state": "validated",
                                   "assignee": "mty-amh-impl-02"}
         ph.pilot_recompose(self.ctx, 4000, [3801], ["test_5947 rouge"])
@@ -784,14 +785,61 @@ class PilotRecomposeTest(HoraireBase):
         trace = move[0][move[0].index("--note") + 1]
         self.assertTrue(trace.startswith(ph.MARK_EXCLUDED + "h-20261027-04 porteur=#4000 "
                                          "run=pilote motif=test_5947 rouge : "), trace)
-        # le retrait précède la recomposition
+        # B cx2 : le retrait suit la recomposition effective
         moved = self.shell.calls.index(move[0])
         auto = [i for i, c in enumerate(self.shell.calls)
                 if "paquet-auto.py" in " ".join(c)]
-        self.assertLess(moved, auto[0])
+        self.assertGreater(moved, auto[0])
+
+    def test_exclusion_hors_du_paquet_refusee_avant_tout_geste(self):
+        # B cx2 : #3999 n'est ni au manifeste gelé ni au groupe du porteur
+        self.frozen(ph.MARK_CI + HEAD)
+        self.shell.recomposed_head = HEAD2
+        self.shell.items[3999] = {"id": 3999, "state": "validated"}
+        with self.assertRaisesRegex(ph.InputError, "#3999 hors du paquet"):
+            ph.pilot_recompose(self.ctx, 4000, [3801, 3999], ["a", "b"])
+        self.assertEqual(self.shell.ran("work", "move"), [])
+        self.assertEqual(self.autos(), [])
+
+    def test_exclusion_du_groupe_hors_manifeste_acceptee(self):
+        item = self.frozen(ph.MARK_CI + HEAD)
+        item["body"] = "groupe=3801,3810"
+        self.shell.recomposed_head = HEAD2
+        ph.pilot_recompose(self.ctx, 4000, [3810], [])
+        self.assertEqual(len(self.shell.ran("work", "move", "3810", "build")), 1)
+
+    def test_manifeste_illisible_refuse_le_retrait(self):
+        self.frozen(ph.MARK_CI + HEAD)
+
+        def unreadable(ctx, item, sha):
+            raise ph.HoraireError("composition illisible")
+
+        with mock.patch.object(ph, "manifest_at", unreadable):
+            with self.assertRaisesRegex(ph.InputError, "invérifiable"):
+                ph.pilot_recompose(self.ctx, 4000, [3801], [])
+        self.assertEqual(self.shell.ran("work", "move"), [])
+        self.assertEqual(self.autos(), [])
+
+    def test_recomposition_en_echec_laisse_le_lot(self):
+        # B cx2 : un échec de recomposition ne laisse aucune transition
+        self.frozen(ph.MARK_CI + HEAD)
+        self.shell.recomposed_head = HEAD2
+        self.shell.auto_rc = 1
+        with self.assertRaises(ph.HoraireError):
+            ph.pilot_recompose(self.ctx, 4000, [3801], ["x"])
+        self.assertEqual(self.shell.ran("work", "move"), [])
+
+    def test_recomposition_sans_effet_laisse_le_lot(self):
+        # tête gelée inchangée (composition sans effet) : aucun retour en build
+        self.frozen(ph.MARK_CI + HEAD)
+        ph.pilot_recompose(self.ctx, 4000, [3801], ["x"])
+        self.assertEqual(self.shell.ran("work", "move"), [])
+        self.assertTrue(any("recomposition sans effet, #3801" in line
+                            for line in self.ctx.log), self.ctx.log)
 
     def test_retrait_du_pilote_sans_motif_et_attente_sans_geste(self):
         self.frozen(ph.MARK_CI + HEAD)
+        self.shell.recomposed_head = HEAD2
         ph.pilot_recompose(self.ctx, 4000, [3801], [])
         move = self.shell.ran("work", "move", "3801", "build")
         trace = move[0][move[0].index("--note") + 1]

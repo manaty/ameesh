@@ -3332,6 +3332,14 @@ def _pilot_recompose_once(ctx: Context, carrier: int, exclude: list[int],
     if expected and not sha.startswith(expected):
         return ("#%d : tête gelée %s, plus %s (recomposée entre-temps) : rien à faire"
                 % (carrier, sha[:12], expected[:12]))
+    if exclude:
+        # #10164 (B cx2) : un --exclude hors du paquet renverrait en build un
+        # lot sans rapport ; refusé avant tout geste.
+        outside = sorted(set(exclude) - packet_lots(ctx, item, sha))
+        if outside:
+            raise InputError("#%d : %s hors du paquet (manifeste gelé %s, groupe) : "
+                             "aucun retrait" % (carrier, ", ".join(
+                                 "#%d" % lot for lot in outside), sha[:12] or "-"))
     left = pending(ctx, item, sha)
     if left is not None and running(ctx, left):
         raise Busy("#%d : %s en cours (%s:%d), attendre sa fin"
@@ -3354,17 +3362,50 @@ def _pilot_recompose_once(ctx: Context, carrier: int, exclude: list[int],
     name = str(item.get("branch") or "")[len(auto.PACKAGE_PREFIX):]
     ctx.say("#%d : recomposition du pilote sans %s" % (
         carrier, ", ".join("#%d" % lot for lot in exclude) or "aucun lot"))
+    outcome = attempt(ctx, carrier, name, Attempt(RECOMPOSITION, 1, sha, run_id=PILOT_RUN,
+                                                  exclude=list(exclude),
+                                                  only=carrier_group(item),
+                                                  reasons=list(reasons)))
     # #10164 : le lot retiré par le pilote repasse en build comme celui de la
     # ci-full rouge (#4028) ; paquet-auto n'écrit que le motif, le lot restait
-    # en validated.
+    # en validated. B cx2 : seulement après une recomposition effective (tête
+    # regelée ou porteur clos) ; un échec lève avant, une attente (verrou,
+    # pause, garde) laisse les lots en l'état.
+    if exclude and not ctx.dry_run and not recomposed(ctx, carrier, sha):
+        ctx.say("#%d : recomposition sans effet, %s laissé(s) en l'état" % (
+            carrier, ", ".join("#%d" % lot for lot in exclude)))
+        return outcome
     for index, lot in enumerate(exclude):
         exclude_lot(ctx, lot, carrier, name, PILOT_RUN, [],
                     packet_frozen_at=frozen_ts(item),
                     reason=reasons[index] if reasons else "")
-    return attempt(ctx, carrier, name, Attempt(RECOMPOSITION, 1, sha, run_id=PILOT_RUN,
-                                               exclude=list(exclude),
-                                               only=carrier_group(item),
-                                               reasons=list(reasons)))
+    return outcome
+
+
+def packet_lots(ctx: Context, item: dict, sha: str) -> set[int]:
+    """#10164 : les lots du paquet, groupe du porteur et manifeste gelé ; un
+    manifeste illisible rend l'appartenance invérifiable (refus)."""
+    lots = set(carrier_group(item))
+    if sha:
+        try:
+            units = composition_units(manifest_at(ctx, item, sha))
+        except HoraireError as exc:
+            raise InputError("#%s : appartenance des --exclude invérifiable : %s"
+                             % (item.get("id"), exc)) from exc
+        lots.update(lot for unit in units for lot in unit.lots)
+    return lots
+
+
+def recomposed(ctx: Context, carrier: int, sha: str) -> bool:
+    """#10164 : la recomposition a-t-elle pris effet (tête gelée remplacée,
+    ou porteur clos/livré) ? Une relecture impossible ne prouve rien."""
+    try:
+        after = show(ctx, carrier)
+    except HoraireError:
+        return False
+    state = str(after.get("state") or "")
+    return (state == "closed" or state in MERGED_STATES
+            or frozen_sha(after) != sha)
 
 
 def pose_git_identity(pilot: str) -> dict:

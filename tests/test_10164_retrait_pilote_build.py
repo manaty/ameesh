@@ -176,6 +176,7 @@ class ExcludeWiringTest(HoraireBase):
         self.shell.items[3801] = {"id": 3801, "state": "validated"}
 
     def test_retrait_du_pilote_par_le_geste_en_processus(self):
+        self.shell.recomposed_head = "f" * 40
         ph.pilot_recompose(self.ctx, 4000, [3801], ["test_5947 rouge"])
         self.assertEqual([lot for lot, _ in self.moved], [3801])
         self.assertIn("run=pilote motif=test_5947 rouge : ", self.moved[0][1])
