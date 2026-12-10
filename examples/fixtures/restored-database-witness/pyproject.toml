@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ameesh-restored-database-witness"
+version = "1.0.0"
+description = "External witness of the ameesh public fixture attached to a consumer-restored database (Fixture.attach, #10234)"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+restored-database-witness = "restored_witness:main"
+
+[tool.setuptools]
+py-modules = ["restored_witness"]
