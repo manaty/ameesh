@@ -278,7 +278,7 @@ class RecipientDomainsTest(ActionsBase):
 class RollbackRecipientDomainsTest(ActionsBase):
     """B de relecture : le retour arrière ne rouvre jamais un grant borné.
 
-    `0653_restore.sql` perd la colonne `recipient_domains` ; un grant qui
+    `0657_restore.sql` perd la colonne `recipient_domains` ; un grant qui
     portait la borne couvrirait alors n'importe quel destinataire. Le script
     le révoque donc AVANT le drop. Le test applique le script sur un schéma
     migré (classe à part : le schéma de la classe est bien rétabli en N-1) et
@@ -317,7 +317,7 @@ class RollbackRecipientDomainsTest(ActionsBase):
 
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         restore = os.path.join(
-            root, "src/ameesh/migrations/rollback/0653_restore.sql")
+            root, "src/ameesh/migrations/rollback/0657_restore.sql")
         with open(restore, encoding="utf-8") as fh:
             self.db.script(fh.read())
 
@@ -325,7 +325,7 @@ class RollbackRecipientDomainsTest(ActionsBase):
             "SELECT id, revoked_at, revoked_by FROM standing_approvals")
         states = {int(row["id"]): row for row in rows}
         self.assertIsNotNone(states[bounded]["revoked_at"])
-        self.assertEqual(states[bounded]["revoked_by"], "rollback-0653")
+        self.assertEqual(states[bounded]["revoked_by"], "rollback-0657")
         self.assertIsNone(states[unbounded]["revoked_at"])
         self.assertFalse(self.covers(bounded, action))
         self.assertTrue(self.covers(unbounded, action))

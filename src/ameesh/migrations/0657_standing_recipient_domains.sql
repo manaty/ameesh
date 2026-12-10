@@ -1,4 +1,4 @@
--- 0653_standing_recipient_domains — #10068 : borner les destinataires
+-- 0657_standing_recipient_domains — #10068 : borner les destinataires
 -- e-mail d'une approbation permanente (toutes les adresses to et cc).
 --
 -- Constat (manaty/ameesh#7302) : la cible d'un envoi est

@@ -1,11 +1,11 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
--- #10068 : retour arrière de 0653 (destinataires e-mail bornés).
+-- #10068 : retour arrière de 0657 (destinataires e-mail bornés).
 --
 -- À appliquer AVANT de redéployer le code N-1 : la colonne, les deux
 -- fonctions de validation et la surcharge à 27 arguments de
 -- `ameesh_standing_register_spend` disparaissent ; `ameesh_standing_covers`
 -- reprend son corps de 0596. La signature à 26 arguments, laissée intacte
--- par 0653, reste celle qu'appelle un écrivain N-1. Script manuel, non
+-- par 0657, reste celle qu'appelle un écrivain N-1. Script manuel, non
 -- rejoué par l'applicateur.
 set local lock_timeout = '5s';
 
@@ -22,7 +22,7 @@ drop function if exists ameesh_standing_recipient_domain_ok(text);
 -- à réémettre sous le code N-1, avec des `targets` explicites, s'il reste
 -- nécessaire.
 update standing_approvals
-   set revoked_at = now(), revoked_by = 'rollback-0653'
+   set revoked_at = now(), revoked_by = 'rollback-0657'
  where revoked_at is null and recipient_domains <> '[]'::jsonb;
 
 alter table standing_approvals

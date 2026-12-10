@@ -31,10 +31,10 @@
       "decision": 244690,
       "approval_option": "a"
     },
-    "src/ameesh/migrations/0653_standing_recipient_domains.sql": {
-      "checksum": "b7ff093564e2f159369d922cab592b9ae33b8d57262d43d1aea6de098221262a",
+    "src/ameesh/migrations/0657_standing_recipient_domains.sql": {
+      "checksum": "4d508c0fa46116ee16b16f482b402609ab3fde1f34e55b83c7f5c8ec5bc4570d",
       "lot": 10068,
-      "restore": "src/ameesh/migrations/rollback/0653_restore.sql"
+      "restore": "src/ameesh/migrations/rollback/0657_restore.sql"
     }
   },
   "exceptions": {
