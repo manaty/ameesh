@@ -38,7 +38,10 @@
     {
       "title": "Decision receipt",
       "required": ["event"],
-      "properties": {"event": {"type": "object", "required": ["actor", "version"]}}
+      "properties": {"event": {"type": "object", "required": ["actor", "version"],
+                               "properties": {"delegated": {"const": true},
+                                              "approval": {"$ref": "#/$defs/approval"}},
+                               "dependentRequired": {"delegated": ["approval"], "approval": ["delegated"]}}}
     },
     {
       "title": "Shared named portfolio",
@@ -49,7 +52,11 @@
           "properties": {
             "name": {"type": "string"}, "version": {"type": "integer", "minimum": 0},
             "projects": {"type": "array", "uniqueItems": true, "items": {"type": "string"}},
-            "can_edit": {"type": "boolean"}, "history": {"type": "array"}
+            "can_edit": {"type": "boolean"}, "can_delegate": {"type": "boolean"},
+            "history": {"type": "array", "items": {"type": "object",
+                        "properties": {"delegated": {"const": true},
+                                       "approval": {"$ref": "#/$defs/approval"}},
+                        "dependentRequired": {"delegated": ["approval"], "approval": ["delegated"]}}}
           }
         }
       }
@@ -61,6 +68,11 @@
     }
   ],
   "$defs": {
+    "approval": {
+      "type": "object", "required": ["human", "at", "ref"], "additionalProperties": false,
+      "properties": {"human": {"type": "string", "pattern": "^human:"}, "at": {"type": "string"},
+                     "ref": {"type": "string", "minLength": 1, "maxLength": 500}}
+    },
     "summary": {
       "type": "object",
       "required": ["id", "title", "outcome", "responsible", "revision", "first_milestone", "target", "state", "initial_delivery_target", "delivery_forecast", "next_milestone", "last_verified"],

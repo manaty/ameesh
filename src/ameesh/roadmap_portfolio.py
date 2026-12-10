@@ -165,12 +165,18 @@ def build_parser():
     create.add_argument("--id", action="append", default=[], help="project ID in initial display order")
     create.add_argument("--editor", action="append", default=[], help="additional editor (repeatable)")
     create.add_argument("--reader", action="append", default=[], help="read-only principal (repeatable)")
+    create.add_argument("--delegate", action="append", default=[],
+                        help="agent that may move with a human editor's approval (repeatable)")
     ordered = sub.add_parser("order", help="read a named portfolio and its order history")
     ordered.add_argument("name")
-    move = sub.add_parser("move-before", help="move a member immediately before another member")
+    move = sub.add_parser("move-before", help="move a member immediately before another member, "
+                                              "or to the end with --to-end")
     move.add_argument("name")
     move.add_argument("project")
-    move.add_argument("before")
+    move.add_argument("before", nargs="?", help="member to move before (omit with --to-end)")
+    move.add_argument("--to-end", action="store_true", help="move the member to the end of the order")
+    move.add_argument("--approval", metavar="-",
+                      help="read a delegated move's approval {human, at, ref} as JSON from stdin")
     move.add_argument("--if-version", type=int, required=True, help="observed portfolio version")
     move.add_argument("--decision-id", required=True, help="stable ID for retrying this decision")
     change = sub.add_parser("apply", help="apply or replay one versioned decision")
@@ -214,22 +220,60 @@ def run(db, cfg, args, doc=None):
         return {"schema": SCHEMA, "project": args.project,
                 "event": apply(db, args.project, doc, actor, binding_id=binding_id)}
     if args.command == "move-before":
+        binding_id = None
+        if doc is not None:
+            # #10190 : a delegated move is made by the agent of this bound
+            # session, never by a connection that merely names it.
+            from . import session_bindings
+            row = None if actor.startswith("human:") else session_bindings.by_ancestry(cfg, db)
+            if not row or row.get("agent") != actor:
+                raise ValueError("a delegated portfolio move requires this agent's active L41 session binding")
+            binding_id = row["id"]
         event = ordering.move_before(db, args.name, project=args.project, before=args.before,
-                                     expected_version=args.if_version, decision_id=args.decision_id, actor=actor)
+                                     expected_version=args.if_version, decision_id=args.decision_id,
+                                     actor=actor, approval=doc, binding_id=binding_id)
         return {"schema": SCHEMA, "event": event}
     if args.command == "create":
         portfolio = ordering.create(db, args.name, project_ids=args.id, readers=args.reader,
-                                    editors=args.editor, actor=actor)
+                                    editors=args.editor, actor=actor, delegates=args.delegate)
     else:
         portfolio = ordering.get(db, args.name, actor=actor)
     portfolio["projects"] = portfolio.pop("project_ids")
     return {"schema": SCHEMA, "portfolio": portfolio}
 
 
-def main(argv=None):
-    args = build_parser().parse_args(argv)
+def parse_approval(text):
     try:
-        doc = parse_decision(roadmap._read_plan_text(args.file)) if args.command in ("apply", "scope") else None
+        doc = json.loads(text, object_pairs_hook=_unique)
+    except RecursionError as exc:
+        raise ValueError("approval exceeds JSON nesting limit") from exc
+    if not isinstance(doc, dict) or set(doc) != {"human", "at", "ref"}:
+        raise ValueError("approval needs human, at and ref")
+    return doc
+
+
+def main(argv=None):
+    parser = build_parser()
+    args, extra = parser.parse_known_args(argv)
+    # An optional BEFORE (#10190) is not matched after the options; callers
+    # that put it there, as the required positional allowed, keep working.
+    if (args.command == "move-before" and args.before is None and len(extra) == 1
+            and not extra[0].startswith("-")):
+        args.before, extra = extra[0], []
+    if extra:
+        parser.error("unrecognized arguments: " + " ".join(extra))
+    if args.command == "move-before":
+        if args.to_end == (args.before is not None):
+            parser.error("move-before needs exactly one of BEFORE or --to-end")
+        if args.approval not in (None, "-"):
+            parser.error("--approval reads stdin: pass --approval -")
+    try:
+        if args.command in ("apply", "scope"):
+            doc = parse_decision(roadmap._read_plan_text(args.file))
+        elif args.command == "move-before" and args.approval:
+            doc = parse_approval(roadmap._read_plan_text("-"))
+        else:
+            doc = None
         cfg = config.load()
         db = database.connect(cfg)
         try:
