@@ -1362,6 +1362,13 @@ def _json_object(repo, rev, path):
     return value
 
 
+def _canonical(value):
+    """#10213: canonical JSON text. Python equality says 1 == True, 0 == False
+    and 1 == 1.0; JSON types must stay apart, so `true` turned into `1` is a
+    change, not a version bump."""
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
 def _desktop_version_bump(repo, old, sha):
     """Prove the desktop version pair changed only its version fields.
 
@@ -1383,7 +1390,7 @@ def _desktop_version_bump(repo, old, sha):
     if new_version == old_version:
         raise rc.ReleaseError(
             "retag landing: desktop/package.json keeps its frozen version")
-    if old_package != new_package:
+    if _canonical(old_package) != _canonical(new_package):
         raise rc.ReleaseError(
             "retag landing: desktop/package.json changes more than its version")
     old_lock = _json_object(repo, old, "desktop/package-lock.json")
@@ -1400,7 +1407,7 @@ def _desktop_version_bump(repo, old, sha):
             raise rc.ReleaseError(
                 "retag landing: desktop/package-lock.json packages[\"\"].version "
                 "does not match desktop/package.json at %s" % rev[:12])
-    if old_lock != new_lock:
+    if _canonical(old_lock) != _canonical(new_lock):
         raise rc.ReleaseError(
             "retag landing: desktop/package-lock.json changes more than its version")
     return new_version

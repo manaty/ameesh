@@ -208,6 +208,16 @@ class LandingRetagTests(unittest.TestCase):
             version="9.9.9"))
         self.assert_refused()
 
+    def test_package_boolean_turned_into_a_number_is_refused(self):
+        # #10213 (B cx1 on #10188): Python says True == 1; JSON keeps them apart.
+        self.land(package=lambda doc: doc.update(private=1))
+        self.assert_refused()
+
+    def test_lock_boolean_turned_into_a_number_is_refused(self):
+        # #10213: same for the lockfile (`requires: true` -> `1`).
+        self.land(lock=lambda doc: doc.update(requires=1))
+        self.assert_refused()
+
     def test_lock_root_version_left_behind_is_refused(self):
         self.land(lock=lambda doc: doc.update(version="1.2.3"))
         self.assert_refused()
