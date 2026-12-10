@@ -2327,6 +2327,10 @@ def after_compose(ctx: Context, carrier: int, name: str, result: Result,
         return "#%d %s : fusionné pendant les tests par unité, rien à publier" % (
             carrier, name)
     item = show(ctx, carrier)
+    if this.run_id == PILOT_RUN:
+        # #10164 (B cx2) : la reprise d'une recomposition du pilote finalise
+        # ses retraits elle-même, comme l'appel direct.
+        settle_pilot_exclusions(ctx, item, returned=True)
     return publish(ctx, item)
 
 
@@ -2636,6 +2640,12 @@ def follow(ctx: Context, item: dict) -> str:
         # #6563 : le bail partagé du porteur est tenu par un autre composeur
         # (agent désigné, autre clone) ; le tic ne relance rien.
         return "#%d : composition en cours (%s)" % (carrier, claim)
+    # #10164 (B cx2) : une recomposition du pilote achevée par une reprise, ou
+    # dont le processus est mort avant le retour en build, est finalisée ici.
+    try:
+        settle_pilot_exclusions(ctx, item)
+    except HoraireError as exc:
+        ctx.say("#%d : retraits du pilote non finalisés (%s)" % (carrier, exc))
     sha = frozen_sha(item)
     if merged_head(ctx, item, sha):
         # #4506 : un porteur fusionné reste ouvert (qa) le temps de sa clôture
@@ -3362,24 +3372,15 @@ def _pilot_recompose_once(ctx: Context, carrier: int, exclude: list[int],
     name = str(item.get("branch") or "")[len(auto.PACKAGE_PREFIX):]
     ctx.say("#%d : recomposition du pilote sans %s" % (
         carrier, ", ".join("#%d" % lot for lot in exclude) or "aucun lot"))
-    outcome = attempt(ctx, carrier, name, Attempt(RECOMPOSITION, 1, sha, run_id=PILOT_RUN,
-                                                  exclude=list(exclude),
-                                                  only=carrier_group(item),
-                                                  reasons=list(reasons)))
     # #10164 : le lot retiré par le pilote repasse en build comme celui de la
     # ci-full rouge (#4028) ; paquet-auto n'écrit que le motif, le lot restait
-    # en validated. B cx2 : seulement après une recomposition effective (tête
-    # regelée ou porteur clos) ; un échec lève avant, une attente (verrou,
-    # pause, garde) laisse les lots en l'état.
-    if exclude and not ctx.dry_run and not recomposed(ctx, carrier, sha):
-        ctx.say("#%d : recomposition sans effet, %s laissé(s) en l'état" % (
-            carrier, ", ".join("#%d" % lot for lot in exclude)))
-        return outcome
-    for index, lot in enumerate(exclude):
-        exclude_lot(ctx, lot, carrier, name, PILOT_RUN, [],
-                    packet_frozen_at=frozen_ts(item),
-                    reason=reasons[index] if reasons else "")
-    return outcome
+    # en validated. B cx2 / docs-01 : après une recomposition effective
+    # seulement (`after_compose`, appel direct ou reprise), rejoué par le tic
+    # (`follow`) si le processus meurt avant.
+    return attempt(ctx, carrier, name, Attempt(RECOMPOSITION, 1, sha, run_id=PILOT_RUN,
+                                               exclude=list(exclude),
+                                               only=carrier_group(item),
+                                               reasons=list(reasons)))
 
 
 def packet_lots(ctx: Context, item: dict, sha: str) -> set[int]:
@@ -3396,16 +3397,45 @@ def packet_lots(ctx: Context, item: dict, sha: str) -> set[int]:
     return lots
 
 
-def recomposed(ctx: Context, carrier: int, sha: str) -> bool:
-    """#10164 : la recomposition a-t-elle pris effet (tête gelée remplacée,
-    ou porteur clos/livré) ? Une relecture impossible ne prouve rien."""
-    try:
-        after = show(ctx, carrier)
-    except HoraireError:
-        return False
-    state = str(after.get("state") or "")
-    return (state == "closed" or state in MERGED_STATES
-            or frozen_sha(after) != sha)
+def settle_pilot_exclusions(ctx: Context, item: dict, *, returned: bool = False) -> None:
+    """#10164 : renvoie en build les lots retirés par la dernière recomposition
+    du pilote, une fois celle-ci effective ; rejouable à chaque tic.
+
+    Effective : la tête gelée a quitté la base de la tentative, par un gel
+    postérieur à sa marque qui n'est pas d'une autre main (#4506), et la
+    tentative ne vit plus. Un porteur clos sans tête neuve n'en est pas une
+    (B docs-01). Un lot qui porte déjà sa trace de retrait depuis la marque est
+    fait (déplacé, refusé ou conservé) : aucun second geste. `returned` : la
+    tentative vient de rendre la main dans ce processus (pid encore vivant)."""
+    carrier = int(item["id"])
+    last = next((found for found in reversed(attempts(item))
+                 if found.run_id == PILOT_RUN), None)
+    if last is None or not last.exclude:
+        return
+    sha = frozen_sha(item)
+    if not sha or sha == last.base:
+        return
+    declared = (item.get("freeze") or {}).get("declared") or {}
+    at = float(declared.get("at_ts") or 0)
+    if (at and at <= last.ts) or freeze_foreign(item, last.ts):
+        return
+    left = None if returned else pending(ctx, item, sha)
+    if left is not None and running(ctx, left):
+        return
+    name = auto.package_name(str(item.get("branch") or ""))
+    trace = "%s%s porteur=#%d run=%s " % (MARK_EXCLUDED, name, carrier, PILOT_RUN)
+    for index, lot in enumerate(last.exclude):
+        try:
+            done = any(str(ev.get("note") or "").startswith(trace)
+                       and float(ev.get("created_ts") or 0) >= last.ts
+                       for ev in show(ctx, lot).get("events") or [])
+        except HoraireError:
+            done = False        # lot illisible : exclude() tolère et trace
+        if done:
+            continue
+        exclude_lot(ctx, lot, carrier, name, PILOT_RUN, [],
+                    packet_frozen_at=last.ts,
+                    reason=last.reasons[index] if index < len(last.reasons) else "")
 
 
 def pose_git_identity(pilot: str) -> dict:

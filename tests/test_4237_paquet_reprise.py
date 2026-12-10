@@ -834,8 +834,31 @@ class PilotRecomposeTest(HoraireBase):
         self.frozen(ph.MARK_CI + HEAD)
         ph.pilot_recompose(self.ctx, 4000, [3801], ["x"])
         self.assertEqual(self.shell.ran("work", "move"), [])
-        self.assertTrue(any("recomposition sans effet, #3801" in line
-                            for line in self.ctx.log), self.ctx.log)
+
+    def test_porteur_clos_avant_la_tentative_laisse_le_lot(self):
+        # B docs-01 : porteur livré entre la lecture et attempt() ; « non
+        # reprise » n'est pas une recomposition, aucun retour en build
+        item = self.frozen(ph.MARK_CI + HEAD)
+        real = ph.pending
+
+        def closing(ctx, it, sha):
+            item["state"] = "merged"
+            return real(ctx, it, sha)
+
+        with mock.patch.object(ph, "pending", closing):
+            out = ph.pilot_recompose(self.ctx, 4000, [3801], ["x"])
+        self.assertIn("non reprise", out)
+        self.assertEqual(self.shell.ran("work", "move"), [])
+
+    def test_porteur_clos_apres_recomposition_sans_tete_neuve(self):
+        item = self.frozen(ph.MARK_CI + HEAD)
+        self.shell.close_on_auto = True
+        try:
+            ph.pilot_recompose(self.ctx, 4000, [3801], ["x"])
+        except ph.HoraireError:
+            pass
+        self.assertEqual(item["state"], "closed")
+        self.assertEqual(self.shell.ran("work", "move"), [])
 
     def test_retrait_du_pilote_sans_motif_et_attente_sans_geste(self):
         self.frozen(ph.MARK_CI + HEAD)

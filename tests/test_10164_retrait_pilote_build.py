@@ -182,6 +182,60 @@ class ExcludeWiringTest(HoraireBase):
         self.assertIn("run=pilote motif=test_5947 rouge : ", self.moved[0][1])
         self.assertEqual(self.shell.ran("work", "move"), [])
 
+    def _interrupted(self, *, frozen: str, extra=()):
+        """Tentative du pilote marquée (pid d'un autre hôte, périmée), puis gel."""
+        self.marked = NOW - ph.ATTEMPT_STALE - 600
+        item = self.shell.items[4000]
+        item["events"] = [
+            {"note": ph.MARK_CI + HEAD, "created_ts": NOW - 3000},
+            {"note": ph.MARK_ATTEMPT + "recomposition n=1 base=%s par=agents-9:7 "
+             "run=pilote sans=3801 motifs=[\"rouge\"]" % HEAD,
+             "created_ts": self.marked}, *extra]
+        item["freeze"] = {"declared": {"sha": frozen, "at_ts": self.marked + 60}}
+        return item
+
+    def _trace_on_move(self):
+        def mover(lot, trace):
+            self.moved.append((lot, trace))
+            self.shell.items[lot].setdefault("events", []).append(
+                {"note": trace, "created_ts": NOW})
+            return ""
+        self.ctx.exclusion_move = mover
+
+    def test_processus_mort_apres_publication_le_tic_finalise(self):
+        # B cx2 : recomposition publiée (tête regelée), processus mort avant
+        # la boucle ; le tic suivant renvoie le lot en build, une seule fois
+        self._trace_on_move()
+        item = self._interrupted(frozen="f" * 40)
+        ph.settle_pilot_exclusions(self.ctx, item)
+        ph.settle_pilot_exclusions(self.ctx, item)
+        self.assertEqual([lot for lot, _ in self.moved], [3801])
+        self.assertIn("run=pilote motif=rouge : ", self.moved[0][1])
+
+    def test_follow_finalise_une_reprise_achevee(self):
+        self._trace_on_move()
+        item = self._interrupted(frozen="f" * 40)
+        ph.follow(self.ctx, item)
+        self.assertEqual([lot for lot, _ in self.moved], [3801])
+
+    def test_tentative_interrompue_sans_tete_neuve_n_est_pas_finalisee(self):
+        item = self._interrupted(frozen=HEAD)
+        item["freeze"] = {"declared": {"sha": HEAD, "at_ts": self.marked - 60}}
+        ph.settle_pilot_exclusions(self.ctx, item)
+        self.assertEqual(self.moved, [])
+
+    def test_gel_anterieur_a_la_marque_n_est_pas_finalise(self):
+        item = self._interrupted(frozen="f" * 40)
+        item["freeze"]["declared"]["at_ts"] = self.marked - 1
+        ph.settle_pilot_exclusions(self.ctx, item)
+        self.assertEqual(self.moved, [])
+
+    def test_porteur_clos_sans_tete_neuve_pas_de_retrait(self):
+        item = self._interrupted(frozen=HEAD)
+        item["state"] = "merged"
+        ph.settle_pilot_exclusions(self.ctx, item)
+        self.assertEqual(self.moved, [])
+
     def test_refus_laisse_la_trace_en_note(self):
         self.refusal = "lot 3801 is in blocked"
         self.assertTrue(ph.exclude(self.ctx, 3801, 4000, "h-x", "77", ["t.a"]))
