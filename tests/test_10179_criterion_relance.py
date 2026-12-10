@@ -75,6 +75,22 @@ class RelanceParGelTest(PgTestCase):
         self.assertEqual(len(self.withheld_notes()), 2)
         self.assertEqual(wake.call_count, 2)
 
+    def test_un_nouveau_gel_relance_meme_cible_inchangee(self):
+        # cx1 (#250364) : même cible, même texte ; la note du gel précédent
+        # ne doit pas taire celle du nouveau gel
+        with mock.patch.object(plan_git, "_wake_retention") as wake:
+            self.sweep("b" * 40)
+            self.db.execute(
+                "UPDATE work_item_events SET created_at = created_at - interval '1 hour'"
+                " WHERE work_item_id = %s", (self.lot,))
+            self.freeze()
+            self.sweep("b" * 40)
+            self.sweep("b" * 40)
+        notes = self.withheld_notes()
+        self.assertEqual(len(notes), 2)
+        self.assertEqual(notes[0], notes[1])
+        self.assertEqual(wake.call_count, 2)
+
     def test_un_autre_motif_relance(self):
         with mock.patch.object(plan_git, "_wake_retention") as wake:
             self.sweep("b" * 40)

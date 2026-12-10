@@ -1691,7 +1691,9 @@ def _first_observation(st, lot: int, text: str, *, motif: str | None = None) -> 
     mouvement de main en faisait une nouvelle observation (cinq notes et cinq
     courriers pour #10142). Une retenue au même `motif` déjà notée depuis le
     dernier gel suffit : une relance par gel et par motif. Un nouveau gel ou
-    un motif changé (critère réécrit, autre retenue) relance."""
+    un motif changé (critère réécrit, autre retenue) relance ; avec un motif,
+    même le texte identique d'un gel précédent ne compte plus (le débit
+    l'ignore aussi)."""
     try:
         events = st.work.events(lot, None)
         head = ("contenu fusionné, fermeture retenue : %s — " % motif) if motif else None
@@ -1702,9 +1704,10 @@ def _first_observation(st, lot: int, text: str, *, motif: str | None = None) -> 
                          if mark.get("kind") == "frozen"), default=0.0)
         for event in events or ():
             note = (event.get("note") or "").strip()
-            if note == text:
-                return False
-            if (head and note.startswith(head)
+            if not head:
+                if note == text:
+                    return False
+            elif ((note == text or note.startswith(head))
                     and float(event.get("created_ts") or 0.0) >= since):
                 return False
         return True
