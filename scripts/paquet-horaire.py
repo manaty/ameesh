@@ -3415,7 +3415,9 @@ def settle_pilot_exclusions(ctx: Context, item: dict, *, returned: bool = False)
     Effective : la tête gelée a quitté la base de la tentative, par un gel
     postérieur à sa marque qui n'est pas d'une autre main (#4506), et la
     tentative ne vit plus. Un porteur clos sans tête neuve n'en est pas une
-    (B docs-01). Un lot qui porte déjà sa trace de retrait depuis la marque est
+    (B docs-01). Un lot encore dans le manifeste gelé courant n'est pas
+    retiré (tête d'une tentative postérieure qui le garde, B docs-01 #52887).
+    Un lot qui porte déjà sa trace de retrait depuis la marque est
     fait s'il est hors de la revue (qa, validated) ou si sa trace dit son état
     conservé (#7271, gel de la composition de départ : `gel=` de la marque) ;
     un refus (trace en note, lot encore en revue) est rejoué, au plus
@@ -3436,9 +3438,24 @@ def settle_pilot_exclusions(ctx: Context, item: dict, *, returned: bool = False)
     left = None if returned else pending(ctx, item, sha)
     if left is not None and running(ctx, left):
         return
+    # B docs-01 : la tête gelée peut venir d'une tentative postérieure d'un
+    # autre run, repartie de la même base et qui garde le lot ; seul un lot
+    # absent du manifeste gelé courant est retiré. Manifeste illisible : rien,
+    # le tic suivant rejoue.
+    try:
+        kept = {found for unit in composition_units(manifest_at(ctx, item, sha))
+                for found in unit.lots}
+    except HoraireError as exc:
+        ctx.say("#%d : manifeste gelé %s illisible, retraits du pilote reportés : %s"
+                % (carrier, sha[:12], exc))
+        return
     name = auto.package_name(str(item.get("branch") or ""))
     trace = "%s%s porteur=#%d run=%s " % (MARK_EXCLUDED, name, carrier, PILOT_RUN)
     for index, lot in enumerate(last.exclude):
+        if lot in kept:
+            ctx.say("#%d : #%d encore dans le paquet gelé %s, pas de retour en build"
+                    % (carrier, lot, sha[:12]))
+            continue
         try:
             current = show(ctx, lot)
         except HoraireError:

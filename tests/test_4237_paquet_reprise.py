@@ -742,6 +742,14 @@ class MergedCarrierTest(HoraireBase):
 
 
 class PilotRecomposeTest(HoraireBase):
+    def setUp(self):
+        super().setUp()
+        # B docs-01 #52887 : seul un lot absent du manifeste gelé courant est
+        # retiré ; la tête recomposée ne porte plus #3801
+        after = self.manifest.replace(
+            "| 1 | #3801 | `035249f490d2` | `035249f49` | composition |\n", "")
+        ph.manifest_at = lambda ctx, item, sha: self.manifest if sha == HEAD else after
+
     def frozen(self, *notes):
         item = carrier(sha=HEAD, created=NOW - 3600)
         item["events"] = [{"note": n, "created_ts": NOW - 3000 + i}

@@ -22,7 +22,7 @@ import unittest
 from unittest import mock
 
 from tests.support import PgTestCase
-from tests.test_3845_paquet_horaire import HEAD, NOW, ph
+from tests.test_3845_paquet_horaire import HEAD, MANIFEST, NOW, ph
 from tests.test_4237_paquet_reprise import HoraireBase, carrier
 
 
@@ -174,6 +174,11 @@ class ExcludeWiringTest(HoraireBase):
         self.shell.items[4000] = item
         self.shell.lists["qa"] = [item]
         self.shell.items[3801] = {"id": 3801, "state": "validated"}
+        # la tête recomposée ne porte plus #3801 (B docs-01 #52887)
+        self.after = MANIFEST.replace(
+            "| 1 | #3801 | `035249f490d2` | `035249f49` | composition |\n", "")
+        ph.manifest_at = (lambda ctx, item, sha:
+                          self.manifest if sha == HEAD else self.after)
 
     def test_retrait_du_pilote_par_le_geste_en_processus(self):
         self.shell.recomposed_head = "f" * 40
@@ -282,6 +287,35 @@ class ExcludeWiringTest(HoraireBase):
         self.assertEqual(self.shell.items[3801]["state"], "validated")
         kept = [n for n in ph.marks(self.shell.items[3801]) if " conservé " in n]
         self.assertEqual(len(kept), 1, kept)
+
+    def test_tentative_posterieure_qui_garde_le_lot_ne_le_retire_pas(self):
+        # B docs-01 #52887 : la tentative du pilote échoue sans publier ; une
+        # tentative d'un autre run, repartie de la même base, publie une tête
+        # qui garde #3801 : aucun retour en build
+        self._trace_on_move()
+        item = self._interrupted(frozen="f" * 40)
+        item["events"].append(
+            {"note": ph.MARK_ATTEMPT + "recomposition n=1 base=%s par=agents-9:8 "
+             "run=membre-revalide sans= epoque=289" % HEAD,
+             "created_ts": self.marked + 30})
+        self.after = MANIFEST
+        ph.settle_pilot_exclusions(self.ctx, item)
+        ph.follow(self.ctx, item)
+        self.assertEqual(self.moved, [])
+        self.assertEqual(self.shell.items[3801]["state"], "validated")
+        self.assertTrue(any("#3801 encore dans le paquet gelé" in line
+                            for line in self.ctx.log), self.ctx.log)
+
+    def test_manifeste_illisible_reporte_le_retrait(self):
+        item = self._interrupted(frozen="f" * 40)
+
+        def unreadable(ctx, item, sha):
+            raise ph.HoraireError("manifeste absent")
+        with mock.patch.object(ph, "manifest_at", unreadable):
+            ph.settle_pilot_exclusions(self.ctx, item)
+        self.assertEqual(self.moved, [])
+        self.assertTrue(any("retraits du pilote reportés" in line
+                            for line in self.ctx.log), self.ctx.log)
 
     def test_refus_laisse_la_trace_en_note(self):
         self.refusal = "lot 3801 is in blocked"
