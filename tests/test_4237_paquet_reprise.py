@@ -742,6 +742,14 @@ class MergedCarrierTest(HoraireBase):
 
 
 class PilotRecomposeTest(HoraireBase):
+    def setUp(self):
+        super().setUp()
+        # B docs-01 #52887 : seul un lot absent du manifeste gelé courant est
+        # retiré ; la tête recomposée ne porte plus #3801
+        after = self.manifest.replace(
+            "| 1 | #3801 | `035249f490d2` | `035249f49` | composition |\n", "")
+        ph.manifest_at = lambda ctx, item, sha: self.manifest if sha == HEAD else after
+
     def frozen(self, *notes):
         item = carrier(sha=HEAD, created=NOW - 3600)
         item["events"] = [{"note": n, "created_ts": NOW - 3000 + i}
@@ -770,6 +778,125 @@ class PilotRecomposeTest(HoraireBase):
         # #4581 : la recomposition du pilote garde, elle aussi, les membres de
         # la composition gelée moins les exclus.
         self.assertEqual(cmd[cmd.index("--keep-composition") + 1], HEAD)
+
+    def test_lot_retire_par_le_pilote_repasse_en_build(self):
+        # #10164 : #10116 restait validated après son retrait par le pilote ;
+        # le retrait renvoie en build avec sa trace, comme la ci-full rouge.
+        self.frozen(ph.MARK_CI + HEAD)
+        self.shell.recomposed_head = HEAD2
+        self.shell.items[3801] = {"id": 3801, "state": "validated",
+                                  "assignee": "mty-amh-impl-02"}
+        ph.pilot_recompose(self.ctx, 4000, [3801], ["test_5947 rouge"])
+        move = self.shell.ran("work", "move", "3801", "build")
+        self.assertEqual(len(move), 1)
+        self.assertIn("--package-exclusion", move[0])
+        trace = move[0][move[0].index("--note") + 1]
+        self.assertTrue(trace.startswith(ph.MARK_EXCLUDED + "h-20261027-04 porteur=#4000 "
+                                         "run=pilote motif=test_5947 rouge : "), trace)
+        # B cx2 : le retrait suit la recomposition effective
+        moved = self.shell.calls.index(move[0])
+        auto = [i for i, c in enumerate(self.shell.calls)
+                if "paquet-auto.py" in " ".join(c)]
+        self.assertGreater(moved, auto[0])
+
+    def test_marque_du_pilote_porte_le_gel_du_paquet(self):
+        item = self.frozen(ph.MARK_CI + HEAD)
+        item["freeze"]["declared"]["at_ts"] = NOW - 3500
+        ph.pilot_recompose(self.ctx, 4000, [3801], ["x"])
+        tried = [ph.attempts(item)[-1]]
+        self.assertEqual(tried[0].packet_frozen_at, NOW - 3500)
+
+    def test_exclusion_hors_du_paquet_refusee_avant_tout_geste(self):
+        # B cx2 : #3999 n'est ni au manifeste gelé ni au groupe du porteur
+        self.frozen(ph.MARK_CI + HEAD)
+        self.shell.recomposed_head = HEAD2
+        self.shell.items[3999] = {"id": 3999, "state": "validated"}
+        with self.assertRaisesRegex(ph.InputError, "#3999 hors du paquet"):
+            ph.pilot_recompose(self.ctx, 4000, [3801, 3999], ["a", "b"])
+        self.assertEqual(self.shell.ran("work", "move"), [])
+        self.assertEqual(self.autos(), [])
+
+    def test_exclusion_du_groupe_hors_manifeste_acceptee(self):
+        item = self.frozen(ph.MARK_CI + HEAD)
+        item["body"] = "groupe=3801,3810"
+        self.shell.recomposed_head = HEAD2
+        ph.pilot_recompose(self.ctx, 4000, [3810], [])
+        self.assertEqual(len(self.shell.ran("work", "move", "3810", "build")), 1)
+
+    def test_manifeste_illisible_refuse_le_retrait(self):
+        self.frozen(ph.MARK_CI + HEAD)
+
+        def unreadable(ctx, item, sha):
+            raise ph.HoraireError("composition illisible")
+
+        with mock.patch.object(ph, "manifest_at", unreadable):
+            with self.assertRaisesRegex(ph.InputError, "invérifiable"):
+                ph.pilot_recompose(self.ctx, 4000, [3801], [])
+        self.assertEqual(self.shell.ran("work", "move"), [])
+        self.assertEqual(self.autos(), [])
+
+    def test_manifeste_mal_forme_refuse_le_retrait(self):
+        self.frozen(ph.MARK_CI + HEAD)
+        self.manifest = "# Paquet\n\nsans composition\n"
+        with self.assertRaisesRegex(ph.InputError, "invérifiable"):
+            ph.pilot_recompose(self.ctx, 4000, [3801], [])
+        self.assertEqual(self.shell.ran("work", "move"), [])
+        self.assertEqual(self.autos(), [])
+
+    def test_recomposition_en_echec_laisse_le_lot(self):
+        # B cx2 : un échec de recomposition ne laisse aucune transition
+        self.frozen(ph.MARK_CI + HEAD)
+        self.shell.recomposed_head = HEAD2
+        self.shell.auto_rc = 1
+        with self.assertRaises(ph.HoraireError):
+            ph.pilot_recompose(self.ctx, 4000, [3801], ["x"])
+        self.assertEqual(self.shell.ran("work", "move"), [])
+
+    def test_recomposition_sans_effet_laisse_le_lot(self):
+        # tête gelée inchangée (composition sans effet) : aucun retour en build
+        self.frozen(ph.MARK_CI + HEAD)
+        ph.pilot_recompose(self.ctx, 4000, [3801], ["x"])
+        self.assertEqual(self.shell.ran("work", "move"), [])
+
+    def test_porteur_clos_avant_la_tentative_laisse_le_lot(self):
+        # B docs-01 : porteur livré entre la lecture et attempt() ; « non
+        # reprise » n'est pas une recomposition, aucun retour en build
+        item = self.frozen(ph.MARK_CI + HEAD)
+        real = ph.pending
+
+        def closing(ctx, it, sha):
+            item["state"] = "merged"
+            return real(ctx, it, sha)
+
+        with mock.patch.object(ph, "pending", closing):
+            out = ph.pilot_recompose(self.ctx, 4000, [3801], ["x"])
+        self.assertIn("non reprise", out)
+        self.assertEqual(self.shell.ran("work", "move"), [])
+
+    def test_porteur_clos_apres_recomposition_sans_tete_neuve(self):
+        item = self.frozen(ph.MARK_CI + HEAD)
+        self.shell.close_on_auto = True
+        try:
+            ph.pilot_recompose(self.ctx, 4000, [3801], ["x"])
+        except ph.HoraireError:
+            pass
+        self.assertEqual(item["state"], "closed")
+        self.assertEqual(self.shell.ran("work", "move"), [])
+
+    def test_retrait_du_pilote_sans_motif_et_attente_sans_geste(self):
+        self.frozen(ph.MARK_CI + HEAD)
+        self.shell.recomposed_head = HEAD2
+        ph.pilot_recompose(self.ctx, 4000, [3801], [])
+        move = self.shell.ran("work", "move", "3801", "build")
+        trace = move[0][move[0].index("--note") + 1]
+        self.assertIn("run=pilote tests=? : ", trace)
+        # tentative vivante : refus avant tout retrait
+        self.shell.calls.clear()
+        self.frozen(ph.MARK_ATTEMPT + "recomposition n=1 base=%s par=agents-2:7 run=77 "
+                    "sans=3801 epoque=289" % HEAD)
+        with self.assertRaisesRegex(ph.InputError, "en cours"):
+            ph.pilot_recompose(self.ctx, 4000, [3807], [])
+        self.assertEqual(self.shell.ran("work", "move"), [])
 
     def test_recomposition_du_pilote_perdue_reprise_avec_ses_motifs(self):
         item = self.frozen(
