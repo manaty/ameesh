@@ -350,6 +350,11 @@ started the automatic drain (`host.drain_converted`). An already released
 (`idle-drained`) host stays released: no `busy` hook is replayed, so the
 command wakes nothing, and the ordinary `--for` return applies at the
 deadline. Repeating a manual drain is idempotent and changes nothing (#10174).
+A scanner's return decision is written under a compare-and-set of the
+generation, release epoch and `automatic` flag it read: a decision computed
+on the automatic withdrawal cannot revive a host the conversion has since
+made manual, and the stale pass stands down for the next one to reread the
+row.
 
 The runner detects a known host as `lost` after its latest resource sample
 is older than the larger of 180 seconds and three resource intervals, and

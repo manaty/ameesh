@@ -274,3 +274,64 @@ class DrainConversionTest(PgTestCase):
             "AND type='host.drain_short_forced' ORDER BY id", (mark,))[0]["data"]
         self.assertEqual((event["actor"], event["reason"]), ("human:op", "incident"))
         self.assertEqual(event["duration_s"], 1800)
+
+    def test_a_return_intent_read_before_the_conversion_is_refused(self):
+        # The scanner read the automatic row; the operator converts before
+        # the intent is written. The CAS must refuse the stale decision: a
+        # later pass may not turn it into a `busy` that cancels the window.
+        old = self.auto_drain_to_released()
+        host_lifecycle.drain(self.cfg, self.db, HOST, duration=3 * 3600,
+                             actor="human:op")
+        mark = self.event_mark()
+        self.assertIsNone(self.api.host_lifecycle.note_return_request(
+            HOST, actor="runner-test", reason="CI queue waiting", automatic=True,
+            expect_generation=old["generation"],
+            expect_release_epoch=old["release_epoch"],
+            expect_automatic=True))
+        control = self.control()
+        self.assertIsNone(control["return_requested_ts"])
+        self.assertIsNone(control["return_requested_by"])
+        self.assertEqual(
+            self.db.query("SELECT id FROM ameesh_events WHERE id > %s "
+                          "AND type='host.return_requested'", (mark,)), [])
+        self.clear_calls()
+        self.once(now=time.time())
+        self.assertEqual(self.states(), [])
+        self.assertEqual(self.control()["mode"], "draining")
+        self.assertTrue(self.control()["automatic"] is False)
+
+    def test_a_conversion_between_the_scan_and_its_intent_stands_the_pass_down(self):
+        # Awake host: the conversion keeps the release epoch, so the stale
+        # `busy` can only be prevented by standing the pass down when the
+        # atomic intent is refused.
+        self.add_agent()
+        self.quiet_history()
+        self.once(local_host=HOST, now=time.time())
+        old = self.control()
+        self.assertEqual((old["hook_state"], old["automatic"]),
+                         ("draining", True))
+        converted = []
+        original = type(self.api.host_lifecycle).note_return_request
+
+        def convert_then_note(api_self, host, **kwargs):
+            if not converted:
+                converted.append(True)
+                host_lifecycle.drain(self.cfg, self.db, HOST,
+                                     duration=3 * 3600, actor="human:op")
+            return original(api_self, host, **kwargs)
+
+        self.clear_calls()
+        with mock.patch.object(type(self.api.host_lifecycle),
+                               "note_return_request", convert_then_note), \
+                mock.patch.object(host_release, "ci_wake_evidence",
+                                  return_value={"state": "waiting"}):
+            self.once(now=time.time())
+        self.assertTrue(converted)
+        control = self.control()
+        self.assertFalse(control["automatic"])
+        self.assertEqual(control["generation"], old["generation"])
+        self.assertEqual(control["release_epoch"], old["release_epoch"])
+        self.assertIsNone(control["return_requested_ts"])
+        # No `busy`: the scanner's stale decision did not wake the host.
+        self.assertEqual(self.states(), [])
+        self.assertEqual(control["mode"], "draining")

@@ -1729,9 +1729,19 @@ def _advance(cfg, api, db, row, *, controls, listing, canons, canon_unknown,
             causes.append("CI queue waiting")
         if prevalidation.get("state") == "waiting" and not manual_window:
             causes.append("prevalidation waiting")
-        api.note_return_request(host, actor=actor,
-                                reason="; ".join(causes) or "return requested",
-                                automatic=True)
+        requested = api.note_return_request(
+            host, actor=actor,
+            reason="; ".join(causes) or "return requested",
+            automatic=True,
+            # #10174: the causes above were computed on this snapshot. If an
+            # operator converts the automatic drain meanwhile, the intent no
+            # longer applies; the storage CAS refuses it and this pass stands
+            # down instead of replaying `busy` on the manual window.
+            expect_generation=row.get("generation"),
+            expect_release_epoch=row.get("release_epoch"),
+            expect_automatic=bool(row.get("automatic")))
+        if requested is None:
+            return "control moved"
     reading = _fresh_reading(cfg, db, host, now=now,
                              after=row.get("requested_ts"))
     footprint = _host_footprint(cfg, db, canons, host, reading, listing,

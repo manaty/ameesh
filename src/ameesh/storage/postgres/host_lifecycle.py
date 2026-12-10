@@ -1190,14 +1190,22 @@ class HostLifecycle(interface.HostLifecycle):
             (host, generation, release_epoch))
         return bool(rows)
 
-    def note_return_request(self, host, *, actor, reason=None, automatic=False):
+    def note_return_request(self, host, *, actor, reason=None, automatic=False,
+                            expect_generation=None, expect_release_epoch=None,
+                            expect_automatic=None):
         """Persist an explicit return intent without opening any claim.
 
         #9718: the first persisted intent journals `host.return_requested`
         with who asked (`actor`), why (`reason`), the wave it cancels
         (generation, release epoch, mode) and whether it was automatic. Later
         notes keep the first instant and write no second event: a scanner or
-        worker retrying every tick must not flood the journal."""
+        worker retrying every tick must not flood the journal.
+
+        #10174: `expect_generation`, `expect_release_epoch` and
+        `expect_automatic` compare the intent with the row the caller read,
+        under the host gate. A scanner decision computed on an automatic
+        drain is refused once an operator has converted that drain to a
+        manual window (or once a newer wave started)."""
         if not isinstance(actor, str) or not actor.strip() \
                 or any(ord(c) < 32 for c in actor):
             raise ValueError("return actor required")
@@ -1205,10 +1213,27 @@ class HostLifecycle(interface.HostLifecycle):
             if not isinstance(reason, str):
                 raise ValueError("return reason: text expected")
             reason = " ".join(reason.split())[:500] or None
+        for value, name in ((expect_generation, "expect_generation"),
+                            (expect_release_epoch, "expect_release_epoch")):
+            if value is not None and (
+                    isinstance(value, bool) or not isinstance(value, int) or value < 1):
+                raise ValueError("%s: a positive integer expected" % name)
+        if expect_automatic is not None and not isinstance(expect_automatic, bool):
+            raise ValueError("expect_automatic: a boolean expected")
         with self.db.transaction() as tx:
             Hosts._lock_gate(tx, host)
             control = HostLifecycle(tx).get(host)
             if control is None or control.get("mode") not in ("draining", "returning"):
+                return None
+            # #10174: revalidate the caller's cause against the current row,
+            # atomically with the write. Returning None before touching the CI
+            # lease keeps a stale scanner pass from reviving the host.
+            if ((expect_generation is not None
+                 and control.get("generation") != expect_generation)
+                    or (expect_release_epoch is not None
+                        and control.get("release_epoch") != expect_release_epoch)
+                    or (expect_automatic is not None
+                        and bool(control.get("automatic")) != expect_automatic)):
                 return None
             # The native return and CI halt authorization must share the
             # durable slot row, in the same transaction as the native intent.

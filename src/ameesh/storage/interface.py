@@ -6556,7 +6556,10 @@ class HostLifecycle(Domain):
     @abc.abstractmethod
     def note_return_request(self, host: str, *, actor: str,
                             reason: str | None = None,
-                            automatic: bool = False) -> dict | None:
+                            automatic: bool = False,
+                            expect_generation: int | None = None,
+                            expect_release_epoch: int | None = None,
+                            expect_automatic: bool | None = None) -> dict | None:
         """Persist an explicit return intent without opening any claim.
 
         #4148: an `undrain` issued while an `idle-drained` hook is in flight
@@ -6565,6 +6568,12 @@ class HostLifecycle(Domain):
         `host.return_requested` (actor, reason, generation, release epoch,
         mode, automatic); later notes keep the first instant and write no
         second event.
+
+        #10174: the expected generation, release epoch and `automatic` flag
+        are an optional compare-and-set against the row read by the caller.
+        A scanner's decision computed on an automatic drain must not be
+        written after an operator converted that drain to a manual window:
+        the note returns None and the caller rereads the row.
         """
 
     @abc.abstractmethod
