@@ -512,6 +512,49 @@ class PassageHeartbeatTest(unittest.TestCase):
         self.assertEqual(lease.next_at, 1700.0)
         self.assertEqual(len(self.renewals()), 1)
 
+    def test_a_fenced_enrolment_past_the_ttl_does_not_block_the_heartbeat(self):
+        """B mty-amh-impl-11 : `_fenced` garde tout `Runtime.enroll` sous
+        `effect`. L'échéance du battement tombe PENDANT cet effet, qui dure
+        plus que le bail entier : le renouvellement n'attend pas l'effet."""
+        lease = train_runner.HostLease(self.cfg, ttl=0.6, retry=0.05)
+        self.assertTrue(lease.acquire(object()))
+        renewed = threading.Event()
+        land_lock = self.ops.land_lock
+
+        def counted(*args, **kwargs):
+            result = land_lock(*args, **kwargs)
+            if kwargs.get("epoch") is not None:
+                renewed.set()
+            return result
+
+        self.ops.land_lock = counted
+
+        def enroll():
+            # Only a renewal made while this effect holds the lock counts.
+            renewed.clear()
+            self.assertTrue(renewed.wait(10), "heartbeat blocked by the effect in flight")
+            time.sleep(0.6)  # the enrolment outlives a whole TTL
+            return "enrolled"
+
+        runtime = types.SimpleNamespace(enroll=enroll, ledger=None, repository=None,
+                                        migrations=None)
+        train_runner._fenced(runtime, lease.effect)
+
+        def step(db, now):
+            self.assertEqual(runtime.enroll(), "enrolled")
+            with lease.effect():
+                pass
+            return {"result": "idle"}, now + 60
+
+        passage = types.SimpleNamespace(policy=types.SimpleNamespace(enabled=True),
+                                        scheduled_step=step)
+        service = train_runner.Service(self.cfg, [passage], stop=threading.Event(),
+                                       report=mock.Mock(), lease=lease)
+        self.assertEqual(service.pass_once(0, 1000.0), 1060.0)
+        self.assertEqual(lease.epoch, 1)
+        self.assertEqual(self.ops.locks["train-service"], (lease.owner, 1))
+        service.report.assert_not_called()
+
     def test_a_lease_lost_during_a_passage_refuses_its_later_effects(self):
         lease = train_runner.HostLease(self.cfg, ttl=900, clock=lambda: self.now[0])
         self.assertTrue(lease.acquire(object(), now=1000))

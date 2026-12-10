@@ -113,6 +113,14 @@ class HostLease:
         self.lock = threading.RLock()
         self.closed = False
         self.depth = 0
+        # #10217: the epoch is guarded by its own lock, never by `lock`. An
+        # effect holds `lock` for its whole duration (an enrolment scanning
+        # every member's history took 7 min 45): the passage heartbeat's
+        # `renew` must not wait behind it, or the lease expires under a live
+        # passage. `close` still waits for the effect in flight on `lock`,
+        # then takes `state` in `release` (order lock -> state, never the
+        # reverse).
+        self.state = threading.Lock()
 
     def bind_role(self, name: str, epoch: int | None) -> bool:
         """Bind the service key to the role tenure; True when the key changed.
@@ -135,7 +143,7 @@ class HostLease:
     def acquire(self, db, now=None):
         """Take the service lease; False when another host holds it."""
         now = self.clock() if now is None else float(now)
-        with self.lock:
+        with self.state:
             if self.closed:
                 self.epoch, self.next_at = None, now + self.retry
                 return False
@@ -149,7 +157,7 @@ class HostLease:
     def renew(self, db, now=None):
         """Keep the same epoch; False when the lease is gone."""
         now = self.clock() if now is None else float(now)
-        with self.lock:
+        with self.state:
             # #10217: a close kept the lease under an effect in flight so that
             # it expires with its TTL; the heartbeat must not extend it.
             if self.epoch is None or self.closed:
@@ -164,7 +172,7 @@ class HostLease:
 
     def release(self, db):
         """Release this service's lease; never touch another holder's."""
-        with self.lock:
+        with self.state:
             if self.epoch is None:
                 return False
             epoch, self.epoch = self.epoch, None
