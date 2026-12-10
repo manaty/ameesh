@@ -641,10 +641,27 @@ class AfterMergeTest(unittest.TestCase):
     def test_a_review_from_the_paused_family_on_the_head_closes_the_mission(self):
         self.verdict("r1", T - H)
         self.verdict("cx1", T)
-        out = self.open()
+        # #10149 : la famille du verdict est celle de son reçu exact (#3578).
+        with mock.patch.object(
+                merge_queue, "_exact_verdict_receipt",
+                side_effect=lambda db, mark: (
+                    {"subject": "milestone", "actor": "cx1", "session": "s",
+                     "turn": "t", "harness": "codex"}
+                    if mark.get("actor") == "cx1" else None)):
+            out = self.open()
         self.assertFalse(out["created"], out)
         self.assertTrue(out["already_reviewed"], out)
         self.assertEqual([entry["family"] for entry in out["reviewed_by"]], ["codex"])
+
+    def test_an_unreceipted_ok_of_the_paused_family_does_not_dispense(self):
+        """#10149 : la porte a écarté cet `ok` faute de reçu exact (#2928) ;
+        il ne peut pas refermer la mission que le repli a ouverte."""
+        self.verdict("r1", T - H)
+        self.verdict("cx1", T)          # codex, sans reçu de provenance
+        out = self.open()
+        self.assertTrue(out["created"], out)
+        self.assertFalse(out["already_reviewed"], out)
+        self.assertEqual(out["fallback"]["family"], "codex")
 
     def test_without_the_mark_no_review_is_opened(self):
         self.ops.noted = []

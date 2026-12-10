@@ -341,9 +341,31 @@ class RunsOnTest(unittest.TestCase):
             self.assertEqual(self.route(ctx), HOSTED)
 
     def test_no_other_destination(self):
-        """Only the three known destinations: no paid hosted fallback."""
-        self.assertEqual(self.expr.count("ubuntu-latest"), 1)
+        """Only the known destinations: no paid hosted fallback.
+
+        #10180 : `ubuntu-latest` apparaît deux fois — le repli d'une PR de
+        fourche, et la voie `psql-full` du nocturne (dépôt public, runners
+        standard gratuits, hors de la flotte). Aucune autre destination.
+        """
+        self.assertEqual(self.expr.count("ubuntu-latest"), 2)
         self.assertNotRegex(self.expr, r"macos|windows|ubuntu-\d|large|xl")
+
+    def test_nightly_psql_is_hosted_off_the_fleet(self):
+        """#10180 : une exécution `psql-full` (le nocturne) ne demande aucun
+        runner de la flotte ; le paquet de 24 parts garde les 24.
+
+        La voie est l'entrée `psql-full` du workflow réutilisable, portée par
+        `psql-nocturne.yml` ; le reste de l'expression (pool prioritaire,
+        ordinaire, fourche) est inchangé.
+        """
+        night = dict(push("main"), inputs={"psql-full": True})
+        for job, expr in self.linux.items():
+            with self.subTest(job=job):
+                self.assertEqual(evaluate(expr, night), HOSTED)
+        # sans l'entrée du nocturne, le même contexte reste sur la flotte
+        self.assertEqual(self.route(push("integration/paquet-2", ON)), POOL)
+        self.assertEqual(self.route(push("main", ON)), POOL)
+        self.assertEqual(self.route(dispatch("main", ON)), ORDINARY)
 
     def test_package_part_takes_its_host_label(self):
         """#8549 : une part routée par le plan prend un runner de son hôte,

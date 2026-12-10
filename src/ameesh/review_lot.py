@@ -1329,6 +1329,13 @@ def _reviewed_on_head(db, item: dict, *, heads: list, required: int,
     relecture due après un repli est celle de la famille en pause, jamais
     l'avis qui a déjà servi à admettre le lot avant fusion.
 
+    #10149 : pour cette mission de repli, la famille d'un verdict est celle de
+    son **reçu exact** (#2928/#3578), comme à la porte : un `ok` sans reçu,
+    que la porte a écarté, ne dispense jamais la mission. Sans ce filtre, un
+    avis d'avant fusion rendu sans provenance refermait la mission sans
+    relecture. Le filtre précède le « dernier verdict de chaque relecteur »,
+    comme dans la porte (#2928).
+
     L'indépendance ne se suppose jamais (#1374) : une famille illisible ou
     inconnue ne prouve pas « une autre famille », donc la relecture reste due.
     Les familles connues viennent du canon compilé (#2664), comme celle de
@@ -1349,9 +1356,27 @@ def _reviewed_on_head(db, item: dict, *, heads: list, required: int,
     except Exception:  # noqa: BLE001 - lecture impossible : la relecture reste due
         return out
     latest: dict = {}
+    receipts: dict = {}
+    need_receipt = bool(only)
+    if need_receipt:
+        # Import local : merge_queue importe ce module (famille, porte).
+        from . import merge_queue
     for mark in rows:
         if str(mark.get("kind") or "") != "verdict":
             continue
+        if need_receipt:
+            actor = str(mark.get("actor") or "").strip()
+            # #2928 : la règle vise un verdict d'agent sans reçu ; un humain
+            # n'a pas de tour managé (même exception que la porte).
+            if not actor.startswith(work.HUMAN_PREFIX):
+                receipt = merge_queue._exact_verdict_receipt(db, mark)
+                if receipt is None:
+                    # #10149 : la porte a écarté ce verdict faute de reçu
+                    # exact, il ne peut pas dispenser la mission qu'elle a
+                    # ouverte. Le filtre précède le « dernier de chaque
+                    # relecteur », comme dans la porte (#2928).
+                    continue
+                receipts[id(mark)] = receipt
         # `work.milestones` rend du plus récent au plus ancien : le premier
         # verdict de chaque relecteur est son dernier.
         latest.setdefault(str(mark.get("actor") or "").strip().lower() or "?", mark)
@@ -1368,7 +1393,13 @@ def _reviewed_on_head(db, item: dict, *, heads: list, required: int,
             continue
         if actor and actor.lower() == name.lower():
             continue                      # on ne relit pas son propre travail
-        family = _family_at(db, actor, mark.get("at_ts"), families=families)
+        if need_receipt:
+            # #10149 : la famille du verdict est celle de son reçu exact
+            # (#3578), jamais la trace de tour quand la porte exige le reçu.
+            family = merge_queue.verdict_family(
+                db, mark, families=families, receipt=receipts.get(id(mark)))
+        else:
+            family = _family_at(db, actor, mark.get("at_ts"), families=families)
         if not family:
             continue                      # aucune preuve d'une autre famille
         if only and family not in only:

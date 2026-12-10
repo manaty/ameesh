@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import time
 
@@ -171,18 +172,95 @@ def final_answer(data: dict) -> str | None:
     return final_from_transcript(data.get("transcript_path"))
 
 
-def human_author(binding) -> str:
+#: `attach:<user>@<host>`, the local lease of `runner.attach_owner`
+LOCAL_LEASE = re.compile(r"([A-Za-z0-9._-]{1,64})@([A-Za-z0-9._-]{1,253})")
+
+
+def strict_canons(cfg) -> list | None:
+    """#10070: EVERY configured canon, or None.
+
+    `canon.load_configured` skips an unreadable canon and a duplicate id: fine
+    for display, not for an identity proof, since the canon it drops may
+    declare the same host with another responsible. Here one canon that does
+    not load, or two with the same id, and no owner is proven (fail closed).
+    `canon.load` turns a git or OS error into a Canon with `readable=False`
+    rather than raising: that canon is refused the same way (B ameesh-cx2).
+    """
+    try:
+        from . import canon as canon_mod
+        out = []
+        for index, entry in enumerate(canon_mod.configured(cfg)):
+            loaded = canon_mod.from_config(cfg) if index == 0 \
+                else canon_mod.from_config(cfg, entry=entry)
+            if not loaded.readable or any(c.id == loaded.id for c in out):
+                return None
+            out.append(loaded)
+        return out
+    except Exception:  # noqa: BLE001 - canon illisible : aucun owner prouvé
+        return None
+
+
+def local_owner(cfg, user: str, host: str) -> str | None:
+    """#10070: `human:X` when this local attach is X's own, else None.
+
+    The proof comes from the canon only (fail closed): the lease host is this
+    host, every configured canon that declares the Host card resolves its
+    `responsible` (`canon.resolve_human`, strict) to the same `human:X`, none
+    of them is untrusted, every configured canon loads (`strict_canons`), and
+    `user@host` is one of X's `local_accounts` in those canons. Anything else
+    (no owner, another user, canons that disagree, an unreadable or duplicate
+    canon) keeps the lease suffix, whose go stays refused.
+    """
+    if cfg is None or not user or not host or host != getattr(cfg, "host", None):
+        return None
+    canons = strict_canons(cfg)
+    if canons is None:
+        return None
+    owners: set[str | None] = set()
+    accounts: set[str] = set()
+    for entry in canons:
+        cards = [h for h in entry.hosts if h.title == host]
+        if not cards:
+            continue
+        if entry.untrusted or len(cards) != 1:
+            return None
+        human = entry.resolve_human(cards[0].responsible)
+        owners.add(human)
+        if human:
+            ident = human[len("human:"):]
+            for member in entry.members:
+                if member.title == ident:
+                    accounts.update(str(a).strip()
+                                    for a in (member.local_accounts or ()))
+    if len(owners) != 1:
+        return None
+    owner = owners.pop()
+    if not owner or "%s@%s" % (user, host) not in accounts:
+        return None
+    return owner
+
+
+def human_author(binding, cfg=None) -> str:
     """The verified grant human (D3), else the attach lease's identity (A0).
 
     A distant attach knows the human from its checked grant
-    (`AMEESH_ATTACH_HUMAN`, set by the host after verification); a local
-    attach keeps the lease suffix it always had. The grant human is the A0
-    author: two people never share a lease identity.
+    (`AMEESH_ATTACH_HUMAN`, set by the host after verification); it always
+    wins. A local attach `attach:<user>@<host>` is written `human:X` when the
+    canon proves the host and the account are X's (#10070, `local_owner`):
+    their go is then an accord of X. Otherwise it keeps the lease suffix it
+    always had. The grant human is the A0 author: two people never share a
+    lease identity.
     """
     verified = attach_session.human_from_env()
     if verified:
         return verified
-    return "human:" + binding.runner_id[len("attach:"):]
+    suffix = binding.runner_id[len("attach:"):]
+    match = LOCAL_LEASE.fullmatch(suffix)
+    if match:
+        owner = local_owner(cfg, match.group(1), match.group(2))
+        if owner:
+            return owner
+    return "human:" + suffix
 
 
 def _copy_to_parent(db, cfg, name: str, author: str, text: str, entry: dict) -> None:
@@ -228,7 +306,7 @@ def capture(cfg, db, binding, event: str, data: dict) -> dict | None:
     event_id = "attach:%s:%s:%d" % (session, turn, seq)
     turn_ref = "attach:%s" % turn
     if event == "UserPromptSubmit":
-        human = human_author(binding)
+        human = human_author(binding, cfg)
         entry = log.append("human_message", text, author=human, session=session,
                            turn=turn_ref, event_id=event_id)
     else:

@@ -19,11 +19,14 @@ Chaque part reste bornée à 60 minutes : une part admise avant 06Z libère son
 runner avant 07Z, loin des coupures de staging.
 
 Le nocturne n'exécute que quatre parts psql simultanément, sur seize parts
-au total. Sur les seize runners observés lors de l'incident, douze places
-restent donc disponibles pour le paquet dès que ses jobs sont prêts ; les
-courts jobs de préparation et d'agrégation gardent leurs plafonds existants.
-Ce plafond ne garantit pas la capacité d'une flotte dont seuls quatre runners
-ou moins seraient disponibles. Les paquets gardent leur parallélisme normal.
+au total. Toute exécution `psql-full` est routée vers `ubuntu-latest` : la
+nocturne ne prend **aucun** runner de la flotte, et le paquet de 24 parts
+garde les 24 runners. Le dépôt est public et les runners standard hébergés
+sont gratuits ; quatre jobs à la fois restent sous le plafond de 20 jobs
+hébergés de l'organisation. Une part peut être plus lente que sur la flotte
+à pleine charge : la fenêtre 06Z et le plafond de 60 min restent la borne,
+une part coupée est non concluante (canon §3), jamais un vert muet. Les
+paquets gardent leur parallélisme normal.
 
 Les échecs restent visibles : `fail-fast: false`, aucun appel d'annulation,
 et `cancel-in-progress: false` sur le groupe par référence. Le prochain
