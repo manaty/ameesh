@@ -2539,6 +2539,17 @@ def build(*, items: Iterable[Mapping[str, Any]],
             withheld = _criterion_withheld(
                 row_freeze, events_by_lot.get(row_lot, []))
             if withheld is not None:
+                # #10179 : un réveil armé ou une fenêtre d'observation, non
+                # échus, sont la fenêtre de mesure déclarée : rien à relancer
+                # avant l'échéance ; échue, la ligne revient (et le réveil
+                # garde son `wake_overdue`).
+                armed = wake_by_lot.get(row_lot)
+                if armed is not None and float(armed["due_ts"]) > now:
+                    continue
+                window = window_by_lot.get(row_lot)
+                if (window is not None
+                        and now < float(window["observation"]["due_ts"])):
+                    continue
                 assignee = row.get("assignee") or "l'assigné"
                 add_wait("criterion", row, withheld, assignee,
                          GESTURES["criterion"].format(who=assignee,
