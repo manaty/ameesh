@@ -976,7 +976,7 @@ FALLBACK_WITNESS_COMMON = frozenset({
     "build", "check", "parse", "start", "stop", "update", "setUp",
     "tearDown"})
 _DEF_RE = re.compile(r"^\s*(?:async\s+)?(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)")
-_HUNK_RE = re.compile(r"^@@ -\S+ \+(\d+)(?:,(\d+))? @@")
+_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
 def _own_tests(changes, tree_modules: set[str]) -> list[str]:
@@ -1348,8 +1348,10 @@ def _changed_symbols(prepared: Prepared, base: str, head: str, *,
     fonctions et classes qui la contiennent (classe, méthode, fonction
     englobante d'un helper imbriqué). Le contexte de hunk de git ne suffit
     pas : il nomme la classe d'une méthode, ou un helper imbriqué qui précède
-    le hunk (`_verdict_family` au lieu de `review_gate`, #10062). Une ligne
-    retirée `def x`/`class x` nomme aussi ce qu'elle retire. Un nom court ou
+    le hunk (`_verdict_family` au lieu de `review_gate`, #10062). Un retrait
+    pur se lit au SHA de comparaison, où ses lignes existent encore (#10094 :
+    une fin de corps retirée nomme sa fonction). Une ligne retirée
+    `def x`/`class x` nomme aussi ce qu'elle retire. Un nom court ou
     commun (`FALLBACK_WITNESS_COMMON`) est écarté : il désignerait la moitié
     des tests. Une lecture impossible rend `{}` : les témoins manquent, les
     importateurs restent (jamais de rétrécissement).
@@ -1373,9 +1375,11 @@ def _changed_symbols(prepared: Prepared, base: str, head: str, *,
         return {}
     if getattr(proc, "returncode", 1):
         return {}
-    #: par fichier : les plages de lignes changées au SHA, et les noms
-    #: déclarés par une ligne ajoutée ou retirée
-    ranges: dict[str, list[tuple[int, int, bool]]] = {}
+    #: par fichier : les plages de lignes changées au SHA, celles des retraits
+    #: purs au SHA de comparaison, et les noms déclarés par une ligne ajoutée
+    #: ou retirée
+    ranges: dict[str, list[tuple[int, int]]] = {}
+    removed: dict[str, list[tuple[int, int]]] = {}
     declared: dict[str, set[str]] = {}
     path = ""
     for line in (getattr(proc, "stdout", "") or "").splitlines():
@@ -1388,12 +1392,16 @@ def _changed_symbols(prepared: Prepared, base: str, head: str, *,
             continue
         hunk = _HUNK_RE.match(line)
         if hunk:
-            first, count = int(hunk.group(1)), int(hunk.group(2) or 1)
-            #: un retrait pur (`+c,0`) se situe entre les lignes c et c+1 :
-            #: seul ce qui contient les deux l'englobe
-            ranges.setdefault(path, []).append(
-                (first, first + count - 1, False) if count
-                else (first, first + 1, True))
+            first, count = int(hunk.group(3)), int(hunk.group(4) or 1)
+            if count:
+                ranges.setdefault(path, []).append((first, first + count - 1))
+                continue
+            #: #10094 : un retrait pur (`+c,0`) n'a plus de ligne au SHA ; en
+            #: fin de corps, la ligne c reste dans la fonction et c+1 la quitte.
+            #: Les lignes retirées se lisent au SHA de comparaison.
+            old, gone = int(hunk.group(1)), int(hunk.group(2) or 1)
+            if gone:
+                removed.setdefault(path, []).append((old, old + gone - 1))
             continue
         if line[:1] in "+-":
             found = _DEF_RE.match(line[1:])
@@ -1401,14 +1409,17 @@ def _changed_symbols(prepared: Prepared, base: str, head: str, *,
                 declared.setdefault(path, set()).add(found.group(1))
     #: un nom qui est aussi un composant de module (`ameesh`, `storage`…)
     #: désignerait chaque test qui importe le paquet
-    components = {part for path in set(ranges) | set(declared)
+    touched = set(ranges) | set(removed) | set(declared)
+    components = {part for path in touched
                   for part in _dotted(path).split(".")}
     out: dict[str, set[str]] = {}
-    for path in sorted(set(ranges) | set(declared))[:FALLBACK_IMPORTED_FILES]:
+    for path in sorted(touched)[:FALLBACK_IMPORTED_FILES]:
         names = set(declared.get(path) or ())
-        spans = ranges.get(path) or []
-        if spans:
-            names |= _enclosing(prepared, head, path, spans, bounded)
+        if ranges.get(path):
+            names |= _enclosing(prepared, head, path, ranges[path], bounded)
+        if removed.get(path):
+            names |= _enclosing(prepared, comparison, path, removed[path],
+                                bounded)
         kept = {name for name in names
                 if len(name) >= FALLBACK_WITNESS_MIN_LENGTH
                 and name not in FALLBACK_WITNESS_COMMON
@@ -1420,7 +1431,7 @@ def _changed_symbols(prepared: Prepared, base: str, head: str, *,
 
 
 def _enclosing(prepared: Prepared, head: str, path: str, spans, run) -> set[str]:
-    """Les fonctions et classes du fichier au SHA qui contiennent une plage."""
+    """Les fonctions et classes du fichier au SHA qui recoupent une plage."""
     try:
         proc = run(["git", "-C", prepared.repo, *prevalidation.NO_REPLACE,
                     "show", "%s:%s" % (head, path)],
@@ -1440,12 +1451,8 @@ def _enclosing(prepared: Prepared, head: str, path: str, spans, run) -> set[str]
             continue
         top = min([node.lineno, *(d.lineno for d in node.decorator_list)])
         bottom = getattr(node, "end_lineno", None) or node.lineno
-        for first, last, removal in spans:
-            #: un retrait pur doit être contenu ; un ajout ou une modification
-            #: n'a qu'à recouper le corps
-            inside = (top <= first and last <= bottom) if removal \
-                else (top <= last and first <= bottom)
-            if inside:
+        for first, last in spans:
+            if top <= last and first <= bottom:
                 out.add(node.name)
                 break
     return out
