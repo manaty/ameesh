@@ -1,11 +1,15 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """#10170: train admission refuses a lot missing a required review.
 
-The train must apply the merge review gate before it allocates a queue row.
-A refused lot leaves no allocation behind, and a complete lot still enrolls.
-The second part is the failure after allocation (the qualification re-read
-refuses): the exact allocated row is withdrawn before the refusal escapes,
-never left in the train.
+The train applies the merge review gate before it allocates a queue row: a
+lot whose latest freeze lacks a required review is refused, names the missing
+family, and leaves no allocation. A complete lot still enrolls.
+
+A refusal that happens after the allocation (qualification re-read) keeps the
+row retryable: the next pass re-reads the same row and admits it as soon as
+the condition is lifted, without a manual `queue remove` or a new freeze. An
+infrastructure failure never ejects either (the #6625 block was an authors
+sweep deadline, not a missing review: #10143).
 """
 import os
 import subprocess
@@ -74,7 +78,7 @@ class TrainAdmissionReviewTest(history_tests.HistoryFixture, PgTestCase):
         rows = self.rows()
         self.assertEqual([row["state"] for row in rows], ["queued"])
 
-    def test_refusal_after_allocation_withdraws_the_exact_row(self):
+    def test_refusal_after_allocation_keeps_the_row_retryable(self):
         refused = train.TrainError(
             "no review verdict ok on the freeze %s" % self.head[:12])
         with mock.patch.object(self.admissions, "qualify", side_effect=refused):
@@ -82,9 +86,28 @@ class TrainAdmissionReviewTest(history_tests.HistoryFixture, PgTestCase):
                 self.enrollment.enroll(self.candidate, self.base, actor="train")
         self.assertIs(raised.exception, refused)
         rows = self.rows()
+        self.assertEqual([row["state"] for row in rows], ["queued"])
+        generation = rows[0]["generation"]
+
+        # The condition is lifted: the next pass re-reads the same row and
+        # admits it without `queue remove` or a new freeze.
+        admitted = self.enrollment.enroll(self.candidate, self.base, actor="train")
+        self.assertTrue(admitted["proof"]["members"][0]["history"]["reviews"]["gate"]["ok"])
+        rows = self.rows()
         self.assertEqual(len(rows), 1)
-        self.assertNotEqual(rows[0]["state"], "queued")
-        self.assertIn("10170", rows[0].get("reason") or "")
+        self.assertEqual(rows[0]["generation"], generation)
+        self.assertEqual(rows[0]["state"], "queued")
+
+    def test_infrastructure_failure_does_not_eject_the_row(self):
+        # #10143: a sweep deadline (or any transient read) is not a refusal.
+        with mock.patch.object(self.repository, "check_members",
+                               side_effect=RuntimeError("sweep deadline")):
+            with self.assertRaisesRegex(RuntimeError, "sweep deadline"):
+                self.enrollment.enroll(self.candidate, self.base, actor="train")
+        self.assertEqual([row["state"] for row in self.rows()], ["queued"])
+
+        admitted = self.enrollment.enroll(self.candidate, self.base, actor="train")
+        self.assertTrue(admitted["proof"]["members"][0]["history"]["reviews"]["gate"]["ok"])
 
 
 if __name__ == "__main__":
