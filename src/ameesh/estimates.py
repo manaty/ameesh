@@ -594,8 +594,12 @@ def cell(v: dict | None) -> str:
     real = v.get("actual_minutes")
     if real is None:
         real = v.get("elapsed_minutes")
-    if (v.get("metric") or "") == "effort" and v.get("effort_minutes") is not None:
-        real = v["effort_minutes"]      # #10087 : effort contre effort
+    if (v.get("metric") or "") == "effort":
+        # #10087 : effort contre effort ; sans effort mesuré, le réel reste
+        # inconnu (« ?/12m »), jamais une durée face à un effort
+        real = v.get("effort_minutes")
+        if real is None:
+            return "?/%s" % compact(v["minutes"]) if v.get("minutes") else "—"
     if not v.get("minutes"):
         return "%s/?" % compact(real) if real is not None else "—"
     if real is None:

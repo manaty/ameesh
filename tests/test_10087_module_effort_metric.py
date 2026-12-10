@@ -119,7 +119,8 @@ class SameMetricTest(unittest.TestCase):
         self.assertIsNone(v["ratio"])
         self.assertNotIn("OVERRUN", v["label"])
         self.assertIn("estimated 12 min of effort", v["label"])
-        self.assertEqual(estimates.cell(v), "4h/12m")
+        # sans effort mesuré, la colonne ne compare pas 4 h de durée à 12 min
+        self.assertEqual(estimates.cell(v), "?/12m")
         # une estimation humaine en durée garde son dépassement
         human = estimates.view(dict(item, estimate_source="design"), now=NOW)
         self.assertTrue(human["overrun"])
@@ -131,6 +132,15 @@ class SameMetricTest(unittest.TestCase):
         self.assertEqual((v["actual_minutes"], v["effort_minutes"]), (120.0, 12.0))
         self.assertEqual((v["ratio"], v["gap_minutes"]), (1.2, 2.0))
         self.assertIn("effort 12 min (+2 min, ×1.2)", v["label"])
+        self.assertEqual(estimates.cell(v), "12m/10m!")
+
+    def test_cell_delivered_without_measured_effort(self):
+        item = {"estimate_minutes": 10, "estimate_source": "module",
+                "state": "merged", "started_ts": NOW - 7200}
+        v = estimates.view(item, merged_ts=NOW)
+        self.assertEqual(v["metric"], "effort")
+        self.assertEqual(estimates.cell(v), "?/10m")
+        self.assertEqual(estimates.cell(dict(v, minutes=None)), "—")
 
 
 class ModuleEffortPgTest(PgTestCase):
