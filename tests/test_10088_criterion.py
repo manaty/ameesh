@@ -169,6 +169,27 @@ class CriterionRetentionTest(PgTestCase):
             activated=lambda sha: activation.activated_at(self.db, sha))
         self.assertEqual(retention["activation"], "commit de fusion inconnu")
 
+    def test_un_autre_projet_n_attend_pas_le_staging_ameesh(self):
+        """B dev3/cx2 : les attestations ne couvrent qu'ameesh ; le lot d'un
+        autre projet se libère sur une note mesurée après le gel, sans
+        lecteur d'activation, et reste retenu sans mesure."""
+        row = work.add(self.db, title="critère", app="nexlink",
+                       body="Objectif. Critère : le paiement est redirigé.")
+        lot = int(row["id"])
+        self.freeze(lot)
+        never = mock.Mock(side_effect=AssertionError("staging ameesh lu"))
+        work.note(self.db, lot, "critère vérifié :", actor="dev-a")
+        retention = self.retention(lot, never)
+        self.assertEqual(retention["what"], "criterion")
+        self.assertNotIn("staging", retention["motif"])
+        work.note(self.db, lot, "critère vérifié : redirection vue", actor="dev-a")
+        self.assertIsNone(self.retention(lot, never))
+        never.assert_not_called()
+        with mock.patch.object(activation, "activated_at",
+                               side_effect=AssertionError("staging ameesh lu")):
+            done = work.close_merged(self.db, lot, sha=SHA, actor="test")
+        self.assertEqual(done["result"], "merged")
+
     def test_un_regel_apres_la_note_l_invalide(self):
         lot = self.lot("Objectif. Critère : deux runs consécutifs sous 30 min.")
         self.freeze(lot)

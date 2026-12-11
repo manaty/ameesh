@@ -234,6 +234,13 @@ def compute(db, items, *, cfg=None) -> dict:
     return {i: step_of(r, shas.get(i), receipts=receipts, proof=proof) for i, r in rows.items()}
 
 
+def measures(item: dict) -> bool:
+    """#10203 B (dev3, cx2) : whether the staging attestations can date this
+    lot's activation — only for `ATTESTED_APP`, as `step_of` counts it."""
+    item = item or {}
+    return (item.get("app") or item.get("workstream")) == ATTESTED_APP
+
+
 def activated_at(db, sha: str, *, lot: int | None = None, cfg=None) -> dict:
     """#10203 : since when the merged commit `sha` is active in staging.
 

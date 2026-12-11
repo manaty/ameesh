@@ -4186,7 +4186,8 @@ def criterion_retention(st, row: dict, *, since: float | None = None, sha: str =
     Un lot dont le corps déclare un critère d'acceptation (`acceptance_criterion`)
     n'est fermé que si son journal porte une note « critère vérifié : <mesure> »
     à mesure non vide (`criterion_measure`), postérieure au dernier gel (`since`,
-    à défaut le gel lu sur la ligne) **et** à l'activation en staging du commit
+    à défaut le gel lu sur la ligne) **et**, pour le projet que couvrent les
+    attestations (`activation.measures`), à l'activation en staging du commit
     fusionné `sha` (#10203, canon §5 et §14) : une mesure prise avant que le
     contenu soit actif ne prouve pas le critère. `activated` : `(sha) -> {at,
     why}` (`activation.activated_at`) ; sans lecteur, sans commit ou sans
@@ -4219,20 +4220,26 @@ def criterion_retention(st, row: dict, *, since: float | None = None, sha: str =
                         default=0.0)
     since = float(since or 0.0)
     motif = "critère d'acceptation non vérifié : %s" % criterion[:160]
+    from . import activation
     # #10203 : la mesure ne vaut qu'une fois le contenu actif en staging.
-    if activated is None:
+    # B (dev3, cx2) : seul le projet que couvrent les attestations peut
+    # dater son activation ; pour un autre projet, la note mesurée après le
+    # gel reste la preuve, sans activation lisible ici.
+    if not activation.measures(row):
+        reading = {"at": None, "why": "", "unmeasured": True}
+    elif activated is None:
         reading = {"at": None, "why": "activation non lue"}
     else:
         try:
             reading = activated(sha) or {}
         except Exception as exc:  # noqa: BLE001 - une erreur retient
             reading = {"at": None, "why": "activation illisible (%s)" % type(exc).__name__}
-    if reading.get("at") is None:
+    if reading.get("at") is None and not reading.get("unmeasured"):
         why = str(reading.get("why") or "activation non prouvée")
         return {"what": "criterion", "activation": why,
                 "motif": "%s — en attente d'activation staging : %s" % (motif, why),
                 "by": by, "since": since or None}
-    active_at = float(reading["at"])
+    active_at = None if reading.get("at") is None else float(reading["at"])
     try:
         # Tout le journal : une note de vérification ancienne compte encore, et
         # une borne basse laisserait un lot vérifié impossible à fermer.
@@ -4244,10 +4251,13 @@ def criterion_retention(st, row: dict, *, since: float | None = None, sha: str =
         if created is None:
             # une note non datée ne se place ni après le gel ni après l'activation
             continue
-        if float(created) < since or float(created) <= active_at:
+        if float(created) < since or (active_at is not None
+                                      and float(created) <= active_at):
             continue
         if criterion_measure(event.get("note") or ""):
             return None
+    if active_at is None:
+        return {"what": "criterion", "motif": motif, "by": by, "since": since or None}
     return {"what": "criterion", "activated_at": active_at,
             "motif": "%s — actif en staging depuis %s : mesurer puis noter "
                      "« critère vérifié : <mesure> »"
