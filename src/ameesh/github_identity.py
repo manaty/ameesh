@@ -648,15 +648,17 @@ def _git(args, cwd=None):
 def _git_hashes(paths, cwd=None):
     """Hash des blobs des fichiers `paths` (même ordre), ou None.
 
-    `None` sur échec, liste vide ou nom multiligne (le protocole de
-    `--stdin-paths` est ligne à ligne).
+    `--no-filters` : un filtre clean (attributs ou configuration Git) ne peut
+    pas faire hacher un autre contenu que les octets du fichier (B de revue
+    cx2 #53335). `None` sur échec, liste vide ou nom multiligne (le protocole
+    de `--stdin-paths` est ligne à ligne).
     """
     if not paths or any("\n" in nom for nom in paths):
         return None
     try:
         import subprocess
         proc = subprocess.run(
-            ["git", "hash-object", "--stdin-paths"], cwd=cwd,
+            ["git", "hash-object", "--no-filters", "--stdin-paths"], cwd=cwd,
             input="\n".join(paths) + "\n", capture_output=True, text=True,
             timeout=30)
     except Exception:
@@ -759,11 +761,12 @@ def _cwd_repository():
 def _scripts_tree_matches(root, branch):
     """`scripts/` du checkout est-il exactement l'arbre de origin/<branch> ?
 
-    La comparaison porte sur les contenus (hash-object) et sur la liste des
-    fichiers, sans passer par `git diff`/`git status` : ces commandes
+    La comparaison porte sur les contenus (hash-object sans filtre) et sur la
+    liste des fichiers, sans passer par `git diff`/`git status` : ces commandes
     respectent assume-unchanged et skip-worktree, qui masquent une modification
-    (B de revue cx2 #53327). Les fichiers non suivis, même ignorés, sont vus
-    par le parcours du répertoire.
+    (B de revue cx2 #53327). Un filtre clean local ne peut pas faire hacher un
+    autre contenu que les octets du fichier (B de revue cx2 #53335). Les
+    fichiers non suivis, même ignorés, sont vus par le parcours du répertoire.
     """
     liste = _git(["ls-tree", "-r", "-z", "origin/%s" % branch, "--", "scripts/"],
                  cwd=root)
@@ -829,7 +832,7 @@ def _proof_script_trusted(script):
     expected = _git(["rev-parse", "--verify",
                      "origin/%s:scripts/release-pr-proof.mjs" % branch],
                     cwd=root)
-    actual = _git(["hash-object", "--", real], cwd=root)
+    actual = _git(["hash-object", "--no-filters", "--", real], cwd=root)
     return bool(expected) and expected == actual
 
 

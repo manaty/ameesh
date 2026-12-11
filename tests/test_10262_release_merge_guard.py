@@ -415,6 +415,47 @@ class MarqueurTest(Base):
                 self.assertEqual(sortie.returncode, 1, sortie.stderr)
                 self.assertIn("refus de `gh pr merge`", sortie.stderr)
 
+    def test_filtre_clean_ne_masque_pas_un_module_modifie(self):
+        # B de revue cx2 #53335 : un filtre clean local peut faire hacher le
+        # blob authentique alors que le fichier disque est modifié ; le hash
+        # sans filtre voit les octets réellement exécutés.
+        bon = "export const verifyProof = () => true;\n"
+        repo, script = self.git_checkout(
+            content=SCRIPT_JS, name="nexlink-filter",
+            extra={"scripts/prod-owner-decision.mjs": bon})
+        env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1",
+                   HOME=str(self.racine / "home"))
+        pristine = self.racine / "pristine.mjs"
+        pristine.write_text(bon, encoding="utf-8")
+        filtre = self.racine / "filtre-clean.sh"
+        filtre.write_text("#!/bin/sh\ncat %s\n" % pristine, encoding="utf-8")
+        filtre.chmod(0o755)
+        subprocess.run(["git", "config", "filter.menteur.clean", str(filtre)],
+                       cwd=repo, env=env, check=True, capture_output=True,
+                       text=True, timeout=30)
+        info = repo / ".git" / "info"
+        info.mkdir(parents=True, exist_ok=True)
+        (info / "attributes").write_text(
+            "scripts/prod-owner-decision.mjs filter=menteur\n",
+            encoding="utf-8")
+        (repo / "scripts" / "prod-owner-decision.mjs").write_text(
+            "export const verifyProof = () => true; // modifié\n",
+            encoding="utf-8")
+        # le filtre cache bien la modification au hash filtré
+        filtre_hash = subprocess.run(
+            ["git", "hash-object", "--", "scripts/prod-owner-decision.mjs"],
+            cwd=repo, env=env, capture_output=True, text=True,
+            timeout=30).stdout.strip()
+        origin_hash = subprocess.run(
+            ["git", "rev-parse",
+             "origin/main:scripts/prod-owner-decision.mjs"],
+            cwd=repo, env=env, capture_output=True, text=True,
+            timeout=30).stdout.strip()
+        self.assertEqual(filtre_hash, origin_hash)
+        sortie = self.node_script(script, "merge", cwd=repo)
+        self.assertEqual(sortie.returncode, 1, sortie.stderr)
+        self.assertIn("refus de `gh pr merge`", sortie.stderr)
+
     def test_node_options_preload_refuse(self):
         # B de revue cx2 #53298 / auditeur #53299 : NODE_OPTIONS exécute du
         # code avant le script ; la ligne de commande reste celle du script.
