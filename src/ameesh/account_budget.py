@@ -33,6 +33,7 @@ Spend made with the same keys outside ameesh is not seen (coverage boundary,
 """
 from __future__ import annotations
 
+import math
 import time
 
 from . import db as db_mod
@@ -160,3 +161,119 @@ def usage(db) -> list:
     for row in rows:
         row["remaining"] = round(max(0.0, float(row["usd"]) - used(row)), 6)
     return rows
+
+
+#: #10249 : the public read of ONE billing account's envelope
+ACCOUNT_SCHEMA = "ameesh-account-budget/1"
+#: closed reasons for an unavailable document; amounts stay null, never zero
+ACCOUNT_REASONS = ("no_envelope", "invalid_envelope")
+
+
+def _finite(value):
+    """A finite float, or None — never NaN/Infinity in a JSON document."""
+    if value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _unavailable(account: str, observed_ts: float, reason: str) -> dict:
+    """The closed document of an account whose envelope cannot be read.
+
+    A missing or unreadable envelope is an absence of fact, never a zero
+    amount: every amount, the zone, the period and the reset stay `null`, and
+    the consumer sees `available: false` with a closed `reason`."""
+    return {
+        "schema": ACCOUNT_SCHEMA,
+        "billing_account": account,
+        "observed_ts": round(float(observed_ts), 6),
+        "available": False,
+        "reason": reason,
+        "usd": None,
+        "tz": None,
+        "period": None,
+        "reset_ts": None,
+        "settled_usd": None,
+        "reserved_usd": None,
+        "kept_usd": None,
+        "remaining_usd": None,
+    }
+
+
+def _envelope(account: str, raw: dict, observed_ts: float) -> dict | None:
+    """The readable document, or None when the row cannot be rendered
+    faithfully (non-finite or negative amount, missing zone/period/reset)."""
+    usd = _finite(raw.get("usd"))
+    settled = _finite(raw.get("settled"))
+    reserved = _finite(raw.get("reserved"))
+    kept = _finite(raw.get("kept"))
+    reset = _finite(raw.get("reset_ts"))
+    tz = raw.get("tz")
+    period = raw.get("period")
+    if (usd is None or usd <= 0 or settled is None or settled < 0
+            or reserved is None or reserved < 0 or kept is None or kept < 0
+            or reset is None or reset <= 0
+            or not isinstance(tz, str) or not tz
+            or not isinstance(period, str) or not period):
+        return None
+    spent = settled + reserved + kept
+    return {
+        "schema": ACCOUNT_SCHEMA,
+        "billing_account": account,
+        "observed_ts": round(float(observed_ts), 6),
+        "available": True,
+        "reason": None,
+        "usd": round(usd, 6),
+        "tz": tz,
+        "period": period,
+        "reset_ts": round(reset, 6),
+        "settled_usd": round(settled, 6),
+        "reserved_usd": round(reserved, 6),
+        "kept_usd": round(kept, 6),
+        "remaining_usd": round(max(0.0, usd - spent), 6),
+    }
+
+
+def read(db, account: str, *, at=None) -> dict:
+    """The `ameesh-account-budget/1` document of ONE billing account.
+
+    Read-only: one `REPEATABLE READ, READ ONLY` transaction carries the single
+    instant `observed_ts` and the day read at that same instant, so the cap,
+    the zone, the period and every amount describe the same snapshot. The
+    document never opens, settles or releases a reservation and selects no
+    `spend_key`, key, path or DSN. The zone is the envelope's, never the
+    host's; a DST day keeps the envelope's own bounds.
+
+    An account without an envelope (unknown account included) is
+    `available: false` + `no_envelope`, amounts `null` — never zero. A row that
+    cannot be rendered faithfully is `invalid_envelope`, same closed shape. A
+    database failure propagates: the absence of a read is not an absence of
+    envelope. `at` (an ISO instant with its offset) is the deterministic
+    oracle used by the tests; the public CLI and HTTP read the database clock.
+    """
+    if not isinstance(account, str) or not account:
+        raise ValueError("account must be a non-empty billing account name")
+    with db.transaction(isolation="REPEATABLE READ", read_only=True) as tx:
+        # ONE clock read: the instant `observed_ts` reports is the instant the
+        # calendar day is read at (no skew across midnight).
+        clock = tx.query(
+            "with c as (select coalesce(%s::timestamptz, clock_timestamp()) as at)"
+            " select c.at, extract(epoch from c.at)::float8 as ts from c",
+            (at,))[0]
+        observed = _finite(clock.get("ts"))
+        if observed is None:
+            raise db_mod.DbError(
+                "account envelope unreadable: no clock from the database")
+        api = getattr(storage.of(tx), "budgets", None)
+        getter = getattr(api, "account_usage", None)
+        if getter is None:
+            raise db_mod.DbError(
+                "account budgets not available on this storage backend")
+        rows = getter(account, at=clock["at"])
+    if not rows:
+        return _unavailable(account, observed, "no_envelope")
+    return (_envelope(account, rows[0], observed)
+            or _unavailable(account, observed, "invalid_envelope"))

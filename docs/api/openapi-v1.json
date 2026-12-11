@@ -1,6 +1,98 @@
 {
   "components": {
     "schemas": {
+      "ameesh-account-budget-1": {
+        "properties": {
+          "available": {
+            "type": "boolean"
+          },
+          "billing_account": {
+            "type": "string"
+          },
+          "kept_usd": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "observed_ts": {
+            "type": "number"
+          },
+          "period": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "enum": [
+              "no_envelope",
+              "invalid_envelope",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "remaining_usd": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "reserved_usd": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "reset_ts": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "schema": {
+            "const": "ameesh-account-budget/1",
+            "type": "string"
+          },
+          "settled_usd": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "tz": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "usd": {
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "schema",
+          "billing_account",
+          "observed_ts",
+          "available",
+          "reason",
+          "usd",
+          "tz",
+          "period",
+          "reset_ts",
+          "settled_usd",
+          "reserved_usd",
+          "kept_usd",
+          "remaining_usd"
+        ],
+        "type": "object"
+      },
       "ameesh-action-1": {
         "properties": {
           "action": {
@@ -5783,6 +5875,75 @@
           }
         },
         "summary": "Budget (`ameesh budget --json`)"
+      }
+    },
+    "/api/v1/budget/accounts/{account}": {
+      "get": {
+        "operationId": "budget_accounts_account",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "account",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ameesh-account-budget-1"
+                }
+              }
+            },
+            "description": "One billing account's daily envelope (`ameesh budget account BILLING_ACCOUNT --json`; read-only, #10249)"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ameesh-error-1"
+                }
+              }
+            },
+            "description": "bad request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ameesh-error-1"
+                }
+              }
+            },
+            "description": "token missing or refused"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ameesh-error-1"
+                }
+              }
+            },
+            "description": "not found"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ameesh-error-1"
+                }
+              }
+            },
+            "description": "database unavailable"
+          }
+        },
+        "summary": "One billing account's daily envelope (`ameesh budget account BILLING_ACCOUNT --json`; read-only, #10249)"
       }
     },
     "/api/v1/budget/caps": {
