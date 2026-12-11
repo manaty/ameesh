@@ -5039,6 +5039,7 @@
       "contract_version": "1.4",
       "signatures": {
         "reserved_actors": "(db)",
+        "unreadable_reason": "(body)",
         "submit": "(db, actor, submission)",
         "submit_many": "(db, actor, submissions)",
         "find": "(db, actor, recipient, idempotency_key)",
