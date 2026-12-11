@@ -121,7 +121,9 @@ class Actions(interface.Actions):
         fait au lancement, atomiquement, et y recontrôle tout sous verrou.
         L44 (0031) : seuls les grants dont l'authentificateur est déclaré par
         `canon` (celui de l'action) la couvrent. #7629 : le bénéficiaire
-        (`proposed_by`) et la cible sont filtrés ici aussi. #7865 : un grant
+        (`proposed_by`) et la cible sont filtrés ici aussi. #10068 : la
+        contrainte de destinataires est pré-filtrée sur la même cible
+        e-mail. #7865 : un grant
         de dépense exige une action de dépense dont le fournisseur et l'objet
         sont dans son périmètre (le plafond est recontrôlé à la réservation) ;
         réciproquement, un grant sans dimension dépense n'est jamais proposé
@@ -141,6 +143,7 @@ class Actions(interface.Actions):
                AND ameesh_standing_beneficiary_ok(s.beneficiary_kind, s.beneficiary,
                                                   %s::text)
                AND ameesh_standing_target_ok(s.targets, %s::text)
+               AND ameesh_standing_recipients_ok(s.recipient_domains, %s::text)
                AND (CASE WHEN s.max_per_month = 0 AND s.max_per_day = 0
                          THEN NOT EXISTS (SELECT 1 FROM actions a
                                            WHERE a.action_id = %s
@@ -160,7 +163,7 @@ class Actions(interface.Actions):
              ORDER BY s.valid_until, s.id
             """,
             (action_id, amount, connector, operation, action_class, amount, currency,
-             proposed_by, target, action_id, action_id, canon),
+             proposed_by, target, target, action_id, action_id, canon),
         )
 
     def recap(self, proposed_by, since_ts, until_ts, project=None) -> list[dict]:

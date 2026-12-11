@@ -446,8 +446,13 @@ def exclusions(cfg, db, projects, listing):
 
 
 def alerts(items, milestones, events, listing, *, families, now, pilots=None,
-           closed_hosts=()):
-    """One alert per family/episode, across projects and frozen lots."""
+           closed_hosts=(), verdict_family=None):
+    """One alert per family/episode, across projects and frozen lots.
+
+    `verdict_family` (#10240) lit la famille du reçu exact d'un verdict, comme
+    la porte : la marque du gel peut nommer codex un agent exécuté en repli
+    deepseek, et une famille ne doit pas paraître couverte par cet avis.
+    """
     from . import debit, exploitation
     grouped = {}
     ms, ev = {}, {}
@@ -464,7 +469,8 @@ def alerts(items, milestones, events, listing, *, families, now, pilots=None,
         if item.get("state") and item["state"] not in lifecycle.TO_VALIDATE:
             continue
         designation = debit.designations(ms.get(ident, []), ev.get(ident, []),
-                                          agent_families=agent_families)
+                                          agent_families=agent_families,
+                                          verdict_family=verdict_family)
         if not designation.get("freeze"):
             continue
         project = item.get("app") or ""

@@ -210,12 +210,14 @@ def cmd_standing_list(cfg: Config, args: argparse.Namespace) -> int:
                if row.get("currency") else "no amount")
         charter = row.get("charter") or {}
         accord = row.get("accord") or {}
-        print("#%d %s %s %s [%s] %s, %d use(s), until %s%s%s%s" % (
+        domains = row.get("recipient_domains") or []
+        print("#%d %s %s %s [%s] %s, %d use(s), until %s%s%s%s%s" % (
             row["id"], row["approver"], row["connector"], ",".join(row["operations"] or []),
             row["action_class"], cap, int(row.get("uses") or 0), _moment(row["until_ts"]),
             " (revoked by %s)" % row.get("revoked_by") if row.get("revoked_ts") else "",
             " — frame %s@%s" % (charter["frame"], charter["version"]) if charter else "",
-            " — accord %s#%s" % (accord.get("agent"), accord.get("seq")) if accord else ""))
+            " — accord %s#%s" % (accord.get("agent"), accord.get("seq")) if accord else "",
+            " — recipients @%s" % ",@".join(domains) if domains else ""))
     return 0
 
 

@@ -1071,16 +1071,23 @@ def _mark_cause(mark: Mapping | None) -> str:
 
 def _independent_families(mark: Mapping | None, by_actor: Mapping,
                           authors: set[str],
-                          agent_families: Mapping[str, str] | None) -> int:
+                          agent_families: Mapping[str, str] | None,
+                          verdict_family=None) -> int:
     """Le nombre de familles distinctes qui ont rendu un avis sur la tête.
 
     #5430 : `required` compte des **familles** distinctes, jamais des noms :
     deux relecteurs de la même famille ne valent qu'un avis. La famille est
-    prouvée par la marque (relecteurs désignés) ou par le registre des agents
-    (`harness` → famille du canon, passé par `read`) ; un acteur dont la
-    famille n'est pas prouvée compte pour **une** famille inconnue, jamais
-    pour plusieurs (l'indépendance ne se suppose pas, #1374). Un auteur de la
-    tête ne compte pas, et sa famille est inéligible."""
+    prouvée par le reçu exact du verdict (`verdict_family`, la même lecture que
+    la porte), à défaut par la marque (relecteurs désignés) ou par le registre
+    des agents (`harness` → famille du canon, passé par `read`) ; un acteur
+    dont la famille n'est pas prouvée compte pour **une** famille inconnue,
+    jamais pour plusieurs (l'indépendance ne se suppose pas, #1374). Un auteur
+    de la tête ne compte pas, et sa famille est inéligible.
+
+    #10240 : un agent déclaré codex mais exécuté en repli deepseek reste nommé
+    codex par la marque du gel. Quand le reçu exact du verdict est lisible, sa
+    famille est celle sous laquelle l'avis a été rendu — jamais celle de la
+    marque ni celle de la session courante (#3578)."""
     mark = mark or {}
     known = {_norm(name): str(family).strip().lower()
              for name, family in (mark.get("reviewer_families") or {}).items()
@@ -1096,7 +1103,13 @@ def _independent_families(mark: Mapping | None, by_actor: Mapping,
     for actor in by_actor:
         if actor in authors:
             continue
-        family = known.get(actor) or registry.get(actor) or ""
+        family = ""
+        if verdict_family is not None:
+            try:
+                family = str(verdict_family(by_actor[actor]) or "").strip().lower()
+            except Exception:  # noqa: BLE001 - une preuve illisible ne prouve rien
+                family = ""
+        family = family or known.get(actor) or registry.get(actor) or ""
         if family and family in author_families:
             continue
         if family:
@@ -1104,6 +1117,22 @@ def _independent_families(mark: Mapping | None, by_actor: Mapping,
         else:
             unknown = True
     return len(families) + (1 if unknown else 0)
+
+
+def _verdict_family_of(mark: Mapping, fallback: Mapping[str, str],
+                       verdict_family) -> str:
+    """La famille d'un verdict : reçu exact, à défaut marque puis registre.
+
+    #10240 : même précédence que `_independent_families`, pour que le compte
+    acquis et son détail ne divergent jamais du nombre d'avis indépendants."""
+    actor = _norm((mark or {}).get("actor"))
+    family = ""
+    if verdict_family is not None:
+        try:
+            family = str(verdict_family(mark) or "").strip().lower()
+        except Exception:  # noqa: BLE001 - une preuve illisible ne prouve rien
+            family = ""
+    return family or fallback.get(actor) or ""
 
 
 def _provenance_shas(why: Any) -> list[str]:
@@ -1120,7 +1149,8 @@ def _provenance_shas(why: Any) -> list[str]:
 
 
 def designations(milestones: list[dict], events: list[dict], *,
-                 agent_families: Mapping[str, str] | None = None) -> dict:
+                 agent_families: Mapping[str, str] | None = None,
+                 verdict_family=None) -> dict:
     """Les relecteurs désignés sur le dernier gel et leurs avis encore dus.
 
     Le calcul lit **les jalons et le journal**, jamais `work_items.reviewer`
@@ -1399,7 +1429,7 @@ def designations(milestones: list[dict], events: list[dict], *,
     shortfall = 0
     if required is not None:
         acquired = _independent_families(latest_mark, by_actor, authors,
-                                         agent_families)
+                                         agent_families, verdict_family)
         shortfall = max(required - acquired, 0)
     pending = []
     for name, designated_at in designees:
@@ -1444,9 +1474,19 @@ def designations(milestones: list[dict], events: list[dict], *,
             "designation_wait": designation_wait,
             "author_families": (latest_mark or {}).get("author_families") or [],
             "unknown_authors": unknown_authors,
+            # #10240 : le détail acquis suit la même preuve que le compte —
+            # reçu exact du verdict, puis marque, puis registre.
             "acquired_families": sorted({
-                ((latest_mark or {}).get("reviewer_families") or {}).get(actor)
-                or (agent_families or {}).get(actor) or ""
+                _verdict_family_of(
+                    by_actor[actor],
+                    {**{_norm(name): str(family).strip().lower()
+                        for name, family in (agent_families or {}).items()
+                        if str(family).strip()},
+                     **{_norm(name): str(family).strip().lower()
+                        for name, family in
+                        ((latest_mark or {}).get("reviewer_families") or {}).items()
+                        if str(family).strip()}},
+                    verdict_family)
                 for actor in by_actor if actor not in authors} - {""})}
 
 
@@ -1589,8 +1629,14 @@ def build(*, items: Iterable[Mapping[str, Any]],
           review_pilots: Mapping[str, str] | None = None,
           closed_hosts: Iterable[str] = (),
           zone: str = "UTC",
-          next_packet: float | None = None) -> dict:
+          next_packet: float | None = None,
+          verdict_family=None) -> dict:
     """Le rapport de débit, calculé sans I/O (témoins et tests).
+
+    `verdict_family` (#10240) : la lecture du reçu exact d'un verdict
+    (`merge_queue.verdict_family`), fournie par `read` qui a la base. Sans
+    elle, la famille d'un avis reste celle de la marque ou du registre, comme
+    avant le lot — le calcul pur ne devine aucune preuve qu'il ne peut lire.
 
     `closure_allowed` est l'autorité de levée (#3219) partagée par `read`
     (`planned_waits.lift_authority`) : un pilote lève toute la retenue de
@@ -1778,15 +1824,18 @@ def build(*, items: Iterable[Mapping[str, Any]],
     # #5430 : la famille d'un verdict est prouvée par le registre (harness)
     # et les familles du canon, jamais supposée du nom. Un harnais inconnu ne
     # donne pas de famille (`review_lot.family_of`), et le verdict compte
-    # alors pour une seule famille inconnue.
+    # alors pour une seule famille inconnue. #10240 : le registre porte le
+    # harnais **vivant** de la session (`registry.live_harness`) ; la famille
+    # d'un verdict reste celle de son reçu exact, lue plus bas.
     agent_families: dict[str, str] = {}
     known_families = tuple(str(family).strip().lower() for family in families or ()
                            if str(family).strip())
     if known_families:
+        from . import registry as registry_mod
         from .review_lot import family_of
         for agent in agents:
             name = str(agent.get("name") or "").strip()
-            family = family_of(agent.get("harness"), known_families)
+            family = family_of(registry_mod.live_harness(agent), known_families)
             if name and family:
                 agent_families[_norm(name)] = family
     #: #8264 : les couvertures vérifiées, calculées une fois par `read`.
@@ -2084,7 +2133,8 @@ def build(*, items: Iterable[Mapping[str, Any]],
                     (str(item.get("app") or ""), branch), []).append(ident)
         if freeze is not None and not finished:
             designation = designations(lot_milestones, lot_events,
-                                       agent_families=agent_families)
+                                       agent_families=agent_families,
+                                       verdict_family=verdict_family)
             unreadable.extend("%s: %s" % (ident, text)
                               for text in designation["unreadable"])
             pending = [p for p in designation["pending"]
@@ -4394,6 +4444,25 @@ def _read(db, *, cfg, now, hours, wait_s, ci_hours, ci_slow_s, canons,
     except Exception as exc:  # noqa: BLE001 - une lecture absente ne couvre rien
         unreadable.append("open owner decisions unreadable: %s"
                           % " ".join(str(exc).split())[:160])
+    #: #10240 : le reçu exact du verdict, la preuve que lit la porte (#3578).
+    #: Lu une fois par jalon et seulement pour les avis de la tête gelée ; une
+    #: lecture impossible ne prouve aucune famille (le calcul retombe alors
+    #: sur la marque puis le registre, jamais sur une supposition).
+    verdict_families: dict[int, str] = {}
+
+    def verdict_family(mark):
+        ident = int((mark or {}).get("id") or 0)
+        if ident in verdict_families:
+            return verdict_families[ident]
+        try:
+            from . import merge_queue
+            family = merge_queue.verdict_family(
+                db, mark, families=families)
+        except Exception:  # noqa: BLE001 - preuve illisible, repli explicite
+            family = ""
+        verdict_families[ident] = family
+        return family
+
     report = build(items=items, milestones=milestones, events=events,
                    agents=agents, turns=turns, merges=merges, ci_runs=ci_runs,
                    jobs=jobs_rows,
@@ -4411,7 +4480,7 @@ def _read(db, *, cfg, now, hours, wait_s, ci_hours, ci_slow_s, canons,
                    human_routes=human_routes,
                    review_pilots=review_pilots,
                    closed_hosts=closed_hosts, zone=zone,
-                   next_packet=next_packet)
+                   next_packet=next_packet, verdict_family=verdict_family)
     annotate_candidate_causes(db, cfg, report, milestones, unreadable)
     report["capacity"] = read_capacity(db, cfg=cfg, now=now, hours=hours, turns=turns,
                                        canons=canons, unreadable=unreadable,

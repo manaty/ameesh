@@ -6226,6 +6226,118 @@ class AgentWorker(threading.Thread):
         return raison or book.over(self.name, pace=False, hourly_share=part,
                                    account_checked=True)
 
+    def _pace_relief_plan(self) -> dict | None:
+        """#10172 (décision owner #249994 a) : le tour de relecture d'une
+        famille en pénurie, au-delà du plafond d'allure, ou None.
+
+        Toutes les conditions, sinon None (la pause tient) :
+        * la pause fraîche de l'agent porte la marque « allure seule »
+          (`review_pace_relief.PACE_ONLY_MARK`, `accounts.choose`) ;
+        * sa famille est en pénurie (`review_pace_relief.starved`) ;
+        * des demandes de relecture non lues l'attendent, sur des lots où il
+          doit encore un avis : le tour ne sert QU'ELLES, aucun tour
+          d'auteur ;
+        * un compte est retenu sans le rythme (`account_turn.choose`,
+          `pause=False`) : les règles absolues de L226b — overage, plafonds
+          fixes, organisation — tiennent ; l'enveloppe du compte de
+          facturation aussi (#1469).
+        Chaque tour ouvert est journalisé au fil (`JOURNAL_ACTION`) : le
+        compteur que l'auditeur revoit (`REVIEW_BY`)."""
+        from . import lot_workdir, mechanics
+        from . import review_pace_relief as relief
+        from .accounts import profiles as accounts_profiles
+        raison = getattr(self, "_budget_fresh", "") or ""
+        if not raison.endswith(relief.PACE_ONLY_MARK):
+            return None
+        if self._compta_en_echec:
+            return None
+        try:
+            from . import review_designation as rd_mod
+            family = rd_mod.live_family(self.agent or {},
+                                        families=mechanics.configured(self.cfg).families)
+        except Exception:  # noqa: BLE001 - famille illisible : pas d'exception
+            return None
+        starved = relief.starved(self.cfg, self.db)
+        if not family or family not in starved:
+            return None
+        lots = relief.review_lots(self.db, self.name)
+        if not lots:
+            return None
+        page = lot_workdir.deliverable_unread(
+            self.cfg, self.db, self.agent, besoin=mail.UNREAD_LIMIT,
+            deferred=self._lot_deferred)
+        messages = self._live_mail(relief.eligible_messages(page, lots))
+        if not messages:
+            return None
+        hors = account_turn.choose(self, None, pause=False, probe=False) or ""
+        if hors or self._account is None or getattr(self, "_borrowed", None):
+            self._account = None
+            return None
+        # B ameesh-dev3 (gel #53039) : la décision ne lève que l'allure, pas
+        # la continuité de session (0034 §4, L30). Une session ouverte sous un
+        # autre harnais ou un autre compte demanderait une rotation avec
+        # résumé : le tour d'exception ne la fait pas, la pause tient.
+        try:
+            harness = account_turn.own_harness(self)
+            ouverte = bool(self.current_session())
+            if ouverte and (
+                    account_turn.session_harness(self) != harness
+                    or account_turn.session_account(
+                        self, accounts_profiles(self.cfg, harness))
+                    != getattr(self._account, "name", None)):
+                self._account = None
+                return None
+        except db_mod.Unavailable:
+            raise
+        except Exception:  # noqa: BLE001 - doute : la pause tient
+            self._account = None
+            return None
+        # le compte retenu sans le rythme reste sous sa borne de relecture
+        # (`accounts.relief_cap` : plafond de fin de fenêtre moins la réserve
+        # des critiques) — sinon la pause tient
+        try:
+            from . import accounts as accounts_mod
+            harness = account_turn.own_harness(self)
+            book = cost_mod.CostBook(state_dir=self.cfg.state_dir, db=self.db,
+                                     tools={self.name: harness})
+            critique = account_turn.is_critical(self)
+            etat = accounts_mod.evaluate(
+                book, self._account, accounts_mod.profiles(self.cfg, harness),
+                time.time(), record=False, critical=critique, reserve=not critique,
+                model=account_turn.session_model(self, book))
+        except db_mod.Unavailable:
+            raise
+        except Exception:  # noqa: BLE001 - doute : la pause tient
+            self._account = None
+            return None
+        if not (etat.ok or etat.pace_only):
+            self._account = None
+            return None
+        if account_budget.reason(self.db, self._account):
+            self._account = None
+            return None
+        return {"messages": messages, "family": family, "starved": starved[family],
+                "reason": raison}
+
+    def _pace_relief_turn(self, plan: dict) -> dict:
+        """#10172 : le tour d'exception, après toutes les gardes du flux
+        normal (`_pick`) : la ligne du compteur au fil, puis le courrier des
+        seules demandes de relecture du plan."""
+        from . import review_pace_relief as relief
+        messages, family, raison = plan["messages"], plan["family"], plan["reason"]
+        servis = sorted({relief.message_lot(m) for m in messages} - {None})
+        compte = getattr(self._account, "name", "") or ""
+        self._fil_note(
+            "Review turn past the pace cap (owner decision %s a): family %s "
+            "short of reviewers on %d lot(s) %s; serving review requests of %s "
+            "only, account %s; hard caps and overage still hold. Held: %s"
+            % (relief.DECISION, family, len(plan["starved"]),
+               ", ".join("#%d" % lot for lot in plan["starved"]),
+               ", ".join("#%d" % lot for lot in servis), compte or "?", raison),
+            meta=relief.journal_meta(agent=self.name, family=family, account=compte,
+                                     lots=servis, reason=raison))
+        return self._courrier_spec("mail", messages)
+
     def _critical_fallback(self, raison: str, limites) -> str:
         """L242b (3) : la pause budget d'un agent critique cède à un autre
         harnais qui a de la marge (`account_turn.fallback`) ; jamais une
@@ -6268,6 +6380,9 @@ class AgentWorker(threading.Thread):
             # le repli d'un critique) — aucune exception ne la dépasse
             raison = account_budget.reason(self.db, self._account)
         self._budget_paused = bool(raison)
+        # #10172 : la raison fraîche, que `_pace_relief_plan` lit (la raison
+        # publiée, `_budget_reason`, n'est rafraîchie qu'à la cadence)
+        self._budget_fresh = raison
         if not raison:
             self._retenue_fin()  # #3218
             self._budget_reason = ""
@@ -7975,8 +8090,19 @@ class AgentWorker(threading.Thread):
             self.agent = agent = registry.get(self.db, self.name) or agent
         if self.maybe_relocate({}):
             return None  # L232a persisted fence: return this worker's source lease
+        relief = None
         if not self.budget_ok():
-            return None  # garde de budget (L13) : aucun tour, état `paused` posé
+            # #10172 (décision owner #249994 a) : un relecteur retenu par la
+            # seule allure, dans une famille en pénurie, sert ses demandes de
+            # relecture — et rien d'autre — au-delà du rythme ; sinon aucun
+            # tour, état `paused` posé (garde de budget, L13). B ameesh-dev5
+            # (gel #53048) : seule l'allure est levée — le tour passe ensuite
+            # par TOUTES les gardes du flux normal (porte, pression, hôte,
+            # dossier, authentification, crédits, sonde de retour,
+            # déplacement de conversation, continuité).
+            relief = self._pace_relief_plan()
+            if relief is None:
+                return None
         if self.runner.gate_holds():
             return None  # L159f : porte d'hôte fermée, rien n'est consommé
         # Contre-pression de l'hôte (L31, 0028) : au-dessus d'un seuil, aucun
@@ -8016,6 +8142,10 @@ class AgentWorker(threading.Thread):
         # lancerait sinon le résumé de rotation sous l'ancien compte dans la
         # fenêtre, avant le nonce — le même défaut qu'un courrier ordinaire.
         if self.probe_return_window():
+            if relief is not None:
+                # #10172 : pause budget levée pour la seule relecture ; la
+                # fenêtre de sonde ne sert pas de tour d'exception
+                return None
             probes = self._live_mail(mail.unread_probe(self.db, self.name))
             if not probes:
                 return None
@@ -8033,8 +8163,12 @@ class AgentWorker(threading.Thread):
         # #7050 (B2) : pendant un déplacement de conversation, ni résumé ni
         # rotation — la session source doit rester reprenable jusqu'à
         # `verified`, et le premier tour cible est celui de la consigne
+        if relief is not None and self._conversation_move_open():
+            return None  # #10172 : aucun tour d'exception pendant un déplacement (#7050)
         if not self._conversation_move_open() and not account_turn.continuity(self):
             return None  # #389 r2 : rotation requise mais annulée, rien consommé
+        if relief is not None:
+            return self._pace_relief_turn(relief)
         # #811 (B1/R3) : un urgent d'un lot retenu attend comme les autres, et
         # le préfixe retenu ne le masque plus ; les messages primaires passent.
         from . import lot_workdir
