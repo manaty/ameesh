@@ -79,7 +79,10 @@ renumérotation `M` {ancien n° : nouveau n°} :
 - I5 (reste) hors des couples, ne changent que des tests adaptables (règle des
   tests) et des compagnons de la tête relue, fichiers ordinaires de même mode,
   retouchés de leur seul numéro — ou de `M` entier pour un registre sans
-  numéro ; un fichier numéroté hors de `M` ne change pas ;
+  numéro ; un fichier numéroté hors de `M` ne change pas ; la déclaration de
+  staging (`.ameesh/staging-migrations.json`, #10235) ne change que la ligne
+  d'une migration renommée : sa clé (le nouveau chemin), son `restore` (son
+  seul numéro) et son empreinte (sha256 du fichier renuméroté) ;
 - I6 (historique) chaque commit nouveau respecte I1, I4 et I5 pas à pas (un
   contenu retouché puis rétabli reste refusé) ;
 - I7 (arrivée) chaque nouveau numéro nomme une seule migration de l'arbre
@@ -134,6 +137,7 @@ vrai gel ultérieur les remplace.
 from __future__ import annotations
 
 import difflib
+import hashlib
 import json
 import os
 import re
@@ -793,6 +797,57 @@ def renumbering_of(cfg, row: Mapping, repo: str) -> Renumbering | None:
     return Renumbering(layout.directory.strip("/"), reserved, companions)
 
 
+#: #10235 : la déclaration de staging (`staging_migrations.POLICY_PATH`) porte
+#: l'empreinte de chaque migration déclarée, qui change avec son numéro
+_DECLARATIONS = ".ameesh/staging-migrations.json"
+
+
+def _declarations(blob: bytes | None) -> dict | None:
+    """La déclaration de staging lue (`{..., "declarations": {...}}`), None si
+    illisible : rien ne s'y admet alors."""
+    try:
+        policy = json.loads(blob) if blob is not None else None
+    except ValueError:
+        return None
+    if not isinstance(policy, dict) or not isinstance(policy.get("declarations"), dict):
+        return None
+    return policy
+
+
+def _redeclared(policy: Mapping, renamed: Mapping, checksum) -> dict | None:
+    """#10235 : `policy` où la ligne de chaque migration renommée `renamed`
+    {ancien chemin : (nouveau chemin, ancien n°, nouveau n°)} prend le nouveau
+    chemin pour clé, son `restore` renuméroté de son seul numéro et pour
+    empreinte `checksum(ancien, nouveau)` (None : l'empreinte est retirée, pour
+    comparer un pas de l'historique). La ligne d'un chemin déjà nouveau suit la
+    même règle. None : ligne illisible ou deux lignes pour un même chemin."""
+    declared = dict(policy["declarations"])
+    moved: dict = {}
+    for old, (new, number, renamed_to) in sorted(renamed.items()):
+        for key in (old, new):
+            if key not in declared:
+                continue
+            entry = declared.pop(key)
+            if not isinstance(entry, dict) or new in moved:
+                return None
+            entry = dict(entry)
+            restore = entry.get("restore")
+            if isinstance(restore, str):
+                entry["restore"] = _substitute(restore.encode(), {number: renamed_to}).decode()
+            if checksum is None:
+                entry.pop("checksum", None)
+            else:
+                found = checksum(key, new, entry.get("checksum"))
+                if found is None:
+                    return None
+                entry["checksum"] = found
+            moved[new] = entry
+    if set(moved) & set(declared):
+        return None
+    declared.update(moved)
+    return dict(policy, declarations=declared)
+
+
 def _substitute(blob: bytes, mapping: Mapping) -> bytes:
     """`blob`, chaque ancien numéro de `mapping` remplacé par le nouveau en jeton
     entier (ni lettre ni chiffre de part et d'autre), en une passe : un numéro
@@ -893,6 +948,29 @@ def _renumbered(changes: Mapping, renumber: Renumbering | None, before, after) -
                 out["why"] = "%s is changed beyond the renumbering" % path
                 return out
             paths.add(path)
+    if changes.get(_DECLARATIONS) == "M":
+        renamed = {old: (new, number, renamed_to)
+                   for old, new, number, renamed_to, zone in pairs
+                   if zone == "migration" and mapping.get(number) == renamed_to}
+
+        def checksum(key, new, declared):
+            # l'ancienne ligne portait l'empreinte de l'ancien fichier, la
+            # nouvelle porte celle du fichier renuméroté, rien d'autre
+            old_blob = before(key) if key != new else None
+            new_blob = after(new)
+            if (old_blob is None or new_blob is None
+                    or declared != hashlib.sha256(old_blob[1]).hexdigest()):
+                return None
+            return hashlib.sha256(new_blob[1]).hexdigest()
+
+        old_blob, new_blob = before(_DECLARATIONS), after(_DECLARATIONS)
+        policy = _declarations(old_blob[1]) if old_blob is not None else None
+        expected = _redeclared(policy, renamed, checksum) if policy is not None else None
+        if (expected is None or new_blob is None or old_blob[0] != new_blob[0]
+                or _declarations(new_blob[1]) != expected):
+            out["why"] = "%s is changed beyond the renumbering" % _DECLARATIONS
+            return out
+        paths.add(_DECLARATIONS)
     out.update(mapping=mapping, paths=paths)
     return out
 
@@ -1121,6 +1199,42 @@ def _renumber_commit(repo: str, parent: str, commit: str, fields: Mapping,
         if match and match.group(1) in mapping:
             expected.add(os.path.join(os.path.dirname(path),
                                       mapping[match.group(1)] + match.group(2)))
+    def declared(path: str) -> bool:
+        # #10235 : la ligne de chaque migration renommée, ancienne ou nouvelle
+        # clé ; B cx2 (I6) : son empreinte, pas à pas, reste celle du parent ou
+        # devient celle du fichier renuméroté à ce commit, jamais retirée ni
+        # ajoutée (un remplacement rétabli ensuite reste refusé)
+        renamed = {}
+        for old in owned:
+            match = _NUMBERED.match(os.path.basename(old))
+            if renumber.zone(old) == "migration" and match and match.group(1) in mapping:
+                new = os.path.join(os.path.dirname(old), mapping[match.group(1)] + match.group(2))
+                renamed[old] = (new, match.group(1), mapping[match.group(1)])
+        before, after = _regular(run, parent, path), _regular(run, commit, path)
+        if before is None or after is None or before[0] != after[0]:
+            return False
+        policies = [_declarations(before[1]), _declarations(after[1])]
+        if None in policies:
+            return False
+        normal = [_redeclared(policy, renamed, None) for policy in policies]
+        if None in normal or normal[0] != normal[1]:
+            return False
+        for old, (new, _number, _renamed_to) in renamed.items():
+            lines = [policy["declarations"].get(new, policy["declarations"].get(old))
+                     for policy in policies]
+            if lines[0] is None and lines[1] is None:
+                continue
+            sums = [line.get("checksum") if isinstance(line, dict) else None
+                    for line in lines]
+            if (sums[0] is None) != (sums[1] is None):
+                return False
+            if sums[1] == sums[0]:
+                continue
+            renumbered = _regular(run, commit, new)
+            if renumbered is None or sums[1] != hashlib.sha256(renumbered[1]).hexdigest():
+                return False
+        return True
+
     pairs = {}
     for old, new, number, renamed, zone in _renamed_pairs(fields, renumber):
         if mapping.get(number) == renamed and old in owned:
@@ -1136,6 +1250,10 @@ def _renumber_commit(repo: str, parent: str, commit: str, fields: Mapping,
             continue
         if status == "M" and zone in ("migration", "companion") and path in expected:
             if not same(path, path):
+                return False
+            continue
+        if status == "M" and path == _DECLARATIONS:
+            if not declared(path):
                 return False
             continue
         return False
