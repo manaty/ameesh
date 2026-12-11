@@ -1125,8 +1125,13 @@ class AgentWorker(threading.Thread):
         self.session_turns = 0
         self.session_tokens = 0.0
         self.last_turn_seconds = 0.0
-        #: #10256 : (turn_id, jetons entrée, jetons sortie) du dernier tour compté
+        #: #10256 : (turn_id, jetons entrée, jetons sortie, usage ou réponse au
+        #: flux) du dernier tour compté
         self._turn_tokens = None
+        #: #10256 : le dernier tour a échoué sur un refus du compte fournisseur
+        #: (authentification, crédit, débit) : l'agent est bloqué ou cadencé,
+        #: son courrier peut repartir en attente sans boucler
+        self._refus_fournisseur = False
         self.last_output = ""
         #: L218 : réponse finale du dernier tour (`final` du flux, None si le
         #: flux n'en donne pas), et, pour un tour de résumé, tout son affichage
@@ -6633,10 +6638,15 @@ class AgentWorker(threading.Thread):
             # #10256 : jetons du tour au grand livre, rattachés à SON
             # identifiant, pour que la clôture du courrier juge l'effet du tour.
             # Lecture seule, jamais un échec de la comptabilité : un usage sans
-            # compteur vaut 0 (usage absent).
-            self._turn_tokens = (travail.get("turn_id"),
-                                 getattr(usage, "input_tokens", None) or 0,
-                                 getattr(usage, "output_tokens", None) or 0)
+            # compteur vaut 0 (usage absent). À 0 jeton, le flux du tour dit
+            # encore s'il a rendu un usage ou une réponse (0 mesuré : un fil
+            # repris au cumul inchangé, un banc sans compteur) ou rien (tour
+            # échoué avant le modèle, `turn.failed` d'un compte sans accès).
+            entree = getattr(usage, "input_tokens", None) or 0
+            sortie = getattr(usage, "output_tokens", None) or 0
+            self._turn_tokens = (travail.get("turn_id"), entree, sortie,
+                                 bool(entree or sortie)
+                                 or self._tour_a_repondu(debut))
             # Mesure du plafond de contexte (L60), lue sur la ligne écrite.
             self.last_turn_reread = usage.reread_tokens
             self.last_turn_reread_session = usage.session
@@ -6858,6 +6868,28 @@ class AgentWorker(threading.Thread):
             self._compta_ecrit(travail)
         elif travail is not None:
             self._compta_en_echec = True  # marqueur incohérent : jamais autoriser
+
+    def _tour_a_repondu(self, debut: int) -> bool:
+        """#10256 : le flux du tour, depuis son index, porte-t-il un usage ou
+        une réponse finale (même vide) ? Relu avec l'adaptateur du harnais,
+        comme `_annonce_des_evenements`. Flux illisible : False (aucune preuve
+        que le modèle a lu sa consigne)."""
+        try:
+            adapter = adapters.adapter_for(self._ledger_harness() or "other",
+                                           resolve=False)
+            with open(self._path("events.jsonl"), encoding="utf-8") as flux:
+                for numero, ligne in enumerate(flux):
+                    if numero < debut:
+                        continue
+                    ligne = ligne.rstrip("\n")
+                    if not ligne:
+                        continue
+                    lu = self._parse(adapter, ligne)
+                    if "usage" in lu or "final" in lu:
+                        return True
+        except (OSError, ValueError, adapters.HarnessMissing):
+            return False
+        return False
 
     def _annonce_des_evenements(self, debut: int) -> str:
         """Le dernier modèle annoncé par le flux **à partir de l'index du tour**.
@@ -9914,6 +9946,7 @@ class AgentWorker(threading.Thread):
         spec = self._with_turn_id(spec)
         generation = self._begin_turn_generation()
         result = False
+        self._refus_fournisseur = False
         try:
             result = self._run_turn(spec)
             return result
@@ -9928,7 +9961,9 @@ class AgentWorker(threading.Thread):
         Un tour sans jeton d'entrée ni de sortie n'a rien lu : un harnais qui
         sort 0 sur un compte sans crédit (Codex) le « termine » sans que le
         modèle ait vu sa consigne. Rend la cause (texte) ou '' : usage nul
-        dans la mesure écrite pour CE tour (`turn_id`), ou usage absent (pas
+        dans la mesure écrite pour CE tour (`turn_id`) sans usage ni réponse
+        au flux du tour (un 0 mesuré, rendu par le harnais, reste effectif),
+        ou usage absent (pas
         de ligne de grand livre pour ce tour : comptabilité en échec ou
         suspendue). Un exécuteur médié n'a pas de grand livre local : son
         tour garde son issue, comme avant.
@@ -9939,19 +9974,25 @@ class AgentWorker(threading.Thread):
         turn_id = spec.get("turn_id")
         if not mesure or not turn_id or mesure[0] != turn_id:
             return "turn without any token measure"
-        if not mesure[1] and not mesure[2]:
+        if not mesure[1] and not mesure[2] and not mesure[3]:
             return "turn without any token"
         return ""
 
     def _close_turn_mail(self, spec: dict, jeton: str, ids: list[int],
                          result: bool) -> None:
         """Solde ou libère la réservation de courrier d'un tour."""
+        # #10256 : lancé puis achevé — ou refusé par le compte fournisseur
+        # (`turn.failed` 401 de l'incident du 10/12, crédit, débit : l'agent
+        # est bloqué ou cadencé, pas de boucle) — sans aucun jeton (ou sans
+        # mesure) : rien n'a été lu ; la remise n'est pas tenue pour servie
+        # (humain : non soldé ; messages non passifs : remis en attente,
+        # « re-livrés »). Un autre échec du harnais garde son issue (#7673 :
+        # rejoué, il bouclerait), une coupure du cœur aussi.
         vide = (self._zero_token_turn(spec)
-                 if result and self._courrier_lance else "")
+                if self._courrier_lance
+                and (result or getattr(self, "_refus_fournisseur", False))
+                and self._core_interruption() is None else "")
         if vide:
-            # #10256 : achevé sans aucun jeton (ou sans mesure) — rien n'a été
-            # lu ; la remise n'est pas tenue pour servie (humain : non soldé ;
-            # messages non passifs : remis en attente, « re-livrés »).
             log("[%s] turn %s ended as a %s: its mail is not counted as read"
                 % (self.name, (spec.get("turn_id") or "")[:8], vide))
             result = False
@@ -9964,7 +10005,8 @@ class AgentWorker(threading.Thread):
             if self._courrier_lance and not spec.get("human"):
                 # #7673 (E2c) : lancé puis coupé par le cœur — ses demandes,
                 # déjà soldées au lancement, repartent en attente. #10256 :
-                # de même pour un tour achevé sans aucun jeton.
+                # de même pour un tour achevé, ou refusé par le compte, sans
+                # aucun jeton.
                 self._requeue_interrupted(
                     spec, jeton, ids, cause=vide or None)
             # Pas lancé, ou lancé puis mort/échec avant la fin : rien n'est
@@ -12890,6 +12932,7 @@ class AgentWorker(threading.Thread):
                     turn_id=self._turn_id)
                 self.last_activity = time.monotonic()
                 self._turn_end_mono = self.last_activity  # #3451
+                self._refus_fournisseur = True  # #10256
                 self._auth_note(nom_harnais, account, motif, texte, turn=True)
                 return False
             # #4164 : le compte fournisseur n'a plus de crédit — pas une panne
@@ -12901,6 +12944,7 @@ class AgentWorker(threading.Thread):
                 harness, error, stderr_credits)
             if raison_credits:
                 self.fast_failure = False
+                self._refus_fournisseur = True  # #10256
                 account = auth_failure.account_name(compte)
                 sonde = self._credits_probe
                 self._credits_probe = None
@@ -12947,6 +12991,7 @@ class AgentWorker(threading.Thread):
             genre = rate_limit_mod.classify(
                 error, self.last_final, stderr_debit)
             if genre:
+                self._refus_fournisseur = True  # #10256
                 if genre == rate_limit_mod.RATE_LIMITED:
                     self.fast_failure = False
                 if genre == self.rate_limit:

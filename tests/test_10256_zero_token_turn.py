@@ -13,12 +13,17 @@ import os
 import unittest
 from unittest import mock
 
-from ameesh import mail, registry
+from ameesh import auth_failure, mail, registry
 from ameesh.runner import AgentWorker, Runner
 
 from .support import FAKEBIN, PgTestCase
 
 ZERO = json.dumps({"input_tokens": 0, "output_tokens": 0})
+#: le tour de l'incident (impl-11, 10/12 22:14) : `turn.failed` 401 sans
+#: usage ni réponse, sortie 0 ; refus du compte fournisseur
+ECHEC_MUET = {"AMEESH_TEST_TURN_FAILED":
+              "workspace routing discovery unauthorized (401)",
+              "AMEESH_TEST_EXIT": "0"}
 
 
 class ZeroTokenTurnTest(PgTestCase):
@@ -35,6 +40,11 @@ class ZeroTokenTurnTest(PgTestCase):
         self.addCleanup(worker.watchdog_stop.set)
         return worker
 
+    def _compte_sain(self):
+        """La sentinelle rend le compte codex sain (fin du blocage 401)."""
+        auth_failure.report(self.db, self.cfg.host, "codex", "", "healthy",
+                            source="sentinel")
+
     def _env(self, **extra):
         env = {"AMEESH_BIN_DIR": FAKEBIN, "AMEESH_TEST_LOG": self.turns_log}
         env.update(extra)
@@ -46,12 +56,13 @@ class ZeroTokenTurnTest(PgTestCase):
                         kind="request")
         spec = worker.pick()
         self.assertEqual(spec["ids"], [rid])
-        with self._env(AMEESH_TEST_CODEX_USAGE=ZERO):
-            worker.run_turn(spec)
+        with self._env(**ECHEC_MUET):
+            self.assertFalse(worker.run_turn(spec))
         row = mail.get(self.db, rid)
         self.assertIsNone(row["delivered_ts"])
         self.assertEqual(row["status"], "pending")
         self.assertTrue(mail.maybe_redelivered(row))
+        self._compte_sain()
         # le tour suivant, qui consomme des jetons, la reçoit « re-livrée »
         # et la solde
         spec = worker.pick()
@@ -71,8 +82,9 @@ class ZeroTokenTurnTest(PgTestCase):
                         payload={"info": True})
         spec = worker.pick()
         self.assertEqual(sorted(spec["ids"]), sorted([aid, rid, pid]))
-        with self._env(AMEESH_TEST_CODEX_USAGE=ZERO):
+        with self._env(**ECHEC_MUET):
             worker.run_turn(spec)
+        self._compte_sain()
         for mid in (aid, rid):
             row = mail.get(self.db, mid)
             self.assertIsNone(row["delivered_ts"], mid)
@@ -83,6 +95,17 @@ class ZeroTokenTurnTest(PgTestCase):
         spec = worker.pick()
         self.assertIn(aid, spec["ids"])
         self.assertIn(rid, spec["ids"])
+
+    def test_other_failure_without_token_keeps_its_outcome(self):
+        # un échec du harnais qui n'est pas un refus du compte n'est pas
+        # rejoué (#7673 : il bouclerait), même sans jeton
+        worker = self._worker("panne")
+        rid = mail.send(self.db, "orch", "panne", "Review request: lot #4",
+                        kind="request")
+        spec = worker.pick()
+        with self._env(AMEESH_TEST_TURN_FAILED="stream closed before any answer"):
+            self.assertFalse(worker.run_turn(spec))
+        self.assertIsNotNone(mail.get(self.db, rid)["delivered_ts"])
 
     def test_absent_measure_requeues_its_request(self):
         worker = self._worker("muet")
@@ -113,9 +136,20 @@ class ZeroTokenTurnTest(PgTestCase):
         self.assertIsNotNone(mail.get(self.db, rid)["delivered_ts"])
         self.assertEqual(mail.unread(self.db, "plein"), [])
 
+    def test_measured_zero_with_answer_settles_its_request(self):
+        # un fil repris au cumul inchangé (ou un banc sans compteur) rend 0
+        # jeton, mais son flux porte un usage et une réponse : effectif
+        worker = self._worker("repris")
+        rid = mail.send(self.db, "orch", "repris", "question", kind="request")
+        spec = worker.pick()
+        with self._env(AMEESH_TEST_CODEX_USAGE=ZERO):
+            self.assertTrue(worker.run_turn(spec))
+        self.assertIsNotNone(mail.get(self.db, rid)["delivered_ts"])
+        self.assertEqual(mail.unread(self.db, "repris"), [])
+
     def test_measure_of_another_turn_is_not_used(self):
         worker = self._worker("autre")
-        worker._turn_tokens = ("turn-old", 0, 0)
+        worker._turn_tokens = ("turn-old", 0, 0, False)
         # la mesure d'un autre tour n'est pas celle de ce tour : usage absent
         self.assertEqual(worker._zero_token_turn({"turn_id": "turn-new"}),
                          "turn without any token measure")
@@ -124,7 +158,10 @@ class ZeroTokenTurnTest(PgTestCase):
         worker._turn_tokens = None
         self.assertEqual(worker._zero_token_turn({"turn_id": "turn-old"}),
                          "turn without any token measure")
-        worker._turn_tokens = ("turn-old", 0, 3)
+        worker._turn_tokens = ("turn-old", 0, 3, True)
+        self.assertEqual(worker._zero_token_turn({"turn_id": "turn-old"}), "")
+        # 0 mesuré, mais le flux du tour a rendu un usage ou une réponse
+        worker._turn_tokens = ("turn-old", 0, 0, True)
         self.assertEqual(worker._zero_token_turn({"turn_id": "turn-old"}), "")
 
 

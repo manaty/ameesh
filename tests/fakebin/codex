@@ -147,7 +147,8 @@ def main() -> int:
     if failed:
         print(json.dumps({"type": "turn.failed",
                           "error": {"message": failed}}), flush=True)
-        return 1
+        # #10256 : le vrai CLI sort parfois 0 après `turn.failed` (401)
+        return int(os.environ.get("AMEESH_TEST_EXIT", "1"))
     # L218 : AMEESH_TEST_MESSAGES, liste JSON des messages de l'agent du tour
     messages = json.loads(os.environ.get("AMEESH_TEST_MESSAGES") or "null")
     for texte in messages if messages is not None else [
