@@ -1296,6 +1296,37 @@ class CallerDeadlineTest(unittest.TestCase):
         self.assertEqual(self.freeze(validate)["state"], "green")
         self.assertFalse(any("timeout" in n for n in self.notes))
 
+    def test_a_conclusive_lot_verdict_is_journaled_distinctly(self):
+        # #10255 : les contrats coupés par la borne ne doivent plus effacer la
+        # preuve du lot dans le journal ; l'état « lot-conclusive » est
+        # distinct d'un vert complet et se lit dans la mesure des gels.
+        got = report(ok=False, causes=("run-incomplete",),
+                     outcome="run-incomplete", missing=("test_c1",),
+                     modules=("test_lot",))
+        got["verdicts"] = {
+            "lot": {"state": "green", "conclusive": True,
+                    "modules": ["test_lot"], "played": ["test_lot"],
+                    "missing": [], "parts": ["psycopg:1"], "failed": [],
+                    "why": ""},
+            "contracts": {"state": "incomplete", "conclusive": False,
+                          "modules": ["test_c1"], "played": [],
+                          "missing": ["test_c1"], "parts": ["psycopg:2"],
+                          "failed": [], "why": "modules non exécutés: test_c1"},
+        }
+
+        def validate(**kw):
+            return got
+
+        with mock.patch.object(pv, "validate", side_effect=validate):
+            outcome = calls.after_freeze(
+                None, object(), 4052, "a" * 40,
+                deadline=calls.caller_deadline(clock=self.clock))
+        self.assertEqual(outcome["state"], "unavailable")
+        self.assertTrue(any(n.startswith("prevalidation lot-conclusive: green")
+                            for n in self.notes), self.notes)
+        self.assertFalse(any(n.startswith("prevalidation unavailable")
+                             for n in self.notes), self.notes)
+
     def test_a_real_red_still_blocks_the_packet(self):
         validate, _ = self.offload("red")
         got = self.packet(validate)
@@ -1443,10 +1474,16 @@ class MapTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, root, True)
 
         def runner(argv, **kw):
-            if argv[:3] == ["gh", "run", "list"]:
-                self.assertIn("--branch", argv)
-                self.assertEqual(argv[argv.index("--branch") + 1], "main")
-                return SimpleNamespace(returncode=0, stdout='[{"databaseId": 42}]')
+            if argv[:2] == ["gh", "api"]:
+                self.assertIn("actions/artifacts?name=carte", argv[2])
+                self.assertEqual(argv[2].rsplit("per_page=", 1)[1],
+                                 str(calls.CARTE_ARTIFACTS))
+                return SimpleNamespace(returncode=0, stdout=json.dumps({
+                    "artifacts": [{"id": 7, "expired": False,
+                                   "workflow_run": {"id": 42,
+                                                    "head_branch": "main",
+                                                    "repository_id": 1,
+                                                    "head_repository_id": 1}}]}))
             if argv[:3] == ["gh", "run", "download"]:
                 target = argv[argv.index("-D") + 1]
                 os.makedirs(target, exist_ok=True)
@@ -1461,22 +1498,34 @@ class MapTest(unittest.TestCase):
         self.assertTrue(cleanup)
         shutil.rmtree(cleanup, ignore_errors=True)
 
-    def test_carte_skips_a_green_run_without_artifact(self):
-        """#6157 : une mesure planifiée sautée par sa fenêtre finit verte sans
-        artefact `carte` ; le run vert précédent fournit la carte."""
+    def test_carte_is_read_even_when_the_last_runs_are_green_without_artifact(self):
+        """#10255 : une suite de runs verts sans artefact (mesure sautée par sa
+        fenêtre) ne doit plus faire perdre la carte plus ancienne qui, elle,
+        est publiée."""
         root = tempfile.mkdtemp(prefix="ameesh-2644-map-")
         self.addCleanup(shutil.rmtree, root, True)
         downloads = []
 
         def runner(argv, **kw):
-            if argv[:3] == ["gh", "run", "list"]:
-                self.assertEqual(argv[argv.index("--limit") + 1], str(calls.CARTE_RUNS))
-                return SimpleNamespace(returncode=0,
-                                       stdout='[{"databaseId": 43}, {"databaseId": 42}]')
+            if argv[:2] == ["gh", "api"]:
+                return SimpleNamespace(returncode=0, stdout=json.dumps({
+                    "artifacts": [
+                        {"id": 1, "expired": False,
+                         "workflow_run": {"id": 43,
+                                          "head_branch": "lot/quelconque",
+                                          "repository_id": 1,
+                                          "head_repository_id": 1}},
+                        {"id": 2, "expired": True,
+                         "workflow_run": {"id": 44, "head_branch": "main",
+                                          "repository_id": 1,
+                                          "head_repository_id": 1}},
+                        {"id": 3, "expired": False,
+                         "workflow_run": {"id": 40, "head_branch": "main",
+                                          "repository_id": 1,
+                                          "head_repository_id": 1}},
+                    ]}))
             if argv[:3] == ["gh", "run", "download"]:
                 downloads.append(argv[3])
-                if argv[3] == "43":
-                    return SimpleNamespace(returncode=1, stdout="")  # aucun artefact
                 target = argv[argv.index("-D") + 1]
                 with open(os.path.join(target, "carte.json.gz"), "wb") as fh:
                     fh.write(b"x")
@@ -1484,36 +1533,67 @@ class MapTest(unittest.TestCase):
             raise AssertionError(argv)
 
         path, cleanup = calls.map_for("manaty/ameesh", root, runner=runner)
-        self.assertEqual(downloads, ["43", "42"])
+        self.assertEqual(downloads, ["40"])
         self.assertTrue(os.path.isfile(path))
         shutil.rmtree(cleanup, ignore_errors=True)
 
-        # aucun run n'a d'artefact : pas de carte, aucun répertoire laissé
-        def none(argv, **kw):
-            if argv[:3] == ["gh", "run", "list"]:
-                return SimpleNamespace(returncode=0, stdout='[{"databaseId": 43}]')
-            return SimpleNamespace(returncode=1, stdout="")
-
-        self.assertEqual(calls.map_for("manaty/ameesh", root, runner=none), ("", ""))
-
-    def test_carte_artifact_is_only_read_from_main(self):
-        """#3352 : un run carte de PR ne fournit jamais la carte de la cible."""
+    def test_a_fork_run_named_main_is_not_the_target_map(self):
+        """#10255 : un fork peut nommer sa tête `main` ; son artefact n'est pas
+        la carte de la cible."""
         root = tempfile.mkdtemp(prefix="ameesh-2644-map-")
         self.addCleanup(shutil.rmtree, root, True)
         seen = []
 
         def runner(argv, **kw):
             seen.append(list(argv))
-            if argv[:3] == ["gh", "run", "list"]:
-                return SimpleNamespace(returncode=0, stdout="[]")
+            if argv[:2] == ["gh", "api"]:
+                return SimpleNamespace(returncode=0, stdout=json.dumps({
+                    "artifacts": [{"id": 1, "expired": False,
+                                   "workflow_run": {
+                                       "id": 43, "head_branch": "main",
+                                       "repository_id": 1,
+                                       "head_repository_id": 2}}]}))
+            raise AssertionError(argv)
+
+        self.assertEqual(calls.map_for("manaty/ameesh", root, runner=runner),
+                         ("", ""))
+        self.assertEqual(len(seen), 1)
+
+    def test_no_carte_artifact_leaves_no_map(self):
+        root = tempfile.mkdtemp(prefix="ameesh-2644-map-")
+        self.addCleanup(shutil.rmtree, root, True)
+
+        def none(argv, **kw):
+            if argv[:2] == ["gh", "api"]:
+                return SimpleNamespace(returncode=0,
+                                       stdout=json.dumps({"artifacts": []}))
+            return SimpleNamespace(returncode=1, stdout="")
+
+        self.assertEqual(calls.map_for("manaty/ameesh", root, runner=none), ("", ""))
+
+    def test_carte_artifact_is_only_read_from_main(self):
+        """#3352 : un artefact de run de PR ne fournit jamais la carte de la
+        cible, même quand il est le plus récent."""
+        root = tempfile.mkdtemp(prefix="ameesh-2644-map-")
+        self.addCleanup(shutil.rmtree, root, True)
+        seen = []
+
+        def runner(argv, **kw):
+            seen.append(list(argv))
+            if argv[:2] == ["gh", "api"]:
+                return SimpleNamespace(returncode=0, stdout=json.dumps({
+                    "artifacts": [{"id": 1, "expired": False,
+                                   "workflow_run": {"id": 43,
+                                                    "head_branch": "lot/pr",
+                                                    "repository_id": 1,
+                                                    "head_repository_id": 1}}]}))
             raise AssertionError(argv)
 
         self.assertEqual(calls.map_for("manaty/ameesh", root, runner=runner),
                          ("", ""))
         self.assertEqual(seen, [[
-            "gh", "run", "list", "--repo", "manaty/ameesh", "--workflow",
-            "carte.yml", "--branch", "main", "--status", "success",
-            "--limit", str(calls.CARTE_RUNS), "--json", "databaseId"]])
+            "gh", "api", "repos/manaty/ameesh/actions/artifacts?name=carte"
+            "&per_page=%d" % calls.CARTE_ARTIFACTS]])
 
     def test_no_map_is_not_an_error(self):
         self.assertEqual(calls.map_for("", ""), ("", ""))

@@ -85,17 +85,20 @@ TRANSPORT_OUTCOMES = ("no-vm", "gate-preempted", "transport-lost")
 #: préfixe des notes du gel (lecture courte)
 JOURNAL_PREFIX = "prevalidation"
 #: artefact de la mesure carte (#161e) publié par `.github/workflows/carte.yml`
-CARTE_WORKFLOW = "carte.yml"
 CARTE_ARTIFACT = "carte"
 #: #3352 : la carte se lit sur la **cible** (`main`), jamais sur un run de PR.
-#: Depuis #3343, `carte.yml` tourne aussi sur `pull_request` ; sans ce filtre,
-#: un run vert de PR fournissait un artefact à la tête de PR, non ancêtre de
-#: la cible, que `scripts/test-plan.py` refusait ensuite (`card-stale`)
-#: jusqu'au prochain run carte de `main`.
+#: Depuis #3343, `carte.yml` tourne aussi sur `pull_request` ; le filtre de
+#: branche du run écarté, un artefact de PR fournirait une carte dont la tête
+#: n'est pas ancêtre de la cible, que `scripts/test-plan.py` refuserait
+#: ensuite (`card-stale`) jusqu'au prochain run carte de `main`.
 CARTE_BRANCH = "main"
-#: #6157 : runs verts essayés, du plus récent au plus ancien — une mesure
-#: planifiée sautée par sa fenêtre finit verte sans artefact `carte`.
-CARTE_RUNS = 5
+#: #10255 : artefacts `carte` lus par l'API, du plus récent au plus ancien. Le
+#: run planifié sauté par sa fenêtre finit vert **sans artefact** (#6157) ;
+#: cinq runs verts de suite pouvaient toutes en manquer alors qu'une carte
+#: valide restait publiée — tous les gels retombaient sur la suite complète
+#: (97 à 136 modules, au-delà de la borne). Le nombre borne la lecture, pas
+#: les runs : chaque candidat est filtré par branche et par expiration.
+CARTE_ARTIFACTS = 50
 #: #2644/N dev1 : la prévalidation du train tourne avant `_held()`, mais le
 #: bail de la cible (land.LOCK_TTL_S, 1800 s par défaut) court déjà. Ces deux
 #: plafonds bornent le plan et le run ; ils ne composent pas une borne du
@@ -550,12 +553,12 @@ def map_for(repo_slug: str, repo: str = "", *, explicit: str = "",
 
     Rend ``(chemin, répertoire à nettoyer)`` ; ``("", "")`` quand aucune carte
     n'est disponible (le plan retombera sur la suite complète, et la
-    prévalidation refusera). Un artefact de la dernière exécution carte verte
-    de ``CARTE_BRANCH`` est téléchargé dans un répertoire temporaire : la
-    fraîcheur et l'ascendance de son commit restent vérifiées par
-    ``scripts/test-plan.py``, jamais supposées ici. Le filtre ``--branch``
-    exclut les runs de PR (#3352). Avec ``deadline``, les deux appels réseau
-    ne prennent que le temps qui reste au passage (#2665).
+    prévalidation refusera). Le dernier artefact ``carte`` non expiré d'une
+    exécution de ``CARTE_BRANCH`` est téléchargé dans un répertoire
+    temporaire : la fraîcheur et l'ascendance de son commit restent vérifiées
+    par ``scripts/test-plan.py``, jamais supposées ici. La branche du run
+    écarte les artefacts de PR (#3352). Avec ``deadline``, les deux appels
+    réseau ne prennent que le temps qui reste au passage (#2665).
     """
     text = (explicit or "").strip()
     if text:
@@ -570,19 +573,38 @@ def map_for(repo_slug: str, repo: str = "", *, explicit: str = "",
     if deadline is not None and deadline.expired():
         return "", ""
     try:
-        # #6157 : un run vert n'a pas toujours publié de carte — la fenêtre
-        # saute la mesure planifiée hors de son créneau (job `fenetre`, run
-        # vert sans artefact) ; les runs suivants sont essayés dans l'ordre.
-        listed = runner(["gh", "run", "list", "--repo", slug, "--workflow",
-                         CARTE_WORKFLOW, "--branch", CARTE_BRANCH,
-                         "--status", "success", "--limit", str(CARTE_RUNS),
-                         "--json", "databaseId"], capture_output=True, text=True,
+        # #10255 : lire les artefacts, pas les N derniers runs verts. Une
+        # mesure planifiée sautée par sa fenêtre finit verte sans artefact
+        # (#6157) ; une suite de runs sautés épuisait les cinq essais alors
+        # qu'une carte plus ancienne restait publiée, et chaque gel retombait
+        # sur la suite complète (97 à 136 modules, au-delà de la borne).
+        listed = runner(["gh", "api",
+                         "repos/%s/actions/artifacts?name=%s&per_page=%d"
+                         % (slug, CARTE_ARTIFACT, CARTE_ARTIFACTS)],
+                        capture_output=True, text=True,
                         timeout=deadline.timeout(30) if deadline is not None else 30)
         if listed.returncode:
             return "", ""
-        runs = json.loads(listed.stdout or "[]")
-        for run in runs:
-            ident = run.get("databaseId")
+        payload = json.loads(listed.stdout or "{}")
+        artifacts = (payload.get("artifacts")
+                     if isinstance(payload, dict) else None)
+        if not isinstance(artifacts, list):
+            return "", ""
+        for artifact in artifacts:
+            if not isinstance(artifact, dict) or artifact.get("expired"):
+                continue
+            run = artifact.get("workflow_run")
+            run = run if isinstance(run, dict) else {}
+            #: #3352 : la carte de la cible seulement, jamais un artefact de PR.
+            #: Un fork peut nommer sa tête `main` : le dépôt de tête doit être
+            #: celui de la cible, sinon la carte est refusée (défense en plus
+            #: de l'ascendance vérifiée par le plan).
+            if str(run.get("head_branch") or "") != CARTE_BRANCH:
+                continue
+            if (run.get("repository_id") is None
+                    or run.get("repository_id") != run.get("head_repository_id")):
+                continue
+            ident = run.get("id") or artifact.get("workflow_run_id")
             if not ident:
                 continue
             if deadline is not None and deadline.expired():
@@ -1803,6 +1825,28 @@ def report_state(report: dict) -> str:
     return "unavailable"
 
 
+def journal_state(report: dict) -> str:
+    """#10255 : l'état que le journal du gel nomme, distinct de la preuve complète.
+
+    ``green``/``red`` restent la preuve entière. Un verdict « lot » concluant
+    dont les contrats sont coupés par la borne se dit ``lot-conclusive:
+    green|red`` : le gel le mesure sans le faire passer pour un vert complet,
+    la CI du paquet restant la preuve des contrats (canon §3). Tout le reste
+    est ``unavailable``. Jamais un faux vert complet.
+    """
+    state = report_state(report)
+    if state in ("green", "red"):
+        return state
+    verdicts = report.get("verdicts")
+    if not isinstance(verdicts, dict):
+        return state
+    proof = verdicts.get(prevalidation.VERDICT_LOT)
+    if isinstance(proof, dict) and proof.get("conclusive") \
+            and str(proof.get("state") or "") in ("green", "red"):
+        return "lot-conclusive: %s" % proof["state"]
+    return state
+
+
 def verdicts_text(verdicts: dict) -> str:
     """#10091 : les deux preuves d'un repli, le lot puis les contrats.
 
@@ -2666,10 +2710,17 @@ def _after_freeze(cfg, db, lot: int, sha: str, *, repo: str = "",
         _journal(db, lot, text, key=key)
         return {"state": "unavailable", "cause": exc.cause, "why": why}
     state = report_state(report)
+    named = journal_state(report)
     why = describe(report)
     wait = report.get("queue_wait_s")
     suffix = (" (en file %ss)" % wait) if wait else ""
-    if state == "unavailable":
+    if named.startswith("lot-conclusive: "):
+        #: #10255 : la preuve du lot conclut, les contrats sont coupés par la
+        #: borne. Le journal nomme ce fait à part — jamais un faux vert complet
+        #: — et l'écrit une fois par tête gelée, comme un vert ou un rouge.
+        _journal(db, lot, "%s %s %s: %s%s"
+                 % (JOURNAL_PREFIX, named, head[:12], why, suffix))
+    elif state == "unavailable":
         why = _timed_out(deadline, why)
         cause = (report.get("causes") or ("run-incomplete",))[0]
         key = "%s unavailable: %s" % (JOURNAL_PREFIX, cause)
