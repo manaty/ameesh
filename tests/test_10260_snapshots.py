@@ -43,6 +43,14 @@ def _run_cleanup(work: Path, sha: str, seq: str) -> subprocess.CompletedProcess:
         input=_remote_cleanup(), text=True, capture_output=True, timeout=60)
 
 
+def _remote_done() -> str:
+    """Le marquage `done=` de fin de sequence, tel qu'il part sur la VM."""
+    text = STAGING.read_text(encoding="utf-8")
+    start = text.index("marquer_done() {")
+    end = text.index("\n}\n", start) + len("\n}\n")
+    return text[start:end]
+
+
 def _start_cleanup(work: Path, sha: str, seq: str) -> subprocess.Popen:
     proc = subprocess.Popen(
         ["bash", "-s", "--", str(work), sha, seq],
@@ -182,6 +190,52 @@ class SnapshotCleanupTest(unittest.TestCase):
         self.assertTrue(old.exists())
 
 
+class RemoteDoneMarkTest(unittest.TestCase):
+    """Le marquage de fin de sequence est fait par l'appel distant lui-meme.
+
+    Un arret avant mutation ne doit pas ouvrir de second ssh : la sequence
+    marque `done=` en sortant de l'appel qui a cree l'instantane, et la purge
+    de sortie ne part que si un instantane a servi a muter la base.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.snapshot = Path(self._tmp.name) / "snap-0123abcd"
+        self.snapshot.mkdir()
+
+    def run_done(self, path: Path) -> subprocess.CompletedProcess:
+        script = ("set -euo pipefail\nd=$1\n" + _remote_done()
+                  + "\nmarquer_done\nmarquer_done\n")
+        return subprocess.run(
+            ["bash", "-s", "--", str(path)], input=script, text=True,
+            capture_output=True, timeout=60)
+
+    def marker(self) -> Path:
+        return self.snapshot / ".ameesh-snapshot"
+
+    def test_deux_appels_n_ecrivent_qu_un_done(self):
+        self.marker().write_text("sha=x\ncreated=y\nsequence=z\n", encoding="utf-8")
+        done = self.run_done(self.snapshot)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        lignes = self.marker().read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len([l for l in lignes if l.startswith("done=")]), 1)
+        self.assertEqual(lignes[:3], ["sha=x", "created=y", "sequence=z"])
+
+    def test_sans_marqueur_rien_n_est_cree(self):
+        done = self.run_done(self.snapshot)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse(self.marker().exists())
+
+    def test_un_marqueur_lien_symbolique_n_est_pas_suivi(self):
+        cible = Path(self._tmp.name) / "ailleurs"
+        cible.write_text("intact\n", encoding="utf-8")
+        self.marker().symlink_to(cible)
+        done = self.run_done(self.snapshot)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(cible.read_text(encoding="utf-8"), "intact\n")
+
+
 class StagingWiringTest(unittest.TestCase):
     def setUp(self):
         self.text = STAGING.read_text(encoding="utf-8")
@@ -216,6 +270,16 @@ class StagingWiringTest(unittest.TestCase):
         start = self.text.index("nettoyer_snapshots() {")
         body = self.text[start:self.text.index("\n}\n", start)]
         self.assertIn('[ "$A_BLANC" != 1 ] || return 0', body)
+
+    def test_le_menage_ne_part_qu_apres_un_instantane_utilise(self):
+        start = self.text.index("nettoyer_snapshots() {")
+        body = self.text[start:self.text.index("\n}\n", start)]
+        self.assertIn('[ "${SNAP_UTILISE:-0}" = 1 ] || return 0', body)
+        self.assertLess(self.text.index("SNAP_UTILISE=1"),
+                        self.text.index('migrer_depuis_vm "$HOTE_MIGRATIONS"'))
+
+    def test_les_deux_instantanes_marquent_done_a_la_sortie(self):
+        self.assertEqual(self.text.count("trap marquer_done EXIT"), 2)
 
 
 class DeploySnapshotRecognitionTest(unittest.TestCase):

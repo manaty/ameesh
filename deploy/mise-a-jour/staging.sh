@@ -737,8 +737,14 @@ fi
 # dossiers, 5,2 Go mesures sur ameesh-agents-2 le 11/12. Un instantane est
 # reproductible depuis son SHA (`git archive`), rien ne se perd.
 STAGING_ID="$(hostname 2>/dev/null || echo hote):$$:$(date -u +%s)"
+# #10260 : la purge de sortie n'a de sens que si la sequence a cree puis
+# utilise un instantane pour muter la base. Sur un arret avant toute
+# mutation (preflight refuse, sauvegarde KO), aucun ssh de menage : les
+# tests de la sequence comptent ces appels et rien ne doit partir.
+SNAP_UTILISE=0
 nettoyer_snapshots() {
   [ "$A_BLANC" != 1 ] || return 0
+  [ "${SNAP_UTILISE:-0}" = 1 ] || return 0
   local nom cible vus="" snap_q sha_q id_q
   printf -v snap_q '%q' "${SNAP_VM:-/home/ameesh/work}"
   printf -v sha_q '%q' "$SHA"
@@ -1046,6 +1052,15 @@ mkdir -p -- "$d"
 git -C "$depot" fetch -q origin
 git -C "$depot" archive "$R" src deploy/sql | tar -x -C "$d"
 printf 'sha=%s\ncreated=%s\nsequence=%s\n' "$R" "$(date -u +%FT%TZ)" "$id" > "$d/.ameesh-snapshot"
+# #10260 : la sequence marque elle-meme son instantane termine en sortant,
+# meme si une etape echoue : la purge d'une sequence suivante pourra le
+# retirer apres 24 h sans dependre d'un second passage de celle-ci.
+marquer_done() {
+  [ -f "$d/.ameesh-snapshot" ] && [ ! -L "$d/.ameesh-snapshot" ] || return 0
+  grep -q '^done=' "$d/.ameesh-snapshot" && return 0
+  printf 'done=%s\n' "$(date -u +%FT%TZ)" >> "$d/.ameesh-snapshot"
+}
+trap marquer_done EXIT
 cd "$d"
 # #7368 : contrôle bloquant de la liste réellement en attente (lecture seule),
 # puis dry-run additif ; un refus laisse la base intacte et ne relance rien.
@@ -1093,6 +1108,15 @@ mkdir -p -- "$d"
 git -C "$depot" fetch -q origin
 git -C "$depot" archive "$R" src | tar -x -C "$d"
 printf 'sha=%s\ncreated=%s\nsequence=%s\n' "$R" "$(date -u +%FT%TZ)" "$id" > "$d/.ameesh-snapshot"
+# #10260 : la sequence marque elle-meme son instantane termine en sortant,
+# meme si une etape echoue : la purge d'une sequence suivante pourra le
+# retirer apres 24 h sans dependre d'un second passage de celle-ci.
+marquer_done() {
+  [ -f "$d/.ameesh-snapshot" ] && [ ! -L "$d/.ameesh-snapshot" ] || return 0
+  grep -q '^done=' "$d/.ameesh-snapshot" && return 0
+  printf 'done=%s\n' "$(date -u +%FT%TZ)" >> "$d/.ameesh-snapshot"
+}
+trap marquer_done EXIT
 cd "$d"
 # #7368 : le contrôle juge les migrations réellement en attente sur la base,
 # avant la sauvegarde comme avant l'application.
@@ -1980,6 +2004,9 @@ if [ "$POSTE_ABSENT" = 1 ]; then
   # est choisi et valide avant le plan, avec HOTE_OUTILS).
   etape "migrations de $SHA_TRAVE depuis $HOTE_MIGRATIONS (poste absent, additives seulement)"
   debut_etape "$HOTE_MIGRATIONS" migrations
+  # #10260 : a partir d'ici la sequence cree et utilise un instantane ;
+  # sa sortie marque `done=` et purge les anciens. Avant, aucun ssh.
+  SNAP_UTILISE=1
   rc_migrer=0
   sortie_migrer=$(migrer_depuis_vm "$HOTE_MIGRATIONS" "$SHA") || rc_migrer=$?
   [ -z "$sortie_migrer" ] || printf '%s\n' "$sortie_migrer"
