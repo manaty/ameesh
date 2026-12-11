@@ -1239,7 +1239,11 @@ def compiled_production_branches(cfg) -> dict[str, list[str]]:
 
     document = mechanics.configured(cfg)
     try:
-        from .modules.dev import plan_github
+        # Alias de compatibilité déclaré (`plan_github.py`,
+        # COMPATIBILITY_ALIASES), comme la sous-commande `quota` plus bas : le
+        # registre est vide au profil nu (`AMEESH_MODULES=bare`, CI « profil
+        # nu ») et la table doit rester compilée là aussi.
+        from . import plan_github
         settings = plan_github.settings_of(cfg)
     except Exception:  # noqa: BLE001 — le nom du projet suffit pour un dépôt homonyme
         settings = None
