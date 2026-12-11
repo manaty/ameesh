@@ -96,6 +96,31 @@ class ZeroTokenTurnTest(PgTestCase):
         self.assertIn(aid, spec["ids"])
         self.assertIn(rid, spec["ids"])
 
+    def test_silent_exit_zero_is_not_an_effective_turn(self):
+        # harnais qui sort 0 sans aucun événement : le tour n'est pas effectif
+        # pour le worker (échec rapide, L48 : retombée puis arrêt de la
+        # série), sa demande repart en attente ; deux tours de suite, sans
+        # que la demande soit jamais soldée
+        worker = self._worker("muet0")
+        rid = mail.send(self.db, "orch", "muet0", "Review request: lot #5",
+                        kind="request")
+        for tour in (1, 2):
+            spec = worker.pick()
+            self.assertEqual(spec["ids"], [rid], tour)
+            worker.fast_failure = False
+            with self._env(AMEESH_TEST_CODEX_SILENT="1"):
+                self.assertFalse(worker.run_turn(spec), tour)
+            self.assertTrue(worker.fast_failure, tour)
+            row = mail.get(self.db, rid)
+            self.assertIsNone(row["delivered_ts"], tour)
+            self.assertEqual(row["status"], "pending", tour)
+            self.assertTrue(mail.maybe_redelivered(row), tour)
+        # un harnais qui répond ensuite la solde
+        spec = worker.pick()
+        with self._env():
+            self.assertTrue(worker.run_turn(spec))
+        self.assertIsNotNone(mail.get(self.db, rid)["delivered_ts"])
+
     def test_other_failure_without_token_keeps_its_outcome(self):
         # un échec du harnais qui n'est pas un refus du compte n'est pas
         # rejoué (#7673 : il bouclerait), même sans jeton

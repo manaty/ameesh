@@ -9943,6 +9943,8 @@ class AgentWorker(threading.Thread):
         Le `finally` couvre les tours sans courrier (consigne, suite, relance)
         comme les tours de courrier : `close_mail(result)` solde la réservation
         du tour quand elle existe, puis `_solde_steers` clôt les steers.
+        #10256 : `close_mail` rend l'issue effective du tour (un tour achevé
+        sans aucun jeton ni réponse n'en est pas un) ; c'est elle qui est rendue.
         """
         self._solde_steers(False)  # restes d'un tour précédent, jamais réservés
         spec = self._with_turn_id(spec)
@@ -9951,11 +9953,11 @@ class AgentWorker(threading.Thread):
         self._refus_fournisseur = False
         try:
             result = self._run_turn(spec)
-            return result
         finally:
             if close_mail is not None:
-                close_mail(result)
+                result = bool(close_mail(result))
             self._solde_steers(result, generation)
+        return result
 
     def _zero_token_turn(self, spec: dict) -> str:
         """#10256 : le tour lancé est-il sans effet, faute de jeton ?
@@ -9981,8 +9983,9 @@ class AgentWorker(threading.Thread):
         return ""
 
     def _close_turn_mail(self, spec: dict, jeton: str, ids: list[int],
-                         result: bool) -> None:
-        """Solde ou libère la réservation de courrier d'un tour."""
+                         result: bool) -> bool:
+        """Solde ou libère la réservation de courrier d'un tour ; rend l'issue
+        effective du tour (#10256)."""
         # #10256 : lancé puis achevé — ou refusé par le compte fournisseur
         # (`turn.failed` 401 de l'incident du 10/12, crédit, débit : l'agent
         # est bloqué ou cadencé, pas de boucle) — sans aucun jeton (ou sans
@@ -9997,6 +10000,12 @@ class AgentWorker(threading.Thread):
         if vide:
             log("[%s] turn %s ended as a %s: its mail is not counted as read"
                 % (self.name, (spec.get("turn_id") or "")[:8], vide))
+            if result:
+                # achevé sans rien lire : un échec rapide pour le worker (L48),
+                # qui laisse retomber avant de reprendre le courrier remis en
+                # attente, puis s'arrête si la série dure — jamais une boucle
+                # serrée sur un harnais muet
+                self.fast_failure = True
             result = False
         if spec.get("human") and self._courrier_lance and result:
             # L77/B9 : le message humain n'est soldé que sur une fin
@@ -10020,6 +10029,7 @@ class AgentWorker(threading.Thread):
                 # re-livré, signalé (aucune perte).
                 log("[%s] could not cancel the reservation (%s)"
                     % (self.name, exc))
+        return result
 
     def _sonde_sans_tour(self, spec: dict) -> bool:
         """#10086 : cette sonde peut-elle être soldée par l'exécuteur ?
