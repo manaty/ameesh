@@ -468,6 +468,9 @@ def tree_green(project, sha, reading):
     """
     if rc.reading_is_green(reading):
         return None
+    proof = train_proof(project, sha, reading)
+    if proof is not None:
+        return proof
     head = packet_head(project.repo, sha)
     if head is None:
         return None
@@ -487,8 +490,52 @@ def tree_green(project, sha, reading):
             "runs": [rc._run_evidence(run) for run in runs]}
 
 
+def train_proof(project, sha, reading):
+    """#10265 (canon §11 bis): develop's head is the train commit itself,
+    promoted as is (`rc.TRAIN_SUBJECT`), so its packet CI is on that very
+    commit: the dispatched suites and their `lot/*` statuses.
+
+    Green when every `lot/*` status is a success (at least one: a doc-only
+    train proves nothing here), the latest dispatched run of each workflow is
+    a success, and every other check of the head is proven by those runs or
+    not negative (a non-conclusive one, declared or not, is only reported).
+    A push run of a proven workflow still running or red does not retain the
+    head; a red workflow the train did not run does, as does a missing
+    required status. Returns the evidence or None.
+    """
+    subject = rc._out(project.repo, "log", "-1", "--format=%s", sha)
+    if subject.strip() != rc.TRAIN_SUBJECT:
+        return None
+    statuses = reading.get("statuses") or {}
+    parts = sorted(name for name in statuses if name.startswith("lot/"))
+    if not parts or any(statuses[name] != "success" for name in parts):
+        return None
+    if reading.get("missing"):
+        return None
+    proven = {}
+    for run in rc.suite_reading(project, sha).get("runs", ()):
+        if run.get("event") != "workflow_dispatch" or run.get("conclusion") == "skipped":
+            continue
+        workflow = run.get("workflow")
+        if workflow not in proven or int(run["id"]) > int(proven[workflow]["id"]):
+            proven[workflow] = run
+    if any(run.get("conclusion") != "success" for run in proven.values()):
+        return None
+    open_checks = set(reading.get("negative", ())) | set(reading.get("pending", ())) \
+        | {row.get("check") for row in reading.get("unconcluded", ())}
+    if any(name not in proven for name in open_checks if not name.startswith("lot/")):
+        return None
+    return {"head": sha, "train": True,
+            "tree": rc._out(project.repo, "rev-parse", "--verify", "%s^{tree}" % sha),
+            "required": parts,
+            "runs": [rc._run_evidence(proven[name]) for name in sorted(proven)]}
+
+
 def tree_proof_text(sha, proof):
     runs = ", ".join(run["url"] or "run %s" % run["id"] for run in proof["runs"])
+    if proof.get("train"):
+        return ("train commit %s carries its packet CI, green (%s): %s"
+                % (sha[:12], ", ".join(proof["required"]), runs or "no dispatched run"))
     return ("tree of %s equals packet head %s, green on the head's workflows: %s"
             % (sha[:12], proof["head"][:12], runs or "no run on the head"))
 
