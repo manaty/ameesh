@@ -4482,7 +4482,9 @@ class Actions(Domain):
         `live` : une réservation vivante de l'action existe déjà. L44 : seuls
         ceux dont l'authentificateur est déclaré par `canon`. #7629 : seuls
         ceux dont le bénéficiaire couvre `proposed_by` et dont une cible couvre
-        `target` ; la réservation recontrôle tout sous verrou."""
+        `target` ; #10068 : seuls ceux dont la contrainte de destinataires
+        couvre une cible `email:` ; la réservation recontrôle tout sous
+        verrou."""
 
     @abc.abstractmethod
     def recap(self, proposed_by: str, since_ts: float, until_ts: float,
@@ -5081,6 +5083,7 @@ class Grants(Domain):
                  clock_skew: int, registered_by: str,
                  beneficiary_kind: str = "none", beneficiary: str = "",
                  beneficiary_clones: bool = False, targets_json: str = "[]",
+                 recipient_domains_json: str = "[]",
                  charter_line: str = "", charter_version: str = "",
                  max_per_month: int = 0, max_per_day: int = 0,
                  spend_providers_json: str = "[]", spend_purposes_json: str = "[]",
@@ -5098,7 +5101,12 @@ class Grants(Domain):
         `currency`), le périmètre fermé des fournisseurs et des objets et
         l'horizon de la prochaine revue humaine. Les défauts 0 / 0 / [] / []
         ne couvrent aucune dépense : un écrivain qui ne les nomme pas
-        n'élargit jamais un grant à l'argent."""
+        n'élargit jamais un grant à l'argent.
+
+        #10068 : `recipient_domains_json` borne les destinataires d'une cible
+        `email:` (domaines exacts, liste vide = aucune borne). Un grant qui
+        porte cette contrainte ne couvre jamais une cible non e-mail ; le
+        défaut `[]` garde le comportement d'avant."""
 
     @abc.abstractmethod
     def reserve(self, grant_id: int, action_id: str, amount: int, *, reserved_by: str | None,
@@ -5126,7 +5134,9 @@ class Grants(Domain):
         """Grants qui pourraient couvrir l'action (pré-filtre sans verrou) ;
         L44 : seuls ceux dont l'authentificateur est déclaré par `canon`.
         #7629 : le bénéficiaire (`proposed_by`) et la cible sont pré-filtrés
-        ici aussi ; #7865 : un grant de dépense exige une action de dépense
+        ici aussi ; #10068 : un grant borné par des domaines de destinataires
+        n'est pré-filtré que pour une cible `email:` couverte ; #7865 : un
+        grant de dépense exige une action de dépense
         dont le fournisseur et l'objet sont dans son périmètre. La décision
         finale reste `ameesh_standing_reserve`."""
 
@@ -5136,7 +5146,8 @@ class Grants(Domain):
 
     @abc.abstractmethod
     def get(self, grant_id: int) -> dict | None:
-        """Un grant, ou None (avec sa portée, sa charte et sa dépense, #7629/#7865)."""
+        """Un grant, ou None (avec sa portée, ses domaines de destinataires,
+        sa charte et sa dépense, #7629/#7865/#10068)."""
 
     @abc.abstractmethod
     def listed(self, *, include_inactive: bool = False) -> list[dict]:

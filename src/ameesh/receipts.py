@@ -166,6 +166,13 @@ _TARGET_MAX = 256
 _CHARTER_LINE_MAX = 512
 _CHARTER_VERSION_MAX = 128
 _TARGETS_MAX = 64
+#: #10068 : un domaine de destinataire e-mail — exact, sans wildcard, une ou
+#: plusieurs étiquettes (domaine interne admis). La comparaison est
+#: insensible à la casse : le domaine est validé et stocké en minuscules.
+_RECIPIENT_DOMAINS_MAX = 64
+_RECIPIENT_DOMAIN_MAX = 253
+_RECIPIENT_DOMAIN_RE = re.compile(
+    r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$")
 _ACTION_ID_RE = re.compile(r"^act_[0-9A-Za-z]{26}$")
 _LOGIN_ID_RE = re.compile(r"^lgn_[0-9a-z]{26}$")
 _LOGIN_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$")
@@ -199,10 +206,12 @@ _STANDING_FIELDS = _COMMON_FIELDS | {"standing"}
 #: #7865 : `spend` (facultatif) porte la dimension dépense signée —
 #: {max_per_month, max_per_day, providers, purposes} ; sans lui, le grant ne
 #: couvre aucune dépense.
+#: #10068 : `recipient_domains` (facultatif) borne les destinataires d'une
+#: cible `email:` ; absent ou vide = aucune borne.
 _STANDING_REQUIRED = frozenset({"connector", "operations", "class", "max_amount",
                                 "currency", "until"})
 _STANDING_OPTIONAL = frozenset({"beneficiary", "targets", "charter_line",
-                                "charter_version", "spend"})
+                                "charter_version", "spend", "recipient_domains"})
 _STANDING_KEYS = _STANDING_REQUIRED | _STANDING_OPTIONAL
 _SPEND_KEYS = frozenset({"max_per_month", "max_per_day", "providers", "purposes"})
 _SPEND_MAX = 64
@@ -565,6 +574,28 @@ def _check_standing(standing, iat: int) -> None:
                     or any(ord(char) < 32 or ord(char) == 127 for char in pattern)):
                 raise ReceiptError("standing.targets: printable patterns of 1 to %d "
                                    "characters expected" % _TARGET_MAX)
+    # #10068 : la contrainte de destinataires ne vaut que pour une cible
+    # `email:` ; un motif `targets` non e-mail la contredirait, donc le grant
+    # est refusé à l'enregistrement. Sans `targets`, il est accepté mais ne
+    # couvre jamais une cible non e-mail (la couverture échoue fermée).
+    domains = standing.get("recipient_domains")
+    if domains is not None:
+        if (not isinstance(domains, list) or len(domains) > _RECIPIENT_DOMAINS_MAX
+                or any(not isinstance(domain, str) for domain in domains)
+                or len({domain.lower() for domain in domains}) != len(domains)):
+            raise ReceiptError(
+                "standing.recipient_domains: list of at most %d distinct domains expected"
+                % _RECIPIENT_DOMAINS_MAX)
+        for domain in domains:
+            if (not domain or len(domain) > _RECIPIENT_DOMAIN_MAX
+                    or not _RECIPIENT_DOMAIN_RE.fullmatch(domain.lower())):
+                raise ReceiptError(
+                    "standing.recipient_domains: exact domains expected (letters, digits, "
+                    "hyphens and dots; no wildcard, @, comma nor space)")
+        if any(not pattern.startswith("email:") for pattern in (targets or [])):
+            raise ReceiptError(
+                "standing.recipient_domains: a grant bounded by recipient domains may "
+                "only carry \"email:\" target patterns")
     charter_line = standing.get("charter_line")
     if charter_line is not None:
         if not isinstance(charter_line, str) or len(charter_line) > _CHARTER_LINE_MAX:
@@ -1479,9 +1510,19 @@ def _standing_scope(standing: dict, *, avatar: str | None) -> tuple[dict | None,
             "beneficiary_clones": False}, ""
 
 
+def _recipient_domains(standing: dict) -> list[str]:
+    """#10068 : les domaines d'un grant, normalisés en minuscules.
+
+    La comparaison de la couverture est insensible à la casse ; le stockage
+    et le tri ne gardent qu'une forme canonique. Une valeur non textuelle a
+    déjà été refusée par `check_request`."""
+    return [domain.lower() for domain in (standing.get("recipient_domains") or [])]
+
+
 def standing_request(*, approver: str, connector: str, operations, action_class: str,
                      until: int, max_amount: int = 0, currency: str | None = None,
                      beneficiary: str | None = None, targets=(),
+                     recipient_domains=(),
                      charter_line: str | None = None, charter_version: str | None = None,
                      charter: dict | None = None, accord: dict | None = None,
                      requested_by: str, ttl: int = 600,
@@ -1495,7 +1536,9 @@ def standing_request(*, approver: str, connector: str, operations, action_class:
     register`). `accord = {agent, seq}` cite le « go » de l'humain au journal
     quand la clé fichier ne vaut que sous accord (#7631). `charter` est le
     cadre `{frame, version}` de la charte (#7631), distinct de la ligne et de
-    la version exigées par le plafond du canon (#7629).
+    la version exigées par le plafond du canon (#7629). `recipient_domains`
+    (#10068) borne les destinataires d'une cible `email:` à ces domaines
+    exacts ; absent ou vide = aucune borne.
     """
     moment = int(time.time()) if now is None else int(now)
     standing = {"connector": connector, "operations": list(operations),
@@ -1505,6 +1548,10 @@ def standing_request(*, approver: str, connector: str, operations, action_class:
         standing["beneficiary"] = beneficiary
     if targets:
         standing["targets"] = list(targets)
+    if recipient_domains:
+        standing["recipient_domains"] = [
+            domain.lower() if isinstance(domain, str) else domain
+            for domain in recipient_domains]
     if charter_line is not None:
         standing["charter_line"] = charter_line
     if charter_version is not None:
@@ -1530,7 +1577,7 @@ def register_standing(db: Db, receipt, policy: Policy | None = None, *, register
     """Vérifie un reçu `standing` et enregistre le grant ; consomme son nonce.
 
     Consommation du nonce et insertion du grant sont une seule opération
-    (fonction `ameesh_standing_register_scoped`), qui recontrôle les échéances
+    (fonction `ameesh_standing_register_spend`), qui recontrôle les échéances
     signées (exp, iat, until) APRÈS le verrou de l'authentificateur, à
     l'heure réelle de la base (`now` ne règle que les contrôles Python) : un
     dépassement donne EXPIRED (ou iat_future), sans nonce consommé ni grant.
@@ -1540,6 +1587,9 @@ def register_standing(db: Db, receipt, policy: Policy | None = None, *, register
     l'exige est refusé (`policy`) AVANT toute écriture, nonce compris.
     `avatar` est le nom de l'avatar de l'approbateur dans ce canon, résolu par
     l'appelant ; il sert au bénéficiaire `avatar` (l'avatar et ses clones).
+    #10068 : les domaines de destinataires sont validés avec le reçu (forme,
+    unicité, cibles `email:` seulement) et écrits dans la même transaction,
+    normalisés en minuscules.
     Renvoie (verdict, id du grant).
     """
     policy = policy or Policy()
@@ -1592,6 +1642,7 @@ def register_standing(db: Db, receipt, policy: Policy | None = None, *, register
             beneficiary=scope["beneficiary"],
             beneficiary_clones=scope["beneficiary_clones"],
             targets_json=jcs.dumps(standing.get("targets") or []),
+            recipient_domains_json=jcs.dumps(_recipient_domains(standing)),
             charter_line=standing.get("charter_line") or "",
             charter_version=standing.get("charter_version") or "",
             max_per_month=int(spend.get("max_per_month") or 0),
@@ -1694,7 +1745,10 @@ def standing_cover(db: Db, action: dict, *, reserved_by: str | None = None,
     Seuls les grants dont l'authentificateur est déclaré par le canon de
     l'action, dont le bénéficiaire couvre `proposed_by` (agent nommé, ou
     avatar et sa lignée de clones) et dont une cible couvre `target` la
-    couvrent. Une réservation vivante existante pour l'action est réutilisée
+    couvrent. #10068 : un grant borné par des domaines de destinataires ne
+    couvre une cible `email:` que si CHAQUE adresse est dans un de ces
+    domaines ; une cible non e-mail n'est jamais couverte. Une réservation
+    vivante existante pour l'action est réutilisée
     en priorité — si elle décrit la même action, sinon ReceiptError
     (`standing_reserve`). None = aucune couverture.
 
