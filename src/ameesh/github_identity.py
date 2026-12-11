@@ -656,11 +656,20 @@ def _git_ok(args, cwd=None):
     return proc.returncode == 0 and not proc.stdout.strip()
 
 
-def _node_options(pid):
-    """NODE_OPTIONS initial de l'ancêtre node, ou None si illisible.
+#: Variables qui font charger du code par l'éditeur de liens ou par Node avant
+#: le script : un préchargement peut lancer `gh pr merge` avec l'argv du vrai
+#: script sans que ses gardes aient tourné (B de revue cx2 #53298, #53318).
+_ENV_CHARGE = ("NODE_OPTIONS", "LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH",
+               "GCONV_PATH", "OPENSSL_CONF")
 
-    On ne retient que cette variable ; aucune autre valeur de l'environnement
-    n'est conservée ni journalisée (canon §7, aucun secret lu).
+
+def _guard_env(pid):
+    """Les variables de `_ENV_CHARGE` dans l'environnement initial, ou None.
+
+    Seules ces variables sont retenues ; aucune autre valeur de l'environnement
+    n'est conservée ni journalisée (canon §7, aucun secret lu). L'environnement
+    initial ne change pas quand le processus fait `unsetenv` : un préchargement
+    qui se nettoie avant de lancer `gh` reste visible ici.
     """
     try:
         with open(os.path.join(os.sep, "proc", "%d" % pid, "environ"),
@@ -668,11 +677,14 @@ def _node_options(pid):
             raw = fh.read()
     except OSError:
         return None
-    prefix = b"NODE_OPTIONS="
+    wanted = {name.encode(): b"" for name in _ENV_CHARGE}
     for entry in raw.split(b"\0"):
-        if entry.startswith(prefix):
-            return entry[len(prefix):].decode("utf-8", "replace")
-    return ""
+        for name in wanted:
+            prefix = name + b"="
+            if entry.startswith(prefix):
+                wanted[name] = entry[len(prefix):]
+    return {name.decode(): value.decode("utf-8", "replace")
+            for name, value in wanted.items()}
 
 
 def _node_name(name):
@@ -784,8 +796,9 @@ def _canonical_merge():
     vérifie aussi que l'ancêtre est le vrai binaire `node` du PATH (pas un
     exécutable lancé avec `argv[0]=node`, B de revue cx2 #53309), que le
     fichier exécuté est le blob de `origin/<prod>` et que tout `scripts/` est
-    l'arbre de production (B de revue cx2 et auditeur), sans `NODE_OPTIONS`
-    qui préchargerait du code avant le script. Un chemin relatif se résout
+    l'arbre de production (B de revue cx2 et auditeur), sans variable de
+    préchargement (`NODE_OPTIONS`, `LD_PRELOAD`…) qui exécuterait du code avant
+    le script. Un chemin relatif se résout
     contre le cwd de l'ancêtre node, pas contre celui du shim (N de revue
     auditeur #53266). `ameesh work merge-pr` n'est pas exempté : il fusionne
     par `gh api`/git, jamais par `gh pr merge`, et une exemption par son nom
@@ -804,15 +817,17 @@ def _canonical_merge():
         # #53309) ; l'environnement illisible ne prouve rien.
         if not _trusted_node(pid):
             continue
-        # `NODE_OPTIONS=--require/--import` exécute du code avant le script :
-        # la ligne de commande resterait celle du script authentique (B de
-        # revue cx2 #53298 et auditeur #53299). On refuse si le préchargement
-        # est visible, soit dans l'environnement initial de l'ancêtre, soit
-        # dans celui du shim ; un environnement illisible ne prouve rien.
-        if os.environ.get("NODE_OPTIONS"):
+        # `NODE_OPTIONS=--require/--import`, `LD_PRELOAD`/`LD_AUDIT`/…
+        # exécutent du code avant le script : la ligne de commande resterait
+        # celle du script authentique (B de revue cx2 #53298 et #53318,
+        # auditeur #53299). On refuse si un préchargement est visible, soit
+        # dans l'environnement initial de l'ancêtre (même nettoyé par un
+        # `unsetenv`), soit dans celui du shim ; un environnement illisible ne
+        # prouve rien.
+        if any(os.environ.get(name) for name in _ENV_CHARGE):
             continue
-        options = _node_options(pid)
-        if options is None or options:
+        env = _guard_env(pid)
+        if env is None or any(env.values()):
             continue
         # Node exécute son premier argument non-option. `node -e <code>
         # scripts/release-pr-proof.mjs merge` exécute le code, pas le fichier :

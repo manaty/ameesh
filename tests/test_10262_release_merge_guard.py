@@ -418,6 +418,24 @@ class MarqueurTest(Base):
             "pr view 5059 --repo manaty/nexlink --json "
             "headRefName,baseRefName,url,number"])
 
+    def test_ld_preload_et_audit_refuses(self):
+        # B de revue cx2 #53318 : LD_PRELOAD/LD_AUDIT chargent du code avant
+        # le script ; l'ancêtre garderait l'argv du vrai script.
+        repo, script = self.git_checkout(content=SCRIPT_JS,
+                                         name="nexlink-loader")
+        faux = self.racine / "preload.so"
+        faux.write_text("", encoding="utf-8")
+        for nom in ("LD_PRELOAD", "LD_AUDIT"):
+            with self.subTest(nom):
+                self.log.unlink(missing_ok=True)
+                sortie = self.node_script(script, "merge", cwd=repo,
+                                          **{nom: str(faux)})
+                self.assertEqual(sortie.returncode, 1, sortie.stderr)
+                self.assertIn("refus de `gh pr merge`", sortie.stderr)
+                self.assertEqual(self.appels(), [
+                    "pr view 5059 --repo manaty/nexlink --json "
+                    "headRefName,baseRefName,url,number"])
+
     def test_faux_script_meme_nom_refuse(self):
         faux = self.racine / "faux" / "scripts"
         faux.mkdir(parents=True)
