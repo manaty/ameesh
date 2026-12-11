@@ -99,6 +99,27 @@ class RewriteTest(unittest.TestCase):
             _git(self.repo, "show", out["tree"] + ":supabase/migrations/525_media_bound.sql")
         train_migrations.audit(self.repo, self.base, out["tree"], self.layout)
 
+    def test_layout_is_inferred_from_the_clone_when_the_project_names_none(self):
+        """#10301 : le projet du train ne déclare pas son dossier de migrations.
+
+        Le train compose un `radar.Project` bâti depuis `train.projects`, qui
+        ne porte pas de `migrations` ; sans le clone, la composition prenait
+        le numéro réservé tel quel (830 au lieu de 828, NONCONTIGUOUS_ADDITION).
+        """
+        project = types.SimpleNamespace(repo=self.repo, github="manaty/nexlink")
+        layout = train_migrations.layout(project)
+        self.assertIsNotNone(layout)
+        self.assertEqual((layout.directory, layout.width), ("supabase/migrations", 3))
+        _, head = self.merge("lot/1", self.files())
+        out = train_migrations.rewrite(self.repo, self.base, head, layout, self.row)
+        self.assertEqual([(entry["reserved"], entry["landed"])
+                          for entry in out["migrations"]], [(525, 517)])
+        migration = _git(self.repo, "show",
+                         out["tree"] + ":supabase/migrations/517_media_bound.sql")
+        self.assertIn("-- 517 — borne la purge", migration)
+        self.assertNotIn("-- 525", migration)
+        train_migrations.audit(self.repo, self.base, out["tree"], layout)
+
     def test_reconstruction_uses_the_persisted_numbers(self):
         _, head = self.merge("lot/1", self.files())
         first = train_migrations.rewrite(self.repo, self.base, head, self.layout,

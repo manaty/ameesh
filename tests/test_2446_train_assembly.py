@@ -15,7 +15,8 @@ import types
 import unittest
 from unittest import mock
 from ameesh import (config, review_provenance, train, train_assembly, train_canon,
-                    train_contracts, train_reservation, train_runner, train_shadow)
+                    train_contracts, train_migrations, train_reservation, train_runner,
+                    train_shadow)
 
 MECHANICS = """schema: ameesh-mechanics/1
 timezone: Europe/Paris
@@ -183,6 +184,25 @@ class AssemblyTest(unittest.TestCase):
         self.assertTrue(passage.store.path.startswith(self.state))
         self.assertIsNotNone(result.lease)
         self.assertTrue(result.lease.owner.startswith("train-service:runner-a@host-a:"))
+
+    def test_the_passage_carries_the_declared_migration_layout(self):
+        """#10301 : `train.projects` ne nomme pas les migrations ; le radar, si.
+
+        Sans ce dossier, la composition du train ne renumérote pas la
+        migration réservée d'un membre à l'atterrissage (NONCONTIGUOUS_ADDITION).
+        """
+        os.makedirs(os.path.join(self.project.root, "supabase/migrations"))
+        self.project.write("supabase/migrations/827_base.sql", "-- 827 base\n")
+        self.project.commit("migrations")
+        radar = {"projects": {"ameesh": {
+            "github": "o/r", "repo": self.project.root,
+            "migrations": "supabase/migrations", "migrations_width": 3}}}
+        cfg = types.SimpleNamespace(**dict(vars(self.cfg), radar=radar))
+        result = train_assembly.assemble(cfg, notify=lambda message: None)
+        passage, = result.passages
+        self.assertEqual(passage.project.migrations, "supabase/migrations")
+        layout = train_migrations.layout(passage.project)
+        self.assertEqual((layout.directory, layout.width), ("supabase/migrations", 3))
 
     def test_active_assembles_a_real_passage_and_the_configured_deadline(self):
         result = self.assemble(train=dict(self.config, mode="active"))
