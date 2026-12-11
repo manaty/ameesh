@@ -1797,6 +1797,11 @@ def _with_tasks(view: Desired, numbers: dict) -> str:
 ISSUES_PAGE = 100
 ISSUES_MAX_PAGES = 1000
 ISSUES_PAGE_TIMEOUT = 120.0
+#: #10259 : une page d'issues en 5xx (503 de GitHub vus sur la page 34 de
+#: manaty/ameesh et la page 1 de manaty/nexlink) est relue sur place, sans
+#: reprendre la liste à la page 1 ; au-delà, la passe échoue comme avant.
+ISSUES_PAGE_RETRIES = 2
+ISSUES_RETRY_S = 5.0
 
 #: #8357 : création de contenu par passage de la projection. Les reçus de
 #: livraison d'un rattrapage (89 tickets) partaient en ~80 POST d'affilée,
@@ -2026,6 +2031,10 @@ class _Repo:
         # périmée (injection d'horloge).
         self.reader = GhApi(gh, reads=reads, clock=reads.clock) \
             if reads is not None else None
+        #: #10259 : pages relues après un 5xx, et l'attente entre deux essais
+        #: (injectable par les bancs)
+        self.retries: list[dict] = []
+        self.sleep = time.sleep
 
     def _get_list(self, path: str, *, timeout: float | None = None,
                   ttl: float | None = None) -> list[dict]:
@@ -2149,11 +2158,24 @@ class _Repo:
         # pas de quota ; l'ordre croissant sur `created` fait qu'une nouvelle
         # issue ne décale que la dernière page.
         """
+        #: #10259 : un 5xx sur une page la relit (ISSUES_PAGE_RETRIES fois),
+        #: les pages déjà lues restent acquises ; une autre erreur lève.
         rows: list[dict] = []
         for page in range(1, ISSUES_MAX_PAGES + 1):
             path = ("repos/%s/issues?state=all&sort=created&direction=asc"
                     "&per_page=%d&page=%d" % (self.repo, ISSUES_PAGE, page))
-            chunk = self._get_list(path, timeout=ISSUES_PAGE_TIMEOUT, ttl=0)
+            for attempt in range(ISSUES_PAGE_RETRIES + 1):
+                try:
+                    chunk = self._get_list(path, timeout=ISSUES_PAGE_TIMEOUT, ttl=0)
+                    break
+                except GithubRateLimited:
+                    raise
+                except GithubError as exc:
+                    status = getattr(exc, "status", None) or 0
+                    if not 500 <= int(status) < 600 or attempt >= ISSUES_PAGE_RETRIES:
+                        raise
+                    self.retries.append({"page": page, "status": int(status)})
+                    self.sleep(ISSUES_RETRY_S * (attempt + 1))
             rows.extend(chunk)
             if len(chunk) < ISSUES_PAGE:
                 break
@@ -3711,6 +3733,11 @@ def _tally_lots(report: dict) -> dict:
 #: mémoire repartirait de zéro à chaque passage, et la panne resterait
 #: silencieuse.
 PROJECTION_FAILURES = 3
+#: #10259 : passé ce temps dans un passage, aucun nouveau projet n'est
+#: commencé ; il passe au suivant. L'unité ameesh-role-issues coupe à 10 min
+#: (TimeoutStartSec) et une passe complète de manaty/ameesh a été mesurée à
+#: ~5 min le 11/12 : deux dépôts à la suite dépassaient le délai.
+PASS_START_BUDGET_S = 240.0
 PROJECTION_STATE = "github-projection.json"
 #: #8546 : cadence et attente d'un dépôt, gardées sur disque pour survivre aux
 #: passages `--once` (la minuterie de rôle démarre un processus neuf toutes
@@ -3879,6 +3906,8 @@ class Projector:
         self.failures: dict = {}
         #: #8195 : {id du sujet: empreinte de la section écrite dans son épique}
         self.subjects_written: dict = {}
+        #: #10259 : l'horloge du budget d'un passage (injectable par les bancs)
+        self.monotonic = time.monotonic
 
     def _reader(self) -> "SharedReads | None":
         """Le cache partagé de l'hôte, un par passage (#8546).
@@ -4024,8 +4053,20 @@ class Projector:
             return []
         reports: list[dict] = []
         feed = None
-        for name, repo in sorted(settings.projects.items(), key=lambda kv: kv[0].casefold()):
+        started = self.monotonic()
+        #: #10259 : le projet projeté le moins récemment passe d'abord ; une
+        #: fois le budget du passage dépensé, les suivants attendent le
+        #: passage d'après au lieu de faire couper l'unité en plein milieu.
+        for name, repo in sorted(settings.projects.items(),
+                                 key=lambda kv: (self.last.get(kv[0]) or 0.0,
+                                                 kv[0].casefold())):
             if now < self.backoff.get(name, 0.0):
+                continue
+            if self.monotonic() - started >= PASS_START_BUDGET_S:
+                self._once(("budget", name, int(now // max(settings.interval, 1.0))),
+                           "GitHub issues %s (%s): pass budget (%d s) spent, "
+                           "deferred to the next pass" % (name, repo,
+                                                          int(PASS_START_BUDGET_S)))
                 continue
             mappings = settings.process_for(name)
             last = self.last.get(name)
