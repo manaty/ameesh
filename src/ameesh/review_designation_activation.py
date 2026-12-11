@@ -2521,7 +2521,7 @@ def _exclusions_of(db, lot: int, cfg) -> frozenset:
 
 
 def _with_live_families(db, seats, *, families) -> list:
-    """Seats whose family the mark left empty, read from the registry (#7822).
+    """The seats' families read from the registry, live before recorded (#7822).
 
     A carried mark (`verdict_carry.carried_mark_note`) names the reported
     reviewers without their family. The completion counted no family for
@@ -2529,16 +2529,23 @@ def _with_live_families(db, seats, *, families) -> list:
     every policy recheck (#7745, #7767). The family is the live one, as the
     selection reads it; an unreadable row leaves the seat without family,
     which never covers a seat.
+
+    #10240: a recorded family is **not** trusted over the live one either. An
+    agent declared codex but executed in deepseek fallback no longer covers
+    the codex seat — the completion must not count that opinion as codex. An
+    unknown live family (a row that cannot be read) keeps the recorded one,
+    which is the historical proof the mark carries.
     """
     out = []
     for seat in seats or ():
         seat = dict(seat)
-        if not str(seat.get("family") or "").strip():
-            try:
-                row = registry.get(db, seat["name"]) or {}
-            except Exception:  # noqa: BLE001 - an unreadable row proves nothing
-                row = {}
-            seat["family"] = rd.live_family(row, families=families)
+        try:
+            row = registry.get(db, seat["name"]) or {}
+        except Exception:  # noqa: BLE001 - an unreadable row proves nothing
+            row = {}
+        live = rd.live_family(row, families=families)
+        if live:
+            seat["family"] = live
         out.append(seat)
     return out
 
@@ -5241,9 +5248,18 @@ def _replay_designation(cfg, db, lot: int, freeze: Mapping, item: Mapping,
                 by_name = _reviewer_rows(
                     storage.of(db).agents.reachability())
                 closed = alert_briefs.claims_closed_hosts(db)
+                # #10240 : la famille vivante d'un siège se lit dans le canon
+                # compilé ; un canon illisible ne prouve aucune dérive (la
+                # relecture reste possible, comme avant).
+                try:
+                    from . import review_lot
+                    families = review_lot.compiled_families(db)
+                except Exception:  # noqa: BLE001 - aucune dérive supposée
+                    families = ()
                 dead, kept = _dead_seats(cfg, db, int(lot), freeze,
                                          effective[2], sorted(live), by_name,
-                                         closed, manual=_manual(db, item))
+                                         closed, manual=_manual(db, item),
+                                         families=families)
             except Exception as exc:  # noqa: BLE001 - unreadable evidence
                 # #3685 (B2) : on ne peut pas dire quels sièges sont morts.
                 # Poursuivre `designate` afficherait la marque enregistrée
@@ -5945,8 +5961,9 @@ def _exact_receipts_required(cfg, db, lot: int, sha: str,
     return str(reading.get("class") or "") == lot_class.SENSITIVE
 
 
-def _head_voters(cfg, db, lot: int, sha: str, by_name: Mapping) -> set:
-    """The names whose verdict names the exact frozen head, case-folded (#3367).
+def _head_votes(cfg, db, lot: int, sha: str, by_name: Mapping,
+                *, families: Sequence[str] = ()) -> dict:
+    """The verdicts on the exact frozen head, by name, with their family.
 
     A seat whose reviewer already gave its verdict (`ok` or `blocked`) on the
     frozen head is not lost when its host closes: the gate reads that verdict,
@@ -5960,11 +5977,16 @@ def _head_voters(cfg, db, lot: int, sha: str, by_name: Mapping) -> set:
     will actually count, i.e. one carrying its exact #1465 receipt (the gate
     discards an unproven one). Keeping such a seat would leave a dead seat
     that is never replaced.
+
+    #10240: the value is the family the gate reads for that verdict
+    (`merge_queue.verdict_family`: exact receipt, else declared harness), ""
+    when no family is proven. The drift check needs it to know whether a
+    seat's vote still covers the family the mark recorded.
     """
     head = str(sha or "").strip().lower()
-    voters: set = set()
+    votes: dict = {}
     if not head:
-        return voters
+        return votes
     rows = []
     for row in storage.of(db).work.milestones(int(lot), None) or ():
         if row.get("kind") != "verdict":
@@ -5977,19 +5999,32 @@ def _head_voters(cfg, db, lot: int, sha: str, by_name: Mapping) -> set:
             continue
         rows.append(row)
     if not rows:
-        return voters
-    from .merge_queue import _exact_verdict_receipt
+        return votes
+    from .merge_queue import _exact_verdict_receipt, verdict_family
     exact = _exact_receipts_required(cfg, db, int(lot), head)
     for row in rows:
         actor = str(row.get("actor") or "").strip()
-        if exact and not actor.startswith(work.HUMAN_PREFIX) \
-                and _exact_verdict_receipt(db, row) is None:
-            continue
-        voters.add(actor.casefold())
+        receipt = None
+        if exact and not actor.startswith(work.HUMAN_PREFIX):
+            receipt = _exact_verdict_receipt(db, row)
+            if receipt is None:
+                continue
+        try:
+            family = str(verdict_family(db, row, families=families,
+                                        receipt=receipt) or "").strip().lower()
+        except Exception:  # noqa: BLE001 - an unreadable proof proves no family
+            family = ""
+        votes[actor.casefold()] = family
         primary = str((by_name.get(actor) or {}).get("name") or "").strip()
         if primary:
-            voters.add(primary.casefold())
-    return voters
+            votes[primary.casefold()] = family
+    return votes
+
+
+def _head_voters(cfg, db, lot: int, sha: str, by_name: Mapping,
+                 *, families: Sequence[str] = ()) -> set:
+    """The names whose verdict names the exact frozen head, case-folded (#3367)."""
+    return set(_head_votes(cfg, db, lot, sha, by_name, families=families))
 
 
 def _acquired(name: str, voters: set, by_name: Mapping) -> bool:
@@ -6000,9 +6035,26 @@ def _acquired(name: str, voters: set, by_name: Mapping) -> bool:
     return bool(primary) and primary.casefold() in voters
 
 
+def _voted_family(name: str, votes: Mapping, by_name: Mapping) -> Optional[str]:
+    """The family of `name`'s verdict on the head, None when it did not vote."""
+    if name.casefold() in votes:
+        return votes[name.casefold()]
+    primary = str((by_name.get(name) or {}).get("name") or "").strip()
+    if primary and primary.casefold() in votes:
+        return votes[primary.casefold()]
+    return None
+
+
+#: #10240 : la cause d'un siège mort parce que son tenant a changé de famille.
+#: Le préfixe est lu par `reseat` : un siège en dérive est **libéré** quand
+#: aucun remplaçant ne se présente, au lieu de rester désigné.
+FAMILY_DRIFT_PREFIX = "family changed: "
+
+
 def _dead_seats(cfg, db, lot: int, freeze: Mapping, payload: Mapping,
                 column: Sequence[str], by_name: Mapping,
-                closed: set, *, manual: Sequence[str] = ()) -> tuple[list, list]:
+                closed: set, *, manual: Sequence[str] = (),
+                families: Sequence[str] = ()) -> tuple[list, list]:
     """The dead seats of a designation mark, and the ones kept (#3685).
 
     Only a seat still present in the reviewer column is examined: one the
@@ -6013,19 +6065,46 @@ def _dead_seats(cfg, db, lot: int, freeze: Mapping, payload: Mapping,
     its deadline and same-family guarantees would be lost (`_dead_manual_seats`
     owns it), nor rewritten as kept, which would make it automatic again; the
     reviewer sync preserves it. Returns `(dead, kept)`, `dead` being
-    `[(name, why)]` and `kept` `[{"name", "family"}]`."""
+    `[(name, why)]` and `kept` `[{"name", "family"}]`.
+
+    #10240: a seat whose tenant now runs under another family is dead too
+    (`FAMILY_DRIFT_PREFIX`): the mark recorded a family the agent no longer
+    proves. A verdict already rendered under the **recorded** family keeps the
+    seat — the gate counts that opinion; a verdict under the new family does
+    not cover the recorded seat, so it does not save it. `families` is the
+    compiled canon; without it no drift is inferred (an unreadable canon
+    proves nothing)."""
     live = {str(name or "").strip() for name in column or ()
             if str(name or "").strip()}
     by_hand = set(manual or ())
     dead: list = []
     kept: list = []
+    votes = None
     voters = None
     for reviewer in (payload or {}).get("reviewers") or ():
         name = str((reviewer or {}).get("name") or "").strip()
         if not name or name not in live or name in by_hand:
             continue
-        why = _unreachable_reviewer(by_name.get(name), closed)
+        row = by_name.get(name)
+        why = _unreachable_reviewer(row, closed)
+        recorded = str((reviewer or {}).get("family") or "").strip().lower()
+        drift = False
+        if not why and families and row is not None and recorded:
+            running = rd.live_family(row, families=families)
+            if running and running != recorded:
+                if votes is None:
+                    votes = _head_votes(cfg, db, int(lot),
+                                        str((freeze or {}).get("sha") or ""),
+                                        by_name, families=families)
+                if _voted_family(name, votes, by_name) != recorded:
+                    why = "%s%s -> %s" % (FAMILY_DRIFT_PREFIX, recorded, running)
+                    drift = True
         if why:
+            # A drifted seat is dead by family, not by reachability: a verdict
+            # under another family must not keep it.
+            if drift:
+                dead.append((name, why))
+                continue
             if voters is None:
                 voters = _head_voters(cfg, db, int(lot),
                                       str((freeze or {}).get("sha") or ""),
@@ -6054,6 +6133,7 @@ def _removed_seats_from_mark(payload: Mapping, column: Sequence[str]) -> list:
 
 
 def _unreachable_lots(db, *, after: int, hosts: Sequence[str],
+                      drifted: Sequence[str] = (),
                       scan: int = REASSIGN_SCAN) -> list:
     """Open lots whose reviewer column names an unreachable agent (#3328).
 
@@ -6064,6 +6144,12 @@ def _unreachable_lots(db, *, after: int, hosts: Sequence[str],
     never produced the missing one. A name is reachable when a registry row
     (or one of its aliases) is `execute`, not `stopped`/`dead`/`blocked` and
     not under an `auth_blocked` text (#4491), on a host whose claims are open.
+
+    #10240: `drifted` names the agents whose live family differs from their
+    declared one (read from the same registry listing). A lot whose column
+    names one is selected even though the agent is reachable: `_dead_seats`
+    then compares the seat's recorded family with the live one and only a real
+    drift moves the seat.
 
     The window is ordered by lot id and starts after `after`; the caller
     wraps to 0 at the end and persists the last examined id, so a backlog of
@@ -6076,13 +6162,20 @@ def _unreachable_lots(db, *, after: int, hosts: Sequence[str],
         host_sql = (" AND r.host NOT IN (%s)"
                     % ", ".join(["%s"] * len(hosts)))
         params.extend(hosts)
+    drift_sql = ""
+    drifted = [str(name).strip() for name in drifted or () if str(name).strip()]
+    if drifted:
+        drift_sql = (" OR EXISTS ("
+                     "     SELECT 1 FROM unnest(w.reviewers) AS dv(name)"
+                     "     WHERE dv.name = ANY(%s))")
+        params.append(drifted)
     params.append(int(scan))
     return db.query(
         "SELECT w.id, w.state, w.reviewers FROM work_items w"
         f" WHERE w.state NOT IN ('{lifecycle.DELIVERY_RECORDED}', '{lifecycle.PROMOTED}', '{lifecycle.CLOSED}')"
         "   AND w.reviewers IS NOT NULL AND cardinality(w.reviewers) > 0"
         "   AND w.id > %s"
-        "   AND EXISTS ("
+        "   AND (EXISTS ("
         "     SELECT 1 FROM unnest(w.reviewers) AS rv(name)"
         "     WHERE NOT EXISTS ("
         "       SELECT 1 FROM agent_registry r"
@@ -6093,7 +6186,7 @@ def _unreachable_lots(db, *, after: int, hosts: Sequence[str],
         "         AND r.mode = 'execute'"
         + host_sql +
         "     )"
-        "   )"
+        "   )" + drift_sql + ")"
         " ORDER BY w.id ASC LIMIT %s", tuple(params))
 
 
@@ -6150,13 +6243,17 @@ def _reassign_prefix(lot: int, freeze_id: int, dead: Sequence[tuple]) -> str:
 
 
 def _reassign_note(lot: int, freeze_id: int, dead: Sequence[tuple], tail: str,
-                   kept: Sequence[str] = ()) -> str:
-    """The journal note of a reassignment, shared by every outcome (#3369)."""
+                   kept: Sequence[str] = (), *,
+                   label: str = "unreachable") -> str:
+    """The journal note of a reassignment, shared by every outcome (#3369).
+
+    `label` says why the seats move: `unreachable` for a lost host/agent,
+    `unusable` for a seat whose tenant changed family (#10240)."""
     why_text = "; ".join("%s (%s)" % (name, why) for name, why in dead or ())
     if kept:
         tail += "; kept: %s" % ", ".join(kept)
-    return ("%s reviewer(s) unreachable: %s; %s"
-            % (_reassign_prefix(lot, freeze_id, dead), why_text, tail))
+    return ("%s reviewer(s) %s: %s; %s"
+            % (_reassign_prefix(lot, freeze_id, dead), label, why_text, tail))
 
 
 class _ReseatPort(_ForcedPort):
@@ -6179,16 +6276,23 @@ class _ReseatPort(_ForcedPort):
     it is. The journal note of that waiting outcome is written under this same
     lock (#3369), before the caller alerts the pilot, so a second host's
     concurrent pass sees it and sends nothing.
+
+    #10240 : `release` is the exception. A seat that died from a **family
+    change** (`FAMILY_DRIFT_PREFIX`) cannot render the recorded family's
+    opinion, so keeping it designated would wait forever. The waiting mark is
+    then written: it names the kept seats (and the partial replacements the
+    selection could still provide), and the column drops the drifted seat.
     """
 
     def __init__(self, port, *, kept: Sequence[Mapping], mark_id: int,
                  dead: Sequence[str] = (),
-                 excluded: Sequence[str] = ()) -> None:
+                 excluded: Sequence[str] = (), release: bool = False) -> None:
         super().__init__(port)
         self.kept = [{"name": str((seat or {}).get("name") or "").strip(),
                       "family": str((seat or {}).get("family") or "").strip()}
                      for seat in kept or () if str((seat or {}).get("name") or "").strip()]
         self.mark_id = int(mark_id)
+        self.release = bool(release)
         self.seats = ({seat["name"] for seat in self.kept}
                       | {str(name or "").strip() for name in dead or ()
                          if str(name or "").strip()})
@@ -6211,9 +6315,24 @@ class _ReseatPort(_ForcedPort):
             raise _SeatsMoved("reviewer column changed during the pass (%s no longer"
                               " designated): nothing written" % ", ".join(gone))
         if kwargs.get("state") == rd.WAITING:
-            return {"state": rd.WAITING, "required": int(kwargs.get("required") or 0),
-                    "reviewers": [], "missing": int(kwargs.get("missing") or 0),
-                    "why": str(kwargs.get("why") or ""), "freeze": freeze}
+            if not self.release:
+                return {"state": rd.WAITING,
+                        "required": int(kwargs.get("required") or 0),
+                        "reviewers": [], "missing": int(kwargs.get("missing") or 0),
+                        "why": str(kwargs.get("why") or ""), "freeze": freeze}
+            # #10240 : libération. La marque d'attente nomme les sièges gardés
+            # et les remplaçants partiels déjà pourvus ; le siège en dérive
+            # n'y figure plus. L'avis de capacité est remplacé par l'alerte
+            # de `reseat` (une seule parole au pilote).
+            names = {seat["name"] for seat in self.kept}
+            kwargs["reviewers"] = self.kept + [
+                dict(row) for row in kwargs.get("reviewers") or ()
+                if str((row or {}).get("name") or "").strip() not in names]
+            kwargs["messages"] = [message for message in kwargs.get("messages") or ()
+                                  if not (message or {}).get("capacity")]
+            out = super().commit(lot, **kwargs)
+            out["released"] = True
+            return out
         names = {seat["name"] for seat in self.kept}
         kwargs["reviewers"] = self.kept + [
             dict(row) for row in kwargs.get("reviewers") or ()
@@ -6229,31 +6348,47 @@ class _ReseatPort(_ForcedPort):
 
 def _reseat_alert(db, item: Mapping, freeze: Mapping, notify: str,
                   kept: Sequence[Mapping], dead: Sequence[tuple], out: Mapping,
-                  threads: list) -> None:
+                  threads: list, *, released: bool = False) -> None:
     """Tells the pilot that a lost seat has no replacement (#3367)."""
     if not notify or registry.get(db, notify) is None:
         return
     from . import mail
 
     lot = int((item or {}).get("id") or 0)
+    if released:
+        title = ("Reviewer seat released after a family change"
+                 " (canon §2, #10240).")
+        tail = [
+            "The seat(s) changed family under the recorded designation, so they no",
+            "longer hold that family's review. The designation was released: the",
+            "seat(s) are out of the reviewer column, the kept seats stay. A request",
+            "already sent is not withdrawn; a verdict still counts for the family",
+            "its exact receipt names.",
+            "To give the seat to another reviewer:",
+        ]
+    else:
+        title = "Unreachable reviewer seat without a replacement (canon §2, #3328/#3367)."
+        tail = [
+            "The designation is unchanged: the unreachable reviewer keeps its request",
+            "and reviews when its host comes back. To move the seat now:",
+        ]
     body = "\n".join([
-        "Unreachable reviewer seat without a replacement (canon §2, #3328/#3367).",
+        title,
         "",
         "Lot: #%s \"%s\"" % (lot, " ".join(str((item or {}).get("title") or "").split())),
         "- Freeze: frozen milestone %s." % _freeze_label(freeze),
-        "- Unreachable: %s." % "; ".join("%s (%s)" % (name, why) for name, why in dead),
+        "- %s: %s." % ("Released" if released else "Unreachable",
+                       "; ".join("%s (%s)" % (name, why) for name, why in dead)),
         "- Kept: %s." % (", ".join(seat["name"] for seat in kept) or "none"),
         "- No replacement: %s" % (out.get("why") or "no eligible reviewer"),
         "",
-        "The designation is unchanged: the unreachable reviewer keeps its request",
-        "and reviews when its host comes back. To move the seat now:",
-        "  ameesh work reviewer %d <agent>" % lot,
-    ])
+    ] + tail + ["  ameesh work reviewer %d <agent>" % lot])
     mail.send(db, SENDER, notify, body, work_item_id=str(lot),
               payload={"review_designation": {
                   "lot": lot, "freeze": int((freeze or {}).get("id") or 0),
                   "sha": str((freeze or {}).get("sha") or ""),
-                  "state": rd.WAITING, "reassign": True}},
+                  "state": rd.WAITING, "reassign": True,
+                  **({"released": True} if released else {})}},
               after_commit=threads)
 
 
@@ -6306,6 +6441,11 @@ def reseat(cfg, db, lot: int, *, freeze: Mapping, kept: Sequence[Mapping],
     column in that case. Without a replacement, the designation is unchanged
     and the pilot gets one alert, its journal note written under the lot lock
     before the mail (#3369).
+
+    #10240: seats dead from a **family change** (`FAMILY_DRIFT_PREFIX`) are
+    the exception to "unchanged": without a replacement the port writes a
+    waiting mark and the column drops them (released), because such a seat
+    cannot render the recorded family's opinion. The pilot is told.
     """
     freeze = dict(freeze or {})
 
@@ -6339,11 +6479,17 @@ def reseat(cfg, db, lot: int, *, freeze: Mapping, kept: Sequence[Mapping],
         # left). The gate is the reference; when it is open the dead seat is
         # dropped, not replaced, and no request is mailed.
         gate_open = _gate_open(cfg, db, int(lot), freeze)
+        # #10240 : un siège mort par changement de famille ne peut pas rendre
+        # l'avis de la famille enregistrée ; sans remplaçant, il est libéré au
+        # lieu de rester désigné.
+        release = any(str(why).startswith(FAMILY_DRIFT_PREFIX)
+                      for _name, why in dead or ())
         with db.transaction() as tx:
             port = _ReseatPort(pg.PgPort(tx, after_commit=threads, at_freeze=False),
                                kept=kept, mark_id=mark_id,
                                dead=[name for name, _why in dead or ()],
-                               excluded=sorted(excluded_names))
+                               excluded=sorted(excluded_names),
+                               release=release)
             if gate_open:
                 out = {"state": "manual", "freeze": freeze,
                        "required": int(getattr(inputs.policy, "required", 0) or 0),
@@ -6363,6 +6509,23 @@ def reseat(cfg, db, lot: int, *, freeze: Mapping, kept: Sequence[Mapping],
             if out.get("state") == rd.DESIGNATED:
                 _sync_reviewers(tx, item, freeze,
                                 [r.get("name") for r in out.get("reviewers") or ()])
+            elif out.get("state") == rd.WAITING and out.get("released"):
+                # #10240 : la marque d'attente est déjà écrite ; la colonne
+                # oublie le siège libéré et garde les sièges nommés.
+                _sync_reviewers(tx, item, freeze,
+                                [r.get("name") for r in out.get("reviewers") or ()])
+                tail = ("seat(s) released from the designation: they cannot"
+                        " render the recorded family; no replacement: %s"
+                        % (out.get("why") or "waiting"))
+                storage.of(tx).work.note(
+                    int(lot), str(item.get("state") or ""),
+                    _reassign_note(int(lot), int(freeze.get("id") or 0), dead, tail,
+                                   [seat["name"] for seat in port.kept],
+                                   label="unusable"),
+                    SENDER)
+                _reseat_alert(tx, item, freeze, inputs.notify, port.kept, dead, out,
+                              threads, released=True)
+                out["noted"] = True
             elif out.get("state") == rd.WAITING:
                 # #3369: a waiting outcome writes no designation mark (it would
                 # retire the live seats from the column), so the journal note
@@ -6786,6 +6949,18 @@ def reassign_unreachable(cfg, db, *, limit: int = RETRY_LIMIT) -> dict:
     reviewer the seat stays and the designator is told. The automatic seats
     of the same lot are then examined as before.
 
+    #10240 : a seat whose tenant now runs under another family (declared codex,
+    live session deepseek) is examined too, even though the agent is
+    reachable. `_dead_seats` compares the mark's recorded family with
+    `review_designation.live_family`; an opinion already rendered under the
+    recorded family keeps the seat, one rendered under the new family does
+    not. A drifted seat is replaced like an unreachable one, or **released**
+    (waiting mark, column drops it) when no replacement exists — it cannot
+    render the recorded family's review, so keeping it designated would wait
+    forever. The prefilter (`_unreachable_lots(drifted=…)`) reads the agents
+    whose live family differs from their declared one; a canon that cannot be
+    read proves no drift.
+
     The pass reads only machine evidence (registry, host lifecycle, journal)
     and never raises: the runner logs the summary. It does not touch a manual
     designation before its deadline, a name the pilot already removed from the reviewer column, a
@@ -6793,7 +6968,8 @@ def reassign_unreachable(cfg, db, *, limit: int = RETRY_LIMIT) -> dict:
     older freeze. A registry or journal read failure skips the pass instead of
     moving seats on a doubt.
     """
-    out = {"examined": 0, "reassigned": 0, "waiting": 0, "retried": 0,
+    out = {"examined": 0, "reassigned": 0, "waiting": 0, "released": 0,
+           "retried": 0,
            "exhausted": 0, "skipped": 0, "manual_reseated": 0, "manual_kept": 0,
            "errors": [], "summary": ""}
     try:
@@ -6814,6 +6990,23 @@ def reassign_unreachable(cfg, db, *, limit: int = RETRY_LIMIT) -> dict:
             out["summary"] = "registry unreadable or empty: no reassignment"
             return out
         by_name = _reviewer_rows(listing)
+        # #10240 : les agents dont la famille **vivante** (harnais de session)
+        # diffère de la famille déclarée. C'est un préfiltre : `_dead_seats`
+        # compare la famille enregistrée du siège à la vivante. Un canon
+        # illisible ne prouve aucune dérive, la passe garde son cours.
+        try:
+            from . import review_lot
+            families = review_lot.compiled_families(db)
+        except Exception:  # noqa: BLE001 - aucune preuve de dérive
+            families = ()
+        drifted: list[str] = []
+        if families:
+            from .review_lot import family_of
+            for name, agent_row in by_name.items():
+                declared = family_of(str(agent_row.get("harness") or ""), families)
+                running = rd.live_family(agent_row, families=families)
+                if declared and running and declared != running:
+                    drifted.append(name)
         closed = _named_read(
             "alert_briefs.claims_closed_hosts",
             lambda: alert_briefs.claims_closed_hosts(db))
@@ -6824,12 +7017,14 @@ def reassign_unreachable(cfg, db, *, limit: int = RETRY_LIMIT) -> dict:
         # lignes examinées ne demandent rien, puis se replie une fois au bout.
         rows = _named_read(
             "work_items.unreachable",
-            lambda: _unreachable_lots(db, after=cursor, hosts=hosts))
+            lambda: _unreachable_lots(db, after=cursor, hosts=hosts,
+                                      drifted=drifted))
         if not rows and cursor:
             cursor = 0
             rows = _named_read(
                 "work_items.unreachable",
-                lambda: _unreachable_lots(db, after=0, hosts=hosts))
+                lambda: _unreachable_lots(db, after=0, hosts=hosts,
+                                          drifted=drifted))
         if not rows:
             if cursor:
                 # The queue is empty: the next pass starts at the oldest lot
@@ -6907,7 +7102,8 @@ def reassign_unreachable(cfg, db, *, limit: int = RETRY_LIMIT) -> dict:
             item = work.get(db, lot) or {}
             column = item.get("reviewers") or ()
             dead, kept = _dead_seats(cfg, db, lot, freeze, mark[2], column,
-                                     by_name, closed, manual=_manual(db, item))
+                                     by_name, closed, manual=_manual(db, item),
+                                     families=families)
             if not dead:
                 out["skipped"] += 1
                 continue
@@ -6984,6 +7180,11 @@ def reassign_unreachable(cfg, db, *, limit: int = RETRY_LIMIT) -> dict:
             out["reassigned"] += 1
             tail = ("replaced by %s" % ", ".join(added) if added
                     else str(result.get("why") or COVERED_WHY))
+        elif outcome == rd.WAITING and (result or {}).get("released"):
+            out["released"] += 1
+            tail = ("seat(s) released from the designation: they cannot render"
+                    " the recorded family; no replacement: %s"
+                    % (result.get("why") or "waiting"))
         elif outcome == rd.WAITING:
             out["waiting"] += 1
             tail = ("no replacement: %s; designation unchanged"
@@ -6996,7 +7197,10 @@ def reassign_unreachable(cfg, db, *, limit: int = RETRY_LIMIT) -> dict:
             continue
         try:
             storage.of(db).work.note(
-                lot, state, _reassign_note(lot, freeze_id, dead, tail, kept_names),
+                lot, state, _reassign_note(lot, freeze_id, dead, tail, kept_names,
+                                           label=("unusable" if
+                                                  (result or {}).get("released")
+                                                  else "unreachable")),
                 SENDER)
         except Exception as exc:  # noqa: BLE001 - the mark is already written
             out["errors"].append("#%d note: %s: %s"
@@ -7006,9 +7210,11 @@ def reassign_unreachable(cfg, db, *, limit: int = RETRY_LIMIT) -> dict:
     # non-actionable seats cannot pin the window forever.
     if last > cursor or cursor == 0:
         _write_cursor(cfg, REASSIGN_CURSOR, last)
-    out["summary"] = ("%d examined: %d reassigned, %d waiting, %d retried,"
-                      " %d exhausted, %d skipped; manual: %d reseated, %d kept"
+    out["summary"] = ("%d examined: %d reassigned, %d waiting, %d released,"
+                      " %d retried, %d exhausted, %d skipped; manual: %d reseated,"
+                      " %d kept"
                       % (out["examined"], out["reassigned"], out["waiting"],
-                         out["retried"], out["exhausted"], out["skipped"],
-                         out["manual_reseated"], out["manual_kept"]))
+                         out["released"], out["retried"], out["exhausted"],
+                         out["skipped"], out["manual_reseated"],
+                         out["manual_kept"]))
     return out
