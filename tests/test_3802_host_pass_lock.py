@@ -680,21 +680,27 @@ class HostPassBlockedTest(PgTestCase):
         self.assertEqual(self._alerts(), [])
 
     def test_a_timed_out_pass_journals_its_phase_and_what_it_did(self):
+        # #10317 : la phase registry lit la base ; sous charge CI elle peut
+        # consommer à elle seule le budget mural du banc avant les containers,
+        # ce qui rendait ce test instable. L'horloge du budget est donc
+        # simulée et seule la phase containers avance le temps : le
+        # dépassement est déterministe, sans dépendre de la vitesse de psql.
+        now = [0.0]
+        real_budget = hk.PassBudget
+
+        def budget_with_fake_clock(seconds, **kwargs):
+            return real_budget(seconds, clock=lambda: now[0], **kwargs)
+
         def slow(runtime, db, host, *, dry_run=False, budget=None):
-            try:
-                subprocess.run([sys.executable, "-c",
-                                "import time; time.sleep(30)"],
-                               timeout=budget.timeout(30))
-            except subprocess.TimeoutExpired:
-                pass
+            now[0] = budget.budget + 1.0
             return {"entries": [], "plan": [], "ameesh": [], "others": [],
                     "others_total": 0}
 
-        with mock.patch.object(hk, "reap_containers", side_effect=slow):
+        with mock.patch.object(hk, "PassBudget",
+                               side_effect=budget_with_fake_clock), \
+                mock.patch.object(hk, "reap_containers", side_effect=slow):
             report = hk.run_pass(self.cfgl, self.db, self.policy, host="pc",
                                  actor="test", artifact_scan=False,
-                                 # #5629 : la phase registry (base) doit
-                                 # tenir dans le budget, même sous psql chargé
                                  budget_s=scaled(1.0))
         self.assertEqual(report["status"], "timed_out")
         rows = self._blocked_rows()
