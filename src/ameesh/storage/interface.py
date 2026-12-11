@@ -2327,7 +2327,7 @@ class Mailbox(Domain):
     @abc.abstractmethod
     def requeue_interrupted(self, recipient: str, owner: str, epoch: int,
                             token: str, turn_id: str | None,
-                            ids: Sequence[int]) -> dict:
+                            ids: Sequence[int], any_kind: bool = False) -> dict:
         """#7673 (contrat 1.4, E2c) : remet en attente les demandes d'un tour
         interrompu par le cœur.
 
@@ -2341,7 +2341,10 @@ class Mailbox(Domain):
         retirées et sans réponse corrélée (`in_reply_to`), redeviennent non
         lues : remise effacée, consigne retirée, `deja_consigne` posé. Les
         autres natures, `pending_prompt` et le marqueur comptable ne sont
-        jamais touchés. Rend `{"guard": "held"|"released"|"refused"|"missing",
+        jamais touchés. #10256 : `any_kind` vrai (tour achevé sans aucun
+        jeton) étend la remise en attente à toutes les natures de `ids` ; à
+        l'appelant de n'y mettre que les messages non passifs. Rend
+        `{"guard": "held"|"released"|"refused"|"missing",
         "requeued": [...], "replied": [...]}`."""
 
     @abc.abstractmethod

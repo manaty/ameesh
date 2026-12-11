@@ -1015,7 +1015,8 @@ def release(db: Db, recipient: str, token: str, ids: Sequence[int]) -> int:
 
 
 def requeue_interrupted(db: Db, recipient: str, owner: str, epoch: int, token: str,
-                        turn_id: str | None, ids: Sequence[int]) -> dict:
+                        turn_id: str | None, ids: Sequence[int],
+                        any_kind: bool = False) -> dict:
     """#7673 (E2c) : remet en attente les demandes d'un tour coupé par le cœur.
 
     Le tour était lancé (remise soldée) puis interrompu — arrêt, drainage,
@@ -1023,11 +1024,13 @@ def requeue_interrupted(db: Db, recipient: str, owner: str, epoch: int, token: s
     exactes (`ids`, sous la consigne `owner`/`epoch`/`token`/`turn_id`), sans
     réponse corrélée, redeviennent non lues, signalées « re-livrées ». Garde
     de bail : rien n'est écrit si un autre détenteur a pris le bail depuis.
+    #10256 : `any_kind` (tour achevé sans aucun jeton) remet en attente toute
+    nature de `ids`, que l'appelant borne aux messages non passifs.
     """
     from .agent_names import resolve as resolve_agent_name
     recipient = resolve_agent_name(recipient, db=db, operation="mail.requeue_interrupted")
     return storage.of(db).mailbox.requeue_interrupted(
-        recipient, owner, int(epoch), token, turn_id, ids)
+        recipient, owner, int(epoch), token, turn_id, ids, any_kind=any_kind)
 
 
 def maybe_redelivered(row: Any) -> bool:
