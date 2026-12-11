@@ -9,7 +9,11 @@
         pose un plafond du mesh (sans `--agent`) ou propre à un agent ;
   ameesh budget unset [--per-hour] [--per-day] [--agent A]
         retire le réglage en base : le plafond revient à la configuration de
-        l'hôte (mesh) ou disparaît (agent).
+        l'hôte (mesh) ou disparaît (agent) ;
+  ameesh budget account BILLING_ACCOUNT [--json]
+        #10249 : l'enveloppe quotidienne d'UN compte de facturation (plafond,
+        fuseau, jour, réglé/réservé/gardé, reste), en lecture seule et sans
+        réservation — `ameesh-account-budget/1`.
 
 **Précédence** (plafonds du mesh) : base > configuration de l'hôte
 (`budget_usd_per_hour`, `budget_usd_per_day`, ou leur variable
@@ -58,7 +62,7 @@ import re
 import sys
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from . import db as db_mod
 from . import fil, identity, registry, storage
@@ -734,6 +738,15 @@ def add_parsers(sub) -> None:
     pr = bsub.add_parser("release", help="#1469: release a kept account reservation "
                          "(uncertain turn checked by a human)")
     pr.add_argument("reservation", type=int)
+    # #10249 (manaty/ameesh#7345) : lecture publique d'UNE enveloppe de compte,
+    # sans réservation, sans agent nommé et sans passer par `ameesh budget`.
+    pa = bsub.add_parser(
+        "account", help="read the daily envelope of ONE billing account "
+        "(read-only; #10249)")
+    pa.add_argument("billing_account", metavar="BILLING_ACCOUNT",
+                    help="billing account id (e.g. openai-manaty)")
+    pa.add_argument("--json", action="store_true",
+                    help="ameesh-account-budget/1 document")
     prec = bsub.add_parser('reconcile', help='resolve a blocked accounting marker (authorized human only)')
     prec.add_argument('agent')
     choice = prec.add_mutually_exclusive_group(required=True)
@@ -775,6 +788,11 @@ def add_parsers(sub) -> None:
 
 def cmd_budget(cfg: Config, args: argparse.Namespace) -> int:
     what = getattr(args, "budget_command", None) or "show"
+    if what == "account":
+        # #10249 : lecture seule d'une enveloppe, sur une session en lecture
+        # seule ; rien n'est réglé, libéré ni réservé, et aucune autorité
+        # humaine n'est demandée pour lire.
+        return _cmd_account_read(cfg, args)
     db = db_mod.connect(cfg)
     try:
         db_mod.require_schema(db)
@@ -931,6 +949,47 @@ def _cmd_account(cfg: Config, db, args: argparse.Namespace, what: str) -> int:
 #: #4166 : un compte fournisseur logique (harnais, nom de compte) est un nom,
 #: pas un identifiant de facturation : même forme que les autres slugs.
 _PROVIDER_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+
+
+def format_account(document: dict) -> str:
+    """One readable line for `ameesh budget account` (the envelope's zone)."""
+    from . import account_budget
+    account = document["billing_account"]
+    if not document["available"]:
+        return ("billing account %s: no daily envelope (%s); amounts unknown, "
+                "never zero" % (account, document["reason"]))
+    return ("billing account %s: %s per calendar day (%s), day %s, reset %s; "
+            "settled %s, reserved %s, kept %s, remaining %s" % (
+                account, _fmt_usd(document["usd"]), document["tz"],
+                document["period"],
+                account_budget.moment(document["reset_ts"], document["tz"]),
+                _fmt_usd(document["settled_usd"]),
+                _fmt_usd(document["reserved_usd"]),
+                _fmt_usd(document["kept_usd"]),
+                _fmt_usd(document["remaining_usd"])))
+
+
+def _cmd_account_read(cfg: Config, args: argparse.Namespace) -> int:
+    """#10249 : l'enveloppe d'UN compte, lecture seule, sans autorité humaine.
+
+    La session est ouverte en lecture seule et le lecteur porte lui-même sa
+    transaction `REPEATABLE READ, READ ONLY` : ni réservation, ni règlement, ni
+    libération, et le document ne nomme jamais un `spend_key`."""
+    from . import account_budget, accounts as accounts_mod
+    account = args.billing_account
+    if not accounts_mod.BILLING_RE.match(account or ""):
+        print("invalid billing account: %r" % account, file=sys.stderr)
+        return 2
+    db = db_mod.open_db(replace(cfg, read_only=True))
+    try:
+        document = account_budget.read(db, account)
+    finally:
+        db.close()
+    if getattr(args, "json", False):
+        print(json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False))
+    else:
+        print(format_account(document))
+    return 0
 
 
 def _cmd_prepaid(cfg: Config, db, args: argparse.Namespace) -> int:
