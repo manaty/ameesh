@@ -1,6 +1,6 @@
 # External module public contract, version 1
 
-Contract revision: **1.25, 9 December 2026**. Scope: an
+Contract revision: **1.26, 11 December 2026**. Scope: an
 installed external module and its client processes. Reference:
 [#5827](https://github.com/manaty/ameesh/issues/5827),
 first document tranche [#5856](https://github.com/manaty/ameesh/issues/5856).
@@ -120,6 +120,13 @@ consumer tests the day rollover, DST days included, without writing
 last second of the period) and adds `tz`, `period`, `day_start_ts`, `reset_ts`
 and `at`; no admission, usage or settlement path changes; it is additive to
 1.24.
+Revision 1.26 adds the public readability predicate `unreadable_reason(body)` on
+`ameesh.public.mail` (#10245, manaty/ameesh#7349): a module classifies a body
+with the core's thread rule, on the same normalized body as `submit` (edge
+whitespace trimmed), and gets the same bounded reason (empty, control/binary,
+JSON-only, base64/hexadecimal), while a body over `MAX_BODY_BYTES` is reported
+unreadable; the check is consultative and `submit` keeps its refusal as the
+authority; it is additive to 1.25.
 
 The [Contoso mapping](../design/contoso-public-contract-mapping.md) records the concrete
 consumer and the missing surfaces. This document defines the supported boundary;
@@ -573,6 +580,7 @@ compatible later minor; rely on the requeue of interrupted requests only from
 | `Submission(recipient, body, kind="notify", payload=None, work_item_id=None, thread=True, idempotency_key=None)` | One typed message. `recipient` is a registered agent; `kind` is `request`, `reply`, `notify` or `event`; `payload` is the module-owned JSON object carried under `payload.module`; `work_item_id` optionally links a lot; `thread=False` keeps the content out of the readable project thread (the mailbox row and this history remain); `idempotency_key` is the client key described below. |
 | `submit(db, actor, submission) -> Receipt` | Deposit one message as `actor`. The sender is always the actor; another sender cannot be named, and a core-owned sender identity is refused. |
 | `submit_many(db, actor, submissions) -> BatchResult` | Deposit up to 50 submissions in input order. Each item commits or is refused on its own; a refusal appears in its `SubmissionResult` and does not hide later outcomes. A larger batch is refused before anything is deposited. |
+| `unreadable_reason(body) -> str \| None` | The thread's body-readability rule as a pure, database-free and side-effect-free check: `None` for readable text, otherwise the core's reason — empty body, control or binary character, JSON-only body, base64/hexadecimal block. A non-string body is unreadable and is never coerced. The body is normalized like a submission (edge whitespace trimmed) before the `MAX_BODY_BYTES` bound and the rule; a body over the bound is reported unreadable without running the text scan. The reason never contains the body. **Consultative only**: `submit` keeps its `InvalidSubmission` refusal as the authority at deposit. |
 | `find(db, actor, recipient, idempotency_key) -> Receipt \| None` | The durable receipt already deposited under this `(actor, recipient, key)`, or `None`. |
 | `history(db, actor, *, peer=None, after_id=None, limit=100, since_ts=None, until_ts=None, kind=None) -> HistoryPage` | Bounded history of the messages where `actor` is sender or recipient, oldest first by durable id, strictly after `after_id`. `peer` restricts the page to the two-party conversation with that agent; `kind` filters the nature; `since_ts`/`until_ts` bound the creation time. `limit` is between 1 and 200. |
 | `Lease(owner, epoch)` | The native lease the caller acts under: the runner id and epoch read from `ameesh turn current --json` (`lease.owner`, `lease.epoch`). It is a claim the core rechecks against the registry; it never grants authority by itself. |
@@ -708,6 +716,11 @@ admission, budget or authorization.
 Published bounds: body at most 64 KiB UTF-8, serialized payload at most
 256 KiB, 50 submissions per batch, 200 history entries per page, 200 pending
 requests per page (default 50). Bodies must be readable text (the thread rule).
+`unreadable_reason(body)` exposes that rule before deposit, on the body as
+`submit` normalizes it (edge whitespace trimmed): `None` for readable text,
+otherwise the core's bounded reason, never echoing the body. It is
+consultative — `submit` remains the authority and still refuses an unreadable
+body with `InvalidSubmission`.
 Signatures, request deadlines, urgent wake-up, acknowledgements and copies are
 not part of this surface; a consumer that needs them uses the governed command
 or HTTP boundary.
