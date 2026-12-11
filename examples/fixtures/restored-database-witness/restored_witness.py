@@ -134,6 +134,9 @@ policy:
   workspaces:
     roots: {%s: %%(workspace)s}
   max_agents: 4
+  # the host load of a shared CI runner is not the witness's subject (#10297)
+  resources:
+    max_load: 10000
 ---
 
 # %s
