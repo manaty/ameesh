@@ -258,11 +258,11 @@ class PausedFamilyFallbackTest(unittest.TestCase):
         return rows + list(extra)
 
     def fallback(self, *, deadline=T + 30 * H, min_hours=12, designation=None,
-                 rows=None, pilot="", now=T):
+                 rows=None, pilot="", now=T, unproductive=()):
         return review_family_paused.fallback(
             designation or self.designation(), rows if rows is not None else self.registry(
                 deadline=deadline), project="ameesh", families=FAMILIES, now=now,
-            min_hours=min_hours, pilot=pilot)
+            min_hours=min_hours, pilot=pilot, unproductive=unproductive)
 
     def test_a_family_paused_beyond_the_threshold_opens_the_fallback(self):
         evidence = self.fallback()
@@ -364,6 +364,38 @@ class PausedFamilyFallbackTest(unittest.TestCase):
                        status_text="provider_credits_exhausted: codex/secondaire")
         rows[3].update(status="idle", status_text="")
         self.assertIsNone(self.fallback(rows=rows))
+
+    def test_unproductive_turns_are_a_credit_pause_for_the_fallback(self):
+        # #10304 : le registre paraît disponible (les deux codex sont idle),
+        # mais leurs derniers tours mesurés n'ont rien produit (#10283). Sans
+        # cette preuve la famille paraît joignable et le repli ne s'ouvre pas.
+        rows = self.registry()
+        for row in rows:
+            if row["harness"] == "codex":
+                row.update(status="idle", status_text="",
+                           session_account="secondaire")
+        self.assertIsNone(self.fallback(rows=rows))
+        evidence = self.fallback(rows=rows, unproductive=("cx1", "cx2"))
+        self.assertEqual((evidence["family"], evidence["basis"]),
+                         ("codex", "no-resume"))
+        self.assertEqual(evidence["accounts"], ["secondaire"])
+        self.assertIsNone(evidence["resume_ts"])
+        # la preuve est bornée et ne vaut que pour le repli : les alertes, qui
+        # ne lisent pas les crédits, ne voient aucune pause budget.
+        self.assertEqual(review_family_paused.blocked(
+            self.designation(), rows, project="ameesh", families=FAMILIES,
+            now=T, unproductive=("cx1", "cx2")), [])
+
+    def test_one_productive_reviewer_keeps_the_family_active(self):
+        # #10304 : un seul relecteur productif de la famille suffit : ce n'est
+        # pas une famille en pause, et le repli ne s'ouvre pas.
+        rows = self.registry()
+        for row in rows:
+            if row["harness"] == "codex":
+                row.update(status="idle", status_text="",
+                           session_account="secondaire")
+        self.assertIsNone(self.fallback(rows=rows, unproductive=("cx1",)))
+        self.assertIsNotNone(self.fallback(rows=rows, unproductive=("cx1", "cx2")))
 
     def test_every_missing_seat_must_be_paused(self):
         self.assertIsNone(self.fallback(designation=self.designation(shortfall=2)))
