@@ -1,6 +1,6 @@
 # External module public contract, version 1
 
-Contract revision: **1.27, 11 December 2026**. Scope: an
+Contract revision: **1.28, 11 December 2026**. Scope: an
 installed external module and its client processes. Reference:
 [#5827](https://github.com/manaty/ameesh/issues/5827),
 first document tranche [#5856](https://github.com/manaty/ameesh/issues/5856).
@@ -136,6 +136,11 @@ timezone of an account without opening a reservation, naming an agent, or
 relying on the whole `ameesh budget` document; an unknown account or an
 account without an envelope is `available: false` with null amounts, never a
 zero; it is additive to 1.26.
+Revision 1.28 adds :mod:`ameesh.public.cost` (#10251, manaty/ameesh#7343): `price()`
+gives what the core accounting bills for a harness event stream supplied by
+the caller, as a closed `PricedTurn` record, without reading an agent's state
+directory nor the database; writing a `turn_costs` row stays the runner's. It
+is additive to 1.27 and changes no accounting path.
 
 The [Contoso mapping](../design/contoso-public-contract-mapping.md) records the concrete
 consumer and the missing surfaces. This document defines the supported boundary;
@@ -1136,6 +1141,33 @@ top-level `signed_decision` from the storage-owner connection, an agent never
 uses `signed_decision`, and exactly one of the two authorizations verifies. An
 approval-based verification has no `roadmap-verify` scope clause. No
 `SECURITY DEFINER` function is involved.
+
+## Pricing a turn from a harness event stream (#10251)
+
+`ameesh.public.cost.price(events, *, harness, model, session=None,
+started=None, ended=None, prices=None, service_tier=None, baseline=None,
+resumed=False, turn=None) -> PricedTurn` prices one turn the way
+`CostBook.turn_usage` does: both call the same core, so the same stream, model,
+session, dates, tier and previous reading give the same amount and tokens. A
+consumer stops importing `ameesh.cost` to price a stream captured outside an
+agent.
+
+| Element | Contract |
+| --- | --- |
+| `events` | The turn's decoded JSON events, oldest first; a list or a stream read once. Anything but an object is refused (`TypeError`). Read: Claude `stream-json` (`result` of the main thread only — a sub-agent's `parent_tool_use_id` result never counts; without a final `result` carrying usage the turn is priced call by call on its `assistant` messages, once per message id, cache writes at ×1.25 or ×2 for declared 1-hour writes), Codex `exec --json` (`turn.completed`, the thread's cumulative usage; without it the session-journal events of the same stream — `task_started`, `token_count` — measure the interrupted turn inside `[started, ended]`; no journal event: zero, as in the core), resident `resident.turn` (authoritative alone for a Codex or ACP turn), DeepSeek `status`/`step_end`. |
+| `harness`, `model` | `harness` is required. `model` is the launch model; `""`/`None` = none announced (Codex reads it from the stream first). A model absent from the schedule is billed at its family's highest known price; a harness whose family has no price at the schedule's maximum, marked `price_fallback`; never zero. No schedule at all: `usd` 0 with `void_reason`. |
+| `session`, `baseline`, `resumed` | `session` defaults to the stream's last main-thread session id. `baseline` is the previous reading of the same session (`session`, `cum_usd`, `cum_usage` = `[input, cached_input, output]`): Claude and ACP subtract `cum_usd`, Codex subtracts `cum_usage`. Without it the session's cumulative counters are this turn's. `resumed=True`: the turn resumes a session whose previous total is unknown; Claude is then priced on the turn's own tokens. |
+| `started`, `ended`, `service_tier` | Epoch seconds. They date off-peak hours, the Codex journal window and date-bound tiers; `ended` defaults to now. `service_tier` is the Codex launch tier when the stream does not name one (an unknown tier takes the highest multiplier, marked). |
+| `prices` | `None` reads the schedule `ameesh prices` publishes; an `ameesh-prices/1` document or a `{model: [input, cached_input, output]}` mapping (USD per million tokens) is laid over the defaults like the price file. An invalid entry is refused (`ValueError`). |
+| `PricedTurn` | Frozen, JSON-ready (`as_dict()`): `usd` (6 decimals), `input_tokens`, `cached_input_tokens`, `output_tokens`, `cache_write_tokens` (`null` outside Claude), `model`, `harness`, `session`, `turn` (the caller's label, echoed), `service_tier`, `void_reason`, `price_fallback`. Codex counts cached input inside `input_tokens`; the other harnesses count it apart. |
+| Purity and refusal | No file of an agent's state, no database, no network, no secret; the default schedule is the only file read, and none with `prices`. A DeepSeek turn priced by the provider ledger (`dsh.provider-ledger`) raises `ameesh.cost.CostError`: its tokens live in the database only. |
+
+Only pricing is public. A `turn_costs` row keeps being written by the runner
+(`CostBook.record`): its account, lot, turn id and idempotency key come from
+the turn marker written before the launch, and its cumulative reading is taken
+from the ledger in the same write. A module writing its own rows would bypass
+the spend and budget guards that read that ledger, so no public write is
+offered.
 
 <!-- contract-revision-sections: the packet composer folds the sections of the
 pending revision fragments here, in manifest order. Do not remove this anchor
