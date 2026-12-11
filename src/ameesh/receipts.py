@@ -1173,6 +1173,16 @@ def _token_key(value) -> str:
     return str(value or "").strip().lstrip("#@").casefold()
 
 
+def is_go_text(text) -> bool:
+    """Le message commence-t-il par le mot « go » (#7631) ?
+
+    Un simple pré-filtre de lecture (#10071) : il ne prouve pas un accord —
+    `check_accord_entry` vérifie l'auteur, la date, la grammaire et le geste.
+    « goût » n'en est pas un (`_GO_RE` exige une frontière de mot).
+    """
+    return isinstance(text, str) and _GO_RE.match(text) is not None
+
+
 def _go_words(text: str) -> list[str]:
     """Les mots du message, casés ; ponctuation simple en séparateurs, point
     final d'un jeton retiré."""
@@ -1341,6 +1351,69 @@ def _gesture_match(gesture: dict, words) -> tuple[bool, list[str]]:
         return named == {signed}, expected
     expected = [str(value) for value in gesture.get("references") or ()]
     return any(_token_key(value) in tokens for value in expected), expected
+
+
+def gesture_of_action(action: dict) -> dict:
+    """Le geste signé d'une action enregistrée (#7631), pour `accord_go`."""
+    lot = action.get("work_item")
+    return {"kind": "action",
+            "action_id": str(action.get("action_id") or "").strip(),
+            "operation": str(action.get("operation") or "").strip(),
+            "target": str(action.get("target") or "").strip(),
+            "lot": str(lot) if lot not in (None, "") else None}
+
+
+def gesture_of_standing(standing: dict) -> dict:
+    """Le geste signé d'un grant permanent (#7631/#7629), pour `accord_go`."""
+    return {"kind": "standing",
+            "connector": str(standing.get("connector") or "").strip(),
+            "operations": [str(value).strip() for value in standing.get("operations") or ()
+                           if str(value or "").strip()]}
+
+
+def accord_go(gesture: dict) -> str:
+    """La ligne « go » minimale qui nomme CE geste (#10071).
+
+    Elle ne porte que des références admises par la grammaire fermée : le seul
+    identifiant d'action, ou le connecteur, ses opérations et le mot mandat
+    (ou l'identifiant de décision et son option). `_gesture_match` revérifie
+    la ligne ; une référence absente ou hors grammaire rend "" — mieux vaut
+    aucune ligne qu'une ligne refusée. Cette fonction ne prouve aucun accord :
+    l'humain doit encore l'écrire dans son journal, et `check_accord_entry`
+    le vérifie.
+    """
+    if not isinstance(gesture, dict):
+        return ""
+    kind = gesture.get("kind")
+    if kind == "action":
+        action_id = str(gesture.get("action_id") or "").strip()
+        if not action_id:
+            return ""
+        references = [action_id]
+    elif kind == "standing":
+        connector = str(gesture.get("connector") or "").strip()
+        operations = [str(value).strip() for value in gesture.get("operations") or ()
+                      if str(value or "").strip()]
+        if not connector or not operations:
+            return ""
+        references = [connector] + operations + ["mandat"]
+    elif kind == "decision":
+        decision_id = str(gesture.get("decision_id") or "").strip()
+        option = str(gesture.get("option") or "").strip()
+        if not decision_id or not option:
+            return ""
+        references = [decision_id, option]
+    else:
+        references = [str(value).strip() for value in gesture.get("references") or ()
+                      if str(value or "").strip()]
+        if not references:
+            return ""
+    line = " ".join(["go"] + references)
+    words = _go_words(line)
+    if set(words) - ({"go"} | _gesture_allowed(gesture)):
+        return ""
+    named, _expected = _gesture_match(gesture, words)
+    return line if named else ""
 
 
 def check_accord_entry(db: Db, accord: dict, approver: str, iat: int,

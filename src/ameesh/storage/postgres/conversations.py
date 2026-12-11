@@ -69,6 +69,21 @@ class Conversations(Contract):
                             AND """ + _TRUSTED + """ AND seq > coalesce((SELECT max(seq) FROM page), %s)) AS more
             """, (agent, after, limit, agent, agent, agent, after))[0]
 
+    def read_before(self, agent, *, before=None, limit=100):
+        return self.db.query("""
+            WITH page AS (SELECT """ + _FIELDS + """ FROM conversation_log
+                          WHERE agent = %s AND (%s::bigint IS NULL OR seq < %s::bigint)
+                            AND """ + _TRUSTED + """ ORDER BY seq DESC LIMIT %s)
+            SELECT coalesce((SELECT seq FROM conversation_heads WHERE agent = %s), 0)
+                       AS last_seq,
+                   (SELECT min(seq) FROM conversation_log WHERE agent = %s AND """ + _TRUSTED + """ ) AS oldest_seq,
+                   coalesce((SELECT jsonb_agg(to_jsonb(page) ORDER BY seq) FROM page),
+                            '[]'::jsonb) AS entries,
+                   EXISTS (SELECT 1 FROM page) AND EXISTS (
+                       SELECT 1 FROM conversation_log WHERE agent = %s
+                        AND """ + _TRUSTED + """ AND seq < (SELECT min(seq) FROM page)) AS more
+            """, (agent, before, before, limit, agent, agent, agent))[0]
+
     def recent(self, agents, *, limit=20):
         if not agents:
             return []

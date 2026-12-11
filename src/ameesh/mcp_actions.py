@@ -124,6 +124,8 @@ class Gate:
             return {"status": "needs_ok", "action_id": action_id, "state": "proposed",
                     "class": action["class"], "target": target,
                     "summary": actions.summary(action),
+                    # #10071 : la ligne exacte à taper, références admises
+                    "accord_go": receipts.accord_go(receipts.gesture_of_action(action)),
                     "next": "a human approves it: ameesh action request %s "
                             "--approver human:<id>" % action_id}
         try:
