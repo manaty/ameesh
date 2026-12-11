@@ -841,12 +841,16 @@ def _record_paused_family_fallback(db, item, frozen, evidence) -> None:
     La relecture après fusion lit cette marque pour désigner la famille en
     pause sur la fusion ; sans elle, le repli ne se prouve pas. Une écriture
     impossible est rendue par l'exception : la porte refuse alors de
-    s'ouvrir sur un repli non tracé.
+    s'ouvrir sur un repli non tracé. #10147 : le texte n'est qu'un index ;
+    la ligne porte en outre la preuve structurée (`evidence`) que la relecture
+    après fusion revérifie, faute de quoi la marque resterait forgeable par
+    `work note --actor`.
     """
     from . import review_family_paused
     work.note(db, int(item["id"]),
               review_family_paused.fallback_note(evidence, frozen),
-              actor=work.SYSTEM_SENDER, once=True)
+              actor=work.SYSTEM_SENDER, once=True,
+              evidence=review_family_paused.fallback_evidence(evidence, frozen))
 
 
 def review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,

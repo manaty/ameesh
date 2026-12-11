@@ -16,6 +16,8 @@ from . import accounts, budget, provider_credits, review_designation as rd, \
 
 #: #6990 : la marque de journal qui prouve le repli, et que la relecture après
 #: fusion relit. Le préfixe nomme la décision owner (#213032, option a).
+#: #10147 : la note n'est qu'un index ; la preuve structurée (`evidence`,
+#: `fallback_evidence`) est ce qui authentifie la marque (voir `authentic`).
 FALLBACK_PREFIX = "paused-family-review-fallback:#213032:"
 FALLBACK_SCHEMA = "ameesh-paused-family-fallback/1"
 
@@ -387,24 +389,98 @@ def fallback(designation, listing, *, project, families, now, min_hours,
             "basis": basis}
 
 
+def fallback_evidence(evidence, frozen: str) -> dict:
+    """La preuve structurée du repli, écrite dans `work_item_events.evidence`.
+
+    #10147 : la note du journal n'est qu'un index. Cette preuve est la même
+    charge utile (`FALLBACK_SCHEMA`) que le texte, dans la colonne que les
+    écritures à texte libre du journal ne remplissent jamais (`work note`,
+    `move --note`, `add`…) : recopier le texte ne suffit donc pas à faire
+    croire à un repli de la porte.
+    """
+    return {"schema": FALLBACK_SCHEMA,
+            "freeze": str(frozen or "").strip().lower(),
+            "family": str(evidence.get("family") or ""),
+            "required": 2, "admitted": 1,
+            # #10232 (N1 impl-01) : sans échéance lisible, `null`, jamais 0.
+            "resume_ts": (float(evidence["resume_ts"])
+                          if evidence.get("resume_ts") else None),
+            "accounts": sorted(str(account) for account in
+                               evidence.get("accounts") or () if str(account))}
+
+
 def fallback_note(evidence, frozen: str) -> str:
     """La marque de journal du repli, lisible et sans secret (#6990).
 
     Le texte est stable pour la même preuve : la porte l'écrit avec
     `once=True`, une seconde admission ne duplique donc pas la ligne. Le gel
     exact y figure, pour que la relecture après fusion ne rattache le repli
-    qu'à la tête qu'il a réellement couverte.
+    qu'à la tête qu'il a réellement couverte. #10147 : ce texte n'est qu'un
+    index ; il ne vaut que par `fallback_evidence` (voir `authentic`).
     """
-    payload = {"schema": FALLBACK_SCHEMA,
-               "freeze": str(frozen or "").strip().lower(),
-               "family": str(evidence.get("family") or ""),
-               "required": 2, "admitted": 1,
-               # #10232 (N1 impl-01) : sans échéance lisible, `null`, jamais 0.
-               "resume_ts": (float(evidence["resume_ts"])
-                             if evidence.get("resume_ts") else None),
-               "accounts": sorted(str(account) for account in
-                                  evidence.get("accounts") or () if str(account))}
-    return FALLBACK_PREFIX + json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    return (FALLBACK_PREFIX
+            + json.dumps(fallback_evidence(evidence, frozen),
+                         ensure_ascii=False, sort_keys=True))
+
+
+def is_fallback_note(text) -> bool:
+    """Vrai pour une ligne qui se présente comme une marque de repli."""
+    return str(text or "").lstrip().startswith(FALLBACK_PREFIX)
+
+
+#: les champs de la preuve qui font foi ; tout le reste de la charge utile est
+#: décoratif et ne doit pas permettre d'altérer la famille ou le gel lus.
+_PROOF_FIELDS = ("schema", "freeze", "family", "required", "admitted",
+                 "resume_ts", "accounts")
+
+
+def _proof(payload) -> dict | None:
+    if not isinstance(payload, dict) or payload.get("schema") != FALLBACK_SCHEMA:
+        return None
+    return {key: payload.get(key) for key in _PROOF_FIELDS}
+
+
+def _evidence_of(row) -> dict | None:
+    evidence = (row or {}).get("evidence") if isinstance(row, dict) else None
+    if isinstance(evidence, str):
+        try:
+            evidence = json.loads(evidence)
+        except ValueError:
+            return None
+    return _proof(evidence)
+
+
+def authentic(rows, *, actor: str) -> list:
+    """#10147 : les marques de repli **authentifiées** du journal, dans l'ordre.
+
+    Une marque n'est qu'un index : la note libre (`work note --actor`) est
+    ignorée. Seule compte une ligne dont la colonne `evidence` porte la preuve
+    structurée écrite par la porte (`fallback_evidence`) et dont l'acteur est
+    le système. Le texte et la preuve doivent concorder champ pour champ :
+    une preuve recopiée sur une autre famille ou un autre gel ne vaut rien, et
+    la charge utile rendue vient de la preuve, jamais du texte.
+
+    Les marques héritées (texte seul, écrites avant #10147) ne sont **pas**
+    promues : un gel réel et une désignation « famille sans relecteur » sont
+    publics, donc une note forgée par `work note --actor ameesh` les
+    satisferait sans admission de la porte (B cx2, 10/12). Elles restent des
+    index inertes ; la relecture due est ouverte par les lots déjà créés.
+    """
+    out = []
+    for row in rows or ():
+        if not isinstance(row, dict) or str(row.get("actor") or "") != actor:
+            continue
+        note = str(row.get("note") or "")
+        if not is_fallback_note(note):
+            continue
+        text_payload = recorded([note])
+        if not text_payload:
+            continue
+        proven = _evidence_of(row)
+        if proven is None or proven != _proof(text_payload[0]):
+            continue
+        out.append(proven)
+    return out
 
 
 def recorded(notes):

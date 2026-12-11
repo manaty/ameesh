@@ -658,10 +658,14 @@ class AfterMergeTest(unittest.TestCase):
         self.ops.milestones_rows[self.LOT] = [
             {"id": 1, "kind": "frozen", "sha": HEAD, "actor": "a1",
              "at_ts": T - 4 * H}]
-        self.ops.noted = [{"work_item_id": self.LOT, "note":
-                           review_family_paused.fallback_note(
-                               {"family": "codex", "resume_ts": T + 30 * H,
-                                "accounts": ["primary"]}, HEAD)}]
+        # #10147 : la marque de la porte n'est qu'un index ; la preuve
+        # structurée (`evidence`) est ce que la relecture après fusion relit.
+        fallback = {"family": "codex", "resume_ts": T + 30 * H,
+                    "accounts": ["primary"]}
+        self.ops.noted = [{"work_item_id": self.LOT, "actor": work.SYSTEM_SENDER,
+                           "note": review_family_paused.fallback_note(fallback, HEAD),
+                           "evidence": review_family_paused.fallback_evidence(
+                               fallback, HEAD)}]
         self.ops.events_noted = lambda prefix, since, ids=None: [
             row for row in self.ops.noted
             if prefix in row["note"] and (not ids or row["work_item_id"] in ids)]
@@ -744,6 +748,34 @@ class AfterMergeTest(unittest.TestCase):
         out = self.open()
         self.assertFalse(out["created"])
         self.assertIn("pas de lot de relecture", out["why"])
+
+    def forged(self, family):
+        """#10147 : une marque libre d'agent, sans preuve structurée."""
+        self.ops.noted = [{"work_item_id": self.LOT, "actor": "author",
+                           "note": review_family_paused.fallback_note(
+                               {"family": family, "resume_ts": T + 30 * H,
+                                "accounts": ["primary"]}, HEAD)}]
+
+    def test_a_forged_mark_opens_no_review(self):
+        self.forged("codex")
+        out = self.open()
+        self.assertFalse(out["created"], out)
+        self.assertFalse(out["already_reviewed"], out)
+        self.assertIn("pas de lot de relecture", out["why"])
+
+    def test_a_forged_mark_naming_the_pre_merge_family_suppresses_nothing(self):
+        # L'attaque du constat : la marque forgée nomme la famille de l'avis
+        # d'avant fusion ; sans preuve, elle ne doit ni ouvrir ni dispenser.
+        self.verdict("r1", T - H)       # deepseek, l'avis qui a admis le lot
+        self.forged("deepseek")
+        out = self.open()
+        self.assertFalse(out["created"], out)
+        self.assertFalse(out["already_reviewed"], out)
+        self.assertIn("pas de lot de relecture", out["why"])
+
+    def test_a_proof_on_another_family_does_not_cover_the_text(self):
+        self.ops.noted[0]["evidence"]["family"] = "claude"
+        self.assertEqual(review_lot._fallback_claims(self.ops, self.LOT), [])
 
 
 class RequiredFamilyTest(unittest.TestCase):

@@ -75,12 +75,16 @@ class PacketCompositionProofTest(_Witness):
         self.merged = _git(self.repo, "rev-parse", "HEAD")
 
     def fallback_note(self):
+        # #10147 : la porte écrit la marque avec sa preuve structurée ; le
+        # texte seul ne vaut plus (`review_family_paused.authentic`).
+        fallback = {"family": "codex", "resume_ts": T + 30 * H,
+                    "accounts": ["primary"]}
         work.note(
             self.db, self.lot,
-            review_family_paused.fallback_note(
-                {"family": "codex", "resume_ts": T + 30 * H,
-                 "accounts": ["primary"]}, self.freeze),
-            actor="ameesh")
+            review_family_paused.fallback_note(fallback, self.freeze),
+            actor=work.SYSTEM_SENDER,
+            evidence=review_family_paused.fallback_evidence(
+                fallback, self.freeze))
 
     def declare_merge(self, sha):
         """Enregistre `sha` comme fusion du lot, sans ouvrir de mission ici.
@@ -185,12 +189,14 @@ class PacketCompositionProofTest(_Witness):
 
     def test_a_fallback_mark_on_another_freeze_does_not_retry(self):
         """Une marque d'un autre gel ne réclame pas la tête examinée (#2585)."""
+        other = "b" * 40
+        fallback = {"family": "codex", "resume_ts": T + 30 * H,
+                    "accounts": ["primary"]}
         work.note(
             self.db, self.lot,
-            review_family_paused.fallback_note(
-                {"family": "codex", "resume_ts": T + 30 * H,
-                 "accounts": ["primary"]}, "b" * 40),
-            actor="ameesh")
+            review_family_paused.fallback_note(fallback, other),
+            actor=work.SYSTEM_SENDER,
+            evidence=review_family_paused.fallback_evidence(fallback, other))
         self.declare_merge(self.unit)
         out = self.catch_up(repo=self.repo)
         self.assertEqual(

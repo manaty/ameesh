@@ -6091,17 +6091,38 @@ def _cancel_lifted_hold_wake(db, item_id, row, actor, cfg):
 
 
 def note(db: Db, item_id: int, text: str, *, actor: str = "", once: bool = False,
-         wake_ts: float | None = None) -> bool:
+         wake_ts: float | None = None, evidence: dict | None = None) -> bool:
     item = get(db, item_id)
     if item is None:
         raise WorkError("lot %s not found" % item_id)
     if not (text or "").strip():
         raise WorkError("empty note")
+    if evidence is not None:
+        # #10147 : une note avec preuve est une écriture de mécanique. La
+        # colonne `evidence` n'est jamais remplie par une note libre ; seul le
+        # système l'écrit, et jamais avec un réveil (la marque de repli n'en a
+        # pas).
+        if actor != SYSTEM_SENDER:
+            raise WorkError("note refused: `evidence` is reserved to the system "
+                            "sender, not %r" % (actor,))
+        if not isinstance(evidence, dict) or not evidence:
+            raise WorkError("note refused: empty structured evidence")
+        if wake_ts is not None or _note_wake_at(text) is not None:
+            raise WorkError("note refused: structured evidence goes with a "
+                            "regular note, not a scheduled wake")
     text = text.strip()
     if text == "-":
         # #3683 : « - » est le marqueur de l'entrée standard, jamais une note.
         raise WorkError("note refused: `-` alone is not a note; write the text, "
                         "or pass `-` to ameesh work note to read it on standard input")
+    from . import review_family_paused
+    if review_family_paused.is_fallback_note(text) and evidence is None:
+        # #10147 : la marque de repli est lue par la relecture après fusion ;
+        # seule la porte l'écrit, avec sa preuve structurée. Une note libre du
+        # même préfixe ne compte jamais (`review_lot._fallback_claims`).
+        raise WorkError("note refused: `%s` is reserved to the paused-family "
+                        "review fallback; the merge gate writes it with its "
+                        "evidence" % review_family_paused.FALLBACK_PREFIX)
     from . import review_floor
     if review_floor.is_floor_note(text):
         # #3183 : la ligne du plancher d'avis est lue par la porte ; seule la
@@ -6164,19 +6185,28 @@ def note(db: Db, item_id: int, text: str, *, actor: str = "", once: bool = False
             storage.of(db).work.note_with_wake(item_id, item["state"], text, actor,
                                                float(wake_ts))
     else:
+        # #10147 : une note avec preuve passe par l'écrivain système dédié ;
+        # une note ordinaire garde le chemin historique, sans preuve.
         options = {"once": True} if once else {}
+
+        def write(port, state):
+            if evidence is None:
+                port.note(item_id, state, text, actor, **options)
+            else:
+                port.note_evidence(item_id, state, text, actor, evidence, **options)
+
         if guarded and locked:
             with db.transaction() as tx:
                 row = storage.of(tx).work.lock(item_id)
                 if row is None:
                     raise WorkError("lot %s not found" % item_id)
                 actor = check_wait_note(cfg, tx, actor, note_text, item_id=item_id)
-                storage.of(tx).work.note(item_id, row["state"], text, actor, **options)
+                write(storage.of(tx).work, row["state"])
                 if planned_waits.is_lift_note(note_text):
                     _cancel_lifted_hold_wake(tx, item_id, row, actor, cfg)
         else:
             actor = check_wait_note(cfg, db, actor, note_text, item_id=item_id)
-            storage.of(db).work.note(item_id, item["state"], text, actor, **options)
+            write(storage.of(db).work, item["state"])
     from . import work_follow_ups
     if work_follow_ups.reopens(item, actor, wake=wake_ts is not None):
         # #8197 : une note rouvre le suivi en attente ; une note qui arme un
