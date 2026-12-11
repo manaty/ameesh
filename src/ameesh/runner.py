@@ -1125,6 +1125,8 @@ class AgentWorker(threading.Thread):
         self.session_turns = 0
         self.session_tokens = 0.0
         self.last_turn_seconds = 0.0
+        #: #10256 : (turn_id, jetons entrée, jetons sortie) du dernier tour compté
+        self._turn_tokens = None
         self.last_output = ""
         #: L218 : réponse finale du dernier tour (`final` du flux, None si le
         #: flux n'en donne pas), et, pour un tour de résumé, tout son affichage
@@ -6628,6 +6630,11 @@ class AgentWorker(threading.Thread):
                                 # provenance — la réparation écrit le même
                                 # profil, ou NULL si le marqueur n'en porte pas
                                 effort=travail.get("effort"))
+            # #10256 : jetons du tour au grand livre, rattachés à SON
+            # identifiant, pour que la clôture du courrier juge l'effet du tour.
+            self._turn_tokens = (travail.get("turn_id"),
+                                 int(usage.input_tokens or 0),
+                                 int(usage.output_tokens or 0))
             # Mesure du plafond de contexte (L60), lue sur la ligne écrite.
             self.last_turn_reread = usage.reread_tokens
             self.last_turn_reread_session = usage.session
@@ -9913,9 +9920,32 @@ class AgentWorker(threading.Thread):
                 close_mail(result)
             self._solde_steers(result, generation)
 
+    def _zero_token_turn(self, spec: dict) -> bool:
+        """#10256 : le tour a-t-il été compté au grand livre sans aucun jeton ?
+
+        Un tour sans jeton d'entrée ni de sortie n'a rien lu : un harnais qui
+        sort 0 sur un compte sans crédit (Codex) le « termine » sans que le
+        modèle ait vu sa consigne. Seule une mesure écrite pour CE tour
+        (`turn_id`) fait foi : sans mesure (comptabilité en échec, exécuteur
+        médié), le tour garde son issue, comme avant.
+        """
+        mesure = getattr(self, "_turn_tokens", None)
+        turn_id = spec.get("turn_id")
+        if not mesure or not turn_id or mesure[0] != turn_id:
+            return False
+        return not mesure[1] and not mesure[2]
+
     def _close_turn_mail(self, spec: dict, jeton: str, ids: list[int],
                          result: bool) -> None:
         """Solde ou libère la réservation de courrier d'un tour."""
+        vide = bool(result and self._courrier_lance and self._zero_token_turn(spec))
+        if vide:
+            # #10256 : achevé sans aucun jeton — rien n'a été lu ; la remise
+            # n'est pas tenue pour servie (humain : non soldé ; demandes :
+            # remises en attente, « re-livrées »).
+            log("[%s] turn %s ended with no input or output token: its mail is "
+                "not counted as read" % (self.name, (spec.get("turn_id") or "")[:8]))
+            result = False
         if spec.get("human") and self._courrier_lance and result:
             # L77/B9 : le message humain n'est soldé que sur une fin
             # EFFECTIVE du tour. Une mort du harnais après `send` laisse la
@@ -9924,8 +9954,11 @@ class AgentWorker(threading.Thread):
         elif not self._courrier_lance or not result:
             if self._courrier_lance and not spec.get("human"):
                 # #7673 (E2c) : lancé puis coupé par le cœur — ses demandes,
-                # déjà soldées au lancement, repartent en attente.
-                self._requeue_interrupted(spec, jeton, ids)
+                # déjà soldées au lancement, repartent en attente. #10256 :
+                # de même pour un tour achevé sans aucun jeton.
+                self._requeue_interrupted(
+                    spec, jeton, ids,
+                    cause="turn without any token" if vide else None)
             # Pas lancé, ou lancé puis mort/échec avant la fin : rien n'est
             # tenu pour servi ; la réservation est libérée et sera reprise.
             try:
@@ -10075,15 +10108,17 @@ class AgentWorker(threading.Thread):
             return "lease lost"
         return None
 
-    def _requeue_interrupted(self, spec: dict, jeton: str, ids: list[int]) -> None:
+    def _requeue_interrupted(self, spec: dict, jeton: str, ids: list[int],
+                             cause: str | None = None) -> None:
         """#7673 (E2c) : remet en attente les demandes d'un tour coupé par le
         cœur, sous la garde du bail capturé (voir `mail.requeue_interrupted`).
+        #10256 : `cause` donnée (tour sans aucun jeton) remplace celle du cœur.
 
         Les demandes déjà répondues restent répondues ; les autres natures et
         la consigne en attente (`pending_prompt`) ne sont pas touchées. Un
         exécuteur médié n'a pas cette écriture : son comportement est inchangé.
         """
-        cause = self._core_interruption()
+        cause = cause or self._core_interruption()
         if cause is None or not ids:
             return
         if getattr(self.runner, "mediated", False):
