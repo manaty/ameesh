@@ -353,6 +353,8 @@ class Index:
         #: un doute refuse la cible publique (`refusal`)
         self.incomplete: list[str] = []
         self._titles = None
+        #: #10259 : les titres privés normalisés, une fois par liste lue
+        self._title_keys = None
         self._cache = None
         self._lookups = 0
         self._out_of_budget = False
@@ -540,6 +542,21 @@ class Index:
         self._titles = rows
         return rows
 
+    def _private_keys(self):
+        """#10259 : `(repo, numéro, titre normalisé)` des titres privés.
+
+        La projection d'un dépôt public passe ~19 000 textes à `findings` ;
+        renormaliser chaque titre privé à chaque texte coûtait 6,9 M appels et
+        ~90 s de CPU par passe (mesure du 11/12). La liste suit celle de
+        `private_titles` : si elle est relue, les clés le sont aussi."""
+        titles = self.private_titles()
+        cached = self._title_keys
+        if cached is None or cached[0] is not titles:
+            cached = self._title_keys = (titles, [
+                (repo, number, _norm_text(title))
+                for repo, number, title in titles])
+        return cached[1]
+
     # -- ce qu'un texte cite ----------------------------------------------------
     def findings(self, text, *, target=None):
         """Les références privées d'un texte (`owner/repo`, `owner/repo#N`,
@@ -562,8 +579,7 @@ class Index:
                 if ref not in found:
                     found.append(ref)
         norm = " %s " % _norm_text(text)
-        for repo, number, title in self.private_titles():
-            key = _norm_text(title)
+        for repo, number, key in self._private_keys():
             # tout titre privé, même d'un seul mot (« env_mycontoso ») : le texte
             # qui le cite est refusé, la référence dit quoi reformuler
             if repo == target or not key:
