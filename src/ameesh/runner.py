@@ -1128,10 +1128,6 @@ class AgentWorker(threading.Thread):
         #: #10256 : (turn_id, jetons entrée, jetons sortie, jetons ou réponse
         #: finale non vide au flux) du dernier tour compté
         self._turn_tokens = None
-        #: #10256 : le dernier tour a échoué sur un refus du compte fournisseur
-        #: (authentification, crédit, débit) : l'agent est bloqué ou cadencé,
-        #: son courrier peut repartir en attente sans boucler
-        self._refus_fournisseur = False
         self.last_output = ""
         #: L218 : réponse finale du dernier tour (`final` du flux, None si le
         #: flux n'en donne pas), et, pour un tour de résumé, tout son affichage
@@ -9973,7 +9969,6 @@ class AgentWorker(threading.Thread):
         spec = self._with_turn_id(spec)
         generation = self._begin_turn_generation()
         result = False
-        self._refus_fournisseur = False
         try:
             result = self._run_turn(spec)
         finally:
@@ -10013,17 +10008,14 @@ class AgentWorker(threading.Thread):
                          result: bool) -> bool:
         """Solde ou libère la réservation de courrier d'un tour ; rend l'issue
         effective du tour (#10256)."""
-        # #10256 : lancé puis achevé — ou refusé par le compte fournisseur
-        # (`turn.failed` 401 de l'incident du 10/12, crédit, débit : l'agent
-        # est bloqué ou cadencé, pas de boucle) — sans aucun jeton (ou sans
-        # mesure) : rien n'a été lu ; la remise n'est pas tenue pour servie
-        # (humain : non soldé ; messages non passifs : remis en attente,
-        # « re-livrés »). Un autre échec du harnais garde son issue (#7673 :
-        # rejoué, il bouclerait), une coupure du cœur aussi.
-        vide = (self._zero_token_turn(spec)
-                if self._courrier_lance
-                and (result or getattr(self, "_refus_fournisseur", False))
-                and self._core_interruption() is None else "")
+        # #10256 : tout tour lancé — achevé, en échec (`turn.failed` 401 de
+        # l'incident du 10/12, ou autre), coupé par le cœur — sans aucun jeton
+        # (ou sans mesure) ni réponse du modèle : rien n'a été lu ; la remise
+        # n'est pas tenue pour servie (humain : non soldé ; messages non
+        # passifs : remis en attente, « re-livrés »). Pas de boucle serrée :
+        # un échec est cadencé par le worker (L48 : retombée croissante, arrêt
+        # de la série d'échecs rapides ; refus du compte : agent bloqué).
+        vide = self._zero_token_turn(spec) if self._courrier_lance else ""
         if vide:
             log("[%s] turn %s ended as a %s: its mail is not counted as read"
                 % (self.name, (spec.get("turn_id") or "")[:8], vide))
@@ -10043,8 +10035,8 @@ class AgentWorker(threading.Thread):
             if self._courrier_lance and not spec.get("human"):
                 # #7673 (E2c) : lancé puis coupé par le cœur — ses demandes,
                 # déjà soldées au lancement, repartent en attente. #10256 :
-                # de même pour un tour achevé, ou refusé par le compte, sans
-                # aucun jeton.
+                # tout tour sans aucun jeton ni réponse du modèle remet en
+                # attente toute nature non passive.
                 self._requeue_interrupted(
                     spec, jeton, ids, cause=vide or None)
             # Pas lancé, ou lancé puis mort/échec avant la fin : rien n'est
@@ -12971,7 +12963,6 @@ class AgentWorker(threading.Thread):
                     turn_id=self._turn_id)
                 self.last_activity = time.monotonic()
                 self._turn_end_mono = self.last_activity  # #3451
-                self._refus_fournisseur = True  # #10256
                 self._auth_note(nom_harnais, account, motif, texte, turn=True)
                 return False
             # #4164 : le compte fournisseur n'a plus de crédit — pas une panne
@@ -12983,7 +12974,6 @@ class AgentWorker(threading.Thread):
                 harness, error, stderr_credits)
             if raison_credits:
                 self.fast_failure = False
-                self._refus_fournisseur = True  # #10256
                 account = auth_failure.account_name(compte)
                 sonde = self._credits_probe
                 self._credits_probe = None
@@ -13030,7 +13020,6 @@ class AgentWorker(threading.Thread):
             genre = rate_limit_mod.classify(
                 error, self.last_final, stderr_debit)
             if genre:
-                self._refus_fournisseur = True  # #10256
                 if genre == rate_limit_mod.RATE_LIMITED:
                     self.fast_failure = False
                 if genre == self.rate_limit:

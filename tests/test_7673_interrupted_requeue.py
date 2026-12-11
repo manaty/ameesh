@@ -370,8 +370,10 @@ class RunnerInterruptionTest(PgTestCase):
     def test_shutdown_before_popen_publication_requeues_the_request(self):
         """L'arrêt arrive pendant le lancement, avant la publication du
         `Popen` : le harnais est tué au recontrôle, la remise a pu être
-        soldée ; la demande repart en attente, la notification non, et la
-        consigne en attente posée pendant le tour reste intacte."""
+        soldée ; la demande repart en attente, et la consigne en attente posée
+        pendant le tour reste intacte. #10256 : le tour, tué avant tout appel
+        au modèle (0/0, sans réponse), n'a rien lu — la notification non
+        passive repart aussi en attente."""
         runner, worker = self._worker("arret")
         rid = mail.send(self.db, "orch", "arret", "à rejouer", kind="request")
         nid = mail.send(self.db, "orch", "arret", "simple avis")
@@ -389,7 +391,8 @@ class RunnerInterruptionTest(PgTestCase):
         self.assertIsNone(row["delivered_ts"])
         self.assertIsNone(row["consigne_runner"])
         self.assertTrue(mail.maybe_redelivered(row))
-        self.assertEqual([int(r["id"]) for r in mail.unread(self.db, "arret")], [rid])
+        self.assertEqual(sorted(int(r["id"]) for r in mail.unread(self.db, "arret")),
+                         sorted([rid, nid]))
         self.assertEqual(registry.get(self.db, "arret")["pending_prompt"],
                          "consigne sans rapport")
 

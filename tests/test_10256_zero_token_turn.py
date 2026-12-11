@@ -193,16 +193,38 @@ class ZeroTokenTurnTest(PgTestCase):
             self.assertEqual(row["status"], "pending", nom)
             self.assertTrue(mail.maybe_redelivered(row), nom)
 
-    def test_other_failure_without_token_keeps_its_outcome(self):
-        # un échec du harnais qui n'est pas un refus du compte n'est pas
-        # rejoué (#7673 : il bouclerait), même sans jeton
+    def test_other_failure_without_token_requeues_its_mail(self):
+        # B dev3 #53394 : un échec générique du harnais, 0/0 sans réponse du
+        # modèle, re-livre aussi ses messages non passifs (alerte comprise) ;
+        # le worker le cadence comme tout échec (L48), sans boucle serrée
         worker = self._worker("panne")
+        aid = mail.send(self.db, "slo", "panne", "SLO alert: lot #4 late")
         rid = mail.send(self.db, "orch", "panne", "Review request: lot #4",
                         kind="request")
         spec = worker.pick()
         with self._env(AMEESH_TEST_TURN_FAILED="stream closed before any answer"):
             self.assertFalse(worker.run_turn(spec))
-        self.assertIsNotNone(mail.get(self.db, rid)["delivered_ts"])
+        for mid in (aid, rid):
+            row = mail.get(self.db, mid)
+            self.assertIsNone(row["delivered_ts"], mid)
+            self.assertTrue(mail.maybe_redelivered(row), mid)
+
+    def test_core_interruption_without_token_requeues_any_kind(self):
+        # B dev3 #53394 : coupé par le cœur à 0/0, une alerte non passive
+        # repart en attente comme la demande (#7673 ne remettait que celle-ci)
+        worker = self._worker("coupe")
+        aid = mail.send(self.db, "slo", "coupe", "SLO alert: lot #8 late")
+        rid = mail.send(self.db, "orch", "coupe", "Review request: lot #8",
+                        kind="request")
+        spec = worker.pick()
+        with self._env(AMEESH_TEST_CODEX_SILENT="1"), \
+                mock.patch.object(worker, "_core_interruption",
+                                  return_value="runner shutdown"):
+            self.assertFalse(worker.run_turn(spec))
+        for mid in (aid, rid):
+            row = mail.get(self.db, mid)
+            self.assertIsNone(row["delivered_ts"], mid)
+            self.assertTrue(mail.maybe_redelivered(row), mid)
 
     def test_absent_measure_requeues_its_request(self):
         worker = self._worker("muet")
