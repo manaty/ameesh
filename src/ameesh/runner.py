@@ -6875,11 +6875,13 @@ class AgentWorker(threading.Thread):
         `_annonce_des_evenements`. Un événement d'usage à 0/0 seul, ou une
         réponse vide, ne prouve rien (B cx2 #251977) ; une réponse portée par
         un événement d'erreur non plus : c'est le canal d'erreur du CLI (un
-        `result` Claude `is_error`, #1397), pas le modèle (B dev3 #53375).
+        `result` Claude `is_error`, #1397), pas le modèle (B dev3 #53375) ;
+        ni un texte d'erreur du fournisseur ou du compte (authentification,
+        crédit, quota, débit), même rendu comme réponse (auditeur, 11/12).
         Flux illisible : False (aucune preuve que le modèle a lu sa consigne)."""
+        harnais = self._ledger_harness() or "other"
         try:
-            adapter = adapters.adapter_for(self._ledger_harness() or "other",
-                                           resolve=False)
+            adapter = adapters.adapter_for(harnais, resolve=False)
             with open(self._path("events.jsonl"), encoding="utf-8") as flux:
                 for numero, ligne in enumerate(flux):
                     if numero < debut:
@@ -6891,11 +6893,21 @@ class AgentWorker(threading.Thread):
                     if lu.get("error"):
                         continue
                     final = lu.get("final")
-                    if isinstance(final, str) and final.strip():
+                    if isinstance(final, str) and final.strip() \
+                            and not self._texte_de_refus(harnais, final):
                         return True
         except (OSError, ValueError, adapters.HarnessMissing):
             return False
         return False
+
+    @staticmethod
+    def _texte_de_refus(harnais: str, texte: str) -> bool:
+        """#10256 : `texte` est-il celui d'un refus du fournisseur ou du compte
+        (authentification, crédit, quota, débit) ? Lu comme un texte du
+        fournisseur, avec les signatures des voies L226b, #4164 et #1270."""
+        return bool(auth_failure.classify(texte)
+                    or provider_credits.classify(harnais, texte)
+                    or rate_limit_mod.classify(texte))
 
     def _annonce_des_evenements(self, debut: int) -> str:
         """Le dernier modèle annoncé par le flux **à partir de l'index du tour**.
@@ -9982,8 +9994,12 @@ class AgentWorker(threading.Thread):
         turn_id = spec.get("turn_id")
         if not mesure or not turn_id or mesure[0] != turn_id:
             return "turn without any token measure"
-        if not mesure[1] and not mesure[2] and not mesure[3]:
-            return "turn without any token"
+        if not mesure[1] and not mesure[2]:
+            if not mesure[3]:
+                return "turn without any token"
+            # auditeur (11/12) : la raison d'un 0/0 tenu pour effectif
+            log("[%s] turn %s: 0/0 effectif : réponse du modèle"
+                % (self.name, turn_id[:8]))
         return ""
 
     def _close_turn_mail(self, spec: dict, jeton: str, ids: list[int],

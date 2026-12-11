@@ -138,6 +138,26 @@ class ZeroTokenTurnTest(PgTestCase):
         self.assertEqual(row["status"], "pending")
         self.assertTrue(mail.maybe_redelivered(row))
 
+    def test_provider_error_text_as_answer_requeues_its_request(self):
+        # auditeur (11/12), témoin négatif : un harnais qui sort 0 avec, pour
+        # seule « réponse », le texte d'erreur de crédit ou 401 re-livre
+        for nom, texte in (
+                ("credit", "You exceeded your current quota, please check "
+                           "your plan and billing details"),
+                ("auth401", "401 Unauthorized: Your authentication token has "
+                            "expired. Please try refreshing it.")):
+            worker = self._worker("texte-" + nom)
+            rid = mail.send(self.db, "orch", "texte-" + nom,
+                            "Review request: lot #7", kind="request")
+            spec = worker.pick()
+            with self._env(AMEESH_TEST_CODEX_USAGE=ZERO,
+                           AMEESH_TEST_MESSAGES=json.dumps([texte])):
+                self.assertFalse(worker.run_turn(spec), nom)
+            row = mail.get(self.db, rid)
+            self.assertIsNone(row["delivered_ts"], nom)
+            self.assertEqual(row["status"], "pending", nom)
+            self.assertTrue(mail.maybe_redelivered(row), nom)
+
     def test_other_failure_without_token_keeps_its_outcome(self):
         # un échec du harnais qui n'est pas un refus du compte n'est pas
         # rejoué (#7673 : il bouclerait), même sans jeton
