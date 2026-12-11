@@ -136,15 +136,21 @@ class DeclaredInconclusiveTest(unittest.TestCase):
         self.project = rc.ProjectRelease("nexlink", ".", target="develop",
                                          github="acme/nexlink", model="nexlink")
         self.suite = {"head": "a" * 40, "runs": [run("Docs gate", 21, "failure", event="push")]}
-        self.jobs = [{"databaseId": 7, "name": "docs", "conclusion": "failure"},
-                     {"databaseId": 8, "name": "lint", "conclusion": "success"}]
-        self.notes = {7: [{"title": "", "message": "Process completed with exit code 2."}]}
+        # B d'ameesh-dev3 : l'id du job (7) n'est pas celui du check run (70).
+        check = "https://api.github.com/repos/acme/nexlink/check-runs/%d"
+        self.jobs = [{"id": 7, "name": "docs", "conclusion": "failure",
+                      "check_run_url": check % 70},
+                     {"id": 8, "name": "lint", "conclusion": "success",
+                      "check_run_url": check % 80}]
+        self.notes = {70: [{"title": "", "message": "Process completed with exit code 2."}]}
 
     def gh(self, gh, argv, stdin=None):
-        if argv[:2] == ["run", "view"]:
+        path = argv[1].split("?")[0].split("/")
+        if path[-1] == "jobs":
+            self.assertEqual(path[-2], "21")
             return {"jobs": self.jobs}
-        job = int(argv[1].split("/")[4])
-        return self.notes[job]
+        self.assertEqual(path[-1], "annotations")
+        return self.notes[int(path[-2])]
 
     def read(self, **changes):
         reading = {"runs": 3, "green": False, "acceptable": False, "negative": ["Docs gate"],
@@ -162,7 +168,7 @@ class DeclaredInconclusiveTest(unittest.TestCase):
         self.assertFalse(rc.reading_is_green(reading))
 
     def test_a_declared_failure_is_non_conclusive(self):
-        self.notes[7].append({"title": "inconclusive", "message": "shallow history"})
+        self.notes[70].append({"title": "inconclusive", "message": "shallow history"})
         reading = self.read()
         self.assertEqual(reading["negative"], [])
         self.assertEqual(reading["inconclusive"], ["Docs gate"])
@@ -172,18 +178,23 @@ class DeclaredInconclusiveTest(unittest.TestCase):
 
     def test_every_failed_job_must_declare_it(self):
         self.jobs[1]["conclusion"] = "failure"
-        self.notes[7].append({"title": "inconclusive"})
-        self.notes[8] = []
+        self.notes[70].append({"title": "inconclusive"})
+        self.notes[80] = []
         self.assertEqual(self.read()["negative"], ["Docs gate"])
 
     def test_a_required_red_is_never_reclassified(self):
-        self.notes[7].append({"title": "inconclusive"})
+        self.notes[70].append({"title": "inconclusive"})
         reading = self.read(required_negative=["Docs gate"])
         self.assertEqual(reading["negative"], ["Docs gate"])
 
     def test_still_running_head_is_not_green(self):
-        self.notes[7].append({"title": "inconclusive"})
+        self.notes[70].append({"title": "inconclusive"})
         self.assertFalse(rc.reading_is_green(self.read(pending=["Backend suite"])))
+
+    def test_a_check_run_of_another_repository_is_never_read(self):
+        self.jobs[0]["check_run_url"] = "https://api.github.com/repos/evil/x/check-runs/70"
+        self.notes[70].append({"title": "inconclusive"})
+        self.assertEqual(self.read()["negative"], ["Docs gate"])
 
     def test_unreadable_annotations_are_transient(self):
         def broken(gh, argv, stdin=None):

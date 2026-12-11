@@ -788,14 +788,17 @@ INCONCLUSIVE_ANNOTATION = "inconclusive"
 
 
 def _job_declares_inconclusive(gh, slug: str, job: dict) -> bool:
-    """#10265 : le job échoué porte l'annotation déclarée."""
-    job_id = job.get("databaseId")
-    if type(job_id) is not int or job_id <= 0:
+    """#10265 : le job échoué porte l'annotation déclarée. Le check run se lit
+    par le `check_run_url` du job, validé contre le dépôt (comme `ci_disk`) :
+    l'identifiant du job n'est pas celui du check run (B d'ameesh-dev3)."""
+    match = re.fullmatch(r"https://api\.github\.com/repos/%s/check-runs/(\d+)" % re.escape(slug),
+                         str(job.get("check_run_url") or ""))
+    if not match:
         return False
-    notes = plan_github._json(gh, ["api", "repos/%s/check-runs/%d/annotations?per_page=100"
-                                   % (slug, job_id)])
+    notes = plan_github._json(gh, ["api", "repos/%s/check-runs/%s/annotations?per_page=100"
+                                   % (slug, match.group(1))])
     if not isinstance(notes, list):
-        raise plan_github.GithubError("check run %d: unreadable annotations" % job_id)
+        raise plan_github.GithubError("check run %s: unreadable annotations" % match.group(1))
     return any(isinstance(note, dict)
                and str(note.get("title") or "").strip().lower() == INCONCLUSIVE_ANNOTATION
                for note in notes)
@@ -827,8 +830,8 @@ def declared_inconclusive(project: "ProjectRelease", sha: str, reading: dict) ->
                 continue
             ok = True
             for run in runs:
-                data = plan_github._json(gh, ["run", "view", str(run["id"]), "--repo", slug,
-                                              "--json", "jobs"])
+                data = plan_github._json(gh, ["api", "repos/%s/actions/runs/%d/jobs?per_page=100"
+                                              % (slug, int(run["id"]))])
                 jobs = [job for job in (data or {}).get("jobs") or ()
                         if isinstance(job, dict)
                         and str(job.get("conclusion") or "").lower() == "failure"]
