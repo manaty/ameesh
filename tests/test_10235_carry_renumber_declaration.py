@@ -17,7 +17,9 @@ import os
 from ameesh import verdict_carry
 
 from .test_2442_verdict_carry import _git
-from .test_7000_verdict_carry_renumber import RenumberingTest, _commit, _put
+from . import test_7000_verdict_carry_renumber as renumbering
+
+_commit, _put = renumbering._commit, renumbering._put
 
 POLICY = ".ameesh/staging-migrations.json"
 OTHER = "supabase/migrations/753_admission.sql"
@@ -28,7 +30,7 @@ def _sha(root, path):
         return hashlib.sha256(fh.read()).hexdigest()
 
 
-class DeclarationTest(RenumberingTest):
+class DeclarationTest(renumbering.RenumberingTest):
     """Le banc de #7000, la tête relue déclarant aussi 784 (et 753) en staging."""
 
     def setUp(self) -> None:
@@ -154,5 +156,3 @@ class DeclarationTest(RenumberingTest):
         self.assertIsNone(verdict_carry._declarations(b"[]"))
         self.assertIsNone(verdict_carry._declarations(b'{"declarations": []}'))
 
-
-del RenumberingTest
