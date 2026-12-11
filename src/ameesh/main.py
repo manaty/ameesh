@@ -66,11 +66,6 @@
   ameesh ci status <lot> [--limit N] [--json]
         latest CI runs and failing tests of a {work};
   ameesh conflicts [--all] [--json]     conflict radar between {works} (L160b);
-  ameesh conversation tail [<agent>] [--kind K] [--go] [--grep T] [--limit N]
-        [--since D] [--json]
-        bounded read of one agent's conversation journal (#10071): an agent
-        reads only its own, a human only their agent's; the seq of a go to
-        cite with `--accord agent#seq`; read-only, never republished;
   ameesh context corpus export --out FILE [--days N | --since T] [--harness H]
         | check FILE
         read-only replay corpus (`ameesh-context-corpus/1`) rebuilt from the
@@ -79,6 +74,11 @@
   ameesh context replay --corpus FILE --candidates FILE --out FILE [--force]
         counterfactual replay of the context policy over that corpus: observed
         and counterfactual decisions kept apart, nothing activated (#5135);
+  ameesh conversation tail [<agent>] [--kind K] [--go] [--grep T] [--limit N]
+        [--since D] [--json]
+        bounded read of one agent's conversation journal (#10071): an agent
+        reads only its own, a human only their agent's; the seq of a go to
+        cite with `--accord agent#seq`; read-only, never republished;
   ameesh cost …               turn cost, per-turn usage, gauges and their
         history, pay-per-token provider balance (`cost turns|gauges|balance`);
   ameesh db status [--json]   the mesh database: primary, standbys, replay lag,
