@@ -2340,8 +2340,12 @@ def prepare(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
     # #3554 : un lot du canon qui touche sa politique est comparé à la base ;
     # une baisse d'exigence (avis ou classe) exige deux avis. Le résultat est
     # porté par `Policy` pour que la désignation et son journal le lisent.
-    lowering = canon_lowering.for_lot(cfg, repo, start, frozen_sha, paths)
-    if lowering is not None and lowering.floor:
+    # #10318 : la conclusion est réglée par le journal du lot et celle de ce
+    # calcul y est écrite (`_note_canon_lowering`) : sa mesure lève un doute
+    # journalisé, son doute ne lève jamais une mesure datée d'un autre hôte.
+    lowering = canon_lowering.settled_for_lot(cfg, db, lot, repo, start,
+                                              frozen_sha, paths, lifts=True)
+    if lowering is not None:
         policy = dataclasses.replace(
             policy, required=max(int(policy.required), lowering.floor),
             canon_lowering=lowering.to_dict())
@@ -2561,6 +2565,8 @@ def prefetch_freeze_objects(db, item: Mapping, target, head: str) -> list[str]:
 #: à la transaction (jamais interpolés dans le corps PL/pgSQL)
 _LOWERING_NOTE = "ameesh.canon_lowering_note"
 _LOWERING_ERROR = "ameesh.canon_lowering_error"
+#: #10318 : la preuve structurée de la conclusion, par le même chemin
+_LOWERING_EVIDENCE = "ameesh.canon_lowering_evidence"
 
 
 def _note_canon_lowering(db, item: Mapping, freeze: Mapping, inputs: Inputs) -> None:
@@ -2577,32 +2583,50 @@ def _note_canon_lowering(db, item: Mapping, freeze: Mapping, inputs: Inputs) -> 
     et la transaction du gel continue.
     """
     lowering = getattr(inputs.policy, "canon_lowering", None)
-    if not lowering or not int(lowering.get("floor") or 0):
+    if not lowering:
         return
-    text = canon_lowering.journal_text(lowering)
+    # #10318 : la conclusion de ce calcul (baisse, doute ou mesure sans
+    # baisse) est écrite avec sa preuve structurée ; la porte et le quorum la
+    # relisent (`canon_lowering.settle`). Sans elle (lecture antérieure), seule
+    # une baisse est journalisée, en texte.
+    record = lowering.get("journal") or {}
+    text = str(record.get("text") or "") or canon_lowering.journal_text(lowering)
+    proof = record.get("evidence") if isinstance(record.get("evidence"), dict) else None
     if not text:
         return
     try:
         if db_mod.in_transaction(db):
-            _note_in_transaction(db, int(item["id"]), text)
+            _note_in_transaction(db, int(item["id"]), text, proof)
+        elif proof is not None and not storage.is_remote(db):
+            with db.transaction() as tx:
+                _note_in_transaction(tx, int(item["id"]), text, proof)
         else:
             work.note(db, int(item["id"]), text, actor=SENDER, once=True)
     except Exception:  # noqa: BLE001 - la trace au mieux, le gel reste
         pass
 
 
-def _note_in_transaction(tx, lot: int, text: str) -> None:
-    """La note `once` du journal de baisse, isolée dans un bloc à exception."""
+def _note_in_transaction(tx, lot: int, text: str,
+                         proof: Optional[Mapping] = None) -> None:
+    """La note `once` du journal de baisse, isolée dans un bloc à exception.
+
+    #10318 : `proof` (la preuve structurée de la conclusion) va dans la
+    colonne `evidence` ; la même note sans preuve (écrite avant) ne la
+    remplace pas."""
     tx.query("SELECT set_config(%s, %s, true) AS note, set_config(%s, '', true)"
-             " AS error", (_LOWERING_NOTE, text, _LOWERING_ERROR))
+             " AS error, set_config(%s, %s, true) AS evidence",
+             (_LOWERING_NOTE, text, _LOWERING_ERROR, _LOWERING_EVIDENCE,
+              json.dumps(dict(proof), sort_keys=True) if proof else ""))
     body = (
         "DECLARE v_note text := current_setting(%(note)s); "
+        "v_evidence jsonb := nullif(current_setting(%(evidence)s), '')::jsonb; "
         "BEGIN "
         "PERFORM 1 FROM work_items WHERE id = %(lot)d FOR NO KEY UPDATE; "
-        "INSERT INTO work_item_events (work_item_id, state, note, actor) "
-        "SELECT w.id, CASE WHEN w.state = 'delivered' THEN coalesce(to_jsonb(w)->>'legacy_state', w.state) ELSE w.state END, v_note, %(actor)s FROM work_items w "
+        "INSERT INTO work_item_events (work_item_id, state, note, actor, evidence) "
+        "SELECT w.id, CASE WHEN w.state = 'delivered' THEN coalesce(to_jsonb(w)->>'legacy_state', w.state) ELSE w.state END, v_note, %(actor)s, v_evidence FROM work_items w "
         "WHERE w.id = %(lot)d AND NOT EXISTS (SELECT 1 FROM work_item_events e "
-        "WHERE e.work_item_id = w.id AND e.note = v_note); "
+        "WHERE e.work_item_id = w.id AND e.note = v_note "
+        "AND e.evidence IS NOT DISTINCT FROM v_evidence); "
         "IF FOUND THEN "
         "UPDATE work_items SET updated_at = now() WHERE id = %(lot)d; "
         "END IF; "
@@ -2610,6 +2634,7 @@ def _note_in_transaction(tx, lot: int, text: str) -> None:
         "PERFORM set_config(%(error)s, SQLERRM, true); "
         "END" % {"note": db_mod.sql_literal(_LOWERING_NOTE), "lot": int(lot),
                  "actor": db_mod.sql_literal(SENDER),
+                 "evidence": db_mod.sql_literal(_LOWERING_EVIDENCE),
                  "error": db_mod.sql_literal(_LOWERING_ERROR)})
     tx.execute("DO " + db_mod.sql_literal(body))
     rows = tx.query("SELECT current_setting(%s) AS error", (_LOWERING_ERROR,))
