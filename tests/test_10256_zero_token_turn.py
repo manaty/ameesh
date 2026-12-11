@@ -136,9 +136,22 @@ class ZeroTokenTurnTest(PgTestCase):
         self.assertIsNotNone(mail.get(self.db, rid)["delivered_ts"])
         self.assertEqual(mail.unread(self.db, "plein"), [])
 
+    def test_zero_usage_without_answer_requeues_its_request(self):
+        # B cx2 #251977 : un événement d'usage à 0/0 sans réponse finale ne
+        # prouve pas la lecture ; le tour achevé (sortie 0) n'est pas effectif
+        worker = self._worker("nul")
+        rid = mail.send(self.db, "orch", "nul", "Review request: lot #5",
+                        kind="request")
+        spec = worker.pick()
+        with self._env(AMEESH_TEST_CODEX_USAGE=ZERO, AMEESH_TEST_MESSAGES="[]"):
+            worker.run_turn(spec)
+        row = mail.get(self.db, rid)
+        self.assertIsNone(row["delivered_ts"])
+        self.assertTrue(mail.maybe_redelivered(row))
+
     def test_measured_zero_with_answer_settles_its_request(self):
         # un fil repris au cumul inchangé (ou un banc sans compteur) rend 0
-        # jeton, mais son flux porte un usage et une réponse : effectif
+        # jeton, mais son flux porte une réponse finale non vide : effectif
         worker = self._worker("repris")
         rid = mail.send(self.db, "orch", "repris", "question", kind="request")
         spec = worker.pick()

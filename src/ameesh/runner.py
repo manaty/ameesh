@@ -1125,8 +1125,8 @@ class AgentWorker(threading.Thread):
         self.session_turns = 0
         self.session_tokens = 0.0
         self.last_turn_seconds = 0.0
-        #: #10256 : (turn_id, jetons entrée, jetons sortie, usage ou réponse au
-        #: flux) du dernier tour compté
+        #: #10256 : (turn_id, jetons entrée, jetons sortie, jetons ou réponse
+        #: finale non vide au flux) du dernier tour compté
         self._turn_tokens = None
         #: #10256 : le dernier tour a échoué sur un refus du compte fournisseur
         #: (authentification, crédit, débit) : l'agent est bloqué ou cadencé,
@@ -6638,10 +6638,10 @@ class AgentWorker(threading.Thread):
             # #10256 : jetons du tour au grand livre, rattachés à SON
             # identifiant, pour que la clôture du courrier juge l'effet du tour.
             # Lecture seule, jamais un échec de la comptabilité : un usage sans
-            # compteur vaut 0 (usage absent). À 0 jeton, le flux du tour dit
-            # encore s'il a rendu un usage ou une réponse (0 mesuré : un fil
-            # repris au cumul inchangé, un banc sans compteur) ou rien (tour
-            # échoué avant le modèle, `turn.failed` d'un compte sans accès).
+            # compteur vaut 0 (usage absent). À 0 jeton, seule une réponse
+            # finale non vide au flux prouve la lecture (un fil repris au cumul
+            # inchangé, un banc sans compteur) ; un usage nul sans réponse
+            # (tour échoué avant le modèle, compte sans accès) ne prouve rien.
             entree = getattr(usage, "input_tokens", None) or 0
             sortie = getattr(usage, "output_tokens", None) or 0
             self._turn_tokens = (travail.get("turn_id"), entree, sortie,
@@ -6870,10 +6870,11 @@ class AgentWorker(threading.Thread):
             self._compta_en_echec = True  # marqueur incohérent : jamais autoriser
 
     def _tour_a_repondu(self, debut: int) -> bool:
-        """#10256 : le flux du tour, depuis son index, porte-t-il un usage ou
-        une réponse finale (même vide) ? Relu avec l'adaptateur du harnais,
-        comme `_annonce_des_evenements`. Flux illisible : False (aucune preuve
-        que le modèle a lu sa consigne)."""
+        """#10256 : le flux du tour, depuis son index, porte-t-il une réponse
+        finale non vide ? Relu avec l'adaptateur du harnais, comme
+        `_annonce_des_evenements`. Un événement d'usage à 0/0 seul, ou une
+        réponse vide, ne prouve rien (B cx2 #251977) ; flux illisible : False
+        (aucune preuve que le modèle a lu sa consigne)."""
         try:
             adapter = adapters.adapter_for(self._ledger_harness() or "other",
                                            resolve=False)
@@ -6885,7 +6886,8 @@ class AgentWorker(threading.Thread):
                     if not ligne:
                         continue
                     lu = self._parse(adapter, ligne)
-                    if "usage" in lu or "final" in lu:
+                    final = lu.get("final")
+                    if isinstance(final, str) and final.strip():
                         return True
         except (OSError, ValueError, adapters.HarnessMissing):
             return False
@@ -9961,8 +9963,8 @@ class AgentWorker(threading.Thread):
         Un tour sans jeton d'entrée ni de sortie n'a rien lu : un harnais qui
         sort 0 sur un compte sans crédit (Codex) le « termine » sans que le
         modèle ait vu sa consigne. Rend la cause (texte) ou '' : usage nul
-        dans la mesure écrite pour CE tour (`turn_id`) sans usage ni réponse
-        au flux du tour (un 0 mesuré, rendu par le harnais, reste effectif),
+        dans la mesure écrite pour CE tour (`turn_id`) sans réponse finale non
+        vide au flux du tour (un 0 mesuré avec réponse reste effectif),
         ou usage absent (pas
         de ligne de grand livre pour ce tour : comptabilité en échec ou
         suspendue). Un exécuteur médié n'a pas de grand livre local : son
