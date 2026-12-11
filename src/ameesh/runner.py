@@ -1128,6 +1128,13 @@ class AgentWorker(threading.Thread):
         #: #10256 : (turn_id, jetons entrée, jetons sortie, jetons ou réponse
         #: finale non vide au flux) du dernier tour compté
         self._turn_tokens = None
+        #: #10256 : (turn_id, index de début du flux) du dernier tour lancé,
+        #: pour juger sa réponse même quand sa mesure manque
+        self._turn_debut = None
+        #: #10256 : (turn_id, réponse du modèle) du dernier tour résident à
+        #: usage non natif (Codex app-server, ACP) : son flux brut JSON-RPC ne
+        #: porte pas de message lisible par l'adaptateur
+        self._reponse_residente = None
         self.last_output = ""
         #: L218 : réponse finale du dernier tour (`final` du flux, None si le
         #: flux n'en donne pas), et, pour un tour de résumé, tout son affichage
@@ -6501,6 +6508,7 @@ class AgentWorker(threading.Thread):
         écrite à la réparation porte le même profil ; None = inconnu.
         """
         self._annonce_ram = ""  # un tour neuf n'a encore rien annoncé
+        self._turn_debut = (turn_id, int(start))  # #10256
         try:
             # Capture in the write itself: a replacement may write its marker
             # as soon as ours commits, before a separate read (#1469).
@@ -9994,15 +10002,42 @@ class AgentWorker(threading.Thread):
             return ""
         mesure = getattr(self, "_turn_tokens", None)
         turn_id = spec.get("turn_id")
-        if not mesure or not turn_id or mesure[0] != turn_id:
-            return "turn without any token measure"
-        if not mesure[1] and not mesure[2]:
-            if not mesure[3]:
-                return "turn without any token"
-            # auditeur (11/12) : la raison d'un 0/0 tenu pour effectif
-            log("[%s] turn %s: 0/0 effectif : réponse du modèle"
-                % (self.name, turn_id[:8]))
+        absente = not mesure or not turn_id or mesure[0] != turn_id
+        if not absente and (mesure[1] or mesure[2]):
+            return ""
+        if not self._reponse_du_tour(turn_id, None if absente else mesure[3]):
+            return ("turn without any token measure" if absente
+                    else "turn without any token")
+        # auditeur (11/12) : la raison d'un 0/0 (ou d'une mesure absente)
+        # tenu pour effectif
+        log("[%s] turn %s: %s effectif : réponse du modèle"
+            % (self.name, (turn_id or "")[:8], "mesure absente" if absente
+               else "0/0"))
         return ""
+
+    def _reponse_du_tour(self, turn_id: str | None, au_flux: bool | None) -> bool:
+        """#10256 : le tour `turn_id` porte-t-il une réponse du modèle ?
+
+        `au_flux` : la lecture du flux faite à la mesure (None : mesure
+        absente, le flux est relu depuis l'index de début du tour). Un
+        résident à usage non natif rend sa réponse par son pilote (B dev3
+        #53422), sous les mêmes bornes que le flux (texte non vide, hors refus
+        du fournisseur ou du compte)."""
+        if not turn_id:
+            return False
+        if au_flux is None:
+            debut = getattr(self, "_turn_debut", None)
+            au_flux = bool(debut and debut[0] == turn_id
+                           and self._tour_a_repondu(debut[1]))
+        if au_flux:
+            return True
+        residente = getattr(self, "_reponse_residente", None)
+        if not residente or residente[0] != turn_id:
+            return False
+        texte = residente[1]
+        return bool(isinstance(texte, str) and texte.strip()
+                    and not self._texte_de_refus(
+                        self._ledger_harness() or "other", texte))
 
     def _close_turn_mail(self, spec: dict, jeton: str, ids: list[int],
                          result: bool) -> bool:
@@ -10933,6 +10968,14 @@ class AgentWorker(threading.Thread):
         inputs = self._served_message_ids(served_ids)
         evenement = resident_runner.usage_event(
             rp.driver.protocol, fin, turn=self._turn_id or "", inputs=inputs)
+        if evenement is not None:
+            # #10256 : la réponse du modèle (dernier `agentMessage` Codex,
+            # texte final ACP) d'un tour achevé sans erreur ; un résident à
+            # usage natif (Claude) la porte dans son flux, lu à part
+            self._reponse_residente = (
+                self._turn_id,
+                fin.final if fin.status == resident.COMPLETED and not fin.error
+                else "")
         if evenement is not None:
             if not resident_runner.write_usage_event(
                     self._path("events.jsonl"), evenement):

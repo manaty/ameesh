@@ -231,14 +231,62 @@ class ZeroTokenTurnTest(PgTestCase):
         rid = mail.send(self.db, "orch", "muet", "Review request: lot #3",
                         kind="request")
         spec = worker.pick()
-        # comptabilité du tour non écrite (en échec ou suspendue)
-        with self._env(), \
+        # comptabilité du tour non écrite (en échec ou suspendue), et aucune
+        # réponse du modèle au flux du tour
+        with self._env(AMEESH_TEST_CODEX_SILENT="1"), \
                 mock.patch.object(AgentWorker, "_compta_ecrit",
                                   return_value=False):
             worker.run_turn(spec)
         row = mail.get(self.db, rid)
         self.assertIsNone(row["delivered_ts"])
         self.assertTrue(mail.maybe_redelivered(row))
+
+    def test_absent_measure_with_answer_settles_its_request(self):
+        # B dev3 #53422 (P2) : mesure absente, mais le flux du tour porte une
+        # réponse du modèle : effectif (le critère excepte aussi ce cas)
+        worker = self._worker("muet-repond")
+        rid = mail.send(self.db, "orch", "muet-repond", "question",
+                        kind="request")
+        spec = worker.pick()
+        with self._env(), \
+                mock.patch.object(AgentWorker, "_compta_ecrit",
+                                  return_value=False):
+            worker.run_turn(spec)
+        self.assertIsNotNone(mail.get(self.db, rid)["delivered_ts"])
+
+    def test_resident_answer_proves_a_zero_token_turn(self):
+        # B dev3 #53422 : un résident à usage non natif (ACP, Codex
+        # app-server) écrit au flux un JSON-RPC brut sans message lisible ;
+        # sa réponse vient du pilote (`TurnResult.final`)
+        from types import SimpleNamespace
+        from ameesh import resident
+        worker = self._worker("resident")
+        worker._turn_id = "turn-r"
+        rp = SimpleNamespace(driver=SimpleNamespace(protocol="acp"))
+        worker._resident_usage_final(
+            rp, resident.TurnResult(status=resident.COMPLETED, final="ok",
+                                    usage={}))
+        worker._turn_tokens = ("turn-r", 0, 0, False)
+        self.assertEqual(worker._zero_token_turn({"turn_id": "turn-r"}), "")
+        # sans réponse, en échec, ou un texte de refus : sans effet
+        for fin in (
+                resident.TurnResult(status=resident.COMPLETED, final="",
+                                    usage={}),
+                resident.TurnResult(status=resident.FAILED, final="ok",
+                                    error="boom", usage={}),
+                resident.TurnResult(status=resident.COMPLETED,
+                                    final="You exceeded your current quota",
+                                    usage={})):
+            worker._resident_usage_final(rp, fin)
+            self.assertEqual(worker._zero_token_turn({"turn_id": "turn-r"}),
+                             "turn without any token", fin)
+        # la réponse d'un autre tour n'est pas celle de ce tour
+        worker._resident_usage_final(
+            rp, resident.TurnResult(status=resident.COMPLETED, final="ok",
+                                    usage={}))
+        worker._turn_tokens = ("turn-s", 0, 0, False)
+        self.assertEqual(worker._zero_token_turn({"turn_id": "turn-s"}),
+                         "turn without any token")
 
     def test_mediated_executor_keeps_its_outcome(self):
         worker = self._worker("relais")
