@@ -693,10 +693,10 @@ def unreadable_reason(body: Any) -> str | None:
     """Why this body is not readable text, or ``None`` when it is.
 
     Pure and database-free: this is the core thread rule
-    (:func:`ameesh.fil.unreadable_reason`) applied to the body, so a module can
-    classify it before sending.  The size bound is the one :func:`submit`
-    applies (:data:`MAX_BODY_BYTES` over the body with edge whitespace trimmed),
-    and the reason never contains the body.
+    (:func:`ameesh.fil.unreadable_reason`) applied to the body exactly as
+    :func:`submit` normalizes it (edge whitespace trimmed), so a module can
+    classify it before sending.  That same normalization carries the
+    :data:`MAX_BODY_BYTES` bound, and the reason never contains the body.
 
     The check is consultative.  :func:`submit` remains the authority at
     deposit and still refuses an unreadable body with
@@ -704,16 +704,16 @@ def unreadable_reason(body: Any) -> str | None:
     """
     if not isinstance(body, str):
         return "body must be a string"
-    # ``submit`` trims edge whitespace before measuring the body; keep that
-    # bound.  The readability rule itself sees the body as given, exactly as
-    # the core applies it.
-    measured = body.strip()
+    # ``_body`` trims edge whitespace before measuring and validating; mirror
+    # that normalization so the predicate never reports unreadable a body the
+    # authority would accept (B of the #10245 review: edge Cc whitespace).
+    body = body.strip()
     # ``len(str)`` is a lower bound on the UTF-8 size: a huge string returns
     # without encoding it.
-    if len(measured) > MAX_BODY_BYTES:
+    if len(body) > MAX_BODY_BYTES:
         return "body is larger than %d bytes" % MAX_BODY_BYTES
     try:
-        size = len(measured.encode("utf-8"))
+        size = len(body.encode("utf-8"))
     except UnicodeEncodeError:
         # A lone surrogate is not text the thread accepts; the core rule names
         # it as the control/binary character it is instead of failing here.

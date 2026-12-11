@@ -62,15 +62,28 @@ class ReadabilityPredicateTest(unittest.TestCase):
     """Le prédicat public, sans base : pureté, raisons du cœur et borne."""
 
     def test_the_predicate_matches_the_core_on_the_same_bodies(self):
+        # ``submit`` trims edge whitespace before applying the rule; the
+        # predicate mirrors that normalization (B of the #10245 review).
         for name, body in unreadable_bodies().items():
             with self.subTest(name):
                 reason = public_mail.unreadable_reason(body)
                 self.assertIsNotNone(reason)
-                self.assertEqual(reason, fil.unreadable_reason(body))
+                self.assertEqual(reason, fil.unreadable_reason(body.strip()))
         for name, body in readable_bodies().items():
             with self.subTest(name):
                 self.assertIsNone(public_mail.unreadable_reason(body))
-                self.assertIsNone(fil.unreadable_reason(body))
+                self.assertIsNone(fil.unreadable_reason(body.strip()))
+
+    def test_edge_cc_whitespace_is_trimmed_like_a_submission(self):
+        # U+000B/000C/001C-001F are control characters that ``str.strip``
+        # removes; ``submit`` accepts them at the edge, so the predicate must
+        # not report them (B of the #10245 review).
+        for code in ("\x0b", "\x0c", "\x1c", "\x1f"):
+            with self.subTest(code=repr(code)):
+                body = "hello" + code
+                self.assertIsNone(public_mail.unreadable_reason(body))
+                self.assertIsNone(fil.unreadable_reason(body.strip()))
+                self.assertIsNotNone(fil.unreadable_reason(body))
 
     def test_the_predicate_is_pure_and_never_echoes_the_body(self):
         self.assertIn("unreadable_reason", public_mail.__all__)
@@ -149,3 +162,10 @@ class SubmitAuthorityTest(PgTestCase):
                 self.assertIsNone(public_mail.unreadable_reason(body))
                 receipt = self.submit(body)
                 self.assertGreater(receipt.id, 0)
+
+    def test_submit_accepts_the_edge_trimmed_body_the_predicate_passes(self):
+        for code in ("\x0b", "\x0c", "\x1c", "\x1f"):
+            with self.subTest(code=repr(code)):
+                body = "hello" + code
+                self.assertIsNone(public_mail.unreadable_reason(body))
+                self.assertGreater(self.submit(body).id, 0)
