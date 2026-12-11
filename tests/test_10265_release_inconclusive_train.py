@@ -143,12 +143,19 @@ class DeclaredInconclusiveTest(unittest.TestCase):
                      {"id": 8, "name": "lint", "conclusion": "success",
                       "check_run_url": check % 80}]
         self.notes = {70: [{"title": "", "message": "Process completed with exit code 2."}]}
+        #: B cx2 #251844: jobs served by pages of this size (GitHub: 100)
+        self.page_size = 100
+        self.total = None
 
     def gh(self, gh, argv, stdin=None):
         path = argv[1].split("?")[0].split("/")
         if path[-1] == "jobs":
             self.assertEqual(path[-2], "21")
-            return {"jobs": self.jobs}
+            query = dict(item.split("=") for item in argv[1].split("?")[1].split("&"))
+            page = int(query["page"])
+            rows = self.jobs[(page - 1) * self.page_size:page * self.page_size]
+            total = len(self.jobs) if self.total is None else self.total
+            return {"total_count": total, "jobs": rows}
         self.assertEqual(path[-1], "annotations")
         return self.notes[int(path[-2])]
 
@@ -181,6 +188,30 @@ class DeclaredInconclusiveTest(unittest.TestCase):
         self.notes[70].append({"title": "inconclusive"})
         self.notes[80] = []
         self.assertEqual(self.read()["negative"], ["Docs gate"])
+
+    def test_a_failed_job_on_a_later_page_stays_a_proven_red(self):
+        # B cx2 #251844: the declared job on page 1, a real failure on page 2
+        self.page_size = 1
+        self.jobs[1]["conclusion"] = "failure"
+        self.notes[70].append({"title": "inconclusive"})
+        self.notes[80] = []
+        self.assertEqual(self.read()["negative"], ["Docs gate"])
+        # every page declared: non-conclusive, all pages read
+        self.notes[80] = [{"title": "inconclusive"}]
+        self.assertEqual(self.read()["negative"], [])
+
+    def test_an_incomplete_job_listing_is_transient(self):
+        self.notes[70].append({"title": "inconclusive"})
+        self.total = 3
+        with self.assertRaises(rc.TransientReleaseError):
+            self.read()
+
+    def test_a_timed_out_or_cancelled_job_must_declare_it(self):
+        self.notes[70].append({"title": "inconclusive"})
+        self.notes[80] = []
+        for conclusion in ("timed_out", "cancelled"):
+            self.jobs[1]["conclusion"] = conclusion
+            self.assertEqual(self.read()["negative"], ["Docs gate"], conclusion)
 
     def test_a_required_red_is_never_reclassified(self):
         self.notes[70].append({"title": "inconclusive"})

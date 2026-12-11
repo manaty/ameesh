@@ -804,6 +804,44 @@ def _job_declares_inconclusive(gh, slug: str, job: dict) -> bool:
                for note in notes)
 
 
+#: #10265 (B cx2 #251844): job conclusions that need no declaration; any
+#: other (failure, timed_out, cancelled, action_required…) must declare it.
+_PASSING_JOB = ("success", "skipped", "neutral")
+#: bound of the job pages read for one run (100 jobs a page)
+_JOB_PAGES = 20
+
+
+def _run_jobs_all(gh, slug: str, run_id: int) -> list:
+    """#10265 (B cx2 #251844): every job of the run, all pages read.
+
+    A failed job on a later page must never be missed: the pages are read
+    until `total_count` jobs are seen; a short, inconsistent or over-long
+    listing is an unreadable CI (transient), never a partial verdict."""
+    jobs, total = [], None
+    for page in range(1, _JOB_PAGES + 1):
+        data = plan_github._json(gh, ["api", "repos/%s/actions/runs/%d/jobs?per_page=100&page=%d"
+                                      % (slug, run_id, page)])
+        rows = (data or {}).get("jobs") if isinstance(data, dict) else None
+        count = data.get("total_count") if isinstance(data, dict) else None
+        if not isinstance(rows, list) or type(count) is not int \
+                or not all(isinstance(job, dict) for job in rows):
+            raise plan_github.GithubError("run %d: unreadable jobs" % run_id)
+        if total is None:
+            total = count
+        elif count != total:
+            raise plan_github.GithubError("run %d: jobs changed while read" % run_id)
+        jobs += rows
+        if len(jobs) >= total:
+            break
+        if not rows:
+            raise plan_github.GithubError("run %d: %d of %d jobs read"
+                                          % (run_id, len(jobs), total))
+    if total is None or len(jobs) != total:
+        raise plan_github.GithubError("run %d: %d of %s jobs read"
+                                      % (run_id, len(jobs), total))
+    return jobs
+
+
 def declared_inconclusive(project: "ProjectRelease", sha: str, reading: dict) -> dict:
     """#10265 (canon §3) : un workflow rouge dont chaque job échoué déclare
     lui-même un résultat non concluant passe de `negative` à `inconclusive`.
@@ -830,11 +868,8 @@ def declared_inconclusive(project: "ProjectRelease", sha: str, reading: dict) ->
                 continue
             ok = True
             for run in runs:
-                data = plan_github._json(gh, ["api", "repos/%s/actions/runs/%d/jobs?per_page=100"
-                                              % (slug, int(run["id"]))])
-                jobs = [job for job in (data or {}).get("jobs") or ()
-                        if isinstance(job, dict)
-                        and str(job.get("conclusion") or "").lower() == "failure"]
+                jobs = [job for job in _run_jobs_all(gh, slug, int(run["id"]))
+                        if str(job.get("conclusion") or "").lower() not in _PASSING_JOB]
                 if not jobs or not all(_job_declares_inconclusive(gh, slug, job)
                                        for job in jobs):
                     ok = False
