@@ -41,7 +41,12 @@ the measurement and keeps the map stale. The full suite stays on `main`,
 `release/**`, the package integration branch and the full CI request. On
 `main` every module runs, P0 and P1 first, then P2, then P3: the phase 1
 order. A lot branch runs one part per driver, and one more per
-`PR_TARGET_PART_S` of estimate, instead of the full matrix.
+`PR_TARGET_PART_S` of estimate, instead of the full matrix. Its parts are
+raised under the job cap, up to `LOT_PARTS_MAX` (beyond `PARTS`: a part waits
+for a runner rather than being cut); when no count up to that ceiling can bound
+the heaviest part (an indivisible module above the target, or the ceiling
+reached), the plan is refused instead of launching a part that would be cut at
+its deadline (#10243).
 
 **Lot CI requested at freeze (#1343).** `--mode lot` is the `ci-lot-<sha>`
 request of a frozen lot (canon §3: review first, one CI on the frozen head,
@@ -327,6 +332,49 @@ PSQL_FULL_PARTS_MIN = 16
 #: 2,5-3x sous saturation, 300 s tiennent dans le plafond de 45 min de psycopg
 #: comme dans celui de 60 min de psql (#1251).
 PR_TARGET_PART_S = 300
+#: #10243 : les plafonds des jobs de part, leur `timeout-minutes` dans
+#: `tests.yml`. Le découpage d'un lot doit borner chaque part sous ce plafond,
+#: marge comprise : la sélection impactés + contrat peut être assez lourde
+#: pour que les 3 parts psql (4 psycopg) d'un lot soient elles-mêmes au-delà
+#: (CI 48608132501 : psql 3/3 arrêtée à 57 min, 0 échec). Le test #10243
+#: accorde ces constantes aux deux déclarations du workflow.
+PART_CAP_MIN = {"psycopg": 60, "psql": 60}
+#: #10243 : secondes d'estimation du plan tenues par seconde de mur d'une
+#: part de lot. C'est l'estimation que `nombre_de_parts` compare, jamais la
+#: « charge » que `test-parts.py` recalcule de son côté. Recalibré sur les
+#: parts vertes (décision mesh-design, 11/12) : 96 parts des paquets
+#: 48572006251, 48602663446, 48624218173 et 48648909995 (10/12, 12 psql et
+#: 12 psycopg chacun, estimation rejouée par `plan` sur la tête du paquet,
+#: mur = durée du job, mise en place comprise) : psql ~5 273-5 307 s par part
+#: en 26-39 min, débit 2,28 au plus lent (médiane 3,11) ; psycopg ~5 471 s,
+#: 2,37 au plus lent (médiane 2,91). La CI de lot 48608132501 (autre étiquette
+#: de runners, en concurrence avec un paquet) a été plus lente : psql 1/3
+#: 2,08, 2/3 1,78, 3/3 coupée à 57 min (~5 556 s, donc < 1,63). Prendre le
+#: débit des paquets (2,28 : cible ~7 390 s) replanifierait cette part à
+#: 3 parts, et elle serait coupée de nouveau ; 1,6 reste sous la part coupée.
+#: Une valeur prudente ne coûte que des parts de plus (`LOT_PARTS_MAX`), pas
+#: de refus. Cible : 60 × 60 × 0,9 × 1,6 = 5 184 s par part.
+LOT_PART_DEBIT = 1.6
+#: #10243 (décision mesh-design, 11/12, option b) : le plafond du nombre de
+#: parts d'un lot, au-delà de `PARTS` (12, la matrice d'un paquet). Une
+#: sélection large (proche de la suite complète, ~65 700 s psycopg) ne tient
+#: pas sous la cible à 12 parts ; à 24, les parts en trop attendent un runner
+#: (`max-parallel`) au lieu d'être coupées. Le plan ne refuse qu'au-delà, ou
+#: pour un module insécable plus lourd que la cible.
+LOT_PARTS_MAX = {"psycopg": 24, "psql": 24}
+
+
+class PlanRefused(Exception):
+    """#10243 : le plan refuse une matrice dont une part resterait au-delà du
+    plafond du job.
+
+    Un module insécable plus lourd que la cible, ou `LOT_PARTS_MAX[driver]`
+    parts atteintes sans passer sous la cible, ne peut pas être découpé : lancer la
+    part la ferait couper à son échéance sans échec de test. `main` sort alors
+    en échec sans retomber sur la suite complète, qui aurait la même part.
+    """
+
+
 #: L1211 : une PR dont la source ou la cible est sur ces branches est une PR
 #: de release (canon §3, §12) : suite complète, les deux pilotes, sans voie
 #: version/doc ni liste pilote psql.
@@ -1790,6 +1838,40 @@ def psql_full_target_s() -> float:
     return PSQL_FULL_PLAFOND_MIN * 60 * parts.MARGE_PLAFOND * PSQL_FULL_DEBIT
 
 
+def part_target_s(driver: str) -> float:
+    """#10243 : l'estimation qu'une part de lot tient sous son plafond.
+
+    `PART_CAP_MIN` est le `timeout-minutes` du job ; `LOT_PART_DEBIT` la
+    vitesse mesurée d'une part parallèle, et `MARGE_PLAFOND` la marge sous le
+    plafond (la part s'arrête 3 min avant, `--echeance`). Le découpage relève
+    les parts jusqu'à `LOT_PARTS_MAX[driver]` pour l'éviter ; une part qui resterait
+    au-delà refuse le plan (`PlanRefused`), elle serait coupée sans échec."""
+    return PART_CAP_MIN[driver] * 60 * parts.MARGE_PLAFOND * LOT_PART_DEBIT
+
+
+def lot_part_refusal(driver: str, n: int, weighed: dict[str, float],
+                     heavy: float) -> str:
+    """#10243 : pourquoi le plan d'un lot ne peut pas borner `driver`.
+
+    Nomme la cause — module insécable au-dessus de la cible, ou
+    `LOT_PARTS_MAX` atteint — et la part qui serait coupée à son échéance."""
+    target = part_target_s(driver)
+    biggest = max(weighed, key=weighed.get) if weighed else ""
+    causes = []
+    if weighed and weighed[biggest] > target:
+        causes.append(f"module `{biggest}` alone is ~{weighed[biggest]:.0f} s, "
+                      f"above the ~{target:.0f} s target")
+    if n >= LOT_PARTS_MAX[driver]:
+        causes.append(f"lot parts max ({LOT_PARTS_MAX[driver]}) reached")
+    if not causes:
+        causes.append("no count up to the lot parts max bounds the heaviest part")
+    return (f"{driver}: heaviest part still ~{heavy:.0f} s of tests at "
+            f"{LOT_PART_DEBIT:g} s per wall second, above the ~{target:.0f} s "
+            f"target under the {PART_CAP_MIN[driver]} min job cap, after raising "
+            f"to {n} part(s) ({'; '.join(causes)}); it would be cut at its "
+            f"deadline, so the plan is refused (#10243)")
+
+
 #: #8549 : la flotte CI n'est pas homogène. Sur les paquets h-10 et h-11
 #: (runs 46263017075, 46269383939), toutes les parts partent à t0 et les
 #: hôtes sont saturés (PSI cpu 50-97 %, vol nul) : à estimation égale, une
@@ -2397,8 +2479,26 @@ def make_plan(event: str, card: dict | None, now: datetime.datetime | None = Non
         # les parts de main. Trois parts psql ne tiennent pas sous le plafond
         # de 60 min (run 40089991398 : psql 1/3 encore en cours à 60m).
         n = n_pr if lot and chosen_set is not None else n_other
+        weighed = None
         if chosen_set is not None:
             n = min(n, lot_part_count(driver, selected, card))
+            #: #10243 : le compte d'un lot n'est qu'un plancher, pas un
+            #: plafond. Une sélection impactés + contrat peut être assez
+            #: lourde pour que ses 3 parts psql (4 psycopg) soient au-delà du
+            #: `timeout-minutes` du job (CI 48608132501 : psql 3/3 arrêtée à
+            #: 57 min, 0 échec, deux tentatives). On relève les parts, au-delà
+            #: de `PARTS` s'il le faut, jusqu'à `LOT_PARTS_MAX[driver]`, tant
+            #: que la plus lourde, à la vitesse mesurée d'une part de lot,
+            #: dépasse la cible sous le plafond.
+            #: Si elle y reste (module insécable, ou ce maximum atteint), le
+            #: plan est refusé : la matrice ne doit pas lancer une part coupée.
+            weighed = weights(selected, driver, card)
+            n = parts.nombre_de_parts(weighed, n, PART_CAP_MIN[driver],
+                                      LOT_PARTS_MAX[driver], debit=LOT_PART_DEBIT)
+            heavy = max((sum(weighed[m] for m in part)
+                         for part in parts.split(weighed, n)), default=0.0)
+            if heavy > part_target_s(driver):
+                raise PlanRefused(lot_part_refusal(driver, n, weighed, heavy))
         if driver == "psql" and psql_full and chosen_set is None:
             n = psql_full_count({m: pleine[m] for m in selected})
         #: #7590/#8436 : hors sélection d'un lot, la suite est complète. Le
@@ -2407,9 +2507,10 @@ def make_plan(event: str, card: dict | None, now: datetime.datetime | None = Non
         #: psycopg sur la suite entière, psql sur sa liste pilote et le
         #: contrat, que la table `psql` mesure depuis #8436 (elle décrivait
         #: auparavant une autre suite, d'où la carte pour ce pilote).
-        weighed = (pleine if driver == "psql" and psql_full
-                   else split_weights(selected, driver, card)
-                   if not lot else None)
+        if weighed is None:
+            weighed = (pleine if driver == "psql" and psql_full
+                       else split_weights(selected, driver, card)
+                       if not lot else None)
         plan["parts"][driver] = []
         if not skip:
             pending[driver] = (selected, n, weighed)
@@ -2695,6 +2796,17 @@ def summary(plan: dict) -> str:
         elif sel.get("mode") == "full":
             lines.append(f"* psql (#3749): pilot list + contract, {psql_n} module(s); "
                          "the whole suite under psql runs at night (psql-nocturne.yml)")
+        if sel.get("mode") == "impacted":
+            #: #10243 : le compte d'un lot a été relevé pour tenir sous le
+            #: plafond du job ; le résumé dit de combien.
+            raised = []
+            for driver in ("psycopg", "psql"):
+                ps = plan["parts"].get(driver) or []
+                if ps and ps[0]["of"] > PARTS[driver][0]:
+                    raised.append(f"{driver} {ps[0]['of']}")
+            if raised:
+                lines.append("* parts raised under the job cap (#10243): "
+                             + ", ".join(raised))
     routing = plan.get("routing")
     if routing and routing.get("routed"):
         source = routing.get("source") or "?"
@@ -2944,6 +3056,17 @@ def main(argv: list[str] | None = None) -> int:
                              reuse=reuse, reuse_detail=args.reuse_detail,
                              project=args.project, hosts=args.hosts,
                              hosts_file=args.hosts_file)
+        except PlanRefused as exc:
+            #: #10243 : refus explicite, jamais le repli sur la suite complète :
+            #: la part au-delà du plafond y resterait, et la matrice serait
+            #: lancée. Le job `plan` échoue, les parts ne démarrent pas.
+            print(f"plan refused: {exc}", file=sys.stderr)
+            if args.summary:
+                with open(args.summary, "a", encoding="utf-8") as fh:
+                    fh.write(f"### Test plan\n\n* **plan refused (#10243)**: {exc}\n")
+            if args.annotations:
+                print(f"::error title=Plan refusé (#10243)::{exc}")
+            return 3
         except Exception as exc:  # planning must never block the suite
             print(f"plan: {type(exc).__name__}: {exc}; fallback plan", file=sys.stderr)
             plan = fallback_plan(args.event, f"{type(exc).__name__}: {exc}",
