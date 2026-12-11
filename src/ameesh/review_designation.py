@@ -543,7 +543,8 @@ def candidates_from_registry(rows: Iterable[Mapping], *, loads: Optional[Mapping
                              project: str = "", families,
                              closed_hosts: Iterable[str] = (),
                              unreadable_profiles: Optional[list] = None,
-                             relief: Iterable[str] = ()) -> list[Candidate]:
+                             relief: Iterable[str] = (),
+                             unproductive: Iterable[str] = ()) -> list[Candidate]:
     """The candidates of a project: real family, availability, caller's charge.
 
     `loads` maps a name to the agent's charge (`review_designation_activation.
@@ -571,9 +572,18 @@ def candidates_from_registry(rows: Iterable[Mapping], *, loads: Optional[Mapping
     by its pace cap alone (`review_pace_relief.pace_only_row`) is available:
     its runner serves the review request past the pace cap, never past a hard
     cap nor into overage.
+    #10283: `unproductive` names the agents whose recent turns used no token
+    (input, cached and output all read as zero) **and** whose recorded end
+    proves the turn produced nothing (`failed`/`interrupted`): a short bounded
+    guard keeps them out of the candidacy, then they are re-probed (their
+    credit may be exhausted). The caller reads the ledger and the turn ends
+    and bounds the guard; a 0/0 turn whose end is `completed` answered
+    (#10256), and an absent, unknown or unreadable measure names nobody
+    (doubt).
     """
     from . import review_pace_relief
     relief = {str(value or "").strip().lower() for value in relief or ()} - {""}
+    unproductive = {str(value or "").strip() for value in unproductive or ()} - {""}
     loads = loads or {}
     wanted = (project or "").strip()
     closed = {str(value).strip() for value in closed_hosts or () if str(value).strip()}
@@ -602,6 +612,11 @@ def candidates_from_registry(rows: Iterable[Mapping], *, loads: Optional[Mapping
         available = is_available(row, closed_hosts=closed) or (
             family in relief and review_pace_relief.pace_only_row(row)
             and str(row.get("host") or "").strip() not in closed)
+        if name in unproductive:
+            # #10283 : un tour mesuré à zéro jeton n'a rien produit ; la
+            # famille garde ses autres agents, ce nom seul attend un tour
+            # productif.
+            available = False
         out.append(Candidate(name=name, family=family,
                              available=available,
                              load=max(load, 0),
@@ -895,7 +910,7 @@ def _fixer_provenance_text(rows: Iterable) -> str:
 def _by_delta_select(*, required: int, authors, candidates, families, already,
                      fixers, hypothetical=(), deltas, global_families=(),
                      advances=None, automatic=(), verdict_seats=(), preferred=(),
-                     excluded_families=()):
+                     excluded_families=(), unproductive=()):
     """#7745 : la sélection quand la provenance se lit par delta d'auteur.
 
     Même sortie que `select`, mais l'indépendance se juge par delta : la
@@ -1099,6 +1114,10 @@ def _by_delta_select(*, required: int, authors, candidates, families, already,
     if fixer_names or hypothetical_names:
         why += (" (corrector(s) excluded: %s)"
                 % (", ".join(sorted(fixer_names | hypothetical_names))))
+    idle = sorted(set(unproductive) - set(forbidden_names))
+    if idle:
+        why += (" (recent turns measured 0 tokens without an effective end,"
+                " re-probed after 2 h: %s)" % ", ".join(idle))
     why += fixer_provenance
     out.update({
         "state": WAITING,
@@ -1114,7 +1133,8 @@ def select(*, required: int, authors: Iterable = (), candidates: Iterable = (),
            advances: Optional[Mapping] = None, automatic: Iterable = (),
            verdict_seats: Iterable = (),
            preferred: Iterable = (), deltas=None, global_families=(),
-           excluded_families: Iterable = ()) -> dict:
+           excluded_families: Iterable = (),
+           unproductive: Iterable = ()) -> dict:
     """Chooses `required` (1 or 2) independent reviewers, by plan pace then load.
 
     - each reviewer's family differs from that of **every** author, and for two
@@ -1193,6 +1213,12 @@ def select(*, required: int, authors: Iterable = (), candidates: Iterable = (),
       au commit courant qui porte sa propre famille (avis cx2). Sans `deltas`
       (provenance illisible), la règle historique s'applique : la famille de
       tout auteur de la tête est exclue.
+    - `unproductive` (#10283) names the agents whose recent turns used no
+      token **and** whose recorded end proves they produced nothing (a bounded
+      guard): the caller already refused their candidacy (`available`), and
+      the waiting reason names them so a missing family is not read as an
+      absent one. A 0/0 turn whose end is `completed` answered (#10256) and is
+      never named. It never changes a designated outcome.
 
     Returns `{state, required, reviewers, missing, manual, why, forbidden,
     families, fixers}`: `waiting` when independent families are missing or an author
@@ -1208,6 +1234,8 @@ def select(*, required: int, authors: Iterable = (), candidates: Iterable = (),
     """
     if type(required) is not int or required not in (0, 1, 2):
         raise DesignationError("required reviews must be 0, 1 or 2, not %r" % (required,))
+    unproductive = sorted({str(value or "").strip()
+                           for value in unproductive or () if str(value or "").strip()})
     if deltas is not None:
         selected = _by_delta_select(
             required=required, authors=authors, candidates=candidates,
@@ -1215,7 +1243,8 @@ def select(*, required: int, authors: Iterable = (), candidates: Iterable = (),
             hypothetical=hypothetical, deltas=deltas,
             global_families=global_families, advances=advances,
             automatic=automatic, verdict_seats=verdict_seats,
-            preferred=preferred, excluded_families=excluded_families)
+            preferred=preferred, excluded_families=excluded_families,
+            unproductive=unproductive)
         if selected is not None:
             return selected
     registered_fixers = list(fixers or ())
@@ -1371,6 +1400,12 @@ def select(*, required: int, authors: Iterable = (), candidates: Iterable = (),
         if excluded:
             missing_why += (" (families excluded by the lot: %s)"
                             % ", ".join(sorted(excluded)))
+        idle = sorted(set(unproductive)
+                      - set(names) - set(fixer_names) - set(hypothetical_names))
+        if idle:
+            missing_why += (" (recent turns measured 0 tokens without an"
+                            " effective end, re-probed after 2 h: %s)"
+                            % ", ".join(idle))
         out.update({
             "state": WAITING,
             "missing": remaining - len(chosen),
@@ -1823,8 +1858,13 @@ class Port(Protocol):
                reviewers: Sequence[Mapping], missing: int, why: str,
                authors: Sequence[Mapping], policy_ref: str = "",
                notify: str = "", messages: Sequence[Mapping] = (),
-               unknown_authors: Sequence[str] = ()) -> dict:
-        """Writes the freeze's designation in one transaction and returns its shape."""
+               unknown_authors: Sequence[str] = (),
+               manual: Sequence[Mapping] = ()) -> dict:
+        """Writes the freeze's designation in one transaction and returns its shape.
+
+        `manual` (#10283) are the manual seats that cover a required opinion on
+        this freeze: recorded apart from `reviewers`, so the next freeze reads
+        them as kept and never mistakes them for automatic seats."""
 
 
 def doubts_note(doubts: Iterable = (), fixers: Iterable = ()) -> str:
@@ -1894,7 +1934,8 @@ def apply(lot_item: Mapping, *, policy, paths: Iterable[str], port: Port,
           advances: Optional[Mapping] = None, held: Iterable = (),
           answered: Iterable = (), verdict_seats: Iterable = (), doubts: Iterable = (),
           deltas=None, global_families=(), production_floor=False,
-          excluded_families: Iterable = ()) -> dict:
+          excluded_families: Iterable = (),
+          unproductive: Iterable = ()) -> dict:
     """Designates the reviewers of the lot's latest freeze, or says why it waits.
 
     `policy` carries the already parsed rules (`Rule` or `{rules: [...]}`
@@ -1971,6 +2012,14 @@ def apply(lot_item: Mapping, *, policy, paths: Iterable[str], port: Port,
     review. They are never designated and a manual seat of one covers no
     opinion; `required` is unchanged, so an exclusion that leaves too few
     families produces an explicit waiting designation.
+
+    `unproductive` (#10283) names the agents whose recent turns used no token
+    **and** whose recorded end proves they produced nothing: the caller
+    already refused their candidacy, and the waiting reason names them. A 0/0
+    turn whose end is `completed` answered (#10256) and is never named. The
+    manual seats counted for this freeze are recorded
+    apart (`commit(manual=...)`), so they are never read as automatic seats;
+    the next freeze keeps them in the column and the pilot's gesture stands.
 
     The freeze is re-read **once**, and the provided inputs (paths, authors,
     class) are those of this freeze: if the `Port` refuses a freeze that has
@@ -2068,7 +2117,8 @@ def apply(lot_item: Mapping, *, policy, paths: Iterable[str], port: Port,
                            advances=advances, automatic=previous,
                            verdict_seats=verdict_seats, preferred=preferred,
                            deltas=deltas, global_families=global_families,
-                           excluded_families=excluded_families)
+                           excluded_families=excluded_families,
+                           unproductive=unproductive)
     # #4679 B/P2 : un reçu de correctif introuvable **sans rattachement de lot**
     # ne prouve rien sur cette tête. Il n'entre ni dans `fixers` ni dans la
     # porte ; le gel le dit, pour que l'objet absent ne disparaisse pas en
@@ -2125,7 +2175,7 @@ def apply(lot_item: Mapping, *, policy, paths: Iterable[str], port: Port,
             "kind": "notify",
             "body": capacity_message(item, freeze=freeze, required=required,
                                      missing=selection["missing"], why=selection["why"],
-                                     designated=selection["reviewers"]),
+                                     designated=list(selection["reviewers"]) + manual),
             "capacity": True,
         })
     first_rank = len(manual) + 1
@@ -2197,7 +2247,8 @@ def apply(lot_item: Mapping, *, policy, paths: Iterable[str], port: Port,
                           reviewers=selection["reviewers"], missing=selection["missing"],
                           why=selection["why"], authors=authors, policy_ref=policy_ref,
                           notify=notify, messages=tuple(messages),
-                          unknown_authors=tuple(unknown))
+                          unknown_authors=tuple(unknown),
+                          manual=manual)
         if written is not freeze and isinstance(out, dict) \
                 and isinstance(out.get("freeze"), Mapping):
             # La base n'appartient qu'à la marque : la forme rendue garde
