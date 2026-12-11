@@ -1,6 +1,6 @@
 # External module public contract, version 1
 
-Contract revision: **1.26, 11 December 2026**. Scope: an
+Contract revision: **1.27, 11 December 2026**. Scope: an
 installed external module and its client processes. Reference:
 [#5827](https://github.com/manaty/ameesh/issues/5827),
 first document tranche [#5856](https://github.com/manaty/ameesh/issues/5856).
@@ -127,6 +127,15 @@ whitespace trimmed), and gets the same bounded reason (empty, control/binary,
 JSON-only, base64/hexadecimal), while a body over `MAX_BODY_BYTES` is reported
 unreadable; the check is consultative and `submit` keeps its refusal as the
 authority; it is additive to 1.25.
+Revision 1.27 adds `ameesh budget account BILLING_ACCOUNT --json` (#10249,
+manaty/ameesh#7345) and `GET /api/v1/budget/accounts/{account}`: the read-only
+daily envelope of one billing account — cap, zone, calendar day, reset,
+settled, reserved, kept and remaining amounts, and a closed availability reason
+(`no_envelope`, `invalid_envelope`) — so a consumer reads the amount and the
+timezone of an account without opening a reservation, naming an agent, or
+relying on the whole `ameesh budget` document; an unknown account or an
+account without an envelope is `available: false` with null amounts, never a
+zero; it is additive to 1.26.
 
 The [Contoso mapping](../design/contoso-public-contract-mapping.md) records the concrete
 consumer and the missing surfaces. This document defines the supported boundary;
