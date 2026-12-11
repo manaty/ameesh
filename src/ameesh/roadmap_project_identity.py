@@ -14,10 +14,8 @@ def _accepted_canons(cfg, db, canon_id):
     if not selected:
         raise ValueError("no configured canon for this portfolio identity")
     for snapshot in selected:
-        if (not snapshot.readable or snapshot.untrusted or not snapshot.sources
-                or any(f.severity == canon.ERROR or f.code == "member-absent"
-                       for f in snapshot.load_findings)):
-            raise ValueError("cannot verify a Member against an incomplete canon")
+        if not snapshot.readable or snapshot.untrusted or not snapshot.sources:
+            raise ValueError("cannot verify a Member against an unreadable or untrusted canon")
         accepted = canon_sync.last_applied(db, snapshot.state_key)
         root = snapshot.sources[0]
         if (not accepted or accepted["root_member"] != root.member
@@ -26,6 +24,29 @@ def _accepted_canons(cfg, db, canon_id):
                     for s in snapshot.sources)):
             raise ValueError("Member identity requires the synchronized canon revision")
     return selected
+
+
+def _blocking_finding(snapshot, card):
+    """#10192 : the first finding that leaves THIS Member card unverifiable.
+
+    A finding names the federation source it concerns (`Finding.member`).
+    Only the source that declares the card, and findings bound to no source,
+    stand between the card and its verification; an error or an absent
+    source elsewhere in the federation, or in another canon, does not.
+    """
+    for f in snapshot.load_findings:
+        if ((f.severity == canon.ERROR or f.code == "member-absent")
+                and f.member in ("", card.fiche.member)):
+            return f
+    return None
+
+
+def _describe(snapshot, f):
+    where = ", ".join(part for part in (
+        "canon %s" % snapshot.id if snapshot.id else "",
+        "member %s" % f.member if f.member else "",
+        "path %s" % f.path if f.path else "") if part)
+    return "%s (%s): %s" % (f.code, where or "canon", f.message)
 
 
 def actor(cfg, db, explicit, *, canon_id=None):
@@ -56,17 +77,26 @@ def actor(cfg, db, explicit, *, canon_id=None):
 
     matches = set()
     unmatched = set()
+    cards = []
     for snapshot in _accepted_canons(cfg, db, canon_id):
         for member in snapshot.members:
             name = "human:" + member.title
             verified = resident_queue.verify_human(name, member.local_accounts, user=user, host=host)
             if verified.verified and snapshot.resolve_human(name) == name:
                 matches.add(name)
+                cards.append((snapshot, member))
             else:
                 unmatched.add(name)
     if len(matches) != 1 or matches & unmatched:
         raise ValueError("local account must resolve to one unambiguous human Member")
     human = matches.pop()
+    # #10192 : the verdict waits for the Member; only findings on its own
+    # card's source (or on no source) keep it unverifiable, and are named.
+    for snapshot, card in cards:
+        blocking = _blocking_finding(snapshot, card)
+        if blocking is not None:
+            raise ValueError("cannot verify %s against an incomplete canon: %s"
+                             % (human, _describe(snapshot, blocking)))
     if explicit and candidate != human:
         raise ValueError("portfolio actor differs from the verified human Member")
     return human
