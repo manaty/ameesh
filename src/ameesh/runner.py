@@ -6878,6 +6878,10 @@ class AgentWorker(threading.Thread):
         `result` Claude `is_error`, #1397), pas le modèle (B dev3 #53375) ;
         ni un texte d'erreur du fournisseur ou du compte (authentification,
         crédit, quota, débit), même rendu comme réponse (auditeur, 11/12).
+        Seul un texte de message du modèle (`model_message` : bloc texte d'un
+        `assistant` Claude du fil principal, `agent_message` Codex, `final`
+        dsh/ACP) compte : un `result` Claude seul est le récapitulatif du CLI,
+        pas une preuve d'appel au modèle (B cx2 #252055).
         Flux illisible : False (aucune preuve que le modèle a lu sa consigne)."""
         harnais = self._ledger_harness() or "other"
         try:
@@ -6892,9 +6896,12 @@ class AgentWorker(threading.Thread):
                     lu = self._parse(adapter, ligne)
                     if lu.get("error"):
                         continue
-                    final = lu.get("final")
-                    if isinstance(final, str) and final.strip() \
-                            and not self._texte_de_refus(harnais, final):
+                    # B cx2 #252055 : seul un message du modèle lui-même
+                    # (`model_message` de l'adaptateur), jamais le `final`
+                    # normalisé, qui pour Claude vient du `result` du CLI
+                    texte = lu.get("model_message")
+                    if isinstance(texte, str) and texte.strip() \
+                            and not self._texte_de_refus(harnais, texte):
                         return True
         except (OSError, ValueError, adapters.HarnessMissing):
             return False

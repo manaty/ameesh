@@ -13,7 +13,7 @@ import os
 import unittest
 from unittest import mock
 
-from ameesh import auth_failure, mail, registry
+from ameesh import adapters, auth_failure, mail, registry
 from ameesh.runner import AgentWorker, Runner
 
 from .support import FAKEBIN, PgTestCase
@@ -137,6 +137,41 @@ class ZeroTokenTurnTest(PgTestCase):
         self.assertIsNone(row["delivered_ts"])
         self.assertEqual(row["status"], "pending")
         self.assertTrue(mail.maybe_redelivered(row))
+
+    def test_claude_result_alone_is_not_a_model_answer(self):
+        # B cx2 #252055 : un `result` non `is_error`, non vide et hors
+        # signatures de refus, sans aucun message de l'assistant, à 0/0 : le
+        # récapitulatif du CLI ne prouve aucun appel au modèle
+        worker = self._worker("resultat-seul", harness="claude")
+        rid = mail.send(self.db, "orch", "resultat-seul",
+                        "Review request: lot #8", kind="request")
+        spec = worker.pick()
+        with self._env(AMEESH_TEST_CLAUDE_NO_CALL="1",
+                       AMEESH_TEST_RESULT="Done: everything is in order."):
+            worker.run_turn(spec)
+        row = mail.get(self.db, rid)
+        self.assertIsNone(row["delivered_ts"])
+        self.assertTrue(mail.maybe_redelivered(row))
+
+    def test_model_message_provenance(self):
+        # B cx2 #252055 : l'adaptateur ne marque `model_message` que sur un
+        # message du modèle du fil principal, jamais sur le `result` du CLI
+        claude = adapters.ClaudeStream()
+        self.assertNotIn("model_message", claude.parse_event(
+            {"type": "result", "result": "Done", "is_error": False}))
+        self.assertEqual(claude.parse_event(
+            {"type": "assistant", "parent_tool_use_id": None,
+             "message": {"content": [{"type": "text", "text": "ok"}]}}
+        )["model_message"], "ok")
+        self.assertNotIn("model_message", claude.parse_event(
+            {"type": "assistant", "parent_tool_use_id": "outil-1",
+             "message": {"content": [{"type": "text", "text": "sous-agent"}]}}))
+        self.assertNotIn("model_message", claude.parse_event(
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "t", "name": "x", "input": {}}]}}))
+        self.assertEqual(adapters.CodexStream().parse_event(
+            {"type": "item.completed",
+             "item": {"type": "agent_message", "text": "ok"}})["model_message"], "ok")
 
     def test_provider_error_text_as_answer_requeues_its_request(self):
         # auditeur (11/12), témoin négatif : un harnais qui sort 0 avec, pour
