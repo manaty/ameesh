@@ -280,6 +280,15 @@ def _split_live(out: dict, by_name: dict, closed: set,
         if respect_pause and row and rd.is_budget_pause(row):
             dead[name] = "budget paused"
             continue
+        # #10257 : un `blocked` de cause longue nommée (crédits du fournisseur
+        # épuisés, hôte non prêt, pause de compte) ne prendra pas de tour
+        # utile non plus : 3 alertes SLO à mty-amh-impl-11 le 10/12, tours à
+        # 0 jeton. Le pilote porte le geste.
+        if respect_pause and row and rd.is_blocked_pause(row):
+            dead[name] = "blocked (%s)" % (
+                str(row.get("status_text") or "").split(":", 1)[0].strip()
+                or "long cause")
+            continue
         if name.startswith("thread:") or name in covered:
             live[name] = text
             continue
@@ -808,6 +817,17 @@ def _slo_breach(alert: dict, *, level: int | None = None,
                 else ", reserved to %s" % _reserved_label(alert) if external
                 else ", external work done, to close" if alert.get("external_done")
                 else ", unassigned")))
+    also = [entry for entry in alert.get("also_steps") or ()
+            if isinstance(entry, dict)]
+    if also:
+        # #10257 : les autres étapes du même lot au même palier, fondues dans
+        # ce seul courrier (`exploitation._coalesce_slo_steps`).
+        head += " Same level also: %s." % "; ".join(
+            "step `%s` late by %s (target %s)"
+            % (entry.get("step_label") or entry.get("step") or "?",
+               sous_utilisation._duration(entry.get("value") or 0),
+               sous_utilisation._duration(entry.get("threshold") or 0))
+            for entry in also)
     # #2016 : quand la commande est proposée, elle porte le titulaire lu
     # (`--if-holder`) : le pilote ou le bureau parti de ce brief est refusé si
     # le lot a changé de main entre-temps, au lieu d'écraser le premier geste.
