@@ -730,7 +730,10 @@ fi
 # `done=`, et un passage suivant ne retire que les instantanes termines depuis
 # plus de 24 h. Preuves exigees avant tout retrait : nom exact `snap-<8 hex>`,
 # marqueur dont le SHA complet correspond au nom, aucun `.git`, jamais le SHA
-# courant. Sans cela un dossier d'environ 40 Mo restait a chaque release : 161
+# courant. Creation, usage et purge sont serialises par un verrou `flock` sur
+# l'hote (`$snap/.ameesh-snapshots.lock`) : sans lui, une purge pouvait lire
+# l'ancien marqueur puis retirer le dossier qu'une autre sequence venait de
+# recreer. Sans cela un dossier d'environ 40 Mo restait a chaque release : 161
 # dossiers, 5,2 Go mesures sur ameesh-agents-2 le 11/12. Un instantane est
 # reproductible depuis son SHA (`git archive`), rien ne se perd.
 STAGING_ID="$(hostname 2>/dev/null || echo hote):$$:$(date -u +%s)"
@@ -756,6 +759,12 @@ sha=$2
 id=$3
 [[ $snap = /* ]] || exit 0
 [[ $sha =~ ^[0-9a-f]{40}$ ]] || exit 0
+[ -d "$snap" ] || exit 0
+# #10260 : le meme verrou d'hote que les creations/usage. Il couvre la lecture
+# du marqueur ET le rm, sinon une sequence pouvait recreer le dossier entre les
+# deux et se le faire retirer.
+exec 9>"$snap/.ameesh-snapshots.lock" || exit 0
+flock -w 30 9 || exit 0
 current="$snap/snap-${sha:0:8}"
 # 1) La sequence courante marque son propre instantane comme termine. Le
 #    prochain passage ne le retirera qu'apres 24 h ; s'il a ete recree par
@@ -790,6 +799,7 @@ REMOTE
 }
 nettoyer() {
   local rc=$?
+  nettoyer_snapshots || true
   if [ "${SUIVI_DEMARRE:-0}" = 1 ]; then
     # EXIT is best effort only. SIGKILL or a dead launcher is detected by
     # the independent alerts pass from the already committed deadline.
@@ -807,7 +817,6 @@ nettoyer() {
   rm -f "$SUIVI_COURANTE" "$SUIVI_PROGRES"
   local f
   for f in ${FICHIER_HOTE[@]+"${FICHIER_HOTE[@]}"}; do rm -f "$f"; done
-  nettoyer_snapshots || true
   return "$rc"
 }
 # #5425 : l'etape en cours (hote, etape, debut) et le progres des runners, lus
@@ -1026,6 +1035,11 @@ depot=$2
 snap=$3
 executor_role=${4:-ameesh_executor}
 id=${5:?}
+# #10260 : verrou de l'hote pour la creation ET l'usage de l'instantane ; la
+# purge prend le meme verrou avant son controle et son rm.
+mkdir -p -- "$snap"
+exec 9>"$snap/.ameesh-snapshots.lock"
+flock -w 30 9 || { echo "verrou des instantanes occupe" >&2; exit 75; }
 d="$snap/snap-${R:0:8}"
 rm -rf -- "$d"
 mkdir -p -- "$d"
@@ -1069,6 +1083,10 @@ R=$1
 depot=$2
 snap=$3
 id=${4:?}
+# #10260 : verrou de l'hote pour la creation ET l'usage de l'instantane.
+mkdir -p -- "$snap"
+exec 9>"$snap/.ameesh-snapshots.lock"
+flock -w 30 9 || { echo "verrou des instantanes occupe" >&2; exit 75; }
 d="$snap/snap-${R:0:8}"
 rm -rf -- "$d"
 mkdir -p -- "$d"

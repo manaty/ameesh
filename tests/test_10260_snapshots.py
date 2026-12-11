@@ -8,11 +8,14 @@ séquence. Le dossier ne servait qu'à cette séquence et n'était jamais retir�
 11/12/2026. Le correctif marque la fin de la séquence dans `.ameesh-snapshot`
 puis retire, au passage suivant, les seuls instantanés terminés depuis plus de
 24 h qui prouvent leur appartenance (nom exact `snap-<8 hex>`, SHA complet du
-marqueur cohérent, aucun `.git`, jamais le SHA courant). Ce module vérifie le
-geste distant lui-même, sans ssh ni VM.
+marqueur cohérent, aucun `.git`, jamais le SHA courant). Création, usage et
+purge partagent un verrou `flock` sur l'hôte : le contrôle du marqueur et le
+`rm` sont atomiques vis-à-vis d'une recréation concurrente. Ce module vérifie
+le geste distant lui-même, sans ssh ni VM.
 """
 from __future__ import annotations
 
+import fcntl
 import os
 import subprocess
 import tempfile
@@ -38,6 +41,16 @@ def _run_cleanup(work: Path, sha: str, seq: str) -> subprocess.CompletedProcess:
     return subprocess.run(
         ["bash", "-s", "--", str(work), sha, seq],
         input=_remote_cleanup(), text=True, capture_output=True, timeout=60)
+
+
+def _start_cleanup(work: Path, sha: str, seq: str) -> subprocess.Popen:
+    proc = subprocess.Popen(
+        ["bash", "-s", "--", str(work), sha, seq],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True)
+    proc.stdin.write(_remote_cleanup())
+    proc.stdin.close()
+    return proc
 
 
 class SnapshotCleanupTest(unittest.TestCase):
@@ -146,6 +159,19 @@ class SnapshotCleanupTest(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertTrue(old.exists())
 
+    def test_le_verrou_bloque_le_rm_pendant_une_recreation(self):
+        """Témoin de concurrence : le contrôle et le rm sont sous le verrou."""
+        old = self.make("b" * 40, "seq-old", done=True, age=OLD)
+        lock = open(self.work / ".ameesh-snapshots.lock", "w")
+        self.addCleanup(lock.close)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        proc = _start_cleanup(self.work, "a" * 40, "seq-new")
+        time.sleep(0.3)
+        self.assertTrue(old.exists(), "le ménage a purgé sans le verrou")
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        proc.wait(timeout=10)
+        self.assertFalse(old.exists(), "le ménage n'a pas purgé après le verrou")
+
     def test_une_racine_relative_ne_supprime_rien(self):
         old = self.make("b" * 40, "seq-old", done=True, age=OLD)
         done = subprocess.run(
@@ -174,6 +200,17 @@ class StagingWiringTest(unittest.TestCase):
         start = self.text.index("nettoyer_snapshots() {")
         body = self.text[start:self.text.index("\n}\n", start)]
         self.assertIn("$snap_q $sha_q $id_q", body)
+
+    def test_le_menage_passe_avant_la_publication_du_suivi(self):
+        start = self.text.index("nettoyer() {")
+        body = self.text[start:self.text.index("\n}\n", start)]
+        self.assertLess(body.index("nettoyer_snapshots"),
+                        body.index("publier_suivi"))
+
+    def test_creation_et_purge_partagent_le_verrou(self):
+        self.assertEqual(self.text.count("flock -w 30 9"), 3)
+        self.assertEqual(
+            self.text.count('exec 9>"$snap/.ameesh-snapshots.'), 3)
 
     def test_le_menage_ne_tourne_pas_a_blanc(self):
         start = self.text.index("nettoyer_snapshots() {")
