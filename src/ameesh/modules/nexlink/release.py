@@ -536,14 +536,18 @@ def train_proof(project, sha, reading):
     for context, workflow in due:
         if statuses.get(context) != "success" or workflow not in proven:
             return None
+    # B d'ameesh-dev3 (#251851) : seul un workflow dû, prouvé par son run
+    # dispatché, excuse son push rouge ou en cours ; un dispatch vert hors
+    # des parts dues (Docs gate) ne masque jamais son propre push rouge.
+    owed = {workflow for _context, workflow in due}
     open_checks = set(reading.get("negative", ())) | set(reading.get("pending", ())) \
         | {row.get("check") for row in reading.get("unconcluded", ())}
-    if any(name not in proven for name in open_checks if not name.startswith("lot/")):
+    if any(name not in owed for name in open_checks if not name.startswith("lot/")):
         return None
     return {"head": sha, "train": True,
             "tree": rc._out(project.repo, "rev-parse", "--verify", "%s^{tree}" % sha),
             "required": parts,
-            "runs": [rc._run_evidence(proven[name]) for name in sorted(proven)]}
+            "runs": [rc._run_evidence(proven[name]) for name in sorted(owed)]}
 
 
 def _train_due(project, sha):

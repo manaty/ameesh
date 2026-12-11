@@ -88,6 +88,12 @@ class TrainProofTest(unittest.TestCase):
     def test_a_red_workflow_the_train_did_not_run_retains_the_head(self):
         self.assertIsNone(self.proof(self.reading(negative=["Docs gate"])))
 
+    def test_a_green_dispatch_outside_the_due_parts_never_excuses_its_push_red(self):
+        """B d'ameesh-dev3 (#251851) : un Docs gate dispatché à la main."""
+        self.runs.append(run("Docs gate", 22, "success"))
+        self.assertIsNone(self.proof(self.reading(negative=["Docs gate"])))
+        self.assertIsNone(self.proof(self.reading(pending=["Docs gate"])))
+
     def test_a_red_push_run_of_a_proven_workflow_does_not(self):
         self.assertTrue(self.proof(self.reading(negative=["Backend suite"]))["train"])
 
