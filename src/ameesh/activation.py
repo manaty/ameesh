@@ -244,6 +244,9 @@ def activated_at(db, sha: str, *, lot: int | None = None, cfg=None) -> dict:
     the run. `{"at": None, "why": …}` otherwise: nothing readable, not deployed
     yet, a stale root copy (#9623), or an unreadable history. A run older than
     the kept history starts at its oldest kept proof: later, never earlier.
+    An attestation whose root copy hid the lot ends the run (#10203 B): if it
+    is the latest and a conclusive root reread restored the copy since, the
+    run starts at that reread, never at the attestation.
     Read only, fail-closed: an error proves nothing."""
     from . import staging_pending
     sha = str(sha or "").strip().lower()
@@ -281,8 +284,21 @@ def activated_at(db, sha: str, *, lot: int | None = None, cfg=None) -> dict:
         if entry.get("absent") or not entry.get("sha"):
             continue
         start = None
-        for row in reversed(history.get(host) or []):
+        rows = history.get(host) or []
+        for index in range(len(rows) - 1, -1, -1):
+            row = rows[index]
             if row.get("absent") or not holds(row.get("sha")):
+                break
+            if _root_copy_hides(row, host, lot):
+                # #10203 B (cx2) : une copie root périmée cachait le lot à
+                # cette attestation. Seule la dernière peut avoir été rétablie
+                # depuis (relecture root concluante, #9845) : l'activation
+                # date alors de cette relecture, jamais de l'attestation.
+                if index == len(rows) - 1 and not _root_copy_hides(entry, host, lot):
+                    start = _reread_at(entry, host)
+                    if start is None:
+                        return {"at": None,
+                                "why": "rétablissement root de %s non daté" % host}
                 break
             start = float(row["at"])
         if start is None:
@@ -291,3 +307,32 @@ def activated_at(db, sha: str, *, lot: int | None = None, cfg=None) -> dict:
     if not starts:
         return {"at": None, "why": "aucun hôte de staging actif"}
     return {"at": max(starts), "why": ""}
+
+
+def _root_sheet(entry, host: str) -> dict | None:
+    controles = entry.get("controles_vm") if isinstance(entry, dict) else None
+    if not isinstance(controles, dict):
+        return None
+    sheet = (controles.get("hotes") or {}).get(host)
+    return sheet if isinstance(sheet, dict) else None
+
+
+def _root_copy_hides(entry, host: str, lot: int | None) -> bool:
+    """#10203 : the host's root copy, at this attestation, leaves the lot out
+    (`root_copy_exclusions`, #9623), or names its lots incompletely."""
+    sheet = _root_sheet(entry, host)
+    if sheet is None or sheet.get("verdict") not in ("retard", "manquant"):
+        return False
+    if not sheet.get("lots_complets", True):
+        return True
+    return lot is not None and "#%d" % int(lot) in (sheet.get("lots") or ())
+
+
+def _reread_at(entry, host: str) -> float | None:
+    """#10203 : when the conclusive root reread that restored the host's
+    copy was recorded (`relu`, set by `vm_checks_reread.overlay`)."""
+    from . import staging_pending
+    sheet = _root_sheet(entry, host)
+    stamp = sheet.get("relu") if sheet else None
+    at = staging_pending._stamp({"date": stamp}, None)
+    return float(at) if at is not None else None

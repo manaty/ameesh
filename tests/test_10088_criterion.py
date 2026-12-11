@@ -10,6 +10,7 @@ Un lot sans critère déclaré garde le comportement d'avant.
 from __future__ import annotations
 
 import time
+import datetime
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -293,6 +294,48 @@ class ActivatedAtTest(unittest.TestCase):
                 self.assertIn(why, got["why"])
         self.assertEqual(activation.activated_at(None, "")["why"],
                          "commit de fusion inconnu")
+
+    @staticmethod
+    def root(row, host, verdict, lots=(), complete=True, relu=None):
+        sheet = {"verdict": verdict, "lots": list(lots), "lots_complets": complete}
+        if relu is not None:
+            sheet["relu"] = relu
+        return dict(row, controles_vm={"hotes": {host: sheet}})
+
+    def test_une_copie_root_retablie_date_l_activation_de_la_relecture(self):
+        # B cx2 : attestation à T1 dont la copie root cache le lot, relecture
+        # root concluante à T3 ; l'activation date de T3, jamais de T1
+        stale = self.root(self.row("n1", T), "vm1", "retard", lots=("#7",))
+        restored = self.root(self.row("n1", T), "vm1", "ok",
+                             relu=datetime.datetime.fromtimestamp(
+                                 T + 2 * H, datetime.timezone.utc).isoformat())
+        got = self.reading({"vm1": restored}, {"vm1": [stale]}, holding={"n1"})
+        self.assertEqual(got, {"at": T + 2 * H, "why": ""})
+
+    def test_une_copie_root_perimee_plus_ancienne_coupe_la_suite(self):
+        history = {"vm1": [self.row("n1", T),
+                           self.root(self.row("n2", T + H), "vm1", "retard",
+                                     lots=("#7",)),
+                           self.root(self.row("n3", T + 3 * H), "vm1", "ok")]}
+        got = self.reading({"vm1": history["vm1"][-1]}, history,
+                           holding={"n1", "n2", "n3"})
+        self.assertEqual(got["at"], T + 3 * H)
+
+    def test_une_copie_root_qui_cache_un_autre_lot_ne_coupe_rien(self):
+        history = {"vm1": [self.root(self.row("n1", T), "vm1", "retard",
+                                     lots=("#8",)),
+                           self.row("n2", T + H)]}
+        got = self.reading({"vm1": history["vm1"][-1]}, history,
+                           holding={"n1", "n2"})
+        self.assertEqual(got["at"], T)
+
+    def test_une_liste_incomplete_ou_un_retablissement_non_date_ne_prouve_rien(self):
+        incomplete = self.root(self.row("n1", T), "vm1", "retard", complete=False)
+        history = {"vm1": [self.row("n0", T - H), incomplete]}
+        restored = self.root(self.row("n1", T), "vm1", "ok")
+        got = self.reading({"vm1": restored}, history, holding={"n0", "n1"})
+        self.assertIsNone(got["at"])
+        self.assertIn("rétablissement root de vm1 non daté", got["why"])
 
     def test_une_erreur_ne_prouve_rien(self):
         with mock.patch.object(activation, "evidence",
