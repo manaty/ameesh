@@ -559,6 +559,26 @@ class ChangeTest(_DelegateFixture):
                     self.assertRaisesRegex(database.DbError, "append-only"):
                 self.db.execute(statement)
 
+    def test_one_decision_id_across_journals_even_for_a_previous_writer(self):
+        # cx2 #252221 : the N-1 move writer looks up moves only; SQL refuses
+        # its insert under a change's key, and a change under a move's key.
+        change = self.change(0, "shared", actor=EDITOR, approval=None, binding=False,
+                             projects=[D])
+        with self.assertRaisesRegex(database.DbError, "already used"):
+            with self.db.transaction() as tx:
+                tx.execute("UPDATE roadmap_portfolios SET version = 2 WHERE name = 'Web'")
+                tx.execute(
+                    "INSERT INTO roadmap_portfolio_moves AS m (name, version, decision_id, actor,"
+                    " project, before_project) VALUES (%s, %s, %s, %s, %s, %s)",
+                    ("Web", 2, "shared", EDITOR, C, A))
+        moved = order.move_before(self.db, "Web", C, A, 1, "moved", EDITOR)
+        with self.assertRaisesRegex(database.DbError, "already used"):
+            with self.db.transaction() as tx:
+                tx.execute("INSERT INTO roadmap_portfolio_changes (name, version, decision_id,"
+                           " actor, add_projects) VALUES ('Web', 3, 'moved', %s, %s)",
+                           (EDITOR, [B]))
+        self.assertEqual(order.get(self.db, "Web", EDITOR)["history"], [change, moved])
+
     def test_first_change_requires_the_policy_even_as_owner(self):
         with self.assertRaisesRegex(database.DbError, "role-roadmap-portfolio.sql"):
             with self.db.transaction() as tx:

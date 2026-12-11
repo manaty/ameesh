@@ -4,8 +4,9 @@
 --
 -- 1. `roadmap_portfolio_changes` is the append-only journal of those changes.
 --    It shares the order's `version` sequence with `roadmap_portfolio_moves`;
---    the code allocates both under the order's row lock, and one decision ID
---    is used once across the two journals.
+--    the code allocates both under the order's row lock. One decision ID is
+--    used once across the two journals, enforced in SQL (see the end): an N-1
+--    move writer only looks up `roadmap_portfolio_moves`.
 -- 2. A change only adds: `add_delegates` (agents) and `add_projects`
 --    (appended in order). At least one of them is nonempty.
 -- 3. An undelegated change is a human editor's (`human:` actor): an agent
@@ -16,7 +17,8 @@
 --    active binding of that agent.
 --
 -- Additive: one new table with its policy, triggers and
--- guard. Code N-1 never reads or writes it; its moves stay valid. The role
+-- guard. Code N-1 never reads or writes it; its moves stay valid, except
+-- one reusing a change's decision ID, refused by the guard below. The role
 -- contract (`role-roadmap-portfolio.sql`) enables row-level security on it.
 CREATE TABLE roadmap_portfolio_changes (
     name text NOT NULL REFERENCES roadmap_portfolios(name),
@@ -75,3 +77,35 @@ CREATE TRIGGER roadmap_portfolio_change_require_policy BEFORE INSERT ON roadmap_
 -- The 0654 guard, reused: it reads only name, actor, approval and binding_id.
 CREATE TRIGGER roadmap_portfolio_delegated_change BEFORE INSERT ON roadmap_portfolio_changes
     FOR EACH ROW EXECUTE FUNCTION ameesh_roadmap_portfolio_delegated_move();
+
+-- One decision ID per order across both journals (avis cx2 #252221). The N-1
+-- move writer checks only `roadmap_portfolio_moves`; this guard refuses its
+-- insert when a change already holds the key, and the reverse. Both writers
+-- hold the order's row lock (`lock` FOR UPDATE, `apply_move` UPDATE) before
+-- they insert, so the lookup is serialized. SECURITY DEFINER, owner-only
+-- search_path: a service provisioned before 0658 has no grant on the change
+-- journal, and its moves must keep working; the function returns nothing but
+-- a refusal, and reads only the existence of (name, decision_id).
+CREATE OR REPLACE FUNCTION ameesh_roadmap_portfolio_decision_unique() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    other regclass := CASE WHEN tg_table_name = 'roadmap_portfolio_moves'
+                           THEN format('%I.roadmap_portfolio_changes', tg_table_schema)::regclass
+                           ELSE format('%I.roadmap_portfolio_moves', tg_table_schema)::regclass END;
+    taken boolean;
+BEGIN
+    EXECUTE format('SELECT EXISTS (SELECT FROM %s WHERE name = $1 AND decision_id = $2)', other)
+       INTO taken USING NEW.name, NEW.decision_id;
+    IF taken THEN
+        RAISE EXCEPTION 'portfolio decision ID % is already used for %', NEW.decision_id, NEW.name
+            USING ERRCODE = 'unique_violation';
+    END IF;
+    RETURN NEW;
+END
+$$;
+-- ameesh: trigger compatible with previous code — an N-1 move with a fresh
+-- decision ID passes unchanged; only reusing a change's key is refused.
+CREATE TRIGGER roadmap_portfolio_move_decision_unique BEFORE INSERT ON roadmap_portfolio_moves
+    FOR EACH ROW EXECUTE FUNCTION ameesh_roadmap_portfolio_decision_unique();
+CREATE TRIGGER roadmap_portfolio_change_decision_unique BEFORE INSERT ON roadmap_portfolio_changes
+    FOR EACH ROW EXECUTE FUNCTION ameesh_roadmap_portfolio_decision_unique();
