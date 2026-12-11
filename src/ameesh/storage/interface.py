@@ -1038,19 +1038,24 @@ class TurnCosts(Domain):
         cum_output_tokens ; ou None. `agent=None` (L71) : tout agent."""
 
     @abc.abstractmethod
-    def last_turns(self, agents: Sequence[str]) -> list[dict]:
-        """#10283 : le dernier tour **non écarté** de chaque agent.
+    def last_turns(self, agents: Sequence[str], count: int = 2) -> list[dict]:
+        """#10283 : les derniers tours **non écartés** de chaque agent (borné).
 
-        Une ligne par agent de `agents` qui a au moins un tour non écarté,
-        dans l'ordre des noms : `agent`, `harness`, `session`, `turn_id`,
-        `input_tokens`, `cached_input_tokens`, `output_tokens` et
-        `recorded_ts` (epoch). Lecture seule, bornée par la liste ; liste
-        vide sans agent. Les appels fournisseur relayés
-        (`turn = 'provider-response'`) ne sont pas des tours et sont ignorés :
-        un exécuteur médié garde son issue (#10256). Sert à la désignation :
-        un dernier tour dont les trois compteurs sont **lus** à zéro n'a rien
-        produit (crédit épuisé), un compteur illisible ou aucun tour ne prouve
-        rien et n'exclut personne."""
+        Jusqu'à `count` lignes par agent de `agents`, du plus récent au plus
+        ancien puis par nom : `agent`, `harness`, `session`, `turn_id`,
+        `input_tokens`, `cached_input_tokens`, `output_tokens`,
+        `recorded_ts` (epoch) et `outcome_status`. Lecture seule, bornée par
+        la liste et par `count` ; liste vide sans agent ou sans tour. Les
+        appels fournisseur relayés (`turn = 'provider-response'`) ne sont pas
+        des tours et sont ignorés : un exécuteur médié garde son issue
+        (#10256). `outcome_status` est la fin durable du tour dans la
+        conversation (`turn_end` : `completed`, `failed`, `interrupted`), ou
+        None sans preuve. Sert à la désignation : seuls des tours dont les
+        trois compteurs sont **lus** à zéro **et** dont la fin prouve qu'ils
+        n'ont rien produit (`failed`/`interrupted`) forment une série non
+        productive ; un tour `completed` à 0/0 a répondu (#10256), un compteur
+        illisible, une fin inconnue ou aucun tour ne prouvent rien et
+        n'excluent personne."""
         raise NotImplementedError
 
     @abc.abstractmethod

@@ -237,8 +237,9 @@ class Inputs:
     correctors: list
     candidates: list
     notify: str
-    #: #10283 : agents dont le dernier tour mesuré n'a produit aucun jeton ; ils
-    #: ne sont pas candidats et leurs sièges manuels ne couvrent pas ce gel.
+    #: #10283 : agents dont les derniers tours 0/0 ont une fin qui prouve
+    #: qu'ils n'ont rien produit ; ils ne sont pas candidats et leurs sièges
+    #: manuels ne couvrent pas ce gel.
     unproductive: tuple = ()
     manual: list = field(default_factory=list)
     #: the manual reviewers that prove an independent family (#2627)
@@ -1694,42 +1695,106 @@ def _notify(cfg, db, project: str, listing: Sequence[Mapping]) -> str:
 
 #: #10283 : les trois compteurs d'un tour. Les trois lus à zéro = rien produit.
 ZERO_TOKEN_COLUMNS = ("input_tokens", "cached_input_tokens", "output_tokens")
+#: #10283 : nombre de tours non productifs consécutifs qui fait une série.
+#: Un seul peut être un échec passager (429, #4491 B1) : il n'exclut pas.
+ZERO_TOKEN_STREAK = 2
+#: #10283 : écart minimal entre le plus récent et le plus ancien tour de la
+#: série. Deux échecs rapprochés sont une reprise (429 relancé en 60 s) ; une
+#: série étalée est une indisponibilité durable.
+ZERO_TOKEN_MIN_SPAN_S = 5 * 60.0
+#: #10283 : borne de la garde. Au-delà, le relecteur redevient candidat : un
+#: tour productif n'est pas la seule issue (B de cx2 : un relecteur sain aux
+#: tours 0/0 ne pouvait jamais retrouver son siège ; N de l'auditeur : une
+#: borne de temps ou une sonde). La désignation qui suit sert de sonde.
+ZERO_TOKEN_GUARD_S = 2 * 3600.0
+#: #10283 : borne de lecture par agent, assez pour dater le début d'une série.
+ZERO_TOKEN_READ = 32
 
 
-def _zero_token_reviewers(db, listing: Sequence[Mapping]) -> tuple:
-    """#10283 : les agents dont le dernier tour mesuré n'a produit aucun jeton.
+def _zero_token_values(row: Mapping) -> Optional[tuple]:
+    """Les trois compteurs lus d'une ligne, ou None si l'un est illisible."""
+    values = []
+    for column in ZERO_TOKEN_COLUMNS:
+        value = (row or {}).get(column)
+        if value is None:
+            return None
+        try:
+            values.append(int(value))
+        except (TypeError, ValueError):
+            return None
+    return tuple(values)
 
-    Le grand livre (`turn_costs`) est la mesure, pas le texte du registre : un
-    relecteur dont le crédit est épuisé termine ses tours à 0/0 sans que son
-    état cesse de paraître disponible. Le **dernier** tour non écarté de chaque
-    agent décide ; un tour productif le rend donc candidat de nouveau. Aucune
-    ligne, ou un compteur illisible, ne prouve rien : le doute n'exclut
-    personne (seul un zéro **lu** exclut). Une lecture en échec rend une liste
-    vide, jamais une exclusion devinée.
+
+def _turn_effect(row: Mapping) -> Optional[bool]:
+    """Le tour a-t-il produit une réponse ? None = illisible (doute).
+
+    La fin durable du tour (`turn_end` de la conversation) est la preuve, pas
+    les compteurs : `completed` est un tour effectif, même à 0/0 (fil Codex
+    repris à cumul inchangé avec réponse, #10256, B de cx2) ; `failed` ou
+    `interrupted` n'a rien produit. Un statut absent ou inconnu ne prouve
+    rien.
+    """
+    status = str((row or {}).get("outcome_status") or "").strip().lower()
+    if not status:
+        return None
+    if status == "completed":
+        return True
+    if status in ("failed", "interrupted"):
+        return False
+    return None
+
+
+def _zero_token_reviewers(db, listing: Sequence[Mapping], *, now=None) -> tuple:
+    """#10283 : les agents dont les derniers tours n'ont rien produit.
+
+    Le grand livre (`turn_costs`) donne la mesure, la fin de tour de la
+    conversation (`turn_end`) la preuve : un relecteur dont le crédit est
+    épuisé termine ses tours à 0/0 avec une fin `failed`, sans que son état
+    cesse de paraître disponible. Le tour le plus récent décide : productif,
+    `completed` même à 0/0 (#10256), ou sans preuve, il ne s'exclut pas. Une
+    série de `ZERO_TOKEN_STREAK` tours 0/0 `failed`/`interrupted` consécutifs,
+    étalée sur au moins `ZERO_TOKEN_MIN_SPAN_S` et dont le plus ancien date de
+    moins de `ZERO_TOKEN_GUARD_S`, exclut ; la garde est bornée et la
+    désignation qui suit la borne sert de sonde. Un compteur illisible, une
+    ligne écartée, un appel fournisseur relayé, une série trop courte ou trop
+    rapprochée, ou aucun tour ne prouvent rien : le doute n'exclut personne.
+    Une lecture en échec rend une liste vide, jamais une exclusion devinée.
     """
     names = sorted({str((row or {}).get("name") or "").strip()
                     for row in listing or ()} - {""})
     if not names:
         return ()
     try:
-        rows = storage.of(db).turn_costs.last_turns(names)
+        rows = storage.of(db).turn_costs.last_turns(names, count=ZERO_TOKEN_READ)
     except Exception:  # noqa: BLE001 - grand livre illisible : aucun zéro prouvé
         return ()
-    out = set()
+    now = time.time() if now is None else float(now)
+    ledger: dict = {}
     for row in rows or ():
         name = str((row or {}).get("agent") or "").strip()
-        values = []
-        for column in ZERO_TOKEN_COLUMNS:
-            value = (row or {}).get(column)
-            if value is None:
-                break
-            try:
-                values.append(int(value))
-            except (TypeError, ValueError):
-                break
-        else:
-            if name and not any(values):
-                out.add(name)
+        if name:
+            ledger.setdefault(name, []).append(row)
+    out = set()
+    for name, turns in ledger.items():
+        streak = 0
+        start = newest = None
+        for row in turns:                 # du plus récent au plus ancien
+            ts = float((row or {}).get("recorded_ts") or 0.0)
+            if now - ts > ZERO_TOKEN_GUARD_S:
+                break                     # hors de la garde : plus de preuve
+            values = _zero_token_values(row)
+            if values is None or any(values):
+                break                     # compteur illisible ou tour productif
+            if _turn_effect(row) is not False:
+                break                     # répondu (0/0 effectif) ou doute
+            if streak == 0:
+                newest = ts
+            streak += 1
+            start = ts
+        if (streak >= ZERO_TOKEN_STREAK and start is not None
+                and newest is not None
+                and newest - start >= ZERO_TOKEN_MIN_SPAN_S):
+            out.add(name)
     return tuple(sorted(out))
 
 
@@ -1749,8 +1814,9 @@ def _candidates(listing: Sequence[Mapping], *, loads: Mapping, project: str, fam
     whose card does not prove the `propose` capacity and a role is not a
     candidate; an unreadable profile is reported through
     `unreadable_profiles` so the caller journals the doubt.
-    `unproductive` (#10283) names the agents whose last measured turn used no
-    token: they are not candidates until a productive turn.
+    `unproductive` (#10283) names the agents whose recent turns used no token
+    **and** whose recorded end proves they produced nothing: a bounded guard
+    keeps them out of the candidacy, then they are re-probed.
     """
     candidates = rd.candidates_from_registry(listing, loads=loads, project=project,
                                              families=families,
@@ -1889,10 +1955,11 @@ def _manual_seats(manual: Sequence[str], listing: Sequence[Mapping],
     seat stays in the column (a pilot gesture); only its counting stops. The
     list is ordered like the column.
 
-    #10283: a manual reviewer whose last measured turn used no token covers
-    nothing either (its credit is exhausted), unless its verdict is already on
-    the frozen head. #6664: an unavailable manual reviewer (budget pause,
-    stopped/dead, closed host) covers nothing either — the freeze must fall back on
+    #10283: a manual reviewer whose recent turns used no token with a recorded
+    end proving they produced nothing (a bounded guard) covers nothing either,
+    unless its verdict is already on the frozen head. #6664: an unavailable
+    manual reviewer (budget pause, stopped/dead, closed host) covers nothing
+    either — the freeze must fall back on
     another seat of the same family or of an eligible family instead of
     re-sending the request to a reviewer that will not read it. #7174: an
     operator pause covers nothing either unless its verdict is already on the
@@ -1927,9 +1994,10 @@ def _manual_seats(manual: Sequence[str], listing: Sequence[Mapping],
     answered_names = {str(name or "").strip().casefold()
                       for name in answered or () if str(name or "").strip()}
     closed = {str(host).strip() for host in closed_hosts or () if str(host).strip()}
-    # #10283 : un siège manuel dont le dernier tour mesuré n'a produit aucun
-    # jeton ne couvre rien, comme un relecteur indisponible ; un avis déjà
-    # rendu sur la tête reste une preuve et garde sa couverture.
+    # #10283 : un siège manuel dont les derniers tours 0/0 ont une fin qui
+    # prouve qu'ils n'ont rien produit ne couvre rien, comme un relecteur
+    # indisponible ; un avis déjà rendu sur la tête reste une preuve et garde
+    # sa couverture.
     unproductive = {str(name or "").strip() for name in unproductive or ()
                     if str(name or "").strip()}
     excluded = {str(value or "").strip().lower()
@@ -3908,19 +3976,14 @@ def _previous_designees(db, lot: int, freeze_id: int, current=None) -> list:
         return []
     kept = (None if current is None
             else {str(name or "").strip() for name in current or () if name})
-    # #10283 : la marque garde aussi les sièges manuels du gel, à part des
-    # automatiques. Le gel suivant les reconduit : la demande dit « siège
-    # gardé » et le pilote n'a pas à les re-désigner.
-    seats = list(mark[2].get("reviewers") or ()) + list(mark[2].get("manual") or ())
-    out: list = []
-    seen: set = set()
-    for reviewer in seats:
-        name = str((reviewer or {}).get("name") or "").strip()
-        if not name or name in seen or (kept is not None and name not in kept):
-            continue
-        seen.add(name)
-        out.append(dict(reviewer))
-    return out
+    # #10283 : seuls les sièges **automatiques** de la marque. Les sièges
+    # manuels y sont gardés à part (`manual`) et ne doivent jamais entrer dans
+    # la marque d'un report, où `_manual`/`_sync_reviewers` les liraient comme
+    # automatiques et les retireraient au gel frais suivant (B P1 auditeur).
+    return [dict(reviewer) for reviewer in (mark[2].get("reviewers") or ())
+            if str((reviewer or {}).get("name") or "").strip()
+            and (kept is None
+                 or str((reviewer or {}).get("name") or "").strip() in kept)]
 
 
 def _carried_in_transaction(tx, item: Mapping, freeze: Mapping,

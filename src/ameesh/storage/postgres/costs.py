@@ -47,28 +47,77 @@ class TurnCosts(interface.TurnCosts):
             " order by recorded_at desc, id desc limit 1", tuple(params))
         return rows[0] if rows else None
 
-    def last_turns(self, agents) -> list[dict]:
-        """#10283 : dernier tour non écarté de chaque agent (lecture bornée).
+    def last_turns(self, agents, count=2) -> list[dict]:
+        """#10283 : derniers tours non écartés de chaque agent (lecture bornée).
 
         L'ordre du grand livre (`recorded_at`, `id`) décide ; une ligne
         `void_reason` non nulle est ignorée, comme pour `last_profile`. Les
         compteurs sont rendus tels quels : l'appelant distingue un zéro
-        **lu** d'un compteur illisible, et n'exclut que le premier."""
+        **lu** d'un compteur illisible, et n'exclut que le premier. `count`
+        borne la lecture par agent (une série se date sur ses premiers tours).
+
+        `outcome_status` rapporte, quand elle existe, la fin durable du tour
+        dans la conversation (`turn_end` : `completed`, `failed`,
+        `interrupted`) ; `None` = pas de preuve (doute). Un tour 0/0 dont la
+        fin est `completed` a répondu (#10256) : seuls `failed`/`interrupted`
+        prouvent qu'il n'a rien produit.
+        """
         names = sorted({str(value or "").strip() for value in agents or ()
                         if str(value or "").strip()})
         if not names:
             return []
-        return self.db.query(
-            "SELECT DISTINCT ON (agent) agent, harness, session, turn_id,"
+        try:
+            limit = int(count)
+        except (TypeError, ValueError):
+            return []
+        if limit <= 0:
+            return []
+        rows = self.db.query(
+            "SELECT agent, harness, session, turn_id,"
             "       input_tokens, cached_input_tokens, output_tokens,"
             "       extract(epoch from recorded_at)::float8 AS recorded_ts"
-            "  FROM turn_costs"
-            " WHERE agent = ANY(%s::text[]) AND void_reason IS NULL"
+            "  FROM (SELECT agent, harness, session, turn_id,"
+            "               input_tokens, cached_input_tokens, output_tokens,"
+            "               recorded_at,"
+            "               row_number() OVER (PARTITION BY agent"
+            "                                  ORDER BY recorded_at DESC, id DESC)"
+            "                   AS seq"
+            "          FROM turn_costs"
+            "         WHERE agent = ANY(%s::text[]) AND void_reason IS NULL"
             # Un appel fournisseur relayé (`provider-response`) n'est pas un
-            # tour : un exécuteur médié garde son issue (#10256), et la
-            # dernière ligne doit être celle du tour pour dire ce qu'il a lu.
-            "   AND coalesce(turn, '') <> 'provider-response'"
-            " ORDER BY agent, recorded_at DESC, id DESC", (names,))
+            # tour : un exécuteur médié garde son issue (#10256).
+            "           AND coalesce(turn, '') <> 'provider-response') ranked"
+            " WHERE seq <= %s"
+            " ORDER BY agent, seq", (names, limit))
+        if not rows:
+            return rows
+        # #10283 : la preuve de fin de tour vit dans la conversation, pas dans
+        # le grand livre. Une ligne `turn_end` par tour (event_id) ; la plus
+        # récente tranche. Une table absente ou un statut illisible laisse le
+        # doute : aucune exclusion n'est devinée.
+        try:
+            endings = self.db.query(
+                "SELECT outcome.agent, outcome.turn,"
+                "       outcome.meta->>'status' AS status"
+                "  FROM unnest(%s::text[]) AS names(agent)"
+                "  CROSS JOIN LATERAL ("
+                "    SELECT c.agent, c.turn, c.meta"
+                "      FROM conversation_log c"
+                "     WHERE c.agent = names.agent AND c.kind = 'turn_end'"
+                "       AND c.turn IS NOT NULL"
+                "       AND c.meta->>'_conversation_policy' = '2'"
+                "     ORDER BY c.seq DESC LIMIT %s) outcome",
+                (names, limit))
+        except Exception:  # noqa: BLE001 - preuve illisible : aucun statut
+            endings = []
+        by_turn = {(str((row or {}).get("agent") or ""),
+                    str((row or {}).get("turn") or "")): str((row or {}).get("status") or "")
+                   for row in endings or ()}
+        for row in rows:
+            turn = str((row or {}).get("turn_id") or "")
+            row["outcome_status"] = (by_turn.get((str(row.get("agent") or ""), turn), "")
+                                     or None) if turn else None
+        return rows
 
     def last_before(self, agent, ts) -> dict | None:
         rows = self.db.query(

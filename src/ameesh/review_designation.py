@@ -572,10 +572,14 @@ def candidates_from_registry(rows: Iterable[Mapping], *, loads: Optional[Mapping
     by its pace cap alone (`review_pace_relief.pace_only_row`) is available:
     its runner serves the review request past the pace cap, never past a hard
     cap nor into overage.
-    #10283: `unproductive` names the agents whose last measured turn used no
-    token (input, cached and output all read as zero): their credit is
-    exhausted, so they are not candidates until a productive turn. The caller
-    reads the ledger; an absent or unreadable measure names nobody (doubt).
+    #10283: `unproductive` names the agents whose recent turns used no token
+    (input, cached and output all read as zero) **and** whose recorded end
+    proves the turn produced nothing (`failed`/`interrupted`): a short bounded
+    guard keeps them out of the candidacy, then they are re-probed (their
+    credit may be exhausted). The caller reads the ledger and the turn ends
+    and bounds the guard; a 0/0 turn whose end is `completed` answered
+    (#10256), and an absent, unknown or unreadable measure names nobody
+    (doubt).
     """
     from . import review_pace_relief
     relief = {str(value or "").strip().lower() for value in relief or ()} - {""}
@@ -1112,8 +1116,8 @@ def _by_delta_select(*, required: int, authors, candidates, families, already,
                 % (", ".join(sorted(fixer_names | hypothetical_names))))
     idle = sorted(set(unproductive) - set(forbidden_names))
     if idle:
-        why += (" (last measured turn used 0 tokens: %s)"
-                % ", ".join(idle))
+        why += (" (recent turns measured 0 tokens without an effective end,"
+                " re-probed after 2 h: %s)" % ", ".join(idle))
     why += fixer_provenance
     out.update({
         "state": WAITING,
@@ -1209,10 +1213,12 @@ def select(*, required: int, authors: Iterable = (), candidates: Iterable = (),
       au commit courant qui porte sa propre famille (avis cx2). Sans `deltas`
       (provenance illisible), la règle historique s'applique : la famille de
       tout auteur de la tête est exclue.
-    - `unproductive` (#10283) names the agents whose last measured turn used no
-      token: the caller already refused their candidacy (`available`), and the
-      waiting reason names them so a missing family is not read as an absent
-      one. It never changes a designated outcome.
+    - `unproductive` (#10283) names the agents whose recent turns used no
+      token **and** whose recorded end proves they produced nothing (a bounded
+      guard): the caller already refused their candidacy (`available`), and
+      the waiting reason names them so a missing family is not read as an
+      absent one. A 0/0 turn whose end is `completed` answered (#10256) and is
+      never named. It never changes a designated outcome.
 
     Returns `{state, required, reviewers, missing, manual, why, forbidden,
     families, fixers}`: `waiting` when independent families are missing or an author
@@ -1397,7 +1403,8 @@ def select(*, required: int, authors: Iterable = (), candidates: Iterable = (),
         idle = sorted(set(unproductive)
                       - set(names) - set(fixer_names) - set(hypothetical_names))
         if idle:
-            missing_why += (" (last measured turn used 0 tokens: %s)"
+            missing_why += (" (recent turns measured 0 tokens without an"
+                            " effective end, re-probed after 2 h: %s)"
                             % ", ".join(idle))
         out.update({
             "state": WAITING,
@@ -2006,11 +2013,13 @@ def apply(lot_item: Mapping, *, policy, paths: Iterable[str], port: Port,
     opinion; `required` is unchanged, so an exclusion that leaves too few
     families produces an explicit waiting designation.
 
-    `unproductive` (#10283) names the agents whose last measured turn used no
-    token: the caller already refused their candidacy, and the waiting reason
-    names them. The manual seats counted for this freeze are recorded apart
-    (`commit(manual=...)`), so the next freeze reconducts them and reads them
-    as kept rather than as automatic seats.
+    `unproductive` (#10283) names the agents whose recent turns used no token
+    **and** whose recorded end proves they produced nothing: the caller
+    already refused their candidacy, and the waiting reason names them. A 0/0
+    turn whose end is `completed` answered (#10256) and is never named. The
+    manual seats counted for this freeze are recorded
+    apart (`commit(manual=...)`), so they are never read as automatic seats;
+    the next freeze keeps them in the column and the pilot's gesture stands.
 
     The freeze is re-read **once**, and the provided inputs (paths, authors,
     class) are those of this freeze: if the `Port` refuses a freeze that has
