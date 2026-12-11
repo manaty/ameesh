@@ -649,7 +649,10 @@ def child_env(**extra: str) -> dict:
     # jamais dans un sous-processus : chaque test pose la sienne. Sans cela,
     # un bail d'agent réel de la machine ferait échouer les tests d'autorité.
     for name in ("AGENT_MAIL_NAME", "AMEESH_RUNNER_ID", "AGENT_MESH_RUNNER_ID",
-                 "AMEESH_LEASE_EPOCH", "AGENT_MESH_LEASE_EPOCH"):
+                 "AMEESH_LEASE_EPOCH", "AGENT_MESH_LEASE_EPOCH",
+                 # #10165 : le lot de session du lanceur ne fuit pas dans un
+                 # sous-processus : chaque test pose le sien.
+                 "AMEESH_SESSION_LOT"):
         env.pop(name, None)
     # Les fils vont sous l'état du test (AMEESH_STATE/fils), jamais dans un
     # dossier réel hérité de l'environnement du développeur.
