@@ -143,9 +143,10 @@ def change(db, name, expected_version, decision_id, actor, add_delegates=(), add
            approval=None, binding_id=None):
     """Add delegates and append members to an existing order (#10191).
 
-    Authorized like a move: an editor without an approval, or a bound
+    Authorized like a move: a human editor without an approval, or a bound
     delegate with an editor's approval and its active L41 binding, so an
-    agent never names itself delegate without an editor. Projects are
+    agent never names itself delegate without an editor. An agent listed in
+    `editors` (an agent creator) is refused without the delegated path. Projects are
     appended in the given order; existing members keep their positions. A
     project that is inactive, unreadable or already a member, or a delegate
     already named, refuses the whole change. The receipt shares the order's
@@ -167,6 +168,11 @@ def change(db, name, expected_version, decision_id, actor, add_delegates=(), add
         approval = lifecycle.approval_reference(approval)
     elif binding_id is not None:
         raise ValueError("a session binding only makes a delegated change effective")
+    elif not actor.startswith("human:"):
+        # cx1 : `create` inscrit son acteur dans `editors` ; un agent éditeur
+        # ne change pas l'ACL sans délégation, liaison L41 ni approbation.
+        raise Forbidden("an agent changes a portfolio only as a bound delegate"
+                        " with a human editor's approval")
     with db.transaction() as tx:
         portfolio = store.lock(tx, name, actor, approval and approval["human"])
         if portfolio is None:

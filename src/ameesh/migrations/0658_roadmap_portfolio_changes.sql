@@ -8,7 +8,9 @@
 --    is used once across the two journals.
 -- 2. A change only adds: `add_delegates` (agents) and `add_projects`
 --    (appended in order). At least one of them is nonempty.
--- 3. A delegated change carries the approval `{human, at, ref}` and the L41
+-- 3. An undelegated change is a human editor's (`human:` actor): an agent
+--    listed in `editors` changes only through the delegated path.
+-- 4. A delegated change carries the approval `{human, at, ref}` and the L41
 --    `binding_id`, with the same CHECK and insert guard as a delegated move
 --    (0654): registered agent in `delegates`, approving human in `editors`,
 --    active binding of that agent.
@@ -32,7 +34,8 @@ CREATE TABLE roadmap_portfolio_changes (
     CONSTRAINT roadmap_portfolio_changes_nonempty
         CHECK (cardinality(add_delegates) + cardinality(add_projects) > 0),
     CONSTRAINT roadmap_portfolio_changes_delegation CHECK (
-        (NOT delegated AND approval IS NULL AND binding_id IS NULL)
+        (NOT delegated AND approval IS NULL AND binding_id IS NULL
+         AND starts_with(actor, 'human:'))
         OR (delegated AND approval IS NOT NULL AND binding_id IS NOT NULL AND binding_id > 0
             AND NOT starts_with(actor, 'human:')
             AND jsonb_typeof(approval) = 'object'

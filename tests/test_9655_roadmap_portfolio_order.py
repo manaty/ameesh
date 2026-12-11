@@ -446,7 +446,7 @@ class ChangeTest(_DelegateFixture):
         with self.assertRaisesRegex(order.Forbidden, "human editor"):
             self.change(0, "reader", projects=[D], approval=dict(APPROVAL, human=READER))
         # An agent never names itself, or anything, without an editor.
-        with self.assertRaisesRegex(order.Forbidden, "editor required"):
+        with self.assertRaisesRegex(order.Forbidden, "bound delegate"):
             self.change(0, "self", delegates=["p10190-other"], approval=None, binding=False)
         with self.assertRaisesRegex(order.Forbidden, "L41"):
             self.change(0, "unbound", projects=[D], binding=False)
@@ -458,6 +458,16 @@ class ChangeTest(_DelegateFixture):
                         name="Delivery", projects=[D])
         with self.assertRaisesRegex(order.Forbidden, "agent"):
             self.change(0, "human-approval", actor=EDITOR, projects=[D], binding=False)
+        # cx1 : an agent creator is an editor, yet changes nothing unapproved.
+        order.create(self.db, "AgentMade", [A], [], [], "p10190-other")
+        self.assertTrue(order.get(self.db, "AgentMade", "p10190-other")["can_edit"])
+        with self.assertRaisesRegex(order.Forbidden, "bound delegate"):
+            self.change(0, "agent-editor", actor="p10190-other", approval=None,
+                        binding=False, name="AgentMade", delegates=["p10190-other"])
+        with self.assertRaisesRegex(order.Forbidden, "bound delegate"):
+            self.change(0, "agent-editor", actor="p10190-other", approval=None,
+                        binding=False, name="AgentMade", projects=[D])
+        self.assertEqual(order.get(self.db, "AgentMade", "p10190-other")["version"], 0)
         for case, kwargs in {"missing": {"projects": ["acme/missing"]},
                              "inactive": {"projects": ["acme/old"]},
                              "partial": {"projects": [D, "acme/missing"]},
@@ -537,7 +547,8 @@ class ChangeTest(_DelegateFixture):
                 "non-editor": ("e", DELEGATE, [D], True, json.dumps(dict(APPROVAL, human=READER)),
                                self.binding),
                 "not a delegate": ("f", "p10190-other", [D], True, approval, self.binding),
-                "empty": ("g", EDITOR, [], False, None, None)}.items():
+                "empty": ("g", EDITOR, [], False, None, None),
+                "undelegated agent": ("h", DELEGATE, [D], False, None, None)}.items():
             with self.subTest(case=case), self.assertRaises(database.DbError):
                 with self.db.transaction() as tx:
                     tx.execute(insert, values)
