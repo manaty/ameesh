@@ -92,13 +92,20 @@ in that order:
 2. derive the target from the args (typed) or take it from the call (untyped);
 3. propose the action as the calling agent;
 4. look for a covering standing approval; without one the tool returns
-   `needs_ok` with the action id and the action stays `proposed` until a human
-   signs a receipt;
+   `needs_ok` with the action id, the exact `accord_go` line (`go <action_id>`)
+   and the action stays `proposed` until a human signs a receipt;
 5. execute it: `confirmed`, `failed` or `unknown`, as with `action execute`.
 
 A `costly` tool requires `amount` (minor units) and `currency`; for a typed
 operation the module's args move under `args`, so its schema stays exactly as
 declared.
+
+An uncovered proposal also carries its `accord_go` from `action propose`,
+`action show` and, for a gated operation, the grant line from
+`action describe` (`go <connector> <operation> mandat`). The line contains only
+references admitted by the closed go grammar; the human still writes it in
+their own journal, and `ameesh conversation tail <agent> --go` finds the `seq`
+of a go already written.
 
 ## Commands
 

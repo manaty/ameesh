@@ -66,6 +66,11 @@
   ameesh ci status <lot> [--limit N] [--json]
         latest CI runs and failing tests of a {work};
   ameesh conflicts [--all] [--json]     conflict radar between {works} (L160b);
+  ameesh conversation tail [<agent>] [--kind K] [--go] [--grep T] [--limit N]
+        [--since D] [--json]
+        bounded read of one agent's conversation journal (#10071): an agent
+        reads only its own, a human only their agent's; the seq of a go to
+        cite with `--accord agent#seq`; read-only, never republished;
   ameesh context corpus export --out FILE [--days N | --since T] [--harness H]
         | check FILE
         read-only replay corpus (`ameesh-context-corpus/1`) rebuilt from the
@@ -535,6 +540,10 @@ def _dispatch(argv: list[str] | None) -> int:
     if command == "activity":
         from . import activity
         return activity.main(rest)
+    if command == "conversation":
+        # #10071 : lire le journal de SON agent, borné (le seq d'un go)
+        from . import conversation_cli
+        return conversation_cli.main(rest)
     if command == "github" and rest[:1] == ["usage"]:
         # #9964 : consommation GitHub attribuée par hôte (client partagé, gh directs)
         from . import github_usage

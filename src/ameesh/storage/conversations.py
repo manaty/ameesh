@@ -26,6 +26,17 @@ class Conversations(abc.ABC):
         """
 
     @abc.abstractmethod
+    def read_before(self, agent: str, *, before: int | None = None,
+                    limit: int = 100) -> dict:
+        """One snapshot of trusted entries older than `before`, ascending.
+
+        `before=None` starts at the newest entry. `more` says an older trusted
+        entry exists; `oldest_seq` is the oldest retained one. This is the
+        bounded reverse page a tail reader uses (#10071); like `read`, no
+        thread outbox content is exported.
+        """
+
+    @abc.abstractmethod
     def entry(self, agent: str, seq: int) -> dict | None:
         """One trusted entry by (agent, seq), or None (absent, pruned or untrusted).
 
