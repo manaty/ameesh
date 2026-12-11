@@ -52,8 +52,9 @@ from dataclasses import dataclass
 from functools import partial
 from datetime import datetime
 
-from . import (config as config_mod, mechanics, merge_queue, packet_reservation,
-               plan_git, radar, resolutions, review_provenance, train,
+from . import (config as config_mod, mechanics, merge_queue, migrations,
+               packet_reservation, plan_git, radar, resolutions,
+               review_provenance, train,
                train_admissions, train_candidates, train_canon, train_contracts,
                train_git, train_history, train_initial, train_policy,
                train_reservation, train_runner, train_shadow)
@@ -681,8 +682,15 @@ def _passage(cfg, spec: ProjectConfig, mode, report):
     except train.TrainError as exc:
         raise ConfigurationError("`%s`: versioned review policy refused: %s"
                                  % (where, exc)) from exc
+    # #10301: the train block names no migrations directory. Without one the
+    # composition could not renumber a member's reserved migration at landing
+    # (NONCONTIGUOUS_ADDITION). The radar declaration, read on this host,
+    # names it; otherwise the clone the passage composes names it.
+    layout = (migrations.layout_for(spec.github, cfg)
+              or migrations.inferred_layout(repo, spec.github))
     project = radar.Project(name=spec.name, repo=repo, target=spec.target,
-                            github=spec.github)
+                            github=spec.github,
+                            migrations=(layout.directory if layout else ""))
     try:
         workflows = contracts()[spec.ci_contract]()
     except (TypeError, ValueError) as exc:

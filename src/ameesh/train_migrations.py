@@ -48,10 +48,19 @@ def layout(project) -> Layout | None:
     """The migration layout of a radar project, or None when it has none.
 
     #7795: the width is declared (`migrations_width`) or read from the
-    project's own migration files; no repository slug is compiled."""
+    project's own migration files; no repository slug is compiled.
+
+    #10301: a project built for a train composition may not name the
+    directory (`train.projects` declares no migrations, unlike the radar); its
+    own clone names it then, with the same reader. An explicit declaration
+    still wins; a clone with no migrations directory stays without one.
+    """
     directory = (getattr(project, "migrations", "") or "").strip().strip("/")
     if not directory:
-        return None
+        inferred = migrations.inferred_layout(
+            str(getattr(project, "repo", "") or ""),
+            str(getattr(project, "github", "") or ""))
+        return None if inferred is None else Layout(inferred.directory, inferred.width)
     return Layout(directory, migrations.width_of(project))
 
 
