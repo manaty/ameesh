@@ -134,6 +134,43 @@ class DeclarationTest(renumbering.RenumberingTest):
         frozen = self.redeclare(edit=lambda d: d[OTHER].update(lot=753))
         self.refused(frozen, "is neither a test adaptation")
 
+    def test_a_checksum_replaced_then_restored_in_the_history_is_refused(self):
+        # B cx2 (I6) : une empreinte fausse posée puis rétablie, le contrôle
+        # final seul l'aurait admise
+        self.rename()
+        self.references()
+        self.redeclare(edit=lambda d: d[self.MIG % "783"].update(checksum="0" * 64))
+        declarations = self.read()
+        declarations[self.MIG % "783"]["checksum"] = _sha(self.root, self.MIG % "783")
+        self.write(declarations)
+        self.refused(_commit(self.root, "restored"), "is neither a test adaptation")
+
+    def test_a_checksum_removed_then_restored_in_the_history_is_refused(self):
+        self.rename()
+        self.references()
+        self.redeclare(edit=lambda d: d[self.MIG % "783"].pop("checksum"))
+        declarations = self.read()
+        declarations[self.MIG % "783"]["checksum"] = _sha(self.root, self.MIG % "783")
+        self.write(declarations)
+        self.refused(_commit(self.root, "restored"), "is neither a test adaptation")
+
+    def test_the_key_moved_then_the_checksum_in_two_steps(self):
+        # pas légitime : la clé suit le renommage avec l'ancienne empreinte,
+        # puis l'empreinte du fichier renuméroté
+        self.rename()
+        self.references()
+        declarations = self.read()
+        entry = declarations.pop(self.MIG % "784")
+        entry["restore"] = self.ROLL % "783"
+        declarations[self.MIG % "783"] = entry
+        self.write(declarations)
+        _commit(self.root, "key")
+        declarations = self.read()
+        declarations[self.MIG % "783"]["checksum"] = _sha(self.root, self.MIG % "783")
+        self.write(declarations)
+        ok, why, adaptation = self.carriable(_commit(self.root, "checksum"))
+        self.assertTrue(ok and adaptation, why)
+
     def test_an_unreadable_declaration_is_refused(self):
         self.rename()
         self.references()

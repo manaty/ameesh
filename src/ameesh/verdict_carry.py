@@ -1201,7 +1201,9 @@ def _renumber_commit(repo: str, parent: str, commit: str, fields: Mapping,
                                       mapping[match.group(1)] + match.group(2)))
     def declared(path: str) -> bool:
         # #10235 : la ligne de chaque migration renommée, ancienne ou nouvelle
-        # clé, sans empreinte (prouvée de bout en bout par `_renumbered`)
+        # clé ; B cx2 (I6) : son empreinte, pas à pas, reste celle du parent ou
+        # devient celle du fichier renuméroté à ce commit, jamais retirée ni
+        # ajoutée (un remplacement rétabli ensuite reste refusé)
         renamed = {}
         for old in owned:
             match = _NUMBERED.match(os.path.basename(old))
@@ -1215,7 +1217,23 @@ def _renumber_commit(repo: str, parent: str, commit: str, fields: Mapping,
         if None in policies:
             return False
         normal = [_redeclared(policy, renamed, None) for policy in policies]
-        return None not in normal and normal[0] == normal[1]
+        if None in normal or normal[0] != normal[1]:
+            return False
+        for old, (new, _number, _renamed_to) in renamed.items():
+            lines = [policy["declarations"].get(new, policy["declarations"].get(old))
+                     for policy in policies]
+            if lines[0] is None and lines[1] is None:
+                continue
+            sums = [line.get("checksum") if isinstance(line, dict) else None
+                    for line in lines]
+            if (sums[0] is None) != (sums[1] is None):
+                return False
+            if sums[1] == sums[0]:
+                continue
+            renumbered = _regular(run, commit, new)
+            if renumbered is None or sums[1] != hashlib.sha256(renumbered[1]).hexdigest():
+                return False
+        return True
 
     pairs = {}
     for old, new, number, renamed, zone in _renamed_pairs(fields, renumber):
