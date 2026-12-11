@@ -795,7 +795,11 @@ Alerts, computed by `ameesh notify` from the table (all hosts):
   just come back (the start of its current presence session: first fresh
   reading after boot, or standby exit) is not judged on a probe reading
   older than that return for one probe period plus the timer's jitter;
-  past that grace a stopped timer alerts again (#10144).
+  past that grace a stopped timer alerts again (#10144). Only a real
+  absence opens it: no resource reading from the host for the
+  `host_unsampled` threshold before the session start, so a runner
+  restart loop on a host that stayed on cannot hide a stopped timer
+  (#10145).
 
 Since #8180 these four credential alerts are **not filtered by
 `notify.types`**: `auth_blocked`, `credential_failing`, `credential_expiring`

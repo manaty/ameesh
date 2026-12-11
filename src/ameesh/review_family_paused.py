@@ -30,6 +30,12 @@ HELD_HOURS = 2
 EXTENSION_UNTIL = datetime.datetime(
     2026, 12, 12, 23, 59, 59, tzinfo=datetime.timezone.utc).timestamp()
 
+#: #10304 : le motif porté par une retenue prouvée par des tours mesurés à
+#: zéro jeton (#10283). Ce n'est pas un texte du registre : `blocked` ne le
+#: fabrique que pour le repli (`credits=True`), et la preuve écrite du repli
+#: ne garde que la famille, l'échéance et les comptes.
+UNPRODUCTIVE_REASON = "turns measured at zero tokens with a failed end (#10283)"
+
 #: #8264 : les décisions closes relues pour trouver une couverture de pause.
 #: La table ne porte que quelques centaines de décisions ; la borne évite une
 #: lecture sans fin sur une base ancienne. Une décision hors de cette fenêtre
@@ -236,7 +242,7 @@ def _held_since(row):
 
 
 def blocked(designation, listing, *, project, families, now, pilot="", closed_hosts=(),
-            decisions=None, credits=False):
+            decisions=None, credits=False, unproductive=()):
     """Return indispensable paused families, never infer an unknown author.
 
     The pool is the designation's (`review_designation_activation._candidates`):
@@ -251,14 +257,28 @@ def blocked(designation, listing, *, project, families, now, pilot="", closed_ho
     son compte fournisseur (`provider_credits_exhausted: h/a`) compte comme
     une pause, sans échéance (la sonde bornée le libère à tout moment). Seul
     le repli le demande ; les alertes gardent la pause budget seule.
+
+    `unproductive` (#10304) : les agents dont les derniers tours mesurés n'ont
+    rien produit (#10283, `review_designation_activation.
+    _zero_token_reviewers`) sont, pour le repli seul, une preuve d'épuisement
+    du compte fournisseur : leur siège manuel ne couvre plus le gel, et leur
+    famille ne doit pas paraître joignable. Le doute n'exclut personne : la
+    liste vient d'une mesure bornée, et un relecteur productif de la même
+    famille garde la famille active.
     """
     required = designation.get("required")
     authors = set(designation.get("author_families") or ())
     if (not required or not authors or designation.get("unknown_authors")
             or designation.get("quorum") or not designation.get("shortfall")):
         return []
-    candidates = rd.candidates_from_registry(listing, project=project, families=families,
-                                             closed_hosts=closed_hosts)
+    unproductive = {str(name or "").strip() for name in unproductive or ()
+                    if str(name or "").strip()}
+    # La mesure 0/0 n'est une preuve de crédit que pour le repli : les alertes
+    # (credits=False) gardent leur lecture budget, sans ce candidat en moins.
+    candidates = rd.candidates_from_registry(
+        listing, project=project, families=families,
+        closed_hosts=closed_hosts,
+        unproductive=unproductive if credits else ())
     by_name = {row["name"]: row for row in listing}
     closed = {str(host).strip() for host in closed_hosts or () if str(host).strip()}
     # Out of the pool, not merely unavailable: a closed-host reviewer is no
@@ -282,7 +302,14 @@ def blocked(designation, listing, *, project, families, now, pilot="", closed_ho
         for candidate in candidates:
             row = by_name[candidate.name]
             text = str(row.get("status_text") or "")
-            held = bool(credits) and provider_credits.is_held(text)
+            # #10304 : un tour mesuré à zéro jeton ne prouve pas un crédit
+            # épuisé, mais il est la mesure bornée du siège qui ne répond plus
+            # (#10283) ; pour le repli seul, il compte comme une retenue sans
+            # échéance, comme `provider_credits_exhausted`. Le compte se lit
+            # alors sur le registre, pas dans un texte qui n'est pas un statut.
+            credits_hold = provider_credits.is_held(text)
+            held = bool(credits) and (credits_hold
+                                      or candidate.name in unproductive)
             # A dead/retired/operator-held reviewer is not evidence of a
             # budget pause. Short account windows remain eligible (#3876).
             resumed = dict(row, status="idle", status_text="")
@@ -295,10 +322,11 @@ def blocked(designation, listing, *, project, families, now, pilot="", closed_ho
             if deadline is not None and deadline <= now:
                 break
             account = (text[len(provider_credits.STATUS_PREFIX):].strip()
-                       .partition("/")[2] if held else _account(row))
+                       .partition("/")[2] if credits_hold else _account(row))
             pauses.append({"name": candidate.name,
                            "account": account,
-                           "resume_ts": deadline, "reason": text,
+                           "resume_ts": deadline,
+                           "reason": text or UNPRODUCTIVE_REASON,
                            "since_ts": _held_since(row)})
         else:
             if pauses:
@@ -313,7 +341,7 @@ def blocked(designation, listing, *, project, families, now, pilot="", closed_ho
 
 
 def fallback(designation, listing, *, project, families, now, min_hours,
-             pilot="", closed_hosts=()):
+             pilot="", closed_hosts=(), unproductive=()):
     """#6990 : le repli de la porte quand une famille requise est en pause.
 
     Décision owner #213032 option a : la porte admet un lot sur **un** avis
@@ -335,6 +363,9 @@ def fallback(designation, listing, *, project, families, now, min_hours,
     lisible, ou quand elle est entièrement retenue depuis plus de
     `HELD_HOURS` heures (début du motif, `status_reason_since_ts` du
     registre). `basis` dit lequel.
+    #10304 : `unproductive` (les tours 0/0 à fin `failed` de #10283) prouve la
+    même retenue quand le registre paraît encore disponible ; la famille n'est
+    alors pas joignable, et c'est cette preuve bornée qui ouvre le repli.
     Les classes à deux familles du §2 restent fermées par le canon
     (`paused_family_reviews`), comme avant.
     """
@@ -349,7 +380,8 @@ def fallback(designation, listing, *, project, families, now, min_hours,
         return None
     pauses = blocked(designation, listing, project=project, families=families,
                      now=now, pilot=pilot, closed_hosts=closed_hosts,
-                     credits=float(now) <= EXTENSION_UNTIL)
+                     credits=float(now) <= EXTENSION_UNTIL,
+                     unproductive=unproductive)
     if len(pauses) != 1:
         return None
     pause = pauses[0]

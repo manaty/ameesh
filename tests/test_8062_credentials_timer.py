@@ -400,7 +400,7 @@ class QuietHostsTest(unittest.TestCase):
                             [self.OFF], [control]), set())
 
     def _alerts(self, rows, policy, readings, controls=(), presence=(),
-                now=NOW):
+                now=NOW, history=()):
         creds = mock.Mock()
         creds.listing.return_value = rows
         creds.probe_transition.return_value = (
@@ -409,7 +409,10 @@ class QuietHostsTest(unittest.TestCase):
             credentials=creds,
             hosts=SimpleNamespace(
                 current=mock.Mock(return_value=list(readings)),
-                presence_sessions=mock.Mock(return_value=list(presence))),
+                presence_sessions=mock.Mock(return_value=list(presence)),
+                since=(mock.Mock(side_effect=history)
+                       if isinstance(history, Exception)
+                       else mock.Mock(return_value=list(history)))),
             host_lifecycle=SimpleNamespace(
                 listing=mock.Mock(return_value=list(controls))))
         with mock.patch("ameesh.canon.load_configured",
@@ -489,6 +492,41 @@ class QuietHostsTest(unittest.TestCase):
         [alert] = self._alerts(
             [row], policy, [reading], [self._control()],
             presence=presence, now=NOW + 60 + LIMIT)
+        self.assertEqual(alert["type"], "credential_probe_stale")
+
+    def test_a_runner_restart_on_a_host_left_on_gets_no_grace(self):
+        # #10145 : tous les exécuteurs redémarrent, la session recule, mais
+        # les relevés n'ont pas cessé avant elle : pas de retour, pas de
+        # grâce — une boucle de redémarrages ne masque pas la sonde arrêtée.
+        presence = [{"host": self.HOST, "connected_since_ts": NOW}]
+        policy = {"intermittent": False, "max_agents": 20}
+        reading = {"host": self.HOST, "sampled_ts": NOW}
+        history = [{"host": self.HOST, "sampled_ts": NOW - 60}, reading]
+        [alert] = self._alerts(
+            [self._returned_row()], policy, [reading], [self._control()],
+            presence=presence, now=NOW + 60, history=history)
+        self.assertEqual(alert["type"], "credential_probe_stale")
+
+    def test_a_reading_gap_older_than_the_threshold_still_opens_the_grace(self):
+        # Un relevé antérieur au seuil d'absence ne dément pas le retour.
+        presence = [{"host": self.HOST, "connected_since_ts": NOW}]
+        policy = {"intermittent": False, "max_agents": 20}
+        reading = {"host": self.HOST, "sampled_ts": NOW}
+        # `_alerts` fixe le seuil `host_unsampled` à 3600 s.
+        history = [{"host": self.HOST, "sampled_ts": NOW - 3600 - 1},
+                   reading]
+        self.assertEqual(
+            self._alerts([self._returned_row()], policy, [reading],
+                         [self._control()], presence=presence, now=NOW + 60,
+                         history=history), [])
+
+    def test_unreadable_readings_prove_no_absence(self):
+        presence = [{"host": self.HOST, "connected_since_ts": NOW}]
+        policy = {"intermittent": False, "max_agents": 20}
+        reading = {"host": self.HOST, "sampled_ts": NOW}
+        [alert] = self._alerts(
+            [self._returned_row()], policy, [reading], [self._control()],
+            presence=presence, now=NOW + 60, history=RuntimeError("down"))
         self.assertEqual(alert["type"], "credential_probe_stale")
 
     def test_the_alert_itself_is_silent_while_the_poste_is_off(self):

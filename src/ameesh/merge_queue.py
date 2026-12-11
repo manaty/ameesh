@@ -809,9 +809,13 @@ def _paused_family_fallback(db, item, marks, klass, families, cfg, frozen, now):
     est celle de la désignation au gel (`debit.designations`) et des pauses
     budget (`review_family_paused.blocked`, #5424) : le pilote et les hôtes
     fermés sortent du pool, comme pour les alertes. Une preuve illisible ne
-    l'ouvre jamais.
+    l'ouvre jamais. #10304 : les tours mesurés à zéro jeton (#10283) sont la
+    preuve bornée qu'un siège ne répond plus ; ils comptent comme une retenue
+    du compte fournisseur, sans quoi un siège désigné à la main dans une
+    famille épuisée empêcherait le repli de s'ouvrir.
     """
     from . import debit, review_designation as rd, review_family_paused, storage
+    from . import review_designation_activation as act
     min_hours = int((klass or {}).get("paused_family_min_hours") or 0)
     if min_hours <= 0 or int((klass or {}).get("paused_family_reviews") or 0) != 1:
         return None
@@ -833,10 +837,14 @@ def _paused_family_fallback(db, item, marks, klass, families, cfg, frozen, now):
     project = str((item or {}).get("app") or "")
     pilots, closed_hosts = review_family_paused.exclusions(
         cfg, db, [project], listing)
+    try:
+        unproductive = act._zero_token_reviewers(db, listing)
+    except Exception:  # noqa: BLE001 - mesure illisible : aucune pause supposée
+        unproductive = ()
     return review_family_paused.fallback(
         designation, listing, project=project, families=families, now=now,
         min_hours=min_hours, pilot=(pilots or {}).get(project) or "",
-        closed_hosts=closed_hosts)
+        closed_hosts=closed_hosts, unproductive=unproductive)
 
 
 def _record_paused_family_fallback(db, item, frozen, evidence) -> None:
