@@ -622,15 +622,85 @@ def _ancestor_cmdlines(limit=6):
     return out
 
 
+def _git(args, cwd=None):
+    """Sortie de git, ou "" (absence, timeout, code non nul)."""
+    try:
+        import subprocess
+        proc = subprocess.run(["git"] + args, cwd=cwd, capture_output=True,
+                              text=True, timeout=5)
+    except Exception:
+        return ""
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def _remote_slug(value):
+    """`owner/repo` d'une URL de remote git, ou ""."""
+    value = str(value or "").strip().rstrip("/")
+    if value.endswith(".git"):
+        value = value[:-4]
+    if not value:
+        return ""
+    if "://" in value:
+        from urllib.parse import urlsplit
+        try:
+            path = urlsplit(value).path
+        except ValueError:
+            return ""
+        pieces = [p for p in path.split("/") if p]
+    else:
+        after = value.split(":", 1)[1] if ":" in value else value
+        pieces = [p for p in after.split("/") if p]
+    if len(pieces) < 2:
+        return ""
+    return "%s/%s" % (pieces[-2], pieces[-1])
+
+
+def _cwd_repository():
+    """`owner/repo` du checkout courant, lu de git et sans réseau."""
+    return _remote_slug(_git(["config", "--get", "remote.origin.url"]))
+
+
+def _proof_script_trusted(script):
+    """Le fichier exécuté est-il le vrai `scripts/release-pr-proof.mjs` ?
+
+    Le seul nom ne prouve rien : un fichier arbitraire lancé par node avec
+    `merge` obtiendrait le marqueur (B de revue cx2). On exige donc que le
+    script soit `scripts/release-pr-proof.mjs` dans un checkout dont l'origine
+    est un dépôt de production, et que son contenu soit exactement le blob de
+    `origin/<branche de prod>` — la même règle que `assertBaseGate` du script.
+    Un faux script, ou un script modifié, ne passe pas ; le vrai script, lui,
+    a déjà relu la preuve avant d'appeler `gh pr merge`.
+    """
+    real = os.path.realpath(script)
+    root = _git(["rev-parse", "--show-toplevel"], cwd=os.path.dirname(real))
+    if not root:
+        return False
+    if not real.startswith(os.path.realpath(root) + os.sep):
+        return False
+    rel = os.path.relpath(real, root).replace(os.sep, "/")
+    if rel != "scripts/release-pr-proof.mjs":
+        return False
+    origin = _remote_slug(_git(["config", "--get", "remote.origin.url"],
+                               cwd=root))
+    branch = _repo_production(origin)
+    if not branch:
+        return False
+    expected = _git(["rev-parse", "--verify",
+                     "origin/%s:scripts/release-pr-proof.mjs" % branch],
+                    cwd=root)
+    actual = _git(["hash-object", "--", real], cwd=root)
+    return bool(expected) and expected == actual
+
+
 def _canonical_merge():
     """Vrai si le `gh pr merge` vient d'un geste canon, prouvé par son auteur.
 
     Le marqueur n'est pas un argument de `gh pr merge` (il serait falsifiable
     par un simple argument) : c'est la ligne de commande du processus qui a
-    lancé le `gh` généré. Pour l'obtenir il faut exécuter le vrai
-    `scripts/release-pr-proof.mjs merge` (qui relit la preuve et fusionne à la
-    tête vérifiée) ou le vrai `ameesh work merge-pr` (qui rejoue ses gardes) ;
-    ajouter une option à `gh pr merge` ne suffit pas.
+    lancé le `gh` généré. Pour le script de release, le nom ne suffit pas : on
+    vérifie aussi que le fichier exécuté est le blob de `origin/<prod>` (B de
+    revue cx2). Pour `ameesh work merge-pr`, le geste est la commande ameesh
+    elle-même, qui rejoue ses gardes avant d'appeler `gh`.
     """
     for cmd in _ancestor_cmdlines():
         if not cmd:
@@ -639,10 +709,11 @@ def _canonical_merge():
         if base.startswith(("sh", "bash", "dash", "zsh", "ksh", "fish")):
             continue
         if base.startswith("node"):
-            script = next((a for a in cmd[1:3]
+            script = next((a for a in cmd[1:4]
                            if a == "release-pr-proof.mjs"
                            or a.endswith("/release-pr-proof.mjs")), "")
-            if script and any(a == "merge" for a in cmd[2:]):
+            if script and any(a == "merge" for a in cmd[2:]) \
+                    and _proof_script_trusted(script):
                 return True
             continue
         if any(a == "merge-pr" for a in cmd) and any(
@@ -663,6 +734,8 @@ def release_refusal(real, argv):
     if _canonical_merge():
         return None
     pr, repo = found
+    source = repo or os.environ.get("GH_REPO", "")
+    known = _repo_production(source)
     args = ["pr", "view"]
     if pr:
         args.append(pr)
@@ -670,31 +743,39 @@ def release_refusal(real, argv):
         args.extend(["--repo", repo])
     args.extend(["--json", "headRefName,baseRefName,url,number"])
     view = _real(real, args)
-    known = _repo_production(repo or os.environ.get("GH_REPO", ""))
     if view.returncode != 0:
+        if not source:  # usage courant depuis un checkout : lire l'origine
+            source = _cwd_repository()
+            known = _repo_production(source)
         if known:
             return {"why": "PR illisible (%s) : impossible de prouver qu'elle "
                            "n'est pas une release/* vers la production %s"
                            % ((view.stderr or view.stdout or "").strip()[:160]
                               or "gh pr view", known),
-                    "pr": pr, "repo": repo}
+                    "pr": pr, "repo": source}
         return None
     try:
         row = json.loads(view.stdout or "{}")
     except ValueError:
         row = None
     if not isinstance(row, dict):
+        if not source:
+            source = _cwd_repository()
+            known = _repo_production(source)
         if known:
             return {"why": "PR illisible (JSON) : impossible de prouver qu'elle "
                            "n'est pas une release/* vers la production %s" % known,
-                    "pr": pr, "repo": repo}
+                    "pr": pr, "repo": source}
         return None
     head = str(row.get("headRefName") or "")
     base = str(row.get("baseRefName") or "")
     branch, project, slug = _production_for(row)
-    if not branch and known:
-        branch, project, slug = known, (repo or os.environ.get("GH_REPO", "")), (
-            repo or os.environ.get("GH_REPO", ""))
+    if not branch:
+        if not source:
+            source = _cwd_repository()
+            known = _repo_production(source)
+        if known:
+            branch, project, slug = known, source, source
     if not branch:
         return None
     if not head or not base:

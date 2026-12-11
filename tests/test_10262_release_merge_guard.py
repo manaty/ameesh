@@ -56,6 +56,9 @@ LOT = json.dumps({"headRefName": "lot/10262-refus", "baseRefName": "main",
 RELEASE_DEV = json.dumps({"headRefName": "release/11do", "baseRefName": "develop",
                           "url": "https://github.com/manaty/nexlink/pull/5059",
                           "number": 5059})
+SCRIPT = ("import os, subprocess, sys\n"
+          "sys.exit(subprocess.run([os.environ['SHIM'], 'pr', 'merge', '5059', "
+          "'--repo', 'manaty/nexlink', '--merge']).returncode)\n")
 
 #: la table compilée telle que `compiled_production_branches` la rend pour le
 #: canon courant : seul Nexlink déclare une production ; `ameesh` est `none`.
@@ -86,11 +89,12 @@ class Base(unittest.TestCase):
             os.path.join(str(self.state), "github", "bin"),
             production_branches=BRANCHES)
 
-    def lancer(self, *args: str, **env: str) -> subprocess.CompletedProcess:
+    def lancer(self, *args: str, cwd=None,
+               **env: str) -> subprocess.CompletedProcess:
         tour = dict(self.env)
         tour.update(env)
-        return subprocess.run([self.shim, *args], env=tour, capture_output=True,
-                              text=True, timeout=60)
+        return subprocess.run([self.shim, *args], env=tour, cwd=cwd,
+                              capture_output=True, text=True, timeout=60)
 
     def appels(self) -> list[str]:
         if not self.log.exists():
@@ -98,7 +102,7 @@ class Base(unittest.TestCase):
         return self.log.read_text(encoding="utf-8").splitlines()
 
     def parent(self, script: pathlib.Path, argv0: str, *args: str,
-               **env: str) -> subprocess.CompletedProcess:
+               cwd=None, **env: str) -> subprocess.CompletedProcess:
         """Lance ``script`` avec une ligne de commande d'apparence ``argv0``."""
         tour = dict(self.env)
         tour.update(env)
@@ -107,8 +111,33 @@ class Base(unittest.TestCase):
                 "os.execv(sys.executable, [%r, sys.argv[1]] + sys.argv[2:])\n"
                 % argv0)
         return subprocess.run([sys.executable, "-c", code, str(script), *args],
-                              env=tour, capture_output=True, text=True,
+                              env=tour, cwd=cwd, capture_output=True, text=True,
                               timeout=60)
+
+    def git_checkout(self, remote="git@github.com:manaty/nexlink.git",
+                     content=SCRIPT, name="nexlink"):
+        """Un checkout avec `scripts/release-pr-proof.mjs` et origin/<main>."""
+        repo = self.racine / name
+        (repo / "scripts").mkdir(parents=True)
+        script = repo / "scripts" / "release-pr-proof.mjs"
+        script.write_text(content, encoding="utf-8")
+        home = self.racine / "home"
+        home.mkdir(exist_ok=True)
+        env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", HOME=str(home),
+                   GIT_AUTHOR_NAME="test", GIT_AUTHOR_EMAIL="test@example.com",
+                   GIT_COMMITTER_NAME="test",
+                   GIT_COMMITTER_EMAIL="test@example.com")
+
+        def git(*args):
+            subprocess.run(["git", *args], cwd=repo, env=env, check=True,
+                           capture_output=True, text=True, timeout=30)
+
+        git("init", "-q")
+        git("add", "scripts/release-pr-proof.mjs")
+        git("commit", "-q", "-m", "gate")
+        git("remote", "add", "origin", remote)
+        git("update-ref", "refs/remotes/origin/main", "HEAD")
+        return repo, script
 
 
 class RefusTest(Base):
@@ -142,6 +171,21 @@ class RefusTest(Base):
         self.assertEqual(sortie.returncode, 1, sortie.stderr)
         self.assertIn("PR illisible", sortie.stderr)
         self.assertIn("production main", sortie.stderr)
+
+    def test_pr_illisible_sans_repo_dans_checkout_production_refuse(self):
+        repo, _script = self.git_checkout()
+        sortie = self.lancer("pr", "merge", "5059", "--merge", cwd=repo,
+                             FAKE_VIEW_RC="1", FAKE_VIEW_ERR="HTTP 500")
+        self.assertEqual(sortie.returncode, 1, sortie.stderr)
+        self.assertIn("PR illisible", sortie.stderr)
+        self.assertIn("production main", sortie.stderr)
+
+    def test_release_sans_repo_dans_checkout_production_refusee(self):
+        repo, _script = self.git_checkout()
+        sortie = self.lancer("pr", "merge", "5059", "--merge", cwd=repo)
+        self.assertEqual(sortie.returncode, 1, sortie.stderr)
+        self.assertIn("release/11do", sortie.stderr)
+        self.assertIn("branche de production main", sortie.stderr)
 
     def test_disable_auto_n_est_pas_une_fusion(self):
         sortie = self.lancer("pr", "merge", "5059", "--repo", "manaty/nexlink",
@@ -191,27 +235,39 @@ class AutorisationTest(Base):
 
 class MarqueurTest(Base):
     def test_release_pr_proof_merge_autorise(self):
-        scripts = self.racine / "scripts"
-        scripts.mkdir()
-        script = scripts / "release-pr-proof.mjs"
-        script.write_text(
-            "import os, subprocess, sys\n"
-            "sys.exit(subprocess.run([os.environ['SHIM'], 'pr', 'merge', "
-            "'5059', '--repo', 'manaty/nexlink', '--merge']).returncode)\n",
-            encoding="utf-8")
+        repo, script = self.git_checkout()
         sortie = self.parent(script, "node", "merge", "--pr", "5059",
-                             "--repo", "manaty/nexlink", "--apply")
+                             "--repo", "manaty/nexlink", "--apply", cwd=repo)
         self.assertEqual(sortie.returncode, 3, sortie.stderr)
         self.assertEqual(self.appels(), [
             "pr merge 5059 --repo manaty/nexlink --merge"])
 
+    def test_faux_script_meme_nom_refuse(self):
+        faux = self.racine / "faux" / "scripts"
+        faux.mkdir(parents=True)
+        script = faux / "release-pr-proof.mjs"
+        script.write_text(SCRIPT, encoding="utf-8")
+        sortie = self.parent(script, "node", "merge", cwd=faux.parent)
+        self.assertEqual(sortie.returncode, 1, sortie.stderr)
+        self.assertIn("refus de `gh pr merge`", sortie.stderr)
+
+    def test_script_modifie_apres_la_porte_refuse(self):
+        repo, script = self.git_checkout()
+        script.write_text(SCRIPT + "# ajout hors du blob de origin/main\n",
+                          encoding="utf-8")
+        sortie = self.parent(script, "node", "merge", cwd=repo)
+        self.assertEqual(sortie.returncode, 1, sortie.stderr)
+        self.assertIn("refus de `gh pr merge`", sortie.stderr)
+
+    def test_script_d_un_autre_depot_refuse(self):
+        repo, script = self.git_checkout(remote="git@github.com:someone/other.git")
+        sortie = self.parent(script, "node", "merge", cwd=repo)
+        self.assertEqual(sortie.returncode, 1, sortie.stderr)
+        self.assertIn("refus de `gh pr merge`", sortie.stderr)
+
     def test_ameesh_work_merge_pr_autorise(self):
         script = self.racine / "ameesh"
-        script.write_text(
-            "import os, subprocess, sys\n"
-            "sys.exit(subprocess.run([os.environ['SHIM'], 'pr', 'merge', "
-            "'5059', '--repo', 'manaty/nexlink', '--merge']).returncode)\n",
-            encoding="utf-8")
+        script.write_text(SCRIPT, encoding="utf-8")
         sortie = self.parent(script, "python", "work", "merge-pr",
                              "--lot", "10262")
         self.assertEqual(sortie.returncode, 3, sortie.stderr)
@@ -220,11 +276,7 @@ class MarqueurTest(Base):
 
     def test_script_hors_nom_ne_suffit_pas(self):
         script = self.racine / "autre.mjs"
-        script.write_text(
-            "import os, subprocess, sys\n"
-            "sys.exit(subprocess.run([os.environ['SHIM'], 'pr', 'merge', "
-            "'5059', '--repo', 'manaty/nexlink', '--merge']).returncode)\n",
-            encoding="utf-8")
+        script.write_text(SCRIPT, encoding="utf-8")
         sortie = self.parent(script, "node", "merge")
         self.assertEqual(sortie.returncode, 1, sortie.stderr)
 
