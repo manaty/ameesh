@@ -141,10 +141,14 @@ CRITICAL_SCOPE = (
                r"^src/ameesh/(?:approve_check|approve_client|config)\.py$"),
     # prod, infra, déploiement, hôtes et relais — dont la porte de fusion.
     # Les chemins ameesh sont ancrés sous src/ameesh/ ; les domaines génériques
-    # (deploy, infra, .github, scripts, Dockerfile, pyproject) restent globaux.
+    # (deploy, infra, .github, scripts, Dockerfile) restent globaux.
+    # `pyproject.toml` ne vaut que pour le manifeste de la racine : un
+    # `pyproject.toml` d'exemple ou de banc (`examples/fixtures/...`) est un
+    # projet d'essai, classé léger par le canon ; le compter critique faisait
+    # exiger deux avis pour un lot léger (#10271, gel de #10234).
     re.compile(r"(?:^|/)(?:deploy|infra|lab|bin)(?:/|$)|(?:^|/)\.github/|"
                r"(?:^|/)scripts/(?:ci|deploy|compute|test)|"
-               r"(?:^|/)(?:Dockerfile|pyproject\.toml)$|"
+               r"(?:^|/)Dockerfile$|^pyproject\.toml$|"
                r"^src/ameesh/(?:[^/]+/)*host[-_]|^src/ameesh/(?:[^/]+/)*(?:hostcheck|exploitation|relay|serve|"
                r"progress_serve|relocation|placement|merge_queue|land|fire)\.py$|"
                # la porte de fusion hors API, la classe du lot et son classement
