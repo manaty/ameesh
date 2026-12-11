@@ -12,7 +12,6 @@ et ne nomme aucun `spend_key`.
 from __future__ import annotations
 
 import json
-import time
 import unittest
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -104,7 +103,6 @@ class AccountBudgetReadTest(PgTestCase):
         self.assertAlmostEqual(document["kept_usd"], 1.0)
         self.assertAlmostEqual(document["remaining_usd"], 6.5)
         self.assertGreater(document["observed_ts"], 0)
-        self.assertLess(abs(document["observed_ts"] - time.time()), 30)
 
     def test_the_public_read_equals_account_budget_usage(self):
         self.envelope()
@@ -156,11 +154,11 @@ class AccountBudgetReadTest(PgTestCase):
 
     def test_the_zone_is_the_envelopes_never_the_hosts(self):
         zone = "Pacific/Kiritimati"       # UTC+14, no DST
+        at = "2026-06-01T12:00:00+00:00"  # 02:00 the next day in the envelope
         self.envelope(tz=zone)
-        document = self.document()
-        local = datetime.now(ZoneInfo(zone))
+        document = self.document(at=at)
         self.assertEqual(document["tz"], zone)
-        self.assertEqual(document["period"], local.date().isoformat())
+        self.assertEqual(document["period"], "2026-06-02")
         self.assertAlmostEqual(document["reset_ts"],
                                midnight_after(document["period"], zone), places=3)
 

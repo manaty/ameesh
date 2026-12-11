@@ -258,6 +258,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/budget/accounts/{account}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One billing account's daily envelope (`ameesh budget account BILLING_ACCOUNT --json`; read-only, #10249) */
+        get: operations["budget_accounts_account"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/budget/caps": {
         parameters: {
             query?: never;
@@ -621,6 +638,23 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        "ameesh-account-budget-1": {
+            available: boolean;
+            billing_account: string;
+            kept_usd: number | null;
+            observed_ts: number;
+            period: string | null;
+            /** @enum {string|null} */
+            reason: "no_envelope" | "invalid_envelope" | null;
+            remaining_usd: number | null;
+            reserved_usd: number | null;
+            reset_ts: number | null;
+            /** @constant */
+            schema: "ameesh-account-budget/1";
+            settled_usd: number | null;
+            tz: string | null;
+            usd: number | null;
+        };
         "ameesh-action-1": {
             action: string;
             by: string;
@@ -2778,6 +2812,64 @@ export interface operations {
             };
             /** @description token missing or refused */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ameesh-error-1"];
+                };
+            };
+            /** @description database unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ameesh-error-1"];
+                };
+            };
+        };
+    };
+    budget_accounts_account: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                account: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description One billing account's daily envelope (`ameesh budget account BILLING_ACCOUNT --json`; read-only, #10249) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ameesh-account-budget-1"];
+                };
+            };
+            /** @description bad request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ameesh-error-1"];
+                };
+            };
+            /** @description token missing or refused */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ameesh-error-1"];
+                };
+            };
+            /** @description not found */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
