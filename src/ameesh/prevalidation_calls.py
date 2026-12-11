@@ -547,6 +547,27 @@ def repository(cfg, db, item, head: str, *, explicit: str = "",
     return ""
 
 
+def _carte_run_measured(runner, slug: str, ident, *,
+                        deadline: Deadline | None = None) -> bool:
+    """#10255/B : le run qui a publié l'artefact est bien `carte.yml`, vert.
+
+    Un artefact homonyme d'un autre workflow, ou publié par une exécution
+    `carte.yml` qui a échoué ensuite, n'est pas la carte mesurée : le plan ne
+    doit pas bâtir sa sélection dessus. Le contrôle d'ascendance seul ne
+    prouve ni la provenance ni une mesure complète.
+    """
+    got = runner(["gh", "api", "repos/%s/actions/runs/%s" % (slug, ident)],
+                 capture_output=True, text=True,
+                 timeout=deadline.timeout(30) if deadline is not None else 30)
+    if got.returncode:
+        return False
+    run = json.loads(got.stdout or "{}")
+    if not isinstance(run, dict):
+        return False
+    return (str(run.get("path") or "").endswith("/carte.yml")
+            and str(run.get("conclusion") or "") == "success")
+
+
 def map_for(repo_slug: str, repo: str = "", *, explicit: str = "",
             runner=subprocess.run, deadline: Deadline | None = None) -> tuple[str, str]:
     """La carte mesurée à passer au plan : explicite, locale, ou artefact carte.
@@ -606,6 +627,10 @@ def map_for(repo_slug: str, repo: str = "", *, explicit: str = "",
                 continue
             ident = run.get("id") or artifact.get("workflow_run_id")
             if not ident:
+                continue
+            if deadline is not None and deadline.expired():
+                return "", ""
+            if not _carte_run_measured(runner, slug, ident, deadline=deadline):
                 continue
             if deadline is not None and deadline.expired():
                 return "", ""
