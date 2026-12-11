@@ -232,3 +232,62 @@ def compute(db, items, *, cfg=None) -> dict:
     receipts = signed_receipts(st.progress.lot_actions(gestures)) if gestures else {}
     proof = evidence(db, shas.values(), cfg=cfg) if merged else Evidence()
     return {i: step_of(r, shas.get(i), receipts=receipts, proof=proof) for i, r in rows.items()}
+
+
+def activated_at(db, sha: str, *, lot: int | None = None, cfg=None) -> dict:
+    """#10203 : since when the merged commit `sha` is active in staging.
+
+    `{"at": epoch, "why": ""}` when every active host attests a commit that
+    contains `sha` (`evidence`, the roadmap's `active` step): `at` is the
+    latest, over those hosts, of the start of the host's last unbroken run of
+    attestations containing `sha` — a rollback or a reported absence restarts
+    the run. `{"at": None, "why": …}` otherwise: nothing readable, not deployed
+    yet, a stale root copy (#9623), or an unreadable history. A run older than
+    the kept history starts at its oldest kept proof: later, never earlier.
+    Read only, fail-closed: an error proves nothing."""
+    from . import staging_pending
+    sha = str(sha or "").strip().lower()
+    if not sha:
+        return {"at": None, "why": "commit de fusion inconnu"}
+    try:
+        proof = evidence(db, (sha,), cfg=cfg)
+        if proof.ancestors is None:
+            return {"at": None, "why": "aucune attestation de staging lisible"}
+        if not proof.contains(sha):
+            # sans le SHA : le motif de la retenue reste stable d'un relevé
+            # à l'autre (une relance par motif, plan_git._first_observation)
+            return {"at": None, "why": "commit fusionné pas encore actif en staging"}
+        if lot is not None and int(lot) in proof.lots_inactifs:
+            return {"at": None, "why": "correctif dans une copie root ancienne (#9623)"}
+        if proof.lots_incomplets:
+            return {"at": None, "why": "attribution des copies root incomplète (#9623)"}
+        current = staging_pending.active_hosts(db)
+        history = staging_pending.host_history(db)
+    except Exception as exc:  # noqa: BLE001 - une erreur ne prouve rien
+        return {"at": None, "why": "activation illisible (%s: %s)"
+                % (type(exc).__name__, " ".join(str(exc).split())[:120])}
+    contains: dict[str, bool] = {}
+
+    def holds(other: str | None) -> bool:
+        if not other:
+            return False
+        if other not in contains:
+            contains[other] = _git(proof.repo, "merge-base", "--is-ancestor",
+                                   sha, other) is not None
+        return contains[other]
+
+    starts = []
+    for host, entry in current.items():
+        if entry.get("absent") or not entry.get("sha"):
+            continue
+        start = None
+        for row in reversed(history.get(host) or []):
+            if row.get("absent") or not holds(row.get("sha")):
+                break
+            start = float(row["at"])
+        if start is None:
+            return {"at": None, "why": "activation de %s non datée" % host}
+        starts.append(start)
+    if not starts:
+        return {"at": None, "why": "aucun hôte de staging actif"}
+    return {"at": max(starts), "why": ""}

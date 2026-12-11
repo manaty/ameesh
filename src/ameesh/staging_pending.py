@@ -211,28 +211,55 @@ def active_hosts(db=None) -> dict[str, dict]:
     attestations (when `db` is given) — a staging launched from a VM writes the
     shared proof on HOTE_OUTILS, not on this host. The most recent date wins.
     """
+    out = {}
+    for data, at, source, event_id in _attestations(db):
+        try:
+            _merge_attestation(out, data, at, source, event_id)
+        except (ValueError, TypeError, AttributeError):
+            continue
+    _apply_rereads(out, db)
+    return out
+
+
+def _attestations(db=None):
+    """`(data, at, source, event id)` of every readable attestation: the
+    local files first, then the shared `ameesh_events` ones (#3981)."""
     from . import release_cutoff as rc
     folder = Path(rc.attestation_path("0" * 40)).parent
-    out = {}
     for path in sorted(folder.glob("actif-*.json")):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             claim = data.get("evenement_id") if isinstance(data, dict) else None
-            _merge_attestation(out, data, _stamp(data, path.stat().st_mtime),
-                               str(path),
-                               claim if isinstance(claim, int)
-                               and not isinstance(claim, bool) else None)
+            at = _stamp(data, path.stat().st_mtime)
         except (OSError, ValueError, TypeError, AttributeError):
             continue
+        yield (data, at, str(path),
+               claim if isinstance(claim, int) and not isinstance(claim, bool) else None)
     for item in rc.stored_attestations(db, with_ids=True):
         event_id, data = item if isinstance(item, tuple) else (None, item)
-        try:
-            _merge_attestation(out, data, _stamp(data, 0.0),
-                               "ameesh_events:%s" % (data.get("sha") or "?"),
-                               event_id)
-        except (TypeError, AttributeError):
+        if not isinstance(data, dict):
             continue
-    _apply_rereads(out, db)
+        yield (data, _stamp(data, 0.0),
+               "ameesh_events:%s" % (data.get("sha") or "?"), event_id)
+
+
+def host_history(db=None) -> dict[str, list[dict]]:
+    """#10203 : every attested state of each host, oldest first.
+
+    The same reading as `active_hosts` (one `_merge_attestation` per proof),
+    without keeping only the latest: `activation.activated_at` dates the run
+    of proofs that contain a commit. Ties keep the reading order."""
+    out: dict[str, list[dict]] = {}
+    for data, at, source, event_id in _attestations(db):
+        one: dict = {}
+        try:
+            _merge_attestation(one, data, at, source, event_id)
+        except (ValueError, TypeError, AttributeError):
+            continue
+        for host, entry in one.items():
+            out.setdefault(host, []).append(entry)
+    for rows in out.values():
+        rows.sort(key=lambda entry: entry["at"])
     return out
 
 
