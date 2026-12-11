@@ -725,16 +725,21 @@ fi
 # dans le fichier prive.
 # #10260 : `snap-<sha8>` est l'extraction `git archive` du commit sur une VM
 # d'agents (migrations et outils distants de CETTE sequence). Il ne sert plus
-# rien apres la sequence : purger ceux de plus de 24 h a chaque passage. Sans
-# cela un dossier d'environ 40 Mo restait a chaque release : 161 dossiers,
-# 5,2 Go mesures sur ameesh-agents-2 le 11/12. Un instantane est reproductible
-# depuis son SHA (`git archive`), rien ne se perd. Pas de retrait du dossier
-# du SHA courant : une autre sequence, sur un autre lanceur, pourrait le lire ;
-# 24 h suffisent a garantir qu'aucune sequence ne l'utilise.
+# rien apres la sequence. Chaque instantane porte `.ameesh-snapshot` (SHA
+# complet, date, identite de la sequence) ; la fin de la sequence y ajoute
+# `done=`, et un passage suivant ne retire que les instantanes termines depuis
+# plus de 24 h. Preuves exigees avant tout retrait : nom exact `snap-<8 hex>`,
+# marqueur dont le SHA complet correspond au nom, aucun `.git`, jamais le SHA
+# courant. Sans cela un dossier d'environ 40 Mo restait a chaque release : 161
+# dossiers, 5,2 Go mesures sur ameesh-agents-2 le 11/12. Un instantane est
+# reproductible depuis son SHA (`git archive`), rien ne se perd.
+STAGING_ID="$(hostname 2>/dev/null || echo hote):$$:$(date -u +%s)"
 nettoyer_snapshots() {
   [ "$A_BLANC" != 1 ] || return 0
-  local nom cible vus="" snap_q
+  local nom cible vus="" snap_q sha_q id_q
   printf -v snap_q '%q' "${SNAP_VM:-/home/ameesh/work}"
+  printf -v sha_q '%q' "$SHA"
+  printf -v id_q '%q' "$STAGING_ID"
   for nom in "${HOTE_MIGRATIONS:-}" "${HOTE_OUTILS:-}"; do
     [ -n "$nom" ] || continue
     [ "$(mode_de "$nom" 2>/dev/null)" = agents ] || continue
@@ -743,16 +748,43 @@ nettoyer_snapshots() {
     cible=${CIBLE[$nom]:-}
     [ -n "$cible" ] || continue
     ssh -o BatchMode=yes -o ConnectTimeout=10 "$cible" \
-      "runuser -u ameesh -- env HOME=/home/ameesh bash -s -- $snap_q" \
+      "runuser -u ameesh -- env HOME=/home/ameesh bash -s -- $snap_q $sha_q $id_q" \
       <<'REMOTE' 2>/dev/null || true
 set -u
 snap=$1
+sha=$2
+id=$3
 [[ $snap = /* ]] || exit 0
-# Le mtime du dossier date son extraction ; les fichiers internes gardent
-# ceux de l'archive. Aucun instantane de plus de 24 h n'appartient a une
-# sequence en cours (le staging est borne et recree son dossier).
-find "$snap" -mindepth 1 -maxdepth 1 -type d -user "$(id -u)" \
-  -name 'snap-????????' -mmin +1440 -exec rm -rf -- {} + 2>/dev/null || true
+[[ $sha =~ ^[0-9a-f]{40}$ ]] || exit 0
+current="$snap/snap-${sha:0:8}"
+# 1) La sequence courante marque son propre instantane comme termine. Le
+#    prochain passage ne le retirera qu'apres 24 h ; s'il a ete recree par
+#    une autre sequence (autre `sequence=`), on ne le marque pas.
+if [ -f "$current/.ameesh-snapshot" ] && [ ! -L "$current/.ameesh-snapshot" ] \
+   && [ ! -e "$current/.git" ] && [ ! -L "$current/.git" ] \
+   && grep -qx "sha=$sha" "$current/.ameesh-snapshot" \
+   && grep -qx "sequence=$id" "$current/.ameesh-snapshot" \
+   && ! grep -q '^done=' "$current/.ameesh-snapshot"; then
+  printf 'done=%s\n' "$(date -u +%FT%TZ)" >> "$current/.ameesh-snapshot"
+fi
+# 2) Retirer les instantanes termines depuis plus de 24 h. Aucun balayage au
+#    nom seul : le marqueur, le SHA complet et l'absence de `.git` sont exiges,
+#    et le SHA courant n'est jamais retire (il peut encore servir au suivant).
+for d in "$snap"/snap-*; do
+  [ -d "$d" ] && [ ! -L "$d" ] || continue
+  [ "$d" = "$current" ] && continue
+  name=${d##*/}
+  [[ $name =~ ^snap-[0-9a-f]{8}$ ]] || continue
+  if [ -e "$d/.git" ] || [ -L "$d/.git" ]; then continue; fi
+  marker="$d/.ameesh-snapshot"
+  [ -f "$marker" ] && [ ! -L "$marker" ] || continue
+  msha=$(sed -n 's/^sha=//p' "$marker" | head -n 1)
+  [[ $msha =~ ^[0-9a-f]{40}$ ]] || continue
+  [ "${msha:0:8}" = "${name#snap-}" ] || continue
+  grep -q '^done=' "$marker" || continue
+  [ -n "$(find "$marker" -mmin +1440 -print -quit 2>/dev/null)" ] || continue
+  rm -rf -- "$d"
+done
 REMOTE
   done
 }
@@ -977,26 +1009,29 @@ verifier_clone_migrations() {  # nom
   return 1
 }
 migrer_depuis_vm() {  # nom sha
-  local nom=$1 sha=$2 cible=${CIBLE[$1]} a b c e
+  local nom=$1 sha=$2 cible=${CIBLE[$1]} a b c e f
   printf -v a '%q' "$sha"
   printf -v b '%q' "$DEPOT_VM"
   printf -v c '%q' "$SNAP_VM"
   # #9897 : le nom de l'exécutant configuré (ROLE_EXECUTOR dans BASCULE_ENV)
   # traverse le ssh, sinon le rejeu automatique viserait le seul nom par défaut.
   printf -v e '%q' "${ROLE_EXECUTOR:-ameesh_executor}"
+  # #10260 : identite de la sequence, ecrite dans le marqueur de l'instantane.
+  printf -v f '%q' "$STAGING_ID"
   ssh -o BatchMode=yes -o ConnectTimeout=10 "$cible" \
-    "runuser -u ameesh -- env HOME=/home/ameesh bash -s -- $a $b $c $e" <<'REMOTE'
+    "runuser -u ameesh -- env HOME=/home/ameesh bash -s -- $a $b $c $e $f" <<'REMOTE'
 set -euo pipefail
 R=$1
 depot=$2
 snap=$3
 executor_role=${4:-ameesh_executor}
+id=${5:?}
 d="$snap/snap-${R:0:8}"
 rm -rf -- "$d"
 mkdir -p -- "$d"
 git -C "$depot" fetch -q origin
 git -C "$depot" archive "$R" src deploy/sql | tar -x -C "$d"
-printf 'sha=%s\ncreated=%s\n' "$R" "$(date -u +%FT%TZ)" > "$d/.ameesh-snapshot"
+printf 'sha=%s\ncreated=%s\nsequence=%s\n' "$R" "$(date -u +%FT%TZ)" "$id" > "$d/.ameesh-snapshot"
 cd "$d"
 # #7368 : contrôle bloquant de la liste réellement en attente (lecture seule),
 # puis dry-run additif ; un refus laisse la base intacte et ne relance rien.
@@ -1022,22 +1057,24 @@ REMOTE
 # non additive est constatee AVANT la sauvegarde, pas apres elle. Code 3 (guard
 # additif) ou toute autre erreur arrete le preflight, rien n'a ete modifie.
 verifier_migrations_vm() {  # nom sha
-  local nom=$1 sha=$2 cible=${CIBLE[$1]} a b c
+  local nom=$1 sha=$2 cible=${CIBLE[$1]} a b c f
   printf -v a '%q' "$sha"
   printf -v b '%q' "$DEPOT_VM"
   printf -v c '%q' "$SNAP_VM"
+  printf -v f '%q' "$STAGING_ID"
   ssh -o BatchMode=yes -o ConnectTimeout=10 "$cible" \
-    "runuser -u ameesh -- env HOME=/home/ameesh bash -s -- $a $b $c" <<'REMOTE'
+    "runuser -u ameesh -- env HOME=/home/ameesh bash -s -- $a $b $c $f" <<'REMOTE'
 set -euo pipefail
 R=$1
 depot=$2
 snap=$3
+id=${4:?}
 d="$snap/snap-${R:0:8}"
 rm -rf -- "$d"
 mkdir -p -- "$d"
 git -C "$depot" fetch -q origin
 git -C "$depot" archive "$R" src | tar -x -C "$d"
-printf 'sha=%s\ncreated=%s\n' "$R" "$(date -u +%FT%TZ)" > "$d/.ameesh-snapshot"
+printf 'sha=%s\ncreated=%s\nsequence=%s\n' "$R" "$(date -u +%FT%TZ)" "$id" > "$d/.ameesh-snapshot"
 cd "$d"
 # #7368 : le contrôle juge les migrations réellement en attente sur la base,
 # avant la sauvegarde comme avant l'application.
