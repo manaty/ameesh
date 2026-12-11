@@ -246,7 +246,7 @@ DELEGATE = "p10190-agent"
 APPROVAL = {"human": EDITOR, "at": "2026-12-10T04:10:00Z", "ref": "contoso:approval:7"}
 
 
-class DelegatedMoveTest(_PortfolioFixture):
+class _DelegateFixture(_PortfolioFixture):
     def setUp(self):
         super().setUp()
         self.register(DELEGATE, "p10190-other")
@@ -269,6 +269,8 @@ class DelegatedMoveTest(_PortfolioFixture):
         self.addCleanup(self.db.execute, "DELETE FROM session_bindings WHERE id = %s", (binding,))
         return binding
 
+
+class DelegatedMoveTest(_DelegateFixture):
     def move(self, *args, actor=DELEGATE, approval=APPROVAL, binding=True):
         return order.move_before(self.db, "Web", *args, actor,
                                  approval=approval, binding_id=self.binding if binding else None)
@@ -387,3 +389,230 @@ class DelegatedMoveTest(_PortfolioFixture):
                                " DISABLE TRIGGER roadmap_portfolio_delegated_move")
                     tx.execute(insert, values)
         self.assertEqual(order.get(self.db, "Web", EDITOR)["history"], [])
+
+
+# -- #10191 : delegates and members added to an existing order -------------
+
+D = "acme/east"
+
+
+class ChangeTest(_DelegateFixture):
+    def setUp(self):
+        super().setUp()
+        self.db.execute("""
+            INSERT INTO roadmap_projects (id, canon, local_id, revision, definition, active)
+            VALUES (%s, 'acme', 'east', 'canon@1234', '{}'::jsonb, true),
+                   ('acme/old', 'acme', 'old', 'canon@1234', '{}'::jsonb, false)
+        """, (D,))
+
+    def change(self, version, key, actor=DELEGATE, approval=APPROVAL, binding=True, name="Web",
+               delegates=(), projects=()):
+        return order.change(self.db, name, version, key, actor, add_delegates=delegates,
+                            add_projects=projects, approval=approval,
+                            binding_id=self.binding if binding else None)
+
+    def test_editor_adds_a_delegate_then_a_project_and_keeps_the_order(self):
+        moved = order.move_before(self.db, "Delivery", C, A, 0, "move-1", EDITOR)
+        added = self.change(1, "acl-1", actor=EDITOR, approval=None, binding=False,
+                            name="Delivery", delegates=[DELEGATE])
+        self.assertEqual(added, {"name": "Delivery", "version": 2, "decision_id": "acl-1",
+                                 "actor": EDITOR, "kind": "change", "add_delegates": [DELEGATE],
+                                 "add_projects": [], "recorded_at": added["recorded_at"]})
+        self.assertTrue(order.get(self.db, "Delivery", DELEGATE)["can_delegate"])
+        appended = self.change(2, "acl-2", actor=OWNER, approval=None, binding=False,
+                               name="Delivery", projects=[D])
+        view = order.get(self.db, "Delivery", READER)
+        self.assertEqual((view["project_ids"], view["version"]), ([C, A, B, D], 3))
+        self.assertEqual(view["history"], [moved, added, appended])
+        # The new delegate now moves with an editor's approval.
+        order.move_before(self.db, "Delivery", D, C, 3, "web-1", DELEGATE,
+                          approval=APPROVAL, binding_id=self.binding)
+        self.assertEqual(order.get(self.db, "Delivery", EDITOR)["project_ids"], [D, C, A, B])
+
+    def test_delegate_changes_with_an_editor_approval(self):
+        receipt = self.change(0, "web-acl", delegates=["p10190-other"], projects=[D])
+        self.assertEqual((receipt["actor"], receipt["delegated"], receipt["approval"],
+                          receipt["add_delegates"], receipt["add_projects"]),
+                         (DELEGATE, True, APPROVAL, ["p10190-other"], [D]))
+        view = order.get(self.db, "Web", EDITOR)
+        self.assertEqual((view["project_ids"], view["history"]), ([A, B, C, D], [receipt]))
+        row = self.db.query("SELECT binding_id FROM roadmap_portfolio_changes"
+                            " WHERE decision_id = 'web-acl'")[0]
+        self.assertEqual(row["binding_id"], self.binding)
+
+    def test_refusals_write_nothing(self):
+        with self.assertRaisesRegex(order.Forbidden, "human editor"):
+            self.change(0, "non-editor", projects=[D], approval=dict(APPROVAL, human="human:x"))
+        with self.assertRaisesRegex(order.Forbidden, "human editor"):
+            self.change(0, "reader", projects=[D], approval=dict(APPROVAL, human=READER))
+        # An agent never names itself, or anything, without an editor.
+        with self.assertRaisesRegex(order.Forbidden, "bound delegate"):
+            self.change(0, "self", delegates=["p10190-other"], approval=None, binding=False)
+        with self.assertRaisesRegex(order.Forbidden, "L41"):
+            self.change(0, "unbound", projects=[D], binding=False)
+        self.binding = self.bind("p10190-other")
+        with self.assertRaises(order.Unavailable):
+            self.change(0, "outsider", actor="p10190-other", delegates=["p10190-other"])
+        with self.assertRaises(order.Forbidden):
+            self.change(0, "reader", actor=READER, approval=None, binding=False,
+                        name="Delivery", projects=[D])
+        with self.assertRaisesRegex(order.Forbidden, "agent"):
+            self.change(0, "human-approval", actor=EDITOR, projects=[D], binding=False)
+        # cx1 : an agent creator is an editor, yet changes nothing unapproved.
+        order.create(self.db, "AgentMade", [A], [], [], "p10190-other")
+        self.assertTrue(order.get(self.db, "AgentMade", "p10190-other")["can_edit"])
+        with self.assertRaisesRegex(order.Forbidden, "bound delegate"):
+            self.change(0, "agent-editor", actor="p10190-other", approval=None,
+                        binding=False, name="AgentMade", delegates=["p10190-other"])
+        with self.assertRaisesRegex(order.Forbidden, "bound delegate"):
+            self.change(0, "agent-editor", actor="p10190-other", approval=None,
+                        binding=False, name="AgentMade", projects=[D])
+        self.assertEqual(order.get(self.db, "AgentMade", "p10190-other")["version"], 0)
+        for case, kwargs in {"missing": {"projects": ["acme/missing"]},
+                             "inactive": {"projects": ["acme/old"]},
+                             "partial": {"projects": [D, "acme/missing"]},
+                             "member": {"projects": [A]},
+                             "delegate": {"delegates": [DELEGATE]},
+                             "human delegate": {"delegates": [READER]},
+                             "duplicates": {"projects": [D, D]},
+                             "nothing": {}}.items():
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                self.change(0, case, actor=EDITOR, approval=None, binding=False, **kwargs)
+        with self.assertRaises(order.Conflict):
+            self.change(5, "stale", actor=EDITOR, approval=None, binding=False, projects=[D])
+        view = order.get(self.db, "Web", EDITOR)
+        self.assertEqual((view["version"], view["project_ids"], view["history"]), (0, [A, B, C], []))
+        self.assertEqual(self.db.query("SELECT count(*) AS n FROM roadmap_portfolio_changes")[0]["n"], 0)
+
+    def test_replay_returns_the_receipt_and_another_content_conflicts(self):
+        first = self.change(0, "web-acl", projects=[D])
+        self.assertEqual(self.change(0, "web-acl", projects=[D]), first)
+        for kwargs in ({"projects": [D], "approval": dict(APPROVAL, ref="contoso:approval:8")},
+                       {"projects": [D], "delegates": ["p10190-other"]},
+                       {"projects": [D], "actor": EDITOR, "approval": None, "binding": False}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(order.Conflict):
+                self.change(0, "web-acl", **kwargs)
+        moved = order.move_before(self.db, "Web", D, A, 1, "web-move", EDITOR)
+        # One decision ID names a move or a change, never both.
+        with self.assertRaises(order.Conflict):
+            self.change(2, "web-move", actor=EDITOR, approval=None, binding=False,
+                        delegates=["p10190-other"])
+        with self.assertRaises(order.Conflict):
+            order.move_before(self.db, "Web", A, None, 2, "web-acl", EDITOR)
+        self.assertEqual(order.get(self.db, "Web", EDITOR)["history"], [first, moved])
+
+    def test_aliases_compare_as_identities(self):
+        self.rename(DELEGATE, "p10190-renamed")
+        with self.assertRaisesRegex(ValueError, "already a delegate"):
+            self.change(0, "alias-dup", actor=EDITOR, approval=None, binding=False,
+                        delegates=["p10190-renamed"])
+        receipt = self.change(0, "after-rename", actor="p10190-renamed", projects=[D])
+        self.assertEqual((receipt["actor"], receipt["delegated"]), ("p10190-renamed", True))
+
+    def test_hidden_project_refused_and_filtered_for_the_service(self):
+        self.change(0, "visible", actor=EDITOR, approval=None, binding=False, projects=[D])
+        role = self.schema + "_portfolio_service"
+        class RollbackFixture(Exception):
+            pass
+        with self.assertRaises(RollbackFixture), self.db.transaction() as tx:
+            tx.execute("SELECT pg_advisory_xact_lock(hashtext('ameesh-test-portfolio-service-role'))")
+            if not tx.query("SELECT oid FROM pg_roles WHERE rolname='ameesh_roadmap_portfolio'"):
+                tx.execute("CREATE ROLE ameesh_roadmap_portfolio NOLOGIN")
+            tx.execute(f'CREATE ROLE "{role}" IN ROLE ameesh_roadmap_portfolio')
+            tx.execute(f'GRANT USAGE ON SCHEMA "{self.schema}" TO "{role}"')
+            tx.execute(f'GRANT SELECT, INSERT ON roadmap_portfolios, roadmap_portfolio_moves,'
+                       f' roadmap_portfolio_changes TO "{role}"')
+            tx.execute(f'GRANT UPDATE (project_ids, version, delegates) ON roadmap_portfolios TO "{role}"')
+            tx.execute(f'GRANT SELECT ON roadmap_projects, agent_registry TO "{role}"')
+            tx.execute("ALTER TABLE roadmap_projects ENABLE ROW LEVEL SECURITY")
+            tx.execute("CREATE POLICY visible_projects ON roadmap_projects"
+                       " USING (local_id NOT IN ('south', 'east'))")
+            tx.execute(f'SET LOCAL ROLE "{role}"')
+            view = order.get(tx, "Web", EDITOR)
+            self.assertEqual(view["history"][0]["add_projects"], [])
+            with self.assertRaises(order.Unavailable):
+                order.change(tx, "Web", 1, "hidden", EDITOR, add_projects=[B])
+            receipt = order.change(tx, "Web", 1, "acl", EDITOR, add_delegates=["p10190-other"])
+            self.assertEqual(receipt["version"], 2)
+            raise RollbackFixture()
+
+    def test_storage_refuses_delegated_without_approval_or_delegation(self):
+        insert = ("INSERT INTO roadmap_portfolio_changes (name, version, decision_id, actor,"
+                  " add_projects, delegated, approval, binding_id)"
+                  " VALUES ('Web', 1, %s, %s, %s, %s, %s::jsonb, %s)")
+        approval = json.dumps(APPROVAL)
+        for case, values in {
+                "no approval": ("a", DELEGATE, [D], True, None, self.binding),
+                "approval without delegated": ("c", EDITOR, [D], False, approval, None),
+                "non-editor": ("e", DELEGATE, [D], True, json.dumps(dict(APPROVAL, human=READER)),
+                               self.binding),
+                "not a delegate": ("f", "p10190-other", [D], True, approval, self.binding),
+                "empty": ("g", EDITOR, [], False, None, None),
+                "undelegated agent": ("h", DELEGATE, [D], False, None, None)}.items():
+            with self.subTest(case=case), self.assertRaises(database.DbError):
+                with self.db.transaction() as tx:
+                    tx.execute(insert, values)
+        self.db.execute(insert, ("ok", DELEGATE, [D], True, approval, self.binding))
+        for statement in ("UPDATE roadmap_portfolio_changes SET actor = 'x'",
+                          "DELETE FROM roadmap_portfolio_changes"):
+            with self.subTest(statement=statement), \
+                    self.assertRaisesRegex(database.DbError, "append-only"):
+                self.db.execute(statement)
+
+    def test_one_decision_id_across_journals_even_for_a_previous_writer(self):
+        # cx2 #252221 : the N-1 move writer looks up moves only; SQL refuses
+        # its insert under a change's key, and a change under a move's key.
+        change = self.change(0, "shared", actor=EDITOR, approval=None, binding=False,
+                             projects=[D])
+        with self.assertRaisesRegex(database.DbError, "already used"):
+            with self.db.transaction() as tx:
+                tx.execute("UPDATE roadmap_portfolios SET version = 2 WHERE name = 'Web'")
+                tx.execute(
+                    "INSERT INTO roadmap_portfolio_moves AS m (name, version, decision_id, actor,"
+                    " project, before_project) VALUES (%s, %s, %s, %s, %s, %s)",
+                    ("Web", 2, "shared", EDITOR, C, A))
+        moved = order.move_before(self.db, "Web", C, A, 1, "moved", EDITOR)
+        with self.assertRaisesRegex(database.DbError, "already used"):
+            with self.db.transaction() as tx:
+                tx.execute("INSERT INTO roadmap_portfolio_changes (name, version, decision_id,"
+                           " actor, add_projects) VALUES ('Web', 3, 'moved', %s, %s)",
+                           (EDITOR, [B]))
+        self.assertEqual(order.get(self.db, "Web", EDITOR)["history"], [change, moved])
+
+    def test_previous_service_without_the_change_journal_hits_the_guard(self):
+        # dev5 : a service provisioned before 0658 (no grant on the change
+        # journal) still moves with a fresh key, and is refused a change's key.
+        self.change(0, "shared", actor=EDITOR, approval=None, binding=False, projects=[D])
+        role = self.schema + "_portfolio_n1"
+        move = ("INSERT INTO roadmap_portfolio_moves AS m (name, version, decision_id, actor,"
+                " project, before_project) VALUES ('Web', %s, %s, %s, %s, %s)")
+        class RollbackFixture(Exception):
+            pass
+        with self.assertRaises(RollbackFixture), self.db.transaction() as tx:
+            tx.execute("SELECT pg_advisory_xact_lock(hashtext('ameesh-test-portfolio-service-role'))")
+            if not tx.query("SELECT oid FROM pg_roles WHERE rolname='ameesh_roadmap_portfolio'"):
+                tx.execute("CREATE ROLE ameesh_roadmap_portfolio NOLOGIN")
+            tx.execute(f'CREATE ROLE "{role}" IN ROLE ameesh_roadmap_portfolio')
+            tx.execute(f'GRANT USAGE ON SCHEMA "{self.schema}" TO "{role}"')
+            tx.execute(f'GRANT SELECT, INSERT ON roadmap_portfolios, roadmap_portfolio_moves TO "{role}"')
+            tx.execute(f'GRANT UPDATE (project_ids, version) ON roadmap_portfolios TO "{role}"')
+            tx.execute(f'SET LOCAL ROLE "{role}"')
+            self.assertFalse(tx.query("SELECT has_table_privilege('roadmap_portfolio_changes',"
+                                      " 'SELECT') AS ok")[0]["ok"])
+            # Role contracts refuse an executable SECURITY DEFINER function.
+            self.assertFalse(tx.query("SELECT has_function_privilege("
+                                      "'ameesh_roadmap_portfolio_decision_unique()', 'EXECUTE')"
+                                      " AS ok")[0]["ok"])
+            tx.execute("UPDATE roadmap_portfolios SET version = 2 WHERE name = 'Web'")
+            tx.execute(move, (2, "fresh", EDITOR, C, A))
+            tx.execute("UPDATE roadmap_portfolios SET version = 3 WHERE name = 'Web'")
+            with self.assertRaisesRegex(database.DbError, "already used"):
+                tx.execute(move, (3, "shared", EDITOR, A, C))
+            raise RollbackFixture()
+
+    def test_first_change_requires_the_policy_even_as_owner(self):
+        with self.assertRaisesRegex(database.DbError, "role-roadmap-portfolio.sql"):
+            with self.db.transaction() as tx:
+                tx.execute("ALTER TABLE roadmap_portfolio_changes DISABLE ROW LEVEL SECURITY")
+                order.change(tx, "Web", 0, "unprotected", EDITOR, add_projects=[D])
+        self.assertEqual(order.get(self.db, "Web", EDITOR)["version"], 0)

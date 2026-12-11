@@ -1177,6 +1177,8 @@ ameesh portfolio create NAME [--id ID]… [--editor P]… [--reader P]… [--del
 ameesh portfolio order NAME [--actor human:ID]   # a named portfolio, its version and history
 ameesh portfolio move-before NAME PROJECT (BEFORE | --to-end) --if-version N --decision-id KEY \
   [--approval -] [--actor human:ID]              # --approval: a bound delegate, {human, at, ref} on stdin (#10190)
+ameesh portfolio change NAME [--add-delegate AGENT]… [--add-project ID]… --if-version N --decision-id KEY \
+  [--approval -] [--actor human:ID]              # add delegates, append projects (#10191)
 ```
 
 Every command writes one `ameesh-portfolio/1` JSON object on stdout. A project

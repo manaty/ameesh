@@ -86,6 +86,21 @@ class MoveCommandLine(unittest.TestCase):
             self.run_main(base + ["--approval", "file.json"])
 
 
+    def test_change_needs_an_addition_and_reads_its_approval(self):
+        # #10191 : `change` adds delegates and appends projects.
+        approval = {"human": "human:editor", "at": "2026-12-10T04:10:00Z", "ref": "contoso:8"}
+        base = ["change", "web", "--if-version", "2", "--decision-id", "d"]
+        code, calls = self.run_main(base + ["--add-delegate", "agent-a", "--add-project", "acme/x",
+                                            "--add-project", "acme/y", "--approval", "-"],
+                                    json.dumps(approval))
+        args, doc = calls[0]
+        self.assertEqual((code, args.add_delegate, args.add_project, args.if_version, doc),
+                         (0, ["agent-a"], ["acme/x", "acme/y"], 2, approval))
+        for argv in (base, base + ["--add-project", "acme/x", "--approval", "file.json"]):
+            with self.subTest(argv=argv), self.assertRaises(SystemExit):
+                self.run_main(argv)
+
+
 class PortfolioAccess(PgTestCase):
     def test_project_visibility_applies_to_selection_and_detail(self):
         # A transaction-scoped role with row-level access to precisely one card.
