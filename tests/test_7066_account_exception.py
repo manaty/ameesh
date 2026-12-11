@@ -61,10 +61,11 @@ class NamedExceptionTest(DecisionBase):
         token.update(changes)
         return token
 
-    def signed(self, token=None, *, signed=True):
+    def signed(self, token=None, *, signed=True, text=None):
         view = self.ask(options=[], needs_signature=signed)
-        self.answer(view["id"], exceptions.PREFIX + json.dumps(self.token() if token is None else token),
-                    **({"key_path": self.key} if signed else {}))
+        if text is None:
+            text = exceptions.PREFIX + json.dumps(self.token() if token is None else token)
+        self.answer(view["id"], text, **({"key_path": self.key} if signed else {}))
         return view["id"]
 
     def prepare(self):
@@ -189,6 +190,30 @@ class NamedExceptionTest(DecisionBase):
                 identifier = self.signed(self.token(**change))
                 with self.assertRaises(exceptions.ExceptionError):
                     exceptions.register(self.db, identifier, now=self.now)
+
+    def test_single_line_form_carries_the_delegation_mention(self):
+        # #10233: signer-owner.sh (§10) signs one line that carries its mention.
+        line = exceptions.HEAD + " " + json.dumps(self.token())
+        for suffix in ("", " — saisi par le bureau, délégation §10",
+                       " — réponse de l'owner relayée par le bureau, source bureau-goal:42"):
+            with self.subTest(suffix=suffix):
+                token, _ = exceptions.register(
+                    self.db, self.signed(text=line + suffix), now=self.now)
+                self.assertEqual(token["agent"], "dev1")
+                self.db.execute("delete from account_turn_exceptions")
+
+    def test_single_line_form_refuses_anything_but_the_mention(self):
+        line = exceptions.HEAD + " " + json.dumps(self.token())
+        for text in (line + " and more", line + "— saisi par le bureau, délégation §10",
+                     line + " — saisi par le bureau, délégation §10 and more",
+                     line + " — réponse de l'owner relayée par le bureau, source -x y",
+                     exceptions.HEAD + json.dumps(self.token()),
+                     exceptions.HEAD + "  " + json.dumps(self.token()),
+                     exceptions.PREFIX + json.dumps(self.token())
+                     + " — saisi par le bureau, délégation §10"):
+            with self.subTest(text=text):
+                with self.assertRaises(exceptions.ExceptionError):
+                    exceptions.register(self.db, self.signed(text=text), now=self.now)
 
     def test_cli_registers_only_a_signed_decision(self):
         identifier = self.signed()
