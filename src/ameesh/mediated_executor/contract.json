@@ -5353,7 +5353,8 @@
     "unpriced",
     "work_item_of_turn",
     "work_item_lines",
-    "last_profile"
+    "last_profile",
+    "last_turns"
    ],
    "turn_resources": [
     "record_usage",
