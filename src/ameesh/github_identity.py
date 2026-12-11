@@ -809,7 +809,7 @@ def _proof_script_trusted(script):
     modification ni fichier non suivi, comparé par contenu et indépendamment
     de l'index (assume-unchanged, skip-worktree : B de revue cx2 #53327) : le
     script importe `./prod-owner-decision.mjs`, qui serait sinon relu depuis le
-    checkout (B de revue auditeur #53299). Un faux script, ou un script
+    checkout (constat #53299). Un faux script, ou un script
     modifié, ne passe pas ; le vrai script, lui, a déjà relu la preuve avant
     d'appeler `gh pr merge`.
     """
@@ -845,11 +845,11 @@ def _canonical_merge():
     vérifie aussi que l'ancêtre est le vrai binaire `node` du PATH (pas un
     exécutable lancé avec `argv[0]=node`, B de revue cx2 #53309), que le
     fichier exécuté est le blob de `origin/<prod>` et que tout `scripts/` est
-    l'arbre de production (B de revue cx2 et auditeur), sans variable de
+    l'arbre de production (B de revue cx2), sans variable de
     préchargement (`NODE_OPTIONS`, `LD_PRELOAD`…) qui exécuterait du code avant
     le script. Un chemin relatif se résout
     contre le cwd de l'ancêtre node, pas contre celui du shim (N de revue
-    auditeur #53266). `ameesh work merge-pr` n'est pas exempté : il fusionne
+    #53266). `ameesh work merge-pr` n'est pas exempté : il fusionne
     par `gh api`/git, jamais par `gh pr merge`, et une exemption par son nom
     serait falsifiable par le paquet `ameesh` chargé (PYTHONPATH, B de revue
     cx2 #53278 et #251784).
@@ -869,7 +869,7 @@ def _canonical_merge():
         # `NODE_OPTIONS=--require/--import`, `LD_PRELOAD`/`LD_AUDIT`/…
         # exécutent du code avant le script : la ligne de commande resterait
         # celle du script authentique (B de revue cx2 #53298 et #53318,
-        # auditeur #53299). On refuse si un préchargement est visible, soit
+        # constat #53299). On refuse si un préchargement est visible, soit
         # dans l'environnement initial de l'ancêtre (même nettoyé par un
         # `unsetenv`), soit dans celui du shim ; un environnement illisible ne
         # prouve rien.
