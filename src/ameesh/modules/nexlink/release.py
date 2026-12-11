@@ -103,7 +103,10 @@ def ci_plan(project, pending):
             raise rc.ReleaseError("Invalid Nexlink CI concurrency limit")
         return {"parts": selected, "max_inflight": limit}
     except (OSError, subprocess.TimeoutExpired, ValueError, KeyError) as exc:
-        raise rc.ReleaseError("Nexlink final-tree CI plan unavailable") from exc
+        # #10265 (bureau #251794): name the cause, e.g. `node` absent from
+        # the PATH of an interactive shell (services carry /opt/node/bin).
+        raise rc.ReleaseError("Nexlink final-tree CI plan unavailable: %s"
+                              % " ".join(str(exc).split())[:200]) from exc
     finally:
         rc._drop_worktree(project.repo, folder, path)
 
@@ -468,6 +471,9 @@ def tree_green(project, sha, reading):
     """
     if rc.reading_is_green(reading):
         return None
+    proof = train_proof(project, sha, reading)
+    if proof is not None:
+        return proof
     head = packet_head(project.repo, sha)
     if head is None:
         return None
@@ -487,8 +493,92 @@ def tree_green(project, sha, reading):
             "runs": [rc._run_evidence(run) for run in runs]}
 
 
+def train_proof(project, sha, reading):
+    """#10265 (canon §11 bis): develop's head is the train commit itself,
+    promoted as is (`rc.TRAIN_SUBJECT`), so its packet CI is on that very
+    commit: the dispatched suites and their `lot/*` statuses.
+
+    Green when every `lot/*` status is a success (at least one: a doc-only
+    train proves nothing here), the latest dispatched run of each workflow is
+    a success, and every other check of the head is proven by those runs or
+    not negative (a non-conclusive one, declared or not, is only reported).
+    A push run of a proven workflow still running or red does not retain the
+    head; a red workflow the train did not run does, as does a missing
+    required status. Returns the evidence or None.
+
+    Review cx2 (#251805): the parts the train owed are recomputed with the
+    train's own audited selector (`packet_ci`, base = first parent); each due
+    part needs its `lot/*` success AND a successful dispatched run of its
+    workflow. A due part absent, red or without its run, or a selection that
+    cannot be proven, never proves the head.
+    """
+    subject = rc._out(project.repo, "log", "-1", "--format=%s", sha)
+    if subject.strip() != rc.TRAIN_SUBJECT:
+        return None
+    statuses = reading.get("statuses") or {}
+    parts = sorted(name for name in statuses if name.startswith("lot/"))
+    if not parts or any(statuses[name] != "success" for name in parts):
+        return None
+    if reading.get("missing"):
+        return None
+    proven = {}
+    for run in rc.suite_reading(project, sha).get("runs", ()):
+        if run.get("event") != "workflow_dispatch" or run.get("conclusion") == "skipped":
+            continue
+        workflow = run.get("workflow")
+        if workflow not in proven or int(run["id"]) > int(proven[workflow]["id"]):
+            proven[workflow] = run
+    if any(run.get("conclusion") != "success" for run in proven.values()):
+        return None
+    due = _train_due(project, sha)
+    if not due:
+        return None
+    for context, workflow in due:
+        if statuses.get(context) != "success" or workflow not in proven:
+            return None
+    # B d'ameesh-dev3 (#251851) : seul un workflow dû, prouvé par son run
+    # dispatché, excuse son push rouge ou en cours ; un dispatch vert hors
+    # des parts dues (Docs gate) ne masque jamais son propre push rouge.
+    owed = {workflow for _context, workflow in due}
+    open_checks = set(reading.get("negative", ())) | set(reading.get("pending", ())) \
+        | {row.get("check") for row in reading.get("unconcluded", ())}
+    if any(name not in owed for name in open_checks if not name.startswith("lot/")):
+        return None
+    return {"head": sha, "train": True,
+            "tree": rc._out(project.repo, "rev-parse", "--verify", "%s^{tree}" % sha),
+            "required": parts,
+            "runs": [rc._run_evidence(proven[name]) for name in sorted(owed)]}
+
+
+def _train_due(project, sha):
+    """#10265 (review cx2 #251805): `[(context, workflow name)]` of the parts
+    the train commit owed, by the train's own audited selector; () when the
+    selection cannot be proven (a doc-only train included)."""
+    from . import packet_ci
+    from ...train import TrainError
+    base = rc._out(project.repo, "rev-parse", "--verify", "%s^1" % sha).strip()
+    if not base:
+        return ()
+    try:
+        workflows = packet_ci.Nexlink().resolve(
+            {"head": sha, "base": base}, repo=project.repo)
+    except TrainError:
+        return ()
+    due = []
+    for workflow in workflows:
+        text = rc._out(project.repo, "show", "%s:%s" % (sha, workflow.path))
+        named = re.search(r"(?m)^name:\s*(.+?)\s*$", text)
+        # GitHub names a workflow without `name:` by its path.
+        name = named.group(1).strip("'\"") if named else workflow.path
+        due.append((workflow.context, name))
+    return tuple(due)
+
+
 def tree_proof_text(sha, proof):
     runs = ", ".join(run["url"] or "run %s" % run["id"] for run in proof["runs"])
+    if proof.get("train"):
+        return ("train commit %s carries its packet CI, green (%s): %s"
+                % (sha[:12], ", ".join(proof["required"]), runs or "no dispatched run"))
     return ("tree of %s equals packet head %s, green on the head's workflows: %s"
             % (sha[:12], proof["head"][:12], runs or "no run on the head"))
 
