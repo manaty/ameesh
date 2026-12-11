@@ -5438,6 +5438,24 @@ class Notifier:
                                       alert_briefs._slo_breach(alert, desk=name))
             if kind == "slo_breach":
                 briefs = {n: t for n, t in briefs.items() if n not in covered}
+            if kind == "vm_adapter_drift" and alert.get("sha") and briefs:
+                # #10257 : le courrier « Staging actif » du même commit porte
+                # déjà le report du VM adapter ; son destinataire n'en reçoit
+                # pas un second. Tous couverts : l'épisode est noté remis.
+                from . import staging_deferred
+                served = {n for n in briefs if not n.startswith("thread:")
+                          and staging_deferred.vm_adapter_covered(
+                              db, alert["sha"], n)}
+                if served:
+                    briefs = {n: t for n, t in briefs.items() if n not in served}
+                    self.log("[%s] %d recipient(s) served by « Staging actif » (%s)"
+                             % (kind, len(served), ", ".join(sorted(served))))
+                    if not briefs and entry is None:
+                        sent[key] = {"type": kind, "sent_ts": now,
+                                     "to": sorted(served), "dead": [],
+                                     "pending": [], "reminded": True,
+                                     "staging_actif": True}
+                        continue
             if not briefs:
                 # #3036 : une remise en attente sans destinataire à cette
                 # passe ne doit pas faire tourner les passages à vide ; les

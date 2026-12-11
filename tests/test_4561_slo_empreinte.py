@@ -237,14 +237,18 @@ class TemoinAqaBintakeTest(_Base):
                             for note in self.journal(b)))
         self.now = merged + 1.5 * H
         alerts = self.slo()
+        # #10257 : les deux étapes du même palier et du même destinataire
+        # font une seule alerte ; l'autre étape est nommée dans `also_steps`.
         self.assertEqual([(alert["step"], alert["level"], alert["targets"])
                           for alert in alerts],
-                         [("signal_assigned", 1, ["assignee"]),
-                          ("intake_started", 1, ["assignee"])])
-        for alert in alerts:
-            self.assertAlmostEqual(alert["since"], merged, delta=5)
-            # 1 h 30 depuis la fusion : 30 min au-delà de la cible d'une heure
-            self.assertAlmostEqual(alert["value"], 0.5 * H, delta=5)
+                         [("signal_assigned", 1, ["assignee"])])
+        self.assertEqual([(step["step"], step["value"])
+                          for step in alerts[0]["also_steps"]],
+                         [("intake_started", alerts[0]["value"])])
+        self.assertAlmostEqual(alerts[0]["since"], merged, delta=5)
+        # 1 h 30 depuis la fusion : 30 min au-delà de la cible d'une heure
+        for value in (alerts[0]["value"], alerts[0]["also_steps"][0]["value"]):
+            self.assertAlmostEqual(value, 0.5 * H, delta=5)
 
     def _attente(self, *blockers):
         """B en intake, retenu par `blockers` (occupants de `f.py`)."""

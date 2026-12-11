@@ -2559,6 +2559,14 @@ _PAUSE_DEADLINE = re.compile(r"\bpause \(account (?:\(default\)|[^,)]+)[^)]*\) u
 _PAUSE_ACCOUNT = re.compile(
     r"^(?:critical agent: )?pause \(account (?P<compte>\(default\)|[^,)]+)")
 
+#: #10257 : un compte forcé (`ameesh accounts use`) retenu écrit « account X
+#: forced (ameesh accounts use): … » sans le préambule `pause (account …`.
+#: Sans ce nom, `budget_pause_long` gardait une alerte par agent : 5 agents
+#: codex du même compte, 10 courriers le 10/12 (21:44-21:49Z).
+_FORCED_ACCOUNT = re.compile(
+    r"^(?:critical agent: )?account (?P<compte>\(default\)|\S+) forced "
+    r"\(ameesh accounts use\)")
+
 #: #2934 : les mesures continues d'une raison sans ce préambule (plafond du
 #: mesh ou du compte payé au token, solde d'API). Elles changent à chaque
 #: contrôle sans que la pause change de nature.
@@ -2573,7 +2581,8 @@ def pause_account(reason: str) -> str | None:
     l'âge. Le nom est rendu tel qu'affiché (`(default)` compris), sans jamais
     exposer de secret.
     """
-    found = _PAUSE_ACCOUNT.match(str(reason or "").strip())
+    text = str(reason or "").strip()
+    found = _PAUSE_ACCOUNT.match(text) or _FORCED_ACCOUNT.match(text)
     return found.group("compte") if found else None
 
 

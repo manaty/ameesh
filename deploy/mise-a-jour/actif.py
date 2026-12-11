@@ -1172,7 +1172,11 @@ def main(argv: list[str] | None = None) -> int:
                                                   now=time.time()),
                               {"sha": sha, "hotes": sorted(preuve),
                                "reportes": sorted(reportes),
-                               "lots": attestation["lots"], "emission": cle},
+                               "lots": attestation["lots"], "emission": cle,
+                               # #10257 : l'alerte `vm_adapter_drift` du meme
+                               # commit lit cet etat et ne refait pas de courrier.
+                               "vm_adapter": (attestation.get("vm_adapter")
+                                              or {}).get("state")},
                               urgent=porteurs is None or nom in porteurs)
         except Exception as exc:  # noqa: BLE001 — le signal durable reste ecrit
             echecs.append(nom)
