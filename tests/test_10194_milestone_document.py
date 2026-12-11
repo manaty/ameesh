@@ -11,8 +11,8 @@ from ameesh import db as database
 from ameesh import roadmap_gantt, roadmap_projects, roadmap_project_lifecycle as lifecycle
 
 from .support import PgTestCase
-from .test_9802_roadmap_delegations import (
-    APPROVAL, DelegatedAgentSqlGuardTest, SOURCE, _ProjectFixture)
+from . import test_9802_roadmap_delegations as delegations
+from .test_9802_roadmap_delegations import APPROVAL, SOURCE, _ProjectFixture
 
 EPIC = {"type": "github-epic", "ref": "acme/app#12"}
 SPEC = {"type": "spec", "ref": "docs/routing.md", "revision": "r2"}
@@ -126,7 +126,7 @@ class MilestoneDocumentTest(_DocumentFixture, PgTestCase):
             "initial_target": None, "forecast": None, "actual": None}})
 
 
-class MilestoneDocumentSqlGuardTest(DelegatedAgentSqlGuardTest):
+class MilestoneDocumentSqlGuardTest(delegations.DelegatedAgentSqlGuardTest):
     """The 0659 guard: the delegated milestone with its exact document projection."""
 
     def setUp(self):
@@ -192,10 +192,9 @@ class MilestoneDocumentMigrationTest(PgTestCase):
 
 
 # Only the 0659 cases run here; the inherited #9802 cases run in their module.
-for _name in dir(DelegatedAgentSqlGuardTest):
+for _name in dir(delegations.DelegatedAgentSqlGuardTest):
     if _name.startswith("test_"):
         setattr(MilestoneDocumentSqlGuardTest, _name, None)
-del DelegatedAgentSqlGuardTest
 
 if __name__ == "__main__":
     unittest.main()
