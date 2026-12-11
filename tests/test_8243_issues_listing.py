@@ -143,6 +143,10 @@ class ProjectionAlertTest(PgTestCase):
         self.role_env = mock.patch.dict(os.environ, {"AMEESH_ROLE": ""})
         self.role_env.start()
         self.addCleanup(self.role_env.stop)
+        # #10259 : la page en 502 est relue sur place ; le banc n'attend pas
+        retry = mock.patch.object(plan_github, "ISSUES_RETRY_S", 0.0)
+        retry.start()
+        self.addCleanup(retry.stop)
         # #10259 : la page en 502 est relue sur place ; sans attente au banc
         retry = mock.patch.object(plan_github, "ISSUES_RETRY_S", 0.0)
         retry.start()
