@@ -9,8 +9,9 @@ from ameesh import canon, identity, roadmap_project_identity as subject
 from . import support  # Isolate the ambient mesh identity and configuration.
 
 
-def member(name, account):
-    return SimpleNamespace(title=name, local_accounts=[account])
+def member(name, account, source="team"):
+    return SimpleNamespace(title=name, local_accounts=[account],
+                           fiche=SimpleNamespace(member=source))
 
 
 class PortfolioIdentity(unittest.TestCase):
@@ -80,3 +81,54 @@ class PortfolioIdentity(unittest.TestCase):
                 self.resolve()
         with patch.object(canon, "from_config", side_effect=[self.snapshot, other]):
             self.assertEqual(self.resolve(canon_id="acme"), "human:alice")
+
+    # #10192 : only findings on the verified Member's source block, and are named.
+    def finding(self, code, member, severity=canon.WARNING, path=""):
+        self.snapshot.load_findings.append(canon.Finding(
+            code, severity, "%s broken" % (member or "canon"), path=path, member=member))
+
+    def test_error_or_absent_source_elsewhere_does_not_block(self):
+        self.finding("card-invalid", "home", canon.ERROR, path="agents/bot.md")
+        self.finding("member-absent", "elsewhere")
+        self.assertEqual(self.resolve(), "human:alice")
+
+    def test_finding_on_the_verified_card_source_is_named(self):
+        self.finding("member-absent", "team")
+        with self.assertRaisesRegex(ValueError, r"human:alice .*member-absent "
+                                                r"\(canon acme, member team\): team broken"):
+            self.resolve()
+        self.snapshot.load_findings[:] = []
+        self.finding("card-invalid", "team", canon.ERROR, path="people/alice.md")
+        with self.assertRaisesRegex(ValueError, "card-invalid .*path people/alice.md"):
+            self.resolve()
+
+    def test_finding_bound_to_no_source_still_blocks(self):
+        self.finding("federation-invalid", "", canon.ERROR)
+        with self.assertRaisesRegex(ValueError, "federation-invalid"):
+            self.resolve()
+
+    def test_unreadable_unsynced_and_ambiguous_still_refused(self):
+        self.finding("member-absent", "elsewhere")
+        self.snapshot.readable = False
+        with self.assertRaisesRegex(ValueError, "unreadable"):
+            self.resolve()
+        self.snapshot.readable = True
+        with patch.dict(self.journal["commits"], {"team": "old"}):
+            with self.assertRaisesRegex(ValueError, "synchronized"):
+                self.resolve()
+        self.snapshot.members.append(member("bob", "operator@terminal", source="home"))
+        with self.assertRaisesRegex(ValueError, "unambiguous"):
+            self.resolve()
+
+    def test_finding_in_another_canon_does_not_block(self):
+        other = canon.Canon(root="lab", id="lab", is_default=False, readable=True,
+                            sources=self.snapshot.sources, members=[])
+        other.load_findings.append(canon.Finding("card-invalid", canon.ERROR, "x", member="team"))
+        self.cfg.canon_entries.append(SimpleNamespace(path="lab"))
+        with patch.object(canon, "from_config", side_effect=[self.snapshot, other]):
+            self.assertEqual(self.resolve(), "human:alice")
+
+    def test_bound_agent_ignores_member_findings(self):
+        self.finding("member-absent", "team")
+        self.binding.return_value = identity.Binding(name="builder", source="runner", ok=True)
+        self.assertEqual(self.resolve(), "builder")
