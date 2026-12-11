@@ -71,10 +71,10 @@ import time
 import urllib.parse
 from typing import Callable
 
-from . import (account_reservations, agent_observation, deferral_observation,
-               events, httpkit, mediated_relay_policy, serve_actions,
-               server_faults, storage, turn_observation, sandbox_observation,
-               version)
+from . import (account_budget, account_reservations, accounts, agent_observation,
+               deferral_observation, events, httpkit, mediated_relay_policy,
+               serve_actions, server_faults, storage, turn_observation,
+               sandbox_observation, version)
 from . import db as db_mod
 
 BIND = "127.0.0.1"
@@ -387,6 +387,15 @@ def _budget(ctx: Context, db, params, query) -> dict:
     return budget.status(ctx.cfg, db)
 
 
+def _account_budget(ctx: Context, db, params, query) -> dict:
+    """#10249 : l'enveloppe d'UN compte de facturation, lecture seule.
+
+    Le chemin `{account}` est validé par le matcher de route ; le lecteur ouvre
+    sa propre transaction `REPEATABLE READ, READ ONLY` et ne réserve, ne règle
+    ni ne libère rien."""
+    return account_budget.read(db, params["account"])
+
+
 def _reservations(ctx: Context, db, params, query) -> dict:
     """#8343 : réservations de comptes encore comptées, lecture seule et bornée.
 
@@ -559,6 +568,9 @@ ROUTES = (
     Route(API + "/hosts/{host}", "ameesh-host/1", "One host (`ameesh hosts --json HOST`)",
           _host),
     Route(API + "/budget", "ameesh-budget/1", "Budget (`ameesh budget --json`)", _budget),
+    Route(API + "/budget/accounts/{account}", "ameesh-account-budget/1",
+          "One billing account's daily envelope (`ameesh budget account "
+          "BILLING_ACCOUNT --json`; read-only, #10249)", _account_budget),
     Route(API + "/reservations", "ameesh-reservations/1",
           "Open account reservations per agent, fleet-wide (`ameesh reservations "
           "--json`; read-only, bounded, #8343)", _reservations,
@@ -583,7 +595,8 @@ ROUTES = (
           None, stream=True),
     Route(OPENAPI_PATH, "openapi", "This document", _openapi, db=False, auth=False),
 )
-_PARAM_RE = {"id": _LOT_RE, "turn": _TURN_RE, "request": _MAIL_RE}
+_PARAM_RE = {"id": _LOT_RE, "turn": _TURN_RE, "request": _MAIL_RE,
+             "account": accounts.BILLING_RE}
 
 
 def _path_schema(name: str) -> dict:
@@ -594,6 +607,8 @@ def _path_schema(name: str) -> dict:
         return {"type": "integer", "minimum": 1}
     if name == "turn":
         return {"type": "string", "pattern": _TURN_RE.pattern}
+    if name == "account":
+        return {"type": "string", "pattern": accounts.BILLING_RE.pattern}
     return {"type": "string"}
 
 
@@ -811,6 +826,19 @@ _RESERVATIONS = _obj(
         id=_INT_NULL, agent=_STR_NULL, billing_account=_STR_NULL,
         state=_STR_NULL,
         reason={"enum": list(account_reservations.UNREADABLE_REASONS)})})
+
+#: #10249 : l'enveloppe d'un compte de facturation, un fait manquant est `null`.
+_ACCOUNT_BUDGET = _obj(
+    "ameesh-account-budget/1",
+    ["billing_account", "observed_ts", "available", "reason", "usd", "tz",
+     "period", "reset_ts", "settled_usd", "reserved_usd", "kept_usd",
+     "remaining_usd"],
+    billing_account=_STR, observed_ts=_NUM, available={"type": "boolean"},
+    reason={"type": ["string", "null"],
+            "enum": list(account_budget.ACCOUNT_REASONS) + [None]},
+    usd=_NUM_NULL, tz=_STR_NULL, period=_STR_NULL, reset_ts=_NUM_NULL,
+    settled_usd=_NUM_NULL, reserved_usd=_NUM_NULL, kept_usd=_NUM_NULL,
+    remaining_usd=_NUM_NULL)
 
 #: #2167 B1: the observation of one turn or one request (study l2894, §3).
 #: The enums are the domain constants, so a new state cannot be documented
@@ -1038,6 +1066,7 @@ SCHEMAS = {
         "type": "array", "items": _HOST}),
     "ameesh-host/1": _HOST,
     "ameesh-budget/1": _obj("ameesh-budget/1", ["limits"], limits=_OBJ),
+    "ameesh-account-budget/1": _ACCOUNT_BUDGET,
     "ameesh-reservations/1": _RESERVATIONS,
     "ameesh-thread/1": _obj("ameesh-thread/1", ["project", "lot", "entries"], project=_STR,
                             lot=_STR_NULL, entries={"type": "array", "items": _obj(

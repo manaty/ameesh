@@ -294,6 +294,9 @@ class ServePgTest(ServerMixin, PgTestCase):
         cls.lot = work.add(cls.db, title="lot servi", app="demo", assignee="a1")
         work.move(cls.db, cls.lot["id"], "build")
         storage.of(cls.db).hosts.record(res.sample("h1"))
+        # #10249 : une enveloppe lisible pour la route d'un compte de facturation.
+        storage.of(cls.db).budgets.account_put("demo-billing", 10.0,
+                                               actor="human:test")
         transport = fil.transport_for(cls.cfg)
         transport.post(fil.ThreadRef("demo"), fil.Entry(author="agent:a1", recipient="tous",
                                                         text="fil du projet"))
@@ -349,6 +352,7 @@ class ServePgTest(ServerMixin, PgTestCase):
             "/api/v1/hosts": "/api/v1/hosts",
             "/api/v1/hosts/{host}": "/api/v1/hosts/h1",
             "/api/v1/budget": "/api/v1/budget",
+            "/api/v1/budget/accounts/{account}": "/api/v1/budget/accounts/demo-billing",
             "/api/v1/reservations": "/api/v1/reservations?limit=10&state=all",
             "/api/v1/threads/{project}": "/api/v1/threads/demo",
             "/api/v1/threads/{project}/{lot}": "/api/v1/threads/demo/" + lot,
