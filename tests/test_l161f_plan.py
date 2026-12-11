@@ -2222,20 +2222,8 @@ class PlanTest(unittest.TestCase):
     def test_lot_ci_still_resolves_the_import_graph(self):
         # #7590 : la sélection impactés + contrat d'un lot garde la preuve
         # d'import ; seul le chemin à suite complète l'évite.
-        # #10243 : la sélection est réduite au fixture de la carte, sinon un
-        # lot « tout inconnu » (tous les modules P0) refuserait le plan faute
-        # de pouvoir borner ses parts sous le plafond.
-        mods = ["test_a", "test_b", "test_c", "test_db", "test_old"]
-
-        def read_list(path, known, required=False):
-            return ["test_db"]
-
-        with mock.patch.object(plan.parts, "modules", lambda *a: list(mods)), \
-                mock.patch.object(plan.parts, "test_count",
-                                  lambda module, tests=None: 1), \
-                mock.patch.object(plan, "read_list", read_list), \
-                mock.patch.object(plan, "_resolve_unmeasured",
-                                  wraps=plan._resolve_unmeasured) as resolved:
+        with mock.patch.object(plan, "_resolve_unmeasured",
+                               wraps=plan._resolve_unmeasured) as resolved:
             p = plan.make_plan("pull_request", self.repo.card(), NOW,
                                base=self.repo.base, repo=self.repo.path,
                                base_ref="main", head_ref="lot/x", mode="lot")
@@ -2713,25 +2701,25 @@ class LotBranchTest(unittest.TestCase):
 
     def test_selected_matrix_never_exceeds_the_parts_cap(self):
         # #10243 : un lot très large relève ses parts sous le plafond du job,
-        # jamais au-delà de PARTS : la sélection n'est plus figée à quatre
+        # jamais au-delà de LOT_PARTS_MAX : la sélection n'est plus figée à quatre
         # parts psycopg et trois psql (CI 48608132501 : psql 3/3 à 57 min).
-        # 15 s par module : quatre parts psycopg dépassent la cible, douze la
-        # tiennent ; 60 s ne tiendraient même pas à douze et le plan refuserait.
+        # 60 s par module (~117 000 s) : douze parts dépassent la cible, le
+        # plan va au-delà de PARTS (option b, décision mesh-design du 11/12).
         classes = self._classes(**{m: "x" for m in self.mods})
         p = self._plan(classes=classes, card={
-            # daté après la table statique : les 15 s de la carte font foi,
+            # daté après la table statique : les 60 s de la carte font foi,
             # sinon `weights` reprend les durées mesurées de la suite entière.
             "genere": "2099-01-01T00:00:00+00:00", "modules": {
-                m: {"durees": {"psycopg": 15.0, "psql": 15.0}}
+                m: {"durees": {"psycopg": 60.0, "psql": 60.0}}
                 for m in self.mods}})
         self.assertEqual(p["selection"]["mode"], "impacted")
         for driver in ("psycopg", "psql"):
             got = p["parts"][driver]
             self.assertEqual({ps["of"] for ps in got}, {len(got)})
-            self.assertLessEqual(len(got), plan.PARTS[driver][1])
+            self.assertLessEqual(len(got), plan.LOT_PARTS_MAX[driver])
             self.assertLessEqual(max(ps["estimate_s"] for ps in got),
                                  plan.part_target_s(driver))
-        self.assertGreater(len(p["parts"]["psycopg"]), plan.PARTS["psycopg"][0])
+        self.assertGreater(len(p["parts"]["psycopg"]), plan.PARTS["psycopg"][1])
         self.assertEqual(self._ran(p), sorted(self.mods))
 
 
