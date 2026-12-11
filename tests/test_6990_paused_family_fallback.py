@@ -31,6 +31,8 @@ HEAD = "a" * 40
 T = 1792812000.0
 H = 3600.0
 FAMILIES = ("claude", "codex", "deepseek")
+#: #10232 : après l'échéance de l'extension #250952 a (2026-12-12)
+AFTER = review_family_paused.EXTENSION_UNTIL + 1
 MANAGER = """
 schema: ameesh-mechanics/1
 timezone: Europe/Paris
@@ -256,10 +258,10 @@ class PausedFamilyFallbackTest(unittest.TestCase):
         return rows + list(extra)
 
     def fallback(self, *, deadline=T + 30 * H, min_hours=12, designation=None,
-                 rows=None, pilot=""):
+                 rows=None, pilot="", now=T):
         return review_family_paused.fallback(
             designation or self.designation(), rows if rows is not None else self.registry(
-                deadline=deadline), project="ameesh", families=FAMILIES, now=T,
+                deadline=deadline), project="ameesh", families=FAMILIES, now=now,
             min_hours=min_hours, pilot=pilot)
 
     def test_a_family_paused_beyond_the_threshold_opens_the_fallback(self):
@@ -271,22 +273,96 @@ class PausedFamilyFallbackTest(unittest.TestCase):
         self.assertEqual(evidence["shortfall"], 1)
 
     def test_a_short_pause_does_not_open_it(self):
-        self.assertIsNone(self.fallback(deadline=T + 6 * H))
-        self.assertIsNone(self.fallback(deadline=T + 12 * H))  # pas *plus de* N h
+        # N2 impl-01 : la règle #213032 a seule, hors de l'extension #250952 a.
+        self.assertIsNone(self.fallback(deadline=AFTER + 6 * H, now=AFTER))
+        self.assertIsNone(self.fallback(deadline=AFTER + 12 * H, now=AFTER))  # pas *plus de* N h
+        self.assertIsNotNone(self.fallback(deadline=AFTER + 13 * H, now=AFTER))
 
     def test_a_missing_deadline_does_not_open_it(self):
         rows = self.registry()
         for row in rows:
             if row["harness"] == "codex":
                 row["status_text"] = "budget : pause (account primary, seven_day 80%%)"
-        self.assertIsNone(self.fallback(rows=rows))
+        # #10232 : l'extension #250952 a l'ouvre jusqu'à son échéance, pas après.
+        self.assertIsNone(self.fallback(rows=rows, now=AFTER))
+        self.assertEqual(self.fallback(rows=rows)["basis"], "no-resume")
 
     def test_a_family_with_one_unreadable_resume_is_not_proven(self):
-        rows = self.registry()
+        # N2 impl-01 : règle #213032 a seule (après l'extension), des
+        # échéances encore à venir ; seule celle de cx3 manque.
+        rows = self.registry(deadline=AFTER + 30 * H)
+        self.assertIsNotNone(self.fallback(rows=rows, now=AFTER))
         row = agent_row("cx3", harness="codex", status="blocked")
         row.update(session_account="secondary", status_text=(
             "budget : pause (account secondary, seven_day 80%%)"))
         rows.append(row)
+        self.assertIsNone(self.fallback(rows=rows, now=AFTER))
+
+    def test_a_held_family_beyond_two_hours_opens_it(self):
+        # #10232 (#250952 a) : allure, reprise à 6 h, retenue depuis 3 h.
+        rows = self.registry(deadline=T + 6 * H)
+        for row in rows:
+            if row["harness"] == "codex":
+                row.update(status_since_ts=T - 3 * H,
+                           status_reason_since_ts=T - 3 * H)
+        evidence = self.fallback(rows=rows)
+        self.assertEqual((evidence["family"], evidence["basis"]), ("codex", "held"))
+        self.assertIsNone(self.fallback(rows=rows, now=AFTER))
+
+    def test_a_family_held_for_two_hours_or_less_stays_closed(self):
+        rows = self.registry(deadline=T + 6 * H)
+        for row, since in zip((r for r in rows if r["harness"] == "codex"),
+                              (T - 5 * H, T - 2 * H)):
+            row.update(status_since_ts=since, status_reason_since_ts=since)
+        # la famille n'est entière retenue que depuis son dernier relecteur
+        self.assertIsNone(self.fallback(rows=rows))
+        # sans `status_since_ts`, la durée n'est pas prouvée
+        self.assertIsNone(self.fallback(deadline=T + 6 * H))
+
+    def test_a_quota_reason_younger_than_its_status_stays_closed(self):
+        # B1 impl-01 : blocked depuis 3 h pour une autre cause, retenu pour
+        # quota depuis 10 min ; le statut est ancien, le motif ne l'est pas.
+        rows = self.registry(deadline=T + 6 * H)
+        for row in rows:
+            if row["harness"] == "codex":
+                row.update(status_since_ts=T - 3 * H,
+                           status_reason_since_ts=T - 600)
+        self.assertIsNone(self.fallback(rows=rows))
+        # sans début de motif lisible, la durée n'est pas prouvée
+        for row in rows:
+            row.pop("status_reason_since_ts", None)
+        self.assertIsNone(self.fallback(rows=rows))
+
+    def test_a_no_resume_note_says_null_not_epoch(self):
+        rows = self.registry()
+        for row in rows:
+            if row["harness"] == "codex":
+                row["status_text"] = "provider_credits_exhausted: codex/secondaire"
+        note = review_family_paused.fallback_note(self.fallback(rows=rows), HEAD)
+        payload = review_family_paused.recorded([note])[0]
+        self.assertIsNone(payload["resume_ts"])
+
+    def test_exhausted_provider_credits_open_it_without_a_resume(self):
+        rows = self.registry()
+        for row in rows:
+            if row["harness"] == "codex":
+                row.update(session_account="secondaire", status_since_ts=T - 600,
+                           status_text="provider_credits_exhausted: codex/secondaire")
+        evidence = self.fallback(rows=rows)
+        self.assertEqual((evidence["family"], evidence["basis"]), ("codex", "no-resume"))
+        self.assertEqual(evidence["accounts"], ["secondaire"])
+        self.assertIsNone(evidence["resume_ts"])
+        self.assertIsNone(self.fallback(rows=rows, now=AFTER))
+        # le repli seul lit les crédits : les alertes gardent la pause budget
+        self.assertEqual(review_family_paused.blocked(
+            self.designation(), rows, project="ameesh", families=FAMILIES,
+            now=T), [])
+
+    def test_an_available_reviewer_still_closes_it(self):
+        rows = self.registry()
+        rows[2].update(status="blocked", status_since_ts=T - 600,
+                       status_text="provider_credits_exhausted: codex/secondaire")
+        rows[3].update(status="idle", status_text="")
         self.assertIsNone(self.fallback(rows=rows))
 
     def test_every_missing_seat_must_be_paused(self):

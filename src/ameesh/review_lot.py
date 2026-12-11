@@ -787,13 +787,17 @@ def body_of(item: dict, lot: int, *, klass: dict, merged_sha: str = "", pr=None,
     elif fallback:
         resume = fallback.get("resume_ts")
         try:
-            resume_text = datetime.fromtimestamp(
+            # #10232 (N1 impl-01) : une marque sans échéance (`null`, ou 0
+            # des marques antérieures) n'est pas une reprise au 01/01/1970.
+            resume_text = (datetime.fromtimestamp(
                 float(resume), timezone.utc).isoformat()
+                if float(resume or 0) > 0 else "inconnue")
         except (TypeError, ValueError, OSError):
             resume_text = "inconnue"
         lines.append(
-            "- **Repli #6990 (#213032 a)** : famille **%s** entièrement en pause "
-            "budget au gel ; reprise la plus proche %s. Un seul avis indépendant a "
+            "- **Repli #6990 (#213032 a, #250952 a)** : famille **%s** entièrement "
+            "retenue pour quota au gel (pause budget, allure ou crédits "
+            "fournisseur) ; reprise la plus proche %s. Un seul avis indépendant a "
             "été admis avant fusion ; la relecture de cette famille est due sur la "
             "fusion."
             % (family or "inconnue", resume_text))
