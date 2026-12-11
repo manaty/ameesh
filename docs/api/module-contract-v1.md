@@ -1,6 +1,6 @@
 # External module public contract, version 1
 
-Contract revision: **1.25, 9 December 2026**. Scope: an
+Contract revision: **1.26, 11 December 2026**. Scope: an
 installed external module and its client processes. Reference:
 [#5827](https://github.com/manaty/ameesh/issues/5827),
 first document tranche [#5856](https://github.com/manaty/ameesh/issues/5856).
@@ -120,6 +120,13 @@ consumer tests the day rollover, DST days included, without writing
 last second of the period) and adds `tz`, `period`, `day_start_ts`, `reset_ts`
 and `at`; no admission, usage or settlement path changes; it is additive to
 1.24.
+Revision 1.26 adds the public readability predicate `unreadable_reason(body)` on
+`ameesh.public.mail` (#10245, manaty/ameesh#7349): a module classifies a body
+with the core's thread rule, on the same normalized body as `submit` (edge
+whitespace trimmed), and gets the same bounded reason (empty, control/binary,
+JSON-only, base64/hexadecimal), while a body over `MAX_BODY_BYTES` is reported
+unreadable; the check is consultative and `submit` keeps its refusal as the
+authority; it is additive to 1.25.
 
 The [Contoso mapping](../design/contoso-public-contract-mapping.md) records the concrete
 consumer and the missing surfaces. This document defines the supported boundary;
