@@ -1745,15 +1745,21 @@ def contract_fallback(prepared: Prepared, params, *, head: str, base: str,
     #: et que les classes retenues soient exactement les modules joués.
     plan["contract"] = list(required)
     plan["classes"] = {name: [rank, "contrat (#3800)"] for name in modules}
-    listed = [(label, names) for label, names in
-              (("psycopg lot", own_part),
-               ("psycopg importateurs", importer_part),
-               ("psycopg contrats", contract_part))
+    #: #10091 : chaque part du repli déclare la preuve qu'elle porte, pour que
+    #: le rapport publie un verdict « lot » distinct du verdict « contrats ».
+    #: Le lot (tests changés, témoins directs, importateurs) passe avant les
+    #: contrats : son verdict reste concluant quand le budget coupe ceux-ci.
+    listed = [(label, names, verdict) for label, names, verdict in
+              (("psycopg lot", own_part, prevalidation.VERDICT_LOT),
+               ("psycopg importateurs", importer_part, prevalidation.VERDICT_LOT),
+               ("psycopg contrats", contract_part,
+                prevalidation.VERDICT_CONTRACTS))
               if names]
     plan["parts"] = {
         "psycopg": [{"part": index, "of": len(listed), "label": label,
-                     "modules": list(names), "estimate_s": 0.0}
-                    for index, (label, names) in enumerate(listed, 1)],
+                     "modules": list(names), "estimate_s": 0.0,
+                     "verdict": verdict}
+                    for index, (label, names, verdict) in enumerate(listed, 1)],
         "psql": [],
     }
     if deadline is not None and deadline.expired():
@@ -1775,23 +1781,68 @@ def contract_fallback(prepared: Prepared, params, *, head: str, base: str,
 # --------------------------------------------------------------------------
 
 def report_state(report: dict) -> str:
-    """`green`, `red` ou `unavailable` : seul `run-red` est un rouge.
+    """`green`, `red` ou `unavailable` : seul un rouge réel est un rouge.
 
     Un run incomplet (timeout, part sans fin, module muet), une préemption de
     la porte ou un transport perdu ne disent pas qu'un test a échoué : selon
     la décision pilote du 19/10, ils sont indisponibles et ne bloquent pas.
+    #10091 : un verdict de repli rouge est un rouge réel, même nommé avant la
+    fin de sa part — le run incomplet qui suit ne l'efface pas.
     """
     if report.get("ok"):
         return "green"
+    verdicts = report.get("verdicts")
+    if isinstance(verdicts, dict):
+        for kind in (prevalidation.VERDICT_LOT, prevalidation.VERDICT_CONTRACTS):
+            verdict = verdicts.get(kind)
+            if isinstance(verdict, dict) and verdict.get("state") == "red":
+                return "red"
     causes = set(report.get("causes") or ())
     if "run-red" in causes or report.get("outcome") == "run-red":
         return "red"
     return "unavailable"
 
 
-def describe(report: dict) -> str:
-    """Le refus nommé d'un rapport : cause, tests en échec, modules muets."""
+def verdicts_text(verdicts: dict) -> str:
+    """#10091 : les deux preuves d'un repli, le lot puis les contrats.
+
+    Le lot se lit en premier : un lot vert reste concluant quand le budget
+    épuisé coupe les contrats, et la CI complète du paquet reste la preuve de
+    ceux-ci (canon §3, `meets_canon` inchangé). Un rouge du lot est nommé
+    rouge, jamais noyé dans un run incomplet."""
+    if not isinstance(verdicts, dict):
+        return ""
     bits: list[str] = []
+    for kind, label in ((prevalidation.VERDICT_LOT, "verdict lot"),
+                        (prevalidation.VERDICT_CONTRACTS, "contrats")):
+        verdict = verdicts.get(kind)
+        if not isinstance(verdict, dict):
+            continue
+        state = str(verdict.get("state") or "")
+        if state == "green":
+            state_text = "CONCLUANT — verte"
+        elif state == "red":
+            state_text = "CONCLUANT — ROUGE"
+        else:
+            state_text = "non concluant"
+        line = ("%s : %s (%d/%d module(s))"
+                % (label, state_text, len(verdict.get("played") or ()),
+                   len(verdict.get("modules") or ())))
+        why = str(verdict.get("why") or "")
+        if why and state != "green":
+            line += " — " + why
+        bits.append(line)
+    return " ; ".join(bits)
+
+
+def describe(report: dict) -> str:
+    """Le refus nommé d'un rapport : verdicts, cause, tests en échec, modules muets."""
+    bits: list[str] = []
+    #: #10091 : les deux preuves du repli passent avant la cause globale, pour
+    #: qu'un lot vert (ou rouge) ne se lise pas comme un simple timeout.
+    verdicts = verdicts_text(report.get("verdicts"))
+    if verdicts:
+        bits.append(verdicts)
     causes = [str(c) for c in (report.get("causes") or ())]
     if causes:
         bits.append(", ".join(causes))
@@ -2409,17 +2460,20 @@ def gate_packet(cfg, db, item, decision: dict, *, repo: str = "",
     if state == "green":
         return {"state": "green", "report": report}
     if state == "red":
-        return {"state": "red", "report": report, "why": describe(report)}
+        return {"state": "red", "report": report, "why": describe(report),
+                "verdicts": report.get("verdicts")}
     return {"state": "unavailable",
             "cause": (report.get("causes") or ("run-incomplete",))[0],
-            "why": _timed_out(deadline, describe(report)), "report": report}
+            "why": _timed_out(deadline, describe(report)), "report": report,
+            #: #10091 : le porteur cite le verdict du lot, distinct des contrats.
+            "verdicts": report.get("verdicts")}
 
 
 # --------------------------------------------------------------------------
 # (b) le gel : résultat attaché, jamais bloquant
 # --------------------------------------------------------------------------
 
-def _modules_fingerprint(missing) -> str:
+def _modules_fingerprint(missing, verdicts=None) -> str:
     """Jeton stable de la liste des modules non exécutés (#4769).
 
     Le journal déduplique une indisponibilité par (lot, cause). Pour
@@ -2427,9 +2481,21 @@ def _modules_fingerprint(missing) -> str:
     tête ultérieure. Le jeton, ajouté à la note, permet de comparer la liste
     au dernier constat de la cause sans citer la tête : une nouvelle liste
     écrit sa ligne, la même liste (même ordre ou non) n'ajoute rien.
+
+    #10091 : les états des deux verdicts du repli font partie du jeton. Une
+    tête dont la preuve du lot passe de non concluante à verte (ou à rouge)
+    est un fait nouveau, même si les mêmes contrats manquent au budget.
     """
     modules = sorted({str(m) for m in (missing or ())})
-    digest = hashlib.sha256("\n".join(modules).encode("utf-8")).hexdigest()[:12]
+    states = []
+    if isinstance(verdicts, dict):
+        for kind in (prevalidation.VERDICT_LOT,
+                     prevalidation.VERDICT_CONTRACTS):
+            verdict = verdicts.get(kind)
+            if isinstance(verdict, dict):
+                states.append("%s:%s" % (kind, str(verdict.get("state") or "")))
+    digest = hashlib.sha256(
+        "\n".join(modules + states).encode("utf-8")).hexdigest()[:12]
     return "[modules %d:%s]" % (len(modules), digest)
 
 
@@ -2499,7 +2565,10 @@ def freeze_line(outcome: dict | None) -> str:
 
     Une prévalidation non concluante ne doit pas passer pour une absence de
     tests : le gel dit combien de modules prévus ont réellement tourné, et
-    que les tests impactés du lot restent à jouer avant le paquet."""
+    que les tests impactés du lot restent à jouer avant le paquet.
+    #10091 : un repli affiche ses deux verdicts ; un lot vert reste concluant
+    sous des contrats coupés par le budget, dont la CI du paquet reste la
+    preuve. Un lot non concluant garde le conseil de jouer ses tests."""
     if not isinstance(outcome, dict):
         return ""
     state = str(outcome.get("state") or "")
@@ -2507,12 +2576,24 @@ def freeze_line(outcome: dict | None) -> str:
     ran = len(report.get("modules") or ())
     planned = len(report.get("planned") or ())
     played = (" (%d/%d module(s) joué(s))" % (ran, planned)) if planned else ""
+    verdicts = report.get("verdicts")
+    both = verdicts_text(verdicts)
     if state == "green":
-        return "prevalidation: verte%s" % played
+        return "prevalidation: verte%s%s" % (
+            played, (" — " + both) if both else "")
     if state == "red":
         return "prevalidation: ROUGE%s — %s" % (played, describe(report))
     if state == "unavailable":
         why = describe(report) if report else str(outcome.get("why") or "")
+        lot = (verdicts.get(prevalidation.VERDICT_LOT)
+               if isinstance(verdicts, dict) else None)
+        if isinstance(lot, dict) and lot.get("state") == "green":
+            return ("prevalidation: %s — la CI complète du paquet reste la "
+                    "preuve des contrats%s" % (both, played))
+        if both:
+            return ("prevalidation: NON CONCLUANTE%s — %s ; les tests impactés "
+                    "du lot n'ont pas été prouvés avant le paquet ; à jouer "
+                    "localement (`ameesh work prevalidate`)" % (played, both))
         return ("prevalidation: NON CONCLUANTE%s — les tests impactés du lot "
                 "n'ont pas été prouvés avant le paquet ; à jouer localement "
                 "(`ameesh work prevalidate`) : %s" % (played, why[:400]))
@@ -2594,7 +2675,8 @@ def _after_freeze(cfg, db, lot: int, sha: str, *, repo: str = "",
         key = "%s unavailable: %s" % (JOURNAL_PREFIX, cause)
         fingerprint = ""
         if cause == "run-incomplete" and report.get("missing"):
-            fingerprint = _modules_fingerprint(report.get("missing"))
+            fingerprint = _modules_fingerprint(report.get("missing"),
+                                               report.get("verdicts"))
             _journal(db, lot, "%s %s — tête %s: %s%s"
                      % (key, fingerprint, head[:12], why, suffix),
                      key=key, fingerprint=fingerprint)
@@ -2604,7 +2686,8 @@ def _after_freeze(cfg, db, lot: int, sha: str, *, repo: str = "",
     else:
         _journal(db, lot, "%s %s %s: %s%s"
                  % (JOURNAL_PREFIX, state, head[:12], why, suffix))
-    return {"state": state, "report": report}
+    return {"state": state, "report": report,
+            "verdicts": report.get("verdicts")}
 
 
 # --------------------------------------------------------------------------
