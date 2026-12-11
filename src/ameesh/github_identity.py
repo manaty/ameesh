@@ -605,7 +605,7 @@ def _repo_production(repo):
 
 
 def _ancestor_cmdlines(limit=6):
-    """Les lignes de commande des ancêtres (parent, grand-parent…)."""
+    """Les (pid, ligne de commande) des ancêtres (parent, grand-parent…)."""
     out = []
     proc = os.path.join(os.sep, "proc")
     pid = os.getppid()
@@ -616,8 +616,8 @@ def _ancestor_cmdlines(limit=6):
         try:
             with open(os.path.join(dossier, "cmdline"), "rb") as fh:
                 raw = fh.read()
-            out.append([p.decode("utf-8", "replace")
-                        for p in raw.split(b"\0") if p])
+            out.append((pid, [p.decode("utf-8", "replace")
+                              for p in raw.split(b"\0") if p]))
             with open(os.path.join(dossier, "status"), encoding="utf-8") as fh:
                 pid = next((int(line.split()[1]) for line in fh
                             if line.startswith("PPid:")), 0)
@@ -635,6 +635,36 @@ def _git(args, cwd=None):
     except Exception:
         return ""
     return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def _git_ok(args, cwd=None):
+    """Vrai si git réussit (code 0) sans sortie."""
+    try:
+        import subprocess
+        proc = subprocess.run(["git"] + args, cwd=cwd, capture_output=True,
+                              text=True, timeout=5)
+    except Exception:
+        return False
+    return proc.returncode == 0 and not proc.stdout.strip()
+
+
+def _node_options(pid):
+    """NODE_OPTIONS initial de l'ancêtre node, ou None si illisible.
+
+    On ne retient que cette variable ; aucune autre valeur de l'environnement
+    n'est conservée ni journalisée (canon §7, aucun secret lu).
+    """
+    try:
+        with open(os.path.join(os.sep, "proc", "%d" % pid, "environ"),
+                  "rb") as fh:
+            raw = fh.read()
+    except OSError:
+        return None
+    prefix = b"NODE_OPTIONS="
+    for entry in raw.split(b"\0"):
+        if entry.startswith(prefix):
+            return entry[len(prefix):].decode("utf-8", "replace")
+    return ""
 
 
 def _remote_slug(value):
@@ -672,8 +702,12 @@ def _proof_script_trusted(script):
     script soit `scripts/release-pr-proof.mjs` dans un checkout dont l'origine
     est un dépôt de production, et que son contenu soit exactement le blob de
     `origin/<branche de prod>` — la même règle que `assertBaseGate` du script.
-    Un faux script, ou un script modifié, ne passe pas ; le vrai script, lui,
-    a déjà relu la preuve avant d'appeler `gh pr merge`.
+    Tout `scripts/` doit aussi être l'arbre de `origin/<prod>`, sans
+    modification ni fichier non suivi : le script importe
+    `./prod-owner-decision.mjs`, qui serait sinon relu depuis le checkout (B
+    de revue auditeur #53299). Un faux script, ou un script modifié, ne passe
+    pas ; le vrai script, lui, a déjà relu la preuve avant d'appeler
+    `gh pr merge`.
     """
     real = os.path.realpath(script)
     root = _git(["rev-parse", "--show-toplevel"], cwd=os.path.dirname(real))
@@ -689,6 +723,12 @@ def _proof_script_trusted(script):
     branch = _repo_production(origin)
     if not branch:
         return False
+    if not _git_ok(["diff", "--quiet", "origin/%s" % branch, "--", "scripts/"],
+                   cwd=root):
+        return False
+    if not _git_ok(["status", "--porcelain", "--untracked-files=all", "--",
+                    "scripts/"], cwd=root):
+        return False
     expected = _git(["rev-parse", "--verify",
                      "origin/%s:scripts/release-pr-proof.mjs" % branch],
                     cwd=root)
@@ -702,19 +742,30 @@ def _canonical_merge():
     Le marqueur n'est pas un argument de `gh pr merge` (il serait falsifiable
     par un simple argument) : c'est la ligne de commande du processus qui a
     lancé le `gh` généré. Pour le script de release, le nom ne suffit pas : on
-    vérifie aussi que le fichier exécuté est le blob de `origin/<prod>` (B de
-    revue cx2). `ameesh work merge-pr` n'est pas exempté : il fusionne par
-    `gh api`/git, jamais par `gh pr merge`, et une exemption par son nom serait
-    falsifiable par le paquet `ameesh` chargé (PYTHONPATH, B de revue cx2
-    #53278 et #251784).
+    vérifie aussi que le fichier exécuté est le blob de `origin/<prod>` et que
+    tout `scripts/` est l'arbre de production (B de revue cx2 et auditeur),
+    sans `NODE_OPTIONS` qui préchargerait du code avant le script. `ameesh
+    work merge-pr` n'est pas exempté : il fusionne par `gh api`/git, jamais par
+    `gh pr merge`, et une exemption par son nom serait falsifiable par le
+    paquet `ameesh` chargé (PYTHONPATH, B de revue cx2 #53278 et #251784).
     """
-    for cmd in _ancestor_cmdlines():
+    for pid, cmd in _ancestor_cmdlines():
         if not cmd:
             continue
         base = os.path.basename(cmd[0]).casefold()
         if base.startswith(("sh", "bash", "dash", "zsh", "ksh", "fish")):
             continue
         if not base.startswith("node") or len(cmd) < 2:
+            continue
+        # `NODE_OPTIONS=--require/--import` exécute du code avant le script :
+        # la ligne de commande resterait celle du script authentique (B de
+        # revue cx2 #53298 et auditeur #53299). On refuse si le préchargement
+        # est visible, soit dans l'environnement initial de l'ancêtre, soit
+        # dans celui du shim ; un environnement illisible ne prouve rien.
+        if os.environ.get("NODE_OPTIONS"):
+            continue
+        options = _node_options(pid)
+        if options is None or options:
             continue
         # Node exécute son premier argument non-option. `node -e <code>
         # scripts/release-pr-proof.mjs merge` exécute le code, pas le fichier :

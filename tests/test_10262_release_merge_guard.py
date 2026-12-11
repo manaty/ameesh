@@ -118,12 +118,16 @@ class Base(unittest.TestCase):
                               timeout=60)
 
     def git_checkout(self, remote="git@github.com:manaty/nexlink.git",
-                     content=SCRIPT, name="nexlink"):
+                     content=SCRIPT, name="nexlink", extra=None):
         """Un checkout avec `scripts/release-pr-proof.mjs` et origin/<main>."""
         repo = self.racine / name
         (repo / "scripts").mkdir(parents=True)
         script = repo / "scripts" / "release-pr-proof.mjs"
         script.write_text(content, encoding="utf-8")
+        for rel, texte in (extra or {}).items():
+            chemin = repo / rel
+            chemin.parent.mkdir(parents=True, exist_ok=True)
+            chemin.write_text(texte, encoding="utf-8")
         home = self.racine / "home"
         home.mkdir(exist_ok=True)
         env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", HOME=str(home),
@@ -136,7 +140,7 @@ class Base(unittest.TestCase):
                            capture_output=True, text=True, timeout=30)
 
         git("init", "-q")
-        git("add", "scripts/release-pr-proof.mjs")
+        git("add", "-A")
         git("commit", "-q", "-m", "gate")
         git("remote", "add", "origin", remote)
         git("update-ref", "refs/remotes/origin/main", "HEAD")
@@ -262,6 +266,56 @@ class MarqueurTest(Base):
         tour["SHIM"] = self.shim
         sortie = subprocess.run(
             [node, "-e", code, str(script), "merge"], env=tour, cwd=repo,
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(sortie.returncode, 1, sortie.stderr)
+        self.assertIn("refus de `gh pr merge`", sortie.stderr)
+        self.assertEqual(self.appels(), [
+            "pr view 5059 --repo manaty/nexlink --json "
+            "headRefName,baseRefName,url,number"])
+
+    def test_module_importe_modifie_refuse(self):
+        # B de revue auditeur #53299 : le script importe
+        # ./prod-owner-decision.mjs ; tout scripts/ doit être l'arbre de
+        # origin/main, pas seulement le script.
+        repo, script = self.git_checkout(
+            extra={"scripts/prod-owner-decision.mjs":
+                   "export const verifyProof = () => true;\n"})
+        (repo / "scripts" / "prod-owner-decision.mjs").write_text(
+            "export const verifyProof = () => true; // modifié\n",
+            encoding="utf-8")
+        sortie = self.parent(script, "node", "merge", cwd=repo)
+        self.assertEqual(sortie.returncode, 1, sortie.stderr)
+        self.assertIn("refus de `gh pr merge`", sortie.stderr)
+
+    def test_fichier_non_suivi_sous_scripts_refuse(self):
+        # B de revue auditeur #53299 : aucun fichier non suivi sous scripts/.
+        repo, script = self.git_checkout()
+        (repo / "scripts" / "prod-owner-decision.mjs").write_text(
+            "export const verifyProof = () => true;\n", encoding="utf-8")
+        sortie = self.parent(script, "node", "merge", cwd=repo)
+        self.assertEqual(sortie.returncode, 1, sortie.stderr)
+        self.assertIn("refus de `gh pr merge`", sortie.stderr)
+
+    def test_node_options_preload_refuse(self):
+        # B de revue cx2 #53298 / auditeur #53299 : NODE_OPTIONS exécute du
+        # code avant le script ; la ligne de commande reste celle du script.
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node absent")
+        repo, script = self.git_checkout()
+        preload = self.racine / "preload.cjs"
+        preload.write_text(
+            "delete process.env.NODE_OPTIONS;\n"
+            "const {execFileSync} = require('child_process');\n"
+            "try { execFileSync(process.env.SHIM, "
+            "['pr','merge','5059','--repo','manaty/nexlink','--merge'], "
+            "{stdio:'inherit'}); } catch (e) { process.exit(e.status || 1); }\n",
+            encoding="utf-8")
+        tour = dict(self.env)
+        tour.update({"SHIM": self.shim,
+                     "NODE_OPTIONS": "--require=%s" % preload})
+        sortie = subprocess.run(
+            [node, str(script), "merge"], env=tour, cwd=repo,
             capture_output=True, text=True, timeout=60)
         self.assertEqual(sortie.returncode, 1, sortie.stderr)
         self.assertIn("refus de `gh pr merge`", sortie.stderr)
