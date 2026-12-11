@@ -369,6 +369,11 @@ class Fixture:
             "AGENT_MAIL_CONFIG": os.path.join(self._root, "conf"),
             "AMEESH_SCHEMA": self._schema,
         })
+        if self._attached:
+            # #10234 : le schéma choisi, public compris, est imposé au runner
+            # et à ses enfants : ni options du DSN, ni PGOPTIONS hérité, ni
+            # réglage du rôle ne le détournent
+            base["AMEESH_PIN_SCHEMA"] = "1"
         if self._canon_root:
             base["AMEESH_CANON"] = self._canon_root
             base["AMEESH_CANON_REF"] = self._canon_ref or "main"
@@ -652,7 +657,7 @@ class Fixture:
                                      "(schema_migrations)" % self._schema)
             inventory = connection.query(
                 "SELECT count(*) AS migrations, max(version) AS latest"
-                " FROM schema_migrations")[0]
+                " FROM %s.schema_migrations" % db_mod.quote_ident(self._schema))[0]
         except FixtureError:
             raise
         except Exception as exc:  # noqa: BLE001 — one stable public error

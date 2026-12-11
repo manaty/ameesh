@@ -95,6 +95,27 @@ class AttachBoundaryTest(unittest.TestCase):
         self.assertNotIn("s3cr3t", fixture._redact("boom %s" % SECRET_DSN))
         self.assertNotIn("s3cr3t", fixture._redact("password s3cr3t"))
 
+    def test_the_attached_schema_is_pinned_even_for_public(self):
+        # B codex3 : public n'était pas imposé ; un search_path du DSN, de
+        # PGOPTIONS ou du rôle détournait sonde et enfants
+        fixture = self.attached()
+        self.addCleanup(fixture.close)
+        with mock.patch.dict(os.environ, {"AMEESH_PIN_SCHEMA": "0"}):
+            env = fixture.env()
+        self.assertEqual(env["AMEESH_PIN_SCHEMA"], "1")
+        cfg = fixture_mod.config_mod.load(env=dict(env, AMEESH_SCHEMA="public"))
+        self.assertTrue(cfg.pin_schema)
+        options = fixture_mod.db_mod.startup_options(cfg, "-c search_path=decoy")
+        self.assertTrue(options.startswith("-c search_path=decoy "), options)
+        self.assertIn('-c search_path="public"', options.split("decoy", 1)[1])
+        created = fixture_mod.Fixture(SECRET_DSN)
+        created._created = True
+        created._make_root()
+        self.addCleanup(shutil.rmtree, created.root, True)
+        self.assertNotIn("AMEESH_PIN_SCHEMA", created.env())
+        unpinned = fixture_mod.config_mod.load(env=created.env())
+        self.assertNotIn("search_path", fixture_mod.db_mod.startup_options(unpinned))
+
     def test_a_created_fixture_keeps_public_and_no_attachment(self):
         fixture = fixture_mod.Fixture(SECRET_DSN)
         self.assertFalse(fixture.attached)
@@ -152,6 +173,65 @@ class AttachBoundaryTest(unittest.TestCase):
         self.assertEqual(seen, {"writer": False, "schema": "rehearsal"})
         self.assertNotIn("s3cr3t", str(caught.exception))
         self.assertEqual(caught.exception.code, "fixture")
+
+
+class PinnedSchemaTest(unittest.TestCase):
+    """B codex3 : attached to public, a divergent initial search_path (DSN
+    options, inherited PGOPTIONS) reaches neither the probe nor a child."""
+
+    def setUp(self):
+        if not bench_can_create_database():
+            self.skipTest("bench role has no CREATEDB: the restored database is "
+                          "the test's own")
+        token = os.urandom(4).hex()
+        self.database, self.decoy = "w10234_%s" % token, "decoy_%s" % token
+        psql('CREATE DATABASE "%s"' % self.database)
+        self.addCleanup(psql, 'DROP DATABASE IF EXISTS "%s" WITH (FORCE)' % self.database)
+        self.dsn = fixture_mod.dsn_mod.with_database(ADMIN, self.database)
+        # public carries the real inventory, the decoy a version no schema has
+        done = subprocess.run(
+            ["psql", "-w", "-v", "ON_ERROR_STOP=1", "-d", self.dsn, "-Atc",
+             'CREATE TABLE public.schema_migrations (version int);'
+             ' INSERT INTO public.schema_migrations VALUES (1);'
+             ' CREATE SCHEMA "%s"; CREATE TABLE "%s".schema_migrations (version int);'
+             ' INSERT INTO "%s".schema_migrations VALUES (99999)'
+             % (self.decoy, self.decoy, self.decoy)],
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.tmp = tempfile.mkdtemp(prefix="w10234-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def child_schema(self, fixture, **extra):
+        code = ("from ameesh import config, db\n"
+                "c = db.connect(config.load(), writer=False)\n"
+                "print(c.query('SELECT current_schema() AS s')[0]['s'])\n"
+                "c.close()\n")
+        env = fixture.env(**extra) if extra else fixture.env()
+        env["PYTHONPATH"] = os.pathsep.join(
+            [str(ROOT / "src")] + [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p])
+        done = subprocess.run([sys.executable, "-c", code], env=env, cwd=self.tmp,
+                              capture_output=True, text=True, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stderr[-800:])
+        return done.stdout.strip()
+
+    def check(self, dsn, **environ):
+        with mock.patch.dict(os.environ, environ):
+            fixture = fixture_mod.Fixture.attach(dsn, schema="public")
+            self.addCleanup(fixture.close)
+            self.assertEqual(fixture.attachment["latest"], 1)
+            self.assertEqual(self.child_schema(fixture), "public")
+
+    def test_dsn_options(self):
+        self.check(fixture_mod.dsn_mod._with_parameter(
+            self.dsn, "options", "-c%%20search_path%%3D%s" % self.decoy))
+
+    def test_inherited_pgoptions(self):
+        self.check(self.dsn, PGOPTIONS="-c search_path=%s" % self.decoy)
+
+    def test_role_setting(self):
+        psql('ALTER ROLE CURRENT_USER IN DATABASE "%s" SET search_path = "%s"'
+             % (self.database, self.decoy))
+        self.check(self.dsn)
 
 
 class RestoredWitnessBoundaryTest(unittest.TestCase):

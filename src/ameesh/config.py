@@ -296,6 +296,10 @@ class Config:
     config_shadowed: tuple[str, ...] = ()
     dsn: str = DEFAULT_DSN
     schema: str = "public"
+    #: #10234 : imposer `search_path` au schéma même pour public (options du
+    #: DSN, PGOPTIONS hérité ou réglage du rôle écartés) ; posé par
+    #: `AMEESH_PIN_SCHEMA`, celui d'une fixture attachée
+    pin_schema: bool = False
     driver: str = "auto"  # auto | psycopg | psql
     backend: str = "auto"  # auto | pg | file | mediated
     state_dir: str = _expand(DEFAULT_STATE)
@@ -1272,6 +1276,8 @@ def load(env: dict | None = None, *, register_credentials: bool = True) -> Confi
         dsn=dsn_mod.primary(pick("AMEESH_DSN", "AGENT_MESH_DSN", "AMEESH_DATABASE_URL",
                                   "AGENT_MESH_DATABASE_URL", default=cfg.dsn), env),
         schema=pick("AMEESH_SCHEMA", "AGENT_MESH_SCHEMA", default=cfg.schema),
+        pin_schema=bool(_as_bool(pick("AMEESH_PIN_SCHEMA"), cfg.pin_schema,
+                                 "AMEESH_PIN_SCHEMA")),
         driver=pick("AMEESH_DRIVER", "AGENT_MESH_DRIVER", default=cfg.driver),
         backend=pick("AMEESH_BACKEND", "AGENT_MESH_BACKEND", default=cfg.backend),
         state_dir=state_dir,
