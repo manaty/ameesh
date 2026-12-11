@@ -658,6 +658,24 @@ class MigrationCompositionTest(_Land):
         self.assertEqual(again["tree"], plan["tree"])
         self.assertEqual(self.recorder.calls, [(9, 9, 6)])
 
+    def test_a_project_that_names_no_migration_directory_still_renumbers(self):
+        """#10301 : le projet du train ne porte pas le dossier de migrations.
+
+        La composition le lit alors dans le clone qu'elle compose, au lieu de
+        reprendre le numéro réservé tel quel (NONCONTIGUOUS_ADDITION).
+        """
+        project = dataclasses.replace(self.project, migrations="")
+        repository = train_git.Repository(project, self.clone,
+                                          migrations=self.recorder)
+        base = repository.target("main")
+        plan = repository.compose("main", base, [self.member])
+        self.assertEqual(self.recorder.calls, [(9, 9, 6)])
+        self.assertEqual([(entry["reserved"], entry["landed"])
+                          for entry in plan["migrations"]], [(9, 6)])
+        self.assertEqual(_git(self.clone.path, "show",
+                              plan["head"] + ":" + MIG + "/0006_stale.sql"),
+                         "-- 6 stale")
+
     def test_reservation_refusal_defers_the_member_before_publication(self):
         self.repository.migrations = Recorder(fail=True)
         with self.assertRaisesRegex(train.MemberDeferred, "reservation refused"):
