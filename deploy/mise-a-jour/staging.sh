@@ -723,6 +723,39 @@ fi
 # Un BASCULE_ENV temporaire par hote : vm.sh relit le fichier qu'on lui donne,
 # et la topologie doit primer sur d'eventuels AGENTS_SSH/HOTE_AGENTS restes
 # dans le fichier prive.
+# #10260 : `snap-<sha8>` est l'extraction `git archive` du commit sur une VM
+# d'agents (migrations et outils distants de CETTE sequence). Il ne sert plus
+# rien apres la sequence : purger ceux de plus de 24 h a chaque passage. Sans
+# cela un dossier d'environ 40 Mo restait a chaque release : 161 dossiers,
+# 5,2 Go mesures sur ameesh-agents-2 le 11/12. Un instantane est reproductible
+# depuis son SHA (`git archive`), rien ne se perd. Pas de retrait du dossier
+# du SHA courant : une autre sequence, sur un autre lanceur, pourrait le lire ;
+# 24 h suffisent a garantir qu'aucune sequence ne l'utilise.
+nettoyer_snapshots() {
+  [ "$A_BLANC" != 1 ] || return 0
+  local nom cible vus="" snap_q
+  printf -v snap_q '%q' "${SNAP_VM:-/home/ameesh/work}"
+  for nom in "${HOTE_MIGRATIONS:-}" "${HOTE_OUTILS:-}"; do
+    [ -n "$nom" ] || continue
+    [ "$(mode_de "$nom" 2>/dev/null)" = agents ] || continue
+    case " $vus " in *" $nom "*) continue ;; esac
+    vus+=" $nom"
+    cible=${CIBLE[$nom]:-}
+    [ -n "$cible" ] || continue
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$cible" \
+      "runuser -u ameesh -- env HOME=/home/ameesh bash -s -- $snap_q" \
+      <<'REMOTE' 2>/dev/null || true
+set -u
+snap=$1
+[[ $snap = /* ]] || exit 0
+# Le mtime du dossier date son extraction ; les fichiers internes gardent
+# ceux de l'archive. Aucun instantane de plus de 24 h n'appartient a une
+# sequence en cours (le staging est borne et recree son dossier).
+find "$snap" -mindepth 1 -maxdepth 1 -type d -user "$(id -u)" \
+  -name 'snap-????????' -mmin +1440 -exec rm -rf -- {} + 2>/dev/null || true
+REMOTE
+  done
+}
 nettoyer() {
   local rc=$?
   if [ "${SUIVI_DEMARRE:-0}" = 1 ]; then
@@ -742,6 +775,7 @@ nettoyer() {
   rm -f "$SUIVI_COURANTE" "$SUIVI_PROGRES"
   local f
   for f in ${FICHIER_HOTE[@]+"${FICHIER_HOTE[@]}"}; do rm -f "$f"; done
+  nettoyer_snapshots || true
   return "$rc"
 }
 # #5425 : l'etape en cours (hote, etape, debut) et le progres des runners, lus
@@ -962,6 +996,7 @@ rm -rf -- "$d"
 mkdir -p -- "$d"
 git -C "$depot" fetch -q origin
 git -C "$depot" archive "$R" src deploy/sql | tar -x -C "$d"
+printf 'sha=%s\ncreated=%s\n' "$R" "$(date -u +%FT%TZ)" > "$d/.ameesh-snapshot"
 cd "$d"
 # #7368 : contrôle bloquant de la liste réellement en attente (lecture seule),
 # puis dry-run additif ; un refus laisse la base intacte et ne relance rien.
@@ -1002,6 +1037,7 @@ rm -rf -- "$d"
 mkdir -p -- "$d"
 git -C "$depot" fetch -q origin
 git -C "$depot" archive "$R" src | tar -x -C "$d"
+printf 'sha=%s\ncreated=%s\n' "$R" "$(date -u +%FT%TZ)" > "$d/.ameesh-snapshot"
 cd "$d"
 # #7368 : le contrôle juge les migrations réellement en attente sur la base,
 # avant la sauvegarde comme avant l'application.
