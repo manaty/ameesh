@@ -8,17 +8,22 @@ psycopg 4/4 : la part psql 3/3, ~5 556 s estimées, s'est arrêtée à son
 60 min). Le compte d'un lot (3 psql, 4 psycopg) était un plafond, pas un
 plancher : il ne suivait pas l'estimation. Le plan relève maintenant les
 parts jusqu'à `PARTS[driver][1]` tant que la plus lourde dépasse la cible
-sous le plafond (`PART_CAP_MIN`, `MARGE_PLAFOND`, `LOT_PART_DEBIT`), et
-signale une part qui ne peut pas descendre (module insécable ou compte
-maximum atteint).
+sous le plafond (`PART_CAP_MIN`, `MARGE_PLAFOND`, `LOT_PART_DEBIT`) ; quand
+aucun compte sous `PARTS` ne la borne (module insécable, ou maximum atteint),
+il refuse le plan au lieu de lancer une part qui serait coupée à son
+échéance.
 
 Témoins sans base : le plan et `tests.yml`.
 """
 from __future__ import annotations
 
+import contextlib
 import datetime
 import importlib.util
+import io
 import pathlib
+import shutil
+import tempfile
 import unittest
 from unittest import mock
 
@@ -65,12 +70,19 @@ class PartsSousPlafondTest(unittest.TestCase):
         self.state = state
         self.weights: dict[str, dict[str, float]] = {}
 
-    def _plan(self, weights: dict[str, float] | None = None) -> dict:
+    def _plan(self, weights: dict[str, float] | None = None, *,
+              psql: dict[str, float] | None = None,
+              psycopg: dict[str, float] | None = None) -> dict:
+        def build(explicit, default):
+            if explicit is not None:
+                return dict(explicit)
+            if weights is not None:
+                return dict(weights)
+            return default
+
         self.weights = {
-            "psycopg": dict(weights) if weights is not None else {
-                m: PSYCOPG_UNIT for m in MODULES},
-            "psql": dict(weights) if weights is not None else {
-                m: PSQL_UNIT for m in MODULES},
+            "psycopg": build(psycopg, {m: PSYCOPG_UNIT for m in MODULES}),
+            "psql": build(psql, {m: PSQL_UNIT for m in MODULES}),
         }
         nature = {"version_only": False, "docs_only": False, "why": "", "files": []}
 
@@ -140,31 +152,51 @@ class PartsSousPlafondTest(unittest.TestCase):
         self.assertEqual({e["of"] for e in p["parts"]["psql"]}, {1})
         self.assertNotIn("parts raised", plan.summary(p))
 
-    def test_un_module_insecable_est_signale(self):
+    def test_un_module_insecable_refuse_le_plan(self):
         # Un seul module au-delà de la cible : ajouter des parts ne l'allège
-        # pas. Le plan le garde et le signale, au lieu de multiplier les parts.
+        # pas. Le plan refuse de lancer une part vouée à l'échéance.
         weights = {m: 1.0 for m in MODULES}
         weights[MODULES[0]] = plan.part_target_s("psql") * 1.2
-        p = self._plan(weights)
-        got = self._shape(p, "psql")
-        self.assertGreater(max(e["estimate_s"] for e in got),
-                           plan.part_target_s("psql"))
-        alertes = [a for a in plan.annotations(p) if "#10243" in a and "psql " in a]
-        self.assertEqual(len(alertes), 1, alertes)
-        self.assertTrue(alertes[0].startswith("::warning "), alertes[0])
+        with self.assertRaises(plan.PlanRefused) as caught:
+            self._plan(psql=weights, psycopg={m: 1.0 for m in MODULES})
+        message = str(caught.exception)
+        self.assertIn("psql:", message)
+        self.assertIn(MODULES[0], message)
+        self.assertIn("above the", message)
+        self.assertIn("plan is refused", message)
 
-    def test_le_compte_maximum_est_signalé_sans_le_dépasser(self):
+    def test_le_compte_maximum_refuse_le_plan(self):
         # 25 modules de 10 000 s : même à 12 parts, la plus lourde reste
-        # au-delà de la cible. Le compte ne dépasse pas PARTS et le plan
-        # signale la part, au lieu de lancer une part vouée à l'échéance.
-        p = self._plan({m: 10_000.0 for m in MODULES[:25]})
-        got = self._shape(p, "psql")
-        self.assertEqual(len(got), plan.PARTS["psql"][1])
-        self.assertGreater(max(e["estimate_s"] for e in got),
-                           plan.part_target_s("psql"))
-        alertes = [a for a in plan.annotations(p) if "#10243" in a]
-        self.assertTrue(alertes)
-        self.assertTrue(all(a.startswith("::warning ") for a in alertes), alertes)
+        # au-delà de la cible. Le plan refuse au lieu de dépasser PARTS ou de
+        # lancer une part vouée à l'échéance.
+        with self.assertRaises(plan.PlanRefused) as caught:
+            self._plan(psql={m: 10_000.0 for m in MODULES[:25]},
+                       psycopg={m: 1.0 for m in MODULES})
+        message = str(caught.exception)
+        self.assertIn("psql:", message)
+        self.assertIn("PARTS max (12)", message)
+        self.assertIn("plan is refused", message)
+
+    def test_un_refus_de_plan_ne_retombe_pas_sur_la_suite_complete(self):
+        # #10243 : le refus est un échec explicite du job `plan` (aucune part
+        # lancée), jamais le repli sur la suite complète, qui aurait la même
+        # part au-delà du plafond.
+        d = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d)
+        out, summary = d / "plan.json", d / "summary.md"
+        refused = plan.PlanRefused("psql: heaviest part still above the target; "
+                                   "the plan is refused (#10243)")
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(plan, "make_plan", side_effect=refused), \
+                contextlib.redirect_stdout(stdout), \
+                contextlib.redirect_stderr(stderr):
+            code = plan.main(["plan", "--out", str(out), "--summary", str(summary),
+                              "--annotations"])
+        self.assertEqual(code, 3)
+        self.assertFalse(out.exists())
+        self.assertIn("plan refused", stderr.getvalue())
+        self.assertIn("plan refused (#10243)", summary.read_text(encoding="utf-8"))
+        self.assertIn("::error", stdout.getvalue())
 
     def test_les_plafonds_sont_ceux_du_workflow(self):
         doc = canon.load_yaml((REPO / ".github" / "workflows" / "tests.yml")
