@@ -59,6 +59,12 @@ RELEASE_DEV = json.dumps({"headRefName": "release/11do", "baseRefName": "develop
 SCRIPT = ("import os, subprocess, sys\n"
           "sys.exit(subprocess.run([os.environ['SHIM'], 'pr', 'merge', '5059', "
           "'--repo', 'manaty/nexlink', '--merge']).returncode)\n")
+#: même geste depuis un exécuteur non dumpable : le lien `exe` de l'ancêtre est
+#: illisible, comme celui du vrai exécuteur.
+SCRIPT_NONDUMPABLE = ("import ctypes, os, subprocess, sys\n"
+                      "ctypes.CDLL('libc.so.6').prctl(4, 0)\n"
+                      "sys.exit(subprocess.run([os.environ['SHIM'], 'pr', 'merge', "
+                      "'5059', '--repo', 'manaty/nexlink', '--merge']).returncode)\n")
 
 #: la table compilée telle que `compiled_production_branches` la rend pour le
 #: canon courant : seul Nexlink déclare une production ; `ameesh` est `none`.
@@ -84,10 +90,16 @@ class Base(unittest.TestCase):
                     "AGENT_MAIL_NAME": "dev-x", "AMEESH_TURN_ID": "tour-1",
                     "AMEESH_HOST": "hote"}
         gi.apply(self.env, "dev-x", str(self.config), str(self.state), "10262")
-        # `apply` n'a pas de `cfg` ici : on repose la table compilée à la main.
+        # l'entrée ameesh « installée » du banc : un script explicite, pour
+        # que le marqueur soit prouvé par le chemin, pas par un argument.
+        self.entry = self.racine / "ameesh"
+        self.entry.write_text(SCRIPT, encoding="utf-8")
+        self.entry.chmod(0o755)
         self.shim = gi.write_shim(
             os.path.join(str(self.state), "github", "bin"),
-            production_branches=BRANCHES)
+            production_branches=BRANCHES,
+            ameesh_entry={"scripts": [str(self.entry)],
+                          "pythons": [os.path.realpath(sys.executable)]})
 
     def lancer(self, *args: str, cwd=None,
                **env: str) -> subprocess.CompletedProcess:
@@ -266,13 +278,85 @@ class MarqueurTest(Base):
         self.assertIn("refus de `gh pr merge`", sortie.stderr)
 
     def test_ameesh_work_merge_pr_autorise(self):
-        script = self.racine / "ameesh"
-        script.write_text(SCRIPT, encoding="utf-8")
-        sortie = self.parent(script, "python", "work", "merge-pr",
+        sortie = self.parent(self.entry, "python", "work", "merge-pr",
                              "--lot", "10262")
         self.assertEqual(sortie.returncode, 3, sortie.stderr)
         self.assertEqual(self.appels(), [
             "pr merge 5059 --repo manaty/nexlink --merge"])
+
+    def test_entree_non_dumpable_autorisee(self):
+        # L'exécuteur réel n'est pas dumpable : `/proc/<pid>/exe` est
+        # illisible. Le script compilé reste la preuve du geste.
+        self.entry.write_text(SCRIPT_NONDUMPABLE, encoding="utf-8")
+        self.entry.chmod(0o755)
+        sortie = self.parent(self.entry, "python", "work", "merge-pr",
+                             "--lot", "10262")
+        self.assertEqual(sortie.returncode, 3, sortie.stderr)
+        self.assertEqual(self.appels(), [
+            "pr merge 5059 --repo manaty/nexlink --merge"])
+
+    def test_module_ameesh_work_merge_pr_autorise(self):
+        module = self.racine / "module" / "ameesh"
+        module.mkdir(parents=True)
+        (module / "__init__.py").write_text("", encoding="utf-8")
+        (module / "__main__.py").write_text(SCRIPT, encoding="utf-8")
+        tour = dict(self.env)
+        tour.update({"PYTHONPATH": str(module.parent), "SHIM": self.shim})
+        sortie = subprocess.run(
+            [sys.executable, "-m", "ameesh", "work", "merge-pr",
+             "--lot", "10262"], env=tour, cwd=str(self.racine),
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(sortie.returncode, 3, sortie.stderr)
+        self.assertEqual(self.appels(), [
+            "pr merge 5059 --repo manaty/nexlink --merge"])
+
+    def test_module_non_dumpable_refuse(self):
+        # Sans binaire d'ancêtre lisible, `-m ameesh` n'est pas prouvable :
+        # le geste canon reste le script de l'installation.
+        module = self.racine / "module" / "ameesh"
+        module.mkdir(parents=True)
+        (module / "__init__.py").write_text("", encoding="utf-8")
+        (module / "__main__.py").write_text(SCRIPT_NONDUMPABLE,
+                                            encoding="utf-8")
+        tour = dict(self.env)
+        tour.update({"PYTHONPATH": str(module.parent), "SHIM": self.shim})
+        sortie = subprocess.run(
+            [sys.executable, "-m", "ameesh", "work", "merge-pr",
+             "--lot", "10262"], env=tour, cwd=str(self.racine),
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(sortie.returncode, 1, sortie.stderr)
+        self.assertIn("refus de `gh pr merge`", sortie.stderr)
+
+    def test_faux_ameesh_par_argument_refuse(self):
+        # B de revue auditeur #53266 : `python3 parent.py ameesh merge-pr`
+        # ne doit pas obtenir le marqueur par le seul argument.
+        faux = self.racine / "parent.py"
+        faux.write_text(SCRIPT, encoding="utf-8")
+        sortie = self.parent(faux, "python", "ameesh", "merge-pr")
+        self.assertEqual(sortie.returncode, 1, sortie.stderr)
+        self.assertIn("refus de `gh pr merge`", sortie.stderr)
+
+    def test_python_c_avec_arguments_ne_suffit_pas(self):
+        # B de revue auditeur #53266 : `python3 -c '…' ameesh merge-pr`.
+        tour = dict(self.env)
+        tour["SHIM"] = self.shim
+        sortie = subprocess.run(
+            [sys.executable, "-c", SCRIPT, "ameesh", "merge-pr"],
+            env=tour, cwd=str(self.racine), capture_output=True, text=True,
+            timeout=60)
+        self.assertEqual(sortie.returncode, 1, sortie.stderr)
+        self.assertIn("refus de `gh pr merge`", sortie.stderr)
+
+    def test_faux_script_nomme_ameesh_refuse(self):
+        # Le chemin compte, pas le basename : un fichier nommé `ameesh`
+        # ailleurs n'est pas le point d'entrée compilé.
+        faux = self.racine / "faux" / "ameesh"
+        faux.parent.mkdir()
+        faux.write_text(SCRIPT, encoding="utf-8")
+        faux.chmod(0o755)
+        sortie = self.parent(faux, "python", "work", "merge-pr")
+        self.assertEqual(sortie.returncode, 1, sortie.stderr)
+        self.assertIn("refus de `gh pr merge`", sortie.stderr)
 
     def test_script_hors_nom_ne_suffit_pas(self):
         script = self.racine / "autre.mjs"
@@ -327,6 +411,27 @@ class CompilationTest(unittest.TestCase):
         self.assertIn('"manaty/nexlink": ["main", "nexlink"]', shim)
         self.assertIn('"nexlink": ["main", "nexlink"]', shim)
 
+    def test_apply_compile_les_points_d_entree_ameesh(self):
+        racine = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, racine, True)
+        config, state, bin_dir = racine / "config", racine / "state", racine / "bin"
+        for dossier in (config, state, bin_dir):
+            dossier.mkdir()
+        gh = bin_dir / "gh"
+        gh.write_text(FAUX_GH)
+        gh.chmod(0o755)
+        env = {"PATH": str(bin_dir) + os.pathsep + "/usr/bin:/bin"}
+        entree = {"scripts": ["/opt/ameesh"], "pythons": ["/opt/python"]}
+        with mock.patch.object(gi, "compiled_ameesh_entry",
+                               return_value=entree), \
+                mock.patch.object(mechanics, "configured",
+                                  side_effect=mechanics.MechanicsError("absent")):
+            gi.apply(env, "dev-x", str(config), str(state), "10262",
+                     cfg=object())
+        shim = (state / "github" / "bin" / "gh").read_text(encoding="utf-8")
+        self.assertIn('"scripts": ["/opt/ameesh"]', shim)
+        self.assertIn('"pythons": ["/opt/python"]', shim)
+
     def test_canon_illisible_laisse_le_shim_sans_table_et_le_dit(self):
         racine = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, racine, True)
@@ -344,6 +449,54 @@ class CompilationTest(unittest.TestCase):
         self.assertIn("branches de production non compilées", info["problem"])
         shim = (state / "github" / "bin" / "gh").read_text(encoding="utf-8")
         self.assertIn("_PRODUCTION = {}", shim)
+
+
+class EntreeTest(unittest.TestCase):
+    """Compilation des vrais points d'entrée ameesh (#53266)."""
+
+    def setUp(self):
+        self.racine = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.racine, True)
+        self.vide = self.racine / "vide"
+        self.vide.mkdir()
+
+    def _script(self, name, body, shebang=None):
+        path = self.racine / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("%s\n%s" % (shebang or "#!%s" % sys.executable, body),
+                        encoding="utf-8")
+        path.chmod(0o755)
+        return path
+
+    def test_console_ameesh_compilee(self):
+        script = self._script("bin/ameesh",
+                              "from ameesh.main import main\n")
+        python = os.path.realpath(sys.executable)
+        with mock.patch.object(sys, "argv", [str(script)]), \
+                mock.patch.object(sys, "executable", "/nonexistent/python"):
+            entree = gi.compiled_ameesh_entry(path_env=str(self.vide))
+        self.assertEqual(entree["scripts"], [os.path.realpath(script)])
+        self.assertIn(python, entree["pythons"])
+
+    def test_faux_script_nomme_ameesh_non_compile(self):
+        script = self._script("bin/ameesh", "print('faux')\n")
+        with mock.patch.object(sys, "argv", [str(script)]), \
+                mock.patch.object(sys, "executable", "/nonexistent/python"):
+            entree = gi.compiled_ameesh_entry(path_env=str(self.vide))
+        self.assertEqual(entree["scripts"], [])
+
+    def test_lanceur_sh_suivi_si_exec_litteral(self):
+        cible = self._script("venv/bin/ameesh",
+                             "from ameesh.main import main\n")
+        lanceur = self.racine / "bin" / "ameesh"
+        lanceur.parent.mkdir()
+        lanceur.write_text("#!/bin/sh\nexec %s \"$@\"\n" % cible,
+                           encoding="utf-8")
+        lanceur.chmod(0o755)
+        with mock.patch.object(sys, "argv", [str(lanceur)]), \
+                mock.patch.object(sys, "executable", "/nonexistent/python"):
+            entree = gi.compiled_ameesh_entry(path_env=str(self.vide))
+        self.assertEqual(entree["scripts"], [os.path.realpath(cible)])
 
 
 if __name__ == "__main__":

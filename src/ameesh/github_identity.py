@@ -563,11 +563,19 @@ def refuse_auto(real, argv):
 #: par le shim. Le geste canon est `scripts/release-pr-proof.mjs merge --apply`
 #: (qui relit la preuve sur GitHub avec le code de `main`) ou `ameesh work
 #: merge-pr` ; le marqueur d'appel est le processus appelant, pas un argument
-#: de `gh pr merge` (un argument serait falsifiable par un simple ajout).
+#: de `gh pr merge` (un argument serait falsifiable par un simple ajout), et
+#: pour `ameesh` c'est le vrai point d'entrée de l'installation, pas un fichier
+#: qui porte son nom (B de revue auditeur #53266).
 RELEASE_GUARD = r'''
 #: branches de production compilées : `{projet|dépôt: [branche, projet]}`.
 #: Vide : aucun projet ne déclare de production, ou canon illisible.
 _PRODUCTION = __PRODUCTION_BRANCHES__
+
+#: points d'entrée réels de l'installation ameesh : `{scripts, pythons}`.
+#: Compilés à la génération du shim depuis le processus ameesh
+#: (`sys.argv[0]`, voisin de `sys.executable`, `ameesh` du PATH) ; vides si
+#: l'installation n'est pas identifiable : aucun `merge-pr` n'est alors exempté.
+_AMEESH = __AMEESH_ENTRY__
 
 
 def _production_for(row):
@@ -601,7 +609,7 @@ def _repo_production(repo):
 
 
 def _ancestor_cmdlines(limit=6):
-    """Les lignes de commande des ancêtres (parent, grand-parent…)."""
+    """Les (pid, ligne de commande) des ancêtres (parent, grand-parent…)."""
     out = []
     proc = os.path.join(os.sep, "proc")
     pid = os.getppid()
@@ -612,14 +620,25 @@ def _ancestor_cmdlines(limit=6):
         try:
             with open(os.path.join(dossier, "cmdline"), "rb") as fh:
                 raw = fh.read()
-            out.append([p.decode("utf-8", "replace")
-                        for p in raw.split(b"\0") if p])
+            out.append((pid, [p.decode("utf-8", "replace")
+                              for p in raw.split(b"\0") if p]))
             with open(os.path.join(dossier, "status"), encoding="utf-8") as fh:
                 pid = next((int(line.split()[1]) for line in fh
                             if line.startswith("PPid:")), 0)
         except (OSError, ValueError, IndexError):
             break
     return out
+
+
+def _proc_exe(pid):
+    """Le binaire réel d'un ancêtre, ou "" (lien illisible)."""
+    try:
+        link = os.readlink(os.path.join(os.sep, "proc", "%d" % pid, "exe"))
+    except OSError:
+        return ""
+    if link.endswith(" (deleted)"):
+        link = link[:-10]
+    return os.path.realpath(link)
 
 
 def _git(args, cwd=None):
@@ -692,6 +711,35 @@ def _proof_script_trusted(script):
     return bool(expected) and expected == actual
 
 
+def _trusted_ameesh(cmd, pid):
+    """Le `work merge-pr` vient-il du vrai point d'entrée d'ameesh ?
+
+    Le nom ou un argument ne prouvent rien : `python3 x.py ameesh merge-pr`
+    obtenait le marqueur (B de revue auditeur #53266). On exige donc le binaire
+    réel de l'ancêtre (lien `exe` du système de processus), quand il est
+    lisible, parmi les interpréteurs de l'installation, puis soit le script de
+    l'installation (realpath compilé) avec `work merge-pr` en séquence juste
+    après, soit `-m ameesh work merge-pr` sous cet interpréteur prouvé. Un
+    faux script, même nommé `ameesh`, ou un argument ajouté, ne passe pas.
+    """
+    scripts = {os.path.realpath(p) for p in _AMEESH.get("scripts", []) if p}
+    pythons = {os.path.realpath(p) for p in _AMEESH.get("pythons", []) if p}
+    if not scripts or not pythons:
+        return False
+    exe = _proc_exe(pid)
+    if exe and exe not in pythons:
+        return False
+    if len(cmd) >= 5 and cmd[1:3] == ["-m", "ameesh"] \
+            and cmd[3:5] == ["work", "merge-pr"]:
+        # sans binaire d'ancêtre lisible, l'interpréteur n'est pas prouvable :
+        # le geste canon reste le script de l'installation, ci-dessous.
+        return bool(exe)
+    if len(cmd) >= 4 and cmd[2:4] == ["work", "merge-pr"] \
+            and os.path.realpath(cmd[1]) in scripts:
+        return True
+    return False
+
+
 def _canonical_merge():
     """Vrai si le `gh pr merge` vient d'un geste canon, prouvé par son auteur.
 
@@ -699,10 +747,11 @@ def _canonical_merge():
     par un simple argument) : c'est la ligne de commande du processus qui a
     lancé le `gh` généré. Pour le script de release, le nom ne suffit pas : on
     vérifie aussi que le fichier exécuté est le blob de `origin/<prod>` (B de
-    revue cx2). Pour `ameesh work merge-pr`, le geste est la commande ameesh
-    elle-même, qui rejoue ses gardes avant d'appeler `gh`.
+    revue cx2). Pour `ameesh work merge-pr`, seul le vrai point d'entrée de
+    l'installation, avec `work merge-pr` en séquence, obtient le marqueur (B
+    de revue auditeur).
     """
-    for cmd in _ancestor_cmdlines():
+    for pid, cmd in _ancestor_cmdlines():
         if not cmd:
             continue
         base = os.path.basename(cmd[0]).casefold()
@@ -716,10 +765,7 @@ def _canonical_merge():
                     and _proof_script_trusted(script):
                 return True
             continue
-        if any(a == "merge-pr" for a in cmd) and any(
-                os.path.basename(a).casefold() == "ameesh"
-                or "ameesh" in os.path.basename(a).casefold()
-                for a in cmd[:3]):
+        if _trusted_ameesh(cmd, pid):
             return True
     return False
 
@@ -1090,21 +1136,110 @@ def compiled_production_branches(cfg) -> dict[str, list[str]]:
     return out
 
 
+def _ameesh_script(path: str,
+                   path_env: str | None = None) -> tuple[str, str] | None:
+    """(script réel, interpréteur réel) si `path` est une entrée ameesh.
+
+    Accepte le script console Python qui importe `ameesh` et un lanceur `sh`
+    dont la ligne `exec` donne un chemin littéral ; une variable de lanceur
+    n'est pas suivie (le repli est le lanceur voisin de `sys.executable`).
+    Un fichier arbitraire nommé `ameesh` n'entre pas.
+    """
+    try:
+        real = os.path.realpath(path)
+    except (OSError, ValueError):
+        return None
+    if not os.path.isfile(real) or not os.access(real, os.X_OK):
+        return None
+    try:
+        with open(real, "rb") as fh:
+            head = fh.readline(512).decode("utf-8", "replace").strip()
+            body = fh.read(8192).decode("utf-8", "replace")
+    except OSError:
+        return None
+    if not head.startswith("#!"):
+        return None
+    if "python" in head:
+        if "ameesh" not in body:
+            return None
+        parts = [p for p in head[2:].strip().split() if not p.startswith("-")]
+        interp = parts[0] if parts else ""
+        if os.path.basename(interp) == "env" and len(parts) > 1:
+            interp = parts[1]
+        if interp and not os.path.isabs(interp):
+            interp = shutil.which(
+                interp, path=path_env or os.environ.get("PATH", os.defpath)) \
+                or os.path.join(os.path.dirname(real), interp)
+        return real, os.path.realpath(interp) if interp else ""
+    if any(shell in head for shell in ("/sh", "bash", "dash", "zsh")):
+        for line in body.splitlines():
+            line = line.strip()
+            if not line.startswith("exec "):
+                continue
+            target = line[5:].split()[0].strip("'\"")
+            if not target or "$" in target:
+                return None
+            if not os.path.isabs(target):
+                target = os.path.join(os.path.dirname(real), target)
+            return _ameesh_script(target, path_env)
+    return None
+
+
+def compiled_ameesh_entry(path_env: str | None = None) -> dict[str, list[str]]:
+    """Points d'entrée réels de l'installation ameesh, compilés dans le shim.
+
+    Le refus ne doit pas être contournable par un simple argument : le shim
+    compare la ligne de commande de son ancêtre au script de l'installation
+    (`sys.argv[0]`, voisin de `sys.executable`, ou `ameesh` du PATH) et à son
+    interpréteur. Les chemins sont résolus (`realpath`) à la génération ; un
+    fichier arbitraire nommé `ameesh` n'entre pas.
+    """
+    scripts: set[str] = set()
+    pythons: set[str] = set()
+    if sys.executable:
+        pythons.add(os.path.realpath(sys.executable))
+    candidats = []
+    argv0 = sys.argv[0] if sys.argv else ""
+    if argv0 and os.path.basename(argv0) == "ameesh":
+        candidats.append(argv0)
+    if sys.executable:
+        candidats.append(os.path.join(os.path.dirname(sys.executable), "ameesh"))
+    trouve = shutil.which("ameesh", path=path_env
+                          or os.environ.get("PATH", os.defpath))
+    if trouve:
+        candidats.append(trouve)
+    for candidat in candidats:
+        entree = _ameesh_script(candidat, path_env)
+        if entree is None:
+            continue
+        script, python = entree
+        scripts.add(script)
+        if python:
+            pythons.add(python)
+    return {"scripts": sorted(scripts), "pythons": sorted(pythons)}
+
+
 def write_shim(shim_dir: str, python: str | None = None,
-               production_branches: dict | None = None) -> str:
+               production_branches: dict | None = None,
+               ameesh_entry: dict | None = None) -> str:
     """Écrit le `gh` généré (idempotent, remplacement atomique).
 
     `production_branches` (#10262) : la table compilée
     `{projet|dépôt: [branche, projet]}` ; absente ou vide, le filtre
     release/* ne peut refuser aucune branche (il ne devine jamais).
+    `ameesh_entry` (#10262) : les vrais points d'entrée ameesh compilés ;
+    absent, ils sont relus du processus courant (`compiled_ameesh_entry`).
     """
     os.makedirs(shim_dir, mode=0o700, exist_ok=True)
     table = json.dumps(production_branches or {}, sort_keys=True)
+    entree = json.dumps(ameesh_entry if ameesh_entry is not None
+                        else compiled_ameesh_entry(), sort_keys=True)
     contenu = SHIM.format(python=python or sys.executable, real=ENV_REAL,
                           journal=ENV_JOURNAL, role=ENV_ROLE,
                           sanitize=SANITIZE, marker=COMMENT_MARKER,
                           guard=GUARD, release_guard=RELEASE_GUARD.replace(
-                              "__PRODUCTION_BRANCHES__", table),
+                              "__PRODUCTION_BRANCHES__", table).replace(
+                                  "__AMEESH_ENTRY__", entree),
                           package_root=os.path.dirname(
                               os.path.dirname(os.path.abspath(__file__))))
     cible = os.path.join(shim_dir, "gh")
@@ -1181,7 +1316,9 @@ def apply(env: dict, agent: str, config_dir: str, state_dir: str,
         if reel:
             # #2848 : le shim sert aussi au marqueur des commentaires, même si
             # le journal est désactivé par la configuration.
-            write_shim(shim_dir, production_branches=branches)
+            entree = compiled_ameesh_entry(nouveau.get("PATH", os.defpath))
+            write_shim(shim_dir, production_branches=branches,
+                       ameesh_entry=entree)
             nouveau[ENV_REAL] = reel
             if info["journal"]:
                 nouveau[ENV_JOURNAL] = journal_pattern(state_dir)
