@@ -22,7 +22,11 @@ n'était consigné. Ce module ferme les deux trous, de façon réversible, et so
    `gh pr merge --auto --match-head-commit` fusionne aussitôt (paquet 111,
    PR manaty/nexlink#1849, 2026-10-20 : fusion 25 s après le dispatch de la
    CI). Le refus nomme la file de fusion, qui attend la CI verte sur la tête
-   gelée. Les autres gestes `gh` ne sont pas filtrés.
+   gelée. Depuis #10262, il refuse aussi un `gh pr merge` d'une PR
+   `release/*` vers la branche de production compilée du projet
+   (`projects.<p>.production.branch`) : le geste canon est
+   `release-pr-proof.mjs merge --apply` ou `ameesh work merge-pr`, jamais
+   `gh pr merge` brut (canon §2). Les autres gestes `gh` ne sont pas filtrés.
 2. **Identité par rôle** (inerte sans configuration) : le fichier
    `<config>/github-identities.json` associe des agents à un rôle et un rôle
    à un fichier de jeton. Si le jeton du rôle est lisible, le tour porte ce
@@ -549,18 +553,198 @@ def refuse_auto(real, argv):
     return True
 '''
 
+#: #10262 : refus en dur d'une fusion `release/*` → branche de production.
+#: La règle est née du canon §2 (#10228) : #5059 (release/11do) a été fusionnée
+#: par un `gh pr merge --match-head-commit` brut, sans la preuve prod-go, et
+#: l'audit post-fusion est resté rouge. La protection de branche GitHub exige
+#: un plan payant (403, dépense nouvelle refusée) : le refus est compilé ici.
+#: Les branches de production viennent de `projects.<p>.production.branch` et
+#: sont figées dans le `gh` généré (`__PRODUCTION_BRANCHES__`), jamais devinées
+#: par le shim. Le geste canon est `scripts/release-pr-proof.mjs merge --apply`
+#: (qui relit la preuve sur GitHub avec le code de `main`) ou `ameesh work
+#: merge-pr` ; le marqueur d'appel est le processus appelant, pas un argument
+#: de `gh pr merge` (un argument serait falsifiable par un simple ajout).
+RELEASE_GUARD = r'''
+#: branches de production compilées : `{projet|dépôt: [branche, projet]}`.
+#: Vide : aucun projet ne déclare de production, ou canon illisible.
+_PRODUCTION = __PRODUCTION_BRANCHES__
+
+
+def _production_for(row):
+    """(branche, projet, dépôt) de la PR, ou ("", "", "")."""
+    if not isinstance(row, dict):
+        return "", "", ""
+    identity = _identity_of_url(row.get("url"))
+    if identity is None:
+        return "", "", ""
+    _host, owner, name = identity
+    slug = "%s/%s" % (owner.casefold(), name.casefold())
+    found = _PRODUCTION.get(slug) or _PRODUCTION.get(name.casefold())
+    if not found:
+        return "", "", ""
+    return str(found[0]), str(found[1]), "%s/%s" % (owner, name)
+
+
+def _repo_production(repo):
+    """La branche de prod d'une option `--repo`/`GH_REPO`, sans réseau."""
+    value = str(repo or "").strip().strip("/")
+    if "://" in value:
+        identity = _identity_of_url(value)
+        if identity is not None:
+            value = "%s/%s" % (identity[1], identity[2])
+    pieces = [p for p in value.split("/") if p]
+    if not pieces:
+        return ""
+    found = _PRODUCTION.get("/".join(pieces[-2:]).casefold()) \
+        or _PRODUCTION.get(pieces[-1].casefold())
+    return str(found[0]) if found else ""
+
+
+def _ancestor_cmdlines(limit=6):
+    """Les lignes de commande des ancêtres (parent, grand-parent…)."""
+    out = []
+    proc = os.path.join(os.sep, "proc")
+    pid = os.getppid()
+    for _ in range(limit):
+        if pid <= 0:
+            break
+        dossier = os.path.join(proc, "%d" % pid)
+        try:
+            with open(os.path.join(dossier, "cmdline"), "rb") as fh:
+                raw = fh.read()
+            out.append([p.decode("utf-8", "replace")
+                        for p in raw.split(b"\0") if p])
+            with open(os.path.join(dossier, "status"), encoding="utf-8") as fh:
+                pid = next((int(line.split()[1]) for line in fh
+                            if line.startswith("PPid:")), 0)
+        except (OSError, ValueError, IndexError):
+            break
+    return out
+
+
+def _canonical_merge():
+    """Vrai si le `gh pr merge` vient d'un geste canon, prouvé par son auteur.
+
+    Le marqueur n'est pas un argument de `gh pr merge` (il serait falsifiable
+    par un simple argument) : c'est la ligne de commande du processus qui a
+    lancé le `gh` généré. Pour l'obtenir il faut exécuter le vrai
+    `scripts/release-pr-proof.mjs merge` (qui relit la preuve et fusionne à la
+    tête vérifiée) ou le vrai `ameesh work merge-pr` (qui rejoue ses gardes) ;
+    ajouter une option à `gh pr merge` ne suffit pas.
+    """
+    for cmd in _ancestor_cmdlines():
+        if not cmd:
+            continue
+        base = os.path.basename(cmd[0]).casefold()
+        if base.startswith(("sh", "bash", "dash", "zsh", "ksh", "fish")):
+            continue
+        if base.startswith("node"):
+            script = next((a for a in cmd[1:3]
+                           if a == "release-pr-proof.mjs"
+                           or a.endswith("/release-pr-proof.mjs")), "")
+            if script and any(a == "merge" for a in cmd[2:]):
+                return True
+            continue
+        if any(a == "merge-pr" for a in cmd) and any(
+                os.path.basename(a).casefold() == "ameesh"
+                or "ameesh" in os.path.basename(a).casefold()
+                for a in cmd[:3]):
+            return True
+    return False
+
+
+def release_refusal(real, argv):
+    """Le refus `release/*` → production (dict), ou None si rien à refuser."""
+    if not _PRODUCTION:  # aucun projet ne déclare de production : rien à garder
+        return None
+    found = _merge_argv(argv)
+    if found is None or _bool_opt(argv, "--disable-auto"):
+        return None
+    if _canonical_merge():
+        return None
+    pr, repo = found
+    args = ["pr", "view"]
+    if pr:
+        args.append(pr)
+    if repo:
+        args.extend(["--repo", repo])
+    args.extend(["--json", "headRefName,baseRefName,url,number"])
+    view = _real(real, args)
+    known = _repo_production(repo or os.environ.get("GH_REPO", ""))
+    if view.returncode != 0:
+        if known:
+            return {"why": "PR illisible (%s) : impossible de prouver qu'elle "
+                           "n'est pas une release/* vers la production %s"
+                           % ((view.stderr or view.stdout or "").strip()[:160]
+                              or "gh pr view", known),
+                    "pr": pr, "repo": repo}
+        return None
+    try:
+        row = json.loads(view.stdout or "{}")
+    except ValueError:
+        row = None
+    if not isinstance(row, dict):
+        if known:
+            return {"why": "PR illisible (JSON) : impossible de prouver qu'elle "
+                           "n'est pas une release/* vers la production %s" % known,
+                    "pr": pr, "repo": repo}
+        return None
+    head = str(row.get("headRefName") or "")
+    base = str(row.get("baseRefName") or "")
+    branch, project, slug = _production_for(row)
+    if not branch and known:
+        branch, project, slug = known, (repo or os.environ.get("GH_REPO", "")), (
+            repo or os.environ.get("GH_REPO", ""))
+    if not branch:
+        return None
+    if not head or not base:
+        if known:
+            return {"why": "tête ou base illisible : impossible de prouver que "
+                           "la PR n'est pas une release/* vers la production %s"
+                           % branch,
+                    "pr": pr, "repo": slug or repo}
+        return None
+    if not head.startswith("release/") or base != branch:
+        return None
+    number = row.get("number")
+    pr_text = str(number) if isinstance(number, int) else (pr or "?")
+    return {"why": "PR #%s est une release/* (%s) vers la branche de production "
+                   "%s de %s." % (pr_text, head, base, project),
+            "pr": pr_text, "repo": slug or repo}
+
+
+def refuse_release(real, argv):
+    """Refuse une fusion release/* → production ; True si refus."""
+    found = release_refusal(real, argv)
+    if found is None:
+        return False
+    repo = found.get("repo") or "<dépôt>"
+    pr = found.get("pr") or "<PR>"
+    sys.stderr.write(
+        "ameesh: refus de `gh pr merge` : %s\n"
+        "  Le geste canon est `node scripts/release-pr-proof.mjs merge --pr %s "
+        "--repo %s --apply` (depuis un checkout de origin/main) ou "
+        "`ameesh work merge-pr` ; `gh pr merge` brut, `--auto` et la file de "
+        "fusion sont exclus sur ce chemin (canon §2, #10228).\n"
+        "  Rien n'a été fusionné.\n" % (found["why"], pr, repo))
+    sys.stderr.flush()
+    return True
+'''
+
 
 #: le `gh` généré. Volontairement autonome (bibliothèque standard seule) : il
 #: tourne sous l'interpréteur de l'exécuteur, sans importer ameesh.
 SHIM = r'''#!{python}
 # ameesh #1645 : journal des gestes gh ; #2848 : marqueur des commentaires ;
-# #2853 : garde `pr merge --auto` ; #6649 : réserve de quota des sondages ;
-# #9865 : aucun contenu d'un dépôt privé dans un ticket public.
+# #2853 : garde `pr merge --auto` ; #10262 : refus release/* → production ;
+# #6649 : réserve de quota des sondages ; #9865 : aucun contenu d'un dépôt
+# privé dans un ticket public.
 # Fichier généré par l'exécuteur, ne pas éditer ; il est réécrit à chaque tour.
 import json, os, re, sys, time
 {sanitize}
 {marker}
 {guard}
+{release_guard}
 real = os.environ.get("{real}", "")
 if not real or not os.access(real, os.X_OK):
     sys.stderr.write("ameesh: vrai gh introuvable ({real}=%r)\n" % real)
@@ -676,6 +860,8 @@ if refusal is not None:
         os.dup2(_fh.fileno(), 0)
 if refuse_auto(real, argv):
     sys.exit(1)
+if refuse_release(real, argv):
+    sys.exit(1)
 os.execv(real, [real] + argv)
 '''
 
@@ -783,13 +969,62 @@ def real_gh(path_env: str, shim_dir: str) -> str:
     return shutil.which("gh", path=os.pathsep.join(dossiers)) or ""
 
 
-def write_shim(shim_dir: str, python: str | None = None) -> str:
-    """Écrit le `gh` généré (idempotent, remplacement atomique)."""
+def compiled_production_branches(cfg) -> dict[str, list[str]]:
+    """#10262 : les branches de production compilées du canon, par projet et
+    par dépôt, dans la forme `{clé: [branche, projet]}`.
+
+    La source est `projects.<projet>.production.branch` (lecteur strict des
+    mécaniques, #3022). Un projet `production: none` (ameesh, canon §14)
+    n'entre pas dans la table ; un canon illisible lève, et `apply` garde le
+    shim sans table en le disant. Les clés sont le nom du projet et le dépôt
+    (`owner/repo`, puis son nom seul) pour qu'une option `--repo` ou l'URL de
+    la PR retrouve la même branche. Aucune branche n'est supposée.
+    """
+    from . import mechanics
+
+    document = mechanics.configured(cfg)
+    try:
+        from .modules.dev import plan_github
+        settings = plan_github.settings_of(cfg)
+    except Exception:  # noqa: BLE001 — le nom du projet suffit pour un dépôt homonyme
+        settings = None
+    out: dict[str, list[str]] = {}
+    for override in document.overrides:
+        branch = str(override.production_branch or "").strip()
+        if not branch:
+            continue
+        project = override.name
+        out[project.casefold()] = [branch, project]
+        repo = ""
+        if settings is not None:
+            try:
+                repo = (settings.repo_for(project) or "").strip().strip("/")
+            except Exception:  # noqa: BLE001 — même repli que ci-dessus
+                repo = ""
+        if not repo:
+            continue
+        slug = repo.casefold()
+        out[slug] = [branch, project]
+        out[slug.rsplit("/", 1)[-1]] = [branch, project]
+    return out
+
+
+def write_shim(shim_dir: str, python: str | None = None,
+               production_branches: dict | None = None) -> str:
+    """Écrit le `gh` généré (idempotent, remplacement atomique).
+
+    `production_branches` (#10262) : la table compilée
+    `{projet|dépôt: [branche, projet]}` ; absente ou vide, le filtre
+    release/* ne peut refuser aucune branche (il ne devine jamais).
+    """
     os.makedirs(shim_dir, mode=0o700, exist_ok=True)
+    table = json.dumps(production_branches or {}, sort_keys=True)
     contenu = SHIM.format(python=python or sys.executable, real=ENV_REAL,
                           journal=ENV_JOURNAL, role=ENV_ROLE,
                           sanitize=SANITIZE, marker=COMMENT_MARKER,
-                          guard=GUARD, package_root=os.path.dirname(
+                          guard=GUARD, release_guard=RELEASE_GUARD.replace(
+                              "__PRODUCTION_BRANCHES__", table),
+                          package_root=os.path.dirname(
                               os.path.dirname(os.path.abspath(__file__))))
     cible = os.path.join(shim_dir, "gh")
     try:
@@ -816,13 +1051,27 @@ def _problem(info: dict, texte: str) -> None:
 
 
 def apply(env: dict, agent: str, config_dir: str, state_dir: str,
-          lot: str | None = None) -> dict:
-    """Pose sur `env` (celui du tour) le shim `gh` (journal, marqueur #2848 et
-    garde #2853) et, s'il est configuré, le jeton du rôle. Rend la résolution
-    (sans jeton), pour le journal de l'exécuteur. Jamais bloquant : chaque
-    étape se prépare sur une copie et n'est publiée qu'entière ; un échec
-    laisse l'environnement hérité."""
+          lot: str | None = None, cfg=None) -> dict:
+    """Pose sur `env` (celui du tour) le shim `gh` (journal, marqueur #2848,
+    gardes #2853/#10262) et, s'il est configuré, le jeton du rôle. Rend la
+    résolution (sans jeton), pour le journal de l'exécuteur. Jamais bloquant :
+    chaque étape se prépare sur une copie et n'est publiée qu'entière ; un
+    échec laisse l'environnement hérité.
+
+    `cfg` (#10262) : la configuration de l'hôte, pour compiler les branches de
+    production du canon dans le shim. Sans elle, la table est vide et le
+    filtre release/* ne refuse rien ; un canon illisible est signalé dans
+    `problem`, jamais fatal.
+    """
     info, jeton = _resolve(config_dir, agent)
+    branches: dict = {}
+    if cfg is not None:
+        try:
+            branches = compiled_production_branches(cfg)
+        except Exception as exc:  # noqa: BLE001 — le tour part quand même
+            _problem(info, "branches de production non compilées (%s: %s) : "
+                           "refus release/* inactif"
+                     % (type(exc).__name__, " ".join(str(exc).split())[:160]))
     nouveau = dict(env)
     nouveau["AMEESH_GITHUB_STATE"] = state_dir
     if lot:
@@ -851,7 +1100,7 @@ def apply(env: dict, agent: str, config_dir: str, state_dir: str,
         if reel:
             # #2848 : le shim sert aussi au marqueur des commentaires, même si
             # le journal est désactivé par la configuration.
-            write_shim(shim_dir)
+            write_shim(shim_dir, production_branches=branches)
             nouveau[ENV_REAL] = reel
             if info["journal"]:
                 nouveau[ENV_JOURNAL] = journal_pattern(state_dir)

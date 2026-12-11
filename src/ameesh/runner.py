@@ -10495,7 +10495,7 @@ class AgentWorker(threading.Thread):
         from . import github_identity
         try:
             info = github_identity.apply(env, self.name, self.cfg.config_dir,
-                                         self.cfg.state_dir, lot)
+                                         self.cfg.state_dir, lot, cfg=self.cfg)
         except Exception as exc:  # noqa: BLE001 — le tour part quand même
             log("[%s] github identity not applied: %s" % (self.name, exc))
             return
@@ -20261,7 +20261,7 @@ def _attach_env(cfg: Config, name: str, owner: str, epoch: int,
     # #1645 : journal gh et identité GitHub du rôle, comme pour un tour
     from . import github_identity
     try:
-        github_identity.apply(env, name, cfg.config_dir, cfg.state_dir)
+        github_identity.apply(env, name, cfg.config_dir, cfg.state_dir, cfg=cfg)
     except Exception:  # noqa: BLE001 — la session part avec l'identité héritée
         pass
     return env

@@ -1,0 +1,298 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""#10262 — refus en dur d'un `gh pr merge` release/* → production.
+
+Le canon §2 (#10228) fait de `scripts/release-pr-proof.mjs merge --apply` ou
+de `ameesh work merge-pr` le seul geste de fusion d'une PR `release/*` vers
+`main` (Nexlink). La protection de branche GitHub exige un plan payant (403) :
+le `gh` généré refuse donc lui-même la fusion, avec les branches de production
+compilées depuis `projects.<p>.production.branch`.
+
+Le faux `gh` journalise les appels et ne rend la main (code 3) que lorsque la
+garde a laissé passer la commande. Le marqueur d'appel est le processus
+appelant : un argument ajouté à `gh pr merge` ne suffit pas.
+"""
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
+
+from ameesh import github_identity as gi  # noqa: E402
+from ameesh import mechanics  # noqa: E402
+from ameesh.modules.dev import plan_github  # noqa: E402
+
+#: faux `gh` : journalise, répond à `pr view`, et n'exécute la commande
+#: d'origine (code 3) que si les gardes l'ont laissée passer.
+FAUX_GH = """#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+log = os.environ.get("FAKE_LOG")
+if log:
+    with open(log, "a", encoding="utf-8") as fh:
+        fh.write(" ".join(args) + "\\n")
+if args[:2] == ["pr", "view"]:
+    sys.stdout.write(os.environ.get("FAKE_VIEW", "{}"))
+    sys.stderr.write(os.environ.get("FAKE_VIEW_ERR", ""))
+    sys.exit(int(os.environ.get("FAKE_VIEW_RC", "0")))
+print("REAL " + " ".join(args))
+sys.exit(3)
+"""
+
+RELEASE = json.dumps({"headRefName": "release/11do", "baseRefName": "main",
+                      "url": "https://github.com/manaty/nexlink/pull/5059",
+                      "number": 5059})
+LOT = json.dumps({"headRefName": "lot/10262-refus", "baseRefName": "main",
+                  "url": "https://github.com/manaty/ameesh/pull/7351",
+                  "number": 7351})
+RELEASE_DEV = json.dumps({"headRefName": "release/11do", "baseRefName": "develop",
+                          "url": "https://github.com/manaty/nexlink/pull/5059",
+                          "number": 5059})
+
+#: la table compilée telle que `compiled_production_branches` la rend pour le
+#: canon courant : seul Nexlink déclare une production ; `ameesh` est `none`.
+BRANCHES = {"nexlink": ["main", "nexlink"],
+            "manaty/nexlink": ["main", "nexlink"]}
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.racine = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.racine, True)
+        self.config = self.racine / "config"
+        self.state = self.racine / "state"
+        self.bin = self.racine / "bin"
+        for dossier in (self.config, self.state, self.bin):
+            dossier.mkdir()
+        gh = self.bin / "gh"
+        gh.write_text(FAUX_GH)
+        gh.chmod(0o755)
+        self.log = self.racine / "appels.log"
+        self.env = {"PATH": str(self.bin) + os.pathsep + "/usr/bin:/bin",
+                    "FAKE_LOG": str(self.log), "FAKE_VIEW": RELEASE,
+                    "AGENT_MAIL_NAME": "dev-x", "AMEESH_TURN_ID": "tour-1",
+                    "AMEESH_HOST": "hote"}
+        gi.apply(self.env, "dev-x", str(self.config), str(self.state), "10262")
+        # `apply` n'a pas de `cfg` ici : on repose la table compilée à la main.
+        self.shim = gi.write_shim(
+            os.path.join(str(self.state), "github", "bin"),
+            production_branches=BRANCHES)
+
+    def lancer(self, *args: str, **env: str) -> subprocess.CompletedProcess:
+        tour = dict(self.env)
+        tour.update(env)
+        return subprocess.run([self.shim, *args], env=tour, capture_output=True,
+                              text=True, timeout=60)
+
+    def appels(self) -> list[str]:
+        if not self.log.exists():
+            return []
+        return self.log.read_text(encoding="utf-8").splitlines()
+
+    def parent(self, script: pathlib.Path, argv0: str, *args: str,
+               **env: str) -> subprocess.CompletedProcess:
+        """Lance ``script`` avec une ligne de commande d'apparence ``argv0``."""
+        tour = dict(self.env)
+        tour.update(env)
+        tour["SHIM"] = self.shim
+        code = ("import os, sys\n"
+                "os.execv(sys.executable, [%r, sys.argv[1]] + sys.argv[2:])\n"
+                % argv0)
+        return subprocess.run([sys.executable, "-c", code, str(script), *args],
+                              env=tour, capture_output=True, text=True,
+                              timeout=60)
+
+
+class RefusTest(Base):
+    def test_release_vers_production_refusee(self):
+        sortie = self.lancer("pr", "merge", "5059", "--repo", "manaty/nexlink",
+                             "--merge")
+        self.assertEqual(sortie.returncode, 1, sortie.stderr)
+        self.assertIn("refus de `gh pr merge`", sortie.stderr)
+        self.assertIn("release/11do", sortie.stderr)
+        self.assertIn("branche de production main", sortie.stderr)
+        self.assertIn("release-pr-proof.mjs merge --pr 5059 --repo "
+                      "manaty/nexlink --apply", sortie.stderr)
+        self.assertIn("ameesh work merge-pr", sortie.stderr)
+        self.assertIn("canon §2, #10228", sortie.stderr)
+        self.assertIn("Rien n'a été fusionné", sortie.stderr)
+        # seule la lecture de la PR est partie ; jamais la fusion
+        self.assertEqual(self.appels(), [
+            "pr view 5059 --repo manaty/nexlink --json "
+            "headRefName,baseRefName,url,number"])
+
+    def test_un_argument_ne_suffit_pas(self):
+        sortie = self.lancer("pr", "merge", "5059", "--repo", "manaty/nexlink",
+                             "--merge", "--allow-release-merge", "--force")
+        self.assertEqual(sortie.returncode, 1, sortie.stderr)
+        self.assertNotIn("REAL", self.appels()[-1])
+
+    def test_pr_illisible_sur_depot_de_production_refuse(self):
+        sortie = self.lancer("pr", "merge", "5059", "--repo", "manaty/nexlink",
+                             "--merge", FAKE_VIEW_RC="1",
+                             FAKE_VIEW_ERR="HTTP 500")
+        self.assertEqual(sortie.returncode, 1, sortie.stderr)
+        self.assertIn("PR illisible", sortie.stderr)
+        self.assertIn("production main", sortie.stderr)
+
+    def test_disable_auto_n_est_pas_une_fusion(self):
+        sortie = self.lancer("pr", "merge", "5059", "--repo", "manaty/nexlink",
+                             "--disable-auto")
+        self.assertEqual(sortie.returncode, 3, sortie.stderr)
+        self.assertEqual(self.appels(),
+                         ["pr merge 5059 --repo manaty/nexlink --disable-auto"])
+        # aucune lecture de la PR : le geste ne fusionne rien
+        self.assertNotIn("pr view", self.appels()[0])
+
+
+class AutorisationTest(Base):
+    def test_lot_vers_main_autorise(self):
+        sortie = self.lancer("pr", "merge", "7351", "--repo", "manaty/ameesh",
+                             "--merge", FAKE_VIEW=LOT)
+        self.assertEqual(sortie.returncode, 3, sortie.stderr)
+        self.assertEqual(self.appels()[-1],
+                         "pr merge 7351 --repo manaty/ameesh --merge")
+
+    def test_release_vers_develop_autorisee(self):
+        sortie = self.lancer("pr", "merge", "5059", "--repo", "manaty/nexlink",
+                             "--merge", FAKE_VIEW=RELEASE_DEV)
+        self.assertEqual(sortie.returncode, 3, sortie.stderr)
+        self.assertEqual(self.appels()[-1],
+                         "pr merge 5059 --repo manaty/nexlink --merge")
+
+    def test_projet_sans_production_autorise(self):
+        # ameesh est `production: none` (canon §14) : sa release/* → main
+        # n'est pas la production Nexlink et reste un geste de release normal.
+        sortie = self.lancer("pr", "merge", "7351", "--repo", "manaty/ameesh",
+                             "--merge", FAKE_VIEW=json.dumps(
+                                 {"headRefName": "release/2.15.0",
+                                  "baseRefName": "main",
+                                  "url": "https://github.com/manaty/ameesh/pull/7351",
+                                  "number": 7351}))
+        self.assertEqual(sortie.returncode, 3, sortie.stderr)
+        self.assertEqual(self.appels()[-1],
+                         "pr merge 7351 --repo manaty/ameesh --merge")
+
+    def test_pr_illisible_sur_depot_sans_production_laisse_gh(self):
+        # sans table de production pour ce dépôt, la lecture ratée ne prouve
+        # rien : `gh` décide (la fusion échouera d'elle-même si besoin).
+        sortie = self.lancer("pr", "merge", "7351", "--repo", "manaty/ameesh",
+                             "--merge", FAKE_VIEW_RC="1")
+        self.assertEqual(sortie.returncode, 3, sortie.stderr)
+
+
+class MarqueurTest(Base):
+    def test_release_pr_proof_merge_autorise(self):
+        scripts = self.racine / "scripts"
+        scripts.mkdir()
+        script = scripts / "release-pr-proof.mjs"
+        script.write_text(
+            "import os, subprocess, sys\n"
+            "sys.exit(subprocess.run([os.environ['SHIM'], 'pr', 'merge', "
+            "'5059', '--repo', 'manaty/nexlink', '--merge']).returncode)\n",
+            encoding="utf-8")
+        sortie = self.parent(script, "node", "merge", "--pr", "5059",
+                             "--repo", "manaty/nexlink", "--apply")
+        self.assertEqual(sortie.returncode, 3, sortie.stderr)
+        self.assertEqual(self.appels(), [
+            "pr merge 5059 --repo manaty/nexlink --merge"])
+
+    def test_ameesh_work_merge_pr_autorise(self):
+        script = self.racine / "ameesh"
+        script.write_text(
+            "import os, subprocess, sys\n"
+            "sys.exit(subprocess.run([os.environ['SHIM'], 'pr', 'merge', "
+            "'5059', '--repo', 'manaty/nexlink', '--merge']).returncode)\n",
+            encoding="utf-8")
+        sortie = self.parent(script, "python", "work", "merge-pr",
+                             "--lot", "10262")
+        self.assertEqual(sortie.returncode, 3, sortie.stderr)
+        self.assertEqual(self.appels(), [
+            "pr merge 5059 --repo manaty/nexlink --merge"])
+
+    def test_script_hors_nom_ne_suffit_pas(self):
+        script = self.racine / "autre.mjs"
+        script.write_text(
+            "import os, subprocess, sys\n"
+            "sys.exit(subprocess.run([os.environ['SHIM'], 'pr', 'merge', "
+            "'5059', '--repo', 'manaty/nexlink', '--merge']).returncode)\n",
+            encoding="utf-8")
+        sortie = self.parent(script, "node", "merge")
+        self.assertEqual(sortie.returncode, 1, sortie.stderr)
+
+
+class CompilationTest(unittest.TestCase):
+    def _cfg(self, overrides, repos):
+        doc = SimpleNamespace(overrides=[
+            SimpleNamespace(name=name, production_branch=branch)
+            for name, branch in overrides])
+        settings = SimpleNamespace(repo_for=lambda project: repos.get(project))
+        return doc, settings
+
+    def test_table_par_projet_et_depot_et_production_none_absente(self):
+        doc, settings = self._cfg(
+            [("nexlink", "main"), ("ameesh", ""), ("autre", None)],
+            {"nexlink": "manaty/nexlink", "ameesh": "manaty/ameesh"})
+        with mock.patch.object(mechanics, "configured", return_value=doc), \
+                mock.patch.object(plan_github, "settings_of", return_value=settings):
+            table = gi.compiled_production_branches(object())
+        self.assertEqual(table, {"nexlink": ["main", "nexlink"],
+                                 "manaty/nexlink": ["main", "nexlink"]})
+
+    def test_table_sans_depot_garde_le_nom_du_projet(self):
+        doc, settings = self._cfg([("nexlink", "main")], {})
+        with mock.patch.object(mechanics, "configured", return_value=doc), \
+                mock.patch.object(plan_github, "settings_of", return_value=settings):
+            table = gi.compiled_production_branches(object())
+        self.assertEqual(table, {"nexlink": ["main", "nexlink"]})
+
+    def test_apply_compile_la_table_dans_le_shim(self):
+        doc, settings = self._cfg([("nexlink", "main")],
+                                  {"nexlink": "manaty/nexlink"})
+        racine = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, racine, True)
+        config, state, bin_dir = racine / "config", racine / "state", racine / "bin"
+        for dossier in (config, state, bin_dir):
+            dossier.mkdir()
+        gh = bin_dir / "gh"
+        gh.write_text(FAUX_GH)
+        gh.chmod(0o755)
+        env = {"PATH": str(bin_dir) + os.pathsep + "/usr/bin:/bin"}
+        with mock.patch.object(mechanics, "configured", return_value=doc), \
+                mock.patch.object(plan_github, "settings_of", return_value=settings):
+            info = gi.apply(env, "dev-x", str(config), str(state), "10262",
+                            cfg=object())
+        self.assertNotIn("production", info.get("problem", ""))
+        shim = (state / "github" / "bin" / "gh").read_text(encoding="utf-8")
+        self.assertIn('"manaty/nexlink": ["main", "nexlink"]', shim)
+        self.assertIn('"nexlink": ["main", "nexlink"]', shim)
+
+    def test_canon_illisible_laisse_le_shim_sans_table_et_le_dit(self):
+        racine = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, racine, True)
+        config, state, bin_dir = racine / "config", racine / "state", racine / "bin"
+        for dossier in (config, state, bin_dir):
+            dossier.mkdir()
+        gh = bin_dir / "gh"
+        gh.write_text(FAUX_GH)
+        gh.chmod(0o755)
+        env = {"PATH": str(bin_dir) + os.pathsep + "/usr/bin:/bin"}
+        with mock.patch.object(mechanics, "configured",
+                               side_effect=mechanics.MechanicsError("canon absent")):
+            info = gi.apply(env, "dev-x", str(config), str(state), "10262",
+                            cfg=object())
+        self.assertIn("branches de production non compilées", info["problem"])
+        shim = (state / "github" / "bin" / "gh").read_text(encoding="utf-8")
+        self.assertIn("_PRODUCTION = {}", shim)
+
+
+if __name__ == "__main__":
+    unittest.main()
