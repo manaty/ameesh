@@ -86,7 +86,7 @@ CREATE TRIGGER roadmap_portfolio_delegated_change BEFORE INSERT ON roadmap_portf
 -- search_path: a service provisioned before 0658 has no grant on the change
 -- journal, and its moves must keep working; the function returns nothing but
 -- a refusal, and reads only the existence of (name, decision_id).
-CREATE OR REPLACE FUNCTION ameesh_roadmap_portfolio_decision_unique() RETURNS trigger
+CREATE FUNCTION ameesh_roadmap_portfolio_decision_unique() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     other regclass := CASE WHEN tg_table_name = 'roadmap_portfolio_moves'
@@ -103,6 +103,9 @@ BEGIN
     RETURN NEW;
 END
 $$;
+-- Trigger firing needs no caller EXECUTE: closed to every role, as the role
+-- contracts require of an executable SECURITY DEFINER function (dev5).
+REVOKE ALL ON FUNCTION ameesh_roadmap_portfolio_decision_unique() FROM PUBLIC;
 -- ameesh: trigger compatible with previous code — an N-1 move with a fresh
 -- decision ID passes unchanged; only reusing a change's key is refused.
 CREATE TRIGGER roadmap_portfolio_move_decision_unique BEFORE INSERT ON roadmap_portfolio_moves

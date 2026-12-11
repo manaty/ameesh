@@ -579,6 +579,37 @@ class ChangeTest(_DelegateFixture):
                            (EDITOR, [B]))
         self.assertEqual(order.get(self.db, "Web", EDITOR)["history"], [change, moved])
 
+    def test_previous_service_without_the_change_journal_hits_the_guard(self):
+        # dev5 : a service provisioned before 0658 (no grant on the change
+        # journal) still moves with a fresh key, and is refused a change's key.
+        self.change(0, "shared", actor=EDITOR, approval=None, binding=False, projects=[D])
+        role = self.schema + "_portfolio_n1"
+        move = ("INSERT INTO roadmap_portfolio_moves AS m (name, version, decision_id, actor,"
+                " project, before_project) VALUES ('Web', %s, %s, %s, %s, %s)")
+        class RollbackFixture(Exception):
+            pass
+        with self.assertRaises(RollbackFixture), self.db.transaction() as tx:
+            tx.execute("SELECT pg_advisory_xact_lock(hashtext('ameesh-test-portfolio-service-role'))")
+            if not tx.query("SELECT oid FROM pg_roles WHERE rolname='ameesh_roadmap_portfolio'"):
+                tx.execute("CREATE ROLE ameesh_roadmap_portfolio NOLOGIN")
+            tx.execute(f'CREATE ROLE "{role}" IN ROLE ameesh_roadmap_portfolio')
+            tx.execute(f'GRANT USAGE ON SCHEMA "{self.schema}" TO "{role}"')
+            tx.execute(f'GRANT SELECT, INSERT ON roadmap_portfolios, roadmap_portfolio_moves TO "{role}"')
+            tx.execute(f'GRANT UPDATE (project_ids, version) ON roadmap_portfolios TO "{role}"')
+            tx.execute(f'SET LOCAL ROLE "{role}"')
+            self.assertFalse(tx.query("SELECT has_table_privilege('roadmap_portfolio_changes',"
+                                      " 'SELECT') AS ok")[0]["ok"])
+            # Role contracts refuse an executable SECURITY DEFINER function.
+            self.assertFalse(tx.query("SELECT has_function_privilege("
+                                      "'ameesh_roadmap_portfolio_decision_unique()', 'EXECUTE')"
+                                      " AS ok")[0]["ok"])
+            tx.execute("UPDATE roadmap_portfolios SET version = 2 WHERE name = 'Web'")
+            tx.execute(move, (2, "fresh", EDITOR, C, A))
+            tx.execute("UPDATE roadmap_portfolios SET version = 3 WHERE name = 'Web'")
+            with self.assertRaisesRegex(database.DbError, "already used"):
+                tx.execute(move, (3, "shared", EDITOR, A, C))
+            raise RollbackFixture()
+
     def test_first_change_requires_the_policy_even_as_owner(self):
         with self.assertRaisesRegex(database.DbError, "role-roadmap-portfolio.sql"):
             with self.db.transaction() as tx:
