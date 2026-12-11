@@ -25,7 +25,8 @@ stable wrong mode still refuse. The green receipt keeps its schema.
 #10258 B1: the published pids are the runners proven after the probe;
 readiness is read on that same set, then their identity is re-probed. A
 runner that came back without a lease, or a process replaced during the
-probe, is never covered by the earlier snapshot.
+probe, is never covered by the earlier snapshot; one that finishes its
+transition in a bad mode during the last read still refuses.
 """
 import importlib.util
 import json
@@ -472,12 +473,16 @@ def produce(*, card=CARD, boot=BOOT, reader=document):
                 # identity invalidates version_mode too, not only doctor. A
                 # runner that was still transitioning is not published and
                 # may finish its restart during this read without breaking
-                # the proof for the published ones.
+                # the proof for the published ones; if it comes back in a bad
+                # mode, the receipt is red like any stable bad mode.
                 stage = 'runners-after'
                 stable = [runner_state(unit, venv, verifier, end) for unit in units]
-                if any(was is not None and now_state != was
-                       for was, now_state in zip(after, stable)):
-                    raise ValueError('runner changed during health probe')
+                for was, now_state in zip(after, stable):
+                    if was is None:
+                        if now_state is not None and now_state[1] != 'execute':
+                            raise ValueError('runner mode is not execute')
+                    elif now_state != was:
+                        raise ValueError('runner changed during health probe')
         if verifier.venv_installe(venv) != live:
             raise ValueError('runner changed during health probe')
         result.update(version_mode=True, doctor=healthy, mode='execute',

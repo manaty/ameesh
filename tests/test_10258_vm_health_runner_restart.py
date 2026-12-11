@@ -271,6 +271,21 @@ class ProducerRestartTest(unittest.TestCase):
         self.assertTrue(receipt['version_mode'] and receipt['doctor'])
         self.assertEqual(receipt['pids'], [PID_PROBE])
 
+    def test_a_transition_finishing_during_readiness_in_dry_run_is_red(self):
+        # OTHER is still transitioning after the probe, then comes back in
+        # dry-run while readiness is read. It is not published, but a live
+        # runner in a bad mode must invalidate version_mode and doctor too.
+        def states(unit, call):
+            if unit == PROBE:
+                return PID_PROBE, 'execute', RUNNER[PROBE]
+            return None if call <= 2 else (PID_NEW, 'dry-run', RUNNER[OTHER])
+
+        code, receipt, output = self.run_producer(states)
+        self.assertEqual((code, receipt['reason']), (1, 'runners-after:ValueError'))
+        self.assertFalse(receipt['version_mode'])
+        self.assertFalse(receipt['doctor'])
+        self.assertEqual(output, 'vm-health runners-after:ValueError\n')
+
     def test_a_process_replaced_after_readiness_is_red(self):
         # #10258 B1: readiness is read for PID_NEW, then the process is
         # replaced again before publication. The published identity is not

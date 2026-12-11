@@ -76,7 +76,9 @@ après la sonde, jamais sur l’instantané d’avant : un exécuteur revenu san
 bail, ou un processus remplacé pendant la sonde, n’est pas couvert par une
 preuve antérieure. L’identité des processus publiés est revérifiée après
 cette lecture ; s’ils changent encore, le reçu est rouge (`version_mode` et
-`doctor`).
+`doctor`). Un exécuteur encore transitoire qui revient en mode `dry-run`
+pendant cette lecture rend aussi le reçu rouge, même s’il n’est pas publié :
+un mode faux actif n’est jamais couvert par la preuve des autres.
 
 Le lecteur SSH garde ses sorties supprimées. `version-mode` accepte un reçu
 dont seul `doctor` est rouge (raison bornée présente) ; `doctor` refuse tout
