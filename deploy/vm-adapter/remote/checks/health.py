@@ -14,6 +14,13 @@ version_mode and doctor are proven separately: version_mode needs the same
 live execute runners and venv before and after the probe; doctor also needs
 `ameesh doctor` and each runner's readiness, read from the lease its own
 launched process (with its drop-ins) holds, never from a re-created context.
+
+#10258: a runner restart drains the process (KillMode=mixed, up to the unit's
+TimeoutStopSec) and systemd shows a controlled `deactivating`, `inactive` or
+`activating` transition, not a bad mode. Those bounded transitions are left
+out of the proven runner set instead of turning the whole receipt red at
+every restart wave; a stable inactive/failed unit, a crash loop and any
+stable wrong mode still refuse. The green receipt keeps its schema.
 """
 import importlib.util
 import json
@@ -36,6 +43,11 @@ SCHEMA = 'ameesh-vm-health/1'
 HOST_BLOCKS = frozenset({'hôte non prêt', 'base injoignable', 'dossier absent'})
 RUNNER_UNIT = r'ameesh-runner-agent@[A-Za-z0-9_.-]+\.service'
 RUNNER_ID = r'runner-([A-Za-z0-9_.-]+)@([A-Za-z0-9][A-Za-z0-9._-]{0,63})'
+# #10258: restart transitions are bounded by systemd (`Result=success` plus
+# its start/stop timeout, which becomes `failed` when exceeded). Only the
+# short `inactive` gap between a clean stop and the queued start needs its
+# own margin; a stable stopped unit is refused after it.
+RESTART_GAP_S = 30
 
 
 def document(path, uid, mode):
@@ -107,14 +119,49 @@ def command(argv, end, *, capture=True):
     return done.stdout.decode() if capture else ''
 
 
-def runner_state(unit, venv, verifier, end, *, proc=Path('/proc'), run=command):
+def restarting(values, now):
+    """#10258: a bounded controlled restart transition of an expected runner.
+
+    A `systemctl restart` drains the runner (KillMode=mixed): systemd shows
+    `deactivating` for as long as the turn drains, then `inactive` before the
+    queued start, then `activating` while the launcher comes up. Those are
+    transient states of an expected unit, not a bad mode. `Result=success`
+    excludes a crash loop (`activating/auto-restart` after exit-code/signal);
+    systemd itself turns a transition past its start/stop timeout into
+    `failed`; and `inactive` is only a gap for RESTART_GAP_S. The caller
+    still refuses a pending daemon reload.
+    """
+    if values.get('Result') != 'success':
+        return False
+    state = values.get('ActiveState')
+    if state in ('activating', 'deactivating'):
+        return True
+    # Older systemd keeps ActiveState=active with a `stop-*` SubState.
+    if state == 'active' and str(values.get('SubState', '')).startswith('stop'):
+        return True
+    if state != 'inactive':
+        return False
+    stamp = values.get('InactiveEnterTimestampMonotonic', '')
+    if not isinstance(stamp, str) or not stamp.isdigit():
+        return False
+    return 0 <= now() * 1_000_000 - int(stamp) <= RESTART_GAP_S * 1_000_000
+
+
+def runner_state(unit, venv, verifier, end, *, proc=Path('/proc'), run=command,
+                 now=time.monotonic):
+    """The proven (pid, mode, id) of a permanent runner, or None during a
+    bounded controlled restart transition (#10258)."""
     if not re.fullmatch(RUNNER_UNIT, unit):
         raise ValueError('invalid runner unit')
     props = run(['/usr/bin/systemctl', '--user', 'show', unit,
-                 '--property=MainPID,ActiveState,SubState,NeedDaemonReload'], end)
+                 '--property=MainPID,ActiveState,SubState,NeedDaemonReload,'
+                 'Result,InactiveEnterTimestampMonotonic'], end)
     values = dict(line.split('=', 1) for line in props.splitlines() if '=' in line)
-    if any(values.get(key) != val for key, val in (
-            ('ActiveState', 'active'), ('SubState', 'running'), ('NeedDaemonReload', 'no'))):
+    if values.get('NeedDaemonReload') != 'no':
+        raise ValueError('runner inactive or configuration stale')
+    if values.get('ActiveState') != 'active' or values.get('SubState') != 'running':
+        if restarting(values, now):
+            return None
         raise ValueError('runner inactive or configuration stale')
     pid = values['MainPID']
     verifier.verifier(pid, venv)
@@ -140,7 +187,8 @@ def runner_units(end):
     instance enabled or not `inactive` (failed, activating, active). A
     disabled and stopped unit (agent retired, trial over) is not expected; an
     expected one that is stopped, crashed or not loaded is refused by
-    runner_state."""
+    runner_state, except during a bounded controlled restart transition
+    (#10258)."""
     rows = json.loads(command([
         '/usr/bin/systemctl', '--user', 'list-units', '--all', '--type=service',
         '--output=json', '--no-pager', 'ameesh-runner-agent@*.service'], end))
@@ -339,8 +387,11 @@ def produce(*, card=CARD, boot=BOOT, reader=document):
         stage = 'inventory'
         units = runner_units(end)
         stage = 'runners-before'
+        # #10258: a runner in a bounded controlled restart (drain, gap, start)
+        # is not a bad mode; it is left out of the proven set below.
         before = [runner_state(unit, venv, verifier, end) for unit in units]
-        if {state[1] for state in before} != {'execute'}:
+        proven = [state for state in before if state is not None]
+        if not proven or {state[1] for state in proven} != {'execute'}:
             raise ValueError('runner mode is not execute')
         stage = 'venv'
         live = verifier.venv_installe(venv)
@@ -358,8 +409,8 @@ def produce(*, card=CARD, boot=BOOT, reader=document):
             sha = source.get('url', '').rsplit('/src-', 1)[-1]
         if not re.fullmatch('[0-9a-f]{7,40}', sha):
             raise ValueError('unproven source SHA')
-        result.update(version=metadata['version'], sha=sha, mode=before[0][1], venv=str(live),
-                      pids=[state[0] for state in before])
+        result.update(version=metadata['version'], sha=sha, mode='execute', venv=str(live),
+                      pids=[state[0] for state in proven])
 
         def transient(seconds, *verb):
             return ['/usr/bin/systemd-run', '--user', '--pipe', '--wait', '--quiet',
@@ -375,7 +426,7 @@ def produce(*, card=CARD, boot=BOOT, reader=document):
             # and is not excused (#9577); a closed return names its probe, a
             # closed drain excuses every runner (#9638).
             rows = json.loads(command(transient(8, 'list', '--json'), end))
-            ids = [state[2] for state in before]
+            ids = [state[2] for state in proven]
             probe, drained = None, False
             if isinstance(rows, list) and lacking(rows, ids, time.time()):
                 host = runner_host(rows, ids)
@@ -390,9 +441,19 @@ def produce(*, card=CARD, boot=BOOT, reader=document):
             reason, healthy = failure(stage, error), False
         stage = 'runners-after'
         after = [runner_state(unit, venv, verifier, end) for unit in units]
-        if before != after or verifier.venv_installe(venv) != live:
+        proven_after = [state for state in after if state is not None]
+        if not proven_after or {state[1] for state in proven_after} != {'execute'}:
+            raise ValueError('runner mode is not execute')
+        # #10258: a controlled restart may start or finish inside the probe;
+        # that move is not a version change. A runner proven on both sides
+        # must keep its id and mode; only its pid may change as it restarts.
+        for was, now_state in zip(before, after):
+            if was is not None and now_state is not None and was[1:] != now_state[1:]:
+                raise ValueError('runner changed during health probe')
+        if verifier.venv_installe(venv) != live:
             raise ValueError('runner changed during health probe')
-        result.update(version_mode=True, doctor=healthy)
+        result.update(version_mode=True, doctor=healthy, mode='execute',
+                      pids=[state[0] for state in proven_after])
         if not healthy:
             result['reason'] = reason
     except Exception as error:

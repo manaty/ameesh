@@ -59,6 +59,20 @@ tourner ; une unité désactivée et arrêtée
 ne demande plus de pose root. Un exécuteur activé mais arrêté ou en échec
 rend le reçu rouge (`runners-before:ValueError`).
 
+Redémarrage (#10258) : un `systemctl restart` draine l’exécuteur
+(`KillMode=mixed`, jusqu’à son `TimeoutStopSec`, 35 min sur les VM d’agents) ;
+systemd montre alors `deactivating` (`stop-sigterm`), un court `inactive`,
+puis `activating` avant que le lanceur ne soit vivant. Ces états transitoires
+d’une unité attendue ne rendent plus le reçu rouge : l’exécuteur est écarté
+de l’ensemble prouvé de cette lecture, les autres prouvent la version et le
+mode. La tolérance est bornée : seul un `Result=success` est transitoire (un
+bouclage de plantage montre `activating/auto-restart` avec `exit-code` ou
+`signal`), systemd transforme un dépassement en `failed`, un `inactive` n’est
+toléré que `RESTART_GAP_S` (30 s) après l’arrêt, et un rechargement systemd
+en attente (`NeedDaemonReload`) refuse toujours. Une unité arrêtée ou en
+échec stable, un bouclage de plantage et un mode `dry-run` stable rendent
+toujours le reçu rouge.
+
 Le lecteur SSH garde ses sorties supprimées. `version-mode` accepte un reçu
 dont seul `doctor` est rouge (raison bornée présente) ; `doctor` refuse tout
 reçu rouge.
