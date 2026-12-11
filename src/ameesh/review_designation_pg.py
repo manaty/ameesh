@@ -285,13 +285,21 @@ def _mark_note(lot: int, freeze_id: int, *, state: str, required: int, reviewers
                missing: int, why: str, authors, policy_ref: str, sha: str,
                sent=(), unknown=(), base: str = "", continued=(),
                previous_freeze: Optional[Mapping] = None,
-               risk_trace: Optional[Mapping] = None) -> str:
+               risk_trace: Optional[Mapping] = None,
+               manual=()) -> str:
     payload = {
         "state": state,
         "required": int(required),
         "reviewers": [{"name": str((r or {}).get("name") or ""),
                        "family": str((r or {}).get("family") or "")}
                       for r in reviewers or ()],
+        # #10283 : les sièges désignés à la main qui couvrent un avis de ce
+        # gel, gardés à part des sièges automatiques. Le regel suivant les
+        # reconduit (`_previous_designees`) et ne les retire jamais comme des
+        # noms automatiques.
+        "manual": [{"name": str((r or {}).get("name") or ""),
+                    "family": str((r or {}).get("family") or "")}
+                   for r in manual or ()],
         "missing": int(missing),
         "why": str(why or ""),
         "freeze": {"id": int(freeze_id), "sha": sha},
@@ -329,12 +337,14 @@ def _mark_note(lot: int, freeze_id: int, *, state: str, required: int, reviewers
 
 def _designation(lot: int, freeze_id: int, *, state: str, required: int, reviewers,
                  missing: int, why: str, authors, policy_ref: str, sha: str,
-                 unknown_authors=()) -> dict:
+                 unknown_authors=(), manual=()) -> dict:
     """The shape returned by `commit`, the one `apply` passes to its caller."""
     return {
         "state": state,
         "required": int(required),
         "reviewers": [dict(r) for r in reviewers or ()],
+        # #10283 : les sièges manuels du gel, distincts des automatiques.
+        "manual": [dict(r) for r in manual or ()],
         "missing": int(missing),
         "why": str(why or ""),
         "freeze": {"id": int(freeze_id), "sha": sha},
@@ -654,8 +664,13 @@ class PgPort:
                authors: Sequence[Mapping] = (), policy_ref: str = "",
                notify: str = "", messages: Sequence[Mapping] = (),
                unknown_authors: Sequence[str] = (), force: bool = False,
-               risk_trace: Optional[Mapping] = None) -> dict:
+               risk_trace: Optional[Mapping] = None,
+               manual: Sequence[Mapping] = ()) -> dict:
         """Writes the freeze's designation in one transaction and returns its shape.
+
+        `manual` (#10283) are the manual seats that cover a required opinion on
+        this freeze; the mark keeps them apart from `reviewers`, so the next
+        freeze reconducts them without treating them as automatic seats.
 
         Under the lock of the lot row: rechecks that `freeze` is still the
         latest freeze (otherwise `StaleFreeze`, **nothing** is written),
@@ -682,7 +697,7 @@ class PgPort:
                                notify=notify, messages=messages,
                                unknown_authors=unknown_authors,
                                hook=self.at_freeze, force=force,
-                               risk_trace=risk_trace)
+                               risk_trace=risk_trace, manual=manual)
         threads: list = []
         inner = PgPort(self.db, sender=self.sender, after_commit=threads,
                        retired=self.retired)
@@ -701,7 +716,8 @@ class PgPort:
                                reviewers=reviewers, missing=missing, why=why,
                                authors=authors, policy_ref=policy_ref, notify=notify,
                                messages=messages, unknown_authors=unknown_authors,
-                               hook=False, force=force, risk_trace=risk_trace)
+                               hook=False, force=force, risk_trace=risk_trace,
+                               manual=manual)
         # the external thread only after the commit: a cancelled send leaves nothing
         for record in threads:
             record(self.db.cfg, self.db)
@@ -711,7 +727,8 @@ class PgPort:
                reviewers: Sequence[Mapping], missing: int, why: str, authors,
                policy_ref: str, notify: str, messages, hook: bool,
                unknown_authors: Sequence[str] = (), force: bool = False,
-               risk_trace: Optional[Mapping] = None) -> dict:
+               risk_trace: Optional[Mapping] = None,
+               manual: Sequence[Mapping] = ()) -> dict:
         freeze = dict(freeze or {})
         sha = str(freeze.get("sha") or "").strip().lower()
         try:
@@ -733,6 +750,8 @@ class PgPort:
             raise DesignationError("a designation is %s or %s, not %r"
                                    % (DESIGNATED, WAITING, state))
         reviewers = [dict(r) for r in reviewers or ()]
+        manual = [dict(r) for r in manual or ()
+                  if str((r or {}).get("name") or "").strip()]
         # #4582 : une couverture entièrement manuelle n'a aucun relecteur
         # automatique à nommer ; ses demandes exactes (marquées `manual`)
         # restent la raison d'écrire la marque et sa liste `sent`.
@@ -911,7 +930,7 @@ class PgPort:
                           authors=authors, policy_ref=policy_ref, sha=sha,
                           sent=deposited, unknown=unknown_authors, base=base,
                           risk_trace=risk_trace, continued=continued,
-                          previous_freeze=context.get("freeze"))
+                          previous_freeze=context.get("freeze"), manual=manual)
         if base:
             # #6365 : la preuve passe par l'écrivain système, hors contrat L107.
             ops.record_designation_mark(lot, str(rows[0].get("state") or ""), text,
@@ -921,4 +940,4 @@ class PgPort:
         return _designation(lot, freeze_id, state=state, required=required,
                             reviewers=reviewers, missing=missing, why=why,
                             authors=authors, policy_ref=policy_ref, sha=sha,
-                            unknown_authors=unknown_authors)
+                            unknown_authors=unknown_authors, manual=manual)

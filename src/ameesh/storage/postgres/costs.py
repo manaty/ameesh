@@ -47,6 +47,29 @@ class TurnCosts(interface.TurnCosts):
             " order by recorded_at desc, id desc limit 1", tuple(params))
         return rows[0] if rows else None
 
+    def last_turns(self, agents) -> list[dict]:
+        """#10283 : dernier tour non écarté de chaque agent (lecture bornée).
+
+        L'ordre du grand livre (`recorded_at`, `id`) décide ; une ligne
+        `void_reason` non nulle est ignorée, comme pour `last_profile`. Les
+        compteurs sont rendus tels quels : l'appelant distingue un zéro
+        **lu** d'un compteur illisible, et n'exclut que le premier."""
+        names = sorted({str(value or "").strip() for value in agents or ()
+                        if str(value or "").strip()})
+        if not names:
+            return []
+        return self.db.query(
+            "SELECT DISTINCT ON (agent) agent, harness, session, turn_id,"
+            "       input_tokens, cached_input_tokens, output_tokens,"
+            "       extract(epoch from recorded_at)::float8 AS recorded_ts"
+            "  FROM turn_costs"
+            " WHERE agent = ANY(%s::text[]) AND void_reason IS NULL"
+            # Un appel fournisseur relayé (`provider-response`) n'est pas un
+            # tour : un exécuteur médié garde son issue (#10256), et la
+            # dernière ligne doit être celle du tour pour dire ce qu'il a lu.
+            "   AND coalesce(turn, '') <> 'provider-response'"
+            " ORDER BY agent, recorded_at DESC, id DESC", (names,))
+
     def last_before(self, agent, ts) -> dict | None:
         rows = self.db.query(
             "select harness, session, extract(epoch from recorded_at)::float8 as recorded_ts"

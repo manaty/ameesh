@@ -1038,6 +1038,22 @@ class TurnCosts(Domain):
         cum_output_tokens ; ou None. `agent=None` (L71) : tout agent."""
 
     @abc.abstractmethod
+    def last_turns(self, agents: Sequence[str]) -> list[dict]:
+        """#10283 : le dernier tour **non écarté** de chaque agent.
+
+        Une ligne par agent de `agents` qui a au moins un tour non écarté,
+        dans l'ordre des noms : `agent`, `harness`, `session`, `turn_id`,
+        `input_tokens`, `cached_input_tokens`, `output_tokens` et
+        `recorded_ts` (epoch). Lecture seule, bornée par la liste ; liste
+        vide sans agent. Les appels fournisseur relayés
+        (`turn = 'provider-response'`) ne sont pas des tours et sont ignorés :
+        un exécuteur médié garde son issue (#10256). Sert à la désignation :
+        un dernier tour dont les trois compteurs sont **lus** à zéro n'a rien
+        produit (crédit épuisé), un compteur illisible ou aucun tour ne prouve
+        rien et n'exclut personne."""
+        raise NotImplementedError
+
+    @abc.abstractmethod
     def last_before(self, agent: str, ts: float) -> dict | None:
         """#1777 : la dernière ligne écrite de `agent` à `ts` (epoch) ou avant :
         `harness`, `session`, `recorded_ts` (epoch) ; ou None. Lecture seule,

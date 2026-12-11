@@ -284,7 +284,8 @@ class _Port:
         return None
 
     def commit(self, lot, *, freeze, required, state, reviewers, missing, why,
-               authors, policy_ref="", notify="", messages=(), unknown_authors=()):
+               authors, policy_ref="", notify="", messages=(), unknown_authors=(),
+               manual=()):
         out = {"state": state, "required": required,
                "reviewers": [dict(r) for r in reviewers], "missing": missing,
                "why": why, "freeze": dict(freeze), "authors": [dict(a) for a in authors],
