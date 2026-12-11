@@ -295,29 +295,15 @@ class MarqueurTest(Base):
         self.assertEqual(self.appels(), [
             "pr merge 5059 --repo manaty/nexlink --merge"])
 
-    def test_module_ameesh_work_merge_pr_autorise(self):
+    def test_module_ameesh_refuse_sans_provenance(self):
+        # B de revue cx2 #53278 : `python -m ameesh` charge le paquet depuis
+        # le cwd ou PYTHONPATH ; un faux __main__ ne doit pas obtenir le
+        # marqueur. Ce chemin n'est pas exempté : le geste canon est le script
+        # d'entrée de l'installation.
         module = self.racine / "module" / "ameesh"
         module.mkdir(parents=True)
         (module / "__init__.py").write_text("", encoding="utf-8")
         (module / "__main__.py").write_text(SCRIPT, encoding="utf-8")
-        tour = dict(self.env)
-        tour.update({"PYTHONPATH": str(module.parent), "SHIM": self.shim})
-        sortie = subprocess.run(
-            [sys.executable, "-m", "ameesh", "work", "merge-pr",
-             "--lot", "10262"], env=tour, cwd=str(self.racine),
-            capture_output=True, text=True, timeout=60)
-        self.assertEqual(sortie.returncode, 3, sortie.stderr)
-        self.assertEqual(self.appels(), [
-            "pr merge 5059 --repo manaty/nexlink --merge"])
-
-    def test_module_non_dumpable_refuse(self):
-        # Sans binaire d'ancêtre lisible, `-m ameesh` n'est pas prouvable :
-        # le geste canon reste le script de l'installation.
-        module = self.racine / "module" / "ameesh"
-        module.mkdir(parents=True)
-        (module / "__init__.py").write_text("", encoding="utf-8")
-        (module / "__main__.py").write_text(SCRIPT_NONDUMPABLE,
-                                            encoding="utf-8")
         tour = dict(self.env)
         tour.update({"PYTHONPATH": str(module.parent), "SHIM": self.shim})
         sortie = subprocess.run(

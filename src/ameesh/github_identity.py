@@ -564,8 +564,8 @@ def refuse_auto(real, argv):
 #: (qui relit la preuve sur GitHub avec le code de `main`) ou `ameesh work
 #: merge-pr` ; le marqueur d'appel est le processus appelant, pas un argument
 #: de `gh pr merge` (un argument serait falsifiable par un simple ajout), et
-#: pour `ameesh` c'est le vrai point d'entrée de l'installation, pas un fichier
-#: qui porte son nom (B de revue auditeur #53266).
+#: pour `ameesh` c'est le vrai script d'entrée de l'installation, pas un fichier
+#: qui porte son nom ni `-m` (B de revue auditeur #53266, cx2 #53278).
 RELEASE_GUARD = r'''
 #: branches de production compilées : `{projet|dépôt: [branche, projet]}`.
 #: Vide : aucun projet ne déclare de production, ou canon illisible.
@@ -715,12 +715,12 @@ def _trusted_ameesh(cmd, pid):
     """Le `work merge-pr` vient-il du vrai point d'entrée d'ameesh ?
 
     Le nom ou un argument ne prouvent rien : `python3 x.py ameesh merge-pr`
-    obtenait le marqueur (B de revue auditeur #53266). On exige donc le binaire
-    réel de l'ancêtre (lien `exe` du système de processus), quand il est
-    lisible, parmi les interpréteurs de l'installation, puis soit le script de
-    l'installation (realpath compilé) avec `work merge-pr` en séquence juste
-    après, soit `-m ameesh work merge-pr` sous cet interpréteur prouvé. Un
-    faux script, même nommé `ameesh`, ou un argument ajouté, ne passe pas.
+    obtenait le marqueur (B de revue auditeur #53266). On exige donc le script
+    de l'installation (realpath compilé), exécuté par l'interpréteur de
+    l'installation quand son binaire est lisible, puis `work merge-pr` en
+    séquence juste après. `-m ameesh` n'est pas exempté : Python chargerait le
+    paquet depuis le cwd ou PYTHONPATH (B de revue cx2 #53278), donc le geste
+    canon est le script `ameesh` lui-même.
     """
     scripts = {os.path.realpath(p) for p in _AMEESH.get("scripts", []) if p}
     pythons = {os.path.realpath(p) for p in _AMEESH.get("pythons", []) if p}
@@ -729,11 +729,6 @@ def _trusted_ameesh(cmd, pid):
     exe = _proc_exe(pid)
     if exe and exe not in pythons:
         return False
-    if len(cmd) >= 5 and cmd[1:3] == ["-m", "ameesh"] \
-            and cmd[3:5] == ["work", "merge-pr"]:
-        # sans binaire d'ancêtre lisible, l'interpréteur n'est pas prouvable :
-        # le geste canon reste le script de l'installation, ci-dessous.
-        return bool(exe)
     if len(cmd) >= 4 and cmd[2:4] == ["work", "merge-pr"] \
             and os.path.realpath(cmd[1]) in scripts:
         return True
@@ -747,9 +742,9 @@ def _canonical_merge():
     par un simple argument) : c'est la ligne de commande du processus qui a
     lancé le `gh` généré. Pour le script de release, le nom ne suffit pas : on
     vérifie aussi que le fichier exécuté est le blob de `origin/<prod>` (B de
-    revue cx2). Pour `ameesh work merge-pr`, seul le vrai point d'entrée de
+    revue cx2). Pour `ameesh work merge-pr`, seul le vrai script d'entrée de
     l'installation, avec `work merge-pr` en séquence, obtient le marqueur (B
-    de revue auditeur).
+    de revue auditeur #53266 et cx2 #53278).
     """
     for pid, cmd in _ancestor_cmdlines():
         if not cmd:
