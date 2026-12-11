@@ -626,6 +626,14 @@ def _ancestor_cmdlines(limit=6):
     return out
 
 
+def _ancestor_cwd(pid):
+    """Le répertoire courant de l'ancêtre `pid`, ou "" si illisible."""
+    try:
+        return os.readlink(os.path.join(os.sep, "proc", "%d" % pid, "cwd"))
+    except OSError:
+        return ""
+
+
 def _git(args, cwd=None):
     """Sortie de git, ou "" (absence, timeout, code non nul)."""
     try:
@@ -665,6 +673,37 @@ def _node_options(pid):
         if entry.startswith(prefix):
             return entry[len(prefix):].decode("utf-8", "replace")
     return ""
+
+
+def _node_name(name):
+    """Un nom de binaire Node : node, nodejs, node22, node22.4…"""
+    name = str(name or "").casefold()
+    return name in ("node", "nodejs") or bool(
+        re.match(r"^node(?:js)?\d+(?:\.\d+)*$", name))
+
+
+def _trusted_node(pid):
+    """Vrai si l'ancêtre `pid` est le binaire `node` du PATH, pas un usurpateur.
+
+    `argv[0]` ne prouve rien : un exécutable arbitraire peut être lancé avec
+    `argv[0]=node` (B de revue cx2 #53309). On lit donc l'exécutable réel de
+    l'ancêtre (le lien `exe` du procfs) et son nom (`comm`), et on exige qu'il
+    soit exactement le `node` résolu dans le PATH. La garde suppose les outils
+    du PATH authentiques (comme `git` et `gh`) ; remplacer `node` dans le PATH
+    revient à remplacer l'outil, pas à falsifier le marqueur.
+    """
+    try:
+        dossier = os.path.join(os.sep, "proc", "%d" % pid)
+        exe = os.path.realpath(os.path.join(dossier, "exe"))
+        with open(os.path.join(dossier, "comm"), encoding="utf-8",
+                  errors="replace") as fh:
+            comm = fh.read().strip()
+    except OSError:
+        return False
+    if not _node_name(os.path.basename(exe)) or not _node_name(comm):
+        return False
+    found = shutil.which("node")
+    return bool(found) and os.path.realpath(found) == exe
 
 
 def _remote_slug(value):
@@ -742,12 +781,16 @@ def _canonical_merge():
     Le marqueur n'est pas un argument de `gh pr merge` (il serait falsifiable
     par un simple argument) : c'est la ligne de commande du processus qui a
     lancé le `gh` généré. Pour le script de release, le nom ne suffit pas : on
-    vérifie aussi que le fichier exécuté est le blob de `origin/<prod>` et que
-    tout `scripts/` est l'arbre de production (B de revue cx2 et auditeur),
-    sans `NODE_OPTIONS` qui préchargerait du code avant le script. `ameesh
-    work merge-pr` n'est pas exempté : il fusionne par `gh api`/git, jamais par
-    `gh pr merge`, et une exemption par son nom serait falsifiable par le
-    paquet `ameesh` chargé (PYTHONPATH, B de revue cx2 #53278 et #251784).
+    vérifie aussi que l'ancêtre est le vrai binaire `node` du PATH (pas un
+    exécutable lancé avec `argv[0]=node`, B de revue cx2 #53309), que le
+    fichier exécuté est le blob de `origin/<prod>` et que tout `scripts/` est
+    l'arbre de production (B de revue cx2 et auditeur), sans `NODE_OPTIONS`
+    qui préchargerait du code avant le script. Un chemin relatif se résout
+    contre le cwd de l'ancêtre node, pas contre celui du shim (N de revue
+    auditeur #53266). `ameesh work merge-pr` n'est pas exempté : il fusionne
+    par `gh api`/git, jamais par `gh pr merge`, et une exemption par son nom
+    serait falsifiable par le paquet `ameesh` chargé (PYTHONPATH, B de revue
+    cx2 #53278 et #251784).
     """
     for pid, cmd in _ancestor_cmdlines():
         if not cmd:
@@ -755,7 +798,11 @@ def _canonical_merge():
         base = os.path.basename(cmd[0]).casefold()
         if base.startswith(("sh", "bash", "dash", "zsh", "ksh", "fish")):
             continue
-        if not base.startswith("node") or len(cmd) < 2:
+        if not _node_name(base) or len(cmd) < 2:
+            continue
+        # `argv[0]` se falsifie : il faut l'exécutable réel (B de revue cx2
+        # #53309) ; l'environnement illisible ne prouve rien.
+        if not _trusted_node(pid):
             continue
         # `NODE_OPTIONS=--require/--import` exécute du code avant le script :
         # la ligne de commande resterait celle du script authentique (B de
@@ -776,6 +823,11 @@ def _canonical_merge():
         if script != "release-pr-proof.mjs" \
                 and not script.endswith("/release-pr-proof.mjs"):
             continue
+        if not os.path.isabs(script):
+            cwd = _ancestor_cwd(pid)
+            if not cwd:
+                continue
+            script = os.path.join(cwd, script)
         if any(a == "merge" for a in cmd[2:]) \
                 and _proof_script_trusted(script):
             return True
@@ -879,7 +931,7 @@ SHIM = r'''#!{python}
 # #6649 : réserve de quota des sondages ; #9865 : aucun contenu d'un dépôt
 # privé dans un ticket public.
 # Fichier généré par l'exécuteur, ne pas éditer ; il est réécrit à chaque tour.
-import json, os, re, sys, time
+import json, os, re, shutil, sys, time
 {sanitize}
 {marker}
 {guard}

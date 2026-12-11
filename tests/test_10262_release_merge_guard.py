@@ -63,6 +63,18 @@ SCRIPT = ("import os, subprocess, sys\n"
           "sys.exit(subprocess.run([os.environ['SHIM'], 'pr', 'merge', '5059', "
           "'--repo', 'manaty/nexlink', '--merge']).returncode)\n")
 
+#: le même geste, en JavaScript : le script est réellement exécuté par node
+#: (la provenance du binaire est vérifiée, #53309).
+SCRIPT_JS = (
+    "import {execFileSync} from 'node:child_process';\n"
+    "try {\n"
+    "  execFileSync(process.env.SHIM,\n"
+    "    ['pr', 'merge', '5059', '--repo', 'manaty/nexlink', '--merge'],\n"
+    "    {stdio: 'inherit'});\n"
+    "} catch (e) {\n"
+    "  process.exit(typeof e.status === 'number' ? e.status : 1);\n"
+    "}\n")
+
 #: la table compilée telle que `compiled_production_branches` la rend pour le
 #: canon courant : seul Nexlink déclare une production ; `ameesh` est `none`.
 BRANCHES = {"nexlink": ["main", "nexlink"],
@@ -82,7 +94,13 @@ class Base(unittest.TestCase):
         gh.write_text(FAUX_GH)
         gh.chmod(0o755)
         self.log = self.racine / "appels.log"
-        self.env = {"PATH": str(self.bin) + os.pathsep + "/usr/bin:/bin",
+        # le PATH du tour porte le node réel : `_trusted_node` compare
+        # l'ancêtre au `node` du PATH (#53309).
+        node = shutil.which("node")
+        chemin = str(self.bin)
+        if node:
+            chemin += os.pathsep + os.path.dirname(node)
+        self.env = {"PATH": chemin + os.pathsep + "/usr/bin:/bin",
                     "FAKE_LOG": str(self.log), "FAKE_VIEW": RELEASE,
                     "AGENT_MAIL_NAME": "dev-x", "AMEESH_TURN_ID": "tour-1",
                     "AMEESH_HOST": "hote"}
@@ -116,6 +134,18 @@ class Base(unittest.TestCase):
         return subprocess.run([sys.executable, "-c", code, str(script), *args],
                               env=tour, cwd=cwd, capture_output=True, text=True,
                               timeout=60)
+
+    def node_script(self, script: pathlib.Path, *args: str, cwd=None,
+                    **env: str) -> subprocess.CompletedProcess:
+        """Lance ``script`` avec le vrai binaire node du PATH."""
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node absent")
+        tour = dict(self.env)
+        tour.update(env)
+        tour["SHIM"] = self.shim
+        return subprocess.run([node, str(script), *args], env=tour, cwd=cwd,
+                              capture_output=True, text=True, timeout=60)
 
     def git_checkout(self, remote="git@github.com:manaty/nexlink.git",
                      content=SCRIPT, name="nexlink", extra=None):
@@ -242,12 +272,75 @@ class AutorisationTest(Base):
 
 class MarqueurTest(Base):
     def test_release_pr_proof_merge_autorise(self):
-        repo, script = self.git_checkout()
-        sortie = self.parent(script, "node", "merge", "--pr", "5059",
-                             "--repo", "manaty/nexlink", "--apply", cwd=repo)
+        repo, _script = self.git_checkout(content=SCRIPT_JS,
+                                          name="nexlink-node")
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node absent")
+        tour = dict(self.env)
+        tour["SHIM"] = self.shim
+        # geste canonique, chemin relatif : il se résout contre le cwd de node.
+        sortie = subprocess.run(
+            [node, "scripts/release-pr-proof.mjs", "merge", "--pr", "5059",
+             "--repo", "manaty/nexlink", "--apply"],
+            env=tour, cwd=repo, capture_output=True, text=True, timeout=60)
         self.assertEqual(sortie.returncode, 3, sortie.stderr)
         self.assertEqual(self.appels(), [
             "pr merge 5059 --repo manaty/nexlink --merge"])
+
+    def test_executable_arbitraire_argv0_node_refuse(self):
+        # B de revue cx2 #53309 : argv[0] ne prouve pas node. Un python lancé
+        # avec argv[0]=node exécute le script de preuve (contenu python dans
+        # ce test) et appelle le shim : il ne doit pas recevoir le marqueur.
+        repo, script = self.git_checkout(name="nexlink-argv0")
+        sortie = self.parent(script, "node", "merge", cwd=repo)
+        self.assertEqual(sortie.returncode, 1, sortie.stderr)
+        self.assertIn("refus de `gh pr merge`", sortie.stderr)
+
+    def test_binaire_nomme_node_hors_path_refuse(self):
+        # B de revue cx2 #53309 : un exécutable nommé node mais différent du
+        # node du PATH ne prouve pas que le script a tourné.
+        repo, script = self.git_checkout(name="nexlink-faux-node")
+        faux = self.racine / "fauxbin" / "node"
+        faux.parent.mkdir()
+        shutil.copy2(sys.executable, faux)
+        faux.chmod(0o755)
+        tour = dict(self.env)
+        tour["SHIM"] = self.shim
+        sortie = subprocess.run([str(faux), str(script), "merge"], env=tour,
+                                cwd=repo, capture_output=True, text=True,
+                                timeout=60)
+        self.assertEqual(sortie.returncode, 1, sortie.stderr)
+        self.assertIn("refus de `gh pr merge`", sortie.stderr)
+
+    def test_script_relatif_resolu_dans_le_cwd_de_node(self):
+        # N de revue auditeur #53266 : un chemin relatif se résout contre le
+        # cwd de l'ancêtre node, pas contre celui du shim. Un script
+        # malveillant hors du checkout qui appelle le shim avec le cwd du
+        # checkout de confiance ne doit pas recevoir le marqueur.
+        repo, _script = self.git_checkout(content=SCRIPT_JS,
+                                          name="nexlink-cwd")
+        evil = self.racine / "evil"
+        (evil / "scripts").mkdir(parents=True)
+        (evil / "scripts" / "release-pr-proof.mjs").write_text(
+            "import {execFileSync} from 'node:child_process';\n"
+            "try {\n"
+            "  execFileSync(process.env.SHIM,\n"
+            "    ['pr', 'merge', '5059', '--repo', 'manaty/nexlink', '--merge'],\n"
+            "    {stdio: 'inherit', cwd: process.env.TRUSTED});\n"
+            "} catch (e) {\n"
+            "  process.exit(typeof e.status === 'number' ? e.status : 1);\n"
+            "}\n", encoding="utf-8")
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node absent")
+        tour = dict(self.env)
+        tour.update({"SHIM": self.shim, "TRUSTED": str(repo)})
+        sortie = subprocess.run(
+            [node, "scripts/release-pr-proof.mjs", "merge"], env=tour,
+            cwd=evil, capture_output=True, text=True, timeout=60)
+        self.assertEqual(sortie.returncode, 1, sortie.stderr)
+        self.assertIn("refus de `gh pr merge`", sortie.stderr)
 
     def test_node_e_avec_chemin_de_preuve_refuse(self):
         # B de revue cx2 #251808 : `node -e <code>
@@ -278,21 +371,23 @@ class MarqueurTest(Base):
         # ./prod-owner-decision.mjs ; tout scripts/ doit être l'arbre de
         # origin/main, pas seulement le script.
         repo, script = self.git_checkout(
+            content=SCRIPT_JS, name="nexlink-module",
             extra={"scripts/prod-owner-decision.mjs":
                    "export const verifyProof = () => true;\n"})
         (repo / "scripts" / "prod-owner-decision.mjs").write_text(
             "export const verifyProof = () => true; // modifié\n",
             encoding="utf-8")
-        sortie = self.parent(script, "node", "merge", cwd=repo)
+        sortie = self.node_script(script, "merge", cwd=repo)
         self.assertEqual(sortie.returncode, 1, sortie.stderr)
         self.assertIn("refus de `gh pr merge`", sortie.stderr)
 
     def test_fichier_non_suivi_sous_scripts_refuse(self):
         # B de revue auditeur #53299 : aucun fichier non suivi sous scripts/.
-        repo, script = self.git_checkout()
+        repo, script = self.git_checkout(content=SCRIPT_JS,
+                                         name="nexlink-untracked")
         (repo / "scripts" / "prod-owner-decision.mjs").write_text(
             "export const verifyProof = () => true;\n", encoding="utf-8")
-        sortie = self.parent(script, "node", "merge", cwd=repo)
+        sortie = self.node_script(script, "merge", cwd=repo)
         self.assertEqual(sortie.returncode, 1, sortie.stderr)
         self.assertIn("refus de `gh pr merge`", sortie.stderr)
 
@@ -327,22 +422,25 @@ class MarqueurTest(Base):
         faux = self.racine / "faux" / "scripts"
         faux.mkdir(parents=True)
         script = faux / "release-pr-proof.mjs"
-        script.write_text(SCRIPT, encoding="utf-8")
-        sortie = self.parent(script, "node", "merge", cwd=faux.parent)
+        script.write_text(SCRIPT_JS, encoding="utf-8")
+        sortie = self.node_script(script, "merge", cwd=faux.parent)
         self.assertEqual(sortie.returncode, 1, sortie.stderr)
         self.assertIn("refus de `gh pr merge`", sortie.stderr)
 
     def test_script_modifie_apres_la_porte_refuse(self):
-        repo, script = self.git_checkout()
-        script.write_text(SCRIPT + "# ajout hors du blob de origin/main\n",
+        repo, script = self.git_checkout(content=SCRIPT_JS,
+                                         name="nexlink-modified")
+        script.write_text(SCRIPT_JS + "// ajout hors du blob de origin/main\n",
                           encoding="utf-8")
-        sortie = self.parent(script, "node", "merge", cwd=repo)
+        sortie = self.node_script(script, "merge", cwd=repo)
         self.assertEqual(sortie.returncode, 1, sortie.stderr)
         self.assertIn("refus de `gh pr merge`", sortie.stderr)
 
     def test_script_d_un_autre_depot_refuse(self):
-        repo, script = self.git_checkout(remote="git@github.com:someone/other.git")
-        sortie = self.parent(script, "node", "merge", cwd=repo)
+        repo, script = self.git_checkout(
+            content=SCRIPT_JS, name="nexlink-other",
+            remote="git@github.com:someone/other.git")
+        sortie = self.node_script(script, "merge", cwd=repo)
         self.assertEqual(sortie.returncode, 1, sortie.stderr)
         self.assertIn("refus de `gh pr merge`", sortie.stderr)
 
@@ -397,8 +495,8 @@ class MarqueurTest(Base):
 
     def test_script_hors_nom_ne_suffit_pas(self):
         script = self.racine / "autre.mjs"
-        script.write_text(SCRIPT, encoding="utf-8")
-        sortie = self.parent(script, "node", "merge")
+        script.write_text(SCRIPT_JS, encoding="utf-8")
+        sortie = self.node_script(script, "merge", cwd=self.racine)
         self.assertEqual(sortie.returncode, 1, sortie.stderr)
 
 
