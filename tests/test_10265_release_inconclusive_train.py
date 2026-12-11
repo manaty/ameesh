@@ -9,9 +9,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from ameesh import plan_github
+from ameesh import plan_github, train_ci
 from ameesh import release_cutoff as rc
+from ameesh.modules.nexlink import packet_ci
 from ameesh.modules.nexlink import release as nx
+from ameesh.train import PublicationRefused, TrainError
 
 PARTS = {"lot/backend-suite": "success", "lot/website-suite": "success"}
 
@@ -35,6 +37,10 @@ class TrainProofTest(unittest.TestCase):
         self.git("add", ".")
         self.git("commit", "-qm", "base")
         (self.repo / "lot").write_text("lot")
+        workflows = self.repo / ".github" / "workflows"
+        workflows.mkdir(parents=True)
+        (workflows / "backend-suite.yml").write_text("name: Backend suite\non: workflow_dispatch\n")
+        (workflows / "website-suite.yml").write_text("name: 'Website suite'\n")
         self.git("add", ".")
         self.git("commit", "-qm", "Integration train\n\n{\"target\": \"develop\"}")
         self.head = self.git("rev-parse", "HEAD")
@@ -43,6 +49,9 @@ class TrainProofTest(unittest.TestCase):
         self.runs = [run("Backend suite", 10, "success"), run("Website suite", 11, "success"),
                      run("Backend suite", 20, "", event="push"),
                      run("Docs gate", 21, "failure", event="push")]
+        #: the parts the train's own selector makes due (review cx2 #251805)
+        self.due = [train_ci.DueWorkflow(".github/workflows/%s.yml" % name[4:], name)
+                    for name in sorted(PARTS)]
 
     def git(self, *args):
         return subprocess.check_output(["git", "-C", str(self.repo), *args], text=True,
@@ -57,7 +66,14 @@ class TrainProofTest(unittest.TestCase):
 
     def proof(self, reading, sha=None):
         suite = {"head": self.head, "runs": self.runs}
-        with mock.patch.object(rc, "suite_reading", return_value=suite):
+
+        def resolve(contract, plan, *, repo, cache=None):
+            self.assertEqual(plan["base"], self.git("rev-parse", "%s^1" % plan["head"]))
+            if isinstance(self.due, Exception):
+                raise self.due
+            return tuple(self.due)
+        with mock.patch.object(rc, "suite_reading", return_value=suite), \
+                mock.patch.object(packet_ci.Nexlink, "resolve", resolve):
             return nx.tree_green(self.project, sha or self.head, reading)
 
     def test_the_incident_head_is_green_once_the_docs_gate_is_non_conclusive(self):
@@ -87,6 +103,26 @@ class TrainProofTest(unittest.TestCase):
     def test_a_red_dispatched_run_never_proves(self):
         self.runs.append(run("Website suite", 12, "failure"))
         self.assertIsNone(self.proof(self.reading()))
+
+    def test_a_due_part_without_its_status_never_proves(self):
+        # review cx2 #251805: one `lot/*` success is not the packet CI
+        self.due.append(train_ci.DueWorkflow(".github/workflows/website-suite.yml",
+                                             "lot/mobile-suite"))
+        self.assertIsNone(self.proof(self.reading(inconclusive=["Docs gate"])))
+
+    def test_a_due_part_without_its_dispatched_run_never_proves(self):
+        self.runs = [r for r in self.runs if r["id"] != 11]
+        self.assertIsNone(self.proof(self.reading(inconclusive=["Docs gate"])))
+        self.runs = [r for r in self.runs if r["event"] != "workflow_dispatch"]
+        self.assertIsNone(self.proof(self.reading(inconclusive=["Docs gate"])))
+
+    def test_an_unproven_or_empty_selection_never_proves(self):
+        self.due = TrainError("the due parts of the packet cannot be proven")
+        self.assertIsNone(self.proof(self.reading(inconclusive=["Docs gate"])))
+        self.due = PublicationRefused("no due part")
+        self.assertIsNone(self.proof(self.reading(inconclusive=["Docs gate"])))
+        self.due = []
+        self.assertIsNone(self.proof(self.reading(inconclusive=["Docs gate"])))
 
     def test_only_a_train_commit_proves_itself(self):
         (self.repo / "other").write_text("x")
