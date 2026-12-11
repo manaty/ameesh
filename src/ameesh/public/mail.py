@@ -30,6 +30,9 @@ What the core owns here:
   protected by the unique index of migration 0594; an identical retry reuses
   the durable reply, a different content refuses, and the reply is addressed
   to the request's sender, never to a caller-named recipient;
+* **body readability** is exposed before deposit as
+  :func:`unreadable_reason`: a pure, bounded check of the core's thread rule;
+  it is consultative, and :func:`submit` keeps its refusal as the authority;
 * the module-owned payload is a JSON object under the imposed
   ``payload["module"]`` namespace; every other top-level key is core-owned and
   refused, so a core marker added in a later release is closed to modules by
@@ -686,6 +689,40 @@ def _recipient(db: Db, value: Any) -> tuple[str, dict]:
     return name, row
 
 
+def unreadable_reason(body: Any) -> str | None:
+    """Why this body is not readable text, or ``None`` when it is.
+
+    Pure and database-free: this is the core thread rule
+    (:func:`ameesh.fil.unreadable_reason`) applied to the body exactly as
+    :func:`submit` normalizes it (edge whitespace trimmed), so a module can
+    classify it before sending.  That same normalization carries the
+    :data:`MAX_BODY_BYTES` bound, and the reason never contains the body.
+
+    The check is consultative.  :func:`submit` remains the authority at
+    deposit and still refuses an unreadable body with
+    :class:`InvalidSubmission`.
+    """
+    if not isinstance(body, str):
+        return "body must be a string"
+    # ``_body`` trims edge whitespace before measuring and validating; mirror
+    # that normalization so the predicate never reports unreadable a body the
+    # authority would accept (B of the #10245 review: edge Cc whitespace).
+    body = body.strip()
+    # ``len(str)`` is a lower bound on the UTF-8 size: a huge string returns
+    # without encoding it.
+    if len(body) > MAX_BODY_BYTES:
+        return "body is larger than %d bytes" % MAX_BODY_BYTES
+    try:
+        size = len(body.encode("utf-8"))
+    except UnicodeEncodeError:
+        # A lone surrogate is not text the thread accepts; the core rule names
+        # it as the control/binary character it is instead of failing here.
+        return fil.unreadable_reason(body)
+    if size > MAX_BODY_BYTES:
+        return "body is larger than %d bytes" % MAX_BODY_BYTES
+    return fil.unreadable_reason(body)
+
+
 def _body(value: Any) -> str:
     if not isinstance(value, str):
         raise InvalidSubmission("body must be a string")
@@ -1283,7 +1320,7 @@ __all__ = [
     "MAX_HISTORY", "DEFAULT_HISTORY", "MAX_PENDING", "DEFAULT_PENDING",
     "KINDS", "RESERVED_PAYLOAD_KEYS", "MODULE_PAYLOAD_KEY",
     "ADMITTED_PAYLOAD_KEYS", "RESERVED_ACTORS", "RESERVED_ACTOR_PREFIXES",
-    "reserved_actors",
+    "reserved_actors", "unreadable_reason",
     "Submission", "Receipt", "HistoryEntry", "HistoryPage", "SubmissionResult",
     "BatchResult", "Lease", "Reply", "PendingRequest", "PendingPage",
     "PublicMailError", "InvalidSubmission", "IdempotencyConflict",
