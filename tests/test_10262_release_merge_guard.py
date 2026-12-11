@@ -245,6 +245,30 @@ class MarqueurTest(Base):
         self.assertEqual(self.appels(), [
             "pr merge 5059 --repo manaty/nexlink --merge"])
 
+    def test_node_e_avec_chemin_de_preuve_refuse(self):
+        # B de revue cx2 #251808 : `node -e <code>
+        # scripts/release-pr-proof.mjs merge` exécute le code, pas le fichier ;
+        # le chemin authentique passé en argument ne doit pas suffire.
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node absent")
+        repo, script = self.git_checkout()
+        code = (
+            "const {execFileSync} = require('child_process');\n"
+            "try { execFileSync(process.env.SHIM, "
+            "['pr','merge','5059','--repo','manaty/nexlink','--merge'], "
+            "{stdio:'inherit'}); } catch (e) { process.exit(e.status || 1); }\n")
+        tour = dict(self.env)
+        tour["SHIM"] = self.shim
+        sortie = subprocess.run(
+            [node, "-e", code, str(script), "merge"], env=tour, cwd=repo,
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(sortie.returncode, 1, sortie.stderr)
+        self.assertIn("refus de `gh pr merge`", sortie.stderr)
+        self.assertEqual(self.appels(), [
+            "pr view 5059 --repo manaty/nexlink --json "
+            "headRefName,baseRefName,url,number"])
+
     def test_faux_script_meme_nom_refuse(self):
         faux = self.racine / "faux" / "scripts"
         faux.mkdir(parents=True)

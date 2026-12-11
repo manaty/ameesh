@@ -714,12 +714,18 @@ def _canonical_merge():
         base = os.path.basename(cmd[0]).casefold()
         if base.startswith(("sh", "bash", "dash", "zsh", "ksh", "fish")):
             continue
-        if not base.startswith("node"):
+        if not base.startswith("node") or len(cmd) < 2:
             continue
-        script = next((a for a in cmd[1:4]
-                       if a == "release-pr-proof.mjs"
-                       or a.endswith("/release-pr-proof.mjs")), "")
-        if script and any(a == "merge" for a in cmd[2:]) \
+        # Node exécute son premier argument non-option. `node -e <code>
+        # scripts/release-pr-proof.mjs merge` exécute le code, pas le fichier :
+        # le chemin authentique passé en argument ne prouve rien (B de revue
+        # cx2 #251808). On exige donc le script en position 1, sans option
+        # avant lui ; ses propres arguments viennent après.
+        script = cmd[1]
+        if script != "release-pr-proof.mjs" \
+                and not script.endswith("/release-pr-proof.mjs"):
+            continue
+        if any(a == "merge" for a in cmd[2:]) \
                 and _proof_script_trusted(script):
             return True
     return False
