@@ -545,6 +545,31 @@ lot (number, or a reference matching a single open lot) the message is tied
 to the lot's number, otherwise it stays a plain thread label. See
 `docs/ORCHESTRATEUR.md`.
 
+## Own conversation journal: `ameesh conversation tail`
+
+```
+ameesh conversation tail [<agent>] [--kind KIND] [--go] [--grep TEXT]
+                         [--limit N] [--since DURATION|DATE] [--json]
+```
+
+A bounded, read-only tail of the L78 conversation journal: `seq`, `ts`,
+`kind`, `author` and a text excerpt for the newest `--limit` entries (default
+20, max 500), printed oldest first. `--kind human_message` keeps only human
+messages, `--go` only messages that start with the explicit go word, `--grep`
+a case-insensitive substring, and `--since` bounds the start (a duration such
+as `24h`, or an ISO date); `--json` also carries `lot`, `project`, `truncated`,
+`go`, `accord` and `more`.
+
+**Who.** An agent session reads only its own journal, and only through a name
+bound to that session (runner lease or `ameesh mail bind`); an inherited
+`AGENT_MAIL_NAME` is refused. A human session reads only the journal of the
+agent whose `responsible` they are. No read crosses agents. The read writes
+nothing: it never drains the R12 outbox nor republishes into a project thread
+(#7668). It grants no authority either: finding a go only supplies the `seq`
+to cite (`--accord <agent>#<seq>`); `check_accord_entry` still verifies the
+author, date, closed grammar and gesture (#7631). See
+[CONVERSATIONS.md](https://github.com/manaty/ameesh/blob/main/docs/CONVERSATIONS.md).
+
 ## Modules: discovery and commands
 
 ```text
@@ -1161,6 +1186,14 @@ nothing exits 1. `mcp actions` serves the same operations as typed MCP tools
 that go through propose, standing approval and execute (#9650, v1.83; see
 [Actions and the gate](../concepts/actions-and-gate.md#typed-operations-and-the-mcp-front-door)).
 
+For a gated operation, `action propose` and `action show` (while still
+`proposed`) print `accord_go: go <action_id>`; `action describe` prints the
+grant line for a gated operation
+(`accord_go: go <connector> <operation> mandat`), and an uncovered MCP call
+returns the same `accord_go` beside its
+`needs_ok` status. The line names only references admitted by the closed go
+grammar (#7631) and is still typed by the human; it is not an approval.
+
 ## Roadmap: `ameesh plan` and `ameesh portfolio`
 
 ```
@@ -1177,6 +1210,8 @@ ameesh portfolio create NAME [--id ID]… [--editor P]… [--reader P]… [--del
 ameesh portfolio order NAME [--actor human:ID]   # a named portfolio, its version and history
 ameesh portfolio move-before NAME PROJECT (BEFORE | --to-end) --if-version N --decision-id KEY \
   [--approval -] [--actor human:ID]              # --approval: a bound delegate, {human, at, ref} on stdin (#10190)
+ameesh portfolio change NAME [--add-delegate AGENT]… [--add-project ID]… --if-version N --decision-id KEY \
+  [--approval -] [--actor human:ID]              # add delegates, append projects (#10191)
 ```
 
 Every command writes one `ameesh-portfolio/1` JSON object on stdout. A project

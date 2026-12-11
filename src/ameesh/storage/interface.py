@@ -1038,6 +1038,27 @@ class TurnCosts(Domain):
         cum_output_tokens ; ou None. `agent=None` (L71) : tout agent."""
 
     @abc.abstractmethod
+    def last_turns(self, agents: Sequence[str], count: int = 2) -> list[dict]:
+        """#10283 : les derniers tours **non écartés** de chaque agent (borné).
+
+        Jusqu'à `count` lignes par agent de `agents`, du plus récent au plus
+        ancien puis par nom : `agent`, `harness`, `session`, `turn_id`,
+        `input_tokens`, `cached_input_tokens`, `output_tokens`,
+        `recorded_ts` (epoch) et `outcome_status`. Lecture seule, bornée par
+        la liste et par `count` ; liste vide sans agent ou sans tour. Les
+        appels fournisseur relayés (`turn = 'provider-response'`) ne sont pas
+        des tours et sont ignorés : un exécuteur médié garde son issue
+        (#10256). `outcome_status` est la fin durable du tour dans la
+        conversation (`turn_end` : `completed`, `failed`, `interrupted`), ou
+        None sans preuve. Sert à la désignation : seuls des tours dont les
+        trois compteurs sont **lus** à zéro **et** dont la fin prouve qu'ils
+        n'ont rien produit (`failed`/`interrupted`) forment une série non
+        productive ; un tour `completed` à 0/0 a répondu (#10256), un compteur
+        illisible, une fin inconnue ou aucun tour ne prouvent rien et
+        n'excluent personne."""
+        raise NotImplementedError
+
+    @abc.abstractmethod
     def last_before(self, agent: str, ts: float) -> dict | None:
         """#1777 : la dernière ligne écrite de `agent` à `ts` (epoch) ou avant :
         `harness`, `session`, `recorded_ts` (epoch) ; ou None. Lecture seule,
@@ -2327,7 +2348,7 @@ class Mailbox(Domain):
     @abc.abstractmethod
     def requeue_interrupted(self, recipient: str, owner: str, epoch: int,
                             token: str, turn_id: str | None,
-                            ids: Sequence[int]) -> dict:
+                            ids: Sequence[int], any_kind: bool = False) -> dict:
         """#7673 (contrat 1.4, E2c) : remet en attente les demandes d'un tour
         interrompu par le cœur.
 
@@ -2341,7 +2362,10 @@ class Mailbox(Domain):
         retirées et sans réponse corrélée (`in_reply_to`), redeviennent non
         lues : remise effacée, consigne retirée, `deja_consigne` posé. Les
         autres natures, `pending_prompt` et le marqueur comptable ne sont
-        jamais touchés. Rend `{"guard": "held"|"released"|"refused"|"missing",
+        jamais touchés. #10256 : `any_kind` vrai (tour achevé sans aucun
+        jeton) étend la remise en attente à toutes les natures de `ids` ; à
+        l'appelant de n'y mettre que les messages non passifs. Rend
+        `{"guard": "held"|"released"|"refused"|"missing",
         "requeued": [...], "replied": [...]}`."""
 
     @abc.abstractmethod

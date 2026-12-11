@@ -22,7 +22,11 @@ n'était consigné. Ce module ferme les deux trous, de façon réversible, et so
    `gh pr merge --auto --match-head-commit` fusionne aussitôt (paquet 111,
    PR manaty/nexlink#1849, 2026-10-20 : fusion 25 s après le dispatch de la
    CI). Le refus nomme la file de fusion, qui attend la CI verte sur la tête
-   gelée. Les autres gestes `gh` ne sont pas filtrés.
+   gelée. Depuis #10262, il refuse aussi un `gh pr merge` d'une PR
+   `release/*` vers la branche de production compilée du projet
+   (`projects.<p>.production.branch`) : le geste canon est
+   `release-pr-proof.mjs merge --apply` ou `ameesh work merge-pr`, jamais
+   `gh pr merge` brut (canon §2). Les autres gestes `gh` ne sont pas filtrés.
 2. **Identité par rôle** (inerte sans configuration) : le fichier
    `<config>/github-identities.json` associe des agents à un rôle et un rôle
    à un fichier de jeton. Si le jeton du rôle est lisible, le tour porte ce
@@ -549,18 +553,453 @@ def refuse_auto(real, argv):
     return True
 '''
 
+#: #10262 : refus en dur d'une fusion `release/*` → branche de production.
+#: La règle est née du canon §2 (#10228) : #5059 (release/11do) a été fusionnée
+#: par un `gh pr merge --match-head-commit` brut, sans la preuve prod-go, et
+#: l'audit post-fusion est resté rouge. La protection de branche GitHub exige
+#: un plan payant (403, dépense nouvelle refusée) : le refus est compilé ici.
+#: Les branches de production viennent de `projects.<p>.production.branch` et
+#: sont figées dans le `gh` généré (`__PRODUCTION_BRANCHES__`), jamais devinées
+#: par le shim. Le geste canon est `scripts/release-pr-proof.mjs merge --apply`
+#: (qui relit la preuve sur GitHub avec le code de `main`) ou `ameesh work
+#: merge-pr` ; le marqueur d'appel est le processus appelant, pas un argument
+#: de `gh pr merge` (un argument serait falsifiable par un simple ajout).
+#: `ameesh work merge-pr` n'est pas exempté : il fusionne par `gh api`/git,
+#: jamais par `gh pr merge` ; une exemption fondée sur son nom serait
+#: falsifiable par le paquet `ameesh` chargé (PYTHONPATH, B de revue cx2
+#: #53278 et #251784).
+RELEASE_GUARD = r'''
+#: branches de production compilées : `{projet|dépôt: [branche, projet]}`.
+#: Vide : aucun projet ne déclare de production, ou canon illisible.
+_PRODUCTION = __PRODUCTION_BRANCHES__
+
+
+def _production_for(row):
+    """(branche, projet, dépôt) de la PR, ou ("", "", "")."""
+    if not isinstance(row, dict):
+        return "", "", ""
+    identity = _identity_of_url(row.get("url"))
+    if identity is None:
+        return "", "", ""
+    _host, owner, name = identity
+    slug = "%s/%s" % (owner.casefold(), name.casefold())
+    found = _PRODUCTION.get(slug) or _PRODUCTION.get(name.casefold())
+    if not found:
+        return "", "", ""
+    return str(found[0]), str(found[1]), "%s/%s" % (owner, name)
+
+
+def _repo_production(repo):
+    """La branche de prod d'une option `--repo`/`GH_REPO`, sans réseau."""
+    value = str(repo or "").strip().strip("/")
+    if "://" in value:
+        identity = _identity_of_url(value)
+        if identity is not None:
+            value = "%s/%s" % (identity[1], identity[2])
+    pieces = [p for p in value.split("/") if p]
+    if not pieces:
+        return ""
+    found = _PRODUCTION.get("/".join(pieces[-2:]).casefold()) \
+        or _PRODUCTION.get(pieces[-1].casefold())
+    return str(found[0]) if found else ""
+
+
+def _ancestor_cmdlines(limit=6):
+    """Les (pid, ligne de commande) des ancêtres (parent, grand-parent…)."""
+    out = []
+    proc = os.path.join(os.sep, "proc")
+    pid = os.getppid()
+    for _ in range(limit):
+        if pid <= 0:
+            break
+        dossier = os.path.join(proc, "%d" % pid)
+        try:
+            with open(os.path.join(dossier, "cmdline"), "rb") as fh:
+                raw = fh.read()
+            out.append((pid, [p.decode("utf-8", "replace")
+                              for p in raw.split(b"\0") if p]))
+            with open(os.path.join(dossier, "status"), encoding="utf-8") as fh:
+                pid = next((int(line.split()[1]) for line in fh
+                            if line.startswith("PPid:")), 0)
+        except (OSError, ValueError, IndexError):
+            break
+    return out
+
+
+def _ancestor_cwd(pid):
+    """Le répertoire courant de l'ancêtre `pid`, ou "" si illisible."""
+    try:
+        return os.readlink(os.path.join(os.sep, "proc", "%d" % pid, "cwd"))
+    except OSError:
+        return ""
+
+
+def _git(args, cwd=None):
+    """Sortie de git, ou "" (absence, timeout, code non nul)."""
+    try:
+        import subprocess
+        proc = subprocess.run(["git"] + args, cwd=cwd, capture_output=True,
+                              text=True, timeout=5)
+    except Exception:
+        return ""
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def _git_hashes(paths, cwd=None):
+    """Hash des blobs des fichiers `paths` (même ordre), ou None.
+
+    `--no-filters` : un filtre clean (attributs ou configuration Git) ne peut
+    pas faire hacher un autre contenu que les octets du fichier (B de revue
+    cx2 #53335). `None` sur échec, liste vide ou nom multiligne (le protocole
+    de `--stdin-paths` est ligne à ligne).
+    """
+    if not paths or any("\n" in nom for nom in paths):
+        return None
+    try:
+        import subprocess
+        proc = subprocess.run(
+            ["git", "hash-object", "--no-filters", "--stdin-paths"], cwd=cwd,
+            input="\n".join(paths) + "\n", capture_output=True, text=True,
+            timeout=30)
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    trouves = proc.stdout.splitlines()
+    return trouves if len(trouves) == len(paths) else None
+
+
+#: Variables qui font charger du code par l'éditeur de liens ou par Node avant
+#: le script : un préchargement peut lancer `gh pr merge` avec l'argv du vrai
+#: script sans que ses gardes aient tourné (B de revue cx2 #53298, #53318).
+_ENV_CHARGE = ("NODE_OPTIONS", "LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH",
+               "GCONV_PATH", "OPENSSL_CONF")
+
+
+def _guard_env(pid):
+    """Les variables de `_ENV_CHARGE` dans l'environnement initial, ou None.
+
+    Seules ces variables sont retenues ; aucune autre valeur de l'environnement
+    n'est conservée ni journalisée (canon §7, aucun secret lu). L'environnement
+    initial ne change pas quand le processus fait `unsetenv` : un préchargement
+    qui se nettoie avant de lancer `gh` reste visible ici.
+    """
+    try:
+        with open(os.path.join(os.sep, "proc", "%d" % pid, "environ"),
+                  "rb") as fh:
+            raw = fh.read()
+    except OSError:
+        return None
+    wanted = {name.encode(): b"" for name in _ENV_CHARGE}
+    for entry in raw.split(b"\0"):
+        for name in wanted:
+            prefix = name + b"="
+            if entry.startswith(prefix):
+                wanted[name] = entry[len(prefix):]
+    return {name.decode(): value.decode("utf-8", "replace")
+            for name, value in wanted.items()}
+
+
+def _node_name(name):
+    """Un nom de binaire Node : node, nodejs, node22, node22.4…"""
+    name = str(name or "").casefold()
+    return name in ("node", "nodejs") or bool(
+        re.match(r"^node(?:js)?\d+(?:\.\d+)*$", name))
+
+
+def _trusted_node(pid):
+    """Vrai si l'ancêtre `pid` est le binaire `node` du PATH, pas un usurpateur.
+
+    `argv[0]` ne prouve rien : un exécutable arbitraire peut être lancé avec
+    `argv[0]=node` (B de revue cx2 #53309). On lit donc l'exécutable réel de
+    l'ancêtre (le lien `exe` du procfs) et son nom (`comm`), et on exige qu'il
+    soit exactement le `node` résolu dans le PATH. La garde suppose les outils
+    du PATH authentiques (comme `git` et `gh`) ; remplacer `node` dans le PATH
+    revient à remplacer l'outil, pas à falsifier le marqueur.
+    """
+    try:
+        dossier = os.path.join(os.sep, "proc", "%d" % pid)
+        exe = os.path.realpath(os.path.join(dossier, "exe"))
+        with open(os.path.join(dossier, "comm"), encoding="utf-8",
+                  errors="replace") as fh:
+            comm = fh.read().strip()
+    except OSError:
+        return False
+    if not _node_name(os.path.basename(exe)) or not _node_name(comm):
+        return False
+    found = shutil.which("node")
+    return bool(found) and os.path.realpath(found) == exe
+
+
+def _remote_slug(value):
+    """`owner/repo` d'une URL de remote git, ou ""."""
+    value = str(value or "").strip().rstrip("/")
+    if value.endswith(".git"):
+        value = value[:-4]
+    if not value:
+        return ""
+    if "://" in value:
+        from urllib.parse import urlsplit
+        try:
+            path = urlsplit(value).path
+        except ValueError:
+            return ""
+        pieces = [p for p in path.split("/") if p]
+    else:
+        after = value.split(":", 1)[1] if ":" in value else value
+        pieces = [p for p in after.split("/") if p]
+    if len(pieces) < 2:
+        return ""
+    return "%s/%s" % (pieces[-2], pieces[-1])
+
+
+def _cwd_repository():
+    """`owner/repo` du checkout courant, lu de git et sans réseau."""
+    return _remote_slug(_git(["config", "--get", "remote.origin.url"]))
+
+
+def _scripts_tree_matches(root, branch):
+    """`scripts/` du checkout est-il exactement l'arbre de origin/<branch> ?
+
+    La comparaison porte sur les contenus (hash-object sans filtre) et sur la
+    liste des fichiers, sans passer par `git diff`/`git status` : ces commandes
+    respectent assume-unchanged et skip-worktree, qui masquent une modification
+    (B de revue cx2 #53327). Un filtre clean local ne peut pas faire hacher un
+    autre contenu que les octets du fichier (B de revue cx2 #53335). Les
+    fichiers non suivis, même ignorés, sont vus par le parcours du répertoire.
+    """
+    liste = _git(["ls-tree", "-r", "-z", "origin/%s" % branch, "--", "scripts/"],
+                 cwd=root)
+    if not liste:
+        return False
+    attendus = {}
+    for entree in liste.split("\0"):
+        if not entree:
+            continue
+        meta, sep, chemin = entree.partition("\t")
+        bits = meta.split()
+        if not sep or len(bits) < 3 or bits[1] != "blob":
+            return False
+        attendus[chemin] = bits[2]
+    presents = set()
+    for dossier, _sous, noms in os.walk(os.path.join(root, "scripts")):
+        for nom in noms:
+            chemin = os.path.join(dossier, nom)
+            if not os.path.isfile(chemin):  # fifo, socket, appareil…
+                return False
+            presents.add(os.path.relpath(chemin, root).replace(os.sep, "/"))
+    if presents != set(attendus):
+        return False
+    ordre = sorted(attendus)
+    hashes = _git_hashes(ordre, cwd=root)
+    if hashes is None:
+        return False
+    return all(h == attendus[chemin] for h, chemin in zip(hashes, ordre))
+
+
+def _proof_script_trusted(script):
+    """Le fichier exécuté est-il le vrai `scripts/release-pr-proof.mjs` ?
+
+    Le seul nom ne prouve rien : un fichier arbitraire lancé par node avec
+    `merge` obtiendrait le marqueur (B de revue cx2). On exige donc que le
+    script soit `scripts/release-pr-proof.mjs` dans un checkout dont l'origine
+    est un dépôt de production, et que son contenu soit exactement le blob de
+    `origin/<branche de prod>` — la même règle que `assertBaseGate` du script.
+    Tout `scripts/` doit aussi être l'arbre de `origin/<prod>`, sans
+    modification ni fichier non suivi, comparé par contenu et indépendamment
+    de l'index (assume-unchanged, skip-worktree : B de revue cx2 #53327) : le
+    script importe `./prod-owner-decision.mjs`, qui serait sinon relu depuis le
+    checkout (constat #53299). Un faux script, ou un script
+    modifié, ne passe pas ; le vrai script, lui, a déjà relu la preuve avant
+    d'appeler `gh pr merge`.
+    """
+    real = os.path.realpath(script)
+    root = _git(["rev-parse", "--show-toplevel"], cwd=os.path.dirname(real))
+    if not root:
+        return False
+    if not real.startswith(os.path.realpath(root) + os.sep):
+        return False
+    rel = os.path.relpath(real, root).replace(os.sep, "/")
+    if rel != "scripts/release-pr-proof.mjs":
+        return False
+    origin = _remote_slug(_git(["config", "--get", "remote.origin.url"],
+                               cwd=root))
+    branch = _repo_production(origin)
+    if not branch:
+        return False
+    if not _scripts_tree_matches(root, branch):
+        return False
+    expected = _git(["rev-parse", "--verify",
+                     "origin/%s:scripts/release-pr-proof.mjs" % branch],
+                    cwd=root)
+    actual = _git(["hash-object", "--no-filters", "--", real], cwd=root)
+    return bool(expected) and expected == actual
+
+
+def _canonical_merge():
+    """Vrai si le `gh pr merge` vient d'un geste canon, prouvé par son auteur.
+
+    Le marqueur n'est pas un argument de `gh pr merge` (il serait falsifiable
+    par un simple argument) : c'est la ligne de commande du processus qui a
+    lancé le `gh` généré. Pour le script de release, le nom ne suffit pas : on
+    vérifie aussi que l'ancêtre est le vrai binaire `node` du PATH (pas un
+    exécutable lancé avec `argv[0]=node`, B de revue cx2 #53309), que le
+    fichier exécuté est le blob de `origin/<prod>` et que tout `scripts/` est
+    l'arbre de production (B de revue cx2), sans variable de
+    préchargement (`NODE_OPTIONS`, `LD_PRELOAD`…) qui exécuterait du code avant
+    le script. Un chemin relatif se résout
+    contre le cwd de l'ancêtre node, pas contre celui du shim (N de revue
+    #53266). `ameesh work merge-pr` n'est pas exempté : il fusionne
+    par `gh api`/git, jamais par `gh pr merge`, et une exemption par son nom
+    serait falsifiable par le paquet `ameesh` chargé (PYTHONPATH, B de revue
+    cx2 #53278 et #251784).
+    """
+    for pid, cmd in _ancestor_cmdlines():
+        if not cmd:
+            continue
+        base = os.path.basename(cmd[0]).casefold()
+        if base.startswith(("sh", "bash", "dash", "zsh", "ksh", "fish")):
+            continue
+        if not _node_name(base) or len(cmd) < 2:
+            continue
+        # `argv[0]` se falsifie : il faut l'exécutable réel (B de revue cx2
+        # #53309) ; l'environnement illisible ne prouve rien.
+        if not _trusted_node(pid):
+            continue
+        # `NODE_OPTIONS=--require/--import`, `LD_PRELOAD`/`LD_AUDIT`/…
+        # exécutent du code avant le script : la ligne de commande resterait
+        # celle du script authentique (B de revue cx2 #53298 et #53318,
+        # constat #53299). On refuse si un préchargement est visible, soit
+        # dans l'environnement initial de l'ancêtre (même nettoyé par un
+        # `unsetenv`), soit dans celui du shim ; un environnement illisible ne
+        # prouve rien.
+        if any(os.environ.get(name) for name in _ENV_CHARGE):
+            continue
+        env = _guard_env(pid)
+        if env is None or any(env.values()):
+            continue
+        # Node exécute son premier argument non-option. `node -e <code>
+        # scripts/release-pr-proof.mjs merge` exécute le code, pas le fichier :
+        # le chemin authentique passé en argument ne prouve rien (B de revue
+        # cx2 #251808). On exige donc le script en position 1, sans option
+        # avant lui ; ses propres arguments viennent après.
+        script = cmd[1]
+        if script != "release-pr-proof.mjs" \
+                and not script.endswith("/release-pr-proof.mjs"):
+            continue
+        if not os.path.isabs(script):
+            cwd = _ancestor_cwd(pid)
+            if not cwd:
+                continue
+            script = os.path.join(cwd, script)
+        if any(a == "merge" for a in cmd[2:]) \
+                and _proof_script_trusted(script):
+            return True
+    return False
+
+
+def release_refusal(real, argv):
+    """Le refus `release/*` → production (dict), ou None si rien à refuser."""
+    if not _PRODUCTION:  # aucun projet ne déclare de production : rien à garder
+        return None
+    found = _merge_argv(argv)
+    if found is None or _bool_opt(argv, "--disable-auto"):
+        return None
+    if _canonical_merge():
+        return None
+    pr, repo = found
+    source = repo or os.environ.get("GH_REPO", "")
+    known = _repo_production(source)
+    args = ["pr", "view"]
+    if pr:
+        args.append(pr)
+    if repo:
+        args.extend(["--repo", repo])
+    args.extend(["--json", "headRefName,baseRefName,url,number"])
+    view = _real(real, args)
+    if view.returncode != 0:
+        if not source:  # usage courant depuis un checkout : lire l'origine
+            source = _cwd_repository()
+            known = _repo_production(source)
+        if known:
+            return {"why": "PR illisible (%s) : impossible de prouver qu'elle "
+                           "n'est pas une release/* vers la production %s"
+                           % ((view.stderr or view.stdout or "").strip()[:160]
+                              or "gh pr view", known),
+                    "pr": pr, "repo": source}
+        return None
+    try:
+        row = json.loads(view.stdout or "{}")
+    except ValueError:
+        row = None
+    if not isinstance(row, dict):
+        if not source:
+            source = _cwd_repository()
+            known = _repo_production(source)
+        if known:
+            return {"why": "PR illisible (JSON) : impossible de prouver qu'elle "
+                           "n'est pas une release/* vers la production %s" % known,
+                    "pr": pr, "repo": source}
+        return None
+    head = str(row.get("headRefName") or "")
+    base = str(row.get("baseRefName") or "")
+    branch, project, slug = _production_for(row)
+    if not branch:
+        if not source:
+            source = _cwd_repository()
+            known = _repo_production(source)
+        if known:
+            branch, project, slug = known, source, source
+    if not branch:
+        return None
+    if not head or not base:
+        if known:
+            return {"why": "tête ou base illisible : impossible de prouver que "
+                           "la PR n'est pas une release/* vers la production %s"
+                           % branch,
+                    "pr": pr, "repo": slug or repo}
+        return None
+    if not head.startswith("release/") or base != branch:
+        return None
+    number = row.get("number")
+    pr_text = str(number) if isinstance(number, int) else (pr or "?")
+    return {"why": "PR #%s est une release/* (%s) vers la branche de production "
+                   "%s de %s." % (pr_text, head, base, project),
+            "pr": pr_text, "repo": slug or repo}
+
+
+def refuse_release(real, argv):
+    """Refuse une fusion release/* → production ; True si refus."""
+    found = release_refusal(real, argv)
+    if found is None:
+        return False
+    repo = found.get("repo") or "<dépôt>"
+    pr = found.get("pr") or "<PR>"
+    sys.stderr.write(
+        "ameesh: refus de `gh pr merge` : %s\n"
+        "  Le geste canon est `node scripts/release-pr-proof.mjs merge --pr %s "
+        "--repo %s --apply` (depuis un checkout de origin/main) ou "
+        "`ameesh work merge-pr` ; `gh pr merge` brut, `--auto` et la file de "
+        "fusion sont exclus sur ce chemin (canon §2, #10228).\n"
+        "  Rien n'a été fusionné.\n" % (found["why"], pr, repo))
+    sys.stderr.flush()
+    return True
+'''
+
 
 #: le `gh` généré. Volontairement autonome (bibliothèque standard seule) : il
 #: tourne sous l'interpréteur de l'exécuteur, sans importer ameesh.
 SHIM = r'''#!{python}
 # ameesh #1645 : journal des gestes gh ; #2848 : marqueur des commentaires ;
-# #2853 : garde `pr merge --auto` ; #6649 : réserve de quota des sondages ;
-# #9865 : aucun contenu d'un dépôt privé dans un ticket public.
+# #2853 : garde `pr merge --auto` ; #10262 : refus release/* → production ;
+# #6649 : réserve de quota des sondages ; #9865 : aucun contenu d'un dépôt
+# privé dans un ticket public.
 # Fichier généré par l'exécuteur, ne pas éditer ; il est réécrit à chaque tour.
-import json, os, re, sys, time
+import json, os, re, shutil, sys, time
 {sanitize}
 {marker}
 {guard}
+{release_guard}
 real = os.environ.get("{real}", "")
 if not real or not os.access(real, os.X_OK):
     sys.stderr.write("ameesh: vrai gh introuvable ({real}=%r)\n" % real)
@@ -676,6 +1115,8 @@ if refusal is not None:
         os.dup2(_fh.fileno(), 0)
 if refuse_auto(real, argv):
     sys.exit(1)
+if refuse_release(real, argv):
+    sys.exit(1)
 os.execv(real, [real] + argv)
 '''
 
@@ -783,13 +1224,66 @@ def real_gh(path_env: str, shim_dir: str) -> str:
     return shutil.which("gh", path=os.pathsep.join(dossiers)) or ""
 
 
-def write_shim(shim_dir: str, python: str | None = None) -> str:
-    """Écrit le `gh` généré (idempotent, remplacement atomique)."""
+def compiled_production_branches(cfg) -> dict[str, list[str]]:
+    """#10262 : les branches de production compilées du canon, par projet et
+    par dépôt, dans la forme `{clé: [branche, projet]}`.
+
+    La source est `projects.<projet>.production.branch` (lecteur strict des
+    mécaniques, #3022). Un projet `production: none` (ameesh, canon §14)
+    n'entre pas dans la table ; un canon illisible lève, et `apply` garde le
+    shim sans table en le disant. Les clés sont le nom du projet et le dépôt
+    (`owner/repo`, puis son nom seul) pour qu'une option `--repo` ou l'URL de
+    la PR retrouve la même branche. Aucune branche n'est supposée.
+    """
+    from . import mechanics
+
+    document = mechanics.configured(cfg)
+    try:
+        # Alias de compatibilité déclaré (`plan_github.py`,
+        # COMPATIBILITY_ALIASES), comme la sous-commande `quota` plus bas : le
+        # registre est vide au profil nu (`AMEESH_MODULES=bare`, CI « profil
+        # nu ») et la table doit rester compilée là aussi.
+        from . import plan_github
+        settings = plan_github.settings_of(cfg)
+    except Exception:  # noqa: BLE001 — le nom du projet suffit pour un dépôt homonyme
+        settings = None
+    out: dict[str, list[str]] = {}
+    for override in document.overrides:
+        branch = str(override.production_branch or "").strip()
+        if not branch:
+            continue
+        project = override.name
+        out[project.casefold()] = [branch, project]
+        repo = ""
+        if settings is not None:
+            try:
+                repo = (settings.repo_for(project) or "").strip().strip("/")
+            except Exception:  # noqa: BLE001 — même repli que ci-dessus
+                repo = ""
+        if not repo:
+            continue
+        slug = repo.casefold()
+        out[slug] = [branch, project]
+        out[slug.rsplit("/", 1)[-1]] = [branch, project]
+    return out
+
+
+def write_shim(shim_dir: str, python: str | None = None,
+               production_branches: dict | None = None) -> str:
+    """Écrit le `gh` généré (idempotent, remplacement atomique).
+
+    `production_branches` (#10262) : la table compilée
+    `{projet|dépôt: [branche, projet]}` ; absente ou vide, le filtre
+    release/* ne peut refuser aucune branche (il ne devine jamais).
+    """
     os.makedirs(shim_dir, mode=0o700, exist_ok=True)
+    table = json.dumps(production_branches or {}, sort_keys=True)
     contenu = SHIM.format(python=python or sys.executable, real=ENV_REAL,
                           journal=ENV_JOURNAL, role=ENV_ROLE,
                           sanitize=SANITIZE, marker=COMMENT_MARKER,
-                          guard=GUARD, package_root=os.path.dirname(
+                          guard=GUARD, release_guard=RELEASE_GUARD.replace(
+                              "__PRODUCTION_BRANCHES__", table),
+                          package_root=os.path.dirname(
                               os.path.dirname(os.path.abspath(__file__))))
     cible = os.path.join(shim_dir, "gh")
     try:
@@ -816,13 +1310,27 @@ def _problem(info: dict, texte: str) -> None:
 
 
 def apply(env: dict, agent: str, config_dir: str, state_dir: str,
-          lot: str | None = None) -> dict:
-    """Pose sur `env` (celui du tour) le shim `gh` (journal, marqueur #2848 et
-    garde #2853) et, s'il est configuré, le jeton du rôle. Rend la résolution
-    (sans jeton), pour le journal de l'exécuteur. Jamais bloquant : chaque
-    étape se prépare sur une copie et n'est publiée qu'entière ; un échec
-    laisse l'environnement hérité."""
+          lot: str | None = None, cfg=None) -> dict:
+    """Pose sur `env` (celui du tour) le shim `gh` (journal, marqueur #2848,
+    gardes #2853/#10262) et, s'il est configuré, le jeton du rôle. Rend la
+    résolution (sans jeton), pour le journal de l'exécuteur. Jamais bloquant :
+    chaque étape se prépare sur une copie et n'est publiée qu'entière ; un
+    échec laisse l'environnement hérité.
+
+    `cfg` (#10262) : la configuration de l'hôte, pour compiler les branches de
+    production du canon dans le shim. Sans elle, la table est vide et le
+    filtre release/* ne refuse rien ; un canon illisible est signalé dans
+    `problem`, jamais fatal.
+    """
     info, jeton = _resolve(config_dir, agent)
+    branches: dict = {}
+    if cfg is not None:
+        try:
+            branches = compiled_production_branches(cfg)
+        except Exception as exc:  # noqa: BLE001 — le tour part quand même
+            _problem(info, "branches de production non compilées (%s: %s) : "
+                           "refus release/* inactif"
+                     % (type(exc).__name__, " ".join(str(exc).split())[:160]))
     nouveau = dict(env)
     nouveau["AMEESH_GITHUB_STATE"] = state_dir
     if lot:
@@ -851,7 +1359,7 @@ def apply(env: dict, agent: str, config_dir: str, state_dir: str,
         if reel:
             # #2848 : le shim sert aussi au marqueur des commentaires, même si
             # le journal est désactivé par la configuration.
-            write_shim(shim_dir)
+            write_shim(shim_dir, production_branches=branches)
             nouveau[ENV_REAL] = reel
             if info["journal"]:
                 nouveau[ENV_JOURNAL] = journal_pattern(state_dir)

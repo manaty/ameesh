@@ -237,6 +237,10 @@ class Inputs:
     correctors: list
     candidates: list
     notify: str
+    #: #10283 : agents dont les derniers tours 0/0 ont une fin qui prouve
+    #: qu'ils n'ont rien produit ; ils ne sont pas candidats et leurs sièges
+    #: manuels ne couvrent pas ce gel.
+    unproductive: tuple = ()
     manual: list = field(default_factory=list)
     #: the manual reviewers that prove an independent family (#2627)
     manual_seats: list = field(default_factory=list)
@@ -1689,10 +1693,116 @@ def _notify(cfg, db, project: str, listing: Sequence[Mapping]) -> str:
     return pilots[0] if pilots else ""
 
 
+#: #10283 : les trois compteurs d'un tour. Les trois lus à zéro = rien produit.
+ZERO_TOKEN_COLUMNS = ("input_tokens", "cached_input_tokens", "output_tokens")
+#: #10283 : nombre de tours non productifs consécutifs qui fait une série.
+#: Un seul peut être un échec passager (429, #4491 B1) : il n'exclut pas.
+ZERO_TOKEN_STREAK = 2
+#: #10283 : écart minimal entre le plus récent et le plus ancien tour de la
+#: série. Deux échecs rapprochés sont une reprise (429 relancé en 60 s) ; une
+#: série étalée est une indisponibilité durable.
+ZERO_TOKEN_MIN_SPAN_S = 5 * 60.0
+#: #10283 : borne de la garde. Au-delà, le relecteur redevient candidat : un
+#: tour productif n'est pas la seule issue (B de cx2 : un relecteur sain aux
+#: tours 0/0 ne pouvait jamais retrouver son siège ; N de l'auditeur : une
+#: borne de temps ou une sonde). La désignation qui suit sert de sonde.
+ZERO_TOKEN_GUARD_S = 2 * 3600.0
+#: #10283 : borne de lecture par agent, assez pour dater le début d'une série.
+ZERO_TOKEN_READ = 32
+
+
+def _zero_token_values(row: Mapping) -> Optional[tuple]:
+    """Les trois compteurs lus d'une ligne, ou None si l'un est illisible."""
+    values = []
+    for column in ZERO_TOKEN_COLUMNS:
+        value = (row or {}).get(column)
+        if value is None:
+            return None
+        try:
+            values.append(int(value))
+        except (TypeError, ValueError):
+            return None
+    return tuple(values)
+
+
+def _turn_effect(row: Mapping) -> Optional[bool]:
+    """Le tour a-t-il produit une réponse ? None = illisible (doute).
+
+    La fin durable du tour (`turn_end` de la conversation) est la preuve, pas
+    les compteurs : `completed` est un tour effectif, même à 0/0 (fil Codex
+    repris à cumul inchangé avec réponse, #10256, B de cx2) ; `failed` ou
+    `interrupted` n'a rien produit. Un statut absent ou inconnu ne prouve
+    rien.
+    """
+    status = str((row or {}).get("outcome_status") or "").strip().lower()
+    if not status:
+        return None
+    if status == "completed":
+        return True
+    if status in ("failed", "interrupted"):
+        return False
+    return None
+
+
+def _zero_token_reviewers(db, listing: Sequence[Mapping], *, now=None) -> tuple:
+    """#10283 : les agents dont les derniers tours n'ont rien produit.
+
+    Le grand livre (`turn_costs`) donne la mesure, la fin de tour de la
+    conversation (`turn_end`) la preuve : un relecteur dont le crédit est
+    épuisé termine ses tours à 0/0 avec une fin `failed`, sans que son état
+    cesse de paraître disponible. Le tour le plus récent décide : productif,
+    `completed` même à 0/0 (#10256), ou sans preuve, il ne s'exclut pas. Une
+    série de `ZERO_TOKEN_STREAK` tours 0/0 `failed`/`interrupted` consécutifs,
+    étalée sur au moins `ZERO_TOKEN_MIN_SPAN_S` et dont le plus ancien date de
+    moins de `ZERO_TOKEN_GUARD_S`, exclut ; la garde est bornée et la
+    désignation qui suit la borne sert de sonde. Un compteur illisible, une
+    ligne écartée, un appel fournisseur relayé, une série trop courte ou trop
+    rapprochée, ou aucun tour ne prouvent rien : le doute n'exclut personne.
+    Une lecture en échec rend une liste vide, jamais une exclusion devinée.
+    """
+    names = sorted({str((row or {}).get("name") or "").strip()
+                    for row in listing or ()} - {""})
+    if not names:
+        return ()
+    try:
+        rows = storage.of(db).turn_costs.last_turns(names, count=ZERO_TOKEN_READ)
+    except Exception:  # noqa: BLE001 - grand livre illisible : aucun zéro prouvé
+        return ()
+    now = time.time() if now is None else float(now)
+    ledger: dict = {}
+    for row in rows or ():
+        name = str((row or {}).get("agent") or "").strip()
+        if name:
+            ledger.setdefault(name, []).append(row)
+    out = set()
+    for name, turns in ledger.items():
+        streak = 0
+        start = newest = None
+        for row in turns:                 # du plus récent au plus ancien
+            ts = float((row or {}).get("recorded_ts") or 0.0)
+            if now - ts > ZERO_TOKEN_GUARD_S:
+                break                     # hors de la garde : plus de preuve
+            values = _zero_token_values(row)
+            if values is None or any(values):
+                break                     # compteur illisible ou tour productif
+            if _turn_effect(row) is not False:
+                break                     # répondu (0/0 effectif) ou doute
+            if streak == 0:
+                newest = ts
+            streak += 1
+            start = ts
+        if (streak >= ZERO_TOKEN_STREAK and start is not None
+                and newest is not None
+                and newest - start >= ZERO_TOKEN_MIN_SPAN_S):
+            out.add(name)
+    return tuple(sorted(out))
+
+
 def _candidates(listing: Sequence[Mapping], *, loads: Mapping, project: str, families,
                 pilot: str, closed_hosts: Sequence[str] = (),
                 unreadable_profiles: Optional[list] = None,
-                relief: Sequence[str] = ()) -> list:
+                relief: Sequence[str] = (),
+                unproductive: Sequence[str] = ()) -> list:
     """The project's candidates, its pilot removed.
 
     The project's agents plus the agents of another team that declare it under
@@ -1704,12 +1814,16 @@ def _candidates(listing: Sequence[Mapping], *, loads: Mapping, project: str, fam
     whose card does not prove the `propose` capacity and a role is not a
     candidate; an unreadable profile is reported through
     `unreadable_profiles` so the caller journals the doubt.
+    `unproductive` (#10283) names the agents whose recent turns used no token
+    **and** whose recorded end proves they produced nothing: a bounded guard
+    keeps them out of the candidacy, then they are re-probed.
     """
     candidates = rd.candidates_from_registry(listing, loads=loads, project=project,
                                              families=families,
                                              closed_hosts=closed_hosts,
                                              unreadable_profiles=unreadable_profiles,
-                                             relief=relief)
+                                             relief=relief,
+                                             unproductive=unproductive)
     if pilot:
         candidates = [candidate for candidate in candidates if candidate.name != pilot]
     return candidates
@@ -1821,6 +1935,7 @@ def _manual_seats(manual: Sequence[str], listing: Sequence[Mapping],
                   authors: Sequence[Mapping], families, *,
                   correctors: Sequence[Mapping] = (),
                   closed_hosts: Sequence[str] = (),
+                  unproductive: Sequence[str] = (),
                   answered: Sequence[str] = (),
                   commit_families=None, global_families=(),
                   excluded_families=()) -> list:
@@ -1840,8 +1955,11 @@ def _manual_seats(manual: Sequence[str], listing: Sequence[Mapping],
     seat stays in the column (a pilot gesture); only its counting stops. The
     list is ordered like the column.
 
-    #6664: an unavailable manual reviewer (budget pause, stopped/dead,
-    closed host) covers nothing either — the freeze must fall back on
+    #10283: a manual reviewer whose recent turns used no token with a recorded
+    end proving they produced nothing (a bounded guard) covers nothing either,
+    unless its verdict is already on the frozen head. #6664: an unavailable
+    manual reviewer (budget pause, stopped/dead, closed host) covers nothing
+    either — the freeze must fall back on
     another seat of the same family or of an eligible family instead of
     re-sending the request to a reviewer that will not read it. #7174: an
     operator pause covers nothing either unless its verdict is already on the
@@ -1876,6 +1994,12 @@ def _manual_seats(manual: Sequence[str], listing: Sequence[Mapping],
     answered_names = {str(name or "").strip().casefold()
                       for name in answered or () if str(name or "").strip()}
     closed = {str(host).strip() for host in closed_hosts or () if str(host).strip()}
+    # #10283 : un siège manuel dont les derniers tours 0/0 ont une fin qui
+    # prouve qu'ils n'ont rien produit ne couvre rien, comme un relecteur
+    # indisponible ; un avis déjà rendu sur la tête reste une preuve et garde
+    # sa couverture.
+    unproductive = {str(name or "").strip() for name in unproductive or ()
+                    if str(name or "").strip()}
     excluded = {str(value or "").strip().lower()
                 for value in excluded_families or () if str(value or "").strip()}
     covered = set(forbidden_families) | excluded
@@ -1892,7 +2016,8 @@ def _manual_seats(manual: Sequence[str], listing: Sequence[Mapping],
         # #6664/#7174 : un relecteur que le registre dit indisponible (budget,
         # arrêt, hôte fermé, pause opérateur) ne couvre pas le siège. Un avis
         # déjà rendu sur la tête gelée reste une preuve.
-        if not rd.is_available(row, closed_hosts=closed) \
+        if (not rd.is_available(row, closed_hosts=closed)
+                or name in unproductive) \
                 and name.casefold() not in answered_names:
             continue
         family = rd.live_family(row, families=families)
@@ -2240,6 +2365,9 @@ def prepare(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
         return Unavailable("review family exclusion unreadable: %s: %s"
                            % (type(exc).__name__, str(exc)[:200]))
     listing = registry.overview(db)
+    # #10283 : le grand livre décide de la disponibilité d'un relecteur dont
+    # les derniers tours ne produisent plus rien (crédit épuisé).
+    unproductive = _zero_token_reviewers(db, listing)
     notify = _notify(cfg, db, project, listing)
     families = policy.families
     # #10206 : les sièges qu'un verdict `ok` de la tête couvre déjà, report
@@ -2264,7 +2392,8 @@ def prepare(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
                              project=project, families=families, pilot=notify,
                              closed_hosts=closed_hosts,
                              unreadable_profiles=profile_unreadable,
-                             relief=_pace_relief(cfg, db))
+                             relief=_pace_relief(cfg, db),
+                             unproductive=unproductive)
     if unreadable and note_unreadable:
         _note_unreadable(db, int(lot), str(item.get("state") or ""), unreadable)
     if profile_unreadable:
@@ -2300,12 +2429,14 @@ def prepare(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
                   commits=commits, policy=policy, authors=authors,
                   unknown_authors=unknown, correctors=correctors,
                   candidates=candidates, notify=notify,
+                  unproductive=unproductive,
                   manual=manual, waiver=waiver, answered=answered,
                   answered_seats=answered_seats,
                   receipts_required=receipts_required,
                   manual_seats=_manual_seats(manual, listing, authors, families,
                                              correctors=correctors,
                                              closed_hosts=closed_hosts,
+                                             unproductive=unproductive,
                                              answered=answered,
                                              commit_families=commit_families,
                                              global_families=global_families,
@@ -3604,14 +3735,16 @@ def _wake_sleeping_reviewers(tx, item: Mapping, freeze: Mapping,
             advances=inputs.advances, automatic=previous,
             deltas=_input_deltas(inputs),
             global_families=getattr(inputs, "global_families", ()),
-            excluded_families=excluded_families)
+            excluded_families=excluded_families,
+            unproductive=getattr(inputs, "unproductive", ()))
         # La même sélection sur le vivier réveillé : elle nomme les sièges que
         # le sommeil retient, sans en réveiller plus que nécessaire. Le vivier
         # de base est celui du gel (retraits compris) ; on n'y remplace que
         # les entrées des dormeurs, jamais le registre entier.
         awake_candidates = _candidates(
             awake_listing, loads=loads, project=project, families=families,
-            pilot=pilot, closed_hosts=closed)
+            pilot=pilot, closed_hosts=closed,
+            unproductive=getattr(inputs, "unproductive", ()))
         shadow_by_name = {str(candidate.name or "").strip(): candidate
                           for candidate in inputs.candidates or ()}
         # #7174 : un relecteur disponible de la même famille rend le dormeur
@@ -3777,7 +3910,8 @@ def _selection(inputs: Inputs, port, *, force: bool = False,
         deltas=_input_deltas(inputs),
         global_families=getattr(inputs, "global_families", ()),
         production_floor=inputs.policy.production_floor,
-        excluded_families=getattr(inputs, "excluded_families", ()))
+        excluded_families=getattr(inputs, "excluded_families", ()),
+        unproductive=getattr(inputs, "unproductive", ()))
 
 
 def carried_plan(cfg, db, lot: int, sha: str, *,
@@ -3842,6 +3976,10 @@ def _previous_designees(db, lot: int, freeze_id: int, current=None) -> list:
         return []
     kept = (None if current is None
             else {str(name or "").strip() for name in current or () if name})
+    # #10283 : seuls les sièges **automatiques** de la marque. Les sièges
+    # manuels y sont gardés à part (`manual`) et ne doivent jamais entrer dans
+    # la marque d'un report, où `_manual`/`_sync_reviewers` les liraient comme
+    # automatiques et les retireraient au gel frais suivant (B P1 auditeur).
     return [dict(reviewer) for reviewer in (mark[2].get("reviewers") or ())
             if str((reviewer or {}).get("name") or "").strip()
             and (kept is None
@@ -4254,6 +4392,7 @@ def _fresh_prepared(cfg, tx, item: Mapping, freeze: Mapping,
                                    inputs.policy.families,
                                    correctors=inputs.correctors,
                                    closed_hosts=alert_briefs.claims_closed_hosts(tx),
+                                   unproductive=getattr(inputs, "unproductive", ()),
                                    answered=answered,
                                    commit_families=getattr(
                                        inputs, "commit_families", None),
@@ -5764,6 +5903,9 @@ def resume_waiting(cfg, db, *, memo: Optional[dict] = None,
         families = mechanics.configured(cfg).families
         listing = registry.overview(db)
         closed = alert_briefs.claims_closed_hosts(db)
+        # #10283 : un tour mesuré à zéro jeton ne rend pas la famille
+        # disponible ; le retour d'un tour productif est un vrai retour.
+        unproductive = set(_zero_token_reviewers(db, listing))
     except Exception as exc:  # noqa: BLE001 - la passe suivante relit
         out["errors"].append("%s: %s" % (type(exc).__name__, str(exc)[:160]))
         return out
@@ -5773,7 +5915,8 @@ def resume_waiting(cfg, db, *, memo: Optional[dict] = None,
     turn = int(memo.get("turn") or 0) + 1
     memo["turn"] = turn
     available = {str(row.get("name") or "").strip() for row in listing
-                 if rd.is_available(row, closed_hosts=closed)}
+                 if rd.is_available(row, closed_hosts=closed)
+                 and str(row.get("name") or "").strip() not in unproductive}
     available.discard("")
     returned = memo.setdefault("returned", {})
     if "available" in memo:
@@ -5799,7 +5942,8 @@ def resume_waiting(cfg, db, *, memo: Optional[dict] = None,
                     for candidate in _candidates(
                         listing, loads={}, project=project, families=families,
                         pilot=_notify(cfg, db, project, listing),
-                        closed_hosts=closed, relief=_pace_relief(cfg, db))
+                        closed_hosts=closed, relief=_pace_relief(cfg, db),
+                        unproductive=unproductive)
                     if candidate.available}
             freeze = _latest_freeze(db, lot)
             if not freeze:

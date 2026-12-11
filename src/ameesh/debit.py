@@ -85,8 +85,9 @@ d'acceptation déclaré n'est pas vérifié (note « contenu fusionné, fermetur
 retenue : critère d'acceptation non vérifié ») n'est pas non plus une attente
 `qa_merge` : le geste dû est la mesure de son assigné, pas un nouveau paquet.
 Le rapport le classe `criterion` (attente lente de l'assigné, hors panier) ;
-une note « critère vérifié : … » postérieure au gel rend la ligne au relevé
-suivant, qui ferme le lot.
+une note « critère vérifié : <mesure> » (mesure non vide, #10203) postérieure
+au gel rend la ligne au relevé suivant, qui ne ferme le lot qu'une fois le
+commit fusionné actif en staging.
 
 #3256 B : la section `capacity` (spec `docs/design/3256-debit-file.md` §3) —
 agents réveillables au repos, heures-agent au repos, lots démarrables, lot de
@@ -753,7 +754,8 @@ def _criterion_withheld(freeze: Mapping[str, Any] | None,
         if at < since:
             continue
         note = str(event.get("note") or "")
-        if work.CRITERION_VERIFIED_RE.search(note):
+        # #10203 : une note sans mesure ne lève rien
+        if work.criterion_measure(note):
             return None
         if _CRITERION_WITHHELD.search(note):
             withheld_at = at if withheld_at is None else max(withheld_at, at)

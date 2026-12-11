@@ -2,6 +2,7 @@
  "_generated": "2026-12-08T19:24:47Z",
  "_source": "GitHub Actions : `psycopg` = médiane de 9 ci-full de paquet (runs 47391464957 à 47531249713, 2026-12-05, #9847), suite entière ; `psql` et `tests.psql` remesurés sur la liste pilote + contrat par le run 48130871801 (2026-12-08, #10060) ; `psql_full` = nocturne du 08/11 (run 45738064364).",
  "_source_10060": "#10060 (08/12/2026) : `psql` et les durées par test des modules de la liste pilote et du contrat sont remesurés sur le run de paquet 48130871801 (tête b48d64f, 12 flux psql-1..12, 24 parts vertes, 18:30Z) ; `psycopg`, `psql_full` et les tests des modules hors liste pilote restent inchangés. Ce run est la mesure parce que la table du 05/12 (#9847) précède les lots du 08/12 : `test_1467_train_runner` y pèse 1 602 s contre 4 057 s mesurées (alourdi par #10048), et les parts psql mesurées vont de 4 537 à 6 554 s de tests pour des estimations égales. Le découpage sur cette mesure vise une part max ~5 363 s ; deux paquets consécutifs sous 30 min le confirment, puis une prochaine ci-full pourra repasser à une médiane de plusieurs runs.",
+ "_source_10071": "#10071 : `test_10071_conversation_tail` mesuré en 58,68 s et 59,47 s avec le pilote psql sur le banc PostgreSQL 17 local le 11/12/2026, démarrage du module inclus ; valeur retenue 59,1 s (moyenne). La prochaine mesure de carte la remplacera.",
  "_source_7951": "#7951 : `test_6298_vm_probe` n'était ni dans la liste « toujours » ni dans cette table, donc ordonné en dernier par `paquet-auto.contract_order` et jamais atteint avant l'épuisement du budget. Valeurs mesurées sur le banc local (PostgreSQL 17, 2026-11-20) : 65.2 s sous psql, 22.1 s sous psycopg, setUpClass non compris ; la prochaine mesure de carte les remplacera.",
  "_source_8511": "#8511 : plancher provisoire de 1 s pour test_8511_undefined_names sous psql ; mesure locale incomplète sans ruff (deux tests sautés), à remplacer par la prochaine mesure CI.",
  "_source_9653": "#9653 : test_9653_roadmap_projects mesuré en 36,31 s avec le pilote psql sur le banc PostgreSQL local le 02/12/2026, démarrage du module inclus.",
@@ -15,6 +16,7 @@
  "psql": {
   "test_1002_relance_perimee": 0.0,
   "test_1003_merge_pr": 16.9,
+  "test_10071_conversation_tail": 59.1,
   "test_1021_tenue_attribution": 28.8,
   "test_1022_creneau_landed": 51.7,
   "test_1037_bascule_harnais": 33.6,

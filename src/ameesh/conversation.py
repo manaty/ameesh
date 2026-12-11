@@ -19,6 +19,12 @@ from collections.abc import Mapping
 from . import adapters, db as db_mod, fil, storage
 
 SCHEMA = "ameesh-conversation/1"
+#: #10071 : lecture bornée du journal de l'agent (recherche d'un « go »).
+TAIL_SCHEMA = "ameesh-conversation-tail/1"
+TAIL_LIMIT = 500
+TAIL_PAGE = 500
+TAIL_SCAN = 5000
+TAIL_EXCERPT = 500
 CHANNEL = "ameesh_chat"
 TEXT_LIMIT = 20_000
 THREAD_LIMIT = 100_000
@@ -187,6 +193,99 @@ def history(db, agent, *, after=0, limit=100):
     return dict(page, schema=SCHEMA, agent=agent,
                 next_seq=int(entries[-1]["seq"]) if entries else max(after, last),
                 gap=gap)
+
+
+def tail(db, agent, *, limit=20, kind=None, since=None, go=False, grep=None):
+    """#10071 : les `limit` dernières entrées du journal de `agent`, bornées.
+
+    Filtres appliqués à la lecture, du plus récent vers le plus ancien :
+    `kind`, `since` (epoch ; on s'arrête au plus vieux), `go` (message qui
+    commence par le mot « go ») et `grep` (sous-chaîne, casse ignorée). La
+    lecture est bornée par `limit`, par `TAIL_PAGE`/`TAIL_SCAN` et par la
+    rétention du journal. Aucune écriture, aucune copie dans un fil R12 :
+    `project`/`lot` ne sont rendus que pour situer l'entrée (le texte n'est
+    pas republié). Les entrées sont rendues du plus ancien au plus récent.
+    """
+    identifier(agent)
+    if not isinstance(limit, int) or isinstance(limit, bool) \
+            or not 1 <= limit <= TAIL_LIMIT:
+        raise ValueError("tail limit must be between 1 and %d" % TAIL_LIMIT)
+    if kind is not None and kind not in KINDS:
+        raise ValueError("unknown conversation kind: %s" % (kind,))
+    if since is not None:
+        if not isinstance(since, (int, float)) or isinstance(since, bool) \
+                or not math.isfinite(since):
+            raise ValueError("tail since must be a finite epoch")
+        since = float(since)
+    if grep is not None:
+        if not isinstance(grep, str) or len(grep) > 512:
+            raise ValueError("tail grep must be text of at most 512 characters")
+        grep = grep or None
+    from . import receipts  # local : seule la recherche d'un « go » lit la grammaire
+
+    store = storage.of(db).conversations
+    picked: list[dict] = []
+    before = None
+    more = False
+    scanned = 0
+    stop = False
+    while len(picked) < limit and scanned < TAIL_SCAN and not stop:
+        page = store.read_before(agent, before=before, limit=TAIL_PAGE)
+        rows = page.get("entries") or []
+        if not rows:
+            more = False
+            break
+        for index, row in enumerate(reversed(rows)):
+            scanned += 1
+            if since is not None and float(row.get("ts") or 0) < since:
+                # ordre décroissant : tout ce qui reste est encore plus ancien
+                more = False
+                stop = True
+                break
+            if kind is not None and row.get("kind") != kind:
+                continue
+            text = str(row.get("text") or "")
+            candidate = receipts.is_go_text(text)
+            if go and not candidate:
+                continue
+            if grep is not None and grep.casefold() not in text.casefold():
+                continue
+            picked.append(_tail_entry(row, agent=agent, candidate=candidate))
+            if len(picked) >= limit:
+                break
+        before = int(rows[0]["seq"])
+        if len(picked) >= limit:
+            # des entrées plus anciennes restent dans cette page ou au-delà :
+            # le dire sans les lire.
+            more = bool(page.get("more")) or index + 1 < len(rows)
+            stop = True
+        elif scanned >= TAIL_SCAN:
+            more = True
+            stop = True
+        elif not stop:
+            more = bool(page.get("more"))
+            if not more:
+                stop = True
+    picked.reverse()
+    return {"schema": TAIL_SCHEMA, "agent": agent, "entries": picked,
+            "limit": limit, "kind": kind, "since": since, "go": bool(go),
+            "grep": grep, "scanned": scanned, "more": more}
+
+
+def _tail_entry(row, *, agent, candidate):
+    """Une entrée de journal bornée : jamais `thread_text`, méta ni session."""
+    text = " ".join(str(row.get("text") or "").replace("\0", "\ufffd").split())
+    clipped = len(text) > TAIL_EXCERPT
+    value = {"seq": int(row["seq"]), "ts": float(row.get("ts") or 0),
+             "kind": str(row.get("kind") or ""),
+             "author": str(row.get("author") or ""),
+             "text": text[:TAIL_EXCERPT],
+             "truncated": bool(row.get("truncated")) or clipped,
+             "lot": row.get("lot"), "project": row.get("project"),
+             "go": bool(candidate)}
+    if candidate:
+        value["accord"] = "%s#%d" % (agent, int(row["seq"]))
+    return value
 
 
 def attach_progress(db, agents, *, limit=20):

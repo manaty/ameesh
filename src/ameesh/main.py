@@ -74,6 +74,11 @@
   ameesh context replay --corpus FILE --candidates FILE --out FILE [--force]
         counterfactual replay of the context policy over that corpus: observed
         and counterfactual decisions kept apart, nothing activated (#5135);
+  ameesh conversation tail [<agent>] [--kind K] [--go] [--grep T] [--limit N]
+        [--since D] [--json]
+        bounded read of one agent's conversation journal (#10071): an agent
+        reads only its own, a human only their agent's; the seq of a go to
+        cite with `--accord agent#seq`; read-only, never republished;
   ameesh cost …               turn cost, per-turn usage, gauges and their
         history, pay-per-token provider balance (`cost turns|gauges|balance`);
   ameesh db status [--json]   the mesh database: primary, standbys, replay lag,
@@ -535,6 +540,10 @@ def _dispatch(argv: list[str] | None) -> int:
     if command == "activity":
         from . import activity
         return activity.main(rest)
+    if command == "conversation":
+        # #10071 : lire le journal de SON agent, borné (le seq d'un go)
+        from . import conversation_cli
+        return conversation_cli.main(rest)
     if command == "github" and rest[:1] == ["usage"]:
         # #9964 : consommation GitHub attribuée par hôte (client partagé, gh directs)
         from . import github_usage

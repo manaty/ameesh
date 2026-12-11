@@ -1125,6 +1125,16 @@ class AgentWorker(threading.Thread):
         self.session_turns = 0
         self.session_tokens = 0.0
         self.last_turn_seconds = 0.0
+        #: #10256 : (turn_id, jetons entrée, jetons sortie, jetons ou réponse
+        #: finale non vide au flux) du dernier tour compté
+        self._turn_tokens = None
+        #: #10256 : (turn_id, index de début du flux) du dernier tour lancé,
+        #: pour juger sa réponse même quand sa mesure manque
+        self._turn_debut = None
+        #: #10256 : (turn_id, réponse du modèle) du dernier tour résident à
+        #: usage non natif (Codex app-server, ACP) : son flux brut JSON-RPC ne
+        #: porte pas de message lisible par l'adaptateur
+        self._reponse_residente = None
         self.last_output = ""
         #: L218 : réponse finale du dernier tour (`final` du flux, None si le
         #: flux n'en donne pas), et, pour un tour de résumé, tout son affichage
@@ -6613,6 +6623,7 @@ class AgentWorker(threading.Thread):
         écrite à la réparation porte le même profil ; None = inconnu.
         """
         self._annonce_ram = ""  # un tour neuf n'a encore rien annoncé
+        self._turn_debut = (turn_id, int(start))  # #10256
         try:
             # Capture in the write itself: a replacement may write its marker
             # as soon as ours commits, before a separate read (#1469).
@@ -6743,6 +6754,18 @@ class AgentWorker(threading.Thread):
                                 # provenance — la réparation écrit le même
                                 # profil, ou NULL si le marqueur n'en porte pas
                                 effort=travail.get("effort"))
+            # #10256 : jetons du tour au grand livre, rattachés à SON
+            # identifiant, pour que la clôture du courrier juge l'effet du tour.
+            # Lecture seule, jamais un échec de la comptabilité : un usage sans
+            # compteur vaut 0 (usage absent). À 0 jeton, seule une réponse
+            # finale non vide au flux prouve la lecture (un fil repris au cumul
+            # inchangé, un banc sans compteur) ; un usage nul sans réponse
+            # (tour échoué avant le modèle, compte sans accès) ne prouve rien.
+            entree = getattr(usage, "input_tokens", None) or 0
+            sortie = getattr(usage, "output_tokens", None) or 0
+            self._turn_tokens = (travail.get("turn_id"), entree, sortie,
+                                 bool(entree or sortie)
+                                 or self._tour_a_repondu(debut))
             # Mesure du plafond de contexte (L60), lue sur la ligne écrite.
             self.last_turn_reread = usage.reread_tokens
             self.last_turn_reread_session = usage.session
@@ -6964,6 +6987,53 @@ class AgentWorker(threading.Thread):
             self._compta_ecrit(travail)
         elif travail is not None:
             self._compta_en_echec = True  # marqueur incohérent : jamais autoriser
+
+    def _tour_a_repondu(self, debut: int) -> bool:
+        """#10256 : le flux du tour, depuis son index, porte-t-il une réponse
+        finale non vide ? Relu avec l'adaptateur du harnais, comme
+        `_annonce_des_evenements`. Un événement d'usage à 0/0 seul, ou une
+        réponse vide, ne prouve rien (B cx2 #251977) ; une réponse portée par
+        un événement d'erreur non plus : c'est le canal d'erreur du CLI (un
+        `result` Claude `is_error`, #1397), pas le modèle (B dev3 #53375) ;
+        ni un texte d'erreur du fournisseur ou du compte (authentification,
+        crédit, quota, débit), même rendu comme réponse (auditeur, 11/12).
+        Seul un texte de message du modèle (`model_message` : bloc texte d'un
+        `assistant` Claude du fil principal, `agent_message` Codex, `final`
+        dsh/ACP) compte : un `result` Claude seul est le récapitulatif du CLI,
+        pas une preuve d'appel au modèle (B cx2 #252055).
+        Flux illisible : False (aucune preuve que le modèle a lu sa consigne)."""
+        harnais = self._ledger_harness() or "other"
+        try:
+            adapter = adapters.adapter_for(harnais, resolve=False)
+            with open(self._path("events.jsonl"), encoding="utf-8") as flux:
+                for numero, ligne in enumerate(flux):
+                    if numero < debut:
+                        continue
+                    ligne = ligne.rstrip("\n")
+                    if not ligne:
+                        continue
+                    lu = self._parse(adapter, ligne)
+                    if lu.get("error"):
+                        continue
+                    # B cx2 #252055 : seul un message du modèle lui-même
+                    # (`model_message` de l'adaptateur), jamais le `final`
+                    # normalisé, qui pour Claude vient du `result` du CLI
+                    texte = lu.get("model_message")
+                    if isinstance(texte, str) and texte.strip() \
+                            and not self._texte_de_refus(harnais, texte):
+                        return True
+        except (OSError, ValueError, adapters.HarnessMissing):
+            return False
+        return False
+
+    @staticmethod
+    def _texte_de_refus(harnais: str, texte: str) -> bool:
+        """#10256 : `texte` est-il celui d'un refus du fournisseur ou du compte
+        (authentification, crédit, quota, débit) ? Lu comme un texte du
+        fournisseur, avec les signatures des voies L226b, #4164 et #1270."""
+        return bool(auth_failure.classify(texte)
+                    or provider_credits.classify(harnais, texte)
+                    or rate_limit_mod.classify(texte))
 
     def _annonce_des_evenements(self, debut: int) -> str:
         """Le dernier modèle annoncé par le flux **à partir de l'index du tour**.
@@ -10034,6 +10104,8 @@ class AgentWorker(threading.Thread):
         Le `finally` couvre les tours sans courrier (consigne, suite, relance)
         comme les tours de courrier : `close_mail(result)` solde la réservation
         du tour quand elle existe, puis `_solde_steers` clôt les steers.
+        #10256 : `close_mail` rend l'issue effective du tour (un tour achevé
+        sans aucun jeton ni réponse n'en est pas un) ; c'est elle qui est rendue.
         """
         self._solde_steers(False)  # restes d'un tour précédent, jamais réservés
         spec = self._with_turn_id(spec)
@@ -10041,15 +10113,88 @@ class AgentWorker(threading.Thread):
         result = False
         try:
             result = self._run_turn(spec)
-            return result
         finally:
             if close_mail is not None:
-                close_mail(result)
+                result = bool(close_mail(result))
             self._solde_steers(result, generation)
+        return result
+
+    def _zero_token_turn(self, spec: dict) -> str:
+        """#10256 : le tour lancé est-il sans effet, faute de jeton ?
+
+        Un tour sans jeton d'entrée ni de sortie n'a rien lu : un harnais qui
+        sort 0 sur un compte sans crédit (Codex) le « termine » sans que le
+        modèle ait vu sa consigne. Rend la cause (texte) ou '' : usage nul
+        dans la mesure écrite pour CE tour (`turn_id`) sans réponse finale non
+        vide au flux du tour (un 0 mesuré avec réponse reste effectif),
+        ou usage absent (pas
+        de ligne de grand livre pour ce tour : comptabilité en échec ou
+        suspendue). Un exécuteur médié n'a pas de grand livre local : son
+        tour garde son issue, comme avant.
+        """
+        if getattr(self.runner, "mediated", False):
+            return ""
+        mesure = getattr(self, "_turn_tokens", None)
+        turn_id = spec.get("turn_id")
+        absente = not mesure or not turn_id or mesure[0] != turn_id
+        if not absente and (mesure[1] or mesure[2]):
+            return ""
+        if not self._reponse_du_tour(turn_id, None if absente else mesure[3]):
+            return ("turn without any token measure" if absente
+                    else "turn without any token")
+        # auditeur (11/12) : la raison d'un 0/0 (ou d'une mesure absente)
+        # tenu pour effectif
+        log("[%s] turn %s: %s effectif : réponse du modèle"
+            % (self.name, (turn_id or "")[:8], "mesure absente" if absente
+               else "0/0"))
+        return ""
+
+    def _reponse_du_tour(self, turn_id: str | None, au_flux: bool | None) -> bool:
+        """#10256 : le tour `turn_id` porte-t-il une réponse du modèle ?
+
+        `au_flux` : la lecture du flux faite à la mesure (None : mesure
+        absente, le flux est relu depuis l'index de début du tour). Un
+        résident à usage non natif rend sa réponse par son pilote (B dev3
+        #53422), sous les mêmes bornes que le flux (texte non vide, hors refus
+        du fournisseur ou du compte)."""
+        if not turn_id:
+            return False
+        if au_flux is None:
+            debut = getattr(self, "_turn_debut", None)
+            au_flux = bool(debut and debut[0] == turn_id
+                           and self._tour_a_repondu(debut[1]))
+        if au_flux:
+            return True
+        residente = getattr(self, "_reponse_residente", None)
+        if not residente or residente[0] != turn_id:
+            return False
+        texte = residente[1]
+        return bool(isinstance(texte, str) and texte.strip()
+                    and not self._texte_de_refus(
+                        self._ledger_harness() or "other", texte))
 
     def _close_turn_mail(self, spec: dict, jeton: str, ids: list[int],
-                         result: bool) -> None:
-        """Solde ou libère la réservation de courrier d'un tour."""
+                         result: bool) -> bool:
+        """Solde ou libère la réservation de courrier d'un tour ; rend l'issue
+        effective du tour (#10256)."""
+        # #10256 : tout tour lancé — achevé, en échec (`turn.failed` 401 de
+        # l'incident du 10/12, ou autre), coupé par le cœur — sans aucun jeton
+        # (ou sans mesure) ni réponse du modèle : rien n'a été lu ; la remise
+        # n'est pas tenue pour servie (humain : non soldé ; messages non
+        # passifs : remis en attente, « re-livrés »). Pas de boucle serrée :
+        # un échec est cadencé par le worker (L48 : retombée croissante, arrêt
+        # de la série d'échecs rapides ; refus du compte : agent bloqué).
+        vide = self._zero_token_turn(spec) if self._courrier_lance else ""
+        if vide:
+            log("[%s] turn %s ended as a %s: its mail is not counted as read"
+                % (self.name, (spec.get("turn_id") or "")[:8], vide))
+            if result:
+                # achevé sans rien lire : un échec rapide pour le worker (L48),
+                # qui laisse retomber avant de reprendre le courrier remis en
+                # attente, puis s'arrête si la série dure — jamais une boucle
+                # serrée sur un harnais muet
+                self.fast_failure = True
+            result = False
         if spec.get("human") and self._courrier_lance and result:
             # L77/B9 : le message humain n'est soldé que sur une fin
             # EFFECTIVE du tour. Une mort du harnais après `send` laisse la
@@ -10058,8 +10203,11 @@ class AgentWorker(threading.Thread):
         elif not self._courrier_lance or not result:
             if self._courrier_lance and not spec.get("human"):
                 # #7673 (E2c) : lancé puis coupé par le cœur — ses demandes,
-                # déjà soldées au lancement, repartent en attente.
-                self._requeue_interrupted(spec, jeton, ids)
+                # déjà soldées au lancement, repartent en attente. #10256 :
+                # tout tour sans aucun jeton ni réponse du modèle remet en
+                # attente toute nature non passive.
+                self._requeue_interrupted(
+                    spec, jeton, ids, cause=vide or None)
             # Pas lancé, ou lancé puis mort/échec avant la fin : rien n'est
             # tenu pour servi ; la réservation est libérée et sera reprise.
             try:
@@ -10069,6 +10217,7 @@ class AgentWorker(threading.Thread):
                 # re-livré, signalé (aucune perte).
                 log("[%s] could not cancel the reservation (%s)"
                     % (self.name, exc))
+        return result
 
     def _sonde_sans_tour(self, spec: dict) -> bool:
         """#10086 : cette sonde peut-elle être soldée par l'exécuteur ?
@@ -10209,15 +10358,25 @@ class AgentWorker(threading.Thread):
             return "lease lost"
         return None
 
-    def _requeue_interrupted(self, spec: dict, jeton: str, ids: list[int]) -> None:
+    def _requeue_interrupted(self, spec: dict, jeton: str, ids: list[int],
+                             cause: str | None = None) -> None:
         """#7673 (E2c) : remet en attente les demandes d'un tour coupé par le
         cœur, sous la garde du bail capturé (voir `mail.requeue_interrupted`).
+        #10256 : `cause` donnée (tour sans aucun jeton) remplace celle du cœur
+        et étend la remise à toute nature non passive : une alerte, une
+        désignation ou une notification n'a pas plus été lue qu'une demande.
 
         Les demandes déjà répondues restent répondues ; les autres natures et
         la consigne en attente (`pending_prompt`) ne sont pas touchées. Un
         exécuteur médié n'a pas cette écriture : son comportement est inchangé.
         """
-        cause = self._core_interruption()
+        any_kind = bool(cause)
+        if any_kind:
+            rows = {int(row["id"]): row for row in spec.get("rows") or ()
+                    if row.get("id") is not None}
+            ids = [mid for mid in ids
+                   if mid in rows and not mail.passive_reason(rows[mid])]
+        cause = cause or self._core_interruption()
         if cause is None or not ids:
             return
         if getattr(self.runner, "mediated", False):
@@ -10225,7 +10384,7 @@ class AgentWorker(threading.Thread):
         try:
             out = mail.requeue_interrupted(
                 self.db, self.name, self.runner.runner_id, self.epoch, jeton,
-                spec.get("turn_id"), ids)
+                spec.get("turn_id"), ids, any_kind=any_kind)
         except db_mod.DbError as exc:
             log("[%s] interrupted requests not put back in the queue (%s)"
                 % (self.name, exc))
@@ -10495,7 +10654,7 @@ class AgentWorker(threading.Thread):
         from . import github_identity
         try:
             info = github_identity.apply(env, self.name, self.cfg.config_dir,
-                                         self.cfg.state_dir, lot)
+                                         self.cfg.state_dir, lot, cfg=self.cfg)
         except Exception as exc:  # noqa: BLE001 — le tour part quand même
             log("[%s] github identity not applied: %s" % (self.name, exc))
             return
@@ -10943,6 +11102,14 @@ class AgentWorker(threading.Thread):
         inputs = self._served_message_ids(served_ids)
         evenement = resident_runner.usage_event(
             rp.driver.protocol, fin, turn=self._turn_id or "", inputs=inputs)
+        if evenement is not None:
+            # #10256 : la réponse du modèle (dernier `agentMessage` Codex,
+            # texte final ACP) d'un tour achevé sans erreur ; un résident à
+            # usage natif (Claude) la porte dans son flux, lu à part
+            self._reponse_residente = (
+                self._turn_id,
+                fin.final if fin.status == resident.COMPLETED and not fin.error
+                else "")
         if evenement is not None:
             if not resident_runner.write_usage_event(
                     self._path("events.jsonl"), evenement):
@@ -20261,7 +20428,7 @@ def _attach_env(cfg: Config, name: str, owner: str, epoch: int,
     # #1645 : journal gh et identité GitHub du rôle, comme pour un tour
     from . import github_identity
     try:
-        github_identity.apply(env, name, cfg.config_dir, cfg.state_dir)
+        github_identity.apply(env, name, cfg.config_dir, cfg.state_dir, cfg=cfg)
     except Exception:  # noqa: BLE001 — la session part avec l'identité héritée
         pass
     return env

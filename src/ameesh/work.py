@@ -86,11 +86,13 @@ CRITERION_DECLARED_RE = re.compile(
     r"(?:\s+d[’']acceptation|\s+inchang[ée]e?|\s+mesurable)?"
     r"(?:\*\*)?\s*:\s*(?:\*\*)?([^\n]+?)(?:[.!?](?=\s|$)|\s*$)",
     re.IGNORECASE | re.MULTILINE)
-#: la note qui constate le critère, datée après le dernier gel ; « vérifié » au
-#: singulier ou au pluriel, accents acceptés ou non.
+#: la note qui constate le critère, datée après le dernier gel et après
+#: l'activation en staging du commit fusionné (#10203) ; « vérifié » au
+#: singulier ou au pluriel, accents acceptés ou non. La mesure suit les
+#: deux-points : une note sans mesure ne constate rien (`criterion_measure`).
 CRITERION_VERIFIED_RE = re.compile(
     r"(?:^|(?<=[.!?])\s+)(?:\*\*)?critères?\s+v[ée]rifi[ée]e?s?"
-    r"(?:\*\*)?\s*:",
+    r"(?:\*\*)?\s*:(?:\*\*)?([^\n]*)",
     re.IGNORECASE | re.MULTILINE)
 # The development module owns its stages and compatibility transitions.
 from .modules import registry as _module_registry
@@ -4158,15 +4160,41 @@ def acceptance_criterion(body: str) -> str:
     return " ".join(found.group(1).split()).strip(" .;")
 
 
-def criterion_retention(st, row: dict, *, since: float | None = None) -> dict | None:
+def criterion_measure(note: str) -> str:
+    """#10203 : la mesure d'une note « critère vérifié : <mesure> », ou "".
+
+    La mesure est le texte qui suit les deux-points, sur la même ligne ; sans
+    lettre ni chiffre (vide, « … », « - »), la note ne constate rien."""
+    for found in CRITERION_VERIFIED_RE.finditer(str(note or "")):
+        measure = " ".join(found.group(1).split()).strip(" *")
+        if re.search(r"\w", measure):
+            return measure
+    return ""
+
+
+def _criterion_unreadable(row: dict, exc: Exception, since) -> dict:
+    return {"what": "unreadable",
+            "motif": "journal des critères illisible (%s: %s)"
+                     % (type(exc).__name__, " ".join(str(exc).split())[:120]),
+            "by": str(row.get("assignee") or ""), "since": since or None}
+
+
+def criterion_retention(st, row: dict, *, since: float | None = None, sha: str = "",
+                        activated=None) -> dict | None:
     """#10088 : la retenue qui empêche de fermer un lot au seul constat de fusion.
 
     Un lot dont le corps déclare un critère d'acceptation (`acceptance_criterion`)
-    n'est fermé que si son journal porte une note « critère vérifié : … » après
-    le dernier gel (`since`, à défaut le gel lu sur la ligne) : une fusion qui
-    précède la mesure ne prouve pas le critère (canon §5). Rend la retenue
-    `{what, motif, by, since}`, `what: "unreadable"` si le journal ne peut pas
-    être lu (une erreur ne doit jamais autoriser une fermeture), ou None.
+    n'est fermé que si son journal porte une note « critère vérifié : <mesure> »
+    à mesure non vide (`criterion_measure`), postérieure au dernier gel (`since`,
+    à défaut le gel lu sur la ligne) **et**, pour le projet que couvrent les
+    attestations (`activation.measures`), à l'activation en staging du commit
+    fusionné `sha` (#10203, canon §5 et §14) : une mesure prise avant que le
+    contenu soit actif ne prouve pas le critère. `activated` : `(sha) -> {at,
+    why}` (`activation.activated_at`) ; sans lecteur, sans commit ou sans
+    activation lisible, le lot reste retenu. Rend la retenue `{what, motif, by,
+    since}` (`what: "criterion"`, avec `activation` quand l'activation manque),
+    `what: "unreadable"` si le journal ne peut pas être lu (une erreur ne doit
+    jamais autoriser une fermeture), ou None.
 
     Lecture seule : `close_merged` l'appelle sous le verrou du lot ; les relevés
     à blanc (`plan_git.dry_run_retention`) annoncent la même retenue.
@@ -4179,38 +4207,62 @@ def criterion_retention(st, row: dict, *, since: float | None = None) -> dict | 
         lot = int(row["id"])
     except (KeyError, TypeError, ValueError):
         return None
+    by = str(row.get("assignee") or "")
     if since is None:
         since = row.get("frozen_at")
         if since is None and "frozen_at" not in row:
             try:
                 marks = st.work.milestones(lot, None)
             except Exception as exc:  # noqa: BLE001 - une erreur retient
-                return {"what": "unreadable",
-                        "motif": "journal des critères illisible (%s: %s)"
-                                 % (type(exc).__name__, " ".join(str(exc).split())[:120]),
-                        "by": str(row.get("assignee") or ""), "since": None}
+                return _criterion_unreadable(row, exc, None)
             since = max((float(mark.get("at_ts") or 0.0)
                          for mark in marks or () if mark.get("kind") == "frozen"),
                         default=0.0)
     since = float(since or 0.0)
+    motif = "critère d'acceptation non vérifié : %s" % criterion[:160]
+    from . import activation
+    # #10203 : la mesure ne vaut qu'une fois le contenu actif en staging.
+    # B (dev3, cx2) : seul le projet que couvrent les attestations peut
+    # dater son activation ; pour un autre projet, la note mesurée après le
+    # gel reste la preuve, sans activation lisible ici.
+    if not activation.measures(row):
+        reading = {"at": None, "why": "", "unmeasured": True}
+    elif activated is None:
+        reading = {"at": None, "why": "activation non lue"}
+    else:
+        try:
+            reading = activated(sha) or {}
+        except Exception as exc:  # noqa: BLE001 - une erreur retient
+            reading = {"at": None, "why": "activation illisible (%s)" % type(exc).__name__}
+    if reading.get("at") is None and not reading.get("unmeasured"):
+        why = str(reading.get("why") or "activation non prouvée")
+        return {"what": "criterion", "activation": why,
+                "motif": "%s — en attente d'activation staging : %s" % (motif, why),
+                "by": by, "since": since or None}
+    active_at = None if reading.get("at") is None else float(reading["at"])
     try:
         # Tout le journal : une note de vérification ancienne compte encore, et
         # une borne basse laisserait un lot vérifié impossible à fermer.
         events = st.work.events(lot, None)
     except Exception as exc:  # noqa: BLE001 - une erreur retient
-        return {"what": "unreadable",
-                "motif": "journal des critères illisible (%s: %s)"
-                         % (type(exc).__name__, " ".join(str(exc).split())[:120]),
-                "by": str(row.get("assignee") or ""), "since": since or None}
+        return _criterion_unreadable(row, exc, since)
     for event in events or ():
         created = event.get("created_ts")
-        if created is not None and float(created) < since:
+        if created is None:
+            # une note non datée ne se place ni après le gel ni après l'activation
             continue
-        if CRITERION_VERIFIED_RE.search(str(event.get("note") or "")):
+        if float(created) < since or (active_at is not None
+                                      and float(created) <= active_at):
+            continue
+        if criterion_measure(event.get("note") or ""):
             return None
-    return {"what": "criterion",
-            "motif": "critère d'acceptation non vérifié : %s" % criterion[:160],
-            "by": str(row.get("assignee") or ""), "since": since or None}
+    if active_at is None:
+        return {"what": "criterion", "motif": motif, "by": by, "since": since or None}
+    return {"what": "criterion", "activated_at": active_at,
+            "motif": "%s — actif en staging depuis %s : mesurer puis noter "
+                     "« critère vérifié : <mesure> »"
+                     % (motif, time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(active_at))),
+            "by": by, "since": since or None}
 
 
 def close_merged(db: Db, item_id: int, *, sha: str = "", actor: str = "", source: str = "",
@@ -4244,9 +4296,11 @@ def close_merged(db: Db, item_id: int, *, sha: str = "", actor: str = "", source
 
     #10088 (canon §5) : sous le même verrou, un lot dont le corps déclare un
     critère d'acceptation (`acceptance_criterion`) n'est fermé que si une note
-    « critère vérifié : … » postérieure à son dernier gel le constate ; sinon
-    `withheld`, la fusion reste à faire constater après la vérification. Une
-    fusion qui précède la mesure ne prouve pas le critère.
+    « critère vérifié : <mesure> » à mesure non vide, postérieure à son dernier
+    gel et à l'activation en staging de `sha` (#10203,
+    `activation.activated_at`), le constate ; sinon `withheld`, la fusion reste
+    à faire constater après la vérification. Une fusion qui précède la mesure
+    ne prouve pas le critère.
 
     `content_guard` (#2744) : callable `(storage, row) -> retention | None`,
     appelé **sous le verrou de ligne du lot**, juste avant la fermeture ; une
@@ -4376,7 +4430,14 @@ def close_merged(db: Db, item_id: int, *, sha: str = "", actor: str = "", source
                             # Le gel se relit sous le verrou, pas dans l'item lu
                             # avant : un gel glissé entre les deux ne doit pas
                             # valider une note antérieure.
-                            criterion = criterion_retention(storage.of(tx), locked)
+                            # #10203 : et après l'activation en staging du
+                            # commit fusionné, lue sur les attestations.
+                            from . import activation
+                            criterion = criterion_retention(
+                                storage.of(tx), locked, sha=sha,
+                                activated=lambda ref: activation.activated_at(
+                                    tx, ref, lot=int(item_id),
+                                    cfg=getattr(db, "cfg", None)))
                             if criterion is not None:
                                 retention = criterion
                         if retention is not None:

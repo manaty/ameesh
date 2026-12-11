@@ -617,6 +617,11 @@ HORS_CONTRAT = {
     "roadmap_portfolio_moves": {"name", "version", "decision_id", "actor", "project",
                                 "before_project", "recorded_at", "delegated", "approval",
                                 "binding_id"},
+    # #10191 (0658) : journal des ajouts de délégués et de projets d'un
+    # ordre existant, même périmètre que les déplacements.
+    "roadmap_portfolio_changes": {"name", "version", "decision_id", "actor",
+                                  "add_delegates", "add_projects", "delegated",
+                                  "approval", "binding_id", "recorded_at"},
     # #9569 : dernier relevé sain de la file et gel de la création. État
     # interne de la porte de création, lu par les passes de découpage, la
     # veille GitHub et `ameesh work creation-gate` ; fermé aux deux rôles
