@@ -6,8 +6,11 @@ synthétiques et le venv jetable est créé par un Python du banc. La production
 est faite avec le Python système root quand il existe (`/usr/bin/python3`),
 car la garde de #5666 refuse un home non root ; sinon le Python du banc sert
 et seuls les contrôles de propriétaire sont élargis à son propriétaire réel
-(`_accepter_le_proprietaire_du_banc`). `InterpreteurTest` vérifie le refus d'un
-home non root dans les deux cas. La construction de la roue ameesh est
+(`_accepter_le_proprietaire_du_banc`). Le repli n'est permis que si le home du
+Python du banc est protégé ; sinon la preuve est sautée et nommée (#10286 :
+sur un runner hébergé, setup-python installe sous /opt/hostedtoolcache, créé
+en 0777 par l'image). `InterpreteurTest` vérifie le refus d'un home non root
+dans les deux cas. La construction de la roue ameesh est
 remplacée par la roue du wheelhouse pour le test d'intégration ;
 `_comparer_roues` est éprouvée séparément sur de vraies archives ZIP.
 `_preparer_outil` est aussi remplacé : le chemin pip réel est exercé par
@@ -257,18 +260,59 @@ def _version_python(python):
     return lignes[0]
 
 
+def _interpreteur_du_banc_protege(python):
+    """Le Python du banc peut-il tenir lieu d'interpréteur de production ?
+
+    La garde de #5666 refuse un home non root ou inscriptible par le groupe
+    ou les autres ; `_accepter_le_proprietaire_du_banc` n'élargit que le
+    propriétaire, jamais les droits. Un home monde-inscriptible ne peut donc
+    pas servir de preuve de production (#10286 : sur un runner hébergé,
+    setup-python installe sous /opt/hostedtoolcache, que l'image crée en 0777).
+    """
+    try:
+        executable = Path(python).resolve(strict=True)
+        home = executable.parent
+        home_info = home.lstat()
+        exe_info = executable.lstat()
+    except OSError:
+        return False
+    owners = (0, os.geteuid())
+    return (
+        stat.S_ISDIR(home_info.st_mode) and not home.is_symlink()
+        and home_info.st_uid in owners
+        and not home_info.st_mode & 0o022
+        and not home_info.st_mode & 0o7000
+        and stat.S_ISREG(exe_info.st_mode) and exe_info.st_nlink == 1
+        and exe_info.st_uid in owners
+        and not exe_info.st_mode & 0o022
+        and not exe_info.st_mode & 0o7000)
+
+
 def _python_du_banc():
     """(python, version, vérifie_root) des productions jetables du test.
 
     La version vient d'une sonde dans l'environnement de la production : celle
     du banc (``platform.python_version()``) peut mentir quand setup-python a
     exporté LD_LIBRARY_PATH.
+
+    Sans Python root de la bonne version, le repli sur le Python du banc n'est
+    valable que si son home passerait la garde une fois le propriétaire élargi.
+    Sinon la preuve de production est sautée et nommée, jamais mise en échec
+    par l'environnement (#10286).
     """
     trouve = _python_root()
     if trouve is not None:
         return trouve[0], trouve[1], True
-    return (sys.executable,
-            _version_python(sys.executable) or platform.python_version(),
+    python = sys.executable
+    if not _interpreteur_du_banc_protege(python):
+        raise unittest.SkipTest(
+            'preuve de production #5666 : aucun Python root %d.%d ; le home '
+            'du Python du banc n’est pas protégé (droits élargis au seul '
+            'propriétaire) : %s'
+            % (sys.version_info[0], sys.version_info[1],
+               Path(python).resolve().parent))
+    return (python,
+            _version_python(python) or platform.python_version(),
             False)
 
 
@@ -650,6 +694,43 @@ class SondeTest(unittest.TestCase):
         self.assertNotIn('LD_LIBRARY_PATH', env)
         self.assertNotIn('PYTHONHOME', env)
         self.assertNotIn('PYTHONPATH', env)
+
+
+class BancInterpreteurTest(unittest.TestCase):
+    """#10286 : le repli sur le Python du banc exige un home protégé.
+
+    Sur un runner hébergé, /opt/hostedtoolcache est en 0777 : la garde de
+    production refuse ce home, et le banc ne peut pas tenir lieu de production.
+    Le repli est alors sauté et nommé, jamais laissé échouer en setUpClass.
+    """
+
+    def setUp(self):
+        self.root = _racine_temporaire(self, '5666-banc-')
+        self.home = self.root / 'home'
+        self.home.mkdir(mode=0o700)
+        self.python = self.home / 'python3'
+        self.python.write_text('#!/bin/sh\nexit 1\n')
+        self.python.chmod(0o755)
+
+    def test_home_ou_binaire_non_protege_refuse_le_repli(self):
+        self.assertTrue(_interpreteur_du_banc_protege(self.python))
+        self.home.chmod(0o777)
+        self.assertFalse(_interpreteur_du_banc_protege(self.python))
+        self.home.chmod(0o2775)
+        self.assertFalse(_interpreteur_du_banc_protege(self.python))
+        self.home.chmod(0o700)
+        self.python.chmod(0o664)
+        self.assertFalse(_interpreteur_du_banc_protege(self.python))
+
+    def test_repli_impossible_est_saute_et_nomme(self):
+        with mock.patch.object(
+                sys.modules[__name__], '_python_root', return_value=None), \
+                mock.patch.object(
+                    sys.modules[__name__], '_interpreteur_du_banc_protege',
+                    return_value=False):
+            with self.assertRaisesRegex(unittest.SkipTest,
+                                        'home du Python du banc'):
+                _python_du_banc()
 
 
 def _empreinte_binaire(chemin):
