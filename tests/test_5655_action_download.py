@@ -3,6 +3,7 @@ import copy
 import importlib.util
 import io
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -228,7 +229,7 @@ class ArchiveCacheTest(unittest.TestCase):
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"),
-                     "native systemd units and GNU install (/dev/stdin)")
+                     "native systemd units and install")
 class NativeInstallationTest(unittest.TestCase):
     def test_install_check_refresh_and_remove_native_units_without_touching_guest(self):
         installer = ROOT / 'deploy/ci-flotte/install-action-cache.sh'
@@ -249,6 +250,22 @@ class NativeInstallationTest(unittest.TestCase):
                 tar.addfile(member, io.BytesIO(b'test'))
             binary = root / 'bin'
             binary.mkdir()
+            # #10286 : Ubuntu 26.04 (ubuntu-latest) livre l'install d'uutils,
+            # qui refuse « /dev/stdin » en tuyau quand la cible existe déjà
+            # (uutils/coreutils#12407) : le second --install d'un drop-in
+            # échouait. Le témoin reproduit ce refus pour que le
+            # rafraîchissement reste éprouvé sur tout hôte.
+            real_install = os.path.abspath(shutil.which('install') or '')
+            self.assertTrue(Path(real_install).is_file())
+            shim = binary / 'install'
+            shim.write_text('#!' + sys.executable + '\n' + """
+import os, sys
+if '/dev/stdin' in sys.argv[1:]:
+    sys.stderr.write('install: No such file or directory\\n')
+    sys.exit(1)
+os.execv(%r, ['install', *sys.argv[1:]])
+""" % real_install)
+            shim.chmod(0o755)
             curl = binary / 'curl'
             curl.write_text('#!' + sys.executable + "\nimport os,shutil,sys\nshutil.copyfile(os.environ['FAKE_ARCHIVE'], sys.argv[sys.argv.index('--output')+1])\n")
             curl.chmod(0o755)
