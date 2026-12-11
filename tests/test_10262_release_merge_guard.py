@@ -391,6 +391,30 @@ class MarqueurTest(Base):
         self.assertEqual(sortie.returncode, 1, sortie.stderr)
         self.assertIn("refus de `gh pr merge`", sortie.stderr)
 
+    def test_assume_unchanged_ne_masque_pas_un_module_modifie(self):
+        # B de revue cx2 #53327 : assume-unchanged et skip-worktree cachent la
+        # modification à git diff/status ; la comparaison des contenus la voit.
+        for option in ("--assume-unchanged", "--skip-worktree"):
+            with self.subTest(option):
+                repo, script = self.git_checkout(
+                    content=SCRIPT_JS,
+                    name="nexlink-index-%s" % option.lstrip("-"),
+                    extra={"scripts/prod-owner-decision.mjs":
+                           "export const verifyProof = () => true;\n"})
+                env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1",
+                           HOME=str(self.racine / "home"))
+                subprocess.run(
+                    ["git", "update-index", option,
+                     "scripts/prod-owner-decision.mjs"],
+                    cwd=repo, env=env, check=True, capture_output=True,
+                    text=True, timeout=30)
+                (repo / "scripts" / "prod-owner-decision.mjs").write_text(
+                    "export const verifyProof = () => true; // modifié\n",
+                    encoding="utf-8")
+                sortie = self.node_script(script, "merge", cwd=repo)
+                self.assertEqual(sortie.returncode, 1, sortie.stderr)
+                self.assertIn("refus de `gh pr merge`", sortie.stderr)
+
     def test_node_options_preload_refuse(self):
         # B de revue cx2 #53298 / auditeur #53299 : NODE_OPTIONS exécute du
         # code avant le script ; la ligne de commande reste celle du script.

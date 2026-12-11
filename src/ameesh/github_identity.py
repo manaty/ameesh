@@ -645,15 +645,26 @@ def _git(args, cwd=None):
     return proc.stdout.strip() if proc.returncode == 0 else ""
 
 
-def _git_ok(args, cwd=None):
-    """Vrai si git réussit (code 0) sans sortie."""
+def _git_hashes(paths, cwd=None):
+    """Hash des blobs des fichiers `paths` (même ordre), ou None.
+
+    `None` sur échec, liste vide ou nom multiligne (le protocole de
+    `--stdin-paths` est ligne à ligne).
+    """
+    if not paths or any("\n" in nom for nom in paths):
+        return None
     try:
         import subprocess
-        proc = subprocess.run(["git"] + args, cwd=cwd, capture_output=True,
-                              text=True, timeout=5)
+        proc = subprocess.run(
+            ["git", "hash-object", "--stdin-paths"], cwd=cwd,
+            input="\n".join(paths) + "\n", capture_output=True, text=True,
+            timeout=30)
     except Exception:
-        return False
-    return proc.returncode == 0 and not proc.stdout.strip()
+        return None
+    if proc.returncode != 0:
+        return None
+    trouves = proc.stdout.splitlines()
+    return trouves if len(trouves) == len(paths) else None
 
 
 #: Variables qui font charger du code par l'éditeur de liens ou par Node avant
@@ -745,6 +756,44 @@ def _cwd_repository():
     return _remote_slug(_git(["config", "--get", "remote.origin.url"]))
 
 
+def _scripts_tree_matches(root, branch):
+    """`scripts/` du checkout est-il exactement l'arbre de origin/<branch> ?
+
+    La comparaison porte sur les contenus (hash-object) et sur la liste des
+    fichiers, sans passer par `git diff`/`git status` : ces commandes
+    respectent assume-unchanged et skip-worktree, qui masquent une modification
+    (B de revue cx2 #53327). Les fichiers non suivis, même ignorés, sont vus
+    par le parcours du répertoire.
+    """
+    liste = _git(["ls-tree", "-r", "-z", "origin/%s" % branch, "--", "scripts/"],
+                 cwd=root)
+    if not liste:
+        return False
+    attendus = {}
+    for entree in liste.split("\0"):
+        if not entree:
+            continue
+        meta, sep, chemin = entree.partition("\t")
+        bits = meta.split()
+        if not sep or len(bits) < 3 or bits[1] != "blob":
+            return False
+        attendus[chemin] = bits[2]
+    presents = set()
+    for dossier, _sous, noms in os.walk(os.path.join(root, "scripts")):
+        for nom in noms:
+            chemin = os.path.join(dossier, nom)
+            if not os.path.isfile(chemin):  # fifo, socket, appareil…
+                return False
+            presents.add(os.path.relpath(chemin, root).replace(os.sep, "/"))
+    if presents != set(attendus):
+        return False
+    ordre = sorted(attendus)
+    hashes = _git_hashes(ordre, cwd=root)
+    if hashes is None:
+        return False
+    return all(h == attendus[chemin] for h, chemin in zip(hashes, ordre))
+
+
 def _proof_script_trusted(script):
     """Le fichier exécuté est-il le vrai `scripts/release-pr-proof.mjs` ?
 
@@ -754,11 +803,12 @@ def _proof_script_trusted(script):
     est un dépôt de production, et que son contenu soit exactement le blob de
     `origin/<branche de prod>` — la même règle que `assertBaseGate` du script.
     Tout `scripts/` doit aussi être l'arbre de `origin/<prod>`, sans
-    modification ni fichier non suivi : le script importe
-    `./prod-owner-decision.mjs`, qui serait sinon relu depuis le checkout (B
-    de revue auditeur #53299). Un faux script, ou un script modifié, ne passe
-    pas ; le vrai script, lui, a déjà relu la preuve avant d'appeler
-    `gh pr merge`.
+    modification ni fichier non suivi, comparé par contenu et indépendamment
+    de l'index (assume-unchanged, skip-worktree : B de revue cx2 #53327) : le
+    script importe `./prod-owner-decision.mjs`, qui serait sinon relu depuis le
+    checkout (B de revue auditeur #53299). Un faux script, ou un script
+    modifié, ne passe pas ; le vrai script, lui, a déjà relu la preuve avant
+    d'appeler `gh pr merge`.
     """
     real = os.path.realpath(script)
     root = _git(["rev-parse", "--show-toplevel"], cwd=os.path.dirname(real))
@@ -774,11 +824,7 @@ def _proof_script_trusted(script):
     branch = _repo_production(origin)
     if not branch:
         return False
-    if not _git_ok(["diff", "--quiet", "origin/%s" % branch, "--", "scripts/"],
-                   cwd=root):
-        return False
-    if not _git_ok(["status", "--porcelain", "--untracked-files=all", "--",
-                    "scripts/"], cwd=root):
+    if not _scripts_tree_matches(root, branch):
         return False
     expected = _git(["rev-parse", "--verify",
                      "origin/%s:scripts/release-pr-proof.mjs" % branch],
