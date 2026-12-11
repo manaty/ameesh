@@ -121,6 +121,23 @@ class ZeroTokenTurnTest(PgTestCase):
             self.assertTrue(worker.run_turn(spec))
         self.assertIsNotNone(mail.get(self.db, rid)["delivered_ts"])
 
+    def test_claude_error_result_without_call_requeues_its_request(self):
+        # un refus fournisseur Claude avant tout appel au modèle : `result`
+        # `is_error` non vide, usage nul ; son texte est le canal d'erreur du
+        # CLI, pas une réponse : la demande repart en attente
+        worker = self._worker("refus-claude", harness="claude")
+        rid = mail.send(self.db, "orch", "refus-claude",
+                        "Review request: lot #6", kind="request")
+        spec = worker.pick()
+        with self._env(AMEESH_TEST_CLAUDE_NO_CALL="1", AMEESH_TEST_IS_ERROR="1",
+                       AMEESH_TEST_RESULT="Claude AI usage limit reached",
+                       AMEESH_TEST_EXIT="1"):
+            self.assertFalse(worker.run_turn(spec))
+        row = mail.get(self.db, rid)
+        self.assertIsNone(row["delivered_ts"])
+        self.assertEqual(row["status"], "pending")
+        self.assertTrue(mail.maybe_redelivered(row))
+
     def test_other_failure_without_token_keeps_its_outcome(self):
         # un échec du harnais qui n'est pas un refus du compte n'est pas
         # rejoué (#7673 : il bouclerait), même sans jeton

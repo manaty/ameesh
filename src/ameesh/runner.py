@@ -6873,8 +6873,10 @@ class AgentWorker(threading.Thread):
         """#10256 : le flux du tour, depuis son index, porte-t-il une réponse
         finale non vide ? Relu avec l'adaptateur du harnais, comme
         `_annonce_des_evenements`. Un événement d'usage à 0/0 seul, ou une
-        réponse vide, ne prouve rien (B cx2 #251977) ; flux illisible : False
-        (aucune preuve que le modèle a lu sa consigne)."""
+        réponse vide, ne prouve rien (B cx2 #251977) ; une réponse portée par
+        un événement d'erreur non plus : c'est le canal d'erreur du CLI (un
+        `result` Claude `is_error`, #1397), pas le modèle (B dev3 #53375).
+        Flux illisible : False (aucune preuve que le modèle a lu sa consigne)."""
         try:
             adapter = adapters.adapter_for(self._ledger_harness() or "other",
                                            resolve=False)
@@ -6886,6 +6888,8 @@ class AgentWorker(threading.Thread):
                     if not ligne:
                         continue
                     lu = self._parse(adapter, ligne)
+                    if lu.get("error"):
+                        continue
                     final = lu.get("final")
                     if isinstance(final, str) and final.strip():
                         return True
