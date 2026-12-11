@@ -73,14 +73,49 @@ class TrainCoverTest(unittest.TestCase):
         alerts = [
             {"type": "train_stuck", "project": "nexlink", "target": "nexlink:develop"},
             dict(_slo(10219, "verdict_merge", 1, "codex1", 0, project="nexlink"),
-                 critical=True),
+                 critical=True, merge_target="nexlink:develop"),
             _slo(10226, "green_verdict", 1, "codex1", 0, project="nexlink"),
-            _slo(10243, "verdict_merge", 1, "impl", 0, project="ameesh"),
+            dict(_slo(10243, "verdict_merge", 1, "impl", 0, project="ameesh"),
+                 merge_target="ameesh:main"),
         ]
         out = exploitation._slo_covered_by_train(alerts)
         self.assertEqual([(a["type"], a.get("lot")) for a in out],
                          [("train_stuck", None), ("slo_breach", 10226),
                           ("slo_breach", 10243)])
+
+    def test_a_train_covers_only_its_target(self):
+        """dev3 : une release P1 (cible `main`), une fusion de canon ou une
+        cible illisible gardent l'alerte quand le train tient `develop`."""
+        alerts = [
+            {"type": "train_stuck", "project": "nexlink", "target": "nexlink:develop"},
+            dict(_slo(10301, "verdict_merge", 3, "rel", 0, project="nexlink"),
+                 critical=True, merge_target="nexlink:main"),
+            dict(_slo(10302, "verdict_merge", 1, "impl", 0, project="nexlink"),
+                 merge_target=None),
+            _slo(10303, "verdict_merge", 1, "impl", 0, project="nexlink"),
+        ]
+        out = exploitation._slo_covered_by_train(alerts)
+        self.assertEqual([a.get("lot") for a in out], [None, 10301, 10302, 10303])
+
+    def test_merge_target_of_a_lot(self):
+        cache = {}
+        with mock.patch("ameesh.intake_neighbors.project_target",
+                        return_value="origin/develop") as declared:
+            self.assertEqual(exploitation._slo_merge_target(
+                None, {"app": "nexlink", "branch_target": "main"}, None,
+                cache=cache), "nexlink:main")
+            self.assertEqual(exploitation._slo_merge_target(
+                None, {"app": "nexlink"}, None, cache=cache), "nexlink:develop")
+            self.assertEqual(exploitation._slo_merge_target(
+                None, {"app": "nexlink"}, {"what": "merge"}, cache=cache),
+                "nexlink:develop")
+            self.assertIsNone(exploitation._slo_merge_target(
+                None, {"app": "nexlink", "branch_target": "develop"},
+                {"what": "merge", "canon": True}, cache=cache))
+        self.assertEqual(declared.call_count, 1)
+        with mock.patch("ameesh.intake_neighbors.project_target", return_value=""):
+            self.assertIsNone(exploitation._slo_merge_target(
+                None, {"app": "other"}, None, cache={}))
 
     def test_without_a_train_alert_nothing_changes(self):
         alerts = [_slo(1, "verdict_merge", 1, "a", 0)]
