@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """#10256 — un tour achevé sans aucun jeton (harnais qui sort 0 sur un compte
-sans crédit) ne solde pas son courrier : ses demandes redeviennent non lues,
-signalées « re-livrées » ; un tour qui a consommé des jetons solde comme avant.
+sans crédit) ne solde pas son courrier : ses messages non passifs (demandes,
+alertes, désignations) redeviennent non lus, signalés « re-livrés » ; de même
+quand l'usage du tour est absent ; un tour qui a consommé des jetons solde
+comme avant.
 """
 from __future__ import annotations
 
@@ -60,6 +62,48 @@ class ZeroTokenTurnTest(PgTestCase):
         self.assertIsNotNone(mail.get(self.db, rid)["delivered_ts"])
         self.assertEqual(mail.unread(self.db, "vide"), [])
 
+    def test_zero_token_turn_requeues_non_passive_kinds_only(self):
+        worker = self._worker("alerte")
+        aid = mail.send(self.db, "slo", "alerte", "SLO alert: lot #2 late")
+        rid = mail.send(self.db, "orch", "alerte", "Review request: lot #2",
+                        kind="request")
+        pid = mail.send(self.db, "orch", "alerte", "copy for information",
+                        payload={"info": True})
+        spec = worker.pick()
+        self.assertEqual(sorted(spec["ids"]), sorted([aid, rid, pid]))
+        with self._env(AMEESH_TEST_CODEX_USAGE=ZERO):
+            worker.run_turn(spec)
+        for mid in (aid, rid):
+            row = mail.get(self.db, mid)
+            self.assertIsNone(row["delivered_ts"], mid)
+            self.assertTrue(mail.maybe_redelivered(row), mid)
+        # le passif n'ouvre pas de tour et n'est pas compté par la mesure :
+        # il reste remis, hors de la remise en attente
+        self.assertIsNotNone(mail.get(self.db, pid)["delivered_ts"])
+        spec = worker.pick()
+        self.assertIn(aid, spec["ids"])
+        self.assertIn(rid, spec["ids"])
+
+    def test_absent_measure_requeues_its_request(self):
+        worker = self._worker("muet")
+        rid = mail.send(self.db, "orch", "muet", "Review request: lot #3",
+                        kind="request")
+        spec = worker.pick()
+        # comptabilité du tour non écrite (en échec ou suspendue)
+        with self._env(), \
+                mock.patch.object(AgentWorker, "_compta_ecrit",
+                                  return_value=False):
+            worker.run_turn(spec)
+        row = mail.get(self.db, rid)
+        self.assertIsNone(row["delivered_ts"])
+        self.assertTrue(mail.maybe_redelivered(row))
+
+    def test_mediated_executor_keeps_its_outcome(self):
+        worker = self._worker("relais")
+        worker._turn_tokens = None
+        with mock.patch.object(worker.runner, "mediated", True, create=True):
+            self.assertEqual(worker._zero_token_turn({"turn_id": "t"}), "")
+
     def test_turn_with_tokens_settles_its_request(self):
         worker = self._worker("plein")
         rid = mail.send(self.db, "orch", "plein", "question", kind="request")
@@ -72,12 +116,16 @@ class ZeroTokenTurnTest(PgTestCase):
     def test_measure_of_another_turn_is_not_used(self):
         worker = self._worker("autre")
         worker._turn_tokens = ("turn-old", 0, 0)
-        self.assertFalse(worker._zero_token_turn({"turn_id": "turn-new"}))
-        self.assertTrue(worker._zero_token_turn({"turn_id": "turn-old"}))
+        # la mesure d'un autre tour n'est pas celle de ce tour : usage absent
+        self.assertEqual(worker._zero_token_turn({"turn_id": "turn-new"}),
+                         "turn without any token measure")
+        self.assertEqual(worker._zero_token_turn({"turn_id": "turn-old"}),
+                         "turn without any token")
         worker._turn_tokens = None
-        self.assertFalse(worker._zero_token_turn({"turn_id": "turn-old"}))
+        self.assertEqual(worker._zero_token_turn({"turn_id": "turn-old"}),
+                         "turn without any token measure")
         worker._turn_tokens = ("turn-old", 0, 3)
-        self.assertFalse(worker._zero_token_turn({"turn_id": "turn-old"}))
+        self.assertEqual(worker._zero_token_turn({"turn_id": "turn-old"}), "")
 
 
 if __name__ == "__main__":
