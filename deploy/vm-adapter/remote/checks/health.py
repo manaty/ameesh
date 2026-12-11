@@ -21,6 +21,11 @@ TimeoutStopSec) and systemd shows a controlled `deactivating`, `inactive` or
 out of the proven runner set instead of turning the whole receipt red at
 every restart wave; a stable inactive/failed unit, a crash loop and any
 stable wrong mode still refuse. The green receipt keeps its schema.
+
+#10258 B1: the published pids are the runners proven after the probe;
+readiness is read on that same set, then their identity is re-probed. A
+runner that came back without a lease, or a process replaced during the
+probe, is never covered by the earlier snapshot.
 """
 import importlib.util
 import json
@@ -417,28 +422,15 @@ def produce(*, card=CARD, boot=BOOT, reader=document):
                     '--property=RuntimeMaxSec=%d' % seconds, '--property=TimeoutStopSec=1',
                     '--property=EnvironmentFile=' + cfg['environment_file'],
                     '--', str(python), '-I', '-m', 'ameesh', *verb]
+        healthy, reason = False, None
         try:
             stage = 'doctor'
             command(transient(30, 'doctor'), end, capture=False)
-            stage = 'readiness'
-            # Bounded: one registry read, after doctor, for the runners above;
-            # the host control is read only when a runner holds no lease
-            # and is not excused (#9577); a closed return names its probe, a
-            # closed drain excuses every runner (#9638).
-            rows = json.loads(command(transient(8, 'list', '--json'), end))
-            ids = [state[2] for state in proven]
-            probe, drained = None, False
-            if isinstance(rows, list) and lacking(rows, ids, time.time()):
-                host = runner_host(rows, ids)
-                control = json.loads(command(
-                    transient(8, 'host', 'status', host), end))
-                probe = closed_return_probe(control, host)
-                drained = closed_drain(control, host)
-            readiness(rows, ids, time.time(), probe=probe, drained=drained)
-            healthy = True
         except Exception as error:
             # doctor red does not hide version_mode, still proven below.
-            reason, healthy = failure(stage, error), False
+            reason = failure(stage, error)
+        else:
+            healthy = True
         stage = 'runners-after'
         after = [runner_state(unit, venv, verifier, end) for unit in units]
         proven_after = [state for state in after if state is not None]
@@ -450,6 +442,42 @@ def produce(*, card=CARD, boot=BOOT, reader=document):
         for was, now_state in zip(before, after):
             if was is not None and now_state is not None and was[1:] != now_state[1:]:
                 raise ValueError('runner changed during health probe')
+        if healthy:
+            try:
+                stage = 'readiness'
+                # #10258 B1 (ameesh-cx2): the receipt publishes the runners
+                # proven after doctor, not those proven before. Read readiness
+                # on that published set: a runner that came back without a
+                # lease, or a process replaced during the probe, must not be
+                # covered by an earlier snapshot. The host control is read
+                # only when a published runner holds no lease and is not
+                # excused (#9577); a closed return names its probe, a closed
+                # drain excuses every runner (#9638).
+                rows = json.loads(command(transient(8, 'list', '--json'), end))
+                ids = [state[2] for state in proven_after]
+                probe, drained = None, False
+                if isinstance(rows, list) and lacking(rows, ids, time.time()):
+                    host = runner_host(rows, ids)
+                    control = json.loads(command(
+                        transient(8, 'host', 'status', host), end))
+                    probe = closed_return_probe(control, host)
+                    drained = closed_drain(control, host)
+                readiness(rows, ids, time.time(), probe=probe, drained=drained)
+            except Exception as error:
+                reason, healthy = failure(stage, error), False
+            if healthy:
+                # #10258 B1: readiness was read for these exact processes;
+                # prove once more that they were not replaced meanwhile, so
+                # the published pids are the ones the proof covers. A stale
+                # identity invalidates version_mode too, not only doctor. A
+                # runner that was still transitioning is not published and
+                # may finish its restart during this read without breaking
+                # the proof for the published ones.
+                stage = 'runners-after'
+                stable = [runner_state(unit, venv, verifier, end) for unit in units]
+                if any(was is not None and now_state != was
+                       for was, now_state in zip(after, stable)):
+                    raise ValueError('runner changed during health probe')
         if verifier.venv_installe(venv) != live:
             raise ValueError('runner changed during health probe')
         result.update(version_mode=True, doctor=healthy, mode='execute',
