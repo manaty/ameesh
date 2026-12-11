@@ -1691,7 +1691,8 @@ def _notify(cfg, db, project: str, listing: Sequence[Mapping]) -> str:
 
 def _candidates(listing: Sequence[Mapping], *, loads: Mapping, project: str, families,
                 pilot: str, closed_hosts: Sequence[str] = (),
-                unreadable_profiles: Optional[list] = None) -> list:
+                unreadable_profiles: Optional[list] = None,
+                relief: Sequence[str] = ()) -> list:
     """The project's candidates, its pilot removed.
 
     The project's agents plus the agents of another team that declare it under
@@ -1707,10 +1708,22 @@ def _candidates(listing: Sequence[Mapping], *, loads: Mapping, project: str, fam
     candidates = rd.candidates_from_registry(listing, loads=loads, project=project,
                                              families=families,
                                              closed_hosts=closed_hosts,
-                                             unreadable_profiles=unreadable_profiles)
+                                             unreadable_profiles=unreadable_profiles,
+                                             relief=relief)
     if pilot:
         candidates = [candidate for candidate in candidates if candidate.name != pilot]
     return candidates
+
+
+def _pace_relief(cfg, db) -> tuple:
+    """#10172 : les familles en pénurie dont un relecteur retenu par la seule
+    allure est candidat (`review_pace_relief.starved`). Une lecture
+    impossible n'en nomme aucune : le rythme tient."""
+    from . import review_pace_relief
+    try:
+        return tuple(sorted(review_pace_relief.starved(cfg, db)))
+    except Exception:  # noqa: BLE001 - doute : aucune exception au rythme
+        return ()
 
 
 def _manual(db, item: Mapping) -> list:
@@ -2250,7 +2263,8 @@ def prepare(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
     candidates = _candidates(listing, loads=_loads(db, unreadable=unreadable),
                              project=project, families=families, pilot=notify,
                              closed_hosts=closed_hosts,
-                             unreadable_profiles=profile_unreadable)
+                             unreadable_profiles=profile_unreadable,
+                             relief=_pace_relief(cfg, db))
     if unreadable and note_unreadable:
         _note_unreadable(db, int(lot), str(item.get("state") or ""), unreadable)
     if profile_unreadable:
@@ -5769,7 +5783,7 @@ def resume_waiting(cfg, db, *, memo: Optional[dict] = None,
                     for candidate in _candidates(
                         listing, loads={}, project=project, families=families,
                         pilot=_notify(cfg, db, project, listing),
-                        closed_hosts=closed)
+                        closed_hosts=closed, relief=_pace_relief(cfg, db))
                     if candidate.available}
             freeze = _latest_freeze(db, lot)
             if not freeze:

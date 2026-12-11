@@ -542,7 +542,8 @@ def reviewer_eligibility(row: Mapping) -> tuple[bool, str]:
 def candidates_from_registry(rows: Iterable[Mapping], *, loads: Optional[Mapping] = None,
                              project: str = "", families,
                              closed_hosts: Iterable[str] = (),
-                             unreadable_profiles: Optional[list] = None) -> list[Candidate]:
+                             unreadable_profiles: Optional[list] = None,
+                             relief: Iterable[str] = ()) -> list[Candidate]:
     """The candidates of a project: real family, availability, caller's charge.
 
     `loads` maps a name to the agent's charge (`review_designation_activation.
@@ -565,7 +566,14 @@ def candidates_from_registry(rows: Iterable[Mapping], *, loads: Optional[Mapping
     and a role (`reviewer_eligibility`). An unreadable capability/roles field
     is not a proof: the candidacy is refused and the caller can journal it
     through `unreadable_profiles` (a list of `(name, reason)`).
+    #10172 (owner decision #249994 a): `relief` names the families short of
+    reviewers (`review_pace_relief.starved`); an agent of such a family held
+    by its pace cap alone (`review_pace_relief.pace_only_row`) is available:
+    its runner serves the review request past the pace cap, never past a hard
+    cap nor into overage.
     """
+    from . import review_pace_relief
+    relief = {str(value or "").strip().lower() for value in relief or ()} - {""}
     loads = loads or {}
     wanted = (project or "").strip()
     closed = {str(value).strip() for value in closed_hosts or () if str(value).strip()}
@@ -590,8 +598,12 @@ def candidates_from_registry(rows: Iterable[Mapping], *, loads: Optional[Mapping
             load = 0
         row = dict(row or {})
         model = str(row.get("model") or row.get("session_model") or "").strip()
-        out.append(Candidate(name=name, family=live_family(row, families=families),
-                             available=is_available(row, closed_hosts=closed),
+        family = live_family(row, families=families)
+        available = is_available(row, closed_hosts=closed) or (
+            family in relief and review_pace_relief.pace_only_row(row)
+            and str(row.get("host") or "").strip() not in closed)
+        out.append(Candidate(name=name, family=family,
+                             available=available,
                              load=max(load, 0),
                              model=model))
     return out
