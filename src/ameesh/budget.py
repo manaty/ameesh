@@ -744,7 +744,7 @@ def add_parsers(sub) -> None:
         "account", help="read the daily envelope of ONE billing account "
         "(read-only; #10249)")
     pa.add_argument("billing_account", metavar="BILLING_ACCOUNT",
-                    help="billing account id (e.g. openai-manaty)")
+                    help="billing account id (e.g. openai-acme)")
     pa.add_argument("--json", action="store_true",
                     help="ameesh-account-budget/1 document")
     prec = bsub.add_parser('reconcile', help='resolve a blocked accounting marker (authorized human only)')
