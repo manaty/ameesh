@@ -4309,18 +4309,26 @@ class WorkItems(interface.WorkItems):
 
     # -- durée estimée et durée réelle (L157) ------------------------------------
     def _estimate_row(self, item_id, minutes, source, actor, *, kind="human",
-                      p80=None, metric=None, delay=None, delay_p80=None) -> None:
+                      p80=None, metric=None, delay=None, delay_p80=None,
+                      delay_decided=None) -> None:
+        """Écrit une ligne d'historique. #10185 : `delay_decided` vaut true sur
+        une ligne du code courant (qui connaît les colonnes de délai, même
+        quand il n'y a pas de délai) et false sur une ligne N-1 simulée, dont
+        l'absence de délai ne doit pas effacer le dernier délai connu."""
+        if delay_decided is None:
+            delay_decided = kind == "module"
         self.db.execute(
             "INSERT INTO work_item_estimates (work_item_id, minutes, source,"
             " estimated_by, kind, p80_minutes, metric, delay_minutes,"
-            " delay_p80_minutes)"
-            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            " delay_p80_minutes, delay_decided)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
             (int(item_id), int(minutes), source or None, actor or "",
              "module" if kind == "module" else "human",
              int(p80) if p80 is not None else None,
              (metric or None) if kind == "module" else None,
              int(delay) if delay is not None and kind == "module" else None,
-             int(delay_p80) if delay_p80 is not None and kind == "module" else None))
+             int(delay_p80) if delay_p80 is not None and kind == "module" else None,
+             bool(delay_decided)))
 
     def _intake_footprint(self, item_id, paths, actor):
         """#4186 : écrit les chemins d'empreinte `intake` absents (union), avec
@@ -4422,6 +4430,7 @@ class WorkItems(interface.WorkItems):
         return self.db.query(
             "SELECT id, work_item_id, minutes, source, estimated_by, kind,"
             "       p80_minutes, metric, delay_minutes, delay_p80_minutes,"
+            "       delay_decided,"
             "       previous_minutes, previous_source,"
             "       previous_by,"
             "       extract(epoch from previous_at)::float8 AS previous_at_ts,"
@@ -4431,11 +4440,13 @@ class WorkItems(interface.WorkItems):
 
     def module_estimates(self, item_ids) -> list[dict]:
         """#10185 : la dernière estimation `kind = 'module'` de chaque lot
-        demandé (effort, p80, grandeur) et le dernier délai connu du module,
-        en une lecture. Une ligne écrite sans les colonnes du délai (version
-        N-1 après 0661) n'efface pas le délai précédent ; l'effort n'est
-        jamais lu comme un délai. Un lot sans ligne du module est absent ;
-        l'ordre est celui des identifiants."""
+        demandé (effort, p80, grandeur) et le délai en vigueur du module, en
+        une lecture. Une ligne du code courant (`delay_decided`) tranche,
+        qu'elle porte un délai ou qu'elle dise explicitement qu'il n'y en a
+        pas ; seule une ligne N-1, qui ne connaît pas les colonnes de délai,
+        laisse lire le dernier délai antérieur. L'effort n'est jamais lu
+        comme un délai. Un lot sans ligne du module est absent ; l'ordre est
+        celui des identifiants."""
         ids = sorted({int(i) for i in item_ids or ()})
         if not ids:
             return []
@@ -4448,7 +4459,7 @@ class WorkItems(interface.WorkItems):
             "       SELECT x.delay_minutes, x.delay_p80_minutes"
             "         FROM work_item_estimates x"
             "        WHERE x.work_item_id = e.work_item_id AND x.kind = 'module'"
-            "          AND x.delay_minutes IS NOT NULL"
+            "          AND (x.delay_decided OR x.delay_minutes IS NOT NULL)"
             "        ORDER BY x.at DESC, x.id DESC LIMIT 1) d ON true"
             " WHERE e.kind = 'module' AND e.work_item_id IN (%s)"
             " ORDER BY e.work_item_id, e.at DESC, e.id DESC"

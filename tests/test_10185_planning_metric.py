@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import json
 import unittest
+from unittest import mock
 
-from ameesh import estimates, lot_schedule, roadmap_gantt, storage, work
+from ameesh import (estimates, lot_schedule, roadmap_gantt, storage, versions,
+                    work, work_estimate)
 
 from .support import PgTestCase
 
@@ -24,7 +26,8 @@ class ModuleDelayTest(unittest.TestCase):
         module = estimates.module_of([
             {"kind": "module", "minutes": 45, "p80_minutes": 78,
              "metric": "effort", "delay_minutes": 8640,
-             "delay_p80_minutes": 8700, "estimated_by": "module"}])
+             "delay_p80_minutes": 8700, "delay_decided": True,
+             "estimated_by": "module"}])
         self.assertEqual((module["minutes"], module["p80_minutes"]), (45, 78))
         self.assertEqual((module["delay_minutes"], module["delay_p80_minutes"]),
                          (8640, 8700))
@@ -42,12 +45,30 @@ class ModuleDelayTest(unittest.TestCase):
         module = estimates.module_of([
             {"kind": "module", "minutes": 45, "p80_minutes": 78,
              "metric": "effort", "delay_minutes": 8640,
-             "delay_p80_minutes": 8700, "estimated_by": "module"},
+             "delay_p80_minutes": 8700, "delay_decided": True,
+             "estimated_by": "module"},
             {"kind": "module", "minutes": 60, "p80_minutes": 90,
-             "metric": "effort", "estimated_by": "module"}])
+             "metric": "effort", "delay_decided": False,
+             "estimated_by": "module"}])
         self.assertEqual((module["minutes"], module["p80_minutes"]), (60, 90))
         self.assertEqual((module["delay_minutes"], module["delay_p80_minutes"]),
                          (8640, 8700))
+
+    def test_a_newer_explicit_unknown_delay_does_not_reuse_the_old_one(self):
+        # A new estimate for another assignee whose corpus gives no delay is
+        # decided: it must not present the previous agent's delay as in force.
+        module = estimates.module_of([
+            {"kind": "module", "minutes": 45, "p80_minutes": 78,
+             "metric": "effort", "delay_minutes": 8640,
+             "delay_p80_minutes": 8700, "delay_decided": True,
+             "estimated_by": "module"},
+            {"kind": "module", "minutes": 60, "p80_minutes": 90,
+             "metric": "effort", "delay_minutes": None,
+             "delay_p80_minutes": None, "delay_decided": True,
+             "estimated_by": "module"}])
+        self.assertEqual((module["minutes"], module["p80_minutes"]), (60, 90))
+        self.assertIsNone(module["delay_minutes"])
+        self.assertIsNone(module["delay_p80_minutes"])
 
     def test_module_delay_only_for_a_module_in_force(self):
         lot = {"estimate_source": "module", "module_delay_minutes": 8640,
@@ -149,6 +170,36 @@ class ScheduleDelayOriginTest(unittest.TestCase):
                          (2 * self.DAY, 10 * self.DAY))
 
 
+class VersionsDelayOriginTest(unittest.TestCase):
+    """#10185/B1: the version forecast must use the same request origin as
+    the schedule for a module delay, for started and not-started lots."""
+
+    DAY = 86400.0
+    DAY_MIN = 1440.0
+
+    def _row(self, **extra):
+        row = {"id": 1, "title": "lot", "state": "build", "assignee": None,
+               "created_ts": 0.0, "started_ts": None,
+               "estimate_source": "module",
+               "module_delay_minutes": 10 * self.DAY_MIN,
+               "module_delay_p80_minutes": 10 * self.DAY_MIN}
+        row.update(extra)
+        return row
+
+    def test_a_started_lot_is_dated_from_the_request(self):
+        row = self._row(started_ts=8 * self.DAY)
+        out = versions._p80([row], None, None, now=9 * self.DAY)
+        self.assertEqual(out[1]["date"], versions._local_day(10 * self.DAY))
+
+    def test_a_not_started_lot_is_dated_from_the_request(self):
+        out = versions._p80([self._row()], None, None, now=9 * self.DAY)
+        self.assertEqual(out[1]["date"], versions._local_day(10 * self.DAY))
+
+    def test_a_past_deadline_is_not_forecast_before_now(self):
+        out = versions._p80([self._row()], None, None, now=20 * self.DAY)
+        self.assertEqual(out[1]["date"], versions._local_day(20 * self.DAY))
+
+
 class PlanningMetricPgTest(PgTestCase):
     def test_module_delay_is_stored_read_and_used_for_dates(self):
         self.register("dev-a", "deepseek", model="deepseek-flash", cwd=self.tmp)
@@ -195,7 +246,7 @@ class PlanningMetricPgTest(PgTestCase):
             delay=8640, delay_p80=8700)
         work_storage._estimate_row(
             lot["id"], 45, "module", "module", kind="module", p80=78,
-            metric="effort")
+            metric="effort", delay_decided=False)
         schedule = lot_schedule.build(self.db, assignee="dev-a", now=1000.0)
         entry = next(e for queue in schedule["queues"] if queue["assignee"] == "dev-a"
                      for e in queue["lots"] if e["id"] == lot["id"])
@@ -205,6 +256,42 @@ class PlanningMetricPgTest(PgTestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         view = json.loads(proc.stdout)["estimate"]
         self.assertEqual(view["delay_minutes"], 8640)
+
+    def test_reassignment_without_a_delay_does_not_reuse_the_old_agent_delay(self):
+        # #10185/B2: a new module estimate for another assignee whose corpus
+        # gives no delay is decided (delay_decided), so the previous agent's
+        # delay is not presented as in force and does not date the lot.
+        self.register("dev-a", "deepseek", model="deepseek-flash", cwd=self.tmp)
+        self.register("dev-b", "codex", model="gpt-6.1-sol", cwd=self.tmp)
+        lot = work.add(self.db, title="reassigned", type="evolution",
+                       app="ameesh", actor="orch", assignee="dev-a")
+        work_storage = storage.of(self.db).work
+        work_storage.record_module_estimate(
+            lot["id"], minutes=45, p80=78, metric="effort",
+            delay=8640, delay_p80=8700)
+        module = {"minutes": 60, "p80_minutes": 90, "metric": "effort",
+                  "delay_minutes": None, "delay_p80_minutes": None,
+                  "samples": 0, "group": {}}
+        with mock.patch.object(work_estimate, "automatic", return_value=module):
+            out = work.assign(self.db, lot["id"], "dev-b", actor="orch",
+                              cfg=self.cfg)
+        self.assertEqual(out["item"]["assignee"], "dev-b")
+        self.assertEqual(out["item"]["estimate_source"], "module")
+        bulk = work_storage.module_estimates([lot["id"]])
+        self.assertEqual((bulk[0]["minutes"], bulk[0]["delay_minutes"]),
+                         (60, None))
+        history = estimates.module_of(work_storage.estimates(lot["id"]))
+        self.assertEqual((history["minutes"], history["delay_minutes"]), (60, None))
+        schedule = lot_schedule.build(self.db, assignee="dev-b", now=1000.0)
+        entry = next(e for queue in schedule["queues"] if queue["assignee"] == "dev-b"
+                     for e in queue["lots"] if e["id"] == lot["id"])
+        self.assertIsNone(entry["basis"])
+        self.assertIsNone(entry["p80_minutes"])
+        proc = self.mesh("work", "show", str(lot["id"]), "--json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        view = json.loads(proc.stdout)["estimate"]
+        self.assertIsNone(view["delay_minutes"])
+        self.assertIsNone(view["module"]["delay_minutes"])
 
     def test_the_gantt_exposes_the_two_fields_separately(self):
         self.register("dev-a", "deepseek", model="deepseek-flash", cwd=self.tmp)

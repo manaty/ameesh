@@ -452,9 +452,10 @@ def module_delay(lot: dict) -> tuple | None:
     """#10185 : `(p50, p80)` minutes du délai de l'estimation du module en
     vigueur, ou None. Le délai (demande → livraison) est distinct de l'effort
     (`estimate_minutes`) : il date un lot, l'effort dit sa charge. Une
-    estimation humaine, ou une ligne du module sans délai (avant 0661, ou
-    écrite par la version précédente après 0661), n'en donne pas : l'appelant
-    laisse le lot non daté, jamais un effort présenté comme un délai."""
+    estimation humaine, ou une ligne du module sans délai disponible (avant
+    0661, version précédente après 0661, ou délai explicitement inconnu de la
+    nouvelle estimation), n'en donne pas : l'appelant laisse le lot non daté,
+    jamais un effort présenté comme un délai."""
     if (lot.get("estimate_source") or "") != "module":
         return None
     p50 = _f(lot.get("module_delay_minutes"))
@@ -467,9 +468,11 @@ def module_delay(lot: dict) -> tuple | None:
 def attach_module_delay(db, rows: list[dict]) -> list[dict]:
     """#10185 : pose `module_delay_minutes` / `module_delay_p80_minutes` sur
     les lignes dont l'estimation en vigueur vient du module ; une lecture,
-    aucune sans telle ligne. Les dates (`lot_schedule`, `versions`) lisent
-    ensuite :func:`module_delay`. Une ligne déjà attachée (même à None) n'est
-    pas relue : plusieurs vues peuvent partager les mêmes lignes."""
+    aucune sans telle ligne. Le délai est celui que `module_estimates`
+    résout : une ligne du code courant tranche, une ligne N-1 laisse le
+    dernier délai connu. Les dates (`lot_schedule`, `versions`) lisent ensuite
+    :func:`module_delay`. Une ligne déjà attachée (même à None) n'est pas
+    relue : plusieurs vues peuvent partager les mêmes lignes."""
     ids = [int(row["id"]) for row in rows
            if (row.get("estimate_source") or "") == "module"
            and "module_delay_minutes" not in row]
@@ -494,11 +497,14 @@ def module_of(estimates) -> dict | None:
     l'effort, la grandeur estimée, et #10185 le délai (demande → livraison),
     distinct de l'effort.
 
-    Le délai vient de la ligne du module la plus récente qui en porte un :
-    une ligne écrite par la version N-1 après 0661 n'a pas les colonnes du
-    délai et n'efface pas le dernier délai connu — l'effort de cette ligne ne
-    devient jamais une date. Aucune ligne du module n'en portant, le délai
-    reste nul."""
+    Le délai vient de la ligne du module la plus récente qui tranche : une
+    ligne du code courant (`delay_decided`, avec ou sans délai) l'emporte ;
+    seule une ligne écrite par la version N-1 après 0661, qui ne connaît pas
+    les colonnes du délai, laisse lire le dernier délai connu — l'effort de
+    cette ligne ne devient jamais une date. Une nouvelle estimation qui dit
+    explicitement ne pas connaître le délai ne reprend donc pas celui de
+    l'ancien assigné. Aucune ligne du module ne tranchant, le délai reste
+    nul."""
     rows = [row for row in (estimates or ())
             if (row.get("kind") or "human") == "module"]
     if not rows:
@@ -506,10 +512,11 @@ def module_of(estimates) -> dict | None:
     row = rows[-1]
     minutes = int(row["minutes"])
     p80 = int(row.get("p80_minutes") or minutes)
-    delayed = next((r for r in reversed(rows)
-                    if r.get("delay_minutes") is not None), None)
-    delay = delayed.get("delay_minutes") if delayed else None
-    delay_p80 = delayed.get("delay_p80_minutes") if delayed else None
+    decided = next((r for r in reversed(rows)
+                    if r.get("delay_decided")
+                    or r.get("delay_minutes") is not None), None)
+    delay = decided.get("delay_minutes") if decided else None
+    delay_p80 = decided.get("delay_p80_minutes") if decided else None
     return {"minutes": minutes, "p80_minutes": max(minutes, p80),
             "metric": row.get("metric") or "effort",
             "delay_minutes": int(delay) if delay is not None else None,

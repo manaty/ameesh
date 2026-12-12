@@ -166,6 +166,14 @@ def pinned_ts(lot: dict, plan: dict | None, force: bool = False) -> float | None
     return plan_mod.day_start_ts(str(plan["planned_start"])[:10])
 
 
+def delay_origin(lot: dict, now: float) -> float:
+    """#10185 : une origine de délai module est la demande (`created_ts`),
+    jamais le début du travail. Sans date de création, le présent, faute de
+    mieux — un délai sans origine ne se recale pas sur le début."""
+    origin = lot.get("created_ts")
+    return float(now if origin is None else origin)
+
+
 def plan_queue(lots: list[dict], plans: dict, body: dict | None, agent: dict | None, *,
                now: float, force: bool = False) -> list[dict]:
     """The schedule of ONE agent's queue (pure): one entry per lot, in the
@@ -214,8 +222,7 @@ def plan_queue(lots: list[dict], plans: dict, body: dict | None, agent: dict | N
         # twice), and it may already be past.
         deadline_med = deadline_p80 = None
         if d.get("basis") == "module delay":
-            origin = lot.get("created_ts")
-            origin = now if origin is None else float(origin)
+            origin = delay_origin(lot, now)
             deadline_med = origin + median_s
             deadline_p80 = origin + p80_s
             if started is not None:
