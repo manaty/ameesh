@@ -2,8 +2,8 @@
 tenu dans une minorité d'heures, les autres concordant au cent (#10166),
 désigne un consommateur hors du grand livre et nomme ces heures ; un écart
 réparti sur toutes les heures garde la piste du barème. La baisse entre deux
-relevés est répartie au prorata sur les heures qu'elle recouvre ; entre
-relevés espacés de plus d'une heure, elle n'est citée que comme plage."""
+relevés n'est rangée dans une heure que si l'intervalle y tient entier ;
+sinon elle est citée comme plage incertaine, entière, jamais répartie."""
 
 import unittest
 from types import SimpleNamespace
@@ -73,13 +73,20 @@ class DriftHoursTest(unittest.TestCase):
         self.assertIn("02:00 (+15.00 $)", alert["detail"])
         self.assertNotIn("03:00 (", alert["detail"])
 
-    def test_intervalle_a_cheval_reparti_au_prorata(self):
-        # relevé de 03:00 absent : 02:45-03:15, la rafale se partage
-        # pour moitié
+    def test_intervalle_a_cheval_reste_une_plage(self):
+        # relevé de 03:00 absent : 02:45-03:15 franchit l'heure ; la rafale
+        # n'est ni répartie ni rangée dans une heure
         rows, costs = scenario(0.25, 0.25, {3 * H + STEP: 15.0}, skip={3 * H})
         [alert] = drift(rows, costs)
-        self.assertIn("02:00 (+7.50 $)", alert["detail"])
-        self.assertIn("03:00 (+7.50 $)", alert["detail"])
+        self.assertIn("uncertain ranges (readings across an hour boundary): "
+                      "02:45-03:15 (+15.00 $)", alert["detail"])
+        self.assertNotIn("the gap sits in", alert["detail"])
+        self.assertNotIn("02:00 (", alert["detail"])
+        self.assertNotIn("03:00 (", alert["detail"])
+        self.assertNotIn("7.50", alert["detail"])
+        [span] = alert["off_ledger_hours"]
+        self.assertEqual((span["kind"], span["start_ts"], span["end_ts"], span["excess_usd"]),
+                         ("span", START + 2 * H + 3 * STEP, START + 3 * H + STEP, 15.0))
 
     def test_releves_espaces_cites_comme_plage(self):
         # aucun relevé de 05:00 à 09:00 : la rafale n'a pas d'heure
@@ -97,7 +104,8 @@ class DriftHoursTest(unittest.TestCase):
         rows, costs = scenario(0.25, 0.25, {9 * H: 10.0, 17 * H + STEP: 8.0},
                                skip={5 * H + k * STEP for k in range(1, 16)})
         [alert] = drift(rows, costs)
-        self.assertIn("05:00-09:00 (+10.00 $), 17:00 (+8.00 $)", alert["detail"])
+        self.assertIn("the gap sits in 17:00 (+8.00 $) UTC; uncertain ranges (readings "
+                      "across an hour boundary): 05:00-09:00 (+10.00 $) UTC", alert["detail"])
 
     def test_ecart_uniforme_reste_le_bareme(self):
         # barème sous-évalué d'un tiers : chaque heure s'écarte pareil
