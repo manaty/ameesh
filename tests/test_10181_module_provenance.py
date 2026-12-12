@@ -18,21 +18,23 @@ MIGRATION = (pathlib.Path(work_estimate.__file__).parent / "migrations"
              / "0662_work_item_estimates_module_group.sql")
 
 # The N-1 write, verbatim from `_estimate_row` and `record_module_estimate`
-# before #10181 (main 6637a632b): it names none of the three new columns.
+# before #10181 (main 1ba59648c, with the #10185 delay): it names none of
+# the three new columns.
 N1_MODULE_ROW = (
     "INSERT INTO work_item_estimates (work_item_id, minutes, source,"
-    " estimated_by, kind, p80_minutes, metric)"
-    " VALUES (%s, %s, %s, %s, %s, %s, %s)")
+    " estimated_by, kind, p80_minutes, metric, delay_minutes,"
+    " delay_p80_minutes)"
+    " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)")
 N1_IN_FORCE = (
     "UPDATE work_items SET estimate_minutes = %s,"
     "       estimate_source = 'module', estimate_by = 'module',"
     "       estimate_at = now() WHERE id = %s")
 
 
-def n1_module_estimate(db, item_id, minutes, p80, metric):
+def n1_module_estimate(db, item_id, minutes, p80, metric, delay=None, delay_p80=None):
     """Replays an N-1 module write against the new schema."""
     db.execute(N1_MODULE_ROW, (int(item_id), int(minutes), "module", "module",
-                               "module", int(p80), metric))
+                               "module", int(p80), metric, delay, delay_p80))
     db.execute(N1_IN_FORCE, (int(minutes), int(item_id)))
 
 
@@ -52,6 +54,7 @@ class GroupKeyTest(unittest.TestCase):
               mock.patch.object(work_estimate.engine, "build", return_value=engine)):
             result = work_estimate.automatic(object(), project="acme", type="evolution")
         self.assertEqual(result, {"minutes": 45, "p80_minutes": 90, "metric": "effort",
+                                  "delay_minutes": None, "delay_p80_minutes": None,
                                   "samples": 54, "group": {"type": "evolution"},
                                   "level": "type", "key": "type=evolution"})
 
@@ -103,15 +106,17 @@ class GanttProvenanceTest(project_links_tests.ProjectLinksTest):
                                   samples=7)
         st.set_estimate(board, 480, source="github-board", actor="human:alex")
         # a module row written by N-1 code, which knows none of the new columns
-        n1_module_estimate(self.db, legacy, 30, 60, "effort")
+        n1_module_estimate(self.db, legacy, 30, 60, "effort", 600, 900)
         gantt_tests.attach(self.db, "acme/routing", [module, board, legacy])
         with self.db.transaction(isolation="REPEATABLE READ", read_only=True) as tx:
             view = roadmap_gantt.read(tx, ["acme/routing"])
         lots = {item["id"]: item for item in view["projects"][0]["lots"]}
         self.assertEqual(lots[module]["estimate"], {
             "minutes": 45, "kind": "module", "source": "module", "p80_minutes": 90,
-            "metric": "effort",
+            "metric": "effort", "effort_minutes": 45, "effort_p80_minutes": 90,
+            "delay_minutes": None, "delay_p80_minutes": None,
             "module": {"minutes": 45, "p80_minutes": 90, "metric": "effort",
+                       "delay_minutes": None, "delay_p80_minutes": None,
                        "level": "type", "key": "type=evolution", "samples": 54}})
         self.assertEqual(lots[board]["estimate"]["source"], "github-board")
         self.assertEqual(lots[board]["estimate"]["kind"], "human")
@@ -119,6 +124,7 @@ class GanttProvenanceTest(project_links_tests.ProjectLinksTest):
         self.assertEqual(lots[board]["estimate"]["module"]["samples"], 7)
         self.assertEqual(lots[legacy]["estimate"]["module"],
                          {"minutes": 30, "p80_minutes": 60, "metric": "effort",
+                          "delay_minutes": 600, "delay_p80_minutes": 900,
                           "level": None, "key": None, "samples": None})
 
     def test_n1_write_reads_back_with_null_group(self):
