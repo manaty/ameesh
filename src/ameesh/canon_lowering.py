@@ -758,9 +758,8 @@ def settled_for_lot(cfg, db, lot, repo: str, base, head, paths: Iterable, *,
     doute ni une baisse journalisés ailleurs. Pour la porte (`lifts` faux),
     une mesure à 0 sans conclusion journalisée de la tête l'est aussi : la
     conclusion de la désignation a pu être perdue à l'écriture. Une
-    conclusion à 0 journalisée ne lève pas non plus une baisse ou un doute
-    qu'une marque de désignation de la tête a compté sans qu'aucune
-    conclusion journalisée le porte (`designated_floor`)."""
+    conclusion à 0 ne descend pas non plus sous le plancher de la dernière
+    marque de désignation de la tête (`designated_floor`)."""
     own = for_lot(cfg, repo, base, head, paths)
     if own is None or db is None or lot is None:
         return own
@@ -775,15 +774,11 @@ def settled_for_lot(cfg, db, lot, repo: str, base, head, paths: Iterable, *,
     if not entries:
         return _doubt(found, "aucune conclusion journalisée pour %s"
                       % own.head[:12])
-    # #10343 B (cx2, dev3) : une conclusion à 0 journalisée plus tôt (un hôte
-    # sans le dépôt d'un projet) masquerait la baisse d'une désignation dont
-    # l'écriture a été perdue. La marque de désignation, elle, est écrite
-    # avec le gel (`risk_trace`). Si une désignation de cette tête a compté
-    # deux avis et qu'aucune conclusion journalisée ne le dit (ni doute, ni
-    # baisse), sa conclusion est perdue : la porte tient deux avis. Un doute
-    # journalisé garde son cours : une mesure écrite le lève (#10318).
-    if any(not entry["measured"] or entry["floor"] >= 2 for entry in entries):
-        return found
+    # #10343 B (cx2, dev3) : une conclusion à 0 journalisée (un hôte sans le
+    # dépôt d'un projet, ou un doute ancien déjà levé) masquerait la baisse
+    # d'une désignation dont l'écriture a été perdue. La marque de la
+    # désignation, elle, est écrite avec le gel (`risk_trace`) : la porte ne
+    # descend jamais sous le plancher de la dernière désignation de la tête.
     try:
         designated = designated_floor(db, int(lot), own.head)
     except Exception as exc:  # noqa: BLE001 - marques illisibles : un doute
@@ -797,7 +792,10 @@ def settled_for_lot(cfg, db, lot, repo: str, base, head, paths: Iterable, *,
 
 def designated_floor(db, lot: int, head: str) -> int:
     """#10343 : le plancher de baisse du canon (`required_from.canon_lowering`)
-    le plus haut que les marques de désignation de la tête `head` ont écrit.
+    de la dernière marque de désignation de la tête `head`, celle dont les
+    relecteurs sont désignés. Une désignation plus récente qui mesure sans
+    baisse le ramène à 0 ; un doute ou une baisse journalisés plus tôt ne
+    comptent pas à sa place.
 
     0 sans marque de cette tête. Lève si le journal est illisible."""
     from . import plan_git, storage
@@ -806,15 +804,14 @@ def designated_floor(db, lot: int, head: str) -> int:
     rows = storage.of(db).work.events_noted(
         "%s%d:" % (pg.MARK_PREFIX, int(lot)), 0.0, ids=[int(lot)]) or []
     floor = 0
-    for row in rows:
+    for row in sorted(rows, key=lambda r: int((r or {}).get("id") or 0)):
         mark = pg.designation_of((row or {}).get("note"))
         trace = pg.risk_trace_of(mark) if mark else None
         if not trace or trace.get("quality") != "recorded":
             continue
         if plan_git.full_commit_id((trace.get("freeze") or {}).get("sha")) != head:
             continue
-        floor = max(floor, int((trace.get("required_from") or {})
-                               .get("canon_lowering") or 0))
+        floor = int((trace.get("required_from") or {}).get("canon_lowering") or 0)
     return floor
 
 

@@ -106,14 +106,32 @@ class FailClosedTest(host_tests.SameConclusionAcrossHostsTest):
         self.assertIn("désignation de", klass["canon_lowering"]["settled_by"])
         self.assertGreaterEqual(merge_queue.required_verdicts(klass), 2)
 
-    def test_a_journaled_doubt_is_still_lifted_by_a_written_measure(self):
-        # la marque à deux avis ne fige rien quand sa conclusion est au
-        # journal : la mesure écrite ensuite lève le doute (#10318)
+    def test_a_journaled_doubt_is_still_lifted_by_a_later_designation(self):
+        # la désignation suivante mesure et désigne un avis : sa marque, la
+        # dernière, lève le doute de la précédente (#10318)
         self.assertEqual(self._designate(self.host_a), 2)
         self._mark(2)
         self.assertEqual(self._designate(self.host_b), 1)
+        self._mark(0)
         self.assertEqual(self._gate(self.host_a), 0)
         self.assertEqual(self._gate(self.host_b), 0)
+
+    def test_an_old_lifted_doubt_does_not_hide_a_lost_designation_write(self):
+        # B cx2 sur 6932bb746e97 : journal [doute, mesure 0], le doute levé
+        self.assertEqual(self._designate(self.host_a), 2)
+        self._mark(2)
+        self.assertEqual(self._designate(self.host_b), 1)
+        self._mark(0)
+        self.assertEqual(self._gate(self.host_b), 0)
+        # une désignation suivante compte une baisse : marque écrite, preuve
+        # perdue ; le doute ancien ne remplace pas sa conclusion
+        self._mark(2)
+        self.assertEqual([(e["measured"], e["floor"]) for e in canon_lowering.journaled(
+            self.db, self.lot, self.head)], [(False, 2), (True, 0)])
+        klass = self._klass(self.host_b)
+        self.assertEqual(klass["canon_lowering"]["floor"], 2)
+        self.assertIn("désignation de", klass["canon_lowering"]["settled_by"])
+        self.assertGreaterEqual(merge_queue.required_verdicts(klass), 2)
 
     def test_an_unreadable_designation_mark_is_a_doubt(self):
         self.assertEqual(self._designate(self.host_b), 1)
