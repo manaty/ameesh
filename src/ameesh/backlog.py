@@ -1792,12 +1792,6 @@ def auto_take(cfg, db, *, now: float | None = None, idle_s: float = DEFAULT_TAKE
     released = external_release_blocked(db, lots, now=now)
     if released:
         lots = [item for item in lots if int(item["id"]) not in released]
-    # #10369 : un lot rendu deux fois après une prise spontanée est hors de
-    # portée des preneurs spontanés : il attend une attribution nominative.
-    if lots:
-        out_of_reach = spontaneous_returns(st.work, [item["id"] for item in lots])
-        lots = [item for item in lots
-                if out_of_reach.get(int(item["id"]), 0) < OUT_OF_REACH_RETURNS]
     from . import project_plan
     plan_snapshots = {}
     lots = project_plan.eligible(db, lots, cfg=cfg, now=now, phase=False,
@@ -1815,10 +1809,17 @@ def auto_take(cfg, db, *, now: float | None = None, idle_s: float = DEFAULT_TAKE
         if queue_holds:
             queue = [item for item in queue
                      if not _hold_blocks(item, queue_holds.get(int(item["id"])), now)]
-    if queue:
-        out_of_reach = spontaneous_returns(st.work, [item["id"] for item in queue])
-        queue = [item for item in queue
-                 if out_of_reach.get(int(item["id"]), 0) < OUT_OF_REACH_RETURNS]
+    # #10369 : un lot rendu deux fois après une prise spontanée est hors de
+    # portée des preneurs spontanés : il attend une attribution nominative.
+    # Une seule lecture bornée par passe, lots d'équipe et file ensemble.
+    if lots or queue:
+        out_of_reach = spontaneous_returns(
+            st.work, [item["id"] for item in lots] + [item["id"] for item in queue])
+        if out_of_reach:
+            lots = [item for item in lots
+                    if out_of_reach.get(int(item["id"]), 0) < OUT_OF_REACH_RETURNS]
+            queue = [item for item in queue
+                     if out_of_reach.get(int(item["id"]), 0) < OUT_OF_REACH_RETURNS]
     if not lots and not queue:
         # #1677 (c) : même sans lot prenable, un lot en qa sans verdict (ou à
         # correction due) peut occuper un agent au repos — la sonde est bon
