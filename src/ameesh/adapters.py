@@ -887,6 +887,10 @@ class ClaudeStream(StreamReader):
             ]
             if texts:
                 out["display"] = texts
+            if principal and any(isinstance(t, str) and t.strip() for t in texts):
+                # #10256 (B cx2 #252055) : texte d'un message du modèle lui-même,
+                # jamais le `result` récapitulatif du CLI
+                out["model_message"] = "\n".join(t for t in texts if isinstance(t, str))
             if isinstance(message.get("usage"), dict):
                 # L105 : usage d'UN appel au modèle (répété sur chaque bloc du
                 # même message : l'id sert à ne le compter qu'une fois)
@@ -946,6 +950,7 @@ class CodexStream(StreamReader):
                 # L218 : le dernier message de l'agent est la réponse du tour,
                 # même vide (un commentaire antérieur n'en tient pas lieu)
                 out["final"] = item.get("text") or ""
+                out["model_message"] = item.get("text") or ""  # #10256
             elif item.get("type") not in (None, "", "agent_message", "reasoning"):
                 # L105 : une action (commande, outil, fichier) terminée : point sûr
                 out["safe_point"] = True
@@ -1007,6 +1012,7 @@ class DshStream(StreamReader):
         elif kind == "final":
             text = event.get("text") or ""
             out["final"] = text
+            out["model_message"] = text  # #10256 : le texte final du modèle
             out["display"] = ["%s: %s" % (END_OF_TURN_MARK, text[:300])]
             if isinstance(event.get("cost_usd"), (int, float)):
                 out["cost"] = float(event["cost_usd"])
@@ -1121,6 +1127,7 @@ class AcpStream(StreamReader):
         elif kind == "final":
             text = event.get("text") or ""
             out["final"] = text
+            out["model_message"] = text  # #10256 : le texte final du modèle
             stop = event.get("stopReason") or "?"
             out["display"] = ["%s (%s)%s" % (
                 END_OF_TURN_MARK, stop, ": %s" % text[:300] if text else "")]

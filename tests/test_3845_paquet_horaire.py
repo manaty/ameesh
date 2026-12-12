@@ -503,6 +503,22 @@ class ComposeTest(Base):
         self.assertTrue(self.shell.ran("ci", "run", "4000", "--full"))
         self.assertNotIn(ph.MARK_CI + HEAD, ph.marks(self.shell.items[4000]))
 
+    def test_ci_full_deja_rouge_avant_le_releve_ne_fait_pas_echouer_le_tic(self):
+        # #10215 : run conclu rouge à 10:58:51, listé par `ci status` à
+        # 10:58:56 ; entre les deux, `ci run` refuse et le tic sortait en rc 1.
+        self.shell.items[4000] = carrier()
+        self.shell.ci_run = (1, "", (
+            "ameesh ci run: lot #4000: 1 request(s) already ran on PR #7331 for "
+            "4ddb65b80244 (base dee8ccefa4e9), none green (failure): --force to "
+            "request the CI again (explicit resumption of a red or cancelled run)"))
+        self.assertIn("déjà conclue non verte", ph.tick(self.ctx))
+        self.assertNotIn(ph.MARK_CI + HEAD, ph.marks(self.shell.items[4000]))
+        # le relevé rattrapé : le tic suivant suit le rouge sans redemander
+        self.shell.ci[4000] = {"runs": [red_run(best=(3801, 3807))]}
+        self.shell.argvs.clear(); self.shell.calls.clear()
+        self.assertIn("rouge consigné", ph.tick(self.ctx))
+        self.assertEqual(self.shell.ran("ci", "run"), [])
+
     def test_ci_full_refusee_hors_quota_reste_une_panne(self):
         self.shell.items[4000] = carrier()
         self.shell.ci_run = (1, "", "ameesh ci run: refus inattendu")

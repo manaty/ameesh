@@ -2403,13 +2403,7 @@ class CostBook:
         `turn.completed`.
         Aucune erreur de lecture n'est fatale : le motif est nommé.
         """
-        empty = {"usage": None, "reason": None, "turn_started": None,
-                 "peak_usage": None, "peak_partial": False,
-                 "peak_reasons": [], "compaction": None,
-                 # #7494 : de quoi compter un tour clos avant `turn.completed`
-                 # (usage du tour et cumul du fil, entrée cache comprise).
-                 "usage_total": None, "thread_total": None,
-                 "thread_before": None}
+        empty = _codex_measure_empty()
         path = self.codex_rollout(thread)
         if not path:
             return dict(empty, reason=context_metrics.REASON_JOURNAL_MISSING)
@@ -2420,198 +2414,7 @@ class CostBook:
         except OSError:
             return dict(empty,
                         reason=context_metrics.REASON_JOURNAL_UNREADABLE)
-
-        saw_token_count = False
-        task_seen = False
-        task_start: float | None = None
-        #: #7494 : dernier cumul du fil du tour et cumul qui le précède ; le
-        #: premier `token_count` rencontré en remontant porte le total de fin
-        #: de tour, le dernier d'avant `task_started` le repère de départ.
-        turn_total: dict | None = None
-        thread_before: dict | None = None
-        before_boundary = False
-        # Événements du tour, lus de la fin vers le début puis remis dans
-        # l'ordre : `("usage", dict|None)` et `("compaction", None)`.
-        events: list[tuple[str, dict | None]] = []
-        # Parcours de la fin vers le début : le premier `token_count` lisible
-        # est le dernier du journal ; le `task_started` rencontré ensuite est
-        # celui du même tour (les relevés antérieurs sont plus haut dans le
-        # fichier, donc jamais atteints).
-        for ligne in _lines_reverse(path):
-            if (b"token_count" not in ligne and b"task_started" not in ligne
-                    and b'"compacted"' not in ligne
-                    and b"context_compacted" not in ligne):
-                continue
-            try:
-                event = json.loads(ligne)
-            except ValueError:
-                continue
-            top = event.get("type") if isinstance(event, dict) else None
-            payload = event.get("payload") if isinstance(event, dict) else None
-            if before_boundary:
-                # #7494 : premier `token_count` avant le `task_started` du tour
-                # = cumul du fil au moment où le tour commence. Les items de
-                # compaction d'avant le tour ne lui sont pas attribués.
-                if isinstance(payload, dict) and payload.get("type") == "token_count":
-                    info = payload.get("info")
-                    total = info.get("total_token_usage") \
-                        if isinstance(info, dict) else None
-                    if isinstance(total, dict) and total:
-                        thread_before = total
-                    break
-                continue
-            if top == "compacted":
-                # item de rollout écrit APRÈS une compaction réussie
-                events.append(("compaction", None))
-                continue
-            if not isinstance(payload, dict):
-                continue
-            kind = payload.get("type")
-            if kind == "task_started":
-                task_seen = True
-                raw_start = payload.get("started_at")
-                if isinstance(raw_start, (int, float)) \
-                        and not isinstance(raw_start, bool):
-                    task_start = float(raw_start)
-                else:
-                    stamp = event.get("timestamp") if isinstance(event, dict) else None
-                    if isinstance(stamp, str):
-                        try:
-                            task_start = _dt.datetime.fromisoformat(
-                                stamp.replace("Z", "+00:00")).timestamp()
-                        except ValueError:
-                            task_start = None
-                before_boundary = True
-                continue
-            if kind == "token_count":
-                saw_token_count = True
-                info = payload.get("info")
-                candidate = info.get("last_token_usage") \
-                    if isinstance(info, dict) else None
-                total = info.get("total_token_usage") \
-                    if isinstance(info, dict) else None
-                if isinstance(total, dict) and total and turn_total is None:
-                    turn_total = total
-                events.append(("usage",
-                               candidate if isinstance(candidate, dict)
-                               else None))
-                continue
-            if kind == "context_compacted":
-                # événement de réussite, doublon possible de l'item `compacted`
-                events.append(("compaction", None))
-
-        if task_seen and task_start is not None:
-            if task_start < float(started) - 3.0 \
-                    or (ended is not None and task_start > float(ended) + 1.0):
-                # le dernier tour du journal n'est pas celui qu'on observe :
-                # ne jamais lui emprunter son usage
-                return dict(empty,
-                            reason=context_metrics.REASON_TURN_NOT_IN_JOURNAL,
-                            turn_started=task_start)
-        if not task_seen:
-            # Journal sans marqueur de tour (format ancien ou écriture
-            # partielle) : rien ne prouve que l'usage est celui du tour.
-            return dict(empty,
-                        reason=context_metrics.REASON_TURN_NOT_IN_JOURNAL)
-
-        # Chronologie du tour : **un emplacement par `token_count`**, lisible
-        # ou non. Un appel illisible ne disparaît pas : il garde sa place
-        # entre deux compactions (sinon deux compactions deviendraient une),
-        # et il empêche d'emprunter le contexte d'un autre appel comme
-        # `pre`/`post`/pic. `calls` garde la mesure brute de chaque appel.
-        calls: list[dict | None] = []
-        positions: list[int] = []
-        for kind, data in reversed(events):
-            if kind == "usage":
-                calls.append(data if isinstance(data, dict) and data else None)
-                continue
-            position = len(calls)
-            if position not in positions:
-                # Deux preuves de la même compaction (item + événement) sont
-                # écrites sans appel entre elles : même position, un seul fait.
-                positions.append(position)
-
-        # Le dernier appel est celui du dernier `token_count`, pas le dernier
-        # appel lisible : un journal muet sur le dernier appel ne prête pas
-        # l'usage d'un appel antérieur.
-        last_call = calls[-1] if calls else None
-        usage = last_call if last_call else None
-
-        # Pic : maximum des contextes connus, mais **minorant** dès qu'un
-        # appel du tour existe sans contexte lisible.
-        peak_values: list[tuple[int, dict]] = []
-        peak_partial = False
-        for call in calls:
-            value = _codex_context_tokens(call)
-            if value is None:
-                peak_partial = True
-            else:
-                peak_values.append((value, call))
-        peak_usage: dict | None = None
-        if peak_values:
-            _, peak_usage = max(peak_values, key=lambda item: item[0])
-        elif calls:
-            # aucun contexte lisible : le pic reste inconnu, avec sa raison
-            peak_usage = {}
-
-        compaction: dict | None = None
-        if positions:
-            # `pre`/`post` sont les appels **immédiatement** voisins de la
-            # frontière. Un voisin illisible rend la frontière inconnue ; on
-            # ne saute pas par-dessus pour prendre un appel plus loin.
-            pre_values: list[int] = []
-            boundary_reasons: list[str] = []
-            for position in positions:
-                if position <= 0:
-                    continue
-                value = _codex_context_tokens(calls[position - 1])
-                if value is None:
-                    boundary_reasons.append(
-                        context_metrics.REASON_CALL_USAGE_UNKNOWN)
-                else:
-                    pre_values.append(value)
-            last = positions[-1]
-            post: int | None = None
-            if last < len(calls):
-                post = _codex_context_tokens(calls[last])
-                if post is None:
-                    boundary_reasons.append(
-                        context_metrics.REASON_CALL_USAGE_UNKNOWN)
-            compaction = {
-                "pre": max(pre_values) if pre_values else None,
-                "post": post,
-                "count": len(positions),
-                "reasons": list(dict.fromkeys(boundary_reasons)),
-            }
-
-        # #7494 : somme des `last_token_usage` du tour — le minorant exact quand
-        # le cumul du fil ou son repère manque (appel illisible, journal
-        # tronqué). Utilisée seulement par le repli du grand livre.
-        usage_total: dict | None = None
-        if calls:
-            somme = {"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0}
-            for call in calls:
-                for key in somme:
-                    somme[key] += _num(call, key)
-            if any(somme.values()):
-                usage_total = somme
-
-        result = {"usage": usage, "reason": None,
-                  "turn_started": task_start,
-                  "peak_usage": peak_usage,
-                  "peak_partial": peak_partial,
-                  "peak_reasons": ([context_metrics.REASON_CALL_USAGE_UNKNOWN]
-                                   if peak_partial and calls else []),
-                  "compaction": compaction,
-                  "usage_total": usage_total,
-                  "thread_total": turn_total,
-                  "thread_before": thread_before}
-        if usage is not None:
-            return result
-        if saw_token_count:
-            return dict(result,
-                        reason=context_metrics.REASON_LAST_USAGE_MISSING)
-        return dict(result, reason=context_metrics.REASON_NO_CALL)
+        return _codex_journal_scan(_journal_events_reverse(path), started, ended)
 
     def codex_session_roots(self) -> list:
         """Les dossiers de sessions Codex de la machine : le défaut, puis ceux
@@ -2876,22 +2679,6 @@ class CostBook:
             agent, start, events, harness, session, service_tier=service_tier,
             started=fenetre, ended=fin)
         prices = load_prices(self.prices_path)
-        modele = model if known_price(prices, model) else (model or "inconnu")
-        # L225 : la marque (`price_fallback` ou `void_reason`) ne vaut que pour
-        # un tour effectivement compté au barème, avec des jetons.
-        # #46602 : le palier Ultrafast des GPT-6.2 dépend de la date du tour.
-        moment = time.time() if ended is None else ended
-        triplet, marque = price_for(prices, harness or "deepseek", model,
-                                    service_tier=service_tier, moment=moment)
-        if triplet and not marque:
-            triplet = period_price(prices, model, self.turn_started(agent, start),
-                                   moment) or triplet
-        pin, pcache, pout = triplet or (0.0, 0.0, 0.0)
-        tier = prompt_tier(prices, model) if not marque else None
-        # L80a : un tour résident Codex/ACP porte sa mesure dans un événement
-        # `resident.turn`, écrit depuis son TurnResult (le flux brut est du
-        # JSON-RPC). Il fait foi seul pour ce tour : les relevés natifs de la
-        # même tranche ne sont pas recomptés.
         resident = _resident_event(events)
         cum = self.baseline(agent, harness, session)
         # L71 : session reprise sans relevé de l'agent — le dernier total CONNU
@@ -2906,147 +2693,26 @@ class CostBook:
         unknown_resume = (bool(session) and cum.get("session") != session
                           and self.resumed_session(agent, start) == session)
 
-        if resident is not None and harness != "claude":
-            return _resident_turn_usage(agent, harness, modele, resident,
-                                        pin, pcache, pout, marque,
-                                        cum=cum, session=session,
-                                        unknown_resume=unknown_resume,
-                                        service_tier=service_tier)
+        def journal() -> dict | None:
+            if session and fenetre is not None:
+                return self.codex_turn_last_call_usage(session, fenetre, fin)
+            return None
 
-        if harness == "claude":
-            # L221 : seuls les `result` du fil principal (pas d'un sous-agent,
-            # session du tour) disent le coût et le cumul du tour.
-            results = _claude_main_results(events, session)
-            totals = [float(e["total_cost_usd"]) for e in results
-                      if isinstance(e.get("total_cost_usd"), (int, float))]
-            usage = [e["usage"] for e in results if _has_tokens(e.get("usage"))]
-            last = cum.get("cum_usd")
-            au_bareme = True
-            # L221 : c'est le `result` principal **final** qui décide. Sans usage,
-            # il ne dit rien des jetons du tour ; le garder (`[{}]`, vrai pour
-            # Python) sautait le repli L105 et faisait du cumul du processus le
-            # coût d'un tour à 0 jeton (tour 2260).
-            if not results or not _has_tokens(results[-1].get("usage")):
-                # L105 : tour clos avant son `result` (plafond du tour, arrêt,
-                # préemption), ou `result` sans usage (L221) — l'usage de chaque
-                # appel, lu sur les messages du modèle (une fois par id), au
-                # barème ; le cumul n'en fait jamais le coût du tour.
-                usage = _claude_call_usages(events)
-                usd = sum(_claude_usd(u, pin, pcache, pout, tier) for u in usage)
-            elif not totals:
-                usd = 0.0
-                au_bareme = False
-            elif unknown_resume:
-                # L71 : total d'avant le tour inconnu — estimation par les
-                # jetons du tour (`usage` de `result` est celui du tour), au
-                # barème ; le cumul de la ligne sert de repère au tour suivant.
-                usd = sum(_claude_usd(u, pin, pcache, pout, tier) for u in usage)
-                if tier is not None and any(_prompt_tokens(u) > tier[0] for u in usage):
-                    # L225 : un usage agrégé au-delà du seuil ne dit pas le
-                    # palier de chaque requête — il se lit appel par appel ;
-                    # sans appels qui couvrent l'invite, palier haut marqué.
-                    par_appel = _claude_tiered_usd(usage, _claude_call_usages(events),
-                                                   pin, pcache, pout, tier)
-                    if par_appel is not None:
-                        usd = par_appel
-                    else:
-                        marque = {"price_fallback": "%s : %s, palier de chaque requête "
-                                  "inconnu, facturé au palier haut" % (FALLBACK_REASON, modele)}
-            elif last is None or session != cum.get("session"):
-                au_bareme = False
-                # Session neuve (ou inconnue) : son `total_cost_usd` cumulé part de
-                # zéro, donc le dernier relevé EST le coût du tour. Le soustraire
-                # d'un repère d'une autre session compterait faux.
-                usd = float(totals[-1])
-            else:
-                au_bareme = False
-                usd = float(totals[-1]) - float(last)
-                if usd < 0:  # session reprise : le cumul repart de plus bas
-                    usd = float(totals[-1])
-            return TurnUsage(
-                agent, harness, modele, max(usd, 0.0),
-                input_tokens=_sum(usage, "input_tokens"),
-                cached_input_tokens=_sum(usage, "cache_read_input_tokens"),
-                output_tokens=_sum(usage, "output_tokens"),
-                cache_write_tokens=_sum(usage, "cache_creation_input_tokens"),
-                **(marque if au_bareme and any(map(_has_tokens, usage)) else {}))
-
-        if harness == "codex":
-            completed = [e.get("usage") or {} for e in events if e.get("type") == "turn.completed"]
-            if not completed:
-                # #7494 : `codex exec --json` ne publie son usage qu'au
-                # `turn.completed`. Un tour clos par le plafond de durée (ou
-                # arrêté) avant cet événement était compté à zéro. Le journal
-                # de session du fil porte, pour chaque appel, le cumul du fil
-                # (`total_token_usage`) : borné à la fenêtre du tour, son delta
-                # est l'usage du tour et son total le repère du tour suivant.
-                # Sans journal ou hors fenêtre : zéro, comme avant (fail-closed,
-                # jamais l'usage d'un autre tour). La fenêtre (`fenetre`, `fin`)
-                # est celle déjà calculée pour le palier de service (#8296).
-                mesure = None
-                if session and fenetre is not None:
-                    mesure = self.codex_turn_last_call_usage(session, fenetre, fin)
-                delta, total_fil = _codex_journal_delta(mesure)
-                if delta is None:
-                    return TurnUsage(agent, harness, modele, 0.0,
-                                     service_tier=service_tier)
-                uncached = max(delta[0] - delta[1], 0)
-                usd = (uncached * pin + delta[1] * pcache + delta[2] * pout) / 1e6
-                return TurnUsage(agent, harness, modele, usd,
-                                 input_tokens=delta[0], cached_input_tokens=delta[1],
-                                 output_tokens=delta[2], cum_usage=total_fil,
-                                 service_tier=service_tier,
-                                 **(marque if any(delta) else {}))
-            last = completed[-1]
-            current = [int(last.get("input_tokens", 0)), int(last.get("cached_input_tokens", 0)),
-                       int(last.get("output_tokens", 0))]
-            previous = cum.get("cum_usage")
-            if unknown_resume:
-                # L71 : fil repris sans relevé connu — le total du fil avant le
-                # tour se lit dans son journal de session Codex, s'il est là.
-                before = self.codex_thread_total_before_turn(session)
-                if before is not None:
-                    previous, cum = before, dict(cum, session=session)
-            if session == cum.get("session") and isinstance(previous, list) and len(previous) == 3 \
-                    and all(c >= p for c, p in zip(current, previous)):
-                # Même fil : `turn.completed` porte l'usage **cumulé** du fil.
-                delta = [c - p for c, p in zip(current, previous)]
-            elif previous is None or session != cum.get("session"):
-                # Fil neuf : le cumul du fil EST le tour.
-                delta = current
-            else:
-                delta = [0, 0, 0]
-            uncached = max(delta[0] - delta[1], 0)
-            usd = (uncached * pin + delta[1] * pcache + delta[2] * pout) / 1e6
-            return TurnUsage(agent, harness, modele, usd,
-                             input_tokens=delta[0], cached_input_tokens=delta[1],
-                             output_tokens=delta[2], service_tier=service_tier,
-                             **(marque if any(delta) else {}))
-
-        # #7519: each broker request already has its own durable priced row.
-        # #7534: preserve session/rotation/reread tokens on the normal turn
-        # row without pricing them again. Response rows have no session so
-        # neither their tokens nor their count become duplicate agent turns.
-        markers = [e for e in events if e.get("type") == "dsh.provider-ledger"]
-        if harness == "deepseek" and markers:
-            identity = markers[-1].get("turn_id")
-            if not identity or (turn_id is not None and identity != turn_id):
-                raise CostError("provider ledger marker does not identify this turn")
+        def provider(identity: str) -> dict:
             if self.db is None:
                 raise CostError("provider usage requires its durable ledger")
-            tokens = storage.of(self.db).turn_costs.provider_usage(agent, identity)
-            return TurnUsage(agent, harness, modele, 0.0, **tokens)
+            return storage.of(self.db).turn_costs.provider_usage(agent, identity)
 
-        # DeepSeek (et tout harnais qui publie un usage par étape).
-        steps = [e.get("usage") or {} for e in events
-                 if e.get("type") == "status" and e.get("phase") == "step_end"]
-        tin = _sum(steps, "inputTokens")
-        tcache = _sum(steps, "cacheReadTokens")
-        tout = _sum(steps, "outputTokens")
-        usd = (tin * pin + tcache * pcache + tout * pout) / 1e6
-        return TurnUsage(agent, harness or "deepseek", modele, usd,
-                         input_tokens=tin, cached_input_tokens=tcache, output_tokens=tout,
-                         **(marque if tin or tcache or tout else {}))
+        # #10251 : le calcul est pur (`_price_turn`, public par
+        # `ameesh.public.cost.price`) ; ici ne se lit que l'état de l'agent.
+        return _price_turn(
+            events, agent=agent, harness=harness, model=model, prices=prices,
+            session=session, marker_started=lambda: self.turn_started(agent, start),
+            moment=time.time() if ended is None else ended,
+            service_tier=service_tier, cum=cum, unknown_resume=unknown_resume,
+            codex_journal=journal,
+            codex_before=lambda: self.codex_thread_total_before_turn(session),
+            provider_usage=provider, turn_id=turn_id)
 
     def _insert_turn_cost(self, *, inputs=None, attribution=None,
                           service_tier=None, effort=None, **kwargs) -> None:
@@ -3702,6 +3368,180 @@ class CostBook:
 # utiles
 # --------------------------------------------------------------------------
 
+def _price_turn(events: Sequence[dict], *, agent: str, harness: str,
+                model: str | None, prices: dict, session: str | None,
+                marker_started: Callable[[], float | None], moment: float,
+                service_tier: str | None, cum: dict, unknown_resume: bool,
+                codex_journal: Callable[[], dict | None],
+                codex_before: Callable[[], list | None],
+                provider_usage: Callable[[str], dict],
+                turn_id: str | None = None) -> TurnUsage:
+    """#10251 : le coût d'un tour, calculé sur un flux **déjà lu**.
+
+    Cœur pur de :meth:`CostBook.turn_usage` (et de
+    ``ameesh.public.cost.price``) : il ne lit ni le répertoire d'état ni la
+    base. Ce qui en dépend arrive résolu (`model`, `session`, `service_tier`,
+    `cum` le repère de cumul, `unknown_resume`) ou par des fonctions appelées
+    seulement quand la branche en a besoin : `marker_started` (début du tour
+    pour les heures creuses), `codex_journal` (mesure du journal d'un tour
+    Codex clos avant `turn.completed`), `codex_before` (cumul du fil avant
+    une reprise inconnue), `provider_usage` (jetons du grand livre d'un
+    tour DeepSeek médié)."""
+    modele = model if known_price(prices, model) else (model or "inconnu")
+    # L225 : la marque (`price_fallback` ou `void_reason`) ne vaut que pour
+    # un tour effectivement compté au barème, avec des jetons.
+    # #46602 : le palier Ultrafast des GPT-6.2 dépend de la date du tour.
+    triplet, marque = price_for(prices, harness or "deepseek", model,
+                                service_tier=service_tier, moment=moment)
+    if triplet and not marque:
+        triplet = period_price(prices, model, marker_started(),
+                               moment) or triplet
+    pin, pcache, pout = triplet or (0.0, 0.0, 0.0)
+    tier = prompt_tier(prices, model) if not marque else None
+    # L80a : un tour résident Codex/ACP porte sa mesure dans un événement
+    # `resident.turn`, écrit depuis son TurnResult (le flux brut est du
+    # JSON-RPC). Il fait foi seul pour ce tour : les relevés natifs de la
+    # même tranche ne sont pas recomptés.
+    resident = _resident_event(events)
+
+    if resident is not None and harness != "claude":
+        return _resident_turn_usage(agent, harness, modele, resident,
+                                    pin, pcache, pout, marque,
+                                    cum=cum, session=session,
+                                    unknown_resume=unknown_resume,
+                                    service_tier=service_tier)
+
+    if harness == "claude":
+        # L221 : seuls les `result` du fil principal (pas d'un sous-agent,
+        # session du tour) disent le coût et le cumul du tour.
+        results = _claude_main_results(events, session)
+        totals = [float(e["total_cost_usd"]) for e in results
+                  if isinstance(e.get("total_cost_usd"), (int, float))]
+        usage = [e["usage"] for e in results if _has_tokens(e.get("usage"))]
+        last = cum.get("cum_usd")
+        au_bareme = True
+        # L221 : c'est le `result` principal **final** qui décide. Sans usage,
+        # il ne dit rien des jetons du tour ; le garder (`[{}]`, vrai pour
+        # Python) sautait le repli L105 et faisait du cumul du processus le
+        # coût d'un tour à 0 jeton (tour 2260).
+        if not results or not _has_tokens(results[-1].get("usage")):
+            # L105 : tour clos avant son `result` (plafond du tour, arrêt,
+            # préemption), ou `result` sans usage (L221) — l'usage de chaque
+            # appel, lu sur les messages du modèle (une fois par id), au
+            # barème ; le cumul n'en fait jamais le coût du tour.
+            usage = _claude_call_usages(events)
+            usd = sum(_claude_usd(u, pin, pcache, pout, tier) for u in usage)
+        elif not totals:
+            usd = 0.0
+            au_bareme = False
+        elif unknown_resume:
+            # L71 : total d'avant le tour inconnu — estimation par les
+            # jetons du tour (`usage` de `result` est celui du tour), au
+            # barème ; le cumul de la ligne sert de repère au tour suivant.
+            usd = sum(_claude_usd(u, pin, pcache, pout, tier) for u in usage)
+            if tier is not None and any(_prompt_tokens(u) > tier[0] for u in usage):
+                # L225 : un usage agrégé au-delà du seuil ne dit pas le
+                # palier de chaque requête — il se lit appel par appel ;
+                # sans appels qui couvrent l'invite, palier haut marqué.
+                par_appel = _claude_tiered_usd(usage, _claude_call_usages(events),
+                                               pin, pcache, pout, tier)
+                if par_appel is not None:
+                    usd = par_appel
+                else:
+                    marque = {"price_fallback": "%s : %s, palier de chaque requête "
+                              "inconnu, facturé au palier haut" % (FALLBACK_REASON, modele)}
+        elif last is None or session != cum.get("session"):
+            au_bareme = False
+            # Session neuve (ou inconnue) : son `total_cost_usd` cumulé part de
+            # zéro, donc le dernier relevé EST le coût du tour. Le soustraire
+            # d'un repère d'une autre session compterait faux.
+            usd = float(totals[-1])
+        else:
+            au_bareme = False
+            usd = float(totals[-1]) - float(last)
+            if usd < 0:  # session reprise : le cumul repart de plus bas
+                usd = float(totals[-1])
+        return TurnUsage(
+            agent, harness, modele, max(usd, 0.0),
+            input_tokens=_sum(usage, "input_tokens"),
+            cached_input_tokens=_sum(usage, "cache_read_input_tokens"),
+            output_tokens=_sum(usage, "output_tokens"),
+            cache_write_tokens=_sum(usage, "cache_creation_input_tokens"),
+            **(marque if au_bareme and any(map(_has_tokens, usage)) else {}))
+
+    if harness == "codex":
+        completed = [e.get("usage") or {} for e in events if e.get("type") == "turn.completed"]
+        if not completed:
+            # #7494 : `codex exec --json` ne publie son usage qu'au
+            # `turn.completed`. Un tour clos par le plafond de durée (ou
+            # arrêté) avant cet événement était compté à zéro. Le journal
+            # de session du fil porte, pour chaque appel, le cumul du fil
+            # (`total_token_usage`) : borné à la fenêtre du tour, son delta
+            # est l'usage du tour et son total le repère du tour suivant.
+            # Sans journal ou hors fenêtre : zéro, comme avant (fail-closed,
+            # jamais l'usage d'un autre tour). `codex_journal` lit la mesure
+            # bornée à la fenêtre du tour (celle du palier de service, #8296).
+            delta, total_fil = _codex_journal_delta(codex_journal())
+            if delta is None:
+                return TurnUsage(agent, harness, modele, 0.0,
+                                 service_tier=service_tier)
+            uncached = max(delta[0] - delta[1], 0)
+            usd = (uncached * pin + delta[1] * pcache + delta[2] * pout) / 1e6
+            return TurnUsage(agent, harness, modele, usd,
+                             input_tokens=delta[0], cached_input_tokens=delta[1],
+                             output_tokens=delta[2], cum_usage=total_fil,
+                             service_tier=service_tier,
+                             **(marque if any(delta) else {}))
+        last = completed[-1]
+        current = [int(last.get("input_tokens", 0)), int(last.get("cached_input_tokens", 0)),
+                   int(last.get("output_tokens", 0))]
+        previous = cum.get("cum_usage")
+        if unknown_resume:
+            # L71 : fil repris sans relevé connu — le total du fil avant le
+            # tour se lit dans son journal de session Codex, s'il est là.
+            before = codex_before()
+            if before is not None:
+                previous, cum = before, dict(cum, session=session)
+        if session == cum.get("session") and isinstance(previous, list) and len(previous) == 3 \
+                and all(c >= p for c, p in zip(current, previous)):
+            # Même fil : `turn.completed` porte l'usage **cumulé** du fil.
+            delta = [c - p for c, p in zip(current, previous)]
+        elif previous is None or session != cum.get("session"):
+            # Fil neuf : le cumul du fil EST le tour.
+            delta = current
+        else:
+            delta = [0, 0, 0]
+        uncached = max(delta[0] - delta[1], 0)
+        usd = (uncached * pin + delta[1] * pcache + delta[2] * pout) / 1e6
+        return TurnUsage(agent, harness, modele, usd,
+                         input_tokens=delta[0], cached_input_tokens=delta[1],
+                         output_tokens=delta[2], service_tier=service_tier,
+                         **(marque if any(delta) else {}))
+
+    # #7519: each broker request already has its own durable priced row.
+    # #7534: preserve session/rotation/reread tokens on the normal turn
+    # row without pricing them again. Response rows have no session so
+    # neither their tokens nor their count become duplicate agent turns.
+    markers = [e for e in events if e.get("type") == "dsh.provider-ledger"]
+    if harness == "deepseek" and markers:
+        identity = markers[-1].get("turn_id")
+        if not identity or (turn_id is not None and identity != turn_id):
+            raise CostError("provider ledger marker does not identify this turn")
+        tokens = provider_usage(identity)
+        return TurnUsage(agent, harness, modele, 0.0, **tokens)
+
+    # DeepSeek (et tout harnais qui publie un usage par étape).
+    steps = [e.get("usage") or {} for e in events
+             if e.get("type") == "status" and e.get("phase") == "step_end"]
+    tin = _sum(steps, "inputTokens")
+    tcache = _sum(steps, "cacheReadTokens")
+    tout = _sum(steps, "outputTokens")
+    usd = (tin * pin + tcache * pcache + tout * pout) / 1e6
+    return TurnUsage(agent, harness or "deepseek", modele, usd,
+                     input_tokens=tin, cached_input_tokens=tcache, output_tokens=tout,
+                     **(marque if tin or tcache or tout else {}))
+
+
 def format_report(rows: Iterable[dict]) -> str:
     """Le tableau de `ameesh cost report`, puis ses deux totaux (L95)."""
     rows = list(rows)
@@ -4208,6 +4048,226 @@ def _resident_inputs_event(events: Iterable[dict]) -> dict | None:
         if event.get("type") == RESIDENT_INPUTS_EVENT:
             found = event
     return found
+
+
+def _codex_measure_empty() -> dict:
+    """La mesure vide de :meth:`CostBook.codex_turn_last_call_usage`."""
+    return {"usage": None, "reason": None, "turn_started": None,
+            "peak_usage": None, "peak_partial": False,
+            "peak_reasons": [], "compaction": None,
+            # #7494 : de quoi compter un tour clos avant `turn.completed`
+            # (usage du tour et cumul du fil, entrée cache comprise).
+            "usage_total": None, "thread_total": None,
+            "thread_before": None}
+
+
+def _journal_events_reverse(path: str) -> Iterator[dict]:
+    """Les événements utiles d'un journal de session Codex, de la fin vers le
+    début (filtre sur les octets avant le décodage JSON)."""
+    for ligne in _lines_reverse(path):
+        if (b"token_count" not in ligne and b"task_started" not in ligne
+                and b'"compacted"' not in ligne
+                and b"context_compacted" not in ligne):
+            continue
+        try:
+            yield json.loads(ligne)
+        except ValueError:
+            continue
+
+
+def _codex_journal_scan(events_reverse: Iterable, started: float | None,
+                        ended: float | None = None) -> dict:
+    """#10251 : la mesure du dernier tour d'un journal Codex, sans fichier.
+
+    `events_reverse` : les événements du journal de session, du plus récent
+    au plus ancien. Même lecture que
+    :meth:`CostBook.codex_turn_last_call_usage` (qui lui passe le journal du
+    fil) ; `started` None = fenêtre sans borne basse (flux fourni par
+    l'appelant, déjà borné au tour)."""
+    saw_token_count = False
+    task_seen = False
+    task_start: float | None = None
+    #: #7494 : dernier cumul du fil du tour et cumul qui le précède ; le
+    #: premier `token_count` rencontré en remontant porte le total de fin
+    #: de tour, le dernier d'avant `task_started` le repère de départ.
+    turn_total: dict | None = None
+    thread_before: dict | None = None
+    before_boundary = False
+    # Événements du tour, lus de la fin vers le début puis remis dans
+    # l'ordre : `("usage", dict|None)` et `("compaction", None)`.
+    empty = _codex_measure_empty()
+    events: list[tuple[str, dict | None]] = []
+    # Parcours de la fin vers le début : le premier `token_count` lisible
+    # est le dernier du journal ; le `task_started` rencontré ensuite est
+    # celui du même tour (les relevés antérieurs sont plus haut dans le
+    # fichier, donc jamais atteints).
+    for event in events_reverse:
+        top = event.get("type") if isinstance(event, dict) else None
+        payload = event.get("payload") if isinstance(event, dict) else None
+        if before_boundary:
+            # #7494 : premier `token_count` avant le `task_started` du tour
+            # = cumul du fil au moment où le tour commence. Les items de
+            # compaction d'avant le tour ne lui sont pas attribués.
+            if isinstance(payload, dict) and payload.get("type") == "token_count":
+                info = payload.get("info")
+                total = info.get("total_token_usage") \
+                    if isinstance(info, dict) else None
+                if isinstance(total, dict) and total:
+                    thread_before = total
+                break
+            continue
+        if top == "compacted":
+            # item de rollout écrit APRÈS une compaction réussie
+            events.append(("compaction", None))
+            continue
+        if not isinstance(payload, dict):
+            continue
+        kind = payload.get("type")
+        if kind == "task_started":
+            task_seen = True
+            raw_start = payload.get("started_at")
+            if isinstance(raw_start, (int, float)) \
+                    and not isinstance(raw_start, bool):
+                task_start = float(raw_start)
+            else:
+                stamp = event.get("timestamp") if isinstance(event, dict) else None
+                if isinstance(stamp, str):
+                    try:
+                        task_start = _dt.datetime.fromisoformat(
+                            stamp.replace("Z", "+00:00")).timestamp()
+                    except ValueError:
+                        task_start = None
+            before_boundary = True
+            continue
+        if kind == "token_count":
+            saw_token_count = True
+            info = payload.get("info")
+            candidate = info.get("last_token_usage") \
+                if isinstance(info, dict) else None
+            total = info.get("total_token_usage") \
+                if isinstance(info, dict) else None
+            if isinstance(total, dict) and total and turn_total is None:
+                turn_total = total
+            events.append(("usage",
+                           candidate if isinstance(candidate, dict)
+                           else None))
+            continue
+        if kind == "context_compacted":
+            # événement de réussite, doublon possible de l'item `compacted`
+            events.append(("compaction", None))
+
+    if task_seen and task_start is not None:
+        if (started is not None and task_start < float(started) - 3.0) \
+                or (ended is not None and task_start > float(ended) + 1.0):
+            # le dernier tour du journal n'est pas celui qu'on observe :
+            # ne jamais lui emprunter son usage
+            return dict(empty,
+                        reason=context_metrics.REASON_TURN_NOT_IN_JOURNAL,
+                        turn_started=task_start)
+    if not task_seen:
+        # Journal sans marqueur de tour (format ancien ou écriture
+        # partielle) : rien ne prouve que l'usage est celui du tour.
+        return dict(empty,
+                    reason=context_metrics.REASON_TURN_NOT_IN_JOURNAL)
+
+    # Chronologie du tour : **un emplacement par `token_count`**, lisible
+    # ou non. Un appel illisible ne disparaît pas : il garde sa place
+    # entre deux compactions (sinon deux compactions deviendraient une),
+    # et il empêche d'emprunter le contexte d'un autre appel comme
+    # `pre`/`post`/pic. `calls` garde la mesure brute de chaque appel.
+    calls: list[dict | None] = []
+    positions: list[int] = []
+    for kind, data in reversed(events):
+        if kind == "usage":
+            calls.append(data if isinstance(data, dict) and data else None)
+            continue
+        position = len(calls)
+        if position not in positions:
+            # Deux preuves de la même compaction (item + événement) sont
+            # écrites sans appel entre elles : même position, un seul fait.
+            positions.append(position)
+
+    # Le dernier appel est celui du dernier `token_count`, pas le dernier
+    # appel lisible : un journal muet sur le dernier appel ne prête pas
+    # l'usage d'un appel antérieur.
+    last_call = calls[-1] if calls else None
+    usage = last_call if last_call else None
+
+    # Pic : maximum des contextes connus, mais **minorant** dès qu'un
+    # appel du tour existe sans contexte lisible.
+    peak_values: list[tuple[int, dict]] = []
+    peak_partial = False
+    for call in calls:
+        value = _codex_context_tokens(call)
+        if value is None:
+            peak_partial = True
+        else:
+            peak_values.append((value, call))
+    peak_usage: dict | None = None
+    if peak_values:
+        _, peak_usage = max(peak_values, key=lambda item: item[0])
+    elif calls:
+        # aucun contexte lisible : le pic reste inconnu, avec sa raison
+        peak_usage = {}
+
+    compaction: dict | None = None
+    if positions:
+        # `pre`/`post` sont les appels **immédiatement** voisins de la
+        # frontière. Un voisin illisible rend la frontière inconnue ; on
+        # ne saute pas par-dessus pour prendre un appel plus loin.
+        pre_values: list[int] = []
+        boundary_reasons: list[str] = []
+        for position in positions:
+            if position <= 0:
+                continue
+            value = _codex_context_tokens(calls[position - 1])
+            if value is None:
+                boundary_reasons.append(
+                    context_metrics.REASON_CALL_USAGE_UNKNOWN)
+            else:
+                pre_values.append(value)
+        last = positions[-1]
+        post: int | None = None
+        if last < len(calls):
+            post = _codex_context_tokens(calls[last])
+            if post is None:
+                boundary_reasons.append(
+                    context_metrics.REASON_CALL_USAGE_UNKNOWN)
+        compaction = {
+            "pre": max(pre_values) if pre_values else None,
+            "post": post,
+            "count": len(positions),
+            "reasons": list(dict.fromkeys(boundary_reasons)),
+        }
+
+    # #7494 : somme des `last_token_usage` du tour — le minorant exact quand
+    # le cumul du fil ou son repère manque (appel illisible, journal
+    # tronqué). Utilisée seulement par le repli du grand livre.
+    usage_total: dict | None = None
+    if calls:
+        somme = {"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0}
+        for call in calls:
+            for key in somme:
+                somme[key] += _num(call, key)
+        if any(somme.values()):
+            usage_total = somme
+
+    result = {"usage": usage, "reason": None,
+              "turn_started": task_start,
+              "peak_usage": peak_usage,
+              "peak_partial": peak_partial,
+              "peak_reasons": ([context_metrics.REASON_CALL_USAGE_UNKNOWN]
+                               if peak_partial and calls else []),
+              "compaction": compaction,
+              "usage_total": usage_total,
+              "thread_total": turn_total,
+              "thread_before": thread_before}
+    if usage is not None:
+        return result
+    if saw_token_count:
+        return dict(result,
+                    reason=context_metrics.REASON_LAST_USAGE_MISSING)
+    return dict(result, reason=context_metrics.REASON_NO_CALL)
 
 
 def _codex_journal_delta(mesure: dict | None,

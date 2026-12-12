@@ -342,6 +342,31 @@ without it the command refuses instead of guessing. Missing helper, secret
 requirements and host-scoped logins remain named refusals. These paths
 currently use simulated adapters.
 
+A manual drain issued while ameesh is draining the host by itself (an idle
+burst host, #8029) converts that withdrawal in place: same generation and
+acknowledged release state, `automatic` clears, `return_at` becomes the
+operator's deadline and the actor is the command's, not the runner that had
+started the automatic drain (`host.drain_converted`). An already released
+(`idle-drained`) host stays released: no `busy` hook is replayed, so the
+command wakes nothing, and the ordinary `--for` return applies at the
+deadline. Repeating a manual drain is idempotent and changes nothing (#10174).
+A scanner's return decision is written under a compare-and-set of the
+generation, release epoch and `automatic` flag it read: a decision computed
+on the automatic withdrawal cannot revive a host the conversion has since
+made manual, and the stale pass stands down for the next one to reread the
+row. The conversion also drops a scanner intent already persisted before it
+(`return_requested_at`/`_by` and the CI lease's host mirror, journaled
+`host.return_request_dropped`): the next pass recomputes the cause under the
+manual window, so due work still wakes the host while a CI queue or a
+prevalidation waits for the announced return. An operator's own return
+(`undrain`) is not recomputable and survives the conversion, and an
+independent CI reservation recorded on the lease (`return_requested_ci`,
+migration 0655) keeps its halt fence when the host mirror is dropped. A row
+written before that migration, or by a previous-version writer that only sets
+`return_requested`, is kept as an independent cause too: the 0655 trigger
+moves an unnamed demand to `return_requested_ci`, and only the host mirror
+(`return_requested_host_at`) is cleared by the conversion.
+
 The runner detects a known host as `lost` after its latest resource sample
 is older than the larger of 180 seconds and three resource intervals, and
 none of its executing agents has a live lease. It rechecks both facts after

@@ -1034,6 +1034,14 @@ def milestone(
     item = get(db, item_id)
     if item is None:
         raise WorkError("lot %s not found" % item_id)
+    if kind == "frozen":
+        # #10165 : la session de rôle d'un agent ne regèle pas un lot qui a sa
+        # propre session chez cet agent ; le gel (et la branche qu'il infère)
+        # appartient à cette session.
+        from .work import role_session_write_refusal
+        refusal = role_session_write_refusal(db, item, "freeze")
+        if refusal:
+            raise WorkError(refusal)
     # #2971 : `--note` ne fournit aucune preuve machine de gel. Le retrait est
     # fait ici, avant les marques que le gate ajoute lui-même, pour que
     # `unverified`/`unpublished` (#2962) et `supersedes` (#2989) restent

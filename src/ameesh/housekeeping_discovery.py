@@ -38,6 +38,30 @@ def _marker(path: str) -> str:
     return "clone" if stat.S_ISDIR(mode) else "unsafe"
 
 
+def _deploy_snapshot(path: str) -> bool:
+    """#10260 : l'instantané `snap-<sha8>` que `staging.sh` extrait sur une VM.
+
+    Le dossier ne porte aucun marqueur Git : sans cette preuve il restait
+    « directory without a Git marker; never removed automatically » et
+    s'accumulait (161 dossiers, 5,24 Go sur ameesh-agents-2 le 11/12).
+    Reconnu par son nom exact et, pour les instantanés écrits depuis #10260,
+    par `.ameesh-snapshot` ; les anciens par l'arbre `git archive` (deux
+    fichiers du paquet, aucun `.git`). Ce n'est qu'un signalement : le retrait
+    appartient à la séquence de staging qui les crée.
+    """
+    name = os.path.basename(path)
+    if len(name) != 13 or not name.startswith("snap-") \
+            or any(c not in "0123456789abcdef" for c in name[5:]):
+        return False
+    if os.path.lexists(os.path.join(path, ".git")):
+        return False
+    marker = os.path.join(path, ".ameesh-snapshot")
+    if os.path.isfile(marker) and not os.path.islink(marker):
+        return True
+    return os.path.isfile(os.path.join(path, "src", "ameesh", "__init__.py")) \
+        and os.path.isfile(os.path.join(path, "src", "ameesh", "db.py"))
+
+
 def _directory_size(path: str, *, seconds: float = 0.05, limit: int = 2000):
     """Count allocated bytes without following links; flag a partial reading."""
     deadline = time.monotonic() + seconds
@@ -330,10 +354,15 @@ def discover(db, host: str, agents: dict, roots, *, dry_run: bool,
                             # consume the worktree phase; incomplete readings are
                             # explicitly marked as such.
                             size, complete = _directory_size(path)
-                            signal(path, "directory without a Git marker; kept pending recovery checks",
+                            snapshot = _deploy_snapshot(path)
+                            detail = ("deploy snapshot (staging.sh): a later sequence "
+                                      "removes it after 24 h" if snapshot else
+                                      "directory without a Git marker; kept pending recovery checks")
+                            signal(path, detail,
                                    bytes=size if complete else None, modified_ts=modified_ts,
                                    data={"modified_ts": modified_ts, "size_complete": complete,
-                                         "agent_source": "name" if named_agent else None},
+                                         "agent_source": "name" if named_agent else None,
+                                         "deploy_snapshot": snapshot},
                                    **attribution)
                     elif kind == "linked":
                         try:

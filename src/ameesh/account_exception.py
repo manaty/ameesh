@@ -14,11 +14,44 @@ import time
 from . import accounts, auth_failure, db as db_mod, decisions, provider_credits, storage
 
 KIND = "ameesh-account-turn-exception/1"
-PREFIX = "I authorize one named account turn within these bounds:\n"
+HEAD = "I authorize one named account turn within these bounds:"
+PREFIX = HEAD + "\n"
 
 
 class ExceptionError(ValueError):
     pass
+
+
+def _token_of(text: str):
+    """The JSON document of a signed answer, in one of its two forms.
+
+    The owner's form puts the JSON on the line after `HEAD`. The §10
+    delegation (#10233) signs a single line that `signer-owner.sh` requires to
+    carry its mention: `HEAD`, one space, the JSON, then optionally one space
+    and the exact bureau or relay mention. Nothing else may follow the JSON."""
+    if text.startswith(PREFIX):
+        try:
+            return json.loads(text[len(PREFIX):])
+        except (ValueError, TypeError) as exc:
+            raise ExceptionError("signed answer must be an exception JSON document") from exc
+    if not text.startswith(HEAD + " "):
+        raise ExceptionError("signed answer must start with: " + HEAD)
+    rest = text[len(HEAD) + 1:]
+    try:
+        token, end = json.JSONDecoder().raw_decode(rest)
+    except ValueError as exc:
+        raise ExceptionError("signed answer must be an exception JSON document") from exc
+    tail = rest[end:]
+    if tail and not (tail.startswith(" ") and _mention(tail[1:])):
+        raise ExceptionError("only a §10 mention may follow the exception JSON document")
+    return token
+
+
+def _mention(text: str) -> bool:
+    if decisions.AVATAR_SAISI_RE.fullmatch(text):
+        return True
+    relay = decisions.AVATAR_RELAY_RE.fullmatch(text)
+    return bool(relay and decisions.RELAY_SOURCE_RE.fullmatch(relay.group("source")))
 
 
 def document(db, decision_id: int, *, now: float) -> dict:
@@ -29,13 +62,7 @@ def document(db, decision_id: int, *, now: float) -> dict:
     valid, reason = decisions.verify_proof(db, view, live=True)
     if not valid:
         raise ExceptionError("exception signature rejected: " + reason)
-    text = (view.get("answer") or {}).get("text") or ""
-    if not text.startswith(PREFIX):
-        raise ExceptionError("signed answer must start with: " + PREFIX.strip())
-    try:
-        token = json.loads(text[len(PREFIX):])
-    except (ValueError, TypeError) as exc:
-        raise ExceptionError("signed answer must be an exception JSON document") from exc
+    token = _token_of((view.get("answer") or {}).get("text") or "")
     fields = {"kind", "agent", "harness", "account", "turns", "extra_points", "expires_at"}
     if not isinstance(token, dict) or set(token) != fields or token["kind"] != KIND:
         raise ExceptionError("invalid exception document fields or kind")

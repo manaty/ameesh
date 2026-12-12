@@ -208,9 +208,11 @@ class TrainRuntimeTest(PgTestCase):
         self.assertEqual(self.ledger.load()["phase"], "promoting")
         self.assertEqual(self.ledger.ops.train_fire_read(self.ledger.key, plan["id"])["state"],
                          "promoting")
-        # Seeing the base on a fresh pass cannot authorize a replay.
-        self.assertEqual(self.engine_for(self.runtime_for()).step(3603)["result"], "refused")
+        # Seeing the base on a fresh pass cannot authorize a replay (#10222 :
+        # it ends the plan without promotion instead).
+        self.assertEqual(self.engine_for(self.runtime_for()).step(3603)["result"], "invalidated")
         self.repository.promote.assert_not_called()
+        self.assertEqual(self.ledger.load()["phase"], "invalidated")
 
     def test_withdrawal_after_authorization_before_claim_prevents_push(self):
         plan, fire = self.ready()

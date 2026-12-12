@@ -1038,6 +1038,27 @@ class TurnCosts(Domain):
         cum_output_tokens ; ou None. `agent=None` (L71) : tout agent."""
 
     @abc.abstractmethod
+    def last_turns(self, agents: Sequence[str], count: int = 2) -> list[dict]:
+        """#10283 : les derniers tours **non écartés** de chaque agent (borné).
+
+        Jusqu'à `count` lignes par agent de `agents`, du plus récent au plus
+        ancien puis par nom : `agent`, `harness`, `session`, `turn_id`,
+        `input_tokens`, `cached_input_tokens`, `output_tokens`,
+        `recorded_ts` (epoch) et `outcome_status`. Lecture seule, bornée par
+        la liste et par `count` ; liste vide sans agent ou sans tour. Les
+        appels fournisseur relayés (`turn = 'provider-response'`) ne sont pas
+        des tours et sont ignorés : un exécuteur médié garde son issue
+        (#10256). `outcome_status` est la fin durable du tour dans la
+        conversation (`turn_end` : `completed`, `failed`, `interrupted`), ou
+        None sans preuve. Sert à la désignation : seuls des tours dont les
+        trois compteurs sont **lus** à zéro **et** dont la fin prouve qu'ils
+        n'ont rien produit (`failed`/`interrupted`) forment une série non
+        productive ; un tour `completed` à 0/0 a répondu (#10256), un compteur
+        illisible, une fin inconnue ou aucun tour ne prouvent rien et
+        n'excluent personne."""
+        raise NotImplementedError
+
+    @abc.abstractmethod
     def last_before(self, agent: str, ts: float) -> dict | None:
         """#1777 : la dernière ligne écrite de `agent` à `ts` (epoch) ou avant :
         `harness`, `session`, `recorded_ts` (epoch) ; ou None. Lecture seule,
@@ -2327,7 +2348,7 @@ class Mailbox(Domain):
     @abc.abstractmethod
     def requeue_interrupted(self, recipient: str, owner: str, epoch: int,
                             token: str, turn_id: str | None,
-                            ids: Sequence[int]) -> dict:
+                            ids: Sequence[int], any_kind: bool = False) -> dict:
         """#7673 (contrat 1.4, E2c) : remet en attente les demandes d'un tour
         interrompu par le cœur.
 
@@ -2341,7 +2362,10 @@ class Mailbox(Domain):
         retirées et sans réponse corrélée (`in_reply_to`), redeviennent non
         lues : remise effacée, consigne retirée, `deja_consigne` posé. Les
         autres natures, `pending_prompt` et le marqueur comptable ne sont
-        jamais touchés. Rend `{"guard": "held"|"released"|"refused"|"missing",
+        jamais touchés. #10256 : `any_kind` vrai (tour achevé sans aucun
+        jeton) étend la remise en attente à toutes les natures de `ids` ; à
+        l'appelant de n'y mettre que les messages non passifs. Rend
+        `{"guard": "held"|"released"|"refused"|"missing",
         "requeued": [...], "replied": [...]}`."""
 
     @abc.abstractmethod
@@ -3657,6 +3681,18 @@ class WorkItems(Domain):
         """
 
     @abc.abstractmethod
+    def note_evidence(self, item_id: int, state: str, text: str, actor: str,
+                      evidence: dict, *, once: bool = False) -> None:
+        """#10147 : une note de mécanique et sa preuve structurée.
+
+        La ligne porte `work_item_events.evidence` (la preuve du repli de
+        famille en pause) ; aucune écriture à texte libre du journal ne
+        remplit cette colonne, la note seule ne prouve donc rien. Écrivain
+        système seul (l'exécuteur médié ne l'a pas : opération refusée au
+        contrat L107), `once` sérialise et n'insère pas un texte déjà présent.
+        """
+
+    @abc.abstractmethod
     def record_designation_mark(self, item_id: int, state: str, text: str, actor: str,
                                 evidence: dict) -> None:
         """#6365 : journalise la marque de désignation — ou, #8118, de
@@ -4482,7 +4518,9 @@ class Actions(Domain):
         `live` : une réservation vivante de l'action existe déjà. L44 : seuls
         ceux dont l'authentificateur est déclaré par `canon`. #7629 : seuls
         ceux dont le bénéficiaire couvre `proposed_by` et dont une cible couvre
-        `target` ; la réservation recontrôle tout sous verrou."""
+        `target` ; #10068 : seuls ceux dont la contrainte de destinataires
+        couvre une cible `email:` ; la réservation recontrôle tout sous
+        verrou."""
 
     @abc.abstractmethod
     def recap(self, proposed_by: str, since_ts: float, until_ts: float,
@@ -5081,6 +5119,7 @@ class Grants(Domain):
                  clock_skew: int, registered_by: str,
                  beneficiary_kind: str = "none", beneficiary: str = "",
                  beneficiary_clones: bool = False, targets_json: str = "[]",
+                 recipient_domains_json: str = "[]",
                  charter_line: str = "", charter_version: str = "",
                  max_per_month: int = 0, max_per_day: int = 0,
                  spend_providers_json: str = "[]", spend_purposes_json: str = "[]",
@@ -5098,7 +5137,12 @@ class Grants(Domain):
         `currency`), le périmètre fermé des fournisseurs et des objets et
         l'horizon de la prochaine revue humaine. Les défauts 0 / 0 / [] / []
         ne couvrent aucune dépense : un écrivain qui ne les nomme pas
-        n'élargit jamais un grant à l'argent."""
+        n'élargit jamais un grant à l'argent.
+
+        #10068 : `recipient_domains_json` borne les destinataires d'une cible
+        `email:` (domaines exacts, liste vide = aucune borne). Un grant qui
+        porte cette contrainte ne couvre jamais une cible non e-mail ; le
+        défaut `[]` garde le comportement d'avant."""
 
     @abc.abstractmethod
     def reserve(self, grant_id: int, action_id: str, amount: int, *, reserved_by: str | None,
@@ -5126,7 +5170,9 @@ class Grants(Domain):
         """Grants qui pourraient couvrir l'action (pré-filtre sans verrou) ;
         L44 : seuls ceux dont l'authentificateur est déclaré par `canon`.
         #7629 : le bénéficiaire (`proposed_by`) et la cible sont pré-filtrés
-        ici aussi ; #7865 : un grant de dépense exige une action de dépense
+        ici aussi ; #10068 : un grant borné par des domaines de destinataires
+        n'est pré-filtré que pour une cible `email:` couverte ; #7865 : un
+        grant de dépense exige une action de dépense
         dont le fournisseur et l'objet sont dans son périmètre. La décision
         finale reste `ameesh_standing_reserve`."""
 
@@ -5136,7 +5182,8 @@ class Grants(Domain):
 
     @abc.abstractmethod
     def get(self, grant_id: int) -> dict | None:
-        """Un grant, ou None (avec sa portée, sa charte et sa dépense, #7629/#7865)."""
+        """Un grant, ou None (avec sa portée, ses domaines de destinataires,
+        sa charte et sa dépense, #7629/#7865/#10068)."""
 
     @abc.abstractmethod
     def listed(self, *, include_inactive: bool = False) -> list[dict]:
@@ -6556,7 +6603,10 @@ class HostLifecycle(Domain):
     @abc.abstractmethod
     def note_return_request(self, host: str, *, actor: str,
                             reason: str | None = None,
-                            automatic: bool = False) -> dict | None:
+                            automatic: bool = False,
+                            expect_generation: int | None = None,
+                            expect_release_epoch: int | None = None,
+                            expect_automatic: bool | None = None) -> dict | None:
         """Persist an explicit return intent without opening any claim.
 
         #4148: an `undrain` issued while an `idle-drained` hook is in flight
@@ -6565,6 +6615,17 @@ class HostLifecycle(Domain):
         `host.return_requested` (actor, reason, generation, release epoch,
         mode, automatic); later notes keep the first instant and write no
         second event.
+
+        #10174: the expected generation, release epoch and `automatic` flag
+        are an optional compare-and-set against the row read by the caller.
+        A scanner's decision computed on an automatic drain must not be
+        written after an operator converted that drain to a manual window:
+        the note returns None and the caller rereads the row.
+
+        The row keeps the provenance of the last intent
+        (`return_requested_automatic`): the conversion of an automatic drain
+        drops a scanner intent (recomputable at the next pass) but keeps an
+        operator's return (`automatic=False`), which no reading replaces.
         """
 
     @abc.abstractmethod

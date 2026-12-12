@@ -179,6 +179,16 @@ def build_parser():
                       help="read a delegated move's approval {human, at, ref} as JSON from stdin")
     move.add_argument("--if-version", type=int, required=True, help="observed portfolio version")
     move.add_argument("--decision-id", required=True, help="stable ID for retrying this decision")
+    acl = sub.add_parser("change", help="add delegates and append projects to a portfolio")
+    acl.add_argument("name")
+    acl.add_argument("--add-delegate", action="append", default=[], metavar="AGENT",
+                     help="agent that may move with a human editor's approval (repeatable)")
+    acl.add_argument("--add-project", action="append", default=[], metavar="ID",
+                     help="project ID appended at the end of the order (repeatable)")
+    acl.add_argument("--approval", metavar="-",
+                     help="read a delegated change's approval {human, at, ref} as JSON from stdin")
+    acl.add_argument("--if-version", type=int, required=True, help="observed portfolio version")
+    acl.add_argument("--decision-id", required=True, help="stable ID for retrying this decision")
     change = sub.add_parser("apply", help="apply or replay one versioned decision")
     change.add_argument("project")
     change.add_argument("file", help="UTF-8 JSON file, or - for stdin")
@@ -187,7 +197,7 @@ def build_parser():
     clause.add_argument("project")
     clause.add_argument("file", help="UTF-8 JSON decision file, or - for stdin")
     clause.add_argument("--actor", help="human:<id> who will apply a delegated date")
-    for command in (change, create, ordered, move):
+    for command in (change, create, ordered, move, acl):
         command.add_argument("--actor", help="verified human:<id>, or use the bound agent identity")
     return parser
 
@@ -219,16 +229,25 @@ def run(db, cfg, args, doc=None):
             binding_id = row["id"]
         return {"schema": SCHEMA, "project": args.project,
                 "event": apply(db, args.project, doc, actor, binding_id=binding_id)}
-    if args.command == "move-before":
+    if args.command in ("move-before", "change"):
         binding_id = None
         if doc is not None:
-            # #10190 : a delegated move is made by the agent of this bound
-            # session, never by a connection that merely names it.
+            # #10190 : a delegated move or change (#10191) is made by the
+            # agent of this bound session, never by a connection that merely
+            # names it.
             from . import session_bindings
             row = None if actor.startswith("human:") else session_bindings.by_ancestry(cfg, db)
             if not row or row.get("agent") != actor:
-                raise ValueError("a delegated portfolio move requires this agent's active L41 session binding")
+                raise ValueError("a delegated portfolio %s requires this agent's active L41 session binding"
+                                 % ("move" if args.command == "move-before" else "change"))
             binding_id = row["id"]
+    if args.command == "change":
+        event = ordering.change(db, args.name, expected_version=args.if_version,
+                                decision_id=args.decision_id, actor=actor,
+                                add_delegates=args.add_delegate, add_projects=args.add_project,
+                                approval=doc, binding_id=binding_id)
+        return {"schema": SCHEMA, "event": event}
+    if args.command == "move-before":
         event = ordering.move_before(db, args.name, project=args.project, before=args.before,
                                      expected_version=args.if_version, decision_id=args.decision_id,
                                      actor=actor, approval=doc, binding_id=binding_id)
@@ -262,15 +281,17 @@ def main(argv=None):
         args.before, extra = extra[0], []
     if extra:
         parser.error("unrecognized arguments: " + " ".join(extra))
-    if args.command == "move-before":
-        if args.to_end == (args.before is not None):
-            parser.error("move-before needs exactly one of BEFORE or --to-end")
+    if args.command == "move-before" and args.to_end == (args.before is not None):
+        parser.error("move-before needs exactly one of BEFORE or --to-end")
+    if args.command == "change" and not (args.add_delegate or args.add_project):
+        parser.error("change needs --add-delegate or --add-project")
+    if args.command in ("move-before", "change"):
         if args.approval not in (None, "-"):
             parser.error("--approval reads stdin: pass --approval -")
     try:
         if args.command in ("apply", "scope"):
             doc = parse_decision(roadmap._read_plan_text(args.file))
-        elif args.command == "move-before" and args.approval:
+        elif args.command in ("move-before", "change") and args.approval:
             doc = parse_approval(roadmap._read_plan_text("-"))
         else:
             doc = None

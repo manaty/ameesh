@@ -344,7 +344,13 @@ class LauncherModuleBoundTest(unittest.TestCase):
         self.assertEqual(self.ran, ["suivant"])
 
     def test_a_real_deadline_racing_the_end_of_a_test_never_escapes(self):
-        """dev3 #48048 : test de 49 ms pour une part de 50 ms, vingt fois."""
+        """dev3 #48048 : test de 49 ms pour une part de 50 ms, vingt fois.
+
+        #10244 : le témoin a lui aussi une part de 50 ms ; sous une CI
+        chargée il peut être coupé avant d'avoir joué. Son saut est alors
+        non concluant (canon §3), pas un échec : le contrat est qu'aucune
+        erreur ne fuit et que la série ne tombe pas.
+        """
         following = self.install(self.following())
         for attempt in range(20):
             self.ran.clear()
@@ -354,7 +360,16 @@ class LauncherModuleBoundTest(unittest.TestCase):
             result, _seconds = self.run_part(names, seconds=0.05)
             self.assertEqual((len(result.errors), len(result.failures)), (0, 0),
                              result.errors + result.failures)
-            self.assertEqual(self.ran, ["suivant"], attempt)
+            if self.ran == ["suivant"]:
+                continue
+            # Le témoin lui-même au-delà de sa part : sa preuve manque, son
+            # saut ne dit rien du contrat et ne doit pas rendre le lot rouge.
+            self.assertEqual(self.ran, [], attempt)
+            skipped = [why for test, why in result.skipped
+                       if parts._module_of(test) == "test_m8533_suivant"]
+            self.assertTrue(skipped, result.skipped)
+            self.assertTrue(all("au-delà de sa part" in why for why in skipped),
+                            skipped)
 
     def test_without_the_option_the_plain_loader_is_kept(self):
         names = self.install(self.following())

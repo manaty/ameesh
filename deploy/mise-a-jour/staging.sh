@@ -723,8 +723,89 @@ fi
 # Un BASCULE_ENV temporaire par hote : vm.sh relit le fichier qu'on lui donne,
 # et la topologie doit primer sur d'eventuels AGENTS_SSH/HOTE_AGENTS restes
 # dans le fichier prive.
+# #10260 : `snap-<sha8>` est l'extraction `git archive` du commit sur une VM
+# d'agents (migrations et outils distants de CETTE sequence). Il ne sert plus
+# rien apres la sequence. Chaque instantane porte `.ameesh-snapshot` (SHA
+# complet, date, identite de la sequence) ; la fin de la sequence y ajoute
+# `done=`, et un passage suivant ne retire que les instantanes termines depuis
+# plus de 24 h. Preuves exigees avant tout retrait : nom exact `snap-<8 hex>`,
+# marqueur dont le SHA complet correspond au nom, aucun `.git`, jamais le SHA
+# courant. Creation, usage et purge sont serialises par un verrou `flock` sur
+# l'hote (`$snap/.ameesh-snapshots.lock`) : sans lui, une purge pouvait lire
+# l'ancien marqueur puis retirer le dossier qu'une autre sequence venait de
+# recreer. Sans cela un dossier d'environ 40 Mo restait a chaque release : 161
+# dossiers, 5,2 Go mesures sur ameesh-agents-2 le 11/12. Un instantane est
+# reproductible depuis son SHA (`git archive`), rien ne se perd.
+STAGING_ID="$(hostname 2>/dev/null || echo hote):$$:$(date -u +%s)"
+# #10260 : la purge de sortie n'a de sens que si la sequence a cree puis
+# utilise un instantane pour muter la base. Sur un arret avant toute
+# mutation (preflight refuse, sauvegarde KO), aucun ssh de menage : les
+# tests de la sequence comptent ces appels et rien ne doit partir.
+SNAP_UTILISE=0
+nettoyer_snapshots() {
+  [ "$A_BLANC" != 1 ] || return 0
+  [ "${SNAP_UTILISE:-0}" = 1 ] || return 0
+  local nom cible vus="" snap_q sha_q id_q
+  printf -v snap_q '%q' "${SNAP_VM:-/home/ameesh/work}"
+  printf -v sha_q '%q' "$SHA"
+  printf -v id_q '%q' "$STAGING_ID"
+  for nom in "${HOTE_MIGRATIONS:-}" "${HOTE_OUTILS:-}"; do
+    [ -n "$nom" ] || continue
+    [ "$(mode_de "$nom" 2>/dev/null)" = agents ] || continue
+    case " $vus " in *" $nom "*) continue ;; esac
+    vus+=" $nom"
+    cible=${CIBLE[$nom]:-}
+    [ -n "$cible" ] || continue
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$cible" \
+      "runuser -u ameesh -- env HOME=/home/ameesh bash -s -- $snap_q $sha_q $id_q" \
+      <<'REMOTE' 2>/dev/null || true
+set -u
+snap=$1
+sha=$2
+id=$3
+[[ $snap = /* ]] || exit 0
+[[ $sha =~ ^[0-9a-f]{40}$ ]] || exit 0
+[ -d "$snap" ] || exit 0
+# #10260 : le meme verrou d'hote que les creations/usage. Il couvre la lecture
+# du marqueur ET le rm, sinon une sequence pouvait recreer le dossier entre les
+# deux et se le faire retirer.
+exec 9>"$snap/.ameesh-snapshots.lock" || exit 0
+flock -w 30 9 || exit 0
+current="$snap/snap-${sha:0:8}"
+# 1) La sequence courante marque son propre instantane comme termine. Le
+#    prochain passage ne le retirera qu'apres 24 h ; s'il a ete recree par
+#    une autre sequence (autre `sequence=`), on ne le marque pas.
+if [ -f "$current/.ameesh-snapshot" ] && [ ! -L "$current/.ameesh-snapshot" ] \
+   && [ ! -e "$current/.git" ] && [ ! -L "$current/.git" ] \
+   && grep -qx "sha=$sha" "$current/.ameesh-snapshot" \
+   && grep -qx "sequence=$id" "$current/.ameesh-snapshot" \
+   && ! grep -q '^done=' "$current/.ameesh-snapshot"; then
+  printf 'done=%s\n' "$(date -u +%FT%TZ)" >> "$current/.ameesh-snapshot"
+fi
+# 2) Retirer les instantanes termines depuis plus de 24 h. Aucun balayage au
+#    nom seul : le marqueur, le SHA complet et l'absence de `.git` sont exiges,
+#    et le SHA courant n'est jamais retire (il peut encore servir au suivant).
+for d in "$snap"/snap-*; do
+  [ -d "$d" ] && [ ! -L "$d" ] || continue
+  [ "$d" = "$current" ] && continue
+  name=${d##*/}
+  [[ $name =~ ^snap-[0-9a-f]{8}$ ]] || continue
+  if [ -e "$d/.git" ] || [ -L "$d/.git" ]; then continue; fi
+  marker="$d/.ameesh-snapshot"
+  [ -f "$marker" ] && [ ! -L "$marker" ] || continue
+  msha=$(sed -n 's/^sha=//p' "$marker" | head -n 1)
+  [[ $msha =~ ^[0-9a-f]{40}$ ]] || continue
+  [ "${msha:0:8}" = "${name#snap-}" ] || continue
+  grep -q '^done=' "$marker" || continue
+  [ -n "$(find "$marker" -mmin +1440 -print -quit 2>/dev/null)" ] || continue
+  rm -rf -- "$d"
+done
+REMOTE
+  done
+}
 nettoyer() {
   local rc=$?
+  nettoyer_snapshots || true
   if [ "${SUIVI_DEMARRE:-0}" = 1 ]; then
     # EXIT is best effort only. SIGKILL or a dead launcher is detected by
     # the independent alerts pass from the already committed deadline.
@@ -943,25 +1024,43 @@ verifier_clone_migrations() {  # nom
   return 1
 }
 migrer_depuis_vm() {  # nom sha
-  local nom=$1 sha=$2 cible=${CIBLE[$1]} a b c e
+  local nom=$1 sha=$2 cible=${CIBLE[$1]} a b c e f
   printf -v a '%q' "$sha"
   printf -v b '%q' "$DEPOT_VM"
   printf -v c '%q' "$SNAP_VM"
   # #9897 : le nom de l'exécutant configuré (ROLE_EXECUTOR dans BASCULE_ENV)
   # traverse le ssh, sinon le rejeu automatique viserait le seul nom par défaut.
   printf -v e '%q' "${ROLE_EXECUTOR:-ameesh_executor}"
+  # #10260 : identite de la sequence, ecrite dans le marqueur de l'instantane.
+  printf -v f '%q' "$STAGING_ID"
   ssh -o BatchMode=yes -o ConnectTimeout=10 "$cible" \
-    "runuser -u ameesh -- env HOME=/home/ameesh bash -s -- $a $b $c $e" <<'REMOTE'
+    "runuser -u ameesh -- env HOME=/home/ameesh bash -s -- $a $b $c $e $f" <<'REMOTE'
 set -euo pipefail
 R=$1
 depot=$2
 snap=$3
 executor_role=${4:-ameesh_executor}
+id=${5:?}
+# #10260 : verrou de l'hote pour la creation ET l'usage de l'instantane ; la
+# purge prend le meme verrou avant son controle et son rm.
+mkdir -p -- "$snap"
+exec 9>"$snap/.ameesh-snapshots.lock"
+flock -w 30 9 || { echo "verrou des instantanes occupe" >&2; exit 75; }
 d="$snap/snap-${R:0:8}"
 rm -rf -- "$d"
 mkdir -p -- "$d"
 git -C "$depot" fetch -q origin
 git -C "$depot" archive "$R" src deploy/sql | tar -x -C "$d"
+printf 'sha=%s\ncreated=%s\nsequence=%s\n' "$R" "$(date -u +%FT%TZ)" "$id" > "$d/.ameesh-snapshot"
+# #10260 : la sequence marque elle-meme son instantane termine en sortant,
+# meme si une etape echoue : la purge d'une sequence suivante pourra le
+# retirer apres 24 h sans dependre d'un second passage de celle-ci.
+marquer_done() {
+  [ -f "$d/.ameesh-snapshot" ] && [ ! -L "$d/.ameesh-snapshot" ] || return 0
+  grep -q '^done=' "$d/.ameesh-snapshot" && return 0
+  printf 'done=%s\n' "$(date -u +%FT%TZ)" >> "$d/.ameesh-snapshot"
+}
+trap marquer_done EXIT
 cd "$d"
 # #7368 : contrôle bloquant de la liste réellement en attente (lecture seule),
 # puis dry-run additif ; un refus laisse la base intacte et ne relance rien.
@@ -987,21 +1086,37 @@ REMOTE
 # non additive est constatee AVANT la sauvegarde, pas apres elle. Code 3 (guard
 # additif) ou toute autre erreur arrete le preflight, rien n'a ete modifie.
 verifier_migrations_vm() {  # nom sha
-  local nom=$1 sha=$2 cible=${CIBLE[$1]} a b c
+  local nom=$1 sha=$2 cible=${CIBLE[$1]} a b c f
   printf -v a '%q' "$sha"
   printf -v b '%q' "$DEPOT_VM"
   printf -v c '%q' "$SNAP_VM"
+  printf -v f '%q' "$STAGING_ID"
   ssh -o BatchMode=yes -o ConnectTimeout=10 "$cible" \
-    "runuser -u ameesh -- env HOME=/home/ameesh bash -s -- $a $b $c" <<'REMOTE'
+    "runuser -u ameesh -- env HOME=/home/ameesh bash -s -- $a $b $c $f" <<'REMOTE'
 set -euo pipefail
 R=$1
 depot=$2
 snap=$3
+id=${4:?}
+# #10260 : verrou de l'hote pour la creation ET l'usage de l'instantane.
+mkdir -p -- "$snap"
+exec 9>"$snap/.ameesh-snapshots.lock"
+flock -w 30 9 || { echo "verrou des instantanes occupe" >&2; exit 75; }
 d="$snap/snap-${R:0:8}"
 rm -rf -- "$d"
 mkdir -p -- "$d"
 git -C "$depot" fetch -q origin
 git -C "$depot" archive "$R" src | tar -x -C "$d"
+printf 'sha=%s\ncreated=%s\nsequence=%s\n' "$R" "$(date -u +%FT%TZ)" "$id" > "$d/.ameesh-snapshot"
+# #10260 : la sequence marque elle-meme son instantane termine en sortant,
+# meme si une etape echoue : la purge d'une sequence suivante pourra le
+# retirer apres 24 h sans dependre d'un second passage de celle-ci.
+marquer_done() {
+  [ -f "$d/.ameesh-snapshot" ] && [ ! -L "$d/.ameesh-snapshot" ] || return 0
+  grep -q '^done=' "$d/.ameesh-snapshot" && return 0
+  printf 'done=%s\n' "$(date -u +%FT%TZ)" >> "$d/.ameesh-snapshot"
+}
+trap marquer_done EXIT
 cd "$d"
 # #7368 : le contrôle juge les migrations réellement en attente sur la base,
 # avant la sauvegarde comme avant l'application.
@@ -1889,6 +2004,9 @@ if [ "$POSTE_ABSENT" = 1 ]; then
   # est choisi et valide avant le plan, avec HOTE_OUTILS).
   etape "migrations de $SHA_TRAVE depuis $HOTE_MIGRATIONS (poste absent, additives seulement)"
   debut_etape "$HOTE_MIGRATIONS" migrations
+  # #10260 : a partir d'ici la sequence cree et utilise un instantane ;
+  # sa sortie marque `done=` et purge les anciens. Avant, aucun ssh.
+  SNAP_UTILISE=1
   rc_migrer=0
   sortie_migrer=$(migrer_depuis_vm "$HOTE_MIGRATIONS" "$SHA") || rc_migrer=$?
   [ -z "$sortie_migrer" ] || printf '%s\n' "$sortie_migrer"

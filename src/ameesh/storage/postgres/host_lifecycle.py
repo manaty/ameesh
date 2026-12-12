@@ -29,7 +29,7 @@ _ROW = ("host, mode, generation, actor, "
         "release_generation, automatic, "
         "extract(epoch from released_at)::float8 AS released_ts, "
         "extract(epoch from return_requested_at)::float8 AS return_requested_ts, "
-        "return_requested_by, "
+        "return_requested_by, return_requested_automatic, "
         "release_error, release_error_state, "
         "extract(epoch from release_error_at)::float8 AS release_error_ts, "
         "extract(epoch from release_error_since)::float8 AS release_error_since_ts, "
@@ -87,6 +87,110 @@ def _release_elected(tx, host):
         "WHERE host = %s AND mode = 'execute' AND releve IN ('election', 'preference') "
         "AND lease_owner IS NOT NULL "
         "RETURNING name", (host,))
+
+
+def _convert_automatic_drain(tx, old, *, actor, duration,
+                             force_short_reason=None):
+    """#10174 : une vidange manuelle reprend une vidange automatique en cours.
+
+    Le retrait automatique d'un hôte burst appartient à ameesh : il revient
+    dès qu'un courrier ordinaire demande l'hôte (#8029), et son échéance est
+    nulle. L'opérateur qui pose `drain --for` pendant ce retrait en prend la
+    responsabilité : `automatic` tombe, `return_at` devient SON échéance et
+    `actor` dit qui l'a décidé. La génération, les obligations de retour et
+    l'état acquitté (`hook_state`/`release_state`) ne bougent pas : l'hôte
+    déjà libéré reste libéré, aucun appel d'adaptateur n'est décidé ici.
+
+    Sur un hôte déjà libéré, `release_epoch` avance pour invalider un `busy`
+    qu'un scanner aurait décidé sur la ligne automatique (la file de
+    l'adaptateur rend alors sa requête obsolète) : c'est la nouvelle décision
+    qui fait foi. Un hôte encore allumé garde son époque, pour qu'un
+    `idle-drained` déjà en vol puisse s'acquitter normalement et l'éteindre.
+    L'événement `host.drain_converted` garde l'ancien acteur et l'ancienne
+    échéance.
+
+    #10174 (B de l'auditeur) : le scanner a pu persister une intention de
+    retour automatique (courrier, file CI, prévalidation) avant la conversion,
+    avec le drapeau du bail CI. La conversion l'efface ici, dans la même
+    transaction et sous le verrou de l'hôte : le passage suivant recalcule la
+    cause sous les règles de la fenêtre manuelle. Une intention posée par un
+    opérateur (`undrain`, `return_requested_automatic=false`) n'est pas
+    recalculable : elle reste. Le drapeau du bail peut aussi porter une cause
+    CI indépendante, y compris écrite par un écrivain N-1 qui ne nomme pas
+    `return_requested_ci` : le trigger de 0655 la range dans cette colonne, et
+    seule la cause de l'hôte (`return_requested_host_at`) est effacée ici.
+    """
+    dropped = bool(old.get("return_requested_automatic"))
+    rows = tx.query(
+        "UPDATE host_lifecycle SET actor=%s,automatic=false,"
+        "return_at=CASE WHEN %s::int IS NULL THEN NULL "
+        "ELSE clock_timestamp()+make_interval(secs=>%s) END,"
+        # #10174: an automatic return intent is a scanner decision the next
+        # pass can take again; it must not survive the operator's window.
+        "return_requested_at=CASE WHEN return_requested_automatic THEN NULL "
+        "ELSE return_requested_at END,"
+        "return_requested_by=CASE WHEN return_requested_automatic THEN NULL "
+        "ELSE return_requested_by END,"
+        "return_requested_automatic=CASE WHEN return_requested_automatic "
+        "THEN false ELSE return_requested_automatic END,"
+        "release_epoch=CASE WHEN release_state='idle-drained' "
+        "THEN release_epoch+1 ELSE release_epoch END,"
+        "updated_at=clock_timestamp() "
+        "WHERE host=%s AND mode='draining' AND automatic "
+        "RETURNING " + _ROW,
+        (actor, duration, duration, old["host"]))
+    if not rows:
+        # Another writer converted it first: the manual drain is idempotent.
+        return old
+    row = rows[0]
+    if dropped:
+        # The CI lease carried the same automatic return: left set, the VM
+        # adapter would resume the host during the operator's window. But the
+        # flag also carries an independent CI reservation (0655): preserve
+        # that cause, only the host intent's mirror is dropped. A writer from
+        # the previous version names no cause; the schema trigger keeps its
+        # demand in return_requested_ci, so the AND below cannot lose it.
+        tx.execute(
+            "UPDATE ci_vm_transition_lease SET return_requested_host_at=NULL,"
+            "return_requested=return_requested_ci,"
+            "updated_at=clock_timestamp() "
+            "WHERE singleton AND host=%s AND return_requested", (old["host"],))
+        tx.execute(
+            "INSERT INTO ameesh_events(type,object,project,data) "
+            "VALUES ('host.return_request_dropped',%s,NULL,%s::jsonb)",
+            ("host:" + old["host"], json.dumps({
+                "actor": actor,
+                "previous_by": old.get("return_requested_by"),
+                "generation": row["generation"],
+                "release_epoch": row["release_epoch"],
+                "reason": "automatic return intent dropped by manual conversion",
+            }, sort_keys=True)))
+    tx.execute(
+        "INSERT INTO ameesh_events(type,object,project,data) "
+        "VALUES ('host.drain_converted',%s,NULL,%s::jsonb)",
+        ("host:" + old["host"], json.dumps({
+            "actor": actor,
+            "previous_actor": old.get("actor"),
+            "generation": row["generation"],
+            "duration_s": duration,
+            "previous_return_ts": old.get("return_ts"),
+            "return_ts": row.get("return_ts"),
+            "hook_state": row.get("hook_state"),
+            "release_state": row.get("release_state"),
+        }, sort_keys=True)))
+    if force_short_reason is not None:
+        # The operator overrode the short-drain bound on the converted window:
+        # keep the same trace as a fresh forced drain.
+        tx.execute(
+            "INSERT INTO ameesh_events(type,object,project,data) "
+            "VALUES ('host.drain_short_forced',%s,NULL,%s::jsonb)",
+            ("host:" + old["host"], json.dumps({
+                "actor": actor,
+                "reason": force_short_reason,
+                "generation": row["generation"],
+                "duration_s": duration,
+            }, sort_keys=True)))
+    return row
 
 
 _LIVE_LEASE = ("host=%s AND released_at IS NULL "
@@ -615,6 +719,17 @@ class HostLifecycle(interface.HostLifecycle):
             # aussi. Un hôte perdu garde la règle du TTL.
             if old["mode"] == "draining":
                 _release_elected(tx, host)
+                # #10174: an operator drain (with or without `--for`) takes
+                # over a withdrawal ameesh started by itself. The automatic
+                # drain has no deadline and wakes on ordinary mail; the
+                # operator's window is dated and its actor is the command's.
+                # The host keeps its generation and acknowledged release
+                # state: in particular an idle-drained host stays released
+                # and is not woken by a `busy` resync.
+                if old.get("automatic") and not automatic:
+                    old = _convert_automatic_drain(
+                        tx, old, actor=actor, duration=duration,
+                        force_short_reason=force_short_reason)
             return old
         rows = tx.query(
             "INSERT INTO host_lifecycle(host,mode,actor,return_at,release_state,"
@@ -718,7 +833,12 @@ class HostLifecycle(interface.HostLifecycle):
                  release_epoch, release_epoch, attempt_stale_after,
                  attempt_stale_after))
             if rows:
+                # The host's own return, not an independent CI demand: the
+                # moving host timestamp keeps the 0655 trigger from filing it
+                # as a CI cause.
                 tx.execute("UPDATE ci_vm_transition_lease SET return_requested=true,"
+                           "return_requested_host_at=greatest(clock_timestamp(),"
+                           "return_requested_host_at+interval '1 microsecond'),"
                            "updated_at=clock_timestamp() WHERE singleton AND host=%s", (host,))
             return rows[0] if rows else HostLifecycle(tx).get(host)
 
@@ -783,7 +903,11 @@ class HostLifecycle(interface.HostLifecycle):
                     (open_claims, row["host"], open_claims, row["host"],
                      row["host"], row["generation"]))
                 if updated:
+                    # The scheduled `--for` return belongs to the host, not to
+                    # an independent CI demand: name that cause explicitly.
                     tx.execute("UPDATE ci_vm_transition_lease SET return_requested=true,"
+                               "return_requested_host_at=greatest(clock_timestamp(),"
+                               "return_requested_host_at+interval '1 microsecond'),"
                                "updated_at=clock_timestamp() WHERE singleton AND host=%s", (row["host"],))
                 # #9718: the scheduled return is a cancellation of the drain
                 # too; name it like an explicit one, once per wave (the update
@@ -1117,14 +1241,29 @@ class HostLifecycle(interface.HostLifecycle):
             (host, generation, release_epoch))
         return bool(rows)
 
-    def note_return_request(self, host, *, actor, reason=None, automatic=False):
+    def note_return_request(self, host, *, actor, reason=None, automatic=False,
+                            expect_generation=None, expect_release_epoch=None,
+                            expect_automatic=None):
         """Persist an explicit return intent without opening any claim.
 
         #9718: the first persisted intent journals `host.return_requested`
         with who asked (`actor`), why (`reason`), the wave it cancels
         (generation, release epoch, mode) and whether it was automatic. Later
         notes keep the first instant and write no second event: a scanner or
-        worker retrying every tick must not flood the journal."""
+        worker retrying every tick must not flood the journal.
+
+        #10174: `expect_generation`, `expect_release_epoch` and
+        `expect_automatic` compare the intent with the row the caller read,
+        under the host gate. A scanner decision computed on an automatic
+        drain is refused once an operator has converted that drain to a
+        manual window (or once a newer wave started).
+
+        The provenance is kept on the row: `return_requested_automatic` is
+        true when the last written intent came from the scanner, false for an
+        operator's. A later explicit note upgrades an automatic intent (it is
+        not recalculable); a later automatic note never masks an explicit one.
+        The conversion of an automatic drain can therefore drop only the
+        automatic intent, atomically."""
         if not isinstance(actor, str) or not actor.strip() \
                 or any(ord(c) < 32 for c in actor):
             raise ValueError("return actor required")
@@ -1132,25 +1271,54 @@ class HostLifecycle(interface.HostLifecycle):
             if not isinstance(reason, str):
                 raise ValueError("return reason: text expected")
             reason = " ".join(reason.split())[:500] or None
+        for value, name in ((expect_generation, "expect_generation"),
+                            (expect_release_epoch, "expect_release_epoch")):
+            if value is not None and (
+                    isinstance(value, bool) or not isinstance(value, int) or value < 1):
+                raise ValueError("%s: a positive integer expected" % name)
+        if expect_automatic is not None and not isinstance(expect_automatic, bool):
+            raise ValueError("expect_automatic: a boolean expected")
         with self.db.transaction() as tx:
             Hosts._lock_gate(tx, host)
             control = HostLifecycle(tx).get(host)
             if control is None or control.get("mode") not in ("draining", "returning"):
                 return None
+            # #10174: revalidate the caller's cause against the current row,
+            # atomically with the write. Returning None before touching the CI
+            # lease keeps a stale scanner pass from reviving the host.
+            if ((expect_generation is not None
+                 and control.get("generation") != expect_generation)
+                    or (expect_release_epoch is not None
+                        and control.get("release_epoch") != expect_release_epoch)
+                    or (expect_automatic is not None
+                        and bool(control.get("automatic")) != expect_automatic)):
+                return None
             # The native return and CI halt authorization must share the
             # durable slot row, in the same transaction as the native intent.
-            # The host gate also orders return with slot acquisition.
+            # The host gate also orders return with slot acquisition. The
+            # moving host timestamp names this cause for the migration 0655
+            # trigger: an N-1 writer that only sets the boolean is kept as an
+            # independent CI demand instead of being cleared with this mirror.
             tx.execute(
                 "UPDATE ci_vm_transition_lease SET return_requested=true,"
+                "return_requested_host_at=greatest(clock_timestamp(),"
+                "return_requested_host_at+interval '1 microsecond'),"
                 "updated_at=clock_timestamp() WHERE singleton AND host=%s", (host,))
             first = control.get("return_requested_ts") is None
             rows = tx.query(
                 "UPDATE host_lifecycle SET "
                 "return_requested_at=coalesce(return_requested_at,clock_timestamp()),"
                 "return_requested_by=coalesce(return_requested_by,%s),"
+                # #10174: the first intent keeps its provenance; a later
+                # explicit note upgrades an automatic one, and a later
+                # automatic note never downgrades an explicit one.
+                "return_requested_automatic=CASE "
+                "  WHEN return_requested_at IS NULL THEN %s "
+                "  WHEN %s THEN return_requested_automatic "
+                "  ELSE false END,"
                 "updated_at=clock_timestamp() "
                 "WHERE host=%s AND mode IN ('draining','returning') RETURNING " + _ROW,
-                (actor, host))
+                (actor, bool(automatic), bool(automatic), host))
             if first and rows:
                 tx.execute(
                     "INSERT INTO ameesh_events(type,object,project,data) "

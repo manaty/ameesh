@@ -111,6 +111,8 @@ def main() -> int:
                     "AMEESH_LEASE_EPOCH", "AGENT_MESH_LEASE_EPOCH",
                     "AMEESH_HOST", "AMEESH_SCHEMA", "AMEESH_TURN_MAIL_MAX",
                     "AMEESH_TURN_ID", "AMEESH_HARNESS",
+                    # #10165 : le lot de la session du tour (vide = rôle)
+                    "AMEESH_SESSION_LOT",
                     # #6287 : le DSN lecture seule n'atteint que l'auditeur
                     "AUDITEUR_DSN",
                     # #2894 : le document de tour remis au harnais
@@ -212,6 +214,11 @@ def main() -> int:
     appels = json.loads(os.environ.get("AMEESH_TEST_CLAUDE_CALLS") or "[]")
     # L221 : le `result` porte l'usage du tour, comme le vrai flux
     tour = {"input_tokens": 100, "cache_read_input_tokens": 0, "output_tokens": 20}
+    # #10256 : AMEESH_TEST_CLAUDE_NO_CALL, refus avant tout appel au modèle :
+    # aucun message de l'assistant, `result` à usage nul
+    sans_appel = os.environ.get("AMEESH_TEST_CLAUDE_NO_CALL") == "1"
+    if sans_appel:
+        tour = {"input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 0}
     for index, appel in enumerate(appels):
         # L105 : un appel au modèle — usage par message (répété sur chaque bloc,
         # comme le vrai flux), puis, s'il appelle un outil, son résultat
@@ -240,8 +247,9 @@ def main() -> int:
         reponse_texte, reponse = "bonjour du faux claude (session %s)" % session, "fini"
     else:
         reponse_texte = reponse  # vide compris : un tour sans réponse
-    print(json.dumps({"type": "assistant", "message": {"content": [
-        {"type": "text", "text": reponse_texte}]}}), flush=True)
+    if not sans_appel:
+        print(json.dumps({"type": "assistant", "message": {"content": [
+            {"type": "text", "text": reponse_texte}]}}), flush=True)
     # #1397 : AMEESH_TEST_IS_ERROR marque le `result` comme erreur du CLI —
     # le seul canal où Claude dit un quota ; son texte est alors fournisseur.
     erreur = os.environ.get("AMEESH_TEST_IS_ERROR") == "1"

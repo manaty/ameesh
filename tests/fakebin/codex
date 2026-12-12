@@ -132,6 +132,9 @@ def main() -> int:
             fh.write(json.dumps({"type": "event_msg", "payload": {
                 "type": "token_count",
                 "info": {"last_token_usage": last_usage}}}) + "\n")
+    # #10256 : harnais muet qui sort 0 sans aucun événement
+    if os.environ.get("AMEESH_TEST_CODEX_SILENT"):
+        return 0
     demarrage = {"type": "thread.started", "thread_id": thread}
     # CTX-03b : le vrai `codex exec --json` n'annonce pas son modèle ; ce
     # réglage de banc permet de témoigner du cas où un harnais le fait.
@@ -147,7 +150,8 @@ def main() -> int:
     if failed:
         print(json.dumps({"type": "turn.failed",
                           "error": {"message": failed}}), flush=True)
-        return 1
+        # #10256 : le vrai CLI sort parfois 0 après `turn.failed` (401)
+        return int(os.environ.get("AMEESH_TEST_EXIT", "1"))
     # L218 : AMEESH_TEST_MESSAGES, liste JSON des messages de l'agent du tour
     messages = json.loads(os.environ.get("AMEESH_TEST_MESSAGES") or "null")
     for texte in messages if messages is not None else [

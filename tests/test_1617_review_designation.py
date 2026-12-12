@@ -63,7 +63,7 @@ class FakePort:
         return found
 
     def commit(self, lot, *, freeze, required, state, reviewers, missing, why, authors,
-               policy_ref="", notify="", messages=(), unknown_authors=()):
+               policy_ref="", notify="", messages=(), unknown_authors=(), manual=()):
         latest = self.latest_freeze(lot)
         if not latest or int(latest["id"]) != int(freeze["id"]):
             self.stale_refusals += 1

@@ -11,12 +11,30 @@ import json
 import re
 import time
 
-from . import accounts, budget, review_designation as rd, work_lifecycle as lifecycle
+from . import accounts, budget, provider_credits, review_designation as rd, \
+    work_lifecycle as lifecycle
 
 #: #6990 : la marque de journal qui prouve le repli, et que la relecture après
 #: fusion relit. Le préfixe nomme la décision owner (#213032, option a).
+#: #10147 : la note n'est qu'un index ; la preuve structurée (`evidence`,
+#: `fallback_evidence`) est ce qui authentifie la marque (voir `authentic`).
 FALLBACK_PREFIX = "paused-family-review-fallback:#213032:"
 FALLBACK_SCHEMA = "ameesh-paused-family-fallback/1"
+
+#: #10232 (décision owner #250952 a, signée le 10/12/2026 17:20Z) : le repli
+#: s'ouvre aussi quand la famille manquante est entièrement retenue pour quota
+#: (pause budget, allure comprise, ou crédits fournisseur épuisés) depuis plus
+#: de `HELD_HOURS` heures, ou sans échéance de reprise lisible. Preuve : l'état
+#: du registre et `status_since_ts`. L'extension expire avec le repli du §2.
+HELD_HOURS = 2
+EXTENSION_UNTIL = datetime.datetime(
+    2026, 12, 12, 23, 59, 59, tzinfo=datetime.timezone.utc).timestamp()
+
+#: #10304 : le motif porté par une retenue prouvée par des tours mesurés à
+#: zéro jeton (#10283). Ce n'est pas un texte du registre : `blocked` ne le
+#: fabrique que pour le repli (`credits=True`), et la preuve écrite du repli
+#: ne garde que la famille, l'échéance et les comptes.
+UNPRODUCTIVE_REASON = "turns measured at zero tokens with a failed end (#10283)"
 
 #: #8264 : les décisions closes relues pour trouver une couverture de pause.
 #: La table ne porte que quelques centaines de décisions ; la borne évite une
@@ -205,8 +223,26 @@ def verified_coverages(db, views, *, families, now):
                      verify=lambda view: bool(decisions.verify_proof(db, view)[0]))
 
 
+def _held_since(row):
+    """#10232 (B1 impl-01) : le début de la retenue, ou None s'il est illisible.
+
+    `status_since_ts` date le statut (`blocked`), pas son motif : un agent
+    retenu depuis 3 h pour une autre cause puis pour quota depuis 10 min
+    garde un `status_since` de 3 h (migration 0446). Le début du motif
+    (`status_reason_since_ts`) est exigé ; le plus récent des deux fait foi.
+    """
+    try:
+        reason = float(row.get("status_reason_since_ts"))
+    except (TypeError, ValueError):
+        return None
+    try:
+        return max(reason, float(row.get("status_since_ts")))
+    except (TypeError, ValueError):
+        return reason
+
+
 def blocked(designation, listing, *, project, families, now, pilot="", closed_hosts=(),
-            decisions=None):
+            decisions=None, credits=False, unproductive=()):
     """Return indispensable paused families, never infer an unknown author.
 
     The pool is the designation's (`review_designation_activation._candidates`):
@@ -216,14 +252,33 @@ def blocked(designation, listing, *, project, families, now, pilot="", closed_ho
     `decisions` (#8264) : `{famille: couverture}` de `coverages`. Une pause
     couverte garde son calcul et porte en plus `decision` (id, option,
     échéance) ; sans cette lecture, aucune couverture n'est supposée.
+
+    `credits` (#10232) : un relecteur retenu par l'épuisement des crédits de
+    son compte fournisseur (`provider_credits_exhausted: h/a`) compte comme
+    une pause, sans échéance (la sonde bornée le libère à tout moment). Seul
+    le repli le demande ; les alertes gardent la pause budget seule.
+
+    `unproductive` (#10304) : les agents dont les derniers tours mesurés n'ont
+    rien produit (#10283, `review_designation_activation.
+    _zero_token_reviewers`) sont, pour le repli seul, une preuve d'épuisement
+    du compte fournisseur : leur siège manuel ne couvre plus le gel, et leur
+    famille ne doit pas paraître joignable. Le doute n'exclut personne : la
+    liste vient d'une mesure bornée, et un relecteur productif de la même
+    famille garde la famille active.
     """
     required = designation.get("required")
     authors = set(designation.get("author_families") or ())
     if (not required or not authors or designation.get("unknown_authors")
             or designation.get("quorum") or not designation.get("shortfall")):
         return []
-    candidates = rd.candidates_from_registry(listing, project=project, families=families,
-                                             closed_hosts=closed_hosts)
+    unproductive = {str(name or "").strip() for name in unproductive or ()
+                    if str(name or "").strip()}
+    # La mesure 0/0 n'est une preuve de crédit que pour le repli : les alertes
+    # (credits=False) gardent leur lecture budget, sans ce candidat en moins.
+    candidates = rd.candidates_from_registry(
+        listing, project=project, families=families,
+        closed_hosts=closed_hosts,
+        unproductive=unproductive if credits else ())
     by_name = {row["name"]: row for row in listing}
     closed = {str(host).strip() for host in closed_hosts or () if str(host).strip()}
     # Out of the pool, not merely unavailable: a closed-host reviewer is no
@@ -247,21 +302,32 @@ def blocked(designation, listing, *, project, families, now, pilot="", closed_ho
         for candidate in candidates:
             row = by_name[candidate.name]
             text = str(row.get("status_text") or "")
+            # #10304 : un tour mesuré à zéro jeton ne prouve pas un crédit
+            # épuisé, mais il est la mesure bornée du siège qui ne répond plus
+            # (#10283) ; pour le repli seul, il compte comme une retenue sans
+            # échéance, comme `provider_credits_exhausted`. Le compte se lit
+            # alors sur le registre, pas dans un texte qui n'est pas un statut.
+            credits_hold = provider_credits.is_held(text)
+            held = bool(credits) and (credits_hold
+                                      or candidate.name in unproductive)
             # A dead/retired/operator-held reviewer is not evidence of a
             # budget pause. Short account windows remain eligible (#3876).
             resumed = dict(row, status="idle", status_text="")
             if (not rd.is_available(resumed)
                     or str(row.get("status") or "").lower() in ("dead", "stopped")
-                    or not text.lower().startswith(budget.PAUSE_PREFIX)
-                    or rd.is_short_window_pause(text)):
+                    or not (held or text.lower().startswith(budget.PAUSE_PREFIX))
+                    or (not held and rd.is_short_window_pause(text))):
                 break
-            deadline = accounts.pause_deadline(text)
+            deadline = None if held else accounts.pause_deadline(text)
             if deadline is not None and deadline <= now:
                 break
-            account = _account(row)
+            account = (text[len(provider_credits.STATUS_PREFIX):].strip()
+                       .partition("/")[2] if credits_hold else _account(row))
             pauses.append({"name": candidate.name,
                            "account": account,
-                           "resume_ts": deadline, "reason": text})
+                           "resume_ts": deadline,
+                           "reason": text or UNPRODUCTIVE_REASON,
+                           "since_ts": _held_since(row)})
         else:
             if pauses:
                 deadlines = [p["resume_ts"] for p in pauses if p["resume_ts"] is not None]
@@ -275,7 +341,7 @@ def blocked(designation, listing, *, project, families, now, pilot="", closed_ho
 
 
 def fallback(designation, listing, *, project, families, now, min_hours,
-             pilot="", closed_hosts=()):
+             pilot="", closed_hosts=(), unproductive=()):
     """#6990 : le repli de la porte quand une famille requise est en pause.
 
     Décision owner #213032 option a : la porte admet un lot sur **un** avis
@@ -290,6 +356,18 @@ def fallback(designation, listing, *, project, families, now, min_hours,
     incomplet), une famille en pause multiple, un auteur inconnu ou un quorum
     déjà acquis ne l'ouvrent pas : le repli ne couvre que la pause budget
     prouvée par `blocked` (#5424), avec une échéance lisible.
+
+    #10232 (décision owner #250952 a, jusqu'à `EXTENSION_UNTIL`) : la famille
+    retenue pour quota — pause budget (allure comprise) ou crédits
+    fournisseur épuisés — ouvre aussi le repli sans échéance de reprise
+    lisible, ou quand elle est entièrement retenue depuis plus de
+    `HELD_HOURS` heures (début du motif, `status_reason_since_ts` du
+    registre). `basis` dit lequel.
+    #10304 : `unproductive` (les tours 0/0 à fin `failed` de #10283) prouve la
+    même retenue quand le registre paraît encore disponible ; la famille n'est
+    alors pas joignable, et c'est cette preuve bornée qui ouvre le repli.
+    Les classes à deux familles du §2 restent fermées par le canon
+    (`paused_family_reviews`), comme avant.
     """
     if type(min_hours) is not int or min_hours <= 0:
         return None
@@ -301,31 +379,66 @@ def fallback(designation, listing, *, project, families, now, min_hours,
     if designation.get("quorum") or designation.get("unknown_authors"):
         return None
     pauses = blocked(designation, listing, project=project, families=families,
-                     now=now, pilot=pilot, closed_hosts=closed_hosts)
+                     now=now, pilot=pilot, closed_hosts=closed_hosts,
+                     credits=float(now) <= EXTENSION_UNTIL,
+                     unproductive=unproductive)
     if len(pauses) != 1:
         return None
     pause = pauses[0]
     # La reprise de la famille est la plus tôt de ses comptes ; un seul compte
-    # sans échéance lisible rend la famille « peut-être de retour bientôt » :
-    # le délai n'est alors pas prouvé, et le repli ne s'ouvre pas.
-    resumes = []
-    for row in pause.get("pauses") or ():
+    # sans échéance lisible rend la reprise illisible (`None`).
+    resume = None
+    try:
+        resume = min(float(row.get("resume_ts")) for row in pause.get("pauses") or ())
+    except (TypeError, ValueError):
+        resume = None
+    if resume is not None and resume > float(now) + min_hours * 3600:
+        basis = "resume"
+    elif float(now) > EXTENSION_UNTIL:
+        return None
+    elif resume is None:
+        # #10232 (#250952 a) : aucune échéance lisible ouvre le repli.
+        basis = "no-resume"
+    else:
+        # #10232 (#250952 a) : retenue pour quota depuis plus de `HELD_HOURS`
+        # heures. La famille n'est entière retenue que depuis son dernier
+        # relecteur retenu ; un début de motif illisible ne prouve rien.
         try:
-            resumes.append(float(row.get("resume_ts")))
+            since = max(float(row.get("since_ts"))
+                        for row in pause.get("pauses") or ())
         except (TypeError, ValueError):
             return None
-    if not resumes:
-        return None
-    resume = min(resumes)
-    if resume <= float(now) + min_hours * 3600:
-        return None
+        if float(now) - since <= HELD_HOURS * 3600:
+            return None
+        basis = "held"
     accounts_ = sorted({str(row.get("account") or "").strip()
                         for row in pause.get("pauses") or ()
                         if str(row.get("account") or "").strip()})
     return {"schema": FALLBACK_SCHEMA, "family": str(pause.get("family") or ""),
             "pauses": list(pause.get("pauses") or ()),
             "resume_ts": resume, "accounts": accounts_,
-            "min_hours": min_hours, "required": 2, "shortfall": 1}
+            "min_hours": min_hours, "required": 2, "shortfall": 1,
+            "basis": basis}
+
+
+def fallback_evidence(evidence, frozen: str) -> dict:
+    """La preuve structurée du repli, écrite dans `work_item_events.evidence`.
+
+    #10147 : la note du journal n'est qu'un index. Cette preuve est la même
+    charge utile (`FALLBACK_SCHEMA`) que le texte, dans la colonne que les
+    écritures à texte libre du journal ne remplissent jamais (`work note`,
+    `move --note`, `add`…) : recopier le texte ne suffit donc pas à faire
+    croire à un repli de la porte.
+    """
+    return {"schema": FALLBACK_SCHEMA,
+            "freeze": str(frozen or "").strip().lower(),
+            "family": str(evidence.get("family") or ""),
+            "required": 2, "admitted": 1,
+            # #10232 (N1 impl-01) : sans échéance lisible, `null`, jamais 0.
+            "resume_ts": (float(evidence["resume_ts"])
+                          if evidence.get("resume_ts") else None),
+            "accounts": sorted(str(account) for account in
+                               evidence.get("accounts") or () if str(account))}
 
 
 def fallback_note(evidence, frozen: str) -> str:
@@ -334,16 +447,72 @@ def fallback_note(evidence, frozen: str) -> str:
     Le texte est stable pour la même preuve : la porte l'écrit avec
     `once=True`, une seconde admission ne duplique donc pas la ligne. Le gel
     exact y figure, pour que la relecture après fusion ne rattache le repli
-    qu'à la tête qu'il a réellement couverte.
+    qu'à la tête qu'il a réellement couverte. #10147 : ce texte n'est qu'un
+    index ; il ne vaut que par `fallback_evidence` (voir `authentic`).
     """
-    payload = {"schema": FALLBACK_SCHEMA,
-               "freeze": str(frozen or "").strip().lower(),
-               "family": str(evidence.get("family") or ""),
-               "required": 2, "admitted": 1,
-               "resume_ts": float(evidence.get("resume_ts") or 0.0),
-               "accounts": sorted(str(account) for account in
-                                  evidence.get("accounts") or () if str(account))}
-    return FALLBACK_PREFIX + json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    return (FALLBACK_PREFIX
+            + json.dumps(fallback_evidence(evidence, frozen),
+                         ensure_ascii=False, sort_keys=True))
+
+
+def is_fallback_note(text) -> bool:
+    """Vrai pour une ligne qui se présente comme une marque de repli."""
+    return str(text or "").lstrip().startswith(FALLBACK_PREFIX)
+
+
+#: les champs de la preuve qui font foi ; tout le reste de la charge utile est
+#: décoratif et ne doit pas permettre d'altérer la famille ou le gel lus.
+_PROOF_FIELDS = ("schema", "freeze", "family", "required", "admitted",
+                 "resume_ts", "accounts")
+
+
+def _proof(payload) -> dict | None:
+    if not isinstance(payload, dict) or payload.get("schema") != FALLBACK_SCHEMA:
+        return None
+    return {key: payload.get(key) for key in _PROOF_FIELDS}
+
+
+def _evidence_of(row) -> dict | None:
+    evidence = (row or {}).get("evidence") if isinstance(row, dict) else None
+    if isinstance(evidence, str):
+        try:
+            evidence = json.loads(evidence)
+        except ValueError:
+            return None
+    return _proof(evidence)
+
+
+def authentic(rows, *, actor: str) -> list:
+    """#10147 : les marques de repli **authentifiées** du journal, dans l'ordre.
+
+    Une marque n'est qu'un index : la note libre (`work note --actor`) est
+    ignorée. Seule compte une ligne dont la colonne `evidence` porte la preuve
+    structurée écrite par la porte (`fallback_evidence`) et dont l'acteur est
+    le système. Le texte et la preuve doivent concorder champ pour champ :
+    une preuve recopiée sur une autre famille ou un autre gel ne vaut rien, et
+    la charge utile rendue vient de la preuve, jamais du texte.
+
+    Les marques héritées (texte seul, écrites avant #10147) ne sont **pas**
+    promues : un gel réel et une désignation « famille sans relecteur » sont
+    publics, donc une note forgée par `work note --actor ameesh` les
+    satisferait sans admission de la porte (B cx2, 10/12). Elles restent des
+    index inertes ; la relecture due est ouverte par les lots déjà créés.
+    """
+    out = []
+    for row in rows or ():
+        if not isinstance(row, dict) or str(row.get("actor") or "") != actor:
+            continue
+        note = str(row.get("note") or "")
+        if not is_fallback_note(note):
+            continue
+        text_payload = recorded([note])
+        if not text_payload:
+            continue
+        proven = _evidence_of(row)
+        if proven is None or proven != _proof(text_payload[0]):
+            continue
+        out.append(proven)
+    return out
 
 
 def recorded(notes):
@@ -385,8 +554,13 @@ def exclusions(cfg, db, projects, listing):
 
 
 def alerts(items, milestones, events, listing, *, families, now, pilots=None,
-           closed_hosts=()):
-    """One alert per family/episode, across projects and frozen lots."""
+           closed_hosts=(), verdict_family=None):
+    """One alert per family/episode, across projects and frozen lots.
+
+    `verdict_family` (#10240) lit la famille du reçu exact d'un verdict, comme
+    la porte : la marque du gel peut nommer codex un agent exécuté en repli
+    deepseek, et une famille ne doit pas paraître couverte par cet avis.
+    """
     from . import debit, exploitation
     grouped = {}
     ms, ev = {}, {}
@@ -403,7 +577,8 @@ def alerts(items, milestones, events, listing, *, families, now, pilots=None,
         if item.get("state") and item["state"] not in lifecycle.TO_VALIDATE:
             continue
         designation = debit.designations(ms.get(ident, []), ev.get(ident, []),
-                                          agent_families=agent_families)
+                                          agent_families=agent_families,
+                                          verdict_family=verdict_family)
         if not designation.get("freeze"):
             continue
         project = item.get("app") or ""

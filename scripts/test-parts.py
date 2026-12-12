@@ -755,8 +755,9 @@ def nombre_de_parts(poids: dict[str, float], plancher: int, plafond_min: int | N
     le plancher est rendu tel quel (découpage figé d'avant #8261).
 
     S'arrête à `parts_max`, ou quand la plus lourde n'est plus que le plus
-    gros module (insécable : aucune part de plus ne l'allège) ; le plan le
-    signale alors comme avant, au lieu de multiplier des parts inutiles. Un
+    gros module (insécable : aucune part de plus ne l'allège). L'appelant
+    décide alors : le nocturne le signale, le plan d'un lot refuse la matrice
+    (#10243), au lieu de multiplier des parts inutiles. Un
     palier du découpage entre n et n + 1 parts ne prouve rien (relecture
     ameesh-cx2 : 25 modules de 1 300 s donnent 2 600 s à 13 et 14 parts,
     1 300 s à 25).

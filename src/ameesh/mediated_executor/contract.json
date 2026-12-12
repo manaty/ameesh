@@ -5353,7 +5353,8 @@
     "unpriced",
     "work_item_of_turn",
     "work_item_lines",
-    "last_profile"
+    "last_profile",
+    "last_turns"
    ],
    "turn_resources": [
     "record_usage",
@@ -5522,6 +5523,7 @@
     "wip_exceptions",
     "without_project",
     "schedule_wake",
+    "note_evidence",
     "note_with_wake",
     "record_designation_mark"
    ],

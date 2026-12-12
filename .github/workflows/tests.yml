@@ -16,9 +16,11 @@
 #               paquet (workflow_call, §12) ;
 #   - psql    : sur une PR de lot, les modules « pilote » parmi les impactés
 #               et le contrat, plus la liste « always » déclenchée (#749), en
-#               une à trois parts (#947 : huit jobs se partagent chaque hôte
-#               auto-hébergé, une part unique de ~24 min au repos atteignait le
-#               plafond de 30 min sous saturation) ; hors lot (#3749), la liste
+#               une à trois parts selon l'estimation (#947 : huit jobs se
+#               partagent chaque hôte auto-hébergé, une part unique de ~24 min
+#               au repos atteignait le plafond de 30 min sous saturation),
+#               relevées jusqu'à LOT_PARTS_MAX (24) si la plus lourde dépasse
+#               la cible (#10243) ; hors lot (#3749), la liste
 #               pilote et tout le contrat, en 12 parts (#1476, #8436 : 12 + 12
 #               jobs remplissent les 24 runners), sur push vers
 #               main ou release/**, sur une PR de release, à la main
@@ -1061,8 +1063,10 @@ jobs:
         # sur une PR de lot (L1211) : les modules « pilote » parmi les
         # impactés et le contrat, plus la liste « always » déclenchée (#749) ;
         # une part, deux ou trois selon l'estimation (scripts/test-plan.py,
-        # lot_part_count), trois au plus (#947 : sous saturation, une part
-        # unique atteignait le plafond de 30 min) ; hors lot, la liste pilote
+        # lot_part_count ; #947 : sous saturation, une part unique atteignait
+        # le plafond de 30 min), relevées au-delà, jusqu'à LOT_PARTS_MAX (24),
+        # tant que la plus lourde dépasse la cible (#10243) ; les parts en
+        # trop attendent un runner (max-parallel) ; hors lot, la liste pilote
         # et tout le contrat en 12 parts (#1476, #3749, #8436) ; la suite
         # entière seulement au nocturne (psql-nocturne.yml).
         part: ${{ fromJSON(needs.plan.outputs.psql) }}

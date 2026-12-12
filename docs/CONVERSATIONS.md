@@ -133,6 +133,44 @@ owner is proven. A go typed there is then an accord of X (#7631,
 owner, another user, canons that disagree, an unreadable or duplicate canon)
 the author stays `human:<user>@<host>` and its go is refused. Entries written before #10070 are not rewritten: retype the go.
 
+## Reading one's own journal — `ameesh conversation tail` (#10071)
+
+The journal is private and has a bounded read for its owner: the agent that
+wrote it, or the responsible human. The read is read-only: it never drains
+the R12 outbox, never writes to a project thread, and never republishes the
+conversation (#7668).
+
+```sh
+ameesh conversation tail <agent> [--kind human_message] [--go] [--grep TEXT] \
+                         [--limit N] [--since 24h|2026-12-11] [--json]
+```
+
+* **Who**: an agent session reads only its own journal, and only through a
+  name bound to that session (runner lease, or `ameesh mail bind`); an
+  inherited `AGENT_MAIL_NAME` is not a binding and is refused. A human
+  session reads only the journal of the agent whose `responsible` they are;
+  another agent or another human is refused. There is no read across agents.
+* **What**: the newest `--limit` entries (default 20, max 500) matching
+  `--kind`, `--since` (duration or ISO date), `--go` (the message starts with
+  the explicit go word) and `--grep` (case-insensitive substring), in
+  ascending order. Each entry carries `seq`, `ts`, `kind`, `author` and a
+  bounded text excerpt; `--json` also exposes `lot`, `project`, `truncated`,
+  and `go`/`accord` when the entry can be cited. The scan is bounded by the
+  page, `TAIL_SCAN` and the journal's retention; `more` says older entries
+  were not read.
+* **Authority**: finding a go proves nothing. The go remains a human
+  `human_message`; `check_accord_entry` (#7631) verifies its author, date,
+  closed grammar and gesture. To cite the go in a receipt:
+
+  ```sh
+  ameesh conversation tail avatar-smichea --kind human_message --go --json
+  # -> seq 21871, accord "avatar-smichea#21871"
+  ameesh action request act_… --approver human:smichea --accord avatar-smichea#21871
+  ```
+
+  Only a `seq` from the approver's own journal entry is accepted; the reading
+  command grants no authority and changes no grammar.
+
 ## Readable thread and retention
 
 Every human message and final answer of a project conversation has a durable

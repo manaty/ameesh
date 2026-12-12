@@ -224,7 +224,9 @@ class ExpiredReservationTest(unittest.TestCase):
         self.expire(1500.0)
         state = self.ports.document
         state["phase"] = "promoting"
-        state["plan"] = dict(state["plan"], base="a" * 40, head="b" * 40)
+        # Cible (« a ») ni base ni tête : seule l'expiration est en jeu ; la
+        # cible relue à la base se conclut sans promotion (#10222).
+        state["plan"] = dict(state["plan"], base="c" * 40, head="b" * 40)
         state["fire"] = {"id": 1}
         result = self.engine.step(1500.0)
         self.assertEqual(result["result"], "refused", result)
@@ -320,12 +322,33 @@ class ExpiredReservationLedgerTest(unittest.TestCase):
             mock.call(ledger.key, ledger.owner, land.LOCK_TTL_S, epoch=7),
             mock.call(ledger.key, ledger.owner, land.LOCK_TTL_S, epoch=None)])
 
-    def test_publishing_and_promoting_never_retake_the_epoch(self):
-        for phase in ("publishing", "promoting"):
-            with self.subTest(phase=phase):
-                ledger = self.ledger(phase=phase)
-                self.assertIsNone(ledger.acquire(None))
-                ledger.ops.land_lock.assert_not_called()
+    def test_publishing_never_retakes_the_epoch(self):
+        ledger = self.ledger(phase="publishing")
+        self.assertIsNone(ledger.acquire(None))
+        ledger.ops.land_lock.assert_not_called()
+
+    def test_10236_an_expired_promoting_ticket_of_another_runner_takes_the_lock(self):
+        """#10236: the dead ticket of a previous holder no longer answers "busy".
+
+        The engine needs the ordinary target lock to reach the #10222
+        reconciliation; the ticket itself stays dead (never renewed)."""
+        ledger = self.ledger(phase="promoting")
+        ledger.owner = "train:runner-other"
+        self.assertEqual(ledger.acquire(None), 8)
+        ledger.ops.land_lock.assert_called_once_with(
+            ledger.key, ledger.owner, land.LOCK_TTL_S, epoch=None)
+        ledger._renew.assert_not_called()
+        # The held lock is maintained, the ticket is never rewritten.
+        self.assertEqual(ledger.next_maintenance(), 2000.0 + land.LOCK_TTL_S / 3.0)
+        ledger.ops.land_lock.return_value = 8
+        self.assertEqual(ledger.maintain(2600.0, epoch=8), 2600.0 + land.LOCK_TTL_S / 3.0)
+        ledger.ops.train_save.assert_not_called()
+
+    def test_10236_a_live_promoting_ticket_is_not_taken_over_by_the_lock(self):
+        ledger = self.ledger(phase="promoting", deadline=9000.0)
+        ledger.owner = "train:runner-other"
+        self.assertIsNone(ledger.acquire(None))
+        ledger.ops.land_lock.assert_not_called()
 
     def test_a_live_ticket_never_retakes_the_epoch(self):
         ledger = self.ledger(deadline=9000.0)
@@ -442,3 +465,82 @@ class TrainStuckHourTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ExpiredPromotingTest(unittest.TestCase):
+    """#10236: a `promoting` plan under another runner's dead ticket.
+
+    The real ledger guard (`ReservedLedger.acquire`) in front of the engine
+    bench, driven by `Passage._step`: the 10/12 nexlink case, where every pass
+    answered a silent "busy" and the #10222 reconciliation never ran."""
+
+    def make(self, deadline=1000.0):
+        from .test_1467_train import TrainTest
+        bench = TrainTest("test_10222_promoting_with_target_at_base_terminates_without_promotion")
+        _, self.plan = bench._promotion_lost_before_effect()
+        ports = self.ports = bench.ports
+        acquire, release = ports.acquire, ports.release
+        self.before = len(ports.effects)
+        ticket = packet_reservation.Ticket(
+            key="nexlink:develop", owner="train:runner-dead", epoch=ports.epoch,
+            branch=self.plan["branch"], base=self.plan["base"], head=self.plan["head"],
+            ci_contract="d" * 64, deadline=deadline, checked_at=900.0, ttl_s=1800.0)
+        ports.document["reservation"] = ticket.to_json()
+        ledger = object.__new__(train_reservation.ReservedLedger)
+        ledger.key, ledger.owner = "nexlink:develop", "train:runner-live"
+        ledger.contract, ledger.provider = "d" * 64, packet_reservation
+        ledger.latest, ledger.service, ledger.adopted = None, None, None
+        ledger.reservation = types.SimpleNamespace(clock=lambda: 2000.0)
+        ledger.ops = mock.Mock()
+        ledger.ops.train_read.side_effect = lambda key: ports.load()
+        ledger.ops.land_lock.side_effect = lambda key, owner, ttl, epoch=None: acquire(epoch)
+        ledger.ops.land_unlock.side_effect = lambda key, owner, epoch: release(epoch)
+        ledger.next_maintenance = lambda: None
+        ports.acquire, ports.ledger = ledger.acquire, ledger
+        ports.release = lambda epoch: ledger.release(epoch)
+        ports.repository = types.SimpleNamespace(source=bench.engine.source)
+        ports.target_branch, ports.policy = "main", bench.engine.policy
+        ports.enrollment_result = None
+        passage = train_runner.Passage.__new__(train_runner.Passage)
+        passage.epoch, passage.reservation, passage.notify = None, None, mock.Mock()
+        return passage
+
+    def pushes(self):
+        return [e for e in self.ports.effects[self.before:] if e[0] in ("promote", "publish")]
+
+    def test_target_at_base_invalidates_without_push(self):
+        passage = self.make()
+        result = passage._step(self.ports, 2000.0)
+        self.assertEqual(result["result"], "invalidated", result)
+        self.assertEqual(self.pushes(), [])
+        self.assertFalse(self.ports.held)
+        self.assertIsNone(passage.epoch)
+
+    def test_target_at_head_is_landed(self):
+        passage = self.make()
+        self.ports.base = self.plan["head"]
+        self.ports.reconcile = lambda *args: dict(id=1, state="landed", plan=self.plan)
+        result = passage._step(self.ports, 2000.0)
+        self.assertEqual(result["result"], "landed", result)
+        self.assertEqual(self.pushes(), [])
+
+    def test_target_elsewhere_refuses_to_the_pilot_and_releases_the_lock(self):
+        passage = self.make()
+        self.ports.base = "c" * 40
+        result = passage._step(self.ports, 2000.0)
+        self.assertEqual(result["result"], "refused", result)
+        self.assertIn("uncertain promotion", result["error"])
+        self.assertTrue(result["released"])
+        self.assertFalse(self.ports.held)
+        self.assertIsNone(passage.epoch)
+        self.assertEqual(self.ports.document["phase"], "promoting")
+        self.assertEqual(self.pushes(), [])
+
+    def test_a_live_ticket_of_another_owner_stays_busy_with_its_holder(self):
+        passage = self.make(deadline=9000.0)
+        self.ports.ledger.ops.land_holder.return_value = None
+        result = passage._step(self.ports, 2000.0)
+        self.assertEqual(result["result"], "busy", result)
+        self.assertIn("ticket train:runner-dead", result["holder"])
+        self.assertIn("lock free", result["holder"])
+        self.assertEqual(self.pushes(), [])

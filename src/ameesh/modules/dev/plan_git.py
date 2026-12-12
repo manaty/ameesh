@@ -1596,7 +1596,7 @@ def dry_run_retention(db, st, row: dict, *, sha: str, repo: str | None,
                       entered_before=None) -> dict | None:
     """La retenue qu'un relevé à blanc annonce : #2744 (blocked, hold), puis
     #3022 (porte de production hors de la branche de prod), puis #10088 (critère
-    d'acceptation déclaré et non vérifié) — la même que `work.close_merged`
+    d'acceptation déclaré et non vérifié après l'activation staging, #10203) — la même que `work.close_merged`
     appliquerait, sans verrou ni écriture. Le hold de l'assigné levé par le
     contenu (#3219, `lift: True`) n'exempte pas de la porte : sa retenue prime,
     sinon la levée est rendue."""
@@ -1608,7 +1608,12 @@ def dry_run_retention(db, st, row: dict, *, sha: str, repo: str | None,
         if gate is not None:
             retention = gate
     if retention is None or retention.get("lift"):
-        criterion = work_mod.criterion_retention(st, row)
+        # #10203 : la même activation en staging que `work.close_merged`
+        from ... import activation
+        criterion = work_mod.criterion_retention(
+            st, row, sha=sha,
+            activated=lambda ref: activation.activated_at(
+                db, ref, lot=int(row["id"]), cfg=getattr(db, "cfg", None)))
         if criterion is not None:
             retention = criterion
     return retention
@@ -1744,12 +1749,15 @@ def _wake_retention(db, row: dict, retention: dict, *, entry: dict, target: str)
     if retention.get("what") == "stale-freeze":
         lift = "record a new freeze for the remaining work or explicitly close --delivered"
     elif retention.get("what") == "criterion":
-        # #10088 : la note de vérification, postérieure au dernier gel, libère
-        # le relevé suivant ; elle nomme la mesure, pas seulement le fait.
+        # #10088 : la note de vérification, postérieure au dernier gel et à
+        # l'activation staging (#10203), libère le relevé suivant ; elle nomme
+        # la mesure, pas seulement le fait.
         # #10179 : ce courrier part une fois par gel ; une fenêtre de mesure
         # se rappelle par un réveil armé à son échéance, pas par le relevé.
         lift = ("verify the declared acceptance criterion and record a "
-                "`critère vérifié : <measure>` note after the freeze; the next "
+                "`critère vérifié : <measure>` note once the merged commit is "
+                "active in staging (a note before the activation does not count); "
+                "the next "
                 "sweep then closes the lot. This notice is sent once per freeze: "
                 "if the measure needs an observation window, arm a wake at its "
                 "end (`ameesh work note %d \"<window>\" --wake-at <time>`)"

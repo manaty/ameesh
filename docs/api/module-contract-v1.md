@@ -1,6 +1,6 @@
 # External module public contract, version 1
 
-Contract revision: **1.25, 9 December 2026**. Scope: an
+Contract revision: **1.28, 11 December 2026**. Scope: an
 installed external module and its client processes. Reference:
 [#5827](https://github.com/manaty/ameesh/issues/5827),
 first document tranche [#5856](https://github.com/manaty/ameesh/issues/5856).
@@ -120,6 +120,27 @@ consumer tests the day rollover, DST days included, without writing
 last second of the period) and adds `tz`, `period`, `day_start_ts`, `reset_ts`
 and `at`; no admission, usage or settlement path changes; it is additive to
 1.24.
+Revision 1.26 adds the public readability predicate `unreadable_reason(body)` on
+`ameesh.public.mail` (#10245, manaty/ameesh#7349): a module classifies a body
+with the core's thread rule, on the same normalized body as `submit` (edge
+whitespace trimmed), and gets the same bounded reason (empty, control/binary,
+JSON-only, base64/hexadecimal), while a body over `MAX_BODY_BYTES` is reported
+unreadable; the check is consultative and `submit` keeps its refusal as the
+authority; it is additive to 1.25.
+Revision 1.27 adds `ameesh budget account BILLING_ACCOUNT --json` (#10249,
+manaty/ameesh#7345) and `GET /api/v1/budget/accounts/{account}`: the read-only
+daily envelope of one billing account — cap, zone, calendar day, reset,
+settled, reserved, kept and remaining amounts, and a closed availability reason
+(`no_envelope`, `invalid_envelope`) — so a consumer reads the amount and the
+timezone of an account without opening a reservation, naming an agent, or
+relying on the whole `ameesh budget` document; an unknown account or an
+account without an envelope is `available: false` with null amounts, never a
+zero; it is additive to 1.26.
+Revision 1.28 adds :mod:`ameesh.public.cost` (#10251, manaty/ameesh#7343): `price()`
+gives what the core accounting bills for a harness event stream supplied by
+the caller, as a closed `PricedTurn` record, without reading an agent's state
+directory nor the database; writing a `turn_costs` row stays the runner's. It
+is additive to 1.27 and changes no accounting path.
 
 The [Contoso mapping](../design/contoso-public-contract-mapping.md) records the concrete
 consumer and the missing surfaces. This document defines the supported boundary;
@@ -202,6 +223,7 @@ release's `--help`. These entry points cover the module integration:
 | `ameesh agent observe AGENT [--account-profile NAME] [--json]` | Read-only `ameesh-agent-observation/1`: admitted canon/placement references, responsible, live lease owner/epoch, declared and effective bounds, redacted provider budget and native turn/sandbox references. One repeatable-read snapshot; no claim, reservation, settlement, dispatch or canon synchronization. A missing fact is `null` plus a code in `missing`, never permission or zero cost. |
 | `ameesh accounts profiles [--json]` | Read-only `ameesh-account-profiles/1` (revision 1.9, #8337): every profile declared in this host's configuration, sorted by `harness` then `name`, with `kind` (`api_key_env`/`config_dir`), `env` and `key_env` (variable **names**, `null` when the name is not trusted, #8457: trusted means the shape `^[A-Z_][A-Z0-9_]*$` and either a harness descriptor's default key variable, that default followed by `_` and a suffix `[A-Z0-9_]{1,32}`, or a profile declaring `public_names: true`; the profile stays listed and `valid` is unchanged), `key_source` (`env`, `file` or `null`), `reserve_usd` and `billing_account`. Never a key value read by ameesh, a key file's path or content, nor a configuration directory; no database read and no credential read (a key's value is never read from the environment or a file). A value written in `env`/`key_env` is echoed only under the structural trust above: the guarantee covers a key pasted by mistake (it never carries a default variable prefix nor an attestation), not an operator who deliberately writes a key under a trusted name. `valid` combines the runner's admission of the whole `accounts` configuration with the completeness of this read: it is false as soon as any profile is refused (a non-empty `refused` implies `valid` false). An unreadable profile does not hide the others: it is listed under `refused` with `harness`/`index`/`name` (`null` unless a valid identifier; `harness` is `null` unless it is a known harness id, #8457) and a closed `reason` (`invalid_accounts`, `unknown_harness`, `invalid_profile_list`, `not_an_object`, `invalid_name`, `duplicate_name`, `invalid_profile`, `shared_configuration_dir`, `unpublishable_variable_name` — kept in the closed list, no longer emitted since #8457), never the error text. Threat model: a key pasted in place of a variable name by mistake, not an adversary (whoever writes the configuration already holds the keys); no shape test tells a key from a chosen name, hence a structural trust. A synthetic `(default)` profile is never declared, so never listed. Exit 0 whenever the document is printed. |
 | `ameesh reservations [--json] [--limit N] [--account A] [--agent A] [--state S]` | Read-only `ameesh-reservations/1` (revision 1.11, #8343): the fleet's account reservations still counted against a billing envelope — `open` (a turn is in flight, returned whatever its period) and `kept` (a turn never settled; still counted until a human release or the end of its calendar day, so only a `kept` whose period is the envelope's current calendar day is returned, with the same timezone and instant as the envelope usage) — oldest first, at most `--limit` rows (default 100, maximum 500; `truncated` says older ones were not returned). Each row carries `id`, `agent`, `agent_known` (`false` when the agent no longer exists; the row is still listed because it occupies the envelope), `account_profile` (the profile name recorded for the agent, or `null`; never a key), `billing_account`, `usd`, `state`, `period`, `created_ts`, `age_s`, `account_envelope` and `period_reset_ts` (the end of the envelope's calendar day, `null` without an envelope). `observed_ts` is one instant and every age derives from it. The read opens one `REPEATABLE READ, READ ONLY` transaction and never opens, settles or releases a reservation. A row that cannot be rendered faithfully (non-finite amount, unreadable timestamp, unknown state or period) is listed under `unreadable` with `id`, `agent`, `billing_account`, `state` and a closed `reason` (`invalid_id`, `invalid_identity`, `invalid_state`, `invalid_amount`, `invalid_timestamp`, `invalid_period`); it never hides the other rows and never becomes a zero reservation. No `spend_key`, credential, path or DSN is selected. `--state` is `all` (default), `open` or `kept`; `--account` and `--agent` are exact filters. The same document is `GET /api/v1/reservations`. |
+| `ameesh budget account BILLING_ACCOUNT [--json]` | Read-only `ameesh-account-budget/1` (#10249, manaty/ameesh#7345): one billing account's daily envelope. `billing_account`, `observed_ts` (one instant, also the instant the calendar day is read at), `available`, the closed `reason` (`no_envelope`, `invalid_envelope`, or `null` when available), `usd` (the calendar-day cap), `tz` (the envelope's zone, never the host's), `period`, `reset_ts` (the end of that day in the envelope's zone; a DST day keeps its 23 or 25 h), `settled_usd`, `reserved_usd` (open reservations, whatever their period), `kept_usd` (kept reservations of that period) and `remaining_usd` (`max(0, usd - settled - reserved - kept)`). An unknown account and an account without an envelope are `available: false` + `no_envelope`, and every amount, the zone, the period and the reset are `null` — never a zero. A row that cannot be rendered faithfully is `invalid_envelope`, the same closed shape. One `REPEATABLE READ, READ ONLY` transaction carries the whole document; the read never opens, settles or releases a reservation and selects no `spend_key`, key, path or DSN. `available` says the envelope is readable, not that a turn is admitted: the consumer compares `remaining_usd` with its own bound. The per-account read is preferred to an additive `envelopes` block on `ameesh reservations`: it answers for an account without a reservation, leaves the frozen `ameesh-reservations/1` and its boolean `account_envelope` untouched, and does not turn the reservations view into an envelope view. The same document is `GET /api/v1/budget/accounts/{account}`. |
 | `ameesh prices [--json]` | Read-only `ameesh-prices/1` (revision 1.13, #8338): the price schedule the accounting reads now, in USD per million tokens. `source` says where it comes from: `path` and `path_origin` (`AMEESH_PRICES` or `default`, i.e. `~/.config/ameesh/prices.json`), `status` (`absent`, `loaded`, `unreadable`, `malformed`), `kind` (`file` when at least one local entry is in force, else `defaults`), `entries` and `rejected_entries` (counts only: an invalid entry's key and value are never copied), and `sha256`/`mtime` of the content read — the schedule is re-read on every turn, so these date the version observed at `observed_ts`. `models[]`, sorted by `model`: `input`, `cached_input`, `output`, `harness` (the price family, or `null`), `origin` (`default` or `file`), `overrides_default`, and `prompt_tier`/`off_peak` (`null` unless that model is billed by prompt length or by hour at the official price). `harnesses[]`: `max_price` (component-wise maximum of the family's known prices, the reservation and accounting ceiling of a model absent from the schedule, `null` if the family has none), `unknown_model_price` with `unknown_model_basis` (`family_max`, or `schedule_max` with `fallback: true` when the family has no price — never a zero price), `default_entry` and, for `codex`, `service_tier_multipliers`. `schedule_max` is the whole schedule's maximum. An unreadable or malformed file is reported, never fatal: the defaults stay in force. No database read, no credential; exit 0 whenever the document is printed. |
 | `ameesh list --json`, `ameesh show --json` | `ameesh-agents/1`: the same bounded `deferral` block (revision 1.2, #7675), closed reasons; its absence or `null` is not permission to run. |
 | `agent-mail send`, `agent-mail show` | Ordinary governed mail. The help documents flags and stdin. These commands alone do not provide Contoso's atomic request/reply/deduplication protocol (E2). |
@@ -283,11 +305,12 @@ state.
 
 The normative method, path, input and response schemas are the checked-in
 [OpenAPI v1 document](openapi-v1.json), also served at
-`GET /api/v1/openapi.json`. At this revision there are 36 paths, including the
+`GET /api/v1/openapi.json`. At this revision there are 37 paths, including the
 discovery document `/.well-known/ameesh`. Revision 1.0 had 34; revision 1.1
 adds `/api/v1/agents/{agent}/observation`; revision 1.11 adds
-`/api/v1/reservations`. The path count is an observation, not a limit. Only the
-methods described there are public.
+`/api/v1/reservations`; the `ameesh budget account` revision (#10249) adds
+`/api/v1/budget/accounts/{account}`. The path count is an observation, not a
+limit. Only the methods described there are public.
 
 | Area | Public paths (prefix `/api/v1`) |
 | --- | --- |
@@ -295,7 +318,7 @@ methods described there are public.
 | Work and progress | `/lots`, `/lots/{id}`, `/lots/{id}/assign`, `/projects/{project}/progress`, `/projects/{project}/timeline` |
 | Agent interaction | `/agents/{agent}/chat`, `/agents/{agent}/messages`, `/agents/{agent}/peek`, and the documented interrupt/pause/resume/stop methods |
 | Observation | `/agents/{agent}/observation`, `/requests/{request}`, `/turns/{turn}`, `/sandbox/turns`, `/sandbox/turns/{turn}`, `/events`; `/agents` and `/agents/{agent}` also carry the bounded `deferral` block |
-| Governance | `/budget`, `/budget/caps`, `/reservations`, `/decisions`, `/alerts`, `/alerts/{key}/ack`, `/actions/{action}/approval-request` |
+| Governance | `/budget`, `/budget/caps`, `/budget/accounts/{account}`, `/reservations`, `/decisions`, `/alerts`, `/alerts/{key}/ack`, `/actions/{action}/approval-request` |
 | Threads | `/threads/{project}`, `/threads/{project}/{lot}` |
 
 `/agents/{agent}/observation` is built inside one `REPEATABLE READ, READ ONLY`
@@ -573,6 +596,7 @@ compatible later minor; rely on the requeue of interrupted requests only from
 | `Submission(recipient, body, kind="notify", payload=None, work_item_id=None, thread=True, idempotency_key=None)` | One typed message. `recipient` is a registered agent; `kind` is `request`, `reply`, `notify` or `event`; `payload` is the module-owned JSON object carried under `payload.module`; `work_item_id` optionally links a lot; `thread=False` keeps the content out of the readable project thread (the mailbox row and this history remain); `idempotency_key` is the client key described below. |
 | `submit(db, actor, submission) -> Receipt` | Deposit one message as `actor`. The sender is always the actor; another sender cannot be named, and a core-owned sender identity is refused. |
 | `submit_many(db, actor, submissions) -> BatchResult` | Deposit up to 50 submissions in input order. Each item commits or is refused on its own; a refusal appears in its `SubmissionResult` and does not hide later outcomes. A larger batch is refused before anything is deposited. |
+| `unreadable_reason(body) -> str \| None` | The thread's body-readability rule as a pure, database-free and side-effect-free check: `None` for readable text, otherwise the core's reason — empty body, control or binary character, JSON-only body, base64/hexadecimal block. A non-string body is unreadable and is never coerced. The body is normalized like a submission (edge whitespace trimmed) before the `MAX_BODY_BYTES` bound and the rule; a body over the bound is reported unreadable without running the text scan. The reason never contains the body. **Consultative only**: `submit` keeps its `InvalidSubmission` refusal as the authority at deposit. |
 | `find(db, actor, recipient, idempotency_key) -> Receipt \| None` | The durable receipt already deposited under this `(actor, recipient, key)`, or `None`. |
 | `history(db, actor, *, peer=None, after_id=None, limit=100, since_ts=None, until_ts=None, kind=None) -> HistoryPage` | Bounded history of the messages where `actor` is sender or recipient, oldest first by durable id, strictly after `after_id`. `peer` restricts the page to the two-party conversation with that agent; `kind` filters the nature; `since_ts`/`until_ts` bound the creation time. `limit` is between 1 and 200. |
 | `Lease(owner, epoch)` | The native lease the caller acts under: the runner id and epoch read from `ameesh turn current --json` (`lease.owner`, `lease.epoch`). It is a claim the core rechecks against the registry; it never grants authority by itself. |
@@ -708,6 +732,11 @@ admission, budget or authorization.
 Published bounds: body at most 64 KiB UTF-8, serialized payload at most
 256 KiB, 50 submissions per batch, 200 history entries per page, 200 pending
 requests per page (default 50). Bodies must be readable text (the thread rule).
+`unreadable_reason(body)` exposes that rule before deposit, on the body as
+`submit` normalizes it (edge whitespace trimmed): `None` for readable text,
+otherwise the core's bounded reason, never echoing the body. It is
+consultative — `submit` remains the authority and still refuses an unreadable
+body with `InvalidSubmission`.
 Signatures, request deadlines, urgent wake-up, acknowledgements and copies are
 not part of this surface; a consumer that needs them uses the governed command
 or HTTP boundary.
@@ -1150,6 +1179,33 @@ top-level `signed_decision` from the storage-owner connection, an agent never
 uses `signed_decision`, and exactly one of the two authorizations verifies. An
 approval-based verification has no `roadmap-verify` scope clause. No
 `SECURITY DEFINER` function is involved.
+
+## Pricing a turn from a harness event stream (#10251)
+
+`ameesh.public.cost.price(events, *, harness, model, session=None,
+started=None, ended=None, prices=None, service_tier=None, baseline=None,
+resumed=False, turn=None) -> PricedTurn` prices one turn the way
+`CostBook.turn_usage` does: both call the same core, so the same stream, model,
+session, dates, tier and previous reading give the same amount and tokens. A
+consumer stops importing `ameesh.cost` to price a stream captured outside an
+agent.
+
+| Element | Contract |
+| --- | --- |
+| `events` | The turn's decoded JSON events, oldest first; a list or a stream read once. Anything but an object is refused (`TypeError`). Read: Claude `stream-json` (`result` of the main thread only — a sub-agent's `parent_tool_use_id` result never counts; without a final `result` carrying usage the turn is priced call by call on its `assistant` messages, once per message id, cache writes at ×1.25 or ×2 for declared 1-hour writes), Codex `exec --json` (`turn.completed`, the thread's cumulative usage; without it the session-journal events of the same stream — `task_started`, `token_count` — measure the interrupted turn inside `[started, ended]`; no journal event: zero, as in the core), resident `resident.turn` (authoritative alone for a Codex or ACP turn), DeepSeek `status`/`step_end`. |
+| `harness`, `model` | `harness` is required. `model` is the launch model; `""`/`None` = none announced (Codex reads it from the stream first). A model absent from the schedule is billed at its family's highest known price; a harness whose family has no price at the schedule's maximum, marked `price_fallback`; never zero. No schedule at all: `usd` 0 with `void_reason`. |
+| `session`, `baseline`, `resumed` | `session` defaults to the stream's last main-thread session id. `baseline` is the previous reading of the same session (`session`, `cum_usd`, `cum_usage` = `[input, cached_input, output]`): Claude and ACP subtract `cum_usd`, Codex subtracts `cum_usage`. Without it the session's cumulative counters are this turn's. `resumed=True`: the turn resumes a session whose previous total is unknown; Claude is then priced on the turn's own tokens. |
+| `started`, `ended`, `service_tier` | Epoch seconds. They date off-peak hours, the Codex journal window and date-bound tiers; `ended` defaults to now. `service_tier` is the Codex launch tier when the stream does not name one (an unknown tier takes the highest multiplier, marked). |
+| `prices` | `None` reads the schedule `ameesh prices` publishes; an `ameesh-prices/1` document or a `{model: [input, cached_input, output]}` mapping (USD per million tokens) is laid over the defaults like the price file. An invalid entry is refused (`ValueError`). |
+| `PricedTurn` | Frozen, JSON-ready (`as_dict()`): `usd` (6 decimals), `input_tokens`, `cached_input_tokens`, `output_tokens`, `cache_write_tokens` (`null` outside Claude), `model`, `harness`, `session`, `turn` (the caller's label, echoed), `service_tier`, `void_reason`, `price_fallback`. Codex counts cached input inside `input_tokens`; the other harnesses count it apart. |
+| Purity and refusal | No file of an agent's state, no database, no network, no secret; the default schedule is the only file read, and none with `prices`. A DeepSeek turn priced by the provider ledger (`dsh.provider-ledger`) raises `ameesh.cost.CostError`: its tokens live in the database only. |
+
+Only pricing is public. A `turn_costs` row keeps being written by the runner
+(`CostBook.record`): its account, lot, turn id and idempotency key come from
+the turn marker written before the launch, and its cumulative reading is taken
+from the ledger in the same write. A module writing its own rows would bypass
+the spend and budget guards that read that ledger, so no public write is
+offered.
 
 <!-- contract-revision-sections: the packet composer folds the sections of the
 pending revision fragments here, in manifest order. Do not remove this anchor

@@ -724,7 +724,7 @@ class Mailbox(interface.Mailbox):
         return len(rows)
 
     def requeue_interrupted(self, recipient, owner, epoch, token, turn_id,
-                            ids) -> dict:
+                            ids, any_kind: bool = False) -> dict:
         """#7673 (E2c) : voir `interface.Mailbox.requeue_interrupted`.
 
         Deux instructions dans une transaction, jamais une seule : la réponse
@@ -756,15 +756,15 @@ class Mailbox(interface.Mailbox):
                 return result
             capture = """
                 m.recipient = %s AND m.id = ANY(%s::bigint[])
-                AND m.kind = 'request'
+                AND (%s OR m.kind = 'request')
                 AND m.meta->'consigne'->>'runner' = %s
                 AND m.meta->'consigne'->>'epoch' = %s
                 AND m.meta->'consigne'->>'jeton' = %s
                 AND (%s::text IS NULL OR m.meta->'consigne'->>'turn' = %s::text)
                 AND NOT coalesce((m.meta ? 'retire'), false)
             """
-            params = (recipient, clean, owner, str(int(epoch)), token,
-                      turn_id, turn_id)
+            params = (recipient, clean, bool(any_kind), owner, str(int(epoch)),
+                      token, turn_id, turn_id)
             requeued = tx.query(
                 """
                 UPDATE agent_mailbox AS m

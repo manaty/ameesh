@@ -150,6 +150,12 @@ class PacketCloseTest(_PlanDb):
             work.move(self.db, item["id"], state)
         unit = self.package([item])[0]
         self.freeze(item, unit["source"])
+        # #10203 : le commit est actif en staging depuis une heure
+        from ameesh import activation
+        active = mock.patch.object(activation, "activated_at",
+                                   return_value={"at": time.time() - 3600, "why": ""})
+        active.start()
+        self.addCleanup(active.stop)
 
         dry = self.by_lot(self.sync(dry_run=True))[item["id"]]
         self.assertEqual(dry["result"], "would-withhold", dry)

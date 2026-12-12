@@ -86,11 +86,13 @@ CRITERION_DECLARED_RE = re.compile(
     r"(?:\s+d[’']acceptation|\s+inchang[ée]e?|\s+mesurable)?"
     r"(?:\*\*)?\s*:\s*(?:\*\*)?([^\n]+?)(?:[.!?](?=\s|$)|\s*$)",
     re.IGNORECASE | re.MULTILINE)
-#: la note qui constate le critère, datée après le dernier gel ; « vérifié » au
-#: singulier ou au pluriel, accents acceptés ou non.
+#: la note qui constate le critère, datée après le dernier gel et après
+#: l'activation en staging du commit fusionné (#10203) ; « vérifié » au
+#: singulier ou au pluriel, accents acceptés ou non. La mesure suit les
+#: deux-points : une note sans mesure ne constate rien (`criterion_measure`).
 CRITERION_VERIFIED_RE = re.compile(
     r"(?:^|(?<=[.!?])\s+)(?:\*\*)?critères?\s+v[ée]rifi[ée]e?s?"
-    r"(?:\*\*)?\s*:",
+    r"(?:\*\*)?\s*:(?:\*\*)?([^\n]*)",
     re.IGNORECASE | re.MULTILINE)
 # The development module owns its stages and compatibility transitions.
 from .modules import registry as _module_registry
@@ -140,6 +142,10 @@ RETURN_STATES = ACTIVE
 #: Défini dans l'interface : la projection d'activité (#9968) distingue le
 #: même auteur pour ne jamais conclure au repos sur une ligne inconnue.
 UNKNOWN_ACTOR = interface.UNKNOWN_ACTOR
+#: #10165 : le lot de la session du tour, exporté par le runner. Absent hors
+#: d'un tour de harnais (terminal humain, outil) : aucune garde de session ne
+#: s'applique alors ; vide dans une session de rôle (courrier sans lot).
+SESSION_LOT_ENV = "AMEESH_SESSION_LOT"
 #: un commit de fusion déclaré (`merged --sha`)
 _SHA_RE = re.compile(r"^[0-9a-f]{7,64}$")
 #: priorités d'un lot (L130, comme la file d'amélioration L119) : 1 haute,
@@ -1389,6 +1395,93 @@ def _branch_args(branch, target) -> tuple:
         raise WorkError(str(exc)) from exc
 
 
+def session_lot() -> str | None:
+    """#10165 : le lot de la session du harnais, tel que le runner l'exporte.
+
+    None hors d'un tour de harnais (terminal humain, outil, test) : la garde
+    de session ne s'applique pas. ``''`` dans une session de rôle (courrier
+    sans lot) ; sinon l'identifiant du lot de la session."""
+    if SESSION_LOT_ENV not in os.environ:
+        return None
+    return (os.environ.get(SESSION_LOT_ENV) or "").strip()
+
+
+def _dedicated_session_of(db: Db, agent: str, item_id: int) -> str:
+    """#10165 : la session dédiée au lot `item_id` pour `agent`, ou ''.
+
+    Une session dédiée est la session ACTIVE du registre dont le lot est
+    `item_id`, ou une session mise de côté dans `agent_lot_sessions` pour ce
+    couple (agent, lot). Le doute (lecture impossible) refuse : le geste
+    attend qu'on relise la session."""
+    try:
+        rows = storage.of(db).lot_sessions.listing(agent)
+        from . import registry
+        active = registry.get(db, agent)
+    except DbError as exc:
+        raise WorkError(
+            "refused: sessions of %s unreadable (%s); retry when the database "
+            "answers" % (agent, exc)) from None
+    for row in rows or ():
+        if str(row.get("work_item_id")) == str(item_id) and row.get("session_id"):
+            return str(row["session_id"])
+    if active and str(active.get("session_work_item") or "") == str(item_id) \
+            and active.get("session_id"):
+        return str(active["session_id"])
+    return ""
+
+
+def role_session_write_refusal(db: Db, item: dict, gesture: str) -> str:
+    """#10165 : refus d'un geste d'écriture depuis une session de rôle.
+
+    Le runner exporte [`SESSION_LOT_ENV`] : le lot de la session, vide pour
+    une session de rôle (courrier sans lot, #9753). Une session de rôle ne
+    réécrit pas un lot qui a **sa propre session** chez le même agent : la
+    branche, le gel et l'état appartiennent à cette session (#10165, doublon
+    d'auteur #10122). Hors d'un tour de harnais (variable absente), ou depuis
+    la session du lot, le geste est permis : rend ''.
+
+    `gesture` nomme le geste dans le message (« branch », « freeze », « move »).
+    """
+    current = session_lot()
+    if current is None or current:
+        return ""
+    item_id = int(item["id"])
+    if item.get("state") in lifecycle.COMPLETED:
+        return ""
+    agent = (os.environ.get("AGENT_MAIL_NAME") or "").strip()
+    if not agent:
+        # aucune identité liée : rien ne prouve une session de rôle nommable.
+        return ""
+    session = _dedicated_session_of(db, agent, item_id)
+    if not session:
+        return ""
+    return ("%s refused: this turn is the role session of %s (no lot); lot #%d "
+            "has its own session %s, so its branch, freeze and state changes "
+            "belong to that session. Send the request linked to lot #%d "
+            "(--lot %d) so the turn runs in it (#10165)."
+            % (gesture, agent, item_id, session, item_id, item_id))
+
+
+def branch_write_refusal(db: Db, item: dict) -> str:
+    """#10165 : refus d'une écriture de branche, ou '' si elle est permise.
+
+    Deux gardes : une session de rôle n'écrit pas la branche d'un lot qui a sa
+    propre session ([`role_session_write_refusal`]) ; et un lot `validated`
+    dont le gel a été relu ne change plus de branche — la tête relue est
+    attachée à sa branche, la changer détacherait l'avis du gel."""
+    refusal = role_session_write_refusal(db, item, "branch")
+    if refusal:
+        return refusal
+    if (item.get("branch") or "").strip() and item.get("state") == lifecycle.VALIDATED:
+        frozen = str(item.get("frozen_sha") or "").strip()
+        return ("branch change refused: lot #%d is validated and its freeze %s "
+                "was reviewed; its branch association is frozen. Move it back "
+                "to qa first (ameesh work move %d qa)."
+                % (int(item["id"]), frozen[:12] if frozen else "(unknown)",
+                   int(item["id"])))
+    return ""
+
+
 def set_branch(db: Db, item_id: int, branch: str, target: str | None = None, *,
                actor: str = "", source: str = "", clear_target: bool = False) -> dict:
     """L118 : la branche (et la cible) d'un lot ouvert ; journalisée. Rend
@@ -1415,6 +1508,9 @@ def set_branch(db: Db, item_id: int, branch: str, target: str | None = None, *,
             and (item.get("branch_target") or None) == (target or None))
     if same:
         return item
+    refusal = branch_write_refusal(db, item)
+    if refusal:
+        raise WorkError(refusal)
     note = "branch %s%s%s (before: %s)" % (
         branch,
         " to %s" % target if target else (
@@ -1485,6 +1581,9 @@ def detach_branch(db: Db, item_id: int, branch: str | None = None, *, reason: st
         raise WorkError("lot %s has no branch: name the branch to detach" % item_id)
     if current and plan_git.short_branch(name) != plan_git.short_branch(current):
         raise WorkError("lot %s carries the branch %s, not %s" % (item_id, current, name))
+    refusal = branch_write_refusal(db, item)
+    if refusal:
+        raise WorkError(refusal)
     st = storage.of(db)
     if not current and is_detached(st, item_id, name):
         return item
@@ -3087,6 +3186,13 @@ def assign(db: Db, item_id: int, assignee: str, *, externe: bool = False, actor:
                 "re-read the lot and retry" % (item_id, previous or "nobody",
                                                expected or "nobody"))
     _branch_args(branch, branch_target)
+    if branch:
+        # #10165 : la branche de l'attribution est écrite après l'assignation ;
+        # refuser ici, avant toute écriture, garde le geste entier (jamais un
+        # lot assigné dont la branche a été refusée).
+        refusal = branch_write_refusal(db, item)
+        if refusal:
+            raise WorkError(refusal)
     reason = " ".join(str(wip_exception).split()) if wip_exception is not None else ""
     if wip_exception is not None and not reason:
         raise WorkError("--wip-exception: a reason is required (the exception is "
@@ -4158,15 +4264,41 @@ def acceptance_criterion(body: str) -> str:
     return " ".join(found.group(1).split()).strip(" .;")
 
 
-def criterion_retention(st, row: dict, *, since: float | None = None) -> dict | None:
+def criterion_measure(note: str) -> str:
+    """#10203 : la mesure d'une note « critère vérifié : <mesure> », ou "".
+
+    La mesure est le texte qui suit les deux-points, sur la même ligne ; sans
+    lettre ni chiffre (vide, « … », « - »), la note ne constate rien."""
+    for found in CRITERION_VERIFIED_RE.finditer(str(note or "")):
+        measure = " ".join(found.group(1).split()).strip(" *")
+        if re.search(r"\w", measure):
+            return measure
+    return ""
+
+
+def _criterion_unreadable(row: dict, exc: Exception, since) -> dict:
+    return {"what": "unreadable",
+            "motif": "journal des critères illisible (%s: %s)"
+                     % (type(exc).__name__, " ".join(str(exc).split())[:120]),
+            "by": str(row.get("assignee") or ""), "since": since or None}
+
+
+def criterion_retention(st, row: dict, *, since: float | None = None, sha: str = "",
+                        activated=None) -> dict | None:
     """#10088 : la retenue qui empêche de fermer un lot au seul constat de fusion.
 
     Un lot dont le corps déclare un critère d'acceptation (`acceptance_criterion`)
-    n'est fermé que si son journal porte une note « critère vérifié : … » après
-    le dernier gel (`since`, à défaut le gel lu sur la ligne) : une fusion qui
-    précède la mesure ne prouve pas le critère (canon §5). Rend la retenue
-    `{what, motif, by, since}`, `what: "unreadable"` si le journal ne peut pas
-    être lu (une erreur ne doit jamais autoriser une fermeture), ou None.
+    n'est fermé que si son journal porte une note « critère vérifié : <mesure> »
+    à mesure non vide (`criterion_measure`), postérieure au dernier gel (`since`,
+    à défaut le gel lu sur la ligne) **et**, pour le projet que couvrent les
+    attestations (`activation.measures`), à l'activation en staging du commit
+    fusionné `sha` (#10203, canon §5 et §14) : une mesure prise avant que le
+    contenu soit actif ne prouve pas le critère. `activated` : `(sha) -> {at,
+    why}` (`activation.activated_at`) ; sans lecteur, sans commit ou sans
+    activation lisible, le lot reste retenu. Rend la retenue `{what, motif, by,
+    since}` (`what: "criterion"`, avec `activation` quand l'activation manque),
+    `what: "unreadable"` si le journal ne peut pas être lu (une erreur ne doit
+    jamais autoriser une fermeture), ou None.
 
     Lecture seule : `close_merged` l'appelle sous le verrou du lot ; les relevés
     à blanc (`plan_git.dry_run_retention`) annoncent la même retenue.
@@ -4179,38 +4311,62 @@ def criterion_retention(st, row: dict, *, since: float | None = None) -> dict | 
         lot = int(row["id"])
     except (KeyError, TypeError, ValueError):
         return None
+    by = str(row.get("assignee") or "")
     if since is None:
         since = row.get("frozen_at")
         if since is None and "frozen_at" not in row:
             try:
                 marks = st.work.milestones(lot, None)
             except Exception as exc:  # noqa: BLE001 - une erreur retient
-                return {"what": "unreadable",
-                        "motif": "journal des critères illisible (%s: %s)"
-                                 % (type(exc).__name__, " ".join(str(exc).split())[:120]),
-                        "by": str(row.get("assignee") or ""), "since": None}
+                return _criterion_unreadable(row, exc, None)
             since = max((float(mark.get("at_ts") or 0.0)
                          for mark in marks or () if mark.get("kind") == "frozen"),
                         default=0.0)
     since = float(since or 0.0)
+    motif = "critère d'acceptation non vérifié : %s" % criterion[:160]
+    from . import activation
+    # #10203 : la mesure ne vaut qu'une fois le contenu actif en staging.
+    # B (dev3, cx2) : seul le projet que couvrent les attestations peut
+    # dater son activation ; pour un autre projet, la note mesurée après le
+    # gel reste la preuve, sans activation lisible ici.
+    if not activation.measures(row):
+        reading = {"at": None, "why": "", "unmeasured": True}
+    elif activated is None:
+        reading = {"at": None, "why": "activation non lue"}
+    else:
+        try:
+            reading = activated(sha) or {}
+        except Exception as exc:  # noqa: BLE001 - une erreur retient
+            reading = {"at": None, "why": "activation illisible (%s)" % type(exc).__name__}
+    if reading.get("at") is None and not reading.get("unmeasured"):
+        why = str(reading.get("why") or "activation non prouvée")
+        return {"what": "criterion", "activation": why,
+                "motif": "%s — en attente d'activation staging : %s" % (motif, why),
+                "by": by, "since": since or None}
+    active_at = None if reading.get("at") is None else float(reading["at"])
     try:
         # Tout le journal : une note de vérification ancienne compte encore, et
         # une borne basse laisserait un lot vérifié impossible à fermer.
         events = st.work.events(lot, None)
     except Exception as exc:  # noqa: BLE001 - une erreur retient
-        return {"what": "unreadable",
-                "motif": "journal des critères illisible (%s: %s)"
-                         % (type(exc).__name__, " ".join(str(exc).split())[:120]),
-                "by": str(row.get("assignee") or ""), "since": since or None}
+        return _criterion_unreadable(row, exc, since)
     for event in events or ():
         created = event.get("created_ts")
-        if created is not None and float(created) < since:
+        if created is None:
+            # une note non datée ne se place ni après le gel ni après l'activation
             continue
-        if CRITERION_VERIFIED_RE.search(str(event.get("note") or "")):
+        if float(created) < since or (active_at is not None
+                                      and float(created) <= active_at):
+            continue
+        if criterion_measure(event.get("note") or ""):
             return None
-    return {"what": "criterion",
-            "motif": "critère d'acceptation non vérifié : %s" % criterion[:160],
-            "by": str(row.get("assignee") or ""), "since": since or None}
+    if active_at is None:
+        return {"what": "criterion", "motif": motif, "by": by, "since": since or None}
+    return {"what": "criterion", "activated_at": active_at,
+            "motif": "%s — actif en staging depuis %s : mesurer puis noter "
+                     "« critère vérifié : <mesure> »"
+                     % (motif, time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(active_at))),
+            "by": by, "since": since or None}
 
 
 def close_merged(db: Db, item_id: int, *, sha: str = "", actor: str = "", source: str = "",
@@ -4244,9 +4400,11 @@ def close_merged(db: Db, item_id: int, *, sha: str = "", actor: str = "", source
 
     #10088 (canon §5) : sous le même verrou, un lot dont le corps déclare un
     critère d'acceptation (`acceptance_criterion`) n'est fermé que si une note
-    « critère vérifié : … » postérieure à son dernier gel le constate ; sinon
-    `withheld`, la fusion reste à faire constater après la vérification. Une
-    fusion qui précède la mesure ne prouve pas le critère.
+    « critère vérifié : <mesure> » à mesure non vide, postérieure à son dernier
+    gel et à l'activation en staging de `sha` (#10203,
+    `activation.activated_at`), le constate ; sinon `withheld`, la fusion reste
+    à faire constater après la vérification. Une fusion qui précède la mesure
+    ne prouve pas le critère.
 
     `content_guard` (#2744) : callable `(storage, row) -> retention | None`,
     appelé **sous le verrou de ligne du lot**, juste avant la fermeture ; une
@@ -4376,7 +4534,14 @@ def close_merged(db: Db, item_id: int, *, sha: str = "", actor: str = "", source
                             # Le gel se relit sous le verrou, pas dans l'item lu
                             # avant : un gel glissé entre les deux ne doit pas
                             # valider une note antérieure.
-                            criterion = criterion_retention(storage.of(tx), locked)
+                            # #10203 : et après l'activation en staging du
+                            # commit fusionné, lue sur les attestations.
+                            from . import activation
+                            criterion = criterion_retention(
+                                storage.of(tx), locked, sha=sha,
+                                activated=lambda ref: activation.activated_at(
+                                    tx, ref, lot=int(item_id),
+                                    cfg=getattr(db, "cfg", None)))
                             if criterion is not None:
                                 retention = criterion
                         if retention is not None:
@@ -5779,6 +5944,11 @@ def move(db: Db, item_id: int, state: str, *, note: str = "", actor: str = "",
         # registre (process_registry), qui vérifie la garde côté serveur et
         # écrit le reçu dans la même transaction.
         raise _pinned_transition_error(item_id, pinned)
+    # #10165 : un déplacement depuis la session de rôle d'un agent ne réécrit
+    # pas l'état d'un lot qui a sa propre session chez cet agent.
+    refusal = role_session_write_refusal(db, item, "move")
+    if refusal:
+        raise WorkError(refusal)
     workflow = _module_registry.development_workflow()
     transitions = workflow.TRANSITIONS
     corrections = workflow.CORRECTIONS
@@ -6091,17 +6261,38 @@ def _cancel_lifted_hold_wake(db, item_id, row, actor, cfg):
 
 
 def note(db: Db, item_id: int, text: str, *, actor: str = "", once: bool = False,
-         wake_ts: float | None = None) -> bool:
+         wake_ts: float | None = None, evidence: dict | None = None) -> bool:
     item = get(db, item_id)
     if item is None:
         raise WorkError("lot %s not found" % item_id)
     if not (text or "").strip():
         raise WorkError("empty note")
+    if evidence is not None:
+        # #10147 : une note avec preuve est une écriture de mécanique. La
+        # colonne `evidence` n'est jamais remplie par une note libre ; seul le
+        # système l'écrit, et jamais avec un réveil (la marque de repli n'en a
+        # pas).
+        if actor != SYSTEM_SENDER:
+            raise WorkError("note refused: `evidence` is reserved to the system "
+                            "sender, not %r" % (actor,))
+        if not isinstance(evidence, dict) or not evidence:
+            raise WorkError("note refused: empty structured evidence")
+        if wake_ts is not None or _note_wake_at(text) is not None:
+            raise WorkError("note refused: structured evidence goes with a "
+                            "regular note, not a scheduled wake")
     text = text.strip()
     if text == "-":
         # #3683 : « - » est le marqueur de l'entrée standard, jamais une note.
         raise WorkError("note refused: `-` alone is not a note; write the text, "
                         "or pass `-` to ameesh work note to read it on standard input")
+    from . import review_family_paused
+    if review_family_paused.is_fallback_note(text) and evidence is None:
+        # #10147 : la marque de repli est lue par la relecture après fusion ;
+        # seule la porte l'écrit, avec sa preuve structurée. Une note libre du
+        # même préfixe ne compte jamais (`review_lot._fallback_claims`).
+        raise WorkError("note refused: `%s` is reserved to the paused-family "
+                        "review fallback; the merge gate writes it with its "
+                        "evidence" % review_family_paused.FALLBACK_PREFIX)
     from . import review_floor
     if review_floor.is_floor_note(text):
         # #3183 : la ligne du plancher d'avis est lue par la porte ; seule la
@@ -6164,19 +6355,28 @@ def note(db: Db, item_id: int, text: str, *, actor: str = "", once: bool = False
             storage.of(db).work.note_with_wake(item_id, item["state"], text, actor,
                                                float(wake_ts))
     else:
+        # #10147 : une note avec preuve passe par l'écrivain système dédié ;
+        # une note ordinaire garde le chemin historique, sans preuve.
         options = {"once": True} if once else {}
+
+        def write(port, state):
+            if evidence is None:
+                port.note(item_id, state, text, actor, **options)
+            else:
+                port.note_evidence(item_id, state, text, actor, evidence, **options)
+
         if guarded and locked:
             with db.transaction() as tx:
                 row = storage.of(tx).work.lock(item_id)
                 if row is None:
                     raise WorkError("lot %s not found" % item_id)
                 actor = check_wait_note(cfg, tx, actor, note_text, item_id=item_id)
-                storage.of(tx).work.note(item_id, row["state"], text, actor, **options)
+                write(storage.of(tx).work, row["state"])
                 if planned_waits.is_lift_note(note_text):
                     _cancel_lifted_hold_wake(tx, item_id, row, actor, cfg)
         else:
             actor = check_wait_note(cfg, db, actor, note_text, item_id=item_id)
-            storage.of(db).work.note(item_id, item["state"], text, actor, **options)
+            write(storage.of(db).work, item["state"])
     from . import work_follow_ups
     if work_follow_ups.reopens(item, actor, wake=wake_ts is not None):
         # #8197 : une note rouvre le suivi en attente ; une note qui arme un

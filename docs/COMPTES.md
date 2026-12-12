@@ -795,7 +795,11 @@ Alerts, computed by `ameesh notify` from the table (all hosts):
   just come back (the start of its current presence session: first fresh
   reading after boot, or standby exit) is not judged on a probe reading
   older than that return for one probe period plus the timer's jitter;
-  past that grace a stopped timer alerts again (#10144).
+  past that grace a stopped timer alerts again (#10144). Only a real
+  absence opens it: no resource reading from the host for the
+  `host_unsampled` threshold before the session start, so a runner
+  restart loop on a host that stayed on cannot hide a stopped timer
+  (#10145).
 
 Since #8180 these four credential alerts are **not filtered by
 `notify.types`**: `auth_blocked`, `credential_failing`, `credential_expiring`
@@ -1427,6 +1431,16 @@ puis contient le document JSON (les valeurs ci-dessous sont un exemple) :
 ```text
 I authorize one named account turn within these bounds:
 {"kind":"ameesh-account-turn-exception/1","agent":"dev-a","harness":"codex","account":"primary","turns":1,"extra_points":15,"expires_at":1800000600}
+```
+
+La délégation §10 signe une seule ligne qui porte sa mention
+(`signer-owner.sh --text`, #10233) : la même phrase, une espace, le document
+JSON, puis éventuellement une espace et la mention exacte du bureau
+(« — saisi par le bureau, délégation §10 ») ou du relais (« — réponse de
+l'owner relayée par le bureau, source SESSION »). Rien d'autre ne suit le JSON :
+
+```text
+I authorize one named account turn within these bounds: {"kind":"ameesh-account-turn-exception/1","agent":"dev-a","harness":"codex","account":"primary","turns":1,"extra_points":15,"expires_at":1800000600} — saisi par le bureau, délégation §10
 ```
 
 `expires_at` est une échéance Unix en secondes. Le propriétaire signe cette

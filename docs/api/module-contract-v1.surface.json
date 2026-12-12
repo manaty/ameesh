@@ -1,6 +1,6 @@
 {
   "schema": "ameesh-module-contract-surface/1",
-  "contract": "1.25",
+  "contract": "1.28",
   "document": "docs/api/module-contract-v1.md",
   "baseline": "aeca7e2ebca4994d477cc9e2a7cb2970a4fdf007",
   "cli": {
@@ -35,6 +35,7 @@
     "ameesh agent observe": ["--account-profile", "--help", "--json"],
     "ameesh accounts profiles": ["--help", "--json"],
     "ameesh reservations": ["--account", "--agent", "--help", "--json", "--limit", "--state"],
+    "ameesh budget account": ["--help", "--json"],
     "ameesh prices": ["--help", "--json"],
     "ameesh list": ["--help", "--json"],
     "ameesh show": ["--help", "--json"],
@@ -5041,6 +5042,7 @@
       "contract_version": "1.4",
       "signatures": {
         "reserved_actors": "(db)",
+        "unreadable_reason": "(body)",
         "submit": "(db, actor, submission)",
         "submit_many": "(db, actor, submissions)",
         "find": "(db, actor, recipient, idempotency_key)",
@@ -5141,6 +5143,16 @@
         "DatabaseUnavailable": "unavailable",
         "SchemaRefused": "schema",
         "UnsupportedStorage": "unsupported"
+      }
+    },
+    "cost": {
+      "module": "ameesh.public.cost",
+      "signatures": {
+        "price": "(events, *, harness, model, session=None, started=None, ended=None, prices=None, service_tier=None, baseline=None, resumed=False, turn=None)"
+      },
+      "returns": "PricedTurn",
+      "records": {
+        "PricedTurn": ["usd", "input_tokens", "cached_input_tokens", "output_tokens", "cache_write_tokens", "model", "harness", "session", "turn", "service_tier", "void_reason", "price_fallback"]
       }
     }
   }

@@ -215,3 +215,5 @@ test_7865_spend_caps  # SQL: plafonds de dépense, ledger et arrêt depuis le re
 test_7651_dev_schema_cutover  # P2 : tables/vues/ACL, garde login limité et rollback avec données (#7651)
 test_8341_fixture_states  # #8352 : réservations de fixture isolées par agent et compte
 test_9674_relay_end  # stockage : révocation idempotente du grant et libération du siège plan (#9674)
+
+test_10071_conversation_tail  # #10071: lecture inverse bornée du journal (read_before) et accusé de go, sous les deux pilotes

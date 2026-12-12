@@ -5783,7 +5783,10 @@ def _packet_prevalidation(cfg, db, item, decision, args) -> int:
         except Exception:  # noqa: BLE001 - une note ne bloque pas la demande
             pass
         decision["prevalidation"] = {"state": "unavailable", "cause": cause,
-                                     "why": why}
+                                     "why": why,
+                                     #: #10091 : le verdict du lot reste
+                                     #: distinct des contrats non concluants.
+                                     "verdicts": result.get("verdicts")}
         if not getattr(args, "json", False):
             print("  prévalidation indisponible (%s)%s : ci run continue, motif "
                   "journalisé (à citer au manifeste)" % (cause, (" — " + why) if why else ""))

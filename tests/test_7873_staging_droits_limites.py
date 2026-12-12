@@ -79,12 +79,15 @@ class SequenceSimuleeTest(unittest.TestCase):
         git("-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-qm", "fixture")
         git("remote", "add", "origin", self.depot)
         self.sha = git("rev-parse", "HEAD")
+        # #10260 : le script distant recoit aussi l'identite de la sequence
+        # (5e argument) pour marquer son instantane `sequence=` et `done=`.
+        self.seq = "test:7873:" + uuid.uuid4().hex[:8]
 
     def run_remote(self, droits_rc: int, superviseur_rc: int = 0,
                    roles_rc: int = 0, role: str = "") -> subprocess.CompletedProcess:
         return subprocess.run(
             ["bash", "-s", "--", self.sha, self.depot, os.path.join(self.tmp, "snap"),
-             role],
+             role, self.seq],
             input=_remote_migrations(), capture_output=True, text=True, timeout=60,
             env=dict(os.environ, HOME=self.home, APPELS=self.log, DROITS_RC=str(droits_rc),
                      SUPERVISEUR_RC=str(superviseur_rc), ROLES_RC=str(roles_rc),
@@ -107,6 +110,9 @@ class SequenceSimuleeTest(unittest.TestCase):
         self.assertEqual(calls[-1], "-m ameesh.droits_roles --sql-dir %s/deploy/sql" % snap)
         # le SQL relu part avec l'instantané du commit déployé
         self.assertTrue(os.path.isfile(os.path.join(snap, "deploy", "sql", "rejeu-droits-limites.sql")))
+        marqueur = _read(os.path.join(snap, ".ameesh-snapshot")).splitlines()
+        self.assertIn("sequence=" + self.seq, marqueur)
+        self.assertTrue(any(l.startswith("done=") for l in marqueur), marqueur)
         self.assertTrue(os.path.isfile(os.path.join(snap, "deploy", "sql", "rejeu-superviseur.sql")))
         for name in ("rejeu-superviseur-contenus.sql", "rejeu-approve.sql",
                      "rejeu-module-writers.sql", "rejeu-pod-provisioner.sql"):

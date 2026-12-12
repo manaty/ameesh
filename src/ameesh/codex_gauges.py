@@ -55,6 +55,10 @@ META_BYTES = 64 * 1024
 #: peut être observée que depuis moins d'une fenêtre courte ; au-delà, aucun
 #: relevé de l'échantillon ne peut la cacher, le compte est au repos.
 SHORT_WINDOW_S = 5 * 3600.0
+# #10241: plans whose layout is the week only (no short window); `promax` is
+# the plan_type served after the owner's weekly reset (20:42Z reading: primary
+# 10080 min, secondary null). Any other plan must show its short live (#2843).
+WEEK_ONLY_PLANS = frozenset({"pro", "promax"})
 
 
 class SessionReadings(list):
@@ -355,7 +359,8 @@ def reconcile(readings, now, *, truncated=False, plan=None, unread_before=None):
         idle_since_reset = last_reset is not None and newest is not None \
             and newest < last_reset and unread_before is not None \
             and unread_before < last_reset
-        if sample_plans != {"pro"} and not short_live \
+        if not (sample_plans and sample_plans <= WEEK_ONLY_PLANS) \
+                and not short_live \
                 and not (short_windows and (at_rest or idle_since_reset)):
             missing.append("short window")
         if not any(g.window_s > 5 * 3600 for g, _limits in windows.values()):

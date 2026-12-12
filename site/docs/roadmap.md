@@ -650,6 +650,18 @@ notes are in [Releases](releases/2.0.0.md).
 - **v2.13.15** (2026-12-10): +1 internal lots.
 - **v2.13.16** (2026-12-10): +5 internal lots.
 - **v2.14.0** (2026-12-10): Migrations 0654; +9 internal lots.
+- **v2.14.1** (2026-12-10): +3 internal lots.
+- **v2.15.0** (2026-12-11): Migrations 0655, 0656, 0657; +13 internal lots.
+- **v2.15.1** (2026-12-11): +1 internal lots.
+- **v2.15.2** (2026-12-11): +4 internal lots.
+- **v2.15.3** (2026-12-11): +4 internal lots.
+- **v2.16.0** (2026-12-11): Migrations 0658; +8 internal lots.
+- **v2.16.1** (2026-12-11): +2 internal lots.
+- **v2.16.2** (2026-12-11): +3 internal lots.
+- **v2.16.3** (2026-12-11): +1 internal lots.
+- **v2.17.0** (2026-12-12): +2 internal lots.
+- **v2.17.1** (2026-12-12): +2 internal lots.
+- **v2.18.0** (2026-12-12): +4 internal lots.
 <!-- generated releases: end -->
 
 ## In progress

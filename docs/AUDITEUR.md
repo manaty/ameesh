@@ -1184,6 +1184,29 @@ au code d'ameesh.
   #7865@e69b26cb, où les colonnes de 0596 n'étaient pas classées ; l'ok manqué
   avait laissé partir le paquet h-20261119-12 sur un rouge connu.
 
+- **Relecture d'un enchaînement de déploiement : chercher les tests qui
+  figent l'ordre** (10/12/2026, #10169 ; expire: 2027-01-09). Quand un lot
+  ajoute, retire ou déplace une étape de `deploy/mise-a-jour/vm.sh` ou
+  `staging.sh` (un appel `exec_hote`, une action de `vm.sh agents`), l'auditeur
+  cherche avant son ok les tests qui figent cet enchaînement (`git grep` du nom
+  des étapes voisines dans `tests/`), et vérifie que le lot les met à jour.
+  Source : ok de l'auditeur sur #10116@1436a1fe (étape `retour-recent` insérée
+  entre `verifier` et `controler`) ; `test_5947` (`RetourFinitParLeControleTest`)
+  rouge à la composition du paquet h-20261209-07, #10116 retiré, ~2 h de paquet.
+- **Aucun travail non commité sous `$TMPDIR`** (10/12/2026, #10169 ; expire:
+  2027-01-09). Un worktree de lot ou un fichier à garder va sous `~/work/`
+  (worktree enregistré) ; `$TMPDIR` ne reçoit que du jetable, il est vidé à
+  l'ouverture d'une session. Source : #10122, worktree `wt-10122` vidé à
+  08:25:59Z avec un correctif non commité, refait deux fois.
+- **Session de rôle : ne pas reprendre le code d'un lot qui a sa session**
+  (10/12/2026, #10169 ; expire: 2027-01-09). Dans un tour sans lot (passage,
+  alerte, analyse), l'auditeur ne commit, ne gèle ni ne rattache de branche
+  sur un de ses lots : il lit d'abord `ameesh work show <lot>` (gel, branche,
+  verdicts) et laisse le code à la session du lot. Source : #10122, session de
+  lot gelée sur 0bc0d14 à 08:42Z, réécrite par la session de rôle (9c3650ed,
+  08:52Z) qui a rattaché une autre branche ; SLO freeze-not-head, ~1 h 10.
+  Le garde-fou côté code est #10165.
+
 ## Mise en service
 
 Après la fusion de sa fiche dans le canon. La fiche choisit le harnais, le

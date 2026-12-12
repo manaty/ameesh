@@ -32,7 +32,16 @@ case "$MODE" in
       dir=$unit.d
       [ ! -L "$dir" ] && [ ! -L "$dir/action-cache.conf" ] || { echo 'symlink drop-in refused' >&2; exit 1; }
       install -d -m 0755 "$dir"
-      content | install -m 0644 /dev/stdin "$dir/action-cache.conf"
+      # #10286 : l'install d'uutils (Ubuntu 26.04, ubuntu-latest) échoue sur
+      # « /dev/stdin » en tuyau quand la cible existe déjà (uutils#12407),
+      # donc au rafraîchissement d'un drop-in. Un fichier temporaire régulier
+      # garde le mode et l'écriture atomique de `install`.
+      dropin=$(mktemp "$dir/.action-cache.XXXXXX")
+      trap 'rm -f "$dropin"' EXIT
+      content > "$dropin"
+      install -m 0644 "$dropin" "$dir/action-cache.conf"
+      rm -f "$dropin"
+      trap - EXIT
     done
     if [ -z "$R" ]; then systemctl daemon-reload; fi
     echo 'Installed. Drain then restart each native runner between jobs to load the environment.'

@@ -85,17 +85,20 @@ TRANSPORT_OUTCOMES = ("no-vm", "gate-preempted", "transport-lost")
 #: préfixe des notes du gel (lecture courte)
 JOURNAL_PREFIX = "prevalidation"
 #: artefact de la mesure carte (#161e) publié par `.github/workflows/carte.yml`
-CARTE_WORKFLOW = "carte.yml"
 CARTE_ARTIFACT = "carte"
 #: #3352 : la carte se lit sur la **cible** (`main`), jamais sur un run de PR.
-#: Depuis #3343, `carte.yml` tourne aussi sur `pull_request` ; sans ce filtre,
-#: un run vert de PR fournissait un artefact à la tête de PR, non ancêtre de
-#: la cible, que `scripts/test-plan.py` refusait ensuite (`card-stale`)
-#: jusqu'au prochain run carte de `main`.
+#: Depuis #3343, `carte.yml` tourne aussi sur `pull_request` ; le filtre de
+#: branche du run écarté, un artefact de PR fournirait une carte dont la tête
+#: n'est pas ancêtre de la cible, que `scripts/test-plan.py` refuserait
+#: ensuite (`card-stale`) jusqu'au prochain run carte de `main`.
 CARTE_BRANCH = "main"
-#: #6157 : runs verts essayés, du plus récent au plus ancien — une mesure
-#: planifiée sautée par sa fenêtre finit verte sans artefact `carte`.
-CARTE_RUNS = 5
+#: #10255 : artefacts `carte` lus par l'API, du plus récent au plus ancien. Le
+#: run planifié sauté par sa fenêtre finit vert **sans artefact** (#6157) ;
+#: cinq runs verts de suite pouvaient toutes en manquer alors qu'une carte
+#: valide restait publiée — tous les gels retombaient sur la suite complète
+#: (97 à 136 modules, au-delà de la borne). Le nombre borne la lecture, pas
+#: les runs : chaque candidat est filtré par branche et par expiration.
+CARTE_ARTIFACTS = 50
 #: #2644/N dev1 : la prévalidation du train tourne avant `_held()`, mais le
 #: bail de la cible (land.LOCK_TTL_S, 1800 s par défaut) court déjà. Ces deux
 #: plafonds bornent le plan et le run ; ils ne composent pas une borne du
@@ -544,18 +547,39 @@ def repository(cfg, db, item, head: str, *, explicit: str = "",
     return ""
 
 
+def _carte_run_measured(runner, slug: str, ident, *,
+                        deadline: Deadline | None = None) -> bool:
+    """#10255/B : le run qui a publié l'artefact est bien `carte.yml`, vert.
+
+    Un artefact homonyme d'un autre workflow, ou publié par une exécution
+    `carte.yml` qui a échoué ensuite, n'est pas la carte mesurée : le plan ne
+    doit pas bâtir sa sélection dessus. Le contrôle d'ascendance seul ne
+    prouve ni la provenance ni une mesure complète.
+    """
+    got = runner(["gh", "api", "repos/%s/actions/runs/%s" % (slug, ident)],
+                 capture_output=True, text=True,
+                 timeout=deadline.timeout(30) if deadline is not None else 30)
+    if got.returncode:
+        return False
+    run = json.loads(got.stdout or "{}")
+    if not isinstance(run, dict):
+        return False
+    return (str(run.get("path") or "").endswith("/carte.yml")
+            and str(run.get("conclusion") or "") == "success")
+
+
 def map_for(repo_slug: str, repo: str = "", *, explicit: str = "",
             runner=subprocess.run, deadline: Deadline | None = None) -> tuple[str, str]:
     """La carte mesurée à passer au plan : explicite, locale, ou artefact carte.
 
     Rend ``(chemin, répertoire à nettoyer)`` ; ``("", "")`` quand aucune carte
     n'est disponible (le plan retombera sur la suite complète, et la
-    prévalidation refusera). Un artefact de la dernière exécution carte verte
-    de ``CARTE_BRANCH`` est téléchargé dans un répertoire temporaire : la
-    fraîcheur et l'ascendance de son commit restent vérifiées par
-    ``scripts/test-plan.py``, jamais supposées ici. Le filtre ``--branch``
-    exclut les runs de PR (#3352). Avec ``deadline``, les deux appels réseau
-    ne prennent que le temps qui reste au passage (#2665).
+    prévalidation refusera). Le dernier artefact ``carte`` non expiré d'une
+    exécution de ``CARTE_BRANCH`` est téléchargé dans un répertoire
+    temporaire : la fraîcheur et l'ascendance de son commit restent vérifiées
+    par ``scripts/test-plan.py``, jamais supposées ici. La branche du run
+    écarte les artefacts de PR (#3352). Avec ``deadline``, les deux appels
+    réseau ne prennent que le temps qui reste au passage (#2665).
     """
     text = (explicit or "").strip()
     if text:
@@ -570,20 +594,43 @@ def map_for(repo_slug: str, repo: str = "", *, explicit: str = "",
     if deadline is not None and deadline.expired():
         return "", ""
     try:
-        # #6157 : un run vert n'a pas toujours publié de carte — la fenêtre
-        # saute la mesure planifiée hors de son créneau (job `fenetre`, run
-        # vert sans artefact) ; les runs suivants sont essayés dans l'ordre.
-        listed = runner(["gh", "run", "list", "--repo", slug, "--workflow",
-                         CARTE_WORKFLOW, "--branch", CARTE_BRANCH,
-                         "--status", "success", "--limit", str(CARTE_RUNS),
-                         "--json", "databaseId"], capture_output=True, text=True,
+        # #10255 : lire les artefacts, pas les N derniers runs verts. Une
+        # mesure planifiée sautée par sa fenêtre finit verte sans artefact
+        # (#6157) ; une suite de runs sautés épuisait les cinq essais alors
+        # qu'une carte plus ancienne restait publiée, et chaque gel retombait
+        # sur la suite complète (97 à 136 modules, au-delà de la borne).
+        listed = runner(["gh", "api",
+                         "repos/%s/actions/artifacts?name=%s&per_page=%d"
+                         % (slug, CARTE_ARTIFACT, CARTE_ARTIFACTS)],
+                        capture_output=True, text=True,
                         timeout=deadline.timeout(30) if deadline is not None else 30)
         if listed.returncode:
             return "", ""
-        runs = json.loads(listed.stdout or "[]")
-        for run in runs:
-            ident = run.get("databaseId")
+        payload = json.loads(listed.stdout or "{}")
+        artifacts = (payload.get("artifacts")
+                     if isinstance(payload, dict) else None)
+        if not isinstance(artifacts, list):
+            return "", ""
+        for artifact in artifacts:
+            if not isinstance(artifact, dict) or artifact.get("expired"):
+                continue
+            run = artifact.get("workflow_run")
+            run = run if isinstance(run, dict) else {}
+            #: #3352 : la carte de la cible seulement, jamais un artefact de PR.
+            #: Un fork peut nommer sa tête `main` : le dépôt de tête doit être
+            #: celui de la cible, sinon la carte est refusée (défense en plus
+            #: de l'ascendance vérifiée par le plan).
+            if str(run.get("head_branch") or "") != CARTE_BRANCH:
+                continue
+            if (run.get("repository_id") is None
+                    or run.get("repository_id") != run.get("head_repository_id")):
+                continue
+            ident = run.get("id") or artifact.get("workflow_run_id")
             if not ident:
+                continue
+            if deadline is not None and deadline.expired():
+                return "", ""
+            if not _carte_run_measured(runner, slug, ident, deadline=deadline):
                 continue
             if deadline is not None and deadline.expired():
                 return "", ""
@@ -976,7 +1023,7 @@ FALLBACK_WITNESS_COMMON = frozenset({
     "build", "check", "parse", "start", "stop", "update", "setUp",
     "tearDown"})
 _DEF_RE = re.compile(r"^\s*(?:async\s+)?(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)")
-_HUNK_RE = re.compile(r"^@@ -\S+ \+(\d+)(?:,(\d+))? @@")
+_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
 def _own_tests(changes, tree_modules: set[str]) -> list[str]:
@@ -1348,8 +1395,10 @@ def _changed_symbols(prepared: Prepared, base: str, head: str, *,
     fonctions et classes qui la contiennent (classe, méthode, fonction
     englobante d'un helper imbriqué). Le contexte de hunk de git ne suffit
     pas : il nomme la classe d'une méthode, ou un helper imbriqué qui précède
-    le hunk (`_verdict_family` au lieu de `review_gate`, #10062). Une ligne
-    retirée `def x`/`class x` nomme aussi ce qu'elle retire. Un nom court ou
+    le hunk (`_verdict_family` au lieu de `review_gate`, #10062). Un retrait
+    pur se lit au SHA de comparaison, où ses lignes existent encore (#10094 :
+    une fin de corps retirée nomme sa fonction). Une ligne retirée
+    `def x`/`class x` nomme aussi ce qu'elle retire. Un nom court ou
     commun (`FALLBACK_WITNESS_COMMON`) est écarté : il désignerait la moitié
     des tests. Une lecture impossible rend `{}` : les témoins manquent, les
     importateurs restent (jamais de rétrécissement).
@@ -1373,9 +1422,11 @@ def _changed_symbols(prepared: Prepared, base: str, head: str, *,
         return {}
     if getattr(proc, "returncode", 1):
         return {}
-    #: par fichier : les plages de lignes changées au SHA, et les noms
-    #: déclarés par une ligne ajoutée ou retirée
-    ranges: dict[str, list[tuple[int, int, bool]]] = {}
+    #: par fichier : les plages de lignes changées au SHA, celles des retraits
+    #: purs au SHA de comparaison, et les noms déclarés par une ligne ajoutée
+    #: ou retirée
+    ranges: dict[str, list[tuple[int, int]]] = {}
+    removed: dict[str, list[tuple[int, int]]] = {}
     declared: dict[str, set[str]] = {}
     path = ""
     for line in (getattr(proc, "stdout", "") or "").splitlines():
@@ -1388,12 +1439,16 @@ def _changed_symbols(prepared: Prepared, base: str, head: str, *,
             continue
         hunk = _HUNK_RE.match(line)
         if hunk:
-            first, count = int(hunk.group(1)), int(hunk.group(2) or 1)
-            #: un retrait pur (`+c,0`) se situe entre les lignes c et c+1 :
-            #: seul ce qui contient les deux l'englobe
-            ranges.setdefault(path, []).append(
-                (first, first + count - 1, False) if count
-                else (first, first + 1, True))
+            first, count = int(hunk.group(3)), int(hunk.group(4) or 1)
+            if count:
+                ranges.setdefault(path, []).append((first, first + count - 1))
+                continue
+            #: #10094 : un retrait pur (`+c,0`) n'a plus de ligne au SHA ; en
+            #: fin de corps, la ligne c reste dans la fonction et c+1 la quitte.
+            #: Les lignes retirées se lisent au SHA de comparaison.
+            old, gone = int(hunk.group(1)), int(hunk.group(2) or 1)
+            if gone:
+                removed.setdefault(path, []).append((old, old + gone - 1))
             continue
         if line[:1] in "+-":
             found = _DEF_RE.match(line[1:])
@@ -1401,14 +1456,17 @@ def _changed_symbols(prepared: Prepared, base: str, head: str, *,
                 declared.setdefault(path, set()).add(found.group(1))
     #: un nom qui est aussi un composant de module (`ameesh`, `storage`…)
     #: désignerait chaque test qui importe le paquet
-    components = {part for path in set(ranges) | set(declared)
+    touched = set(ranges) | set(removed) | set(declared)
+    components = {part for path in touched
                   for part in _dotted(path).split(".")}
     out: dict[str, set[str]] = {}
-    for path in sorted(set(ranges) | set(declared))[:FALLBACK_IMPORTED_FILES]:
+    for path in sorted(touched)[:FALLBACK_IMPORTED_FILES]:
         names = set(declared.get(path) or ())
-        spans = ranges.get(path) or []
-        if spans:
-            names |= _enclosing(prepared, head, path, spans, bounded)
+        if ranges.get(path):
+            names |= _enclosing(prepared, head, path, ranges[path], bounded)
+        if removed.get(path):
+            names |= _enclosing(prepared, comparison, path, removed[path],
+                                bounded)
         kept = {name for name in names
                 if len(name) >= FALLBACK_WITNESS_MIN_LENGTH
                 and name not in FALLBACK_WITNESS_COMMON
@@ -1420,7 +1478,7 @@ def _changed_symbols(prepared: Prepared, base: str, head: str, *,
 
 
 def _enclosing(prepared: Prepared, head: str, path: str, spans, run) -> set[str]:
-    """Les fonctions et classes du fichier au SHA qui contiennent une plage."""
+    """Les fonctions et classes du fichier au SHA qui recoupent une plage."""
     try:
         proc = run(["git", "-C", prepared.repo, *prevalidation.NO_REPLACE,
                     "show", "%s:%s" % (head, path)],
@@ -1440,12 +1498,8 @@ def _enclosing(prepared: Prepared, head: str, path: str, spans, run) -> set[str]
             continue
         top = min([node.lineno, *(d.lineno for d in node.decorator_list)])
         bottom = getattr(node, "end_lineno", None) or node.lineno
-        for first, last, removal in spans:
-            #: un retrait pur doit être contenu ; un ajout ou une modification
-            #: n'a qu'à recouper le corps
-            inside = (top <= first and last <= bottom) if removal \
-                else (top <= last and first <= bottom)
-            if inside:
+        for first, last in spans:
+            if top <= last and first <= bottom:
                 out.add(node.name)
                 break
     return out
@@ -1738,15 +1792,21 @@ def contract_fallback(prepared: Prepared, params, *, head: str, base: str,
     #: et que les classes retenues soient exactement les modules joués.
     plan["contract"] = list(required)
     plan["classes"] = {name: [rank, "contrat (#3800)"] for name in modules}
-    listed = [(label, names) for label, names in
-              (("psycopg lot", own_part),
-               ("psycopg importateurs", importer_part),
-               ("psycopg contrats", contract_part))
+    #: #10091 : chaque part du repli déclare la preuve qu'elle porte, pour que
+    #: le rapport publie un verdict « lot » distinct du verdict « contrats ».
+    #: Le lot (tests changés, témoins directs, importateurs) passe avant les
+    #: contrats : son verdict reste concluant quand le budget coupe ceux-ci.
+    listed = [(label, names, verdict) for label, names, verdict in
+              (("psycopg lot", own_part, prevalidation.VERDICT_LOT),
+               ("psycopg importateurs", importer_part, prevalidation.VERDICT_LOT),
+               ("psycopg contrats", contract_part,
+                prevalidation.VERDICT_CONTRACTS))
               if names]
     plan["parts"] = {
         "psycopg": [{"part": index, "of": len(listed), "label": label,
-                     "modules": list(names), "estimate_s": 0.0}
-                    for index, (label, names) in enumerate(listed, 1)],
+                     "modules": list(names), "estimate_s": 0.0,
+                     "verdict": verdict}
+                    for index, (label, names, verdict) in enumerate(listed, 1)],
         "psql": [],
     }
     if deadline is not None and deadline.expired():
@@ -1768,23 +1828,90 @@ def contract_fallback(prepared: Prepared, params, *, head: str, base: str,
 # --------------------------------------------------------------------------
 
 def report_state(report: dict) -> str:
-    """`green`, `red` ou `unavailable` : seul `run-red` est un rouge.
+    """`green`, `red` ou `unavailable` : seul un rouge réel est un rouge.
 
     Un run incomplet (timeout, part sans fin, module muet), une préemption de
     la porte ou un transport perdu ne disent pas qu'un test a échoué : selon
     la décision pilote du 19/10, ils sont indisponibles et ne bloquent pas.
+    #10091 : un verdict de repli rouge est un rouge réel, même nommé avant la
+    fin de sa part — le run incomplet qui suit ne l'efface pas.
     """
     if report.get("ok"):
         return "green"
+    verdicts = report.get("verdicts")
+    if isinstance(verdicts, dict):
+        for kind in (prevalidation.VERDICT_LOT, prevalidation.VERDICT_CONTRACTS):
+            verdict = verdicts.get(kind)
+            if isinstance(verdict, dict) and verdict.get("state") == "red":
+                return "red"
     causes = set(report.get("causes") or ())
     if "run-red" in causes or report.get("outcome") == "run-red":
         return "red"
     return "unavailable"
 
 
-def describe(report: dict) -> str:
-    """Le refus nommé d'un rapport : cause, tests en échec, modules muets."""
+def journal_state(report: dict) -> str:
+    """#10255 : l'état que le journal du gel nomme, distinct de la preuve complète.
+
+    ``green``/``red`` restent la preuve entière. Un verdict « lot » concluant
+    dont les contrats sont coupés par la borne se dit ``lot-conclusive:
+    green|red`` : le gel le mesure sans le faire passer pour un vert complet,
+    la CI du paquet restant la preuve des contrats (canon §3). Tout le reste
+    est ``unavailable``. Jamais un faux vert complet.
+    """
+    state = report_state(report)
+    if state in ("green", "red"):
+        return state
+    verdicts = report.get("verdicts")
+    if not isinstance(verdicts, dict):
+        return state
+    proof = verdicts.get(prevalidation.VERDICT_LOT)
+    if isinstance(proof, dict) and proof.get("conclusive") \
+            and str(proof.get("state") or "") in ("green", "red"):
+        return "lot-conclusive: %s" % proof["state"]
+    return state
+
+
+def verdicts_text(verdicts: dict) -> str:
+    """#10091 : les deux preuves d'un repli, le lot puis les contrats.
+
+    Le lot se lit en premier : un lot vert reste concluant quand le budget
+    épuisé coupe les contrats, et la CI complète du paquet reste la preuve de
+    ceux-ci (canon §3, `meets_canon` inchangé). Un rouge du lot est nommé
+    rouge, jamais noyé dans un run incomplet."""
+    if not isinstance(verdicts, dict):
+        return ""
     bits: list[str] = []
+    for kind, label in ((prevalidation.VERDICT_LOT, "verdict lot"),
+                        (prevalidation.VERDICT_CONTRACTS, "contrats")):
+        verdict = verdicts.get(kind)
+        if not isinstance(verdict, dict):
+            continue
+        state = str(verdict.get("state") or "")
+        if state == "green":
+            state_text = "CONCLUANT — verte"
+        elif state == "red":
+            state_text = "CONCLUANT — ROUGE"
+        else:
+            state_text = "non concluant"
+        line = ("%s : %s (%d/%d module(s))"
+                % (label, state_text, len(verdict.get("played") or ()),
+                   len(verdict.get("modules") or ())))
+        why = str(verdict.get("why") or "")
+        if why and state != "green":
+            line += " — " + why
+        bits.append(line)
+    return " ; ".join(bits)
+
+
+def describe(report: dict) -> str:
+    """Le refus nommé d'un rapport : verdicts, cause, tests en échec, modules muets."""
+    bits: list[str] = []
+    #: #10091 : les deux preuves du repli passent avant la cause globale, pour
+    #: qu'un lot vert (ou rouge) ne se lise pas comme un simple timeout.
+    verdicts = verdicts_text(report.get("verdicts"))
+    if verdicts:
+        bits.append(verdicts)
     causes = [str(c) for c in (report.get("causes") or ())]
     if causes:
         bits.append(", ".join(causes))
@@ -2402,17 +2529,20 @@ def gate_packet(cfg, db, item, decision: dict, *, repo: str = "",
     if state == "green":
         return {"state": "green", "report": report}
     if state == "red":
-        return {"state": "red", "report": report, "why": describe(report)}
+        return {"state": "red", "report": report, "why": describe(report),
+                "verdicts": report.get("verdicts")}
     return {"state": "unavailable",
             "cause": (report.get("causes") or ("run-incomplete",))[0],
-            "why": _timed_out(deadline, describe(report)), "report": report}
+            "why": _timed_out(deadline, describe(report)), "report": report,
+            #: #10091 : le porteur cite le verdict du lot, distinct des contrats.
+            "verdicts": report.get("verdicts")}
 
 
 # --------------------------------------------------------------------------
 # (b) le gel : résultat attaché, jamais bloquant
 # --------------------------------------------------------------------------
 
-def _modules_fingerprint(missing) -> str:
+def _modules_fingerprint(missing, verdicts=None) -> str:
     """Jeton stable de la liste des modules non exécutés (#4769).
 
     Le journal déduplique une indisponibilité par (lot, cause). Pour
@@ -2420,9 +2550,21 @@ def _modules_fingerprint(missing) -> str:
     tête ultérieure. Le jeton, ajouté à la note, permet de comparer la liste
     au dernier constat de la cause sans citer la tête : une nouvelle liste
     écrit sa ligne, la même liste (même ordre ou non) n'ajoute rien.
+
+    #10091 : les états des deux verdicts du repli font partie du jeton. Une
+    tête dont la preuve du lot passe de non concluante à verte (ou à rouge)
+    est un fait nouveau, même si les mêmes contrats manquent au budget.
     """
     modules = sorted({str(m) for m in (missing or ())})
-    digest = hashlib.sha256("\n".join(modules).encode("utf-8")).hexdigest()[:12]
+    states = []
+    if isinstance(verdicts, dict):
+        for kind in (prevalidation.VERDICT_LOT,
+                     prevalidation.VERDICT_CONTRACTS):
+            verdict = verdicts.get(kind)
+            if isinstance(verdict, dict):
+                states.append("%s:%s" % (kind, str(verdict.get("state") or "")))
+    digest = hashlib.sha256(
+        "\n".join(modules + states).encode("utf-8")).hexdigest()[:12]
     return "[modules %d:%s]" % (len(modules), digest)
 
 
@@ -2492,7 +2634,10 @@ def freeze_line(outcome: dict | None) -> str:
 
     Une prévalidation non concluante ne doit pas passer pour une absence de
     tests : le gel dit combien de modules prévus ont réellement tourné, et
-    que les tests impactés du lot restent à jouer avant le paquet."""
+    que les tests impactés du lot restent à jouer avant le paquet.
+    #10091 : un repli affiche ses deux verdicts ; un lot vert reste concluant
+    sous des contrats coupés par le budget, dont la CI du paquet reste la
+    preuve. Un lot non concluant garde le conseil de jouer ses tests."""
     if not isinstance(outcome, dict):
         return ""
     state = str(outcome.get("state") or "")
@@ -2500,12 +2645,24 @@ def freeze_line(outcome: dict | None) -> str:
     ran = len(report.get("modules") or ())
     planned = len(report.get("planned") or ())
     played = (" (%d/%d module(s) joué(s))" % (ran, planned)) if planned else ""
+    verdicts = report.get("verdicts")
+    both = verdicts_text(verdicts)
     if state == "green":
-        return "prevalidation: verte%s" % played
+        return "prevalidation: verte%s%s" % (
+            played, (" — " + both) if both else "")
     if state == "red":
         return "prevalidation: ROUGE%s — %s" % (played, describe(report))
     if state == "unavailable":
         why = describe(report) if report else str(outcome.get("why") or "")
+        lot = (verdicts.get(prevalidation.VERDICT_LOT)
+               if isinstance(verdicts, dict) else None)
+        if isinstance(lot, dict) and lot.get("state") == "green":
+            return ("prevalidation: %s — la CI complète du paquet reste la "
+                    "preuve des contrats%s" % (both, played))
+        if both:
+            return ("prevalidation: NON CONCLUANTE%s — %s ; les tests impactés "
+                    "du lot n'ont pas été prouvés avant le paquet ; à jouer "
+                    "localement (`ameesh work prevalidate`)" % (played, both))
         return ("prevalidation: NON CONCLUANTE%s — les tests impactés du lot "
                 "n'ont pas été prouvés avant le paquet ; à jouer localement "
                 "(`ameesh work prevalidate`) : %s" % (played, why[:400]))
@@ -2578,16 +2735,24 @@ def _after_freeze(cfg, db, lot: int, sha: str, *, repo: str = "",
         _journal(db, lot, text, key=key)
         return {"state": "unavailable", "cause": exc.cause, "why": why}
     state = report_state(report)
+    named = journal_state(report)
     why = describe(report)
     wait = report.get("queue_wait_s")
     suffix = (" (en file %ss)" % wait) if wait else ""
-    if state == "unavailable":
+    if named.startswith("lot-conclusive: "):
+        #: #10255 : la preuve du lot conclut, les contrats sont coupés par la
+        #: borne. Le journal nomme ce fait à part — jamais un faux vert complet
+        #: — et l'écrit une fois par tête gelée, comme un vert ou un rouge.
+        _journal(db, lot, "%s %s %s: %s%s"
+                 % (JOURNAL_PREFIX, named, head[:12], why, suffix))
+    elif state == "unavailable":
         why = _timed_out(deadline, why)
         cause = (report.get("causes") or ("run-incomplete",))[0]
         key = "%s unavailable: %s" % (JOURNAL_PREFIX, cause)
         fingerprint = ""
         if cause == "run-incomplete" and report.get("missing"):
-            fingerprint = _modules_fingerprint(report.get("missing"))
+            fingerprint = _modules_fingerprint(report.get("missing"),
+                                               report.get("verdicts"))
             _journal(db, lot, "%s %s — tête %s: %s%s"
                      % (key, fingerprint, head[:12], why, suffix),
                      key=key, fingerprint=fingerprint)
@@ -2597,7 +2762,8 @@ def _after_freeze(cfg, db, lot: int, sha: str, *, repo: str = "",
     else:
         _journal(db, lot, "%s %s %s: %s%s"
                  % (JOURNAL_PREFIX, state, head[:12], why, suffix))
-    return {"state": state, "report": report}
+    return {"state": state, "report": report,
+            "verdicts": report.get("verdicts")}
 
 
 # --------------------------------------------------------------------------

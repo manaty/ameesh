@@ -238,7 +238,9 @@ class ReceiptTest(unittest.TestCase):
         self.assertTrue(result['doctor'])
         self.assertTrue(result['version_mode'])
         self.assertEqual((result['sha'], result['pids']), ('a' * 40, [123]))
-        self.assertEqual(state.call_count, 2)
+        # #10258 B1: before, after, then one more probe to prove the published
+        # identity did not change while readiness was read.
+        self.assertEqual(state.call_count, 3)
         doctor, ready = calls[-2:]
         for argv in (doctor, ready):
             self.assertIn('--property=EnvironmentFile=/private/env', argv)

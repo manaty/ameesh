@@ -459,9 +459,18 @@ def link_message(cfg, db, *, sender: str, recipient: str, lot: str | None = None
                         out["warnings"].append(_cited_branch_warning(
                             owner, branch, int(item["id"]), recipient))
                     else:
-                        item = work_mod.set_branch(db, int(item["id"]), branch, actor=sender,
-                                                   source="cited by the mail")
-                        out["branch"] = item.get("branch")
+                        # #10165 : la branche citée est écrite APRÈS l'attribution ;
+                        # un refus de session ou de lot validé ne doit pas laisser
+                        # le lot assigné sans sa branche. On l'annonce et on garde
+                        # l'attribution.
+                        refusal = work_mod.branch_write_refusal(db, item)
+                        if refusal:
+                            out["warnings"].append(refusal)
+                        else:
+                            item = work_mod.set_branch(db, int(item["id"]), branch,
+                                                       actor=sender,
+                                                       source="cited by the mail")
+                            out["branch"] = item.get("branch")
     except work_mod.WorkError as exc:
         raise AssignmentError(str(exc)) from exc
     if item is not None:

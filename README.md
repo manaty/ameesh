@@ -36,6 +36,7 @@ ameesh role status [ROLE] [--json]                # elected roles: holder, epoch
 ameesh role canary [--json]                       # no-op gesture fenced by the lease epoch (L165/EP7)
 ameesh mail send <agent> "<text>"                 # agent-mail, unchanged for the hooks
 ameesh fil list | show <project> [<lot>]          # readable threads
+ameesh conversation tail <agent> [--go] [--json]  # own journal, bounded: the seq of a go (#10071)
 ameesh action propose | execute | reconcile …     # the gate
 ameesh action describe [--json] | ameesh mcp actions   # typed operations, as CLI listing or MCP tools (#9650)
 ameesh portfolio list | get | apply | order …    # roadmap projects and shared portfolios (#6884)

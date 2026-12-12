@@ -696,7 +696,7 @@ def ci_reading(project: "ProjectRelease", sha: str) -> dict:
         if required is None:
             reading["required_unread"] = True
         if project.name != "ameesh":
-            return reading
+            return declared_inconclusive(project, sha, reading)
         suite = suite_reading(project, sha)
         run = _suite_attempt(suite)
         aggregate_ok = run is not None and _aggregate_success(run)
@@ -777,6 +777,118 @@ def ci_reading(project: "ProjectRelease", sha: str) -> dict:
                     inconclusive_runs=runs_of, manual_pending=manual_pending)
     except plan_github.GithubError as exc:
         raise TransientReleaseError("CI of %s unreadable: %s" % (sha[:12], exc)) from exc
+
+
+#: #10265 : le titre d'annotation par lequel un job déclare lui-même son
+#: échec non concluant (`::warning title=inconclusive::…` avant de sortir en
+#: erreur : historique shallow, identifiant absent). GitHub ne rend qu'une
+#: conclusion `failure` ; un code de sortie seul ne se lit pas sans ambiguïté
+#: (`tsc` sort en 2 sur une erreur de type), la déclaration vient du check.
+INCONCLUSIVE_ANNOTATION = "inconclusive"
+
+
+def _job_declares_inconclusive(gh, slug: str, job: dict) -> bool:
+    """#10265 : le job échoué porte l'annotation déclarée. Le check run se lit
+    par le `check_run_url` du job, validé contre le dépôt (comme `ci_disk`) :
+    l'identifiant du job n'est pas celui du check run (B d'ameesh-dev3)."""
+    match = re.fullmatch(r"https://api\.github\.com/repos/%s/check-runs/(\d+)" % re.escape(slug),
+                         str(job.get("check_run_url") or ""))
+    if not match:
+        return False
+    notes = plan_github._json(gh, ["api", "repos/%s/check-runs/%s/annotations?per_page=100"
+                                   % (slug, match.group(1))])
+    if not isinstance(notes, list):
+        raise plan_github.GithubError("check run %s: unreadable annotations" % match.group(1))
+    return any(isinstance(note, dict)
+               and str(note.get("title") or "").strip().lower() == INCONCLUSIVE_ANNOTATION
+               for note in notes)
+
+
+#: #10265 (B cx2 #251844): job conclusions that need no declaration; any
+#: other (failure, timed_out, cancelled, action_required…) must declare it.
+_PASSING_JOB = ("success", "skipped", "neutral")
+#: bound of the job pages read for one run (100 jobs a page)
+_JOB_PAGES = 20
+
+
+def _run_jobs_all(gh, slug: str, run_id: int) -> list:
+    """#10265 (B cx2 #251844): every job of the run, all pages read.
+
+    A failed job on a later page must never be missed: the pages are read
+    until `total_count` jobs are seen; a short, inconsistent or over-long
+    listing is an unreadable CI (transient), never a partial verdict."""
+    jobs, total = [], None
+    for page in range(1, _JOB_PAGES + 1):
+        data = plan_github._json(gh, ["api", "repos/%s/actions/runs/%d/jobs?per_page=100&page=%d"
+                                      % (slug, run_id, page)])
+        rows = (data or {}).get("jobs") if isinstance(data, dict) else None
+        count = data.get("total_count") if isinstance(data, dict) else None
+        if not isinstance(rows, list) or type(count) is not int \
+                or not all(isinstance(job, dict) for job in rows):
+            raise plan_github.GithubError("run %d: unreadable jobs" % run_id)
+        if total is None:
+            total = count
+        elif count != total:
+            raise plan_github.GithubError("run %d: jobs changed while read" % run_id)
+        jobs += rows
+        if len(jobs) >= total:
+            break
+        if not rows:
+            raise plan_github.GithubError("run %d: %d of %d jobs read"
+                                          % (run_id, len(jobs), total))
+    if total is None or len(jobs) != total:
+        raise plan_github.GithubError("run %d: %d of %s jobs read"
+                                      % (run_id, len(jobs), total))
+    return jobs
+
+
+def declared_inconclusive(project: "ProjectRelease", sha: str, reading: dict) -> dict:
+    """#10265 (canon §3) : un workflow rouge dont chaque job échoué déclare
+    lui-même un résultat non concluant passe de `negative` à `inconclusive`.
+
+    Cas : le Docs gate de Nexlink sort en 2 sur un historique shallow ; la
+    coupe le prenait pour un rouge prouvé et retombait sur l'ancien vert. Un
+    check requis rouge ou un échec sans la déclaration reste négatif ; une
+    lecture ratée est passagère, comme celle de la CI."""
+    negative = [name for name in reading.get("negative", ())
+                if name not in (reading.get("required_negative") or ())]
+    if not negative:
+        return reading
+    slug = github_slug(project)
+    gh = plan_github.Gh()
+    try:
+        suite = radar.commit_suite(radar.Project(name=project.name, repo=project.repo,
+                                                 target=project.target,
+                                                 github=project.github), sha, gh=gh)
+        declared = []
+        for name in negative:
+            runs = [run for run in suite.get("runs", ())
+                    if run.get("workflow") == name and run.get("conclusion") == "failure"]
+            if not runs:
+                continue
+            ok = True
+            for run in runs:
+                jobs = [job for job in _run_jobs_all(gh, slug, int(run["id"]))
+                        if str(job.get("conclusion") or "").lower() not in _PASSING_JOB]
+                if not jobs or not all(_job_declares_inconclusive(gh, slug, job)
+                                       for job in jobs):
+                    ok = False
+                    break
+            if ok:
+                declared.append(name)
+    except (plan_github.GithubError, KeyError, TypeError, ValueError) as exc:
+        raise TransientReleaseError("CI of %s unreadable: %s" % (sha[:12], exc)) from exc
+    if not declared:
+        return reading
+    out = dict(reading)
+    out["negative"] = [name for name in reading["negative"] if name not in declared]
+    out["failed"] = [name for name in reading.get("failed", ()) if name not in declared]
+    out["inconclusive"] = sorted(set(reading.get("inconclusive", ())) | set(declared))
+    out["declared_inconclusive"] = sorted(declared)
+    out["acceptable"] = bool(reading.get("runs") and not reading.get("pending")
+                             and not out["negative"] and not reading.get("missing")
+                             and not reading.get("unconcluded"))
+    return out
 
 
 def _run_ref(run: dict) -> dict:

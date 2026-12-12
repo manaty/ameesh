@@ -649,6 +649,33 @@ def _actif_covered(db, sha, target, hosts) -> bool:
         return False
 
 
+def vm_adapter_covered(db, sha, target) -> bool:
+    """#10257 : le courrier « Staging actif » de ce commit a-t-il deja ete
+    remis a ce destinataire avec le report du VM adapter ?
+
+    Ce courrier porte la ligne « VM adapter : REPORTE » et le geste de
+    rattrapage (deploy/mise-a-jour/actif.py) ; l'alerte `vm_adapter_drift` du
+    meme commit en faisait un second courrier a chaque staging (63 messages
+    pour 10 stagings le 10/12). La couverture se lit sur la charge exacte
+    (`vm_adapter`), ou, pour un courrier emis avant elle, sur sa ligne. Une
+    lecture impossible ne prouve rien : l'alerte dediee part."""
+    from . import mail, storage, work
+    if not sha:
+        return False
+    key = "%s:%s" % (str(sha)[:12], target)
+    try:
+        message_id = mail.staging_emission(db, target, work.SYSTEM_SENDER, key)
+        if message_id is None:
+            return False
+        row = storage.of(db).mailbox.get(message_id) or {}
+        charge = (row.get("payload") or {}).get("staging_actif") or {}
+        if "vm_adapter" in charge:
+            return str(charge.get("vm_adapter") or "") == "reporte"
+        return "- VM adapter : REPORTE" in str(row.get("body") or "")
+    except Exception:  # noqa: BLE001 — couverture non prouvee, alerte gardee
+        return False
+
+
 def tick(cfg, db, project, today=None) -> dict:
     """Alert the pilot and the avatar once per release whose staging reported
     a server. Never blocks a release: an unreadable input concludes nothing.

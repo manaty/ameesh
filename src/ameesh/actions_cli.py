@@ -44,6 +44,13 @@
         decision requests from agents (L124, `ameesh decide`), actions to
         approve, unknown outcomes, work items waiting for a human
 
+#10071: when a human receipt is required, `propose` and `show` (still
+`proposed`) print `accord_go: go <action_id>`; `describe` prints the grant
+line (`go <connector> <operation> mandat`); `standing request` writes it on
+stderr. Only references admitted by the closed go grammar of #7631 are
+printed; finding the `seq` of an already typed go is
+`ameesh conversation tail <agent> --kind human_message --go`.
+
 Receipt verification: `--rp-id`, `--origin` (defaults AMEESH_APPROVE_RP_ID,
 AMEESH_APPROVE_ORIGINS), `--allow-facade`, `--level`. Connectors:
 `shell-noop` writes under `--noop-dir` (default AMEESH_NOOP_DIR, otherwise
@@ -184,6 +191,7 @@ def cmd_propose(cfg: Config, args: argparse.Namespace) -> int:
             limits=limits)
     finally:
         db.close()
+    _add_accord_go(action)
     if args.json:
         _dump(action)
         return 0
@@ -192,7 +200,25 @@ def cmd_propose(cfg: Config, args: argparse.Namespace) -> int:
         action.get("target") or "—", action["class"],
         "receipt required" if action["requires_receipt"] else "no receipt"))
     print("digest: %s" % action["digest"])
+    if action.get("accord_go"):
+        print("accord_go: %s" % action["accord_go"])
     return 0
+
+
+def _add_accord_go(action: dict, *, proposed_only: bool = False) -> None:
+    """#10071 : la ligne exacte que l'humain tape pour ce geste.
+
+    Additif : un champ `accord_go` seulement quand un reçu humain est requis
+    (et, pour une action déjà approuvée, seulement tant qu'elle reste
+    `proposed`). La grammaire et les refus ne changent pas.
+    """
+    if not action.get("requires_receipt"):
+        return
+    if proposed_only and action.get("state") != "proposed":
+        return
+    line = receipts.accord_go(receipts.gesture_of_action(action))
+    if line:
+        action["accord_go"] = line
 
 
 def cmd_describe(cfg: Config, args: argparse.Namespace) -> int:
@@ -208,7 +234,17 @@ def cmd_describe(cfg: Config, args: argparse.Namespace) -> int:
                 and args.operation in (None, row["operation"])]
     finally:
         db.close()
-    described = [action_schemas.describe_row(row) for row in rows]
+    described = []
+    for row in rows:
+        value = action_schemas.describe_row(row)
+        if row["class"] in actions.GATED_CLASSES or row["class"] in actions.DEFAULT_RECEIPT_CLASSES:
+            # #10071 : pour un grant permanent qui couvrirait CETTE opération.
+            line = receipts.accord_go({"kind": "standing",
+                                       "connector": row["connector"],
+                                       "operations": [row["operation"]]})
+            if line:
+                value["accord_go"] = line
+        described.append(value)
     if args.json:
         _dump({"project": project, "operations": described})
         return 0 if described or args.connector is None else 1
@@ -221,6 +257,8 @@ def cmd_describe(cfg: Config, args: argparse.Namespace) -> int:
     for row in described:
         print("%s %s  class %s  tool %s" % (row["connector"], row["operation"],
                                            row["class"], row["tool"]))
+        if row.get("accord_go"):
+            print("  accord_go: %s (grant for this operation)" % row["accord_go"])
         if row.get("spend"):
             print("  spend: %s" % row["spend"])
         if not row["typed"]:
@@ -254,6 +292,7 @@ def cmd_show(cfg: Config, args: argparse.Namespace) -> int:
                                   if action.get("spend_provider") else None)
     finally:
         db.close()
+    _add_accord_go(action, proposed_only=True)
     if args.json:
         _dump(action)
         return 0
@@ -273,6 +312,8 @@ def cmd_show(cfg: Config, args: argparse.Namespace) -> int:
             action["recurrence"], action["spend_provider"], action["spend_purpose"],
             ledger["amount"], ledger["currency"], ledger["id"], ledger["state"]))
     print("digest    : %s" % action["digest"])
+    if action.get("accord_go"):
+        print("accord_go : %s" % action["accord_go"])
     if action.get("approvers"):
         print("approvers : %s" % ", ".join(action["approvers"]))
     if action.get("replaces"):
@@ -668,6 +709,8 @@ def cmd_standing_register(cfg: Config, args: argparse.Namespace) -> int:
             print("charter   : %s (%s)" % (grant_row.get("charter_line") or "?",
                                            grant_row.get("charter_version") or "?"))
         print("targets   : %s" % (", ".join(grant_row.get("targets") or []) or "no bound"))
+        print("recipients: %s" % (", ".join(grant_row.get("recipient_domains") or [])
+                                  or "no domain bound"))
     return 0
 
 
@@ -675,7 +718,8 @@ def cmd_standing_request(cfg: Config, args: argparse.Namespace) -> int:
     """#7684 : compose la demande d'un grant, à faire signer par la clé fichier.
 
     Le canon garde le plafond : cette commande ne fait que construire la
-    demande (durée, montant, bénéficiaire, cibles, charte, accord) ; c'est
+    demande (durée, montant, bénéficiaire, cibles, domaines de destinataires,
+    charte, accord) ; c'est
     `ameesh action standing register` qui applique `standing_approvals` du
     canon à l'enregistrement. La sortie est le JSON à signer par
     `ameesh receipt sign <demande> --key <clé 0600> --credential-id <id>`.
@@ -701,6 +745,7 @@ def cmd_standing_request(cfg: Config, args: argparse.Namespace) -> int:
             operations=args.operation, action_class=args.action_class,
             until=until, max_amount=args.max_amount, currency=args.currency,
             beneficiary=args.beneficiary, targets=args.target,
+            recipient_domains=args.recipient_domain,
             charter_line=args.charter_line, charter_version=args.charter_version,
             charter=charter, accord=_accord(args.accord),
             requested_by=args.requested_by, ttl=args.ttl)
@@ -710,15 +755,22 @@ def cmd_standing_request(cfg: Config, args: argparse.Namespace) -> int:
               file=sys.stderr)
         return 1
     text = json.dumps(request, ensure_ascii=False, indent=2) + "\n"
+    # #10071 : la ligne exacte du go, hors du JSON signé (il reste la demande
+    # à signer, sans champ supplémentaire).
+    go = receipts.accord_go(receipts.gesture_of_standing(request["standing"]))
     if args.out:
         _write_private(args.out, text.encode("utf-8"))
         print("standing request saved (0600): %s" % args.out)
         print("next: ameesh receipt sign %s --key <owner key> --credential-id <id>"
               % args.out)
+        if go:
+            print("accord_go: %s" % go)
     else:
         print(text, end="")
         print("next: ameesh receipt sign <file> --key <owner key> --credential-id <id>",
               file=sys.stderr)
+        if go:
+            print("accord_go: %s" % go, file=sys.stderr)
     return 0
 
 
@@ -1283,6 +1335,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="agent:<id> or avatar (the canon policy may require it)")
     p.add_argument("--target", action="append", default=[], dest="target",
                    help="target pattern (repeatable; * and ? only)")
+    p.add_argument("--recipient-domain", action="append", default=[],
+                   dest="recipient_domain", metavar="DOMAIN",
+                   help="exact e-mail recipient domain (repeatable; every to/cc "
+                        "address of an email: target must match one)")
     p.add_argument("--charter-line", default=None,
                    help="canon charter line (#7629 policy)")
     p.add_argument("--charter-version", default=None,
