@@ -18,6 +18,11 @@ fichiers ou dossiers dont un changement le rend dû. Un chemin finissant par
 `/` couvre le dossier et ses descendants ; tout autre chemin est un fichier
 exact. Les noms de modules sont ceux de `tests/` sans préfixe.
 
+Une donnée de déploiement lue par un chemin de projet, jamais par le
+répertoire courant des tests, échappe à la mesure de la carte (#10329) : la
+déclarer ici la sort du doute « read by no measured test » et fait sélectionner
+ses lecteurs avec le lot.
+
 `hits` rend les contrats dus par un change set (`git diff --name-status`) ;
 `problem` dit ce qui empêche de s'y fier (module déclaré disparu), pour que
 l'appelant déclare la sélection incertaine au lieu de sauter le contrat.
@@ -27,6 +32,18 @@ from __future__ import annotations
 #: contrat → fichiers ou dossiers dont un changement le rend dû. Trier par
 #: module et, dans chaque module, garder les chemins triés (témoin #3954).
 CONTRACTS = {
+    # #10329 : `.ameesh/staging-migrations.json` est une donnée de déploiement
+    # lue par un chemin de projet, jamais par le répertoire courant des tests ;
+    # la carte ne peut donc pas la relier à ses lecteurs et un lot qui la
+    # touche retombait en « read by no measured test ». Le report de
+    # renumérotation (#10235) en lit les déclarations.
+    "test_10235_carry_renumber_declaration": (
+        ".ameesh/staging-migrations.json",
+    ),
+    # #10329 : la préflight de staging (#7368) lit la même déclaration gelée.
+    "test_7368_staging_migrations_preflight": (
+        ".ameesh/staging-migrations.json",
+    ),
     "test_cluster": (
         ".dockerignore",
         "Dockerfile",

@@ -371,6 +371,9 @@ class ContractFallbackTest(unittest.TestCase):
         self.repo.write("tests/test_l161f_plan.py", "x = 1\n")
         # #5518 : contrat transverse déclaré, donc présent dans tout arbre.
         self.repo.write("tests/test_migrations_additives.py", "x = 1\n")
+        # #10329 : les deux lecteurs déclarés de la donnée de staging.
+        self.repo.write("tests/test_7368_staging_migrations_preflight.py", "x = 1\n")
+        self.repo.write("tests/test_10235_carry_renumber_declaration.py", "x = 1\n")
         self.head = self.repo.commit("contracts")
 
     def block(self):

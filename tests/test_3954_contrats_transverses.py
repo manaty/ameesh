@@ -75,6 +75,19 @@ class DeclarationTest(unittest.TestCase):
             transverse_contracts.CONTRACTS["test_migrations_additives"],
             ("src/ameesh/migrations/",))
 
+    def test_la_declaration_de_staging_est_lue_par_contrat(self):
+        # #10329 : la carte ne mesure pas `.ameesh/staging-migrations.json`
+        # (les tests le lisent dans un dépôt temporaire), d'où le doute « read
+        # by no measured test » et la prévalidation du gel non concluante. Le
+        # contrat déclare ses deux lecteurs directs : la préflight de staging
+        # et le report de renumérotation.
+        self.assertEqual(
+            transverse_contracts.CONTRACTS["test_7368_staging_migrations_preflight"],
+            (".ameesh/staging-migrations.json",))
+        self.assertEqual(
+            transverse_contracts.CONTRACTS["test_10235_carry_renumber_declaration"],
+            (".ameesh/staging-migrations.json",))
+
 
 class HitsTest(unittest.TestCase):
     def hits(self, *paths):

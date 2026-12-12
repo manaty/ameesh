@@ -1307,6 +1307,13 @@ def _data(card: dict, impact: Impact, status: str, path: str, repo: pathlib.Path
           *, own: bool = True) -> None:
     readers = set(card.get("donnees", {}).get(path, ()))
     impact.hit(readers, path)
+    #: #10329 : une donnée de déploiement que la carte ne mesure pas (lue par
+    #: un chemin de projet, jamais par le répertoire courant d'un test) mais
+    #: qu'un contrat transverse déclare lue n'est pas un doute : ses lecteurs
+    #: déclarés sont sélectionnés, et la prévalidation du gel reste concluante.
+    declared = transverse_contracts.hits([(status, path)])
+    for module in sorted(declared):
+        impact.p1.setdefault(module, "contrat transverse: %s" % path)
     listers: set[str] = set()
     if status in ("A", "D"):
         listers, where = _dir_listers(card, path, card["commit"], repo)
@@ -1321,7 +1328,8 @@ def _data(card: dict, impact: Impact, status: str, path: str, repo: pathlib.Path
     # carte ne connaît pas encore) changé sur main entre la carte et la tête
     # testée : le 15/10, deux lots sans rapport ont ainsi basculé en suite
     # complète. Une donnée que la branche change elle-même reste un doute.
-    if not readers and not listers and not is_doc(path) and status != "D" and own:
+    if not readers and not declared and not listers and not is_doc(path) \
+            and status != "D" and own:
         impact.doubt(f"{path}: read by no measured test", path)
 
 

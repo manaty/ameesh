@@ -2067,6 +2067,46 @@ class InheritedDataTest(unittest.TestCase):
         self.assertIn("read by no measured test", p["selection"]["why"])
 
 
+class DeclaredContractDataTest(unittest.TestCase):
+    """#10329 : une donnée de déploiement que la carte ne mesure pas (lue par un
+    chemin de projet, jamais par le répertoire courant des tests) mais qu'un
+    contrat transverse déclare lue n'est plus un doute : ses lecteurs déclarés
+    sont sélectionnés et la prévalidation du gel reste concluante."""
+
+    def setUp(self):
+        self.repo = _Repo()
+        self.addCleanup(self.repo.close)
+
+    def _plan(self) -> dict:
+        mods = parts.modules()
+        card = self.repo.card()
+        card["modules"] = {m: {"durees": {"psycopg": 1.0}, "echecs": []} for m in mods}
+        nature = {"version_only": False, "docs_only": False, "why": "", "files": []}
+        with mock.patch.object(plan, "nature", lambda *a, **k: dict(nature)):
+            return plan.make_plan("pull_request", card, NOW, base="HEAD^1", head="HEAD",
+                                  repo=self.repo.path, base_ref="main", head_ref="lot/x")
+
+    def test_plan_d_un_diff_limite_a_la_declaration_de_staging_est_sur(self):
+        self.repo.write(".ameesh/staging-migrations.json",
+                        '{"schema": "ameesh-staging-migrations/1", "declarations": {}}\n')
+        self.repo.commit()
+        p = self._plan()
+        self.assertTrue(p["sure"], p["unsure"])
+        self.assertTrue(p["lot_safe"], p["phase2_why"])
+        self.assertEqual(p["selection"]["mode"], "impacted")
+        selected = {m for ps in p["parts"]["psycopg"] for m in ps["modules"]}
+        self.assertIn("test_7368_staging_migrations_preflight", selected)
+        self.assertIn("test_10235_carry_renumber_declaration", selected)
+        self.assertEqual(p["unsure"], [])
+        # une donnée sans lecteur mesuré ni contrat garde le repli sûr
+        self.repo.write("deploy/sans-lecteur.json", "{}\n")
+        self.repo.commit()
+        p = self._plan()
+        self.assertFalse(p["sure"])
+        self.assertEqual(p["selection"]["mode"], "full")
+        self.assertIn("read by no measured test", p["selection"]["why"])
+
+
 class PushLaneTest(unittest.TestCase):
     """nature() on a push: the whole pushed range decides (#833)."""
 
