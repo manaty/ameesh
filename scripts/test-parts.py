@@ -754,13 +754,20 @@ def nombre_de_parts(poids: dict[str, float], plancher: int, plafond_min: int | N
     dépasse `MARGE_PLAFOND` du plafond. Sans `plafond_min` ni `parts_max`,
     le plancher est rendu tel quel (découpage figé d'avant #8261).
 
-    S'arrête à `parts_max`, ou quand la plus lourde n'est plus que le plus
-    gros module (insécable : aucune part de plus ne l'allège). L'appelant
-    décide alors : le nocturne le signale, le plan d'un lot refuse la matrice
-    (#10243), au lieu de multiplier des parts inutiles. Un
+    S'arrête à `parts_max`, ou quand plus aucune part de plusieurs modules ne
+    dépasse la cible : une part d'un seul module au-delà est insécable (aucune
+    part de plus ne l'allège). L'appelant décide alors : le nocturne le
+    signale, le plan d'un lot refuse la matrice (#10243), au lieu de
+    multiplier des parts inutiles. Un
     palier du découpage entre n et n + 1 parts ne prouve rien (relecture
     ameesh-cx2 : 25 modules de 1 300 s donnent 2 600 s à 13 et 14 parts,
     1 300 s à 25).
+
+    #10332 — seules les parts sécables comptent. Le module insécable arrêtait
+    le relèvement dès qu'il était la plus lourde : du 08 au 12/12,
+    test_1155_staging (3 057 s) seul en psycopg 1/13 figeait 13 parts, les
+    douze autres à 2 907 s (× 1,5 : 73 min) étaient coupées à 60 min, et
+    aucune carte n'était publiée.
 
     #8291 — `debit` : secondes d'estimation tenues par seconde de mur. Une
     part de mesure en compte 1 / `SURCOUT_CHARGE` (défaut) ; le nocturne psql
@@ -770,14 +777,13 @@ def nombre_de_parts(poids: dict[str, float], plancher: int, plafond_min: int | N
         return plancher
     cible = plafond_min * 60 * MARGE_PLAFOND * (debit or 1 / SURCOUT_CHARGE)
 
-    def plus_lourde(n: int) -> float:
-        return max((sum(poids[m] for m in part) for part in split(poids, n)), default=0.0)
+    def plus_lourde_secable(n: int) -> float:
+        return max((sum(poids[m] for m in part) for part in split(poids, n)
+                    if len(part) > 1), default=0.0)
 
-    insecable = max(poids.values(), default=0.0)
-    n, charge = plancher, plus_lourde(plancher)
-    while charge > cible and charge > insecable and n < parts_max:
+    n = plancher
+    while plus_lourde_secable(n) > cible and n < parts_max:
         n += 1
-        charge = plus_lourde(n)
     return n
 
 
