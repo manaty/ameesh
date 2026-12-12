@@ -791,27 +791,55 @@ def settled_for_lot(cfg, db, lot, repo: str, base, head, paths: Iterable, *,
 
 
 def designated_floor(db, lot: int, head: str) -> int:
-    """#10343 : le plancher de baisse du canon (`required_from.canon_lowering`)
-    de la dernière marque de désignation de la tête `head`, celle dont les
-    relecteurs sont désignés. Une désignation plus récente qui mesure sans
-    baisse le ramène à 0 ; un doute ou une baisse journalisés plus tôt ne
-    comptent pas à sa place.
+    """#10343 : le plancher de baisse du canon de la dernière marque de
+    désignation de la tête `head`, celle dont les relecteurs sont désignés.
+    Une désignation plus récente qui mesure sans baisse le ramène à 0 ; un
+    doute ou une baisse journalisés plus tôt ne comptent pas à sa place.
 
-    0 sans marque de cette tête. Lève si le journal est illisible."""
-    from . import plan_git, storage
+    Les marques fraîches (`review-designation`) portent le plancher dans
+    leur trace (`required_from.canon_lowering`) ; les continuations (#8118)
+    dans `canon_lowering`. Une marque sans ce plancher (écrivain N-1,
+    continuation antérieure) compte son compte requis : deux avis ou plus
+    valent une baisse possible ; un report de verdicts (#2487), qui ne relit
+    aucune politique, vaut un doute (B dev3 #53876).
+
+    0 sans marque de cette tête. Lève si le journal ou une marque est
+    illisible."""
+    from . import plan_git, storage, verdict_carry
     from . import review_designation_pg as pg
     head = plan_git.full_commit_id(head)
-    rows = storage.of(db).work.events_noted(
-        "%s%d:" % (pg.MARK_PREFIX, int(lot)), 0.0, ids=[int(lot)]) or []
+    rows = []
+    for prefix in (pg.MARK_PREFIX, pg.CONTINUED_PREFIX,
+                   verdict_carry.CARRIED_MARK_PREFIX):
+        rows.extend(storage.of(db).work.events_noted(
+            "%s%d:" % (prefix, int(lot)), 0.0, ids=[int(lot)]) or [])
     floor = 0
     for row in sorted(rows, key=lambda r: int((r or {}).get("id") or 0)):
-        mark = pg.designation_of((row or {}).get("note"))
-        trace = pg.risk_trace_of(mark) if mark else None
-        if not trace or trace.get("quality") != "recorded":
+        note = str((row or {}).get("note") or "")
+        if note.startswith(verdict_carry.CARRIED_MARK_PREFIX):
+            mark = verdict_carry.carried_mark_of(note)
+            if mark is None:
+                raise ValueError("unreadable carried mark: %r" % note[:120])
+            sha = (mark.get("freeze") or {}).get("sha")
+            counted = 2
+        elif note.startswith(pg.CONTINUED_PREFIX):
+            mark = pg.continued_mark_of(note)
+            sha = (mark.get("freeze") or {}).get("sha")
+            counted = mark.get("canon_lowering")
+        else:
+            mark = pg.designation_of(note)
+            trace = pg.risk_trace_of(mark) if mark else None
+            if not trace:
+                continue
+            sha = (trace.get("freeze") or {}).get("sha")
+            counted = (trace.get("required_from") or {}).get("canon_lowering")
+        if plan_git.full_commit_id(sha) != head:
             continue
-        if plan_git.full_commit_id((trace.get("freeze") or {}).get("sha")) != head:
-            continue
-        floor = int((trace.get("required_from") or {}).get("canon_lowering") or 0)
+        if isinstance(counted, int) and not isinstance(counted, bool):
+            floor = int(counted)
+        else:
+            required = mark.get("required")
+            floor = 2 if not isinstance(required, int) or required >= 2 else 0
     return floor
 
 

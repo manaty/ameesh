@@ -17,7 +17,7 @@ from contextlib import redirect_stderr
 from unittest import mock
 
 from ameesh import (canon_lowering, lot_class, merge_queue, storage, work)
-from ameesh import review_designation_pg as pg
+from ameesh import review_designation_pg as pg, verdict_carry
 
 from . import test_10318_canon_lowering_host as host_tests
 
@@ -132,6 +132,58 @@ class FailClosedTest(host_tests.SameConclusionAcrossHostsTest):
         self.assertEqual(klass["canon_lowering"]["floor"], 2)
         self.assertIn("désignation de", klass["canon_lowering"]["settled_by"])
         self.assertGreaterEqual(merge_queue.required_verdicts(klass), 2)
+
+    def _continued(self, required, floor=None):
+        """La marque d'un regel continué (#8118), avec ou sans plancher."""
+        note = pg.continued_mark_note(
+            self.lot, self.freeze, reviewers=(), required=required,
+            previous={"id": 0, "sha": self.base}, canon_lowering=floor)
+        work.note(self.db, self.lot, note, actor="ameesh")
+
+    def _after_a_stale_measure(self):
+        """Journal [mesure 0], marque 0 : la porte rend 0 (#10318)."""
+        self.assertEqual(self._designate(self.host_b), 1)
+        self._mark(0)
+        self.assertEqual(self._gate(self.host_b), 0)
+
+    def test_a_continued_designation_carries_its_floor(self):
+        # B dev3 #53876 (2) : le regel continué compte la baisse, sa
+        # conclusion est perdue ; la marque continuée la porte à la porte
+        self._after_a_stale_measure()
+        self._continued(2, floor=2)
+        self.assertEqual(self._gate(self.host_b), 2)
+        # un regel continué suivant qui mesure sans baisse ramène à 0
+        self._continued(1, floor=0)
+        self.assertEqual(self._gate(self.host_b), 0)
+
+    def test_a_mark_without_its_floor_counts_its_required_reviews(self):
+        # B dev3 #53876 (3) : marque d'un écrivain N-1 (sans trace) ou
+        # continuation antérieure (sans plancher) : deux avis requis = doute
+        for write in (lambda required: self._continued(required),
+                      self._legacy_mark):
+            with self.subTest(write=write):
+                self._after_a_stale_measure()
+                write(2)
+                self.assertEqual(self._gate(self.host_b), 2)
+                write(1)
+                self.assertEqual(self._gate(self.host_b), 0)
+                self.db.execute("DELETE FROM work_item_events"
+                                " WHERE work_item_id = %s", (self.lot,))
+
+    def _legacy_mark(self, required):
+        note = pg._mark_note(
+            self.lot, self.freeze["id"], state="designated", required=required,
+            reviewers=(), missing=0, why="", authors=(), policy_ref="canon@base",
+            sha=self.head, base=self.base, risk_trace=None)
+        work.note(self.db, self.lot, note, actor="ameesh")
+
+    def test_a_carried_designation_is_a_doubt(self):
+        # un report de verdicts ne relit aucune politique : deux avis
+        self._after_a_stale_measure()
+        work.note(self.db, self.lot, verdict_carry.carried_mark_note(
+            self.lot, self.freeze, {"carried": [], "detail": "same tree"}),
+            actor="ameesh")
+        self.assertEqual(self._gate(self.host_b), 2)
 
     def test_an_unreadable_designation_mark_is_a_doubt(self):
         self.assertEqual(self._designate(self.host_b), 1)

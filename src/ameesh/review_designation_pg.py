@@ -99,11 +99,14 @@ def continued_mark_prefix(lot: int, freeze_id: Optional[int] = None) -> str:
 def continued_mark_note(lot: int, freeze: Mapping, *, reviewers,
                         required: int, sent=(), previous: Optional[Mapping] = None,
                         why: str = "", authors=(), policy_ref: str = "",
-                        base: str = "", unknown_authors=()) -> str:
+                        base: str = "", unknown_authors=(),
+                        canon_lowering: Optional[int] = None) -> str:
     """La ligne de journal d'un regel sans nouvelle désignation (#8118).
 
     Elle nomme le gel, les sièges gardés, la tête précédente et les demandes
-    réellement déposées : un rejeu la relit au lieu de remailler."""
+    réellement déposées : un rejeu la relit au lieu de remailler.
+    `canon_lowering` (#10343) : le plancher de baisse du canon compté à ce
+    regel, relu par la porte (`canon_lowering.designated_floor`)."""
     freeze = dict(freeze or {})
     payload = {
         "schema": CONTINUED_SCHEMA,
@@ -126,6 +129,8 @@ def continued_mark_note(lot: int, freeze: Mapping, *, reviewers,
         "base": str(base or ""),
         "unknown_authors": [str(name) for name in unknown_authors or ()],
     }
+    if canon_lowering is not None:
+        payload["canon_lowering"] = int(canon_lowering)
     return "%s%d:%d: %s" % (CONTINUED_PREFIX, int(lot),
                             int(freeze.get("id") or 0),
                             json.dumps(payload, ensure_ascii=False, sort_keys=True))

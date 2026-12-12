@@ -4202,7 +4202,9 @@ def _continued_in_transaction(tx, item: Mapping, inputs: "Inputs",
         why="reviewers unchanged at re-freeze: seats continued, one delta"
             " request each (#8118)",
         authors=inputs.authors, policy_ref=inputs.policy.ref,
-        base=base, unknown_authors=inputs.unknown_authors)
+        base=base, unknown_authors=inputs.unknown_authors,
+        canon_lowering=int((getattr(inputs.policy, "canon_lowering", None)
+                            or {}).get("floor") or 0))
     state = str((item or {}).get("state") or "")
     if base:
         storage.of(tx).work.record_designation_mark(
