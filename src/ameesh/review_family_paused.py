@@ -30,12 +30,6 @@ HELD_HOURS = 2
 EXTENSION_UNTIL = datetime.datetime(
     2026, 12, 12, 23, 59, 59, tzinfo=datetime.timezone.utc).timestamp()
 
-#: #10304 : le motif porté par une retenue prouvée par des tours mesurés à
-#: zéro jeton (#10283). Ce n'est pas un texte du registre : `blocked` ne le
-#: fabrique que pour le repli (`credits=True`), et la preuve écrite du repli
-#: ne garde que la famille, l'échéance et les comptes.
-UNPRODUCTIVE_REASON = "turns measured at zero tokens with a failed end (#10283)"
-
 #: #8264 : les décisions closes relues pour trouver une couverture de pause.
 #: La table ne porte que quelques centaines de décisions ; la borne évite une
 #: lecture sans fin sur une base ancienne. Une décision hors de cette fenêtre
@@ -260,11 +254,13 @@ def blocked(designation, listing, *, project, families, now, pilot="", closed_ho
 
     `unproductive` (#10304) : les agents dont les derniers tours mesurés n'ont
     rien produit (#10283, `review_designation_activation.
-    _zero_token_reviewers`) sont, pour le repli seul, une preuve d'épuisement
-    du compte fournisseur : leur siège manuel ne couvre plus le gel, et leur
-    famille ne doit pas paraître joignable. Le doute n'exclut personne : la
-    liste vient d'une mesure bornée, et un relecteur productif de la même
-    famille garde la famille active.
+    _zero_token_reviewers`) ne rendent pas, pour le repli seul, leur famille
+    joignable : le pool suit le calcul du manque de la désignation. Ce n'est
+    pas une preuve de quota (#10340) : un tour 0/0 `failed`/`interrupted` peut
+    venir d'une panne de harnais ou de réseau. Chaque siège de la famille doit
+    encore porter sa retenue au registre (pause budget ou
+    `provider_credits_exhausted`, avec son début), sinon aucune pause n'est
+    rendue (décisions owner #213032 a et #250952 a).
     """
     required = designation.get("required")
     authors = set(designation.get("author_families") or ())
@@ -302,14 +298,10 @@ def blocked(designation, listing, *, project, families, now, pilot="", closed_ho
         for candidate in candidates:
             row = by_name[candidate.name]
             text = str(row.get("status_text") or "")
-            # #10304 : un tour mesuré à zéro jeton ne prouve pas un crédit
-            # épuisé, mais il est la mesure bornée du siège qui ne répond plus
-            # (#10283) ; pour le repli seul, il compte comme une retenue sans
-            # échéance, comme `provider_credits_exhausted`. Le compte se lit
-            # alors sur le registre, pas dans un texte qui n'est pas un statut.
+            # #10340 : seule la retenue écrite au registre prouve le quota ;
+            # un tour mesuré à zéro jeton (#10283) n'en est pas une.
             credits_hold = provider_credits.is_held(text)
-            held = bool(credits) and (credits_hold
-                                      or candidate.name in unproductive)
+            held = bool(credits) and credits_hold
             # A dead/retired/operator-held reviewer is not evidence of a
             # budget pause. Short account windows remain eligible (#3876).
             resumed = dict(row, status="idle", status_text="")
@@ -326,7 +318,7 @@ def blocked(designation, listing, *, project, families, now, pilot="", closed_ho
             pauses.append({"name": candidate.name,
                            "account": account,
                            "resume_ts": deadline,
-                           "reason": text or UNPRODUCTIVE_REASON,
+                           "reason": text,
                            "since_ts": _held_since(row)})
         else:
             if pauses:
@@ -363,9 +355,9 @@ def fallback(designation, listing, *, project, families, now, min_hours,
     lisible, ou quand elle est entièrement retenue depuis plus de
     `HELD_HOURS` heures (début du motif, `status_reason_since_ts` du
     registre). `basis` dit lequel.
-    #10304 : `unproductive` (les tours 0/0 à fin `failed` de #10283) prouve la
-    même retenue quand le registre paraît encore disponible ; la famille n'est
-    alors pas joignable, et c'est cette preuve bornée qui ouvre le repli.
+    #10304 : `unproductive` (les tours 0/0 de #10283) retire un siège muet du
+    pool, comme la désignation ; #10340 : il n'ouvre jamais le repli seul, la
+    retenue pour quota du registre reste exigée pour chaque siège.
     Les classes à deux familles du §2 restent fermées par le canon
     (`paused_family_reviews`), comme avant.
     """

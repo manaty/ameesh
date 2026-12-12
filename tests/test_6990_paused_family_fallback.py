@@ -365,37 +365,50 @@ class PausedFamilyFallbackTest(unittest.TestCase):
         rows[3].update(status="idle", status_text="")
         self.assertIsNone(self.fallback(rows=rows))
 
-    def test_unproductive_turns_are_a_credit_pause_for_the_fallback(self):
-        # #10304 : le registre paraît disponible (les deux codex sont idle),
-        # mais leurs derniers tours mesurés n'ont rien produit (#10283). Sans
-        # cette preuve la famille paraît joignable et le repli ne s'ouvre pas.
+    def test_unproductive_turns_without_quota_proof_keep_it_closed(self):
+        # #10340 : le registre paraît disponible (les deux codex sont idle) et
+        # leurs derniers tours mesurés n'ont rien produit (#10283). Un tour
+        # 0/0 failed/interrupted peut venir d'une panne de harnais ou de
+        # réseau : sans retenue pour quota au registre, le repli reste fermé
+        # (décisions owner #213032 a et #250952 a).
         rows = self.registry()
         for row in rows:
             if row["harness"] == "codex":
                 row.update(status="idle", status_text="",
                            session_account="secondaire")
         self.assertIsNone(self.fallback(rows=rows))
+        self.assertIsNone(self.fallback(rows=rows, unproductive=("cx1", "cx2")))
+        self.assertEqual(review_family_paused.blocked(
+            self.designation(), rows, project="ameesh", families=FAMILIES,
+            now=T, credits=True, unproductive=("cx1", "cx2")), [])
+
+    def test_unproductive_turns_with_quota_proof_open_it(self):
+        # #10340 : la même famille muette, dont chaque siège porte la retenue
+        # pour quota du registre, ouvre le repli ; la preuve est le registre.
+        rows = self.registry()
+        for row in rows:
+            if row["harness"] == "codex":
+                row.update(status="blocked", status_since_ts=T - 600,
+                           session_account="secondaire",
+                           status_text="provider_credits_exhausted: codex/secondaire")
         evidence = self.fallback(rows=rows, unproductive=("cx1", "cx2"))
         self.assertEqual((evidence["family"], evidence["basis"]),
                          ("codex", "no-resume"))
         self.assertEqual(evidence["accounts"], ["secondaire"])
-        self.assertIsNone(evidence["resume_ts"])
-        # la preuve est bornée et ne vaut que pour le repli : les alertes, qui
-        # ne lisent pas les crédits, ne voient aucune pause budget.
-        self.assertEqual(review_family_paused.blocked(
-            self.designation(), rows, project="ameesh", families=FAMILIES,
-            now=T, unproductive=("cx1", "cx2")), [])
+        self.assertEqual({p["reason"] for p in evidence["pauses"]},
+                         {"provider_credits_exhausted: codex/secondaire"})
 
-    def test_one_productive_reviewer_keeps_the_family_active(self):
-        # #10304 : un seul relecteur productif de la famille suffit : ce n'est
-        # pas une famille en pause, et le repli ne s'ouvre pas.
+    def test_one_unproven_silent_seat_keeps_it_closed(self):
+        # #10340 : cx2 retenu pour quota, cx1 seulement muet (0/0, registre
+        # idle) : la famille n'est pas prouvée retenue en entier.
         rows = self.registry()
         for row in rows:
             if row["harness"] == "codex":
-                row.update(status="idle", status_text="",
-                           session_account="secondaire")
+                row.update(session_account="secondaire")
+        rows[2].update(status="idle", status_text="")
+        rows[3].update(status="blocked", status_since_ts=T - 600,
+                       status_text="provider_credits_exhausted: codex/secondaire")
         self.assertIsNone(self.fallback(rows=rows, unproductive=("cx1",)))
-        self.assertIsNotNone(self.fallback(rows=rows, unproductive=("cx1", "cx2")))
 
     def test_every_missing_seat_must_be_paused(self):
         self.assertIsNone(self.fallback(designation=self.designation(shortfall=2)))

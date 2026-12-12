@@ -809,10 +809,9 @@ def _paused_family_fallback(db, item, marks, klass, families, cfg, frozen, now):
     est celle de la désignation au gel (`debit.designations`) et des pauses
     budget (`review_family_paused.blocked`, #5424) : le pilote et les hôtes
     fermés sortent du pool, comme pour les alertes. Une preuve illisible ne
-    l'ouvre jamais. #10304 : les tours mesurés à zéro jeton (#10283) sont la
-    preuve bornée qu'un siège ne répond plus ; ils comptent comme une retenue
-    du compte fournisseur, sans quoi un siège désigné à la main dans une
-    famille épuisée empêcherait le repli de s'ouvrir.
+    l'ouvre jamais. #10304 : les tours mesurés à zéro jeton (#10283) retirent
+    un siège muet du pool, comme au calcul du manque ; #10340 : ils ne sont
+    pas une preuve de quota, la retenue du registre reste exigée.
     """
     from . import debit, review_designation as rd, review_family_paused, storage
     from . import review_designation_activation as act

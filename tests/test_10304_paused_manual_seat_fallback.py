@@ -10,7 +10,9 @@ repli #250952 a.
 
 Le témoin ci-dessous couvre le gel avec un siège manuel d'une famille dont les
 derniers tours mesurés n'ont rien produit : la désignation attend (manque 1),
-puis la porte ouvre le repli sur la famille codex. Le témoin négatif vérifie
+puis la porte n'ouvre le repli sur la famille codex qu'avec la retenue pour
+quota écrite au registre (#10340 : un tour 0/0 seul n'en est pas la preuve).
+Le témoin négatif vérifie
 qu'une classe à deux familles du §2 garde le repli fermé (#10304, correction
 de l'auditeur du 11/12 14:30Z).
 """
@@ -118,7 +120,7 @@ class PausedManualSeatFallbackTest(t2447._ActivationFixture, PgTestCase):
     def listing(self):
         return self.db.query("SELECT * FROM agent_registry")
 
-    def test_a_manual_seat_of_an_exhausted_family_opens_the_fallback(self):
+    def _second_opinion_missing(self):
         out = self._unproductive_manual_seat()
         # Le siège manuel ne masque plus le manque : la famille codex reste
         # sans relecteur disponible, et le gel attend.
@@ -131,6 +133,23 @@ class PausedManualSeatFallbackTest(t2447._ActivationFixture, PgTestCase):
             "INSERT INTO work_item_milestones (work_item_id, kind, actor, sha,"
             " verdict, at) VALUES (%s, 'verdict', 'r1', %s, 'ok', now())",
             (self.lot, self.frozen))
+
+    def test_zero_token_turns_without_quota_proof_keep_it_closed(self):
+        # #10340 : les tours 0/0 failed seuls (registre idle) peuvent venir
+        # d'une panne de harnais ou de réseau ; le repli reste fermé.
+        self._second_opinion_missing()
+        self.assertIsNone(self._fallback(
+            {"class": "sensitive", "paused_family_min_hours": 12,
+             "paused_family_reviews": 1}))
+
+    def test_a_manual_seat_of_a_quota_held_family_opens_the_fallback(self):
+        # #10304 avec preuve (#10340) : le siège manuel muet porte au
+        # registre la retenue pour quota de son compte, le repli s'ouvre.
+        self._second_opinion_missing()
+        self.db.execute(
+            "UPDATE agent_registry SET status = 'blocked',"
+            " status_text = 'provider_credits_exhausted: codex/secondaire'"
+            " WHERE name = 'r2'")
         evidence = self._fallback(
             {"class": "sensitive", "paused_family_min_hours": 12,
              "paused_family_reviews": 1})
