@@ -164,3 +164,5 @@ name (never written) and of an invalid request before a write,
 the reserve → settle and reserve → release round trips, the envelope, replay,
 foreign-owner, unknown-agent, unknown-account and busy-agent refusals, two
 concurrent reservations, and the runner's admission left unchanged.
+
+| `python:people` | `tests.test_10246_public_people.AvatarContractTest` — admission, absent and retired registry entries, absent and duplicate avatars, unreadable canon and registry, invalid humans and redaction. |
