@@ -1,6 +1,6 @@
 # External module public contract, version 1
 
-Contract revision: **1.29, 12 December 2026**. Scope: an
+Contract revision: **1.30, 12 December 2026**. Scope: an
 installed external module and its client processes. Reference:
 [#5827](https://github.com/manaty/ameesh/issues/5827),
 first document tranche [#5856](https://github.com/manaty/ameesh/issues/5856).
@@ -149,6 +149,12 @@ with `GET /api/v1/agent-observations?agents=A,B` (schema
 read-only snapshot with one `observed_ts`, one document per known agent and
 one `unknown_agent` error per unknown name, at most 50 names; the
 single-agent document is unchanged otherwise; it is additive to 1.28.
+Revision 1.30 adds `Fixture.attach` on the public fixture (#10234, manaty/ameesh#7334): a
+consumer attaches a database it already restored and owns, in a chosen plain
+schema, and gets the fixture's isolated process state on it without `CREATE
+DATABASE`, `ameesh migrate` or `DROP DATABASE`; `close()` removes only the
+private root, compatibility stays the installed writer admission's decision,
+and `ATTACH_SCHEMA` is the feature probe; it is additive to 1.29.
 
 The [Contoso mapping](../design/contoso-public-contract-mapping.md) records the concrete
 consumer and the missing surfaces. This document defines the supported boundary;
