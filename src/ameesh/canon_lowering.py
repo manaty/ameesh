@@ -752,20 +752,35 @@ def settled_for_lot(cfg, db, lot, repo: str, base, head, paths: Iterable, *,
                     lifts: bool = False) -> Optional[Detection]:
     """#10318 : `for_lot` réglé par le journal du lot (`settle`).
 
-    Ne lève jamais, comme `for_lot`. Un journal illisible (base absente,
-    connexion médiée sans lecture du journal) laisse ce calcul seul, nommé
-    dans `settled_by` : la porte garde alors sa conclusion propre."""
+    Ne lève jamais, comme `for_lot`. #10343 : sûr par défaut. Un journal
+    illisible (base absente, connexion médiée sans lecture du journal) est un
+    doute (deux avis), jamais ce calcul seul : sa mesure à 0 n'écarte ni un
+    doute ni une baisse journalisés ailleurs. Pour la porte (`lifts` faux),
+    une mesure à 0 sans conclusion journalisée de la tête l'est aussi : la
+    conclusion de la désignation a pu être perdue à l'écriture."""
     own = for_lot(cfg, repo, base, head, paths)
     if own is None or db is None or lot is None:
         return own
     try:
         entries = journaled(db, int(lot), own.head)
-    except Exception as exc:  # noqa: BLE001 - journal illisible : ce calcul seul
-        found = settle(own, (), lifts=lifts)
-        return dataclasses.replace(found, note=(
-            (found.note + " — " if found.note else "")
-            + "journal illisible: %s" % type(exc).__name__))
-    return settle(own, entries, lifts=lifts)
+    except Exception as exc:  # noqa: BLE001 - journal illisible : un doute
+        return _doubt(settle(own, (), lifts=lifts),
+                      "journal illisible: %s" % type(exc).__name__)
+    found = settle(own, entries, lifts=lifts)
+    if not lifts and not entries and found.floor < 2:
+        return _doubt(found, "aucune conclusion journalisée pour %s"
+                      % own.head[:12])
+    return found
+
+
+def _doubt(found: Detection, why: str) -> Detection:
+    """#10343 : la conclusion `found` tenue à deux avis, la raison nommée.
+
+    La preuve à journaliser (`journal`) reste celle du calcul : la mesure
+    d'une désignation lève toujours un doute, une fois écrite."""
+    return dataclasses.replace(
+        found, settled_by=why, settled_floor=2,
+        note=(found.note + " — " if found.note else "") + why)
 
 
 def _settled(own: Detection, measures: list) -> Detection:

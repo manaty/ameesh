@@ -2572,7 +2572,10 @@ _LOWERING_EVIDENCE = "ameesh.canon_lowering_evidence"
 def _note_canon_lowering(db, item: Mapping, freeze: Mapping, inputs: Inputs) -> None:
     """#3554 : la liste des fichiers abaissés au journal, une fois par tête.
 
-    Best-effort : un journal qui refuse ne perd ni le gel ni sa désignation.
+    Un journal qui refuse ne perd ni le gel ni sa désignation ; l'échec est
+    consigné sur stderr, jamais tu (#10343). Sans la conclusion écrite, la
+    porte tient la tête à deux avis (`canon_lowering.settled_for_lot`) : une
+    écriture perdue ne lève donc aucun plancher.
     La ligne porte le préfixe `canon-review-lowering:` et les commits exacts ;
     un rejeu de la même tête ne la double pas.
 
@@ -2597,13 +2600,15 @@ def _note_canon_lowering(db, item: Mapping, freeze: Mapping, inputs: Inputs) -> 
     try:
         if db_mod.in_transaction(db):
             _note_in_transaction(db, int(item["id"]), text, proof)
-        elif proof is not None and not storage.is_remote(db):
-            with db.transaction() as tx:
-                _note_in_transaction(tx, int(item["id"]), text, proof)
         else:
-            work.note(db, int(item["id"]), text, actor=SENDER, once=True)
-    except Exception:  # noqa: BLE001 - la trace au mieux, le gel reste
-        pass
+            # #10343 : la preuve va aussi au journal d'une connexion médiée
+            # (`note_evidence`), sinon la porte ne la relit jamais.
+            work.note(db, int(item["id"]), text, actor=SENDER, once=True,
+                      evidence=dict(proof) if proof is not None else None)
+    except Exception as exc:  # noqa: BLE001 - le gel reste, l'échec est dit
+        print("ameesh: canon lowering journal of lot #%d not recorded: %s: %s"
+              % (int(item["id"]), type(exc).__name__, str(exc)[:200]),
+              file=sys.stderr)
 
 
 def _note_in_transaction(tx, lot: int, text: str,
