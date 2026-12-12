@@ -1,6 +1,6 @@
 # External module public contract, version 1
 
-Contract revision: **1.31, 12 December 2026**. Scope: an
+Contract revision: **1.33, 12 December 2026**. Scope: an
 installed external module and its client processes. Reference:
 [#5827](https://github.com/manaty/ameesh/issues/5827),
 first document tranche [#5856](https://github.com/manaty/ameesh/issues/5856).
@@ -162,6 +162,13 @@ a billing account for an agent through the runner's own admission and
 `released`, outside a runner turn, with closed refusals; no attached
 database and no production connection is ever written. It is additive to 1.30 and changes neither the
 runner's accounting nor the fixture states.
+Revision 1.32 adds `effort_minutes`, `effort_p80_minutes`, `delay_minutes` and
+`delay_p80_minutes` on each lot's `estimate` in the `ameesh-portfolio-gantt/1`
+snapshot, with the module's `delay_minutes` and `delay_p80_minutes` added to
+`estimate.module` (#10185, manaty/ameesh#7369). The effort is the load, the
+delay dates the lot; both are `null` when unknown, and dates never read the
+effort. It is additive to 1.31.
+Revision 1.33 adds public read-only human avatar resolution through `ameesh.public.people`, additive to 1.32 (#10246).
 
 The [Contoso mapping](../design/contoso-public-contract-mapping.md) records the concrete
 consumer and the missing surfaces. This document defines the supported boundary;
@@ -1272,6 +1279,46 @@ A runner on the same database does not take the module's agent lock: a turn
 admitted for the same agent while a module reservation is open marks that
 reservation `kept`, as for any unsettled turn, and `settle()` then answers
 `not_open`.
+
+## Planning estimate: effort and delay (#10185)
+
+`estimate.effort_minutes` / `estimate.effort_p80_minutes` are the module
+effort p50/p80 in force (equal to `minutes` / `p80_minutes` when the module
+estimate is in force, null for a human estimate in force).
+`estimate.delay_minutes` / `estimate.delay_p80_minutes` are the module delay
+p50/p80 from request to delivery; they come from the latest module row, the
+one that makes the estimate in force. A row written without the delay columns
+(before migration 0661, by the previous version after it, or for an assignee
+without a computable delay) leaves them null and never reuses an older row's
+delay — after a reassignment, that was the previous agent's. They are null
+for a human estimate in force, when the latest module estimate has no delay,
+and when no module row ever carried one. `estimate.module` carries the latest
+module row's effort and the delay that row carries, as `{minutes,
+p80_minutes, metric, delay_minutes, delay_p80_minutes}`.
+
+A client dates a lot from the delay and loads it from the effort. The delay
+runs from the request, so a dated end is `request + delay`, never
+`start + delay`. When no delay is known, the lot has no module-sourced date:
+its effort is never used as a calendar duration.
+
+### Human avatar resolution
+
+`ameesh.public.people.avatar_for(human, db)` resolves a `human:<id>` against
+configured canons and the registry. `db` is a connection from
+`ameesh.public.connect()`; the caller owns and closes it. The JSON-compatible
+record has schema `ameesh-avatar/1`: `human` and `avatar` are strings or null,
+`admitted` is a boolean or null, and `reason` is one of `ok`, `no_avatar`,
+`avatar_not_admitted`, `canon_unreadable`, `duplicate_avatar`, `invalid_human`,
+`registry_unreadable`. `human` follows the canon's Member reference grammar
+(`human:` then 1 to 128 characters from `[A-Za-z0-9._@+-]`); anything else is
+`invalid_human`. Invalid input is not echoed. `ok` means a declared
+avatar is present and not retired in the registry. `avatar_not_admitted`
+retains its declared name and sets `admitted` false; when registry reading
+fails, admission is unknown. A duplicate declaration in one canon fails
+closed; configured canon order otherwise determines the first declaration.
+Unknown humans and unreadable canons do not produce a silent null. No path,
+credential, authority, mail routing or canon reference is returned. This read
+provides no authorization and does not change state.
 
 <!-- contract-revision-sections: the packet composer folds the sections of the
 pending revision fragments here, in manifest order. Do not remove this anchor

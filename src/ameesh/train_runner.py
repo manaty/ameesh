@@ -760,6 +760,17 @@ class Service:
 
     def _beat(self, done):
         from .scoped_db import ScopedDb
+        # #10218 : un bail factice ou partiel sans `next_at` tuait le thread
+        # (traceback non capturé, battement perdu en silence). Le battement ne
+        # peut pas renouveler un bail dont il ignore l'échéance : il le dit et
+        # s'arrête, sans tuer le thread.
+        if getattr(self.lease, "next_at", None) is None:
+            self.report("train service heartbeat: lease without next_at;"
+                        " not renewed during this passage")
+            return
+        retry = getattr(self.lease, "retry", 1.0)
+        if isinstance(retry, bool) or not isinstance(retry, (int, float)) or retry <= 0:
+            retry = 1.0
         while not done.is_set() and not self.stop.is_set():
             if self.lease.epoch is None:
                 return
@@ -777,7 +788,7 @@ class Service:
             except Exception as exc:  # noqa: BLE001 - retried within the TTL
                 self.report("train service lease not renewed during a passage (%s: %s)"
                             % (type(exc).__name__, exc))
-                done.wait(timeout=self.lease.retry)
+                done.wait(timeout=retry)
             finally:
                 if db is not None:
                     db.close()

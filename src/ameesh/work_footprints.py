@@ -535,7 +535,9 @@ def release(db, cfg, item_id: int, *, actor: str, reason: str = "") -> dict:
     (#3447) restent ; la délégation en cours est annulée.
 
     Seuls `intake`, `build` et `blocked` se libèrent (`RELEASE_STATES`) : un
-    lot en revue attend son relecteur. Autorité : l'assigné, l'exécutant
+    lot en revue attend son relecteur. #10366 : un lot `validated` dont le
+    contenu est constaté dans la cible n'occupe déjà rien (`released: False`,
+    sans écriture) ; non fusionné, il reste refusé. Autorité : l'assigné, l'exécutant
     externe réservé, un humain ou un pilote. Idempotent : un lot qui
     n'occupe rien rend `released: False` sans rien écrire. L'écriture est un
     CAS sur l'état, l'assigné ET la réservation lus (B2 de cx1) : une
@@ -548,6 +550,12 @@ def release(db, cfg, item_id: int, *, actor: str, reason: str = "") -> dict:
     current = (item.get("assignee") or "").strip() or None
     if state == lifecycle.REQUESTED and current is None:
         return {"id": int(item_id), "released": False, "state": state}
+    if (state == lifecycle.VALIDATED
+            and not storage.of(db).work_footprints.occupies(item_id)):
+        # #10366 : son contenu est constaté dans la cible (fermeture retenue) :
+        # le lot n'occupe déjà plus rien, il reste validated et assigné.
+        return {"id": int(item_id), "released": False, "state": state,
+                "reason": "content merged into the target: the lot occupies nothing"}
     if state not in RELEASE_STATES:
         raise work.WorkError("lot %s is %s: only an intake, build or blocked lot releases "
                              "its occupation (closing it: ameesh work close)"
@@ -897,7 +905,8 @@ def run(cfg, db, args) -> int:
             print("lot #%d: %s" % (args.id, (
                 "occupation released (%s → intake, no assignee); the lot stays open"
                 % released["before"]) if released["released"]
-                else "occupies nothing (intake, no assignee): nothing released"))
+                else "occupies nothing (%s): nothing released"
+                % (released.get("reason") or "intake, no assignee")))
     if refreshed is not None:
         found["refresh"] = {key: refreshed.get(key)
                             for key in ("target", "base", "fresh", "source", "repository")}

@@ -1028,6 +1028,10 @@ def add(
         if estimate_kind == "module" else None,
         estimate_metric=(module or {}).get("metric")
         if estimate_kind == "module" else None,
+        estimate_delay=(module or {}).get("delay_minutes")
+        if estimate_kind == "module" else None,
+        estimate_delay_p80=(module or {}).get("delay_p80_minutes")
+        if estimate_kind == "module" else None,
         module_estimate=module if estimate_kind == "human" else None,
         note=note, force=force, parent_lot=parent_lot,
         mark_item_id=mark_item_id, mark_note=mark_note,
@@ -1174,6 +1178,7 @@ def _create(db: Db, *, title, type="evolution", source="", app="",  # noqa: A002
             actor="", package=None, externe=False, cfg=None, branch=None,
             branch_target=None, priority=None, estimate=None, estimate_source=None,
             estimate_kind=None, estimate_p80=None, estimate_metric=None,
+            estimate_delay=None, estimate_delay_p80=None,
             module_estimate=None,
             size=None, note="", force=None, parent_lot=None, mark_item_id=None,
             mark_note="", unique_execution: bool = False,
@@ -1322,6 +1327,8 @@ def _create(db: Db, *, title, type="evolution", source="", app="",  # noqa: A002
             estimate_kind=estimate_kind,
             estimate_p80=estimate_p80,
             estimate_metric=estimate_metric,
+            estimate_delay=estimate_delay,
+            estimate_delay_p80=estimate_delay_p80,
             module_estimate=module_estimate,
             change_size=size or None,
             queued_note=queued and _queued_note(queued, created),
@@ -3356,7 +3363,9 @@ def assign(db: Db, item_id: int, assignee: str, *, externe: bool = False, actor:
             if module:
                 updated = storage.of(db).work.record_module_estimate(
                     item_id, minutes=module["minutes"],
-                    p80=module["p80_minutes"], metric=module["metric"])
+                    p80=module["p80_minutes"], metric=module["metric"],
+                    delay=module.get("delay_minutes"),
+                    delay_p80=module.get("delay_p80_minutes"))
                 if updated is not None:
                     row = updated
                     out["item"] = row
@@ -4322,6 +4331,40 @@ def criterion_measure(note: str) -> str:
         if re.search(r"\w", measure):
             return measure
     return ""
+
+
+#: #10088 : la note que le relevé écrit quand la fusion est constatée mais que
+#: le critère d'acceptation déclaré n'est pas vérifié
+#: (`plan_git._retention_text`).
+CRITERION_WITHHELD_RE = re.compile(
+    r"contenu fusionné, fermeture retenue\s*:\s*critère d[’']acceptation "
+    r"non vérifié", re.IGNORECASE)
+#: #10366 : les mêmes notes, en motifs SQL (`lot_hold_events`) : la retenue,
+#: et toute note « critère vérifié » (la mesure se relit en Python).
+CRITERION_NOTE_PATTERNS = (
+    r"contenu fusionn[ée], fermeture retenue\s*:\s*crit[èe]re d['’]acceptation"
+    r" non v[ée]rifi",
+    r"crit[èe]res?\s+v[ée]rifi")
+
+
+def criterion_withheld_at(events, since: float | None) -> float | None:
+    """#10088, #10366 : l'instant de la retenue « critère » encore ouverte
+    après le gel `since`, ou None. Une note « critère vérifié : <mesure> »
+    postérieure au gel la lève ; une note sans mesure ne lève rien (#10203).
+    Les événements portent `at_ts` (débit) ou `created_ts` (journal)."""
+    since = float(since or 0.0)
+    withheld_at = None
+    for event in events or ():
+        at = event.get("at_ts")
+        at = float((at if at is not None else event.get("created_ts")) or 0.0)
+        if at < since:
+            continue
+        note = str(event.get("note") or "")
+        if criterion_measure(note):
+            return None
+        if CRITERION_WITHHELD_RE.search(note):
+            withheld_at = at if withheld_at is None else max(withheld_at, at)
+    return withheld_at
 
 
 def _criterion_unreadable(row: dict, exc: Exception, since) -> dict:

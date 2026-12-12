@@ -162,7 +162,7 @@ class CriterionRetentionTest(PgTestCase):
                 self.assertEqual(retention["what"], "criterion")
                 self.assertIn("en attente d'activation staging", retention["motif"])
                 # le débit classe encore la ligne comme attente du critère
-                self.assertTrue(debit._CRITERION_WITHHELD.search(
+                self.assertTrue(work.CRITERION_WITHHELD_RE.search(
                     "contenu fusionné, fermeture retenue : " + retention["motif"]))
         retention = work.criterion_retention(
             storage.of(self.db), work.get(self.db, lot), sha="",

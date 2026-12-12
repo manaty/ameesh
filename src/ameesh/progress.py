@@ -489,7 +489,8 @@ def build_lot(item: dict, events: list[dict], actions: list[dict],
               dependencies: list[dict] | None = None,
               agent_states: dict[str, str] | None = None,
               agent_externals: dict[str, str | None] | None = None,
-              agents: Iterable[str] | None = None) -> dict:
+              agents: Iterable[str] | None = None,
+              criterion_notes: list[dict] | None = None) -> dict:
     jalons = _work_item_milestones(item, events, actions, declared, agents=agents)
     packages = packages or {}
     package = packages.get(item.get("package_id"))
@@ -538,7 +539,9 @@ def build_lot(item: dict, events: list[dict], actions: list[dict],
                    if item.get("state") == lifecycle.CLOSED else None),
         "waiting_for": stagnation.with_availability(
             stagnation.waiting(item, jalons, actions,
-                               responsible=(package or {}).get("responsible")),
+                               responsible=(package or {}).get("responsible"),
+                               criterion_withheld=stagnation.criterion_wait(
+                                   criterion_notes, jalons)),
             agent_states, agent_externals),
         "last_activity_ts": _round(last),
         "stale": None if planned_wait or lifecycle.is_follow_up(item) else
@@ -1038,6 +1041,8 @@ def _lots_view(db, st, cfg, *, since_ts, project, now, max_lots, threshold):
         db, items, now=now, packages=packages,
         dependencies=[e for edges in dependencies.values() for e in edges],
         holds=holds)
+    # #10366 : les notes de critère des seuls lots validated
+    criteria = stagnation.criterion_notes(st, items)
     lots = [build_lot(item, events.get(int(item["id"]), []),
                       by_item.get(int(item["id"]), []), declared.get(int(item["id"])),
                       packages=packages, now=now, stale_after=threshold,
@@ -1045,7 +1050,8 @@ def _lots_view(db, st, cfg, *, since_ts, project, now, max_lots, threshold):
                       events_ts=last_events.get(int(item["id"])), agent_states=states,
                       planned_wait=waits.get(int(item["id"])),
                       dependencies=dependencies.get(int(item["id"]), []),
-                      agent_externals=externals, agents=agent_names)
+                      agent_externals=externals, agents=agent_names,
+                      criterion_notes=criteria.get(int(item["id"])))
             for item in items]
     # #1822 : un lot léger sans verdict courant attend la fusion, pas un
     # verdict ; la classe n'est lue — une fois par passage — que pour ces lots.
