@@ -26,7 +26,7 @@ class ModuleDelayTest(unittest.TestCase):
         module = estimates.module_of([
             {"kind": "module", "minutes": 45, "p80_minutes": 78,
              "metric": "effort", "delay_minutes": 8640,
-             "delay_p80_minutes": 8700, "delay_decided": True,
+             "delay_p80_minutes": 8700,
              "estimated_by": "module"}])
         self.assertEqual((module["minutes"], module["p80_minutes"]), (45, 78))
         self.assertEqual((module["delay_minutes"], module["delay_p80_minutes"]),
@@ -39,32 +39,33 @@ class ModuleDelayTest(unittest.TestCase):
         self.assertIsNone(module["delay_minutes"])
         self.assertIsNone(module["delay_p80_minutes"])
 
-    def test_a_newer_row_without_delay_keeps_the_last_known_delay(self):
-        # N-1 writer: the latest row has no delay columns. The delay of the
-        # previous module row still dates the lot; only the effort is newer.
+    def test_a_newer_row_without_delay_does_not_inherit_the_old_one(self):
+        # A previous-version writer appends its module row without the delay
+        # columns. After a reassignment the older delay was the previous
+        # assignee's: the latest row decides, and it has no delay.
         module = estimates.module_of([
             {"kind": "module", "minutes": 45, "p80_minutes": 78,
              "metric": "effort", "delay_minutes": 8640,
-             "delay_p80_minutes": 8700, "delay_decided": True,
+             "delay_p80_minutes": 8700,
              "estimated_by": "module"},
             {"kind": "module", "minutes": 60, "p80_minutes": 90,
-             "metric": "effort", "delay_decided": False,
+             "metric": "effort",
              "estimated_by": "module"}])
         self.assertEqual((module["minutes"], module["p80_minutes"]), (60, 90))
-        self.assertEqual((module["delay_minutes"], module["delay_p80_minutes"]),
-                         (8640, 8700))
+        self.assertIsNone(module["delay_minutes"])
+        self.assertIsNone(module["delay_p80_minutes"])
 
     def test_a_newer_explicit_unknown_delay_does_not_reuse_the_old_one(self):
-        # A new estimate for another assignee whose corpus gives no delay is
-        # decided: it must not present the previous agent's delay as in force.
+        # A new estimate for another assignee whose corpus gives no delay
+        # must not present the previous agent's delay as in force.
         module = estimates.module_of([
             {"kind": "module", "minutes": 45, "p80_minutes": 78,
              "metric": "effort", "delay_minutes": 8640,
-             "delay_p80_minutes": 8700, "delay_decided": True,
+             "delay_p80_minutes": 8700,
              "estimated_by": "module"},
             {"kind": "module", "minutes": 60, "p80_minutes": 90,
              "metric": "effort", "delay_minutes": None,
-             "delay_p80_minutes": None, "delay_decided": True,
+             "delay_p80_minutes": None,
              "estimated_by": "module"}])
         self.assertEqual((module["minutes"], module["p80_minutes"]), (60, 90))
         self.assertIsNone(module["delay_minutes"])
@@ -233,34 +234,44 @@ class PlanningMetricPgTest(PgTestCase):
         self.assertEqual(view["module"]["delay_p80_minutes"], 8700)
         self.assertIn("6 d 0 h p50", estimates.delay_line(view))
 
-    def test_an_old_writer_module_row_keeps_the_known_delay(self):
-        # N-1 writer after 0661: its module row has no delay. The reader keeps
-        # the last delay a module row carried and never turns that row's
-        # effort into a date.
+    def test_a_previous_version_reassignment_does_not_reuse_the_old_delay(self):
+        # #10185: an N-1 writer after 0661 reassigns the lot and appends its
+        # module row without the delay columns. The previous assignee's delay
+        # is not presented as the new assignee's; the lot stays undated.
         self.register("dev-a", "deepseek", model="deepseek-flash", cwd=self.tmp)
-        lot = work.add(self.db, title="old writer", type="evolution",
+        self.register("dev-b", "codex", model="gpt-6.1-sol", cwd=self.tmp)
+        lot = work.add(self.db, title="old writer reassigns", type="evolution",
                        app="ameesh", actor="orch", assignee="dev-a")
         work_storage = storage.of(self.db).work
         work_storage.record_module_estimate(
             lot["id"], minutes=45, p80=78, metric="effort",
             delay=8640, delay_p80=8700)
-        work_storage._estimate_row(
-            lot["id"], 45, "module", "module", kind="module", p80=78,
-            metric="effort", delay_decided=False)
-        schedule = lot_schedule.build(self.db, assignee="dev-a", now=1000.0)
-        entry = next(e for queue in schedule["queues"] if queue["assignee"] == "dev-a"
+        # The previous version changes the holder, then writes its module row
+        # (its record_module_estimate knows no delay columns).
+        work_storage.assign(lot["id"], "dev-b", current="dev-a",
+                            note="reassigned (previous version)", actor="orch")
+        work_storage.record_module_estimate(
+            lot["id"], minutes=60, p80=90, metric="effort")
+        bulk = work_storage.module_estimates([lot["id"]])
+        self.assertEqual((bulk[0]["minutes"], bulk[0]["delay_minutes"]),
+                         (60, None))
+        history = estimates.module_of(work_storage.estimates(lot["id"]))
+        self.assertEqual((history["minutes"], history["delay_minutes"]), (60, None))
+        schedule = lot_schedule.build(self.db, assignee="dev-b", now=1000.0)
+        entry = next(e for queue in schedule["queues"] if queue["assignee"] == "dev-b"
                      for e in queue["lots"] if e["id"] == lot["id"])
-        self.assertEqual((entry["basis"], entry["median_minutes"]),
-                         ("module delay", 8640.0))
+        self.assertIsNone(entry["basis"])
+        self.assertIsNone(entry["p80_minutes"])
         proc = self.mesh("work", "show", str(lot["id"]), "--json")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         view = json.loads(proc.stdout)["estimate"]
-        self.assertEqual(view["delay_minutes"], 8640)
+        self.assertIsNone(view["delay_minutes"])
+        self.assertIsNone(view["module"]["delay_minutes"])
 
     def test_reassignment_without_a_delay_does_not_reuse_the_old_agent_delay(self):
         # #10185/B2: a new module estimate for another assignee whose corpus
-        # gives no delay is decided (delay_decided), so the previous agent's
-        # delay is not presented as in force and does not date the lot.
+        # gives no delay must not present the previous agent's delay as in
+        # force; the latest row decides and it has no delay.
         self.register("dev-a", "deepseek", model="deepseek-flash", cwd=self.tmp)
         self.register("dev-b", "codex", model="gpt-6.1-sol", cwd=self.tmp)
         lot = work.add(self.db, title="reassigned", type="evolution",

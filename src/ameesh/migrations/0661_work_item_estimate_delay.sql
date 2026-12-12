@@ -16,14 +16,12 @@
 
 alter table work_item_estimates
     add column if not exists delay_minutes integer,
-    add column if not exists delay_p80_minutes integer,
-    add column if not exists delay_decided boolean not null default false;
+    add column if not exists delay_p80_minutes integer;
 
--- `delay_decided` distingue une absence N-1 d'un délai explicitement inconnu :
--- false sur une ligne écrite sans connaissance des colonnes de délai (version
--- précédente), true sur une ligne du code courant, qu'elle porte un délai ou
--- qu'elle dise explicitement qu'il n'y en a pas. Le lecteur ne se rabat sur un
--- délai antérieur que devant une ligne non décidée.
+-- Aucune reprise : le délai appartient à la ligne qui le porte. Une ligne
+-- écrite sans les colonnes de délai (version précédente) ne reprend jamais le
+-- délai d'une ligne antérieure — après une réassignation, ce délai était
+-- celui de l'ancien assigné. Le lot reste alors non daté.
 
 -- ameesh: constraint not tightened
 -- Les deux CHECK portent sur des colonnes neuves, nulles sur toutes les
@@ -46,5 +44,3 @@ comment on column work_item_estimates.delay_minutes is
   '#10185 : délai p50 du module, en minutes, de la demande à la livraison — distinct de l''effort (`minutes`)';
 comment on column work_item_estimates.delay_p80_minutes is
   '#10185 : délai p80 du module, en minutes (nul quand le corpus ne le donne pas)';
-comment on column work_item_estimates.delay_decided is
-  '#10185 : true quand l''écrivain connaît les colonnes de délai (valeur ou absence explicite) ; false sur une ligne N-1, dont l''absence de délai n''efface pas le dernier délai connu';

@@ -2948,20 +2948,19 @@ class WorkItems(Domain):
         #9899 : une ligne `kind = 'clear'` a `minutes` NULL et garde
         `previous_minutes`, `previous_source`, `previous_by`,
         `previous_at_ts`. #10185 : une ligne du module porte aussi son délai
-        (`delay_minutes`, `delay_p80_minutes`), distinct de son effort, et
-        `delay_decided` (true sur une ligne du code courant, false sur une
-        ligne N-1)."""
+        (`delay_minutes`, `delay_p80_minutes`), distinct de son effort ; une
+        ligne écrite sans délai laisse le lot non daté."""
 
     @abc.abstractmethod
     def module_estimates(self, item_ids) -> list[dict]:
         """#10185 : la dernière estimation `kind = 'module'` de chaque lot
         demandé — `work_item_id`, `minutes`, `p80_minutes`, `metric` — et le
-        délai en vigueur du module (`delay_minutes`, `delay_p80_minutes`), en
-        une lecture. Une ligne du code courant (`delay_decided`) tranche,
-        même sans délai ; une ligne N-1 sans délai n'efface pas le dernier
-        délai connu. Les lots sans ligne du module sont absents. Sert aux
-        dates (`lot_schedule`, `versions`) : le délai du module, jamais son
-        effort, date un lot."""
+        délai qu'elle porte (`delay_minutes`, `delay_p80_minutes`), en une
+        lecture. Seule cette dernière ligne fait foi : un délai absent n'est
+        jamais repris d'une ligne antérieure (après une réassignation, c'était
+        celui de l'ancien assigné). Les lots sans ligne du module sont
+        absents. Sert aux dates (`lot_schedule`, `versions`) : le délai du
+        module, jamais son effort, date un lot."""
 
     @abc.abstractmethod
     def record_module_estimate(self, item_id: int, *, minutes: int, p80: int | None,
