@@ -11,7 +11,7 @@ The corpus below has five delivered ``evolution`` lots spread over four
 projects, so a lot of project ``corpus-a`` has a project/type group of only
 two samples (below the threshold) while the type group carries all five.
 The fallback path therefore climbs to the type-only level, exactly the shape
-of IMA's unsized backlog (issue #7323 §1).
+of the unsized backlog targeted by issue #7323 §1.
 """
 from __future__ import annotations
 
@@ -80,7 +80,8 @@ class TypeFallbackAutoTest(PgTestCase):
 
     def test_creation_poses_the_type_fallback_in_force(self):
         # No declared size: the project/type group (2 samples) is below the
-        # threshold and the type group (5) is selected, as for IMA's lots.
+        # threshold and the type group (5) is selected — the issue #7323
+        # §1 shape.
         item = work.add(self.db, title="unsized evolution", type="evolution",
                         app="corpus-a", actor="dev-a", require_estimate=True)
         self.assertEqual(item["estimate_minutes"], 120)
