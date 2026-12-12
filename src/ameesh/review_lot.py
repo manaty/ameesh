@@ -81,6 +81,14 @@ identique** à celui du lot fusionné (`_entered`, patch-id) — l'ouverture est
 close sans création. Un avis bloquant, une famille inconnue, un sha différent,
 un delta différent ou une preuve Git absente ne dispensent de rien : la
 relecture reste due, et le doute n'ouvre jamais une dispense (§8).
+
+#10367 : un B explicitement tranché (#6669) n'est plus une impasse quand son
+relecteur est retiré. Un constat `refuted` (adjudication indépendante) ne
+bloque plus ; un constat `confirmed` avec correctif est levé par un `ok`
+postérieur d'un relecteur de la **même famille**, jamais par un avis d'une
+autre famille : la mission due reste celle de la famille nommée
+(#6990/#10138). La lecture ne change ni le quorum ni les familles ; elle dit
+seulement si le B qui bloque a été tranché.
 """
 from __future__ import annotations
 
@@ -1832,6 +1840,70 @@ def _merged_sha(db, item: dict) -> str:
     return ""
 
 
+def _reviewer_gone(db, actor: str) -> bool:
+    """#10367 : le relecteur d'un B ne peut plus rendre son verdict.
+
+    Un relecteur retiré (`agent_registry.retired_at`, `ameesh agent retire`)
+    ou absent du registre ne peut plus lever lui-même son blocage ; un `ok`
+    d'un relecteur de la même famille le remplace alors (voir
+    `_finding_lifts`). Une lecture du registre impossible ne prouve rien : le
+    relecteur est tenu pour présent et le blocage reste (doute → fermé, §8).
+    Un humain n'a pas de siège à retirer.
+    """
+    name = str(actor or "").strip()
+    if not name or name.lower().startswith(work.HUMAN_PREFIX) or db is None:
+        return False
+    from . import registry
+    try:
+        row = registry.get(db, name)
+    except Exception:  # noqa: BLE001 - registre illisible : pas de preuve
+        return False
+    if row is None:
+        return True
+    return row.get("retired_ts") is not None
+
+
+def _finding_lifts(db, block: dict, resolution: Optional[dict], oks) -> bool:
+    """#10367 : une résolution explicite (#6669) lève-t-elle ce B ?
+
+    `refuted` lève le constat : un adjudicateur indépendant l'a retiré ou
+    infirmé. `confirmed` avec un correctif (`basis=correction`) ne lève le
+    blocage que si son relecteur ne peut plus rendre le verdict (retiré ou
+    absent) et qu'un `ok` **postérieur** d'un relecteur de la **même famille**
+    est rendu sur la tête fusionnée. La famille reste l'unité de la mission
+    due (#6990/#10138) : un avis d'une autre famille ne remplace pas la
+    famille nommée. Un `confirmed` sans correctif, ou `undecided`, laisse le
+    blocage en vigueur : la correction puis le verdict restent dus.
+    """
+    if not isinstance(resolution, dict) or not bool(resolution.get("independent")):
+        return False
+    mark = block.get("mark") or {}
+    witness = str(resolution.get("witness_sha") or "").strip().lower()
+    if witness and witness != str(mark.get("sha") or "").strip().lower():
+        return False
+    state = str(resolution.get("state") or "").strip()
+    if state == "refuted":
+        return True
+    if state != "confirmed" or str(resolution.get("basis") or "").strip() != "correction":
+        return False
+    if not str(resolution.get("correction_sha") or "").strip():
+        return False
+    actor = str(block.get("actor") or "").strip()
+    family = str(block.get("family") or "").strip().lower()
+    if not family or not _reviewer_gone(db, actor):
+        return False
+    from . import merge_queue
+    order = merge_queue._mark_order(mark)
+    for ok in oks or ():
+        if str(ok.get("family") or "").strip().lower() != family:
+            continue
+        if str(ok.get("actor") or "").strip().lower() == actor.lower():
+            continue
+        if merge_queue._mark_order(ok.get("mark") or {}) > order:
+            return True
+    return False
+
+
 def guard_delivery(db, item: dict) -> dict:
     """#2374 : refuse la clôture `delivered` d'une relecture après fusion tant
     que ses avis ne sont pas rendus.
@@ -1843,6 +1915,12 @@ def guard_delivery(db, item: dict) -> dict:
     Pour deux avis, les familles des relecteurs doivent être connues,
     distinctes et hors de celle de l'auteur ; un avis bloqué ne clôt rien
     (la correction puis un verdict `ok` restent dus).
+
+    #10367 : une résolution explicite du constat (#6669) est relue. Un B
+    `refuted` ne bloque plus ; un B `confirmed` avec correctif est levé quand
+    son relecteur est retiré (ou absent) et qu'un relecteur de la même famille
+    rend un `ok` postérieur sur la tête fusionnée. La correction et le verdict
+    d'un relecteur présent restent la règle par défaut.
 
     Un lot de relecture antérieur au correctif, sans marque, garde la règle
     historique (un avis). Ne rend rien ; lève `work.WorkError` quand il manque
@@ -1884,14 +1962,18 @@ def guard_delivery(db, item: dict) -> dict:
     from . import merge_queue
     # Le dernier verdict de chaque relecteur compte, comme à la porte des
     # avis : un `ok` ancien ne survit pas à un blocage plus récent du même
-    # relecteur (`work.milestones` rend du plus récent au plus ancien).
+    # relecteur. L'ordre est explicite : `work.milestones` rend du plus récent
+    # au plus ancien, mais un lot de relecture ne dépend pas de ce détail.
     latest: dict = {}
     for mark in work.milestones(db, source_lot, limit=200):
         if (mark.get("kind") or "") != "verdict":
             continue
         actor = str(mark.get("actor") or "").strip()
-        latest.setdefault(actor.lower() or "?", mark)
-    accepted, families, blocked = [], set(), []
+        key = actor.lower() or "?"
+        if key not in latest or merge_queue._mark_order(mark) > merge_queue._mark_order(
+                latest[key]):
+            latest[key] = mark
+    accepted, families, blocked, oks = [], set(), [], []
     for mark in latest.values():
         if (mark.get("verdict") or "") not in ("ok", "blocked"):
             continue
@@ -1912,20 +1994,25 @@ def guard_delivery(db, item: dict) -> dict:
             # rendu pour la mission la clôt.
             continue
         actor = str(mark.get("actor") or "").strip()
-        if (mark.get("verdict") or "") == "blocked":
-            # un blocage courant n'est jamais masqué par l'avis d'un autre
-            # relecteur, comme à la porte des avis (`blocked_verdicts`)
-            blocked.append(actor or "?")
-            continue
-        if author and actor and actor.lower() == author.lower():
-            continue                  # on ne relit pas son propre travail
         try:
             # #3578 : la famille du verdict (son reçu), pas la session courante
             family = merge_queue.verdict_family(db, mark)
         except merge_queue.RegistryReadError:
             family = ""              # #2521 : lecture impossible, famille non prouvée
+        if (mark.get("verdict") or "") == "blocked":
+            # un blocage courant n'est jamais masqué par l'avis d'un autre
+            # relecteur, comme à la porte des avis (`blocked_verdicts`) ;
+            # #10367 : une résolution explicite (#6669) peut le lever.
+            blocked.append({"mark": mark, "actor": actor or "?", "family": family})
+            continue
+        if author and actor and actor.lower() == author.lower():
+            continue                  # on ne relit pas son propre travail
         if family and author_family and family == author_family:
             continue                  # la famille de l'auteur ne compte pas
+        # #10367 : les `ok` sont relus aussi pour lever le B d'un relecteur
+        # retiré, même quand leur famille n'est pas celle du quorum : la
+        # famille recante son propre constat.
+        oks.append({"mark": mark, "actor": actor or "?", "family": family})
         if designated and family not in designated:
             continue                  # #6990 : seule la famille en pause est due
         if required >= 2:
@@ -1933,12 +2020,27 @@ def guard_delivery(db, item: dict) -> dict:
                 continue              # famille inconnue ou déjà comptée
             families.add(family)
         accepted.append(actor or "?")
+    still = []
     if blocked:
+        try:
+            from . import review_finding
+            findings = review_finding.latest_resolutions(db, source_lot)
+        except Exception:  # noqa: BLE001 - journal illisible : aucun constat levé
+            findings = {}
+        for block in blocked:
+            resolution = findings.get(int(block["mark"].get("id") or 0))
+            if _finding_lifts(db, block, resolution, oks):
+                continue
+            still.append(block["actor"])
+    if still:
         raise work.WorkError(
             "lot #%s: relecture après fusion du lot #%s non livrable — verdict "
             "bloquant en vigueur sur %s (%s) : la correction puis un verdict ok du "
-            "même relecteur restent dus"
-            % (item["id"], source_lot, sha[:12] or "<sha>", ", ".join(sorted(blocked))))
+            "même relecteur restent dus ; pour un relecteur retiré, un verdict ok "
+            "d'un relecteur de la même famille, rendu après le B, le remplace "
+            "(#10367) — sinon le pilote tranche (abandon/remplacement de la "
+            "mission, ou dispense consignée dans la note de clôture)"
+            % (item["id"], source_lot, sha[:12] or "<sha>", ", ".join(sorted(still))))
     if len(accepted) >= required:
         return {"required": required, "accepted": accepted, "sha": sha}
     need = ("deux avis de familles distinctes" if required >= 2

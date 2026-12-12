@@ -538,6 +538,22 @@ def _latest_resolutions(db, lot: int) -> dict[int, dict]:
     return latest
 
 
+def latest_resolutions(db, lot: int) -> dict[int, dict]:
+    """#10367 : l'état effectif de chaque constat, par identifiant de jalon.
+
+    La garde de clôture d'une relecture après fusion (`review_lot`) relit ces
+    lignes pour savoir si un B a été explicitement tranché (#6669). Le journal
+    reste une observation : il ne change ni le quorum, ni les familles, ni la
+    porte des avis ; la garde s'en sert seulement pour décider si le blocage
+    lui-même est encore en vigueur. Un schéma sans le journal (N-1) rend un
+    dictionnaire vide, comme `read` : aucun constat n'y est tranché, donc aucun
+    ne s'y lève par une résolution.
+    """
+    if not journal_present(db):
+        return {}
+    return _latest_resolutions(db, int(lot))
+
+
 def _verdict_rows(db, lot: int) -> list[dict]:
     return [dict(row) for row in db.query(
         "SELECT m.id, m.sha, m.actor, m.verdict, m.note,"
