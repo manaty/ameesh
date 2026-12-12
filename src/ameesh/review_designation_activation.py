@@ -2597,6 +2597,14 @@ def _note_canon_lowering(db, item: Mapping, freeze: Mapping, inputs: Inputs) -> 
     proof = record.get("evidence") if isinstance(record.get("evidence"), dict) else None
     if not text:
         return
+    # #10343 (B cx2 #253573) : la preuve nomme son gel. Une mesure d'un
+    # nouveau gel est donc écrite même si une mesure identique l'a précédée
+    # (`once`) : la porte ne lève un doute que par une mesure écrite après lui.
+    freeze_id = int((freeze or {}).get("id") or 0)
+    if freeze_id:
+        text = "%s — gel #%d" % (text, freeze_id)
+        if proof is not None:
+            proof = dict(proof, freeze=freeze_id)
     try:
         if db_mod.in_transaction(db):
             _note_in_transaction(db, int(item["id"]), text, proof)

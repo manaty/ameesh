@@ -784,7 +784,7 @@ def settled_for_lot(cfg, db, lot, repo: str, base, head, paths: Iterable, *,
     # #53884) ; la porte ne descend pas non plus sous la dernière marque,
     # alors que la mesure d'une désignation lève un doute (#10318).
     try:
-        held, last = designated_floors(db, int(lot), own.head)
+        held, last, doubt_at = designated_floors(db, int(lot), own.head)
     except Exception as exc:  # noqa: BLE001 - marques illisibles : un doute
         return _doubt(found, "marques de désignation illisibles: %s"
                       % type(exc).__name__)
@@ -794,6 +794,16 @@ def settled_for_lot(cfg, db, lot, repo: str, base, head, paths: Iterable, *,
     if not lifts and last >= 2:
         return _doubt(found, "désignation de %s à %d avis (doute du canon)"
                       % (own.head[:12], last))
+    # B cx2 #253573, dev3 : un doute compté par une marque n'est levé que par
+    # une mesure ÉCRITE après elle. Une mesure plus ancienne ne distingue pas
+    # une désignation qui a mesuré (preuve perdue) d'un doute qu'elle a levé
+    # par cette mesure ancienne. Seule la désignation qui mesure elle-même
+    # lève, par sa preuve à écrire (la porte la relit ensuite).
+    if doubt_at and not (lifts and own.measured) and not any(
+            entry["measured"] and int(entry["id"]) > doubt_at
+            for entry in entries):
+        return _doubt(found, "doute d'une désignation de %s non levé par une"
+                      " mesure écrite après lui" % own.head[:12])
     return found
 
 
@@ -809,12 +819,13 @@ def designated_floor(db, lot: int, head: str) -> int:
     """#10343 : le plancher de baisse du canon que les marques de
     désignation de la tête `head` imposent à la porte (`designated_floors`).
     Lève si le journal ou une marque est illisible."""
-    held, last = designated_floors(db, lot, head)
+    held, last, _doubt_at = designated_floors(db, lot, head)
     return 2 if held else last
 
 
 def designated_floors(db, lot: int, head: str) -> tuple:
-    """#10343 : `(held, last)` des marques de désignation de la tête `head`.
+    """#10343 : `(held, last, doubt_at)` des marques de désignation de la
+    tête `head`.
 
     `held` : une marque a compté une baisse mesurée, ou deux avis de genre
     inconnu ; rien ne la lève, ni la porte ni une désignation suivante.
@@ -836,7 +847,11 @@ def designated_floors(db, lot: int, head: str) -> tuple:
     comme une baisse : son genre n'est pas prouvé. Seul un doute (marque à
     deux avis sans baisse, report de verdicts) suit la dernière marque.
 
-    `(False, 0)` sans marque de cette tête. Lève si le journal ou une
+    `doubt_at` : l'identifiant de la dernière marque qui a compté un doute
+    (0 sans doute) ; seule une mesure journalisée après elle le lève
+    (B cx2 #253573).
+
+    `(False, 0, 0)` sans marque de cette tête. Lève si le journal ou une
     marque est illisible."""
     from . import plan_git, storage, verdict_carry
     from . import review_designation_pg as pg
@@ -846,7 +861,7 @@ def designated_floors(db, lot: int, head: str) -> tuple:
                    verdict_carry.CARRIED_MARK_PREFIX):
         rows.extend(storage.of(db).work.events_noted(
             "%s%d:" % (prefix, int(lot)), 0.0, ids=[int(lot)]) or [])
-    floor = 0
+    floor = doubt_at = 0
     held = False
     for row in sorted(rows, key=lambda r: int((r or {}).get("id") or 0)):
         note = str((row or {}).get("note") or "")
@@ -878,7 +893,9 @@ def designated_floors(db, lot: int, head: str) -> tuple:
             floor = 2 if not isinstance(required, int) or required >= 2 else 0
         if floor >= 2 and lowered is not False:
             held = True
-    return held, floor
+        elif floor >= 2:
+            doubt_at = int((row or {}).get("id") or 0)
+    return held, floor, doubt_at
 
 
 def _doubt(found: Detection, why: str) -> Detection:

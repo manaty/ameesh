@@ -176,6 +176,59 @@ class FailClosedTest(host_tests.SameConclusionAcrossHostsTest):
             canon_lowering_lowered=lowered)
         work.note(self.db, self.lot, note, actor="ameesh")
 
+    def _refreeze(self):
+        """Un nouveau gel de la même tête."""
+        mark = storage.of(self.db).work.add_milestone(
+            self.lot, "frozen", sha=self.head, actor="author", verdict=None,
+            note="")
+        self.freeze = {"id": int(mark["id"]), "sha": self.head}
+
+    def test_a_lost_doubt_is_not_lifted_by_an_older_measure(self):
+        # B cx2 #253573, dev3 : journal [mesure 0] ; la désignation A compte
+        # un doute, preuve perdue ; la désignation B marque 0, preuve perdue
+        self._after_a_stale_measure()
+        self._mark(2, lowered=False)
+        self._mark(0, lowered=False)
+        self.assertEqual([(e["measured"], e["floor"]) for e in canon_lowering.journaled(
+            self.db, self.lot, self.head)], [(True, 0)])
+        for cfg in (self.host_a, self.host_b):
+            with self.subTest(host="a" if cfg is self.host_a else "b"):
+                klass = self._klass(cfg)
+                self.assertEqual(klass["canon_lowering"]["floor"], 2)
+                self.assertIn("mesure écrite après lui",
+                              klass["canon_lowering"]["settled_by"])
+                self.assertGreaterEqual(merge_queue.required_verdicts(klass), 2)
+        # une désignation sans mesure propre (hôte A, doute) ne le lève pas
+        # non plus par la mesure ancienne
+        self.assertEqual(self._designate(self.host_a), 2)
+
+    def test_a_doubt_is_lifted_by_a_measure_written_after_it(self):
+        self._after_a_stale_measure()
+        self._mark(2, lowered=False)
+        # un nouveau gel de la même tête mesure 0 : sa mesure identique à
+        # l'ancienne est écrite (elle nomme son gel), puis sa marque
+        self._refreeze()
+        self.assertEqual(self._designate(self.host_b), 1)
+        self._mark(0, lowered=False)
+        self.assertEqual([(e["measured"], e.get("freeze")) for e in
+                          canon_lowering.journaled(self.db, self.lot, self.head)][-1],
+                         (True, self.freeze["id"]))
+        self.assertEqual(self._gate(self.host_a), 0)
+        self.assertEqual(self._gate(self.host_b), 0)
+        # la désignation de l'hôte A suit aussi la mesure écrite
+        self.assertEqual(self._designate(self.host_a), 1)
+
+    def test_a_deduplicated_note_creates_no_doubt(self):
+        # `once` : la même mesure du même gel n'est écrite qu'une fois ; sans
+        # marque de doute, rien n'est tenu
+        for _ in range(2):
+            self.assertEqual(self._designate(self.host_b), 1)
+            self._mark(0, lowered=False)
+        self.assertEqual(len(canon_lowering.journaled(
+            self.db, self.lot, self.head)), 1)
+        self.assertEqual(self._gate(self.host_a), 0)
+        self.assertEqual(self._gate(self.host_b), 0)
+
     def _after_a_stale_measure(self):
         """Journal [mesure 0], marque 0 : la porte rend 0 (#10318)."""
         self.assertEqual(self._designate(self.host_b), 1)
@@ -188,7 +241,10 @@ class FailClosedTest(host_tests.SameConclusionAcrossHostsTest):
         self._after_a_stale_measure()
         self._continued(2, floor=2, lowered=False)
         self.assertEqual(self._gate(self.host_b), 2)
-        # un doute : le regel continué suivant qui mesure sans baisse le lève
+        # un doute : le regel continué suivant qui mesure sans baisse le
+        # lève, sa mesure écrite (B cx2 #253573)
+        self._refreeze()
+        self.assertEqual(self._designate(self.host_b), 1)
         self._continued(1, floor=0, lowered=False)
         self.assertEqual(self._gate(self.host_b), 0)
         # une baisse mesurée continuée ne se lève pas
