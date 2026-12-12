@@ -159,11 +159,20 @@ env:
     mesure-psql-5 mesure-psql-6 mesure-psql-7 mesure-psql-8
     mesure-psql-9
 
-# Linux jobs run on the self-hosted ameesh-ci runners (one persistent host,
-# four runners): GitHub's free tier caps hosted jobs at 20 for the whole
-# organisation. A pull request from a fork never reaches that host (the
-# repository is public: its code would run on a shared, persistent machine);
-# it stays on ubuntu-latest, like the macOS job and the Pages deployment.
+# #10351 — tous les jobs de la carte tournent sur les runners standard
+# hébergés (`ubuntu-latest`), aucun sur la flotte `ameesh-ci`. Le 12/12, la
+# mesure (run 48922507172, 23 parts, 03:00-05:41Z) tenait sept runners de la
+# flotte pendant le paquet h-20261212-04 (run 48931511976) : 7 parts sur 24 en
+# seconde vague, 45 min au lieu de ~31. Même voie que la nocturne psql
+# (#10180, tests.yml) : un paquet lancé pendant la mesure garde ses 24
+# runners. Les parts hébergées durent autant que sur la flotte (nocturne
+# 48915053265 : 15-26 min par part, contre 18-30 la veille sur la flotte) ;
+# le plan dimensionne la matrice sur les durées mesurées de la carte, donc
+# sur ces runners dès la première carte publiée. Dépôt public : runners
+# gratuits ; 8 parts à la fois (`max-parallel`) plus 4 de la nocturne restent
+# sous le plafond de 20 jobs hébergés de l'organisation. Une PR de fork était
+# déjà sur `ubuntu-latest`. La fenêtre (`fenetre`, carte-fenetre.py) est
+# inchangée.
 jobs:
   # #6157/#6777 — la mesure planifiée (cron en retard, minuterie de rôle) n'est
   # due que dans sa fenêtre et sans paquet en file, sauf carte périmée (> 24 h :
@@ -206,7 +215,7 @@ jobs:
     # #6157 : la fenêtre décide de la mesure planifiée.
     needs: fenetre
     if: needs.fenetre.outputs.mesurer == 'true' && (github.event_name != 'pull_request' || !startsWith(github.head_ref, 'integration/paquet-'))
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "linux", "ameesh-ci"]') || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     # #8261 : la matrice de `mesure` et les parts attendues par `carte`
     outputs:
@@ -253,7 +262,7 @@ jobs:
     # #3838 : la garde du plan est répétée ici (défense en profondeur) pour que
     # la règle tienne même si le `needs` change.
     if: github.event_name != 'pull_request' || !startsWith(github.head_ref, 'integration/paquet-')
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "linux", "ameesh-ci"]') || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     # 16/10 — arbitrage pilote sur le run 38845518821 (main fae0df2b3) :
     # répartition resserrée à 6 parts psycopg et 4 parts psql (psycopg 2/4,
     # 3/4 et psql 1/2, 2/2 annulées à 40m30).
@@ -276,9 +285,10 @@ jobs:
     timeout-minutes: 60
     strategy:
       fail-fast: false
-      # #6157 : jamais plus de 8 runners du pool (12) — une ci-full de paquet
-      # mise en file pendant la mesure garde des runners libres. #8261 : des
-      # parts plus nombreuses attendent leur tour, sans occuper plus du pool.
+      # #6157 : jamais plus de 8 parts à la fois. #10351 : la mesure ne prend
+      # plus la flotte ; la borne garde la carte (8) et la nocturne psql (4)
+      # sous le plafond de 20 jobs hébergés de l'organisation. #8261 : des
+      # parts plus nombreuses attendent leur tour.
       max-parallel: 8
       # #8261 : la matrice vient du plan (`--parts-max`), plus d'une liste figée.
       matrix:
@@ -367,7 +377,7 @@ jobs:
     # malgré le saut de `mesure`. #6157 : ni sur une mesure sautée par la
     # fenêtre (`mesure` skipped), qui n'est pas un échec.
     if: always() && !cancelled() && needs.mesure.result != 'skipped' && (github.event_name != 'pull_request' || !startsWith(github.head_ref, 'integration/paquet-'))
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "linux", "ameesh-ci"]') || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     # #2175 : l'assemblage d'une carte complète (10 parts) coûte ~11 min à 100 % CPU
     # localement ; à 15 min il a été annulé à 15m20 au run 38985327391 alors que les
     # 10 parts étaient vertes, sans publier de carte.

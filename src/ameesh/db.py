@@ -365,10 +365,12 @@ def startup_options(cfg: Config, existing: str = "") -> str:
     `options` du DSN ou PGOPTIONS), conservées devant les nôtres.
     """
     parts = [existing.strip()] if existing and existing.strip() else []
-    if cfg.schema != "public":
+    if cfg.schema != "public" or getattr(cfg, "pin_schema", False):
         # Schéma autoportant : pas de repli sur public, sinon un
         # `CREATE TABLE IF NOT EXISTS` verrait la table de public et ne
-        # créerait rien (isolation des tests et des chantiers).
+        # créerait rien (isolation des tests et des chantiers). #10234 :
+        # `pin_schema` l'impose aussi pour public, après les options
+        # existantes (le dernier `-c` l'emporte).
         parts.append("-c search_path=%s" % quote_ident(cfg.schema))
     if cfg.statement_timeout_ms and cfg.statement_timeout_ms > 0:
         # Sans lui, une requête qui pend (réseau, verrou) bloquerait le
@@ -721,7 +723,7 @@ class PsqlDriver:
                 self.env["PGOPTIONS"] = options
         else:
             # le DSN fixe `options` (il primerait sur PGOPTIONS) : réglages en SET
-            if cfg.schema != "public":
+            if cfg.schema != "public" or getattr(cfg, "pin_schema", False):
                 schema = "SET search_path TO %s;" % quote_ident(cfg.schema)
                 self._args += ["-c", schema[:-1]]
                 self._bootstrap = schema + "\n"

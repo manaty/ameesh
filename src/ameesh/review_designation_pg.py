@@ -99,11 +99,15 @@ def continued_mark_prefix(lot: int, freeze_id: Optional[int] = None) -> str:
 def continued_mark_note(lot: int, freeze: Mapping, *, reviewers,
                         required: int, sent=(), previous: Optional[Mapping] = None,
                         why: str = "", authors=(), policy_ref: str = "",
-                        base: str = "", unknown_authors=()) -> str:
+                        base: str = "", unknown_authors=(),
+                        canon_lowering: Optional[int] = None,
+                        canon_lowering_lowered: Optional[bool] = None) -> str:
     """La ligne de journal d'un regel sans nouvelle désignation (#8118).
 
     Elle nomme le gel, les sièges gardés, la tête précédente et les demandes
-    réellement déposées : un rejeu la relit au lieu de remailler."""
+    réellement déposées : un rejeu la relit au lieu de remailler.
+    `canon_lowering` (#10343) : le plancher de baisse du canon compté à ce
+    regel, relu par la porte (`canon_lowering.designated_floor`)."""
     freeze = dict(freeze or {})
     payload = {
         "schema": CONTINUED_SCHEMA,
@@ -126,6 +130,10 @@ def continued_mark_note(lot: int, freeze: Mapping, *, reviewers,
         "base": str(base or ""),
         "unknown_authors": [str(name) for name in unknown_authors or ()],
     }
+    if canon_lowering is not None:
+        payload["canon_lowering"] = int(canon_lowering)
+    if canon_lowering_lowered is not None:
+        payload["canon_lowering_lowered"] = bool(canon_lowering_lowered)
     return "%s%d:%d: %s" % (CONTINUED_PREFIX, int(lot),
                             int(freeze.get("id") or 0),
                             json.dumps(payload, ensure_ascii=False, sort_keys=True))
@@ -200,6 +208,10 @@ def _risk_trace(trace: Optional[Mapping], *, freeze_id: int, sha: str,
                    for key in ("ref", "commit", "source")},
         "freeze": {"id": int(freeze_id), "sha": plan_git.full_commit_id(sha)},
         "base": plan_git.full_commit_id(base),
+        # #10343 : None (absent) quand l'écrivain ne le disait pas
+        "canon_lowering_lowered": (trace.get("canon_lowering_lowered")
+                                   if isinstance(trace.get("canon_lowering_lowered"),
+                                                 bool) else None),
     }
 
 
@@ -329,7 +341,9 @@ def _mark_note(lot: int, freeze_id: int, *, state: str, required: int, reviewers
         payload["base"] = base
     trace = _risk_trace(risk_trace, freeze_id=freeze_id, sha=sha, base=base)
     if trace is not None:
-        # #6661 : observation seule ; aucune porte ne la lit.
+        # #6661 : observation, sauf `required_from.canon_lowering` que la
+        # porte relit quand la conclusion de la désignation manque au journal
+        # (#10343, `canon_lowering.designated_floor`).
         payload["risk_trace"] = trace
     return "%s %s" % (mark_prefix(lot, freeze_id),
                       json.dumps(payload, ensure_ascii=False, sort_keys=True))

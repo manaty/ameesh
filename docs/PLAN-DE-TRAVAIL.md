@@ -67,6 +67,7 @@ ameesh work close <id> --abandoned                 lot that will not be done
 ameesh work close <id> --superseded-by <id2>       lot replaced or absorbed by another
 ameesh work close <id> --delivered --sha <head>    lot delivered outside the target (#988)
 ameesh work close <id> --done                      delivered without a merge (no branch)
+ameesh work reopen <id> --note <why> [--actor A]    reopen a closed lot (#10177)
 ameesh work packet record <carrier> [--repo R]     link its composition units (#2443)
 ameesh work packet show <lot|carrier> [--json]     recorded package composition
 ```
@@ -78,7 +79,13 @@ never the manifest), and `work show` then prints `package : #<carrier> …`.
 
 `close` moves the lot to the terminal state `closed` and records a `closed` milestone:
 nothing stays open by oversight. A closed lot is **never reopened** by a
-merge observed later (the observation is reported). `--done` (#1280) closes a
+merge observed later (the observation is reported). Only an explicit
+`work reopen` undoes a closure (#10177): the lot returns to `intake`, the
+`closed` and `delivered` milestones are annulled (`annulled = true`, the
+lines stay readable), a `reopened` milestone names the actor and the reason,
+and the journal keeps the event. A lot superseded by another is refused; a
+non-human actor does not reopen another actor's closure unless it is a pilot
+gesture, which the milestone records. `--done` (#1280) closes a
 lot delivered without a merge — a review, an analysis — and is refused when
 the lot carries a branch or a PR; on a review already closed `superseded by`
 its own reviewed parent, it rectifies the reason without reopening. For a

@@ -1,6 +1,6 @@
 {
   "schema": "ameesh-module-contract-surface/1",
-  "contract": "1.29",
+  "contract": "1.30",
   "document": "docs/api/module-contract-v1.md",
   "baseline": "aeca7e2ebca4994d477cc9e2a7cb2970a4fdf007",
   "cli": {
@@ -5008,7 +5008,8 @@
           "cost",
           "reservation_kept"
         ],
-        "PROCESS_LOT_SCHEMA": "ameesh-fixture-process-lot/1"
+        "PROCESS_LOT_SCHEMA": "ameesh-fixture-process-lot/1",
+        "ATTACH_SCHEMA": "ameesh-fixture-attach/1"
       },
       "signatures": {
         "Fixture": "(admin_dsn, *, executable=None, mail_executable=None, root=None, prefix='ameesh_fixture_', keep=False)",
@@ -5027,7 +5028,8 @@
         "git": "(self, *args)",
         "agent": "(self, name, *, host=None, harness='claude', model='fixture-model', team='fixture', responsible='human:fixture', governed=True)",
         "agent_state": "(self, name, state, **options)",
-        "process_lot": "(self, module, *, project, assignee, lot_type, stage=None, title='fixture process lot')"
+        "process_lot": "(self, module, *, project, assignee, lot_type, stage=None, title='fixture process lot')",
+        "attach": "(dsn, *, schema='public', executable=None, mail_executable=None, root=None)"
       },
       "errors": {
         "FixtureError": "fixture",

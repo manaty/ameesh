@@ -29,8 +29,9 @@ if TYPE_CHECKING:  # pragma: no cover - annotations seulement
 #: automatiques (0013, 0026, fermeture #988) ; `frozen`, `verdict`, `fire` et
 #: `unfire` se déclarent par la CLI — le feu (`fire`/`unfire`, #1374) par
 #: `ameesh work fire` seulement, qui vérifie qu'il porte sur le gel courant
-#: (`ameesh.fire`).
-MILESTONE_KINDS = ("requested", "frozen", "verdict", "fire", "unfire", "merged", "closed", "delivered")
+#: (`ameesh.fire`). `reopened` est écrit par `work reopen` seul (#10177).
+MILESTONE_KINDS = ("requested", "frozen", "verdict", "fire", "unfire", "merged", "closed",
+                   "delivered", "reopened")
 MANUAL_KINDS = ("frozen", "verdict", "fire", "unfire")
 VERDICTS = ("ok", "blocked")
 

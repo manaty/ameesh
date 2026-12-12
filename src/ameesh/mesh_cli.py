@@ -2110,9 +2110,11 @@ def _work_actor(cfg: Config, db, args: argparse.Namespace) -> None:
         # #4043 : le retrait d'un paquet est le geste du pilote (paquet-horaire)
         args.actor = work.corrector(cfg, db, args.actor, what="package exclusion")
         return
-    if args.work_command in ("move", "wait"):
+    if args.work_command in ("move", "wait", "reopen"):
         # #5041 : journaliser l'identité qui exerce l'autorité du move.
         # #8197 : `work wait` déplace le suivi (blocked ↔ intake).
+        # #10177 : `work reopen` annule une fermeture ; une session liée agit
+        # en son nom (l'acteur du jalon `reopened` est vérifié).
         from . import identity
         binding = identity.resolve_binding(cfg, db)
         if binding.name:
@@ -2229,6 +2231,10 @@ def work_detail(cfg: Config, db, lot_id: int, repo: str | None = None,
         item["events"] = incident_references.attached_lot_events(
             lot_id, work.events(db, lot_id), intervals)
         item["milestones"] = work.milestones(db, lot_id)
+        # #10177 : l'acteur du dernier jalon `closed`, à côté de
+        # `close_reason` — une fermeture mécanique et une décision se
+        # distinguent sans relire l'historique (y compris après un reopen).
+        item["closed_by"] = work.closed_by(item["milestones"])
         # #2988 : la tête relue écrite à la création (`reviewed head:`), ou
         # `absent` pour un lot né d'une revue sans tête.
         from . import intake_neighbors
@@ -3192,10 +3198,12 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                         estimates.history_label(e) for e in item["estimates"]))
             if item.get("state") == "closed":
                 delivered = next((m.get("sha") for m in item.get("milestones", [])
-                                  if m.get("kind") == "delivered" and m.get("sha")), "")
-                print("closed   : %s%s" % (
+                                  if m.get("kind") == "delivered" and m.get("sha")
+                                  and not m.get("annulled")), "")
+                print("closed   : %s%s%s" % (
                     work.close_how(item.get("close_reason"), item.get("superseded_by")),
-                    " (head %s)" % delivered[:12] if delivered else ""))
+                    " (head %s)" % delivered[:12] if delivered else "",
+                    " — by %s" % item["closed_by"] if item.get("closed_by") else ""))
             if item.get("pr_ref"):
                 print("PR       : %s" % item["pr_ref"])
             if item.get("branch"):

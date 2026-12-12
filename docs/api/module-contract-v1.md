@@ -1,6 +1,6 @@
 # External module public contract, version 1
 
-Contract revision: **1.29, 12 December 2026**. Scope: an
+Contract revision: **1.30, 12 December 2026**. Scope: an
 installed external module and its client processes. Reference:
 [#5827](https://github.com/manaty/ameesh/issues/5827),
 first document tranche [#5856](https://github.com/manaty/ameesh/issues/5856).
@@ -149,6 +149,12 @@ with `GET /api/v1/agent-observations?agents=A,B` (schema
 read-only snapshot with one `observed_ts`, one document per known agent and
 one `unknown_agent` error per unknown name, at most 50 names; the
 single-agent document is unchanged otherwise; it is additive to 1.28.
+Revision 1.30 adds `Fixture.attach` on the public fixture (#10234, manaty/ameesh#7334): a
+consumer attaches a database it already restored and owns, in a chosen plain
+schema, and gets the fixture's isolated process state on it without `CREATE
+DATABASE`, `ameesh migrate` or `DROP DATABASE`; `close()` removes only the
+private root, compatibility stays the installed writer admission's decision,
+and `ATTACH_SCHEMA` is the feature probe; it is additive to 1.29.
 
 The [Contoso mapping](../design/contoso-public-contract-mapping.md) records the concrete
 consumer and the missing surfaces. This document defines the supported boundary;
@@ -785,7 +791,7 @@ minor; the package revision `ameesh.public.CONTRACT_VERSION` is then at least
 | `Fixture(admin_dsn, *, executable=None, mail_executable=None, root=None, prefix="ameesh_fixture_", keep=False)` | A fixture bound to a PostgreSQL server the consumer controls. `admin_dsn` must name an existing database whose role may `CREATE DATABASE`; it is a secret, kept out of `repr()`. `executable` and `mail_executable` default to the installed `ameesh` and `agent-mail` commands. `root` selects a private directory (a fresh temporary one otherwise); `prefix` must stay in the `ameesh_fixture_` namespace. `keep=True` leaves the database for inspection. |
 | `create() -> Fixture`, `close()`, `with Fixture(...) as fixture` | `create()` creates `ameesh_fixture_<random>`, derives its DSN and applies the released schema through the installed `ameesh migrate` command (never an import of the migrator). The context manager creates and closes. `close()` is idempotent, drops only a database this instance created and removes only a root it created. |
 | `database`, `dsn`, `root` | The disposable database name, its DSN (carrying the consumer's credentials) and the private root. They refuse before `create()`. |
-| `env(**extra) -> dict` | The isolated child environment. Every inherited `AMEESH_*`, `AGENT_MESH_*` and `AGENT_MAIL_*` variable is removed first; the fixture then sets `AMEESH_DSN` (the disposable database), an empty `AMEESH_CONFIG`, private `AMEESH_STATE`/`AGENT_MAIL_STATE`/`AGENT_MAIL_CONFIG`, and `AMEESH_SCHEMA=public`. After `canon()`, `AMEESH_CANON` and `AMEESH_CANON_REF` name the private repository. `extra` is applied last and must be strings. |
+| `env(**extra) -> dict` | The isolated child environment. Every inherited `AMEESH_*`, `AGENT_MESH_*` and `AGENT_MAIL_*` variable is removed first; the fixture then sets `AMEESH_DSN` (the disposable database), an empty `AMEESH_CONFIG`, private `AMEESH_STATE`/`AGENT_MAIL_STATE`/`AGENT_MAIL_CONFIG`, and `AMEESH_SCHEMA=public` (the attached schema for `Fixture.attach`, #10234). After `canon()`, `AMEESH_CANON` and `AMEESH_CANON_REF` name the private repository. `extra` is applied last and must be strings. |
 | `cli(*args, env=None, stdin=None, timeout=120)`, `mail(*args, ...)`, `run(command, *args, ...)` | Run an installed executable as a subprocess with `env()`, the private root as working directory and a bounded timeout. `cli` and `mail` use the installed commands; `run` takes a command prefix. They return `subprocess.CompletedProcess` and never import a dispatcher. |
 | `canon(files, *, message="fixture canon", ref="main") -> str` | Write a fresh private git repository from `files` (relative path → text), commit it and return the commit. `refs/remotes/origin/<ref>` is set so the core's authenticator check sees the canonical branch after a fetch, with no network remote. `git(*args)` runs git in that repository. |
 | `connect()`, `read_view(view, columns) -> list` | `connect()` opens one opaque core-owned connection to the disposable database, for the public Python surfaces (`ameesh.public.mail`) and one connection per racing thread; use it for those surfaces, not for SQL on core tables. `read_view` is the only SQL read surface: one of `agent_mesh_overview`, `mesh_keys` or `mesh_approvals_status`, with an explicit column list (never `*`). |
@@ -804,7 +810,9 @@ The fixture's safety boundary is part of the contract:
 - the schema is applied only by the documented `ameesh migrate` command, and
   core data is written only through admitted commands, HTTP or callbacks;
 - the named read views, with explicit columns, are the only SQL the fixture
-  offers; base tables, triggers and joins through them remain internal.
+  offers; base tables, triggers and joins through them remain internal;
+- an attached fixture (`Fixture.attach`, #10234) creates, migrates and drops
+  nothing: the consumer restored the database and keeps dropping it.
 
 The fixture does not probe whether the target is production: the consumer must
 point `admin_dsn` at a server and role whose disposable databases are
@@ -960,6 +968,42 @@ another process returns the accepted receipt (`replayed: true`). The stage is
 placed only on the fixture's disposable database and disappears with it. Like
 `canon_stale`, the placement has no production write path: the fixture writes
 that fact itself, inside the core package; the consumer writes no core table.
+
+### Attaching a restored database (#10234)
+
+A consumer that rehearses an upgrade restores a backup into a disposable
+database it owns, often in a schema other than `public`, and needs its smoke
+tests (runner, admission, account reservation, mail) to run on **that**
+schema with synthetic providers. `Fixture()` cannot qualify it: it creates and
+migrates a fresh database. `Fixture.attach` gives the same isolated process
+state on the consumer's database instead (manaty/ameesh#7334):
+
+| Element | Contract |
+| --- | --- |
+| `Fixture.attach(dsn, *, schema="public", executable=None, mail_executable=None, root=None) -> Fixture` | Attach the database `dsn` names, already restored and owned by the consumer. The role needs only to connect and to write what the smoke exercises; it needs no `CREATEDB`. `schema` must be a plain lower-case identifier (`[a-z_][a-z0-9_]*`, at most 63 bytes), refused before any connection. The fixture then checks, read-only, that the schema exists and holds the migration inventory (`schema_migrations`), and returns an attached fixture. It runs no `CREATE DATABASE`, no `ameesh migrate` and no `DROP DATABASE`, and its connection for that check is not a writer. |
+| State | The same as a created fixture: a private root, an empty config, `AMEESH_DSN` = `dsn`, `AMEESH_SCHEMA` = `schema`, private `AMEESH_STATE`/`AGENT_MAIL_*`, a private canon after `canon()`, and `connect()`, `cli()`, `mail()`, `run()`, `agent()`, `agent_state()`, `process_lot()` and `read_view()` on that schema. No admin or host DSN is read or passed on. `database` is the attached database's name, `dsn` the given DSN (a secret, kept out of `repr()` and redacted from errors). |
+| `attached`, `schema`, `attachment` | `attached` is true and `schema` is the selected schema (`"public"` and false for `create()`). `attachment` is the probe report: `schema` (`ATTACH_SCHEMA`, `"ameesh-fixture-attach/1"`), `database`, `database_schema`, `migrations` (inventory rows) and `latest` (highest inventoried version, or null); it is `None` for a created fixture. |
+| `close()`, `with Fixture.attach(...) as fixture` | `close()` closes the fixture's connections and removes only a root it created. It never drops, truncates or edits the database, the schema or the consumer's rows; the `with` form enters without creating and leaves without dropping. A refused or interrupted smoke leaves them as they were; the consumer keeps the `DROP DATABASE`. |
+| `ATTACH_SCHEMA` | The report schema, `"ameesh-fixture-attach/1"`; its presence on `ameesh.public.fixture` is the feature probe of `attach`. `ameesh.public.fixture.CONTRACT_VERSION` keeps `"1.7"`; the package revision `ameesh.public.CONTRACT_VERSION` that lists this section is the one to gate on. |
+| Refusals | A missing `dsn` or a non-plain `schema` is `FixtureRefused` (code `refused`) before any connection; so are an absent schema and a schema without the migration inventory, after the read-only check. A server that cannot be reached is `FixtureError` (code `fixture`), with no DSN in its message. On an attached fixture, `create()` is `FixtureRefused`. |
+
+The fixture does not judge whether the restored schema is compatible with the
+installed release. The write admission of the installed executables decides,
+exactly as on the consumer's mesh: an older writer on a schema whose inventory
+holds a non-additive migration it does not know is refused (`writes refused`),
+and the attachment itself still succeeds. The fixture never migrates to make a
+schema acceptable.
+
+The rows the smoke writes (agents, canon state, mail, leases, reservations,
+turns) stay in the consumer's database: they are synthetic, and they go when
+the consumer drops it. The witness that exercises this surface is
+[restored-database-witness](../../examples/fixtures/restored-database-witness):
+it restores a schema `rehearsal` with a marker, attaches it, runs one bounded
+runner pass (`--once --wait`) with a fake harness, gets a mail receipt and a
+turn held under a lease on that schema, closes, finds the database, the schema
+and the marker intact, proves the incompatible-writer refusal, then drops the
+database itself. `tests/test_10234_fixture_attach.py` runs it on
+`AMEESH_TEST_DSN`.
 
 ## Public production connection (1.6, #6573)
 

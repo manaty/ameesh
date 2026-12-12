@@ -28,12 +28,17 @@ hands back:
 * ``process_lot()`` (#10058) — a lot created and pinned by the documented
   public sequence (``work add``, ``module <name> adopt``), optionally placed at
   a non-initial stage of its card, so a module test reaches a Process stage
-  without SQL on a core table or a replacement verifier.
+  without SQL on a core table or a replacement verifier;
+* ``Fixture.attach()`` (#10234) — the same isolated process state on a
+  database the consumer already restored and keeps owning, in a chosen
+  schema: no ``CREATE DATABASE``, no ``ameesh migrate``, no ``DROP DATABASE``.
 
-The database name is always ``ameesh_fixture_<random>``.  Only the instance
-that created a database drops it; ``close()`` is idempotent and ``keep=True``
-leaves it for inspection.  The admin DSN is a secret: ``dsn`` and the child
-environment carry it (or its password), and ``repr()`` never shows it.
+A created database name is always ``ameesh_fixture_<random>``.  Only the
+instance that created a database drops it; ``close()`` is idempotent and
+``keep=True`` leaves it for inspection.  An attached database is never created,
+migrated nor dropped: ``close()`` removes only the private root.  The admin DSN
+and the attached DSN are secrets: ``dsn`` and the child environment carry them
+(or their password), and ``repr()`` never shows them.
 """
 from __future__ import annotations
 
@@ -59,6 +64,10 @@ AGENT_STATES = states_mod.AGENT_STATES
 #: presence is the feature probe of the helper
 PROCESS_LOT_SCHEMA = process_mod.REPORT_SCHEMA
 
+#: schema of the report :attr:`Fixture.attachment` carries (#10234); its
+#: presence is the feature probe of :meth:`Fixture.attach`
+ATTACH_SCHEMA = "ameesh-fixture-attach/1"
+
 #: revision of the written contract served by this module
 CONTRACT_VERSION = "1.7"
 
@@ -79,6 +88,15 @@ _STRIPPED_PREFIXES = ("AMEESH_", "AGENT_MESH_", "AGENT_MAIL_")
 _IDENT = re.compile(r"^[a-z_][a-z0-9_]*$")
 #: PostgreSQL truncates an identifier at NAMEDATALEN-1 bytes
 _MAX_DB_NAME = 63
+#: the schema an attached fixture selects (a plain identifier, never quoted)
+_SCHEMA = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
+#: read-only probe of an attached schema: present, and carrying the inventory
+_ATTACH_PROBE = (
+    "SELECT current_database() AS database,"
+    " EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = %s) AS present,"
+    " EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace"
+    " WHERE n.nspname = %s AND c.relname = 'schema_migrations'"
+    " AND c.relkind IN ('r', 'p')) AS inventory")
 #: bytes of randomness appended to the prefix (16 hex characters)
 _NAME_TOKEN_BYTES = 8
 #: database names the fixture is willing to create and drop
@@ -143,6 +161,9 @@ class Fixture:
         self._database = ""
         self._dsn = ""
         self._created = False
+        self._attached = False
+        self._schema = "public"
+        self._attachment = None
         self._closed = False
         self._canon_root = ""
         self._canon_ref = ""
@@ -153,15 +174,13 @@ class Fixture:
     # -- lifecycle ---------------------------------------------------------
     def create(self) -> "Fixture":
         """Create the disposable database, apply the released schema, return self."""
+        if self._attached:
+            raise FixtureRefused("an attached fixture never creates a database")
         if self._created:
             raise FixtureRefused("fixture already created: %s" % self._database)
         if self._closed:
             raise FixtureRefused("fixture already closed")
-        self._root = self._root or tempfile.mkdtemp(prefix="ameesh-fixture-")
-        self._root = os.path.abspath(self._root)
-        for relative in ("state", "v0state", "conf", "canon"):
-            os.makedirs(os.path.join(self._root, relative), exist_ok=True)
-        self._write_config()
+        self._make_root()
         last = None
         for _attempt in range(3):
             name = self.prefix + secrets.token_hex(_NAME_TOKEN_BYTES)
@@ -184,8 +203,51 @@ class Fixture:
             raise
         return self
 
+    @classmethod
+    def attach(cls, dsn: str, *, schema: str = "public",
+               executable: Optional[Sequence[str]] = None,
+               mail_executable: Optional[Sequence[str]] = None,
+               root: Optional[str] = None) -> "Fixture":
+        """Attach a database the consumer already restored and owns (#10234).
+
+        ``dsn`` names that database; its role needs only to connect and to
+        write what the consumer's smoke exercises, never ``CREATEDB``.
+        ``schema`` is a plain identifier, refused before any connection,
+        then set as ``AMEESH_SCHEMA`` for :meth:`env` and :meth:`connect`.
+        The fixture checks, read-only, that the schema exists and carries
+        the migration inventory; it does not judge compatibility: the write
+        admission of the installed executables accepts or refuses the
+        schema, exactly as on the consumer's mesh.  Nothing is created,
+        migrated or dropped; :meth:`close` (and the ``with`` form) closes the
+        connections and removes only the private root it made.  Rows the
+        smoke writes (agents, mail, leases) stay in the consumer's database,
+        which the consumer drops.  :attr:`attachment` reports the probe.
+        """
+        if not isinstance(dsn, str) or not dsn.strip():
+            raise FixtureRefused("dsn is required: the consumer's restored database")
+        if not isinstance(schema, str) or not _SCHEMA.match(schema):
+            raise FixtureRefused("schema must be a plain lower-case identifier: %r"
+                                 % (schema,))
+        fixture = cls("attached", executable=executable,
+                      mail_executable=mail_executable, root=root)
+        fixture.admin_dsn = ""
+        fixture._schema = schema
+        fixture._dsn = dsn
+        fixture._attached = True
+        try:
+            fixture._make_root()
+            fixture._attachment = fixture._probe_attached()
+            fixture._database = fixture._attachment["database"]
+        except BaseException:
+            fixture.close()
+            raise
+        return fixture
+
     def close(self) -> None:
-        """Close the connections and drop the disposable database (idempotent)."""
+        """Close the connections and drop the disposable database (idempotent).
+
+        An attached fixture (:meth:`attach`) never drops: only its root goes.
+        """
         if self._closed:
             return
         if self._db is not None:
@@ -210,12 +272,19 @@ class Fixture:
             self._closed = True
 
     def __enter__(self) -> "Fixture":
+        if self._attached:
+            if self._closed:
+                raise FixtureRefused("fixture already closed")
+            return self
         return self.create()
 
     def __exit__(self, exc_type, exc, traceback) -> None:
         self.close()
 
     def __repr__(self) -> str:
+        if self._attached:
+            return "<Fixture database=%r attached schema=%r>" % (self._database or None,
+                                                                 self._schema)
         return "<Fixture database=%r created=%s>" % (self._database or None,
                                                      self._created)
 
@@ -226,9 +295,29 @@ class Fixture:
         return self._database
 
     @property
+    def attached(self) -> bool:
+        """True for a fixture of :meth:`attach` (the consumer owns the database)."""
+        return self._attached
+
+    @property
+    def schema(self) -> str:
+        """The schema the child environment selects (``AMEESH_SCHEMA``)."""
+        return self._schema
+
+    @property
+    def attachment(self) -> Optional[dict]:
+        """The probe of an attached database (:data:`ATTACH_SCHEMA`), else None.
+
+        It carries ``schema`` (:data:`ATTACH_SCHEMA`), ``database``,
+        ``database_schema``, ``migrations`` (inventory rows) and ``latest``
+        (the highest inventoried version, or None).
+        """
+        return dict(self._attachment) if self._attachment else None
+
+    @property
     def dsn(self) -> str:
         """The disposable database DSN; it carries the consumer's credentials."""
-        if not self._created:
+        if not self._ready:
             raise FixtureRefused("fixture not created")
         return self._dsn
 
@@ -251,7 +340,7 @@ class Fixture:
         it to :mod:`ameesh.public.mail`.  It is not an SQL escape hatch: the
         core's tables are internal, and only the named views are admitted.
         """
-        if not self._created:
+        if not self._ready:
             raise FixtureRefused("fixture not created")
         cfg = config_mod.load(env=self.env())
         try:
@@ -268,7 +357,7 @@ class Fixture:
         removed first, so a host canon, DSN or runner identity cannot leak into
         the witness.  ``extra`` is applied last and must be strings.
         """
-        if not self._created:
+        if not self._ready:
             raise FixtureRefused("fixture not created")
         base = {key: value for key, value in os.environ.items()
                 if not key.startswith(_STRIPPED_PREFIXES)}
@@ -278,8 +367,13 @@ class Fixture:
             "AMEESH_STATE": os.path.join(self._root, "state"),
             "AGENT_MAIL_STATE": os.path.join(self._root, "v0state"),
             "AGENT_MAIL_CONFIG": os.path.join(self._root, "conf"),
-            "AMEESH_SCHEMA": "public",
+            "AMEESH_SCHEMA": self._schema,
         })
+        if self._attached:
+            # #10234 : le schéma choisi, public compris, est imposé au runner
+            # et à ses enfants : ni options du DSN, ni PGOPTIONS hérité, ni
+            # réglage du rôle ne le détournent
+            base["AMEESH_PIN_SCHEMA"] = "1"
         if self._canon_root:
             base["AMEESH_CANON"] = self._canon_root
             base["AMEESH_CANON_REF"] = self._canon_ref or "main"
@@ -311,7 +405,7 @@ class Fixture:
             env: Optional[Mapping[str, str]] = None, stdin: Optional[str] = None,
             timeout: float = DEFAULT_TIMEOUT):
         """Run one installed executable; ``command`` is a prefix, never an import."""
-        if not self._created:
+        if not self._ready:
             raise FixtureRefused("fixture not created")
         merged = self.env()
         if env:
@@ -501,7 +595,7 @@ class Fixture:
             lot_type=lot_type, stage=stage, title=title))
 
     def _state_call(self, call):
-        if not self._created:
+        if not self._ready:
             raise FixtureRefused("fixture not created")
         if self._db is None:
             self._db = self.connect()
@@ -518,17 +612,65 @@ class Fixture:
     def _redact(self, text: str) -> str:
         """Remove the DSNs and their password from a message."""
         secrets_found = [self._dsn, self.admin_dsn]
-        try:
-            password, _dsn = dsn_mod.split_password(self.admin_dsn)
-        except dsn_mod.DsnError:
-            password = ""
-        if password:
-            secrets_found.append(password)
+        for dsn in filter(None, (self.admin_dsn, self._dsn)):
+            try:
+                password, _dsn = dsn_mod.split_password(dsn)
+            except dsn_mod.DsnError:
+                password = ""
+            if password:
+                secrets_found.append(password)
         for secret in sorted(filter(None, secrets_found), key=len, reverse=True):
             text = text.replace(secret, "<redacted>")
         return text
 
     # -- internals ---------------------------------------------------------
+    @property
+    def _ready(self) -> bool:
+        return self._created or (self._attached and not self._closed)
+
+    def _make_root(self) -> None:
+        self._root = self._root or tempfile.mkdtemp(prefix="ameesh-fixture-")
+        self._root = os.path.abspath(self._root)
+        for relative in ("state", "v0state", "conf", "canon"):
+            os.makedirs(os.path.join(self._root, relative), exist_ok=True)
+        self._write_config()
+
+    def _probe_attached(self) -> dict:
+        """Read-only: the schema exists and carries the migration inventory.
+
+        The connection is opened as a reader: admitting a writer is the
+        installed executables' decision, never the fixture's.
+        """
+        cfg = config_mod.load(env=self.env())
+        try:
+            connection = db_mod.connect(cfg, writer=False)
+        except db_mod.Unavailable as exc:
+            raise FixtureError(self._redact("cannot connect to the attached database: %s"
+                                            % exc)) from None
+        try:
+            row = connection.query(_ATTACH_PROBE, (self._schema, self._schema))[0]
+            if not row.get("present"):
+                raise FixtureRefused("schema %r does not exist in the attached database"
+                                     % self._schema)
+            if not row.get("inventory"):
+                raise FixtureRefused("schema %r carries no migration inventory "
+                                     "(schema_migrations)" % self._schema)
+            inventory = connection.query(
+                "SELECT count(*) AS migrations, max(version) AS latest"
+                " FROM %s.schema_migrations" % db_mod.quote_ident(self._schema))[0]
+        except FixtureError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — one stable public error
+            raise FixtureError(self._redact("attached schema probe failed: %s: %s"
+                                            % (type(exc).__name__, exc))) from None
+        finally:
+            connection.close()
+        latest = inventory.get("latest")
+        return {"schema": ATTACH_SCHEMA, "database": str(row.get("database") or ""),
+                "database_schema": self._schema,
+                "migrations": int(inventory.get("migrations") or 0),
+                "latest": int(latest) if latest is not None else None}
+
     @property
     def _config_path(self) -> str:
         return os.path.join(self._root, "config.json")
@@ -538,6 +680,8 @@ class Fixture:
             handle.write("{}\n")
 
     def _migrate(self) -> None:
+        if self._attached:
+            raise FixtureRefused("an attached fixture never migrates the consumer's database")
         done = self.run(self.executable, "migrate", timeout=600)
         if done.returncode != 0:
             raise FixtureError("ameesh migrate refused (exit %d): %s"
@@ -545,6 +689,8 @@ class Fixture:
 
     def _admin(self, statement: str) -> None:
         """Run one administrative statement on the consumer's server."""
+        if self._attached:
+            raise FixtureRefused("an attached fixture runs no administrative statement")
         try:
             import psycopg  # type: ignore
         except ImportError:
@@ -579,6 +725,8 @@ class Fixture:
                                % (done.returncode, (done.stderr or "").strip()[-800:]))
 
     def _drop(self) -> None:
+        if self._attached:
+            raise FixtureRefused("an attached fixture never drops the consumer's database")
         name = (self._database or "").strip()
         if (len(name) > _MAX_DB_NAME or not _DB_NAME.match(name)
                 or not name.startswith(self.prefix)):

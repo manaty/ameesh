@@ -5683,6 +5683,139 @@ def close_how(reason: str | None, superseded_by: int | None = None) -> str:
     return "abandoned"
 
 
+#: #10177 : schéma du `work reopen --json`.
+REOPEN_SCHEMA = "ameesh.work.reopen/1"
+
+
+def _last_closed_milestone(marks) -> dict | None:
+    """Le jalon `closed` le plus récent, annulé ou non (None sans fermeture).
+
+    `milestones` les rend déjà du plus récent au plus ancien ; le tri explicite
+    garde la lecture juste sur une liste d'une autre provenance."""
+    closed = [mark for mark in (marks or ())
+              if str(mark.get("kind") or "") == "closed"]
+    if not closed:
+        return None
+    return max(closed, key=lambda mark: (float(mark.get("at_ts") or 0.0),
+                                         int(mark.get("id") or 0)))
+
+
+def closed_by(marks) -> str:
+    """#10177 : l'acteur du dernier jalon `closed`, '' sans fermeture.
+
+    Un jalon annulé par `work reopen` garde son acteur : c'est celui qui a
+    fermé, et `work show` le nomme à côté de `close_reason` pour distinguer
+    une fermeture mécanique d'une décision."""
+    mark = _last_closed_milestone(marks)
+    return str(mark.get("actor") or "") if mark else ""
+
+
+def _closure_previous(item: dict, marks) -> dict:
+    """L'état de la fermeture que `reopen` annule, pour le JSON et la note."""
+    mark = _last_closed_milestone(marks)
+    closed_at = None
+    if mark is not None:
+        closed_at = mark.get("at_ts")
+    if closed_at is None:
+        closed_at = item.get("closed_ts")
+    return {"close_reason": item.get("close_reason"),
+            "closed_by": str(mark.get("actor") or "") if mark else "",
+            "closed_at": closed_at}
+
+
+def reopen(db: Db, item_id: int, *, note: str = "", actor: str = "",
+           cfg=None) -> dict:
+    """#10177 : rouvre un lot fermé (`work reopen`, manaty/ameesh#7322).
+
+    `closed` → `intake` avec un événement de journal et un jalon `reopened`
+    nommant l'acteur et le motif ; la ligne perd `close_reason`, `closed_at`
+    et `superseded_by`, et les jalons `closed` et `delivered` actifs sont
+    annulés (`annulled = true`) sans être réécrits : le module d'estimation
+    cesse de compter une livraison qui n'a pas eu lieu (la mesure reste).
+
+    Refus : un lot `superseded_by` un autre (décision typée, à retirer
+    d'abord) et un acteur non humain qui rouvre la fermeture d'un autre — sauf
+    un geste pilote (`is_pilot` : humain, orchestrateur ou agent de
+    conception), qui passe outre et le dit dans le jalon. Un lot pinné sur une
+    révision Process n'est pas rouvert par ce chemin : le registre garde
+    l'écriture (`_pinned_transition_error`).
+
+    La fermeture et l'autorisation sont relues **sous le verrou de ligne du
+    lot** (`work.lock`) : entre cette lecture et l'écriture, aucun autre acteur
+    ne peut rouvrir puis refermer le lot et faire annuler une fermeture que
+    l'appelant n'a jamais autorisée (B ameesh-cx2, #53781). Sur une connexion
+    médiée, aucun verrou de ligne ne tient d'une requête à l'autre : refusé
+    plutôt que d'écrire sur une précondition invérifiable.
+
+    Idempotent : un lot qui n'est pas `closed` rend `reopened: false` sans
+    rien écrire. Rend `ameesh.work.reopen/1` : `lot`, `reopened` et
+    `previous` (`close_reason`, `closed_by`, `closed_at`)."""
+    why = (note or "").strip()
+    if not why:
+        raise WorkError("reopen: --note <why> is required: the reopened milestone "
+                        "names the actor and the reason")
+    if storage.is_remote(db):
+        raise WorkError("reopen: the closure and its authorization must be read "
+                        "under the lot's row lock, which a mediated connection "
+                        "does not keep")
+    with db.transaction() as tx:
+        if storage.of(tx).work.lock(item_id) is None:
+            raise WorkError("lot %s not found" % item_id)
+        # `lock` ne rend pas les colonnes du pin ; `get` les porte, dans la
+        # même transaction et sous le verrou qui vient d'être pris.
+        item = get(tx, item_id)
+        if item is None:
+            raise WorkError("lot %s not found" % item_id)
+        return _reopen_locked(tx, item, why=why, actor=actor, cfg=cfg)
+
+
+def _reopen_locked(db: Db, item: dict, *, why: str, actor: str, cfg) -> dict:
+    """`reopen` sous le verrou de ligne du lot : lit la fermeture et autorise
+    l'acteur sur *cette* fermeture, puis écrit dans la même transaction."""
+    item_id = int(item["id"])
+    who = (actor or "").strip() or UNKNOWN_ACTOR
+    marks = milestones(db, item_id, limit=None)
+    previous = _closure_previous(item, marks)
+    if item["state"] != lifecycle.CLOSED:
+        # Rien n'est écrit : un lot ouvert (ou livré) n'a pas de fermeture à
+        # annuler ; un second appel après une réouverture réussie retombe ici.
+        return {"schema": REOPEN_SCHEMA, "lot": dict(item), "reopened": False,
+                "previous": previous}
+    pinned = _pinned_ref(item)
+    if pinned:
+        raise _pinned_transition_error(item_id, pinned)
+    superseded = item.get("superseded_by")
+    if superseded is not None:
+        raise WorkError(
+            "reopen refused: lot #%d is superseded by #%d (a typed decision); "
+            "remove that link first" % (item_id, int(superseded)))
+    closed = previous["closed_by"]
+    if who != closed and not who.startswith(HUMAN_PREFIX):
+        # Un acteur non humain ne rouvre pas la fermeture d'un autre. Le
+        # pilote (orchestrateur ou agent de conception) est l'exception
+        # explicite, tracée dans le jalon `reopened`.
+        if not is_pilot(cfg if cfg is not None else getattr(db, "cfg", None), db, who):
+            raise WorkError(
+                "reopen refused: lot #%d was closed by %s; %s is neither that "
+                "actor, nor a human, nor a pilot (an orchestrator or design agent "
+                "may override)" % (item_id, closed or "an unknown actor", who))
+    text = "reopened: %s" % " ".join(why.split())
+    if previous["close_reason"] or closed or previous["closed_at"] is not None:
+        text += " (previous closure: %s by %s at %s)" % (
+            close_how(previous["close_reason"]), closed or "an unknown actor",
+            _moment_utc(previous["closed_at"]) if previous["closed_at"] is not None
+            else "an unknown time")
+    if closed and who != closed:
+        text += " [overrides closure by %s]" % closed
+    row = storage.of(db).work.reopen(item_id, note=text, actor=who)
+    if row is None:
+        # Sous le verrou, seul un lot pinné (filtre SQL) peut échouer ici : une
+        # adoption concurrente ne passe plus entre la lecture et l'écriture.
+        raise WorkError("lot %s moved in the meantime: retry" % item_id)
+    return {"schema": REOPEN_SCHEMA, "lot": row, "reopened": True,
+            "previous": previous}
+
+
 def _mission_readers(item: dict) -> list[str]:
     """Les lecteurs qui peuvent prouver une mission : son assigné, puis les
     relecteurs désignés (#2076). L'ensemble est la preuve ; un verdict d'un
