@@ -932,6 +932,27 @@ and a lost key produce them; the fixture writes those two facts itself, inside
 the core package and only on its disposable database. The consumer still
 writes no core table.
 
+### Billing account envelope (#10248)
+
+A module test that exercises a pause, a usage read or an accounting path needs
+the daily envelope of a billing account in place, without a reservation or a
+turn. `Fixture.account_budget` writes it through the core's own
+`account_put` and reads it back with the core's usage (manaty/ameesh#7344):
+
+| Element | Contract |
+| --- | --- |
+| `account_budget(account, usd_per_day, *, tz=None) -> dict` | Set the daily envelope of `account` (a plain billing account name: `[a-z0-9][a-z0-9._-]{0,63}`) on the fixture's database, created or attached, and return its day usage. `usd_per_day` is finite and strictly positive; `tz` is an IANA zone. A new envelope without `tz` takes `Europe/Paris`; an existing one keeps its zone when `tz` is omitted. A second call replaces the cap and, when given, the zone; the same values leave the envelope unchanged. No agent, reservation, cost row or admission is written, and `ameesh reservations --json` gains no row for the account. |
+| Report | `schema` (`ACCOUNT_BUDGET_SCHEMA`, `"ameesh-fixture-account-budget/1"`), `billing_account`, `usd`, `tz`, `period`, `reset_ts`, `settled`, `reserved`, `kept` and `remaining` — the core usage row's names, with `remaining = max(0, usd - settled - reserved - kept)`. The read is taken at the write, in the envelope's zone; a DST day keeps its own bounds. |
+| Refusals | A missing, empty or non-plain `account`, an amount that is zero, negative, non-finite or not a number, and an unknown or non-string zone are `FixtureRefused` (code `refused`) before any write. A database failure is `FixtureStateError` (code `state`), redacted. `create()` and `close()` are unchanged, and the helper never creates, migrates or drops a database. |
+| `ACCOUNT_BUDGET_SCHEMA` | The report schema, `"ameesh-fixture-account-budget/1"`; its presence on `ameesh.public.fixture` is the feature probe of `account_budget`. `ameesh.public.fixture.CONTRACT_VERSION` keeps `"1.7"`; the package revision `ameesh.public.CONTRACT_VERSION` that lists this section is the one to gate on. |
+
+The envelope is the same row `ameesh budget set --account` writes, without its
+human authorisation gesture: the helper is the qualification path on the
+consumer's disposable database only. The account need not be declared in an
+account profile, and no cost row is fabricated: `settled` stays zero until the
+consumer's own turn or public accounting surface writes one, while `reserved`
+and `kept` count any reservation the consumer creates afterwards.
+
 ### Preparing a Process lot (#10058)
 
 A module test that exercises its own Process guards needs a lot pinned on its

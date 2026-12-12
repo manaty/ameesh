@@ -9,9 +9,15 @@ core's own code on the disposable database and read them back with the agent
 observation.  The boundary tests run without a database; the database test
 reaches every state, its reverse, a composed refusal, and proves that the
 consumer's own database is never written.
+
+#10248 adds ``Fixture.account_budget``, the daily envelope of a billing account
+without an agent or a reservation: its refusals before any write are boundary
+tests, and the database test sets, reads and replaces the envelope while
+``ameesh reservations --json`` stays empty.
 """
 from __future__ import annotations
 
+import json
 import unittest
 from unittest import mock
 
@@ -41,6 +47,30 @@ class StateBoundaryTest(unittest.TestCase):
             self.fixture.agent("contoso-agent")
         with self.assertRaises(fixture_mod.FixtureRefused):
             self.fixture.agent_state("contoso-agent", "lease_live")
+        with self.assertRaises(fixture_mod.FixtureRefused):
+            self.fixture.account_budget("contoso-account", 10)
+
+    def test_account_budget_refuses_bad_input_before_any_write(self):
+        # #10248: the core stores a strictly positive daily envelope and a
+        # valid IANA zone. The public helper must refuse everything the core
+        # would refuse (or silently turn into the default) before writing.
+        self.fixture._created = True
+        self.fixture._db = object()
+        with mock.patch.object(states_mod, "put_account_budget",
+                               return_value={"ok": True}) as put:
+            for account in ("", "Not A Name", "-bad", 3, None):
+                with self.subTest(account=account), \
+                        self.assertRaises(fixture_mod.FixtureRefused):
+                    self.fixture.account_budget(account, 10)
+            for amount in (0, -1, float("nan"), float("inf"), "nope", None, True):
+                with self.subTest(amount=amount), \
+                        self.assertRaises(fixture_mod.FixtureRefused):
+                    self.fixture.account_budget("contoso-account", amount)
+            for zone in ("Not/AZone", "", 3):
+                with self.subTest(zone=zone), \
+                        self.assertRaises(fixture_mod.FixtureRefused):
+                    self.fixture.account_budget("contoso-account", 10, tz=zone)
+            put.assert_not_called()
 
     def test_an_unknown_state_a_bad_name_or_option_is_refused(self):
         self.fixture._created = True
@@ -285,6 +315,77 @@ class FixtureStatesDatabaseTest(unittest.TestCase):
             self.state("reservation_open", account=account, usd=0.01,
                        limit_usd=1)
         self.assertIn("envelope full", str(caught.exception))
+
+    def test_an_account_budget_is_set_and_read_without_a_reservation(self):
+        # #10248: the envelope alone, no agent, no reservation, no cost row.
+        account = "budget-only-10248"
+        report = self.fixture.account_budget(account, 12.5, tz="UTC")
+        self.assertEqual(report["schema"], fixture_mod.ACCOUNT_BUDGET_SCHEMA)
+        self.assertEqual(report["billing_account"], account)
+        self.assertEqual(report["usd"], 12.5)
+        self.assertEqual(report["tz"], "UTC")
+        self.assertRegex(report["period"], r"^\d{4}-\d{2}-\d{2}$")
+        self.assertGreater(report["reset_ts"], 0)
+        for key in ("settled", "reserved", "kept"):
+            self.assertEqual(report[key], 0.0)
+        self.assertEqual(report["remaining"], 12.5)
+        self.assertEqual(self.fixture._db.query(
+            "SELECT count(*) AS n FROM account_reservations"
+            " WHERE billing_account = %s", (account,))[0]["n"], 0)
+        self.assertEqual(self.fixture._db.query(
+            "SELECT count(*) AS n FROM turn_costs"
+            " WHERE billing_account = %s", (account,))[0]["n"], 0)
+        # #7345's public read sees the cap and the zone; #8343's reservation
+        # view has no row for the account.
+        read = self.fixture.cli("budget", "account", account, "--json")
+        self.assertEqual(read.returncode, 0, read.stderr)
+        document = json.loads(read.stdout)
+        self.assertTrue(document["available"], document)
+        self.assertEqual((document["usd"], document["tz"]), (12.5, "UTC"))
+        self.assertEqual(document["remaining_usd"], 12.5)
+        view = self.fixture.cli("reservations", "--json")
+        self.assertEqual(view.returncode, 0, view.stderr)
+        self.assertEqual([row for row in json.loads(view.stdout)["reservations"]
+                          if row["billing_account"] == account], [])
+
+    def test_an_account_budget_is_replaced_and_idempotent(self):
+        account = "budget-replace-10248"
+        first = self.fixture.account_budget(account, 10)
+        self.assertEqual(first["tz"], states_mod.DEFAULT_TZ)
+        events = self._budget_events(account)
+        second = self.fixture.account_budget(account, 4.5, tz="Asia/Tokyo")
+        self.assertEqual((second["usd"], second["tz"]), (4.5, "Asia/Tokyo"))
+        self.assertEqual(self._budget_events(account), events + 1)
+        # The same values leave the envelope, and its journal, unchanged.
+        same = self.fixture.account_budget(account, 4.5, tz="Asia/Tokyo")
+        self.assertEqual((same["usd"], same["tz"]), (4.5, "Asia/Tokyo"))
+        self.assertEqual(self._budget_events(account), events + 1)
+        # An omitted zone keeps the existing envelope's zone.
+        kept_zone = self.fixture.account_budget(account, 6)
+        self.assertEqual((kept_zone["usd"], kept_zone["tz"]), (6.0, "Asia/Tokyo"))
+        self.assertEqual(self.fixture._db.query(
+            "SELECT count(*) AS n FROM account_reservations"
+            " WHERE billing_account = %s", (account,))[0]["n"], 0)
+
+    def _budget_events(self, account):
+        return self.fixture._db.query(
+            "SELECT count(*) AS n FROM budget_events WHERE scope = %s",
+            ("account:%s" % account,))[0]["n"]
+
+    def test_an_invalid_account_budget_is_refused_before_any_write(self):
+        account = "budget-refused-10248"
+        before = self._account_snapshot()
+        for amount in (0, -1, float("nan"), float("inf"), "nope", None, True):
+            with self.subTest(amount=amount), \
+                    self.assertRaises(fixture_mod.FixtureRefused):
+                self.fixture.account_budget(account, amount)
+        for zone in ("Not/AZone", "", 3):
+            with self.subTest(zone=zone), \
+                    self.assertRaises(fixture_mod.FixtureRefused):
+                self.fixture.account_budget(account, 10, tz=zone)
+        with self.assertRaises(fixture_mod.FixtureRefused):
+            self.fixture.account_budget("Not A Name", 10)
+        self.assertEqual(self._account_snapshot(), before)
 
     def test_a_cost_row_is_recorded(self):
         cost = self.state("cost", usd=0.4, input_tokens=10, output_tokens=2)
