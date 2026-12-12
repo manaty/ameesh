@@ -3,7 +3,7 @@
 
 `<state_dir>/trains/<digest>.clone`, `<state_dir>/trains/shadow/<digest>.clone`
 and `<state_dir>/radar/<project>.clone` are private working clones of the
-merge train and of the radar. They are caches, not the only copy of anything:
+merge train and of the radar. They are meant to be caches, because:
 
 * `resolutions.Replayer.ensure()` recreates a missing clone (and resets an
   existing one) from the project's repository;
@@ -15,6 +15,10 @@ merge train and of the radar. They are caches, not the only copy of anything:
   (`refs/ameesh/resolutions/...`, `resolutions`); a local
   `refs/ameesh/candidates/*` draft is checked by the refs guard below, so a
   draft that is not on the forge keeps the clone.
+
+A clone can still hold the only copy of a ref that origin no longer names.
+The refs guard below therefore keeps it unless every local ref is proved
+preserved off-host now.
 
 Until #10371 they were never reported nor removed, so they accumulated one
 0.3-1 GiB clone per train digest (and per radar project). A clone is removed
@@ -39,18 +43,21 @@ only when ALL of this is proved:
   other linked worktree and no ignored file outside the build artifacts
   (an ignored `.env` would go with it);
 * no nested Git copy (a nested clone with its own work would go with it);
-* every local ref is proved preserved off-host (or the clone stays):
-  `refs/ameesh/queue/*`, `refs/ameesh/trains/*`, `refs/ameesh/land/target`
-  and `refs/ameesh/seen-lease` are fetch caches — only a `git fetch` from
-  origin writes them (`merge_queue.fetch_fresh`, `train_git.materialize`,
-  `land.fresh_target`, `land.remote_lease`), so their commit was fetched
-  from the forge, never authored locally. Every other local ref and a
-  detached HEAD must be reachable from a remote-tracking ref or from a
-  fetch-cache tip, be named exactly by a live origin ref (`git ls-remote`,
-  one bounded read per origin), or be a derived train commit whose parents
-  are proved and whose tree is exactly a clean `git merge-tree --write-tree`
-  of them (no manual edit, no hidden resolution; the proof of
-  `ci._composition_chain`, #8156). An unproved ref keeps the clone, named;
+* every local ref and a detached HEAD is proved preserved off-host right
+  now (or the clone stays). The proof is the live origin, read again by
+  `git ls-remote` (one bounded read per origin, cached for the pass): an
+  object named exactly by a live origin ref, a commit reachable from one
+  of the commits a live ref names and present in the clone (`git
+  rev-list`), or a derived train commit whose parents are proved and whose
+  tree is exactly a clean `git merge-tree --write-tree` of them (no manual
+  edit, no hidden resolution; the proof of `ci._composition_chain`,
+  #8156). The cached `refs/remotes/*` and the `refs/ameesh/*` fetch refs
+  (`merge_queue.fetch_fresh`, `train_git.materialize`,
+  `land.fresh_target`, `land.remote_lease`) are **not** proof on their
+  own: the remote branch they were fetched from may have been deleted or
+  force-pushed since, leaving its commit only in this clone. A fetch cache
+  is therefore a subject like any other local ref; an unproved ref keeps
+  the clone, named;
 * the inventory is complete and the budget not spent (else nothing is
   removed and the reason is reported).
 
@@ -65,6 +72,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 import time
 
 from . import build_artifacts
@@ -83,10 +91,6 @@ ROOTS = (("train", ("trains",)),
          ("shadow", ("trains", "shadow")),
          ("radar", ("radar",)))
 
-#: refs that only a `git fetch` from origin writes (see the module docstring)
-FETCH_CACHE_PREFIXES = ("refs/ameesh/queue/", "refs/ameesh/trains/")
-FETCH_CACHE_REFS = ("refs/ameesh/land/target", "refs/ameesh/land/target-lot",
-                    "refs/ameesh/seen-lease")
 #: bound of one origin ref listing; above it the listing is a doubt
 ORIGIN_REF_LIMIT = 50_000
 #: delay of one origin listing; a silent forge keeps the clone
@@ -151,20 +155,31 @@ def _lock_clone(path: str, *, create: bool):
     return "held", handle
 
 
-def _fetch_cache(ref: str) -> bool:
-    """True for a ref only a `git fetch` from origin writes (module docstring).
+def _git_input(args: list[str], path: str, text: str, *, budget):
+    """`hk._git` with standard input (the origin ids of one `rev-list` read).
 
-    Its commit was fetched from a branch of the forge: it is a stale copy at
-    worst, never a commit authored locally and never pushed."""
-    return ref in FETCH_CACHE_REFS or ref.startswith(FETCH_CACHE_PREFIXES)
+    `rev-list --stdin` avoids one argument per live origin ref: a busy forge
+    advertises more ids than a command line can carry. None when Git cannot
+    run or the budget is spent."""
+    timeout = hk.GIT_TIMEOUT
+    if budget is not None:
+        timeout = budget.timeout(timeout)
+        if timeout <= 0.0:
+            return None
+    try:
+        return subprocess.run(["git", "-C", path, *args], input=text,
+                              capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
 
 
 def _local_refs(path: str, budget) -> list[tuple[str, str, str]] | None:
     """`(refname, object, commit)` of every local ref and of a detached HEAD.
 
-    `refs/remotes/*` is the proof base, not a subject. `commit` is empty for
-    an object that is not a commit (a tag whose peeled commit is unreadable,
-    a tree): its ref cannot be proved and the caller keeps the clone. None
+    `refs/remotes/*` is neither a subject nor a proof base: only a live origin
+    read names what is preserved now. `commit` is empty for an object that is
+    not a commit (a tag whose peeled commit is unreadable, a tree): its ref
+    cannot be proved by reachability and the caller keeps the clone. None
     when Git cannot list them."""
     proc = hk._git(["for-each-ref",
                     "--format=%(refname) %(objectname) %(objecttype) %(*objectname)"],
@@ -196,17 +211,23 @@ def _local_refs(path: str, budget) -> list[tuple[str, str, str]] | None:
     return rows
 
 
-def _reachable(path: str, bases, budget) -> set | None:
-    """The commits reachable from the remote-tracking refs and from `bases`
-    (the fetch-cache tips), or None when Git cannot say.
+def _reachable(path: str, origin, budget) -> set | None:
+    """The commits reachable from the ids a live origin names now, or None.
 
-    A commit in this set is preserved: every remote-tracking ref was fetched
-    from the forge, and a fetch-cache ref is a fetched copy (module
-    docstring). The commits of a derived train commit are proved separately."""
+    `origin` is the `git ls-remote` id set of the pass (a superset that also
+    names tag objects, trees and objects the clone does not have);
+    `--ignore-missing` drops the ids absent from the clone and the ones that
+    are not commits. The base is the live listing, never a cached
+    remote-tracking ref: a branch deleted or force-pushed after the last
+    fetch no longer preserves the commits only it named (module docstring).
+    """
     if budget is not None and budget.expired():
         return None
-    proc = hk._git(["rev-list", "--remotes", *sorted(set(bases))], path,
-                   budget=budget)
+    if not origin:
+        return set()
+    proc = _git_input(["rev-list", "--ignore-missing", "--stdin"], path,
+                      "".join("%s\n" % sha for sha in sorted(origin)),
+                      budget=budget)
     if proc is None or proc.returncode != 0:
         return None
     return set(proc.stdout.split())
@@ -288,12 +309,13 @@ def _derived(path: str, sha: str, reachable, memo: dict, budget,
 
 
 def _origin_refs(path: str, cache: dict, budget) -> set | None:
-    """Every object id a live origin names, or None if it cannot be read.
+    """Every object id a live origin names right now, or None if unreadable.
 
     One `git ls-remote` per origin URL and pass (`cache`); a bound refuses an
     unreasonable listing, and a silent or unreadable forge is a doubt: the
-    caller then keeps the clone. Only an exact id is proof; ancestry needs
-    objects the clone may not have."""
+    caller then keeps the clone. The listing is both the exact-name proof and
+    the only base of the reachability proof; a cached remote-tracking ref is
+    never one (module docstring)."""
     remote = hk._git(["remote", "get-url", "origin"], path, budget=budget)
     if remote is None or remote.returncode != 0 or not remote.stdout.strip():
         return None
@@ -326,45 +348,41 @@ def _origin_refs(path: str, cache: dict, budget) -> set | None:
 def _refs_guards(path: str, *, budget, remote: dict) -> str:
     """Why a local ref is not proved preserved off-host, empty when all are.
 
-    A fetch-cache ref is exempt (only a `git fetch` writes it). Every other
-    local ref and a detached HEAD needs one of three proofs: reachable from
-    a remote-tracking ref or a fetch cache (the commit came from the forge),
-    named exactly by a live origin ref (an annotated tag object, a branch),
-    or a derived train commit (module docstring). The first unproved ref is
-    the reason; the clone stays."""
+    No local ref is exempt, including the fetch caches: the branch a cache
+    was fetched from may have been deleted or force-pushed since. Every ref
+    and a detached HEAD needs one of three proofs: reachable from a commit a
+    live origin ref names now (the commit survives there), named exactly by a
+    live origin ref (a branch tip, an annotated tag object), or a derived
+    train commit whose parents are proved (module docstring). The first
+    unproved ref is the reason; the clone stays."""
     rows = _local_refs(path, budget)
     if rows is None:
         return "local refs unreadable"
-    bases = [commit for ref, _obj, commit in rows if _fetch_cache(ref) and commit]
-    checked = [row for row in rows if not _fetch_cache(row[0])]
-    if not checked:
+    if not rows:
         return ""
-    reachable = _reachable(path, bases, budget)
+    origin = _origin_refs(path, remote, budget)
+    if origin is None:
+        ref, obj, _commit = rows[0]
+        return "local ref %s (%s) not proved on origin (origin unreadable)" % (
+            ref, obj[:12])
+    reachable = _reachable(path, origin, budget)
     if reachable is None:
         return "commit graph not verifiable (git rev-list)"
     memo: dict = {}
-    unproved = []
-    for ref, obj, commit in checked:
+    for ref, obj, commit in rows:
         # A tag names its own object (the message and signature of an
         # annotated tag); only the live origin proves that object survived,
         # never a branch that happens to point to the same commit.
         if ref.startswith("refs/tags/"):
-            unproved.append((ref, obj))
+            if obj not in origin:
+                return "local ref %s (%s) not proved on origin" % (ref, obj[:12])
             continue
         if commit and (commit in reachable
                        or _derived(path, commit, reachable, memo, budget)):
             continue
-        unproved.append((ref, obj))
-    if not unproved:
-        return ""
-    origin = _origin_refs(path, remote, budget)
-    if origin is None:
-        ref, obj = unproved[0]
-        return "local ref %s (%s) not proved on origin (origin unreadable)" % (
-            ref, obj[:12])
-    for ref, obj in unproved:
-        if obj not in origin:
-            return "local ref %s (%s) not proved on origin" % (ref, obj[:12])
+        if obj in origin:
+            continue
+        return "local ref %s (%s) not proved on origin" % (ref, obj[:12])
     return ""
 
 

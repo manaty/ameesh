@@ -2,10 +2,13 @@
 """#10371: the regenerable state clones of the trains and the radar.
 
 A clone is removed only when it is idle, unlocked, clean, its local refs
-are proved preserved off-host (a fetched cache, a live origin ref, or a train
-merge whose tree is exactly a clean `merge-tree` of its parents), and its
-removal leaves no work behind. These tests pin the guards one by one on real
-Git repositories.
+are proved preserved off-host by the live origin (an exactly named id, a
+commit reachable from a current origin tip, or a train merge whose tree is
+exactly a clean `merge-tree` of its parents), and its removal leaves no work
+behind. A cached remote-tracking or fetch ref is never proof by itself: a
+remote branch deleted or force-pushed since the last fetch would leave its
+commit only in the clone. These tests pin the guards one by one on real Git
+repositories.
 """
 from __future__ import annotations
 
@@ -268,14 +271,86 @@ class StateClonesTest(unittest.TestCase):
         row = self.plan_for(path, self.reap())
         self.assertEqual(row["action"], "retrait")
 
-    def test_fetch_cache_ref_does_not_keep_the_clone(self):
-        """A ref only a fetch writes is a stale copy, never local work."""
+    def test_unpublished_fetch_cache_ref_keeps_the_clone(self):
+        """A fetch cache is only a copy: if origin no longer names its commit,
+        the clone may be the last copy and is kept (cx2 #10371)."""
         path = self.clone()
         base = _git(path, "rev-parse", "HEAD").strip()
         tree = _git(path, "rev-parse", "HEAD^{tree}").strip()
         sha = _git(path, "commit-tree", tree, "-p", base,
                    input_text="cache").strip()
         _git(path, "update-ref", "refs/ameesh/queue/agent/draft", sha)
+        row = self.plan_for(path, self.reap())
+        self.assertEqual(row["action"], "garde")
+        self.assertIn("refs/ameesh/queue/agent/draft", row["detail"])
+        self.assertTrue(os.path.isdir(path))
+
+    def test_published_fetch_cache_ref_is_removed(self):
+        """The same cache is proof once origin names its commit now."""
+        path = self.clone()
+        _git(path, "checkout", "-q", "-b", "draft")
+        self.commit(path)
+        _git(path, "push", "-q", "origin",
+             "HEAD:refs/ameesh/queue/agent/draft")
+        _git(path, "fetch", "-q", "origin",
+             "refs/ameesh/queue/agent/draft:refs/ameesh/queue/agent/draft")
+        row = self.plan_for(path, self.reap())
+        self.assertEqual(row["action"], "retrait")
+
+    def test_deleted_remote_branch_keeps_a_local_branch(self):
+        """A stale remote-tracking ref is not proof: the branch is gone."""
+        path = self.clone()
+        _git(path, "checkout", "-q", "-b", "wip")
+        self.commit(path)
+        _git(path, "push", "-q", "origin", "HEAD:refs/heads/tmp")
+        _git(path, "fetch", "-q", "origin")
+        _git(path, "push", "-q", "origin", "--delete", "tmp")
+        row = self.plan_for(path, self.reap())
+        self.assertEqual(row["action"], "garde")
+        self.assertIn("local ref refs/heads/wip", row["detail"])
+        self.assertTrue(os.path.isdir(path))
+
+    def test_local_branch_on_a_deleted_remote_history_is_kept(self):
+        """The stale remote tip proves its ancestors; the remote is gone, so
+        the older local branch is not proof either (cx2 #10371)."""
+        path = self.clone()
+        _git(path, "checkout", "-q", "-b", "wip")
+        first = self.commit(path)
+        _git(path, "push", "-q", "origin", "HEAD:refs/heads/tmp")
+        self.commit(path, "work2")
+        _git(path, "push", "-q", "origin", "HEAD:refs/heads/tmp")
+        _git(path, "fetch", "-q", "origin")
+        _git(path, "branch", "older", first)
+        _git(path, "push", "-q", "origin", "--delete", "tmp")
+        row = self.plan_for(path, self.reap())
+        self.assertEqual(row["action"], "garde")
+        self.assertIn("local ref refs/heads/older", row["detail"])
+        self.assertTrue(os.path.isdir(path))
+
+    def test_force_pushed_remote_branch_keeps_a_local_branch(self):
+        """The old tip is still cached in refs/remotes, but origin moved."""
+        path = self.clone()
+        _git(path, "checkout", "-q", "-b", "wip")
+        self.commit(path)
+        _git(path, "push", "-q", "origin", "HEAD:refs/heads/tmp")
+        _git(path, "fetch", "-q", "origin")
+        _git(path, "push", "-q", "-f", "origin", "main:refs/heads/tmp")
+        row = self.plan_for(path, self.reap())
+        self.assertEqual(row["action"], "garde")
+        self.assertIn("local ref refs/heads/wip", row["detail"])
+        self.assertTrue(os.path.isdir(path))
+
+    def test_local_branch_reachable_from_a_live_remote_tip_is_removed(self):
+        """An ancestor of a current origin tip is preserved: no exact name
+        needed when origin still carries the commit's history."""
+        path = self.clone()
+        ancestor = _git(path, "rev-parse", "HEAD").strip()
+        _write(os.path.join(self.main, "next"), 8)
+        _git(self.main, "add", "next")
+        _git(self.main, "commit", "-q", "-m", "next")
+        _git(self.main, "push", "-q", "origin", "main")
+        _git(path, "fetch", "-q", "origin")
+        _git(path, "branch", "ancestor", ancestor)
         row = self.plan_for(path, self.reap())
         self.assertEqual(row["action"], "retrait")
 
