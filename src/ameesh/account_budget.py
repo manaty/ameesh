@@ -34,6 +34,7 @@ Spend made with the same keys outside ameesh is not seen (coverage boundary,
 from __future__ import annotations
 
 import math
+import re
 import time
 
 from . import db as db_mod
@@ -277,3 +278,198 @@ def read(db, account: str, *, at=None) -> dict:
         return _unavailable(account, observed, "no_envelope")
     return (_envelope(account, rows[0], observed)
             or _unavailable(account, observed, "invalid_envelope"))
+
+
+#: #10250 : a module's reservation outside a runner turn, on a bench database
+RESERVATION_SCHEMA = "ameesh-account-reservation/1"
+#: closed refusal reasons of `module_reserve`/`module_settle`
+RESERVATION_REASONS = (
+    "invalid_request", "unknown_agent", "unknown_account", "envelope_exceeded",
+    "agent_busy", "foreign_owner", "spend_key_conflict", "already_closed",
+    "unknown_reservation", "not_open")
+#: the ceiling of ONE module reservation, whatever the envelope (USD)
+MODULE_MAX_USD = 20.0
+#: settlement states a module may write (the runner's `kept` is not one)
+MODULE_SETTLE_STATES = ("settled", "released")
+_MODULE = re.compile(r"\A[a-z0-9][a-z0-9-]{0,63}\Z")
+_SPEND_KEY = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
+
+
+class _Refused(Exception):
+    def __init__(self, reason, message, row=None):
+        super().__init__(message)
+        self.reason, self.message, self.row = reason, message, row
+
+
+def _module_key(module: str, spend_key: str) -> str:
+    """The stored ledger key: namespaced by the module, so a module key never
+    names a runner turn nor another module's reservation."""
+    return "module:%s:%s" % (module, spend_key)
+
+
+def _reservation_doc(module, agent, account, spend_key, *, ok, reason=None,
+                     message=None, replayed=False, row=None, usage=None):
+    usage_doc = None
+    if usage:
+        usage_doc = {"usd": round(float(usage["usd"]), 6),
+                     "settled_usd": round(float(usage["settled"]), 6),
+                     "reserved_usd": round(float(usage["reserved"]), 6),
+                     "kept_usd": round(float(usage["kept"]), 6),
+                     "remaining_usd": round(max(0.0, float(usage["usd"]) - used(usage)), 6),
+                     "tz": usage.get("tz"), "period": usage.get("period")}
+    return {
+        "schema": RESERVATION_SCHEMA,
+        "ok": bool(ok),
+        "reason": reason,
+        "message": message,
+        "replayed": bool(replayed),
+        "module": module,
+        "agent": agent,
+        "billing_account": account,
+        "spend_key": spend_key,
+        "usd": round(float(row["usd"]), 6) if row else None,
+        "state": row["state"] if row else None,
+        "period": str(row["period"]) if row and row.get("period") is not None else None,
+        "budget": usage_doc,
+    }
+
+
+def _check_request(module, agent, account, spend_key):
+    if not isinstance(module, str) or not _MODULE.match(module):
+        raise _Refused("invalid_request", "module must be a plain module name")
+    if not isinstance(agent, str) or not agent or len(agent) > 64:
+        raise _Refused("invalid_request", "agent must be a registered agent name")
+    if not isinstance(account, str) or not account or len(account) > 128:
+        raise _Refused("invalid_request", "account must be a billing account name")
+    if not isinstance(spend_key, str) or not _SPEND_KEY.match(spend_key):
+        raise _Refused("invalid_request",
+                       "spend_key must be 1-128 characters of [A-Za-z0-9._:-]")
+
+
+_ROW = ("select id, billing_account, agent, state, usd::float8 as usd,"
+        " period::text as period, closed_by from account_reservations"
+        " where spend_key = %s order by id desc limit 1")
+
+
+def module_reserve(db, *, module: str, agent: str, account: str, usd,
+                   spend_key: str) -> dict:
+    """Reserves `usd` on `account` for `agent`, on behalf of `module` (#10250).
+
+    The runner's admission (`account_reserve_tx`: account advisory lock, one
+    transaction, settled + open + kept + this one within the cap), plus what
+    a module call needs on top: the agent is registered under this exact
+    name, the account HAS an envelope (no envelope = refused, never an
+    unbounded spend), the amount is finite, > 0 and <= MODULE_MAX_USD, and
+    the agent holds no other open reservation — the core admission would
+    otherwise mark it `kept`, changing a runner turn's accounting. The same
+    `spend_key` replayed with the same agent, account and amount while open
+    returns the reservation (`replayed`); once closed it is never reopened.
+    Returns an `ameesh-account-reservation/1` document; a database failure
+    propagates."""
+    try:
+        _check_request(module, agent, account, spend_key)
+        try:
+            amount = float(usd)
+        except (TypeError, ValueError):
+            amount = math.nan
+        if isinstance(usd, bool) or not math.isfinite(amount) or amount <= 0 \
+                or amount > MODULE_MAX_USD:
+            raise _Refused("invalid_request", "usd must be a finite amount in"
+                           " (0, %.2f]" % MODULE_MAX_USD)
+        key = _module_key(module, spend_key)
+        with db.transaction() as tx:
+            # Lock order: the key, then the agent, then (inside the core
+            # admission) the account; settle takes the key first too.
+            tx.query("select pg_advisory_xact_lock(hashtext(%s))",
+                     ("ameesh-module-reservation:%s" % key,))
+            tx.query("select pg_advisory_xact_lock(hashtext(%s))",
+                     ("ameesh-module-reservation-agent:%s" % agent,))
+            existing = tx.query(_ROW, (key,))
+            if existing:
+                row = existing[0]
+                if row["agent"] != agent or row["billing_account"] != account:
+                    raise _Refused("foreign_owner", "spend_key belongs to another"
+                                   " agent or account")
+                if abs(float(row["usd"]) - amount) > 1e-9:
+                    raise _Refused("spend_key_conflict", "spend_key already reserved"
+                                   " another amount", row)
+                if row["state"] != "open":
+                    raise _Refused("already_closed", "spend_key already %s; a new"
+                                   " spend needs a new key" % row["state"], row)
+                return _reservation_doc(module, agent, account, spend_key, ok=True,
+                                        replayed=True, row=row,
+                                        usage=_usage_row(tx, account))
+            if storage.of(tx).agents.get_exact(agent) is None:
+                raise _Refused("unknown_agent", "agent is not registered")
+            if not _usage_row(tx, account):
+                raise _Refused("unknown_account", "account has no envelope")
+            if tx.query("select 1 from account_reservations where agent = %s"
+                        " and state = 'open' limit 1", (agent,)):
+                raise _Refused("agent_busy", "agent already holds an open reservation")
+            got = storage.of(tx).budgets.account_reserve_tx(tx, account, agent,
+                                                            amount, key)
+            if not got["ok"]:
+                raise _Refused("envelope_exceeded", exhausted_reason(account, got["usage"]))
+            if got["usage"] is None:
+                # The envelope vanished between the read and the lock: an
+                # uncapped row must not survive, the transaction rolls back.
+                raise _Refused("unknown_account", "account has no envelope")
+            row = tx.query(_ROW, (key,))[0]
+            usage = _usage_row(tx, account)
+        return _reservation_doc(module, agent, account, spend_key, ok=True,
+                                row=row, usage=usage)
+    except _Refused as refused:
+        return _reservation_doc(module, agent, account, spend_key, ok=False,
+                                reason=refused.reason, message=refused.message,
+                                row=refused.row)
+
+
+def module_settle(db, *, module: str, agent: str, account: str, spend_key: str,
+                  state: str = "settled") -> dict:
+    """Closes `module`'s reservation `spend_key` as `settled` or `released`.
+
+    Only the same module (key namespace), agent and account close it; the
+    journal names `module:<name>` as `closed_by`. A reservation already in
+    the requested state, closed by this module, is a replay (`replayed`);
+    `kept` (the agent reserved again elsewhere) or the other state is
+    `not_open`. No cost row is written: the envelope counts settled spend
+    from the cost ledger only, so on its own a settlement frees the amount."""
+    try:
+        _check_request(module, agent, account, spend_key)
+        if state not in MODULE_SETTLE_STATES:
+            raise _Refused("invalid_request", "state must be settled or released")
+        key = _module_key(module, spend_key)
+        actor = "module:%s" % module
+        with db.transaction() as tx:
+            tx.query("select pg_advisory_xact_lock(hashtext(%s))",
+                     ("ameesh-module-reservation:%s" % key,))
+            rows = tx.query(_ROW.replace(" limit 1", " limit 1 for update"), (key,))
+            if not rows:
+                raise _Refused("unknown_reservation", "no reservation of this module"
+                               " carries spend_key")
+            row = rows[0]
+            if row["agent"] != agent or row["billing_account"] != account:
+                raise _Refused("foreign_owner", "spend_key belongs to another agent"
+                               " or account")
+            if row["state"] == state and row["closed_by"] == actor:
+                return _reservation_doc(module, agent, account, spend_key, ok=True,
+                                        replayed=True, row=row,
+                                        usage=_usage_row(tx, account))
+            if row["state"] != "open":
+                raise _Refused("not_open", "reservation is %s" % row["state"], row)
+            tx.execute("update account_reservations set state = %s,"
+                       " closed_at = clock_timestamp(), closed_by = %s where id = %s",
+                       (state, actor, row["id"]))
+            row = tx.query(_ROW, (key,))[0]
+            usage = _usage_row(tx, account)
+        return _reservation_doc(module, agent, account, spend_key, ok=True,
+                                row=row, usage=usage)
+    except _Refused as refused:
+        return _reservation_doc(module, agent, account, spend_key, ok=False,
+                                reason=refused.reason, message=refused.message,
+                                row=refused.row)
+
+
+def _usage_row(tx, account):
+    rows = storage.of(tx).budgets.account_usage(account)
+    return rows[0] if rows else None
