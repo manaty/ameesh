@@ -856,7 +856,10 @@ INSERT INTO pg_temp.ameesh_contrat (rel, cols) VALUES
         'id', 'work_item_id', 'state', 'actor', 'created_at'
     ]),
     ('work_item_milestones', ARRAY[
-        'id', 'work_item_id', 'kind', 'at', 'sha', 'actor', 'verdict'
+        'id', 'work_item_id', 'kind', 'at', 'sha', 'actor', 'verdict',
+        -- #10177 (0660) : un jalon annulé par `work reopen` reste lisible ;
+        -- l'annulation est un ÉTAT, pas un secret
+        'annulled'
     ]),
     ('project_modules', ARRAY['project', 'module', 'canon', 'types']),
     ('work_module_milestones', ARRAY[
