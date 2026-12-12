@@ -504,8 +504,11 @@ git -C <clone> merge-base --is-ancestor origin/<base> origin/<défaut> \
 ```
 
 Autres fermetures : `ameesh work close <id> --abandoned | --superseded-by
-<id> | --done` (`--done` : lot livré sans fusion, sans branche). Un lot passé
-`promoted` par erreur : `ameesh work move <id> merged
+<id> | --done` (`--done` : lot livré sans fusion, sans branche). Une
+fermeture annulée se rouvre explicitement, avec son motif :
+`ameesh work reopen <id> --note "…"` (#10177 ; le lot revient en `intake`,
+les jalons `closed`/`delivered` sont annulés, l'historique reste lisible).
+Un lot passé `promoted` par erreur : `ameesh work move <id> merged
 --correct "raison"` (humains, orchestrateurs et agents de conception
 seulement ; tracé au journal).
 

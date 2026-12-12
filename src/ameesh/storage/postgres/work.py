@@ -456,6 +456,17 @@ def _effective_merged(alias: str) -> str:
             % (alias, alias))
 
 
+#: #10177 : un jalon de livraison antérieur au dernier `work reopen` ne compte
+#: plus dans les délais ni dans les échantillons d'estimation — la mesure
+#: reste dans `work_item_measures`, mais le lot rouvert n'est pas livré. Un
+#: lot refermé puis recompris après la réouverture écrit un jalon postérieur,
+#: qui compte à nouveau.
+def _after_last_reopen(alias: str) -> str:
+    return ("%s.at > coalesce((SELECT max(r.at) FROM work_item_milestones r"
+            " WHERE r.work_item_id = %s.work_item_id AND r.kind = 'reopened'),"
+            " '-infinity'::timestamptz)" % (alias, alias))
+
+
 #: Les délais d'un lot, dérivés de ses jalons (L10, R19). Forme **stable** :
 #: L24 (`ameesh progress`) et Nexlink la consomment telle quelle ; une étape qui
 #: n'a pas eu lieu est NULL, jamais zéro. Le premier gel et le premier verdict
@@ -492,10 +503,11 @@ _DELAYS_SELECT = """
       LEFT JOIN LATERAL (
             SELECT max(m.at) AS at FROM work_item_milestones m
              WHERE m.work_item_id = w.id AND m.kind = 'merged'
-               AND __MERGED_EFFECTIVE__) fus ON true
+               AND __MERGED_EFFECTIVE__ AND __AFTER_REOPEN__) fus ON true
       LEFT JOIN LATERAL (
             SELECT min(m.at) AS at FROM work_item_milestones m
-             WHERE m.work_item_id = w.id AND m.kind = 'delivered') liv ON true
+             WHERE m.work_item_id = w.id AND m.kind = 'delivered'
+               AND NOT m.annulled AND __AFTER_REOPEN__) liv ON true
       LEFT JOIN LATERAL (
             SELECT count(*) AS n FROM work_item_milestones m
              WHERE m.work_item_id = w.id AND m.kind = 'verdict') allv ON true
@@ -503,7 +515,8 @@ _DELAYS_SELECT = """
             SELECT count(*) AS n FROM work_item_milestones m
              WHERE m.work_item_id = w.id AND m.kind = 'verdict'
                AND m.verdict = 'blocked') blk ON true
-""".replace("__MERGED_EFFECTIVE__", _effective_merged("m"))
+""".replace("__MERGED_EFFECTIVE__", _effective_merged("m")).replace(
+    "__AFTER_REOPEN__", _after_last_reopen("m"))
 
 
 class _Refrozen(Exception):
@@ -2690,9 +2703,10 @@ class WorkItems(interface.WorkItems):
             """
             SELECT id, work_item_id, kind, sha, actor, verdict, note,
                    extract(epoch from at)::float8 as at_ts, at,
-                   (kind = 'merged'
-                    AND agent_mesh_merged_annulled(work_item_id, at)) AS annulled
-              FROM work_item_milestones
+                   (m.annulled
+                    OR (kind = 'merged'
+                        AND agent_mesh_merged_annulled(work_item_id, at))) AS annulled
+              FROM work_item_milestones m
              WHERE work_item_id = %s
              ORDER BY at DESC, id DESC LIMIT %s
             """,
@@ -3558,11 +3572,20 @@ class WorkItems(interface.WorkItems):
         return rows[0] if rows else None
 
     def by_unique_refs(self, keys) -> list[dict]:
+        """#9790 : les lots de ces clés durables. #10177 : chaque ligne porte
+        `closed_by`, l'acteur du dernier jalon `closed` (y compris annulé par
+        un `work reopen`), à côté de `close_reason` — une lecture bornée, une
+        sous-requête par lot, sans un `work show` par clé."""
         wanted = sorted({str(k).strip() for k in keys if str(k or "").strip()})
         if not wanted:
             return []
         return self.db.query(
-            "SELECT %s FROM work_items WHERE unique_ref IN (%s) ORDER BY id"
+            "SELECT %s,"
+            "       coalesce((SELECT m.actor FROM work_item_milestones m"
+            "                  WHERE m.work_item_id = work_items.id"
+            "                    AND m.kind = 'closed'"
+            "                  ORDER BY m.at DESC, m.id DESC LIMIT 1), '') AS closed_by"
+            "  FROM work_items WHERE unique_ref IN (%s) ORDER BY id"
             % (item_columns(self.db), ", ".join(["%s"] * len(wanted))), tuple(wanted))
 
     def by_package(self, package_id) -> list[dict]:
@@ -3898,6 +3921,46 @@ class WorkItems(interface.WorkItems):
                     " VALUES (%s, 'delivered', %s, %s, %s)"
                     " ON CONFLICT DO NOTHING RETURNING id",
                     (int(item_id), sha or "", actor or "", note or ""))
+            return rows[0]
+
+    def reopen(self, item_id, *, note, actor) -> dict | None:
+        """#10177 : rouvre un lot `closed`, dans une seule transaction.
+
+        `closed` → `intake` : la fermeture est effacée de la ligne
+        (`close_reason`, `closed_at`, `superseded_by`), les jalons `closed` et
+        `delivered` ACTIFS reçoivent `annulled = true` (les lignes restent,
+        aucun jalon n'est réécrit ni supprimé), un jalon `reopened` nomme
+        l'acteur et le motif, et l'événement de journal porte le même texte.
+        Un lot pinné sur une révision Process n'est jamais rouvert ici : le
+        filtre est dans le SQL (#1922/N8), comme pour la fermeture.
+        `superseded_by` non nul : refus par le filtre (une décision typée se
+        retire d'abord). None si le lot n'est plus `closed` (course perdue)."""
+        with self.db.transaction() as tx:
+            if not _lock_migration_writer(tx, item_id):
+                return None
+            rows = tx.query(
+                f"""
+                UPDATE work_items
+                   SET state = '{lifecycle.REQUESTED}', close_reason = NULL,
+                       superseded_by = NULL, closed_at = NULL, updated_at = now()
+                 WHERE id = %s AND state = '{lifecycle.CLOSED}'
+                   AND superseded_by IS NULL AND __UNPINNED__
+                RETURNING __COLUMNS__
+                """.replace("__COLUMNS__", item_columns(self.db)).replace(
+                    "__UNPINNED__", _UNPINNED),
+                (int(item_id),))
+            if not rows:
+                return None
+            tx.execute(
+                "UPDATE work_item_milestones SET annulled = true"
+                " WHERE work_item_id = %s AND NOT annulled"
+                "   AND kind IN ('closed', 'delivered')",
+                (int(item_id),))
+            tx.execute(
+                "INSERT INTO work_item_milestones (work_item_id, kind, actor, note)"
+                " VALUES (%s, 'reopened', %s, %s)",
+                (int(item_id), actor or "", note or ""))
+            WorkItems(tx)._event(int(item_id), lifecycle.REQUESTED, note, actor)
             return rows[0]
 
     def rectify_close(self, item_id, *, current_reason, reason, actor, note) -> dict | None:
@@ -4499,18 +4562,24 @@ class WorkItems(interface.WorkItems):
             # `merged` annulés par une correction. Le max de #1693 faisait
             # glisser la fin d'un lot historique au jalon `delivered` le plus
             # récent et faussait la table de référence.
+            # #10177 : une livraison annulée par `work reopen`, ou antérieure
+            # au dernier reopen, n'est plus un échantillon (la mesure reste).
             "  JOIN LATERAL (SELECT min(m.at) AS at FROM work_item_milestones m"
             "                 WHERE m.work_item_id = w.id"
             "                   AND m.kind IN ('merged', 'delivered')"
+            "                   AND NOT m.annulled"
             "                   AND (m.kind <> 'merged' OR "
-            + _effective_merged("m") + ")) fus"
+            + _effective_merged("m") + ")"
+            "                   AND " + _after_last_reopen("m") + ") fus"
             "    ON fus.at IS NOT NULL"
             # #9773 : le jalon de livraison hors cible, pour l'étape `delivery`
             # du délai (0 quand la fusion est la livraison : pas de jalon, ou
             # le même instant que `fus`).
             "  LEFT JOIN LATERAL (SELECT min(m.at) AS at FROM work_item_milestones m"
             "                 WHERE m.work_item_id = w.id"
-            "                   AND m.kind = 'delivered') fdel ON true"
+            "                   AND m.kind = 'delivered'"
+            "                   AND NOT m.annulled"
+            "                   AND " + _after_last_reopen("m") + ") fdel ON true"
             # #9775 : l'estimation en vigueur au début est humaine quand il y
             # en a une ; la ligne du module, écrite à la création à côté de
             # l'humaine, ne la remplace pas dans le rapport.

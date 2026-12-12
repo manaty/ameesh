@@ -4,6 +4,9 @@
   ameesh work link <id> <fiche>|--none
   ameesh work close <id> --abandoned | --superseded-by <id>
                           | --delivered --sha <reviewed head> | --done [--note …]  (#988, #1280)
+  ameesh work reopen <id> --note <why> [--actor <actor>] [--json]
+                          (#10177 : annule la fermeture et ses jalons closed/delivered ;
+                           le lot revient en intake)
   ameesh work sync-merges --git-dir D [--target T] [--repo R] [--dry-run] [--json]
                           (cible : celle du lot, sinon `ameesh.target` du dépôt,
                            sinon sa branche par défaut, puis les refs
@@ -43,13 +46,14 @@ import os
 import signal
 import sys
 import threading
+import time
 
 from . import estimates, packet_close, packet_composition, plan_git, plan_github, work
 from .canon import GitError
 from .deprecated import DeprecatedAlias
 
-COMMANDS = ("link", "close", "sync-merges", "sync-branches", "sync-packets", "sync-github",
-            "project-github",
+COMMANDS = ("link", "close", "reopen", "sync-merges", "sync-branches", "sync-packets",
+            "sync-github", "project-github",
             "plan", "estimate", "estimates", "schedule", "measure", "packet")
 
 
@@ -150,6 +154,20 @@ def add_parsers(work_sub, func) -> None:
     p_close.add_argument("--note", default="")
     p_close.add_argument("--actor", default="")
     p_close.set_defaults(func=func)
+
+    p_reopen = work_sub.add_parser(
+        "reopen", help="reopen a closed work item: closed → intake, journaled, the closed "
+                       "and delivered milestones are annulled (#10177)")
+    p_reopen.add_argument("id", type=int)
+    p_reopen.add_argument("--note", required=True, metavar="WHY",
+                          help="why the closure is undone; the reason is written on the "
+                               "`reopened` milestone and in the journal")
+    p_reopen.add_argument("--actor", default="",
+                          help="who reopens (a human: `human:<id>`); a bound agent session "
+                               "acts in its own name")
+    p_reopen.add_argument("--json", action="store_true",
+                          help="print the ameesh.work.reopen/1 object")
+    p_reopen.set_defaults(func=func)
 
     p_merges = work_sub.add_parser(
         "sync-merges", help="close the work items whose frozen content is merged (git, L29)")
@@ -434,6 +452,26 @@ def run(db, args: argparse.Namespace, cfg=None) -> int:
                          superseded_by=args.superseded_by, delivered=args.delivered,
                          done=args.done, sha=args.sha, note=args.note, actor=args.actor)
         print("work item #%d closed: %s" % (row["id"], work.close_label(row)))
+        return 0
+    if command == "reopen":
+        result = work.reopen(db, args.id, note=args.note, actor=args.actor, cfg=cfg)
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+            return 0
+        lot = result["lot"]
+        if not result["reopened"]:
+            print("work item #%d is %s: not reopened" % (lot["id"], lot["state"]))
+            return 0
+        print("work item #%d reopened (closed → intake)" % lot["id"])
+        previous = result["previous"]
+        if previous.get("close_reason") or previous.get("closed_by"):
+            closed_at = previous.get("closed_at")
+            print("previous closure: %s by %s%s" % (
+                work.close_how(previous.get("close_reason")),
+                previous.get("closed_by") or "an unknown actor",
+                " at %s" % time.strftime("%Y-%m-%d %H:%M:%SZ",
+                                         time.gmtime(float(closed_at)))
+                if closed_at is not None else ""))
         return 0
     if command == "sync-merges":
         return _sync_merges(db, args)
