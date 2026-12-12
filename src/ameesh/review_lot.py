@@ -85,10 +85,10 @@ relecture reste due, et le doute n'ouvre jamais une dispense (§8).
 #10367 : un B explicitement tranché (#6669) n'est plus une impasse quand son
 relecteur est retiré. Un constat `refuted` (adjudication indépendante) ne
 bloque plus ; un constat `confirmed` avec correctif est levé par un `ok`
-postérieur d'un relecteur de la **même famille**, jamais par un avis d'une
-autre famille : la mission due reste celle de la famille nommée
-(#6990/#10138). La lecture ne change ni le quorum ni les familles ; elle dit
-seulement si le B qui bloque a été tranché.
+postérieur au correctif (ou à son adjudication) d'un relecteur de la **même
+famille**, jamais par un avis d'une autre famille : la mission due reste celle
+de la famille nommée (#6990/#10138). La lecture ne change ni le quorum ni les
+familles ; elle dit seulement si le B qui bloque a été tranché.
 """
 from __future__ import annotations
 
@@ -1863,17 +1863,48 @@ def _reviewer_gone(db, actor: str) -> bool:
     return row.get("retired_ts") is not None
 
 
-def _finding_lifts(db, block: dict, resolution: Optional[dict], oks) -> bool:
+def _correction_floor(resolution: dict, repo: str) -> float:
+    """#10367 : l'instant à partir duquel un `ok` a pu voir le correctif.
+
+    B d'ameesh-cx2 : un `ok` seulement postérieur au blocage ne prouve rien ;
+    il doit suivre le correctif **ou** son adjudication, sinon un avis rendu
+    avant le correctif lèverait un B confirmé. Le commit du correctif donne
+    l'instant structurel (son horodatage d'auteur) quand le dépôt le porte ;
+    à défaut, l'instant de la résolution (l'adjudication) est la preuve de
+    repli. 0 quand aucune preuve n'est lisible : le blocage reste.
+    """
+    sha = str(resolution.get("correction_sha") or "").strip()
+    if sha and repo:
+        from . import plan_git
+        try:
+            text = plan_git._out(repo, "show", "-s", "--format=%ct", sha)
+        except Exception:  # noqa: BLE001 - dépôt illisible : repli sur l'adjudication
+            text = None
+        try:
+            when = float(text) if text else 0.0
+        except (TypeError, ValueError):
+            when = 0.0
+        if when > 0:
+            return when
+    try:
+        return float(resolution.get("created_ts") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _finding_lifts(db, block: dict, resolution: Optional[dict], oks, *,
+                   repo: str = "") -> bool:
     """#10367 : une résolution explicite (#6669) lève-t-elle ce B ?
 
     `refuted` lève le constat : un adjudicateur indépendant l'a retiré ou
     infirmé. `confirmed` avec un correctif (`basis=correction`) ne lève le
     blocage que si son relecteur ne peut plus rendre le verdict (retiré ou
-    absent) et qu'un `ok` **postérieur** d'un relecteur de la **même famille**
-    est rendu sur la tête fusionnée. La famille reste l'unité de la mission
-    due (#6990/#10138) : un avis d'une autre famille ne remplace pas la
-    famille nommée. Un `confirmed` sans correctif, ou `undecided`, laisse le
-    blocage en vigueur : la correction puis le verdict restent dus.
+    absent) et qu'un `ok` **postérieur au blocage et au correctif** (ou, à
+    défaut de commit lisible, à son adjudication) d'un relecteur de la **même
+    famille** est rendu sur la tête fusionnée. La famille reste l'unité de la
+    mission due (#6990/#10138) : un avis d'une autre famille ne remplace pas
+    la famille nommée. Un `confirmed` sans correctif, ou `undecided`, laisse
+    le blocage en vigueur : la correction puis le verdict restent dus.
     """
     if not isinstance(resolution, dict) or not bool(resolution.get("independent")):
         return False
@@ -1892,6 +1923,9 @@ def _finding_lifts(db, block: dict, resolution: Optional[dict], oks) -> bool:
     family = str(block.get("family") or "").strip().lower()
     if not family or not _reviewer_gone(db, actor):
         return False
+    floor = _correction_floor(resolution, repo)
+    if floor <= 0:
+        return False                  # aucune preuve que le correctif précède l'avis
     from . import merge_queue
     order = merge_queue._mark_order(mark)
     for ok in oks or ():
@@ -1899,8 +1933,15 @@ def _finding_lifts(db, block: dict, resolution: Optional[dict], oks) -> bool:
             continue
         if str(ok.get("actor") or "").strip().lower() == actor.lower():
             continue
-        if merge_queue._mark_order(ok.get("mark") or {}) > order:
-            return True
+        ok_mark = ok.get("mark") or {}
+        if merge_queue._mark_order(ok_mark) <= order:
+            continue
+        try:
+            if float(ok_mark.get("at_ts") or 0.0) <= floor:
+                continue
+        except (TypeError, ValueError):
+            continue
+        return True
     return False
 
 
@@ -1919,8 +1960,9 @@ def guard_delivery(db, item: dict) -> dict:
     #10367 : une résolution explicite du constat (#6669) est relue. Un B
     `refuted` ne bloque plus ; un B `confirmed` avec correctif est levé quand
     son relecteur est retiré (ou absent) et qu'un relecteur de la même famille
-    rend un `ok` postérieur sur la tête fusionnée. La correction et le verdict
-    d'un relecteur présent restent la règle par défaut.
+    rend un `ok` postérieur au blocage **et au correctif** (ou, à défaut, à son
+    adjudication) sur la tête fusionnée. La correction et le verdict d'un
+    relecteur présent restent la règle par défaut.
 
     Un lot de relecture antérieur au correctif, sans marque, garde la règle
     historique (un avis). Ne rend rien ; lève `work.WorkError` quand il manque
@@ -2029,7 +2071,7 @@ def guard_delivery(db, item: dict) -> dict:
             findings = {}
         for block in blocked:
             resolution = findings.get(int(block["mark"].get("id") or 0))
-            if _finding_lifts(db, block, resolution, oks):
+            if _finding_lifts(db, block, resolution, oks, repo=repo):
                 continue
             still.append(block["actor"])
     if still:

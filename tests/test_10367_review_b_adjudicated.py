@@ -21,7 +21,8 @@ from __future__ import annotations
 import unittest
 from unittest import mock
 
-from ameesh import lot_class, merge_queue, registry, review_finding, review_lot, work
+from ameesh import (lot_class, merge_queue, plan_git, registry, review_finding,
+                    review_lot, work)
 
 from .support import PgTestCase
 
@@ -38,7 +39,7 @@ class GuardFindingTest(unittest.TestCase):
 
     def resolution(self, milestone_id=1, *, state="confirmed",
                    basis="correction", correction_sha=CORRECTION,
-                   witness=SHA, independent=True) -> dict:
+                   witness=SHA, independent=True, created_ts=T) -> dict:
         return {int(milestone_id): {
             "milestone_id": int(milestone_id),
             "witness_sha": witness,
@@ -46,11 +47,12 @@ class GuardFindingTest(unittest.TestCase):
             "basis": basis,
             "correction_sha": correction_sha,
             "independent": independent,
+            "created_ts": created_ts,
         }}
 
     def guard(self, verdicts, *, resolutions=None, retired=(), absent=(),
               author_family="deepseek", required=1, families=(),
-              created_ts=0.0):
+              created_ts=0.0, repo=""):
         rows = []
         for index, entry in enumerate(verdicts, 1):
             actor, kind = entry[0], entry[1]
@@ -79,7 +81,7 @@ class GuardFindingTest(unittest.TestCase):
                 "families": list(families)}), \
                 mock.patch.object(work, "get", return_value=source), \
                 mock.patch.object(work, "milestones", return_value=rows), \
-                mock.patch.object(review_lot, "_repo_of_agent", return_value=""), \
+                mock.patch.object(review_lot, "_repo_of_agent", return_value=repo), \
                 mock.patch.object(lot_class, "repository", return_value=""), \
                 mock.patch.object(merge_queue, "verdict_family", side_effect=family), \
                 mock.patch.object(registry, "get", side_effect=registry_row), \
@@ -118,6 +120,42 @@ class GuardFindingTest(unittest.TestCase):
             [("gone", "blocked", T), ("cx2", "ok", T + 10)],
             absent={"gone"}, resolutions=self.resolution())
         self.assertEqual(out["accepted"], ["cx2"])
+
+    def test_an_ok_before_the_correction_does_not_lift(self):
+        # B d'ameesh-cx2 : un `ok` seulement postérieur au blocage peut
+        # précéder le correctif ; il ne prouve rien sur le correctif.
+        with self.assertRaises(work.WorkError) as caught:
+            self.guard([("cx1", "blocked", T), ("cx2", "ok", T + 5)],
+                       retired={"cx1"},
+                       resolutions=self.resolution(created_ts=T + 10))
+        self.assertIn("bloquant", str(caught.exception))
+
+    def test_the_correction_commit_time_is_the_floor(self):
+        # Le commit du correctif est lisible : l'adjudication, plus ancienne,
+        # ne rabaisse pas la borne ; un `ok` d'avant le commit ne lève pas.
+        with mock.patch.object(plan_git, "_out", return_value=str(int(T + 20))):
+            with self.assertRaises(work.WorkError) as caught:
+                self.guard([("cx1", "blocked", T), ("cx2", "ok", T + 10)],
+                           retired={"cx1"},
+                           resolutions=self.resolution(created_ts=T),
+                           repo="/repo")
+        self.assertIn("bloquant", str(caught.exception))
+
+    def test_the_adjudication_is_the_fallback_when_the_commit_is_unreadable(self):
+        with mock.patch.object(plan_git, "_out", return_value=None):
+            with self.assertRaises(work.WorkError) as caught:
+                self.guard([("cx1", "blocked", T), ("cx2", "ok", T + 10)],
+                           retired={"cx1"},
+                           resolutions=self.resolution(created_ts=T + 20),
+                           repo="/repo")
+        self.assertIn("bloquant", str(caught.exception))
+
+    def test_without_any_correction_time_the_block_stays(self):
+        with self.assertRaises(work.WorkError) as caught:
+            self.guard([("cx1", "blocked", T), ("cx2", "ok", T + 10)],
+                       retired={"cx1"},
+                       resolutions=self.resolution(created_ts=0.0))
+        self.assertIn("bloquant", str(caught.exception))
 
     def test_the_replacement_counts_in_the_two_family_quorum(self):
         out = self.guard(
