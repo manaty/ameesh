@@ -88,6 +88,24 @@ class DeclarationTest(unittest.TestCase):
             transverse_contracts.CONTRACTS["test_10235_carry_renumber_declaration"],
             (".ameesh/staging-migrations.json",))
 
+    def test_la_certification_de_staging_est_explicite(self):
+        # #10329 (B) : seule une entrée de DATA_READERS lève le doute, pas le
+        # simple déclenchement d'un contrat par un motif de dossier.
+        self.assertEqual(
+            set(transverse_contracts.data_readers(
+                ".ameesh/staging-migrations.json")),
+            {"test_10235_carry_renumber_declaration",
+             "test_7368_staging_migrations_preflight"})
+        self.assertEqual(
+            transverse_contracts.data_readers("deploy/sql/role-bureau.sql"), ())
+
+    def test_chaque_lecteur_certifie_est_un_contrat_declenche(self):
+        for path, modules in transverse_contracts.DATA_READERS.items():
+            for module in modules:
+                with self.subTest(path=path, module=module):
+                    self.assertIn(module, transverse_contracts.CONTRACTS)
+                    self.assertIn(path, transverse_contracts.CONTRACTS[module])
+
 
 class HitsTest(unittest.TestCase):
     def hits(self, *paths):
@@ -116,6 +134,15 @@ class HitsTest(unittest.TestCase):
                          {"test_cluster": "deploy/sql/role-superviseur.sql"})
         self.assertEqual(self.hits("deploy/k8s/statefulset.yaml"),
                          {"test_cluster": "deploy/k8s/statefulset.yaml"})
+
+    def test_un_motif_de_dossier_ne_certifie_pas_une_donnee(self):
+        # #10329 (B) : `deploy/sql/role-bureau.sql` rend `test_cluster` dû par
+        # le dossier `deploy/sql/`, mais ce contrat ne certifie pas lire ce
+        # fichier : le doute « read by no measured test » doit rester.
+        self.assertEqual(self.hits("deploy/sql/role-bureau.sql"),
+                         {"test_cluster": "deploy/sql/role-bureau.sql"})
+        self.assertEqual(
+            transverse_contracts.data_readers("deploy/sql/role-bureau.sql"), ())
 
     def test_migration_rend_le_contrat_d_additivite(self):
         # #5518 : un fichier de migration rend le test d'additivité dû, comme

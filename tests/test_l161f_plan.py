@@ -2106,6 +2106,18 @@ class DeclaredContractDataTest(unittest.TestCase):
         self.assertEqual(p["selection"]["mode"], "full")
         self.assertIn("read by no measured test", p["selection"]["why"])
 
+    def test_un_contrat_de_dossier_ne_leve_pas_le_doute(self):
+        # #10329 (B) : `deploy/sql/role-bureau.sql` déclenche test_cluster par
+        # le motif de dossier `deploy/sql/`, mais le contrat ne certifie pas
+        # lire ce fichier : le plan doit garder le doute et la suite complète.
+        self.repo.write("deploy/sql/role-bureau.sql",
+                        "grant select on things to bureau;\n")
+        self.repo.commit()
+        p = self._plan()
+        self.assertFalse(p["sure"])
+        self.assertEqual(p["selection"]["mode"], "full")
+        self.assertIn("read by no measured test", p["selection"]["why"])
+
 
 class PushLaneTest(unittest.TestCase):
     """nature() on a push: the whole pushed range decides (#833)."""

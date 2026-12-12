@@ -19,9 +19,11 @@ fichiers ou dossiers dont un changement le rend dû. Un chemin finissant par
 exact. Les noms de modules sont ceux de `tests/` sans préfixe.
 
 Une donnée de déploiement lue par un chemin de projet, jamais par le
-répertoire courant des tests, échappe à la mesure de la carte (#10329) : la
-déclarer ici la sort du doute « read by no measured test » et fait sélectionner
-ses lecteurs avec le lot.
+répertoire courant des tests, échappe à la mesure de la carte (#10329) :
+`DATA_READERS` nomme ces données exactes et les modules qui les lisent. Un
+contrat déclenché par un dossier (`deploy/sql/`) rend le contrat dû pour tout
+le dossier sans certifier qu'il lit chaque fichier : il ne lève pas le doute
+« read by no measured test ». Seule une entrée de `DATA_READERS` le fait.
 
 `hits` rend les contrats dus par un change set (`git diff --name-status`) ;
 `problem` dit ce qui empêche de s'y fier (module déclaré disparu), pour que
@@ -32,15 +34,14 @@ from __future__ import annotations
 #: contrat → fichiers ou dossiers dont un changement le rend dû. Trier par
 #: module et, dans chaque module, garder les chemins triés (témoin #3954).
 CONTRACTS = {
-    # #10329 : `.ameesh/staging-migrations.json` est une donnée de déploiement
-    # lue par un chemin de projet, jamais par le répertoire courant des tests ;
-    # la carte ne peut donc pas la relier à ses lecteurs et un lot qui la
-    # touche retombait en « read by no measured test ». Le report de
-    # renumérotation (#10235) en lit les déclarations.
+    # #10329 : le report de renumérotation (#10235) lit cette déclaration
+    # gelée ; le contrat est dû quand elle change. La certification de lecture
+    # qui lève le doute est dans DATA_READERS, pas ici.
     "test_10235_carry_renumber_declaration": (
         ".ameesh/staging-migrations.json",
     ),
-    # #10329 : la préflight de staging (#7368) lit la même déclaration gelée.
+    # #10329 : la préflight de staging (#7368) lit la même déclaration gelée ;
+    # même partage : ceci déclenche le contrat, DATA_READERS certifie la lecture.
     "test_7368_staging_migrations_preflight": (
         ".ameesh/staging-migrations.json",
     ),
@@ -76,6 +77,23 @@ CONTRACTS = {
         "src/ameesh/migrations/",
     ),
 }
+
+
+#: donnée exacte → modules qui la lisent (certification, #10329). Une entrée
+#: ici lève le doute « read by no measured test » et sélectionne ces lecteurs ;
+#: un simple déclencheur de `CONTRACTS`, notamment un motif de dossier, ne le
+#: fait pas.
+DATA_READERS = {
+    ".ameesh/staging-migrations.json": (
+        "test_10235_carry_renumber_declaration",
+        "test_7368_staging_migrations_preflight",
+    ),
+}
+
+
+def data_readers(path: str) -> tuple[str, ...]:
+    """Les modules qui certifient lire cette donnée exacte, ou ()."""
+    return DATA_READERS.get(str(path or ""), ())
 
 
 def matches(path: str, pattern: str) -> bool:

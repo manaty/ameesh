@@ -1308,12 +1308,13 @@ def _data(card: dict, impact: Impact, status: str, path: str, repo: pathlib.Path
     readers = set(card.get("donnees", {}).get(path, ()))
     impact.hit(readers, path)
     #: #10329 : une donnée de déploiement que la carte ne mesure pas (lue par
-    #: un chemin de projet, jamais par le répertoire courant d'un test) mais
-    #: qu'un contrat transverse déclare lue n'est pas un doute : ses lecteurs
-    #: déclarés sont sélectionnés, et la prévalidation du gel reste concluante.
-    declared = transverse_contracts.hits([(status, path)])
+    #: un chemin de projet, jamais par le répertoire courant d'un test) n'est
+    #: exemptée que si `DATA_READERS` certifie ses lecteurs. Un contrat rendu
+    #: dû par un motif de dossier (`deploy/sql/`) ne certifie pas qu'il lit
+    #: chaque fichier : il garde le doute et le repli.
+    declared = set(transverse_contracts.data_readers(path))
     for module in sorted(declared):
-        impact.p1.setdefault(module, "contrat transverse: %s" % path)
+        impact.p1.setdefault(module, "donnée certifiée: %s" % path)
     listers: set[str] = set()
     if status in ("A", "D"):
         listers, where = _dir_listers(card, path, card["commit"], repo)
