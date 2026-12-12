@@ -115,6 +115,29 @@ class DoubtLiftTest(unittest.TestCase):
         self.assertEqual(found.floor, 0)
 
 
+    def test_an_unjournaled_doubt_is_lifted_only_by_its_base(self):
+        # #10322 : la porte doute (hôte sans dépôt) sans doute journalisé ;
+        # une mesure d'une base ancienne n'a pas comparé ce diff.
+        found = canon_lowering.settle(_doubt(NEW), [_entry(0, True, 1, BASE)])
+        self.assertEqual(found.floor, 2)
+        found = canon_lowering.settle(_doubt(NEW), [_entry(0, True, 1, NEW)])
+        self.assertEqual(found.floor, 0)
+        self.assertIn("journal #1", found.settled_by)
+
+    def test_a_lifted_doubt_of_another_base_does_not_date_this_one(self):
+        # B cx2 sur 25c64364e : un doute BASE levé par une mesure BASE ne
+        # lève pas le doute courant, calculé sur NEW, quel que soit l'ordre.
+        for entries in ([_entry(2, False, 1, BASE), _entry(0, True, 2, BASE)],
+                        [_entry(0, True, 1, BASE), _entry(2, False, 2, BASE)]):
+            found = canon_lowering.settle(_doubt(NEW), entries)
+            self.assertEqual(found.floor, 2, entries)
+
+    def test_an_open_logged_doubt_holds_over_a_measure_of_this_base(self):
+        found = canon_lowering.settle(
+            _doubt(NEW), [_entry(0, True, 1, NEW), _entry(2, False, 2, BASE)])
+        self.assertEqual(found.floor, 2)
+        self.assertIn("journal #2", found.settled_by)
+
 class SettledForLotTest(unittest.TestCase):
     """La porte et le `awaits` de la désignation, journal simulé."""
 
@@ -179,10 +202,18 @@ class DoubtAfterMeasureIntegrationTest(host_tests.SameConclusionAcrossHostsTest)
 
     def test_a_doubt_after_a_measure_of_the_same_base_does_not_hold(self):
         # même base : la mesure a comparé le même diff, le doute ne la
-        # remplace pas (#10318, contract gardé)
-        self._write(0, True, NEW, "0 avis de plus — mesure (témoin #10352)")
-        self._write(2, False, NEW, "2 avis — doute (témoin #10352)")
+        # remplace pas (#10318, contract gardé). #10322 : la base est celle
+        # que la porte compare (la base du lot), pas une base fictive.
+        self._write(0, True, self.base, "0 avis de plus — mesure (témoin #10352)")
+        self._write(2, False, self.base, "2 avis — doute (témoin #10352)")
         self.assertEqual(self._gate(self.host_a), 0)
+
+    def test_a_measure_and_doubt_of_another_base_do_not_lift_the_gate(self):
+        # #10322 (B cx2) : une mesure et un doute d'une autre base ne lèvent
+        # pas le doute de la porte, qui compare la base du lot
+        self._write(0, True, NEW, "0 avis de plus — mesure (témoin #10322)")
+        self._write(2, False, NEW, "2 avis — doute (témoin #10322)")
+        self.assertEqual(self._gate(self.host_a), 2)
 
 
 if __name__ == "__main__":
