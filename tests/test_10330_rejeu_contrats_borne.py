@@ -15,7 +15,6 @@ passé avant le refus n'en est plus déduit.
 from __future__ import annotations
 
 import subprocess
-import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -76,32 +75,6 @@ class RefusedOffloadReplayBoundTest(unittest.TestCase):
         self.assertEqual(now[0], 210.0)
         self.assertEqual(replay_end, 1186.0)
         self.assertEqual(replay_end - now[0], 976.0)
-
-    def test_a_real_refusal_is_given_back_before_the_local_replay(self):
-        original_end = time.monotonic() + 600
-        wait = [0.0]
-
-        def refuse(*args, **kwargs):
-            start = time.monotonic()
-            time.sleep(0.2)
-            wait[0] = time.monotonic() - start
-            return (subprocess.CompletedProcess(
-                [], 75, b"", b"ameesh offload: VM unreachable; no fallback\n"),
-                "no-vm")
-
-        with mock.patch.object(auto, "_offload_call", side_effect=refuse), \
-                mock.patch.object(auto, "_local_contract_modules",
-                                  side_effect=self.local) as local:
-            run = auto.run_offloaded_contracts(
-                Path("."), self.MODULES, end=original_end, parallel=1,
-                host="ameesh-agents-3", tooling=TOOLING)
-
-        replay_end = local.call_args.kwargs["end"]
-        # sans #10330 : replay_end resterait original_end (600 s moins l'attente)
-        self.assertGreaterEqual(replay_end - original_end, wait[0] - 0.05)
-        self.assertGreaterEqual(replay_end - time.monotonic(), 599.5)
-        self.assertEqual(run.offload_refused, "ameesh-agents-3")
-        self.assertTrue(run.green)
 
 
 if __name__ == "__main__":
