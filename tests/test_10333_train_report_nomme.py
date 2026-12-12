@@ -8,11 +8,16 @@ n'affiche pas, et rien n'était noté au lot. Le pilote a attendu ~1 h 40.
 """
 import unittest
 
-from ameesh import train, train_runtime
+from ameesh import train, train_migrations, train_runtime
 from .test_1467_train import MemoryPorts, row
+from . import test_2400_train_migrations as migrations_tests
 
-GAP = ("migration supabase/migrations/832_x.sql: number 832 leaves a gap after "
-       "develop (829), missing 830: renumber, reserve, freeze again")
+#: Le motif réel de #10313 (12/12 01:35Z), tel que la composition le lève
+#: (`train_migrations._rename`) : le train renumérote un trou, il n'écarte
+#: que ce qu'il ne peut pas renuméroter.
+PATH = "supabase/migrations/829_move_target_authority.sql"
+WHY = "a historical migration cannot be changed by composition"
+REASON = "migration %s: %s" % (PATH, WHY)
 
 
 class ReportNommeTest(unittest.TestCase):
@@ -27,7 +32,7 @@ class ReportNommeTest(unittest.TestCase):
         def compose(base, members, nonce, sync=None):
             bad = [r for r in members if r["work_item_id"] in refused]
             if bad:
-                deferred = train.MemberDeferred(bad[0], GAP)
+                deferred = train_migrations._rename(bad[0], PATH, WHY)
                 deferred.noted = noted
                 raise deferred
             return original(base, members, nonce, sync=sync)
@@ -42,11 +47,11 @@ class ReportNommeTest(unittest.TestCase):
         self.assertEqual(result["result"], "empty", result)
         listed = self.ports.document["enrollment_deferred"]
         self.assertEqual([r["lot"] for r in listed], [1])
-        self.assertEqual(listed[0]["reason"], GAP)
+        self.assertEqual(listed[0]["reason"], REASON)
         self.assertEqual(listed[0]["stage"], "composition")
         self.assertEqual(listed[0]["frozen_sha"], row(1)["frozen_sha"])
-        self.assertEqual(self.notes, [(1, "deferred at composition: " + GAP)])
-        self.assertIn("train member deferred at composition: " + GAP,
+        self.assertEqual(self.notes, [(1, "deferred at composition: " + REASON)])
+        self.assertIn("train member deferred at composition: " + REASON,
                       self.ports.notices)
 
     def test_a_deferral_already_noted_by_the_runtime_is_not_noted_twice(self):
@@ -66,7 +71,7 @@ class ReportNommeTest(unittest.TestCase):
         listed = {r["lot"]: r["reason"]
                   for r in self.ports.document["enrollment_deferred"]}
         self.assertEqual(sorted(listed), [1, 2])
-        self.assertEqual(listed[2], "depends on deferred #1: " + GAP)
+        self.assertEqual(listed[2], "depends on deferred #1: " + REASON)
         self.assertEqual(sorted(lot for lot, _ in self.notes), [1, 2])
 
     def test_next_composition_rereads_the_previous_deferrals(self):
@@ -93,7 +98,7 @@ class ReportNommeTest(unittest.TestCase):
                 self.state = state
                 return state
 
-        kept = dict(lot=1, reason=GAP, stage="composition")
+        kept = dict(lot=1, reason=REASON, stage="composition")
         stale = dict(lot=3, reason="old enrollment refusal")
         runtime = train_runtime.Runtime.__new__(train_runtime.Runtime)
         runtime.ledger = Ledger(dict(phase="empty", revision=4,
@@ -103,6 +108,47 @@ class ReportNommeTest(unittest.TestCase):
         listed = runtime.ledger.state["enrollment_deferred"]
         self.assertEqual([r["lot"] for r in listed], [2, 1])
         self.assertEqual(listed[1], kept)
+
+
+class RealRefusalTest(unittest.TestCase):
+    """B cx2/dev3 : le cas de #10313 par le vrai chemin de composition.
+
+    Le lot change une migration déjà dans la cible ; `train_migrations.rewrite`
+    le refuse (le train ne lève pas de « migration-gap » : il renumérote).
+    Le refus traverse l'Engine jusqu'au document et au journal du lot."""
+
+    setUp = migrations_tests.RewriteTest.setUp
+    merge = migrations_tests.RewriteTest.merge
+
+    def test_a_historical_migration_change_is_named_with_its_real_reason(self):
+        _, changed = self.merge("lot/1", {
+            "supabase/migrations/516_base.sql": "-- changed\n"})
+        ports = MemoryPorts([row(1), row(2)])
+        notes = []
+        ports.note_deferred = lambda r, reason: notes.append(
+            (r["work_item_id"], reason)) or ""
+        original = ports.compose
+
+        def compose(base, members, nonce, sync=None):
+            for member in members:
+                if member["work_item_id"] == 1:
+                    train_migrations.rewrite(self.repo, self.base, changed,
+                                             self.layout, member)
+            return original(base, members, nonce, sync=sync)
+
+        ports.compose = compose
+        engine = train.Engine(ports, source="github.com/o/r", target="main",
+                              policy=train.Policy(enabled=True, build_beta=False))
+        result = engine.step(3600)
+        # le lot 2 compose seul ; le lot 1 est nommé avec le motif exact
+        self.assertEqual(result["result"], "ci", result)
+        reason = ("migration supabase/migrations/516_base.sql: "
+                  "a historical migration cannot be changed by composition")
+        listed = ports.document["enrollment_deferred"]
+        self.assertEqual([(r["lot"], r["reason"], r["stage"]) for r in listed],
+                         [(1, reason, "composition")])
+        self.assertEqual(notes, [(1, "deferred at composition: " + reason)])
+        self.assertEqual(ports.document["selection"][0]["reason"], reason)
 
 
 if __name__ == "__main__":
