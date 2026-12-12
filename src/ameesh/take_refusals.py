@@ -43,7 +43,7 @@ JOURNAL_WINDOW_S = 3600.0
 STARTABLE_REASONS = ("asleep", "busy", "cap", "budget", "host", "ready", "unknown")
 #: raisons qui nomment un blocage du lot, pas un manque de preneur
 BLOCKED_REASONS = ("external", "hold", "prerequisite", "scheduled", "footprint",
-                   "decision", "reserved", "team", "capability", "family",
+                   "decision", "reserved", "returned", "team", "capability", "family",
                    "sensitive", "split", "not_queued", "roadmap")
 
 _LABELS = {
@@ -54,6 +54,7 @@ _LABELS = {
     "footprint": "empreinte tenue par un lot en cours",
     "decision": "décision en attente",
     "reserved": "capacité réservée (décision ou production)",
+    "returned": "rendu après prise spontanée : attend une attribution nominative",
     "team": "aucune équipe preneuse",
     "capability": "capacité exigée absente du registre",
     "family": "famille de relecture absente",
@@ -153,6 +154,8 @@ class _Context:
         #: une fiche de registre par agent, pas une par (élément, agent) :
         #: le journal d'une passe lit les mêmes fiches pour chaque élément.
         self._agents: dict[str, dict] = {}
+        #: #10369 : rendus après prise spontanée, par élément (`prime_returns`)
+        self._returns: dict[int, int] = {}
         try:
             from . import host_holds, host_lifecycle
             holds = host_holds.live(db)
@@ -223,6 +226,17 @@ class _Context:
         except Exception:  # noqa: BLE001 - une attente illisible ne devine pas
             return {}
 
+    def prime_returns(self, items) -> None:
+        """#10369 : les rendus après prise spontanée, lus une fois par passe."""
+        try:
+            self._returns = self.backlog.spontaneous_returns(
+                self.st.work, [item["id"] for item in items])
+        except Exception:  # noqa: BLE001 - une lecture en échec ne devine pas
+            self._returns = {}
+
+    def returns(self, ident: int) -> int:
+        return int(self._returns.get(int(ident), 0))
+
     def footprint(self, lots):
         if not lots:
             return {}
@@ -274,6 +288,12 @@ def _reason(ctx: _Context, item: dict, kind: str, holds, waits, footprint) -> tu
             return ("reserved", "capacité réservée : %s" % ", ".join(sorted(
                 set(item.get("required_capabilities") or ())
                 & set(ctx.backlog.RESERVED_CAPABILITIES))), [], [])
+    # #10369 : rendu deux fois après une prise spontanée, l'élément attend
+    # qu'on le confie ; l'échéance ne réveille personne pour lui.
+    returns = ctx.returns(ident)
+    if returns >= ctx.backlog.OUT_OF_REACH_RETURNS:
+        return ("returned", "rendu %d fois après prise spontanée : à confier "
+                "nommément (ameesh work assign)" % returns, [], [])
     project = ctx.project(item)
     if not project:
         return "team", "aucune équipe ni projet connu", [], []
@@ -288,6 +308,10 @@ def _reason(ctx: _Context, item: dict, kind: str, holds, waits, footprint) -> tu
                     [], [])
         if kind == "lot" and review_lot.review_ref(item):
             return "family", "famille de relecture absente", [], []
+        hosts = ctx.backlog.bound_hosts(item, ctx.listing)
+        if hosts:
+            return ("capability", "lié à l'hôte %s : aucun agent de %s sur cet hôte"
+                    % (", ".join(sorted(hosts)), project), [], [])
         required = ", ".join(item.get("required_capabilities") or ()) or "—"
         return ("capability", "aucun agent de %s ne porte %s" % (project, required),
                 [], [])
@@ -349,6 +373,7 @@ def explain(cfg, db, *, now: float | None = None, listing: list | None = None,
     waits = ctx.waits(items)
     # #9663 : la garde d'empreinte de la prise vaut aussi pour les paniers
     footprint = ctx.footprint(items)
+    ctx.prime_returns(items)
     rows = []
     # Les lots d'abord : un panier n'est pas pris tant qu'un lot de roadmap de
     # son équipe peut l'être (#2584). Le motif du panier nomme alors ce lot,
