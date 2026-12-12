@@ -11,7 +11,9 @@ maillage déclare une identité d'auditeur, ameesh lance la passe
   est l'auditeur déclaré (EP4, `pilot_gesture`), refuse tout autre rôle ou une
   époque périmée, et ne fabrique jamais d'autorité depuis un `--actor` seul ;
 * la publication réelle, par la CLI, est attribuée à l'auditeur et journalisée
-  comme `pilot.gesture` ;
+  comme `pilot.gesture` ; le bail est renouvelé et le geste journalisé dans la
+  transaction d'écriture, donc une relève entre le calcul et l'insertion est
+  refusée (B de revue de ameesh-cx2) ;
 * un maillage sans rôle auditeur n'installe pas la minuterie.
 """
 from __future__ import annotations
@@ -82,15 +84,17 @@ class PublisherRoleTest(unittest.TestCase):
                 mock.patch.object(pilot_gesture, "gate", **options) as gate_mock, \
                 mock.patch.object(work, "is_auditor",
                                   side_effect=lambda cfg, db, n: n in auditor):
-            result = work.publisher(None, None, explicit)
+            result = work.publisher_with_fence(None, None, explicit)
         return result, fake, gate_mock
 
     def test_the_auditor_role_publishes_under_its_live_lease(self):
         result, fake, gate = self._publisher()
-        self.assertEqual(result, "auditeur")
+        self.assertEqual(result, ("auditeur", fake))
         gate.assert_called_once()
         self.assertEqual(gate.call_args.args[2], "publish")
-        fake.hold.assert_called_once()
+        # #10186 (B de revue) : la porte n'est pas clôturée ici ; le bail est
+        # renouvelé et journalisé dans la transaction d'écriture de la table.
+        fake.hold.assert_not_called()
 
     def test_another_role_is_refused_even_with_a_live_lease(self):
         fake = types.SimpleNamespace(agent="dev1", hold=mock.Mock())
@@ -147,6 +151,30 @@ class EstimatesPublishPgTest(PgTestCase):
         self.assertEqual(second.returncode, 0, second.stderr)
         self.assertIn("unchanged", second.stdout)
         self.assertEqual(estimates.current_reference(self.db)["id"], ref["id"])
+
+    def test_a_takeover_between_calculation_and_write_is_refused(self):
+        """#10186 (B de revue) : la relève ne doit pas laisser l'ancien
+        détenteur écrire après le calcul. Le bail est repris pendant
+        `build_reference_v2`, donc après la vérification de la porte et avant
+        l'insertion ; la publication échoue, sans ligne ni geste journalisé."""
+        fence = pilot_gesture.Gate(self.name, "runner-10186", self.epoch,
+                                   "publish", "work estimates --publish",
+                                   role=self.name)
+        build = estimates.build_reference_v2
+
+        def takeover(*args, **kwargs):
+            body = build(*args, **kwargs)
+            registry.release(self.db, self.name, "runner-10186", self.epoch)
+            registry.claim(self.db, self.name, "runner-2", 600,
+                           host=self.cfg.host)
+            return body
+
+        with mock.patch.object(estimates, "build_reference_v2",
+                               side_effect=takeover):
+            with self.assertRaises(pilot_gesture.GestureRefused):
+                estimates.publish(self.db, actor=self.name, fence=fence)
+        self.assertIsNone(estimates.current_reference(self.db))
+        self.assertEqual(self.events(), [])
 
     def test_the_scheduled_pass_keeps_the_published_mesh_name(self):
         # la minuterie ne passe pas --mesh : sans reprise du nom en vigueur,

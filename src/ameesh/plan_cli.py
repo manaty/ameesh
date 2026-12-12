@@ -381,7 +381,8 @@ def run(db, args: argparse.Namespace, cfg=None) -> int:
                 print("error: --bias is a reading; the published table already carries "
                       "it (engine.replay)", file=sys.stderr)
                 return 2
-            row = estimates.publish(db, actor=args.actor, mesh_name=args.mesh)
+            row = estimates.publish(db, actor=args.actor, mesh_name=args.mesh,
+                                    fence=getattr(args, "publish_fence", None))
             if args.json:
                 print(json.dumps(row, ensure_ascii=False, indent=2))
             else:

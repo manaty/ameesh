@@ -150,6 +150,12 @@ class Gate:
         own TTL (`lease_ttl`), or `ttl_s` when the host has no known rule, and
         a claim only takes a free or expired lease (EP1). Returns the event id.
 
+        #10186 : called with a `db` that is already a write transaction, the
+        row lock lasts until that transaction commits, so a claim or a stop
+        waits instead of crossing the receipt. The caller that writes an
+        effect whose preparation was long (`estimates.publish`) passes its own
+        transaction: the renewal, the receipt and the write are one commit.
+
         The renewal also never shortens an expiry already held: `renew` keeps
         the later of the current expiry and the new one under the row lock
         (`GREATEST`), so a Host card unreadable here, a configuration changed

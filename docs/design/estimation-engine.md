@@ -299,7 +299,10 @@ docs/AUDITEUR.md) now publishes a v2 table in the mesh's own database: each
 mesh (Manaty, Contoso) has its base, so its table. Since #10186 the pass is
 scheduled by `ameesh role timers` as `ameesh-estimates` (nightly at 02:20Z,
 under the auditor role's live lease, `role run`); the manual command stays
-the fallback for a mesh without a role executor. The body keeps every v1 field
+the fallback for a mesh without a role executor. The lease renewal, the
+`publish` gesture receipt and the table insert commit in one transaction
+under the registry row lock, so a takeover during the calculation cannot let
+the former holder overwrite the new reference. The body keeps every v1 field
 unchanged (`groups`, `estimators`, `bias`, `min_lots`, `bias_range`,
 `delivered`, `measured`): `work schedule`, the v1 proposal and the
 `estimate_bias` alert read it as before. It adds:

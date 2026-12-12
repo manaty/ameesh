@@ -1388,11 +1388,15 @@ ExecStart=%h/.local/share/ameesh/venv/bin/ameesh role run auditeur -- %h/.local/
 
 Seul le détenteur du bail publie, et la publication est journalisée
 (`pilot.gesture`, geste `publish`) puis attribuée à l'auditeur ; une table
-identique n'écrit rien (`unchanged`). Le rôle est celui que la fiche déclare
-(`roles: [auditeur]`) : un maillage sans auditeur n'installe pas l'unité, et
-un rôle qui n'est pas l'auditeur est refusé par la porte de publication. Si
-l'unité manque (maillage sans exécuteur du rôle), la commande manuelle du
-point 0 de « Processus d'estimation » reste le repli.
+identique n'écrit rien (`unchanged`). Le renouvellement du bail, le journal du
+geste et l'insertion de la table sont **une seule transaction**, sous le verrou
+de la ligne du registre : une relève, un arrêt ou une expiration survenus
+pendant le calcul (jusqu'à 30 min) font échouer la passe au lieu de laisser
+l'ancien détenteur écraser la table du nouveau. Le rôle est celui que la fiche
+déclare (`roles: [auditeur]`) : un maillage sans auditeur n'installe pas
+l'unité, et un rôle qui n'est pas l'auditeur est refusé par la porte de
+publication. Si l'unité manque (maillage sans exécuteur du rôle), la commande
+manuelle du point 0 de « Processus d'estimation » reste le repli.
 
 L'analyse de la nuit (`ameesh-auditeur-nuit.service` et `.timer`), sur le même
 modèle :

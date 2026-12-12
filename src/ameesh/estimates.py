@@ -1066,10 +1066,19 @@ def build_reference_v2(rows: list[dict], agents: dict | None, observations: list
 
 
 def publish(db, *, actor: str = "", now: float | None = None,
-            mesh_name: str | None = None) -> dict:
+            mesh_name: str | None = None, fence=None) -> dict:
     """Le passage de l'auditeur : calcule la table sur les lots livrés et la
     publie (une ligne de `estimate_references`, la plus récente en vigueur).
     Rend `{id, published_by, published_ts, body, unchanged}`.
+
+    #10186 : `fence` est la `pilot_gesture.Gate` d'une commande de rôle. Le
+    calcul de la table peut durer (jusqu'à la limite de la minuterie) ; le
+    renouvellement du bail, le journal du geste et l'insertion se font donc
+    dans **la même transaction**, sous le verrou de la ligne du registre
+    (`hold`) : une relève, un arrêt ou une expiration survenus entre le calcul
+    et l'écriture font échouer la publication au lieu de laisser l'ancien
+    détenteur écraser la table du nouveau. Sans `fence` (session liée ou
+    humain), le chemin est inchangé.
 
     #9774 : la table publiée est la v2 (`REFERENCE_SCHEMA_V2`), propre au
     maillage de la base (`mesh` : identité lue en base, nom donné).
@@ -1110,7 +1119,15 @@ def publish(db, *, actor: str = "", now: float | None = None,
     if previous is not None and _content(previous["body"]) == _content(body):
         return dict(previous, unchanged=True)
     _date_bias(body, previous)
-    row = storage.of(db).work.publish_reference(body, actor=actor)
+    if fence is None:
+        row = storage.of(db).work.publish_reference(body, actor=actor)
+    else:
+        # #10186 : `hold` renouvelle le bail, vérifie l'époque et journalise le
+        # geste sous le verrou de la ligne du registre ; l'insertion qui suit,
+        # dans la même transaction, ne peut plus être doublée par une relève.
+        with db.transaction() as tx:
+            fence.hold(tx)
+            row = storage.of(tx).work.publish_reference(body, actor=actor)
     return dict(row, body=body, unchanged=False)
 
 
