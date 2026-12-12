@@ -115,6 +115,15 @@ class DoubtLiftTest(unittest.TestCase):
         self.assertEqual(found.floor, 0)
 
 
+    def test_an_unjournaled_doubt_is_lifted_only_by_its_base(self):
+        # #10322 : la porte doute (hôte sans dépôt) sans doute journalisé ;
+        # une mesure d'une base ancienne n'a pas comparé ce diff.
+        found = canon_lowering.settle(_doubt(NEW), [_entry(0, True, 1, BASE)])
+        self.assertEqual(found.floor, 2)
+        found = canon_lowering.settle(_doubt(NEW), [_entry(0, True, 1, NEW)])
+        self.assertEqual(found.floor, 0)
+        self.assertIn("journal #1", found.settled_by)
+
 class SettledForLotTest(unittest.TestCase):
     """La porte et le `awaits` de la désignation, journal simulé."""
 

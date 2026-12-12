@@ -803,9 +803,13 @@ def settle(own: Optional[Detection], entries, *, lifts: bool = False
     if lowerings:
         return _settled(own, lowerings)
     if measures:
-        reference = open_doubt or (doubts[-1] if doubts else None)
-        valid = [entry for entry in measures
-                 if reference is None or _lifts(entry, reference)]
+        # #10322 : sans doute journalisé, la référence est ce doute-ci,
+        # calculé après toutes les mesures : seule une mesure de sa base le
+        # lève, jamais celle d'une base ancienne.
+        reference = open_doubt or (doubts[-1] if doubts else None) \
+            or {"id": max(int(entry["id"]) for entry in entries) + 1,
+                "base": own.base}
+        valid = [entry for entry in measures if _lifts(entry, reference)]
         if valid:
             return _settled(own, valid)
     if open_doubt is not None:
