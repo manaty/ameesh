@@ -55,7 +55,7 @@ STALE_ENV = "AMEESH_STALE_AFTER"
 WAITING_FOR = ("verdict", "correction", "fusion", "decision_humaine")
 #: ce qu'un lot peut attendre, forme détaillée (`waiting.what`)
 WHATS = ("start", "build", "freeze", "verdict", "fix", "merge-approval", "merge", "merge-outcome",
-         "decision", "unblock", "packet")
+         "decision", "unblock", "packet", "criterion")
 _LEGACY = {"freeze": "correction", "verdict": "verdict", "fix": "correction", "merge": "fusion",
            "decision": "decision_humaine", "merge-approval": "decision_humaine",
            "merge-outcome": "decision_humaine", "packet": "fusion"}
@@ -138,6 +138,10 @@ _LABELS = {
     # #2335 : le lot est déclaré dans un paquet ouvert ; il attend sa fusion,
     # pas un exécuteur de lot (le composeur/pilote porte le paquet).
     "packet": ("packet merge of %s", "packet merge"),
+    # #10366 : fusionné, fermeture retenue pour critère d'acceptation non
+    # vérifié : la mesure de l'assigné est due, pas une fusion.
+    "criterion": ("acceptance criterion check by %s (merged, closing withheld)",
+                  "acceptance criterion check (merged, closing withheld; no assignee)"),
 }
 #: display labels of the `who_state` values (the values stay as stored/emitted)
 _STATE_LABELS = {"inconnu": "unknown", "arrêté": "stopped", "externe": "external session"}
@@ -236,7 +240,8 @@ def outside_train_merge(detail: dict | None, item: dict, repo: str) -> dict | No
 
 def waiting(item: dict, jalons: dict, actions: Iterable[dict] = (), *,
             responsible: str | None = None,
-            review_class: str | None = None) -> dict | None:
+            review_class: str | None = None,
+            criterion_withheld: float | None = None) -> dict | None:
     """Ce qu'attend un lot ouvert, et de qui : `{what, who, label}` (voir le module).
 
     `jalons` : la forme de `progress._jalons_de_lot` ; `responsible` : le
@@ -245,7 +250,10 @@ def waiting(item: dict, jalons: dict, actions: Iterable[dict] = (), *,
     l'appelant l'a résolue ; la relecture d'un lot **léger** suit la fusion
     (§2), donc un lot léger sans verdict courant attend la fusion, pas un
     verdict (#1822). `None` (classe inconnue) garde l'attente prudente d'un
-    verdict ou gel manquant, sans deviner aucune classe."""
+    verdict ou gel manquant, sans deviner aucune classe.
+    `criterion_withheld` (#10366) : l'instant de la retenue « critère » encore
+    ouverte (`criterion_wait`) ; un lot `validated` ainsi retenu attend la
+    mesure de son assigné, pas la fusion."""
     state = item.get("state") or ""
     assignee = item.get("assignee") or None
     canon = canon_target(item)
@@ -282,6 +290,8 @@ def waiting(item: dict, jalons: dict, actions: Iterable[dict] = (), *,
             return _waiting("fix", assignee)
         return _waiting("build", assignee or (item.get("external_executor") or None))
     if state == lifecycle.VALIDATED:
+        if criterion_withheld is not None:
+            return _waiting("criterion", assignee)
         return _merge_wait(actions, responsible, assignee, canon=canon)
     # qa : en revue — approuvé par un verdict `ok` courant, ou dispensé de
     # re-verdict par le pilote (#1979 : résolution de composition mécanique,
@@ -434,6 +444,32 @@ def waiting_for(item: dict, events: Iterable[dict], milestones: Iterable[dict],
 # lecture groupée (alerte stale_lot, work list, progress)
 # --------------------------------------------------------------------------
 
+def criterion_notes(store, rows: Iterable[dict]) -> dict[int, list]:
+    """#10366 : les notes de critère (retenue, « critère vérifié ») des seuls
+    lots `validated` de `rows`, par lot — une lecture ciblée
+    (`lot_hold_events`), jamais le texte des notes ordinaires."""
+    ids = [int(r["id"]) for r in rows if r.get("state") == lifecycle.VALIDATED]
+    if not ids:
+        return {}
+    from . import work
+    out: dict[int, list] = {}
+    for ev in store.lot_hold_events(ids, work.CRITERION_NOTE_PATTERNS):
+        if ev.get("note"):
+            out.setdefault(int(ev["work_item_id"]), []).append(ev)
+    return out
+
+
+def criterion_wait(notes: Iterable[dict] | None, jalons: dict) -> float | None:
+    """#10366 : l'instant de la retenue « critère » ouverte depuis le dernier
+    gel (même règle que le débit, `work.criterion_withheld_at`), ou None. Sans
+    gel, aucune retenue : elle n'existe qu'après la fusion d'une tête gelée."""
+    since = jalons.get("last_frozen")
+    if since is None or not notes:
+        return None
+    from . import work
+    return work.criterion_withheld_at(notes, since)
+
+
 def _grouped(st, ids: list[int]) -> tuple[dict, dict, dict, dict, dict, list]:
     events: dict = {}
     milestones: dict = {}
@@ -498,6 +534,7 @@ def describe(db, rows: list[dict], *, now: float | None = None,
     # acteur (voir progress._same_actor).
     agent_names = {r["name"] for r in agents if r.get("name")}
     events, milestones, actions, messages, last_events, hold_events = _grouped(st, ids)
+    criteria = criterion_notes(st.progress, rows)
     from . import planned_waits
     from . import work_dependencies
     dependencies = work_dependencies.grouped(db, ids)
@@ -519,8 +556,10 @@ def describe(db, rows: list[dict], *, now: float | None = None,
             jalons = progress._jalons_de_lot(row, events.get(rid, []), acts,
                                              milestones.get(rid),
                                              agents=agent_names)
+            withheld = criterion_wait(criteria.get(rid), jalons)
             detail = waiting(row, jalons, acts,
-                             responsible=package.get("responsible"))
+                             responsible=package.get("responsible"),
+                             criterion_withheld=withheld)
             # #1822 : la classe n'est lue que pour un lot qui attendrait un
             # verdict ; déjà résolue par l'appelant, elle ne l'est pas relue.
             if detail is not None and detail.get("what") in ("verdict", "freeze"):

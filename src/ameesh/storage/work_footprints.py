@@ -38,6 +38,11 @@ class WorkFootprints(abc.ABC):
         chemin de `item_id`), `other_path`. Même prédicat que la prise."""
 
     @abc.abstractmethod
+    def occupies(self, item_id: int) -> bool:
+        """#10366 : le lot OCCUPE-t-il son empreinte ? Même prédicat que la
+        prise et `overlapping` ; False pour un lot inconnu."""
+
+    @abc.abstractmethod
     def release(self, item_id: int, *, state: str, assignee: str | None,
                 executor: str | None, note: str, actor: str) -> dict | None:
         """#6092 : libère l'occupation du lot sans le clore — il revient en

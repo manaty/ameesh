@@ -195,7 +195,11 @@ any footprint row has no known footprint and is not held.
 A lot **occupies** its footprint from the moment it is assigned or started
 until it is merged, promoted or closed: `build`, `qa`, `waiting_human` and
 `blocked` lots occupy it, and so does a `build` lot returned to the queue
-(its branch exists).
+(its branch exists). A `validated` lot whose content the merge sweep has seen
+in the target since its last freeze (note `contenu fusionné, fermeture
+retenue : …`, closing withheld for an unverified acceptance criterion, a hold
+or the prod gate) is merged: it no longer occupies its footprint (#10366). A
+new freeze (work resumed on the branch) makes it occupy again.
 
 After a failed run, `--release` frees the occupation **without closing the
 lot** (#6092): an `intake`, `build` or `blocked` lot goes back to `intake`
@@ -204,7 +208,9 @@ lock, compare-and-set on the state and assignee read. Branch, milestones,
 footprint rows and the external-executor reservation (#3447) stay; the lot is
 taken again by the usual gesture. Allowed to the assignee, the reserved
 external executor, a human or a pilot; a lot under review (`qa`) is refused,
-and a lot that occupies nothing is left untouched (idempotent).
+and a lot that occupies nothing is left untouched (idempotent) — including a
+`validated` lot whose content is already merged (#10366), which keeps its
+state and assignee; a `validated` lot not yet merged is refused.
 
 An `intake` lot whose footprint overlaps an occupying lot of the same
 repository, or whose repository has reached its in-flight cap:

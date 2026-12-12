@@ -730,14 +730,6 @@ def _open_packet_member(row: Mapping[str, Any],
     return None
 
 
-#: #10088 : la note que le relevé écrit quand la fusion est constatée mais que
-#: le critère d'acceptation déclaré n'est pas vérifié
-#: (`plan_git._retention_text`).
-_CRITERION_WITHHELD = re.compile(
-    r"contenu fusionné, fermeture retenue\s*:\s*critère d[’']acceptation "
-    r"non vérifié", re.IGNORECASE)
-
-
 def _criterion_withheld(freeze: Mapping[str, Any] | None,
                         events: Iterable[Mapping[str, Any]]) -> float | None:
     """#10088 : l'instant de la retenue « critère » encore ouverte, ou None.
@@ -752,19 +744,8 @@ def _criterion_withheld(freeze: Mapping[str, Any] | None,
         return None
     from . import work
 
-    since = float(freeze.get("at_ts") or 0.0)
-    withheld_at = None
-    for event in events or ():
-        at = float(event.get("at_ts") or 0.0)
-        if at < since:
-            continue
-        note = str(event.get("note") or "")
-        # #10203 : une note sans mesure ne lève rien
-        if work.criterion_measure(note):
-            return None
-        if _CRITERION_WITHHELD.search(note):
-            withheld_at = at if withheld_at is None else max(withheld_at, at)
-    return withheld_at
+    # #10366 : la même règle que `stagnation.waiting` (`work`)
+    return work.criterion_withheld_at(events, freeze.get("at_ts"))
 
 
 def _reopened(events: list[dict], terminal_ts: float | None) -> bool:
