@@ -222,8 +222,12 @@ class PinnedSchemaTest(unittest.TestCase):
             self.assertEqual(self.child_schema(fixture), "public")
 
     def test_dsn_options(self):
-        self.check(fixture_mod.dsn_mod._with_parameter(
-            self.dsn, "options", "-c%%20search_path%%3D%s" % self.decoy))
+        # A URI takes the option percent-encoded; a keyword DSN (the bench of
+        # a composition run) takes it as is, quoted by _with_parameter.
+        option = "-c search_path=%s" % self.decoy
+        if self.dsn.startswith(("postgresql://", "postgres://")):
+            option = option.replace(" ", "%20").replace("=", "%3D")
+        self.check(fixture_mod.dsn_mod._with_parameter(self.dsn, "options", option))
 
     def test_inherited_pgoptions(self):
         self.check(self.dsn, PGOPTIONS="-c search_path=%s" % self.decoy)
