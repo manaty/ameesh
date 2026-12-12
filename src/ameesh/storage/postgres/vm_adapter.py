@@ -390,7 +390,7 @@ class Queue:
             "WHERE host=%s AND poweron_at IS NOT NULL", (host,))
         return bool(rows)
 
-    def stopped_since_done(self, host, generation, epoch, *, max_age_s, slack_s):
+    def stopped_since_done(self, host, generation, epoch, *, max_age_s):
         """#10374: release epoch of the settled stop that still holds, or None.
 
         A draining request of a new release epoch on a host already stopped
@@ -398,9 +398,12 @@ class Queue:
         only for the latest `idle-drained` `done` request of the same
         generation and of an epoch not after `epoch`, while the provider
         observation is fresh (`max_age_s`), reads `stopped`, has stayed
-        stopped since that stop (`off_since` no later than the stop plus
-        `slack_s`, the worker tick that observes it) and carries no power-on
-        intent. Anything else is doubt."""
+        stopped since that stop and carries no power-on intent. The worker
+        writes the stop `done` in the tick that has just observed `stopped`
+        (`observe` then `complete`, one transaction), so a continuous stop has
+        `off_since` no later than the stop's `updated_at`, without margin; a
+        wake then a new stop moves `off_since` after it (B ameesh-cx2).
+        Anything else is doubt."""
         rows = self.db.query(
             "SELECT r.release_epoch FROM vm_adapter_requests r "
             "JOIN vm_adapter_observations o ON o.host=r.host "
@@ -409,13 +412,13 @@ class Queue:
             "AND o.provider_state='stopped' AND o.poweron_at IS NULL "
             "AND o.off_since IS NOT NULL "
             "AND o.updated_at >= clock_timestamp()-make_interval(secs=>%s) "
-            "AND o.off_since <= r.updated_at+make_interval(secs=>%s) "
+            "AND o.off_since <= r.updated_at "
             "AND NOT EXISTS (SELECT 1 FROM vm_adapter_requests n "
             "  WHERE n.host=r.host AND n.generation=r.generation "
             "  AND n.state='idle-drained' AND n.status='done' "
             "  AND n.release_epoch>r.release_epoch AND n.release_epoch<=%s) "
             "ORDER BY r.release_epoch DESC LIMIT 1",
-            (host, generation, epoch, float(max_age_s), float(slack_s), epoch))
+            (host, generation, epoch, float(max_age_s), epoch))
         return rows[0]['release_epoch'] if rows else None
 
     def stop_intent(self, request):

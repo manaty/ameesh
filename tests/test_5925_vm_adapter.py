@@ -290,10 +290,11 @@ class AdapterTest(PgTestCase):
         control = self.q.control('burst')
         self.q.request('burst', control['generation'],
                        control['release_epoch'], 'idle-drained')
+        # As the worker does: the tick observes `stopped`, then settles the stop.
+        self.q.observe('burst', 'stopped', 90)
         self.q.finish(self.q.pending('burst')[0], 'done', 'compute stopped')
         self.db.execute("UPDATE host_lifecycle SET release_state='idle-drained' "
                         "WHERE host='burst'")
-        self.q.observe('burst', 'stopped', 90)
         self.db.execute("UPDATE host_lifecycle SET release_epoch=release_epoch+1 "
                         "WHERE host='burst'")
         control = self.q.control('burst')
@@ -315,6 +316,13 @@ class AdapterTest(PgTestCase):
                                  "SET updated_at=clock_timestamp()-interval '1 hour'",
             'stopped again later': "UPDATE vm_adapter_observations "
                                    "SET off_since=clock_timestamp()+interval '1 hour'",
+            # B ameesh-cx2: woken then stopped again within seconds of the
+            # stop of epoch N, `poweron_at` already cleared by `healthy`.
+            'woken then stopped again just after': (
+                "UPDATE vm_adapter_observations "
+                "SET off_since=r.updated_at+interval '5 seconds' "
+                "FROM vm_adapter_requests r WHERE r.host='burst' "
+                "AND r.state='idle-drained' AND r.status='done'"),
             'other generation': "UPDATE host_lifecycle SET generation=generation+1 "
                                 "WHERE host='burst'",
         }

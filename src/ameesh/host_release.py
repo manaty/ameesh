@@ -247,10 +247,8 @@ def _canon_read(cfg):
 
 
 #: #10374: freshness of the provider observation that carries a stop of an
-#: earlier release epoch (the worker observes a draining host every tick), and
-#: the margin between the settled stop and the tick that observes it stopped.
+#: earlier release epoch (the worker observes a draining host every tick).
 STAGING_OFF_OBSERVATION_FRESH_S = 900.0
-STAGING_OFF_STOP_SLACK_S = 120.0
 
 
 def staging_off_reason(cfg, db, host, *, canons=None) -> str | None:
@@ -306,8 +304,7 @@ def staging_off_reason(cfg, db, host, *, canons=None) -> str | None:
         # earlier epoch of the same generation still holds while the fresh
         # provider observation says stopped continuously since it.
         held = queue.stopped_since_done(
-            host, generation, epoch, max_age_s=STAGING_OFF_OBSERVATION_FRESH_S,
-            slack_s=STAGING_OFF_STOP_SLACK_S)
+            host, generation, epoch, max_age_s=STAGING_OFF_OBSERVATION_FRESH_S)
         if held is None or held == epoch:
             return None
         return ("%s: stop request done (generation %s, release epoch %s), "
