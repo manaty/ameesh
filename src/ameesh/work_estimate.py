@@ -369,8 +369,12 @@ def automatic(db, *, project="", type="", size="", assignee=None,  # noqa: A002
     is the real executor. Human profiles are excluded even for an authorized
     requester because the result is persisted for all lot readers (§8).
     The result is one compact dict, never the full
-    contract: ``{minutes, p80_minutes, metric, samples, group}``. The caller
-    writes it with `kind = 'module'`; it never overwrites a human estimate.
+    contract: ``{minutes, p80_minutes, metric, delay_minutes,
+    delay_p80_minutes, samples, group}`` — the effort (``minutes``) and the
+    delay (``delay_minutes``) are distinct (#10185, owner decision #250096):
+    effort for the load, delay for the dates. A delay the corpus cannot give
+    stays None; it never blocks the effort. The caller writes the result with
+    `kind = 'module'`; it never overwrites a human estimate.
     """
     profile = None
     if (assignee or "").strip():
@@ -391,9 +395,23 @@ def automatic(db, *, project="", type="", size="", assignee=None,  # noqa: A002
         return None
     p80 = effort.get("p80")
     p80 = p50 if p80 is None else max(p50, p80)
+    delay = result.get("delay") or {}
+    delay_p50 = delay.get("p50")
+    delay_p80 = delay.get("p80")
+    if delay_p50 is None:
+        # Un p80 sans p50 n'a pas de sens et ne doit pas être persisté seul.
+        delay_p80 = None
+    elif delay_p80 is None:
+        delay_p80 = delay_p50
+    else:
+        delay_p80 = max(delay_p50, delay_p80)
     return {"minutes": max(1, int(round(float(p50)))),
             "p80_minutes": max(1, int(round(float(p80)))),
             "metric": "effort",
+            "delay_minutes": (max(1, int(round(float(delay_p50))))
+                              if delay_p50 is not None else None),
+            "delay_p80_minutes": (max(1, int(round(float(delay_p80))))
+                                  if delay_p80 is not None else None),
             "samples": int(effort.get("samples") or 0),
             "group": effort.get("group") or {}}
 

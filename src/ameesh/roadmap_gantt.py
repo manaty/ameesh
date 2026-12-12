@@ -48,17 +48,32 @@ def _progress(project):
 
 
 def _estimate(row):
-    """Fold the estimate columns into `estimate`, keeping `estimate_minutes`."""
+    """Fold the estimate columns into `estimate`, keeping `estimate_minutes`.
+
+    #10185 (owner decision #250096): the planning estimate carries two
+    distinct quantities — `effort_minutes` (the load) and `delay_minutes`
+    (the dates), never one read as the other. `minutes` stays the in-force
+    p50 for compatibility; the explicit fields are null when the in-force
+    estimate is human (a human estimate is a work duration, not an effort).
+    `module` always carries the latest module row's effort and delay.
+    """
     kind = row.pop("estimate_kind", None)
     module = {"minutes": row.pop("module_minutes", None),
               "p80_minutes": row.pop("module_p80_minutes", None),
-              "metric": row.pop("module_metric", None)}
+              "metric": row.pop("module_metric", None),
+              "delay_minutes": row.pop("module_delay_minutes", None),
+              "delay_p80_minutes": row.pop("module_delay_p80_minutes", None)}
     if module["minutes"] is None:
         module = None
     in_force = module if kind == "module" and module is not None else {}
     row["estimate"] = {"minutes": row.get("estimate_minutes"), "kind": kind,
                        "p80_minutes": in_force.get("p80_minutes"),
-                       "metric": in_force.get("metric"), "module": module}
+                       "metric": in_force.get("metric"),
+                       "effort_minutes": in_force.get("minutes"),
+                       "effort_p80_minutes": in_force.get("p80_minutes"),
+                       "delay_minutes": in_force.get("delay_minutes"),
+                       "delay_p80_minutes": in_force.get("delay_p80_minutes"),
+                       "module": module}
     return row
 
 
@@ -92,6 +107,7 @@ def read(db, project_ids):
     # #9913: the latest module row of each lot carries its p80 and metric.
     # It is the estimate in force when `work_items` names the module as its
     # source; a human (or agent) estimate in force has no p80.
+    # #10185: the module row also carries its delay, distinct from its effort.
     details = db.query("""SELECT w.id, w.issue_ref, w.planned_start::text AS planned_start,
         w.planned_end::text AS planned_end, w.estimate_minutes,
         CASE WHEN w.estimate_minutes IS NULL THEN NULL
@@ -99,9 +115,12 @@ def read(db, project_ids):
              ELSE 'human' END AS estimate_kind,
         m.minutes AS module_minutes, m.p80_minutes AS module_p80_minutes,
         m.metric AS module_metric,
+        m.delay_minutes AS module_delay_minutes,
+        m.delay_p80_minutes AS module_delay_p80_minutes,
         w.started_at::text AS started_at, w.closed_at::text AS closed_at
         FROM work_items w
-        LEFT JOIN LATERAL (SELECT e.minutes, e.p80_minutes, e.metric
+        LEFT JOIN LATERAL (SELECT e.minutes, e.p80_minutes, e.metric,
+                                  e.delay_minutes, e.delay_p80_minutes
                              FROM work_item_estimates e
                             WHERE e.work_item_id = w.id AND e.kind = 'module'
                             ORDER BY e.at DESC, e.id DESC LIMIT 1) m ON true

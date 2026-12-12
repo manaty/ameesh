@@ -11,9 +11,10 @@ queue:
    priority (1 high), by planned start already set, by number.
 2. **Duration of a lot**: its reference group in the table published by the
    auditor (`estimates.lookup`: type, size, host and harness of the
-   assignee — median and p80); without a group, the lot's own estimate
-   (median = p80 = estimate); without either, the lot is left unplanned and
-   does not move the queue.
+   assignee — median and p80); without a group, the delay of the in-force
+   module estimate (`delay_minutes`, #10185: dates use the delay, never the
+   effort), else the lot's own estimate (median = p80 = estimate); without
+   either, the lot is left unplanned and does not move the queue.
 3. **Chaining at the median**: the next lot starts when the previous one is
    expected to end at its MEDIAN (a lot in progress: its median minus the
    time already spent, never less than now). The queue moves at the
@@ -118,7 +119,13 @@ def queue_order(lot: dict, plan: dict | None):
 
 
 def duration(lot: dict, body: dict | None, agent: dict | None) -> dict | None:
-    """`{median_minutes, p80_minutes, basis, …group keys}` of a lot, or None."""
+    """`{median_minutes, p80_minutes, basis, …group keys}` of a lot, or None.
+
+    #10185: an in-force module estimate carries an effort (its `minutes`,
+    the load) and a delay (the dates). Dates use the DELAY; the effort is
+    never read as a calendar duration. A module row from before 0661 has no
+    delay and keeps the former fallback on its effort; a human estimate stays
+    a work duration (`estimate`)."""
     agent = agent or {}
     group = estimates.lookup(body, type=lot.get("type"), size=lot.get("change_size"),
                              host=agent.get("host"), harness=agent.get("harness")) \
@@ -128,6 +135,10 @@ def duration(lot: dict, body: dict | None, agent: dict | None) -> dict | None:
                 "p80_minutes": float(group["p80_minutes"]),
                 "basis": "reference", "level": group.get("level"),
                 "group_lots": int(group.get("lots") or 0)}
+    delay = estimates.module_delay(lot)
+    if delay is not None:
+        return {"median_minutes": float(delay[0]), "p80_minutes": float(delay[1]),
+                "basis": "module delay", "level": None, "group_lots": None}
     if lot.get("estimate_minutes"):
         minutes = float(lot["estimate_minutes"])
         return {"median_minutes": minutes, "p80_minutes": minutes, "basis": "estimate",
@@ -245,6 +256,9 @@ def build(db, *, assignee: str | None = None, now: float | None = None,
     for state in open_states():
         lots += [l for l in st.work.items(state=state, assignee=assignee, limit=LOT_LIMIT)
                  if l.get("assignee")]
+    # #10185 : le délai du module en vigueur, en une lecture, pour dater un
+    # lot par son délai (jamais par son effort).
+    estimates.attach_module_delay(db, lots)
     plans = {int(p["id"]): p for p in st.roadmap.item_plans([int(l["id"]) for l in lots])}
     owed = _owed_fixes(db) if any(waits_on_others(l) for l in lots) else set()
     lots = [dict(l, fix_owed=True) if int(l["id"]) in owed else l for l in lots]
@@ -279,9 +293,15 @@ def apply(db, schedule: dict, *, force: bool = False, only=None, actor: str = ""
                 continue
             if not _writable(entry, force):
                 continue
-            source = "%s (%s)" % (
-                SOURCE, "table #%s" % ref["id"] if entry["basis"] == "reference" and ref
-                else "lot estimate")
+            if entry["basis"] == "reference" and ref:
+                label = "table #%s" % ref["id"]
+            elif entry["basis"] == "module delay":
+                # #10185 : la date vient du délai du module, pas d'une
+                # estimation humaine — la source le dit tel quel.
+                label = "module delay"
+            else:
+                label = "lot estimate"
+            source = "%s (%s)" % (SOURCE, label)
             row = st.roadmap.plan_item(entry["id"], {"start": entry["planned_start"],
                                                      "end": entry["planned_end"]},
                                        source=source, actor=actor, expect=entry["current"])
