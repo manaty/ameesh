@@ -213,6 +213,18 @@ class CablageTest(unittest.TestCase):
         self.assertIsNotNone(m)
         self.assertLessEqual(int(m.group(1)), 8)
 
+    def test_aucun_job_sur_la_flotte(self):
+        """#10351 : la mesure du 12/12 (run 48922507172) tenait sept runners
+        de la flotte pendant le paquet h-20261212-04, 7 parts sur 24 en
+        seconde vague. Tous les jobs de la carte sont hébergés, comme la
+        nocturne psql (#10180) : aucun ne demande `ameesh-ci`."""
+        corps = WORKFLOW.split("\njobs:\n", 1)[1]
+        runs_on = re.findall(r"(?m)^    runs-on: (.*)$", corps)
+        self.assertEqual(len(runs_on), len(re.findall(r"(?m)^  [a-z][a-z0-9-]*:\s*$", corps)))
+        for valeur in runs_on:
+            self.assertEqual(valeur, "ubuntu-latest")
+        self.assertNotIn("self-hosted", corps)
+
     def test_dispatch_planifie_et_cron_de_secours(self):
         self.assertRegex(WORKFLOW, r"(?m)^      planifie:\n")
         self.assertIn('- cron: "30 3 * * *"', WORKFLOW)
