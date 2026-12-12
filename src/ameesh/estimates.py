@@ -38,7 +38,9 @@ audite le processus d'estimation (qui dépend de l'organisation) et l'ajuste ».
   son passage quotidien une table (médiane et p80 de la durée réelle par
   type, taille, hôte et harnais ; biais de chaque estimateur) ; `work add`
   et `work show` la LISENT pour proposer l'estimation de référence, sans
-  calcul ; `estimate_bias` se lit aussi dans cette table.
+  calcul ; `estimate_bias` se lit aussi dans cette table. #10186 : la
+  minuterie `ameesh-estimates` du rôle auditeur porte la passe à cadence
+  (`role run`, bail vivant), au lieu d'attendre un tour d'agent.
 * **Profil d'exécutant** (#9770) : le couple modèle + effort de raisonnement
   d'un agent (un profil par personne pour un humain), lu sur le tour
   (`turn_costs.effort`) ou sur l'assignation. Un relecteur garde un profil
@@ -1064,10 +1066,19 @@ def build_reference_v2(rows: list[dict], agents: dict | None, observations: list
 
 
 def publish(db, *, actor: str = "", now: float | None = None,
-            mesh_name: str | None = None) -> dict:
+            mesh_name: str | None = None, fence=None) -> dict:
     """Le passage de l'auditeur : calcule la table sur les lots livrés et la
     publie (une ligne de `estimate_references`, la plus récente en vigueur).
     Rend `{id, published_by, published_ts, body, unchanged}`.
+
+    #10186 : `fence` est la `pilot_gesture.Gate` d'une commande de rôle. Le
+    calcul de la table peut durer (jusqu'à la limite de la minuterie) ; le
+    renouvellement du bail, le journal du geste et l'insertion se font donc
+    dans **la même transaction**, sous le verrou de la ligne du registre
+    (`hold`) : une relève, un arrêt ou une expiration survenus entre le calcul
+    et l'écriture font échouer la publication au lieu de laisser l'ancien
+    détenteur écraser la table du nouveau. Sans `fence` (session liée ou
+    humain), le chemin est inchangé.
 
     #9774 : la table publiée est la v2 (`REFERENCE_SCHEMA_V2`), propre au
     maillage de la base (`mesh` : identité lue en base, nom donné).
@@ -1075,9 +1086,17 @@ def publish(db, *, actor: str = "", now: float | None = None,
     #3502 : une publication dont le contenu est identique à la table en
     vigueur n'écrit rien (`unchanged`) — republier la même table ne doit ni
     créer une ligne ni relancer les alertes `estimate_bias` ; les biais
-    gardent leur date d'épisode."""
+    gardent leur date d'épisode.
+
+    #10186 : la passe planifiée (`ameesh-estimates`) ne porte pas `--mesh` ;
+    sans nom donné, la publication garde celui de la table en vigueur, sinon
+    la minuterie nocturne changerait elle-même l'étiquette du maillage et
+    republierait une ligne à chaque nuit."""
     from . import account_claims, estimate_replay, registry
 
+    previous = current_reference(db)
+    if mesh_name is None and previous is not None:
+        mesh_name = ((previous.get("body") or {}).get("mesh") or {}).get("name")
     # #9776 : une seule lecture, assez longue pour rejouer le mois écoulé ;
     # la table garde les `HISTORY_LIMIT` lots les plus récents (les premiers)
     every, observed, complete = estimate_replay.read(
@@ -1097,11 +1116,18 @@ def publish(db, *, actor: str = "", now: float | None = None,
     body = build_reference_v2(rows, agents, observations, mesh=mesh, now=now,
                               replay_cases=replay_cases,
                               replay_complete=complete)
-    previous = current_reference(db)
     if previous is not None and _content(previous["body"]) == _content(body):
         return dict(previous, unchanged=True)
     _date_bias(body, previous)
-    row = storage.of(db).work.publish_reference(body, actor=actor)
+    if fence is None:
+        row = storage.of(db).work.publish_reference(body, actor=actor)
+    else:
+        # #10186 : `hold` renouvelle le bail, vérifie l'époque et journalise le
+        # geste sous le verrou de la ligne du registre ; l'insertion qui suit,
+        # dans la même transaction, ne peut plus être doublée par une relève.
+        with db.transaction() as tx:
+            fence.hold(tx)
+            row = storage.of(tx).work.publish_reference(body, actor=actor)
     return dict(row, body=body, unchanged=False)
 
 

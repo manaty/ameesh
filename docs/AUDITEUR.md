@@ -603,7 +603,15 @@ par lui-même (une lecture, pas un sous-agent) :
 
 0. **Publier la table de référence** (L157b) : `ameesh work estimates
    --publish --actor auditeur --mesh <maillage>`, une fois par nuit, pas
-   davantage, sur chaque maillage (sa base, sa table). Depuis #9774 la table
+   davantage, sur chaque maillage (sa base, sa table). La publication est
+   désormais **mécanique** (#10186) : la fiche qui déclare `auditeur` porte la
+   minuterie `ameesh-estimates` posée par `ameesh role timers --role auditeur
+   --install` ; elle lance `role run auditeur -- ameesh work estimates
+   --publish` à 02:20Z, et seul le détenteur du bail publie. Le maillage
+   déclare ainsi son auditeur (rôle `auditeur` sur sa fiche Agent) et n'a plus
+   besoin d'un tour d'agent ni d'un grant d'acteur système ; la commande
+   manuelle ci-dessus reste le repli d'un maillage sans exécuteur d'auditeur
+   (ou d'une reprise). Depuis #9774 la table
    est la v2 (`ameesh-estimate-reference/2`) : la v1 inchangée, plus l'effort,
    le délai et le coût p50/p80 par type et par exécutant, avec l'effectif de
    chaque groupe (docs/design/estimation-engine.md). C'est le
@@ -618,8 +626,11 @@ par lui-même (une lecture, pas un sous-agent) :
    l'estimateur et aux orchestrateurs de son équipe, jusqu'à la publication
    suivante qui ne le relève plus. Republier une table identique n'écrit
    rien (`unchanged`) et ne relance aucune alerte ; l'alerte est un épisode
-   daté à l'entrée en biais, pas à la publication (#3502). Then (L157c)
-   `ameesh work schedule
+   daté à l'entrée en biais, pas à la publication (#3502). Vérifier au passage
+   que la table du jour est bien celle de l'auditeur et de la veille
+   (`ameesh work estimates --json`, `published_by`, `published_ts`) : une
+   minuterie muette se voit là, avant de fausser la lecture des lots. Puis
+   (L157c) `ameesh work schedule
    --apply --actor auditeur`: the planned dates of the open lots, at the p80
    of the new table, queues chained at the median (dates set by a person
    are kept).
@@ -1366,6 +1377,27 @@ ouvert. Toute lecture en erreur fait jouer la passe — un débit illisible n'es
 jamais un débit vide. Les événements `auditor.pass` des deux issues portent le
 motif, pour la mesure avant/après (#207135 a).
 
+La **publication nocturne de la table de référence** (L157b) est la seconde
+minuterie du même rôle (#10186) : `ameesh-estimates.service` et `.timer`,
+posés par le même `ameesh role timers --role auditeur --install`, à 02:20Z,
+sous `role run auditeur` :
+
+```ini
+ExecStart=%h/.local/share/ameesh/venv/bin/ameesh role run auditeur -- %h/.local/share/ameesh/venv/bin/ameesh work estimates --publish
+```
+
+Seul le détenteur du bail publie, et la publication est journalisée
+(`pilot.gesture`, geste `publish`) puis attribuée à l'auditeur ; une table
+identique n'écrit rien (`unchanged`). Le renouvellement du bail, le journal du
+geste et l'insertion de la table sont **une seule transaction**, sous le verrou
+de la ligne du registre : une relève, un arrêt ou une expiration survenus
+pendant le calcul (jusqu'à 30 min) font échouer la passe au lieu de laisser
+l'ancien détenteur écraser la table du nouveau. Le rôle est celui que la fiche
+déclare (`roles: [auditeur]`) : un maillage sans auditeur n'installe pas
+l'unité, et un rôle qui n'est pas l'auditeur est refusé par la porte de
+publication. Si l'unité manque (maillage sans exécuteur du rôle), la commande
+manuelle du point 0 de « Processus d'estimation » reste le repli.
+
 L'analyse de la nuit (`ameesh-auditeur-nuit.service` et `.timer`), sur le même
 modèle :
 
@@ -1411,5 +1443,5 @@ Puis :
 systemctl --user daemon-reload
 systemctl --user enable --now ameesh-runner-agent@auditeur \
   ameesh-auditeur-nuit.timer ameesh-auditeur-urgent.timer
-ameesh role timers --role auditeur --install   # passage court (#5863)
+ameesh role timers --role auditeur --install   # passage court (#5863) + table (#10186)
 ```
