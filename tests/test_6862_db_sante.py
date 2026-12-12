@@ -79,7 +79,12 @@ class CollecteurTest(unittest.TestCase):
         return sorted(entry["alert"]["type"] for entry in notifier.state["active"].values())
 
     def test_the_run_directory_is_readable_by_the_notifier(self):
-        self.collecter(SAINE, 1000.0)
+        # umask des exécuteurs (077) : le mode ne dépend pas de l'appelant (#10346)
+        previous = os.umask(0o077)
+        try:
+            self.collecter(SAINE, 1000.0)
+        finally:
+            os.umask(previous)
         self.assertEqual(stat.S_IMODE(self.run_dir.stat().st_mode), 0o755)
         self.assertEqual(stat.S_IMODE(self.fichier.stat().st_mode), 0o644)
         unit = (ROOT / "deploy/serveur/patroni/ameesh-db-sante.service").read_text()
