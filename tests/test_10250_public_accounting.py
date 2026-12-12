@@ -13,13 +13,15 @@ from __future__ import annotations
 
 import inspect
 import json
+import secrets
+import subprocess
 import threading
 import unittest
 
 from tests import support  # isolate host config before product imports
 from tests.test_7665_module_contract import SURFACE, frozen_signature, signature_breaks
-from tests.test_7701_public_fixture import ADMIN, bench_can_create_database
-from ameesh import account_budget, public, storage
+from tests.test_7701_public_fixture import ADMIN, bench_can_create_database, psql
+from ameesh import account_budget, dsn as dsn_mod, public, storage
 from ameesh.public import accounting
 from ameesh.public import fixture as fixture_mod
 
@@ -42,6 +44,15 @@ class SurfaceTest(unittest.TestCase):
         self.assertEqual(accounting.MAX_USD, constants["MAX_USD"])
         self.assertEqual(list(accounting.SETTLE_STATES), constants["SETTLE_STATES"])
         self.assertEqual(list(accounting.REASONS), constants["REASONS"])
+        self.assertEqual(accounting.BENCH_DATABASE.pattern, constants["BENCH_DATABASE"])
+
+    def test_only_a_bench_database_name_is_admitted(self):
+        for name in ("ameesh_fixture_ab12", "ameesh_bench_restored_7346"):
+            self.assertRegex(name, accounting.BENCH_DATABASE)
+        for name in ("ameesh", "ameesh_prod", "postgres", "ameesh_bench_", "ameesh_bench_X",
+                     "xameesh_bench_a", "ameesh_bench_a;drop"):
+            with self.subTest(name=name):
+                self.assertIsNone(accounting.BENCH_DATABASE.match(name))
 
     def test_only_a_fixture_is_accepted(self):
         for target in (None, object(), "postgresql://x@127.0.0.1:1/prod"):
@@ -229,6 +240,44 @@ class AccountingDatabaseTest(unittest.TestCase):
         self.assertTrue(all(r["ok"] for r in results), results)
         self.assertEqual(sorted(r["replayed"] for r in results), [False, True])
         self.assertEqual(len(self.rows()), 1)
+
+    def test_an_attached_bench_copy_is_admitted(self):
+        attached = fixture_mod.Fixture.attach(self.fixture.dsn)
+        try:
+            got = accounting.reserve(attached, module=MODULE, agent=self.AGENT,
+                                     account=self.account, usd=1,
+                                     spend_key=self.key("attached"))
+            self.assertTrue(got["ok"], got)
+        finally:
+            attached.close()
+
+    def test_an_attached_database_without_a_bench_name_is_never_written(self):
+        # A real mesh database reachable by DSN passes the attach probe and the
+        # schema check (it is migrated); only its name refuses it.  A migrated
+        # copy is renamed out of the bench namespace to stand for it.
+        made = fixture_mod.Fixture(ADMIN, keep=True).create()
+        made.close()
+        name = "accounting_real_10250_%s" % secrets.token_hex(4)
+        psql('ALTER DATABASE "%s" RENAME TO "%s"' % (made.database, name))
+        real = dsn_mod.with_database(ADMIN, name)
+        try:
+            attached = fixture_mod.Fixture.attach(real)
+            try:
+                with self.assertRaises(fixture_mod.FixtureRefused):
+                    accounting.reserve(attached, module=MODULE, agent=self.AGENT,
+                                       account=self.account, usd=1, spend_key="real-1")
+                with self.assertRaises(fixture_mod.FixtureRefused):
+                    accounting.settle(attached, module=MODULE, agent=self.AGENT,
+                                      account=self.account, spend_key="real-1")
+            finally:
+                attached.close()
+            count = subprocess.run(
+                ["psql", "-w", "-d", real, "-Atc",
+                 "SELECT count(*) FROM account_reservations"],
+                check=True, capture_output=True, text=True, timeout=60).stdout.strip()
+            self.assertEqual(count, "0")
+        finally:
+            psql('DROP DATABASE IF EXISTS "%s" WITH (FORCE)' % name)
 
     def test_no_secret_and_the_runner_path_unchanged(self):
         got = self.reserve()

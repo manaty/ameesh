@@ -12,7 +12,12 @@ agent's name on a real mesh, so none is opened here.
 
 Authority on the bench:
 
-* the fixture holder writes, on the fixture's database only;
+* the fixture holder writes, on a bench database only: one the fixture
+  created (``ameesh_fixture_<random>``), or an attached one whose name says
+  it is a bench copy (:data:`BENCH_DATABASE`: ``ameesh_fixture_*`` or
+  ``ameesh_bench_*``).  The name is read on the very connection that writes
+  (``current_database()``), at every call; any other database — a mesh's
+  real database reachable by DSN included — is refused before any write;
 * ``module`` names the caller; the stored ledger key is namespaced by it, so
   a module only settles its own reservations, never a runner turn's or
   another module's, and the journal records ``module:<name>`` as closer;
@@ -31,6 +36,8 @@ document carries no password, key, path nor DSN.
 """
 from __future__ import annotations
 
+import re
+
 from .. import account_budget
 from .fixture import Fixture, FixtureError, FixtureRefused
 
@@ -42,8 +49,10 @@ REASONS = account_budget.RESERVATION_REASONS
 MAX_USD = account_budget.MODULE_MAX_USD
 #: settlement states a module may write
 SETTLE_STATES = account_budget.MODULE_SETTLE_STATES
+#: the database names this surface writes to (restore a copy under one of them)
+BENCH_DATABASE = re.compile(r"\A(?:ameesh_fixture|ameesh_bench)_[a-z0-9_]{1,64}\Z")
 
-__all__ = ["MAX_USD", "REASONS", "SCHEMA", "SETTLE_STATES", "reserve", "settle"]
+__all__ = ["BENCH_DATABASE", "MAX_USD", "REASONS", "SCHEMA", "SETTLE_STATES", "reserve", "settle"]
 
 
 def reserve(fixture: Fixture, *, module: str, agent: str, account: str, usd: float,
@@ -77,6 +86,7 @@ def _call(fixture, call):
                              " never a production connection")
     db = fixture.connect()  # refuses an uncreated or closed fixture
     try:
+        _bench_only(fixture, db)
         return call(db)
     except FixtureError:
         raise
@@ -88,3 +98,18 @@ def _call(fixture, call):
             db.close()
         except Exception:  # noqa: BLE001
             pass
+
+
+def _bench_only(fixture, db):
+    """The database this connection writes to is a bench, or nothing is written.
+
+    The probe of :meth:`Fixture.attach` checks a schema, not a purpose: a
+    real database reachable by DSN would pass it.  The name read here, on
+    the writing connection itself, is the boundary."""
+    name = db.query("SELECT current_database() AS name")[0]["name"]
+    if not isinstance(name, str) or not BENCH_DATABASE.match(name):
+        raise FixtureRefused(
+            "accounting writes on a bench database only (ameesh_fixture_* or"
+            " ameesh_bench_*); restore the copy under such a name")
+    if not fixture.attached and name != fixture.database:
+        raise FixtureRefused("the connection is not the fixture's own database")

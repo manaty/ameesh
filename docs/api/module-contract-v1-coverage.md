@@ -159,7 +159,8 @@ The #10251 public pricing (`ameesh.public.cost.price`) has its own
 model), and the absence of any file or database read.
 The #10250 bench accounting (`ameesh.public.accounting.reserve`/`settle`) has
 its own `python:accounting` row: the frozen signatures and constants, the
-refusal of any target but a fixture and of an invalid request before a write,
+refusal of any target but a fixture, of an attached database outside the bench
+names (never written) and of an invalid request before a write,
 the reserve → settle and reserve → release round trips, the envelope, replay,
 foreign-owner, unknown-agent, unknown-account and busy-agent refusals, two
 concurrent reservations, and the runner's admission left unchanged.

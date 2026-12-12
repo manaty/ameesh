@@ -5160,6 +5160,7 @@
       "constants": {
         "SCHEMA": "ameesh-account-reservation/1",
         "MAX_USD": 20.0,
+        "BENCH_DATABASE": "\\A(?:ameesh_fixture|ameesh_bench)_[a-z0-9_]{1,64}\\Z",
         "SETTLE_STATES": ["settled", "released"],
         "REASONS": ["invalid_request", "unknown_agent", "unknown_account", "envelope_exceeded", "agent_busy", "foreign_owner", "spend_key_conflict", "already_closed", "unknown_reservation", "not_open"]
       },
