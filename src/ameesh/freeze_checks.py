@@ -52,11 +52,22 @@ chemin est classé plus bas que l'ancien sans que le canon le nomme (le cas
 #7663 : le moteur de release Nexlink passé du cœur au module). Le gel transmet
 toujours la liste, vide comprise ; quand le diff ne se lit pas, il refuse au
 lieu de supposer qu'aucun fichier n'a bougé.
+
+#10334 : la contiguïté des numéros de migration n'était vérifiée qu'à la
+composition du paquet (`migration-gap`, #7007). Nexlink #10291 a été éjecté
+deux fois pour un trou, et #10313 (P1, move prod) a attendu ~1 h 30 sans être
+composé. Le gel applique la même qualification, seul porteur contre la tête de
+sa cible ([`migration_gap`]), avant la relecture : une migration ajoutée à ou
+sous la tête, ou qui laisse un trou au-dessus, refuse avec le remède
+(renuméroter, réserver, regeler). Un numéro réservé activement par un autre
+lot comble son trou : sans cela, deux lots à migration se sérialiseraient au
+gel et le remède (renuméroter) créerait une collision.
 """
 from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -82,7 +93,10 @@ CAUSES = (
     "tree-unreadable",   # l'arbre du SHA ne s'extrait pas
     "checks-red",        # le script a rendu une sortie non nulle
     "checks-incomplete",  # le script n'a pas fini dans le délai, ou ne démarre pas
+    "migration-gap",     # #10334 : un numéro ajouté n'est pas contigu au-dessus de la cible
 )
+#: #10334 : un fichier de migration numéroté, même forme que le train (#4429)
+_MIGRATION_FILE = re.compile(r"^(\d+)_.+\.sql$")
 #: #3687 : le chemin qui désigne la porte de fusion dans la politique ; la
 #: règle de classe qui le nomme porte les autres chemins de la porte (§8)
 GATE_ANCHOR = "src/ameesh/fire.py"
@@ -230,6 +244,155 @@ def renamed_paths(cfg, item: dict, repo: str, commit: str) -> list[list[str]] | 
     return [[old, new] for old, new in pairs]
 
 
+def _added_numbered_migrations(repo: str, base: str,
+                               commit: str) -> dict[str, dict[int, list[str]]]:
+    """#10334 : les migrations numérotées ajoutées par `commit` depuis `base`,
+    groupées par répertoire, quand la disposition du dépôt ne se lit pas.
+
+    Seuls les chemins sous un dossier `migrations` comptent : un `.sql`
+    numéroté ailleurs n'est pas une migration du registre."""
+    try:
+        proc = _git(repo, "diff", "--name-only", "--no-renames", "-z",
+                    "--diff-filter=A", "%s...%s" % (base, commit))
+    except GitError as exc:
+        raise Refused("checks-incomplete",
+                      "added files of %s..%s cannot be read: %s"
+                      % (base, commit, exc)) from exc
+    if proc.returncode != 0:
+        raise Refused("checks-incomplete",
+                      "added files of %s..%s cannot be read: %s"
+                      % (base, commit,
+                         proc.stderr.decode("utf-8", "replace").strip()[:300]))
+    found: dict[str, dict[int, list[str]]] = {}
+    for name in proc.stdout.decode("utf-8", "replace").split("\0"):
+        if not name:
+            continue
+        parts = name.split("/")
+        match = _MIGRATION_FILE.match(parts[-1])
+        if match and "migrations" in parts[:-1]:
+            found.setdefault(os.path.dirname(name), {}).setdefault(
+                int(match.group(1)), []).append(name)
+    return found
+
+
+def _reserved_by_others(db, lot, slug: str, target: str) -> set[int]:
+    """#10334 : les numéros de migration réservés activement par d'autres lots.
+
+    Une réservation active comble un trou au-dessus de la tête : le paquet
+    réunit les porteurs prêts, et refuser au gel un numéro réservé par un
+    autre lot sérialiserait les lots à migration et pousserait à une
+    renumérotation qui entrerait en collision (B auditeur, #10334). Le lot
+    lui-même est exclu : sa réservation d'un numéro qu'il n'ajoute pas dans ce
+    gel ne comble pas son propre trou.
+    """
+    from . import merge_queue, migrations, storage
+    try:
+        registry = storage.of(db).migration_reservations
+        rows = registry.for_target("github.com/" + migrations.repo_key(slug),
+                                   merge_queue._remote_branch(target))
+    except Exception as exc:  # noqa: BLE001 - registre illisible = doute, pas un refus gap
+        raise Refused("checks-incomplete",
+                      "migration reservations of %s (%s) cannot be read: %s"
+                      % (slug, target, exc)) from exc
+    return {int(row["number"]) for row in rows
+            if int(row["work_item_id"]) != int(lot)}
+
+
+def migration_gap(cfg, item: dict, repo: str, commit: str, *, db=None,
+                  lot: int | None = None,
+                  paths: list[str] | None = None) -> str | None:
+    """#10334 : la qualification `migration-gap` du train, au gel.
+
+    Une migration ajoutée par le diff gelé depuis la cible doit prendre le
+    premier numéro libre au-dessus de la tête : à ou sous la tête, elle ne
+    serait jamais appliquée ; au-delà, elle laisse un trou que `migrate`
+    signale sans l'appliquer (Nexlink #10313 : 832 sur develop à 829, refusé
+    seulement à la composition du paquet, 1 h 30 plus tard). Rend le détail du
+    refus, remède compris, ou None ; une lecture impossible lève [`Refused`],
+    jamais un vert sans rien vérifier.
+
+    `paths` sont les chemins du diff gelé ([`changed_paths`]) : sans migration
+    numérotée dedans, aucun contrôle n'est nécessaire. None (diff inconnu)
+    laisse le contrôle se faire. `db`/`lot` lisent les réservations actives
+    des autres lots ([`_reserved_by_others`]) : un numéro réservé comble le
+    trou qu'il occupe, sans quoi deux lots à migration se sérialiseraient au
+    gel et le remède proposé (renuméroter) créerait une collision."""
+    from . import lot_class, migrations, packet_candidates
+    if paths is not None and not any(
+            _MIGRATION_FILE.match(os.path.basename(path)) for path in paths):
+        return None
+    target = lot_class.default_base(cfg, item, repo)
+    if not target:
+        return None
+    base = lot_class._landing_ref(repo, target)
+    slug = ""
+    layout = None
+    try:
+        slug = migrations.origin_repo(repo) or ""
+        if slug:
+            layout = migrations.layout_for(slug, cfg)
+    except Exception:  # noqa: BLE001 - une disposition illisible reste un doute
+        layout = None
+    if layout is None:
+        try:
+            layout = migrations.inferred_layout(repo, slug)
+        except Exception:  # noqa: BLE001 - idem, le repli par le diff décide
+            layout = None
+    try:
+        if layout is not None:
+            added = {layout.directory: packet_candidates.added_migrations(
+                repo, base, commit, layout.directory)}
+            heads = {layout.directory: packet_candidates.target_migrations(
+                repo, base, layout.directory)["numbers"]}
+        else:
+            added, heads = {}, {}
+            for directory, mine in _added_numbered_migrations(
+                    repo, base, commit).items():
+                # B auditeur/cx2 (#10334) : `target` est la branche de la
+                # cible (« develop ») ; la rebinder au dictionnaire des
+                # migrations faisait lire un dict aux réservations
+                # (`checks-incomplete` à tort) et au détail du refus.
+                on_target = packet_candidates.target_migrations(repo, base, directory)
+                heads[directory] = on_target["numbers"]
+                # B cx2 (#10334) : un chemin déjà atterri sur la cible depuis
+                # la base commune n'est pas une migration ajoutée ; le train
+                # l'exclut de même dans `added_migrations`.
+                landed = set(on_target.get("paths") or ())
+                fresh = {number: [path for path in paths if path not in landed]
+                         for number, paths in mine.items()}
+                fresh = {number: paths for number, paths in fresh.items() if paths}
+                if fresh:
+                    added[directory] = fresh
+    except packet_candidates.CandidateError as exc:
+        raise Refused("checks-incomplete",
+                      "migrations of %s cannot be read: %s" % (target, exc)) from exc
+    reserved: set[int] | None = None
+    causes = []
+    for directory in sorted(added):
+        mine = added[directory]
+        if not mine:
+            continue
+        head = max(heads[directory], default=0)
+        missing = head + 1
+        while missing in mine:
+            missing += 1
+        if any(number >= missing for number in mine) \
+                and db is not None and lot is not None and slug:
+            # Un trou peut être comblé par la réservation active d'un autre
+            # lot ; le registre ne se lit que s'il y a un trou à combler.
+            if reserved is None:
+                reserved = _reserved_by_others(db, lot, slug, target)
+            occupied = set(mine) | reserved
+            missing = head + 1
+            while missing in occupied:
+                missing += 1
+        causes.extend(packet_candidates.migration_gap_causes(
+            head, missing, mine, target))
+    if not causes:
+        return None
+    return "\n".join(cause["detail"] for cause in causes)
+
+
 def gate_paths(cfg, item: dict, repo: str, commit: str, *,
                canons=None, paths: list[str] | None = None) -> list[str] | None:
     """Les chemins du diff gelé (merge-base avec la cible..`commit`) que la
@@ -363,6 +526,11 @@ def before_freeze(cfg, db, lot: int, sha: str, *, repo: str | None = None,
         raise Refused("checks-incomplete",
                       "renames of the frozen diff %s..%s could not be read"
                       % (str(item.get("branch_target") or "target"), commit[:12]))
+    # #10334 : la qualification migration-gap du train, avant la relecture et
+    # la CI du paquet ; le remède est dans le détail.
+    gap = migration_gap(cfg, item, where, commit, db=db, lot=lot, paths=paths)
+    if gap:
+        raise Refused("migration-gap", gap)
     result = run(where, commit, gate=gate, timeout=timeout, paths=paths,
                  renames=renames)
     if result["result"] == "none":
