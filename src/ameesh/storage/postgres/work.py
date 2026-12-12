@@ -4535,9 +4535,11 @@ class WorkItems(interface.WorkItems):
         d'estimations posées.
 
         #10182 : le début est celui du lot (`work_items.started_at`), sinon
-        celui de la mesure (`work_item_measures.started_at`, mesh à exécuteur
-        externe) quand il ne dépasse ni la fin retenue ni la fusion mesurée ;
-        l'estimation en vigueur et `late` suivent ce début retenu.
+        celui de la mesure (mesh à exécuteur externe) quand il ne dépasse ni la
+        fin retenue ni la fusion mesurée ; l'estimation en vigueur et `late`
+        suivent ce début retenu. La mesure est lue par l'interface du module
+        `dev` (`measures`), jamais nommée par le SQL du noyau (#7650), puis
+        passée en paramètre.
 
         #9773 : `created_ts` (la demande, origine du délai total) et
         `delivered_ts` (le jalon `delivered`, quand il existe après la fusion ;
@@ -4588,11 +4590,13 @@ class WorkItems(interface.WorkItems):
             # #10182 : le début retenu — celui du lot, sinon celui de la mesure
             # (exécuteur externe : ni transition build/qa ni tour), borné comme
             # la mesure (début ≤ fin) ; une mesure incohérente est écartée.
-            "  LEFT JOIN work_item_measures ms ON ms.work_item_id = w.id"
+            "  LEFT JOIN jsonb_to_recordset(%s::jsonb)"
+            "         AS ms(id bigint, started_ts float8, merged_ts float8)"
+            "    ON ms.id = w.id"
             "  CROSS JOIN LATERAL (SELECT coalesce(w.started_at,"
-            "                        CASE WHEN ms.started_at <= fus.at"
-            "                              AND ms.started_at <= ms.merged_at"
-            "                             THEN ms.started_at END) AS at) st"
+            "                        CASE WHEN to_timestamp(ms.started_ts) <= fus.at"
+            "                              AND ms.started_ts <= ms.merged_ts"
+            "                             THEN to_timestamp(ms.started_ts) END) AS at) st"
             # #9775 : l'estimation en vigueur au début est humaine quand il y
             # en a une ; la ligne du module, écrite à la création à côté de
             # l'humaine, ne la remplace pas dans le rapport.
@@ -4634,13 +4638,30 @@ class WorkItems(interface.WorkItems):
             # #8194 : un suivi n'entre ni dans `work estimates` ni dans la table
             # de référence (ni, par elle, dans l'alerte estimate_bias)
             "   AND " + lifecycle.not_follow_up_sql("w"))
-        params: list = []
+        params: list = [json.dumps(self._measured_starts(app))]
         if app:
             sql += " AND (w.app = %s OR w.workstream = %s)"
             params += [app, app]
         sql += " ORDER BY fus.at DESC, w.id DESC LIMIT %s"
         params.append(int(limit))
         return self.db.query(sql, tuple(params))
+
+    def _measured_starts(self, app) -> list[dict]:
+        """#10182 : début et fusion mesurés des lots livrés sans début propre,
+        lus par l'interface du module `dev` (`measures`)."""
+        sql = ("SELECT w.id FROM work_items w WHERE w.started_at IS NULL"
+               "   AND EXISTS (SELECT 1 FROM work_item_milestones m"
+               "                WHERE m.work_item_id = w.id"
+               "                  AND m.kind IN ('merged', 'delivered'))")
+        params: list = []
+        if app:
+            sql += " AND (w.app = %s OR w.workstream = %s)"
+            params += [app, app]
+        ids = [int(row["id"]) for row in self.db.query(sql, tuple(params))]
+        return [{"id": int(row["work_item_id"]), "started_ts": row.get("started_ts"),
+                 "merged_ts": row.get("merged_ts")}
+                for row in (self.measures(ids) if ids else ())
+                if row.get("started_ts") is not None]
 
     # -- table de référence des durées (L157b) ----------------------------------
     def publish_reference(self, body, *, actor) -> dict:
