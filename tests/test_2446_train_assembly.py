@@ -192,7 +192,7 @@ class AssemblyTest(unittest.TestCase):
         migration réservée d'un membre à l'atterrissage (NONCONTIGUOUS_ADDITION).
         """
         os.makedirs(os.path.join(self.project.root, "supabase/migrations"))
-        self.project.write("supabase/migrations/827_base.sql", "-- 827 base\n")
+        self.project.write("supabase/migrations/0827_base.sql", "-- 827 base\n")
         self.project.commit("migrations")
         radar = {"projects": {"ameesh": {
             "github": "o/r", "repo": self.project.root,

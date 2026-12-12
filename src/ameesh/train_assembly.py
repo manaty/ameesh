@@ -690,7 +690,8 @@ def _passage(cfg, spec: ProjectConfig, mode, report):
               or migrations.inferred_layout(repo, spec.github))
     project = radar.Project(name=spec.name, repo=repo, target=spec.target,
                             github=spec.github,
-                            migrations=(layout.directory if layout else ""))
+                            migrations=(layout.directory if layout else ""),
+                            migrations_width=(layout.width if layout else 0))
     try:
         workflows = contracts()[spec.ci_contract]()
     except (TypeError, ValueError) as exc:
