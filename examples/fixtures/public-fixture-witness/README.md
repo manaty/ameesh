@@ -65,3 +65,7 @@ The witness uses `psycopg` when it is importable and `psql` otherwise; both
 drivers produce the same report. `tests/test_7701_public_fixture.py` runs this
 witness in CI with `AMEESH_TEST_DSN` and checks the report, the prefix and the
 dropped database.
+
+A consumer that rehearses on a database it restored itself attaches it with
+`Fixture.attach` instead (#10234); its witness is
+[restored-database-witness](../restored-database-witness).
