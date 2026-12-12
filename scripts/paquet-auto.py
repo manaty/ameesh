@@ -5325,7 +5325,10 @@ def run_offloaded_contracts(worktree: Path, modules: list[str], *, end: float,
     """#8437 : contrats déportés, modules exclus du guest (#4071) joués ici.
 
     Les deux moitiés partent ensemble sous la même borne ; un job refusé
-    avant d'être joué rejoue ses modules en local dans le temps qui reste."""
+    avant d'être joué rejoue ses modules en local sous la borne pleine du job
+    déporté (#10330), pas sous ce qu'il en restait après l'attente du refus."""
+    start = time.monotonic()
+    budget = max(0.0, end - start)
     local = guest_excluded(modules, tooling)
     remote = [module for module in modules if module not in local]
     with ThreadPoolExecutor(max_workers=1) as pool:
@@ -5339,8 +5342,13 @@ def run_offloaded_contracts(worktree: Path, modules: list[str], *, end: float,
             children.extend(flow)
             executor = host
         elif remote:
+            # #10330 : l'attente du refus (h-05 : 210 s) ne se déduit pas de
+            # la borne du rejeu local : sinon la part de chaque module
+            # (`contract_module_share`) rétrécit et les modules longs sont
+            # coupés alors que le job déporté avait leur durée entière.
+            replay_end = time.monotonic() + budget
             children.extend(_local_contract_modules(
-                worktree, remote, end=end, parallel=parallel).children)
+                worktree, remote, end=replay_end, parallel=parallel).children)
         if here is not None:
             children.extend(here.result().children)
     run = merge_contract_runs(modules, children, executor)
