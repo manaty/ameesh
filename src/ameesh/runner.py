@@ -11898,6 +11898,14 @@ class AgentWorker(threading.Thread):
         turn_id = spec.get("turn_id") or uuid.uuid4().hex
         self._turn_id = turn_id
         lot_du_tour = lot or self.agent.get("session_work_item") or None
+        # #10165 : le lot de la session du tour, pour que les gestes d'écriture
+        # sachent s'ils partent d'une session de rôle (aucun lot) ou de la
+        # session du lot. Le lot de session fait foi (une session de rôle mise
+        # de côté l'a remis à NULL, #9753) ; un lot FINI ne rattache pas la
+        # session qui le sert (#1898 N1).
+        session_lot = str(self.agent.get("session_work_item") or "")
+        if not session_lot and lot and not spec.get("lot_finished"):
+            session_lot = str(lot)
         # #3452 : le lot imputé au grand livre ne se replie pas sur le lot de
         # session pour un tour de courrier sans lot (pilotage, courrier
         # ambigu) — il n'y a pas travaillé. Les étiquettes de conteneurs
@@ -11914,6 +11922,9 @@ class AgentWorker(threading.Thread):
             "AGENT_MAIL_STATE": self.cfg.v0_state,
             "AGENT_MAIL_CONFIG": self.cfg.config_dir,
             "AMEESH_TURN_ID": turn_id,
+            # #10165 : lot de la session (vide pour une session de rôle) ; les
+            # écritures branch/frozen/move le relisent (work.role_session_write_refusal).
+            "AMEESH_SESSION_LOT": session_lot,
             # #2894 : le document du tour, écrit avant que le harnais puisse
             # agir (voir `turn_context`) ; chemin stable pour un résident.
             turn_context.ENV: turn_context.path(self.state_dir),
