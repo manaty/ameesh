@@ -46,6 +46,11 @@ lecteurs (désignation, porte, quorum) la règlent par `settle` : une mesure
 journalisée fait foi, un doute journalisé tient tant qu'aucune mesure datée
 ne le lève. Un dépôt vide ou un commit illisible sur un diff de politique est
 un doute (deux avis), jamais un « ne s'applique pas ».
+
+#10352 : une mesure ne lève un doute que de la même base, ou écrite après lui.
+La tête est immuable, mais la base avance : une cible qui a durci sa politique
+entre les deux peut masquer une baisse dans l'ancien diff, et l'hôte qui doute
+est précisément celui qui ne peut pas la mesurer.
 """
 from __future__ import annotations
 
@@ -722,6 +727,23 @@ def journaled(db, lot: int, head: str) -> list:
     return found
 
 
+def _lifts(measure, doubt) -> bool:
+    """#10352 : une mesure lève un doute de même base, ou écrit après lui.
+
+    La tête est immuable, mais la base avance : une cible qui a durci sa
+    politique entre la mesure et le doute peut masquer une baisse dans
+    l'ancien diff (mesure d'une autre base, antérieure au doute). Une telle
+    mesure ne lève donc pas le doute ; une mesure écrite après lui, ou de la
+    même base, l'a comparé au bon diff.
+    """
+    if not isinstance(measure, dict) or not isinstance(doubt, dict):
+        return False
+    if int(measure.get("id") or 0) > int(doubt.get("id") or 0):
+        return True
+    base = str(measure.get("base") or "").strip()
+    return bool(base) and base == str(doubt.get("base") or "").strip()
+
+
 def settle(own: Optional[Detection], entries, *, lifts: bool = False
            ) -> Optional[Detection]:
     """#10318 : une seule conclusion par tête, quel que soit l'hôte qui calcule.
@@ -729,26 +751,67 @@ def settle(own: Optional[Detection], entries, *, lifts: bool = False
     `entries` : les conclusions journalisées de la même tête (`journaled`).
     Une mesure journalisée fait foi (la plus stricte si plusieurs) ; un doute
     journalisé tient (deux avis) tant qu'aucune mesure datée ne le lève ;
-    une baisse prouvée par ce calcul n'est jamais ignorée. `lifts` : ce calcul
-    sera journalisé par l'appelant (la désignation), sa mesure lève donc un
-    doute. Le résultat porte `journal`, la conclusion de ce calcul à écrire.
+    une baisse prouvée par ce calcul n'est jamais ignorée. #10352 : une mesure
+    ne lève un doute que de la **même base**, ou écrite **après** lui : une
+    mesure d'une autre base, antérieure, n'a pas comparé le même diff et peut
+    laisser passer une baisse qu'un durcissement de la cible a masquée.
+    `lifts` : ce calcul sera journalisé par l'appelant (la désignation), sa
+    mesure lève donc un doute une fois écrite (`awaits`). Le résultat porte
+    `journal`, la conclusion de ce calcul à écrire.
     """
     if own is None:
         return None
     record = {"evidence": evidence(own), "text": conclusion_text(own)}
     own = dataclasses.replace(own, journal=record)
-    entries = list(entries or ())
+    entries = sorted(entries or (),
+                     key=lambda entry: int(entry.get("id") or 0))
     measures = [entry for entry in entries if entry["measured"]]
-    if lifts and own.measured:
-        return own if not measures or own.floor >= max(
-            entry["floor"] for entry in measures) else _settled(own, measures)
-    if measures:
-        return _settled(own, measures)
     doubts = [entry for entry in entries if not entry["measured"]]
-    if doubts and own.floor < 2:
+    # le dernier doute qu'aucune mesure ne lève : une mesure ne lève un doute
+    # que de la même base ou écrit après lui (#10352). Un doute plus récent
+    # déjà levé ne masque pas un doute plus ancien resté ouvert.
+    open_doubt = None
+    for doubt in doubts:
+        if not any(_lifts(entry, doubt) for entry in measures):
+            open_doubt = doubt
+    lowerings = [entry for entry in measures if int(entry["floor"]) >= 2]
+    if own.measured and lifts:
+        # La désignation mesure : sa conclusion sera écrite après les doutes
+        # présents, donc elle les lève -- une fois écrite (`awaits`).
+        if own.floor >= 2:
+            return own
+        if lowerings:
+            return _settled(own, lowerings)
+        if open_doubt is not None:
+            return dataclasses.replace(own, awaits=int(open_doubt["id"]))
+        if measures and own.floor < max(int(entry["floor"])
+                                        for entry in measures):
+            return _settled(own, measures)
+        return own
+    if own.measured:
+        # La porte ne journalise pas : un doute non levé tient, même si ce
+        # calcul mesure 0 -- ce n'est pas une mesure écrite.
+        if open_doubt is not None:
+            return dataclasses.replace(
+                own, settled_by="journal #%d: doute non levé"
+                % int(open_doubt["id"]), settled_floor=2)
+        if measures:
+            return _settled(own, measures)
+        return own
+    # Ce calcul est un doute : seules les mesures de même base ou écrites
+    # après lui le lèvent ; une baisse mesurée tient toujours.
+    if lowerings:
+        return _settled(own, lowerings)
+    if measures:
+        reference = open_doubt or (doubts[-1] if doubts else None)
+        valid = [entry for entry in measures
+                 if reference is None or _lifts(entry, reference)]
+        if valid:
+            return _settled(own, valid)
+    if open_doubt is not None:
         return dataclasses.replace(
-            own, settled_by="journal #%d: doute non levé" % doubts[0]["id"],
-            settled_floor=2)
+            own, settled_by="journal #%d: doute non levé"
+            % int(open_doubt["id"]), settled_floor=2)
     return own
 
 
@@ -812,13 +875,16 @@ def settled_for_lot(cfg, db, lot, repo: str, base, head, paths: Iterable, *,
     else:
         doubt_at = 0
     # B dev3 #53897 : un doute journalisé sans marque (couverture manuelle,
-    # marque perdue au savepoint) tient la porte tant qu'aucune mesure n'est
-    # journalisée (`settle`) ; la mesure de cette désignation ne le lève
-    # donc, elle aussi, qu'une fois écrite.
+    # marque perdue au savepoint) tient la porte tant qu'aucune mesure ne le
+    # lève (`settle`) ; la mesure de cette désignation ne le lève donc, elle
+    # aussi, qu'une fois écrite (#10352 : même quand une mesure plus ancienne
+    # existe, si elle n'a pas comparé la même base).
+    pending = int(found.awaits or 0)
     if lifts and own.measured and not any(entry["measured"] for entry in entries):
-        doubt_at = max([doubt_at] + [int(entry["id"]) for entry in entries
-                                     if not entry["measured"]])
-    return dataclasses.replace(found, awaits=doubt_at) if doubt_at else found
+        pending = max([pending] + [int(entry["id"]) for entry in entries
+                                   if not entry["measured"]])
+    pending = max(pending, int(doubt_at or 0))
+    return dataclasses.replace(found, awaits=pending) if pending else found
 
 
 def written_after(db, lot: int, head: str, after: int) -> bool:
