@@ -576,5 +576,47 @@ class ClasseSauteeMesureeTest(unittest.TestCase):
         self.assertIn("test_10363_temoin_saute", resultat.durations)
 
 
+class SousTestSauteTest(unittest.TestCase):
+    """#10388 — un `skipTest` dans un `subTest` (régression #10363) : la
+    durée reste au module du test parent, jamais au pseudo-module
+    `runTest` du `_SubTest` (carte refusée, run 49031636815 : « runTest :
+    mesuré dans plusieurs parts »)."""
+
+    MODULE = "tests.test_10388_temoin_sous_test"
+
+    def setUp(self):
+        import types
+
+        module = types.ModuleType(self.MODULE)
+
+        class SousTests(unittest.TestCase):
+            def test_a(self):
+                for i in range(2):
+                    with self.subTest(i=i):
+                        if i:
+                            self.skipTest("cas indisponible")
+
+        SousTests.__module__ = self.MODULE
+        module.SousTests = SousTests
+        sys.modules[self.MODULE] = module
+        self.addCleanup(sys.modules.pop, self.MODULE, None)
+        self.suite = unittest.TestSuite([SousTests("test_a")])
+
+    def test_le_saut_reste_au_module_du_test(self):
+        flux = []
+
+        class Flux:
+            def write(self, type_, **champs):
+                flux.append((type_, champs))
+
+        classe = parts._result_class(Flux(), {}, None, None)
+        runner = unittest.TextTestRunner(stream=io.StringIO(), resultclass=classe)
+        resultat = runner.run(self.suite)
+        self.assertEqual(1, len(resultat.skipped))
+        self.assertEqual({"test_10388_temoin_sous_test"}, set(resultat.durations))
+        modules = {champs["module"] for type_, champs in flux if type_ == "test"}
+        self.assertEqual({"test_10388_temoin_sous_test"}, modules)
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()
