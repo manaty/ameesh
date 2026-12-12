@@ -4534,6 +4534,11 @@ class WorkItems(interface.WorkItems):
         vigueur au début (sinon la première posée après, `late`), nombre
         d'estimations posées.
 
+        #10182 : le début est celui du lot (`work_items.started_at`), sinon
+        celui de la mesure (`work_item_measures.started_at`, mesh à exécuteur
+        externe) quand il ne dépasse ni la fin retenue ni la fusion mesurée ;
+        l'estimation en vigueur et `late` suivent ce début retenu.
+
         #9773 : `created_ts` (la demande, origine du délai total) et
         `delivered_ts` (le jalon `delivered`, quand il existe après la fusion ;
         None quand la fusion EST la livraison, comme sur ameesh staging) ;
@@ -4542,7 +4547,7 @@ class WorkItems(interface.WorkItems):
             "SELECT w.id, w.type, w.app, w.workstream, w.title, w.body,"
             "       w.state, w.assignee, w.change_size,"
             "       extract(epoch from w.created_at)::float8 AS created_ts,"
-            "       extract(epoch from w.started_at)::float8 AS started_ts,"
+            "       extract(epoch from st.at)::float8 AS started_ts,"
             "       extract(epoch from fus.at)::float8 AS merged_ts,"
             "       extract(epoch from fdel.at)::float8 AS delivered_ts,"
             "       coalesce(b.minutes, f.minutes, w.estimate_minutes) AS estimate_minutes,"
@@ -4580,6 +4585,14 @@ class WorkItems(interface.WorkItems):
             "                   AND m.kind = 'delivered'"
             "                   AND NOT m.annulled"
             "                   AND " + _after_last_reopen("m") + ") fdel ON true"
+            # #10182 : le début retenu — celui du lot, sinon celui de la mesure
+            # (exécuteur externe : ni transition build/qa ni tour), borné comme
+            # la mesure (début ≤ fin) ; une mesure incohérente est écartée.
+            "  LEFT JOIN work_item_measures ms ON ms.work_item_id = w.id"
+            "  CROSS JOIN LATERAL (SELECT coalesce(w.started_at,"
+            "                        CASE WHEN ms.started_at <= fus.at"
+            "                              AND ms.started_at <= ms.merged_at"
+            "                             THEN ms.started_at END) AS at) st"
             # #9775 : l'estimation en vigueur au début est humaine quand il y
             # en a une ; la ligne du module, écrite à la création à côté de
             # l'humaine, ne la remplace pas dans le rapport.
@@ -4589,13 +4602,13 @@ class WorkItems(interface.WorkItems):
             # début ne compte plus (avis B, 06/12).
             "  LEFT JOIN LATERAL (SELECT e.minutes, e.estimated_by, e.source, e.metric"
             "                       FROM work_item_estimates e"
-            "                      WHERE e.work_item_id = w.id AND w.started_at IS NOT NULL"
-            "                        AND e.at <= w.started_at"
+            "                      WHERE e.work_item_id = w.id AND st.at IS NOT NULL"
+            "                        AND e.at <= st.at"
             "                        AND coalesce(e.kind, 'human') <> 'clear'"
             "                        AND NOT EXISTS (SELECT 1 FROM work_item_estimates c"
             "                                         WHERE c.work_item_id = w.id"
             "                                           AND c.kind = 'clear'"
-            "                                           AND c.at <= w.started_at"
+            "                                           AND c.at <= st.at"
             "                                           AND (c.at, c.id) > (e.at, e.id))"
             "                      ORDER BY (coalesce(e.kind, 'human') <> 'human'),"
             "                               e.at DESC, e.id DESC LIMIT 1) b ON true"
@@ -4606,7 +4619,7 @@ class WorkItems(interface.WorkItems):
             "  LEFT JOIN LATERAL (SELECT e.minutes, e.estimated_by, e.source, e.metric"
             "                       FROM work_item_estimates e WHERE e.work_item_id = w.id"
             "                        AND coalesce(e.kind, 'human') <> 'clear'"
-            "                        AND (w.started_at IS NULL OR e.at > w.started_at)"
+            "                        AND (st.at IS NULL OR e.at > st.at)"
             "                        AND NOT EXISTS (SELECT 1 FROM work_item_estimates c"
             "                                         WHERE c.work_item_id = w.id"
             "                                           AND c.kind = 'clear'"
