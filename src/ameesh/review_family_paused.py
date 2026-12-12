@@ -269,8 +269,9 @@ def blocked(designation, listing, *, project, families, now, pilot="", closed_ho
         return []
     unproductive = {str(name or "").strip() for name in unproductive or ()
                     if str(name or "").strip()}
-    # La mesure 0/0 n'est une preuve de crédit que pour le repli : les alertes
-    # (credits=False) gardent leur lecture budget, sans ce candidat en moins.
+    # La mesure 0/0 ne prouve aucun crédit épuisé (#10340) : pour le repli
+    # seul, elle retire le siège muet du pool, comme le calcul du manque ;
+    # les alertes (credits=False) gardent le pool entier.
     candidates = rd.candidates_from_registry(
         listing, project=project, families=families,
         closed_hosts=closed_hosts,
