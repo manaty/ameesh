@@ -5892,6 +5892,19 @@ def _unit_commit_files(worktree: Path, commit: str) -> list[str] | None:
     return [name for name in _decode(proc.stdout).split("\0") if name]
 
 
+def _unit_commit_range(worktree: Path, commit: str) -> list[str] | None:
+    """#10355 : les commits d'une unité (`rev-list commit^1..commit`), None si
+    illisible. Une unité fusionnée `--no-ff` y porte la tête de composition et
+    chaque commit de sa source absent de l'empilement précédent."""
+    if not commit:
+        return None
+    proc = git(worktree, "rev-list", commit + "^1.." + commit, check=False)
+    if proc.returncode != 0:
+        return None
+    return [line.strip() for line in _decode(proc.stdout).splitlines()
+            if line.strip()]
+
+
 def _unit_groups(composition: Composition) -> list[tuple[str, list[int]]]:
     """Les unités de l'empilement : un commit cumulé et ses lots.
 
@@ -5984,7 +5997,8 @@ def client_guard_faults(worktree: Path, composition: Composition, base_sha: str,
     changés depuis la base » et messages `base..HEAD`) : verte, rien à faire.
     Un rouge est attribué au **diff** de chaque unité (`commit^1..commit`) :
     le fichier cité est dans le diff d'une seule unité, ou le message de commit
-    cité est celui d'une seule. Un fichier touché par plusieurs unités est
+    cité est dans la plage d'une seule (tête de fusion ou commit intermédiaire
+    de sa source, #10355). Un fichier touché par plusieurs unités est
     tranché par la garde rejouée sur le delta de chacune, dans l'ordre de
     l'empilement (`_locate_client_guard`).
 
@@ -6037,6 +6051,7 @@ def client_guard_faults(worktree: Path, composition: Composition, base_sha: str,
             if unit.source:
                 sources.setdefault(unit.source, []).append(unit.lot)
         files: dict[str, list[str] | None] = {}
+        ranges: dict[str, list[str] | None] = {}
         blamed: dict[int, list[str]] = {}
         unattributed: list[str] = []
         ambiguous: list[tuple[str, list[list[int]]]] = []
@@ -6046,8 +6061,19 @@ def client_guard_faults(worktree: Path, composition: Composition, base_sha: str,
                 unattributed.append(finding)
                 continue
             if kind == "commit":
-                owners = [lots for commit, lots in groups
-                          if commit.startswith(value)]
+                # #10355 : un commit intermédiaire de la source d'une unité
+                # est dans sa plage `commit^1..commit` (fusion --no-ff), pas
+                # seulement sa tête : la garde lit `base..HEAD` en entier.
+                owners = []
+                for commit, lots in groups:
+                    if commit not in ranges:
+                        ranges[commit] = _unit_commit_range(worktree, commit)
+                    shas = ranges[commit]
+                    if shas is None:
+                        return {}, ("plage de %s illisible"
+                                    % ", ".join("#%d" % lot for lot in lots))
+                    if any(sha.startswith(value) for sha in shas):
+                        owners.append(lots)
                 for source, lots in sources.items():
                     if source.startswith(value) and lots not in owners:
                         owners.append(lots)
