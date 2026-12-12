@@ -41,7 +41,9 @@ class BoundedFallbackTest(unittest.TestCase):
         self.repo.write("tests/parts/toujours.txt", "test_cluster\n")
         for name in ("test_cluster", "test_l107_executor_contract",
                      "test_l161f_plan", "test_migrations_additives",
-                     "test_derive", "test_lent"):
+                     "test_derive", "test_lent",
+                     "test_7368_staging_migrations_preflight",
+                     "test_10235_carry_renumber_declaration"):
             self.repo.write("tests/%s.py" % name, "x = 1\n")
         self.repo.write("tests/test_lent.py", "import ameesh.ci\n")
         self.repo.write("tests/test_cible.py", "from ameesh import ci, land\n")

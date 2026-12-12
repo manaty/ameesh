@@ -275,7 +275,9 @@ class PartMarkTest(unittest.TestCase):
         self.addCleanup(repo.cleanup)
         repo.write("tests/parts/toujours.txt", "test_cluster\n")
         for name in ("test_cluster", "test_l107_executor_contract",
-                     "test_l161f_plan", "test_migrations_additives"):
+                     "test_l161f_plan", "test_migrations_additives",
+                     "test_7368_staging_migrations_preflight",
+                     "test_10235_carry_renumber_declaration"):
             repo.write("tests/%s.py" % name, "x = 1\n")
         # l'importateur existe déjà à la base : il n'est pas un test changé
         repo.write("tests/test_imp.py", "from ameesh import gate\nx = gate\n")

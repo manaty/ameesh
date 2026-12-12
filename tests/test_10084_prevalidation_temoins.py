@@ -68,7 +68,9 @@ class WitnessFallbackTest(unittest.TestCase):
         self.addCleanup(self.repo.cleanup)
         self.repo.write("tests/parts/toujours.txt", "test_cluster\n")
         for name in ("test_cluster", "test_l107_executor_contract",
-                     "test_l161f_plan", "test_migrations_additives"):
+                     "test_l161f_plan", "test_migrations_additives",
+                     "test_7368_staging_migrations_preflight",
+                     "test_10235_carry_renumber_declaration"):
             self.repo.write("tests/%s.py" % name, "x = 1\n")
         durations = {}
         # douze importateurs bon marché qui ne nomment rien de changé : le
