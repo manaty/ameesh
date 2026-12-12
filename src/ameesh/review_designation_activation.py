@@ -2618,6 +2618,19 @@ def _note_canon_lowering(db, item: Mapping, freeze: Mapping, inputs: Inputs) -> 
         print("ameesh: canon lowering journal of lot #%d not recorded: %s: %s"
               % (int(item["id"]), type(exc).__name__, str(exc)[:200]),
               file=sys.stderr)
+    # #10343 (B cx2 #253579, dev3) : une mesure qui lève le doute d'une marque
+    # ne compte qu'écrite après elle. Relue après l'écriture : absente
+    # (refus, échec du bloc, journal illisible), la désignation tient deux
+    # avis, comme la porte, et sa marque le dit (`risk_trace`).
+    awaits = int(lowering.get("awaits") or 0)
+    if awaits and not canon_lowering.written_after(
+            db, int(item["id"]), str(lowering.get("head") or ""), awaits):
+        held = canon_lowering.held_unwritten(lowering)
+        print("ameesh: lot #%d: %s" % (int(item["id"]), held["settled_by"]),
+              file=sys.stderr)
+        inputs.policy = dataclasses.replace(
+            inputs.policy, required=max(int(inputs.policy.required), 2),
+            canon_lowering=held)
 
 
 def _note_in_transaction(tx, lot: int, text: str,

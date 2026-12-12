@@ -17,6 +17,7 @@ from contextlib import redirect_stderr
 from unittest import mock
 
 from ameesh import (canon_lowering, lot_class, merge_queue, storage, work)
+from ameesh import review_designation_activation as act
 from ameesh import review_designation_pg as pg, verdict_carry
 
 from . import test_10318_canon_lowering_host as host_tests
@@ -217,6 +218,44 @@ class FailClosedTest(host_tests.SameConclusionAcrossHostsTest):
         self.assertEqual(self._gate(self.host_b), 0)
         # la désignation de l'hôte A suit aussi la mesure écrite
         self.assertEqual(self._designate(self.host_a), 1)
+
+    def test_a_lifting_measure_counts_only_once_written(self):
+        # B cx2 #253579, dev3 : après une marque de doute, la mesure de
+        # l'hôte B dont l'écriture est refusée ne descend pas la désignation
+        self._after_a_stale_measure()
+        self._mark(2, lowered=False)
+        self._refreeze()
+        err = io.StringIO()
+        with mock.patch.object(work, "note", _refuse), redirect_stderr(err):
+            inputs = self._prepare(self.host_b)
+            self.assertEqual(inputs.policy.required, 2)
+        self.assertIn("non écrite", err.getvalue())
+        # quorum et marque : deux avis, un doute (levable ensuite)
+        trace = act.risk_trace(inputs)
+        self.assertEqual(trace["required_from"]["canon_lowering"], 2)
+        self.assertFalse(trace["canon_lowering_lowered"])
+        self._mark(2, lowered=False)
+        self.assertEqual(self._gate(self.host_a), 2)
+        self.assertEqual(self._gate(self.host_b), 2)
+        # écrite au gel suivant, la mesure lève le doute
+        self._refreeze()
+        self.assertEqual(self._designate(self.host_b), 1)
+        self._mark(0, lowered=False)
+        self.assertEqual(self._gate(self.host_b), 0)
+
+    def _prepare(self, cfg):
+        """`_designate`, rendant les entrées de la désignation."""
+        policy = act.Policy(rules=(), families=("claude", "codex", "deepseek"),
+                            risk="light", required=1, ref="canon@base",
+                            commit=self.base, source=self.canon.root)
+        target = act.Target(repo=self.canon.root, declared="main",
+                            sha=self.base, head=self.head)
+        with mock.patch.object(act, "_policy", return_value=policy):
+            inputs = act.prepare(cfg, self.db, self.lot, freeze=self.freeze,
+                                 fetch=False, target=target)
+        act._note_canon_lowering(self.db, work.get(self.db, self.lot),
+                                 self.freeze, inputs)
+        return inputs
 
     def test_a_deduplicated_note_creates_no_doubt(self):
         # `once` : la même mesure du même gel n'est écrite qu'une fois ; sans

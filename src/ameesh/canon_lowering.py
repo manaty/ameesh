@@ -170,6 +170,9 @@ class Detection:
     #: #10318 : la conclusion de **ce** calcul à journaliser (`evidence`,
     #: `text`), posée par `settle` ; None sur un résultat non réglé
     journal: Optional[dict] = None
+    #: #10343 (B cx2 #253579) : la marque de doute que la mesure de ce calcul
+    #: lève, à condition d'être écrite (`written_after`) ; 0 sinon
+    awaits: int = 0
 
     @property
     def floor(self) -> int:
@@ -192,7 +195,8 @@ class Detection:
                 "errors": list(self.errors), "note": self.note,
                 "settled_by": self.settled_by,
                 "lifted": list(self.lifted),
-                "journal": dict(self.journal) if self.journal else None}
+                "journal": dict(self.journal) if self.journal else None,
+                "awaits": int(self.awaits)}
 
     def journal_text(self) -> str:
         return journal_text(self)
@@ -798,13 +802,35 @@ def settled_for_lot(cfg, db, lot, repo: str, base, head, paths: Iterable, *,
     # une mesure ÉCRITE après elle. Une mesure plus ancienne ne distingue pas
     # une désignation qui a mesuré (preuve perdue) d'un doute qu'elle a levé
     # par cette mesure ancienne. Seule la désignation qui mesure elle-même
-    # lève, par sa preuve à écrire (la porte la relit ensuite).
-    if doubt_at and not (lifts and own.measured) and not any(
-            entry["measured"] and int(entry["id"]) > doubt_at
-            for entry in entries):
+    # lève, et seulement une fois sa preuve écrite : `awaits` la nomme, et la
+    # désignation remonte à deux avis si l'écriture manque (B cx2 #253579).
+    if doubt_at and not any(entry["measured"] and int(entry["id"]) > doubt_at
+                            for entry in entries):
+        if lifts and own.measured:
+            return dataclasses.replace(found, awaits=doubt_at)
         return _doubt(found, "doute d'une désignation de %s non levé par une"
                       " mesure écrite après lui" % own.head[:12])
     return found
+
+
+def written_after(db, lot: int, head: str, after: int) -> bool:
+    """#10343 : une mesure de la tête `head` est journalisée après l'entrée
+    `after` (la marque d'un doute). Faux si le journal est illisible."""
+    try:
+        return any(entry["measured"] and int(entry["id"]) > int(after)
+                   for entry in journaled(db, int(lot), head))
+    except Exception:  # noqa: BLE001 - illisible : la mesure n'est pas prouvée
+        return False
+
+
+def held_unwritten(lowering: dict) -> dict:
+    """#10343 : la conclusion `lowering` (`to_dict`) tenue à deux avis, sa
+    mesure n'ayant pas été écrite après le doute qu'elle levait."""
+    why = ("mesure de %s non écrite : le doute de la marque #%d tient"
+           % (str(lowering.get("head") or "")[:12], int(lowering.get("awaits") or 0)))
+    note = str(lowering.get("note") or "")
+    return dict(lowering, floor=2, awaits=0, settled_by=why,
+                note=(note + " — " if note else "") + why)
 
 
 def lowered_of(lowering) -> bool:
