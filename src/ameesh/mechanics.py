@@ -1596,17 +1596,59 @@ def _regular_blob(repo: str, commit: str, path: str, *,
         raise MechanicsError("%s is not UTF-8 at %s" % (path, commit)) from exc
 
 
-def load_global(repo: str, commit: str, *,
+def _global_path(prefix: str) -> str:
+    """`<prefix>/processus/mecanique.yaml` : un chemin relatif au dépôt, jamais
+    une remontée (`..`), une racine absolue ni un segment vide (#10339)."""
+    prefix = str(prefix or "").strip()
+    if prefix in ("", "."):
+        return PATH
+    relative = prefix.rstrip("/")
+    parts = relative.split("/")
+    if relative.startswith("/") or "\\" in relative or any(
+            part in ("", ".", "..") for part in parts):
+        raise MechanicsError("invalid canon sub-directory (%r): a relative path "
+                             "inside the Git repository is required" % prefix)
+    return relative + "/" + PATH
+
+
+def load_global(repo: str, commit: str, *, prefix: str = "",
                 deadline: Deadline | None = None) -> Document:
-    """Le document global (`processus/mecanique.yaml`) au commit exact."""
+    """Le document global au commit exact, `<prefix>/processus/mecanique.yaml`.
+
+    `prefix` (#10339) : le chemin relatif du canon dans son dépôt
+    (`canon.Source.prefix`), vide pour la racine. Un document absent sous ce
+    préfixe est `MechanicsAbsent` : jamais le document voisin de la racine.
+    """
     commit = _exact_commit(repo, commit, deadline=deadline)
-    return compile_document(_regular_blob(repo, commit, PATH, deadline=deadline),
-                            source=PATH)
+    path = _global_path(prefix)
+    return compile_document(_regular_blob(repo, commit, path, deadline=deadline),
+                            source=path)
 
 
-#: documents globaux déjà compilés, par `(dépôt, commit exact)` : un commit
-#: ne change pas, la passe d'un exécuteur ne relit donc pas le blob par lot
+#: documents globaux déjà compilés, par `(dépôt, commit exact, chemin)` : un
+#: commit ne change pas, la passe d'un exécuteur ne relit donc pas le blob par
+#: lot
 _CONFIGURED: dict = {}
+
+
+def _canon_source(cfg):
+    """La première source Git du canon appliqué, épinglée, ou lève."""
+    canons = canon.load_configured(cfg) if cfg is not None else []
+    if not canons or not canons[0].sources:
+        raise MechanicsError("no readable canon: compiled mechanics unavailable")
+    source = canons[0].sources[0]
+    if source.mode != "git" or not source.repo or not source.commit:
+        raise MechanicsError("no exact canon commit applied: "
+                             "compiled mechanics unavailable")
+    return source
+
+
+def _compiled_global(repo: str, commit: str, prefix: str) -> Document:
+    path = _global_path(prefix)
+    key = (repo, commit, path)
+    if key not in _CONFIGURED:
+        _CONFIGURED[key] = load_global(repo, commit, prefix=prefix)
+    return _CONFIGURED[key]
 
 
 def configured(cfg) -> Document:
@@ -1618,21 +1660,32 @@ def configured(cfg) -> Document:
     document absent refusent par `MechanicsError` (`MechanicsAbsent` pour le
     document manquant) : un consommateur historique — plafond d'en-cours,
     familles de relecture — ne se rabat jamais sur une valeur locale.
+
+    Seule la table des branches de production lit un canon en sous-répertoire,
+    par [`configured_in_place`] (#10339) : son refus laisserait la garde de
+    fusion silencieusement ouverte, alors qu'un consommateur historique refuse
+    au lieu de supposer.
     """
-    canons = canon.load_configured(cfg) if cfg is not None else []
-    if not canons or not canons[0].sources:
-        raise MechanicsError("no readable canon: compiled mechanics unavailable")
-    source = canons[0].sources[0]
-    if source.mode != "git" or not source.repo or not source.commit:
-        raise MechanicsError("no exact canon commit applied: "
-                             "compiled mechanics unavailable")
+    source = _canon_source(cfg)
     if source.prefix:
         raise MechanicsError("canon under a sub-directory (%s): the mechanics are "
                              "read at the Git root only" % source.prefix)
-    key = (source.repo, source.commit)
-    if key not in _CONFIGURED:
-        _CONFIGURED[key] = load_global(source.repo, source.commit)
-    return _CONFIGURED[key]
+    return _compiled_global(source.repo, source.commit, "")
+
+
+def configured_in_place(cfg) -> Document:
+    """Le document du canon appliqué lu à l'endroit exact du canon (#10339).
+
+    Réservé à la table des branches de production (`github_identity`, #10262) :
+    à la différence de [`configured`], un canon en sous-répertoire lit
+    `<prefix>/processus/mecanique.yaml` au commit exact — le seul document du
+    canon appliqué, jamais celui de la racine. Les autres consommateurs
+    gardent `configured` : leur mode d'échec est le refus, celui de la garde
+    de fusion serait une autorisation silencieuse.
+    """
+    source = _canon_source(cfg)
+    return _compiled_global(source.repo, source.commit,
+                            str(source.prefix or ""))
 
 
 def canon_prefix(cfg) -> str:

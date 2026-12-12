@@ -1229,15 +1229,21 @@ def compiled_production_branches(cfg) -> dict[str, list[str]]:
     par dépôt, dans la forme `{clé: [branche, projet]}`.
 
     La source est `projects.<projet>.production.branch` (lecteur strict des
-    mécaniques, #3022). Un projet `production: none` (ameesh, canon §14)
-    n'entre pas dans la table ; un canon illisible lève, et `apply` garde le
-    shim sans table en le disant. Les clés sont le nom du projet et le dépôt
-    (`owner/repo`, puis son nom seul) pour qu'une option `--repo` ou l'URL de
-    la PR retrouve la même branche. Aucune branche n'est supposée.
+    mécaniques, #3022), lue à l'endroit exact du canon appliqué (#10339) :
+    `<prefix>/processus/mecanique.yaml` quand le canon vit dans un
+    sous-répertoire, la racine sinon. Seule cette table lit un préfixe ; les
+    autres consommateurs gardent le refus de `mechanics.configured` (leur
+    échec est le refus, celui de la garde de fusion serait une autorisation
+    silencieuse). Un projet `production: none` (ameesh, canon §14) n'entre
+    pas dans la table ; un canon illisible, ou le document de son préfixe
+    absent ou illisible, lève, et `apply` garde le shim sans table en le
+    disant. Les clés sont le nom du projet et le dépôt (`owner/repo`, puis son
+    nom seul) pour qu'une option `--repo` ou l'URL de la PR retrouve la même
+    branche. Aucune branche n'est supposée.
     """
     from . import mechanics
 
-    document = mechanics.configured(cfg)
+    document = mechanics.configured_in_place(cfg)
     try:
         # Alias de compatibilité déclaré (`plan_github.py`,
         # COMPATIBILITY_ALIASES), comme la sous-commande `quota` plus bas : le
@@ -1319,8 +1325,9 @@ def apply(env: dict, agent: str, config_dir: str, state_dir: str,
 
     `cfg` (#10262) : la configuration de l'hôte, pour compiler les branches de
     production du canon dans le shim. Sans elle, la table est vide et le
-    filtre release/* ne refuse rien ; un canon illisible est signalé dans
-    `problem`, jamais fatal.
+    filtre release/* ne refuse rien ; un canon illisible, ou absent du
+    sous-répertoire du canon appliqué (#10339), est signalé dans `problem`,
+    jamais fatal.
     """
     info, jeton = _resolve(config_dir, agent)
     branches: dict = {}
