@@ -230,6 +230,10 @@ HOST_PASS_RESERVE_S = 300.0
 #: au passage d'après ; le verrou est rendu au plus tard après ~3 min de
 #: worktrees.
 HOST_PASS_WORKTREES_BUDGET_S = 180.0
+#: #10371 : plafond de la phase des clones d'état (trains, radar), dont le
+#: parcours d'activité est profond ; elle suit la cadence du relevé d'artefacts
+#: (toutes les 6 h), pas chaque passage court.
+STATE_CLONES_BUDGET_S = 120.0
 #: #3802 (B1) : clé réservée de l'état du verrou qui garde le curseur de
 #: reprise des worktrees (dernier `(created_ts, id)` examiné), par mesh.
 WORKTREES_CURSOR_KEY = "_worktrees_cursor"
@@ -2739,7 +2743,8 @@ def fmt_idle(seconds: float) -> str:
 
 def scan_activity(path: str, limit: int = WALK_LIMIT,
                   budget: PassBudget | None = None,
-                  now: float | None = None) -> dict:
+                  now: float | None = None, *, use_ctime: bool = True,
+                  mtime_scope: str = "all", mtime_skip: tuple = ()) -> dict:
     """Parcours d'une entrée pour juger de son abandon : `bytes`, `latest` (la
     plus récente des dates de modification ET de changement d'état de
     l'entrée et de tout ce qu'elle contient — le ctime parce qu'une archive
@@ -2751,7 +2756,15 @@ def scan_activity(path: str, limit: int = WALK_LIMIT,
     toujours (#6258). Sans suivre les liens ni changer de système de fichiers.
     Un point de montage dedans, une entrée illisible, plus de `limit` entrées
     ou le budget du passage (#3802) rendent le parcours incomplet : on ne juge
-    pas ce qu'on n'a pas vu."""
+    pas ce qu'on n'a pas vu.
+
+    #10371 : `use_ctime=False` pour un clone de travail, qui n'est pas une
+    archive : une simple lecture (`git status` rafraîchit l'index) change le
+    ctime sans écrire de travail, et retiendrait le clone 24 h de plus. Avec
+    `mtime_scope="files"` seuls les fichiers comptent, et `mtime_skip` (des
+    chemins relatifs) les exclut : le ctime d'un dossier change quand un
+    verrou Git transitoire y naît et meurt, et les objets de `.git/objects`
+    sont dérivés (une lecture `git merge-tree` en écrit sans travail)."""
     now = time.time() if now is None else float(now)
     out: dict = {"bytes": 0, "latest": None, "complete": True, "why": ""}
     try:
@@ -2759,10 +2772,17 @@ def scan_activity(path: str, limit: int = WALK_LIMIT,
     except OSError as exc:
         out.update(complete=False, why="unreadable (%s)" % (exc.strerror or exc))
         return out
-    latest = max(top.st_ctime, top.st_mtime if top.st_mtime <= now else 0.0)
+    latest = max(top.st_ctime if use_ctime else 0.0,
+                 top.st_mtime if top.st_mtime <= now and mtime_scope != "files" else 0.0)
     if not stat.S_ISDIR(top.st_mode):
         out.update(bytes=_blocks(top), latest=latest)
         return out
+    skipped_mtime = tuple(os.path.join(path, rel) for rel in mtime_skip)
+
+    def ignores_mtime(entry: str) -> bool:
+        return any(entry == root or entry.startswith(root + os.sep)
+                   for root in skipped_mtime)
+
     count = 0
     stack = [path]
     while stack:
@@ -2776,8 +2796,11 @@ def scan_activity(path: str, limit: int = WALK_LIMIT,
                         out.update(complete=False, why="unreadable entry: %s" % entry.path)
                         continue
                     count += 1
-                    latest = max(latest, st.st_ctime,
-                                 st.st_mtime if st.st_mtime <= now else 0.0)
+                    directory = stat.S_ISDIR(st.st_mode)
+                    if not ignores_mtime(entry.path) and not (
+                            directory and mtime_scope == "files"):
+                        latest = max(latest, st.st_ctime if use_ctime else 0.0,
+                                     st.st_mtime if st.st_mtime <= now else 0.0)
                     if stat.S_ISDIR(st.st_mode):
                         if st.st_dev != top.st_dev:
                             out.update(complete=False, latest=latest,
@@ -6573,7 +6596,8 @@ def run_pass(cfg, db, policy: Policy, *, host: str, actor: str, dry_run: bool = 
              busy: bool = False, agents_in_turn: set | None = None,
              now: float | None = None,
              runtime=None, artifact_scan: bool = True, min_interval_s: float = 0.0,
-             free_target: int = 0, budget_s: float | None = None,
+             free_target: int = 0, disk_limits: dict | None = None,
+             budget_s: float | None = None,
              progress=None, units_dir: str | None = None) -> dict:
     """One host pass across all runners and the CLI, without waiting.
 
@@ -6583,9 +6607,12 @@ def run_pass(cfg, db, policy: Policy, *, host: str, actor: str, dry_run: bool = 
     whether a path may be deleted.
 
     #3293: `free_target` is the free space (bytes) the cache's filesystem
-    should keep — the host's `min_disk_free`, the pause threshold. Under it,
-    the caches are evicted enough to free the deficit, the npm cache even
-    during a turn when no npm runs.
+    should keep. Under it, the caches are evicted enough to free the deficit,
+    the npm cache even during a turn when no npm runs.
+    #10371: `disk_limits` (the host's resource thresholds) raises that target
+    to the early-warning level (`resources.housekeeping_free_target`): the
+    cache is the first buffer, not a reserve kept until the pause floor. The
+    caller's explicit `free_target` still applies, the stricter wins.
 
     #3802: `budget_s` bounds the pass (default `HOST_PASS_BUDGET_S`). Past
     it, the pass stops at its next checkpoint, releases `host-pass.lock` and
@@ -6701,7 +6728,8 @@ def run_pass(cfg, db, policy: Policy, *, host: str, actor: str, dry_run: bool = 
             report = _run_pass(cfg, db, policy, host=host, actor=actor, dry_run=dry_run,
                                busy=busy, agents_in_turn=agents_in_turn, now=now,
                                runtime=runtime, artifact_scan=artifact_scan,
-                               free_target=free_target, budget=budget,
+                               free_target=free_target, disk_limits=disk_limits,
+                               budget=budget,
                                cursor=cursors.get(key), on_cursor=on_cursor,
                                units_dir=units_dir)
         except _PassExpired as expired:
@@ -6737,7 +6765,8 @@ def _run_pass(cfg, db, policy: Policy, *, host: str, actor: str, dry_run: bool =
               busy: bool = False, agents_in_turn: set | None = None,
               now: float | None = None,
               runtime=None, artifact_scan: bool = True,
-              free_target: int = 0, budget: PassBudget | None = None,
+              free_target: int = 0, disk_limits: dict | None = None,
+              budget: PassBudget | None = None,
               cursor=None, on_cursor=None, units_dir: str | None = None) -> dict:
     """Un passage de ménage sur CET hôte ; rend le rapport.
 
@@ -6746,8 +6775,8 @@ def _run_pass(cfg, db, policy: Policy, *, host: str, actor: str, dry_run: bool =
     * caches partagés : éviction jusqu'au quota, seulement si aucun tour ne
       tourne (`busy` faux) — sauf le cache npm pendant un tour, quand aucun
       npm ne tourne et que rien ne le tient (#3293) ; sous pression disque
-      (`free_target`, espace libre à préserver), l'éviction libère en plus le
-      déficit ;
+      (`free_target`, ou `disk_limits` pour le seuil d'alerte, espace libre à
+      préserver), l'éviction libère en plus le déficit ;
     * worktrees suivis dont le lot est fini : retirés s'ils sont propres et
       intégrés (garde-fous de `_worktree_pass`), sinon gardés et signalés ;
       #1665 : un worktree orphelin (aucun lot nommé, ou lot fini sans
@@ -6755,6 +6784,9 @@ def _run_pass(cfg, db, policy: Policy, *, host: str, actor: str, dry_run: bool =
       poussé et qu'aucun agent ne l'utilise ;
     * #2743 : clones ad hoc rattachés à un lot fini depuis plus de 24 h
       (`housekeeping_clones`), retirés sous les garde-fous de ce module ;
+    * #10371 : clones d'état régénérables des trains et du radar
+      (`housekeeping_state_clones`), inactifs 24 h, sous leur verrou et
+      seulement si leurs refs locales sont prouvées préservées ;
     * L230: regenerable build dirs of idle worktrees (`build_artifacts`),
       when `artifact_scan` (the runner: at most every `SCAN_EVERY_S`);
     * conteneurs des tours d'ameesh finis (L73, `reap_containers`) ;
@@ -7099,13 +7131,19 @@ def _run_pass(cfg, db, policy: Policy, *, host: str, actor: str, dry_run: bool =
     # tourne : il suffit qu'aucun npm ne tourne et que rien ne le tienne.
     deficit = 0
     free = None
-    if free_target > 0 and os.path.isdir(croot):
+    target = int(free_target or 0)
+    if (target > 0 or disk_limits) and os.path.isdir(croot):
         try:
-            free = shutil.disk_usage(croot).free
+            usage = shutil.disk_usage(croot)
         except OSError:
-            free = None
-        if free is not None and free < int(free_target):
-            deficit = int(free_target) - int(free)
+            usage = None
+        if usage is not None:
+            free = usage.free
+            if disk_limits:
+                target = max(target, resources_mod.housekeeping_free_target(
+                    disk_limits, usage.total))
+            if target > 0 and free < target:
+                deficit = target - int(free)
     directories: list[str] = []
     if os.path.isdir(croot) and _managed(croot):
         managers = None
@@ -7169,7 +7207,7 @@ def _run_pass(cfg, db, policy: Policy, *, host: str, actor: str, dry_run: bool =
                 left = (free + result["evicted"]) if free is not None else 0
                 skipped.append("caches: disk pressure persists (%s free under %s target), "
                                "%s freed" % (resources_mod.fmt_value("q", left),
-                                             resources_mod.fmt_value("q", int(free_target)),
+                                             resources_mod.fmt_value("q", target),
                                              resources_mod.fmt_value("q", result["evicted"])))
     budget.check("deps")
     # 2b. #248: node_modules shared per lockfile, entries no worktree links to
@@ -7285,6 +7323,24 @@ def _run_pass(cfg, db, policy: Policy, *, host: str, actor: str, dry_run: bool =
             entries += cl_entries
             plan += cl_plan
             skipped += cl_skipped
+    # 3d. #10371: regenerable state clones of the trains and the radar, at
+    #     the artifact-scan cadence (their activity walk is deep).
+    if artifact_scan:
+        from . import housekeeping_state_clones
+        try:
+            sc_entries, sc_plan, sc_skipped = housekeeping_state_clones.reap(
+                cfg, dry_run=dry_run, now=now, lock_path=lock_path,
+                journal_path=journal_path,
+                rules=build_artifacts.rules_of(policy.artifacts),
+                allow=policy.unreadable_ok,
+                protected=protected | {troot, croot, cfg.state_dir},
+                budget=budget.slice(STATE_CLONES_BUDGET_S))
+        except Exception as exc:  # never fatal for the pass
+            sc_entries, sc_plan, sc_skipped = [], [], [
+                "state clones: pass failed (%s)" % type(exc).__name__]
+        entries += sc_entries
+        plan += sc_plan
+        skipped += sc_skipped
     budget.check("artifacts")
     # 3b. L230: regenerable build dirs of idle worktrees
     if artifact_scan and registered is not None:
@@ -7794,9 +7850,10 @@ def cmd_housekeeping(cfg, args) -> int:
         from . import containers as containers_mod
         report = run_pass(cfg, db, policy, host=host, actor=actor, dry_run=not apply,
                           busy=busy,
-                          # #3293 : le seuil de pause disque de l'hôte
-                          # déclenche l'éviction des caches sous pression.
-                          free_target=int(limits.get("min_disk_free") or 0),
+                          # #3293/#10371 : l'éviction des caches suit le
+                          # seuil d'alerte disque de l'hôte, pas seulement
+                          # le seuil de pause.
+                          disk_limits=limits,
                           runtime=containers_mod.Runtime.from_config(cfg),
                           progress=progress,
                           # #4754 : les unités de veille de CET hôte

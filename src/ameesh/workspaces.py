@@ -388,7 +388,8 @@ def cleanup_lot_dirs(cfg, policy, *, agents=None, db=None, host: str = "",
 def periodic_pass(cfg, db, policy: Policy, *, host: str, actor: str,
                   busy: bool = False, agents_in_turn: set | None = None,
                   runtime=None, min_interval_s: float = 0.0,
-                  free_target: int = 0, artifact_scan: bool = True,
+                  free_target: int = 0, disk_limits: dict | None = None,
+                  artifact_scan: bool = True,
                   units_dir: str | None = None) -> dict:
     """Un passage d'hôte (L73), partagé par les exécuteurs et la CLI.
 
@@ -397,8 +398,11 @@ def periodic_pass(cfg, db, policy: Policy, *, host: str, actor: str,
     nu (pas de module `dev`), le passage est un no-op : aucune entrée."""
     if dev_module() is None:
         return {"status": "no-dev-module", "entries": []}
-    # #4754 : le dossier des unités n'est passé que s'il est nommé
+    # #4754 : le dossier des unités n'est passé que s'il est nommé ; #10371 :
+    # les seuils disque de l'hôte non plus (le défaut de `run_pass` suffit).
     extra = {"units_dir": units_dir} if units_dir else {}
+    if disk_limits is not None:
+        extra["disk_limits"] = disk_limits
     return housekeeping.run_pass(
         cfg, db, policy, host=host, actor=actor, busy=busy,
         agents_in_turn=agents_in_turn, runtime=runtime,

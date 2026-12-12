@@ -426,48 +426,57 @@ class Repository:
     def published(self, plan):
         """#6978 : la tête que nomme la référence immuable du plan sur le dépôt
         distant, "" si elle est absente ; `TrainError` si elle est illisible."""
-        self.materialize(plan, require_head=False)
-        _branch, ref = self._validate(plan)
-        return self._read(land._origin(self.project) or self.project.repo, ref)
+        # #10371 : le ménage ne retire un clone d'état que sous ce même verrou
+        # de worktree ; la lecture distante le tient, donc les objets d'un
+        # clone inactif ne sont pas supprimés sous elle.
+        with self.clone.locked():
+            self.materialize(plan, require_head=False)
+            _branch, ref = self._validate(plan)
+            return self._read(land._origin(self.project) or self.project.repo, ref)
 
     def publish(self, plan, *, key, epoch, owner, workflows):
         # Publication itself triggers push workflows. Reject a known stale
         # contract locally, before even updating the remote lease reference.
-        self.materialize(plan, require_head=False)
-        self._validate(plan)
-        train_ci.verify_local(self.clone.path, plan, workflows)
-        branch, ref, url, lease_ref, mine = self._lease(plan, key, epoch, owner)
-        if self._read(url, "refs/heads/" + branch) != plan["base"]:
-            raise TrainError("target changed before train publication")
-        old = self._read(url, ref)
-        if old == plan["head"]:
-            return
-        if old:
-            raise TrainError("immutable train ref already names another head")
-        after = land.lease_commit(self.clone.path, key, epoch, owner, parent=mine)
-        proc = resolutions._run(self.clone.path, "push", "--quiet", "--no-verify", "--atomic",
-                                 "--force-with-lease=%s:" % ref,
-                                 "--force-with-lease=%s:%s" % (lease_ref, mine), url,
-                                 "%s:%s" % (plan["head"], ref), "%s:%s" % (after, lease_ref),
-                                 timeout=FETCH_TIMEOUT)
-        if proc.returncode:
-            raise TrainError("atomic train publication refused")
+        # #10371 : le verrou de worktree couvre tout l'effet distant, comme
+        # pour le ménage des clones d'état.
+        with self.clone.locked():
+            self.materialize(plan, require_head=False)
+            self._validate(plan)
+            train_ci.verify_local(self.clone.path, plan, workflows)
+            branch, ref, url, lease_ref, mine = self._lease(plan, key, epoch, owner)
+            if self._read(url, "refs/heads/" + branch) != plan["base"]:
+                raise TrainError("target changed before train publication")
+            old = self._read(url, ref)
+            if old == plan["head"]:
+                return
+            if old:
+                raise TrainError("immutable train ref already names another head")
+            after = land.lease_commit(self.clone.path, key, epoch, owner, parent=mine)
+            proc = resolutions._run(self.clone.path, "push", "--quiet", "--no-verify", "--atomic",
+                                     "--force-with-lease=%s:" % ref,
+                                     "--force-with-lease=%s:%s" % (lease_ref, mine), url,
+                                     "%s:%s" % (plan["head"], ref), "%s:%s" % (after, lease_ref),
+                                     timeout=FETCH_TIMEOUT)
+            if proc.returncode:
+                raise TrainError("atomic train publication refused")
 
     def promote(self, plan, *, key, epoch, owner):
-        branch, ref, url, lease_ref, mine = self._lease(plan, key, epoch, owner)
-        if self._read(url, ref) != plan["head"]:
-            raise TrainError("train ref moved before promotion")
-        target_ref = "refs/heads/" + branch
-        old = self._read(url, target_ref)
-        if old == plan["head"]:
-            return  # reconcile an acknowledged or lost response
-        if old != plan["base"]:
-            raise TrainError("target moved: complete CI and fire no longer cover this merge")
-        after = land.lease_commit(self.clone.path, key, epoch, owner, parent=mine)
-        proc = resolutions._run(self.clone.path, "push", "--quiet", "--no-verify", "--atomic",
-                                 "--force-with-lease=%s:%s" % (target_ref, plan["base"]),
-                                 "--force-with-lease=%s:%s" % (lease_ref, mine), url,
-                                 "%s:%s" % (plan["head"], target_ref),
-                                 "%s:%s" % (after, lease_ref), timeout=FETCH_TIMEOUT)
-        if proc.returncode:
-            raise TrainError("atomic train promotion refused; reconcile remote outcome")
+        # #10371 : même verrou que le ménage des clones d'état (voir `publish`).
+        with self.clone.locked():
+            branch, ref, url, lease_ref, mine = self._lease(plan, key, epoch, owner)
+            if self._read(url, ref) != plan["head"]:
+                raise TrainError("train ref moved before promotion")
+            target_ref = "refs/heads/" + branch
+            old = self._read(url, target_ref)
+            if old == plan["head"]:
+                return  # reconcile an acknowledged or lost response
+            if old != plan["base"]:
+                raise TrainError("target moved: complete CI and fire no longer cover this merge")
+            after = land.lease_commit(self.clone.path, key, epoch, owner, parent=mine)
+            proc = resolutions._run(self.clone.path, "push", "--quiet", "--no-verify", "--atomic",
+                                     "--force-with-lease=%s:%s" % (target_ref, plan["base"]),
+                                     "--force-with-lease=%s:%s" % (lease_ref, mine), url,
+                                     "%s:%s" % (plan["head"], target_ref),
+                                     "%s:%s" % (after, lease_ref), timeout=FETCH_TIMEOUT)
+            if proc.returncode:
+                raise TrainError("atomic train promotion refused; reconcile remote outcome")
