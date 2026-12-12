@@ -13,7 +13,7 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from ameesh import menage, platform, storage
+from ameesh import menage, platform, resources, storage
 
 from .support import PgTestCase
 
@@ -184,3 +184,54 @@ class CachePressionTest(PgTestCase):
                                   busy=False)
         self.assertFalse(os.path.exists(os.path.join(npm, "_cacache", "content")))
         self.assertEqual(rapport["entries"][0]["kind"], "cache")
+
+    def test_disk_limits_evince_au_seuil_d_alerte(self):
+        """#10371 : le seuil d'alerte disque, et non le seul seuil de pause,
+        déclenche l'éviction des caches."""
+        npm = self._cache("npm")
+        _write(os.path.join(npm, "_cacache", "content"), 8192, age_s=7200)
+        self._sans_processus()
+        rapport = self._rapport(busy=False, disk_limits={
+            "min_disk_free": 1024 ** 3,
+            "warn_disk_free": self.free + 4096,
+            "warn_disk_used": 0.99})
+        self.assertFalse(os.path.exists(os.path.join(npm, "_cacache")))
+        evicted = [e for e in rapport["entries"]
+                   if e.get("kind") == "cache" and e.get("action") == "evicted"]
+        self.assertEqual(len(evicted), 1)
+        self.assertEqual(evicted[0]["bytes"], 8192)
+
+    def test_disk_limits_sous_le_seuil_ne_touche_pas_au_cache(self):
+        npm = self._cache("npm")
+        fichier = os.path.join(npm, "_cacache", "content")
+        _write(fichier, 8192, age_s=7200)
+        self._sans_processus()
+        self._rapport(busy=False, disk_limits={
+            "min_disk_free": 1024 ** 3,
+            "warn_disk_free": self.free - 4096,
+            "warn_disk_used": 0.99})
+        self.assertTrue(os.path.exists(fichier))
+
+
+class HousekeepingFreeTargetTest(unittest.TestCase):
+    def test_le_plus_strict_des_seuils_gagne(self):
+        limites = {"min_disk_free": 2 * 1024 ** 3,
+                   "warn_disk_free": 15 * 1024 ** 3,
+                   "warn_disk_used": 0.85}
+        self.assertEqual(resources.housekeeping_free_target(limites, 60 * 1024 ** 3),
+                         15 * 1024 ** 3)
+        self.assertEqual(resources.housekeeping_free_target(limites, 200 * 1024 ** 3),
+                         int(200 * 1024 ** 3 * 0.15))
+        self.assertEqual(resources.housekeeping_free_target(limites), 15 * 1024 ** 3)
+
+    def test_le_plancher_de_pause_reste_un_plancher(self):
+        limites = {"min_disk_free": 30 * 1024 ** 3,
+                   "warn_disk_free": 15 * 1024 ** 3,
+                   "warn_disk_used": 0.85}
+        self.assertEqual(resources.housekeeping_free_target(limites, 60 * 1024 ** 3),
+                         30 * 1024 ** 3)
+
+    def test_seuils_illisibles_n_ajoutent_rien(self):
+        self.assertEqual(resources.housekeeping_free_target(
+            {"min_disk_free": "x", "warn_disk_free": None,
+             "warn_disk_used": "y"}, 1000), 0)

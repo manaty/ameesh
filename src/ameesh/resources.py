@@ -2529,6 +2529,31 @@ def image_gc_limits(limits: dict) -> tuple[float, float] | None:
     return high, target
 
 
+def housekeeping_free_target(limits: dict, total: int | None = None) -> int:
+    """#10371: the free space the housekeeping caches should preserve, bytes.
+
+    The shared caches are the first buffer when a volume fills: evicting them
+    only at the pause floor (`min_disk_free`) is too late, since the early
+    warning (`warn_disk_free`, or `warn_disk_used` of `total`) is raised long
+    before. The strictest declared level wins, the pause floor included; the
+    used-share level is ignored while `total` is unknown. A limit that cannot
+    be read adds nothing (the caller keeps its own target).
+    """
+    target = 0
+    for key in ("min_disk_free", "warn_disk_free"):
+        try:
+            target = max(target, int(limits.get(key) or 0))
+        except (TypeError, ValueError):
+            continue
+    share = limits.get("warn_disk_used")
+    if total and share is not None:
+        try:
+            target = max(target, int(float(total) * (1.0 - float(share))))
+        except (TypeError, ValueError):
+            pass
+    return max(0, target)
+
+
 def _volume_node_root(vol: dict) -> bool:
     """#9914: the volume carries the node root: `/` is its path, or one of the
     paths on the same filesystem. The image GC reclaims the runtime's images
