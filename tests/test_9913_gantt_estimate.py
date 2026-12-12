@@ -108,6 +108,28 @@ class GanttEstimatePostgresTest(project_links_tests.ProjectLinksTest):
         json.dumps(view)
 
 
+    def test_an_explicit_unknown_delay_does_not_reuse_the_old_one(self):
+        # #10185/B2: the latest module row decides; an explicit delay=None
+        # (new estimate, no corpus delay) is not the previous agent's delay.
+        self.db.execute("UPDATE roadmap_projects SET definition = "
+                        "'{\"title\":\"A\",\"responsible\":\"human:alex\"}'::jsonb")
+        work = storage.of(self.db).work
+        lot = self.lot("reassigned")
+        work.record_module_estimate(lot, minutes=45, p80=78, metric="effort",
+                                    delay=8640, delay_p80=8700)
+        work.record_module_estimate(lot, minutes=60, p80=90, metric="effort",
+                                    delay=None, delay_p80=None)
+        attach(self.db, "acme/routing", [lot])
+        with self.db.transaction(isolation="REPEATABLE READ", read_only=True) as tx:
+            view = roadmap_gantt.read(tx, ["acme/routing"])
+        item = {item["id"]: item for item in view["projects"][0]["lots"]}[lot]
+        self.assertEqual(item["estimate"]["minutes"], 60)
+        self.assertIsNone(item["estimate"]["delay_minutes"])
+        self.assertIsNone(item["estimate"]["delay_p80_minutes"])
+        self.assertIsNone(item["estimate"]["module"]["delay_minutes"])
+        json.dumps(view)
+
+
 class GanttEstimateLimitedLoginTest(limited_login_tests.BureauRoleLimiteTest):
     def test_limited_login_reads_the_estimate_columns(self):
         # The reviewed limited-login contract already grants SELECT on
@@ -116,16 +138,18 @@ class GanttEstimateLimitedLoginTest(limited_login_tests.BureauRoleLimiteTest):
         storage.of(self.db).work.record_module_estimate(
             lot, minutes=17, p80=37, metric="effort", delay=4320, delay_p80=5000)
         result = self.sql("SELECT m.p80_minutes, m.metric, m.delay_minutes,"
-                          " m.delay_p80_minutes FROM work_items w "
+                          " m.delay_p80_minutes, m.delay_decided FROM work_items w "
                           "LEFT JOIN LATERAL (SELECT e.p80_minutes, e.metric,"
-                          " e.delay_minutes, e.delay_p80_minutes FROM work_item_estimates e "
+                          " e.delay_minutes, e.delay_p80_minutes, e.delay_decided"
+                          " FROM work_item_estimates e "
                           "WHERE e.work_item_id = w.id AND e.kind = 'module' "
                           "ORDER BY e.at DESC, e.id DESC LIMIT 1) m ON true WHERE w.id = %d" % lot)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "37|effort|4320|5000")
+        self.assertEqual(result.stdout.strip(), "37|effort|4320|5000|t")
 
 
 def load_tests(loader, tests, pattern):
     names = ["EstimateFoldTest", "GanttEstimatePostgresTest.test_estimates_in_snapshot",
+             "GanttEstimatePostgresTest.test_an_explicit_unknown_delay_does_not_reuse_the_old_one",
              "GanttEstimateLimitedLoginTest.test_limited_login_reads_the_estimate_columns"]
     return loader.loadTestsFromNames(names, module=__import__(__name__, fromlist=["*"]))

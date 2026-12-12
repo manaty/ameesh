@@ -1010,7 +1010,9 @@ def _p80(rows: list[dict], body: dict | None, db, now: float) -> dict:
     """`{id: {date, minutes, basis}}` au p80 de la table L157, pour les lots
     sans date prévue ; sans table ni estimation, le lot est absent.
     #10185 : un lot dont l'estimation en vigueur vient du module est daté par
-    le délai du module, jamais par son effort."""
+    le délai du module, jamais par son effort. Le délai court de la demande
+    (`created_ts`), pas du début : l'attente avant le début est déjà comprise
+    dans la distribution (revue B1)."""
     estimates_mod.attach_module_delay(db, rows)
     out: dict = {}
     for row in rows:
@@ -1025,8 +1027,15 @@ def _p80(rows: list[dict], body: dict | None, db, now: float) -> dict:
             continue
         minutes = float(duration["p80_minutes"])
         started = row.get("started_ts")
-        end = max(now, float(started) + minutes * 60.0) if started \
-            else now + minutes * 60.0
+        if duration.get("basis") == "module delay":
+            end = lot_schedule.delay_origin(row, now) + minutes * 60.0
+            if started is not None:
+                end = max(float(started), end)
+        elif started is not None:
+            end = float(started) + minutes * 60.0
+        else:
+            end = now + minutes * 60.0
+        end = max(now, end)
         out[int(row["id"])] = {"date": _local_day(end), "minutes": minutes,
                                "basis": duration.get("basis")}
     return out

@@ -55,9 +55,9 @@ def _estimate(row):
     (the dates), never one read as the other. `minutes` stays the in-force
     p50 for compatibility; the explicit fields are null when the in-force
     estimate is human (a human estimate is a work duration, not an effort).
-    `module` carries the latest module row's effort and the latest delay a
-    module row actually carried (a previous-version row without delay does
-    not erase it).
+    `module` carries the latest module row's effort and the delay that row
+    decides; only a previous-version row without delay leaves the last known
+    delay in force.
     """
     kind = row.pop("estimate_kind", None)
     module = {"minutes": row.pop("module_minutes", None),
@@ -110,8 +110,10 @@ def read(db, project_ids):
     # It is the estimate in force when `work_items` names the module as its
     # source; a human (or agent) estimate in force has no p80.
     # #10185: the module also carries its delay, distinct from its effort.
-    # The delay is the latest one a module row actually carried, so a row
-    # written by the previous version (no delay columns) does not erase it.
+    # The delay is read from the latest module row that decides it: a row of
+    # the current code (`delay_decided`) wins even without a delay; only a
+    # row written by the previous version (no delay columns) leaves the last
+    # known delay in force.
     details = db.query("""SELECT w.id, w.issue_ref, w.planned_start::text AS planned_start,
         w.planned_end::text AS planned_end, w.estimate_minutes,
         CASE WHEN w.estimate_minutes IS NULL THEN NULL
@@ -130,7 +132,7 @@ def read(db, project_ids):
         LEFT JOIN LATERAL (SELECT e.delay_minutes, e.delay_p80_minutes
                              FROM work_item_estimates e
                             WHERE e.work_item_id = w.id AND e.kind = 'module'
-                              AND e.delay_minutes IS NOT NULL
+                              AND (e.delay_decided OR e.delay_minutes IS NOT NULL)
                             ORDER BY e.at DESC, e.id DESC LIMIT 1) d ON true
         WHERE w.id IN (SELECT jsonb_array_elements_text(%s::jsonb)::bigint)
         ORDER BY w.id""", (json.dumps(ids),))
