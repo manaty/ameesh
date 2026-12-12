@@ -60,6 +60,23 @@ class TrainCommandTest(PgTestCase):
         self.assertEqual(result["enrollment_checked_ts"], 1792759301.5)
         self.assertEqual(result["enrollment_deferred"], deferred)
 
+    def test_show_names_each_composition_deferral_with_its_reason(self):
+        # #10333 (nexlink #10313): an empty pass after composition deferrals
+        # showed nothing; the reason lived only in `selection`.
+        member = dict(work_item_id=10313, generation=1, target="main", frozen_id=9,
+                      frozen_sha="b" * 40, source="github.com/o/r")
+        selection = [dict(admission=list(train.identity(member)),
+                          reason="migration 829_x.sql: a historical migration cannot "
+                                 "be changed by composition",
+                          deferred=[list(train.identity(member))])]
+        self.ledger.save(dict(schema=train.SCHEMA, source="github.com/o/r",
+                              target="main", phase="empty", deferred=[member],
+                              selection=selection),
+                         self.document["revision"], self.epoch)
+        result = self.execute("show")
+        self.assertEqual(result["deferred"], [member])
+        self.assertEqual(result["selection"], selection)
+
     def test_withdrawal_and_regrant_bind_session_and_exact_receipt(self):
         with mock.patch.object(work, "corrector", return_value="pilot") as guard:
             revoked = self.execute("withdraw", manifest=self.plan, receipt=self.fire["id"])

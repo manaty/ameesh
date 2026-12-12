@@ -15,6 +15,7 @@ import copy
 import hashlib
 import json
 import math
+import time
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -494,8 +495,12 @@ class Engine:
                              base=self.ports.target(), members=rows, started_ts=now,
                              stamp=datetime.fromtimestamp(now, timezone.utc).strftime("%Y%m%d-%H%M"),
                              attempts=[], failures=0, pending=[], excluded=[], good=[], deferred=[],
-                             enrollment_deferred=copy.deepcopy(
-                                 (state or {}).get("enrollment_deferred") or []),
+                             # #10333 : les reports de la composition
+                             # précédente sont relus par celle-ci.
+                             enrollment_deferred=[
+                                 copy.deepcopy(r) for r in
+                                 (state or {}).get("enrollment_deferred") or []
+                                 if not r.get("stage")],
                              enrollment_checked_ts=(state or {}).get("enrollment_checked_ts"),
                              # #6978 : une demande nommait un plan précédent.
                              abandon_request=None)
@@ -712,10 +717,11 @@ class Engine:
             except MemberDeferred as exc:
                 state = self._without(state, state["members"], exc)
                 state = self._save(state)
+                self.ports.notify("train member deferred at composition: %s" % exc, state)
         state["phase"] = "empty"
         return self._save(state)
 
-    def _without(self, state, members, exc):
+    def _without(self, state, members, exc, stage="composition"):
         """Retire l'admission refusée et ses dépendants, avec la trace."""
         if exc.admission not in [identity(r) for r in members]:
             raise TrainError("composition deferred an unknown admission") from exc
@@ -728,7 +734,41 @@ class Engine:
             admission=exc.admission, reason=str(exc),
             deferred=[identity(r) for r in deferred]))
         state["members"] = available
+        self._trace_deferred(state, deferred, exc, stage)
         return state
+
+    def _trace_deferred(self, state, deferred, exc, stage):
+        """#10333 : un lot en file que la passe ne compose pas est nommé.
+
+        `selection` reste la trace du moteur ; le pilote lit
+        `enrollment_deferred` (`train_cli show`) et le journal du lot. Sans
+        cette ligne, un plan vide après reports de composition (nexlink
+        #10313) n'y montrait que les refus d'inscription : passe muette.
+        Les lignes `stage` valent jusqu'à la composition suivante.
+        """
+        refused = str(exc)
+        rows = []
+        for r in deferred:
+            reason = (refused if identity(r) == exc.admission
+                      else "depends on deferred #%s: %s" % (exc.admission[0], refused))
+            rows.append(dict(lot=r.get("work_item_id"), branch=r.get("branch") or "",
+                             frozen_sha=r.get("frozen_sha") or "",
+                             frozen_id=r.get("frozen_id"),
+                             candidate_sha=r.get("frozen_sha") or "",
+                             candidate_origin="queue", reason=reason,
+                             stage=stage, checked_ts=time.time()))
+            noted = identity(r) == exc.admission and getattr(exc, "noted", False)
+            note = getattr(self.ports, "note_deferred", None)
+            if callable(note) and not noted:
+                where = ("before publication" if stage == "publication"
+                         else "at " + stage)
+                problem = note(r, "deferred %s: %s" % (where, reason))
+                if problem:
+                    self.ports.notify("deferral note not written: %s" % problem, state)
+        lots = {row["lot"] for row in rows}
+        state["enrollment_deferred"] = [
+            row for row in state.get("enrollment_deferred") or ()
+            if not (row.get("stage") and row.get("lot") in lots)] + rows
 
     def _never_published(self, state):
         """#10143 : ni feu ni référence distante du plan, lue sous le bail.
@@ -758,16 +798,10 @@ class Engine:
             # changerait la question posée.
             return None
         members = list(plan.get("members") or ())
-        refused = [r for r in members if identity(r) == exc.admission]
-        state = self._without(state, members, exc)
+        state = self._without(state, members, exc, "publication")
         state["phase"] = "composing"
         state.pop("publication_uncertain", None)
         state = self._save(state)
-        note = getattr(self.ports, "note_deferred", None)
-        if callable(note) and refused:
-            problem = note(refused[0], "deferred before publication: %s" % exc)
-            if problem:
-                self.ports.notify("deferral note not written: %s" % problem, state)
         self.ports.notify("train member deferred before publication: %s" % exc, state)
         state = self._compose(state, now)
         result = {"result": "deferred", "selection": state.get("selection", []),

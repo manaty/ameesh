@@ -131,6 +131,11 @@ def execute(cfg, db, project, action, *, manifest=None, receipt=None, reason=Non
                       fire=fire,
                       enrollment_deferred=state.get("enrollment_deferred") or [],
                       enrollment_checked_ts=state.get("enrollment_checked_ts"))
+        # #10333: a composition deferral is read here with its exact reason
+        # (`selection`) and the deferred admissions, not only in the document.
+        for field in ("deferred", "selection"):
+            if state.get(field):
+                result[field] = state[field]
         if state.get("abandoned"):
             result["abandoned"] = state["abandoned"]
         if state.get("abandon_request"):
