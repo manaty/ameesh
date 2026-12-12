@@ -1899,8 +1899,11 @@ def _correction_evidence(db, resolution: dict, reviewed_sha: str,
       la tête relue (l'un est ancêtre de l'autre) ;
     * s'il est déjà dans la tête relue, l'`ok` rendu sur cette tête l'a vu :
       aucune date n'est nécessaire ;
-    * sinon il doit être **fusionné après** elle, et l'`ok` doit suivre le
-      jalon `merged` de ce commit (horloge de la base, jamais `%ct`).
+    * sinon il doit être **fusionné après** elle ; l'`ok` de remplacement
+      devra alors être rendu sur une révision qui descend du correctif (voir
+      `_finding_lifts`), un avis sur l'ancienne tête ne prouvant rien même
+      après la fusion (B cx2 #254295). Le jalon `merged` du correctif reste
+      exigé, horloge de la base, jamais `%ct`.
 
     Rend `{}` quand aucune preuve n'est lisible : le blocage reste.
     """
@@ -1937,7 +1940,7 @@ def _correction_evidence(db, resolution: dict, reviewed_sha: str,
 
 
 def _finding_lifts(db, block: dict, resolution: Optional[dict], oks, *,
-                   repo: str = "", reviewed_sha: str = "") -> bool:
+                   repo: str = "", reviewed_sha: str = ""):
     """#10367 : une résolution explicite (#6669) lève-t-elle ce B ?
 
     `refuted` ne lève le constat que si le relecteur ne peut plus le retirer
@@ -1949,12 +1952,18 @@ def _finding_lifts(db, block: dict, resolution: Optional[dict], oks, *,
     `confirmed` avec un correctif (`basis=correction`) ne lève le blocage que
     si son relecteur ne peut plus rendre le verdict (retiré ou absent) et
     qu'un `ok` **postérieur au blocage** d'un relecteur de la **même famille**
-    est rendu sur la tête relue, avec un correctif prouvé dans la ligne
-    (`_correction_evidence` : dans la tête, ou fusionné avant l'`ok` par le
-    jalon `merged`, jamais sur `%ct`). La famille reste l'unité de la mission
-    due (#6990/#10138) : un avis d'une autre famille ne remplace pas la
-    famille nommée. Un `confirmed` sans correctif, ou `undecided`, laisse le
-    blocage en vigueur : la correction puis le verdict restent dus.
+    est rendu sur une révision qui **contient le correctif** : un `ok` sur
+    l'ancienne tête ne prouve pas que son auteur a examiné le correctif, même
+    donné après sa fusion (B cx2 #254295). Le correctif lui-même doit être
+    prouvé dans la ligne relue (`_correction_evidence` : dans la tête, ou
+    fusionné après elle et avant l'`ok`, jamais sur `%ct`). La famille reste
+    l'unité de la mission due (#6990/#10138) : un avis d'une autre famille ne
+    remplace pas la famille nommée. Un `confirmed` sans correctif, ou
+    `undecided`, laisse le blocage en vigueur : la correction puis le verdict
+    restent dus.
+
+    Rend le verdict `ok` qui lève (dict, pour que la clôture le compte dans le
+    quorum), `True` pour un `refuted` sans avis à compter, `False` sinon.
     """
     if not isinstance(resolution, dict) or not bool(resolution.get("independent")):
         return False
@@ -1985,6 +1994,7 @@ def _finding_lifts(db, block: dict, resolution: Optional[dict], oks, *,
         return False
     from . import merge_queue
     order = merge_queue._mark_order(mark)
+    in_head = bool(evidence.get("in_head"))
     for ok in oks or ():
         if str(ok.get("family") or "").strip().lower() != family:
             continue
@@ -1993,12 +2003,16 @@ def _finding_lifts(db, block: dict, resolution: Optional[dict], oks, *,
         ok_mark = ok.get("mark") or {}
         if merge_queue._mark_order(ok_mark) <= order:
             continue
+        if not in_head and not _git_ancestor(
+                repo, str(evidence.get("sha") or ""),
+                str(ok_mark.get("sha") or "")):
+            continue                  # l'avis ne porte pas la révision corrigée
         try:
             if float(ok_mark.get("at_ts") or 0.0) <= float(evidence.get("at") or 0.0):
                 continue
         except (TypeError, ValueError):
             continue
-        return True
+        return ok
     return False
 
 
@@ -2019,10 +2033,13 @@ def guard_delivery(db, item: dict) -> dict:
     retrait par un relecteur actif exige une adjudication authentifiée à son
     nom) ; un B `confirmed` avec correctif est levé quand son relecteur est
     retiré (ou absent) et qu'un relecteur de la même famille rend un `ok`
-    postérieur au blocage sur la tête fusionnée, le correctif étant prouvé
-    dans la ligne relue ou fusionné avant cet `ok` (jalon `merged`, pas
-    `%ct`). La correction et le verdict d'un relecteur présent restent la
-    règle par défaut.
+    postérieur au blocage **sur une révision qui contient le correctif** (et,
+    s'il a été fusionné après la tête relue, sur une révision descendante du
+    correctif ; un `ok` sur l'ancienne tête ne prouve rien, #254295). Le
+    correctif est prouvé dans la ligne relue et fusionné avant l'`ok` (jalon
+    `merged`, pas `%ct`) ; cet `ok` de remplacement compte dans le quorum. La
+    correction et le verdict d'un relecteur présent restent la règle par
+    défaut.
 
     Un lot de relecture antérieur au correctif, sans marque, garde la règle
     historique (un avis). Ne rend rien ; lève `work.WorkError` quand il manque
@@ -2075,17 +2092,27 @@ def guard_delivery(db, item: dict) -> dict:
         if key not in latest or merge_queue._mark_order(mark) > merge_queue._mark_order(
                 latest[key]):
             latest[key] = mark
-    accepted, families, blocked, oks = [], set(), [], []
+    accepted, families, blocked, oks, later_oks = [], set(), [], [], []
     for mark in latest.values():
         if (mark.get("verdict") or "") not in ("ok", "blocked"):
             continue
+        same = False
+        later = False
         if sha:
             try:
                 same = merge_queue._same_sha(mark.get("sha"), sha, repo)
             except Exception:  # noqa: BLE001 - dépôt illisible : égalité stricte
                 same = str(mark.get("sha") or "").strip().lower() == sha
             if not same:
-                continue
+                # #10367 (B cx2 #254295) : un correctif fusionné après la tête
+                # relue ne se prouve que par un avis rendu sur une révision qui
+                # le contient. Ces avis ne comptent pas d'emblée : seule la
+                # levée d'un B de leur famille les fait entrer dans le quorum.
+                later = ((mark.get("verdict") or "") == "ok"
+                         and _git_ancestor(repo, sha,
+                                           str(mark.get("sha") or "")))
+                if not later:
+                    continue
         elif float(mark.get("at_ts") or 0.0) < created:
             continue                  # fusion sans sha : seuls les avis d'après
         if designated and float(mark.get("at_ts") or 0.0) < created:
@@ -2106,6 +2133,10 @@ def guard_delivery(db, item: dict) -> dict:
             # relecteur, comme à la porte des avis (`blocked_verdicts`) ;
             # #10367 : une résolution explicite (#6669) peut le lever.
             blocked.append({"mark": mark, "actor": actor or "?", "family": family})
+            continue
+        if later:
+            later_oks.append({"mark": mark, "actor": actor or "?",
+                              "family": family})
             continue
         if author and actor and actor.lower() == author.lower():
             continue                  # on ne relit pas son propre travail
@@ -2131,8 +2162,24 @@ def guard_delivery(db, item: dict) -> dict:
             findings = {}
         for block in blocked:
             resolution = findings.get(int(block["mark"].get("id") or 0))
-            if _finding_lifts(db, block, resolution, oks, repo=repo,
-                              reviewed_sha=sha):
+            lifted = _finding_lifts(db, block, resolution, oks + later_oks,
+                                    repo=repo, reviewed_sha=sha)
+            if lifted:
+                if isinstance(lifted, dict):
+                    # L'avis de remplacement rendu sur la révision corrigée
+                    # tient le siège de la famille retirée : il compte dans le
+                    # quorum comme un avis rendu sur la tête relue.
+                    actor = str(lifted.get("actor") or "").strip()
+                    family = str(lifted.get("family") or "").strip()
+                    if actor and actor not in accepted \
+                            and not (author and actor.lower() == author.lower()) \
+                            and not (family and author_family
+                                     and family == author_family) \
+                            and (not designated or family in designated):
+                        if required < 2 or (family and family not in families):
+                            if required >= 2:
+                                families.add(family)
+                            accepted.append(actor)
                 continue
             still.append(block["actor"])
     if still:
@@ -2140,10 +2187,10 @@ def guard_delivery(db, item: dict) -> dict:
             "lot #%s: relecture après fusion du lot #%s non livrable — verdict "
             "bloquant en vigueur sur %s (%s) : la correction puis un verdict ok du "
             "même relecteur restent dus ; pour un relecteur retiré, un verdict ok "
-            "d'un relecteur de la même famille, rendu après le B et après la "
-            "fusion du correctif, le remplace (#10367) — sinon le pilote tranche "
-            "(abandon/remplacement de la mission, ou dispense consignée dans la "
-            "note de clôture)"
+            "d'un relecteur de la même famille, rendu après le B sur une "
+            "révision qui contient le correctif, le remplace (#10367) — sinon "
+            "le pilote tranche (abandon/remplacement de la mission, ou dispense "
+            "consignée dans la note de clôture)"
             % (item["id"], source_lot, sha[:12] or "<sha>", ", ".join(sorted(still))))
     if len(accepted) >= required:
         return {"required": required, "accepted": accepted, "sha": sha}

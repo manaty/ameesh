@@ -11,9 +11,11 @@ dans le journal #6669 :
   nom) ;
 * `confirmed` avec correctif est levé quand le relecteur ne peut plus rendre
   son verdict (retiré ou absent du registre) et qu'un `ok` postérieur d'un
-  relecteur de la **même famille** est rendu sur la tête fusionnée, le
-  correctif étant prouvé dans la ligne relue ou fusionné avant l'`ok` (jalon
-  `merged`, jamais l'horodatage `%ct` du commit, #54106).
+  relecteur de la **même famille** est rendu sur une révision qui **contient
+  le correctif** : un `ok` sur l'ancienne tête ne prouve rien, même après la
+  fusion (#254295). Le correctif est prouvé dans la ligne relue ou fusionné
+  avant cet `ok` (jalon `merged`, jamais `%ct`, #54106) ; l'`ok` rendu sur la
+  révision corrigée compte dans le quorum.
 
 La famille reste l'unité de la mission due (#6990/#10138) : un avis d'une
 autre famille ne remplace jamais la famille nommée, et un relecteur présent
@@ -32,6 +34,7 @@ from .support import PgTestCase
 
 SHA = "a" * 40
 CORRECTION = "c" * 40
+LATER = "d" * 40
 OTHER = "b" * 40
 T = 1_760_000_000.0
 
@@ -58,13 +61,14 @@ class GuardFindingTest(unittest.TestCase):
 
     def guard(self, verdicts, *, resolutions=None, retired=(), absent=(),
               author_family="deepseek", required=1, families=(),
-              created_ts=0.0, repo="", evidence=None):
+              created_ts=0.0, repo="", evidence=None, ancestors=()):
         rows = []
         for index, entry in enumerate(verdicts, 1):
             actor, kind = entry[0], entry[1]
             at = entry[2] if len(entry) > 2 else T + index
+            sha = entry[3] if len(entry) > 3 else SHA
             rows.append({"id": index, "kind": "verdict", "actor": actor,
-                         "verdict": kind, "sha": SHA, "at_ts": at})
+                         "verdict": kind, "sha": sha, "at_ts": at})
         item = {"id": 9, "issue_ref": review_lot.ref_of(self.LOT),
                 "created_ts": created_ts}
         source = {"id": self.LOT, "assignee": "a1", "app": "ameesh"}
@@ -90,9 +94,12 @@ class GuardFindingTest(unittest.TestCase):
                 mock.patch.object(review_lot, "_repo_of_agent", return_value=repo), \
                 mock.patch.object(review_lot, "_correction_evidence",
                                   return_value=({"sha": CORRECTION,
-                                                 "in_head": False, "at": T}
+                                                 "in_head": True, "at": 0.0}
                                                 if evidence is None
                                                 else evidence)), \
+                mock.patch.object(review_lot, "_git_ancestor",
+                                  side_effect=lambda _repo, left, right:
+                                  (left, right) in ancestors), \
                 mock.patch.object(lot_class, "repository", return_value=""), \
                 mock.patch.object(merge_queue, "verdict_family", side_effect=family), \
                 mock.patch.object(registry, "get", side_effect=registry_row), \
@@ -169,14 +176,41 @@ class GuardFindingTest(unittest.TestCase):
         self.assertEqual(out["accepted"], ["cx2"])
 
     def test_an_ok_before_the_correction_merge_does_not_lift(self):
-        # B d'ameesh-cx2 (#54106) : un `ok` postérieur au blocage mais
-        # antérieur à la fusion du correctif ne prouve rien.
+        # B d'ameesh-cx2 (#54106) : un `ok` rendu sur une révision qui contient
+        # le correctif mais avant sa fusion ne prouve rien (jalon merged).
+        with self.assertRaises(work.WorkError) as caught:
+            self.guard([("cx1", "blocked", T), ("cx2", "ok", T + 10, LATER)],
+                       retired={"cx1"},
+                       resolutions=self.resolution(),
+                       evidence={"sha": CORRECTION, "in_head": False,
+                                 "at": T + 20},
+                       ancestors={(SHA, LATER), (CORRECTION, LATER)})
+        self.assertIn("bloquant", str(caught.exception))
+
+    def test_an_ok_on_the_old_head_after_the_correction_does_not_lift(self):
+        # B cx2 #254295 : l'avis porte sur l'ancienne tête ; même rendu après
+        # la fusion du correctif, il n'a pas examiné le correctif.
         with self.assertRaises(work.WorkError) as caught:
             self.guard([("cx1", "blocked", T), ("cx2", "ok", T + 10)],
                        retired={"cx1"},
                        resolutions=self.resolution(),
-                       evidence={"sha": CORRECTION, "in_head": False,
-                                 "at": T + 20})
+                       evidence={"sha": CORRECTION, "in_head": False, "at": T})
+        self.assertIn("bloquant", str(caught.exception))
+
+    def test_an_ok_on_a_revision_containing_the_correction_lifts(self):
+        out = self.guard(
+            [("cx1", "blocked", T), ("cx2", "ok", T + 10, LATER)],
+            retired={"cx1"}, resolutions=self.resolution(),
+            evidence={"sha": CORRECTION, "in_head": False, "at": T},
+            ancestors={(SHA, LATER), (CORRECTION, LATER)})
+        self.assertEqual(out["accepted"], ["cx2"])
+
+    def test_a_later_ok_without_the_correction_content_does_not_lift(self):
+        with self.assertRaises(work.WorkError) as caught:
+            self.guard([("cx1", "blocked", T), ("cx2", "ok", T + 10, OTHER)],
+                       retired={"cx1"}, resolutions=self.resolution(),
+                       evidence={"sha": CORRECTION, "in_head": False, "at": T},
+                       ancestors={(SHA, OTHER)})
         self.assertIn("bloquant", str(caught.exception))
 
     def test_a_correction_already_in_the_reviewed_head_needs_no_date(self):
@@ -201,6 +235,16 @@ class GuardFindingTest(unittest.TestCase):
              ("r1", "ok", T + 11)],
             retired={"cx1"}, author_family="claude", required=2,
             resolutions=self.resolution())
+        self.assertEqual(sorted(out["accepted"]), ["cx2", "r1"])
+
+    def test_a_later_replacement_counts_in_the_two_family_quorum(self):
+        out = self.guard(
+            [("cx1", "blocked", T), ("cx2", "ok", T + 10, LATER),
+             ("r1", "ok", T + 11)],
+            retired={"cx1"}, author_family="claude", required=2,
+            resolutions=self.resolution(),
+            evidence={"sha": CORRECTION, "in_head": False, "at": T},
+            ancestors={(SHA, LATER), (CORRECTION, LATER)})
         self.assertEqual(sorted(out["accepted"]), ["cx2", "r1"])
 
     # -- ce qui ne lève pas ----------------------------------------------
