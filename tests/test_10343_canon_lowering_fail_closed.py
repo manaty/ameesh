@@ -18,7 +18,7 @@ from unittest import mock
 
 from ameesh import (canon_lowering, lot_class, merge_queue, storage, work)
 
-from .test_10318_canon_lowering_host import SameConclusionAcrossHostsTest
+from . import test_10318_canon_lowering_host as host_tests
 
 
 class _Unreadable(Exception):
@@ -29,7 +29,7 @@ def _refuse(*_args, **_kwargs):
     raise _Unreadable("journal down")
 
 
-class FailClosedTest(SameConclusionAcrossHostsTest):
+class FailClosedTest(host_tests.SameConclusionAcrossHostsTest):
     """Les deux pannes, porte et quorum, sur le gel de #10318."""
 
     # les témoins de #10318 sont hérités pour leur décor, pas rejoués ici
@@ -92,9 +92,6 @@ class FailClosedTest(SameConclusionAcrossHostsTest):
         proofs = [canon_lowering._entry(row) for row in rows]
         self.assertEqual([(p["measured"], p["floor"]) for p in proofs],
                          [(True, 0)], rows)
-
-
-del SameConclusionAcrossHostsTest
 
 
 if __name__ == "__main__":
