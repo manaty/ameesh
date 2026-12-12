@@ -1,6 +1,6 @@
 {
  "_generated": "2026-12-12",
- "_source": "#10175 (12/12/2026) : après le rallumage gratuit de ameesh-ci-3 par le bureau le 11/12 vers 19:35Z (décision owner #250076 d), ci-3 est revenue sur AMD EPYC 7402P (lignes #8532 du paquet h-20261212-01, run 48901377181) ; ci-2 reste sur 7401P, ci-1 sur 7402P. À poids 0,5, ci-3 a fini ses parts en 10-17 min contre 23-34 min sur ci-1 puis est restée vide, mur 50 min : ci-3 repasse donc à 1,0, comme ci-1. #10163 (10/12) : ci-3 sur 7401P mesuré à 0,5 ; #10064 (08/12) : ci-2 sur 7401P à 0,5. Remesurer quand le placement change : la ligne #8532 de chaque part donne CPU et PSI.",
+ "_source": "#10361 (12/12/2026) : mesure du paquet h-06 (run 48960060684, une vague, sans fenêtre carte, mur 35,1 min) : vitesses relatives réelles ci-1 1,0 / ci-2 0,57 (7401P) / ci-3 0,85 (7402P) ; à poids 1,0 ci-3 restait surchargée. #10175 (12/12) : ci-3 revenue sur 7402P après rallumage du 11/12 ; #10163 (10/12) : ci-3 sur 7401P à 0,5 ; #10064 (08/12) : ci-2 sur 7401P à 0,5. Remesurer quand le placement change : la ligne #8532 de chaque part donne CPU et PSI.",
  "hosts": {
   "ameesh-ci-1": {
    "runners": 8,
@@ -8,11 +8,11 @@
   },
   "ameesh-ci-2": {
    "runners": 8,
-   "speed": 0.5
+   "speed": 0.57
   },
   "ameesh-ci-3": {
    "runners": 8,
-   "speed": 1.0
+   "speed": 0.85
   }
  }
 }
