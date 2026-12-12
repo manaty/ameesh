@@ -1266,6 +1266,14 @@ psql "$AUDITEUR_DSN" -X -Atc 'SELECT 1'                     # doit rendre 1
 psql "$AUDITEUR_DSN" -X -Atc 'CREATE TEMP TABLE t(x int)'   # doit échouer : lecture seule
 ```
 
+Les droits sont des GRANT **de colonne** hérités des deux contrats, jamais
+des droits de table (#10335) : `has_table_privilege` rend faux et
+`information_schema.role_table_grants` ne rend aucune ligne pour
+`auditeur_lecture`, et c'est l'état attendu. Pour relire les droits depuis un
+autre rôle, utiliser `has_any_column_privilege('auditeur_lecture',
+'agent_mailbox', 'SELECT')` ou `has_column_privilege(…, '<colonne>', 'SELECT')`,
+et `information_schema.column_privileges` pour les contrats.
+
 L'accès réseau et `pg_hba.conf` suivent ceux du rôle du mesh. Sans ce rôle
 (ou sans `AUDITEUR_DSN` dans le drop-in), l'analyse se contente des commandes
 `ameesh … --json` et le signale ; elle n'utilise jamais `AGENT_MESH_DSN`, qui
