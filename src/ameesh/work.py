@@ -1032,7 +1032,9 @@ def add(
         if estimate_kind == "module" else None,
         estimate_delay_p80=(module or {}).get("delay_p80_minutes")
         if estimate_kind == "module" else None,
-        module_estimate=module if estimate_kind == "human" else None,
+        # #10181 : le module en vigueur y lit aussi son groupe (niveau, clé,
+        # effectif) ; sous une estimation humaine, sa ligne est écrite à côté.
+        module_estimate=module if estimate_kind in ("human", "module") else None,
         note=note, force=force, parent_lot=parent_lot,
         mark_item_id=mark_item_id, mark_note=mark_note,
         unique_execution=unique_execution, unique_ref=unique_ref, team_queue=True,
@@ -3365,7 +3367,9 @@ def assign(db: Db, item_id: int, assignee: str, *, externe: bool = False, actor:
                     item_id, minutes=module["minutes"],
                     p80=module["p80_minutes"], metric=module["metric"],
                     delay=module.get("delay_minutes"),
-                    delay_p80=module.get("delay_p80_minutes"))
+                    delay_p80=module.get("delay_p80_minutes"),
+                    level=module.get("level"), group_key=module.get("key"),
+                    samples=module.get("samples"))
                 if updated is not None:
                     row = updated
                     out["item"] = row

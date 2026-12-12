@@ -84,6 +84,14 @@ _GATE_ITEM_FIELDS = ("id", "app", "type", "assignee", "package_id",
                      "reviewers")
 
 
+def _module_group(module) -> dict:
+    """#10181 : le groupe du repli d'une estimation du module, en arguments
+    de `_estimate_row` (niveau, clé, effectif)."""
+    module = module or {}
+    return {"level": module.get("level"), "group_key": module.get("key"),
+            "samples": module.get("samples")}
+
+
 def _gate_item(item) -> dict:
     """Projection stable de la ligne pour les gardes de validation (#5016)."""
     item = item or {}
@@ -889,7 +897,9 @@ class WorkItems(interface.WorkItems):
                     "module" if estimate_kind == "module" else actor,
                     kind=estimate_kind or "human", p80=estimate_p80,
                     metric=estimate_metric, delay=estimate_delay,
-                    delay_p80=estimate_delay_p80)
+                    delay_p80=estimate_delay_p80,
+                    **(_module_group(module_estimate)
+                       if estimate_kind == "module" else {}))
             if module_estimate and estimate_kind != "module":
                 # #9775: a human estimate is in force; the module's own
                 # estimate is kept beside it, never in front of it.
@@ -899,7 +909,8 @@ class WorkItems(interface.WorkItems):
                     p80=module_estimate.get("p80_minutes"),
                     metric=module_estimate.get("metric"),
                     delay=module_estimate.get("delay_minutes"),
-                    delay_p80=module_estimate.get("delay_p80_minutes"))
+                    delay_p80=module_estimate.get("delay_p80_minutes"),
+                    **_module_group(module_estimate))
             WorkItems(tx)._event(int(item["id"]), "intake", note, actor)
             if footprint_unknown:
                 # Port du module sur la transaction de création (revue B de
@@ -4372,21 +4383,28 @@ class WorkItems(interface.WorkItems):
 
     # -- durée estimée et durée réelle (L157) ------------------------------------
     def _estimate_row(self, item_id, minutes, source, actor, *, kind="human",
-                      p80=None, metric=None, delay=None, delay_p80=None) -> None:
+                      p80=None, metric=None, delay=None, delay_p80=None,
+                      level=None, group_key=None, samples=None) -> None:
         """Écrit une ligne d'historique. #10185 : une ligne du module porte son
         délai ; une ligne écrite sans lui (version précédente) ne reprend
-        jamais le délai d'une ligne antérieure."""
+        jamais le délai d'une ligne antérieure. #10181 : elle porte aussi le
+        groupe du repli (niveau, clé, effectif), gardé sur une ligne du module
+        seulement."""
+        module = kind == "module"
         self.db.execute(
             "INSERT INTO work_item_estimates (work_item_id, minutes, source,"
             " estimated_by, kind, p80_minutes, metric, delay_minutes,"
-            " delay_p80_minutes)"
-            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            " delay_p80_minutes, level, group_key, samples)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
             (int(item_id), int(minutes), source or None, actor or "",
-             "module" if kind == "module" else "human",
+             "module" if module else "human",
              int(p80) if p80 is not None else None,
-             (metric or None) if kind == "module" else None,
-             int(delay) if delay is not None and kind == "module" else None,
-             int(delay_p80) if delay_p80 is not None and kind == "module" else None))
+             (metric or None) if module else None,
+             int(delay) if delay is not None and module else None,
+             int(delay_p80) if delay_p80 is not None and module else None,
+             (level or None) if module else None,
+             (group_key or None) if module else None,
+             int(samples) if module and samples is not None else None))
 
     def _intake_footprint(self, item_id, paths, actor):
         """#4186 : écrit les chemins d'empreinte `intake` absents (union), avec
@@ -4488,6 +4506,7 @@ class WorkItems(interface.WorkItems):
         return self.db.query(
             "SELECT id, work_item_id, minutes, source, estimated_by, kind,"
             "       p80_minutes, metric, delay_minutes, delay_p80_minutes,"
+            "       level, group_key, samples,"
             "       previous_minutes, previous_source,"
             "       previous_by,"
             "       extract(epoch from previous_at)::float8 AS previous_at_ts,"
@@ -4516,13 +4535,15 @@ class WorkItems(interface.WorkItems):
             % ", ".join(["%s"] * len(ids)), tuple(ids))
 
     def record_module_estimate(self, item_id, *, minutes, p80, metric,
-                               delay=None, delay_p80=None) -> dict | None:
+                               delay=None, delay_p80=None, level=None,
+                               group_key=None, samples=None) -> dict | None:
         """#9775 : écrit l'estimation du module pour un lot et la pose en
         vigueur quand celle qui l'est déjà vient du module (à chaque
         assignation, le module suit l'assigné réel) ou qu'il n'y en a pas.
         Une estimation humaine n'est jamais écrasée ; rend le lot relu, ou
         None si le lot est terminé (l'historique n'est alors pas écrit).
-        #10185 : `delay` / `delay_p80` portent le délai, distinct de l'effort."""
+        #10185 : `delay` / `delay_p80` portent le délai, distinct de l'effort.
+        #10181 : `level`, `group_key` et `samples` disent le groupe retenu."""
         with self.db.transaction() as tx:
             rows = tx.query(
                 "SELECT id, estimate_minutes, estimate_source FROM work_items"
@@ -4532,7 +4553,8 @@ class WorkItems(interface.WorkItems):
                 return None
             WorkItems(tx)._estimate_row(
                 int(item_id), int(minutes), "module", "module", kind="module",
-                p80=p80, metric=metric, delay=delay, delay_p80=delay_p80)
+                p80=p80, metric=metric, delay=delay, delay_p80=delay_p80,
+                level=level, group_key=group_key, samples=samples)
             if (rows[0].get("estimate_minutes") is None
                     or (rows[0].get("estimate_source") or "") == "module"):
                 updated = tx.query(

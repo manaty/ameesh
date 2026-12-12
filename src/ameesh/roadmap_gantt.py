@@ -58,17 +58,26 @@ def _estimate(row):
     `module` carries the latest module row's effort and the delay that row
     carries; a row without a delay leaves the delay null, never an older
     row's delay.
+
+    #10181: `source` is the lot's `estimate_source` (null without an estimate
+    in force); `module` also carries the selected fallback group (`level`,
+    `key`, `samples`), null on a module row written before #10181.
     """
     kind = row.pop("estimate_kind", None)
+    source = row.pop("estimate_source", None)
     module = {"minutes": row.pop("module_minutes", None),
               "p80_minutes": row.pop("module_p80_minutes", None),
               "metric": row.pop("module_metric", None),
               "delay_minutes": row.pop("module_delay_minutes", None),
-              "delay_p80_minutes": row.pop("module_delay_p80_minutes", None)}
+              "delay_p80_minutes": row.pop("module_delay_p80_minutes", None),
+              "level": row.pop("module_level", None),
+              "key": row.pop("module_group_key", None),
+              "samples": row.pop("module_samples", None)}
     if module["minutes"] is None:
         module = None
     in_force = module if kind == "module" and module is not None else {}
     row["estimate"] = {"minutes": row.get("estimate_minutes"), "kind": kind,
+                       "source": source if row.get("estimate_minutes") is not None else None,
                        "p80_minutes": in_force.get("p80_minutes"),
                        "metric": in_force.get("metric"),
                        "effort_minutes": in_force.get("minutes"),
@@ -114,6 +123,7 @@ def read(db, project_ids):
     # estimate in force: a row written without a delay (previous version, or
     # no corpus delay) leaves the lot undated instead of reusing an older
     # row's delay, which after a reassignment was the previous agent's.
+    # #10181: it also carries its fallback group (level, key, samples).
     details = db.query("""SELECT w.id, w.issue_ref, w.planned_start::text AS planned_start,
         w.planned_end::text AS planned_end, w.estimate_minutes,
         CASE WHEN w.estimate_minutes IS NULL THEN NULL
@@ -123,10 +133,13 @@ def read(db, project_ids):
         m.metric AS module_metric,
         m.delay_minutes AS module_delay_minutes,
         m.delay_p80_minutes AS module_delay_p80_minutes,
+        m.level AS module_level, m.group_key AS module_group_key,
+        m.samples AS module_samples, w.estimate_source,
         w.started_at::text AS started_at, w.closed_at::text AS closed_at
         FROM work_items w
         LEFT JOIN LATERAL (SELECT e.minutes, e.p80_minutes, e.metric,
-                                  e.delay_minutes, e.delay_p80_minutes
+                                  e.delay_minutes, e.delay_p80_minutes,
+                                  e.level, e.group_key, e.samples
                              FROM work_item_estimates e
                             WHERE e.work_item_id = w.id AND e.kind = 'module'
                             ORDER BY e.at DESC, e.id DESC LIMIT 1) m ON true
