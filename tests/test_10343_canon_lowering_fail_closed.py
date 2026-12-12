@@ -17,6 +17,7 @@ from contextlib import redirect_stderr
 from unittest import mock
 
 from ameesh import (canon_lowering, lot_class, merge_queue, storage, work)
+from ameesh import review_designation_pg as pg
 
 from . import test_10318_canon_lowering_host as host_tests
 
@@ -77,6 +78,50 @@ class FailClosedTest(host_tests.SameConclusionAcrossHostsTest):
                       klass["canon_lowering"]["settled_by"])
         self.assertEqual(klass.get("reviews_floor_by"), "canon-policy-lowering")
         self.assertGreaterEqual(merge_queue.required_verdicts(klass), 2)
+
+    def _mark(self, floor):
+        """La marque de désignation du gel, telle que l'écrit la désignation."""
+        note = pg._mark_note(
+            self.lot, self.freeze["id"], state="designated", required=max(1, floor),
+            reviewers=(), missing=0, why="", authors=(), policy_ref="canon@base",
+            sha=self.head, base=self.base,
+            risk_trace={"risk": "light", "required_from": {
+                "policy": 1, "canon_lowering": floor, "floor": 0}})
+        work.note(self.db, self.lot, note, actor="ameesh")
+
+    def test_a_stale_measure_does_not_hide_a_lost_designation_write(self):
+        # B cx2/dev3 : une mesure à 0 journalisée d'abord (hôte B) ...
+        self.assertEqual(self._designate(self.host_b), 1)
+        self._mark(0)
+        # ... puis une désignation de la même tête compte une baisse (deux
+        # avis) : sa marque est écrite avec le gel, sa conclusion est perdue
+        # (le décor de #10318 durcit la politique : la baisse est posée par
+        # la marque, seule trace que la porte relit alors)
+        self._mark(2)
+        self.assertEqual([e["floor"] for e in canon_lowering.journaled(
+            self.db, self.lot, self.head)], [0])
+        # la porte de l'hôte B mesure 0 et relit la mesure 0 : elle tient deux
+        klass = self._klass(self.host_b)
+        self.assertEqual(klass["canon_lowering"]["floor"], 2)
+        self.assertIn("désignation de", klass["canon_lowering"]["settled_by"])
+        self.assertGreaterEqual(merge_queue.required_verdicts(klass), 2)
+
+    def test_a_journaled_doubt_is_still_lifted_by_a_written_measure(self):
+        # la marque à deux avis ne fige rien quand sa conclusion est au
+        # journal : la mesure écrite ensuite lève le doute (#10318)
+        self.assertEqual(self._designate(self.host_a), 2)
+        self._mark(2)
+        self.assertEqual(self._designate(self.host_b), 1)
+        self.assertEqual(self._gate(self.host_a), 0)
+        self.assertEqual(self._gate(self.host_b), 0)
+
+    def test_an_unreadable_designation_mark_is_a_doubt(self):
+        self.assertEqual(self._designate(self.host_b), 1)
+        with mock.patch.object(canon_lowering, "designated_floor", _refuse):
+            klass = self._klass(self.host_b)
+        self.assertEqual(klass["canon_lowering"]["floor"], 2)
+        self.assertIn("marques de désignation illisibles",
+                      klass["canon_lowering"]["settled_by"])
 
     def test_a_written_measure_still_costs_one_review(self):
         self.assertEqual(self._designate(self.host_b), 1)

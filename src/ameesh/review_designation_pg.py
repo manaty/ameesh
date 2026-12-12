@@ -329,7 +329,9 @@ def _mark_note(lot: int, freeze_id: int, *, state: str, required: int, reviewers
         payload["base"] = base
     trace = _risk_trace(risk_trace, freeze_id=freeze_id, sha=sha, base=base)
     if trace is not None:
-        # #6661 : observation seule ; aucune porte ne la lit.
+        # #6661 : observation, sauf `required_from.canon_lowering` que la
+        # porte relit quand la conclusion de la désignation manque au journal
+        # (#10343, `canon_lowering.designated_floor`).
         payload["risk_trace"] = trace
     return "%s %s" % (mark_prefix(lot, freeze_id),
                       json.dumps(payload, ensure_ascii=False, sort_keys=True))

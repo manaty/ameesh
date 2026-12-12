@@ -2601,8 +2601,9 @@ def _note_canon_lowering(db, item: Mapping, freeze: Mapping, inputs: Inputs) -> 
         if db_mod.in_transaction(db):
             _note_in_transaction(db, int(item["id"]), text, proof)
         else:
-            # #10343 : la preuve va aussi au journal d'une connexion médiée
-            # (`note_evidence`), sinon la porte ne la relit jamais.
+            # #10343 : hors transaction, la preuve accompagne la note. Une
+            # connexion médiée la refuse (contrat L107) : la note est alors
+            # perdue, et la porte tient deux avis (`settled_for_lot`).
             work.note(db, int(item["id"]), text, actor=SENDER, once=True,
                       evidence=dict(proof) if proof is not None else None)
     except Exception as exc:  # noqa: BLE001 - le gel reste, l'échec est dit
