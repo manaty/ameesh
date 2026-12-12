@@ -722,6 +722,23 @@ class WorktreesTest(_Repo):
                              menage.list_worktrees)
         self.assertEqual([os.path.realpath(w["path"]) for w in found], [os.path.realpath(wt)])
 
+    def test_10365_main_checkout_of_a_retired_agent_listed(self):
+        wt = self.add_worktree("lot-1")
+        found = ba.worktrees([self.main, wt], menage.list_worktrees, mains=[self.main])
+        self.assertEqual(sorted(os.path.realpath(w["path"]) for w in found),
+                         sorted([os.path.realpath(self.main), os.path.realpath(wt)]))
+        main = next(w for w in found if os.path.realpath(w["path"]) == os.path.realpath(self.main))
+        self.assertEqual(main["main"], main["path"])
+
+    def test_10365_common_git_dir_times_are_not_activity(self):
+        """A fetch or a linked worktree writes into the main checkout's `.git`:
+        its own times do not date the checkout (index, HEAD, reflog do)."""
+        future = time.time() + 30 * DAY
+        os.utime(os.path.join(self.main, ".git"), (future, future))
+        found = ba.survey(self.main, ba.rules_of(None))
+        self.assertTrue(found["complete"], found["why"])
+        self.assertLess(found["latest"], future - DAY)
+
 
 class OrphanGuardsTest(unittest.TestCase):
     def test_named_or_recent_worktree_is_kept(self):
@@ -1165,14 +1182,33 @@ class RegenerableLeftoversTest(_Repo):
 
 
 class ArtifactPassTest(_Repo):
-    def artifact_pass(self, lots, *, running=(), dry_run=False, rows=()) -> dict:
+    def artifact_pass(self, lots, *, running=(), dry_run=False, rows=(),
+                      retired_cwds=()) -> dict:
         with mock.patch.object(menage.storage, "of", return_value=_Store(list(rows), lots)):
             return menage._artifact_pass(None, "pc", menage.Policy(),
                                          cwd_of={"dev2": self.main}, dry_run=dry_run,
                                          now=time.time() + LATER,
                                          lock_path=os.path.join(self.base, "a.lock"),
                                          journal_path=self.journal_path,
-                                         running=running, known_agents=("dev1", "dev2"))
+                                         running=running, known_agents=("dev1", "dev2"),
+                                         retired_cwds=retired_cwds)
+
+    def test_10365_retired_agent_main_checkout_purged_under_the_same_guards(self):
+        """The main checkout of a retired agent loses its build output once
+        idle; a turn of its agent still keeps it."""
+        nm = os.path.join(self.main, "node_modules")
+        _write(os.path.join(nm, "main.js"))
+        out = self.artifact_pass({}, running={"dev2"}, retired_cwds=(self.main,))
+        self.assertEqual(out["entries"], [])
+        self.assertIn("turn in progress for dev2", " ".join(out["skipped"]))
+        out = self.artifact_pass({}, dry_run=True, retired_cwds=(self.main,))
+        self.assertEqual([os.path.realpath(p["path"]) for p in out["plan"]],
+                         [os.path.realpath(nm)])
+        self.assertTrue(os.path.exists(os.path.join(nm, "main.js")))
+        out = self.artifact_pass({}, retired_cwds=(self.main,))
+        self.assertEqual([(os.path.realpath(e["path"]), e["agent"]) for e in out["entries"]],
+                         [(os.path.realpath(nm), "dev2")])
+        self.assertFalse(os.path.lexists(nm))
 
     def test_pass_covers_agents_repositories_and_owner(self):
         wt = self.add_worktree("lot-5")

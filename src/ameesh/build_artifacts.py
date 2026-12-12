@@ -370,8 +370,14 @@ def survey(worktree: str, rules, *, skip_roots=(), skip_ids=(), limit: int = WAL
                         if os.path.realpath(entry.path) not in skip:
                             out["artifacts"].append(entry.path)
                         continue
+                    if entry.name == ".git":
+                        # #10365 : in a main checkout `.git` is the common dir
+                        # of every linked worktree (and of fetches): its own
+                        # times are not this checkout's work — the index, HEAD
+                        # and the reflog above date it
+                        continue
                     latest = max(latest, st.st_mtime, st.st_ctime)
-                    if not is_dir or entry.name == ".git":
+                    if not is_dir:
                         continue
                     if st.st_dev != top.st_dev:
                         out.update(complete=False, latest=latest,
@@ -787,9 +793,14 @@ def gently(fn, *args, **kwargs):
 # the pass
 # --------------------------------------------------------------------------
 
-def worktrees(seeds, list_worktrees) -> list[dict]:
+def worktrees(seeds, list_worktrees, mains=()) -> list[dict]:
     """Non-main, non-bare worktrees of the repositories of `seeds` (agents'
-    working directories, tracked worktrees), each repository listed once."""
+    working directories, tracked worktrees), each repository listed once.
+
+    #10365 : a main checkout is a candidate too when its real path is in
+    `mains` (the working directory of a retired agent: nothing rebuilds
+    there any more); the same guards as any worktree then decide."""
+    mains = {os.path.realpath(p) for p in mains if p}
     seen: set[str] = set()
     out: list[dict] = []
     for seed in seeds:
@@ -801,7 +812,8 @@ def worktrees(seeds, list_worktrees) -> list[dict]:
             if real in seen:
                 continue
             seen.add(real)
-            if i > 0 and not wt.get("bare") and os.path.isdir(wt["path"]):
+            if (i > 0 or real in mains) and not wt.get("bare") \
+                    and os.path.isdir(wt["path"]):
                 out.append(dict(wt, main=listed[0]["path"]))
     return out
 

@@ -68,7 +68,8 @@ l'humain. Chaque famille a sa règle :
 * **Build output of idle worktrees** (L230, [`build_artifacts`]):
   `node_modules`, Rust `target/`, deleted once the worktree is idle for 24 h
   (6 h when every lot it names is finished, #3956) with no process of the
-  user inside; never in a main checkout, nor while its agent is in turn or a
+  user inside; never in a main checkout (#10365: except the working
+  directory of a retired agent, where no active agent works), nor while its agent is in turn or a
   lot it names is open (#3195). An agent's working directory is no longer
   exempt by its status (#3956): the same guards decide, and the finished-lot
   worktrees are scanned first so a pass cut by its budget frees them first.
@@ -5732,10 +5733,13 @@ def _artifact_pass(db, host: str, policy: Policy, *, cwd_of: dict, dry_run: bool
                    now: float, skip_roots=(), lock_path: str | None = None,
                    journal_path: str | None = None, running=(), known_agents=(),
                    budget: PassBudget | None = None,
-                   reserve_s: float = 0.0) -> dict:
+                   reserve_s: float = 0.0, retired_cwds=()) -> dict:
     """L230: the worktrees of the repositories of the registered agents (and
     the tracked ones), their build artifacts deleted once idle; in a thread
     at the lowest priority, one worktree at a time.
+
+    #10365 : `retired_cwds`, working directories of retired agents only (no
+    active agent works there): their main checkout is a candidate as well.
 
     #3195: an idle worktree keeps them while the agent it is charged to is in
     turn (`running`), or while a lot recorded for it (tracked worktree, R2
@@ -5816,7 +5820,7 @@ def _artifact_pass(db, host: str, policy: Policy, *, cwd_of: dict, dry_run: bool
         return list_worktrees(seed, budget=budget)
 
     def candidates() -> list[dict]:
-        found = build_artifacts.worktrees(seeds, listed)
+        found = build_artifacts.worktrees(seeds, listed, mains=retired_cwds)
         main_of.update((_real(wt["path"]), _real(wt["main"])) for wt in found)
         return found
 
@@ -6808,6 +6812,8 @@ def _run_pass(cfg, db, policy: Policy, *, host: str, actor: str, dry_run: bool =
     registered: set[str] = set()
     protected: set[str] = set()
     cwd_of: dict[str, str] = {}
+    retired_cwds: set[str] = set()
+    active_cwds: set[str] = set()
     agent_rows: list[dict] = []
     running: set[str] = set(agents_in_turn)
     try:
@@ -6817,6 +6823,9 @@ def _run_pass(cfg, db, policy: Policy, *, host: str, actor: str, dry_run: bool =
             if row.get("cwd"):
                 protected.add(os.path.abspath(os.path.expanduser(row["cwd"])))
                 cwd_of[row["name"]] = os.path.abspath(os.path.expanduser(row["cwd"]))
+                # #10365 : le dépôt principal d'un agent retiré, seul à y travailler
+                (retired_cwds if row.get("retired_ts") is not None
+                 else active_cwds).add(os.path.realpath(cwd_of[row["name"]]))
             if row.get("status") == "running" and row.get("lease_live"):
                 running.add(row["name"])
     except Exception:  # registre illisible : on ne supprime aucun dossier d'agent
@@ -7284,7 +7293,8 @@ def _run_pass(cfg, db, policy: Policy, *, host: str, actor: str, dry_run: bool =
                                  skip_roots=(troot, croot, cfg.state_dir),
                                  lock_path=lock_path, journal_path=journal_path,
                                  running=running, known_agents=registered,
-                                 budget=budget, reserve_s=reserve)
+                                 budget=budget, reserve_s=reserve,
+                                 retired_cwds=tuple(sorted(retired_cwds - active_cwds)))
         except Exception as exc:  # jamais fatal pour le passage
             art = {"entries": [], "plan": [], "skipped": [
                 "artifacts: pass impossible (%s)" % type(exc).__name__]}
