@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """#10371: the regenerable state clones of the trains and the radar.
 
-A clone is removed only when it is idle, unlocked, clean and its removal
-leaves no work behind (the composition is rebuilt from the persisted intent,
-`train_git.Repository._validate`, and a prepared resolution is pushed to the
-forge). These tests pin the guards one by one on real Git repositories.
+A clone is removed only when it is idle, unlocked, clean, its local refs
+are proved preserved off-host (a fetched cache, a live origin ref, or a train
+merge whose tree is exactly a clean `merge-tree` of its parents), and its
+removal leaves no work behind. These tests pin the guards one by one on real
+Git repositories.
 """
 from __future__ import annotations
 
@@ -22,6 +23,15 @@ from ameesh import housekeeping_state_clones as state_clones
 
 from .test_l73_housekeeping import (_age_tree, _repo, _sans_processus,
                                     _write)
+
+
+def _git(path: str, *args: str, input_text: str | None = None) -> str:
+    proc = subprocess.run(
+        ["git", "-C", path, *args], capture_output=True, text=True, check=True,
+        input=input_text,
+        env=dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+                 GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t"))
+    return proc.stdout
 
 
 class StateClonesTest(unittest.TestCase):
@@ -45,6 +55,27 @@ class StateClonesTest(unittest.TestCase):
         subprocess.run(["git", "clone", "-q", self.main, path],
                        check=True, capture_output=True)
         return path
+
+    def commit(self, path, name="work", message="local work"):
+        _write(os.path.join(path, name), 8)
+        _git(path, "add", name)
+        _git(path, "commit", "-q", "-m", message)
+        return _git(path, "rev-parse", "HEAD").strip()
+
+    def train_merge(self, path, base, frozen, *, tree="", subject="Train intermediate",
+                    message=None):
+        """A train commit (a clean merge of `base` and `frozen` unless `tree`
+        is given), left as a detached HEAD."""
+        if not tree:
+            tree = _git(path, "merge-tree", "--write-tree", base, frozen
+                        ).splitlines()[0].strip()
+        if message is None:
+            message = subject + '\n\n{"admission": [1, 2, "main", 3, "%s", "src"], ' \
+                      '"base": "%s", "source": "src", "target": "main"}' % (frozen, base)
+        sha = _git(path, "commit-tree", tree, "-p", base, "-p", frozen,
+                   input_text=message).strip()
+        _git(path, "checkout", "-q", "--detach", sha)
+        return sha
 
     def reap(self, dry_run=True, now=None, **kw):
         return state_clones.reap(
@@ -159,3 +190,112 @@ class StateClonesTest(unittest.TestCase):
         _write(os.path.join(self.state, "radar", "project.jsonl"), 8)
         _entries, plan, _skipped = self.reap()
         self.assertTrue(all(row["path"].endswith(".clone") for row in plan))
+
+    def test_local_branch_commit_is_kept(self):
+        """#10371 (cx2): an unpushed commit on a local branch keeps the clone."""
+        path = self.clone()
+        _git(path, "checkout", "-q", "-b", "wip")
+        self.commit(path)
+        row = self.plan_for(path, self.reap())
+        self.assertEqual(row["action"], "garde")
+        self.assertIn("local ref refs/heads/wip", row["detail"])
+        self.assertTrue(os.path.isdir(path))
+
+    def test_detached_commit_not_pushed_is_kept(self):
+        path = self.clone()
+        _git(path, "checkout", "-q", "--detach")
+        self.commit(path)
+        row = self.plan_for(path, self.reap())
+        self.assertEqual(row["action"], "garde")
+        self.assertIn("local ref HEAD", row["detail"])
+
+    def test_detached_commit_named_by_origin_is_removed(self):
+        path = self.clone()
+        _git(path, "checkout", "-q", "--detach")
+        self.commit(path)
+        _git(path, "push", "-q", "origin", "HEAD:refs/heads/published")
+        _git(path, "fetch", "-q", "origin")
+        row = self.plan_for(path, self.reap())
+        self.assertEqual(row["action"], "retrait")
+
+    def test_train_merge_of_unpublished_commit_is_kept(self):
+        """The reviewer's case: a merge whose frozen commit is only local."""
+        path = self.clone()
+        base = _git(path, "rev-parse", "HEAD").strip()
+        _git(path, "checkout", "-q", "-b", "draft")
+        frozen = self.commit(path, "lot.txt")
+        self.train_merge(path, base, frozen)
+        row = self.plan_for(path, self.reap())
+        self.assertEqual(row["action"], "garde")
+        self.assertIn("not proved on origin", row["detail"])
+
+    def test_train_merge_of_published_commits_is_removed(self):
+        path = self.clone()
+        base = _git(path, "rev-parse", "HEAD").strip()
+        _git(path, "checkout", "-q", "-b", "draft")
+        frozen = self.commit(path, "lot.txt")
+        _git(path, "push", "-q", "origin", "HEAD:refs/heads/lot")
+        _git(path, "fetch", "-q", "origin")
+        self.train_merge(path, base, frozen)
+        row = self.plan_for(path, self.reap())
+        self.assertEqual(row["action"], "retrait")
+
+    def test_manual_edit_in_a_train_merge_is_kept(self):
+        """The tree is not the clean merge of the parents: a hidden change."""
+        path = self.clone()
+        base = _git(path, "rev-parse", "HEAD").strip()
+        _git(path, "checkout", "-q", "-b", "draft")
+        frozen = self.commit(path, "lot.txt")
+        _git(path, "push", "-q", "origin", "HEAD:refs/heads/lot")
+        _git(path, "fetch", "-q", "origin")
+        tree = _git(path, "rev-parse", base + "^{tree}").strip()
+        self.train_merge(path, base, frozen, tree=tree)
+        row = self.plan_for(path, self.reap())
+        self.assertEqual(row["action"], "garde")
+        self.assertIn("local ref HEAD", row["detail"])
+
+    def test_annotated_tag_not_on_origin_is_kept(self):
+        path = self.clone()
+        _git(path, "tag", "-a", "local", "-m", "local tag")
+        row = self.plan_for(path, self.reap())
+        self.assertEqual(row["action"], "garde")
+        self.assertIn("local ref refs/tags/local", row["detail"])
+
+    def test_tag_pushed_to_origin_is_removed(self):
+        path = self.clone()
+        _git(path, "tag", "-a", "release", "-m", "release tag")
+        _git(path, "push", "-q", "origin", "refs/tags/release")
+        row = self.plan_for(path, self.reap())
+        self.assertEqual(row["action"], "retrait")
+
+    def test_fetch_cache_ref_does_not_keep_the_clone(self):
+        """A ref only a fetch writes is a stale copy, never local work."""
+        path = self.clone()
+        base = _git(path, "rev-parse", "HEAD").strip()
+        tree = _git(path, "rev-parse", "HEAD^{tree}").strip()
+        sha = _git(path, "commit-tree", tree, "-p", base,
+                   input_text="cache").strip()
+        _git(path, "update-ref", "refs/ameesh/queue/agent/draft", sha)
+        row = self.plan_for(path, self.reap())
+        self.assertEqual(row["action"], "retrait")
+
+    def test_local_candidate_ref_is_kept(self):
+        path = self.clone()
+        base = _git(path, "rev-parse", "HEAD").strip()
+        tree = _git(path, "rev-parse", "HEAD^{tree}").strip()
+        sha = _git(path, "commit-tree", tree, "-p", base,
+                   input_text="draft").strip()
+        _git(path, "update-ref", "refs/ameesh/candidates/remise/1/main-abc", sha)
+        row = self.plan_for(path, self.reap())
+        self.assertEqual(row["action"], "garde")
+        self.assertIn("refs/ameesh/candidates", row["detail"])
+
+    def test_unreadable_origin_keeps_an_unproved_local_branch(self):
+        path = self.clone()
+        _git(path, "checkout", "-q", "-b", "wip")
+        self.commit(path)
+        _git(path, "remote", "set-url", "origin",
+             os.path.join(self.base, "gone.git"))
+        row = self.plan_for(path, self.reap())
+        self.assertEqual(row["action"], "garde")
+        self.assertIn("origin unreadable", row["detail"])

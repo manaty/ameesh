@@ -6781,7 +6781,8 @@ def _run_pass(cfg, db, policy: Policy, *, host: str, actor: str, dry_run: bool =
     * #2743 : clones ad hoc rattachés à un lot fini depuis plus de 24 h
       (`housekeeping_clones`), retirés sous les garde-fous de ce module ;
     * #10371 : clones d'état régénérables des trains et du radar
-      (`housekeeping_state_clones`), inactifs 24 h et sous leur verrou ;
+      (`housekeeping_state_clones`), inactifs 24 h, sous leur verrou et
+      seulement si leurs refs locales sont prouvées préservées ;
     * L230: regenerable build dirs of idle worktrees (`build_artifacts`),
       when `artifact_scan` (the runner: at most every `SCAN_EVERY_S`);
     * conteneurs des tours d'ameesh finis (L73, `reap_containers`) ;

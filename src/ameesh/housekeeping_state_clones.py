@@ -12,8 +12,9 @@ merge train and of the radar. They are caches, not the only copy of anything:
   (`train_git.Repository._validate`); its published head is an immutable
   remote ref;
 * a prepared resolution is pushed to the forge
-  (`refs/ameesh/resolutions/...`, `resolutions`), so the radar clone holds
-  no resolution of its own.
+  (`refs/ameesh/resolutions/...`, `resolutions`); a local
+  `refs/ameesh/candidates/*` draft is checked by the refs guard below, so a
+  draft that is not on the forge keeps the clone.
 
 Until #10371 they were never reported nor removed, so they accumulated one
 0.3-1 GiB clone per train digest (and per radar project). A clone is removed
@@ -38,6 +39,18 @@ only when ALL of this is proved:
   other linked worktree and no ignored file outside the build artifacts
   (an ignored `.env` would go with it);
 * no nested Git copy (a nested clone with its own work would go with it);
+* every local ref is proved preserved off-host (or the clone stays):
+  `refs/ameesh/queue/*`, `refs/ameesh/trains/*`, `refs/ameesh/land/target`
+  and `refs/ameesh/seen-lease` are fetch caches — only a `git fetch` from
+  origin writes them (`merge_queue.fetch_fresh`, `train_git.materialize`,
+  `land.fresh_target`, `land.remote_lease`), so their commit was fetched
+  from the forge, never authored locally. Every other local ref and a
+  detached HEAD must be reachable from a remote-tracking ref or from a
+  fetch-cache tip, be named exactly by a live origin ref (`git ls-remote`,
+  one bounded read per origin), or be a derived train commit whose parents
+  are proved and whose tree is exactly a clean `git merge-tree --write-tree`
+  of them (no manual edit, no hidden resolution; the proof of
+  `ci._composition_chain`, #8156). An unproved ref keeps the clone, named;
 * the inventory is complete and the budget not spent (else nothing is
   removed and the reason is reported).
 
@@ -48,7 +61,9 @@ by default; a removal goes through the host lock and trash journal of
 from __future__ import annotations
 
 import fcntl
+import json
 import os
+import re
 import stat
 import time
 
@@ -67,6 +82,19 @@ REMOVAL_MIN_S = 30.0
 ROOTS = (("train", ("trains",)),
          ("shadow", ("trains", "shadow")),
          ("radar", ("radar",)))
+
+#: refs that only a `git fetch` from origin writes (see the module docstring)
+FETCH_CACHE_PREFIXES = ("refs/ameesh/queue/", "refs/ameesh/trains/")
+FETCH_CACHE_REFS = ("refs/ameesh/land/target", "refs/ameesh/land/target-lot",
+                    "refs/ameesh/seen-lease")
+#: bound of one origin ref listing; above it the listing is a doubt
+ORIGIN_REF_LIMIT = 50_000
+#: delay of one origin listing; a silent forge keeps the clone
+ORIGIN_TIMEOUT_S = 10.0
+#: depth of a derived-commit chain; deeper is a doubt
+DERIVED_DEPTH = 64
+#: a full commit id
+_SHA = re.compile(r"\A[0-9a-f]{40,64}\Z")
 
 
 def _real(path: str) -> str:
@@ -105,7 +133,10 @@ def _lock_clone(path: str, *, create: bool):
     `state` is `held` (the flock is ours), `free` (no lock file, or acquired),
     `busy` (another process holds it) or `unreadable` (a doubt). The caller
     releases `handle`. A dry run never creates the lock file."""
-    lock_path = path + ".worktree.lock"
+    # The same lock file as `resolutions._clone_lock`, which keys it on the
+    # real path: a state directory behind a symbolic link must not split the
+    # exclusion between the radar and this pass (auditeur N, #10371).
+    lock_path = _real(path) + ".worktree.lock"
     try:
         handle = open(lock_path, "a+" if create else "r")
     except FileNotFoundError:
@@ -120,14 +151,230 @@ def _lock_clone(path: str, *, create: bool):
     return "held", handle
 
 
-def _saved_guards(path: str, *, rules, budget) -> str:
+def _fetch_cache(ref: str) -> bool:
+    """True for a ref only a `git fetch` from origin writes (module docstring).
+
+    Its commit was fetched from a branch of the forge: it is a stale copy at
+    worst, never a commit authored locally and never pushed."""
+    return ref in FETCH_CACHE_REFS or ref.startswith(FETCH_CACHE_PREFIXES)
+
+
+def _local_refs(path: str, budget) -> list[tuple[str, str, str]] | None:
+    """`(refname, object, commit)` of every local ref and of a detached HEAD.
+
+    `refs/remotes/*` is the proof base, not a subject. `commit` is empty for
+    an object that is not a commit (a tag whose peeled commit is unreadable,
+    a tree): its ref cannot be proved and the caller keeps the clone. None
+    when Git cannot list them."""
+    proc = hk._git(["for-each-ref",
+                    "--format=%(refname) %(objectname) %(objecttype) %(*objectname)"],
+                   path, budget=budget)
+    if proc is None or proc.returncode != 0:
+        return None
+    rows: list[tuple[str, str, str]] = []
+    for line in proc.stdout.splitlines():
+        fields = line.split()
+        if len(fields) < 3 or not _SHA.match(fields[1]):
+            return None
+        ref, obj, kind = fields[0], fields[1], fields[2]
+        commit = obj if kind == "commit" else (fields[3] if len(fields) > 3 else "")
+        if ref.startswith("refs/remotes/"):
+            continue
+        if not ref.startswith("refs/"):
+            return None
+        rows.append((ref, obj, commit if _SHA.match(commit) else ""))
+    head = hk._git(["rev-parse", "--verify", "HEAD"], path, budget=budget)
+    branch = hk._git(["symbolic-ref", "-q", "HEAD"], path, budget=budget)
+    if head is None or branch is None or branch.returncode not in (0, 1):
+        return None
+    if branch.returncode == 0:
+        return rows if head.returncode == 0 else None
+    sha = head.stdout.strip() if head.returncode == 0 else ""
+    if not _SHA.match(sha):
+        return None
+    rows.append(("HEAD", sha, sha))
+    return rows
+
+
+def _reachable(path: str, bases, budget) -> set | None:
+    """The commits reachable from the remote-tracking refs and from `bases`
+    (the fetch-cache tips), or None when Git cannot say.
+
+    A commit in this set is preserved: every remote-tracking ref was fetched
+    from the forge, and a fetch-cache ref is a fetched copy (module
+    docstring). The commits of a derived train commit are proved separately."""
+    if budget is not None and budget.expired():
+        return None
+    proc = hk._git(["rev-list", "--remotes", *sorted(set(bases))], path,
+                   budget=budget)
+    if proc is None or proc.returncode != 0:
+        return None
+    return set(proc.stdout.split())
+
+
+def _json_body(message: str) -> dict | None:
+    """The JSON object a train commit carries under its subject line."""
+    body = "\n".join(message.splitlines()[1:]).strip()
+    if not body:
+        return None
+    try:
+        value = json.loads(body)
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _derived(path: str, sha: str, reachable, memo: dict, budget,
+             depth: int = 0) -> bool:
+    """True when `sha` is a train commit derived from proved parents.
+
+    A train intermediate, a main sync and a `land.merge` commit are clean
+    merges written by the train, never a hand resolution: their tree is
+    exactly `git merge-tree --write-tree` of the two parents they name, and
+    every parent is itself preserved (reachable or derived). This is the
+    proof `ci._composition_chain` (#8156) already uses for a carrier: no
+    manual edit, no hidden resolution. Anything else is a doubt."""
+    if not sha or depth > DERIVED_DEPTH or not _SHA.match(sha):
+        return False
+    if sha in memo:
+        return memo[sha]
+    memo[sha] = False                 # a cycle is never a proof
+    proc = hk._git(["cat-file", "commit", sha], path, budget=budget)
+    if proc is None or proc.returncode != 0:
+        return False
+    header, _, message = proc.stdout.partition("\n\n")
+    tree, parents = "", []
+    for line in header.splitlines():
+        if line.startswith("tree ") and _SHA.match(line[5:].strip()):
+            tree = line[5:].strip()
+        elif line.startswith("parent "):
+            parent = line[7:].strip()
+            if not _SHA.match(parent):
+                return False
+            parents.append(parent)
+    if not tree or not parents:
+        return False
+    subject = message.splitlines()[0] if message else ""
+    base = frozen = ""
+    if subject in ("Train intermediate", "Train main sync"):
+        body = _json_body(message)
+        if body is None:
+            return False
+        base = body.get("base") if isinstance(body.get("base"), str) else ""
+        if subject == "Train main sync":
+            frozen = body.get("sha") if isinstance(body.get("sha"), str) else ""
+        else:
+            admission = body.get("admission")
+            values = admission if isinstance(admission, list) else [admission]
+            frozen = next((value for value in values
+                           if isinstance(value, str) and value in parents), "")
+    elif subject.startswith("Merge #") and len(parents) == 2:
+        base, frozen = parents
+    if not base or not frozen or base == frozen \
+            or base not in parents or frozen not in parents:
+        return False
+    merged = hk._git(["merge-tree", "--write-tree", base, frozen], path,
+                     budget=budget)
+    if merged is None or merged.returncode != 0 or not merged.stdout.strip():
+        return False
+    if merged.stdout.splitlines()[0].strip() != tree:
+        return False
+    if not all(parent in reachable
+               or _derived(path, parent, reachable, memo, budget, depth + 1)
+               for parent in parents):
+        return False
+    memo[sha] = True
+    return True
+
+
+def _origin_refs(path: str, cache: dict, budget) -> set | None:
+    """Every object id a live origin names, or None if it cannot be read.
+
+    One `git ls-remote` per origin URL and pass (`cache`); a bound refuses an
+    unreasonable listing, and a silent or unreadable forge is a doubt: the
+    caller then keeps the clone. Only an exact id is proof; ancestry needs
+    objects the clone may not have."""
+    remote = hk._git(["remote", "get-url", "origin"], path, budget=budget)
+    if remote is None or remote.returncode != 0 or not remote.stdout.strip():
+        return None
+    url = remote.stdout.strip()
+    if url in cache:
+        return cache[url]
+    if budget is not None and budget.expired():
+        cache[url] = None
+        return None
+    proc = hk._git(["ls-remote", "origin"], path,
+                   timeout=ORIGIN_TIMEOUT_S, budget=budget)
+    if proc is None or proc.returncode != 0:
+        cache[url] = None
+        return None
+    lines = proc.stdout.splitlines()
+    if len(lines) > ORIGIN_REF_LIMIT:
+        cache[url] = None
+        return None
+    refs = set()
+    for line in lines:
+        parts = line.split("\t")
+        if len(parts) != 2 or not _SHA.match(parts[0].strip()):
+            cache[url] = None
+            return None
+        refs.add(parts[0].strip())
+    cache[url] = refs
+    return refs
+
+
+def _refs_guards(path: str, *, budget, remote: dict) -> str:
+    """Why a local ref is not proved preserved off-host, empty when all are.
+
+    A fetch-cache ref is exempt (only a `git fetch` writes it). Every other
+    local ref and a detached HEAD needs one of three proofs: reachable from
+    a remote-tracking ref or a fetch cache (the commit came from the forge),
+    named exactly by a live origin ref (an annotated tag object, a branch),
+    or a derived train commit (module docstring). The first unproved ref is
+    the reason; the clone stays."""
+    rows = _local_refs(path, budget)
+    if rows is None:
+        return "local refs unreadable"
+    bases = [commit for ref, _obj, commit in rows if _fetch_cache(ref) and commit]
+    checked = [row for row in rows if not _fetch_cache(row[0])]
+    if not checked:
+        return ""
+    reachable = _reachable(path, bases, budget)
+    if reachable is None:
+        return "commit graph not verifiable (git rev-list)"
+    memo: dict = {}
+    unproved = []
+    for ref, obj, commit in checked:
+        # A tag names its own object (the message and signature of an
+        # annotated tag); only the live origin proves that object survived,
+        # never a branch that happens to point to the same commit.
+        if ref.startswith("refs/tags/"):
+            unproved.append((ref, obj))
+            continue
+        if commit and (commit in reachable
+                       or _derived(path, commit, reachable, memo, budget)):
+            continue
+        unproved.append((ref, obj))
+    if not unproved:
+        return ""
+    origin = _origin_refs(path, remote, budget)
+    if origin is None:
+        ref, obj = unproved[0]
+        return "local ref %s (%s) not proved on origin (origin unreadable)" % (
+            ref, obj[:12])
+    for ref, obj in unproved:
+        if obj not in origin:
+            return "local ref %s (%s) not proved on origin" % (ref, obj[:12])
+    return ""
+
+
+def _saved_guards(path: str, *, rules, budget, remote: dict) -> str:
     """Why the clone still holds work or an unreadable state, empty if not.
 
-    Everything `housekeeping._git_copy_work` proves for a clone except the
-    refs rule: a train clone's local refs and detached HEAD are the engine's
-    derived state (the persisted intent and the immutable remote train ref
-    are the authority, `train_git.Repository._validate`), and a radar clone's
-    prepared resolutions are pushed. Cleanliness, stash, submodules, linked
+    Everything `housekeeping._git_copy_work` proves for a clone, plus the
+    refs rule of #10371 (`_refs_guards`): a local ref or a detached HEAD that
+    neither came from the forge nor is a mechanically derived train commit is
+    a doubt and keeps the clone. Cleanliness, stash, submodules, linked
     worktrees and ignored files keep their full meaning.
 
     One `git status --ignored` read proves both the clean state and the
@@ -167,6 +414,9 @@ def _saved_guards(path: str, *, rules, budget) -> str:
     nested = [copy for copy in copies if _real(copy) != _real(path)]
     if nested:
         return "nested Git copy (%s)" % nested[0]
+    refs = _refs_guards(path, budget=budget, remote=remote)
+    if refs:
+        return refs
     return ""
 
 def _removal_check(path: str, *, rules, allow) -> str:
@@ -179,7 +429,9 @@ def _removal_check(path: str, *, rules, allow) -> str:
     in_use, detail = hk.worktree_holders(path, allow=allow)
     if in_use:
         return detail
-    return _saved_guards(path, rules=rules, budget=None)
+    # A fresh origin cache: the proof is re-read under the lock, never reused
+    # from the plan.
+    return _saved_guards(path, rules=rules, budget=None, remote={})
 
 
 def _remove(path: str, *, rules, allow, lock_path, journal_path,
@@ -227,10 +479,11 @@ def reap(cfg, *, dry_run: bool, now: float, lock_path: str | None = None,
     """Report and remove the idle state clones: (entries, plan, skipped).
 
     `budget` is the pass slice (`housekeeping.PassBudget`): the activity
-    walk, the Git proofs and the removals stop at its deadline, and an
-    incomplete inventory or a spent budget removes nothing and says why.
-    `protected` holds paths never removed (agent working directories and
-    the managed roots); a clone whose path is one of them is kept."""
+    walk, the Git proofs (including one `git ls-remote` per origin, cached
+    for the pass) and the removals stop at its deadline, and an incomplete
+    inventory or a spent budget removes nothing and says why. `protected`
+    holds paths never removed (agent working directories and the managed
+    roots); a clone whose path is one of them is kept."""
     if not cfg or not getattr(cfg, "state_dir", ""):
         return [], [], ["state clones: no state directory"]
     entries: list[dict] = []
@@ -238,6 +491,9 @@ def reap(cfg, *, dry_run: bool, now: float, lock_path: str | None = None,
     skipped: list[str] = []
     state_dir = os.path.abspath(cfg.state_dir)
     protected_real = {_real(path) for path in protected or () if path}
+    # one `git ls-remote` per origin URL for the whole pass (the train clones
+    # of a project share it); a failed listing is cached as a doubt
+    remote: dict = {}
     inspected = 0
     for source, parts in ROOTS:
         root = os.path.join(state_dir, *parts)
@@ -297,7 +553,8 @@ def reap(cfg, *, dry_run: bool, now: float, lock_path: str | None = None,
                 if not dry_run:
                     entries.append(dict(base, action="signaled", detail=detail))
                 continue
-            saved = _saved_guards(path, rules=rules, budget=budget)
+            saved = _saved_guards(path, rules=rules, budget=budget,
+                                  remote=remote)
             if saved:
                 detail = "%s; kept" % saved
                 plan.append(dict(base, action="garde", detail=detail, bytes=size))
