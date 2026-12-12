@@ -305,7 +305,10 @@ def staging_off_reason(cfg, db, host, *, canons=None) -> str | None:
         # provider observation says stopped continuously since it.
         held = queue.stopped_since_done(
             host, generation, epoch, max_age_s=STAGING_OFF_OBSERVATION_FRESH_S)
-        if held is None or held == epoch:
+        # Only an integer epoch before the current one is a proof; any other
+        # value read is doubt.
+        if (isinstance(held, bool) or not isinstance(held, int)
+                or not isinstance(epoch, int) or held >= epoch):
             return None
         return ("%s: stop request done (generation %s, release epoch %s), "
                 "provider stopped since, release epoch %s, claims closed"

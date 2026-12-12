@@ -77,6 +77,8 @@ class ProofWiringTest(unittest.TestCase):
         queue = mock.Mock()
         queue.status.return_value = status
         queue.powering.return_value = powering
+        # #10374: no settled stop of an earlier epoch either.
+        queue.stopped_since_done.return_value = None
         with mock.patch.object(storage, "of", return_value=store), \
                 mock.patch("ameesh.canon.load_configured", return_value=[canon]), \
                 mock.patch("ameesh.storage.postgres.vm_adapter.Queue",
