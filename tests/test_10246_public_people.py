@@ -31,6 +31,17 @@ class AvatarContractTest(unittest.TestCase):
             self.assertEqual((result['avatar'], result['admitted'], result['reason']),
                              ('alice-agent', False, 'avatar_not_admitted'))
 
+    def test_canon_human_id_grammar(self):
+        for human in ('human:alice@example.org', 'human:alice+tag',
+                      'human:' + 'a' * 128):
+            c = NS(readable=True,
+                   agents=[NS(title='alice-agent', responsible=human,
+                              fiche=NS(data={'avatar': {}}))],
+                   resolve_human=lambda h, human=human: h if h == human else None)
+            result = self.resolve([c], [{'name': 'alice-agent'}], human)
+            self.assertEqual((result['human'], result['avatar'], result['reason']),
+                             (human, 'alice-agent', 'ok'))
+
     def test_refusals(self):
         self.assertEqual(self.resolve([sample()], [])['reason'], 'no_avatar')
         self.assertEqual(self.resolve([sample(agent('a'), agent('b'))], [])['reason'], 'duplicate_avatar')
@@ -45,6 +56,10 @@ class AvatarContractTest(unittest.TestCase):
             result = people.avatar_for('human:alice', object())
         self.assertEqual(result['reason'], 'canon_unreadable')
         self.assertNotIn('/secret/password', json.dumps(result))
+        with patch.object(people.config, 'load', side_effect=SystemExit('/secret/path')):
+            result = people.avatar_for('human:alice', object())
+        self.assertEqual(result['reason'], 'canon_unreadable')
+        self.assertNotIn('/secret/path', json.dumps(result))
         with patch.object(people.config, 'load'), \
              patch.object(people.canon, 'from_config_all', return_value=[sample(agent('a'))]), \
              patch.object(people.registry, 'overview', side_effect=ValueError('secret')):

@@ -6,7 +6,7 @@ import re
 
 from .. import avatars, canon, config, registry
 
-_HUMAN = re.compile(r"human:[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
+_HUMAN = re.compile(r"human:[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}\Z")
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
 
 
@@ -26,7 +26,7 @@ def avatar_for(human: str, db) -> dict:
         canons = canon.from_config_all(config.load())
         if not canons or any(not c.readable for c in canons):
             raise ValueError("unreadable canon")
-    except Exception:  # no exception text or configuration crosses the boundary
+    except (SystemExit, Exception):  # no exception text or configuration crosses the boundary
         result["reason"] = "canon_unreadable"
         return result
     known = False
