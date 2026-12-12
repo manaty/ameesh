@@ -630,7 +630,7 @@ redemarrer_urgence() {
 # si ce code est déjà installé. Le lien src-current n'accorde aucune autorité de
 # migration. --additif-seulement reste accepté pour les appels de staging (#1155).
 migrer() {
-  local ref cible d garde=(--additive-only) sha incompatible=0 code_dry=0 droits=0 superviseur=0 roles=0
+  local ref cible d garde=(--additive-only) sha incompatible=0 code_dry=0 droits=0 superviseur=0 roles=0 roles_non_concluante=0 rc_roles=0
   if [ "${1:-}" = "--additif-seulement" ]; then
     shift
   fi
@@ -676,12 +676,16 @@ migrer() {
   # #7986 : contrats rejouables restants (superviseur-contenus, approve,
   # module-writers, pod-provisioner), même connexion ; un rôle absent est
   # sauté, un contrat refusé arrête avant l'installation.
+  # #10345 : un délai client (code 3) n'est pas un refus de droit (code 1) :
+  # le module a déjà rejoué le contrat une fois ; les deux arrêtent, mais le
+  # message ne les confond plus.
   etape "contrats de rôle rejouables, base du mesh (rejeu puis audit)"
-  if ! AMEESH_CONFIG="$CONFIG" AMEESH_EXECUTOR_ROLE="$EXECUTOR_ROLE" \
+  AMEESH_CONFIG="$CONFIG" AMEESH_EXECUTOR_ROLE="$EXECUTOR_ROLE" \
        PYTHONPATH="$cible/src" "$VENV/bin/python" \
-       -m ameesh.droits_roles --sql-dir "$cible/deploy/sql"; then
-    roles=1
-  fi
+       -m ameesh.droits_roles --sql-dir "$cible/deploy/sql" || {
+    rc_roles=$?
+    if [ "$rc_roles" = 1 ]; then roles=1; else roles_non_concluante=$rc_roles; fi
+  }
   if ancienne; then
     etape "ancienne base (ses exécuteurs prennent le même code)"
     dsn_part d "$CONFIG_RESTE" dsn || return
@@ -694,19 +698,22 @@ migrer() {
     # #9897 : le contrat de l'exécutant est rejoué sur l'ancienne base aussi,
     # sinon une migration qui retire l'EXECUTE par défaut d'une fonction
     # ordinaire (motif 0635) laisse ses exécuteurs en échec jusqu'au geste
-    # manuel. Rôle absent sauté ; un refus s'ajoute au même arrêt `roles=1`.
+    # manuel. Rôle absent sauté ; un refus ou un audit non concluant s'ajoute
+    # au même arrêt (#10345 : délai distinct du refus).
     etape "contrat de l'exécutant, ancienne base (rejeu puis audit)"
-    if ! AMEESH_CONFIG="$CONFIG_RESTE" AMEESH_EXECUTOR_ROLE="$EXECUTOR_ROLE" \
+    AMEESH_CONFIG="$CONFIG_RESTE" AMEESH_EXECUTOR_ROLE="$EXECUTOR_ROLE" \
          PYTHONPATH="$cible/src" "$VENV/bin/python" \
          -m ameesh.droits_roles --sql-dir "$cible/deploy/sql" \
-         --only role-executor.sql; then
-      roles=1
-    fi
+         --only role-executor.sql || {
+      rc_roles=$?
+      if [ "$rc_roles" = 1 ]; then roles=1; else roles_non_concluante=$rc_roles; fi
+    }
   fi
-  # #7873/#7982/#7986 : un audit refusé arrête la mise à jour avant toute
-  # installation, sauf quand l'ancien code ne sert plus le schéma migré
-  # (installation immédiate ci-dessous, puis échec).
-  if { [ "$droits" = 1 ] || [ "$superviseur" = 1 ] || [ "$roles" = 1 ]; } \
+  # #7873/#7982/#7986/#10345 : un audit refusé ou non concluant arrête la
+  # mise à jour avant toute installation, sauf quand l'ancien code ne sert plus
+  # le schéma migré (installation immédiate ci-dessous, puis échec).
+  if { [ "$droits" = 1 ] || [ "$superviseur" = 1 ] || [ "$roles" = 1 ] \
+       || [ "$roles_non_concluante" != 0 ]; } \
      && { [ "$incompatible" = 0 ] || [ "${MIGRER_SANS_REDEMARRAGE:-0}" = 1 ]; }; then
     if [ "$droits" = 1 ]; then
       echo "droits des connexions limitées refusés par l'audit : aucune installation, version précédente conservée" >&2
@@ -716,6 +723,11 @@ migrer() {
     fi
     if [ "$roles" = 1 ]; then
       echo "contrats de rôle refusés par l'audit : aucune installation, version précédente conservée" >&2
+    fi
+    if [ "$roles_non_concluante" = 3 ]; then
+      echo "audit des contrats de rôle non concluante : délai (deux essais) : aucune installation, version précédente conservée" >&2
+    elif [ "$roles_non_concluante" != 0 ]; then
+      echo "audit des contrats de rôle non concluante : outil, base ou script indisponible : aucune installation, version précédente conservée" >&2
     fi
     return 1
   fi

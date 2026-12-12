@@ -168,7 +168,10 @@ class SequenceTest(unittest.TestCase):
         self.assertLess(migrate, limites)
         self.assertLess(limites, superviseur)
         self.assertLess(superviseur, roles)
-        self.assertIn('--sql-dir "$d/deploy/sql" || exit 7', remote)
+        self.assertIn('-m ameesh.droits_roles --sql-dir "$d/deploy/sql" || {', remote)
+        # #10345 : refus (1) et non-concluant (3) ont des codes distincts.
+        self.assertIn("1) exit 7 ;;", remote)
+        self.assertIn("3) exit 8 ;;", remote)
         # #9897 : le nom d'exécutant configuré traverse le ssh et le rejeu.
         self.assertIn('executor_role=${4:-ameesh_executor}', remote)
         self.assertIn('AMEESH_EXECUTOR_ROLE="$executor_role"', remote)
@@ -189,7 +192,8 @@ class SequenceTest(unittest.TestCase):
         self.assertLess(migrer.index('migrer_base "$cible"'), rejeu)
         self.assertIn('AMEESH_CONFIG="$CONFIG"',
                       migrer[migrer.rindex("\n", 0, rejeu - 80):rejeu])
-        garde = migrer.index('if { [ "$droits" = 1 ] || [ "$superviseur" = 1 ] || [ "$roles" = 1 ]; }')
+        garde = migrer.index('if { [ "$droits" = 1 ]')
+        self.assertIn('[ "$roles_non_concluante" != 0 ]', migrer[garde:garde + 200])
         self.assertLess(garde, migrer.index('if [ "$incompatible" = 1 ]; then'))
         # #9897 : l'ancienne base reçoit le même rejeu de l'exécutant, avec le
         # nom de rôle configuré, avant le même arrêt sur refus.

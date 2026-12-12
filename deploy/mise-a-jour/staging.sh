@@ -1076,9 +1076,19 @@ PYTHONPATH="$d/src" "$HOME/.local/share/ameesh/venv/bin/python3" -m ameesh migra
 # #7986 : les autres contrats rejouables (superviseur-contenus, approve,
 # module-writers, pod-provisioner) passent par droits_roles, même connexion,
 # refus = code 7 ; un rôle absent est sauté, sans création ni altération.
+# #10345 : un délai client n'est pas un refus de droit. droits_roles rejoue le
+# contrat une fois (borne serveur doublée) ; s'il reste non concluant, code 8
+# (« audit non concluante : délai ») ; outil ou base indisponible, code 9.
 PYTHONPATH="$d/src" "$HOME/.local/share/ameesh/venv/bin/python3" -m ameesh.droits_limites --sql-dir "$d/deploy/sql" || exit 5
 PYTHONPATH="$d/src" "$HOME/.local/share/ameesh/venv/bin/python3" -m ameesh.droits_superviseur --sql-dir "$d/deploy/sql" || exit 6
-PYTHONPATH="$d/src" AMEESH_EXECUTOR_ROLE="$executor_role" "$HOME/.local/share/ameesh/venv/bin/python3" -m ameesh.droits_roles --sql-dir "$d/deploy/sql" || exit 7
+PYTHONPATH="$d/src" AMEESH_EXECUTOR_ROLE="$executor_role" "$HOME/.local/share/ameesh/venv/bin/python3" -m ameesh.droits_roles --sql-dir "$d/deploy/sql" || {
+  rc_roles=$?
+  case "$rc_roles" in
+    1) exit 7 ;;
+    3) exit 8 ;;
+    *) exit 9 ;;
+  esac
+}
 REMOTE
 }
 # #5692 : preflight de la base que le chemin sans poste va migrer. Meme
@@ -2027,6 +2037,19 @@ if [ "$POSTE_ABSENT" = 1 ]; then
     # approve, module-writers, pod-provisioner) est refuse par son audit.
     trace "$HOTE_MIGRATIONS" droits ko "contrat de role refuse par l'audit apres les migrations"
     echo "contrats de rôle en echec : aucune installation, version precedente conservee" >&2
+    exit 1
+  elif [ "$rc_migrer" = 8 ]; then
+    # #10345 : delai client au rejeu, meme apres le nouvel essai borne plus
+    # large : aucun droit n'a derive, l'audit n'a pas conclu. Ce n'est pas un
+    # refus : la trace et le message le nomment, et la sequence s'arrete.
+    trace "$HOTE_MIGRATIONS" droits ko "audit non concluante : délai au rejeu des contrats de role apres les migrations (deux essais)"
+    echo "audit des contrats de rôle non concluante : délai (deux essais) : aucune installation, version precedente conservee" >&2
+    exit 1
+  elif [ "$rc_migrer" = 9 ]; then
+    # #10345 : psql, la base ou un script de rejeu indisponible : la aussi
+    # l'audit n'a pas conclu ; le dire sans l'appeler un refus de droit.
+    trace "$HOTE_MIGRATIONS" droits ko "audit non concluante : outil, base ou script de rejeu indisponible apres les migrations"
+    echo "audit des contrats de rôle non concluante : outil, base ou script indisponible : aucune installation, version precedente conservee" >&2
     exit 1
   elif [ "$rc_migrer" != 0 ]; then
     trace "$HOTE_MIGRATIONS" migrations ko "migrations en echec depuis la VM"

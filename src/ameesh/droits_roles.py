@@ -28,14 +28,17 @@ or exempted.
 
 Exit codes: 0 every replay succeeded or was skipped, 1 one contract was refused
 (the violated right is named on stderr), 2 could not run (psql, database or
-script unavailable).
+script unavailable), 3 the audit did not conclude (client timeout, after the
+one bounded retry). A refusal wins over a non-conclusive audit: it is the only
+code that means the rights drifted (#10345).
 """
 from __future__ import annotations
 
 import argparse
 import os
 import sys
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, replace
 
 from . import config, db as db_mod
 
@@ -99,6 +102,19 @@ REPLAYS: tuple[Replay, ...] = (
 ELSEWHERE_MARKER = "-- rejeu-ailleurs:"
 EXEMPTION_MARKER = "-- rejeu-exempte:"
 
+#: #10345 : un délai client n'est pas un refus de droit. Un contrat qui expire
+#: est rejoué une fois, après une courte pause (l'hôte peut être sous pression)
+#: et avec une borne serveur doublée (au moins 60 s) ; s'il expire encore,
+#: l'audit est « non concluante : délai », jamais « refusé ».
+RETRY_PAUSE_S = 10.0
+RETRY_TIMEOUT_MS = 60_000.0
+
+#: #10345 : codes du module. Le refus (1) prime sur le non-concluant (2, 3) :
+#: seul un refus prouve une dérive des droits.
+REFUSED = 1
+UNAVAILABLE = 2
+NON_CONCLUSIVE = 3
+
 
 def _role_headers(sql_dir: str, marker: str) -> dict[str, str]:
     """Role scripts whose header starts with `marker`, with the rest of the line."""
@@ -143,15 +159,17 @@ def exemptions(sql_dir: str) -> dict[str, str]:
     return _role_headers(sql_dir, EXEMPTION_MARKER)
 
 
-def replay(cfg, sql_dir: str, item: Replay) -> tuple[int, str]:
-    """Run one replay script; (exit code, one-line verdict)."""
-    path = os.path.join(sql_dir, item.script)
-    if not os.path.isfile(path):
-        return 2, "%s : %s introuvable" % (item.role_script, path)
+def _attempt(cfg, item: Replay, path: str, *, timeout_ms: float | None = None
+             ) -> tuple[int, str]:
+    """One psql attempt for one contract; (code, one-line verdict)."""
+    if timeout_ms is not None:
+        cfg = replace(cfg, statement_timeout_ms=timeout_ms)
     try:
         driver = db_mod.PsqlDriver(cfg)
+    except db_mod.ClientTimeout as exc:
+        return NON_CONCLUSIVE, str(exc)
     except db_mod.Unavailable as exc:
-        return 2, "%s : %s" % (item.role_script, exc)
+        return UNAVAILABLE, "%s : %s" % (item.role_script, exc)
     try:
         args: list[str] = []
         if item.role_env:
@@ -161,8 +179,10 @@ def replay(cfg, sql_dir: str, item: Replay) -> tuple[int, str]:
             args += ["-v", "%s=%s" % (key, value)]
         args += ["-f", path]
         proc = driver._run(args)
+    except db_mod.ClientTimeout as exc:
+        return NON_CONCLUSIVE, str(exc)
     except db_mod.Unavailable as exc:
-        return 2, "%s : %s" % (item.role_script, exc)
+        return UNAVAILABLE, "%s : %s" % (item.role_script, exc)
     finally:
         driver.close()
     if proc.stderr:
@@ -172,8 +192,45 @@ def replay(cfg, sql_dir: str, item: Replay) -> tuple[int, str]:
     detail = next((line.split("ERROR:", 1)[1].strip() for line in proc.stderr.splitlines()
                    if "ERROR:" in line), "psql code %d" % proc.returncode)
     # psql -v ON_ERROR_STOP : 3 = SQL error of the script, the rest did not run it
-    code = 1 if proc.returncode == 3 else 2
+    code = REFUSED if proc.returncode == 3 else UNAVAILABLE
     return code, "%s refuse : %s" % (item.role_script, detail)
+
+
+def replay(cfg, sql_dir: str, item: Replay, *,
+           retry_pause: float = RETRY_PAUSE_S,
+           retry_timeout_ms: float | None = None) -> tuple[int, str]:
+    """Run one replay script, with one bounded retry on a client timeout.
+
+    #10345 : the 35 s client timeout used to surface as the same code 7 as an
+    audit refusal, and a single slow query launched a GRANT-drift hunt. A
+    timeout is now non-conclusive: the contract is replayed once with a longer
+    server bound (and a short pause), then reported as `audit non concluante :
+    délai` if it still does not answer. A real refusal is returned at once and
+    never retried.
+    """
+    path = os.path.join(sql_dir, item.script)
+    if not os.path.isfile(path):
+        return UNAVAILABLE, "%s : %s introuvable" % (item.role_script, path)
+    code, verdict = _attempt(cfg, item, path)
+    if code != NON_CONCLUSIVE:
+        return code, verdict
+    if retry_timeout_ms is None:
+        base = float(getattr(cfg, "statement_timeout_ms", 0) or 0)
+        retry_timeout_ms = max(RETRY_TIMEOUT_MS, base * 2)
+    sys.stderr.write(
+        "%s : audit non concluante : délai (%s) ; nouvel essai dans %ss "
+        "avec une borne de %ss\n"
+        % (item.role_script, verdict, retry_pause, retry_timeout_ms / 1000.0))
+    if retry_pause and retry_pause > 0:
+        time.sleep(retry_pause)
+    code, retry_verdict = _attempt(cfg, item, path, timeout_ms=retry_timeout_ms)
+    if code == 0:
+        return 0, "%s (second essai après délai)" % retry_verdict
+    if code == NON_CONCLUSIVE:
+        return NON_CONCLUSIVE, (
+            "%s : audit non concluante : délai (%s, deux essais)"
+            % (item.role_script, retry_verdict))
+    return code, retry_verdict
 
 
 def main(argv=None) -> int:
@@ -186,17 +243,22 @@ def main(argv=None) -> int:
                         help="replay only this role script (repeatable)")
     args = parser.parse_args(argv)
     cfg = config.load(register_credentials=False)
-    worst = 0
+    codes: list[int] = []
     for item in REPLAYS:
         if args.only and item.role_script not in args.only:
             continue
         try:
             code, verdict = replay(cfg, args.sql_dir, item)
         except db_mod.DbError as exc:
-            code, verdict = 2, "%s : rejeu illisible : %s" % (item.role_script, exc)
+            code, verdict = UNAVAILABLE, "%s : rejeu illisible : %s" % (item.role_script, exc)
         print(verdict, file=sys.stderr if code else sys.stdout)
-        worst = max(worst, code)
-    return worst
+        codes.append(code)
+    # #10345 : un refus de droit prime sur un audit non concluant ; un délai
+    # n'est jamais annoncé comme un refus par l'appelant (codes 7/8/9).
+    for code in (REFUSED, NON_CONCLUSIVE, UNAVAILABLE):
+        if code in codes:
+            return code
+    return 0
 
 
 if __name__ == "__main__":

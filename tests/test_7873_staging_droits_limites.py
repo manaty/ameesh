@@ -144,6 +144,18 @@ class SequenceSimuleeTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 7)
         self.assertIn("ameesh.droits_roles", self.calls()[-1])
 
+    def test_delai_du_rejeu_code_8(self):
+        """#10345 : un délai client (code 3) a son code propre, pas 7."""
+        proc = self.run_remote(0, roles_rc=3)
+        self.assertEqual(proc.returncode, 8)
+        self.assertIn("ameesh.droits_roles", self.calls()[-1])
+
+    def test_rejeu_indisponible_code_9(self):
+        """#10345 : psql/base indisponible (code 2) n'est pas un refus non plus."""
+        proc = self.run_remote(0, roles_rc=2)
+        self.assertEqual(proc.returncode, 9)
+        self.assertIn("ameesh.droits_roles", self.calls()[-1])
+
     def test_staging_s_arrete_avant_toute_installation(self):
         text = _read(STAGING)
         refus = text.index('if [ "$rc_migrer" = 5 ]; then')
@@ -173,7 +185,8 @@ class SequenceSimuleeTest(unittest.TestCase):
         # staging (MIGRER_SANS_REDEMARRAGE=1) : refus avant le retour anticipé
         # (#7982 : la garde couvre aussi le contrat du superviseur ;
         # #7986 : et les autres contrats de rôle)
-        garde = migrer.index('if { [ "$droits" = 1 ] || [ "$superviseur" = 1 ] || [ "$roles" = 1 ]; }')
+        garde = migrer.index('if { [ "$droits" = 1 ]')
+        self.assertIn('[ "$roles_non_concluante" != 0 ]', migrer[garde:garde + 200])
         self.assertLess(garde, migrer.index('if [ "$incompatible" = 1 ]; then'))
         self.assertLess(roles, garde)
 
