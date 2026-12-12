@@ -4431,18 +4431,27 @@ class WorkItems(interface.WorkItems):
 
     def module_estimates(self, item_ids) -> list[dict]:
         """#10185 : la dernière estimation `kind = 'module'` de chaque lot
-        demandé (effort, p80, grandeur, délai), en une lecture. Un lot sans
-        ligne du module est absent ; l'ordre est celui des identifiants."""
+        demandé (effort, p80, grandeur) et le dernier délai connu du module,
+        en une lecture. Une ligne écrite sans les colonnes du délai (version
+        N-1 après 0661) n'efface pas le délai précédent ; l'effort n'est
+        jamais lu comme un délai. Un lot sans ligne du module est absent ;
+        l'ordre est celui des identifiants."""
         ids = sorted({int(i) for i in item_ids or ()})
         if not ids:
             return []
         return self.db.query(
-            "SELECT DISTINCT ON (work_item_id) work_item_id, minutes,"
-            "       p80_minutes, metric, delay_minutes, delay_p80_minutes,"
-            "       extract(epoch from at)::float8 AS at_ts"
-            "  FROM work_item_estimates"
-            " WHERE kind = 'module' AND work_item_id IN (%s)"
-            " ORDER BY work_item_id, at DESC, id DESC"
+            "SELECT DISTINCT ON (e.work_item_id) e.work_item_id, e.minutes,"
+            "       e.p80_minutes, e.metric, d.delay_minutes, d.delay_p80_minutes,"
+            "       extract(epoch from e.at)::float8 AS at_ts"
+            "  FROM work_item_estimates e"
+            "  LEFT JOIN LATERAL ("
+            "       SELECT x.delay_minutes, x.delay_p80_minutes"
+            "         FROM work_item_estimates x"
+            "        WHERE x.work_item_id = e.work_item_id AND x.kind = 'module'"
+            "          AND x.delay_minutes IS NOT NULL"
+            "        ORDER BY x.at DESC, x.id DESC LIMIT 1) d ON true"
+            " WHERE e.kind = 'module' AND e.work_item_id IN (%s)"
+            " ORDER BY e.work_item_id, e.at DESC, e.id DESC"
             % ", ".join(["%s"] * len(ids)), tuple(ids))
 
     def record_module_estimate(self, item_id, *, minutes, p80, metric,

@@ -55,7 +55,9 @@ def _estimate(row):
     (the dates), never one read as the other. `minutes` stays the in-force
     p50 for compatibility; the explicit fields are null when the in-force
     estimate is human (a human estimate is a work duration, not an effort).
-    `module` always carries the latest module row's effort and delay.
+    `module` carries the latest module row's effort and the latest delay a
+    module row actually carried (a previous-version row without delay does
+    not erase it).
     """
     kind = row.pop("estimate_kind", None)
     module = {"minutes": row.pop("module_minutes", None),
@@ -107,7 +109,9 @@ def read(db, project_ids):
     # #9913: the latest module row of each lot carries its p80 and metric.
     # It is the estimate in force when `work_items` names the module as its
     # source; a human (or agent) estimate in force has no p80.
-    # #10185: the module row also carries its delay, distinct from its effort.
+    # #10185: the module also carries its delay, distinct from its effort.
+    # The delay is the latest one a module row actually carried, so a row
+    # written by the previous version (no delay columns) does not erase it.
     details = db.query("""SELECT w.id, w.issue_ref, w.planned_start::text AS planned_start,
         w.planned_end::text AS planned_end, w.estimate_minutes,
         CASE WHEN w.estimate_minutes IS NULL THEN NULL
@@ -115,15 +119,19 @@ def read(db, project_ids):
              ELSE 'human' END AS estimate_kind,
         m.minutes AS module_minutes, m.p80_minutes AS module_p80_minutes,
         m.metric AS module_metric,
-        m.delay_minutes AS module_delay_minutes,
-        m.delay_p80_minutes AS module_delay_p80_minutes,
+        d.delay_minutes AS module_delay_minutes,
+        d.delay_p80_minutes AS module_delay_p80_minutes,
         w.started_at::text AS started_at, w.closed_at::text AS closed_at
         FROM work_items w
-        LEFT JOIN LATERAL (SELECT e.minutes, e.p80_minutes, e.metric,
-                                  e.delay_minutes, e.delay_p80_minutes
+        LEFT JOIN LATERAL (SELECT e.minutes, e.p80_minutes, e.metric
                              FROM work_item_estimates e
                             WHERE e.work_item_id = w.id AND e.kind = 'module'
                             ORDER BY e.at DESC, e.id DESC LIMIT 1) m ON true
+        LEFT JOIN LATERAL (SELECT e.delay_minutes, e.delay_p80_minutes
+                             FROM work_item_estimates e
+                            WHERE e.work_item_id = w.id AND e.kind = 'module'
+                              AND e.delay_minutes IS NOT NULL
+                            ORDER BY e.at DESC, e.id DESC LIMIT 1) d ON true
         WHERE w.id IN (SELECT jsonb_array_elements_text(%s::jsonb)::bigint)
         ORDER BY w.id""", (json.dumps(ids),))
     details_by_id = {row["id"]: _estimate(dict(row)) for row in details}

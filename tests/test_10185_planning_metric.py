@@ -36,6 +36,19 @@ class ModuleDelayTest(unittest.TestCase):
         self.assertIsNone(module["delay_minutes"])
         self.assertIsNone(module["delay_p80_minutes"])
 
+    def test_a_newer_row_without_delay_keeps_the_last_known_delay(self):
+        # N-1 writer: the latest row has no delay columns. The delay of the
+        # previous module row still dates the lot; only the effort is newer.
+        module = estimates.module_of([
+            {"kind": "module", "minutes": 45, "p80_minutes": 78,
+             "metric": "effort", "delay_minutes": 8640,
+             "delay_p80_minutes": 8700, "estimated_by": "module"},
+            {"kind": "module", "minutes": 60, "p80_minutes": 90,
+             "metric": "effort", "estimated_by": "module"}])
+        self.assertEqual((module["minutes"], module["p80_minutes"]), (60, 90))
+        self.assertEqual((module["delay_minutes"], module["delay_p80_minutes"]),
+                         (8640, 8700))
+
     def test_module_delay_only_for_a_module_in_force(self):
         lot = {"estimate_source": "module", "module_delay_minutes": 8640,
                "module_delay_p80_minutes": 8700}
@@ -78,12 +91,12 @@ class ScheduleDelayTest(unittest.TestCase):
                          (8640.0, 8700.0))
         self.assertEqual(duration["basis"], "module delay")
 
-    def test_an_old_module_row_falls_back_to_its_estimate(self):
+    def test_an_old_module_row_does_not_date_by_effort(self):
+        # before 0661 (or written by the previous version after it), a module
+        # row has no delay: its effort must never become a calendar duration.
         lot = {"id": 1, "estimate_minutes": 45, "estimate_source": "module",
                "module_delay_minutes": None}
-        duration = lot_schedule.duration(lot, None, {})
-        self.assertEqual((duration["median_minutes"], duration["basis"]),
-                         (45.0, "estimate"))
+        self.assertIsNone(lot_schedule.duration(lot, None, {}))
 
     def test_a_human_estimate_stays_a_duration(self):
         lot = {"id": 1, "estimate_minutes": 120, "estimate_source": "design"}
@@ -93,6 +106,47 @@ class ScheduleDelayTest(unittest.TestCase):
 
     def test_without_estimate_the_lot_stays_unplanned(self):
         self.assertIsNone(lot_schedule.duration({"id": 1}, None, {}))
+
+
+class ScheduleDelayOriginTest(unittest.TestCase):
+    """#10185/B2: a module delay runs request → delivery, so it must not be
+    added to the work start (the wait before the start would count twice)."""
+
+    DAY = 86400.0
+    DAY_MIN = 1440.0
+
+    def _lot(self, **extra):
+        lot = {"id": 1, "title": "lot", "state": "build", "assignee": "a",
+               "created_ts": 0.0, "started_ts": None,
+               "estimate_minutes": 45, "estimate_source": "module",
+               "module_delay_minutes": 10 * self.DAY_MIN,
+               "module_delay_p80_minutes": 10 * self.DAY_MIN}
+        lot.update(extra)
+        return lot
+
+    def test_a_started_lot_ends_at_request_plus_delay(self):
+        lot = self._lot(started_ts=8 * self.DAY)
+        entry = lot_schedule.plan_queue([lot], {}, None, {},
+                                        now=9 * self.DAY)[0]
+        self.assertEqual(entry["start_ts"], 8 * self.DAY)
+        self.assertEqual(entry["end_ts"], 10 * self.DAY)
+
+    def test_a_long_created_lot_is_not_dated_from_now(self):
+        lot = self._lot(state="intake")
+        entry = lot_schedule.plan_queue([lot], {}, None, {},
+                                        now=20 * self.DAY)[0]
+        self.assertEqual(entry["start_ts"], 20 * self.DAY)
+        self.assertEqual(entry["end_ts"], 20 * self.DAY)
+
+    def test_a_queued_lot_ends_at_the_later_of_start_and_delay(self):
+        human = {"id": 1, "title": "human", "state": "intake", "assignee": "a",
+                 "created_ts": 0.0, "estimate_minutes": 2 * self.DAY_MIN,
+                 "estimate_source": "design"}
+        delayed = self._lot(id=2, state="intake")
+        entries = lot_schedule.plan_queue([human, delayed], {}, None, {},
+                                          now=0.0)
+        self.assertEqual((entries[1]["start_ts"], entries[1]["end_ts"]),
+                         (2 * self.DAY, 10 * self.DAY))
 
 
 class PlanningMetricPgTest(PgTestCase):
@@ -127,6 +181,30 @@ class PlanningMetricPgTest(PgTestCase):
         self.assertEqual((view["minutes"], view["delay_minutes"]), (45, 8640))
         self.assertEqual(view["module"]["delay_p80_minutes"], 8700)
         self.assertIn("6 d 0 h p50", estimates.delay_line(view))
+
+    def test_an_old_writer_module_row_keeps_the_known_delay(self):
+        # N-1 writer after 0661: its module row has no delay. The reader keeps
+        # the last delay a module row carried and never turns that row's
+        # effort into a date.
+        self.register("dev-a", "deepseek", model="deepseek-flash", cwd=self.tmp)
+        lot = work.add(self.db, title="old writer", type="evolution",
+                       app="ameesh", actor="orch", assignee="dev-a")
+        work_storage = storage.of(self.db).work
+        work_storage.record_module_estimate(
+            lot["id"], minutes=45, p80=78, metric="effort",
+            delay=8640, delay_p80=8700)
+        work_storage._estimate_row(
+            lot["id"], 45, "module", "module", kind="module", p80=78,
+            metric="effort")
+        schedule = lot_schedule.build(self.db, assignee="dev-a", now=1000.0)
+        entry = next(e for queue in schedule["queues"] if queue["assignee"] == "dev-a"
+                     for e in queue["lots"] if e["id"] == lot["id"])
+        self.assertEqual((entry["basis"], entry["median_minutes"]),
+                         ("module delay", 8640.0))
+        proc = self.mesh("work", "show", str(lot["id"]), "--json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        view = json.loads(proc.stdout)["estimate"]
+        self.assertEqual(view["delay_minutes"], 8640)
 
     def test_the_gantt_exposes_the_two_fields_separately(self):
         self.register("dev-a", "deepseek", model="deepseek-flash", cwd=self.tmp)

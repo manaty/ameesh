@@ -452,9 +452,9 @@ def module_delay(lot: dict) -> tuple | None:
     """#10185 : `(p50, p80)` minutes du délai de l'estimation du module en
     vigueur, ou None. Le délai (demande → livraison) est distinct de l'effort
     (`estimate_minutes`) : il date un lot, l'effort dit sa charge. Une
-    estimation humaine, ou une ligne du module d'avant 0661 sans délai, n'en
-    donne pas — l'appelant garde son repli, jamais un effort présenté comme
-    un délai."""
+    estimation humaine, ou une ligne du module sans délai (avant 0661, ou
+    écrite par la version précédente après 0661), n'en donne pas : l'appelant
+    laisse le lot non daté, jamais un effort présenté comme un délai."""
     if (lot.get("estimate_source") or "") != "module":
         return None
     p50 = _f(lot.get("module_delay_minutes"))
@@ -492,7 +492,13 @@ def module_of(estimates) -> dict | None:
     (`kind = 'module'`), ou None. Rend `{minutes, p80_minutes, metric,
     delay_minutes, delay_p80_minutes, by, at_ts}` — le p50 et le p80 de
     l'effort, la grandeur estimée, et #10185 le délai (demande → livraison),
-    distinct de l'effort et nul sur une ligne d'avant 0661."""
+    distinct de l'effort.
+
+    Le délai vient de la ligne du module la plus récente qui en porte un :
+    une ligne écrite par la version N-1 après 0661 n'a pas les colonnes du
+    délai et n'efface pas le dernier délai connu — l'effort de cette ligne ne
+    devient jamais une date. Aucune ligne du module n'en portant, le délai
+    reste nul."""
     rows = [row for row in (estimates or ())
             if (row.get("kind") or "human") == "module"]
     if not rows:
@@ -500,8 +506,10 @@ def module_of(estimates) -> dict | None:
     row = rows[-1]
     minutes = int(row["minutes"])
     p80 = int(row.get("p80_minutes") or minutes)
-    delay = row.get("delay_minutes")
-    delay_p80 = row.get("delay_p80_minutes")
+    delayed = next((r for r in reversed(rows)
+                    if r.get("delay_minutes") is not None), None)
+    delay = delayed.get("delay_minutes") if delayed else None
+    delay_p80 = delayed.get("delay_p80_minutes") if delayed else None
     return {"minutes": minutes, "p80_minutes": max(minutes, p80),
             "metric": row.get("metric") or "effort",
             "delay_minutes": int(delay) if delay is not None else None,

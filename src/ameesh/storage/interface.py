@@ -2953,10 +2953,12 @@ class WorkItems(Domain):
     @abc.abstractmethod
     def module_estimates(self, item_ids) -> list[dict]:
         """#10185 : la dernière estimation `kind = 'module'` de chaque lot
-        demandé — `work_item_id`, `minutes`, `p80_minutes`, `metric`,
-        `delay_minutes`, `delay_p80_minutes` — en une lecture. Les lots sans
-        ligne du module sont absents. Sert aux dates (`lot_schedule`,
-        `versions`) : le délai du module, jamais son effort, date un lot."""
+        demandé — `work_item_id`, `minutes`, `p80_minutes`, `metric` — et le
+        dernier délai connu du module (`delay_minutes`, `delay_p80_minutes`),
+        en une lecture. Une ligne du module sans délai (version N-1) n'efface
+        pas le délai précédent. Les lots sans ligne du module sont absents.
+        Sert aux dates (`lot_schedule`, `versions`) : le délai du module,
+        jamais son effort, date un lot."""
 
     @abc.abstractmethod
     def record_module_estimate(self, item_id: int, *, minutes: int, p80: int | None,
