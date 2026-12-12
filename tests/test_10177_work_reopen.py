@@ -24,7 +24,7 @@ from ameesh import storage, work
 
 from .support import PgTestCase
 
-KEY = "ima-backlog:manaty/ameesh#7322"
+KEY = "backlog-watch:manaty/ameesh#7322"
 
 
 class ReopenTest(PgTestCase):
@@ -39,7 +39,7 @@ class ReopenTest(PgTestCase):
         return work.move(self.db, self.lot_id, "build", actor="dev")
 
     def close(self, **kwargs):
-        kwargs.setdefault("actor", "ima-backlog-1")
+        kwargs.setdefault("actor", "backlog-watch-1")
         if kwargs.get("delivered"):
             kwargs.setdefault("sha", "a" * 40)
         return work.close(self.db, self.lot_id, **kwargs)
@@ -59,12 +59,12 @@ class ReopenTest(PgTestCase):
         before = {m["kind"]: m for m in self.marks() if m["kind"] in
                   ("closed", "delivered")}
         result = work.reopen(self.db, self.lot_id, note="the issue was reopened",
-                             actor="ima-backlog-1")
+                             actor="backlog-watch-1")
         self.assertTrue(result["reopened"])
         self.assertEqual(result["schema"], "ameesh.work.reopen/1")
         self.assertEqual(result["lot"]["state"], "intake")
         self.assertEqual(result["previous"]["close_reason"], "delivered")
-        self.assertEqual(result["previous"]["closed_by"], "ima-backlog-1")
+        self.assertEqual(result["previous"]["closed_by"], "backlog-watch-1")
         self.assertIsNotNone(result["previous"]["closed_at"])
 
         item = self.item()
@@ -86,13 +86,13 @@ class ReopenTest(PgTestCase):
             self.assertEqual(old[0]["at_ts"], before[kind]["at_ts"])
         reopened = [m for m in marks if m["kind"] == "reopened"]
         self.assertEqual(len(reopened), 1)
-        self.assertEqual(reopened[0]["actor"], "ima-backlog-1")
+        self.assertEqual(reopened[0]["actor"], "backlog-watch-1")
         self.assertIn("the issue was reopened", reopened[0]["note"])
         # The journal names the reopening too.
         latest = work.events(self.db, self.lot_id)[0]
         self.assertEqual(latest["state"], "intake")
         self.assertIn("reopened", latest["note"])
-        self.assertEqual(latest["actor"], "ima-backlog-1")
+        self.assertEqual(latest["actor"], "backlog-watch-1")
 
     def test_delivered_is_annulled_and_estimation_stops_counting(self):
         self.build()
@@ -100,7 +100,7 @@ class ReopenTest(PgTestCase):
         history = storage.of(self.db).work.estimate_history(app=None, limit=100)
         self.assertIn(self.lot_id, [int(row["id"]) for row in history])
 
-        work.reopen(self.db, self.lot_id, note="partial delivery", actor="ima-backlog-1")
+        work.reopen(self.db, self.lot_id, note="partial delivery", actor="backlog-watch-1")
         history = storage.of(self.db).work.estimate_history(app=None, limit=100)
         self.assertNotIn(self.lot_id, [int(row["id"]) for row in history])
 
@@ -120,15 +120,15 @@ class ReopenTest(PgTestCase):
                          actor="human:owner")
         self.close(superseded_by=int(other["id"]))
         with self.assertRaises(work.WorkError) as caught:
-            work.reopen(self.db, self.lot_id, note="try", actor="ima-backlog-1")
+            work.reopen(self.db, self.lot_id, note="try", actor="backlog-watch-1")
         self.assertIn("superseded", str(caught.exception))
         self.assertEqual(self.item()["state"], "closed")
 
     def test_a_non_human_actor_cannot_reopen_another_closure(self):
-        self.close(abandoned=True, actor="ima-backlog-1")
+        self.close(abandoned=True, actor="backlog-watch-1")
         with self.assertRaises(work.WorkError) as caught:
-            work.reopen(self.db, self.lot_id, note="try", actor="ima-backlog-2")
-        self.assertIn("closed by ima-backlog-1", str(caught.exception))
+            work.reopen(self.db, self.lot_id, note="try", actor="backlog-watch-2")
+        self.assertIn("closed by backlog-watch-1", str(caught.exception))
         self.assertEqual(self.item()["state"], "closed")
 
         # A human (a pilot) overrides, and the milestone records the override.
@@ -136,10 +136,10 @@ class ReopenTest(PgTestCase):
                              actor="human:owner")
         self.assertTrue(result["reopened"])
         reopened = [m for m in self.marks() if m["kind"] == "reopened"][0]
-        self.assertIn("overrides closure by ima-backlog-1", reopened["note"])
+        self.assertIn("overrides closure by backlog-watch-1", reopened["note"])
 
     def test_an_agent_pilot_overrides(self):
-        self.close(abandoned=True, actor="ima-backlog-1")
+        self.close(abandoned=True, actor="backlog-watch-1")
         with mock.patch.object(work, "is_pilot", return_value=True):
             result = work.reopen(self.db, self.lot_id, note="pilot decision",
                                  actor="ameesh-pilot")
@@ -147,9 +147,9 @@ class ReopenTest(PgTestCase):
         self.assertEqual(self.item()["state"], "intake")
 
     def test_the_same_actor_reopens_its_own_closure(self):
-        self.close(abandoned=True, actor="ima-backlog-1")
+        self.close(abandoned=True, actor="backlog-watch-1")
         result = work.reopen(self.db, self.lot_id, note="own closure",
-                             actor="ima-backlog-1")
+                             actor="backlog-watch-1")
         self.assertTrue(result["reopened"])
 
     def test_a_pinned_lot_is_refused(self):
@@ -158,7 +158,7 @@ class ReopenTest(PgTestCase):
             "UPDATE work_items SET workflow_ref = %s, workflow_version = 1"
             " WHERE id = %s", ("wf@1", self.lot_id))
         with self.assertRaises(work.WorkError) as caught:
-            work.reopen(self.db, self.lot_id, note="try", actor="ima-backlog-1")
+            work.reopen(self.db, self.lot_id, note="try", actor="backlog-watch-1")
         self.assertIn("pinned", str(caught.exception))
         self.assertEqual(self.item()["state"], "closed")
 
@@ -175,12 +175,12 @@ class ReopenTest(PgTestCase):
     def test_a_second_reopen_after_success_writes_nothing(self):
         self.close(abandoned=True)
         first = work.reopen(self.db, self.lot_id, note="reopened",
-                            actor="ima-backlog-1")
+                            actor="backlog-watch-1")
         self.assertTrue(first["reopened"])
         marks = len(self.marks())
         events = self.event_count()
         second = work.reopen(self.db, self.lot_id, note="again",
-                             actor="ima-backlog-1")
+                             actor="backlog-watch-1")
         self.assertFalse(second["reopened"])
         self.assertEqual(len(self.marks()), marks)
         self.assertEqual(self.event_count(), events)
@@ -210,7 +210,7 @@ class ReopenTest(PgTestCase):
         l'écriture. Sous le verrou, la réouverture relit la nouvelle fermeture
         et refuse son acteur, au lieu d'annuler une fermeture qu'il n'a jamais
         autorisée avec les métadonnées de la précédente."""
-        self.close(abandoned=True, actor="ima-backlog-1")
+        self.close(abandoned=True, actor="backlog-watch-1")
         holder = self.connect()
         reader = self.connect()
         outcome = {}
@@ -219,7 +219,7 @@ class ReopenTest(PgTestCase):
             try:
                 outcome["value"] = work.reopen(
                     reader, self.lot_id, note="stale closure",
-                    actor="ima-backlog-1")
+                    actor="backlog-watch-1")
             except Exception as exc:  # noqa: BLE001 - le test inspecte le refus
                 outcome["error"] = exc
 
@@ -257,7 +257,7 @@ class ReopenTest(PgTestCase):
     def test_the_note_is_required(self):
         self.close(abandoned=True)
         with self.assertRaises(work.WorkError):
-            work.reopen(self.db, self.lot_id, note=" ", actor="ima-backlog-1")
+            work.reopen(self.db, self.lot_id, note=" ", actor="backlog-watch-1")
 
 
 class ReopenCliTest(PgTestCase):
@@ -268,7 +268,7 @@ class ReopenCliTest(PgTestCase):
         self.lot_id = int(self.lot["id"])
         work.move(self.db, self.lot_id, "build", actor="dev")
         work.close(self.db, self.lot_id, delivered=True, sha="c" * 40,
-                   actor="ima-backlog-1")
+                   actor="backlog-watch-1")
 
     def test_json_schema_and_previous(self):
         proc = self.mesh("work", "reopen", str(self.lot_id), "--note",
@@ -280,7 +280,7 @@ class ReopenCliTest(PgTestCase):
         self.assertEqual(out["lot"]["id"], self.lot_id)
         self.assertEqual(out["lot"]["state"], "intake")
         self.assertEqual(out["previous"]["close_reason"], "delivered")
-        self.assertEqual(out["previous"]["closed_by"], "ima-backlog-1")
+        self.assertEqual(out["previous"]["closed_by"], "backlog-watch-1")
         self.assertIsInstance(out["previous"]["closed_at"], float)
 
     def test_idempotent_json_on_an_open_lot(self):
@@ -301,20 +301,20 @@ class ReopenCliTest(PgTestCase):
         lot = out["lots"][0]
         self.assertEqual(int(lot["id"]), self.lot_id)
         self.assertEqual(lot["close_reason"], "delivered")
-        self.assertEqual(lot["closed_by"], "ima-backlog-1")
+        self.assertEqual(lot["closed_by"], "backlog-watch-1")
 
     def test_show_json_exposes_closed_by(self):
         proc = self.mesh("work", "show", str(self.lot_id), "--json")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         out = json.loads(proc.stdout)
         self.assertEqual(out["close_reason"], "delivered")
-        self.assertEqual(out["closed_by"], "ima-backlog-1")
+        self.assertEqual(out["closed_by"], "backlog-watch-1")
 
     def test_refused_reopen_keeps_the_lot_closed(self):
         proc = self.mesh("work", "reopen", str(self.lot_id), "--note", "try",
-                        "--actor", "ima-backlog-2", "--json")
+                        "--actor", "backlog-watch-2", "--json")
         self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("closed by ima-backlog-1", proc.stderr)
+        self.assertIn("closed by backlog-watch-1", proc.stderr)
         self.assertEqual(work.get(self.db, self.lot_id)["state"], "closed")
 
 
