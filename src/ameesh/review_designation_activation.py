@@ -5027,6 +5027,12 @@ def designate(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
     le pilote. Leurs sièges absents de la colonne ne sont pas lus comme des
     retraits manuels : la reprise peut les redésigner si le gel en manque.
 
+    #10336 : sur un gel écrit sans hook (`defer_designation`, CLI #5481), la
+    reprise applique la même reconduction que le hook quand les sièges du gel
+    précédent restent valides : marque `continued`, une demande de delta par
+    siège, jamais une nouvelle sélection. Un report partiel refusé (`reported`)
+    garde le chemin de la sélection, qui écarte les verdicts reportés.
+
     #3557 : quand le plancher d'avis du lot dépasse le compte enregistré pour
     le dernier gel, la désignation de ce gel est **complétée** — les sièges
     déjà désignés sont gardés, les manquants sont choisis par la même sélection
@@ -5317,6 +5323,29 @@ def designate(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
                 _waive_ownless_vehicle(tx, item, inputs)
             return {"state": rd.NONE, "required": 0, "reviewers": [],
                     "freeze": freeze, "why": why}
+        if effective is None and not force and not reported:
+            # #10336 : sur la reprise **différée** d'un gel, la désignation
+            # passe par ici, hors du hook. Quand les sièges du gel précédent
+            # restent valides, elle est reconduite (marque `continued`) au
+            # lieu de rejouer une sélection complète : aucune demande n'est
+            # déposée pour une tête déjà pourvue. Le hook applique déjà la
+            # même règle ; la reprise différée doit la suivre pour que la
+            # voie réelle des gels (CLI différée #5481) ne la contourne pas.
+            # Un report partiel refusé (`reported`) garde le chemin de la
+            # sélection, qui écarte les verdicts reportés : la continuation ne
+            # les connaît pas et redemanderait un avis déjà acquis.
+            with db.transaction() as tx:
+                if not _lock_current_freeze(tx, int(lot), freeze):
+                    return _stale(freeze)
+                continued = _continued_seats(tx, item, inputs, freeze)
+                if continued:
+                    out = _continued_in_transaction(tx, item, inputs, freeze,
+                                                    continued)
+                else:
+                    out = None
+            if out is not None:
+                _drain(db, threads)
+                return out
         with db.transaction() as tx:
             if not _lock_current_freeze(tx, int(lot), freeze):
                 return _stale(freeze)
