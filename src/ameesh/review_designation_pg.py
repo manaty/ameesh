@@ -100,7 +100,8 @@ def continued_mark_note(lot: int, freeze: Mapping, *, reviewers,
                         required: int, sent=(), previous: Optional[Mapping] = None,
                         why: str = "", authors=(), policy_ref: str = "",
                         base: str = "", unknown_authors=(),
-                        canon_lowering: Optional[int] = None) -> str:
+                        canon_lowering: Optional[int] = None,
+                        canon_lowering_lowered: Optional[bool] = None) -> str:
     """La ligne de journal d'un regel sans nouvelle désignation (#8118).
 
     Elle nomme le gel, les sièges gardés, la tête précédente et les demandes
@@ -131,6 +132,8 @@ def continued_mark_note(lot: int, freeze: Mapping, *, reviewers,
     }
     if canon_lowering is not None:
         payload["canon_lowering"] = int(canon_lowering)
+    if canon_lowering_lowered is not None:
+        payload["canon_lowering_lowered"] = bool(canon_lowering_lowered)
     return "%s%d:%d: %s" % (CONTINUED_PREFIX, int(lot),
                             int(freeze.get("id") or 0),
                             json.dumps(payload, ensure_ascii=False, sort_keys=True))
@@ -205,6 +208,10 @@ def _risk_trace(trace: Optional[Mapping], *, freeze_id: int, sha: str,
                    for key in ("ref", "commit", "source")},
         "freeze": {"id": int(freeze_id), "sha": plan_git.full_commit_id(sha)},
         "base": plan_git.full_commit_id(base),
+        # #10343 : None (absent) quand l'écrivain ne le disait pas
+        "canon_lowering_lowered": (trace.get("canon_lowering_lowered")
+                                   if isinstance(trace.get("canon_lowering_lowered"),
+                                                 bool) else None),
     }
 
 

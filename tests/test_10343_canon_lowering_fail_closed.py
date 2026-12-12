@@ -79,14 +79,18 @@ class FailClosedTest(host_tests.SameConclusionAcrossHostsTest):
         self.assertEqual(klass.get("reviews_floor_by"), "canon-policy-lowering")
         self.assertGreaterEqual(merge_queue.required_verdicts(klass), 2)
 
-    def _mark(self, floor):
-        """La marque de désignation du gel, telle que l'écrit la désignation."""
+    def _mark(self, floor, lowered=None):
+        """La marque de désignation du gel, telle que l'écrit la désignation ;
+        `lowered` : sa conclusion est une baisse mesurée (True) ou un doute."""
+        if lowered is None:
+            lowered = bool(floor)
         note = pg._mark_note(
             self.lot, self.freeze["id"], state="designated", required=max(1, floor),
             reviewers=(), missing=0, why="", authors=(), policy_ref="canon@base",
             sha=self.head, base=self.base,
             risk_trace={"risk": "light", "required_from": {
-                "policy": 1, "canon_lowering": floor, "floor": 0}})
+                "policy": 1, "canon_lowering": floor, "floor": 0},
+                "canon_lowering_lowered": lowered})
         work.note(self.db, self.lot, note, actor="ameesh")
 
     def test_a_stale_measure_does_not_hide_a_lost_designation_write(self):
@@ -110,7 +114,7 @@ class FailClosedTest(host_tests.SameConclusionAcrossHostsTest):
         # la désignation suivante mesure et désigne un avis : sa marque, la
         # dernière, lève le doute de la précédente (#10318)
         self.assertEqual(self._designate(self.host_a), 2)
-        self._mark(2)
+        self._mark(2, lowered=False)
         self.assertEqual(self._designate(self.host_b), 1)
         self._mark(0)
         self.assertEqual(self._gate(self.host_a), 0)
@@ -119,7 +123,7 @@ class FailClosedTest(host_tests.SameConclusionAcrossHostsTest):
     def test_an_old_lifted_doubt_does_not_hide_a_lost_designation_write(self):
         # B cx2 sur 6932bb746e97 : journal [doute, mesure 0], le doute levé
         self.assertEqual(self._designate(self.host_a), 2)
-        self._mark(2)
+        self._mark(2, lowered=False)
         self.assertEqual(self._designate(self.host_b), 1)
         self._mark(0)
         self.assertEqual(self._gate(self.host_b), 0)
@@ -133,11 +137,33 @@ class FailClosedTest(host_tests.SameConclusionAcrossHostsTest):
         self.assertIn("désignation de", klass["canon_lowering"]["settled_by"])
         self.assertGreaterEqual(merge_queue.required_verdicts(klass), 2)
 
-    def _continued(self, required, floor=None):
+    def test_a_lost_measured_lowering_is_never_lifted_by_a_later_mark(self):
+        # B cx2 sur 449447832ff7 : journal [mesure 0] ; la désignation A
+        # mesure une baisse (marque 2, preuve perdue) ; la désignation B
+        # mesure 0 (marque 0, preuve 0) : la baisse de A tient
+        self._after_a_stale_measure()
+        self._mark(2, lowered=True)
+        self.assertEqual(self._designate(self.host_b), 1)
+        self._mark(0, lowered=False)
+        self.assertEqual({(e["measured"], e["floor"]) for e in canon_lowering.journaled(
+            self.db, self.lot, self.head)}, {(True, 0)})
+        klass = self._klass(self.host_b)
+        self.assertEqual(klass["canon_lowering"]["floor"], 2)
+        self.assertGreaterEqual(merge_queue.required_verdicts(klass), 2)
+
+    def test_the_mark_says_lowering_or_doubt(self):
+        lowered = {"floor": 2, "lowered_flags": ["batch_reviews"], "errors": []}
+        doubt = {"floor": 2, "lowered": [], "errors": ["dépôt illisible"]}
+        self.assertTrue(canon_lowering.lowered_of(lowered))
+        self.assertFalse(canon_lowering.lowered_of(doubt))
+        self.assertFalse(canon_lowering.lowered_of(None))
+
+    def _continued(self, required, floor=None, lowered=None):
         """La marque d'un regel continué (#8118), avec ou sans plancher."""
         note = pg.continued_mark_note(
             self.lot, self.freeze, reviewers=(), required=required,
-            previous={"id": 0, "sha": self.base}, canon_lowering=floor)
+            previous={"id": 0, "sha": self.base}, canon_lowering=floor,
+            canon_lowering_lowered=lowered)
         work.note(self.db, self.lot, note, actor="ameesh")
 
     def _after_a_stale_measure(self):
@@ -150,23 +176,31 @@ class FailClosedTest(host_tests.SameConclusionAcrossHostsTest):
         # B dev3 #53876 (2) : le regel continué compte la baisse, sa
         # conclusion est perdue ; la marque continuée la porte à la porte
         self._after_a_stale_measure()
-        self._continued(2, floor=2)
+        self._continued(2, floor=2, lowered=False)
         self.assertEqual(self._gate(self.host_b), 2)
-        # un regel continué suivant qui mesure sans baisse ramène à 0
-        self._continued(1, floor=0)
+        # un doute : le regel continué suivant qui mesure sans baisse le lève
+        self._continued(1, floor=0, lowered=False)
         self.assertEqual(self._gate(self.host_b), 0)
+        # une baisse mesurée continuée ne se lève pas
+        self._continued(2, floor=2, lowered=True)
+        self._continued(1, floor=0, lowered=False)
+        self.assertEqual(self._gate(self.host_b), 2)
 
     def test_a_mark_without_its_floor_counts_its_required_reviews(self):
         # B dev3 #53876 (3) : marque d'un écrivain N-1 (sans trace) ou
-        # continuation antérieure (sans plancher) : deux avis requis = doute
+        # continuation antérieure (sans plancher) : deux avis requis comptent.
+        # B cx2 sur 449447832ff7 : son genre (baisse ou doute) n'est pas
+        # prouvé, une marque suivante à un avis ne la lève donc pas.
         for write in (lambda required: self._continued(required),
                       self._legacy_mark):
             with self.subTest(write=write):
                 self._after_a_stale_measure()
+                write(1)
+                self.assertEqual(self._gate(self.host_b), 0)
                 write(2)
                 self.assertEqual(self._gate(self.host_b), 2)
                 write(1)
-                self.assertEqual(self._gate(self.host_b), 0)
+                self.assertEqual(self._gate(self.host_b), 2)
                 self.db.execute("DELETE FROM work_item_events"
                                 " WHERE work_item_id = %s", (self.lot,))
 

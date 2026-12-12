@@ -54,7 +54,7 @@ import json
 import os
 import threading
 from dataclasses import dataclass
-from typing import Iterable, Optional
+from typing import Mapping, Iterable, Optional
 
 from . import canon as canon_mod
 from . import mechanics, plan_git, radar, review
@@ -790,6 +790,14 @@ def settled_for_lot(cfg, db, lot, repo: str, base, head, paths: Iterable, *,
     return found
 
 
+def lowered_of(lowering) -> bool:
+    """#10343 : la conclusion (`Detection.to_dict`) porte une baisse mesurée
+    (fichiers, drapeaux ou réglages abaissés), et non un seul doute."""
+    lowering = lowering if isinstance(lowering, Mapping) else {}
+    return bool(lowering.get("lowered") or lowering.get("lowered_flags")
+                or lowering.get("lowered_settings"))
+
+
 def designated_floor(db, lot: int, head: str) -> int:
     """#10343 : le plancher de baisse du canon de la dernière marque de
     désignation de la tête `head`, celle dont les relecteurs sont désignés.
@@ -803,6 +811,13 @@ def designated_floor(db, lot: int, head: str) -> int:
     valent une baisse possible ; un report de verdicts (#2487), qui ne relit
     aucune politique, vaut un doute (B dev3 #53876).
 
+    B cx2 (#10343, sur 449447832ff7) : une marque qui a compté une baisse
+    MESURÉE (`canon_lowering_lowered`) n'est jamais levée par une marque
+    plus récente à 0 — sa preuve a pu être perdue, une baisse ne se lève
+    pas. Une marque à deux avis sans ce champ (écrivain antérieur) compte
+    comme une baisse : son genre n'est pas prouvé. Seul un doute (marque à
+    deux avis sans baisse, report de verdicts) suit la dernière marque.
+
     0 sans marque de cette tête. Lève si le journal ou une marque est
     illisible."""
     from . import plan_git, storage, verdict_carry
@@ -814,6 +829,7 @@ def designated_floor(db, lot: int, head: str) -> int:
         rows.extend(storage.of(db).work.events_noted(
             "%s%d:" % (prefix, int(lot)), 0.0, ids=[int(lot)]) or [])
     floor = 0
+    held = False
     for row in sorted(rows, key=lambda r: int((r or {}).get("id") or 0)):
         note = str((row or {}).get("note") or "")
         if note.startswith(verdict_carry.CARRIED_MARK_PREFIX):
@@ -821,11 +837,12 @@ def designated_floor(db, lot: int, head: str) -> int:
             if mark is None:
                 raise ValueError("unreadable carried mark: %r" % note[:120])
             sha = (mark.get("freeze") or {}).get("sha")
-            counted = 2
+            counted, lowered = 2, False
         elif note.startswith(pg.CONTINUED_PREFIX):
             mark = pg.continued_mark_of(note)
             sha = (mark.get("freeze") or {}).get("sha")
             counted = mark.get("canon_lowering")
+            lowered = mark.get("canon_lowering_lowered")
         else:
             mark = pg.designation_of(note)
             trace = pg.risk_trace_of(mark) if mark else None
@@ -833,6 +850,7 @@ def designated_floor(db, lot: int, head: str) -> int:
                 continue
             sha = (trace.get("freeze") or {}).get("sha")
             counted = (trace.get("required_from") or {}).get("canon_lowering")
+            lowered = trace.get("canon_lowering_lowered")
         if plan_git.full_commit_id(sha) != head:
             continue
         if isinstance(counted, int) and not isinstance(counted, bool):
@@ -840,7 +858,9 @@ def designated_floor(db, lot: int, head: str) -> int:
         else:
             required = mark.get("required")
             floor = 2 if not isinstance(required, int) or required >= 2 else 0
-    return floor
+        if floor >= 2 and lowered is not False:
+            held = True
+    return 2 if held else floor
 
 
 def _doubt(found: Detection, why: str) -> Detection:

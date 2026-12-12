@@ -3869,6 +3869,9 @@ def risk_trace(inputs: Inputs) -> dict:
             "required_from": {"policy": policy.policy_required,
                               "canon_lowering": int(lowering.get("floor") or 0),
                               "floor": int(policy.floor or 0)},
+            # #10343 : une baisse mesurée, et non un doute (la porte ne la
+            # lève jamais, `canon_lowering.designated_floor`)
+            "canon_lowering_lowered": canon_lowering.lowered_of(lowering),
             "policy": {"ref": policy.ref, "commit": policy.commit,
                        "source": policy.source}}
 
@@ -4204,7 +4207,9 @@ def _continued_in_transaction(tx, item: Mapping, inputs: "Inputs",
         authors=inputs.authors, policy_ref=inputs.policy.ref,
         base=base, unknown_authors=inputs.unknown_authors,
         canon_lowering=int((getattr(inputs.policy, "canon_lowering", None)
-                            or {}).get("floor") or 0))
+                            or {}).get("floor") or 0),
+        canon_lowering_lowered=canon_lowering.lowered_of(
+            getattr(inputs.policy, "canon_lowering", None)))
     state = str((item or {}).get("state") or "")
     if base:
         storage.of(tx).work.record_designation_mark(
