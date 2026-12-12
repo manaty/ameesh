@@ -4,20 +4,21 @@
 An installed module's qualification (manaty/ameesh#7346) reserves a bounded
 amount on a billing account for an agent, then settles or releases **the
 same** reservation by its ``spend_key``, without running a turn.  The surface
-is confined to the bench: it takes a :class:`ameesh.public.fixture.Fixture`
-(a database the fixture created, or one the consumer restored and attached),
-never the production connection of :func:`ameesh.public.connect`.  A
-reservation is a spending authority; a module has no grant to spend in an
-agent's name on a real mesh, so none is opened here.
+is confined to the bench: it writes only on the disposable database a
+:class:`ameesh.public.fixture.Fixture` created itself (``create()``), never on
+an attached database (``Fixture.attach``) whatever its name, nor through the
+production connection of :func:`ameesh.public.connect`.  A reservation is a
+spending authority; a module has no grant to spend in an agent's name on a
+real mesh, and a database name proves no purpose, so nothing reachable by DSN
+alone is written.  A restored copy is qualified by loading it into a created
+fixture (``pg_restore --data-only`` on :attr:`Fixture.dsn`).
 
 Authority on the bench:
 
-* the fixture holder writes, on a bench database only: one the fixture
-  created (``ameesh_fixture_<random>``), or an attached one whose name says
-  it is a bench copy (:data:`BENCH_DATABASE`: ``ameesh_fixture_*`` or
-  ``ameesh_bench_*``).  The name is read on the very connection that writes
-  (``current_database()``), at every call; any other database — a mesh's
-  real database reachable by DSN included — is refused before any write;
+* only the fixture object that created the database writes, on that database
+  only: the creation is a fact of the object (random ``ameesh_fixture_*``
+  name, ``CREATE DATABASE`` by this instance), checked at every call against
+  ``current_database()`` on the very connection that writes;
 * ``module`` names the caller; the stored ledger key is namespaced by it, so
   a module only settles its own reservations, never a runner turn's or
   another module's, and the journal records ``module:<name>`` as closer;
@@ -36,8 +37,6 @@ document carries no password, key, path nor DSN.
 """
 from __future__ import annotations
 
-import re
-
 from .. import account_budget
 from .fixture import Fixture, FixtureError, FixtureRefused
 
@@ -49,10 +48,8 @@ REASONS = account_budget.RESERVATION_REASONS
 MAX_USD = account_budget.MODULE_MAX_USD
 #: settlement states a module may write
 SETTLE_STATES = account_budget.MODULE_SETTLE_STATES
-#: the database names this surface writes to (restore a copy under one of them)
-BENCH_DATABASE = re.compile(r"\A(?:ameesh_fixture|ameesh_bench)_[a-z0-9_]{1,64}\Z")
 
-__all__ = ["BENCH_DATABASE", "MAX_USD", "REASONS", "SCHEMA", "SETTLE_STATES", "reserve", "settle"]
+__all__ = ["MAX_USD", "REASONS", "SCHEMA", "SETTLE_STATES", "reserve", "settle"]
 
 
 def reserve(fixture: Fixture, *, module: str, agent: str, account: str, usd: float,
@@ -84,9 +81,10 @@ def _call(fixture, call):
     if not isinstance(fixture, Fixture):
         raise FixtureRefused("the accounting surface takes a Fixture (bench only),"
                              " never a production connection")
-    db = fixture.connect()  # refuses an uncreated or closed fixture
+    _created_here(fixture)
+    db = fixture.connect()  # refuses a closed fixture
     try:
-        _bench_only(fixture, db)
+        _own_database(fixture, db)
         return call(db)
     except FixtureError:
         raise
@@ -100,16 +98,19 @@ def _call(fixture, call):
             pass
 
 
-def _bench_only(fixture, db):
-    """The database this connection writes to is a bench, or nothing is written.
-
-    The probe of :meth:`Fixture.attach` checks a schema, not a purpose: a
-    real database reachable by DSN would pass it.  The name read here, on
-    the writing connection itself, is the boundary."""
-    name = db.query("SELECT current_database() AS name")[0]["name"]
-    if not isinstance(name, str) or not BENCH_DATABASE.match(name):
+def _created_here(fixture):
+    """Only the instance that created its database writes: an attached
+    database passed a schema probe, which proves no purpose, and a name is
+    only declared — neither is a boundary.  Refused before any connection."""
+    if fixture.attached or not fixture._created:
         raise FixtureRefused(
-            "accounting writes on a bench database only (ameesh_fixture_* or"
-            " ameesh_bench_*); restore the copy under such a name")
-    if not fixture.attached and name != fixture.database:
+            "accounting writes only on the database this fixture created;"
+            " an attached database is never written (load the copy into a"
+            " created fixture instead)")
+
+
+def _own_database(fixture, db):
+    """The writing connection is on that created database, read at every call."""
+    name = db.query("SELECT current_database() AS name")[0]["name"]
+    if not fixture.database or name != fixture.database:
         raise FixtureRefused("the connection is not the fixture's own database")
