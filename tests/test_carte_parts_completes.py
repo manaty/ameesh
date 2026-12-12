@@ -542,5 +542,39 @@ class BorneDesTestsSousMesureTest(unittest.TestCase):
         self.assertTrue(self._Suite.continu)
 
 
+class ClasseSauteeMesureeTest(unittest.TestCase):
+    """#10363 — un module dont toute la classe saute au `setUpClass` figure aux
+    durées de sa part : sur l'hôte hébergé (#10351), test_5711 saute ainsi, et
+    la carte était refusée (« module du plan non mesuré »)."""
+
+    MODULE = "tests.test_10363_temoin_saute"
+
+    def setUp(self):
+        import types
+
+        module = types.ModuleType(self.MODULE)
+
+        class Sautee(unittest.TestCase):
+            @classmethod
+            def setUpClass(cls):
+                raise unittest.SkipTest("hôte sans Python root")
+
+            def test_a(self):
+                pass  # pragma: no cover
+
+        Sautee.__module__ = self.MODULE
+        module.Sautee = Sautee
+        sys.modules[self.MODULE] = module
+        self.addCleanup(sys.modules.pop, self.MODULE, None)
+        self.suite = unittest.TestSuite([Sautee("test_a")])
+
+    def test_le_module_saute_figure_aux_durees(self):
+        classe = parts._result_class(None, {}, None, None)
+        runner = unittest.TextTestRunner(stream=io.StringIO(), resultclass=classe)
+        resultat = runner.run(self.suite)
+        self.assertEqual(1, len(resultat.skipped))
+        self.assertIn("test_10363_temoin_saute", resultat.durations)
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()
