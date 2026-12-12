@@ -54,7 +54,7 @@ import json
 import os
 import threading
 from dataclasses import dataclass
-from typing import Iterable, Optional
+from typing import Mapping, Iterable, Optional
 
 from . import canon as canon_mod
 from . import mechanics, plan_git, radar, review
@@ -170,6 +170,9 @@ class Detection:
     #: #10318 : la conclusion de **ce** calcul à journaliser (`evidence`,
     #: `text`), posée par `settle` ; None sur un résultat non réglé
     journal: Optional[dict] = None
+    #: #10343 (B cx2 #253579) : la marque de doute que la mesure de ce calcul
+    #: lève, à condition d'être écrite (`written_after`) ; 0 sinon
+    awaits: int = 0
 
     @property
     def floor(self) -> int:
@@ -192,7 +195,8 @@ class Detection:
                 "errors": list(self.errors), "note": self.note,
                 "settled_by": self.settled_by,
                 "lifted": list(self.lifted),
-                "journal": dict(self.journal) if self.journal else None}
+                "journal": dict(self.journal) if self.journal else None,
+                "awaits": int(self.awaits)}
 
     def journal_text(self) -> str:
         return journal_text(self)
@@ -752,20 +756,190 @@ def settled_for_lot(cfg, db, lot, repo: str, base, head, paths: Iterable, *,
                     lifts: bool = False) -> Optional[Detection]:
     """#10318 : `for_lot` réglé par le journal du lot (`settle`).
 
-    Ne lève jamais, comme `for_lot`. Un journal illisible (base absente,
-    connexion médiée sans lecture du journal) laisse ce calcul seul, nommé
-    dans `settled_by` : la porte garde alors sa conclusion propre."""
+    Ne lève jamais, comme `for_lot`. #10343 : sûr par défaut. Un journal
+    illisible (base absente, connexion médiée sans lecture du journal) est un
+    doute (deux avis), jamais ce calcul seul : sa mesure à 0 n'écarte ni un
+    doute ni une baisse journalisés ailleurs. Pour la porte (`lifts` faux),
+    une mesure à 0 sans conclusion journalisée de la tête l'est aussi : la
+    conclusion de la désignation a pu être perdue à l'écriture. Une
+    conclusion à 0 ne lève pas une baisse mesurée d'une marque de la tête,
+    porte comme désignation ; la porte ne descend pas non plus sous la
+    dernière marque (`designated_floors`)."""
     own = for_lot(cfg, repo, base, head, paths)
     if own is None or db is None or lot is None:
         return own
     try:
         entries = journaled(db, int(lot), own.head)
-    except Exception as exc:  # noqa: BLE001 - journal illisible : ce calcul seul
-        found = settle(own, (), lifts=lifts)
-        return dataclasses.replace(found, note=(
-            (found.note + " — " if found.note else "")
-            + "journal illisible: %s" % type(exc).__name__))
-    return settle(own, entries, lifts=lifts)
+    except Exception as exc:  # noqa: BLE001 - journal illisible : un doute
+        return _doubt(settle(own, (), lifts=lifts),
+                      "journal illisible: %s" % type(exc).__name__)
+    found = settle(own, entries, lifts=lifts)
+    if found.floor >= 2:
+        return found
+    if not lifts and not entries:
+        return _doubt(found, "aucune conclusion journalisée pour %s"
+                      % own.head[:12])
+    # #10343 B (cx2, dev3) : une conclusion à 0 journalisée (un hôte sans le
+    # dépôt d'un projet, ou un doute ancien déjà levé) masquerait la baisse
+    # d'une désignation dont l'écriture a été perdue. La marque de la
+    # désignation, elle, est écrite avec le gel (`risk_trace`). Une baisse
+    # mesurée (ou de genre inconnu) d'une marque de la tête n'est levée ni
+    # par la porte ni par une désignation suivante (B cx2 #53883, dev3
+    # #53884) ; la porte ne descend pas non plus sous la dernière marque,
+    # alors que la mesure d'une désignation lève un doute (#10318).
+    try:
+        held, last, doubt_at = designated_floors(db, int(lot), own.head)
+    except Exception as exc:  # noqa: BLE001 - marques illisibles : un doute
+        return _doubt(found, "marques de désignation illisibles: %s"
+                      % type(exc).__name__)
+    if held:
+        return _doubt(found, "désignation de %s : baisse du canon mesurée,"
+                      " non levable" % own.head[:12])
+    if not lifts and last >= 2:
+        return _doubt(found, "désignation de %s à %d avis (doute du canon)"
+                      % (own.head[:12], last))
+    # B cx2 #253573, dev3 : un doute compté par une marque n'est levé que par
+    # une mesure ÉCRITE après elle. Une mesure plus ancienne ne distingue pas
+    # une désignation qui a mesuré (preuve perdue) d'un doute qu'elle a levé
+    # par cette mesure ancienne. Seule la désignation qui mesure elle-même
+    # lève, et seulement une fois sa preuve écrite : `awaits` la nomme, et la
+    # désignation remonte à deux avis si l'écriture manque (B cx2 #253579).
+    if doubt_at and not any(entry["measured"] and int(entry["id"]) > doubt_at
+                            for entry in entries):
+        if not (lifts and own.measured):
+            return _doubt(found, "doute d'une désignation de %s non levé par"
+                          " une mesure écrite après lui" % own.head[:12])
+    else:
+        doubt_at = 0
+    # B dev3 #53897 : un doute journalisé sans marque (couverture manuelle,
+    # marque perdue au savepoint) tient la porte tant qu'aucune mesure n'est
+    # journalisée (`settle`) ; la mesure de cette désignation ne le lève
+    # donc, elle aussi, qu'une fois écrite.
+    if lifts and own.measured and not any(entry["measured"] for entry in entries):
+        doubt_at = max([doubt_at] + [int(entry["id"]) for entry in entries
+                                     if not entry["measured"]])
+    return dataclasses.replace(found, awaits=doubt_at) if doubt_at else found
+
+
+def written_after(db, lot: int, head: str, after: int) -> bool:
+    """#10343 : une mesure de la tête `head` est journalisée après l'entrée
+    `after` (la marque d'un doute). Faux si le journal est illisible."""
+    try:
+        return any(entry["measured"] and int(entry["id"]) > int(after)
+                   for entry in journaled(db, int(lot), head))
+    except Exception:  # noqa: BLE001 - illisible : la mesure n'est pas prouvée
+        return False
+
+
+def held_unwritten(lowering: dict) -> dict:
+    """#10343 : la conclusion `lowering` (`to_dict`) tenue à deux avis, sa
+    mesure n'ayant pas été écrite après le doute qu'elle levait."""
+    why = ("mesure de %s non écrite : le doute de la marque #%d tient"
+           % (str(lowering.get("head") or "")[:12], int(lowering.get("awaits") or 0)))
+    note = str(lowering.get("note") or "")
+    return dict(lowering, floor=2, awaits=0, settled_by=why,
+                note=(note + " — " if note else "") + why)
+
+
+def lowered_of(lowering) -> bool:
+    """#10343 : la conclusion (`Detection.to_dict`) porte une baisse mesurée
+    (fichiers, drapeaux ou réglages abaissés), et non un seul doute."""
+    lowering = lowering if isinstance(lowering, Mapping) else {}
+    return bool(lowering.get("lowered") or lowering.get("lowered_flags")
+                or lowering.get("lowered_settings"))
+
+
+def designated_floor(db, lot: int, head: str) -> int:
+    """#10343 : le plancher de baisse du canon que les marques de
+    désignation de la tête `head` imposent à la porte (`designated_floors`).
+    Lève si le journal ou une marque est illisible."""
+    held, last, _doubt_at = designated_floors(db, lot, head)
+    return 2 if held else last
+
+
+def designated_floors(db, lot: int, head: str) -> tuple:
+    """#10343 : `(held, last, doubt_at)` des marques de désignation de la
+    tête `head`.
+
+    `held` : une marque a compté une baisse mesurée, ou deux avis de genre
+    inconnu ; rien ne la lève, ni la porte ni une désignation suivante.
+    `last` : le plancher de la dernière marque, celle dont les relecteurs
+    sont désignés ; un doute qu'elle porte est levé par la mesure écrite
+    d'une désignation suivante (#10318).
+
+    Les marques fraîches (`review-designation`) portent le plancher dans
+    leur trace (`required_from.canon_lowering`) ; les continuations (#8118)
+    dans `canon_lowering`. Une marque sans ce plancher (écrivain N-1,
+    continuation antérieure) compte son compte requis : deux avis ou plus
+    valent une baisse possible ; un report de verdicts (#2487), qui ne relit
+    aucune politique, vaut un doute (B dev3 #53876).
+
+    B cx2 (#10343, sur 449447832ff7) : une marque qui a compté une baisse
+    MESURÉE (`canon_lowering_lowered`) n'est jamais levée par une marque
+    plus récente à 0 — sa preuve a pu être perdue, une baisse ne se lève
+    pas. Une marque à deux avis sans ce champ (écrivain antérieur) compte
+    comme une baisse : son genre n'est pas prouvé. Seul un doute (marque à
+    deux avis sans baisse, report de verdicts) suit la dernière marque.
+
+    `doubt_at` : l'identifiant de la dernière marque qui a compté un doute
+    (0 sans doute) ; seule une mesure journalisée après elle le lève
+    (B cx2 #253573).
+
+    `(False, 0, 0)` sans marque de cette tête. Lève si le journal ou une
+    marque est illisible."""
+    from . import plan_git, storage, verdict_carry
+    from . import review_designation_pg as pg
+    head = plan_git.full_commit_id(head)
+    rows = []
+    for prefix in (pg.MARK_PREFIX, pg.CONTINUED_PREFIX,
+                   verdict_carry.CARRIED_MARK_PREFIX):
+        rows.extend(storage.of(db).work.events_noted(
+            "%s%d:" % (prefix, int(lot)), 0.0, ids=[int(lot)]) or [])
+    floor = doubt_at = 0
+    held = False
+    for row in sorted(rows, key=lambda r: int((r or {}).get("id") or 0)):
+        note = str((row or {}).get("note") or "")
+        if note.startswith(verdict_carry.CARRIED_MARK_PREFIX):
+            mark = verdict_carry.carried_mark_of(note)
+            if mark is None:
+                raise ValueError("unreadable carried mark: %r" % note[:120])
+            sha = (mark.get("freeze") or {}).get("sha")
+            counted, lowered = 2, False
+        elif note.startswith(pg.CONTINUED_PREFIX):
+            mark = pg.continued_mark_of(note)
+            sha = (mark.get("freeze") or {}).get("sha")
+            counted = mark.get("canon_lowering")
+            lowered = mark.get("canon_lowering_lowered")
+        else:
+            mark = pg.designation_of(note)
+            trace = pg.risk_trace_of(mark) if mark else None
+            if not trace:
+                continue
+            sha = (trace.get("freeze") or {}).get("sha")
+            counted = (trace.get("required_from") or {}).get("canon_lowering")
+            lowered = trace.get("canon_lowering_lowered")
+        if plan_git.full_commit_id(sha) != head:
+            continue
+        if isinstance(counted, int) and not isinstance(counted, bool):
+            floor = int(counted)
+        else:
+            required = mark.get("required")
+            floor = 2 if not isinstance(required, int) or required >= 2 else 0
+        if floor >= 2 and lowered is not False:
+            held = True
+        elif floor >= 2:
+            doubt_at = int((row or {}).get("id") or 0)
+    return held, floor, doubt_at
+
+
+def _doubt(found: Detection, why: str) -> Detection:
+    """#10343 : la conclusion `found` tenue à deux avis, la raison nommée.
+
+    La preuve à journaliser (`journal`) reste celle du calcul : la mesure
+    d'une désignation lève toujours un doute, une fois écrite."""
+    return dataclasses.replace(
+        found, settled_by=why, settled_floor=2,
+        note=(found.note + " — " if found.note else "") + why)
 
 
 def _settled(own: Detection, measures: list) -> Detection:

@@ -2572,7 +2572,10 @@ _LOWERING_EVIDENCE = "ameesh.canon_lowering_evidence"
 def _note_canon_lowering(db, item: Mapping, freeze: Mapping, inputs: Inputs) -> None:
     """#3554 : la liste des fichiers abaissés au journal, une fois par tête.
 
-    Best-effort : un journal qui refuse ne perd ni le gel ni sa désignation.
+    Un journal qui refuse ne perd ni le gel ni sa désignation ; l'échec est
+    consigné sur stderr, jamais tu (#10343). Sans la conclusion écrite, la
+    porte tient la tête à deux avis (`canon_lowering.settled_for_lot`) : une
+    écriture perdue ne lève donc aucun plancher.
     La ligne porte le préfixe `canon-review-lowering:` et les commits exacts ;
     un rejeu de la même tête ne la double pas.
 
@@ -2594,16 +2597,40 @@ def _note_canon_lowering(db, item: Mapping, freeze: Mapping, inputs: Inputs) -> 
     proof = record.get("evidence") if isinstance(record.get("evidence"), dict) else None
     if not text:
         return
+    # #10343 (B cx2 #253573) : la preuve nomme son gel. Une mesure d'un
+    # nouveau gel est donc écrite même si une mesure identique l'a précédée
+    # (`once`) : la porte ne lève un doute que par une mesure écrite après lui.
+    freeze_id = int((freeze or {}).get("id") or 0)
+    if freeze_id:
+        text = "%s — gel #%d" % (text, freeze_id)
+        if proof is not None:
+            proof = dict(proof, freeze=freeze_id)
     try:
         if db_mod.in_transaction(db):
             _note_in_transaction(db, int(item["id"]), text, proof)
-        elif proof is not None and not storage.is_remote(db):
-            with db.transaction() as tx:
-                _note_in_transaction(tx, int(item["id"]), text, proof)
         else:
-            work.note(db, int(item["id"]), text, actor=SENDER, once=True)
-    except Exception:  # noqa: BLE001 - la trace au mieux, le gel reste
-        pass
+            # #10343 : hors transaction, la preuve accompagne la note. Une
+            # connexion médiée la refuse (contrat L107) : la note est alors
+            # perdue, et la porte tient deux avis (`settled_for_lot`).
+            work.note(db, int(item["id"]), text, actor=SENDER, once=True,
+                      evidence=dict(proof) if proof is not None else None)
+    except Exception as exc:  # noqa: BLE001 - le gel reste, l'échec est dit
+        print("ameesh: canon lowering journal of lot #%d not recorded: %s: %s"
+              % (int(item["id"]), type(exc).__name__, str(exc)[:200]),
+              file=sys.stderr)
+    # #10343 (B cx2 #253579, dev3) : une mesure qui lève le doute d'une marque
+    # ne compte qu'écrite après elle. Relue après l'écriture : absente
+    # (refus, échec du bloc, journal illisible), la désignation tient deux
+    # avis, comme la porte, et sa marque le dit (`risk_trace`).
+    awaits = int(lowering.get("awaits") or 0)
+    if awaits and not canon_lowering.written_after(
+            db, int(item["id"]), str(lowering.get("head") or ""), awaits):
+        held = canon_lowering.held_unwritten(lowering)
+        print("ameesh: lot #%d: %s" % (int(item["id"]), held["settled_by"]),
+              file=sys.stderr)
+        inputs.policy = dataclasses.replace(
+            inputs.policy, required=max(int(inputs.policy.required), 2),
+            canon_lowering=held)
 
 
 def _note_in_transaction(tx, lot: int, text: str,
@@ -3863,6 +3890,9 @@ def risk_trace(inputs: Inputs) -> dict:
             "required_from": {"policy": policy.policy_required,
                               "canon_lowering": int(lowering.get("floor") or 0),
                               "floor": int(policy.floor or 0)},
+            # #10343 : une baisse mesurée, et non un doute (la porte ne la
+            # lève jamais, `canon_lowering.designated_floor`)
+            "canon_lowering_lowered": canon_lowering.lowered_of(lowering),
             "policy": {"ref": policy.ref, "commit": policy.commit,
                        "source": policy.source}}
 
@@ -4196,7 +4226,11 @@ def _continued_in_transaction(tx, item: Mapping, inputs: "Inputs",
         why="reviewers unchanged at re-freeze: seats continued, one delta"
             " request each (#8118)",
         authors=inputs.authors, policy_ref=inputs.policy.ref,
-        base=base, unknown_authors=inputs.unknown_authors)
+        base=base, unknown_authors=inputs.unknown_authors,
+        canon_lowering=int((getattr(inputs.policy, "canon_lowering", None)
+                            or {}).get("floor") or 0),
+        canon_lowering_lowered=canon_lowering.lowered_of(
+            getattr(inputs.policy, "canon_lowering", None)))
     state = str((item or {}).get("state") or "")
     if base:
         storage.of(tx).work.record_designation_mark(
