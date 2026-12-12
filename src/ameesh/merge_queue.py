@@ -1334,43 +1334,48 @@ def review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
     # et écrit la preuve).
     fallback = None
     fallback_refused = ""
-    # #9939 : quand le lot exclut une famille, le repli « famille en pause »
-    # ne transforme pas l'attente explicite en admission à un avis : la
-    # famille manquante peut être précisément celle que le lot interdit.
-    if (not excluded_families
-            and not klass.get("production_reviews_floor") and required == 2
-            and len(latest_ok) == 1 and db is not None and item is not None):
-        try:
-            evidence = _paused_family_fallback(
-                db, item, marks, klass, families, cfg, frozen,
-                time.time() if now is None else float(now))
-        except Exception:  # noqa: BLE001 - preuve illisible : jamais un repli
-            evidence = None
-        if evidence is not None:
-            # B1 cx1 : une admission **effective** (`record=True`) qui ne
-            # nomme pas son contexte de paquet ne reçoit pas le repli — elle
-            # échoue fermée au lieu d'hériter d'un défaut permissif.
-            if packet is False or (packet is None and record):
-                fallback_refused = (
-                    "the paused-family fallback is reserved to a packet admission "
-                    "covered by the packet's full CI (#213032); an effective merge "
-                    "outside a packet keeps both reviews")
-                out["fallback_refused"] = fallback_refused
-            else:
-                fallback = evidence
-                out["fallback"] = fallback
-                out["fallback_required"] = 2
-                required = 1
-                out["required"] = 1
-    # #10138 : l'exception de relecture signée par l'owner (`review_exception`)
-    # abaisse 2 à 1 sur la tête exacte qu'elle nomme, avec la même réserve que
-    # le repli : une admission couverte par la CI complète d'un paquet. Elle ne
-    # lève ni un blocage, ni un plancher de production, ni l'indépendance de
-    # l'avis restant ; la famille due après fusion ne peut pas être exclue.
     exception = None
-    if (fallback is None and not klass.get("production_reviews_floor")
-            and required == 2 and len(latest_ok) == 1
-            and db is not None and item is not None):
+
+    def _reduction(remaining):
+        """Le repli #6990 ou l'exception owner #10138 pour l'avis restant.
+
+        `remaining` est la famille de l'unique avis indépendant (ou `None` si
+        illisible). Rend `(fallback, exception, refus)` ; au plus l'un des deux
+        est donné. #10324 : appelée avant la lecture des auteurs quand un seul
+        `ok` est rendu, puis après elle quand plusieurs `ok` n'en laissent
+        qu'un indépendant (un avis de la famille de l'auteur ne compte pas).
+        """
+        # #9939 : quand le lot exclut une famille, le repli « famille en
+        # pause » ne transforme pas l'attente explicite en admission à un
+        # avis : la famille manquante peut être précisément celle que le lot
+        # interdit.
+        refused = ""
+        if not excluded_families and not klass.get("production_reviews_floor"):
+            try:
+                evidence = _paused_family_fallback(
+                    db, item, marks, klass, families, cfg, frozen,
+                    time.time() if now is None else float(now))
+            except Exception:  # noqa: BLE001 - preuve illisible : jamais un repli
+                evidence = None
+            if evidence is not None:
+                # B1 cx1 : une admission **effective** (`record=True`) qui ne
+                # nomme pas son contexte de paquet ne reçoit pas le repli —
+                # elle échoue fermée au lieu d'hériter d'un défaut permissif.
+                if packet is False or (packet is None and record):
+                    refused = (
+                        "the paused-family fallback is reserved to a packet admission "
+                        "covered by the packet's full CI (#213032); an effective merge "
+                        "outside a packet keeps both reviews")
+                else:
+                    return evidence, None, ""
+        # #10138 : l'exception de relecture signée par l'owner
+        # (`review_exception`) abaisse 2 à 1 sur la tête exacte qu'elle nomme,
+        # avec la même réserve que le repli : une admission couverte par la CI
+        # complète d'un paquet. Elle ne lève ni un blocage, ni un plancher de
+        # production, ni l'indépendance de l'avis restant ; la famille due
+        # après fusion ne peut pas être exclue.
+        if klass.get("production_reviews_floor"):
+            return None, None, refused
         from . import review_exception
         try:
             granted = review_exception.of_lot(
@@ -1378,37 +1383,49 @@ def review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
                 now=time.time() if now is None else float(now))
         except Exception:  # noqa: BLE001 - preuve illisible : jamais une exception
             granted = None
-        if granted is not None and granted["family"] in excluded_families:
-            granted = None
-        if granted is not None:
-            # B2 rel-01 (#10138) : la famille due après fusion ne peut pas être
-            # celle de l'avis restant, sinon l'avis d'avant fusion vaudrait
-            # aussi relecture d'après fusion (admission à une seule famille).
-            try:
-                remaining = _verdict_family(latest_ok[0]).strip().lower()
-            except RegistryReadError:
-                remaining = ""
-            if not remaining or remaining == granted["family"]:
-                out["exception_refused"] = (
-                    "the owner's review exception (decision #%d) names family %s "
-                    "for the review after merge, which is %s the family of the "
-                    "remaining review: refused, both reviews kept"
-                    % (granted["decision"], granted["family"],
-                       "not provably different from" if not remaining else "also"))
-                granted = None
-        if granted is not None:
-            if packet is False or (packet is None and record):
-                fallback_refused = (
-                    "the owner's review exception (decision #%d) is reserved to a "
-                    "packet admission covered by the packet's full CI; an effective "
-                    "merge outside a packet keeps both reviews" % granted["decision"])
-                out["fallback_refused"] = fallback_refused
-            else:
-                exception = granted
-                out["exception"] = exception
-                out["fallback_required"] = 2
-                required = 1
-                out["required"] = 1
+        if granted is None or granted["family"] in excluded_families:
+            return None, None, refused
+        # B2 rel-01 (#10138) : la famille due après fusion ne peut pas être
+        # celle de l'avis restant, sinon l'avis d'avant fusion vaudrait aussi
+        # relecture d'après fusion (admission à une seule famille). #10324 :
+        # l'avis restant est l'avis indépendant, jamais un `ok` écarté.
+        if not remaining or remaining == granted["family"]:
+            out["exception_refused"] = (
+                "the owner's review exception (decision #%d) names family %s "
+                "for the review after merge, which is %s the family of the "
+                "remaining review: refused, both reviews kept"
+                % (granted["decision"], granted["family"],
+                   "not provably different from" if not remaining else "also"))
+            return None, None, refused
+        if packet is False or (packet is None and record):
+            return None, None, (
+                "the owner's review exception (decision #%d) is reserved to a "
+                "packet admission covered by the packet's full CI; an effective "
+                "merge outside a packet keeps both reviews" % granted["decision"])
+        return None, granted, ""
+
+    def _reduce(remaining):
+        nonlocal fallback, exception, fallback_refused, required
+        fallback, exception, refused = _reduction(remaining)
+        if refused:
+            fallback_refused = refused
+            out["fallback_refused"] = refused
+        if fallback is not None:
+            out["fallback"] = fallback
+        if exception is not None:
+            out["exception"] = exception
+        if fallback is not None or exception is not None:
+            out["fallback_required"] = 2
+            required = 1
+            out["required"] = 1
+
+    if (required == 2 and len(latest_ok) == 1 and db is not None
+            and item is not None):
+        try:
+            remaining = _verdict_family(latest_ok[0]).strip().lower()
+        except RegistryReadError:
+            remaining = ""
+        _reduce(remaining)
     if not latest_ok and callable(getattr(db, "query", None)):
         # #3397 : sans aucun `ok`, la porte ferme sans lire la plage gelée.
         # #10062 : un seul `ok` ne suffit plus à fermer, car un delta qui mêle
@@ -1846,6 +1863,17 @@ def review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
         accepted.append({"actor": actor, "family": family, "id": mark.get("id"),
                          "at_ts": mark.get("at_ts")})
     out["rejected"] = rejected
+    # #10324 : plusieurs `ok` dont un seul indépendant (les autres d'un auteur,
+    # de sa famille, d'un correcteur) : le repli et l'exception se décident
+    # sur l'avis retenu, comme pour un `ok` unique. Avant, le compte brut des
+    # `ok` (2) les désactivait, et l'avis écarté bloquait l'admission.
+    remaining_families = {str(entry["family"] or "").strip().lower()
+                          for entry in accepted}
+    if (required == 2 and fallback is None and exception is None
+            and len(latest_ok) > 1 and db is not None and item is not None
+            and (len(remaining_families) == 1 if distinct_families
+                 else len(accepted) == 1)):
+        _reduce(next(iter(remaining_families)))
     # #2965 : la période ouverte courante se lit sur **tous** les avis
     # retenus, pas seulement sur les `required` premiers choisis pour la
     # famille : un avis d'une troisième famille peut être celui qui a rouvert
