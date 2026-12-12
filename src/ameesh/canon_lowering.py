@@ -758,8 +758,9 @@ def settled_for_lot(cfg, db, lot, repo: str, base, head, paths: Iterable, *,
     doute ni une baisse journalisés ailleurs. Pour la porte (`lifts` faux),
     une mesure à 0 sans conclusion journalisée de la tête l'est aussi : la
     conclusion de la désignation a pu être perdue à l'écriture. Une
-    conclusion à 0 ne descend pas non plus sous le plancher de la dernière
-    marque de désignation de la tête (`designated_floor`)."""
+    conclusion à 0 ne lève pas une baisse mesurée d'une marque de la tête,
+    porte comme désignation ; la porte ne descend pas non plus sous la
+    dernière marque (`designated_floors`)."""
     own = for_lot(cfg, repo, base, head, paths)
     if own is None or db is None or lot is None:
         return own
@@ -769,24 +770,30 @@ def settled_for_lot(cfg, db, lot, repo: str, base, head, paths: Iterable, *,
         return _doubt(settle(own, (), lifts=lifts),
                       "journal illisible: %s" % type(exc).__name__)
     found = settle(own, entries, lifts=lifts)
-    if lifts or found.floor >= 2:
+    if found.floor >= 2:
         return found
-    if not entries:
+    if not lifts and not entries:
         return _doubt(found, "aucune conclusion journalisée pour %s"
                       % own.head[:12])
     # #10343 B (cx2, dev3) : une conclusion à 0 journalisée (un hôte sans le
     # dépôt d'un projet, ou un doute ancien déjà levé) masquerait la baisse
     # d'une désignation dont l'écriture a été perdue. La marque de la
-    # désignation, elle, est écrite avec le gel (`risk_trace`) : la porte ne
-    # descend jamais sous le plancher de la dernière désignation de la tête.
+    # désignation, elle, est écrite avec le gel (`risk_trace`). Une baisse
+    # mesurée (ou de genre inconnu) d'une marque de la tête n'est levée ni
+    # par la porte ni par une désignation suivante (B cx2 #53883, dev3
+    # #53884) ; la porte ne descend pas non plus sous la dernière marque,
+    # alors que la mesure d'une désignation lève un doute (#10318).
     try:
-        designated = designated_floor(db, int(lot), own.head)
+        held, last = designated_floors(db, int(lot), own.head)
     except Exception as exc:  # noqa: BLE001 - marques illisibles : un doute
         return _doubt(found, "marques de désignation illisibles: %s"
                       % type(exc).__name__)
-    if designated >= 2:
-        return _doubt(found, "désignation de %s à %d avis (baisse du canon)"
-                      % (own.head[:12], designated))
+    if held:
+        return _doubt(found, "désignation de %s : baisse du canon mesurée,"
+                      " non levable" % own.head[:12])
+    if not lifts and last >= 2:
+        return _doubt(found, "désignation de %s à %d avis (doute du canon)"
+                      % (own.head[:12], last))
     return found
 
 
@@ -799,10 +806,21 @@ def lowered_of(lowering) -> bool:
 
 
 def designated_floor(db, lot: int, head: str) -> int:
-    """#10343 : le plancher de baisse du canon de la dernière marque de
-    désignation de la tête `head`, celle dont les relecteurs sont désignés.
-    Une désignation plus récente qui mesure sans baisse le ramène à 0 ; un
-    doute ou une baisse journalisés plus tôt ne comptent pas à sa place.
+    """#10343 : le plancher de baisse du canon que les marques de
+    désignation de la tête `head` imposent à la porte (`designated_floors`).
+    Lève si le journal ou une marque est illisible."""
+    held, last = designated_floors(db, lot, head)
+    return 2 if held else last
+
+
+def designated_floors(db, lot: int, head: str) -> tuple:
+    """#10343 : `(held, last)` des marques de désignation de la tête `head`.
+
+    `held` : une marque a compté une baisse mesurée, ou deux avis de genre
+    inconnu ; rien ne la lève, ni la porte ni une désignation suivante.
+    `last` : le plancher de la dernière marque, celle dont les relecteurs
+    sont désignés ; un doute qu'elle porte est levé par la mesure écrite
+    d'une désignation suivante (#10318).
 
     Les marques fraîches (`review-designation`) portent le plancher dans
     leur trace (`required_from.canon_lowering`) ; les continuations (#8118)
@@ -818,8 +836,8 @@ def designated_floor(db, lot: int, head: str) -> int:
     comme une baisse : son genre n'est pas prouvé. Seul un doute (marque à
     deux avis sans baisse, report de verdicts) suit la dernière marque.
 
-    0 sans marque de cette tête. Lève si le journal ou une marque est
-    illisible."""
+    `(False, 0)` sans marque de cette tête. Lève si le journal ou une
+    marque est illisible."""
     from . import plan_git, storage, verdict_carry
     from . import review_designation_pg as pg
     head = plan_git.full_commit_id(head)
@@ -860,7 +878,7 @@ def designated_floor(db, lot: int, head: str) -> int:
             floor = 2 if not isinstance(required, int) or required >= 2 else 0
         if floor >= 2 and lowered is not False:
             held = True
-    return 2 if held else floor
+    return held, floor
 
 
 def _doubt(found: Detection, why: str) -> Detection:

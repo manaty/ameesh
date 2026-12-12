@@ -140,11 +140,12 @@ class FailClosedTest(host_tests.SameConclusionAcrossHostsTest):
     def test_a_lost_measured_lowering_is_never_lifted_by_a_later_mark(self):
         # B cx2 sur 449447832ff7 : journal [mesure 0] ; la désignation A
         # mesure une baisse (marque 2, preuve perdue) ; la désignation B
-        # mesure 0 (marque 0, preuve 0) : la baisse de A tient
+        # mesure 0 (preuve 0) : la baisse de A tient, et B désigne deux
+        # relecteurs (B cx2 #53883, dev3 #53884) ; sa marque dit un doute
         self._after_a_stale_measure()
         self._mark(2, lowered=True)
-        self.assertEqual(self._designate(self.host_b), 1)
-        self._mark(0, lowered=False)
+        self.assertEqual(self._designate(self.host_b), 2)
+        self._mark(2, lowered=False)
         self.assertEqual({(e["measured"], e["floor"]) for e in canon_lowering.journaled(
             self.db, self.lot, self.head)}, {(True, 0)})
         # B dev3 #53881 : la porte d'un hôte sans le dépôt ne la lève pas
@@ -154,7 +155,8 @@ class FailClosedTest(host_tests.SameConclusionAcrossHostsTest):
                 klass = self._klass(cfg)
                 self.assertEqual(klass["canon_lowering"]["floor"], 2)
                 self.assertGreaterEqual(merge_queue.required_verdicts(klass), 2)
-        self._designate(self.host_a)
+        self.assertEqual(self._designate(self.host_a), 2)
+        self.assertEqual(self._designate(self.host_b), 2)
         self._mark(0, lowered=False)
         self.assertEqual(self._gate(self.host_a), 2)
         self.assertEqual(self._gate(self.host_b), 2)
@@ -181,8 +183,8 @@ class FailClosedTest(host_tests.SameConclusionAcrossHostsTest):
         self.assertEqual(self._gate(self.host_b), 0)
 
     def test_a_continued_designation_carries_its_floor(self):
-        # B dev3 #53876 (2) : le regel continué compte la baisse, sa
-        # conclusion est perdue ; la marque continuée la porte à la porte
+        # B dev3 #53876 (2) : le regel continué compte un doute, sa
+        # conclusion est perdue ; la marque continuée le porte à la porte
         self._after_a_stale_measure()
         self._continued(2, floor=2, lowered=False)
         self.assertEqual(self._gate(self.host_b), 2)
@@ -229,8 +231,9 @@ class FailClosedTest(host_tests.SameConclusionAcrossHostsTest):
 
     def test_an_unreadable_designation_mark_is_a_doubt(self):
         self.assertEqual(self._designate(self.host_b), 1)
-        with mock.patch.object(canon_lowering, "designated_floor", _refuse):
+        with mock.patch.object(canon_lowering, "designated_floors", _refuse):
             klass = self._klass(self.host_b)
+            self.assertEqual(self._designate(self.host_b), 2)
         self.assertEqual(klass["canon_lowering"]["floor"], 2)
         self.assertIn("marques de désignation illisibles",
                       klass["canon_lowering"]["settled_by"])
