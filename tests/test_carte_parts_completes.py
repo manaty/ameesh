@@ -387,6 +387,18 @@ class NombreDePartsTest(unittest.TestCase):
         poids = {"lourd": 10_000.0, **{f"m{i}": 10.0 for i in range(50)}}
         self.assertEqual(parts.nombre_de_parts(poids, 2, 60, 32), 2)
 
+    def test_un_module_insecable_n_arrete_pas_les_autres_parts(self):
+        # #10332 (run 48884702205, 11/12) : test_1155_staging (3 057 s) seul
+        # en psycopg 1/13 arrêtait le relèvement ; les douze autres parts, à
+        # 2 907 s, étaient coupées à 60 min.
+        poids = {"test_1155_staging": 3057.0,
+                 **{f"m{i:04d}": 2907.0 * 12 / 1960 for i in range(1960)}}
+        n = parts.nombre_de_parts(poids, 12, 60, 32)
+        self.assertGreater(n, 13)
+        secables = [sum(poids[m] for m in p) for p in parts.split(poids, n) if len(p) > 1]
+        self.assertLessEqual(max(secables), self.CIBLE)
+        self.assertIn(["test_1155_staging"], parts.split(poids, n))
+
     def test_un_palier_du_decoupage_n_arrete_pas(self):
         # relecture ameesh-cx2 (gel #46410) : 25 modules de 1 300 s, plus
         # lourde à 2 600 s pour 13 comme pour 14 parts ; s'arrêter au palier

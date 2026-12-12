@@ -91,6 +91,11 @@ class Runtime:
                          target=self.target_branch, phase="empty")
         else:
             expected = int(state.get("revision", 0))
+        # #10333 : les reports de la composition courante restent nommés
+        # jusqu'à la suivante ; un refus d'inscription du même lot prime.
+        lots = {row["lot"] for row in rows}
+        rows += [row for row in state.get("enrollment_deferred") or ()
+                 if row.get("stage") and row.get("lot") not in lots]
         state = dict(state, enrollment_deferred=rows,
                      enrollment_checked_ts=checked)
         try:
@@ -184,7 +189,10 @@ class Runtime:
             if problem:
                 self.notify("deferred lot #%s note not written: %s"
                             % (row.get("work_item_id"), problem), row)
-        raise MemberDeferred(row, reason)
+        deferred = MemberDeferred(row, reason)
+        # #10333 : déjà journalisé sur le lot ; l'Engine ne le répète pas.
+        deferred.noted = callable(note)
+        raise deferred
 
     def note_deferred(self, row, reason):
         """#10143 : la trace d'un report d'avant publication, sur le lot."""

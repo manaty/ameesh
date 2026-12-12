@@ -72,6 +72,9 @@ tête (fichier historique jamais atterri) a le même défaut. Le candidat est
 lots encore prêts d'un paquet — `packet_parallel` réunit tous les porteurs de
 migration — et un candidat écarté ne comble plus un trou : la reprise va
 jusqu'au point fixe. Aucune renumérotation ici non plus : geste d'auteur.
+#10334 : le gel applique la même qualification, seul porteur contre la tête de
+sa cible (`migration_gap_causes`), pour refuser la migration avant la
+composition du paquet et non une heure plus tard.
 
 Un lot dont la préparation n'a pas pu être lue (branche, cible, classe, porte)
 n'est ni prêt ni écarté : il porte `error` et il est nommé dans `errors` et
@@ -331,6 +334,39 @@ def _exclude(entry: dict, cause: dict) -> None:
     entry["ready"] = False
 
 
+def migration_gap_causes(target_head: int, missing: int,
+                         added: dict[int, list[str]],
+                         target_branch: str) -> list[dict]:
+    """#7007, #10334 : les refus `migration-gap` des numéros qu'un porteur
+    ajoute au-dessus de la tête `target_head` de `target_branch`.
+
+    `missing` est le premier numéro libre au-dessus de la tête, calculé sur
+    l'union des porteurs encore prêts (`migration_gap_causes` est appelée par
+    le calcul de paquet et par le gel, sur un seul porteur). Un numéro à ou
+    sous la tête ne serait jamais appliqué (« behind ») ; un numéro au-delà
+    laisse un trou (« gap »). Aucune renumérotation ici : geste d'auteur.
+    """
+    causes = []
+    for number, paths in sorted(added.items()):
+        if number <= target_head:
+            causes.append(_cause(
+                "migration-gap",
+                "migration %s: number %d is at or below %s (%d): renumber "
+                "above the target head, reserve, freeze again"
+                % (", ".join(paths), number, target_branch, target_head),
+                number=number, paths=paths, case="behind",
+                target_head=target_head))
+        elif number >= missing:
+            causes.append(_cause(
+                "migration-gap",
+                "migration %s: number %d leaves a gap after %s (%d), "
+                "missing %d: renumber, reserve, freeze again"
+                % (", ".join(paths), number, target_branch, target_head, missing),
+                number=number, paths=paths, case="gap",
+                missing=missing, target_head=target_head))
+    return causes
+
+
 def _migration_collisions(db, candidates: list[dict], *, where: str,
                           package_base: str, directory: str, slug: str,
                           target_branch: str) -> None:
@@ -434,25 +470,12 @@ def _migration_collisions(db, candidates: list[dict], *, where: str,
         doomed: set[int] = set()
         for lot in sorted(remaining):
             entry = entries[lot]
-            for number, paths in sorted(remaining[lot].items()):
-                if number <= head:
-                    _exclude(entry, _cause(
-                        "migration-gap",
-                        "migration %s: number %d is at or below %s (%d): renumber "
-                        "above the target head, reserve, freeze again"
-                        % (", ".join(paths), number, target_branch, head),
-                        number=number, paths=paths, case="behind",
-                        target_head=head))
-                    doomed.add(lot)
-                elif number >= missing:
-                    _exclude(entry, _cause(
-                        "migration-gap",
-                        "migration %s: number %d leaves a gap after %s (%d), "
-                        "missing %d: renumber, reserve, freeze again"
-                        % (", ".join(paths), number, target_branch, head, missing),
-                        number=number, paths=paths, case="gap",
-                        missing=missing, target_head=head))
-                    doomed.add(lot)
+            causes = migration_gap_causes(head, missing, remaining[lot],
+                                          target_branch)
+            for cause in causes:
+                _exclude(entry, cause)
+            if causes:
+                doomed.add(lot)
         if not doomed:
             break
         for lot in doomed:

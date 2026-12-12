@@ -10,7 +10,9 @@ repli #250952 a.
 
 Le témoin ci-dessous couvre le gel avec un siège manuel d'une famille dont les
 derniers tours mesurés n'ont rien produit : la désignation attend (manque 1),
-puis la porte ouvre le repli sur la famille codex. Le témoin négatif vérifie
+puis la porte n'ouvre le repli sur la famille codex qu'avec la retenue pour
+quota écrite au registre (#10340 : un tour 0/0 seul n'en est pas la preuve).
+Le témoin négatif vérifie
 qu'une classe à deux familles du §2 garde le repli fermé (#10304, correction
 de l'auditeur du 11/12 14:30Z).
 """
@@ -30,6 +32,9 @@ from . import test_2447_review_designation_activation as t2447
 from .support import PgTestCase
 
 HUMAN = "human:smichea"
+#: un instant dans la prolongation #250952 a (le témoin ne rougit pas après
+#: `EXTENSION_UNTIL`, il garde sa preuve)
+IN_EXTENSION = min(time.time(), review_family_paused.EXTENSION_UNTIL - 3600)
 
 
 class PausedManualSeatFallbackTest(t2447._ActivationFixture, PgTestCase):
@@ -118,7 +123,7 @@ class PausedManualSeatFallbackTest(t2447._ActivationFixture, PgTestCase):
     def listing(self):
         return self.db.query("SELECT * FROM agent_registry")
 
-    def test_a_manual_seat_of_an_exhausted_family_opens_the_fallback(self):
+    def _second_opinion_missing(self):
         out = self._unproductive_manual_seat()
         # Le siège manuel ne masque plus le manque : la famille codex reste
         # sans relecteur disponible, et le gel attend.
@@ -131,9 +136,32 @@ class PausedManualSeatFallbackTest(t2447._ActivationFixture, PgTestCase):
             "INSERT INTO work_item_milestones (work_item_id, kind, actor, sha,"
             " verdict, at) VALUES (%s, 'verdict', 'r1', %s, 'ok', now())",
             (self.lot, self.frozen))
+
+    def test_zero_token_turns_without_quota_proof_keep_it_closed(self):
+        # #10340 : les tours 0/0 failed seuls (registre idle) peuvent venir
+        # d'une panne de harnais ou de réseau ; le repli reste fermé.
+        self._second_opinion_missing()
+        self.assertIsNone(self._fallback(
+            {"class": "sensitive", "paused_family_min_hours": 12,
+             "paused_family_reviews": 1}))
+
+    def _quota_held_r2(self):
+        """#10340 : la retenue pour quota du siège manuel, écrite au registre."""
+        self.db.execute(
+            "UPDATE agent_registry SET status = 'blocked',"
+            " status_text = 'provider_credits_exhausted: codex/secondaire'"
+            " WHERE name = 'r2'")
+
+    def test_a_manual_seat_of_a_quota_held_family_opens_the_fallback(self):
+        # #10304 avec preuve (#10340) : le siège manuel muet porte au
+        # registre la retenue pour quota de son compte, le repli s'ouvre.
+        # L'instant est pris dans la prolongation #250952 a : le motif sans
+        # échéance n'ouvre le repli que jusqu'à `EXTENSION_UNTIL`.
+        self._second_opinion_missing()
+        self._quota_held_r2()
         evidence = self._fallback(
             {"class": "sensitive", "paused_family_min_hours": 12,
-             "paused_family_reviews": 1})
+             "paused_family_reviews": 1}, now=IN_EXTENSION)
         self.assertIsNotNone(evidence)
         self.assertEqual(evidence["family"], "codex")
         self.assertEqual(evidence["basis"], "no-resume")
@@ -145,11 +173,15 @@ class PausedManualSeatFallbackTest(t2447._ActivationFixture, PgTestCase):
         # #10304 (correction auditeur) : même preuve, mais la classe n'accorde
         # pas `paused_family_reviews` (SQL, droits, prod...) : le repli reste
         # fermé, le second avis est dû avant fusion.
-        out = self._unproductive_manual_seat()
-        self.assertEqual(out["state"], rd.WAITING, out)
+        # #10340 (B ameesh-dev3) : la retenue du registre est posée, sans quoi
+        # le repli serait fermé faute de preuve et le témoin ne prouverait rien.
+        self._second_opinion_missing()
+        self._quota_held_r2()
+        klass = {"class": "sensitive", "paused_family_min_hours": 12}
+        self.assertIsNotNone(self._fallback(
+            dict(klass, paused_family_reviews=1), now=IN_EXTENSION))
         self.assertIsNone(self._fallback(
-            {"class": "sensitive", "paused_family_min_hours": 12,
-             "paused_family_reviews": 0}))
+            dict(klass, paused_family_reviews=0), now=IN_EXTENSION))
 
     def test_a_productive_manual_seat_keeps_the_family_active(self):
         # La famille n'est pas en pause quand son siège répond : le dernier

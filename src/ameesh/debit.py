@@ -207,6 +207,11 @@ GESTURES = {
         "pause de famille couverte par la décision owner {decisions} jusqu'au "
         "{until} : aucun geste avant l'échéance ; à cette date, l'attente "
         "redevient ordinaire (canon §9)",
+    #: #10328 : lot retenu, quorum suspendu à une famille en pause.
+    "review_family_paused_resume":
+        "avis dus chez la famille en pause {families}, sans autre famille "
+        "admise : aucun geste avant la reprise ({due}) ; à cette date, "
+        "l'attente redevient ordinaire",
     #: #8320 : le créneau vient de `packets.cutoffs` (mechanics) ; sans
     #: cadence déclarée, le paquet suit la fusion du paquet en cours.
     "qa_merge": "lot relu, en attente du paquet : rappeler au pilote de le ranger "
@@ -1544,6 +1549,20 @@ def blocking_review(milestones: list[dict], freeze: dict | None) -> dict | None:
 
 # -- holds -------------------------------------------------------------------
 
+def _hold_awaits_family(hold: Mapping[str, Any], pauses: Iterable[Mapping]) -> bool:
+    """#10328 (B cx2) : la preuve qu'un hold attend la famille en pause.
+
+    Seul un hold de pilote (jamais le self-hold de l'assigné, dont le geste
+    reste possible avant la reprise) dont la note nomme une famille en pause
+    est lié à la pause ; dans le doute, le hold garde son attente ordinaire."""
+    if not hold.get("pilot"):
+        return False
+    note = str(hold.get("cause") or "")
+    return any(re.search(r"(?<![\w-])%s(?![\w-])" % re.escape(str(pause.get("family") or "")),
+                         note, re.IGNORECASE)
+               for pause in pauses if pause.get("family"))
+
+
 def _holds_from_events(events: list[dict], allowed=None) -> dict[str, dict]:
     """Repli sans base : la dernière retenue, levée par toute note de levée.
 
@@ -2459,6 +2478,10 @@ def build(*, items: Iterable[Mapping[str, Any]],
                 float(next_packet), ZoneInfo(zone)).strftime("%H:%M"))
     else:
         merge_gesture = GESTURES["qa_merge_no_slot"]
+    family_paused_lots: dict[int, tuple[list, float]] = {}
+    holds_by_lot: dict[int, list] = {}
+    for hold in holds_out:
+        holds_by_lot.setdefault(int(hold["lot"]), []).append(hold)
     for row in qa:
         state = state_by_lot.get(int(row["lot"]))
         wait = row.get("designation_wait") or {}
@@ -2470,6 +2493,21 @@ def build(*, items: Iterable[Mapping[str, Any]],
         #: le rapport nomme la désignation, pas seulement le hold qui la porte.
         owner_provenance = bool(wait.get("provenance")) and recorded_owner
         if row.get("held") and not owner_provenance:
+            # #10328 : la retenue ne masque pas une famille en pause dont le
+            # quorum dépend (`review_family_paused.blocked` ne rend une pause
+            # que si aucune autre famille ne le complète). Aucun geste n'existe
+            # avant la reprise : le lot est rangé parmi les attentes datées,
+            # échéance à la reprise la plus proche ; sans reprise lisible, le
+            # doute laisse l'attente du hold.
+            # B cx2 : seuls les holds liés à la pause sont rangés ainsi ; un
+            # hold indépendant (self-hold de l'assigné, autre cause) garde son
+            # attente et son geste (`_hold_awaits_family`).
+            pauses = row.get("review_family_paused") or []
+            resumes = [pause.get("resume_ts") for pause in pauses]
+            if (pauses and None not in resumes and now < min(resumes)
+                    and all(_hold_awaits_family(hold, pauses)
+                            for hold in holds_by_lot.get(int(row["lot"]), ()))):
+                family_paused_lots[int(row["lot"])] = (pauses, min(resumes))
             continue                    # la retenue active porte already sa cause
         # #7233 : an old freeze on a lot returned to intake does not make
         # its dependency wait a review wait. QA lots still need their reviews.
@@ -2694,7 +2732,12 @@ def build(*, items: Iterable[Mapping[str, Any]],
                  row.get("assignee") or row.get("reviewer") or "auteur",
                  gesture, level=1, human=bool(row.get("human")), **extra)
     hold_waits_from = len(waits)
+    hold_meta: dict[int, dict[str, dict]] = {}
     for row in holds_out:
+        hold_meta.setdefault(int(row["lot"]), {})[str(row.get("by") or "?")] = {
+            "pilot": bool(row.get("pilot")),
+            "self_hold": bool(row.get("self_hold")),
+            "posed_ts": row.get("posed_ts")}
         if int(row["lot"]) in external_by_lot:
             continue                    # #3498 : attente externe, pas d'agent
         window = window_by_lot.get(int(row["lot"]))
@@ -2790,6 +2833,9 @@ def build(*, items: Iterable[Mapping[str, Any]],
             human = bool(row.get("open_decision"))
         else:
             human = _human_wait(state, row.get("cause"))
+        if (int(row["lot"]) in family_paused_lots and not row.get("device")
+                and not row.get("undeployed")):
+            continue                # #10328 : la pause de famille, datée, à part
         if row.get("device"):
             add_wait("hold_device", row, row["since_ts"], row.get("by") or "?",
                      GESTURES["hold_device"], level=2, device=row["device"],
@@ -2830,6 +2876,22 @@ def build(*, items: Iterable[Mapping[str, Any]],
     for rows in by_hold_lot.values():
         rows.sort(key=lambda row: (bool(row["human"]), -float(row["age_s"]),
                                    str(row.get("who") or "")))
+        # #10328 : un hold de pilote posé après le dernier self-hold de
+        # l'assigné est la décision la plus récente sur le lot : c'est lui qui
+        # classe, même humain (le pilote a repris l'attente à son compte).
+        posed = hold_meta.get(int(rows[0]["lot"]), {})
+        self_posed = [float(meta.get("posed_ts") or 0.0)
+                      for meta in posed.values() if meta.get("self_hold")]
+        pilots = [row for row in rows
+                  if posed.get(str(row.get("who") or ""), {}).get("pilot")
+                  and self_posed
+                  and float(posed[str(row.get("who"))].get("posed_ts") or 0.0)
+                  > max(self_posed)]
+        if pilots:
+            latest = max(pilots, key=lambda row: float(
+                posed[str(row.get("who"))].get("posed_ts") or 0.0))
+            rows.remove(latest)
+            rows.insert(0, latest)
         kept = rows[0]
         if len(rows) > 1:
             kept["other_holds"] = [
@@ -2838,6 +2900,29 @@ def build(*, items: Iterable[Mapping[str, Any]],
                  "human": bool(row["human"])}
                 for row in rows[1:]]
         waits.append(kept)
+    # #10328 : un lot retenu dont le quorum attend une famille en pause n'a
+    # aucun geste avant la reprise ; listé parmi les attentes datées, hors
+    # `--check`, il redevient une attente ordinaire à l'échéance.
+    qa_by_lot = {int(row["lot"]): row for row in qa}
+    for lot, (pauses, due_ts) in sorted(family_paused_lots.items()):
+        row = qa_by_lot[lot]
+        families_here = ", ".join(pause["family"] for pause in pauses)
+        window_waits.append({
+            "lot": lot, "title": row.get("title") or "",
+            "app": row.get("app") or None,
+            "assignee": row.get("assignee"),
+            "who": families_here, "kind": "review_family_paused",
+            "state": state_by_lot.get(lot),
+            "since_ts": row["frozen_ts"], "since": row.get("frozen"),
+            "age_s": row.get("age_s"),
+            "gesture": GESTURES["review_family_paused_resume"].format(
+                families=families_here, due=_iso(due_ts)),
+            "hold_by": ", ".join(sorted(hold_meta.get(lot, {}))) or None,
+            "pauses": pauses,
+            "due_ts": due_ts, "due": _iso(due_ts),
+            "due_in_s": due_ts - now,
+            **dependents_of(lot),
+        })
     # #3498 : une attente externe déclarée par un hold ne relève pas de
     # `--check` ; elle porte sa relance (échéance déclarée, sinon le seuil du
     # débit), que le rapport répète à chaque passage.
