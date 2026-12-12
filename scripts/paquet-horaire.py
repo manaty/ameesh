@@ -99,6 +99,12 @@ Un tic (la minuterie `deploy/systemd/ameesh-paquet-horaire.timer`, sous
    après des tests verts, `paquet-auto: tête testée …` au journal), la reprise
    la publie (`paquet-auto.py --publish`) sans recomposer ; une chaîne refusée
    (cible bougée) recompose dans le même tic.
+   #10368 : une tentative morte peut aussi laisser son enfant `paquet-auto`
+   avoir **poussé et consigné** sa composition sans que la publication soit
+   partie (parent tué par un délai, h-07 9572cc797). Si la branche porte
+   encore la composition consignée et que sa base est la tête courante de la
+   cible, la reprise gèle cette tête si besoin puis la publie (verdict non
+   requis, ci-full), sans recomposer ; une cible avancée recompose.
    #4329 : un verrou `flock` par nom de paquet, tenu par `paquet-auto.py` de
    `clear_local_branch` à la fin, est relu avant toute reprise. Une composition
    lancée hors du tic est ainsi « en cours » (`composition en cours
@@ -269,6 +275,14 @@ TARGET_RED_WAIT_S = 45 * 60
 #: #6563 : une unité enregistrée sur le porteur (`work packet record`) avant
 #: tout gel prouve une composition en cours ou poussée par un autre.
 COMPOSITION_RECORD_PREFIX = "packet composition recorded: "
+#: #10368 : la note de `packet_link.record_packet` porte la base, la tête et
+#: la branche de la composition consignée ; la reprise d'une tentative morte
+#: la relit pour publier cette tête au lieu de la recomposer.
+COMPOSITION_RECORD_RE = re.compile(
+    r"^packet composition recorded: \d+ unit\(s\) ([0-9a-f]{7,40})\.\.([0-9a-f]{7,40})"
+    r" \(branch ([^)]+)\)")
+#: #10368 : note d'une tête poussée reprise et publiée sans recomposer.
+MARK_PUSHED = MARK + "tête poussée reprise "
 #: #4245 : un refus de la garde d'époque (EP4) n'est pas un échec de
 #: composition (§3, non concluant) : il ne consomme pas de tentative
 MARK_FENCED = MARK + "non concluant "
@@ -2158,6 +2172,9 @@ def resume(ctx: Context, item: dict, this: Attempt) -> str:
     if pending_run is not None:
         return "#%d : ci-full en cours sur %s (run %s), reprise suspendue" % (
             carrier, frozen_sha(item)[:12], pending_run.get("run_id") or "?")
+    pushed = resume_pushed(ctx, item, this)
+    if pushed:
+        return pushed
     if this.fenced:
         # #4245 : refus de garde, non concluant : même numéro de tentative,
         # borné par MAX_FENCED ; `--force` ferme la branche et le worktree
@@ -2247,6 +2264,119 @@ def remote_branch_head(ctx: Context, branch: str) -> str | None:
         sha = sha.strip()
         return sha if re.fullmatch(r"[0-9a-f]{40}", sha) else None
     return ""
+
+
+def composition_recorded(item: dict, branch: str) -> tuple[str, str, float] | None:
+    """#10368 : la dernière composition consignée de `branch` : (base, tête, ts).
+
+    `packet_link.record_packet` écrit la note avant la poussée (#6563) ; elle
+    prouve la composition, pas la poussée. La tête de branche lue à la forge
+    doit donc encore être celle de la note.
+    """
+    found = None
+    for ev in _events(item):
+        match = COMPOSITION_RECORD_RE.match(str(ev.get("note") or ""))
+        if match and match.group(3).strip() == branch:
+            found = (match.group(1).lower(), match.group(2).lower(),
+                     float(ev.get("created_ts") or 0))
+    return found
+
+
+def target_head(ctx: Context) -> str:
+    """La tête courante de la cible telle que le clone l'a relevée ("" sinon)."""
+    result = ctx.git("rev-parse", "origin/%s^{commit}" % ctx.target, timeout=120)
+    head = result.stdout.strip().lower() if result.returncode == 0 else ""
+    return head if re.fullmatch(r"[0-9a-f]{40}", head) else ""
+
+
+def resume_pushed(ctx: Context, item: dict, this: Attempt) -> str:
+    """#10368 : publier la tête déjà poussée et consignée, sans recomposer.
+
+    Un `paquet-horaire` tué par un délai peut laisser son enfant `paquet-auto`
+    pousser et consigner la composition sans que le tic ait fait sa part
+    (gel du porteur, « verdict non requis », `ci run --full`). La reprise
+    recomposait alors et écrasait cette tête (h-07, 9572cc797, 12/12 14:53Z).
+    Si la branche porte encore la composition consignée par cette tentative,
+    que sa base est la tête courante de la cible et que la tête n'est pas la
+    base, on gèle cette tête si besoin puis on publie. Rend "" quand le cas
+    ne s'applique pas (le comportement d'avant reste).
+    """
+    carrier = int(item["id"])
+    branch = str(item.get("branch") or "")
+    if not branch or this.publish:
+        # une tête testée gardée (`publie=`) a son chemin de publication
+        return ""
+    record = composition_recorded(item, branch)
+    if record is None:
+        return ""
+    base, composed, recorded_ts = record
+    if recorded_ts < this.ts:
+        # consignée avant cette tentative : ce n'est pas sa poussée
+        return ""
+    if composed == base or tested_since(item, this.ts):
+        # rien de neuf poussé, ou une tête testée gardée (chemin --publish)
+        return ""
+    target = target_head(ctx)
+    if not target:
+        return "#%d : tête de cible illisible, reprise suspendue" % carrier
+    if not target.startswith(base):
+        # la cible a bougé depuis la composition : recomposer sur la nouvelle
+        return ""
+    head = remote_branch_head(ctx, branch)
+    if head is None:
+        # une forge illisible ne prouve pas l'absence de poussée : ne pas
+        # recomposer par-dessus une tête peut-être déjà poussée
+        return "#%d : tête de branche illisible, reprise suspendue" % carrier
+    if not head or not head.startswith(composed):
+        return ""
+    return publish_pushed(ctx, item, head, base, branch)
+
+
+def publish_pushed(ctx: Context, item: dict, head: str, base: str,
+                   branch: str) -> str:
+    """#10368 : geler la tête poussée si besoin, puis la publier.
+
+    `ci run --full --sha` exige que le gel du porteur soit cette tête (le
+    `--sha` d'une tête non gelée est refusé) : on repose le gel que
+    `paquet-auto` aurait posé juste après sa poussée, puis `publish` fait le
+    reste (verdict non requis, ci-full, fusion automatique).
+    """
+    carrier = int(item["id"])
+    name = auto.package_name(branch) or branch
+    if ctx.dry_run:
+        ctx.say("[essai] #%d : gel de la tête poussée %s (composition consignée "
+                "sur %s) puis publication sans recomposer"
+                % (carrier, head[:12], base[:12]))
+        return "#%d : [essai] tête poussée %s publiée sans recomposer" % (
+            carrier, head[:12])
+    if frozen_sha(item) != head:
+        # `ci run --sha` refuse une tête non gelée : reposer le gel que
+        # paquet-auto aurait posé juste après sa poussée. L'objet peut manquer
+        # au clone qui reprend (recomposition d'un autre hôte) : le chercher
+        # avant de geler, sans exiger la forge quand il est déjà là.
+        present = ctx.git("cat-file", "-e", head + "^{commit}", timeout=120)
+        if present.returncode != 0:
+            fetched = ctx.git("fetch", "--no-tags", "origin", branch, timeout=300)
+            if fetched.returncode != 0:
+                return ("#%d : tête poussée %s non récupérable, reprise suspendue"
+                        % (carrier, head[:12]))
+        note = ("paquet %s poussé par scripts/paquet-auto.py après les contrats "
+                "et les séries directes sur leur préfixe (canon §6, #4304, "
+                "#7740) ; reprise du tic sur la tête déjà poussée %s, "
+                "composition consignée sur %s : gel puis publication sans "
+                "recomposer (#10368)" % (name, head[:12], base[:12]))
+        ctx.must("work", "milestone", str(carrier), "frozen", "--sha", head,
+                 "--repo", str(ctx.repo), "--actor", ctx.actor, "--note", note,
+                 what="gel de la tête poussée #%d" % carrier)
+        item = show(ctx, carrier)
+    if not any(mark.startswith(MARK_PUSHED + head) for mark in marks(item)):
+        ctx.note(carrier, "%s%s\n\ncomposition consignée %s..%s sur %s : gel "
+                 "puis publication sans recomposer (#10368)"
+                 % (MARK_PUSHED, head, base, head[:12], ctx.target))
+    ctx.say("#%d : reprise de la tentative morte : tête %s déjà poussée et "
+            "consignée sur %s ; publication sans recomposer (#10368)"
+            % (carrier, head[:12], base[:12]))
+    return publish(ctx, item)
 
 
 def after_compose(ctx: Context, carrier: int, name: str, result: Result,
