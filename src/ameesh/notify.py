@@ -340,6 +340,14 @@ DEFAULT_INTERVAL_S = 30.0
 #: ~2,8 min de marge. Une panne réelle qui persiste au-delà pousse une alerte,
 #: puis un seul `resolved`.
 DEAD_RUNNER_NOTIFY_GRACE_S = 480.0
+#: #10331 : hystérésis d'`auth_blocked`. Un compte en 401 est relâché dès que
+#: la sonde le relit sain, le tour suivant reprend le 401 et rebloque ; sans
+#: garde, chaque relâche résolvait l'alerte et chaque reblocage la relevait
+#: (impl-11, 11/12 01:24Z-10:45Z : 159 courriers pour un seul compte codex).
+#: L'épisode (hôte, harnais, compte) reste ouvert tant que l'absence dure
+#: moins que ce délai : 30 min sans reblocage, comme `credential_failing`
+#: (#10015, `exploitation.CREDENTIAL_FLAP_GUARD_S`), le clôt une seule fois.
+AUTH_BLOCKED_GAP_S = exploitation.CREDENTIAL_FLAP_GUARD_S
 #: fenêtre de la limite de débit, et intervalle minimal entre deux résumés
 RATE_WINDOW_S = 60.0
 #: #2395 : rétention du registre `notified` (une notification par identité
@@ -3682,6 +3690,11 @@ class Notifier:
                 # #8344 : la table des alertes d'application n'a pas été lue ;
                 # son absence n'est pas une résolution.
                 continue
+            if (entry["alert"].get("type") == "auth_blocked"
+                    and now - entry.setdefault("absent_since", now) < AUTH_BLOCKED_GAP_S):
+                # #10331 : l'agent relâché par une sonde saine rebloque au
+                # tour suivant ; même épisode tant que l'absence est courte.
+                continue
             if (availability.GATE_FAMILY in unreadable
                     and entry["alert"].get("type") in availability.ALERT_TYPES
                     and observer in (None, getattr(self.cfg, "host", None))):
@@ -3712,6 +3725,8 @@ class Notifier:
                          "stopped, nothing new sent")
                 return records
             entry = active.get(key)
+            if entry is not None:
+                entry.pop("absent_since", None)  # #10331 : l'épisode continue
             subjects = subjects_by_key[key]
             human, _ = (routes[id(alert)] if id(alert) in routes
                         else router.resolve(alert))
