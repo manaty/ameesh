@@ -487,10 +487,12 @@ class NexlinkPacketCutTest(unittest.TestCase):
         self.assertNotIn("pending_nexlink", self.slot())
 
     def test_a_packet_holding_develop_defers_the_cut(self):
+        # #10267: a train holder is cut beside (test_10267_nexlink_cut_beside_train)
         self.store.work.land_lock.return_value = None
+        self.store.work.land_holder.return_value = {"owner": "land:pilot"}
         report, snap = self.tick("b" * 40, "b" * 40, {"green": True})
         self.assertEqual(report["result"], "waiting-packet", report)
-        self.assertEqual(report["holder"], "train:pilot")
+        self.assertEqual(report["holder"], "land:pilot")
         snap.assert_not_called()
         self.merge.assert_not_called()
         self.assertNotIn("last_cutoff", self.slot())
