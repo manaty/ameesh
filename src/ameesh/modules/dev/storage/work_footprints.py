@@ -29,16 +29,43 @@ _SHARED = ("EXISTS (SELECT 1 FROM repository_footprint_policies sp,"
            " OR starts_with({p}.path, s.path || '/')))")
 
 
+#: #10366 : le début de la note du relevé qui constate le contenu dans la
+#: cible et retient la fermeture (`plan_git._retention_text`).
+CONTENT_MERGED_NOTE = "contenu fusionné, fermeture retenue :"
+
+
+def content_merged_sql(alias: str) -> str:
+    """#10366 : vrai si le lot `alias` est `validated` et que le relevé a
+    constaté son contenu dans la cible depuis son dernier gel (fermeture
+    retenue : critère non vérifié, hold, porte prod…). Sa branche est fusionnée :
+    elle n'entre plus en conflit avec rien. Un regel (travail repris) rend
+    l'occupation. Le `CASE` borne la lecture du journal aux lots `validated` ;
+    le premier mot de la note sert l'index `work_item_events_item_note_first_idx`."""
+    first = CONTENT_MERGED_NOTE.split(" ", 1)[0]
+    return ("(CASE WHEN " + alias + ".state = '" + lifecycle.VALIDATED + "'"
+            " THEN EXISTS (SELECT 1 FROM work_item_events ce"
+            "  WHERE ce.work_item_id = " + alias + ".id"
+            "    AND split_part(ce.note, ' ', 1) = '" + first + "'"
+            "    AND starts_with(ce.note, '" + CONTENT_MERGED_NOTE + "')"
+            "    AND ce.created_at >= coalesce((SELECT max(cm.at)"
+            "          FROM work_item_milestones cm WHERE cm.work_item_id = "
+            + alias + ".id AND cm.kind = 'frozen'), '-infinity'::timestamptz))"
+            " ELSE false END)")
+
+
 def occupying_sql(alias: str) -> str:
     """Un lot OCCUPE son empreinte dès qu'il est confié ou démarré, jusqu'à sa
     fusion (ou sa fermeture) : sa branche peut encore entrer en conflit. Un lot
-    `intake` sans assigné n'occupe rien.
+    `intake` sans assigné n'occupe rien. #10366 : un lot `validated` dont le
+    contenu est constaté dans la cible (fermeture retenue) est fusionné ; il
+    n'occupe plus rien (`content_merged_sql`).
 
     Import paresseux : `storage.postgres.work_dependencies` charge le paquet
     `storage.postgres`, dont les alias datés importent ce module (#7808)."""
     return ("(" + alias + ".state NOT IN " + _done_sql() +
             " AND (" + alias + ".assignee IS NOT NULL OR " + alias
-            + ".state <> '" + lifecycle.REQUESTED + "'))")
+            + ".state <> '" + lifecycle.REQUESTED + "')"
+            " AND NOT " + content_merged_sql(alias) + ")")
 
 
 def _done_sql() -> str:
@@ -664,6 +691,11 @@ class WorkFootprints(DevDomain, Contract):
             "   AND NOT " + exempt_sql("w") +
             "   AND " + occupying_sql("w") + app_filter +
             " ORDER BY w.id LIMIT %s", params + (int(limit),))
+
+    def occupies(self, item_id):
+        rows = self.db.query("SELECT " + occupying_sql("w") + " AS occupies"
+                             "  FROM work_items w WHERE w.id = %s", (int(item_id),))
+        return bool(rows and rows[0]["occupies"])
 
     def release(self, item_id, *, state, assignee, executor, note, actor):
         # import paresseux (#7808) : charger `storage.postgres` au chargement

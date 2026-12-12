@@ -4333,6 +4333,40 @@ def criterion_measure(note: str) -> str:
     return ""
 
 
+#: #10088 : la note que le relevé écrit quand la fusion est constatée mais que
+#: le critère d'acceptation déclaré n'est pas vérifié
+#: (`plan_git._retention_text`).
+CRITERION_WITHHELD_RE = re.compile(
+    r"contenu fusionné, fermeture retenue\s*:\s*critère d[’']acceptation "
+    r"non vérifié", re.IGNORECASE)
+#: #10366 : les mêmes notes, en motifs SQL (`lot_hold_events`) : la retenue,
+#: et toute note « critère vérifié » (la mesure se relit en Python).
+CRITERION_NOTE_PATTERNS = (
+    r"contenu fusionn[ée], fermeture retenue\s*:\s*crit[èe]re d['’]acceptation"
+    r" non v[ée]rifi",
+    r"crit[èe]res?\s+v[ée]rifi")
+
+
+def criterion_withheld_at(events, since: float | None) -> float | None:
+    """#10088, #10366 : l'instant de la retenue « critère » encore ouverte
+    après le gel `since`, ou None. Une note « critère vérifié : <mesure> »
+    postérieure au gel la lève ; une note sans mesure ne lève rien (#10203).
+    Les événements portent `at_ts` (débit) ou `created_ts` (journal)."""
+    since = float(since or 0.0)
+    withheld_at = None
+    for event in events or ():
+        at = event.get("at_ts")
+        at = float((at if at is not None else event.get("created_ts")) or 0.0)
+        if at < since:
+            continue
+        note = str(event.get("note") or "")
+        if criterion_measure(note):
+            return None
+        if CRITERION_WITHHELD_RE.search(note):
+            withheld_at = at if withheld_at is None else max(withheld_at, at)
+    return withheld_at
+
+
 def _criterion_unreadable(row: dict, exc: Exception, since) -> dict:
     return {"what": "unreadable",
             "motif": "journal des critères illisible (%s: %s)"
