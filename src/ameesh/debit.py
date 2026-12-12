@@ -2514,7 +2514,16 @@ def build(*, items: Iterable[Mapping[str, Any]],
         if state == "intake" and row.get("blocking_dependencies"):
             continue
         reviewers = row["pending_reviewers"]
-        if row.get("review_family_paused"):
+        #: #10357 : une retenue déclarée (owner/avatar, #7804/#3498) porte
+        #: elle-même l'attente — humaine, et relancée au bureau. Tant qu'elle
+        #: tient, aucun geste de relecteur n'est dû : la ligne dit la
+        #: désignation que la retenue suspend (`qa_designation`, humaine),
+        #: jamais un avis ordinaire de niveau 1. Une retenue `externe` est déjà
+        #: sortie plus haut avec les attentes externes (#3498).
+        held_here = bool(row.get("held"))
+        if held_here:
+            reviewers = []
+        if row.get("review_family_paused") and not held_here:
             pauses = row["review_family_paused"]
             covered = [pause for pause in pauses if pause.get("decision")]
             if covered and len(covered) == len(pauses):
@@ -2587,6 +2596,10 @@ def build(*, items: Iterable[Mapping[str, Any]],
                      gesture, human=human, cause=cause or None,
                      provenance=bool(wait.get("provenance")),
                      unavailable=bool(wait.get("unavailable")))
+        elif held_here:
+            #: #10357 : la retenue déclarée porte l'attente ; même sans
+            #: désignation à dire, aucun geste de relecteur n'est ajouté.
+            continue
         elif row.get("missing_reviewer"):
             # #5430 : le geste porte la cause de la marque (aucune famille
             # éligible, N familles éligibles), pas seulement « aucun
