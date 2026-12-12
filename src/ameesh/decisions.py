@@ -765,6 +765,11 @@ def _hold_lot(db, item: dict, *, note: str, actor: str) -> str:
     return state
 
 
+def bare_question(question) -> bool:
+    """#10321 : question vide ou réduite au marqueur d'entrée standard « - »."""
+    return str(question or "").strip() in ("", "-")
+
+
 def ask(cfg: Config, db, *, requester: str, question: str, options=(), lot: str | None = None,
         new_lot: str | None = None, recommend: str | None = None, why: str | None = None,
         urgent: bool = False, due_ts: float | None = None, needs_signature: bool = False,
@@ -816,6 +821,10 @@ def ask(cfg: Config, db, *, requester: str, question: str, options=(), lot: str 
     question = str(question or "").strip()
     if not question:
         raise DecisionError("empty question (--question \"…\")")
+    if bare_question(question):
+        # #10321 : « - » est le marqueur de l'entrée standard, jamais une question
+        raise DecisionError("question is just `-`: write the question itself, or pipe it "
+                            "into --question - on standard input")
     if len(question) > MAX_QUESTION:
         raise DecisionError("question too long (%d characters at most): summarize, and "
                             "refer to the thread or the work item for details" % MAX_QUESTION)
@@ -2008,6 +2017,12 @@ def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel:
                                   human=human, now=now)
         raise DecisionError(_closed_reason(view))
     signed_requested = bool(key_path or signed)
+    if (signed_requested or view["needs_signature"]) and bare_question(view.get("question")):
+        # #10321 : le document signé doit porter une question ; « - » ou vide
+        # (décisions d'avant le refus à la demande) n'est pas signable
+        raise DecisionError("decision #%d has no question (%r): it cannot be signed — "
+                            "withdraw it and ask again with the question itself"
+                            % (view["id"], view.get("question") or ""))
     standing_signature = False
     if signer is not None:
         if not key_path:
@@ -2349,7 +2364,7 @@ def queue(db, *, human: str | None = None, include_closed: bool = False,
 # entrée : ameesh decide
 # --------------------------------------------------------------------------
 
-USAGE = ("usage: ameesh decide ask (--lot <id|ref> | --new-lot \"title\") --question \"…\" "
+USAGE = ("usage: ameesh decide ask (--lot <id|ref> | --new-lot \"title\") --question (\"…\" | -) "
          "--option a=\"…\" [--option b=\"…\"] [--recommend a [--why \"…\"]] [--urgent] "
          "[--by 2h] [--needs-signature] [--from-mail <id>] [--json]\n"
          "        ameesh decide <id> <option | \"free text\"> "
@@ -2390,7 +2405,8 @@ def cmd_ask(cfg: Config, argv: list[str]) -> int:
     parser.add_argument("--from-mail", type=int, default=None, metavar="ID",
                         help="L233: the mail in which you wrote this decision in prose "
                              "(its lot is the default --lot)")
-    parser.add_argument("--question", required=True)
+    parser.add_argument("--question", required=True,
+                        help="the question; `-` reads it from standard input")
     parser.add_argument("--option", action="append", default=[], metavar="KEY=LABEL")
     parser.add_argument("--recommend", default=None, metavar="KEY")
     parser.add_argument("--why", default=None, help="why this recommendation")
@@ -2428,6 +2444,12 @@ def cmd_ask(cfg: Config, argv: list[str]) -> int:
             external = json.loads(args.external)
         except ValueError as exc:
             raise DecisionError("--external: invalid JSON (%s)" % exc) from exc
+    if args.question.strip() == "-":
+        # #10321 : même convention que `work add --body -` et `send <dest> -`
+        from . import cli
+        args.question, error = cli._stdin_body("question")
+        if error:
+            raise DecisionError(error)
     due = parse_due(args.by) if args.by else None
     db = _open(cfg)
     try:
