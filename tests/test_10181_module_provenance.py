@@ -17,6 +17,24 @@ from . import test_9654_roadmap_project_links as project_links_tests
 MIGRATION = (pathlib.Path(work_estimate.__file__).parent / "migrations"
              / "0662_work_item_estimates_module_group.sql")
 
+# The N-1 write, verbatim from `_estimate_row` and `record_module_estimate`
+# before #10181 (main 6637a632b): it names none of the three new columns.
+N1_MODULE_ROW = (
+    "INSERT INTO work_item_estimates (work_item_id, minutes, source,"
+    " estimated_by, kind, p80_minutes, metric)"
+    " VALUES (%s, %s, %s, %s, %s, %s, %s)")
+N1_IN_FORCE = (
+    "UPDATE work_items SET estimate_minutes = %s,"
+    "       estimate_source = 'module', estimate_by = 'module',"
+    "       estimate_at = now() WHERE id = %s")
+
+
+def n1_module_estimate(db, item_id, minutes, p80, metric):
+    """Replays an N-1 module write against the new schema."""
+    db.execute(N1_MODULE_ROW, (int(item_id), int(minutes), "module", "module",
+                               "module", int(p80), metric))
+    db.execute(N1_IN_FORCE, (int(minutes), int(item_id)))
+
 
 class GroupKeyTest(unittest.TestCase):
     def test_key_follows_the_level_order(self):
@@ -84,8 +102,8 @@ class GanttProvenanceTest(project_links_tests.ProjectLinksTest):
                                   level="project,type", group_key="project=acme,type=bug",
                                   samples=7)
         st.set_estimate(board, 480, source="github-board", actor="human:alex")
-        # a module row from before #10181: no group
-        st.record_module_estimate(legacy, minutes=30, p80=60, metric="effort")
+        # a module row written by N-1 code, which knows none of the new columns
+        n1_module_estimate(self.db, legacy, 30, 60, "effort")
         gantt_tests.attach(self.db, "acme/routing", [module, board, legacy])
         with self.db.transaction(isolation="REPEATABLE READ", read_only=True) as tx:
             view = roadmap_gantt.read(tx, ["acme/routing"])
@@ -103,6 +121,15 @@ class GanttProvenanceTest(project_links_tests.ProjectLinksTest):
                          {"minutes": 30, "p80_minutes": 60, "metric": "effort",
                           "level": None, "key": None, "samples": None})
 
+    def test_n1_write_reads_back_with_null_group(self):
+        lot = self.lot("n-1 writer")
+        n1_module_estimate(self.db, lot, 30, 60, "effort")
+        row = storage.of(self.db).work.estimates(lot)[0]
+        self.assertEqual((row["kind"], row["minutes"], row["p80_minutes"], row["metric"]),
+                         ("module", 30, 60, "effort"))
+        self.assertEqual((row["level"], row["group_key"], row["samples"]),
+                         (None, None, None))
+
     def test_migration_replays(self):
         sql = MIGRATION.read_text()
         self.db.execute(sql)
@@ -116,6 +143,7 @@ class GanttProvenanceTest(project_links_tests.ProjectLinksTest):
 
 def load_tests(loader, tests, pattern):
     names = ["GroupKeyTest", "GanttProvenanceTest.test_gantt_exposes_level_samples_and_source",
+             "GanttProvenanceTest.test_n1_write_reads_back_with_null_group",
              "GanttProvenanceTest.test_migration_replays"]
     names += ["ModuleRowTest.%s" % name for name in sorted(vars(ModuleRowTest))
               if name.startswith("test_")]
