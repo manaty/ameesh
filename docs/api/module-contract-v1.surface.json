@@ -32,7 +32,7 @@
     ],
     "ameesh turn current": ["--expect-turn", "--help", "--json", "--local"],
     "ameesh turn observe": ["--help", "--json", "--request", "--turn"],
-    "ameesh agent observe": ["--account-profile", "--help", "--json"],
+    "ameesh agent observe": ["--account-profile", "--agents", "--help", "--json"],
     "ameesh accounts profiles": ["--help", "--json"],
     "ameesh reservations": ["--account", "--agent", "--help", "--json", "--limit", "--state"],
     "ameesh budget account": ["--help", "--json"],

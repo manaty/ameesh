@@ -340,6 +340,7 @@ class ServePgTest(ServerMixin, PgTestCase):
             "/api/v1/agents/{agent}/peek": "/api/v1/agents/a1/peek",
             "/api/v1/agents/{agent}/observation":
                 "/api/v1/agents/a1/observation?account_profile=absent",
+            "/api/v1/agent-observations": "/api/v1/agent-observations?agents=a1,nobody",
             "/api/v1/agents/{agent}/chat": "/api/v1/agents/a1/chat?limit=5",
             "/api/v1/lots": "/api/v1/lots?state=build&limit=10",
             "/api/v1/lots/{id}": "/api/v1/lots/" + lot,
