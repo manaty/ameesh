@@ -1307,6 +1307,14 @@ def _data(card: dict, impact: Impact, status: str, path: str, repo: pathlib.Path
           *, own: bool = True) -> None:
     readers = set(card.get("donnees", {}).get(path, ()))
     impact.hit(readers, path)
+    #: #10329 : une donnée de déploiement que la carte ne mesure pas (lue par
+    #: un chemin de projet, jamais par le répertoire courant d'un test) n'est
+    #: exemptée que si `DATA_READERS` certifie ses lecteurs. Un contrat rendu
+    #: dû par un motif de dossier (`deploy/sql/`) ne certifie pas qu'il lit
+    #: chaque fichier : il garde le doute et le repli.
+    declared = set(transverse_contracts.data_readers(path))
+    for module in sorted(declared):
+        impact.p1.setdefault(module, "donnée certifiée: %s" % path)
     listers: set[str] = set()
     if status in ("A", "D"):
         listers, where = _dir_listers(card, path, card["commit"], repo)
@@ -1321,7 +1329,8 @@ def _data(card: dict, impact: Impact, status: str, path: str, repo: pathlib.Path
     # carte ne connaît pas encore) changé sur main entre la carte et la tête
     # testée : le 15/10, deux lots sans rapport ont ainsi basculé en suite
     # complète. Une donnée que la branche change elle-même reste un doute.
-    if not readers and not listers and not is_doc(path) and status != "D" and own:
+    if not readers and not declared and not listers and not is_doc(path) \
+            and status != "D" and own:
         impact.doubt(f"{path}: read by no measured test", path)
 
 

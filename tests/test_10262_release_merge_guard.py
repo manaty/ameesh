@@ -595,7 +595,7 @@ class CompilationTest(unittest.TestCase):
         doc, settings = self._cfg(
             [("nexlink", "main"), ("ameesh", ""), ("autre", None)],
             {"nexlink": "manaty/nexlink", "ameesh": "manaty/ameesh"})
-        with mock.patch.object(mechanics, "configured", return_value=doc), \
+        with mock.patch.object(mechanics, "configured_in_place", return_value=doc), \
                 mock.patch.object(plan_github, "settings_of", return_value=settings):
             table = gi.compiled_production_branches(object())
         self.assertEqual(table, {"nexlink": ["main", "nexlink"],
@@ -603,7 +603,7 @@ class CompilationTest(unittest.TestCase):
 
     def test_table_sans_depot_garde_le_nom_du_projet(self):
         doc, settings = self._cfg([("nexlink", "main")], {})
-        with mock.patch.object(mechanics, "configured", return_value=doc), \
+        with mock.patch.object(mechanics, "configured_in_place", return_value=doc), \
                 mock.patch.object(plan_github, "settings_of", return_value=settings):
             table = gi.compiled_production_branches(object())
         self.assertEqual(table, {"nexlink": ["main", "nexlink"]})
@@ -620,7 +620,7 @@ class CompilationTest(unittest.TestCase):
         gh.write_text(FAUX_GH)
         gh.chmod(0o755)
         env = {"PATH": str(bin_dir) + os.pathsep + "/usr/bin:/bin"}
-        with mock.patch.object(mechanics, "configured", return_value=doc), \
+        with mock.patch.object(mechanics, "configured_in_place", return_value=doc), \
                 mock.patch.object(plan_github, "settings_of", return_value=settings):
             info = gi.apply(env, "dev-x", str(config), str(state), "10262",
                             cfg=object())
@@ -639,7 +639,7 @@ class CompilationTest(unittest.TestCase):
         gh.write_text(FAUX_GH)
         gh.chmod(0o755)
         env = {"PATH": str(bin_dir) + os.pathsep + "/usr/bin:/bin"}
-        with mock.patch.object(mechanics, "configured",
+        with mock.patch.object(mechanics, "configured_in_place",
                                side_effect=mechanics.MechanicsError("canon absent")):
             info = gi.apply(env, "dev-x", str(config), str(state), "10262",
                             cfg=object())
