@@ -35,6 +35,14 @@ puis exige une preuve autorisant `merge` sur cette tête. Une exception de
 paquet ne dispense pas de cette autorisation. Les projets déclarés sans
 branche de production restent exempts. Les fusions hors outillage ne sont pas couvertes par cette garde.
 
+La table des branches de production du `gh` généré
+(`ameesh.github_identity`, #10262) est compilée depuis le même document du
+canon appliqué : `projects.<projet>.production.branch`, lu à la racine du
+dépôt ou, quand le canon vit dans un sous-répertoire, dans
+`<préfixe>/processus/mecanique.yaml` (#10339). Seule cette table lit le
+préfixe ; un document absent ou illisible laisse la table vide et le
+signalement dans `problem`, jamais une branche devinée.
+
 La signature créée pour une prod-go couvre au moins son échéance `until`.
 Une approbation pré-signée plus courte est refusée ; l’export et le consommateur
 vérifient également l’échéance signée `expires`.

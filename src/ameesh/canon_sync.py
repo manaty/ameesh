@@ -2643,7 +2643,10 @@ def sync_mechanics(canon: Canon) -> MechanicsSync:
     if source.prefix:
         # le lecteur strict lit `processus/mecanique.yaml` à la racine Git du
         # canon : sous un sous-répertoire, il lirait un autre fichier que celui
-        # du canon appliqué — refus explicite, jamais un document voisin
+        # du canon appliqué — refus explicite, jamais un document voisin.
+        # #10339 : seule la table des branches de production
+        # (`github_identity`, `mechanics.configured_in_place`) lit le document
+        # du préfixe ; ce constat garde le refus des consommateurs historiques.
         done.status = "invalid"
         done.error = ("canon under a sub-directory (%s): the mechanics are read "
                       "at the Git root only" % source.prefix)
