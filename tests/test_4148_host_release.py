@@ -80,11 +80,12 @@ class StagingOffTest(unittest.TestCase):
         return row
 
     def reason(self, control=None, capacity="burst", status="done",
-               powering=False):
+               powering=False, held=None):
         store = NS(host_lifecycle=NS(get=lambda host: control or self.control()))
         queue = mock.Mock()
         queue.status.return_value = status
         queue.powering.return_value = powering
+        queue.stopped_since_done.return_value = held
         with mock.patch.object(host_release.storage, "of", return_value=store), \
                 mock.patch("ameesh.storage.postgres.vm_adapter.Queue",
                            return_value=queue):
@@ -120,6 +121,20 @@ class StagingOffTest(unittest.TestCase):
                             None, object(), "ag2", canons=[self.canon()]))
                 else:
                     self.assertIsNone(self.reason(**kwargs))
+
+    def test_a_stop_of_an_earlier_epoch_still_holds(self):
+        # #10374: stop done in epoch 1, draining request opens epoch 2.
+        reason = self.reason(status=None, held=1)
+        self.assertTrue(reason.startswith(host_release.STAGING_OFF_MARKER))
+        self.assertIn("release epoch 1", reason)
+        self.assertIsNone(self.reason(status=None, held=None))
+        # The fallback never stands in for the current epoch's own request.
+        self.assertIsNone(self.reason(status="pending", held=2))
+        for doubt in (dict(powering=True),
+                      dict(control=self.control(return_requested_ts=1.0)),
+                      dict(control=self.control(claims_open=True))):
+            with self.subTest(doubt):
+                self.assertIsNone(self.reason(status=None, held=1, **doubt))
 
     def test_an_unreadable_canon_is_doubt(self):
         with mock.patch.object(host_release, "_canon_read",

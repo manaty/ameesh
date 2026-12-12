@@ -246,6 +246,13 @@ def _canon_read(cfg):
     return out, unknown
 
 
+#: #10374: freshness of the provider observation that carries a stop of an
+#: earlier release epoch (the worker observes a draining host every tick), and
+#: the margin between the settled stop and the tick that observes it stopped.
+STAGING_OFF_OBSERVATION_FRESH_S = 900.0
+STAGING_OFF_STOP_SLACK_S = 120.0
+
+
 def staging_off_reason(cfg, db, host, *, canons=None) -> str | None:
     """#9984: why a burst host is off for staging, or None (still required).
 
@@ -256,7 +263,11 @@ def staging_off_reason(cfg, db, host, *, canons=None) -> str | None:
     classes `burst`, with claims closed, a `draining` lifecycle, no wake
     requested and no power-on committed (`poweron_at` unset, #51971): a `lost`
     host, a committed wake or any unreadable evidence is doubt and keeps the
-    host required. The returned reason starts with the exact
+    host required. #10374: a draining request that opens a new release
+    epoch on a host already stopped keeps the settled stop of an earlier
+    epoch of the same generation as proof, only while the fresh provider
+    observation reads `stopped` continuously since that stop. The returned
+    reason starts with the exact
     `STAGING_OFF_MARKER` prefix, the only value consumers trust."""
     try:
         if canons is None:
@@ -287,10 +298,21 @@ def staging_off_reason(cfg, db, host, *, canons=None) -> str | None:
         # (#51971), and clears it once the host answers.
         if queue.powering(host):
             return None
-        if queue.status(host, generation, epoch, "idle-drained") != "done":
+        if queue.status(host, generation, epoch, "idle-drained") == "done":
+            return ("%s: stop request done (generation %s, release epoch %s), "
+                    "claims closed" % (STAGING_OFF_MARKER, generation, epoch))
+        # #10374: a draining request of a new epoch on a host already stopped
+        # opens that epoch without a stop of its own; the settled stop of an
+        # earlier epoch of the same generation still holds while the fresh
+        # provider observation says stopped continuously since it.
+        held = queue.stopped_since_done(
+            host, generation, epoch, max_age_s=STAGING_OFF_OBSERVATION_FRESH_S,
+            slack_s=STAGING_OFF_STOP_SLACK_S)
+        if held is None or held == epoch:
             return None
         return ("%s: stop request done (generation %s, release epoch %s), "
-                "claims closed" % (STAGING_OFF_MARKER, generation, epoch))
+                "provider stopped since, release epoch %s, claims closed"
+                % (STAGING_OFF_MARKER, generation, held, epoch))
     except Exception:  # noqa: BLE001 - unreadable evidence is doubt, not proof
         return None
 
