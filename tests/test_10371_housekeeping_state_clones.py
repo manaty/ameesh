@@ -340,6 +340,25 @@ class StateClonesTest(unittest.TestCase):
         self.assertIn("local ref refs/heads/wip", row["detail"])
         self.assertTrue(os.path.isdir(path))
 
+    def test_stale_remote_tracking_ref_alone_keeps_the_clone(self):
+        """cx2 #10371: a branch deleted on the forge may survive only in
+        refs/remotes/*, with no local branch; that copy is a subject too."""
+        path = self.clone()
+        base = _git(path, "rev-parse", "--abbrev-ref", "HEAD").strip()
+        _git(path, "checkout", "-q", "-b", "tmp")
+        self.commit(path)
+        _git(path, "push", "-q", "origin", "HEAD:refs/heads/tmp")
+        _git(path, "fetch", "-q", "origin")
+        _git(path, "checkout", "-q", base)
+        _git(path, "branch", "-q", "-D", "tmp")
+        # deleted on the forge by another host: a push would also prune the
+        # clone's own remote-tracking copy
+        _git(self.main, "branch", "-q", "-D", "tmp")
+        row = self.plan_for(path, self.reap())
+        self.assertEqual(row["action"], "garde")
+        self.assertIn("refs/remotes/origin/tmp", row["detail"])
+        self.assertTrue(os.path.isdir(path))
+
     def test_local_branch_reachable_from_a_live_remote_tip_is_removed(self):
         """An ancestor of a current origin tip is preserved: no exact name
         needed when origin still carries the commit's history."""

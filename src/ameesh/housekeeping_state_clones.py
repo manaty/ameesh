@@ -176,11 +176,12 @@ def _git_input(args: list[str], path: str, text: str, *, budget):
 def _local_refs(path: str, budget) -> list[tuple[str, str, str]] | None:
     """`(refname, object, commit)` of every local ref and of a detached HEAD.
 
-    `refs/remotes/*` is neither a subject nor a proof base: only a live origin
-    read names what is preserved now. `commit` is empty for an object that is
-    not a commit (a tag whose peeled commit is unreadable, a tree): its ref
-    cannot be proved by reachability and the caller keeps the clone. None
-    when Git cannot list them."""
+    `refs/remotes/*` is a subject like any other local ref (cx2 #10371): a
+    branch deleted or force-pushed on the forge may survive only in this
+    cached ref, so it is proved or it keeps the clone. `commit` is empty for
+    an object that is not a commit (a tag whose peeled commit is unreadable,
+    a tree): its ref cannot be proved by reachability and the caller keeps
+    the clone. None when Git cannot list them."""
     proc = hk._git(["for-each-ref",
                     "--format=%(refname) %(objectname) %(objecttype) %(*objectname)"],
                    path, budget=budget)
@@ -193,8 +194,6 @@ def _local_refs(path: str, budget) -> list[tuple[str, str, str]] | None:
             return None
         ref, obj, kind = fields[0], fields[1], fields[2]
         commit = obj if kind == "commit" else (fields[3] if len(fields) > 3 else "")
-        if ref.startswith("refs/remotes/"):
-            continue
         if not ref.startswith("refs/"):
             return None
         rows.append((ref, obj, commit if _SHA.match(commit) else ""))
@@ -348,13 +347,15 @@ def _origin_refs(path: str, cache: dict, budget) -> set | None:
 def _refs_guards(path: str, *, budget, remote: dict) -> str:
     """Why a local ref is not proved preserved off-host, empty when all are.
 
-    No local ref is exempt, including the fetch caches: the branch a cache
-    was fetched from may have been deleted or force-pushed since. Every ref
-    and a detached HEAD needs one of three proofs: reachable from a commit a
-    live origin ref names now (the commit survives there), named exactly by a
-    live origin ref (a branch tip, an annotated tag object), or a derived
-    train commit whose parents are proved (module docstring). The first
-    unproved ref is the reason; the clone stays."""
+    No local ref is exempt, including the fetch caches and the
+    `refs/remotes/*` copies: the branch a cache was fetched from may have
+    been deleted or force-pushed since, and the stale copy may then be the
+    last one naming its commit. Every ref and a detached HEAD needs one of
+    three proofs: reachable from a commit a live origin ref names now (the
+    commit survives there), named exactly by a live origin ref (a branch
+    tip, an annotated tag object), or a derived train commit whose parents
+    are proved (module docstring). The first unproved ref is the reason; the
+    clone stays."""
     rows = _local_refs(path, budget)
     if rows is None:
         return "local refs unreadable"
