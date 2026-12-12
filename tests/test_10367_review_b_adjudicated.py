@@ -39,7 +39,8 @@ class GuardFindingTest(unittest.TestCase):
 
     def resolution(self, milestone_id=1, *, state="confirmed",
                    basis="correction", correction_sha=CORRECTION,
-                   witness=SHA, independent=True, created_ts=T) -> dict:
+                   witness=SHA, independent=True, created_ts=T,
+                   withdrawn_by="") -> dict:
         return {int(milestone_id): {
             "milestone_id": int(milestone_id),
             "witness_sha": witness,
@@ -48,6 +49,7 @@ class GuardFindingTest(unittest.TestCase):
             "correction_sha": correction_sha,
             "independent": independent,
             "created_ts": created_ts,
+            "withdrawn_by": withdrawn_by,
         }}
 
     def guard(self, verdicts, *, resolutions=None, retired=(), absent=(),
@@ -91,21 +93,50 @@ class GuardFindingTest(unittest.TestCase):
 
     # -- constat infirmé --------------------------------------------------
 
-    def test_a_refuted_b_no_longer_blocks(self):
+    def test_a_withdrawal_by_the_reviewer_does_not_block(self):
         out = self.guard(
             [("cx1", "blocked", T), ("cx2", "ok", T + 10)],
             resolutions=self.resolution(state="refuted", basis="withdrawal",
-                                        correction_sha=None))
+                                        correction_sha=None,
+                                        withdrawn_by="cx1"))
         self.assertEqual(out["accepted"], ["cx2"])
 
-    def test_a_refuted_b_still_leaves_the_verdict_due(self):
+    def test_a_withdrawal_by_the_reviewer_still_leaves_the_verdict_due(self):
         with self.assertRaises(work.WorkError) as caught:
             self.guard(
                 [("cx1", "blocked", T)],
                 resolutions=self.resolution(state="refuted", basis="withdrawal",
-                                            correction_sha=None))
+                                            correction_sha=None,
+                                            withdrawn_by="cx1"))
         self.assertNotIn("bloquant", str(caught.exception))
         self.assertIn("0 rendu(s)", str(caught.exception))
+
+    def test_a_refuted_b_of_an_active_reviewer_still_blocks(self):
+        # B impl-13 (#54100) : une adjudication `refuted` d'une autre famille
+        # n'écarte pas le B d'un relecteur actif, même suivie d'un `ok`.
+        with self.assertRaises(work.WorkError) as caught:
+            self.guard(
+                [("cx1", "blocked", T), ("cl1", "ok", T + 10)],
+                resolutions=self.resolution(state="refuted", basis="evidence",
+                                            correction_sha=None))
+        self.assertIn("bloquant", str(caught.exception))
+
+    def test_a_third_party_cannot_withdraw_an_active_reviewers_b(self):
+        with self.assertRaises(work.WorkError) as caught:
+            self.guard(
+                [("cx1", "blocked", T), ("cx2", "ok", T + 10)],
+                resolutions=self.resolution(state="refuted", basis="withdrawal",
+                                            correction_sha=None,
+                                            withdrawn_by="cl1"))
+        self.assertIn("bloquant", str(caught.exception))
+
+    def test_a_refuted_b_lifts_when_the_reviewer_is_gone(self):
+        out = self.guard(
+            [("cx1", "blocked", T), ("cx2", "ok", T + 10)],
+            retired={"cx1"},
+            resolutions=self.resolution(state="refuted", basis="evidence",
+                                        correction_sha=None))
+        self.assertEqual(out["accepted"], ["cx2"])
 
     # -- correction confirmée, relecteur retiré ---------------------------
 

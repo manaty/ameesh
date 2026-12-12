@@ -25,7 +25,10 @@ constat. Une correction de jugement s'écrit par une nouvelle ligne ; la base
 refuse les UPDATE. Aucun compte d'avis, aucune famille, aucune politique et
 aucune porte de fusion ne sont modifiés : M3 est une observation. M1
 (`model_evaluation_report`) lit l'état effectif pour montrer confirmé /
-infirmé / non tranché.
+infirmé / non tranché. #10367 : la garde de clôture d'une relecture après
+fusion relit ce même état, sans changer le quorum ni les familles, pour savoir
+si le B qui la bloque a été retiré par son relecteur ou si celui-ci a quitté
+le registre.
 
 L'**adjudicateur** doit être indépendant des familles jugées : les auteurs
 prouvés au gel (la marque de désignation), le relecteur du B (le reçu de

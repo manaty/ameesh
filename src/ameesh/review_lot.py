@@ -83,8 +83,9 @@ un delta différent ou une preuve Git absente ne dispensent de rien : la
 relecture reste due, et le doute n'ouvre jamais une dispense (§8).
 
 #10367 : un B explicitement tranché (#6669) n'est plus une impasse quand son
-relecteur est retiré. Un constat `refuted` (adjudication indépendante) ne
-bloque plus ; un constat `confirmed` avec correctif est levé par un `ok`
+relecteur est retiré. Un constat `refuted` ne bloque plus quand le relecteur
+l'a retiré lui-même (`basis=withdrawal`) ou a quitté le registre ; un constat
+`confirmed` avec correctif est levé par un `ok`
 postérieur au correctif (ou à son adjudication) d'un relecteur de la **même
 famille**, jamais par un avis d'une autre famille : la mission due reste celle
 de la famille nommée (#6990/#10138). La lecture ne change ni le quorum ni les
@@ -1896,15 +1897,18 @@ def _finding_lifts(db, block: dict, resolution: Optional[dict], oks, *,
                    repo: str = "") -> bool:
     """#10367 : une résolution explicite (#6669) lève-t-elle ce B ?
 
-    `refuted` lève le constat : un adjudicateur indépendant l'a retiré ou
-    infirmé. `confirmed` avec un correctif (`basis=correction`) ne lève le
-    blocage que si son relecteur ne peut plus rendre le verdict (retiré ou
-    absent) et qu'un `ok` **postérieur au blocage et au correctif** (ou, à
-    défaut de commit lisible, à son adjudication) d'un relecteur de la **même
-    famille** est rendu sur la tête fusionnée. La famille reste l'unité de la
-    mission due (#6990/#10138) : un avis d'une autre famille ne remplace pas
-    la famille nommée. Un `confirmed` sans correctif, ou `undecided`, laisse
-    le blocage en vigueur : la correction puis le verdict restent dus.
+    `refuted` ne lève le constat que si le relecteur ne peut plus le retirer
+    (retiré ou absent), ou si c'est **lui** qui l'a retiré (`basis=withdrawal`
+    et `withdrawn_by` = son nom). Un relecteur actif garde son B : une
+    adjudication d'une autre famille ne l'écarte pas (#10367 B impl-13).
+    `confirmed` avec un correctif (`basis=correction`) ne lève le blocage que
+    si son relecteur ne peut plus rendre le verdict (retiré ou absent) et
+    qu'un `ok` **postérieur au blocage et au correctif** (ou, à défaut de
+    commit lisible, à son adjudication) d'un relecteur de la **même famille**
+    est rendu sur la tête fusionnée. La famille reste l'unité de la mission
+    due (#6990/#10138) : un avis d'une autre famille ne remplace pas la
+    famille nommée. Un `confirmed` sans correctif, ou `undecided`, laisse le
+    blocage en vigueur : la correction puis le verdict restent dus.
     """
     if not isinstance(resolution, dict) or not bool(resolution.get("independent")):
         return False
@@ -1912,14 +1916,20 @@ def _finding_lifts(db, block: dict, resolution: Optional[dict], oks, *,
     witness = str(resolution.get("witness_sha") or "").strip().lower()
     if witness and witness != str(mark.get("sha") or "").strip().lower():
         return False
+    actor = str(block.get("actor") or "").strip()
     state = str(resolution.get("state") or "").strip()
     if state == "refuted":
-        return True
+        if not actor:
+            return False              # un B sans acteur ne se retire pas par lui-même
+        if _reviewer_gone(db, actor):
+            return True
+        return (str(resolution.get("basis") or "").strip() == "withdrawal"
+                and str(resolution.get("withdrawn_by") or "").strip().lower()
+                == actor.lower())
     if state != "confirmed" or str(resolution.get("basis") or "").strip() != "correction":
         return False
     if not str(resolution.get("correction_sha") or "").strip():
         return False
-    actor = str(block.get("actor") or "").strip()
     family = str(block.get("family") or "").strip().lower()
     if not family or not _reviewer_gone(db, actor):
         return False
@@ -1958,7 +1968,8 @@ def guard_delivery(db, item: dict) -> dict:
     (la correction puis un verdict `ok` restent dus).
 
     #10367 : une résolution explicite du constat (#6669) est relue. Un B
-    `refuted` ne bloque plus ; un B `confirmed` avec correctif est levé quand
+    `refuted` ne bloque plus quand son relecteur l'a retiré lui-même ou a
+    quitté le registre ; un B `confirmed` avec correctif est levé quand
     son relecteur est retiré (ou absent) et qu'un relecteur de la même famille
     rend un `ok` postérieur au blocage **et au correctif** (ou, à défaut, à son
     adjudication) sur la tête fusionnée. La correction et le verdict d'un
