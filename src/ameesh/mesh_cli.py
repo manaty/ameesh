@@ -2124,8 +2124,11 @@ def _work_actor(cfg: Config, db, args: argparse.Namespace) -> None:
         args.actor = work.forcer(cfg, db, args.actor)
         return
     if args.work_command == "estimates" and getattr(args, "publish", False):
-        # #3501 : la table de référence (L157b) est le passage de l'auditeur
-        args.actor = work.publisher(cfg, db, args.actor)
+        # #3501 : la table de référence (L157b) est le passage de l'auditeur.
+        # #10186 : la porte d'une commande de rôle est tenue jusqu'à
+        # l'écriture (`estimates.publish`), pas seulement vérifiée ici.
+        args.actor, args.publish_fence = work.publisher_with_fence(
+            cfg, db, args.actor)
         return
     if args.work_command == "milestone" and getattr(args, "kind", "") in ("frozen", "verdict"):
         # #2928 : une session liée ne pose un gel ou un verdict qu'en son nom.

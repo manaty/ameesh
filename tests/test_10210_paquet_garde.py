@@ -235,6 +235,29 @@ class ClientGuardFaultsTest(unittest.TestCase):
         self.assertTrue(any(line.startswith("commit ")
                             for line in found[2]))
 
+    def test_message_d_un_commit_intermediaire_situe_l_unite(self) -> None:
+        # #10355 : la composition fusionne chaque source en `--no-ff` ; la
+        # garde lit tous les messages `base..HEAD`, dont le premier commit
+        # d'une source à deux commits, qui n'est ni la fusion ni la tête.
+        repo = self.repo
+        repo.git("checkout", "-q", "-b", "lot-a", repo.base)
+        source_a = repo.unit({"pkg/a.txt": "a\n"}, "lot a")
+        repo.git("checkout", "-q", "-b", "lot-b", repo.base)
+        faulty = repo.unit({"pkg/b.txt": "b\n"}, "lot b cite %s" % FAKE)
+        source_b = repo.unit({"pkg/b.txt": "b2\n"}, "lot b suite")
+        repo.git("checkout", "-q", "-b", "paquet", repo.base)
+        repo.git("merge", "-q", "--no-ff", "-m", "unité 1", "lot-a")
+        first = repo.rev("HEAD")
+        repo.git("merge", "-q", "--no-ff", "-m", "unité 2", "lot-b")
+        second = repo.rev("HEAD")
+        found, why = auto.client_guard_faults(
+            repo.root, repo.composition([first, second], [source_a, source_b]),
+            repo.base, log=lambda _line: None)
+        self.assertEqual(why, "")
+        self.assertEqual(list(found), [2])
+        self.assertTrue(any(line.startswith("commit " + faulty[:12])
+                            for line in found[2]), found)
+
     def test_garde_illisible_ne_conclut_pas(self) -> None:
         first = self.repo.unit(
             {"tests/client_fingerprints.txt": None}, "unité 1 retire les empreintes")

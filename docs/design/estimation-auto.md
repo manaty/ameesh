@@ -36,8 +36,9 @@ The result is written as one `work_item_estimates` row with
 keeps the estimate **in force**:
 
 * no human estimate: the module estimate is in force (`source = module`,
-  author `module`). It satisfies the "estimate required" obligation of an
-  agent (L157);
+  author `module`), whatever the depth of the fallback — including the
+  widest, type-only level (decision #250095, section below). It satisfies the
+  "estimate required" obligation of an agent (L157);
 * a human estimate is given: it stays in force, and the module's row is kept
   beside it — never in front of it. The correction is a learned signal: the
   measurement of the module is not overwritten;
@@ -57,6 +58,26 @@ already module-sourced. A human estimate in force is never overwritten. A
 module failure never blocks the assignment: the assignment holds and the
 result carries `estimate_warning`. Reassigning to the same holder does not
 re-estimate; `claim` on one's own lot is a no-op.
+
+## Widest-level fallback: in force automatically (decision #250095)
+
+The fallback climbs from the finest group to the type alone
+(`estimation_engine.LEVELS`). When the type-only group is the first one with
+at least `min_samples` values — the case of an unsized lot whose project has
+too few deliveries — the lot still receives that p50: the row is written with
+`kind = 'module'` and kept in force, exactly like a narrower group's estimate.
+There is **no** separate "low-confidence proposal" state that would leave the
+lot unestimated; the owner chose `auto` (decision #250095, human:smichea,
+2026-12-12, signed).
+
+A lot estimated only from the type group therefore stays in the plan and in
+the totals. The adapter returns the selected `group` (`{"type": …}` for the
+widest level) and its `samples`; the companion lot #10181 carries the level
+with the module row and exposes it, with the sample count, in the persisted
+estimate and in `ameesh-portfolio-gantt/1` `estimate.module`, so a client can
+display the value as low confidence without dropping the lot. The value stays
+reversible and measurable: a human estimate remains in force in front of it,
+and the reference table (#9774) measures the module like any other estimate.
 
 ## Storage (migration 0643)
 
@@ -111,3 +132,8 @@ for the real assignee without overwriting a human estimate, and the
 `work show` / `work plan` lines (shown on divergence, absent inside the
 interval). The divergence cases are pure; the creation, assignment and display
 cases run on the test database.
+
+`tests/test_10183_type_fallback_auto.py` covers the widest-level fallback of
+decision #250095: the type-only group is selected and named, the fallback is
+in force at creation and at assignment, a human estimate stays in front of it,
+and a type the corpus cannot place keeps the former refusal.

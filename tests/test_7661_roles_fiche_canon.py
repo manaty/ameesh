@@ -139,12 +139,12 @@ class RoleTimersTest(unittest.TestCase):
         self.assertIn(role_timers.PAQUET_PASS, names)
         self.assertIn(role_timers.CARTE_PASS, names)
 
-    def test_the_auditor_role_carries_only_its_short_pass(self):
+    def test_the_auditor_role_carries_its_short_pass_and_the_table(self):
         report = self.plan(row("veille", ["auditeur"]))
         self.assertTrue(report["auditor"])
         self.assertFalse(report["observation"])
         self.assertEqual([item["name"] for item in report["timers"]],
-                         ["auditeur-court"])
+                         ["auditeur-court", "estimates"])
 
     def test_a_bare_profile_installs_nothing_special(self):
         report = self.plan(row("dev", []))

@@ -299,6 +299,18 @@ PILOT_RUN = "pilote"
 #: #10013 : le `run=` d'une recomposition qui admet des membres revalidés à
 #: leur nouvelle tête (`paquet-auto --refresh`).
 REFRESH_RUN = "membre-revalide"
+#: #10362 : le `run=` d'une recomposition demandée par un désarmement de
+#: l'auto-merge « target advanced since composition » (§12 : cible bougée sans
+#: conflit = paquet mis à jour et CI relancée, sans geste du pilote).
+TARGET_RUN = "cible-avancee"
+#: #10362 : la note de `packet_automerge._gate_locked` qui désarme une tête
+#: parce que la cible a avancé depuis sa composition. Les atterrissages de
+#: coupure seuls (version, notes) ne désarment pas (`_target_tested`, #173).
+TARGET_DISARM_RE = re.compile(
+    r"^auto-merge disarmed repo=\S+ pr=\d+ sha=([0-9a-f]{7,40}) .*"
+    r"target advanced since composition")
+#: #10362 : une unité écartée pour conflit par paquet-auto.
+CONFLICT_DISCARD_RE = re.compile(r"^écarté #(\d+) : conflit", re.MULTILINE)
 FAILED_RE = re.compile(r"^paquet-horaire: échec (composition|recomposition) n=(\d+) base=(\S+)")
 FENCED_RE = re.compile(
     r"^paquet-horaire: non concluant (composition|recomposition) n=(\d+) base=(\S+)")
@@ -2446,6 +2458,17 @@ def after_compose(ctx: Context, carrier: int, name: str, result: Result,
         # paquet-auto a noté le porteur et prévenu le pilote d'un rouge
         return "#%d %s : fusionné pendant les tests par unité, rien à publier" % (
             carrier, name)
+    conflicts = CONFLICT_DISCARD_RE.findall(result.stdout)
+    if this.run_id == TARGET_RUN and conflicts:
+        # #10362 : la cible avancée entre en conflit avec des unités ; elles
+        # sont écartées (coupure suivante) et le pilote est réveillé.
+        ctx.mail(ctx.pilot, carrier,
+                 "#%d %s : recomposition après cible avancée ; unité(s) en "
+                 "conflit écartée(s) : %s (coupure suivante). Vérifier le "
+                 "paquet ; au besoin, recomposer puis `ameesh ci run %d --full`."
+                 "\n\n%s" % (carrier, name,
+                             ", ".join("#%s" % lot for lot in conflicts),
+                             carrier, auto._tail(result.text, 30)))
     item = show(ctx, carrier)
     if this.run_id == PILOT_RUN:
         # #10164 (B cx2) : la reprise d'une recomposition du pilote finalise
@@ -2824,6 +2847,27 @@ def follow(ctx: Context, item: dict) -> str:
         return attempt(ctx, carrier, name,
                        Attempt(RECOMPOSITION, 1, sha, run_id="parallel-proof",
                                only=carrier_group(item), force=True))
+    if target_disarmed(item, sha):
+        # #10362 : l'auto-merge a désarmé la tête gelée parce que la cible a
+        # avancé ; la CI demandée sur l'ancienne base est refusée par le gel.
+        # Recomposer les mêmes unités sur la nouvelle tête de la cible, une
+        # fois par tête désarmée ; `publish` redemande ensuite la ci-full.
+        # Un conflit ou un échec réveille le pilote (`after_compose`).
+        if not name:
+            ctx.mail(ctx.pilot, carrier,
+                     "#%d : auto-merge désarmé (cible avancée) mais branche de "
+                     "paquet illisible : recomposer puis `ameesh ci run %d --full`."
+                     % (carrier, carrier))
+            return "#%d : cible avancée, branche illisible, pilote prévenu" % carrier
+        run = run_for(ci_status(ctx, carrier), sha)
+        if run is not None and str(run.get("status") or "") in RUN_IN_FLIGHT:
+            ctx.must("ci", "cancel", str(carrier), "--all",
+                     what="annulation de la ci-full #%d sur une base dépassée" % carrier)
+        ctx.say("#%d : auto-merge désarmé, cible avancée depuis la composition ; "
+                "recomposition sur la nouvelle tête" % carrier)
+        return attempt(ctx, carrier, name,
+                       Attempt(RECOMPOSITION, 1, sha, run_id=TARGET_RUN,
+                               only=carrier_group(item), force=True))
     noted = marks(item)
     if MARK_CI + sha not in noted:
         return publish(ctx, item)
@@ -2838,6 +2882,24 @@ def follow(ctx: Context, item: dict) -> str:
     if run.get("status") == "success":
         return "#%d : ci-full verte sur %s, fusion automatique" % (carrier, sha[:12])
     return finished_red(ctx, item, sha, run, noted)
+
+
+def target_disarmed(item: dict, sha: str) -> bool:
+    """#10362 : la tête gelée `sha` a été désarmée pour cible avancée, et
+    aucune recomposition `TARGET_RUN` n'est encore partie de cette tête.
+
+    Une seule recomposition automatique par tête désarmée : son échec ou son
+    conflit passe au pilote, jamais une boucle de recompositions."""
+    if not sha:
+        return False
+    disarmed = any(
+        (match := TARGET_DISARM_RE.match(str(event.get("note") or "")))
+        and sha.startswith(match.group(1))
+        for event in item.get("events") or ())
+    if not disarmed:
+        return False
+    return not any(a.step == RECOMPOSITION and a.run_id == TARGET_RUN
+                   and a.base == sha for a in attempts(item))
 
 
 def finished_red(ctx: Context, item: dict, sha: str, run: dict,
@@ -2864,7 +2926,8 @@ def finished_red(ctx: Context, item: dict, sha: str, run: dict,
     # #4237 : une recomposition du pilote n'use pas le retrait automatique
     recomposed = len({a.run_id for a in attempts(item)
                       if a.step == RECOMPOSITION
-                      and a.run_id not in (PILOT_RUN, "parallel-proof", CONTRACT_PROOF_RUN)})
+                      and a.run_id not in (PILOT_RUN, "parallel-proof", CONTRACT_PROOF_RUN,
+                                         TARGET_RUN)})
     if verdict.deterministic and recomposed < MAX_RECOMPOSITIONS:
         # #7691 : le rejeu sur la tête confirme le rouge, il ne désigne pas
         # l'unité — la tête contient déjà toutes les unités, donc le test y
