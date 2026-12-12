@@ -73,7 +73,7 @@ class GuardFindingTest(unittest.TestCase):
                 "created_ts": created_ts}
         source = {"id": self.LOT, "assignee": "a1", "app": "ameesh"}
         family_of = {"r1": "deepseek", "cx1": "codex", "cx2": "codex",
-                     "cl1": "claude", "gone": "codex"}
+                     "cl1": "claude", "gone": "codex", "a1": "deepseek"}
 
         def family(_db, mark):
             return family_of.get(str(mark.get("actor") or ""), "")
@@ -246,6 +246,30 @@ class GuardFindingTest(unittest.TestCase):
             evidence={"sha": CORRECTION, "in_head": False, "at": T},
             ancestors={(SHA, LATER), (CORRECTION, LATER)})
         self.assertEqual(sorted(out["accepted"]), ["cx2", "r1"])
+
+    def test_a_later_ok_of_the_authors_family_cannot_lift(self):
+        # B cx2 #254300 : l'exclusion de la famille de l'auteur vaut avant la
+        # levée ; sinon cet `ok` écarte le B et un autre quorum clôt.
+        with self.assertRaises(work.WorkError) as caught:
+            self.guard(
+                [("cx1", "blocked", T), ("cx2", "ok", T + 10, LATER),
+                 ("r1", "ok", T + 11), ("cl1", "ok", T + 12)],
+                retired={"cx1"}, author_family="codex", required=2,
+                resolutions=self.resolution(),
+                evidence={"sha": CORRECTION, "in_head": False, "at": T},
+                ancestors={(SHA, LATER), (CORRECTION, LATER)})
+        self.assertIn("bloquant", str(caught.exception))
+
+    def test_a_later_ok_from_the_author_cannot_lift(self):
+        with self.assertRaises(work.WorkError) as caught:
+            self.guard(
+                [("r1", "blocked", T), ("a1", "ok", T + 10, LATER),
+                 ("cx2", "ok", T + 11), ("cl1", "ok", T + 12)],
+                retired={"r1"}, author_family="deepseek", required=2,
+                resolutions=self.resolution(),
+                evidence={"sha": CORRECTION, "in_head": False, "at": T},
+                ancestors={(SHA, LATER), (CORRECTION, LATER)})
+        self.assertIn("bloquant", str(caught.exception))
 
     # -- ce qui ne lève pas ----------------------------------------------
 

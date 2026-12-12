@@ -2134,14 +2134,17 @@ def guard_delivery(db, item: dict) -> dict:
             # #10367 : une résolution explicite (#6669) peut le lever.
             blocked.append({"mark": mark, "actor": actor or "?", "family": family})
             continue
-        if later:
-            later_oks.append({"mark": mark, "actor": actor or "?",
-                              "family": family})
-            continue
+        # #10367 (B cx2 #254300) : ces exclusions valent avant tout usage de
+        # l'avis, y compris pour lever le B d'un relecteur retiré — un `ok` du
+        # relecteur ou de sa famille ne recante pas un constat de cette famille.
         if author and actor and actor.lower() == author.lower():
             continue                  # on ne relit pas son propre travail
         if family and author_family and family == author_family:
             continue                  # la famille de l'auteur ne compte pas
+        if later:
+            later_oks.append({"mark": mark, "actor": actor or "?",
+                              "family": family})
+            continue
         # #10367 : les `ok` sont relus aussi pour lever le B d'un relecteur
         # retiré, même quand leur famille n'est pas celle du quorum : la
         # famille recante son propre constat.
