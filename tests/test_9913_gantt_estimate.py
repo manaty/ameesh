@@ -14,25 +14,36 @@ class EstimateFoldTest(unittest.TestCase):
     def fold(self, **row):
         return roadmap_gantt._estimate(dict({"id": 1}, **row))
 
-    def test_module_in_force_carries_its_p80_and_metric(self):
+    def test_module_in_force_carries_its_p80_metric_and_delay(self):
         row = self.fold(estimate_minutes=17, estimate_kind="module", module_minutes=17,
-                        module_p80_minutes=37, module_metric="effort")
+                        module_p80_minutes=37, module_metric="effort",
+                        module_delay_minutes=8640, module_delay_p80_minutes=8700)
         self.assertEqual(row, {"id": 1, "estimate_minutes": 17, "estimate": {
             "minutes": 17, "kind": "module", "p80_minutes": 37, "metric": "effort",
-            "module": {"minutes": 17, "p80_minutes": 37, "metric": "effort"}}})
+            "effort_minutes": 17, "effort_p80_minutes": 37,
+            "delay_minutes": 8640, "delay_p80_minutes": 8700,
+            "module": {"minutes": 17, "p80_minutes": 37, "metric": "effort",
+                       "delay_minutes": 8640, "delay_p80_minutes": 8700}}})
 
     def test_human_in_force_has_no_p80_but_keeps_the_module_row(self):
         row = self.fold(estimate_minutes=240, estimate_kind="human", module_minutes=17,
-                        module_p80_minutes=37, module_metric="effort")
+                        module_p80_minutes=37, module_metric="effort",
+                        module_delay_minutes=8640, module_delay_p80_minutes=8700)
         self.assertEqual(row["estimate"], {
             "minutes": 240, "kind": "human", "p80_minutes": None, "metric": None,
-            "module": {"minutes": 17, "p80_minutes": 37, "metric": "effort"}})
+            "effort_minutes": None, "effort_p80_minutes": None,
+            "delay_minutes": None, "delay_p80_minutes": None,
+            "module": {"minutes": 17, "p80_minutes": 37, "metric": "effort",
+                       "delay_minutes": 8640, "delay_p80_minutes": 8700}})
 
     def test_no_estimate(self):
         row = self.fold(estimate_minutes=None, estimate_kind=None, module_minutes=None,
-                        module_p80_minutes=None, module_metric=None)
-        self.assertEqual(row["estimate"], {"minutes": None, "kind": None, "p80_minutes": None,
-                                           "metric": None, "module": None})
+                        module_p80_minutes=None, module_metric=None,
+                        module_delay_minutes=None, module_delay_p80_minutes=None)
+        self.assertEqual(row["estimate"], {
+            "minutes": None, "kind": None, "p80_minutes": None, "metric": None,
+            "effort_minutes": None, "effort_p80_minutes": None,
+            "delay_minutes": None, "delay_p80_minutes": None, "module": None})
 
 
 def attach(db, project, lots):
@@ -57,10 +68,13 @@ class GanttEstimatePostgresTest(project_links_tests.ProjectLinksTest):
                         "'{\"title\":\"A\",\"responsible\":\"human:alex\"}'::jsonb")
         work = storage.of(self.db).work
         module, human, none, cleared = (self.lot(t) for t in ("module", "human", "none", "cleared"))
-        work.record_module_estimate(module, minutes=20, p80=30, metric="effort")
-        work.record_module_estimate(module, minutes=25, p80=50, metric="effort")
+        work.record_module_estimate(module, minutes=20, p80=30, metric="effort",
+                                    delay=4320, delay_p80=5000)
+        work.record_module_estimate(module, minutes=25, p80=50, metric="effort",
+                                    delay=5000, delay_p80=6000)
         # The module row is older than the human estimate, which stays in force.
-        work.record_module_estimate(human, minutes=17, p80=37, metric="effort")
+        work.record_module_estimate(human, minutes=17, p80=37, metric="effort",
+                                    delay=8640, delay_p80=8700)
         work.set_estimate(human, 240, source="triage", actor="human:alex")
         work.set_estimate(cleared, 60, source="tool", actor="some-agent")
         self.assertEqual(work.clear_estimate(cleared, source="tool", actor="some-agent")["status"],
@@ -74,11 +88,19 @@ class GanttEstimatePostgresTest(project_links_tests.ProjectLinksTest):
         self.assertEqual(lots[module]["estimate_minutes"], 25)
         self.assertEqual(lots[module]["estimate"], {
             "minutes": 25, "kind": "module", "p80_minutes": 50, "metric": "effort",
-            "module": {"minutes": 25, "p80_minutes": 50, "metric": "effort"}})
+            "effort_minutes": 25, "effort_p80_minutes": 50,
+            "delay_minutes": 5000, "delay_p80_minutes": 6000,
+            "module": {"minutes": 25, "p80_minutes": 50, "metric": "effort",
+                       "delay_minutes": 5000, "delay_p80_minutes": 6000}})
         self.assertEqual(lots[human]["estimate"], {
             "minutes": 240, "kind": "human", "p80_minutes": None, "metric": None,
-            "module": {"minutes": 17, "p80_minutes": 37, "metric": "effort"}})
-        empty = {"minutes": None, "kind": None, "p80_minutes": None, "metric": None, "module": None}
+            "effort_minutes": None, "effort_p80_minutes": None,
+            "delay_minutes": None, "delay_p80_minutes": None,
+            "module": {"minutes": 17, "p80_minutes": 37, "metric": "effort",
+                       "delay_minutes": 8640, "delay_p80_minutes": 8700}})
+        empty = {"minutes": None, "kind": None, "p80_minutes": None, "metric": None,
+                 "effort_minutes": None, "effort_p80_minutes": None,
+                 "delay_minutes": None, "delay_p80_minutes": None, "module": None}
         self.assertEqual(lots[none]["estimate"], empty)
         self.assertEqual(lots[cleared]["estimate"], empty)
         self.assertEqual([(e["work_item_id"], e["blocker_id"]) for e in view["dependencies"]],
@@ -91,13 +113,16 @@ class GanttEstimateLimitedLoginTest(limited_login_tests.BureauRoleLimiteTest):
         # The reviewed limited-login contract already grants SELECT on
         # work_item_estimates: no new grant is needed for the Gantt read.
         lot = self.db.query("INSERT INTO work_items(title) VALUES ('gantt') RETURNING id")[0]["id"]
-        storage.of(self.db).work.record_module_estimate(lot, minutes=17, p80=37, metric="effort")
-        result = self.sql("SELECT m.p80_minutes, m.metric FROM work_items w "
-                          "LEFT JOIN LATERAL (SELECT e.p80_minutes, e.metric FROM work_item_estimates e "
+        storage.of(self.db).work.record_module_estimate(
+            lot, minutes=17, p80=37, metric="effort", delay=4320, delay_p80=5000)
+        result = self.sql("SELECT m.p80_minutes, m.metric, m.delay_minutes,"
+                          " m.delay_p80_minutes FROM work_items w "
+                          "LEFT JOIN LATERAL (SELECT e.p80_minutes, e.metric,"
+                          " e.delay_minutes, e.delay_p80_minutes FROM work_item_estimates e "
                           "WHERE e.work_item_id = w.id AND e.kind = 'module' "
                           "ORDER BY e.at DESC, e.id DESC LIMIT 1) m ON true WHERE w.id = %d" % lot)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "37|effort")
+        self.assertEqual(result.stdout.strip(), "37|effort|4320|5000")
 
 
 def load_tests(loader, tests, pattern):

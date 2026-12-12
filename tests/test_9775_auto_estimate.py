@@ -7,6 +7,9 @@ for the real assignee. A human estimate stays in force, both lines are kept in
 the module beside the human one when it leaves the p50–p80 interval or falls
 below half the p50. The estimate obligation of an agent is satisfied by the
 module estimate; without module data the old refusal remains.
+
+#10185: the module also persists the delay (request → delivery) as a field
+distinct from the effort; the two are never read as one another.
 """
 from __future__ import annotations
 
@@ -55,6 +58,22 @@ class DivergenceTest(unittest.TestCase):
         self.assertIsNone(estimates.divergence(self._view(10), None))
         self.assertIsNone(estimates.divergence(self._view(None), self._module()))
 
+    def test_a_human_duration_compares_to_the_module_delay_when_present(self):
+        # #10185: a human estimate is a work duration, so it is compared to
+        # the module's delay (for the dates), never to its effort.
+        module = dict(self._module(), delay_minutes=8640, delay_p80_minutes=9000)
+        self.assertIsNone(estimates.divergence(self._view(8700), module))
+        # 8000 is above the effort p80 (360) but below the delay p50 (8640):
+        # the comparison follows the delay, never the effort.
+        div = estimates.divergence(self._view(8000), module)
+        self.assertEqual(div["metric"], "delay")
+        self.assertEqual(div["reason"], "below p50")
+        self.assertEqual((div["p50_minutes"], div["p80_minutes"]), (8640, 9000))
+
+    def test_an_old_module_row_still_compares_to_its_effort(self):
+        div = estimates.divergence(self._view(600), self._module())
+        self.assertEqual(div["metric"], "effort")
+
 
 class AutomaticPrivacyTest(unittest.TestCase):
     def test_persisted_estimate_never_uses_visible_human_profile(self):
@@ -70,6 +89,43 @@ class AutomaticPrivacyTest(unittest.TestCase):
         self.assertEqual(result["minutes"], 120)
         self.assertEqual(engine.estimate.call_args.args[0]["profile"], "?")
         self.assertEqual(corpus.call_args.kwargs["seen_by"], "")
+
+
+class AutomaticMetricsTest(unittest.TestCase):
+    """#10185: the module estimate carries effort and delay as two distinct
+    fields (owner decision #250096); a missing delay never blocks the effort."""
+
+    def _run(self, body):
+        engine = mock.Mock()
+        engine.estimate.return_value = body
+        with (mock.patch.object(work_estimate, "observations", return_value=[]),
+              mock.patch.object(work_estimate.engine, "build", return_value=engine)):
+            return work_estimate.automatic(object(), project="team",
+                                           type="evolution")
+
+    def test_effort_and_delay_are_two_distinct_fields(self):
+        result = self._run({
+            "effort": {"p50": 45, "p80": 78, "samples": 54,
+                       "group": {"type": "evolution"}},
+            "delay": {"p50": 8640, "p80": 8700, "samples": 54,
+                      "group": {"type": "evolution"}}})
+        self.assertEqual((result["minutes"], result["p80_minutes"]), (45, 78))
+        self.assertEqual((result["delay_minutes"], result["delay_p80_minutes"]),
+                         (8640, 8700))
+        self.assertEqual(result["metric"], "effort")
+
+    def test_missing_delay_does_not_block_the_effort(self):
+        result = self._run({"effort": {"p50": 45, "p80": 78}})
+        self.assertEqual(result["minutes"], 45)
+        self.assertIsNone(result["delay_minutes"])
+        self.assertIsNone(result["delay_p80_minutes"])
+
+    def test_a_delay_p80_without_p50_is_dropped(self):
+        result = self._run({"effort": {"p50": 45, "p80": 78},
+                            "delay": {"p80": 9000}})
+        self.assertEqual(result["minutes"], 45)
+        self.assertIsNone(result["delay_minutes"])
+        self.assertIsNone(result["delay_p80_minutes"])
 
 
 class AutoEstimateTest(PgTestCase):
@@ -129,6 +185,10 @@ class AutoEstimateTest(PgTestCase):
         self.assertEqual(rows[0]["minutes"], 240)
         self.assertEqual(rows[0]["p80_minutes"], 312)
         self.assertEqual(rows[0]["metric"], "effort")
+        # #10185: the delay (request → delivery) is a distinct field; the five
+        # delivered lots span two days from creation to the merge.
+        self.assertEqual(rows[0]["delay_minutes"], 1440)
+        self.assertEqual(rows[0]["delay_p80_minutes"], 1440)
 
     def test_creation_keeps_both_the_human_and_the_module_estimate(self):
         item = self._new(estimate="3h", estimate_source="design")
@@ -139,6 +199,7 @@ class AutoEstimateTest(PgTestCase):
         self.assertEqual(rows[0]["minutes"], 180)
         self.assertEqual(rows[1]["minutes"], 240)
         self.assertEqual(rows[1]["p80_minutes"], 312)
+        self.assertEqual(rows[1]["delay_minutes"], 1440)
 
     def test_without_module_data_an_agent_estimate_is_still_required(self):
         with self.assertRaises(work.WorkError) as caught:
@@ -240,6 +301,16 @@ class AutoEstimateTest(PgTestCase):
         self.assertEqual([row["kind"] for row in rows], ["module", "module"])
         self.assertEqual(rows[-1]["minutes"], 120)
         self.assertEqual(rows[-1]["p80_minutes"], 156)
+        self.assertEqual(rows[-1]["delay_minutes"], 1440)
+
+    def test_show_prints_the_module_delay_distinct_from_effort(self):
+        item = self._new(title="effort and delay")
+        proc = self.mesh("work", "show", str(item["id"]))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        # the effort line stays; the delay line says it is not the load
+        self.assertIn("estimated 4 h of effort", proc.stdout)
+        self.assertIn("delay    : 1 d 0 h p50 · 1 d 0 h p80 (for dates, not load)",
+                      proc.stdout)
 
     def test_assignment_does_not_overwrite_a_human_estimate(self):
         item = self._new(title="human estimate", estimate="5h",
@@ -257,21 +328,22 @@ class AutoEstimateTest(PgTestCase):
                          estimate_source="design")
         proc = self.mesh("work", "show", str(item["id"]))
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("module   : effort 4 h p50 · 5 h 12 p80", proc.stdout)
+        # #10185: the human duration is compared to the module delay, not effort
+        self.assertIn("module   : delay 1 d 0 h p50 · 1 d 0 h p80", proc.stdout)
         self.assertIn("human estimate 30 min is below 50% of p50", proc.stdout)
 
     def test_show_keeps_the_module_line_out_when_the_human_is_inside(self):
-        item = self._new(title="inside the interval", estimate="5h",
+        item = self._new(title="inside the interval", estimate="1d",
                          estimate_source="design")
         proc = self.mesh("work", "show", str(item["id"]))
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertNotIn("module   :", proc.stdout)
 
     def test_plan_prints_the_module_when_it_diverges(self):
-        item = self._new(title="planned too long", estimate="1d",
+        item = self._new(title="planned too long", estimate="4d",
                          estimate_source="design")
         proc = self.mesh("work", "plan", str(item["id"]),
                          "--start", "2026-12-10")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("module   : effort 4 h p50 · 5 h 12 p80", proc.stdout)
-        self.assertIn("human estimate 1 d 0 h is above p80", proc.stdout)
+        self.assertIn("module   : delay 1 d 0 h p50 · 1 d 0 h p80", proc.stdout)
+        self.assertIn("human estimate 4 d 0 h is above p80", proc.stdout)

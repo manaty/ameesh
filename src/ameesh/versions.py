@@ -1008,7 +1008,10 @@ def _train_date(lots: list[dict]) -> tuple:
 
 def _p80(rows: list[dict], body: dict | None, db, now: float) -> dict:
     """`{id: {date, minutes, basis}}` au p80 de la table L157, pour les lots
-    sans date prévue ; sans table ni estimation, le lot est absent."""
+    sans date prévue ; sans table ni estimation, le lot est absent.
+    #10185 : un lot dont l'estimation en vigueur vient du module est daté par
+    le délai du module, jamais par son effort."""
+    estimates_mod.attach_module_delay(db, rows)
     out: dict = {}
     for row in rows:
         agent = {}

@@ -980,6 +980,10 @@ def add(
         if estimate_kind == "module" else None,
         estimate_metric=(module or {}).get("metric")
         if estimate_kind == "module" else None,
+        estimate_delay=(module or {}).get("delay_minutes")
+        if estimate_kind == "module" else None,
+        estimate_delay_p80=(module or {}).get("delay_p80_minutes")
+        if estimate_kind == "module" else None,
         module_estimate=module if estimate_kind == "human" else None,
         note=note, force=force, parent_lot=parent_lot,
         mark_item_id=mark_item_id, mark_note=mark_note,
@@ -1126,6 +1130,7 @@ def _create(db: Db, *, title, type="evolution", source="", app="",  # noqa: A002
             actor="", package=None, externe=False, cfg=None, branch=None,
             branch_target=None, priority=None, estimate=None, estimate_source=None,
             estimate_kind=None, estimate_p80=None, estimate_metric=None,
+            estimate_delay=None, estimate_delay_p80=None,
             module_estimate=None,
             size=None, note="", force=None, parent_lot=None, mark_item_id=None,
             mark_note="", unique_execution: bool = False,
@@ -1274,6 +1279,8 @@ def _create(db: Db, *, title, type="evolution", source="", app="",  # noqa: A002
             estimate_kind=estimate_kind,
             estimate_p80=estimate_p80,
             estimate_metric=estimate_metric,
+            estimate_delay=estimate_delay,
+            estimate_delay_p80=estimate_delay_p80,
             module_estimate=module_estimate,
             change_size=size or None,
             queued_note=queued and _queued_note(queued, created),
@@ -3308,7 +3315,9 @@ def assign(db: Db, item_id: int, assignee: str, *, externe: bool = False, actor:
             if module:
                 updated = storage.of(db).work.record_module_estimate(
                     item_id, minutes=module["minutes"],
-                    p80=module["p80_minutes"], metric=module["metric"])
+                    p80=module["p80_minutes"], metric=module["metric"],
+                    delay=module.get("delay_minutes"),
+                    delay_p80=module.get("delay_p80_minutes"))
                 if updated is not None:
                     row = updated
                     out["item"] = row

@@ -706,7 +706,8 @@ class WorkItems(interface.WorkItems):
             assignee, budget_usd, note, actor, package_id=None, package_parent=None,
             branch=None, branch_target=None, priority=None, estimate_minutes=None,
             estimate_source=None, estimate_kind=None, estimate_p80=None,
-            estimate_metric=None, module_estimate=None, change_size=None,
+            estimate_metric=None, estimate_delay=None, estimate_delay_p80=None,
+            module_estimate=None, change_size=None,
             queued_note=None, forced_note=None, mark_item_id=None, mark_note="",
             parent_lot=None, unique_execution=False, unique_ref=None,
             external_executor=None, external_session=None,
@@ -874,7 +875,8 @@ class WorkItems(interface.WorkItems):
                     int(item["id"]), estimate_minutes, estimate_source,
                     "module" if estimate_kind == "module" else actor,
                     kind=estimate_kind or "human", p80=estimate_p80,
-                    metric=estimate_metric)
+                    metric=estimate_metric, delay=estimate_delay,
+                    delay_p80=estimate_delay_p80)
             if module_estimate and estimate_kind != "module":
                 # #9775: a human estimate is in force; the module's own
                 # estimate is kept beside it, never in front of it.
@@ -882,7 +884,9 @@ class WorkItems(interface.WorkItems):
                     int(item["id"]), module_estimate["minutes"], "module",
                     "module", kind="module",
                     p80=module_estimate.get("p80_minutes"),
-                    metric=module_estimate.get("metric"))
+                    metric=module_estimate.get("metric"),
+                    delay=module_estimate.get("delay_minutes"),
+                    delay_p80=module_estimate.get("delay_p80_minutes"))
             WorkItems(tx)._event(int(item["id"]), "intake", note, actor)
             if footprint_unknown:
                 # Port du module sur la transaction de création (revue B de
@@ -4305,15 +4309,18 @@ class WorkItems(interface.WorkItems):
 
     # -- durée estimée et durée réelle (L157) ------------------------------------
     def _estimate_row(self, item_id, minutes, source, actor, *, kind="human",
-                      p80=None, metric=None) -> None:
+                      p80=None, metric=None, delay=None, delay_p80=None) -> None:
         self.db.execute(
             "INSERT INTO work_item_estimates (work_item_id, minutes, source,"
-            " estimated_by, kind, p80_minutes, metric)"
-            " VALUES (%s, %s, %s, %s, %s, %s, %s)",
+            " estimated_by, kind, p80_minutes, metric, delay_minutes,"
+            " delay_p80_minutes)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
             (int(item_id), int(minutes), source or None, actor or "",
              "module" if kind == "module" else "human",
              int(p80) if p80 is not None else None,
-             (metric or None) if kind == "module" else None))
+             (metric or None) if kind == "module" else None,
+             int(delay) if delay is not None and kind == "module" else None,
+             int(delay_p80) if delay_p80 is not None and kind == "module" else None))
 
     def _intake_footprint(self, item_id, paths, actor):
         """#4186 : écrit les chemins d'empreinte `intake` absents (union), avec
@@ -4409,22 +4416,43 @@ class WorkItems(interface.WorkItems):
     def estimates(self, item_id) -> list[dict]:
         """L'historique des estimations d'un lot, de la plus ancienne à la
         plus récente. Une ligne `kind = 'clear'` porte un effacement (#9899) :
-        `minutes` est NULL et `previous_*` garde l'estimation retirée."""
+        `minutes` est NULL et `previous_*` garde l'estimation retirée.
+        #10185 : une ligne du module porte aussi son délai, distinct de son
+        effort."""
         return self.db.query(
             "SELECT id, work_item_id, minutes, source, estimated_by, kind,"
-            "       p80_minutes, metric, previous_minutes, previous_source,"
+            "       p80_minutes, metric, delay_minutes, delay_p80_minutes,"
+            "       previous_minutes, previous_source,"
             "       previous_by,"
             "       extract(epoch from previous_at)::float8 AS previous_at_ts,"
             "       extract(epoch from at)::float8 AS at_ts"
             "  FROM work_item_estimates WHERE work_item_id = %s ORDER BY at, id",
             (int(item_id),))
 
-    def record_module_estimate(self, item_id, *, minutes, p80, metric) -> dict | None:
+    def module_estimates(self, item_ids) -> list[dict]:
+        """#10185 : la dernière estimation `kind = 'module'` de chaque lot
+        demandé (effort, p80, grandeur, délai), en une lecture. Un lot sans
+        ligne du module est absent ; l'ordre est celui des identifiants."""
+        ids = sorted({int(i) for i in item_ids or ()})
+        if not ids:
+            return []
+        return self.db.query(
+            "SELECT DISTINCT ON (work_item_id) work_item_id, minutes,"
+            "       p80_minutes, metric, delay_minutes, delay_p80_minutes,"
+            "       extract(epoch from at)::float8 AS at_ts"
+            "  FROM work_item_estimates"
+            " WHERE kind = 'module' AND work_item_id IN (%s)"
+            " ORDER BY work_item_id, at DESC, id DESC"
+            % ", ".join(["%s"] * len(ids)), tuple(ids))
+
+    def record_module_estimate(self, item_id, *, minutes, p80, metric,
+                               delay=None, delay_p80=None) -> dict | None:
         """#9775 : écrit l'estimation du module pour un lot et la pose en
         vigueur quand celle qui l'est déjà vient du module (à chaque
         assignation, le module suit l'assigné réel) ou qu'il n'y en a pas.
         Une estimation humaine n'est jamais écrasée ; rend le lot relu, ou
-        None si le lot est terminé (l'historique n'est alors pas écrit)."""
+        None si le lot est terminé (l'historique n'est alors pas écrit).
+        #10185 : `delay` / `delay_p80` portent le délai, distinct de l'effort."""
         with self.db.transaction() as tx:
             rows = tx.query(
                 "SELECT id, estimate_minutes, estimate_source FROM work_items"
@@ -4434,7 +4462,7 @@ class WorkItems(interface.WorkItems):
                 return None
             WorkItems(tx)._estimate_row(
                 int(item_id), int(minutes), "module", "module", kind="module",
-                p80=p80, metric=metric)
+                p80=p80, metric=metric, delay=delay, delay_p80=delay_p80)
             if (rows[0].get("estimate_minutes") is None
                     or (rows[0].get("estimate_source") or "") == "module"):
                 updated = tx.query(

@@ -321,6 +321,13 @@ already hidden upstream and a published table counts 0 here: the field is the
 guard of `build_reference_v2` for a corpus that would carry them, not a count
 of the people hidden.
 
+The engine's two quantities stay distinct when the automatic estimate is
+persisted (#10185, owner decision #250096): a `kind = 'module'` row keeps its
+effort (`minutes` / `p80_minutes`) for the load and its delay (`delay_minutes`
+/ `delay_p80_minutes`) for the dates; see
+[estimation-auto.md](estimation-auto.md). The delay is never read as a load,
+and the effort never dates a lot.
+
 `work add` and `work show` print `reference v2:` (effort and delay p50/p80,
 group, sample count) from `estimates.proposal_v2`, read along the ladder
 `project,type,profile` → `type,profile` → `project,type` → `type`, per

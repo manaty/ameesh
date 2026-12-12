@@ -710,14 +710,17 @@ def _plan(db, args: argparse.Namespace, cfg=None) -> int:
 
 
 def _print_divergence(view: dict | None) -> None:
-    """#9775 : la ligne du module en regard de l'estimation humaine."""
+    """#9775 : la ligne du module en regard de l'estimation humaine.
+    #10185 : et le délai du module en vigueur, distinct de son effort."""
     div = (view or {}).get("divergence")
-    if not div:
-        return
-    print("module   : %s %s p50 · %s p80 — human estimate %s is %s" % (
-        div["metric"], estimates.label(div["p50_minutes"]),
-        estimates.label(div["p80_minutes"]),
-        estimates.label(div["human_minutes"]), div["reason"]))
+    if div:
+        print("module   : %s %s p50 · %s p80 — human estimate %s is %s" % (
+            div["metric"], estimates.label(div["p50_minutes"]),
+            estimates.label(div["p80_minutes"]),
+            estimates.label(div["human_minutes"]), div["reason"]))
+    delay = estimates.delay_line(view)
+    if delay:
+        print("delay    : %s" % delay)
 
 
 #: libellés des issues d'un relevé des branches

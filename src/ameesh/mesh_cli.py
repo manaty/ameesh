@@ -3177,6 +3177,11 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                           % (div["metric"], estimates.label(div["p50_minutes"]),
                              estimates.label(div["p80_minutes"]),
                              estimates.label(div["human_minutes"]), div["reason"]))
+                # #10185 : le délai du module en vigueur, distinct de son
+                # effort — les dates lisent celui-ci, la charge lit l'effort.
+                delay = estimates.delay_line(est)
+                if delay:
+                    print("delay    : %s" % delay)
                 print("reference: %s%s" % (
                     estimates.proposal_label(item["estimate_reference"]),
                     " — size %s" % estimates.SIZE_LABELS.get(item["change_size"])

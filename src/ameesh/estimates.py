@@ -448,10 +448,51 @@ def attach_effort(db, rows: list[dict]) -> list[dict]:
     return rows
 
 
+def module_delay(lot: dict) -> tuple | None:
+    """#10185 : `(p50, p80)` minutes du délai de l'estimation du module en
+    vigueur, ou None. Le délai (demande → livraison) est distinct de l'effort
+    (`estimate_minutes`) : il date un lot, l'effort dit sa charge. Une
+    estimation humaine, ou une ligne du module d'avant 0661 sans délai, n'en
+    donne pas — l'appelant garde son repli, jamais un effort présenté comme
+    un délai."""
+    if (lot.get("estimate_source") or "") != "module":
+        return None
+    p50 = _f(lot.get("module_delay_minutes"))
+    if p50 is None:
+        return None
+    p80 = _f(lot.get("module_delay_p80_minutes"))
+    return p50, (max(p50, p80) if p80 is not None else p50)
+
+
+def attach_module_delay(db, rows: list[dict]) -> list[dict]:
+    """#10185 : pose `module_delay_minutes` / `module_delay_p80_minutes` sur
+    les lignes dont l'estimation en vigueur vient du module ; une lecture,
+    aucune sans telle ligne. Les dates (`lot_schedule`, `versions`) lisent
+    ensuite :func:`module_delay`. Une ligne déjà attachée (même à None) n'est
+    pas relue : plusieurs vues peuvent partager les mêmes lignes."""
+    ids = [int(row["id"]) for row in rows
+           if (row.get("estimate_source") or "") == "module"
+           and "module_delay_minutes" not in row]
+    if not ids:
+        return rows
+    found = {int(m["work_item_id"]): m for m in
+             storage.of(db).work.module_estimates(ids)}
+    for row in rows:
+        if (row.get("estimate_source") or "") != "module" \
+                or "module_delay_minutes" in row:
+            continue
+        module = found.get(int(row["id"])) or {}
+        row["module_delay_minutes"] = module.get("delay_minutes")
+        row["module_delay_p80_minutes"] = module.get("delay_p80_minutes")
+    return rows
+
+
 def module_of(estimates) -> dict | None:
     """#9775 : la dernière estimation du module dans l'historique du lot
-    (`kind = 'module'`), ou None. Rend `{minutes, p80_minutes, metric, by,
-    at_ts}` — le p50, le p80 et la grandeur estimée."""
+    (`kind = 'module'`), ou None. Rend `{minutes, p80_minutes, metric,
+    delay_minutes, delay_p80_minutes, by, at_ts}` — le p50 et le p80 de
+    l'effort, la grandeur estimée, et #10185 le délai (demande → livraison),
+    distinct de l'effort et nul sur une ligne d'avant 0661."""
     rows = [row for row in (estimates or ())
             if (row.get("kind") or "human") == "module"]
     if not rows:
@@ -459,8 +500,13 @@ def module_of(estimates) -> dict | None:
     row = rows[-1]
     minutes = int(row["minutes"])
     p80 = int(row.get("p80_minutes") or minutes)
+    delay = row.get("delay_minutes")
+    delay_p80 = row.get("delay_p80_minutes")
     return {"minutes": minutes, "p80_minutes": max(minutes, p80),
             "metric": row.get("metric") or "effort",
+            "delay_minutes": int(delay) if delay is not None else None,
+            "delay_p80_minutes": (int(delay_p80)
+                                  if delay_p80 is not None else None),
             "by": row.get("estimated_by") or "module",
             "at_ts": _f(row.get("at_ts"))}
 
@@ -470,13 +516,25 @@ def divergence(v: dict, module: dict | None) -> dict | None:
     l'estimation humaine sort de l'intervalle p50–p80 du module, ou qu'elle
     est inférieure de plus de 50 % à son p50. None quand il n'y a rien à
     montrer (pas de module, estimation en vigueur venue du module, ou
-    estimation humaine dans l'intervalle)."""
+    estimation humaine dans l'intervalle).
+
+    #10185 : une estimation humaine est une durée de travail (pour les
+    dates) ; elle se compare au DÉLAI du module quand celui-ci existe, jamais
+    à son effort. Une ligne du module d'avant 0661, sans délai, garde la
+    comparaison à son effort (métrique `effort`)."""
     if not module or not v.get("minutes"):
         return None
     if (v.get("source") or "") == "module":
         return None
     human = int(v["minutes"])
-    p50, p80 = int(module["minutes"]), int(module["p80_minutes"])
+    if module.get("delay_minutes") is not None:
+        metric = "delay"
+        p50 = int(module["delay_minutes"])
+        p80 = int(module.get("delay_p80_minutes") or p50)
+        p80 = max(p50, p80)
+    else:
+        metric = module.get("metric") or "effort"
+        p50, p80 = int(module["minutes"]), int(module["p80_minutes"])
     if human < 0.5 * p50:
         reason = "below 50% of p50"
     elif human < p50:
@@ -486,7 +544,7 @@ def divergence(v: dict, module: dict | None) -> dict | None:
     else:
         return None
     return {"human_minutes": human, "p50_minutes": p50, "p80_minutes": p80,
-            "metric": module.get("metric") or "effort", "reason": reason}
+            "metric": metric, "reason": reason}
 
 
 def view(item: dict, *, merged_ts=None, now: float | None = None,
@@ -507,7 +565,12 @@ def view(item: dict, *, merged_ts=None, now: float | None = None,
 
     #10087 : `metric` = `effort` (estimation du module) : `ratio` et
     `gap_minutes` comparent à l'effort mesuré (`effort_minutes` du lot,
-    sinon None) et `overrun` reste faux."""
+    sinon None) et `overrun` reste faux.
+
+    #10185 : quand l'estimation en vigueur vient du module, `delay_minutes`
+    et `delay_p80_minutes` portent son délai (demande → livraison), distinct
+    de l'effort `minutes` ; nuls sinon. Les dates lisent le délai, la charge
+    lit l'effort (décision owner #250096)."""
     now = time.time() if now is None else float(now)
     minutes = item.get("estimate_minutes")
     minutes = int(minutes) if minutes else None
@@ -546,9 +609,15 @@ def view(item: dict, *, merged_ts=None, now: float | None = None,
            "ratio": ratio, "gap_minutes": gap,
            "overrun": bool(metric != "effort" and elapsed is not None
                            and ratio is not None and ratio > OVERRUN)}
+    out["delay_minutes"] = None
+    out["delay_p80_minutes"] = None
     if estimates is not None:
         out["module"] = module_of(estimates)
         out["divergence"] = divergence(out, out["module"])
+        if (out.get("source") or "") == "module" and out["module"]:
+            # #10185 : le délai du module en vigueur, à côté de son effort.
+            out["delay_minutes"] = out["module"].get("delay_minutes")
+            out["delay_p80_minutes"] = out["module"].get("delay_p80_minutes")
     out["label"] = describe(out)
     return out
 
@@ -584,6 +653,18 @@ def describe(v: dict) -> str:
     elif v.get("finished_ts") is not None:
         parts.append("actual unknown (start not measured)")
     return " · ".join(parts)
+
+
+def delay_line(v: dict | None) -> str | None:
+    """#10185 : « 6 d p50 · 6 d 3 h p80 (for dates, not load) » — le délai du
+    module en vigueur, ou None. Le délai date le lot ; l'effort en vigueur
+    (`minutes`) dit sa charge (décision owner #250096)."""
+    if not v or v.get("delay_minutes") is None:
+        return None
+    p80 = v.get("delay_p80_minutes")
+    return "%s p50%s (for dates, not load)" % (
+        label(v["delay_minutes"]),
+        "" if p80 is None else " · %s p80" % label(p80))
 
 
 def cell(v: dict | None) -> str:

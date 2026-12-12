@@ -2851,6 +2851,11 @@ class WorkItems(Domain):
             branch: str | None = None, branch_target: str | None = None,
             priority: int | None = None, estimate_minutes: int | None = None,
             estimate_source: str | None = None, change_size: str | None = None,
+            estimate_kind: str | None = None, estimate_p80: int | None = None,
+            estimate_metric: str | None = None,
+            estimate_delay: int | None = None,
+            estimate_delay_p80: int | None = None,
+            module_estimate: dict | None = None,
             queued_note: str | None = None, forced_note: str | None = None,
             mark_item_id: int | None = None, mark_note: str = "",
             parent_lot: int | None = None, unique_execution: bool = False,
@@ -2942,14 +2947,26 @@ class WorkItems(Domain):
         humaine de celle du module, qui porte en plus son p80 et sa grandeur.
         #9899 : une ligne `kind = 'clear'` a `minutes` NULL et garde
         `previous_minutes`, `previous_source`, `previous_by`,
-        `previous_at_ts`."""
+        `previous_at_ts`. #10185 : une ligne du module porte aussi son délai
+        (`delay_minutes`, `delay_p80_minutes`), distinct de son effort."""
+
+    @abc.abstractmethod
+    def module_estimates(self, item_ids) -> list[dict]:
+        """#10185 : la dernière estimation `kind = 'module'` de chaque lot
+        demandé — `work_item_id`, `minutes`, `p80_minutes`, `metric`,
+        `delay_minutes`, `delay_p80_minutes` — en une lecture. Les lots sans
+        ligne du module sont absents. Sert aux dates (`lot_schedule`,
+        `versions`) : le délai du module, jamais son effort, date un lot."""
 
     @abc.abstractmethod
     def record_module_estimate(self, item_id: int, *, minutes: int, p80: int | None,
-                               metric: str | None) -> dict | None:
+                               metric: str | None, delay: int | None = None,
+                               delay_p80: int | None = None) -> dict | None:
         """#9775 : écrit l'estimation du module et, si le lot n'a aucune
         estimation en vigueur, la pose comme telle. Une estimation humaine
-        n'est jamais écrasée ; None si le lot est terminé."""
+        n'est jamais écrasée ; None si le lot est terminé. #10185 : `delay` /
+        `delay_p80` portent le délai (demande → livraison), distinct de
+        l'effort `minutes`."""
 
     @abc.abstractmethod
     def mark_started(self, agent: str, item_ids, note: str) -> list[int]:

@@ -6,7 +6,10 @@ of increment 1 (`ameesh.estimation_engine`, contract `ameesh-estimate/1`, see
 [estimation-engine.md](estimation-engine.md)) into the life of a lot: the
 module estimates a lot when it is created at the entry points that ask for it,
 and again when it is assigned, and its effort p50/p80 is displayed beside a
-human estimate when the two diverge (spec #7034 §5 and §11).
+human estimate when the two diverge (spec #7034 §5 and §11). Since #10185 and
+the owner decision #250096, the persisted planning estimate also carries the
+**delay** (request → delivery), distinct from the effort: effort for the load,
+delay for the dates.
 
 ## Creation: `work add`
 
@@ -16,8 +19,10 @@ and the profile of the real assignee (registry couple `model/effort`; a bare
 `human:<id>` profile when the assignee is a human). The lot's title and body
 feed the similar-lots search, never a quantile. The adapter is
 `work_estimate.automatic(...)`; it returns one compact result
-`{minutes, p80_minutes, metric: "effort", samples, group}`, or `None` when the
-corpus cannot place the lot.
+`{minutes, p80_minutes, metric: "effort", delay_minutes, delay_p80_minutes,
+samples, group}`, or `None` when the corpus cannot place the lot. The delay
+fields are null when the corpus cannot give a delay; that never blocks the
+effort.
 
 The estimate is computed at the entry points that hold the estimate obligation
 (`work add` on the CLI, `mail --new-lot`, both with `require_estimate`), and
@@ -58,13 +63,51 @@ module failure never blocks the assignment: the assignment holds and the
 result carries `estimate_warning`. Reassigning to the same holder does not
 re-estimate; `claim` on one's own lot is a no-op.
 
-## Storage (migration 0643)
+## Storage (migrations 0643 and 0661)
 
 `work_item_estimates` gains `kind` (`human` by default, `module`), the
-module's `p80_minutes` and `metric`; constraints keep `p80_minutes > 0` and
-`p80_minutes >= minutes`. Existing rows are human rows, with a null p80 and
-metric. `work_items.estimate_*` remains the single in-force estimate read by
-the plan.
+module's `p80_minutes` and `metric` (0643); constraints keep `p80_minutes > 0`
+and `p80_minutes >= minutes`. Existing rows are human rows, with a null p80
+and metric. Migration 0661 (#10185) adds nullable `delay_minutes` and
+`delay_p80_minutes`, accepted only on a `kind = 'module'` row, with
+`delay_minutes > 0` and `delay_p80_minutes >= delay_minutes` when present. The
+module rows written before 0661 keep a null delay (no backfill, no invented
+value): their dates still fall back to their own `estimate_minutes` until a
+later estimate carries a delay. `work_items.estimate_*` remains the single
+in-force estimate read by the plan.
+
+## Planning metric: effort and delay (#10185, decision #250096)
+
+The owner answered decision #250096 on 2026-12-12: the planning estimate
+carries **both**, in distinct fields — effort for the load, delay for the
+dates, never one read as the other. The engine already estimates the delay
+(`delay_minutes` in `ameesh-estimate/1`); the automatic adapter persists it
+beside the effort:
+
+* `minutes` / `p80_minutes` with `metric = "effort"`: the agent effort (the
+  load), unchanged;
+* `delay_minutes` / `delay_p80_minutes`: the elapsed time from request to
+  delivery, which dates a lot. Null when the corpus cannot give it; a missing
+  delay never blocks the effort, and the p80 never precedes the p50.
+
+A human estimate remains a work duration (elapsed time, `estimate_minutes`),
+never an effort: it is never relabelled.
+
+Consumers:
+
+* dates (`lot_schedule.duration`, `versions._p80`) use the module **delay** of
+  the in-force estimate, read in one query (`estimates.attach_module_delay`
+  over `storage.work.module_estimates`). A module row from before 0661 has no
+  delay and keeps the former fallback on its own `estimate_minutes`;
+* the reference table (L157b) still wins over the module estimate, and the
+  lot's own human estimate still dates it when no module delay exists;
+* the portfolio Gantt exposes `estimate.effort_minutes`,
+  `estimate.effort_p80_minutes`, `estimate.delay_minutes`,
+  `estimate.delay_p80_minutes`, and the same two delay fields in
+  `estimate.module` (see [portfolio-v1](../api/portfolio-v1.md));
+* `work show` and `work plan` print the in-force delay as
+  `delay    : 6 d 0 h p50 · 6 d 6 h p80 (for dates, not load)` when the
+  estimate comes from the module and carries one.
 
 ## Divergence with the human estimate
 
@@ -80,14 +123,24 @@ or when the human sits inside `[p50, p80]`. Otherwise it returns
 | `0.5 × p50 ≤ human < p50` | `below p50` |
 | `human > p80` | `above p80` |
 
+A human estimate is a duration (for the dates), so #10185 compares it to the
+module **delay** when the row carries one (`metric = "delay"`); a module row
+from before 0661, without a delay, keeps the comparison to its effort
+(`metric = "effort"`).
+
 `work show` and `work plan` print the module line only on divergence:
 
 ```
 module   : effort 4 h p50 · 5 h 12 p80 — human estimate 30 min is below 50% of p50
+delay    : 6 d 0 h p50 · 6 d 6 h p80 (for dates, not load)
 ```
 
+The `delay` line is independent of the divergence: it appears whenever the
+in-force estimate is module-sourced and carries a delay.
+
 `estimates.view(..., estimates=...)` exposes the latest module row as
-`module` and the divergence as `divergence`; both are `None` when there is
+`module`, the divergence as `divergence`, and (when the module estimate is in
+force) its `delay_minutes` / `delay_p80_minutes`; each is `None` when there is
 nothing to show.
 
 ## Privacy
@@ -102,12 +155,18 @@ separate remediation.
 ## Tests
 
 `tests/test_9775_auto_estimate.py` covers the two divergence thresholds and
-their precedence, the module estimate at creation (in force, kept beside a
-human estimate, refused without corpus), a module failure that leaves the
-creation standing (with or without a human estimate), an internal creation
-without assignee that does not build the corpus, an internal creation already
-assigned that is estimated for that executor, the re-estimate at assignment
-for the real assignee without overwriting a human estimate, and the
-`work show` / `work plan` lines (shown on divergence, absent inside the
-interval). The divergence cases are pure; the creation, assignment and display
-cases run on the test database.
+their precedence (against the delay when present, against the effort on a
+pre-0661 row), the module estimate at creation (in force, kept beside a human
+estimate, refused without corpus, effort and delay distinct, a missing delay
+not blocking the effort), a module failure that leaves the creation standing
+(with or without a human estimate), an internal creation without assignee that
+does not build the corpus, an internal creation already assigned that is
+estimated for that executor, the re-estimate at assignment for the real
+assignee without overwriting a human estimate, and the `work show` / `work
+plan` lines (shown on divergence, absent inside the interval; delay line
+distinct from effort). The divergence, metric and delay-line cases are pure;
+the creation, assignment and display cases run on the test database.
+`tests/test_10185_planning_metric.py` covers the separate fields end to end:
+`module_of`, `view`, `module_delay`, `lot_schedule.duration` (delay dates the
+lot, effort is never a calendar duration), the storage round trip, and the
+Gantt payload.
