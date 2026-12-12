@@ -1294,7 +1294,20 @@ delay — after a reassignment, that was the previous agent's. They are null
 for a human estimate in force, when the latest module estimate has no delay,
 and when no module row ever carried one. `estimate.module` carries the latest
 module row's effort and the delay that row carries, as `{minutes,
-p80_minutes, metric, delay_minutes, delay_p80_minutes}`.
+p80_minutes, metric, delay_minutes, delay_p80_minutes, level, key,
+samples}`.
+
+`estimate.source` is the lot's `estimate_source` as recorded (#10181), for
+example `module`, `github-board`, or a source set by an import tool for a
+backlog placeholder or an EPIC plan; it is null when no estimate is in force
+or the author gave none. `estimate.module.level` is the fallback level that
+produced the module effort (`project,type,size,profile`, `project,type,size`,
+`project,type`, or `type` for the widest fallback), `estimate.module.key` the
+group's values in that order (`project=acme,type=bug`) and
+`estimate.module.samples` the group's sample count. The three are stored with
+each module row (migration 0662) and are null on a module row written before
+it. A client may show a `type`-level estimate, or one with few samples, as
+low confidence; the fallback itself is unchanged.
 
 A client dates a lot from the delay and loads it from the effort. The delay
 runs from the request, so a dated end is `request + delay`, never
