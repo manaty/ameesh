@@ -10,9 +10,10 @@ must not act any more.
 
 The gestures below have effects that outlive the database write which
 prepares them: a merge on GitHub, a merge queue that will push, an
-assignment that wakes another agent, a recorded packet composition, and a
-decision request routed to a human. Each one calls `gate()` first. For an
-elected role this:
+assignment that wakes another agent, a recorded packet composition, a
+decision request routed to a human, and the nightly reference-table
+publication (`work estimates --publish`, #10186). Each one calls `gate()`
+first. For an elected role this:
 
 1. reads the agent's Agent card (`releve`, or the `AMEESH_ROLE` of an EP5
    timer);
@@ -88,10 +89,12 @@ from dataclasses import dataclass, field
 
 from . import agent_names, identity, registry, storage
 
-#: the pilot gestures, the elected release pass, and the no-op `canary` (EP7 P3,
+#: the pilot gestures, the elected release pass, the nightly reference-table
+#: publication (the auditor's pass, #10186) and the no-op `canary` (EP7 P3,
 #: `ameesh role canary`, #3433); kept explicit so a typo can never create a
 #: new event namespace by accident
-GESTURES = ("merge", "queue", "assign", "packet", "decision", "canary", "release")
+GESTURES = ("merge", "queue", "assign", "packet", "decision", "canary", "release",
+            "publish")
 #: event type written in `ameesh_events` (append-only, one year by default)
 EVENT = "pilot.gesture"
 #: minimum lease duration used to hold the role while the gesture runs (the

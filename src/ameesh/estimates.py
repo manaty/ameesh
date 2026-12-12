@@ -38,7 +38,9 @@ audite le processus d'estimation (qui dépend de l'organisation) et l'ajuste ».
   son passage quotidien une table (médiane et p80 de la durée réelle par
   type, taille, hôte et harnais ; biais de chaque estimateur) ; `work add`
   et `work show` la LISENT pour proposer l'estimation de référence, sans
-  calcul ; `estimate_bias` se lit aussi dans cette table.
+  calcul ; `estimate_bias` se lit aussi dans cette table. #10186 : la
+  minuterie `ameesh-estimates` du rôle auditeur porte la passe à cadence
+  (`role run`, bail vivant), au lieu d'attendre un tour d'agent.
 * **Profil d'exécutant** (#9770) : le couple modèle + effort de raisonnement
   d'un agent (un profil par personne pour un humain), lu sur le tour
   (`turn_costs.effort`) ou sur l'assignation. Un relecteur garde un profil
@@ -1075,9 +1077,17 @@ def publish(db, *, actor: str = "", now: float | None = None,
     #3502 : une publication dont le contenu est identique à la table en
     vigueur n'écrit rien (`unchanged`) — republier la même table ne doit ni
     créer une ligne ni relancer les alertes `estimate_bias` ; les biais
-    gardent leur date d'épisode."""
+    gardent leur date d'épisode.
+
+    #10186 : la passe planifiée (`ameesh-estimates`) ne porte pas `--mesh` ;
+    sans nom donné, la publication garde celui de la table en vigueur, sinon
+    la minuterie nocturne changerait elle-même l'étiquette du maillage et
+    republierait une ligne à chaque nuit."""
     from . import account_claims, estimate_replay, registry
 
+    previous = current_reference(db)
+    if mesh_name is None and previous is not None:
+        mesh_name = ((previous.get("body") or {}).get("mesh") or {}).get("name")
     # #9776 : une seule lecture, assez longue pour rejouer le mois écoulé ;
     # la table garde les `HISTORY_LIMIT` lots les plus récents (les premiers)
     every, observed, complete = estimate_replay.read(
@@ -1097,7 +1107,6 @@ def publish(db, *, actor: str = "", now: float | None = None,
     body = build_reference_v2(rows, agents, observations, mesh=mesh, now=now,
                               replay_cases=replay_cases,
                               replay_complete=complete)
-    previous = current_reference(db)
     if previous is not None and _content(previous["body"]) == _content(body):
         return dict(previous, unchanged=True)
     _date_bias(body, previous)

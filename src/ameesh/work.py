@@ -566,19 +566,30 @@ def publisher(cfg, db, explicit: str | None = None) -> str:
     auto-déclaré ne suffit pas, et une identité refusée ne retombe pas sur le
     terminal humain. Une session sans identité ne nomme qu'un humain
     (`--actor human:<id>`) : sans liaison, un nom d'agent est refusé (revue
-    de mty-amh-impl-05, comme #540 r2 pour `forcer`)."""
+    de mty-amh-impl-05, comme #540 r2 pour `forcer`).
+
+    #10186 : une minuterie de rôle (`ameesh role run`) ne porte pas de session
+    liée. Elle publie en tant que rôle quand `AMEESH_ROLE` désigne l'auditeur
+    déclaré et que l'époque de son bail est vivante (EP4, `pilot_gesture` :
+    `gate` puis `hold`, qui renouvelle le bail et journalise le geste). C'est
+    la voie d'un maillage sans session d'auditeur : il déclare son auditeur
+    sur une fiche Agent (`roles: [auditeur]`) et `ameesh role timers` lance la
+    passe à cadence ; aucun acteur système ne reçoit de grant d'écriture."""
     from . import identity
     from .agent_names import resolve
 
     text = resolve((explicit or "").strip(), db=db, operation="work.publisher")
+    refus = ("--publish refused: %s is not the auditor; the reference table (L157b) "
+             "is the auditor's pass (the declared audit role on its Agent card in "
+             "the canon); work estimates without --publish reads it")
+    role = (os.environ.get("AMEESH_ROLE") or "").strip()
+    if role:
+        return _published_by_role(cfg, db, role, text, refus)
     binding = identity.resolve_binding(cfg, db)
     if not binding.ok and (binding.name or binding.source != "none"
                            or os.environ.get("AGENT_MAIL_NAME")):
         raise WorkError("--publish refused: invalid session identity (%s)"
                         % (binding.reason or "unbound identity"))
-    refus = ("--publish refused: %s is not the auditor; the reference table (L157b) "
-             "is the auditor's pass (the declared audit role on its Agent card in "
-             "the canon); work estimates without --publish reads it")
     if binding.name:
         if text and text != binding.name:
             raise WorkError("--publish refused: this session belongs to %s, it does "
@@ -597,6 +608,33 @@ def publisher(cfg, db, explicit: str | None = None) -> str:
         "--publish refused: %s is not a human and this session has no bound agent "
         "identity (runner lease or `ameesh mail bind`); the auditor publishes from "
         "its own bound session, a human terminal says --actor human:<id>" % text)
+
+
+def _published_by_role(cfg, db, role: str, explicit: str, refus: str) -> str:
+    """#10186 : l'auditeur d'une minuterie de rôle publie sous son bail vivant.
+
+    `role` est l'`AMEESH_ROLE` posé par `ameesh role run` (le nom canonique de
+    l'agent) ; l'époque de bail qu'il porte est le jeton de garde. Une autre
+    fiche que l'auditeur n'obtient rien, même avec un bail vivant : la passe
+    L157b reste celle de l'auditeur, jamais celle d'un rôle quelconque."""
+    from . import pilot_gesture
+
+    try:
+        fence = pilot_gesture.gate(cfg, db, "publish", "work estimates --publish")
+    except pilot_gesture.GestureRefused as exc:
+        raise WorkError("--publish refused: %s" % exc) from exc
+    if fence is None:
+        raise WorkError("--publish refused: role %s carries no lease to verify" % role)
+    if explicit and explicit != fence.agent:
+        raise WorkError("--publish refused: role %s publishes as %s, it does not "
+                        "publish on behalf of %s" % (role, fence.agent, explicit))
+    if not is_auditor(cfg, db, fence.agent):
+        raise WorkError(refus % fence.agent)
+    try:
+        fence.hold(db)
+    except pilot_gesture.GestureRefused as exc:
+        raise WorkError("--publish refused: %s" % exc) from exc
+    return fence.agent
 
 
 def milestone_actor(cfg, db, explicit: str | None = None, *, kind: str = "",

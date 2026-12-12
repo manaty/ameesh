@@ -296,13 +296,17 @@ body, `matches` is 0.
 
 `ameesh work estimates --publish [--mesh NAME]` (the auditor's nightly pass,
 docs/AUDITEUR.md) now publishes a v2 table in the mesh's own database: each
-mesh (Manaty, Contoso) has its base, so its table. The body keeps every v1 field
+mesh (Manaty, Contoso) has its base, so its table. Since #10186 the pass is
+scheduled by `ameesh role timers` as `ameesh-estimates` (nightly at 02:20Z,
+under the auditor role's live lease, `role run`); the manual command stays
+the fallback for a mesh without a role executor. The body keeps every v1 field
 unchanged (`groups`, `estimators`, `bias`, `min_lots`, `bias_range`,
 `delivered`, `measured`): `work schedule`, the v1 proposal and the
 `estimate_bias` alert read it as before. It adds:
 
 * `mesh`: `{identity, name}` — the canonical identity read in the base
-  (`account_claims.mesh_identity`) and the name given by `--mesh`;
+  (`account_claims.mesh_identity`) and the name given by `--mesh` (the
+  scheduled pass omits it: the name in force is kept, #10186);
 * `engine`: `{schema: "ameesh-estimate/1", min_samples, observations, levels,
   tables, private_groups_omitted}`; `tables` holds `Model.table(level)` for
   `type`, `type,profile`, `project,type` and `project,type,profile`, each row

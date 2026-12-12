@@ -72,8 +72,9 @@ every hour, and nothing compared it with a versioned unit. ``role timers
 --role auditeur`` now renders it: one pass, ``auditeur-court``, hourly at :15
 on the wall clock, under ``role run auditeur`` (only the lease holder mails).
 The unit keeps the name of the hand copy, ``ameesh-auditeur-court``, so the
-staging replaces it instead of doubling it. This role carries no other pass
-and never touches the notifier drop-in, which belongs to the observation
+staging replaces it instead of doubling it. #10186 adds the nightly
+reference-table publication, ``ameesh-estimates``, under the same role lease;
+neither pass touches the notifier drop-in, which belongs to the observation
 role. A mesh without an ``auditeur`` role installs nothing.
 
 #6643: the hourly timer no longer mails blindly. It runs ``ameesh auditor
@@ -213,6 +214,20 @@ AUDITOR_MAIL = ("Passage court (chaque heure). Consigne : ameesh/docs/%s.md, à 
 #: instead of judging N's unit stale under N-1 (and turning the rollback red).
 AUDITOR_TICK = True
 
+#: #10186: la table de référence (L157b) reste le passage de l'auditeur, mais
+#: le maillage n'a plus à attendre un tour d'agent pour la publier : la fiche
+#: Agent qui déclare `auditeur` porte aussi cette minuterie quotidienne, et
+#: seul le détenteur du bail vivant exécute la passe (`role run` l'authentifie
+#: par `AMEESH_ROLE` + `AMEESH_LEASE_EPOCH`). Un maillage dont les lots
+#: tournent hors ameesh déclare donc son auditeur au canon et reçoit la table
+#: sans grant d'acteur système. Une passe par nuit, pas davantage (L157b).
+ESTIMATES_PASS = "estimates"
+ESTIMATES_UNIT = "ameesh-estimates"
+ESTIMATES_INTERVAL_S = 24 * 3600
+ESTIMATES_CALENDAR = "*-*-* 02:20:00 UTC"
+ESTIMATES_DESCRIPTION = ("ameesh — nightly reference-table publication, under "
+                         "the auditor's role lease (#10186)")
+
 
 class TimerError(RuntimeError):
     """The timers cannot be rendered or installed (actionable message)."""
@@ -247,6 +262,8 @@ class TimerSpec:
             return "ameesh-psql-nocturne"
         if self.name == SPEND_PASS:
             return SPEND_UNIT
+        if self.name == ESTIMATES_PASS:
+            return ESTIMATES_UNIT
         return "ameesh-role-%s" % self.name
 
     @property
@@ -792,7 +809,8 @@ def plan(*, host: str, role: str, row: dict, settings, watch_intervals,
     nothing, and an unreadable declaration is reported blocked.
     ``release`` is the ``(blocked, detail)`` of :func:`release_reach`; ``None``
     leaves the release tick out of the plan (#5748).
-    A card declaring the auditor role carries its short pass only (#5863).
+    A card declaring the auditor role carries its short pass and the nightly
+    reference-table publication (#5863, #10186).
     ``roles`` overrides the roles read on ``row`` (tests, callers holding the
     card); the default reads the projection ``canon sync`` wrote, never a name.
     """
@@ -815,8 +833,14 @@ def plan(*, host: str, role: str, row: dict, settings, watch_intervals,
     if not candidate:
         return report
     if auditor:
-        report["timers"] = [TimerSpec(AUDITOR_PASS, AUDITOR_PASS, AUDITOR_INTERVAL_S,
-                                      AUDITOR_DESCRIPTION).as_json()]
+        report["timers"] = [
+            TimerSpec(AUDITOR_PASS, AUDITOR_PASS, AUDITOR_INTERVAL_S,
+                      AUDITOR_DESCRIPTION).as_json(),
+            # #10186 : la table de référence (L157b) se publie chaque nuit sous
+            # le même bail ; le maillage n'attend plus un tour d'auditeur.
+            TimerSpec(ESTIMATES_PASS, ESTIMATES_PASS, ESTIMATES_INTERVAL_S,
+                      ESTIMATES_DESCRIPTION).as_json(),
+        ]
         return report
     observation = report["observation"]
     local = {str(name).casefold() for name in
@@ -940,6 +964,8 @@ def render_service(spec: TimerSpec, *, role: str, bin_path: str = DEFAULT_BIN) -
         return render_release_service(bin_path=bin_path)
     if spec.name == AUDITOR_PASS:
         return render_auditor_service(role=role, bin_path=bin_path)
+    if spec.name == ESTIMATES_PASS:
+        return render_estimates_service(role=role, bin_path=bin_path)
     if spec.name == CARTE_PASS:
         return render_carte_service(role=role, bin_path=bin_path)
     if spec.name == NOCTURNE_PASS:
@@ -1106,6 +1132,40 @@ def render_auditor_service(*, role: str, bin_path: str = DEFAULT_BIN) -> str:
     ))
 
 
+def render_estimates_service(*, role: str, bin_path: str = DEFAULT_BIN) -> str:
+    """#10186: the nightly publication of the reference table (L157b).
+
+    The pass stays the auditor's: ``role run`` authenticates it with the
+    role's live lease (``AMEESH_ROLE`` + ``AMEESH_LEASE_EPOCH``), and the
+    publisher gate accepts only a declared auditor role, never a system
+    actor. A mesh whose lots run outside ameesh therefore declares its
+    auditor on an Agent card and gets the table published at cadence.
+    """
+    binary = _check_bin(bin_path)
+    return "\n".join((
+        "# generated by `ameesh role timers` — do not edit; rerun the command",
+        "# #10186: on every candidate of the %s role; only the live lease holder"
+        " publishes, once a night (L157b)." % role,
+        "[Unit]",
+        "Description=%s" % ESTIMATES_DESCRIPTION,
+        "After=network-online.target",
+        "Wants=network-online.target",
+        "",
+        "[Service]",
+        "Type=oneshot",
+        "Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin",
+        "EnvironmentFile=%h/.config/ameesh/env",
+        "ExecStart=%s role run %s -- %s work estimates --publish"
+        % (binary, role, binary),
+        # the pass reads up to 1000 delivered lots and replays the month's
+        # engine cases; keep room for a slow base without holding the lease
+        # fence longer than the pass itself.
+        "TimeoutStartSec=30min",
+        "NoNewPrivileges=yes",
+        "",
+    ))
+
+
 def render_carte_service(*, role: str, bin_path: str = DEFAULT_BIN) -> str:
     """#6777: the unit of ``deploy/systemd/ameesh-carte.service``.
 
@@ -1199,6 +1259,24 @@ def render_timer(spec: TimerSpec) -> str:
             "",
             "[Timer]",
             "OnCalendar=%s" % AUDITOR_CALENDAR,
+            "AccuracySec=1min",
+            "Persistent=true",
+            "",
+            "[Install]",
+            "WantedBy=timers.target",
+            "",
+        ))
+    if spec.name == ESTIMATES_PASS:
+        # #10186: the nightly wall clock, so a takeover keeps the same slot;
+        # Persistent=true catches up a host that was off, once (the pass is
+        # content-addressed: an unchanged table writes nothing).
+        return "\n".join((
+            "# generated by `ameesh role timers` — do not edit; rerun the command",
+            "[Unit]",
+            "Description=ameesh reference-table publication, nightly (#10186)",
+            "",
+            "[Timer]",
+            "OnCalendar=%s" % ESTIMATES_CALENDAR,
             "AccuracySec=1min",
             "Persistent=true",
             "",
