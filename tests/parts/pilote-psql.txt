@@ -88,7 +88,10 @@ test_653_db_connections  # stockage : sessions périodiques libérées, transact
 test_705_reviewer_designated  # stockage : relecteur désigné (colonne 0421, lectures avant migration, alerte stale_lot) (#705)
 test_711_migration_reservations  # storage: atomic scoped migration batches, legacy projection, SHA fencing and lifecycle (#711)
 test_7630_avatar_tools  # #7630: avatar tool restrictions and durable proof across resident and attach launches
-test_789_slo_alerts  # storage: niveaux d'alerte SLO, priorité SQL, attentes planifiées et livraison Notifier (#789 t2)
+test_789_slo_alerts  # storage: cœur de l'alerte SLO et briefs, base partagée (#789 t2, #10253)
+test_789_slo_alerts_gate  # storage: porte des avis, holds et attentes de décision (#789 t2, #10253)
+test_789_slo_alerts_notify  # storage: livraison Notifier et résumés owner (#789 t2, #10253)
+test_789_slo_alerts_paquet  # storage: paquets, véhicules et lecture de la CI (#789 t2, #10253)
 test_800_reviewer_family_warning  # stockage : avertissement (indicatif) quand le relecteur désigné partage le harnais de l'auteur (#800)
 test_802_canon_sync_concurrency  # storage/driver : N syncs concurrents d'un même canon, statement_timeout réel des deux pilotes (#802)
 test_810_multi_project_consumers  # stockage : `projects` lu par la vue par projet et le filtre progress, prise au projet primaire (L243-3)
