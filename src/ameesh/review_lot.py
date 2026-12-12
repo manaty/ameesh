@@ -866,6 +866,12 @@ def body_of(item: dict, lot: int, *, klass: dict, merged_sha: str = "", pr=None,
         "revient à l'auteur ; en classe **sensible**, la seconde famille relit le lot "
         "**avec** la correction, dans le même tour, et reste distincte de chaque "
         "auteur ;",
+        # #10326 (mesh-design, 12/12 : cx2 #10307, cx1 #10309, codex1 #10341) :
+        # un hold (`work wait --on`) attend sans se lever ; la dépendance se
+        # lève d'elle-même à la livraison du correctif.
+        "- un B renvoyé à un lot de correctif : **dépendance, pas hold** — "
+        "`ameesh work dependencies <id> --add <lot de correctif>`, jamais "
+        "`ameesh work wait <id> --on …` ;",
         "- les commits du correcteur portent leur preuve d'origine "
         "(`ameesh provenance show --commit <sha>`) : il en est l'auteur, et son avis "
         "ne couvre pas sa correction ;",
