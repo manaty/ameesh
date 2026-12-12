@@ -52,11 +52,20 @@ chemin est classé plus bas que l'ancien sans que le canon le nomme (le cas
 #7663 : le moteur de release Nexlink passé du cœur au module). Le gel transmet
 toujours la liste, vide comprise ; quand le diff ne se lit pas, il refuse au
 lieu de supposer qu'aucun fichier n'a bougé.
+
+#10334 : la contiguïté des numéros de migration n'était vérifiée qu'à la
+composition du paquet (`migration-gap`, #7007). Nexlink #10291 a été éjecté
+deux fois pour un trou, et #10313 (P1, move prod) a attendu ~1 h 30 sans être
+composé. Le gel applique la même qualification, seul porteur contre la tête de
+sa cible ([`migration_gap`]), avant la relecture : une migration ajoutée à ou
+sous la tête, ou qui laisse un trou au-dessus, refuse avec le remède
+(renuméroter, réserver, regeler).
 """
 from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -82,7 +91,10 @@ CAUSES = (
     "tree-unreadable",   # l'arbre du SHA ne s'extrait pas
     "checks-red",        # le script a rendu une sortie non nulle
     "checks-incomplete",  # le script n'a pas fini dans le délai, ou ne démarre pas
+    "migration-gap",     # #10334 : un numéro ajouté n'est pas contigu au-dessus de la cible
 )
+#: #10334 : un fichier de migration numéroté, même forme que le train (#4429)
+_MIGRATION_FILE = re.compile(r"^(\d+)_.+\.sql$")
 #: #3687 : le chemin qui désigne la porte de fusion dans la politique ; la
 #: règle de classe qui le nomme porte les autres chemins de la porte (§8)
 GATE_ANCHOR = "src/ameesh/fire.py"
@@ -230,6 +242,102 @@ def renamed_paths(cfg, item: dict, repo: str, commit: str) -> list[list[str]] | 
     return [[old, new] for old, new in pairs]
 
 
+def _added_numbered_migrations(repo: str, base: str,
+                               commit: str) -> dict[str, dict[int, list[str]]]:
+    """#10334 : les migrations numérotées ajoutées par `commit` depuis `base`,
+    groupées par répertoire, quand la disposition du dépôt ne se lit pas.
+
+    Seuls les chemins sous un dossier `migrations` comptent : un `.sql`
+    numéroté ailleurs n'est pas une migration du registre."""
+    try:
+        proc = _git(repo, "diff", "--name-only", "--no-renames", "-z",
+                    "--diff-filter=A", "%s...%s" % (base, commit))
+    except GitError as exc:
+        raise Refused("checks-incomplete",
+                      "added files of %s..%s cannot be read: %s"
+                      % (base, commit, exc)) from exc
+    if proc.returncode != 0:
+        raise Refused("checks-incomplete",
+                      "added files of %s..%s cannot be read: %s"
+                      % (base, commit,
+                         proc.stderr.decode("utf-8", "replace").strip()[:300]))
+    found: dict[str, dict[int, list[str]]] = {}
+    for name in proc.stdout.decode("utf-8", "replace").split("\0"):
+        if not name:
+            continue
+        parts = name.split("/")
+        match = _MIGRATION_FILE.match(parts[-1])
+        if match and "migrations" in parts[:-1]:
+            found.setdefault(os.path.dirname(name), {}).setdefault(
+                int(match.group(1)), []).append(name)
+    return found
+
+
+def migration_gap(cfg, item: dict, repo: str, commit: str,
+                  paths: list[str] | None = None) -> str | None:
+    """#10334 : la qualification `migration-gap` du train, au gel.
+
+    Une migration ajoutée par le diff gelé depuis la cible doit prendre le
+    premier numéro libre au-dessus de la tête : à ou sous la tête, elle ne
+    serait jamais appliquée ; au-delà, elle laisse un trou que `migrate`
+    signale sans l'appliquer (Nexlink #10313 : 832 sur develop à 829, refusé
+    seulement à la composition du paquet, 1 h 30 plus tard). Rend le détail du
+    refus, remède compris, ou None ; une lecture impossible lève [`Refused`],
+    jamais un vert sans rien vérifier.
+
+    `paths` sont les chemins du diff gelé ([`changed_paths`]) : sans migration
+    numérotée dedans, aucun contrôle n'est nécessaire. None (diff inconnu)
+    laisse le contrôle se faire."""
+    from . import lot_class, migrations, packet_candidates
+    if paths is not None and not any(
+            _MIGRATION_FILE.match(os.path.basename(path)) for path in paths):
+        return None
+    target = lot_class.default_base(cfg, item, repo)
+    if not target:
+        return None
+    base = lot_class._landing_ref(repo, target)
+    slug = ""
+    layout = None
+    try:
+        slug = migrations.origin_repo(repo) or ""
+        if slug:
+            layout = migrations.layout_for(slug, cfg)
+    except Exception:  # noqa: BLE001 - une disposition illisible reste un doute
+        layout = None
+    if layout is None:
+        try:
+            layout = migrations.inferred_layout(repo, slug)
+        except Exception:  # noqa: BLE001 - idem, le repli par le diff décide
+            layout = None
+    try:
+        if layout is not None:
+            added = {layout.directory: packet_candidates.added_migrations(
+                repo, base, commit, layout.directory)}
+            heads = {layout.directory: packet_candidates.target_migrations(
+                repo, base, layout.directory)["numbers"]}
+        else:
+            added = _added_numbered_migrations(repo, base, commit)
+            heads = {directory: packet_candidates.target_migrations(
+                repo, base, directory)["numbers"] for directory in added}
+    except packet_candidates.CandidateError as exc:
+        raise Refused("checks-incomplete",
+                      "migrations of %s cannot be read: %s" % (target, exc)) from exc
+    causes = []
+    for directory in sorted(added):
+        mine = added[directory]
+        if not mine:
+            continue
+        head = max(heads[directory], default=0)
+        missing = head + 1
+        while missing in mine:
+            missing += 1
+        causes.extend(packet_candidates.migration_gap_causes(
+            head, missing, mine, target))
+    if not causes:
+        return None
+    return "\n".join(cause["detail"] for cause in causes)
+
+
 def gate_paths(cfg, item: dict, repo: str, commit: str, *,
                canons=None, paths: list[str] | None = None) -> list[str] | None:
     """Les chemins du diff gelé (merge-base avec la cible..`commit`) que la
@@ -363,6 +471,11 @@ def before_freeze(cfg, db, lot: int, sha: str, *, repo: str | None = None,
         raise Refused("checks-incomplete",
                       "renames of the frozen diff %s..%s could not be read"
                       % (str(item.get("branch_target") or "target"), commit[:12]))
+    # #10334 : la qualification migration-gap du train, avant la relecture et
+    # la CI du paquet ; le remède est dans le détail.
+    gap = migration_gap(cfg, item, where, commit, paths=paths)
+    if gap:
+        raise Refused("migration-gap", gap)
     result = run(where, commit, gate=gate, timeout=timeout, paths=paths,
                  renames=renames)
     if result["result"] == "none":
