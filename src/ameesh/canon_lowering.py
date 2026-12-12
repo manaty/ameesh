@@ -806,11 +806,19 @@ def settled_for_lot(cfg, db, lot, repo: str, base, head, paths: Iterable, *,
     # désignation remonte à deux avis si l'écriture manque (B cx2 #253579).
     if doubt_at and not any(entry["measured"] and int(entry["id"]) > doubt_at
                             for entry in entries):
-        if lifts and own.measured:
-            return dataclasses.replace(found, awaits=doubt_at)
-        return _doubt(found, "doute d'une désignation de %s non levé par une"
-                      " mesure écrite après lui" % own.head[:12])
-    return found
+        if not (lifts and own.measured):
+            return _doubt(found, "doute d'une désignation de %s non levé par"
+                          " une mesure écrite après lui" % own.head[:12])
+    else:
+        doubt_at = 0
+    # B dev3 #53897 : un doute journalisé sans marque (couverture manuelle,
+    # marque perdue au savepoint) tient la porte tant qu'aucune mesure n'est
+    # journalisée (`settle`) ; la mesure de cette désignation ne le lève
+    # donc, elle aussi, qu'une fois écrite.
+    if lifts and own.measured and not any(entry["measured"] for entry in entries):
+        doubt_at = max([doubt_at] + [int(entry["id"]) for entry in entries
+                                     if not entry["measured"]])
+    return dataclasses.replace(found, awaits=doubt_at) if doubt_at else found
 
 
 def written_after(db, lot: int, head: str, after: int) -> bool:

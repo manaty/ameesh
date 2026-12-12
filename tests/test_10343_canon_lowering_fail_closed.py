@@ -243,6 +243,20 @@ class FailClosedTest(host_tests.SameConclusionAcrossHostsTest):
         self._mark(0, lowered=False)
         self.assertEqual(self._gate(self.host_b), 0)
 
+    def test_a_journaled_doubt_without_mark_is_lifted_only_once_written(self):
+        # B dev3 #53897 : doute journalisé (hôte A), aucune marque ; la mesure
+        # de l'hôte B dont l'écriture est refusée ne descend pas la désignation
+        self.assertEqual(self._designate(self.host_a), 2)
+        self._refreeze()
+        with mock.patch.object(work, "note", _refuse), \
+                redirect_stderr(io.StringIO()):
+            self.assertEqual(self._designate(self.host_b), 2)
+        self.assertEqual(self._gate(self.host_a), 2)
+        # écrite, elle le lève
+        self._refreeze()
+        self.assertEqual(self._designate(self.host_b), 1)
+        self.assertEqual(self._gate(self.host_a), 0)
+
     def _prepare(self, cfg):
         """`_designate`, rendant les entrées de la désignation."""
         policy = act.Policy(rules=(), families=("claude", "codex", "deepseek"),
