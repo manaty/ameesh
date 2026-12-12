@@ -138,6 +138,11 @@ l'attend, forfait d'abord, budget, hôte), et en plus :
   `waiting_human`, `blocked`), ou dont le début prévu est après aujourd'hui,
   ne l'occupe pas ; il reste libre tant que son dernier tour n'a laissé ni
   courrier ni consigne en attente. Le lot qu'il prend, lui, l'occupe.
+* **#10369** : un lot lié à un hôte (capacité exigée `host:<hôte>`, ou
+  `hôte : <hôte>` dans le titre pour un hôte du registre) n'est pris que par
+  un agent de cet hôte ; un lot (ou élément de file) rendu deux fois après une
+  prise spontanée, sans attribution nominative depuis, sort de la prise
+  spontanée jusqu'à ce qu'on le confie (`ameesh work assign`).
 * **§4** : un lot `build` sans assigné est un lot rendu à la file par la
   limite d'en-cours — il reste prenable (avant les `intake` de même priorité),
   avec sa branche et ses avis ; l'agent le reprend sans repartir de zéro.
@@ -195,6 +200,16 @@ RESERVED_CAPABILITIES = ("decision", "production")
 CLASS_CAPABILITIES = ("sensible", "sensitive", "production", "decision")
 #: capacité exigée qui désigne un harnais (`harness:codex`)
 HARNESS_PREFIX = "harness:"
+#: #10369 : capacité exigée qui lie un lot à un hôte (`host:ameesh-agents-2`) ;
+#: plusieurs se lisent « l'un de ces hôtes »
+HOST_PREFIX = "host:"
+#: #10369 : la même déclaration dans le titre (`… (hôte : ameesh-agents-2)`),
+#: retenue seulement pour un hôte connu du registre
+TITLE_HOST = re.compile(r"(?<![\w-])(?:host|h[ôo]te)\s*:\s*([A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?)",
+                        re.I)
+#: #10369 : rendus à la file après une prise spontanée, sans attribution
+#: nominative depuis, qui sortent un lot de la prise L165
+OUT_OF_REACH_RETURNS = 2
 TAKE_WINDOW_S = 3600.0
 #: alertes qui empêchent une prise sur l'hôte de l'agent. #4433 :
 #: `runner_pressure` est absent volontairement — la pression d'un runner ne
@@ -821,6 +836,74 @@ def other_family_available(agent: dict, others) -> bool:
     return False
 
 
+def bound_hosts(item: dict, others=None) -> set[str]:
+    """#10369 : les hôtes auxquels le lot est lié ; vide s'il n'est lié à aucun.
+
+    Un lot se lie par une capacité exigée `host:<hôte>` (déclaration stricte),
+    ou par `hôte : <hôte>` / `host: <hôte>` dans son titre — celle-ci ne compte
+    que pour un hôte du registre (`others`), une faute de frappe ne fige pas le
+    lot. Seule la prise spontanée la lit : une attribution nominative reste
+    libre."""
+    hosts = {str(cap)[len(HOST_PREFIX):].strip().lower()
+             for cap in item.get("required_capabilities") or ()
+             if str(cap).startswith(HOST_PREFIX)}
+    known = {str(row.get("host") or "").strip().lower() for row in others or ()}
+    hosts |= {match.group(1).lower()
+              for match in TITLE_HOST.finditer(str(item.get("title") or ""))
+              if match.group(1).lower() in known}
+    return {host for host in hosts if host}
+
+
+def _host_fits(item: dict, agent: dict, others) -> bool:
+    hosts = bound_hosts(item, others)
+    return not hosts or str(agent.get("host") or "").strip().lower() in hosts
+
+
+def _required(item: dict) -> set:
+    """Les capacités exigées hors hôte (l'hôte se lit par `bound_hosts`)."""
+    return {cap for cap in item.get("required_capabilities") or ()
+            if not str(cap).startswith(HOST_PREFIX)}
+
+
+def spontaneous_returns(store, ids) -> dict[int, int]:
+    """#10369 : par lot, les rendus à la file qui suivent une prise spontanée
+    (L165 ou file), depuis la dernière attribution nominative.
+
+    Constat #10365 : cinq agents d'un autre hôte ont pris et rendu le même
+    lot en 4 min. Un rendu par le balayage d'en-cours (`wip`, acteur
+    `ameesh`) n'est pas un « hors portée » ; une reprise sur pause budget ne
+    remet pas le compte à zéro, une attribution nominative si. Deux lectures
+    bornées aux candidats ; la seconde seulement si un candidat a été rendu."""
+    ids = sorted({int(item_id) for item_id in ids})
+    if not ids:
+        return {}
+    returns = store.events_noted(interface.RETURNED_NOTE, 0.0, ids=ids)
+    returned = sorted({int(row["work_item_id"]) for row in returns})
+    if not returned:
+        return {}
+    events = list(returns)
+    for prefix in interface.ASSIGN_NOTE_PREFIXES:
+        events += store.events_noted(prefix, 0.0, ids=returned)
+    spontaneous = (LOT_TAKE_NOTE, AUTO_TAKE_NOTE)
+    counts: dict[int, int] = {}
+    after_take: dict[int, bool] = {}
+    for row in sorted(events, key=lambda r: int(r["id"])):
+        ident = int(row["work_item_id"])
+        note = str(row.get("note") or "")
+        if note.startswith(interface.RETURNED_NOTE):
+            if after_take.get(ident) and (row.get("actor") or "") != SENDER:
+                counts[ident] = counts.get(ident, 0) + 1
+            after_take[ident] = False
+        elif note.startswith(spontaneous):
+            after_take[ident] = True
+        elif note.startswith(interface.HANDOFF_NOTE):
+            after_take[ident] = False
+        else:
+            counts[ident] = 0
+            after_take[ident] = False
+    return {ident: n for ident, n in counts.items() if n}
+
+
 def fits(item: dict, agent: dict, *, auditor: bool = False, card=None,
          others=None) -> bool:
     """L'élément correspond-il aux projets et aux capacités de l'agent ?
@@ -835,8 +918,9 @@ def fits(item: dict, agent: dict, *, auditor: bool = False, card=None,
         from . import projects as projects_mod
         if team not in projects_mod.agent_projects(agent):   # L243: membre, pas égal
             return False
-    required = set(item.get("required_capabilities") or ())
-    if not required <= set(agent.get("capabilities") or ()):
+    if not _required(item) <= set(agent.get("capabilities") or ()):
+        return False
+    if not _host_fits(item, agent, others):
         return False
     return not declared_class(item) or other_family_available(agent, others)
 
@@ -1254,7 +1338,10 @@ def lot_fits(item: dict, agent: dict, *, auditor: bool = False, card=None,
     have = set(agent.get("capabilities") or ())
     if agent.get("harness"):
         have.add("%s%s" % (HARNESS_PREFIX, agent["harness"]))
-    if not set(item.get("required_capabilities") or ()) <= have:
+    if not _required(item) <= have:
+        return False
+    # #10369 : un lot lié à un hôte n'est pris que par un agent de cet hôte
+    if not _host_fits(item, agent, others):
         return False
     if declared_class(item) and not other_family_available(agent, others):
         return False
@@ -1722,6 +1809,17 @@ def auto_take(cfg, db, *, now: float | None = None, idle_s: float = DEFAULT_TAKE
         if queue_holds:
             queue = [item for item in queue
                      if not _hold_blocks(item, queue_holds.get(int(item["id"])), now)]
+    # #10369 : un lot rendu deux fois après une prise spontanée est hors de
+    # portée des preneurs spontanés : il attend une attribution nominative.
+    # Une seule lecture bornée par passe, lots d'équipe et file ensemble.
+    if lots or queue:
+        out_of_reach = spontaneous_returns(
+            st.work, [item["id"] for item in lots] + [item["id"] for item in queue])
+        if out_of_reach:
+            lots = [item for item in lots
+                    if out_of_reach.get(int(item["id"]), 0) < OUT_OF_REACH_RETURNS]
+            queue = [item for item in queue
+                     if out_of_reach.get(int(item["id"]), 0) < OUT_OF_REACH_RETURNS]
     if not lots and not queue:
         # #1677 (c) : même sans lot prenable, un lot en qa sans verdict (ou à
         # correction due) peut occuper un agent au repos — la sonde est bon

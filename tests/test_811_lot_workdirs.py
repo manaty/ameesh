@@ -451,7 +451,10 @@ class PickupTest(consumers.PriseMultiProjetsTest):
         vrai = work_store.WorkItems.events_noted
 
         def notes(store, prefix, since_ts, ids=None):
-            lues.append((prefix, ids))
+            # #10369 : L165 lit aussi les rendus (RETURNED_NOTE) ; seule la
+            # lecture des notes L243-4 est comptée ici.
+            if prefix == backlog.DIRECTORY_NOTE_PREFIX:
+                lues.append((prefix, ids))
             return vrai(store, prefix, since_ts, ids=ids)
 
         def interdit(*args, **kwargs):
@@ -485,7 +488,8 @@ class PickupTest(consumers.PriseMultiProjetsTest):
         vrai = work_store.WorkItems.events_noted
 
         def notes(store, prefix, since_ts, ids=None):
-            ids_lus.append(ids)
+            if prefix == backlog.DIRECTORY_NOTE_PREFIX:   # #10369
+                ids_lus.append(ids)
             return vrai(store, prefix, since_ts, ids=ids)
 
         with mock.patch.object(work_store.WorkItems, 'events_noted', notes):
@@ -545,7 +549,8 @@ class PickupTest(consumers.PriseMultiProjetsTest):
         vrai = work_store.WorkItems.events_noted
 
         def notes(store, prefix, since_ts, ids=None):
-            lues.append(prefix)
+            if prefix == backlog.DIRECTORY_NOTE_PREFIX:   # #10369
+                lues.append(prefix)
             return vrai(store, prefix, since_ts, ids=ids)
 
         with mock.patch.object(work_store.WorkItems, 'events_noted', notes), \
