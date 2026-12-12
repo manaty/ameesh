@@ -38,10 +38,19 @@ maximal qui le couvre) est une baisse, nommée au journal ; l'ouverture ou la
 baisse de `reviews.paused_family_min_hours` aussi (`lowered_settings`). Un
 ordre owner signé qui couvre la baisse reste la voie explicite (sièges ou
 dérogation posés à la main, journalisés) : la sonde ne lit pas les décisions.
+
+#10318 : la mesure dépend de l'hôte (un hôte sans les dépôts des projets
+conclut au doute, un autre mesure) ; la désignation journalise donc chaque
+conclusion d'une tête avec sa preuve structurée (`EVIDENCE_SCHEMA`), et ses
+lecteurs (désignation, porte, quorum) la règlent par `settle` : une mesure
+journalisée fait foi, un doute journalisé tient tant qu'aucune mesure datée
+ne le lève. Un dépôt vide ou un commit illisible sur un diff de politique est
+un doute (deux avis), jamais un « ne s'applique pas ».
 """
 from __future__ import annotations
 
 import dataclasses
+import json
 import os
 import threading
 from dataclasses import dataclass
@@ -68,6 +77,9 @@ FLAGS = ("exclude_author_family", "distinct_families")
 PAUSED_MIN_HOURS = "paused_family_min_hours"
 #: l'échéance est relue tous les N fichiers d'un dépôt (boucle sans git)
 CHECK_EVERY = 512
+#: #10318 : la preuve structurée d'une conclusion journalisée (colonne
+#: `work_item_events.evidence`) ; une note à texte libre n'en porte jamais
+EVIDENCE_SCHEMA = "ameesh-canon-lowering/1"
 
 
 class _Expired(Exception):
@@ -150,11 +162,24 @@ class Detection:
     lowered_flags: tuple = ()
     #: #10122 : réglages globaux abaissés (« clé avant→après »)
     lowered_settings: tuple = ()
+    #: #10318 : la conclusion réglée par le journal du lot (`settle`) : sa
+    #: source, le plancher qu'il impose et le doute de ce calcul qu'il lève
+    settled_by: str = ""
+    settled_floor: int = 0
+    lifted: tuple = ()
+    #: #10318 : la conclusion de **ce** calcul à journaliser (`evidence`,
+    #: `text`), posée par `settle` ; None sur un résultat non réglé
+    journal: Optional[dict] = None
 
     @property
     def floor(self) -> int:
         return 2 if (self.lowered or self.lowered_flags or self.lowered_settings
-                     or self.errors) else 0
+                     or self.errors or self.settled_floor) else 0
+
+    @property
+    def measured(self) -> bool:
+        """Vrai si la comparaison a conclu sans doute (une mesure)."""
+        return not self.errors and not self.settled_by
 
     def to_dict(self) -> dict:
         return {"base": self.base, "head": self.head, "floor": self.floor,
@@ -164,7 +189,10 @@ class Detection:
                 "hardened": self.hardened, "unchanged": self.unchanged,
                 "scans": [item.to_dict() for item in self.scans],
                 "unmeasured": [list(item) for item in self.unmeasured],
-                "errors": list(self.errors), "note": self.note}
+                "errors": list(self.errors), "note": self.note,
+                "settled_by": self.settled_by,
+                "lifted": list(self.lifted),
+                "journal": dict(self.journal) if self.journal else None}
 
     def journal_text(self) -> str:
         return journal_text(self)
@@ -491,11 +519,12 @@ def for_lot(cfg, repo: str, base, head, paths: Iterable, *,
             deadline: Optional[Deadline] = None) -> Optional[Detection]:
     """La comparaison pour un lot du canon, ou None si elle ne s'applique pas.
 
-    None : le diff ne touche pas la politique, ou le dépôt n'est pas un canon
-    lisible (pas de `federation.yaml` à la base) — un lot ordinaire ne paie
-    rien. Une comparaison impossible **après** ce constat rend une `Detection`
-    en erreur (plancher 2) : la politique d'un canon qu'on ne sait plus lire ne
-    se suppose pas inchangée.
+    None : le diff ne touche pas la politique, ne change rien (base = tête),
+    ou part d'un canon sans politique (pas de `federation.yaml` à la base) —
+    un lot ordinaire ne paie rien. #10318 : un dépôt vide ou absent, ou un
+    commit qui ne s'y résout pas, rend un doute, jamais None. Une comparaison impossible **après** ce constat
+    rend une `Detection` en erreur (plancher 2) : la politique d'un canon
+    qu'on ne sait plus lire ne se suppose pas inchangée.
 
     Ne lève jamais : `lot_class._of_lot` est une lecture (porte, feu,
     paquet-candidats, désignation) et une sonde git qui expire est un doute,
@@ -503,8 +532,13 @@ def for_lot(cfg, repo: str, base, head, paths: Iterable, *,
     `deadline` (par défaut `BUDGET_S`) ; épuisée, elle conclut au doute.
     """
     paths = list(paths or ())
-    if not str(repo or "").strip() or not touches(paths):
+    if not touches(paths):
         return None
+    if not str(repo or "").strip():
+        # #10318 : un diff de politique sans dépôt lisible est un doute (§8),
+        # jamais un « ne s'applique pas » qui ouvrirait le plancher à 0.
+        return Detection(base=str(base or ""), head=str(head or ""),
+                         errors=("dépôt du canon non nommé",))
     if deadline is None:
         deadline = Deadline(BUDGET_S)
     expired = "échéance de la sonde épuisée (%.0f s)" % (
@@ -537,7 +571,17 @@ def _for_lot(cfg, repo: str, base, head, paths,
     base_commit = _base_commit(repo, base_ref, deadline)
     head_commit = _base_commit(repo, head_ref, deadline)
     if not base_commit or not head_commit:
-        return None
+        # #10318 : un dépôt vide ou absent, ou un commit qui ne s'y résout pas,
+        # n'est pas « rien n'a baissé » : le diff touche la politique, c'est un
+        # doute (deux avis, §8), sur l'hôte qui calcule comme sur les autres.
+        missing = ", ".join("%s %s" % (name, (ref or "?")[:12])
+                            for name, ref, commit in (
+                                ("base", base_ref, base_commit),
+                                ("tête", head_ref, head_commit))
+                            if not commit)
+        return Detection(base=base_commit or base_ref,
+                         head=head_commit or head_ref,
+                         errors=("commit illisible dans %s: %s" % (repo, missing),))
     if base_commit == head_commit:
         return None
     start = _merge_base(repo, base_commit, head_commit, deadline)
@@ -617,6 +661,128 @@ def _for_lot(cfg, repo: str, base, head, paths,
                      lowered_settings=settings)
 
 
+def evidence(found: Detection) -> dict:
+    """#10318 : la preuve structurée d'une conclusion, telle que journalisée."""
+    return {"schema": EVIDENCE_SCHEMA, "base": found.base, "head": found.head,
+            "floor": found.floor, "measured": found.measured}
+
+
+def conclusion_text(found: Detection) -> str:
+    """#10318 : la ligne de journal d'une conclusion, baisse, doute ou mesure."""
+    text = journal_text(found)
+    if text:
+        return text
+    parts = ["%s 0 avis de plus — mesure des politiques compilées %s..%s"
+             % (PREFIX, found.base[:12] or "?", found.head[:12] or "?"),
+             "%d durci(s), %d inchangé(s)" % (found.hardened, found.unchanged)]
+    if found.scans:
+        parts.append("mesuré: %s" % ", ".join(
+            "%s@%s (%s fichiers)" % (item.project, item.ref, item.files)
+            for item in found.scans[:6]))
+    if found.unmeasured:
+        parts.append("non mesuré(s), politique inchangée: %s" % ", ".join(
+            name for name, _why in found.unmeasured[:8]))
+    return " — ".join(parts)[:6000]
+
+
+def _entry(row) -> Optional[dict]:
+    """La preuve d'une ligne du journal, ou None si elle n'en est pas une."""
+    data = row.get("evidence")
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except ValueError:
+            return None
+    if (not isinstance(data, dict) or data.get("schema") != EVIDENCE_SCHEMA
+            or type(data.get("floor")) is not int or data["floor"] not in (0, 2)
+            or type(data.get("measured")) is not bool
+            or not str(data.get("head") or "").strip()):
+        return None
+    return dict(data, id=int(row.get("id") or 0), at=row.get("created_ts"))
+
+
+def journaled(db, lot: int, head: str) -> list:
+    """#10318 : les conclusions journalisées pour la tête `head` du lot.
+
+    Seule compte une ligne qui porte la preuve structurée (`evidence`), écrite
+    par la désignation ; une note à texte libre au même préfixe ne la remplit
+    jamais. Lève si le journal est illisible : l'appelant décide."""
+    from . import storage
+    rows = storage.of(db).work.events_noted(PREFIX, 0.0, ids=[int(lot)]) or []
+    head = str(head or "").strip()
+    found = []
+    for row in sorted(rows, key=lambda r: int(r.get("id") or 0)):
+        entry = _entry(row)
+        if entry is not None and str(entry["head"]).strip() == head:
+            found.append(entry)
+    return found
+
+
+def settle(own: Optional[Detection], entries, *, lifts: bool = False
+           ) -> Optional[Detection]:
+    """#10318 : une seule conclusion par tête, quel que soit l'hôte qui calcule.
+
+    `entries` : les conclusions journalisées de la même tête (`journaled`).
+    Une mesure journalisée fait foi (la plus stricte si plusieurs) ; un doute
+    journalisé tient (deux avis) tant qu'aucune mesure datée ne le lève ;
+    une baisse prouvée par ce calcul n'est jamais ignorée. `lifts` : ce calcul
+    sera journalisé par l'appelant (la désignation), sa mesure lève donc un
+    doute. Le résultat porte `journal`, la conclusion de ce calcul à écrire.
+    """
+    if own is None:
+        return None
+    record = {"evidence": evidence(own), "text": conclusion_text(own)}
+    own = dataclasses.replace(own, journal=record)
+    entries = list(entries or ())
+    measures = [entry for entry in entries if entry["measured"]]
+    if lifts and own.measured:
+        return own if not measures or own.floor >= max(
+            entry["floor"] for entry in measures) else _settled(own, measures)
+    if measures:
+        return _settled(own, measures)
+    doubts = [entry for entry in entries if not entry["measured"]]
+    if doubts and own.floor < 2:
+        return dataclasses.replace(
+            own, settled_by="journal #%d: doute non levé" % doubts[0]["id"],
+            settled_floor=2)
+    return own
+
+
+def settled_for_lot(cfg, db, lot, repo: str, base, head, paths: Iterable, *,
+                    lifts: bool = False) -> Optional[Detection]:
+    """#10318 : `for_lot` réglé par le journal du lot (`settle`).
+
+    Ne lève jamais, comme `for_lot`. Un journal illisible (base absente,
+    connexion médiée sans lecture du journal) laisse ce calcul seul, nommé
+    dans `settled_by` : la porte garde alors sa conclusion propre."""
+    own = for_lot(cfg, repo, base, head, paths)
+    if own is None or db is None or lot is None:
+        return own
+    try:
+        entries = journaled(db, int(lot), own.head)
+    except Exception as exc:  # noqa: BLE001 - journal illisible : ce calcul seul
+        found = settle(own, (), lifts=lifts)
+        return dataclasses.replace(found, note=(
+            (found.note + " — " if found.note else "")
+            + "journal illisible: %s" % type(exc).__name__))
+    return settle(own, entries, lifts=lifts)
+
+
+def _settled(own: Detection, measures: list) -> Detection:
+    """La mesure journalisée la plus stricte, appliquée à ce calcul."""
+    floor = max(entry["floor"] for entry in measures)
+    first = next(entry for entry in measures if entry["floor"] == floor)
+    if own.measured and own.floor >= floor:
+        return own
+    # Une baisse trouvée par ce calcul reste (plancher 2) ; seul le doute de
+    # ce calcul est levé par la mesure datée.
+    return dataclasses.replace(
+        own, errors=(), lifted=own.errors, settled_floor=floor,
+        settled_by="journal #%d: mesure %s..%s"
+                   % (first["id"], str(first.get("base") or "")[:12],
+                      str(first["head"])[:12]))
+
+
 def journal_text(lowering, *, limit: int = MAX_LISTED) -> str:
     """La ligne de journal d'une baisse (ou d'un doute), sans jamais lever."""
     data = (lowering.to_dict() if isinstance(lowering, Detection)
@@ -630,6 +796,9 @@ def journal_text(lowering, *, limit: int = MAX_LISTED) -> str:
     errors = [str(item) for item in data.get("errors") or () if str(item or "")]
     if errors:
         parts.append("doute: %s" % "; ".join(errors[:4]))
+    settled = str(data.get("settled_by") or "").strip()
+    if settled:
+        parts.append("réglé par le %s" % settled)
     flags = [str(name) for name in data.get("lowered_flags") or () if name]
     if flags:
         parts.append("%s: drapeau(x) abaissé(s) %s"

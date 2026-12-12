@@ -1442,8 +1442,12 @@ def _of_lot(db, lot: int, *, cfg=None, item: Optional[dict] = None,
     # processus/mecanique.yaml, agents/**) est comparé aux politiques compilées
     # base/tête ; une baisse d'exigence relève le compte requis à deux avis.
     # Le lecteur est paresseux : hors de ces chemins, il ne lit rien.
+    # #10318 : la conclusion est réglée par le journal du lot (la mesure datée
+    # de la désignation fait foi, un doute journalisé tient) : la porte et le
+    # quorum lisent la même conclusion pour un même gel, quel que soit l'hôte.
     from ... import canon_lowering
-    lowering = canon_lowering.for_lot(cfg, repo, revision, head, paths)
+    lowering = canon_lowering.settled_for_lot(cfg, db, lot, repo, revision,
+                                              head, paths)
     if lowering is not None and lowering.floor:
         out["reviews_floor"] = max(int(out.get("reviews_floor") or 0),
                                    lowering.floor)
