@@ -16,6 +16,9 @@ d'un autre lot comble son trou (A réserve 830, B gèle 831), mais pas un trou
 plus bas, et la réservation du lot lui-même ne comble pas son propre trou.
 B cx2 : dans le repli sans layout (dépôt nu), un chemin déjà atterri sur la
 cible depuis la base commune n'est pas une migration ajoutée.
+B auditeur/cx2 : dans ce repli, la branche cible n'est pas écrasée par le
+dictionnaire des migrations ; le détail nomme `develop` et une réservation
+active d'un autre lot comble le trou, même en dépôt nu.
 """
 from __future__ import annotations
 
@@ -245,3 +248,24 @@ class GelMigrationGapTest(unittest.TestCase):
         detail = self.gap(sha, repo=bare)
         self.assertIsNotNone(detail)
         self.assertIn("missing 830", detail)
+        # B auditeur (#10334) : `target` ne doit pas être écrasé par le
+        # dictionnaire des migrations dans le repli sans layout.
+        self.assertIn("after develop (829)", detail)
+        self.assertNotIn("numbers", detail)
+
+    def test_a_bare_repository_reads_another_lots_reservation(self) -> None:
+        """B auditeur (#10334) : en dépôt nu, la réservation active d'un autre
+        lot comble le trou ; la branche cible reste « develop », jamais le
+        dictionnaire des migrations (`checks-incomplete` à tort)."""
+        sha = self.lot({MIG + "/831_b.sql": "-- 831\n"})
+        bare = os.path.join(self.tmp, "bare-reservation.git")
+        subprocess.run(["git", "clone", "-q", "--bare", self.repo, bare],
+                       check=True, env=ENV)
+        # le clone nu garde l'URL source ; le slug du registre vient de
+        # l'`origin` GitHub comme sur un hôte réel.
+        _git(bare, "remote", "set-url", "origin",
+             "https://github.com/manaty/nexlink.git")
+        store = registry([{"work_item_id": 9001, "number": 830}])
+        self.assertIsNone(self.gap(sha, repo=bare, db=store))
+        store.migration_reservations.for_target.assert_called_once_with(
+            "github.com/manaty/nexlink", "develop")

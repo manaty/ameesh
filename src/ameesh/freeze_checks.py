@@ -348,12 +348,16 @@ def migration_gap(cfg, item: dict, repo: str, commit: str, *, db=None,
             added, heads = {}, {}
             for directory, mine in _added_numbered_migrations(
                     repo, base, commit).items():
-                target = packet_candidates.target_migrations(repo, base, directory)
-                heads[directory] = target["numbers"]
+                # B auditeur/cx2 (#10334) : `target` est la branche de la
+                # cible (« develop ») ; la rebinder au dictionnaire des
+                # migrations faisait lire un dict aux réservations
+                # (`checks-incomplete` à tort) et au détail du refus.
+                on_target = packet_candidates.target_migrations(repo, base, directory)
+                heads[directory] = on_target["numbers"]
                 # B cx2 (#10334) : un chemin déjà atterri sur la cible depuis
                 # la base commune n'est pas une migration ajoutée ; le train
                 # l'exclut de même dans `added_migrations`.
-                landed = set(target.get("paths") or ())
+                landed = set(on_target.get("paths") or ())
                 fresh = {number: [path for path in paths if path not in landed]
                          for number, paths in mine.items()}
                 fresh = {number: paths for number, paths in fresh.items() if paths}
