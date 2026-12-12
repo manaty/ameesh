@@ -6,10 +6,14 @@ garde ne comptait que le dernier verdict de chaque relecteur et exigeait le
 `ok` du **même** relecteur après le correctif. Le constat est désormais lu
 dans le journal #6669 :
 
-* `refuted` (adjudication indépendante) ne bloque plus ;
+* `refuted` ne bloque plus quand le relecteur a quitté le registre (un
+  retrait par un relecteur actif exige une adjudication authentifiée à son
+  nom) ;
 * `confirmed` avec correctif est levé quand le relecteur ne peut plus rendre
   son verdict (retiré ou absent du registre) et qu'un `ok` postérieur d'un
-  relecteur de la **même famille** est rendu sur la tête fusionnée.
+  relecteur de la **même famille** est rendu sur la tête fusionnée, le
+  correctif étant prouvé dans la ligne relue ou fusionné avant l'`ok` (jalon
+  `merged`, jamais l'horodatage `%ct` du commit, #54106).
 
 La famille reste l'unité de la mission due (#6990/#10138) : un avis d'une
 autre famille ne remplace jamais la famille nommée, et un relecteur présent
@@ -39,8 +43,8 @@ class GuardFindingTest(unittest.TestCase):
 
     def resolution(self, milestone_id=1, *, state="confirmed",
                    basis="correction", correction_sha=CORRECTION,
-                   witness=SHA, independent=True, created_ts=T,
-                   withdrawn_by="") -> dict:
+                   witness=SHA, independent=True,
+                   withdrawn_by="", adjudicator="") -> dict:
         return {int(milestone_id): {
             "milestone_id": int(milestone_id),
             "witness_sha": witness,
@@ -48,13 +52,13 @@ class GuardFindingTest(unittest.TestCase):
             "basis": basis,
             "correction_sha": correction_sha,
             "independent": independent,
-            "created_ts": created_ts,
             "withdrawn_by": withdrawn_by,
+            "adjudicator": adjudicator,
         }}
 
     def guard(self, verdicts, *, resolutions=None, retired=(), absent=(),
               author_family="deepseek", required=1, families=(),
-              created_ts=0.0, repo=""):
+              created_ts=0.0, repo="", evidence=None):
         rows = []
         for index, entry in enumerate(verdicts, 1):
             actor, kind = entry[0], entry[1]
@@ -84,6 +88,11 @@ class GuardFindingTest(unittest.TestCase):
                 mock.patch.object(work, "get", return_value=source), \
                 mock.patch.object(work, "milestones", return_value=rows), \
                 mock.patch.object(review_lot, "_repo_of_agent", return_value=repo), \
+                mock.patch.object(review_lot, "_correction_evidence",
+                                  return_value=({"sha": CORRECTION,
+                                                 "in_head": False, "at": T}
+                                                if evidence is None
+                                                else evidence)), \
                 mock.patch.object(lot_class, "repository", return_value=""), \
                 mock.patch.object(merge_queue, "verdict_family", side_effect=family), \
                 mock.patch.object(registry, "get", side_effect=registry_row), \
@@ -93,12 +102,15 @@ class GuardFindingTest(unittest.TestCase):
 
     # -- constat infirmé --------------------------------------------------
 
-    def test_a_withdrawal_by_the_reviewer_does_not_block(self):
+    def test_a_withdrawal_signed_by_the_reviewer_does_not_block(self):
+        # #54106 : withdrawn_by libre ne suffit pas ; l'adjudication authentifiée
+        # doit porter le nom du relecteur lui-même.
         out = self.guard(
             [("cx1", "blocked", T), ("cx2", "ok", T + 10)],
             resolutions=self.resolution(state="refuted", basis="withdrawal",
                                         correction_sha=None,
-                                        withdrawn_by="cx1"))
+                                        withdrawn_by="cx1",
+                                        adjudicator="cx1"))
         self.assertEqual(out["accepted"], ["cx2"])
 
     def test_a_withdrawal_by_the_reviewer_still_leaves_the_verdict_due(self):
@@ -107,7 +119,8 @@ class GuardFindingTest(unittest.TestCase):
                 [("cx1", "blocked", T)],
                 resolutions=self.resolution(state="refuted", basis="withdrawal",
                                             correction_sha=None,
-                                            withdrawn_by="cx1"))
+                                            withdrawn_by="cx1",
+                                            adjudicator="cx1"))
         self.assertNotIn("bloquant", str(caught.exception))
         self.assertIn("0 rendu(s)", str(caught.exception))
 
@@ -122,12 +135,15 @@ class GuardFindingTest(unittest.TestCase):
         self.assertIn("bloquant", str(caught.exception))
 
     def test_a_third_party_cannot_withdraw_an_active_reviewers_b(self):
+        # #54106 : un adjudicateur indépendant écrit withdrawn_by=cx1 (texte
+        # libre) ; l'adjudication authentifiée est cl1, donc pas de retrait.
         with self.assertRaises(work.WorkError) as caught:
             self.guard(
                 [("cx1", "blocked", T), ("cx2", "ok", T + 10)],
                 resolutions=self.resolution(state="refuted", basis="withdrawal",
                                             correction_sha=None,
-                                            withdrawn_by="cl1"))
+                                            withdrawn_by="cx1",
+                                            adjudicator="cl1"))
         self.assertIn("bloquant", str(caught.exception))
 
     def test_a_refuted_b_lifts_when_the_reviewer_is_gone(self):
@@ -152,40 +168,31 @@ class GuardFindingTest(unittest.TestCase):
             absent={"gone"}, resolutions=self.resolution())
         self.assertEqual(out["accepted"], ["cx2"])
 
-    def test_an_ok_before_the_correction_does_not_lift(self):
-        # B d'ameesh-cx2 : un `ok` seulement postérieur au blocage peut
-        # précéder le correctif ; il ne prouve rien sur le correctif.
-        with self.assertRaises(work.WorkError) as caught:
-            self.guard([("cx1", "blocked", T), ("cx2", "ok", T + 5)],
-                       retired={"cx1"},
-                       resolutions=self.resolution(created_ts=T + 10))
-        self.assertIn("bloquant", str(caught.exception))
-
-    def test_the_correction_commit_time_is_the_floor(self):
-        # Le commit du correctif est lisible : l'adjudication, plus ancienne,
-        # ne rabaisse pas la borne ; un `ok` d'avant le commit ne lève pas.
-        with mock.patch.object(plan_git, "_out", return_value=str(int(T + 20))):
-            with self.assertRaises(work.WorkError) as caught:
-                self.guard([("cx1", "blocked", T), ("cx2", "ok", T + 10)],
-                           retired={"cx1"},
-                           resolutions=self.resolution(created_ts=T),
-                           repo="/repo")
-        self.assertIn("bloquant", str(caught.exception))
-
-    def test_the_adjudication_is_the_fallback_when_the_commit_is_unreadable(self):
-        with mock.patch.object(plan_git, "_out", return_value=None):
-            with self.assertRaises(work.WorkError) as caught:
-                self.guard([("cx1", "blocked", T), ("cx2", "ok", T + 10)],
-                           retired={"cx1"},
-                           resolutions=self.resolution(created_ts=T + 20),
-                           repo="/repo")
-        self.assertIn("bloquant", str(caught.exception))
-
-    def test_without_any_correction_time_the_block_stays(self):
+    def test_an_ok_before_the_correction_merge_does_not_lift(self):
+        # B d'ameesh-cx2 (#54106) : un `ok` postérieur au blocage mais
+        # antérieur à la fusion du correctif ne prouve rien.
         with self.assertRaises(work.WorkError) as caught:
             self.guard([("cx1", "blocked", T), ("cx2", "ok", T + 10)],
                        retired={"cx1"},
-                       resolutions=self.resolution(created_ts=0.0))
+                       resolutions=self.resolution(),
+                       evidence={"sha": CORRECTION, "in_head": False,
+                                 "at": T + 20})
+        self.assertIn("bloquant", str(caught.exception))
+
+    def test_a_correction_already_in_the_reviewed_head_needs_no_date(self):
+        # Le correctif est un ancêtre de la tête relue : l'`ok` rendu sur
+        # cette tête l'a vu, aucune horloge n'entre en jeu.
+        out = self.guard(
+            [("cx1", "blocked", T), ("cx2", "ok", T + 10)],
+            retired={"cx1"}, resolutions=self.resolution(),
+            evidence={"sha": CORRECTION, "in_head": True, "at": 0.0})
+        self.assertEqual(out["accepted"], ["cx2"])
+
+    def test_without_any_correction_evidence_the_block_stays(self):
+        with self.assertRaises(work.WorkError) as caught:
+            self.guard([("cx1", "blocked", T), ("cx2", "ok", T + 10)],
+                       retired={"cx1"},
+                       resolutions=self.resolution(), evidence={})
         self.assertIn("bloquant", str(caught.exception))
 
     def test_the_replacement_counts_in_the_two_family_quorum(self):
@@ -255,6 +262,57 @@ class GuardFindingTest(unittest.TestCase):
         self.assertIn("bloquant", str(caught.exception))
 
 
+class CorrectionEvidenceTest(unittest.TestCase):
+    """#54106 : la preuve du correctif est structurelle, jamais `%ct`."""
+
+    def evidence(self, *, full=CORRECTION, ancestors=(), rows=(),
+                 wanted=CORRECTION, repo="/repo"):
+        db = mock.Mock()
+        db.query.return_value = list(rows)
+
+        def ancestor(_repo, left, right):
+            return (left, right) in ancestors
+
+        with mock.patch.object(plan_git, "_commit", return_value=full), \
+                mock.patch.object(review_lot, "_git_ancestor",
+                                  side_effect=ancestor):
+            return review_lot._correction_evidence(
+                db, {"correction_sha": wanted}, SHA, repo), db
+
+    def test_a_correction_in_the_reviewed_head_needs_no_date(self):
+        out, db = self.evidence(ancestors={(CORRECTION, SHA)})
+        self.assertTrue(out["in_head"])
+        self.assertEqual(out["at"], 0.0)
+        db.query.assert_not_called()
+
+    def test_a_correction_merged_after_is_floored_by_the_merged_jalon(self):
+        out, _ = self.evidence(ancestors={(SHA, CORRECTION)},
+                               rows=[{"at_ts": T}])
+        self.assertFalse(out["in_head"])
+        self.assertEqual(out["at"], T)
+
+    def test_a_merged_correction_without_a_merged_jalon_proves_nothing(self):
+        out, _ = self.evidence(ancestors={(SHA, CORRECTION)}, rows=[])
+        self.assertEqual(out, {})
+
+    def test_an_unrelated_commit_proves_nothing(self):
+        out, _ = self.evidence()
+        self.assertEqual(out, {})
+
+    def test_an_unresolvable_commit_proves_nothing(self):
+        out, _ = self.evidence(full=None)
+        self.assertEqual(out, {})
+
+    def test_a_correction_needs_a_repository(self):
+        out, _ = self.evidence(repo="")
+        self.assertEqual(out, {})
+
+    def test_a_short_sha_is_resolved_before_the_proof(self):
+        out, _ = self.evidence(wanted=CORRECTION[:12],
+                               ancestors={(CORRECTION, SHA)})
+        self.assertEqual(out["sha"], CORRECTION)
+
+
 class GuardFindingPgTest(PgTestCase):
     """Le chemin réel : jalon B, journal 0564, registre retiré, verdict."""
 
@@ -296,8 +354,11 @@ class GuardFindingPgTest(PgTestCase):
             " (work_item_id, kind, at, sha, actor, verdict)"
             " VALUES (%s, 'verdict', now() + interval '2 seconds', %s,"
             "         'cx2', 'ok')", (source, SHA))
-        with mock.patch.object(review_lot, "compiled_families",
-                               return_value=("claude", "codex", "deepseek")):
+        with mock.patch.object(
+                review_lot, "_correction_evidence",
+                return_value={"sha": CORRECTION, "in_head": True, "at": 0.0}), \
+                mock.patch.object(review_lot, "compiled_families",
+                                  return_value=("claude", "codex", "deepseek")):
             out = review_lot.guard_delivery(self.db, work.get(self.db, review))
         self.assertEqual(out["accepted"], ["cx2"])
 

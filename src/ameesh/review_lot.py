@@ -1864,48 +1864,94 @@ def _reviewer_gone(db, actor: str) -> bool:
     return row.get("retired_ts") is not None
 
 
-def _correction_floor(resolution: dict, repo: str) -> float:
-    """#10367 : l'instant à partir duquel un `ok` a pu voir le correctif.
+def _same_actor(left, right) -> bool:
+    """Deux noms d'acteur désignent-ils la même personne ?"""
+    first = str(left or "").strip().lower()
+    second = str(right or "").strip().lower()
+    return bool(first) and first == second
 
-    B d'ameesh-cx2 : un `ok` seulement postérieur au blocage ne prouve rien ;
-    il doit suivre le correctif **ou** son adjudication, sinon un avis rendu
-    avant le correctif lèverait un B confirmé. Le commit du correctif donne
-    l'instant structurel (son horodatage d'auteur) quand le dépôt le porte ;
-    à défaut, l'instant de la résolution (l'adjudication) est la preuve de
-    repli. 0 quand aucune preuve n'est lisible : le blocage reste.
+
+def _git_ancestor(repo: str, ancestor: str, descendant: str) -> bool:
+    """`ancestor` est-il prouvé dans l'histoire de `descendant` ?
+
+    Une lecture impossible (dépôt absent, objet inconnu) ne prouve rien : on
+    rend False, jamais une égalité de texte (#10367, doute → fermé, §8).
     """
-    sha = str(resolution.get("correction_sha") or "").strip()
-    if sha and repo:
-        from . import plan_git
+    if not repo or not ancestor or not descendant:
+        return False
+    from . import plan_git
+    try:
+        return plan_git._out(
+            repo, "merge-base", "--is-ancestor", ancestor, descendant) is not None
+    except Exception:  # noqa: BLE001 - dépôt illisible : aucune preuve
+        return False
+
+
+def _correction_evidence(db, resolution: dict, reviewed_sha: str,
+                         repo: str) -> dict:
+    """#10367 : le correctif cité est-il réellement dans la ligne relue ?
+
+    B d'ameesh-cx2 (#54106) : l'horodatage `%ct` du commit ne prouve rien — un
+    commit ancien ou antidaté laisserait passer un `ok` antérieur au correctif.
+    La preuve est structurelle :
+
+    * le commit doit se résoudre dans le dépôt et être dans la même ligne que
+      la tête relue (l'un est ancêtre de l'autre) ;
+    * s'il est déjà dans la tête relue, l'`ok` rendu sur cette tête l'a vu :
+      aucune date n'est nécessaire ;
+    * sinon il doit être **fusionné après** elle, et l'`ok` doit suivre le
+      jalon `merged` de ce commit (horloge de la base, jamais `%ct`).
+
+    Rend `{}` quand aucune preuve n'est lisible : le blocage reste.
+    """
+    wanted = str(resolution.get("correction_sha") or "").strip()
+    if not wanted or not repo:
+        return {}
+    from . import plan_git
+    try:
+        sha = plan_git._commit(repo, wanted) or ""
+    except Exception:  # noqa: BLE001 - dépôt illisible : aucune preuve
+        sha = ""
+    if not sha:
+        return {}
+    if _git_ancestor(repo, sha, reviewed_sha):
+        return {"sha": sha, "in_head": True, "at": 0.0}
+    if not _git_ancestor(repo, reviewed_sha, sha):
+        return {}                     # le correctif n'est pas dans la ligne relue
+    try:
+        rows = db.query(
+            "SELECT extract(epoch from at)::float8 AS at_ts"
+            "  FROM work_item_milestones"
+            " WHERE kind = 'merged' AND NOT annulled AND lower(sha) = %s"
+            " ORDER BY at LIMIT 1", (sha,))
+    except Exception:  # noqa: BLE001 - jalon illisible : aucune preuve
+        rows = []
+    for row in rows or ():
         try:
-            text = plan_git._out(repo, "show", "-s", "--format=%ct", sha)
-        except Exception:  # noqa: BLE001 - dépôt illisible : repli sur l'adjudication
-            text = None
-        try:
-            when = float(text) if text else 0.0
+            when = float(row.get("at_ts") or 0.0)
         except (TypeError, ValueError):
             when = 0.0
         if when > 0:
-            return when
-    try:
-        return float(resolution.get("created_ts") or 0.0)
-    except (TypeError, ValueError):
-        return 0.0
+            return {"sha": sha, "in_head": False, "at": when}
+    return {}
 
 
 def _finding_lifts(db, block: dict, resolution: Optional[dict], oks, *,
-                   repo: str = "") -> bool:
+                   repo: str = "", reviewed_sha: str = "") -> bool:
     """#10367 : une résolution explicite (#6669) lève-t-elle ce B ?
 
     `refuted` ne lève le constat que si le relecteur ne peut plus le retirer
-    (retiré ou absent), ou si c'est **lui** qui l'a retiré (`basis=withdrawal`
-    et `withdrawn_by` = son nom). Un relecteur actif garde son B : une
-    adjudication d'une autre famille ne l'écarte pas (#10367 B impl-13).
+    (retiré ou absent). Un retrait d'un relecteur **actif** n'est cru que si
+    l'adjudication authentifiée porte le nom de ce relecteur : `withdrawn_by`
+    est du texte libre, un tiers indépendant ne peut pas l'écrire à sa place
+    (#10367 B cx2 #54106). En pratique un relecteur actif qui change d'avis
+    rend un nouveau verdict `ok`, qui remplace le sien.
     `confirmed` avec un correctif (`basis=correction`) ne lève le blocage que
     si son relecteur ne peut plus rendre le verdict (retiré ou absent) et
-    qu'un `ok` **postérieur au blocage et au correctif** (ou, à défaut de
-    commit lisible, à son adjudication) d'un relecteur de la **même famille**
-    est rendu sur la tête fusionnée. La famille reste l'unité de la mission
+    qu'un `ok` **postérieur au blocage** d'un relecteur de la **même famille**
+    est rendu sur la tête relue, avec un correctif prouvé dans la ligne
+    (`_correction_evidence` : dans la tête, ou fusionné avant l'`ok` par le
+    jalon `merged`, jamais sur `%ct`). La famille reste l'unité de la mission
     due (#6990/#10138) : un avis d'une autre famille ne remplace pas la
     famille nommée. Un `confirmed` sans correctif, ou `undecided`, laisse le
     blocage en vigueur : la correction puis le verdict restent dus.
@@ -1924,8 +1970,8 @@ def _finding_lifts(db, block: dict, resolution: Optional[dict], oks, *,
         if _reviewer_gone(db, actor):
             return True
         return (str(resolution.get("basis") or "").strip() == "withdrawal"
-                and str(resolution.get("withdrawn_by") or "").strip().lower()
-                == actor.lower())
+                and _same_actor(resolution.get("withdrawn_by"), actor)
+                and _same_actor(resolution.get("adjudicator"), actor))
     if state != "confirmed" or str(resolution.get("basis") or "").strip() != "correction":
         return False
     if not str(resolution.get("correction_sha") or "").strip():
@@ -1933,21 +1979,22 @@ def _finding_lifts(db, block: dict, resolution: Optional[dict], oks, *,
     family = str(block.get("family") or "").strip().lower()
     if not family or not _reviewer_gone(db, actor):
         return False
-    floor = _correction_floor(resolution, repo)
-    if floor <= 0:
-        return False                  # aucune preuve que le correctif précède l'avis
+    evidence = _correction_evidence(
+        db, resolution, reviewed_sha or str(mark.get("sha") or ""), repo)
+    if not evidence:
+        return False
     from . import merge_queue
     order = merge_queue._mark_order(mark)
     for ok in oks or ():
         if str(ok.get("family") or "").strip().lower() != family:
             continue
-        if str(ok.get("actor") or "").strip().lower() == actor.lower():
+        if _same_actor(ok.get("actor"), actor):
             continue
         ok_mark = ok.get("mark") or {}
         if merge_queue._mark_order(ok_mark) <= order:
             continue
         try:
-            if float(ok_mark.get("at_ts") or 0.0) <= floor:
+            if float(ok_mark.get("at_ts") or 0.0) <= float(evidence.get("at") or 0.0):
                 continue
         except (TypeError, ValueError):
             continue
@@ -1968,12 +2015,14 @@ def guard_delivery(db, item: dict) -> dict:
     (la correction puis un verdict `ok` restent dus).
 
     #10367 : une résolution explicite du constat (#6669) est relue. Un B
-    `refuted` ne bloque plus quand son relecteur l'a retiré lui-même ou a
-    quitté le registre ; un B `confirmed` avec correctif est levé quand
-    son relecteur est retiré (ou absent) et qu'un relecteur de la même famille
-    rend un `ok` postérieur au blocage **et au correctif** (ou, à défaut, à son
-    adjudication) sur la tête fusionnée. La correction et le verdict d'un
-    relecteur présent restent la règle par défaut.
+    `refuted` ne bloque plus quand son relecteur a quitté le registre (un
+    retrait par un relecteur actif exige une adjudication authentifiée à son
+    nom) ; un B `confirmed` avec correctif est levé quand son relecteur est
+    retiré (ou absent) et qu'un relecteur de la même famille rend un `ok`
+    postérieur au blocage sur la tête fusionnée, le correctif étant prouvé
+    dans la ligne relue ou fusionné avant cet `ok` (jalon `merged`, pas
+    `%ct`). La correction et le verdict d'un relecteur présent restent la
+    règle par défaut.
 
     Un lot de relecture antérieur au correctif, sans marque, garde la règle
     historique (un avis). Ne rend rien ; lève `work.WorkError` quand il manque
@@ -2082,7 +2131,8 @@ def guard_delivery(db, item: dict) -> dict:
             findings = {}
         for block in blocked:
             resolution = findings.get(int(block["mark"].get("id") or 0))
-            if _finding_lifts(db, block, resolution, oks, repo=repo):
+            if _finding_lifts(db, block, resolution, oks, repo=repo,
+                              reviewed_sha=sha):
                 continue
             still.append(block["actor"])
     if still:
@@ -2090,9 +2140,10 @@ def guard_delivery(db, item: dict) -> dict:
             "lot #%s: relecture après fusion du lot #%s non livrable — verdict "
             "bloquant en vigueur sur %s (%s) : la correction puis un verdict ok du "
             "même relecteur restent dus ; pour un relecteur retiré, un verdict ok "
-            "d'un relecteur de la même famille, rendu après le B, le remplace "
-            "(#10367) — sinon le pilote tranche (abandon/remplacement de la "
-            "mission, ou dispense consignée dans la note de clôture)"
+            "d'un relecteur de la même famille, rendu après le B et après la "
+            "fusion du correctif, le remplace (#10367) — sinon le pilote tranche "
+            "(abandon/remplacement de la mission, ou dispense consignée dans la "
+            "note de clôture)"
             % (item["id"], source_lot, sha[:12] or "<sha>", ", ".join(sorted(still))))
     if len(accepted) >= required:
         return {"required": required, "accepted": accepted, "sha": sha}
