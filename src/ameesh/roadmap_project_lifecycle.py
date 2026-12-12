@@ -199,15 +199,56 @@ class _View:
         return self.milestones[ident]
 
 
+def document_matches(document, documents):
+    """The card `documents` entries a milestone reference names (#10194).
+
+    An entry matches on `type` and `ref`, and on `revision` when the reference
+    pins one. A reference without `revision` names every revision of that
+    document the card lists: one distinct revision (pinned or not) is accepted,
+    several are ambiguous. Identical duplicate entries count once.
+    """
+    return {entry.get("revision") for entry in documents
+            if entry.get("type") == document["type"] and entry.get("ref") == document["ref"]
+            and ("revision" not in document or entry.get("revision") == document["revision"])}
+
+
+def _document(value, definition):
+    _fields(value, ["type", "ref"], ["revision"])
+    for key, text in value.items():
+        _text(text, "document " + key)
+    matches = document_matches(value, definition.get("documents", []))
+    if not matches:
+        raise LifecycleError("milestone document is not a document of this card revision")
+    if len(matches) > 1:
+        raise LifecycleError(
+            "milestone document matches several revisions on the card, name its revision")
+    return value
+
+
 def read(db, project_id):
-    """Read the journal and its projection from one database snapshot."""
-    return _View(store.history(db, project_id)).as_dict()
+    """Read the journal and its projection from one database snapshot.
+
+    A milestone whose `document` the current card revision no longer lists
+    carries `document_missing: true` (#10194); the journal is unchanged.
+    """
+    status = _View(store.history(db, project_id)).as_dict()
+    if any("document" in item for item in status["milestones"]):
+        rows = db.query("SELECT definition FROM roadmap_projects WHERE id=%s", (project_id,))
+        documents = rows[0]["definition"].get("documents", []) if rows else []
+        status["milestones"] = [
+            dict(item, document_missing=True)
+            if "document" in item and not document_matches(item["document"], documents)
+            else item for item in status["milestones"]]
+    return status
 
 
-def _milestone_change(view, data):
-    _fields(data, ["id", "title", "kind"], ["scope"])
+def _milestone_change(view, data, definition):
+    _fields(data, ["id", "title", "kind"], ["scope", "document"])
     for key, value in data.items():
-        _text(value, key)
+        if key != "document":
+            _text(value, key)
+    if "document" in data:
+        _document(data["document"], definition)
     if data["id"] in view.milestones:
         raise LifecycleError("milestone ID is already defined")
     return ({"milestone": None},
@@ -302,7 +343,7 @@ def _changes(view, operation, data, revision, definition, reason):
     if operation in _TRANSITIONS:
         return _transition(view, operation, data, definition, reason)
     if operation == "milestone":
-        return _milestone_change(view, data)
+        return _milestone_change(view, data, definition)
     if operation == "designate":
         return _designate(view, data, reason)
     if operation in _DATE_OPERATIONS:

@@ -2112,6 +2112,8 @@ def sync(db: Db, canon: Canon, host: str, findings: list[Finding] | None = None,
     findings = list(findings)
     from .agent_names import conflicts
     findings.extend(conflicts(db, canon))
+    from .roadmap_projects import document_findings
+    findings.extend(document_findings(db, canon))
     status, diagnostic = assess(canon, host, findings)
     if status != CANON_OK:
         record_state(db, host, status, diagnostic, canon, key=key,

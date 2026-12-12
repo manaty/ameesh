@@ -167,6 +167,38 @@ def validate(canon):
     return _compile(canon)[1]
 
 
+def document_findings(db, canon):
+    """#10194: milestones whose card document this canon revision no longer lists.
+
+    DB-aware, next to `agent_names.conflicts`: a warning per milestone, tied to
+    its Project, which blocks neither the canon nor any agent. The milestone
+    keeps its recorded reference; `lifecycle.read` marks it `document_missing`.
+    """
+    from . import roadmap_project_lifecycle as lifecycle
+    definitions = {definition["id"]: (card, definition)
+                   for card, definition in _compile(canon)[0]}
+    if not definitions:
+        return []
+    rows = db.query(
+        "SELECT project_id, decision->'data' AS data FROM roadmap_project_events "
+        "WHERE project_id = ANY(%s) AND decision->>'operation' = 'milestone' "
+        "AND decision->'data' ? 'document' ORDER BY project_id, version",
+        (sorted(definitions),))
+    findings = []
+    for row in rows:
+        card, definition = definitions[row["project_id"]]
+        milestone = row["data"]
+        if lifecycle.document_matches(milestone["document"], definition["documents"]):
+            continue
+        findings.append(cards.Finding(
+            "project-milestone-document-missing", cards.WARNING,
+            "milestone %s references %s %s, which this card revision no longer lists"
+            % (milestone["id"], milestone["document"]["type"], milestone["document"]["ref"]),
+            path=card.path, member=card.member, roadmap_project=definition["id"],
+            untrusted=card.untrusted))
+    return findings
+
+
 def sync_accepted(tx, canon):
     """The caller holds the canon registry lock and has verified the complete snapshot."""
     definitions, findings = _compile(canon)
