@@ -213,6 +213,14 @@ class Unavailable(DbError):
     croissante au lieu de s'arrêter."""
 
 
+class ClientTimeout(Unavailable):
+    """Le délai client a expiré avant la réponse du serveur (L72).
+
+    Distinct d'`Unavailable` pour qu'un appelant puisse nommer un audit non
+    concluant (délai) au lieu d'un refus de droit (#10345) ; tout `except
+    Unavailable` existant continue de l'attraper."""
+
+
 class SchemaMissing(DbError):
     """La base répond mais les tables agent-mesh ne sont pas migrées."""
 
@@ -751,7 +759,7 @@ class PsqlDriver:
             # Le serveur annule lui-même une requête trop longue
             # (statement_timeout, 5 s plus tôt) : un délai CLIENT dépassé dit
             # donc que le serveur ne répond plus — réseau ou base (L72).
-            raise Unavailable(
+            raise ClientTimeout(
                 "psql: client timeout exceeded (%ss), query aborted"
                 % self._client_timeout) from exc
         except OSError as exc:
@@ -1016,8 +1024,8 @@ class _PsqlTransaction:
             ready, _, _ = select.select([fd], [], [], wait)
             if not ready:
                 self._close(abort=True)
-                raise Unavailable("psql: client timeout exceeded (%ss), transaction rolled back"
-                                  % timeout)
+                raise ClientTimeout("psql: client timeout exceeded (%ss), transaction rolled back"
+                                    % timeout)
             chunk = os.read(fd, 65536)
             if not chunk:
                 raise self._failure()

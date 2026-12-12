@@ -3,6 +3,7 @@
 from contextlib import redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import threading
@@ -11,6 +12,28 @@ import unittest
 from unittest.mock import patch
 
 from ameesh.mediated_executor import vm_supervisor as V
+
+
+def readable_temp_root():
+    """A temporary root whose whole component chain is readable.
+
+    #10347 : `V.directory` opens every component of the recipe paths with
+    O_RDONLY, never following a symlink. On an offload guest TMPDIR lives
+    under the 2710 root `/srv/ameesh-guest` (#6733), which the job may
+    traverse but not read: a temp root taken from TMPDIR therefore made every
+    supervisor test red there for an environment reason. Take the first base
+    whose chain is readable, TMPDIR first so the workstation keeps its own
+    root; `/tmp` serves the guest.
+    """
+    def readable(path):
+        parts = path.split('/')
+        return all(os.access('/'.join(parts[:i]) or '/', os.R_OK)
+                   for i in range(1, len(parts) + 1))
+    for base in (tempfile.gettempdir(), '/tmp', '/dev/shm', '/var/tmp'):
+        real = os.path.realpath(base)
+        if os.path.isdir(real) and readable(real):
+            return tempfile.TemporaryDirectory(dir=real)
+    return None
 
 
 class Process:
@@ -32,7 +55,9 @@ class Process:
 @unittest.skipUnless(sys.platform == 'linux', 'VM supervision uses Linux rootless Podman')
 class VMSupervisor(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = readable_temp_root()
+        if self.tmp is None:
+            self.skipTest('no temporary root with a readable component chain')
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         example = Path(__file__).resolve().parents[1] / 'deploy/guest/mediated-recipe.example.json'

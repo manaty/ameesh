@@ -294,7 +294,14 @@ def ecrire_alertes(chemin, grappe, maintenant, alertes):
     document = {"schema": SCHEMA, "grappe": grappe,
                 "genere": round(float(maintenant), 3), "alertes": alertes}
     try:
-        cible.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+        try:
+            cible.parent.mkdir(parents=True, mode=0o755)
+        except FileExistsError:
+            pass
+        else:
+            # le umask de l'appelant masque `mode` (077 sous les exécuteurs,
+            # #10346) : le notifieur doit pouvoir lire le dossier créé ici
+            os.chmod(cible.parent, 0o755)
         fd, temporaire = tempfile.mkstemp(dir=str(cible.parent), prefix=".alertes-", text=True)
         with os.fdopen(fd, "w", encoding="utf-8") as flux:
             json.dump(document, flux, ensure_ascii=False, sort_keys=True)

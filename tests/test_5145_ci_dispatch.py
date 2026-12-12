@@ -211,10 +211,12 @@ class DispatchTest(fixtures.GelTestCase):
              mock.patch("tempfile.mkdtemp", return_value="/folder"), \
              mock.patch("ameesh.release_cutoff._git"), \
              mock.patch("ameesh.release_cutoff._drop_worktree") as drop, \
+             mock.patch("ameesh.release_cutoff.node_program",  # #10267
+                        return_value="/opt/node/bin/node"), \
              mock.patch("subprocess.run", return_value=types.SimpleNamespace(
                  returncode=0, stdout=json.dumps(report), stderr="")) as run:
             self.assertEqual(set(self.plan(api)["dispatch"]), set(SUITES))
-            self.assertEqual(run.call_args.args[0], ["node", "scripts/ci/dispatch-due-parts.mjs",
+            self.assertEqual(run.call_args.args[0], ["/opt/node/bin/node", "scripts/ci/dispatch-due-parts.mjs",
                              fixtures.BRANCHE, fixtures.GEL, "--dry-run"])
             self.assertEqual(run.call_args.kwargs["cwd"], "/folder/tree")
             drop.assert_called_once_with("/clone", "/folder", "/folder/tree")

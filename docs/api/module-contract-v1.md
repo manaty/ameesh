@@ -1,6 +1,6 @@
 # External module public contract, version 1
 
-Contract revision: **1.28, 11 December 2026**. Scope: an
+Contract revision: **1.29, 12 December 2026**. Scope: an
 installed external module and its client processes. Reference:
 [#5827](https://github.com/manaty/ameesh/issues/5827),
 first document tranche [#5856](https://github.com/manaty/ameesh/issues/5856).
@@ -141,6 +141,14 @@ gives what the core accounting bills for a harness event stream supplied by
 the caller, as a closed `PricedTurn` record, without reading an agent's state
 directory nor the database; writing a `turn_costs` row stays the runner's. It
 is additive to 1.27 and changes no accounting path.
+Revision 1.29 adds the agent's `team` and the canon card's session `policy` to
+`ameesh-agent-observation/1`, and the batch observation
+`ameesh agent observe A B … | --agents A,B --json` (#10247, manaty/ameesh#7347)
+with `GET /api/v1/agent-observations?agents=A,B` (schema
+`ameesh-agent-observations/1`): several agents in one repeatable-read
+read-only snapshot with one `observed_ts`, one document per known agent and
+one `unknown_agent` error per unknown name, at most 50 names; the
+single-agent document is unchanged otherwise; it is additive to 1.28.
 
 The [Contoso mapping](../design/contoso-public-contract-mapping.md) records the concrete
 consumer and the missing surfaces. This document defines the supported boundary;
@@ -221,6 +229,7 @@ release's `--help`. These entry points cover the module integration:
 | `ameesh turn current --json [--expect-turn ID]` | Current turn's versioned authorization document, with identity and database recheck. `--local` omits the database recheck and must not be treated as proof of a live lease. |
 | `ameesh turn observe (--turn ID \| --request ID) --json` | Read-only `ameesh-turn-observation/1`: request, turn, accounting, bounded deferral and quiescence. Absence of a known cost is not zero cost. |
 | `ameesh agent observe AGENT [--account-profile NAME] [--json]` | Read-only `ameesh-agent-observation/1`: admitted canon/placement references, responsible, live lease owner/epoch, declared and effective bounds, redacted provider budget and native turn/sandbox references. One repeatable-read snapshot; no claim, reservation, settlement, dispatch or canon synchronization. A missing fact is `null` plus a code in `missing`, never permission or zero cost. |
+| `ameesh agent observe A B … \| --agents A,B [--json]` | Read-only `ameesh-agent-observations/1` (#10247): the observations of at most 50 agents in one repeatable-read snapshot and one `observed_ts`; each unknown agent is an `unknown_agent` entry of `errors`, never omitted. Each document carries `profile.team` and the canon card's session `policy` (`fresh_session`, `failure_wait_min`, declared and effective). |
 | `ameesh accounts profiles [--json]` | Read-only `ameesh-account-profiles/1` (revision 1.9, #8337): every profile declared in this host's configuration, sorted by `harness` then `name`, with `kind` (`api_key_env`/`config_dir`), `env` and `key_env` (variable **names**, `null` when the name is not trusted, #8457: trusted means the shape `^[A-Z_][A-Z0-9_]*$` and either a harness descriptor's default key variable, that default followed by `_` and a suffix `[A-Z0-9_]{1,32}`, or a profile declaring `public_names: true`; the profile stays listed and `valid` is unchanged), `key_source` (`env`, `file` or `null`), `reserve_usd` and `billing_account`. Never a key value read by ameesh, a key file's path or content, nor a configuration directory; no database read and no credential read (a key's value is never read from the environment or a file). A value written in `env`/`key_env` is echoed only under the structural trust above: the guarantee covers a key pasted by mistake (it never carries a default variable prefix nor an attestation), not an operator who deliberately writes a key under a trusted name. `valid` combines the runner's admission of the whole `accounts` configuration with the completeness of this read: it is false as soon as any profile is refused (a non-empty `refused` implies `valid` false). An unreadable profile does not hide the others: it is listed under `refused` with `harness`/`index`/`name` (`null` unless a valid identifier; `harness` is `null` unless it is a known harness id, #8457) and a closed `reason` (`invalid_accounts`, `unknown_harness`, `invalid_profile_list`, `not_an_object`, `invalid_name`, `duplicate_name`, `invalid_profile`, `shared_configuration_dir`, `unpublishable_variable_name` — kept in the closed list, no longer emitted since #8457), never the error text. Threat model: a key pasted in place of a variable name by mistake, not an adversary (whoever writes the configuration already holds the keys); no shape test tells a key from a chosen name, hence a structural trust. A synthetic `(default)` profile is never declared, so never listed. Exit 0 whenever the document is printed. |
 | `ameesh reservations [--json] [--limit N] [--account A] [--agent A] [--state S]` | Read-only `ameesh-reservations/1` (revision 1.11, #8343): the fleet's account reservations still counted against a billing envelope — `open` (a turn is in flight, returned whatever its period) and `kept` (a turn never settled; still counted until a human release or the end of its calendar day, so only a `kept` whose period is the envelope's current calendar day is returned, with the same timezone and instant as the envelope usage) — oldest first, at most `--limit` rows (default 100, maximum 500; `truncated` says older ones were not returned). Each row carries `id`, `agent`, `agent_known` (`false` when the agent no longer exists; the row is still listed because it occupies the envelope), `account_profile` (the profile name recorded for the agent, or `null`; never a key), `billing_account`, `usd`, `state`, `period`, `created_ts`, `age_s`, `account_envelope` and `period_reset_ts` (the end of the envelope's calendar day, `null` without an envelope). `observed_ts` is one instant and every age derives from it. The read opens one `REPEATABLE READ, READ ONLY` transaction and never opens, settles or releases a reservation. A row that cannot be rendered faithfully (non-finite amount, unreadable timestamp, unknown state or period) is listed under `unreadable` with `id`, `agent`, `billing_account`, `state` and a closed `reason` (`invalid_id`, `invalid_identity`, `invalid_state`, `invalid_amount`, `invalid_timestamp`, `invalid_period`); it never hides the other rows and never becomes a zero reservation. No `spend_key`, credential, path or DSN is selected. `--state` is `all` (default), `open` or `kept`; `--account` and `--agent` are exact filters. The same document is `GET /api/v1/reservations`. |
 | `ameesh budget account BILLING_ACCOUNT [--json]` | Read-only `ameesh-account-budget/1` (#10249, manaty/ameesh#7345): one billing account's daily envelope. `billing_account`, `observed_ts` (one instant, also the instant the calendar day is read at), `available`, the closed `reason` (`no_envelope`, `invalid_envelope`, or `null` when available), `usd` (the calendar-day cap), `tz` (the envelope's zone, never the host's), `period`, `reset_ts` (the end of that day in the envelope's zone; a DST day keeps its 23 or 25 h), `settled_usd`, `reserved_usd` (open reservations, whatever their period), `kept_usd` (kept reservations of that period) and `remaining_usd` (`max(0, usd - settled - reserved - kept)`). An unknown account and an account without an envelope are `available: false` + `no_envelope`, and every amount, the zone, the period and the reset are `null` — never a zero. A row that cannot be rendered faithfully is `invalid_envelope`, the same closed shape. One `REPEATABLE READ, READ ONLY` transaction carries the whole document; the read never opens, settles or releases a reservation and selects no `spend_key`, key, path or DSN. `available` says the envelope is readable, not that a turn is admitted: the consumer compares `remaining_usd` with its own bound. The per-account read is preferred to an additive `envelopes` block on `ameesh reservations`: it answers for an account without a reservation, leaves the frozen `ameesh-reservations/1` and its boolean `account_envelope` untouched, and does not turn the reservations view into an envelope view. The same document is `GET /api/v1/budget/accounts/{account}`. |
@@ -1168,6 +1177,28 @@ the turn marker written before the launch, and its cumulative reading is taken
 from the ledger in the same write. A module writing its own rows would bypass
 the spend and budget guards that read that ledger, so no public write is
 offered.
+
+## Batch agent observation (#10247)
+
+`profile.team` is the agent's team (its main project), `null` with `team` in
+`missing` when the registry names none. The `policy` block carries the canon
+card's declared session policy (`declared.session_policy`,
+`declared.fresh_session`, `declared.context_max_tokens`,
+`declared.failure_wait_min`, each `null` when the card does not declare it),
+the effective `fresh_session` (boolean, readable from any host) and the
+effective `failure_wait_min` (seconds: the declared floor capped by the
+executor's failure backoff ceiling; `null` off the agent's host, with
+`limits` in `missing`, never a guessed zero).
+
+`ameesh-agent-observations/1` lists the `requested` names (order kept,
+duplicates dropped), `agents` (one `ameesh-agent-observation/1` document per
+known agent, all sharing the batch `observed_ts`) and `errors`
+(`{"agent", "code": "unknown_agent"}`). Every requested name is in exactly
+one of `agents` or `errors`. More than 50 names, or none, is a usage error
+(CLI exit 2, HTTP 400), never a cut batch. A read failure fails the whole
+batch: no partial document. The CLI exits 0 when at least one agent is
+observed and 3 (document still on stdout) when none is. The batch does not
+select an account profile (`--account-profile` observes one agent only).
 
 <!-- contract-revision-sections: the packet composer folds the sections of the
 pending revision fragments here, in manifest order. Do not remove this anchor

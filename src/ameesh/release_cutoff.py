@@ -513,6 +513,27 @@ def _out(repo: str, *args: str, timeout: float = 120.0) -> str:
     return (_git(repo, *args, timeout=timeout).stdout or "").strip("\n")
 
 
+#: #10267: the directories the ameesh services put on their PATH for `node`
+#: (deploy/systemd/ameesh-release*.service); an interactive shell (a bureau's
+#: `cutoff --force`) may lack them.
+NODE_DIRS = ("/opt/node/bin",)
+NODE_HINT = ("not on PATH nor in %s; set AMEESH_NODE to its path"
+             % ", ".join(NODE_DIRS))
+
+
+def node_program() -> str | None:
+    """#10267: the `node` of a repository's JS planner: `AMEESH_NODE` when set
+    (an explicit path, else None), else the PATH, else `NODE_DIRS`. None is
+    for the caller to name ("node introuvable"), never an OSError of the
+    planner reported as an unavailable plan."""
+    explicit = os.environ.get("AMEESH_NODE", "").strip()
+    if explicit:
+        ok = os.path.isfile(explicit) and os.access(explicit, os.X_OK)
+        return explicit if ok else None
+    return (shutil.which("node")
+            or shutil.which("node", path=os.pathsep.join(NODE_DIRS)))
+
+
 def fetch(repo: str, remote: str, target: str, *, tag_prefix: str = "") -> None:
     """Fetch `target`, reconciling the tags a release model says may move.
 

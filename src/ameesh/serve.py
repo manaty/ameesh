@@ -293,6 +293,23 @@ def _agent_observation(ctx: Context, db, params, query) -> dict:
         raise ApiError(404, "not_found", str(exc)) from exc
 
 
+def _agent_observations(ctx: Context, db, params, query) -> dict:
+    """#10247: several agents' observations in one read-only snapshot.
+
+    `agents` is a comma-separated list (repeatable); an unknown agent is an
+    entry of `errors`, never a 404 and never a silent omission."""
+    names = query.get("agents") or []
+    try:
+        names = agent_observation.batch_names(names)
+    except agent_observation.TooMany as exc:
+        raise ApiError(400, "bad_query", str(exc)) from exc
+    for name in names:
+        if not _NAME_RE.match(name):
+            raise ApiError(400, "bad_query", "agents refused")
+    return agent_observation.observe_many(db, names, cfg=ctx.cfg,
+                                          sees=ctx.sees)
+
+
 def _agent_peek(ctx: Context, db, params, query) -> dict:
     from . import agent_peek
     try:
@@ -536,6 +553,12 @@ ROUTES = (
                   "declared account profile whose envelope is reported; "
                   "otherwise the session's recorded account, then the single "
                   "declared profile"),)),
+    Route(API + "/agent-observations", "ameesh-agent-observations/1",
+          "Several agents' observations in one read-only snapshot "
+          "(`ameesh agent observe --agents`, #10247)", _agent_observations,
+          query=(("agents", {"type": "string"},
+                  "comma-separated agent names (at most %d); an unknown agent "
+                  "is reported in `errors`" % agent_observation.MAX_AGENTS),)),
     Route(API + "/agents/{agent}/chat", "ameesh-conversation/1",
           "An agent's shared conversation (`ameesh chat <agent>`, L78/L83)", _chat,
           query=(("after", {"type": "integer", "minimum": 0},
@@ -903,9 +926,9 @@ _AGENT_OBS_AGENT = _obj(
     ephemeral={"type": "boolean"}, ephemeral_expires_ts=_NUM_NULL)
 _AGENT_OBS_PROFILE = _obj(
     None,
-    ["responsible", "host", "harness", "model", "provider", "credential_mode",
-     "capabilities", "canon", "canon_ref", "session"],
-    responsible=_STR_NULL, host=_STR_NULL, harness=_STR_NULL, model=_STR_NULL,
+    ["responsible", "team", "host", "harness", "model", "provider",
+     "credential_mode", "capabilities", "canon", "canon_ref", "session"],
+    responsible=_STR_NULL, team=_STR_NULL, host=_STR_NULL, harness=_STR_NULL, model=_STR_NULL,
     provider=_STR_NULL, credential_mode=_STR_NULL,
     capabilities={"type": "array", "items": _STR},
     canon=_STR_NULL, canon_ref=_STR_NULL,
@@ -996,18 +1019,39 @@ _AGENT_OBS_HOST = _nullable_obj(
     available={"type": "boolean"},
     reason={"type": ["string", "null"],
             "enum": list(agent_observation.HOST_REASONS) + [None]})
+#: #10247: the canon card's declared session policy and its effect
+_AGENT_OBS_POLICY = _obj(
+    None, ["declared", "fresh_session", "failure_wait_min"],
+    declared=_obj(
+        None, list(agent_observation.POLICY_KEYS),
+        session_policy=_STR_NULL, fresh_session={"type": ["boolean", "null"]},
+        context_max_tokens=_INT_NULL, failure_wait_min=_INT_NULL),
+    fresh_session={"type": "boolean"}, failure_wait_min=_NUM_NULL)
 _AGENT_OBSERVATION = _obj(
     "ameesh-agent-observation/1",
     ["observed_ts", "agent", "profile", "admission", "canon", "host",
-     "placement", "lease", "limits", "budget", "native", "missing"],
+     "placement", "lease", "limits", "policy", "budget", "native", "missing"],
     observed_ts=_NUM, agent=_AGENT_OBS_AGENT, profile=_AGENT_OBS_PROFILE,
     admission=_AGENT_OBS_ADMISSION, canon=_AGENT_OBS_CANON,
     host=_AGENT_OBS_HOST,
     placement=_AGENT_OBS_PLACEMENT, lease=_AGENT_OBS_LEASE,
-    limits=_AGENT_OBS_LIMITS, budget=_AGENT_OBS_BUDGET,
-    native=_AGENT_OBS_NATIVE,
+    limits=_AGENT_OBS_LIMITS, policy=_AGENT_OBS_POLICY,
+    budget=_AGENT_OBS_BUDGET, native=_AGENT_OBS_NATIVE,
     missing={"type": "array", "items": {
         "type": "string", "enum": list(agent_observation.MISSING)}})
+#: #10247: one snapshot of several agents (`ameesh agent observe --agents`,
+#: `GET /api/v1/agent-observations`): every requested name is either in
+#: `agents` (its own `ameesh-agent-observation/1` document) or in `errors`.
+_AGENT_OBSERVATIONS = _obj(
+    "ameesh-agent-observations/1",
+    ["observed_ts", "requested", "agents", "errors"],
+    observed_ts=_NUM,
+    requested={"type": "array", "items": _STR,
+               "maxItems": agent_observation.MAX_AGENTS},
+    agents={"type": "array", "items": _AGENT_OBSERVATION},
+    errors={"type": "array", "items": _obj(
+        None, ["agent", "code"], agent=_STR,
+        code={"enum": list(agent_observation.BATCH_ERRORS)})})
 
 #: the response schemas: the keys every response carries (the objects they
 #: hold are the CLI's, documented in docs/EXPLOITATION.md and docs/PROGRESS.md)
@@ -1056,6 +1100,7 @@ SCHEMAS = {
         planned=_OBJ)),
     "ameesh-turn-observation/1": _OBSERVATION,
     "ameesh-agent-observation/1": _AGENT_OBSERVATION,
+    "ameesh-agent-observations/1": _AGENT_OBSERVATIONS,
     "ameesh-decisions/1": _obj("ameesh-decisions/1", ["requests", "prose", "approvals"],
                                requests=_LIST, prose=_LIST, approvals=_LIST),
     "ameesh-alerts/1": _obj("ameesh-alerts/1", ["alerts"], alerts={
