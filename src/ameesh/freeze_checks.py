@@ -59,7 +59,9 @@ deux fois pour un trou, et #10313 (P1, move prod) a attendu ~1 h 30 sans être
 composé. Le gel applique la même qualification, seul porteur contre la tête de
 sa cible ([`migration_gap`]), avant la relecture : une migration ajoutée à ou
 sous la tête, ou qui laisse un trou au-dessus, refuse avec le remède
-(renuméroter, réserver, regeler).
+(renuméroter, réserver, regeler). Un numéro réservé activement par un autre
+lot comble son trou : sans cela, deux lots à migration se sérialiseraient au
+gel et le remède (renuméroter) créerait une collision.
 """
 from __future__ import annotations
 
@@ -273,7 +275,31 @@ def _added_numbered_migrations(repo: str, base: str,
     return found
 
 
-def migration_gap(cfg, item: dict, repo: str, commit: str,
+def _reserved_by_others(db, lot, slug: str, target: str) -> set[int]:
+    """#10334 : les numéros de migration réservés activement par d'autres lots.
+
+    Une réservation active comble un trou au-dessus de la tête : le paquet
+    réunit les porteurs prêts, et refuser au gel un numéro réservé par un
+    autre lot sérialiserait les lots à migration et pousserait à une
+    renumérotation qui entrerait en collision (B auditeur, #10334). Le lot
+    lui-même est exclu : sa réservation d'un numéro qu'il n'ajoute pas dans ce
+    gel ne comble pas son propre trou.
+    """
+    from . import merge_queue, migrations, storage
+    try:
+        registry = storage.of(db).migration_reservations
+        rows = registry.for_target("github.com/" + migrations.repo_key(slug),
+                                   merge_queue._remote_branch(target))
+    except Exception as exc:  # noqa: BLE001 - registre illisible = doute, pas un refus gap
+        raise Refused("checks-incomplete",
+                      "migration reservations of %s (%s) cannot be read: %s"
+                      % (slug, target, exc)) from exc
+    return {int(row["number"]) for row in rows
+            if int(row["work_item_id"]) != int(lot)}
+
+
+def migration_gap(cfg, item: dict, repo: str, commit: str, *, db=None,
+                  lot: int | None = None,
                   paths: list[str] | None = None) -> str | None:
     """#10334 : la qualification `migration-gap` du train, au gel.
 
@@ -287,7 +313,10 @@ def migration_gap(cfg, item: dict, repo: str, commit: str,
 
     `paths` sont les chemins du diff gelé ([`changed_paths`]) : sans migration
     numérotée dedans, aucun contrôle n'est nécessaire. None (diff inconnu)
-    laisse le contrôle se faire."""
+    laisse le contrôle se faire. `db`/`lot` lisent les réservations actives
+    des autres lots ([`_reserved_by_others`]) : un numéro réservé comble le
+    trou qu'il occupe, sans quoi deux lots à migration se sérialiseraient au
+    gel et le remède proposé (renuméroter) créerait une collision."""
     from . import lot_class, migrations, packet_candidates
     if paths is not None and not any(
             _MIGRATION_FILE.match(os.path.basename(path)) for path in paths):
@@ -322,6 +351,7 @@ def migration_gap(cfg, item: dict, repo: str, commit: str,
     except packet_candidates.CandidateError as exc:
         raise Refused("checks-incomplete",
                       "migrations of %s cannot be read: %s" % (target, exc)) from exc
+    reserved: set[int] | None = None
     causes = []
     for directory in sorted(added):
         mine = added[directory]
@@ -331,6 +361,16 @@ def migration_gap(cfg, item: dict, repo: str, commit: str,
         missing = head + 1
         while missing in mine:
             missing += 1
+        if any(number >= missing for number in mine) \
+                and db is not None and lot is not None and slug:
+            # Un trou peut être comblé par la réservation active d'un autre
+            # lot ; le registre ne se lit que s'il y a un trou à combler.
+            if reserved is None:
+                reserved = _reserved_by_others(db, lot, slug, target)
+            occupied = set(mine) | reserved
+            missing = head + 1
+            while missing in occupied:
+                missing += 1
         causes.extend(packet_candidates.migration_gap_causes(
             head, missing, mine, target))
     if not causes:
@@ -473,7 +513,7 @@ def before_freeze(cfg, db, lot: int, sha: str, *, repo: str | None = None,
                       % (str(item.get("branch_target") or "target"), commit[:12]))
     # #10334 : la qualification migration-gap du train, avant la relecture et
     # la CI du paquet ; le remède est dans le détail.
-    gap = migration_gap(cfg, item, where, commit, paths=paths)
+    gap = migration_gap(cfg, item, where, commit, db=db, lot=lot, paths=paths)
     if gap:
         raise Refused("migration-gap", gap)
     result = run(where, commit, gate=gate, timeout=timeout, paths=paths,

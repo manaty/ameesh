@@ -11,15 +11,19 @@ Témoins : 832 sur develop à 829 est refusé avec le premier numéro manquant, 
 remède et l'échappatoire ; 830, ou 830 et 831, sont admis ; un numéro à ou sous
 la tête est refusé ; un `.sql` numéroté hors d'un dossier `migrations` ne
 refuse rien ; le contrôle passe aussi quand le dépôt est nu (disposition
-illisible, répertoires lus dans le diff).
+illisible, répertoires lus dans le diff). B auditeur : une réservation active
+d'un autre lot comble son trou (A réserve 830, B gèle 831), mais pas un trou
+plus bas, et la réservation du lot lui-même ne comble pas son propre trou.
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import subprocess
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 from ameesh import freeze_checks
@@ -47,6 +51,12 @@ def _commit(root: str, files: dict[str, str], message: str = "c") -> str:
     return _git(root, "rev-parse", "HEAD")
 
 
+def registry(rows: list[dict]) -> SimpleNamespace:
+    """Le registre de réservations simulé : `for_target` rend `rows`."""
+    return SimpleNamespace(migration_reservations=SimpleNamespace(
+        for_target=mock.Mock(return_value=list(rows))))
+
+
 class GelMigrationGapTest(unittest.TestCase):
     """Une cible `develop` à 829 ; les branches de lot ajoutent au-dessus."""
 
@@ -59,24 +69,36 @@ class GelMigrationGapTest(unittest.TestCase):
         _git(self.repo, "config", "user.name", "banc")
         _git(self.repo, "config", "user.email", "banc@example.invalid")
         _git(self.repo, "config", "commit.gpgsign", "false")
+        # le slug GitHub porte le registre des réservations (#4430)
+        _git(self.repo, "remote", "add", "origin",
+             "https://github.com/manaty/nexlink.git")
         _commit(self.repo, {MIG + "/829_base.sql": "-- 829\n"}, "cible : 829")
         _git(self.repo, "switch", "-q", "-c", "lot/test", "develop")
 
     def lot(self, files: dict[str, str]) -> str:
         return _commit(self.repo, files, "lot")
 
-    def gap(self, sha: str, *, repo: str | None = None) -> str | None:
+    def gap(self, sha: str, *, repo: str | None = None,
+            db: SimpleNamespace | None = None) -> str | None:
         root = repo or self.repo
         paths = freeze_checks.changed_paths(None, ITEM, root, sha)
-        return freeze_checks.migration_gap(None, ITEM, root, sha, paths=paths)
+        if db is None:
+            return freeze_checks.migration_gap(None, ITEM, root, sha, paths=paths)
+        with mock.patch("ameesh.storage.of", return_value=db):
+            return freeze_checks.migration_gap(
+                None, ITEM, root, sha, db=object(), lot=ITEM["id"], paths=paths)
 
-    def before(self, sha: str, *, repo: str | None = None) -> mock.Mock:
+    def before(self, sha: str, *, repo: str | None = None,
+               db: SimpleNamespace | None = None) -> mock.Mock:
         root = repo or self.repo
+        patched = (mock.patch("ameesh.storage.of", return_value=db)
+                   if db is not None else contextlib.nullcontext())
         with mock.patch("ameesh.work.get", return_value=dict(ITEM)), \
                 mock.patch.object(freeze_checks, "run",
-                                  return_value={"result": "none"}) as run:
+                                  return_value={"result": "none"}) as run, patched:
             freeze_checks.before_freeze(
-                None, None, ITEM["id"], sha, repo=root, say=lambda *_: None)
+                None, object() if db is not None else None, ITEM["id"], sha,
+                repo=root, say=lambda *_: None)
         return run
 
     def test_832_on_develop_at_829_is_refused(self) -> None:
@@ -129,6 +151,66 @@ class GelMigrationGapTest(unittest.TestCase):
         sha = self.lot({"docs/note.md": "x\n"})
         self.assertIsNone(self.gap(sha))
         self.before(sha)
+
+    def test_a_reservation_by_another_lot_fills_the_gap(self) -> None:
+        """B gèle 831, A réserve 830 : le paquet comblera le trou (B auditeur)."""
+        sha = self.lot({MIG + "/831_b.sql": "-- 831\n"})
+        store = registry([{"work_item_id": 9001, "number": 830},
+                          {"work_item_id": ITEM["id"], "number": 831}])
+        self.assertIsNone(self.gap(sha, db=store))
+        store.migration_reservations.for_target.assert_called_once_with(
+            "github.com/manaty/nexlink", "develop")
+        run = self.before(sha, db=store)
+        run.assert_called_once()
+
+    def test_without_the_other_reservation_the_gap_is_refused(self) -> None:
+        sha = self.lot({MIG + "/831_b.sql": "-- 831\n"})
+        store = registry([{"work_item_id": ITEM["id"], "number": 831}])
+        detail = self.gap(sha, db=store)
+        self.assertIsNotNone(detail)
+        self.assertIn("missing 830", detail)
+        with self.assertRaises(freeze_checks.Refused) as caught:
+            self.before(sha, db=store)
+        self.assertEqual(caught.exception.cause, "migration-gap")
+
+    def test_a_reservation_cannot_skip_a_hole(self) -> None:
+        """A réserve 830 ; B ajoute 832 : 831 manque encore."""
+        sha = self.lot({MIG + "/832_b.sql": "-- 832\n"})
+        store = registry([{"work_item_id": 9001, "number": 830}])
+        detail = self.gap(sha, db=store)
+        self.assertIsNotNone(detail)
+        self.assertIn("missing 831", detail)
+
+    def test_the_lot_own_reservation_does_not_fill_its_gap(self) -> None:
+        """B réserve 830 mais ne l'ajoute pas dans ce gel : 831 reste un trou."""
+        sha = self.lot({MIG + "/831_b.sql": "-- 831\n"})
+        store = registry([{"work_item_id": ITEM["id"], "number": 830}])
+        detail = self.gap(sha, db=store)
+        self.assertIsNotNone(detail)
+        self.assertIn("missing 830", detail)
+
+    def test_behind_stays_refused_even_with_another_reservation(self) -> None:
+        sha = self.lot({MIG + "/829_again.sql": "-- 829 bis\n"})
+        store = registry([{"work_item_id": 9001, "number": 829}])
+        detail = self.gap(sha, db=store)
+        self.assertIsNotNone(detail)
+        self.assertIn("at or below develop (829)", detail)
+
+    def test_an_unreadable_registry_refuses_an_open_gap(self) -> None:
+        sha = self.lot({MIG + "/831_b.sql": "-- 831\n"})
+        store = SimpleNamespace(migration_reservations=SimpleNamespace(
+            for_target=mock.Mock(side_effect=RuntimeError("registre illisible"))))
+        with self.assertRaises(freeze_checks.Refused) as caught:
+            self.gap(sha, db=store)
+        self.assertEqual(caught.exception.cause, "checks-incomplete")
+        self.assertIn("registre illisible", str(caught.exception))
+
+    def test_a_contiguous_number_does_not_read_the_registry(self) -> None:
+        sha = self.lot({MIG + "/830_contiguous.sql": "-- 830\n"})
+        store = SimpleNamespace(migration_reservations=SimpleNamespace(
+            for_target=mock.Mock(side_effect=RuntimeError("registre illisible"))))
+        self.assertIsNone(self.gap(sha, db=store))
+        store.migration_reservations.for_target.assert_not_called()
 
     def test_a_bare_repository_falls_back_to_the_diff_directories(self) -> None:
         """Un `--repo` nu n'a pas d'arbre : les répertoires viennent du diff."""
