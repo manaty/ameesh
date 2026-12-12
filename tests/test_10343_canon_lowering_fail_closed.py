@@ -147,9 +147,17 @@ class FailClosedTest(host_tests.SameConclusionAcrossHostsTest):
         self._mark(0, lowered=False)
         self.assertEqual({(e["measured"], e["floor"]) for e in canon_lowering.journaled(
             self.db, self.lot, self.head)}, {(True, 0)})
-        klass = self._klass(self.host_b)
-        self.assertEqual(klass["canon_lowering"]["floor"], 2)
-        self.assertGreaterEqual(merge_queue.required_verdicts(klass), 2)
+        # B dev3 #53881 : la porte d'un hôte sans le dépôt ne la lève pas
+        # non plus, ni une désignation de cet hôte écrite ensuite
+        for cfg in (self.host_b, self.host_a):
+            with self.subTest(host="b" if cfg is self.host_b else "a"):
+                klass = self._klass(cfg)
+                self.assertEqual(klass["canon_lowering"]["floor"], 2)
+                self.assertGreaterEqual(merge_queue.required_verdicts(klass), 2)
+        self._designate(self.host_a)
+        self._mark(0, lowered=False)
+        self.assertEqual(self._gate(self.host_a), 2)
+        self.assertEqual(self._gate(self.host_b), 2)
 
     def test_the_mark_says_lowering_or_doubt(self):
         lowered = {"floor": 2, "lowered_flags": ["batch_reviews"], "errors": []}
