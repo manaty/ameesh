@@ -4210,6 +4210,16 @@ class WorkItems(Domain):
         jalon `delivered` (le `sha` de la tête relue, l'auteur) ; None sinon."""
 
     @abc.abstractmethod
+    def reopen(self, item_id: int, *, note: str, actor: str) -> dict | None:
+        """#10177 : `closed` → `intake` si le lot y est encore (et qu'aucun
+        `superseded_by` ne le remplace), dans la même transaction : la
+        fermeture est annulée (`close_reason` et `closed_at` effacés), les
+        jalons `closed` et `delivered` actifs reçoivent `annulled = true`,
+        un jalon `reopened` (acteur, motif) et l'événement de journal sont
+        écrits. None si le lot n'est plus `closed` (course perdue) ; les
+        jalons annulés restent lisibles, aucun n'est réécrit ni supprimé."""
+
+    @abc.abstractmethod
     def rectify_close(self, item_id: int, *, current_reason: str, reason: str,
                       actor: str, note: str) -> dict | None:
         """Rectifie la raison d'une fermeture déjà écrite (#1280) : le lot reste

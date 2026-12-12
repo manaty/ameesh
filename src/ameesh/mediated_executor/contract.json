@@ -5489,6 +5489,7 @@
     "record_packet_snapshot",
     "record_resolution",
     "rectify_close",
+    "reopen",
     "reference",
     "refresh_package_parents",
     "release_agent",
