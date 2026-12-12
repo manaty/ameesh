@@ -21,6 +21,7 @@ from ameesh.modules.nexlink import release as nx
 
 AT = 1_765_418_940.0  # the landing's committer time
 NOW = AT + 3600.0
+LANDING = "80a86bbf9" + "0" * 31
 
 
 def _lease(holder):
@@ -42,8 +43,9 @@ class CutBesideTrainTests(unittest.TestCase):
         self.rules = types.SimpleNamespace(release_debounce_seconds=300)
         self.saved = []
 
-    def cut(self, holder, *, state=None):
+    def cut(self, holder, *, state=None, head_merge=None):
         slot = dict(state or {})
+        head_merge = head_merge or {"sha": LANDING, "at": AT, "pr": None}
         with mock.patch.object(rc, "packet_trigger", return_value=True), \
                 mock.patch.object(rc, "packet_lease", _lease(holder)), \
                 mock.patch.object(rc, "release_slot",
@@ -54,7 +56,9 @@ class CutBesideTrainTests(unittest.TestCase):
                 mock.patch.object(nx, "already_cut", return_value=None), \
                 mock.patch.object(nx, "choose_version", return_value="11dp"), \
                 mock.patch.object(nx, "merge_candidate", return_value="c" * 40), \
-                mock.patch.object(rc, "same_tree", return_value=False):
+                mock.patch.object(rc, "same_tree", return_value=False), \
+                mock.patch.object(rc, "last_packet_merge",
+                                  return_value=head_merge) as self.head_slot:
             return nx._cut(None, object(), self.project, slot, {}, self.rules,
                            types.SimpleNamespace(commit="canon"), now=NOW, at=AT,
                            label="train 80a86bbf9", force=False, version=None,
@@ -66,6 +70,19 @@ class CutBesideTrainTests(unittest.TestCase):
         self.assertEqual(cut["pending"]["base"], "h" * 40)
         self.assertEqual(cut["pending"]["label"], "train 80a86bbf9")
         self.assertTrue(self.saved)
+        self.assertEqual(self.head_slot.call_args.args[1], "h" * 40)
+
+    def test_a_train_landing_after_the_slot_read_waits_for_its_debounce(self):
+        # reviews #53788/#53792: the slot read gave A (80a86bbf9), the train
+        # promoted B before `snapshot`: B is not cut under A's slot
+        landed = AT + 600.0
+        cut = self.cut("train:ameesh-agents-2",
+                       head_merge={"sha": "h" * 40, "at": landed, "pr": None})
+        self.assertNotIn("pending", cut)
+        self.assertEqual(cut["result"], "debounce", cut)
+        self.assertEqual(cut["cutoff_at"], landed)
+        self.assertEqual(cut["resume_at"], landed + 300)
+        self.assertFalse(self.saved)
 
     def test_a_landing_already_cut_still_waits_beside_the_train(self):
         cut = self.cut("train:ameesh-agents-2", state={"last_cutoff": AT})

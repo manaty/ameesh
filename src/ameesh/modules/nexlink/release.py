@@ -2438,9 +2438,12 @@ def _cut(cfg, db, project, slot, state, rules, source, *, now, at, label, force,
     train landed (11/12, 80a86bbf9: `waiting-packet` until a `--force`).
     A train only moves develop by its own promotion, which is the next slot:
     a due, uncut landing is cut beside it, the selection unchanged (head
-    green itself or by its packet's tree). Any other holder still defers.
+    green itself or by its packet's tree), its slot read again on the
+    selected head (a landing in between waits for its debounce). Any other
+    holder still defers.
     """
     packet = rc.packet_trigger(rules) and not force
+    beside = False
     with contextlib.ExitStack() as stack:
         if packet:
             lease = stack.enter_context(rc.packet_lease(db, project))
@@ -2454,6 +2457,17 @@ def _cut(cfg, db, project, slot, state, rules, source, *, now, at, label, force,
                 return {"trigger": "packet-merge", "result": "debounce",
                         "cutoff_at": at, "label": label, "resume_at": at + debounce}
         head, base, main, reading, proof = snapshot(project, fallback=not packet)
+        if beside:
+            # #10267 (reviews #53788, #53792): without the lease the train may
+            # land between `release_slot` and `snapshot`. The slot is the one
+            # of the selected head; a newer landing waits for its own debounce.
+            merge = rc.last_packet_merge(project.repo, head, PACKET_MERGE_PATTERNS)
+            moved = (merge["at"], rc.packet_label(merge)) if merge else (0.0, "")
+            if moved != (at, label):
+                debounce = float(getattr(rules, "release_debounce_seconds", 0) or 0)
+                return {"trigger": "packet-merge", "result": "debounce",
+                        "cutoff_at": moved[0], "label": moved[1],
+                        "resume_at": moved[0] + debounce, "head": head}
         if packet and base != head:
             return rc.packet_head_wait(cfg, db, project, head=head, reading=reading,
                                        at=at, label=label, state=state, state_slot=slot,
