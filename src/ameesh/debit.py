@@ -1549,6 +1549,20 @@ def blocking_review(milestones: list[dict], freeze: dict | None) -> dict | None:
 
 # -- holds -------------------------------------------------------------------
 
+def _hold_awaits_family(hold: Mapping[str, Any], pauses: Iterable[Mapping]) -> bool:
+    """#10328 (B cx2) : la preuve qu'un hold attend la famille en pause.
+
+    Seul un hold de pilote (jamais le self-hold de l'assigné, dont le geste
+    reste possible avant la reprise) dont la note nomme une famille en pause
+    est lié à la pause ; dans le doute, le hold garde son attente ordinaire."""
+    if not hold.get("pilot"):
+        return False
+    note = str(hold.get("cause") or "")
+    return any(re.search(r"(?<![\w-])%s(?![\w-])" % re.escape(str(pause.get("family") or "")),
+                         note, re.IGNORECASE)
+               for pause in pauses if pause.get("family"))
+
+
 def _holds_from_events(events: list[dict], allowed=None) -> dict[str, dict]:
     """Repli sans base : la dernière retenue, levée par toute note de levée.
 
@@ -2465,6 +2479,9 @@ def build(*, items: Iterable[Mapping[str, Any]],
     else:
         merge_gesture = GESTURES["qa_merge_no_slot"]
     family_paused_lots: dict[int, tuple[list, float]] = {}
+    holds_by_lot: dict[int, list] = {}
+    for hold in holds_out:
+        holds_by_lot.setdefault(int(hold["lot"]), []).append(hold)
     for row in qa:
         state = state_by_lot.get(int(row["lot"]))
         wait = row.get("designation_wait") or {}
@@ -2482,9 +2499,14 @@ def build(*, items: Iterable[Mapping[str, Any]],
             # avant la reprise : le lot est rangé parmi les attentes datées,
             # échéance à la reprise la plus proche ; sans reprise lisible, le
             # doute laisse l'attente du hold.
+            # B cx2 : seuls les holds liés à la pause sont rangés ainsi ; un
+            # hold indépendant (self-hold de l'assigné, autre cause) garde son
+            # attente et son geste (`_hold_awaits_family`).
             pauses = row.get("review_family_paused") or []
             resumes = [pause.get("resume_ts") for pause in pauses]
-            if pauses and None not in resumes and now < min(resumes):
+            if (pauses and None not in resumes and now < min(resumes)
+                    and all(_hold_awaits_family(hold, pauses)
+                            for hold in holds_by_lot.get(int(row["lot"]), ()))):
                 family_paused_lots[int(row["lot"])] = (pauses, min(resumes))
             continue                    # la retenue active porte already sa cause
         # #7233 : an old freeze on a lot returned to intake does not make

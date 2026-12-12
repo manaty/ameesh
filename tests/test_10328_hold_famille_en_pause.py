@@ -60,6 +60,44 @@ class FamillePauseSousHoldTest(unittest.TestCase):
         self.assertEqual([row["kind"] for row in report["slow_waits"]], ["hold"])
 
 
+class HoldIndependantDeLaPauseTest(unittest.TestCase):
+    """B cx2 : seul un hold lié à la pause (pilote, famille nommée) est rangé
+    parmi les attentes datées ; un hold indépendant garde son geste."""
+
+    def test_self_hold_de_l_assigne_garde_son_attente(self):
+        holds = {1: {"author": {"by": "author", "since": T - 4 * H,
+                                "note": "hold: découpage à reprendre", "pilot": False}}}
+        report = run(**qa_lot(), agents=registry(), families=FAMILIES, holds=holds)
+        self.assertEqual([row for row in report["window_waits"] if row["lot"] == 1], [])
+        self.assertEqual([row["who"] for row in report["slow_waits"]], ["author"])
+        self.assertEqual(check(report), 2)
+
+    def test_self_hold_a_cote_du_hold_lie_garde_le_geste(self):
+        holds = pilot_hold(T - 4 * H)
+        holds["author"] = {"by": "author", "since": T - 4.5 * H,
+                           "note": "hold: découpage à reprendre", "pilot": False}
+        report = run(**qa_lot(), agents=registry(), families=FAMILIES, holds={1: holds})
+        self.assertEqual([row for row in report["window_waits"] if row["lot"] == 1], [])
+        self.assertTrue([row for row in report["slow_waits"] if row["lot"] == 1])
+        self.assertEqual(check(report), 2)
+
+    def test_hold_de_pilote_d_une_autre_cause_garde_son_attente(self):
+        report = run(**qa_lot(), agents=registry(), families=FAMILIES,
+                     holds={1: pilot_hold(T - 4 * H, note="hold: migration à rejouer")})
+        self.assertEqual([row for row in report["window_waits"] if row["lot"] == 1], [])
+        self.assertEqual([row["kind"] for row in report["slow_waits"]], ["hold"])
+
+    def test_famille_nommee_en_mot_entier(self):
+        from ameesh import debit
+        pauses = [{"family": "codex"}]
+        self.assertTrue(debit._hold_awaits_family(
+            {"pilot": True, "cause": "hold: avis Codex requis"}, pauses))
+        self.assertFalse(debit._hold_awaits_family(
+            {"pilot": True, "cause": "hold: codexify à revoir"}, pauses))
+        self.assertFalse(debit._hold_awaits_family(
+            {"pilot": False, "cause": "hold: avis codex requis"}, pauses))
+
+
 class HoldDePiloteApresSelfHoldTest(unittest.TestCase):
     def holds(self, pilot_since, self_since):
         holds = pilot_hold(pilot_since,
