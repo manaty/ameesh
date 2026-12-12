@@ -348,6 +348,12 @@ CONTRACT_TAIL_MODULE_S = 90
 #: partent. Le dernier à partir garde le temps restant.
 CONTRACT_MODULE_SHARE_DIVISOR = 3
 CONTRACT_MODULE_MIN_S = 120
+#: #10330 : part de la borne du déport rendue au rejeu local quand le job est
+#: refusé après une attente. Rendre toute l'attente doublerait la passe des
+#: contrats sur un refus tardif (borne partagée par plan, créneau et
+#: exécution, #6182) ; un quart couvre l'attente observée à h-05 (210 s sur
+#: 976 s) sans allonger la passe de plus de 25 % de la borne restante.
+CONTRACT_REFUSAL_GIVEBACK_DIVISOR = 4
 #: #7740 : témoins globaux qu'une empreinte touche, en plus de la sélection
 #: des voisins : une migration change les rôles et le schéma, un stockage
 #: change le contrat des écrivains, `alert_briefs.py` porte les alertes de
@@ -5325,8 +5331,10 @@ def run_offloaded_contracts(worktree: Path, modules: list[str], *, end: float,
     """#8437 : contrats déportés, modules exclus du guest (#4071) joués ici.
 
     Les deux moitiés partent ensemble sous la même borne ; un job refusé
-    avant d'être joué rejoue ses modules en local sous la borne pleine du job
-    déporté (#10330), pas sous ce qu'il en restait après l'attente du refus."""
+    avant d'être joué rejoue ses modules en local sous la borne du job déporté,
+    pas sous ce qu'il en restait après l'attente du refus (#10330). L'attente
+    rendue est plafonnée à `CONTRACT_REFUSAL_GIVEBACK_DIVISOR` : un refus
+    tardif ne double pas la passe de contrats."""
     start = time.monotonic()
     budget = max(0.0, end - start)
     local = guest_excluded(modules, tooling)
@@ -5345,8 +5353,12 @@ def run_offloaded_contracts(worktree: Path, modules: list[str], *, end: float,
             # #10330 : l'attente du refus (h-05 : 210 s) ne se déduit pas de
             # la borne du rejeu local : sinon la part de chaque module
             # (`contract_module_share`) rétrécit et les modules longs sont
-            # coupés alors que le job déporté avait leur durée entière.
-            replay_end = time.monotonic() + budget
+            # coupés alors que le job déporté avait leur durée entière. La
+            # restitution est bornée à un quart de la borne : un refus tardif
+            # (970 s sur 976) ne doit pas doubler la passe (#6182).
+            giveback = min(time.monotonic() - start,
+                           budget / CONTRACT_REFUSAL_GIVEBACK_DIVISOR)
+            replay_end = end + giveback
             children.extend(_local_contract_modules(
                 worktree, remote, end=replay_end, parallel=parallel).children)
         if here is not None:
