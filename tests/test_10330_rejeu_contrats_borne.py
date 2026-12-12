@@ -9,8 +9,9 @@ chaque module sur cette borne réduite (255 s au lieu de 325 s) et coupe les
 modules longs (`test_503_agent_host`, `test_l161c_failures_realtime`) : les
 séries de contrats ne concluent pas.
 
-Le correctif rend l'attente au rejeu local, plafonnée à un quart de la borne :
-un refus tardif ne double pas la passe de contrats (borne partagée, #6182).
+Le correctif laisse au rejeu local la borne pleine pour calculer les parts de
+ses modules, sans prolonger l'échéance de la passe : un refus tardif reste
+dans la borne canon (contracts_timeout_seconds / --contracts-budget, #6182).
 """
 from __future__ import annotations
 
@@ -24,7 +25,7 @@ from tests.test_8437_contrats_deportes import TOOLING, reset_offload
 
 
 class RefusedOffloadReplayBoundTest(unittest.TestCase):
-    """Le rejeu local récupère l'attente du refus, dans une limite bornée."""
+    """Le rejeu local garde les parts du déport sans dépasser l'échéance."""
 
     MODULES = ["tests.test_a", "tests.test_b"]
 
@@ -39,7 +40,7 @@ class RefusedOffloadReplayBoundTest(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
 
-    def local(self, worktree, modules, *, end, parallel):
+    def local(self, worktree, modules, *, end, parallel, cap_budget=None):
         return auto.merge_contract_runs(modules, [
             auto.TestRun("contrats " + module, [module], 0,
                          "Ran 1 test\n\nOK\n", 0.1) for module in modules])
@@ -67,26 +68,79 @@ class RefusedOffloadReplayBoundTest(unittest.TestCase):
             auto.run_offloaded_contracts(
                 Path("."), self.MODULES, end=budget, parallel=1,
                 host="ameesh-agents-3", tooling=TOOLING)
-        return now[0], local.call_args.kwargs["end"]
+        return (now[0], local.call_args.kwargs["end"],
+                local.call_args.kwargs["cap_budget"])
 
-    def test_a_refusal_after_n_seconds_gives_the_full_offload_bound(self):
-        # h-05 : 210 s d'attente sur une borne de 976 s ; l'attente est sous
-        # le plafond, le rejeu garde donc les 976 s entières.
-        waited, replay_end = self.replay(budget=976.0, wait=210.0)
+    def test_an_early_refusal_keeps_the_full_module_share_budget(self):
+        # h-05 : 210 s d'attente sur une borne de 976 s ; le rejeu garde les
+        # 976 s pour calculer les parts, sans prolonger l'échéance.
+        waited, replay_end, cap_budget = self.replay(budget=976.0, wait=210.0)
         self.assertEqual(waited, 210.0)
-        self.assertEqual(replay_end, 1186.0)
-        self.assertEqual(replay_end - waited, 976.0)
+        self.assertEqual(replay_end, 976.0)
+        self.assertEqual(cap_budget, 976.0)
 
-    def test_a_late_refusal_is_given_back_up_to_the_declared_cap(self):
-        # Refus juste avant la fin : rendre les 970 s doublerait la passe
-        # (1946 s). Le plafond est le quart de la borne, soit 244 s.
-        waited, replay_end = self.replay(budget=976.0, wait=970.0)
-        cap = 976.0 / auto.CONTRACT_REFUSAL_GIVEBACK_DIVISOR
-        self.assertEqual(cap, 244.0)
+    def test_a_late_refusal_does_not_extend_the_global_bound(self):
+        # Refus juste avant la fin : le rejeu ne rend pas les 970 s, il reste
+        # sous l'échéance globale de 976 s (la passe ne double pas, #6182).
+        waited, replay_end, cap_budget = self.replay(budget=976.0, wait=970.0)
         self.assertEqual(waited, 970.0)
-        self.assertEqual(replay_end, 976.0 + cap)
-        self.assertLessEqual(replay_end, 976.0 + cap)
-        self.assertEqual(replay_end - waited, 250.0)
+        self.assertEqual(replay_end, 976.0)
+        self.assertEqual(cap_budget, 976.0)
+        self.assertLessEqual(replay_end, 976.0)
+
+    def test_the_guest_job_gets_only_the_remaining_bound(self):
+        # Le plan et l'instantané partagent la borne : dix secondes consommées
+        # avant l'appel laissent 966 s au job déporté, pas 976.
+        clock = mock.Mock()
+        now = [0.0]
+        clock.monotonic.side_effect = lambda: now[0]
+        calls = []
+
+        def snapshot(*args, **kwargs):
+            now[0] += 10.0
+            return "f" * 40
+
+        def call(*args, **kwargs):
+            calls.append(kwargs)
+            return (subprocess.CompletedProcess(
+                [], 75, b"",
+                b"ameesh offload: VM unreachable or refused; no fallback\n"),
+                "no-vm")
+
+        with mock.patch.object(auto, "time", clock), \
+                mock.patch.object(auto, "_offload_snapshot", side_effect=snapshot), \
+                mock.patch.object(auto, "_offload_call", side_effect=call), \
+                mock.patch.object(auto, "_local_contract_modules",
+                                  side_effect=self.local):
+            auto.run_offloaded_contracts(
+                Path("."), self.MODULES, end=976.0, parallel=1,
+                host="ameesh-agents-3", tooling=TOOLING)
+        self.assertEqual(calls[0]["wall"], 966)
+        self.assertLessEqual(calls[0]["wall"], 976.0)
+
+    def test_the_replay_module_share_uses_the_full_budget_under_end(self):
+        # L'attente ne rétrécit pas la part du module (325 s = 976 / 3), mais
+        # le mur reste borné par l'échéance (766 s) : la passe ne prolonge
+        # rien.
+        clock = mock.Mock()
+        now = [210.0]
+        clock.monotonic.side_effect = lambda: now[0]
+        calls = []
+
+        def fake_run_tests(worktree, label, modules, *, timeout, heavy, wall,
+                           failfast, offload):
+            calls.append((timeout, wall))
+            return auto.TestRun(label, modules, 0, "Ran 1 test\n\nOK\n", 0.0)
+
+        with mock.patch.object(auto, "time", clock), \
+                mock.patch.object(auto, "contract_order",
+                                  side_effect=lambda worktree, modules: list(modules)), \
+                mock.patch.object(auto, "run_tests", side_effect=fake_run_tests):
+            auto._local_contract_modules(
+                Path("."), list(self.MODULES), end=976.0, parallel=1,
+                cap_budget=976.0)
+        self.assertEqual(calls[0], (325, 766))
+        self.assertTrue(all(wall <= 766 for _timeout, wall in calls))
 
 
 if __name__ == "__main__":

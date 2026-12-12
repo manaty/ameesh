@@ -153,7 +153,7 @@ class OffloadedContractsTest(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
 
-    def local(self, worktree, modules, *, end, parallel):
+    def local(self, worktree, modules, *, end, parallel, cap_budget=None):
         return auto.merge_contract_runs(modules, [
             auto.TestRun("contrats " + m, [m], 0, "Ran 1 test\n\nOK\n", 0.1)
             for m in modules])

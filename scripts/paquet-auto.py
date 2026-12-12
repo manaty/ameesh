@@ -348,12 +348,6 @@ CONTRACT_TAIL_MODULE_S = 90
 #: partent. Le dernier à partir garde le temps restant.
 CONTRACT_MODULE_SHARE_DIVISOR = 3
 CONTRACT_MODULE_MIN_S = 120
-#: #10330 : part de la borne du déport rendue au rejeu local quand le job est
-#: refusé après une attente. Rendre toute l'attente doublerait la passe des
-#: contrats sur un refus tardif (borne partagée par plan, créneau et
-#: exécution, #6182) ; un quart couvre l'attente observée à h-05 (210 s sur
-#: 976 s) sans allonger la passe de plus de 25 % de la borne restante.
-CONTRACT_REFUSAL_GIVEBACK_DIVISOR = 4
 #: #7740 : témoins globaux qu'une empreinte touche, en plus de la sélection
 #: des voisins : une migration change les rôles et le schéma, un stockage
 #: change le contrat des écrivains, `alert_briefs.py` porte les alertes de
@@ -5158,10 +5152,17 @@ def run_contract_modules(worktree: Path, modules: list[str], *,
 
 
 def _local_contract_modules(worktree: Path, modules: list[str], *,
-                            end: float, parallel: int) -> ContractTestRun:
-    """One isolated local heavy process per module (the pre-#8437 path)."""
+                            end: float, parallel: int,
+                            cap_budget: float | None = None) -> ContractTestRun:
+    """One isolated local heavy process per module (the pre-#8437 path).
+
+    `cap_budget` : la borne qui donne sa part à chaque module (#10330). Par
+    défaut le temps restant ; un rejeu après refus de déport passe la borne
+    du job déporté, pour que l'attente du refus ne rétrécisse pas les parts
+    alors que l'échéance `end`, elle, ne bouge pas."""
     start = time.monotonic()
     budget = max(0.0, end - start)
+    cap = budget if cap_budget is None else max(0.0, cap_budget)
     stop = threading.Event()
     state_lock = threading.Lock()
     state = {"started": 0, "negative": ""}
@@ -5184,7 +5185,7 @@ def _local_contract_modules(worktree: Path, modules: list[str], *,
             remaining = int(end - time.monotonic())
             if remaining <= 0:
                 return budget_spent("contrats", [module], budget=budget)
-            share = contract_module_share(remaining, pending_after, budget,
+            share = contract_module_share(remaining, pending_after, cap,
                                           parallel)
             result = run_tests(worktree, "contrats " + module, [module],
                                timeout=share, heavy=True, wall=remaining,
@@ -5257,16 +5258,21 @@ def offload_contract_flow(worktree: Path, modules: list[str], *, end: float,
         bound = " --module-timeout %d" % contract_module_cap(remaining)
     script = script.replace(" --flow ", " --parallel %d%s --flow "
                             % (max(1, parallel), bound), 1)
+    # #10330 : le plan et l'instantané partagent la borne ; le job déporté ne
+    # reçoit que le temps qui reste, il ne peut pas la dépasser.
+    wait = int(end - time.monotonic())
+    if wait <= 0:
+        return [budget_spent("contrats", [module]) for module in modules]
     print("contrats : %d module(s) déportés sur %s, borne %d s (#8437)"
-          % (len(modules), host, remaining), flush=True)
-    proc, outcome = _offload_call(worktree, host, script, timeout=remaining,
-                                  wall=remaining, snapshot=snapshot)
+          % (len(modules), host, wait), flush=True)
+    proc, outcome = _offload_call(worktree, host, script, timeout=wait,
+                                  wall=wait, snapshot=snapshot)
     seconds = time.monotonic() - start
     if proc is None:
         return [save_test_log(FlowTestRun(
             "contrats " + module, [module], None,
-            "borne des contrats atteinte après %d s (déport sur %s)" % (remaining, host),
-            seconds, timed_out=True, deadline_cut=remaining)) for module in modules]
+            "borne des contrats atteinte après %d s (déport sur %s)" % (wait, host),
+            seconds, timed_out=True, deadline_cut=wait)) for module in modules]
     if outcome in OFFLOAD_FALLBACK:
         offload_down(host, _tail(_output(proc), 2))
         return None
@@ -5331,10 +5337,11 @@ def run_offloaded_contracts(worktree: Path, modules: list[str], *, end: float,
     """#8437 : contrats déportés, modules exclus du guest (#4071) joués ici.
 
     Les deux moitiés partent ensemble sous la même borne ; un job refusé
-    avant d'être joué rejoue ses modules en local sous la borne du job déporté,
-    pas sous ce qu'il en restait après l'attente du refus (#10330). L'attente
-    rendue est plafonnée à `CONTRACT_REFUSAL_GIVEBACK_DIVISOR` : un refus
-    tardif ne double pas la passe de contrats."""
+    avant d'être joué rejoue ses modules en local **dans la borne globale**
+    (`end`), jamais au-delà : l'attente du refus ne prolonge pas la passe
+    (#10330, #6182). La part de chaque module du rejeu se calcule sur la
+    borne pleine du job déporté (`budget`), pour que l'attente du refus ne la
+    rétrécisse pas (h-05 : 210 s perdues, 255 s au lieu de 325 s)."""
     start = time.monotonic()
     budget = max(0.0, end - start)
     local = guest_excluded(modules, tooling)
@@ -5351,16 +5358,14 @@ def run_offloaded_contracts(worktree: Path, modules: list[str], *, end: float,
             executor = host
         elif remote:
             # #10330 : l'attente du refus (h-05 : 210 s) ne se déduit pas de
-            # la borne du rejeu local : sinon la part de chaque module
-            # (`contract_module_share`) rétrécit et les modules longs sont
-            # coupés alors que le job déporté avait leur durée entière. La
-            # restitution est bornée à un quart de la borne : un refus tardif
-            # (970 s sur 976) ne doit pas doubler la passe (#6182).
-            giveback = min(time.monotonic() - start,
-                           budget / CONTRACT_REFUSAL_GIVEBACK_DIVISOR)
-            replay_end = end + giveback
+            # la part de chaque module (`contract_module_share`) : le rejeu
+            # garde la borne pleine (`budget`) pour ses parts, mais son
+            # échéance reste `end`. Un refus tardif (970 s sur 976) rend donc
+            # une passe non concluante dans la borne, jamais une passe qui la
+            # prolonge (#6182).
             children.extend(_local_contract_modules(
-                worktree, remote, end=replay_end, parallel=parallel).children)
+                worktree, remote, end=end, parallel=parallel,
+                cap_budget=budget).children)
         if here is not None:
             children.extend(here.result().children)
     run = merge_contract_runs(modules, children, executor)
