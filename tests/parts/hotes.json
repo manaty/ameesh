@@ -1,6 +1,6 @@
 {
- "_generated": "2026-12-10",
- "_source": "#10163 (10/12/2026) : depuis le 09/12 vers 02:00Z, ameesh-ci-3 tourne sur AMD EPYC 7401P (lignes #8532), comme ci-2 ; ci-1 reste sur 7402P. À poids 1,0, les parts psql et psycopg 5-8/12 de ci-3 (6 900-8 812 s estimées, comme celles de ci-1) durent 48-57 min contre 24-30 min sur ci-1 : psql 5/12 atteint son échéance de 57 min dans les paquets h-04 à h-09 du 09/12 (runs 48224119901 à 48366607350) et dure 54 min dans h-03 (48207167763), alors que les mêmes parts duraient 24-29 min le 08/12 sur 7402P (run 48180516198). ci-3 passe donc à 0,5, la vitesse de ci-2 sur le même CPU (#10055, #10064). #10064 (08/12) : ci-2 sur 7401P mesuré à 0,5 (paquet h-13, run 48159552730). Remesurer quand le placement change : la ligne #8532 de chaque part donne CPU et PSI.",
+ "_generated": "2026-12-12",
+ "_source": "#10175 (12/12/2026) : après le rallumage gratuit de ameesh-ci-3 par le bureau le 11/12 vers 19:35Z (décision owner #250076 d), ci-3 est revenue sur AMD EPYC 7402P (lignes #8532 du paquet h-20261212-01, run 48901377181) ; ci-2 reste sur 7401P, ci-1 sur 7402P. À poids 0,5, ci-3 a fini ses parts en 10-17 min contre 23-34 min sur ci-1 puis est restée vide, mur 50 min : ci-3 repasse donc à 1,0, comme ci-1. #10163 (10/12) : ci-3 sur 7401P mesuré à 0,5 ; #10064 (08/12) : ci-2 sur 7401P à 0,5. Remesurer quand le placement change : la ligne #8532 de chaque part donne CPU et PSI.",
  "hosts": {
   "ameesh-ci-1": {
    "runners": 8,
@@ -12,7 +12,7 @@
   },
   "ameesh-ci-3": {
    "runners": 8,
-   "speed": 0.5
+   "speed": 1.0
   }
  }
 }

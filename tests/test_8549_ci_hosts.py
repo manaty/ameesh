@@ -237,7 +237,10 @@ class HostsFileTest(unittest.TestCase):
         # #10163 : ci-3 passe sur EPYC 7401P le 09/12 ; à 1,0, ses parts durent
         # 48-57 min (psql 5/12 à l'échéance) contre 24-30 sur ci-1 : 0,5,
         # comme ci-2 sur le même CPU.
-        expected = {"ameesh-ci-1": 1.0, "ameesh-ci-2": 0.5, "ameesh-ci-3": 0.5}
+        # #10175 : rallumée le 11/12, ci-3 revient sur EPYC 7402P ; à 0,5, ses
+        # parts finissent en 10-17 min et l'hôte reste vide (run 48901377181,
+        # mur 50 min) : 1,0, comme ci-1.
+        expected = {"ameesh-ci-1": 1.0, "ameesh-ci-2": 0.5, "ameesh-ci-3": 1.0}
         for host, speed in slots:
             self.assertEqual(speed, expected[host])
 
