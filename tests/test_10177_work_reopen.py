@@ -15,6 +15,8 @@ idempotence d'un lot déjà ouvert (rien n'est écrit). `work show --unique-ref
 from __future__ import annotations
 
 import json
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -182,6 +184,75 @@ class ReopenTest(PgTestCase):
         self.assertFalse(second["reopened"])
         self.assertEqual(len(self.marks()), marks)
         self.assertEqual(self.event_count(), events)
+
+    def _await_reopen_wait(self, timeout=15.0):
+        """Attend que la réouverture concurrente attende un verrou PostgreSQL.
+
+        La connexion `psql` ouvre une session par requête : le pid lu avant le
+        thread n'est plus celui qui attend. La requête de `_lock_migration_writer`
+        (qui précède la lecture de la fermeture) désigne l'attente sans pid."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            row = self.db.query(
+                "SELECT count(*)::int AS waiting FROM pg_stat_activity"
+                " WHERE wait_event_type = 'Lock'"
+                "   AND query LIKE '%%migration_repo FROM work_items%%'"
+                "   AND pid <> pg_backend_pid()")[0]
+            if int(row["waiting"]):
+                return
+            time.sleep(0.05)
+        self.fail("reopen did not wait on the lot row lock")
+
+    def test_a_reclosure_racing_the_reopen_is_not_annulled(self):
+        """B #53781 : la fermeture autorisée est encore celle qui est annulée.
+
+        Un autre acteur rouvre puis referme le lot entre la lecture et
+        l'écriture. Sous le verrou, la réouverture relit la nouvelle fermeture
+        et refuse son acteur, au lieu d'annuler une fermeture qu'il n'a jamais
+        autorisée avec les métadonnées de la précédente."""
+        self.close(abandoned=True, actor="ima-backlog-1")
+        holder = self.connect()
+        reader = self.connect()
+        outcome = {}
+
+        def attempt():
+            try:
+                outcome["value"] = work.reopen(
+                    reader, self.lot_id, note="stale closure",
+                    actor="ima-backlog-1")
+            except Exception as exc:  # noqa: BLE001 - le test inspecte le refus
+                outcome["error"] = exc
+
+        thread = threading.Thread(target=attempt)
+        try:
+            with holder.transaction() as tx:
+                # La fermeture que le lecteur autorise est remplacée sous lui :
+                # rouverte puis refermée par un humain, pas encore commise.
+                storage.of(tx).work.lock(self.lot_id)
+                storage.of(tx).work.reopen(self.lot_id, note="owner reopens",
+                                           actor="human:owner")
+                storage.of(tx).work.close(
+                    self.lot_id, current="intake", reason="abandoned",
+                    superseded_by=None, actor="human:owner",
+                    note="owner closes again")
+                thread.start()
+                self._await_reopen_wait()
+            thread.join(30)
+            self.assertFalse(thread.is_alive(), "reopen stayed blocked")
+            error = outcome.get("error")
+            self.assertIsInstance(
+                error, work.WorkError,
+                "the stale reopen annulled the new closure: %r" % (outcome,))
+            self.assertIn("closed by human:owner", str(error))
+            self.assertEqual(self.item()["state"], "closed")
+            active = [mark for mark in self.marks()
+                      if mark["kind"] == "closed" and not mark["annulled"]]
+            self.assertEqual([mark["actor"] for mark in active], ["human:owner"])
+        finally:
+            if thread.is_alive():
+                thread.join(30)
+            holder.close()
+            reader.close()
 
     def test_the_note_is_required(self):
         self.close(abandoned=True)

@@ -5740,16 +5740,39 @@ def reopen(db: Db, item_id: int, *, note: str = "", actor: str = "",
     révision Process n'est pas rouvert par ce chemin : le registre garde
     l'écriture (`_pinned_transition_error`).
 
+    La fermeture et l'autorisation sont relues **sous le verrou de ligne du
+    lot** (`work.lock`) : entre cette lecture et l'écriture, aucun autre acteur
+    ne peut rouvrir puis refermer le lot et faire annuler une fermeture que
+    l'appelant n'a jamais autorisée (B ameesh-cx2, #53781). Sur une connexion
+    médiée, aucun verrou de ligne ne tient d'une requête à l'autre : refusé
+    plutôt que d'écrire sur une précondition invérifiable.
+
     Idempotent : un lot qui n'est pas `closed` rend `reopened: false` sans
     rien écrire. Rend `ameesh.work.reopen/1` : `lot`, `reopened` et
     `previous` (`close_reason`, `closed_by`, `closed_at`)."""
-    item = get(db, item_id)
-    if item is None:
-        raise WorkError("lot %s not found" % item_id)
     why = (note or "").strip()
     if not why:
         raise WorkError("reopen: --note <why> is required: the reopened milestone "
                         "names the actor and the reason")
+    if storage.is_remote(db):
+        raise WorkError("reopen: the closure and its authorization must be read "
+                        "under the lot's row lock, which a mediated connection "
+                        "does not keep")
+    with db.transaction() as tx:
+        if storage.of(tx).work.lock(item_id) is None:
+            raise WorkError("lot %s not found" % item_id)
+        # `lock` ne rend pas les colonnes du pin ; `get` les porte, dans la
+        # même transaction et sous le verrou qui vient d'être pris.
+        item = get(tx, item_id)
+        if item is None:
+            raise WorkError("lot %s not found" % item_id)
+        return _reopen_locked(tx, item, why=why, actor=actor, cfg=cfg)
+
+
+def _reopen_locked(db: Db, item: dict, *, why: str, actor: str, cfg) -> dict:
+    """`reopen` sous le verrou de ligne du lot : lit la fermeture et autorise
+    l'acteur sur *cette* fermeture, puis écrit dans la même transaction."""
+    item_id = int(item["id"])
     who = (actor or "").strip() or UNKNOWN_ACTOR
     marks = milestones(db, item_id, limit=None)
     previous = _closure_previous(item, marks)
@@ -5786,12 +5809,8 @@ def reopen(db: Db, item_id: int, *, note: str = "", actor: str = "",
         text += " [overrides closure by %s]" % closed
     row = storage.of(db).work.reopen(item_id, note=text, actor=who)
     if row is None:
-        fresh = get(db, item_id)
-        if fresh is not None and fresh["state"] != lifecycle.CLOSED:
-            # Une réouverture concurrente a gagné : même résultat idempotent.
-            return {"schema": REOPEN_SCHEMA, "lot": dict(fresh), "reopened": False,
-                    "previous": _closure_previous(fresh,
-                                                  milestones(db, item_id, limit=None))}
+        # Sous le verrou, seul un lot pinné (filtre SQL) peut échouer ici : une
+        # adoption concurrente ne passe plus entre la lecture et l'écriture.
         raise WorkError("lot %s moved in the meantime: retry" % item_id)
     return {"schema": REOPEN_SCHEMA, "lot": row, "reopened": True,
             "previous": previous}
