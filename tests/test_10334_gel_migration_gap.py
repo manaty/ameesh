@@ -14,6 +14,8 @@ refuse rien ; le contrôle passe aussi quand le dépôt est nu (disposition
 illisible, répertoires lus dans le diff). B auditeur : une réservation active
 d'un autre lot comble son trou (A réserve 830, B gèle 831), mais pas un trou
 plus bas, et la réservation du lot lui-même ne comble pas son propre trou.
+B cx2 : dans le repli sans layout (dépôt nu), un chemin déjà atterri sur la
+cible depuis la base commune n'est pas une migration ajoutée.
 """
 from __future__ import annotations
 
@@ -195,6 +197,28 @@ class GelMigrationGapTest(unittest.TestCase):
         detail = self.gap(sha, db=store)
         self.assertIsNotNone(detail)
         self.assertIn("at or below develop (829)", detail)
+
+    def test_two_reservations_fill_both_holes_before_832(self) -> None:
+        """Le cas de l'auditeur : 830 et 831 réservés, B ajoute 832."""
+        sha = self.lot({MIG + "/832_c.sql": "-- 832\n"})
+        store = registry([{"work_item_id": 9001, "number": 830},
+                          {"work_item_id": 9002, "number": 831}])
+        self.assertIsNone(self.gap(sha, db=store))
+
+    def test_a_path_already_landed_on_the_target_is_not_a_new_migration(self) -> None:
+        """B cx2 : le repli sans layout ne compte pas un chemin déjà atterri."""
+        _git(self.repo, "switch", "-q", "develop")
+        _commit(self.repo, {MIG + "/830_same.sql": "-- cible\n"}, "cible : 830")
+        _git(self.repo, "switch", "-q", "lot/test")
+        sha = self.lot({MIG + "/830_same.sql": "-- lot\n"})
+        # layout connu : `added_migrations` filtre déjà les chemins atterris
+        self.assertIsNone(self.gap(sha))
+        # dépôt nu : le repli doit appliquer le même filtre, sinon « at or
+        # below develop (830) » sur une migration déjà sur la cible.
+        bare = os.path.join(self.tmp, "bare-landed.git")
+        subprocess.run(["git", "clone", "-q", "--bare", self.repo, bare],
+                       check=True, env=ENV)
+        self.assertIsNone(self.gap(sha, repo=bare))
 
     def test_an_unreadable_registry_refuses_an_open_gap(self) -> None:
         sha = self.lot({MIG + "/831_b.sql": "-- 831\n"})

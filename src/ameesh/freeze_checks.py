@@ -345,9 +345,20 @@ def migration_gap(cfg, item: dict, repo: str, commit: str, *, db=None,
             heads = {layout.directory: packet_candidates.target_migrations(
                 repo, base, layout.directory)["numbers"]}
         else:
-            added = _added_numbered_migrations(repo, base, commit)
-            heads = {directory: packet_candidates.target_migrations(
-                repo, base, directory)["numbers"] for directory in added}
+            added, heads = {}, {}
+            for directory, mine in _added_numbered_migrations(
+                    repo, base, commit).items():
+                target = packet_candidates.target_migrations(repo, base, directory)
+                heads[directory] = target["numbers"]
+                # B cx2 (#10334) : un chemin déjà atterri sur la cible depuis
+                # la base commune n'est pas une migration ajoutée ; le train
+                # l'exclut de même dans `added_migrations`.
+                landed = set(target.get("paths") or ())
+                fresh = {number: [path for path in paths if path not in landed]
+                         for number, paths in mine.items()}
+                fresh = {number: paths for number, paths in fresh.items() if paths}
+                if fresh:
+                    added[directory] = fresh
     except packet_candidates.CandidateError as exc:
         raise Refused("checks-incomplete",
                       "migrations of %s cannot be read: %s" % (target, exc)) from exc
