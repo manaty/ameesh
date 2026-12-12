@@ -212,6 +212,15 @@ class ProcessLotDatabaseTest(unittest.TestCase):
 
     def test_a_transfer_without_the_exact_approval_stays_refused(self):
         installed = dict(process_registry.installed_verifiers())
+
+        def restore():
+            # #10359: install_verifiers writes the process-global registry;
+            # restoring it keeps the verifiers of this test from leaking into
+            # the next test module (test_process_registry).
+            process_registry.INSTALLED_VERIFIERS.clear()
+            process_registry.INSTALLED_VERIFIERS.update(installed)
+
+        self.addCleanup(restore)
         report = self.lot("review")
         # The helper installs and replaces no verifier.
         self.assertEqual(process_registry.installed_verifiers(), installed)
