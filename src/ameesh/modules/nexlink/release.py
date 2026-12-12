@@ -66,11 +66,16 @@ _DESKTOP_VERSION = re.compile(
 
 def ci_plan(project, pending):
     """Use the release tree's own planner, dry-run only, never its polling loop."""
+    node = rc.node_program()
+    if node is None:
+        # #10267: named, never the planner's OSError (bureau `cutoff --force`)
+        raise rc.ReleaseError("Nexlink final-tree CI plan: node introuvable; "
+                              + rc.NODE_HINT)
     folder, path = rc._worktree(project.repo, pending["sha"])
     try:
         program = ("import { main } from './scripts/ci/release-top-dispatch.mjs'; "
                    "process.exitCode = await main(process.argv.slice(1), {log: () => {}});")
-        proc = subprocess.run(["node", "--input-type=module", "-e", program, "--",
+        proc = subprocess.run([node, "--input-type=module", "-e", program, "--",
                                "--head", pending["sha"], "--ref", pending["integration"],
                                "--base", pending["main"], "--sql-anchor", pending["main"],
                                "--dry-run"], cwd=path, capture_output=True, text=True,
@@ -103,8 +108,8 @@ def ci_plan(project, pending):
             raise rc.ReleaseError("Invalid Nexlink CI concurrency limit")
         return {"parts": selected, "max_inflight": limit}
     except (OSError, subprocess.TimeoutExpired, ValueError, KeyError) as exc:
-        # #10265 (bureau #251794): name the cause, e.g. `node` absent from
-        # the PATH of an interactive shell (services carry /opt/node/bin).
+        # #10265 (bureau #251794): name the cause (#10267: `node` itself is
+        # resolved above, a missing one is named before this point).
         raise rc.ReleaseError("Nexlink final-tree CI plan unavailable: %s"
                               % " ".join(str(exc).split())[:200]) from exc
     finally:
@@ -2411,6 +2416,12 @@ def _missed_cutoff(cfg, db, project, slot, at, label, source, now, save):
     return report
 
 
+def train_holder(holder) -> bool:
+    """#10267: the develop lease is held by a train (`train_store.Ledger`
+    owner `train:<runner>`), between two of its landings."""
+    return isinstance(holder, str) and holder.startswith("train:")
+
+
 def _cut(cfg, db, project, slot, state, rules, source, *, now, at, label, force,
          version, save):
     """Select the base and freeze the candidate of a due slot: `{pending}`,
@@ -2421,12 +2432,23 @@ def _cut(cfg, db, project, slot, state, rules, source, *, now, at, label, force,
     slot is read again under it, and only a head green itself (or by its
     packet's tree) is cut: a red or running develop waits, never a release of
     an older green commit (`snapshot` falls back to `last_green`).
+
+    #10267: a train holds the develop lease from one landing to the next
+    (#9866: it recomposes at once), so the release never got it after a
+    train landed (11/12, 80a86bbf9: `waiting-packet` until a `--force`).
+    A train only moves develop by its own promotion, which is the next slot:
+    a due, uncut landing is cut beside it, the selection unchanged (head
+    green itself or by its packet's tree), its slot read again on the
+    selected head (a landing in between waits for its debounce). Any other
+    holder still defers.
     """
     packet = rc.packet_trigger(rules) and not force
+    beside = False
     with contextlib.ExitStack() as stack:
         if packet:
             lease = stack.enter_context(rc.packet_lease(db, project))
-            if not lease["held"]:
+            beside = not lease["held"] and train_holder(lease["holder"])
+            if not lease["held"] and not beside:
                 return {"trigger": "packet-merge", "result": "waiting-packet",
                         "cutoff_at": at, "label": label, "holder": lease["holder"]}
             at, label = rc.release_slot(project, rules, now)
@@ -2435,6 +2457,17 @@ def _cut(cfg, db, project, slot, state, rules, source, *, now, at, label, force,
                 return {"trigger": "packet-merge", "result": "debounce",
                         "cutoff_at": at, "label": label, "resume_at": at + debounce}
         head, base, main, reading, proof = snapshot(project, fallback=not packet)
+        if beside:
+            # #10267 (reviews #53788, #53792): without the lease the train may
+            # land between `release_slot` and `snapshot`. The slot is the one
+            # of the selected head; a newer landing waits for its own debounce.
+            merge = rc.last_packet_merge(project.repo, head, PACKET_MERGE_PATTERNS)
+            moved = (merge["at"], rc.packet_label(merge)) if merge else (0.0, "")
+            if moved != (at, label):
+                debounce = float(getattr(rules, "release_debounce_seconds", 0) or 0)
+                return {"trigger": "packet-merge", "result": "debounce",
+                        "cutoff_at": moved[0], "label": moved[1],
+                        "resume_at": moved[0] + debounce, "head": head}
         if packet and base != head:
             return rc.packet_head_wait(cfg, db, project, head=head, reading=reading,
                                        at=at, label=label, state=state, state_slot=slot,
