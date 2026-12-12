@@ -11,18 +11,25 @@ queue:
    priority (1 high), by planned start already set, by number.
 2. **Duration of a lot**: its reference group in the table published by the
    auditor (`estimates.lookup`: type, size, host and harness of the
-   assignee — median and p80); without a group, the lot's own estimate
-   (median = p80 = estimate); without either, the lot is left unplanned and
-   does not move the queue.
+   assignee — median and p80); without a group, the delay of the in-force
+   module estimate (`delay_minutes`, #10185: dates use the delay, never the
+   effort), else the lot's own human estimate (median = p80 = estimate);
+   without either, the lot is left unplanned and does not move the queue. A
+   module estimate with no known delay does not date the lot: its effort is
+   never read as a calendar duration.
 3. **Chaining at the median**: the next lot starts when the previous one is
    expected to end at its MEDIAN (a lot in progress: its median minus the
-   time already spent, never less than now). The queue moves at the
-   expected pace, not at the cautious one.
+   time already spent, never less than now). A module delay runs from the
+   request (`created_ts`), so its median deadline is `request + median`, not
+   `start + median`. The queue moves at the expected pace, not at the
+   cautious one.
 4. **Dates at the p80**: a lot's planned start is the day its turn comes;
    its planned end is the day of start + p80 (a lot in progress: the day of
-   its measured start, and of max(now, start + p80)). The promised date is
-   the cautious one. Days are LOCAL days, as everywhere in the roadmap
-   (`roadmap.today`).
+   its measured start, and of max(now, start + p80)). For a module delay the
+   p80 deadline is `request + p80`, never `start + p80` (the wait before the
+   start would be counted twice), and it may already be past, in which case
+   the end is the day its turn comes. The promised date is the cautious one.
+   Days are LOCAL days, as everywhere in the roadmap (`roadmap.today`).
 5. **#5151**: a lot waiting on someone else (`qa`, `validated`,
    `waiting_human`, `blocked`) gets its dates but does not move the queue
    — except a `qa` lot whose assignee owes a fix (#5161);
@@ -118,7 +125,14 @@ def queue_order(lot: dict, plan: dict | None):
 
 
 def duration(lot: dict, body: dict | None, agent: dict | None) -> dict | None:
-    """`{median_minutes, p80_minutes, basis, …group keys}` of a lot, or None."""
+    """`{median_minutes, p80_minutes, basis, …group keys}` of a lot, or None.
+
+    #10185: an in-force module estimate carries an effort (its `minutes`,
+    the load) and a delay (the dates). Dates use the DELAY; the effort is
+    never read as a calendar duration. A module estimate with no known delay
+    (no module row ever carried one) leaves the lot unplanned here — the
+    reference table above may still date it — instead of falling back on the
+    module effort; a human estimate stays a work duration (`estimate`)."""
     agent = agent or {}
     group = estimates.lookup(body, type=lot.get("type"), size=lot.get("change_size"),
                              host=agent.get("host"), harness=agent.get("harness")) \
@@ -128,7 +142,11 @@ def duration(lot: dict, body: dict | None, agent: dict | None) -> dict | None:
                 "p80_minutes": float(group["p80_minutes"]),
                 "basis": "reference", "level": group.get("level"),
                 "group_lots": int(group.get("lots") or 0)}
-    if lot.get("estimate_minutes"):
+    delay = estimates.module_delay(lot)
+    if delay is not None:
+        return {"median_minutes": float(delay[0]), "p80_minutes": float(delay[1]),
+                "basis": "module delay", "level": None, "group_lots": None}
+    if lot.get("estimate_minutes") and (lot.get("estimate_source") or "") != "module":
         minutes = float(lot["estimate_minutes"])
         return {"median_minutes": minutes, "p80_minutes": minutes, "basis": "estimate",
                 "level": None, "group_lots": None}
@@ -146,6 +164,14 @@ def pinned_ts(lot: dict, plan: dict | None, force: bool = False) -> float | None
     if str(plan.get("planned_source") or "").startswith(SOURCE):
         return None
     return plan_mod.day_start_ts(str(plan["planned_start"])[:10])
+
+
+def delay_origin(lot: dict, now: float) -> float:
+    """#10185 : une origine de délai module est la demande (`created_ts`),
+    jamais le début du travail. Sans date de création, le présent, faute de
+    mieux — un délai sans origine ne se recale pas sur le début."""
+    origin = lot.get("created_ts")
+    return float(now if origin is None else origin)
 
 
 def plan_queue(lots: list[dict], plans: dict, body: dict | None, agent: dict | None, *,
@@ -190,23 +216,46 @@ def plan_queue(lots: list[dict], plans: dict, body: dict | None, agent: dict | N
         median_s, p80_s = d["median_minutes"] * 60.0, d["p80_minutes"] * 60.0
         started = lot.get("started_ts")
         aside = waits_on_others(lot)
+        # #10185: a module delay runs from the request, not from the start of
+        # the work. Its expected end is `request + delay`, never
+        # `start + delay` (which would count the wait before the start
+        # twice), and it may already be past.
+        deadline_med = deadline_p80 = None
+        if d.get("basis") == "module delay":
+            origin = delay_origin(lot, now)
+            deadline_med = origin + median_s
+            deadline_p80 = origin + p80_s
+            if started is not None:
+                deadline_med = max(float(started), deadline_med)
+                deadline_p80 = max(float(started), deadline_p80)
         if started is not None:
             started = float(started)
             if aside:
-                start, end = started, max(now, started + p80_s)
+                start = started
+                end = max(now, deadline_p80) if deadline_p80 is not None \
+                    else max(now, started + p80_s)
             else:
                 # behind a P1 placed first (#5151), its rest moves by as much
                 base = max(cursor, now)
                 start = started
-                end = max(now, started + p80_s, base + max(0.0, started + p80_s - now))
-                cursor = base + max(0.0, started + median_s - now)
+                target = deadline_p80 if deadline_p80 is not None \
+                    else started + p80_s
+                target_med = deadline_med if deadline_med is not None \
+                    else started + median_s
+                end = max(now, target, base + max(0.0, target - now))
+                cursor = base + max(0.0, target_med - now)
         else:
             start = now if aside else cursor
             if pin is not None:
                 start = max(start, pin)
-            end = start + p80_s
-            if not aside:
-                cursor = start + median_s
+            if deadline_p80 is not None:
+                end = max(start, deadline_p80)
+                if not aside:
+                    cursor = max(start, deadline_med)
+            else:
+                end = start + p80_s
+                if not aside:
+                    cursor = start + median_s
         entry.update(start_ts=round(start, 3), end_ts=round(end, 3),
                      planned_start=_day(start), planned_end=_day(end))
         out.append(entry)
@@ -245,6 +294,9 @@ def build(db, *, assignee: str | None = None, now: float | None = None,
     for state in open_states():
         lots += [l for l in st.work.items(state=state, assignee=assignee, limit=LOT_LIMIT)
                  if l.get("assignee")]
+    # #10185 : le délai du module en vigueur, en une lecture, pour dater un
+    # lot par son délai (jamais par son effort).
+    estimates.attach_module_delay(db, lots)
     plans = {int(p["id"]): p for p in st.roadmap.item_plans([int(l["id"]) for l in lots])}
     owed = _owed_fixes(db) if any(waits_on_others(l) for l in lots) else set()
     lots = [dict(l, fix_owed=True) if int(l["id"]) in owed else l for l in lots]
@@ -279,9 +331,15 @@ def apply(db, schedule: dict, *, force: bool = False, only=None, actor: str = ""
                 continue
             if not _writable(entry, force):
                 continue
-            source = "%s (%s)" % (
-                SOURCE, "table #%s" % ref["id"] if entry["basis"] == "reference" and ref
-                else "lot estimate")
+            if entry["basis"] == "reference" and ref:
+                label = "table #%s" % ref["id"]
+            elif entry["basis"] == "module delay":
+                # #10185 : la date vient du délai du module, pas d'une
+                # estimation humaine — la source le dit tel quel.
+                label = "module delay"
+            else:
+                label = "lot estimate"
+            source = "%s (%s)" % (SOURCE, label)
             row = st.roadmap.plan_item(entry["id"], {"start": entry["planned_start"],
                                                      "end": entry["planned_end"]},
                                        source=source, actor=actor, expect=entry["current"])
