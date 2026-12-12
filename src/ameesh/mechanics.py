@@ -1598,17 +1598,21 @@ def _regular_blob(repo: str, commit: str, path: str, *,
 
 def _global_path(prefix: str) -> str:
     """`<prefix>/processus/mecanique.yaml` : un chemin relatif au dépôt, jamais
-    une remontée (`..`), une racine absolue ni un segment vide (#10339)."""
-    prefix = str(prefix or "").strip()
+    une remontée (`..`), une racine absolue ni un segment vide (#10339).
+
+    Le préfixe est gardé exactement, espaces compris : `ameesh ` et `ameesh`
+    sont deux répertoires distincts, et un préfixe réduit lirait le document
+    du voisin (B de revue #53849).
+    """
+    prefix = str(prefix or "")
     if prefix in ("", "."):
         return PATH
-    relative = prefix.rstrip("/")
-    parts = relative.split("/")
-    if relative.startswith("/") or "\\" in relative or any(
+    parts = prefix.split("/")
+    if prefix.startswith("/") or "\\" in prefix or any(
             part in ("", ".", "..") for part in parts):
         raise MechanicsError("invalid canon sub-directory (%r): a relative path "
                              "inside the Git repository is required" % prefix)
-    return relative + "/" + PATH
+    return prefix + "/" + PATH
 
 
 def load_global(repo: str, commit: str, *, prefix: str = "",

@@ -119,9 +119,29 @@ class ReaderTest(Base):
 
     def test_prefixe_invalide_refuse(self):
         repo, head = self.repo()
-        for prefix in ("/ameesh", "ameesh/../autre", "ameesh//canon"):
+        for prefix in ("/ameesh", "ameesh/../autre", "ameesh//canon", "ameesh/"):
             with self.subTest(prefix), self.assertRaises(mechanics.MechanicsError):
                 mechanics.load_global(repo.root, head, prefix=prefix)
+
+    def test_prefixe_avec_espaces_lit_le_document_exact(self):
+        # B de revue ameesh-cx2 #53849 : `ameesh ` et `ameesh` sont deux
+        # répertoires ; un préfixe réduit lirait le voisin sans le dire.
+        voisin = DOC.replace("branch: main", "branch: prod-voisin")
+        espace = DOC.replace("branch: main", "branch: prod-espace")
+        repo = _Repo(self.tmp.name, mechanics_text=None)
+        repo.write("ameesh /processus/mecanique.yaml", DOC)
+        repo.write("ameesh/processus/mecanique.yaml", voisin)
+        repo.write(" /processus/mecanique.yaml", espace)
+        head = repo.commit("canon")
+
+        def production(prefix):
+            document = mechanics.load_global(repo.root, head, prefix=prefix)
+            return next(item.production_branch for item in document.overrides
+                        if item.name == "nexlink")
+
+        self.assertEqual(production("ameesh "), "main")
+        self.assertEqual(production("ameesh"), "prod-voisin")
+        self.assertEqual(production(" "), "prod-espace")
 
 
 class TableTest(Base):
