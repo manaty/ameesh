@@ -70,14 +70,13 @@ module's `p80_minutes` and `metric` (0643); constraints keep `p80_minutes > 0`
 and `p80_minutes >= minutes`. Existing rows are human rows, with a null p80
 and metric. Migration 0661 (#10185) adds nullable `delay_minutes` and
 `delay_p80_minutes`, accepted only on a `kind = 'module'` row, with
-`delay_minutes > 0` and `delay_p80_minutes >= delay_minutes` when present, and
-`delay_decided` (false by default). A module row written before 0661, or by
-the previous version after 0661, has `delay_decided = false`: it does not
-erase the last delay a module row carried, and its effort never dates the
-lot. A row written by the current code is decided (`true`) even when it
-carries no delay — a new estimate for an assignee without a computable delay
-does not inherit the previous agent's delay. When no delay is in force, the
-lot stays undated (the reference table, when published, may still date it).
+`delay_minutes > 0` and `delay_p80_minutes >= delay_minutes` when present.
+The delay belongs to the row that carries it: a module row written before
+0661, or by the previous version after 0661, has no delay, and its effort
+never dates the lot. A newer row without a delay — the previous version, or
+an assignee without a computable delay — does not inherit the previous
+agent's delay; the lot stays undated (the reference table, when published,
+may still date it).
 `work_items.estimate_*` remains the single in-force estimate read by the plan.
 
 ## Planning metric: effort and delay (#10185, decision #250096)
@@ -101,11 +100,10 @@ Consumers:
 
 * dates (`lot_schedule.duration`, `versions._p80`) use the module **delay** of
   the in-force estimate, read in one query (`estimates.attach_module_delay`
-  over `storage.work.module_estimates`). A decided row (`delay_decided`)
-  fixes the delay, even when it is null; only a row written by the previous
-  version keeps the last delay a module row carried. Either way the row's
-  effort is never read as a calendar duration, and with no delay in force the
-  lot is left undated;
+  over `storage.work.module_estimates`). The delay is the one carried by the
+  latest module row; a row written without a delay (previous version, or no
+  computable delay) leaves the lot undated instead of reusing an older row's
+  delay. The row's effort is never read as a calendar duration;
 * the reference table (L157b) still wins over the module estimate, and the
   lot's own human estimate still dates it when no module delay exists;
 * a module delay runs request → delivery, so the schedule's end and the

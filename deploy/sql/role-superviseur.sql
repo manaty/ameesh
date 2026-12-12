@@ -924,12 +924,11 @@ INSERT INTO pg_temp.ameesh_contrat (rel, cols) VALUES
     -- estimation qu'elle retire (durée, source, auteur, instant) — de l'ÉTAT,
     -- jamais un contenu.
     -- #10185 (0661) : le délai estimé du module, distinct de son effort —
-    -- le Gantt du portefeuille le lit pour les dates, l'effort pour la charge ;
-    -- `delay_decided` distingue une absence N-1 d'un délai explicitement inconnu.
+    -- le Gantt du portefeuille le lit pour les dates, l'effort pour la charge.
     ('work_item_estimates', ARRAY[
         'id', 'work_item_id', 'minutes', 'source', 'estimated_by',
         'kind', 'p80_minutes', 'metric',
-        'delay_minutes', 'delay_p80_minutes', 'delay_decided',
+        'delay_minutes', 'delay_p80_minutes',
         'previous_minutes', 'previous_source', 'previous_by', 'previous_at',
         'at'
     ]),
