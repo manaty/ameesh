@@ -181,8 +181,9 @@ Consequences, accepted and bounded:
 The label separation is what protects the merge gate; it is not a
 convenience:
 
-* `ameesh-ci` is the fleet's label, named by the 13 self-hosted jobs of
-  `tests.yml` (9), `carte.yml` (3) and `ui.yml` (1). The borrowed runners
+* `ameesh-ci` is the fleet's label, named by the 12 self-hosted jobs of
+  `tests.yml` (11) and `ui.yml` (1); `carte.yml` runs on `ubuntu-latest`
+  only (#10351). The borrowed runners
   never carry it, so **none of those jobs can be scheduled on a lending
   host**.
 * The only **required status check** is `tests` (branch protection of

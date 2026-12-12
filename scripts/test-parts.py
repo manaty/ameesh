@@ -919,7 +919,13 @@ class _Result(unittest.TextTestResult):
             lignes = self._exc_info_to_string(err, test).rstrip().splitlines()
             extrait = "\n".join(lignes[-EXCERPT_LINES:])
         if test is not self._courant:
-            # erreur hors d'un test : setUpClass, setUpModule, tearDownClass
+            # erreur hors d'un test : setUpClass, setUpModule, tearDownClass.
+            # #10363 : son temps va à son module, qui figure ainsi aux durées
+            # même quand toute sa classe saute (setUpClass sauté, hôte hébergé
+            # sans Python root : la carte le disait « non mesuré »).
+            maintenant = time.monotonic()
+            self.durations[_module_of(test)] += maintenant - self._depuis
+            self._depuis = maintenant
             self._emit(test, statut, 0.0, extrait)
             return
         if _SEVERITY.index(statut) >= _SEVERITY.index(self._statut):
