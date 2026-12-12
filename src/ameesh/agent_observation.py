@@ -32,6 +32,14 @@ renewal, reservation, settlement, dispatch or canon synchronization.
 The public surface is `ameesh agent observe` (CLI) and
 ``GET /api/v1/agents/{agent}/observation``; both use this builder, so their
 `--json` document and HTTP body cannot drift.
+
+#10247 (manaty/ameesh#7347): the profile names the agent's `team`, and the
+`policy` block carries the canon card's declared session policy
+(`fresh_session`, `failure_wait_min`, …) with the effective values the
+executor applies. `observe_many()` reads several agents in ONE repeatable-read
+read-only transaction (``ameesh-agent-observations/1``): one `observed_ts`,
+one document per known agent in the requested order, one error per unknown
+name, never a silent omission and never a partial batch after a read failure.
 """
 from __future__ import annotations
 
@@ -39,6 +47,15 @@ from . import (accounts, host_capabilities, modules, placement, registry,
                sandbox_observation, storage)
 
 SCHEMA = "ameesh-agent-observation/1"
+
+#: #10247: the batch document of `observe_many()`
+BATCH_SCHEMA = "ameesh-agent-observations/1"
+
+#: #10247: explicit bound of one batch; more names are refused, never cut
+MAX_AGENTS = 50
+
+#: #10247: per-agent error codes of a batch (closed in `/1`)
+BATCH_ERRORS = ("unknown_agent",)
 
 #: freshness window of a canon state for a NEW turn. The same 300 s window as
 #: `placement.SANDBOX_CANON_MAX_AGE`; exported in the document as `max_age_s`
@@ -88,6 +105,7 @@ MISSING = (
     "limits",
     "responsible_policy",
     "canon_state",
+    "team",
 )
 
 
@@ -95,12 +113,18 @@ class Unknown(LookupError):
     """The observed agent does not exist (CLI exit 3, HTTP 404)."""
 
 
+class TooMany(ValueError):
+    """#10247: a batch names no agent or more than `MAX_AGENTS` (usage)."""
+
+
 #: One SELECT for the agent, its canon state, its placement and its lease.
 #: `at` is read once: every derived age and liveness flag uses the database
 #: clock of the snapshot, never the observer's clock. The claim predicate is
 #: the core's own `registry.canon_claim_predicate_sql`, not a reimplementation.
+#: `__AT__` is `clock_timestamp()` for one agent; a batch uses `now()`, the
+#: transaction's own instant, so every document shares one `observed_ts`.
 _READ_SQL = """
-WITH at AS (SELECT clock_timestamp() AS ts),
+WITH at AS (SELECT __AT__ AS ts),
 r AS (
     SELECT agent_registry.*
       FROM agent_registry
@@ -115,7 +139,7 @@ SELECT r.name, r.status, r.status_text,
        (coalesce(r.ephemeral, false)
         AND r.ephemeral_expires_at IS NOT NULL
         AND r.ephemeral_expires_at <= at.ts) AS ephemeral_expired,
-       r.responsible, r.host, r.harness, r.model, r.provider, r.credential_mode,
+       r.responsible, r.team, r.declared_policy, r.host, r.harness, r.model, r.provider, r.credential_mode,
        r.capabilities, r.canon, r.canon_ref, r.session_id, r.session_harness,
        r.session_account,
        r.context_max_tokens, r.turn_max_seconds, r.turn_mail_max,
@@ -148,6 +172,8 @@ SELECT r.name, r.status, r.status_text,
     ON s.host = r.host AND s.canon = coalesce(r.canon, '')
 """.replace("__GOVERNED__", registry.canon_governed_sql("r")).replace(
     "__CLAIM__", registry.canon_claim_predicate_sql("r"))
+_ONE_SQL = _READ_SQL.replace("__AT__", "clock_timestamp()")
+_BATCH_SQL = _READ_SQL.replace("__AT__", "now()")
 
 
 def _float(value):
@@ -394,6 +420,66 @@ def _limits_block(cfg, row: dict) -> dict:
             "effective": effective}
 
 
+#: the keys of the canon card's declared policy (`canon.CanonAgent
+#: .declared_policy`, migration 0590). Closed: another stored key is not shown.
+POLICY_KEYS = ("session_policy", "fresh_session", "context_max_tokens",
+               "failure_wait_min")
+
+
+def _stored_policy(row: dict) -> dict:
+    """The stored `declared_policy` object, `{}` when none (or not an object).
+
+    The JSON driver returns a dict; psql renders jsonb as text."""
+    value = row.get("declared_policy")
+    if isinstance(value, str):
+        try:
+            import json
+            value = json.loads(value)
+        except ValueError:
+            return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _whole(value):
+    """A declared integer, or None: a boolean or a non-number declares nothing."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return int(value)
+
+
+def _policy_block(cfg, row: dict) -> dict:
+    """#10247: the canon card's declared session policy and its effect.
+
+    `declared` is what the card wrote, each key null when the card does not
+    declare it (the executor then keeps the imperative setting). The effective
+    `fresh_session` is the executor's own reading of the row, readable from any
+    host. The effective `failure_wait_min` (seconds) is the declared floor
+    capped by the executor's `failure_backoff_max`, a host setting: it is null
+    off the agent's host (`limits` in `missing`), never a guessed zero.
+    """
+    from . import exploitation
+    stored = _stored_policy(row)
+    fresh = stored.get("fresh_session")
+    session_policy = stored.get("session_policy")
+    declared = {
+        "session_policy": (str(session_policy).strip() or None
+                           if isinstance(session_policy, str) else None),
+        "fresh_session": fresh if isinstance(fresh, bool) else None,
+        "context_max_tokens": _whole(stored.get("context_max_tokens")),
+        "failure_wait_min": _whole(stored.get("failure_wait_min")),
+    }
+    normalized = dict(row, declared_policy=stored)
+    wait = None
+    if _same_host(cfg, row):
+        # runner.AgentRunner: failure_backoff_max = max(5 s, configured), and
+        # failure_wait() never lets the declared floor pierce that ceiling.
+        ceiling = max(5.0, float(getattr(cfg, "failure_backoff_max", 300.0)))
+        wait = min(ceiling, exploitation.declared_failure_wait_min(normalized))
+    return {"declared": declared,
+            "fresh_session": exploitation.declared_fresh_session(normalized),
+            "failure_wait_min": wait}
+
+
 def _account_profile(cfg, row: dict, requested: str | None):
     """(profile, reason) of the account to observe, fail-closed.
 
@@ -521,8 +607,8 @@ def _sandbox(db, name: str, *, sees=None) -> dict | None:
 
 
 def _build(tx, name: str, *, cfg, account_profile: str | None,
-           sees=None) -> dict:
-    rows = tx.query(_READ_SQL, (name, "agent_observation"))
+           sees=None, sql: str = _ONE_SQL) -> dict:
+    rows = tx.query(sql, (name, "agent_observation"))
     if not rows:
         raise Unknown("unknown agent: %s" % name)
     row = rows[0]
@@ -545,6 +631,9 @@ def _build(tx, name: str, *, cfg, account_profile: str | None,
         missing.append("limits")
     if canon is not None and canon["state"] is None:
         missing.append("canon_state")
+    team = (row.get("team") or "").strip() or None
+    if team is None:
+        missing.append("team")
     native = {"turn": _pending_turn(tx, row),
               "sandbox": _sandbox(tx, row["name"], sees=sees)}
     return {
@@ -563,6 +652,7 @@ def _build(tx, name: str, *, cfg, account_profile: str | None,
         },
         "profile": {
             "responsible": row.get("responsible") or None,
+            "team": team,
             "host": row.get("host") or None,
             "harness": row.get("harness") or None,
             "model": row.get("model") or None,
@@ -586,6 +676,7 @@ def _build(tx, name: str, *, cfg, account_profile: str | None,
             "turn_in_progress": bool(row["turn_in_progress"]),
         },
         "limits": limits,
+        "policy": _policy_block(cfg, row),
         "budget": budget,
         "native": native,
         "missing": missing,
@@ -606,3 +697,49 @@ def observe(db, name: str, *, cfg, account_profile: str | None = None,
     with db.transaction(isolation="REPEATABLE READ", read_only=True) as tx:
         return _build(tx, name, cfg=cfg, account_profile=account_profile,
                       sees=sees)
+
+
+def batch_names(values) -> list[str]:
+    """#10247: the requested names, in order, duplicates dropped.
+
+    Each value may be one name or a comma-separated list (`--agents A,B`,
+    `?agents=A,B`). An empty batch or more than `MAX_AGENTS` names raises
+    `TooMany`: a batch is refused, never silently cut.
+    """
+    names: list[str] = []
+    for value in values:
+        for part in str(value or "").split(","):
+            part = part.strip()
+            if part and part not in names:
+                names.append(part)
+    if not names:
+        raise TooMany("no agent to observe")
+    if len(names) > MAX_AGENTS:
+        raise TooMany("at most %d agents per observation (%d given)"
+                      % (MAX_AGENTS, len(names)))
+    return names
+
+
+def observe_many(db, names, *, cfg, sees=None) -> dict:
+    """The `ameesh-agent-observations/1` document of several agents.
+
+    One `REPEATABLE READ, READ ONLY` transaction for the whole batch and one
+    `observed_ts` (the transaction's instant). `agents` holds one
+    `ameesh-agent-observation/1` document per known agent, in request order;
+    `errors` names each unknown agent. A read failure propagates: no partial
+    batch. The account profile is not selectable here (the session's recorded
+    account, then the single declared profile, as for one agent).
+    """
+    names = batch_names(names)
+    with db.transaction(isolation="REPEATABLE READ", read_only=True) as tx:
+        observed_ts = float(tx.query(
+            "SELECT extract(epoch FROM now())::float8 AS ts")[0]["ts"])
+        documents, errors = [], []
+        for name in names:
+            try:
+                documents.append(_build(tx, name, cfg=cfg, account_profile=None,
+                                        sees=sees, sql=_BATCH_SQL))
+            except Unknown:
+                errors.append({"agent": name, "code": "unknown_agent"})
+    return {"schema": BATCH_SCHEMA, "observed_ts": observed_ts,
+            "requested": names, "agents": documents, "errors": errors}

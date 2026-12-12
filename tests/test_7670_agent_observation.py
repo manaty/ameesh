@@ -58,7 +58,7 @@ class AgentObservationTest(PgTestCase):
     # -- fixtures ---------------------------------------------------------
 
     def agent(self, name="obs", *, alias=None, **columns):
-        values = {"name": name, "chantier": "t", "host": HOST,
+        values = {"name": name, "chantier": "t", "team": "t", "host": HOST,
                   "harness": "deepseek", "model": "deepseek-v4",
                   "provider": "deepseek", "credential_mode": "env",
                   "responsible": "human:owner", "status": "idle"}
@@ -227,7 +227,8 @@ class AgentObservationTest(PgTestCase):
                     self.assertNotIn(canary, raw)
         self.assertEqual(set(document), {
             "schema", "observed_ts", "agent", "profile", "admission", "canon",
-            "host", "placement", "lease", "limits", "budget", "native", "missing"})
+            "host", "placement", "lease", "limits", "policy", "budget",
+            "native", "missing"})
         # #7926 : la fiche Host de l'agent nomme ses capacités ; sans canon
         # dans ce banc, l'absence est un fait nommé, jamais un zéro deviné.
         self.assertEqual(document["host"], {

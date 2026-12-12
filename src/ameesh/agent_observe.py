@@ -4,6 +4,10 @@
   ameesh agent observe <agent> [--account-profile NAME] [--json]
         le profil admis, le bail, les bornes d'exécution et l'enveloppe de
         facturation expurgée d'un agent (schéma `ameesh-agent-observation/1`).
+  ameesh agent observe A B … | --agents A,B [--json]
+        #10247 : plusieurs agents en un instantané (schéma
+        `ameesh-agent-observations/1`), au plus `MAX_AGENTS` noms, une erreur
+        par agent inconnu, aucun agent omis en silence.
 
 Le même constructeur sert `GET /api/v1/agents/{agent}/observation` : le
 document `--json` et le corps HTTP ne peuvent pas diverger.
@@ -14,7 +18,9 @@ ou rendu, aucune réservation n'est posée, aucun canon n'est synchronisé.
 Seul `--json` fait contrat ; le rendu texte peut changer.
 
 Sorties : `0` le document ; `3` agent inconnu (rien sur stdout qu'on puisse
-prendre pour une observation) ; `2` usage ; `1` base injoignable.
+prendre pour une observation) ; `2` usage ; `1` base injoignable. En lot, les
+agents inconnus sont dans `errors` du document : sortie `0` si au moins un
+agent est observé, `3` (document quand même sur stdout) si aucun ne l'est.
 """
 from __future__ import annotations
 
@@ -108,10 +114,48 @@ def _text(document: dict) -> str:
     return "\n".join(lines)
 
 
+def _batch_text(document: dict) -> str:
+    """Le rendu humain d'un lot : un bloc par agent, puis les inconnus."""
+    blocks = [_text(item) for item in document["agents"]]
+    blocks += ["agent      %s: unknown" % error["agent"]
+               for error in document["errors"]]
+    return "\n\n".join(blocks)
+
+
+def _batch(cfg, args) -> int:
+    from . import agent_observation
+    from .mesh_cli import _open
+
+    if args.account_profile is not None:
+        print("error: --account-profile observes one agent only", file=sys.stderr)
+        return 2
+    names = list(args.agent or []) + list(args.agents or [])
+    try:
+        names = agent_observation.batch_names(names)
+    except agent_observation.TooMany as exc:
+        print("error: %s" % exc, file=sys.stderr)
+        return 2
+    for name in names:
+        if not NAME_RE.match(name):
+            print("error: invalid agent name", file=sys.stderr)
+            return 2
+    db = _open(dataclasses.replace(cfg, read_only=True))
+    try:
+        document = agent_observation.observe_many(db, names, cfg=cfg)
+    finally:
+        db.close()
+    print(json.dumps(document, ensure_ascii=False) if args.json
+          else _batch_text(document))
+    return 0 if document["agents"] else EXIT_UNKNOWN
+
+
 def cmd_observe(cfg, args) -> int:
     from . import agent_observation
     from .mesh_cli import _open
 
+    if args.agents is not None or len(args.agent or []) != 1:
+        return _batch(cfg, args)
+    args.agent = args.agent[0]
     db = _open(dataclasses.replace(cfg, read_only=True))
     try:
         document = agent_observation.observe(
@@ -128,7 +172,13 @@ def cmd_observe(cfg, args) -> int:
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     """Ajoute les options de la commande au parseur `agent observe`."""
-    parser.add_argument("agent", type=_agent_name, help="agent to observe")
+    parser.add_argument("agent", type=_agent_name, nargs="*",
+                        help="agent(s) to observe; several names give the "
+                             "batch document ameesh-agent-observations/1")
+    parser.add_argument(
+        "--agents", action="append", default=None, metavar="A,B",
+        help="comma-separated agents to observe in one snapshot (batch "
+             "document, even for one name); may be repeated")
     parser.add_argument(
         "--account-profile", type=_account_name, default=None,
         metavar="NAME",
