@@ -3533,7 +3533,10 @@ def capacity(*, agents: Iterable[Mapping[str, Any]],
     * `startable` : les lots démarrables (`split_startable`) ; `footprint` :
       `{lot: [bloqueurs]}` des lots d'intake retenus par la garde d'empreinte
       (#3185, #4561) — ils ne sont jamais démarrables, ils attendent la fusion
-      de leur bloqueur et se lisent à part (`footprint_lots`) ; `open_lots` :
+      de leur bloqueur et se lisent à part (`footprint_lots`). #10379 : un
+      panier (`improvement`) démarrable compte parmi les démarrables et se
+      nomme aussi dans `basket_lots` (le pilote l'assigne, la prise spontanée
+      ne le prend pas) ; il tait le repli du découpage ; `open_lots` :
       les lots ouverts, où le lot de découpage se lit à sa `source`.
     * `roadmap_notes` : `{note, at_ts, work_item_id, source}` ; seule une
       note posée **sur le lot de découpage ouvert du même projet** vaut (§1),
@@ -3641,9 +3644,14 @@ def capacity(*, agents: Iterable[Mapping[str, Any]],
     startable = [dict(lot) for lot in startable or ()
                  if int(lot["id"]) not in footprint]
     startable_by: dict[str, list[int]] = {}
+    #: #10379 : les paniers parmi les démarrables, que le pilote assigne
+    basket_by: dict[str, list[int]] = {}
     for lot in startable:
         startable_by.setdefault(projects_mod.lot_project(lot) or "",
                                 []).append(int(lot["id"]))
+        if lot.get("type") == "improvement":
+            basket_by.setdefault(projects_mod.lot_project(lot) or "",
+                                 []).append(int(lot["id"]))
     decoupage: dict[str, dict] = {}
     for lot in lots_by_id.values():
         project = _decoupage_project(lot)
@@ -3796,6 +3804,7 @@ def capacity(*, agents: Iterable[Mapping[str, Any]],
         entry = summary(by_project.get(project, []), project)
         entry["project"] = project
         entry["startable_lots"] = sorted(startable_by.get(project, []))
+        entry["basket_lots"] = sorted(basket_by.get(project, []))
         entry["footprint_lots"] = sorted(footprint_by.get(project, []),
                                          key=lambda row: row["lot"])
         entry["decoupage"] = decoupage.get(project)
@@ -3846,6 +3855,7 @@ def capacity(*, agents: Iterable[Mapping[str, Any]],
                 "project": project, "idle": entry["idle"],
                 "wakeable": entry["wakeable"], "idle_share": entry["idle_share"],
                 "startable_lots": entry["startable_lots"][:20],
+                "basket_lots": entry["basket_lots"][:20],
                 "footprint_lots": active_footprint[:20],
                 "decoupage": entry["decoupage"],
                 "fallback": fallback,
@@ -3854,6 +3864,7 @@ def capacity(*, agents: Iterable[Mapping[str, Any]],
                     fallback=fallback)})
     mesh = summary(awake, None)
     mesh["startable_lots"] = sum(len(v) for v in startable_by.values())
+    mesh["basket_lots"] = sum(len(v) for v in basket_by.values())
     mesh["footprint_lots"] = sum(len(v) for v in footprint_by.values())
     # #7849 : le total du mesh est la somme des heures imputées ; les agents
     # dont la mesure est exclue sont comptés à part, avec la raison, pour que
@@ -3890,12 +3901,22 @@ def _capacity_gesture(project: str, entry: Mapping[str, Any], *,
     d'empreinte et le lot qui les retient (#4561), puis le repli du découpage,
     puis l'ouverture du lot de découpage au pilote.
 
+    #10379 : un panier démarrable (`basket_lots`) est un lot démarrable que
+    la prise spontanée ne prend pas : le geste nomme « assigner les paniers »,
+    et le découpage n'est désigné qu'une fois les paniers pris.
+
     #8388 : quand le repli est dû, le geste le dit même si des lots attendent
     l'empreinte — ces lots ne sont pas du découpage produit, et le courrier
     de repli part par `file_decoupage.fallbacks_from_capacity`."""
     head = "lots démarrables pour %d agent(s) de %s : " % (entry["idle"], project)
-    if entry.get("startable_lots"):
-        return head + "confier les lots démarrables (ameesh work assign)"
+    baskets = [int(i) for i in entry.get("basket_lots") or ()]
+    baskets_text = "assigner les paniers : %s (le pilote, ameesh work assign)" % (
+        ", ".join("#%d" % i for i in baskets[:8]) + (", …" if len(baskets) > 8 else ""))
+    if any(int(i) not in baskets for i in entry.get("startable_lots") or ()):
+        gesture = head + "confier les lots démarrables (ameesh work assign)"
+        return gesture + (" ; " + baskets_text if baskets else "")
+    if baskets:
+        return head + baskets_text
     hold = (entry.get("decoupage") or {}).get("hold")
     hold_text = ("tenu par le pilote (hold : %s)" % (hold.get("note") or "attente motivée")) if hold else ""
     if entry.get("footprint_lots"):
@@ -4759,7 +4780,11 @@ def read_capacity(db, *, cfg=None, now: float, hours: int, turns: list,
     # l'alerte au lieu de rendre « tout démarrable » ou « personne tenu ».
     def startable_lots():
         from . import planned_waits
-        waiting = sous_utilisation.waiting_project_lots(lots)
+        # #10379 : un panier ouvert sans assigné est du travail dû (le pilote
+        # l'assigne) ; il passe par la même garde d'empreinte et les mêmes
+        # attentes, sans entrer dans la porte de prise spontanée.
+        waiting = (sous_utilisation.waiting_project_lots(lots)
+                   + sous_utilisation.open_baskets(lots))
         waits = planned_waits.read(db, waiting, now=now) if waiting else {}
         # #4699 : une seule lecture d'empreinte, partagée avec `idle_capacity`
         # (#3185) ; un lot retenu n'est pas démarrable (`work assign` le
@@ -4878,8 +4903,9 @@ def _capacity_text(cap: Mapping[str, Any] | None) -> list[str]:
     if held_hours:
         # #7890 : route épuisée, mais des lots attendent leur empreinte.
         hours_text += ", %.1f heure(s)-agent au repos retenues par empreinte" % held_hours
+    baskets = int(mesh.get("basket_lots") or 0)
     lines = ["", "Capacité (%s) — %d/%d agent(s) réveillable(s) au repos (%s), "
-             "%s, %d lot(s) démarrable(s), "
+             "%s, %d lot(s) démarrable(s)%s, "
              "%d en attente d'empreinte"
              % ("seuil %s depuis %s" % (_share(rule["repos_part"]),
                                         _duration(rule["repos_s"]))
@@ -4888,6 +4914,7 @@ def _capacity_text(cap: Mapping[str, Any] | None) -> list[str]:
                 mesh.get("idle", 0), mesh.get("wakeable", 0),
                 _share(mesh.get("idle_share")), hours_text,
                 int(mesh.get("startable_lots") or 0),
+                " (dont %d panier(s))" % baskets if baskets else "",
                 int(mesh.get("footprint_lots") or 0))]
     for row in cap.get("projects") or []:
         decoupage = row.get("decoupage")
@@ -4898,6 +4925,8 @@ def _capacity_text(cap: Mapping[str, Any] | None) -> list[str]:
                  % (row["project"][:14], row["idle"], row["wakeable"],
                     _share(row["idle_share"]), hours,
                     len(row.get("startable_lots") or ()))]
+        if row.get("basket_lots"):
+            parts.append("dont %d panier(s) à assigner" % len(row["basket_lots"]))
         if row.get("footprint_lots"):
             parts.append("%d en attente d'empreinte" % len(row["footprint_lots"]))
         if row.get("footprint_packet_wait_lots"):
