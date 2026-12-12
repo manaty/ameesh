@@ -609,6 +609,18 @@ class PassageHeartbeatTest(unittest.TestCase):
         self.assertFalse(lease.renew(object(), now=1400))
         self.assertEqual(self.renewals(), [])
 
+    def test_a_partial_lease_does_not_kill_the_heartbeat_thread(self):
+        """#10218 : un bail factice sans next_at levait un AttributeError non
+        capturé dans le thread (la suite restait verte, le battement mourait).
+        Il le signale et s'arrête."""
+        lease = types.SimpleNamespace(epoch=1,
+                                      effect=lambda: contextlib.nullcontext())
+        service = self.service(lease, lambda db, now: ({"result": "idle"}, now + 60))
+        with mock.patch("ameesh.scoped_db.ScopedDb"):
+            service._beat(threading.Event())
+        reports = [call.args[0] for call in service.report.call_args_list]
+        self.assertTrue(any("without next_at" in text for text in reports), reports)
+
 
 class RunnerWiringTest(unittest.TestCase):
     def test_shadow_passage_needs_no_reservation_and_receives_the_service_lease(self):
