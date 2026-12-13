@@ -2276,10 +2276,12 @@ def release_lots(db: Db, agent: str, *, reason: str, actor: str = "",
     `item_ids` vides ne filtrent pas (le geste #753 reste entier) ; un
     `item_ids` non vide ne désigne que ces lots.
 
-    `require_closed_host_s` (#10392) : la transaction reverrouve l'agent, relit
-    son hôte et n'écrit que si les claims de cet hôte sont encore fermés depuis
-    au moins ce délai. Sans ce recontrôle, un `undrain`/un retour d'hôte entre
-    le relevé et le geste rendrait les lots d'un agent redevenu réveillable."""
+    `require_closed_host_s` (#10392) : la transaction prend le verrou de porte
+    de l'hôte (celui d'`open_claims`), reverrouve l'agent, relit son hôte et
+    n'écrit que si les claims y sont encore fermés depuis au moins ce délai.
+    Sans ce recontrôle verrouillé, un `undrain`/un retour d'hôte entre le
+    relevé et le geste rendrait les lots d'un agent redevenu réveillable (B
+    codex #54251)."""
     name = (agent or "").strip()
     if not name:
         return []
@@ -2366,8 +2368,9 @@ def release_closed_host_lots(db: Db, *, grace_s: float = CLOSED_HOST_LOT_GRACE_S
 
     L'écriture est un `release_lots` ordinaire (#753) avec `states`/`item_ids`,
     donc la délégation est annulée et le journal du lot porte la raison. La
-    transaction revérifie l'hôte (`require_closed_host_s`) : un agent revenu
-    sur un hôte ouvert entre le relevé et le geste garde ses lots. `dry_run`
+    transaction reprend le verrou de porte de l'hôte puis revérifie la
+    fermeture (`require_closed_host_s`) : une réouverture validée entre le
+    relevé et le geste garde les lots. `dry_run`
     dit ce qui serait rendu sans écrire. Une lecture de base en échec remonte
     (`DbError`) : l'appelant décide de la passe ; on ne rend jamais un lot sur
     une lecture incertaine.

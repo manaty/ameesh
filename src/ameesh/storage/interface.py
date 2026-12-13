@@ -3418,10 +3418,11 @@ class WorkItems(Domain):
 
         ``states``/``item_ids`` (#10392) : restriction optionnelle du geste
         aux états et lots nommés — un lot en ``qa``/``validated`` reste à son
-        auteur. ``require_closed_host_s`` (#10392) : la transaction reverrouve
-        l'agent, relit son hôte et n'écrit que si les claims y sont encore
-        fermés depuis au moins ce délai (retour d'hôte entre le relevé et le
-        geste)."""
+        auteur. ``require_closed_host_s`` (#10392) : la transaction prend le
+        verrou de porte de l'hôte (celui d'``open_claims``), reverrouve l'agent,
+        relit son hôte et n'écrit que si les claims y sont encore fermés depuis
+        au moins ce délai — une réouverture ne peut pas se valider entre le
+        contrôle et le geste (B codex #54251)."""
 
     @abc.abstractmethod
     def open_by_ref(self, ref: str) -> list[dict]:

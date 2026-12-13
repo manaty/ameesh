@@ -15,10 +15,13 @@ recontrôle transactionnel quand l'hôte s'est rouvert, et les gestes du débit.
 """
 from __future__ import annotations
 
+import threading
 import time
 import unittest
+from unittest import mock
 
 from ameesh import alert_briefs, debit, exploitation, registry, storage, work
+from ameesh.storage.postgres.hosts import Hosts
 
 from .support import PgTestCase
 from .test_3292_debit import H, T, event, item
@@ -269,6 +272,55 @@ class RestrictedReleaseTest(_Base):
         self.assertEqual([row["id"] for row in done], [named])
         self.assertIsNone(self.assignee(named))
         self.assertEqual(self.assignee(other), agent)
+
+
+class GateSerializationTest(_Base):
+    """B codex #54251/#54255 : la restitution prend la porte de l'hôte.
+
+    Sans elle, une réouverture validée entre la lecture de `host_lifecycle` et
+    l'écriture des lots laisse un tour reprendre pendant le dessaisissement.
+    Le témoin tient la porte sur une connexion, ouvre les claims sans les
+    committer, puis lance la restitution sur une autre : elle doit attendre la
+    porte et, une fois la réouverture visible, garder le lot.
+    """
+
+    def test_release_waits_for_the_host_gate_and_sees_the_reopening(self):
+        agent = self.agent()
+        ident = self.lot("repris sous la porte", assignee=agent)
+        self.drain()
+        attempted, out = threading.Event(), []
+        original = Hosts._lock_gate
+
+        def spy(tx, host):
+            attempted.set()
+            return original(tx, host)
+
+        def releaser():
+            other = self.connect()
+            try:
+                out.append(work.release_closed_host_lots(other, actor="test"))
+            finally:
+                other.close()
+
+        thread = threading.Thread(target=releaser, daemon=True)
+        with mock.patch.object(Hosts, "_lock_gate", side_effect=spy):
+            with self.db.transaction() as tx:
+                tx.query("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
+                         ("host-gate:" + HOST,))
+                tx.execute(
+                    "UPDATE host_lifecycle SET mode = 'available',"
+                    " claims_open = true, updated_at = clock_timestamp()"
+                    " WHERE host = %s", (HOST,))
+                thread.start()
+                self.assertTrue(attempted.wait(5),
+                                "the release must reach the host gate")
+                thread.join(0.1)
+                self.assertTrue(thread.is_alive(),
+                                "the release must wait on the host gate")
+            thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(out, [[]])
+        self.assertEqual(self.assignee(ident), agent)
 
 
 class DebitGestureTest(unittest.TestCase):

@@ -3471,10 +3471,10 @@ class WorkItems(interface.WorkItems):
 
         Même lecture que `work.closed_hosts_since` (#10392) : `draining`/`lost`
         depuis `requested_at`, `returning` prises fermées depuis la demande de
-        retour (à défaut la transition). L'heure comparée est celle de la base,
-        dans la transaction qui vient de verrouiller l'agent — un retour d'hôte
-        concurrent attend la même ligne d'agent et ne peut donc pas se glisser
-        entre ce contrôle et l'écriture des lots."""
+        retour (à défaut la transition). L'heure comparée est celle de la base.
+        L'appelant tient le verrou de porte de `host` (`Hosts._lock_gate`),
+        celui d'`open_claims` : une réouverture ne peut donc pas se valider
+        entre ce contrôle et l'écriture des lots (#10392, B codex)."""
         if not host:
             return False
         return bool(self.db.query(
@@ -3513,6 +3513,26 @@ class WorkItems(interface.WorkItems):
         if wanted_ids:
             id_filter = " AND id IN (%s)" % ", ".join(["%s"] * len(wanted_ids))
             id_params = list(wanted_ids)
+        # #10392 (B codex) : la réouverture des claims (`open_claims`) se fait
+        # sous le verrou de porte de l'hôte ; le recontrôle de fermeture doit
+        # donc le prendre aussi, sinon une réouverture validée entre la lecture
+        # et la restitution laisse un tour reprendre sur un lot rendu. Le
+        # verrou est pris AVANT la ligne d'agent, dans l'ordre des autres
+        # transitions d'hôte (`_drain_locked`, `handoffs.reserve` : porte ->
+        # agent). Le pré-relevé d'hôte n'est pas verrouillé ; si la ligne
+        # verrouillée a changé d'hôte entre-temps, rien n'est rendu et la passe
+        # suivante reprend.
+        gate_host = ""
+        if require_closed_host_s is not None:
+            pre = self.db.query(
+                "SELECT host FROM agent_registry WHERE name = %s", (agent,))
+            if not pre:
+                return []
+            gate_host = str(pre[0].get("host") or "")
+            if not gate_host:
+                return []
+            from .hosts import Hosts
+            Hosts._lock_gate(self.db, gate_host)
         # #753 (N3) : recontrôle de l'agent DANS la transaction. Sans lui, une
         # reprise (`ameesh resume`) ou un arrêt d'une autre nature entre le
         # relevé du registre et le geste rendrait les lots d'un agent qui
@@ -3536,9 +3556,12 @@ class WorkItems(interface.WorkItems):
                     current["status"] != "stopped"
                     or current["stop_reason"] not in tuple(stopped_with)):
                 return []
-            if require_closed_host_s is not None and not self._host_closed_since(
-                    current.get("host"), float(require_closed_host_s)):
-                return []
+            if require_closed_host_s is not None:
+                if str(current.get("host") or "") != gate_host:
+                    return []
+                if not self._host_closed_since(
+                        gate_host, float(require_closed_host_s)):
+                    return []
         out: list[dict] = []
         # 1. Development lots return to the team; personal follow-ups stay assigned.
         sql = ("SELECT " + item_columns(self.db)
