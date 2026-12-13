@@ -164,15 +164,23 @@ explicitement.
 
 Le fait qu'une unité soit active ne prouve pas que la condition est remplie.
 Selon §4, la retenue de #7771 n'est levée qu'après une preuve mesurée, que
-l'auditeur note sur #7771 :
+l'auditeur note sur #7771. Les trois seuils sont mesurés sur **une seule
+fenêtre de 7 jours glissants**, la même pour les trois :
 
-- sur 24 h, au moins **80 %** des signaux portent une clé de cause et une
+- au moins **80 %** des signaux de la fenêtre portent une clé de cause et une
   révision observée (les sources exemptées sont listées avec leur motif) ;
-- la couverture R3 atteint au moins **70 %** des lots de défaut de la fenêtre ;
-- A6, A7 et A8 ne sont plus « inconnu » sur au moins **15** lots de défaut.
+- la couverture R3 atteint au moins **70 %** des lots de défaut créés dans la
+  fenêtre ;
+- A6, A7 et A8 ne sont plus « inconnu » sur au moins **15** lots de défaut de
+  la fenêtre.
 
-Ensuite seulement s'ouvre la fenêtre de 7 jours de #7771, avec la même grille
-que #6639, puis la question owner sur A5 et sur la tranche 2. Faute de ces
+Pourquoi une fenêtre unique de 7 jours : #222968 a prescrit un nouveau bilan
+de 7 jours, et c'est ce bilan que l'owner jugera. Mesurer les trois seuils sur
+la même fenêtre évite qu'un seuil passe sur une journée favorable. La
+première fenêtre qui satisfait les trois seuils constitue le bilan de #7771
+(rapport U1, même grille que #6639). Elle est suivie de la question owner sur
+A5 et sur la tranche 2. Un relevé sur 24 h peut servir d'**indicateur de suivi
+quotidien**, nommé ainsi. Il n'est jamais une condition de sortie. Faute de ces
 seuils, le bilan reproduirait #6639 avec un dénominateur vide.
 
 ### Activation et retour arrière
@@ -184,8 +192,9 @@ ordinaires. Il n'y a pas de tranche éteinte (§5). Aucune unité n'admet quoi
 que ce soit. Retirer l'une d'elles ramène ses compteurs à « inconnu », sans
 supprimer de données ; le N-1 lit les champs nouveaux.
 
-Relectures : avis d'une autre famille (ameesh-cx2, B #254427, levé par cette
-version) et lecture de l'auditeur (quatre réserves, intégrées ci-dessus).
+Relectures : avis d'une autre famille (ameesh-cx2). Cette version vise à lever
+ses B #254427 et #254452 ; le verdict lui revient. Lecture de l'auditeur :
+quatre réserves, intégrées ci-dessus.
 
 ## Base examinée et règles applicables
 
