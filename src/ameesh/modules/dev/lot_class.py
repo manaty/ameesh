@@ -201,6 +201,35 @@ def _canon_lot(item: dict, clones: list[tuple[str, str]]) -> tuple[bool, Optiona
     return True, (clones[0][0] if len(clones) == 1 else None)
 
 
+#: #10406 : la ligne machine du gel qui nomme le dépôt de sa tête (#6735),
+#: même texte que `review_authors.FREEZE_REPO_MARK`.
+_FREEZE_REPO_MARK = "ameesh-freeze-repo:"
+
+
+def canon_lot(item: dict, clones: list[tuple[str, str]],
+              milestones=()) -> bool:
+    """Le lot vit-il dans le dépôt d'un canon (manaty/home) ? (#9754, #10406)
+
+    `_canon_lot` le lit sur la branche `canon/…` ou la PR. #10406 : un lot du
+    canon dont la branche ne porte pas ce préfixe (`auditeur/10383-…`) et
+    sans PR écrite se lit au **dernier gel** : sa marque `ameesh-freeze-repo:`
+    nomme le dépôt d'un canon lisible (#10171, #10383). Une marque d'un autre
+    dépôt, ou des canons sans slug, ne disent rien."""
+    if _canon_lot(item, clones)[0]:
+        return True
+    freezes = [m for m in milestones or () if m.get("kind") == "frozen"]
+    if not freezes:
+        return False
+    last = max(freezes, key=lambda m: (float(m.get("at_ts") or 0.0),
+                                       int(m.get("id") or 0)))
+    named = ""
+    for line in str(last.get("note") or "").splitlines():
+        line = line.strip()
+        if line.startswith(_FREEZE_REPO_MARK):
+            named = line[len(_FREEZE_REPO_MARK):].strip().lower()
+    return bool(named) and any(slug == named for _path, slug in clones if slug)
+
+
 def repository(cfg, item: dict) -> Optional[str]:
     """Le chemin du dépôt du lot, ou None.
 

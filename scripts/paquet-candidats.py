@@ -428,6 +428,11 @@ def render(payload: dict) -> str:
                 for cause in entry["causes"])
             lines.append("  #%-5d %s  %s"
                          % (lot, (entry.get("published_head") or "-")[:12], reasons))
+    if payload.get("canon_lots"):
+        # #10406 : un lot du canon n'attend aucun paquet ; le geste est nommé.
+        lines += ["", "CANON (hors paquet : le pilote fusionne la PR du canon à "
+                      "la tête gelée, `gh pr merge --match-head-commit`, canon §2)"]
+        lines += ["  #%d" % lot for lot in payload["canon_lots"]]
     if payload["errors"]:
         lines += ["", "ERREURS (lots à écarter ; la liste reste utilisable)"]
         lines += ["  %s" % error for error in payload["errors"]]

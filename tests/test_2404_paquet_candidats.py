@@ -908,6 +908,38 @@ class InventoryTest(unittest.TestCase):
         self.assertNotIn(13, [entry["work_item"] for entry in
                               packet_candidates.waiting_entries(payload)])
 
+    def _freeze_repo_lot(self, repo):
+        # #10406 : branche hors `canon/…` (#10383, `auditeur/…`), sans PR ;
+        # seul le dernier gel nomme le dépôt de sa tête.
+        self.rows.append({"id": 14, "state": "validated", "app": "ameesh",
+                          "branch": "auditeur/14-budgets", "branch_target": None,
+                          "title": "lot 14", "assignee": "author", "priority": 2,
+                          "created_ts": 14.0})
+        self.marks[14] = [{"id": 1400, "work_item_id": 14, "kind": "frozen",
+                           "sha": "d" * 40, "at_ts": 140.0, "actor": "author",
+                           "verdict": None,
+                           "note": "ameesh-freeze-absent: main\n"
+                                   "ameesh-freeze-repo: %s" % repo}]
+        with mock.patch.object(packet_candidates.lot_class, "canon_clones",
+                               return_value=[("/canon", "manaty/home")]):
+            return self.inventory()
+
+    def test_a_canon_freeze_mark_routes_the_lot_out_of_the_packet(self):
+        payload = self._freeze_repo_lot("manaty/home")
+        self.assertNotIn(14, self.by_id(payload))
+        self.assertNotIn(14, payload["waiting"])
+        self.assertEqual(payload["canon_lots"], [14])
+        text = candidates_script.render(payload)
+        self.assertIn("CANON", text)
+        self.assertIn("#14", text)
+        self.assertIn("--match-head-commit", text)
+
+    def test_a_freeze_mark_of_another_repo_stays_unpublished(self):
+        payload = self._freeze_repo_lot("manaty/autre")
+        self.assertEqual(payload["canon_lots"], [])
+        self.assertIn("branch-not-published",
+                      [cause["code"] for cause in self.by_id(payload)[14]["causes"]])
+
     def test_content_already_in_target_is_named(self):
         entry = self.by_id(self.inventory())[9]
         self.assertFalse(entry["ready"])
