@@ -2256,7 +2256,9 @@ RELEASABLE_STOP_REASONS = ("manuel",)
 def release_lots(db: Db, agent: str, *, reason: str, actor: str = "",
                  measure_actor: str = "", measure_reason: str = "",
                  dry_run: bool = False,
-                 stopped_with: tuple[str, ...] = ()) -> list[dict]:
+                 stopped_with: tuple[str, ...] = (),
+                 states: Sequence[str] = (), item_ids: Sequence[int] = (),
+                 require_closed_host_s: float | None = None) -> list[dict]:
     """#753 : à l'arrêt d'un agent, ses lots ouverts retournent à la file
     d'équipe — assigné effacé (assignee = NULL), journal au lot avec la raison,
     délégation en cours annulée —, et ses lots promus (un déploiement porte
@@ -2266,14 +2268,165 @@ def release_lots(db: Db, agent: str, *, reason: str, actor: str = "",
     serait fait, rien n'est écrit. `stopped_with` : si non vide, la transaction
     revérifie que l'agent est encore `stopped` pour l'une de ces raisons avant
     de rendre un lot — sans quoi une reprise (`ameesh resume`) entre le relevé
-    du registre et le geste dessaisirait un agent qui travaille de nouveau."""
+    du registre et le geste dessaisirait un agent qui travaille de nouveau.
+
+    `states` et `item_ids` restreignent le geste (états persistés, ids de lots
+    précis) : #10392 n'a besoin que des lots actionnables d'un agent dont
+    l'hôte est fermé, jamais de ses lots en `qa`/`validated`. `states` et
+    `item_ids` vides ne filtrent pas (le geste #753 reste entier) ; un
+    `item_ids` non vide ne désigne que ces lots.
+
+    `require_closed_host_s` (#10392) : la transaction reverrouve l'agent, relit
+    son hôte et n'écrit que si les claims de cet hôte sont encore fermés depuis
+    au moins ce délai. Sans ce recontrôle, un `undrain`/un retour d'hôte entre
+    le relevé et le geste rendrait les lots d'un agent redevenu réveillable."""
     name = (agent or "").strip()
     if not name:
         return []
     return storage.of(db).work.release_agent(
         name, reason=reason, actor=actor, measure_actor=measure_actor,
         measure_reason=measure_reason, dry_run=dry_run,
-        stopped_with=stopped_with)
+        stopped_with=stopped_with, states=states, item_ids=item_ids,
+        require_closed_host_s=require_closed_host_s)
+
+
+#: #10392 : délai par défaut après lequel un hôte dont les claims sont fermés
+#: ne garde plus les lots actionnables de ses agents. Un drain court (repli
+#: automatique, redémarrage) ne les rend pas : c'est la durée qui sépare un
+#: arrêt passager d'une vidange qui immobilise le lot.
+CLOSED_HOST_LOT_GRACE_S = 30 * 60.0
+
+
+def closed_hosts_since(db: Db, *, now: float | None = None,
+                       listing: Sequence[dict] | None = None) -> dict[str, dict]:
+    """#10392 : `{hôte: {mode, since_ts, age_s, reason}}` des hôtes dont les
+    claims sont fermés par le cycle de vie durable.
+
+    Sources, dans l'ordre où elles ferment réellement un tour :
+    `draining` et `lost` (la fermeture court de `requested_at`, posé à chaque
+    vague), et `returning` dont `claims_open` est encore faux (le retour court
+    de la demande, à défaut de la transition). `returning` prises ouvertes
+    n'est pas fermé ; une porte de fichier ou une pause d'hôte
+    (`host_lifecycle.closed_hosts`) n'a pas d'horodatage de fermeture, donc ne
+    peut pas prouver un âge : ce lecteur ne les invente pas. Une lecture sans
+    base (`listing` vide) rend `{}`."""
+    moment = time.time() if now is None else float(now)
+    rows = listing if listing is not None else \
+        storage.of(db).host_lifecycle.listing()
+    out: dict[str, dict] = {}
+    for row in rows or ():
+        host = str(row.get("host") or "")
+        if not host:
+            continue
+        mode = str(row.get("mode") or "")
+        if mode in ("draining", "lost"):
+            since = row.get("requested_ts")
+            reason = "host gate closed (%s)" % mode
+        elif mode == "returning" and not row.get("claims_open", True):
+            since = row.get("return_requested_ts") or row.get("updated_ts")
+            reason = "host return not acknowledged (claims closed)"
+        else:
+            continue
+        since_ts = None if since is None else float(since)
+        out[host] = {
+            "host": host, "mode": mode, "since_ts": since_ts,
+            "age_s": (None if since_ts is None
+                      else max(0.0, moment - since_ts)),
+            "reason": reason,
+        }
+    return out
+
+
+def _age_text(seconds: float | None) -> str:
+    """Un âge lisible pour une note de lot, sans unité inventée."""
+    if seconds is None:
+        return "an unknown time"
+    minutes = int(max(0.0, float(seconds)) // 60)
+    if minutes < 60:
+        return "%d min" % minutes
+    return "%d h %02d" % (minutes // 60, minutes % 60)
+
+
+def release_closed_host_lots(db: Db, *, grace_s: float = CLOSED_HOST_LOT_GRACE_S,
+                             actor: str = "", dry_run: bool = False,
+                             now: float | None = None,
+                             listing: Sequence[dict] | None = None,
+                             reachability: Sequence[dict] | None = None,
+                             ) -> list[dict]:
+    """#10392 : rendre à la file d'équipe les lots actionnables d'un agent
+    dont l'hôte a les claims fermés depuis au moins `grace_s`.
+
+    `#10352` est resté ~3 h chez dev5 : son hôte `ameesh-agents-1` était en
+    vidange, aucun tour ne pouvait s'y ouvrir, et ni #753 (l'agent n'était pas
+    `stopped`) ni le débit (geste « relancer le détenteur », inopérant) ne le
+    rendait. Ici, l'actionnable se lit avec `lot_sessions.actionable` — un
+    réveil futur, un début planifié, une dépendance bloquante ou une retenue
+    l'écartent —, puis se restreint aux états `intake`/`build` : un lot en
+    `qa` ou `validated` reste à son auteur.
+
+    L'écriture est un `release_lots` ordinaire (#753) avec `states`/`item_ids`,
+    donc la délégation est annulée et le journal du lot porte la raison. La
+    transaction revérifie l'hôte (`require_closed_host_s`) : un agent revenu
+    sur un hôte ouvert entre le relevé et le geste garde ses lots. `dry_run`
+    dit ce qui serait rendu sans écrire. Une lecture de base en échec remonte
+    (`DbError`) : l'appelant décide de la passe ; on ne rend jamais un lot sur
+    une lecture incertaine.
+
+    `listing`/`reachability` : relevés déjà faits par l'appelant (une passe de
+    balayage les partage) ; `None` les lit ici."""
+    moment = time.time() if now is None else float(now)
+    closed = {host: info for host, info in
+              closed_hosts_since(db, now=moment, listing=listing).items()
+              if info["age_s"] is not None and info["age_s"] >= float(grace_s)}
+    if not closed:
+        return []
+    rows = reachability if reachability is not None else \
+        storage.of(db).agents.reachability()
+    candidates = []
+    for row in rows or ():
+        name = str(row.get("name") or "").strip()
+        host = str(row.get("host") or "")
+        if not name or host not in closed:
+            continue
+        if (row.get("mode") or "execute") != "execute":
+            continue
+        if row.get("retired_ts") is not None:
+            continue
+        if str(row.get("status") or "") in ("stopped", "dead"):
+            continue
+        # #10392 : le drain ferme les nouveaux claims, pas le tour déjà ouvert.
+        # Un agent qui travaille encore garde son lot : le lui retirer pendant
+        # qu'il écrit créerait deux auteurs. Le statut seul ne prouve pas un
+        # tour — un `running` au bail échu n'en est plus un (`turn_in_progress`
+        # lit le bail vivant).
+        if str(row.get("status") or "") == "running" \
+                and storage.of(db).leases.turn_in_progress(name):
+            continue
+        candidates.append((name, host))
+    if not candidates:
+        return []
+    held = held_lots(db, [name for name, _host in candidates])
+    out: list[dict] = []
+    for name, host in candidates:
+        if name not in held or not held[name].get("open"):
+            continue
+        actionable = storage.of(db).lot_sessions.actionable(name)
+        ids = sorted({int(lot["id"]) for lot in actionable or ()
+                      if str(lot.get("state") or "") in ACTIVE})
+        if not ids:
+            continue
+        info = closed[host]
+        reason = ("host %s: %s for %s; actionable lot returned to the team "
+                  "queue because no turn can open there (#10392)"
+                  % (host, info["reason"], _age_text(info["age_s"])))
+        done = release_lots(
+            db, name, reason=reason, actor=actor, dry_run=dry_run,
+            states=ACTIVE, item_ids=ids,
+            require_closed_host_s=float(grace_s))
+        for row in done:
+            row["host_closed"] = host
+        out.extend(done)
+    return out
 
 
 def held_lots(db: Db, agents) -> dict[str, dict]:

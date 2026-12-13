@@ -3402,7 +3402,10 @@ class WorkItems(Domain):
     def release_agent(self, agent: str, *, reason: str, actor: str,
                       measure_actor: str = "", measure_reason: str = "",
                       dry_run: bool = False,
-                      stopped_with: tuple[str, ...] = ()) -> list[dict]:
+                      stopped_with: tuple[str, ...] = (),
+                      states: Sequence[str] = (),
+                      item_ids: Sequence[int] = (),
+                      require_closed_host_s: float | None = None) -> list[dict]:
         """#753 : à l'arrêt d'un agent, ses lots ouverts retournent à la file
         d'équipe (assigné effacé, journal au lot avec la raison), et ses lots
         promus dont la mesure reste à refaire allaient à ``measure_actor``
@@ -3411,7 +3414,14 @@ class WorkItems(Domain):
         entre-temps n'est pas touché. ``dry_run`` : ce qui serait fait, rien
         n'est écrit. ``stopped_with`` : si non vide, la transaction revérifie
         que l'agent est encore ``stopped`` pour l'une de ces raisons avant de
-        rendre un lot (course fermée entre le relevé du registre et le geste)."""
+        rendre un lot (course fermée entre le relevé du registre et le geste).
+
+        ``states``/``item_ids`` (#10392) : restriction optionnelle du geste
+        aux états et lots nommés — un lot en ``qa``/``validated`` reste à son
+        auteur. ``require_closed_host_s`` (#10392) : la transaction reverrouve
+        l'agent, relit son hôte et n'écrit que si les claims y sont encore
+        fermés depuis au moins ce délai (retour d'hôte entre le relevé et le
+        geste)."""
 
     @abc.abstractmethod
     def open_by_ref(self, ref: str) -> list[dict]:

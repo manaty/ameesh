@@ -258,6 +258,17 @@ GESTURES = {
     "hold_window": "fenêtre voulue et datée : aucune relance avant le {due} ; "
                    "à l'échéance, {motif}",
     "wake_overdue": "réveiller l'assigné : le réveil programmé est échu",
+    #: #10392 : le détenteur d'un hold est sur un hôte dont les claims sont
+    #: fermés — le relancer n'ouvrira aucun tour, le geste est de réaffecter.
+    "hold_unreachable": "réaffecter : l'hôte {host} de {who} a les claims fermés "
+                        "depuis {age} ({reason}) — relancer le détenteur est "
+                        "inopérant ; le pilote réaffecte le lot "
+                        "(`ameesh work assign {lot} <agent>`)",
+    #: #10392 : même lecture pour un réveil échu : l'assigné ne peut pas lire.
+    "wake_unreachable": "réaffecter : l'hôte {host} de l'assigné a les claims "
+                        "fermés depuis {age} ({reason}) — le réveil échu ne peut "
+                        "ouvrir aucun tour ; le pilote réaffecte le lot "
+                        "(`ameesh work assign {lot} <agent>`)",
 }
 
 
@@ -311,6 +322,11 @@ def _iso(ts: float | None) -> str | None:
 
 def _age(now: float, ts: float | None) -> float | None:
     return None if ts is None else max(0.0, float(now) - float(ts))
+
+
+def _age_label(seconds: float | None) -> str:
+    """#10392 : un âge lisible, jamais une durée inventée sans mesure."""
+    return "un temps inconnu" if seconds is None else _duration(seconds)
 
 
 def _version(text: str) -> tuple[int, int, int] | None:
@@ -1635,6 +1651,7 @@ def build(*, items: Iterable[Mapping[str, Any]],
           human_routes: Iterable[str] = (),
           review_pilots: Mapping[str, str] | None = None,
           closed_hosts: Iterable[str] = (),
+          host_closed_since: Mapping[str, Mapping[str, Any]] | None = None,
           zone: str = "UTC",
           next_packet: float | None = None,
           verdict_family=None,
@@ -1656,6 +1673,16 @@ def build(*, items: Iterable[Mapping[str, Any]],
     (`planned_waits.lift_authority`) : un pilote lève toute la retenue de
     fermeture, un auteur ordinaire seulement la sienne. Sans elle (appel sans
     base), une levée ne retire que la retenue de son propre auteur.
+
+    `host_closed_since` (#10392) : `{hôte: {reason, age_s, since_ts…}}` des
+    hôtes dont les claims sont fermés (`work.closed_hosts_since`). Quand le
+    détenteur d'un hold ou l'assigné d'un réveil échu est sur un de ces hôtes,
+    aucun tour ne peut s'y ouvrir : le geste affiché est « réaffecter »
+    (pilote), jamais « relancer » — la ligne porte `unwakeable` avec l'hôte,
+    la raison et l'âge. `closed_hosts`, déjà lu pour les autres lignes, sert
+    de repli quand la fermeture n'a pas d'horodatage (porte de fichier, pause
+    d'hôte) : le geste est le même, l'âge reste inconnu. Sans ces lectures
+    (appel sans base), les gestes ordinaires restent.
 
     `fixes` est la lecture des corrections dues de `read`
     (`review_designation_activation.due_fixes`, le calcul unique de #3288 que
@@ -1814,6 +1841,41 @@ def build(*, items: Iterable[Mapping[str, Any]],
             if blocker != lot:
                 blocked_by.setdefault(lot, set()).add(blocker)
     agents = [dict(row) for row in agents or ()]
+    #: #10392 : l'hôte de chaque agent, pour voir qu'une relance ne peut
+    #: ouvrir aucun tour. La clé est l'orthographe normalisée du registre.
+    agent_hosts: dict[str, str] = {}
+    for agent in agents:
+        name = str(agent.get("name") or "").strip()
+        host = str(agent.get("host") or "").strip()
+        if name and host:
+            agent_hosts[_norm(name)] = host
+    closed_host_since = {str(host): dict(info)
+                         for host, info in (host_closed_since or {}).items()
+                         if host}
+    #: `closed_hosts` nomme toute fermeture connue (drainage, hôte perdu,
+    #: porte de fichier, pause d'hôte). Elle n'a pas toujours d'horodatage :
+    #: l'âge reste alors inconnu, mais un tour ne peut pas plus s'y ouvrir.
+    closed_any = {str(host) for host in closed_hosts or () if host}
+
+    def unreachable_host(name) -> dict | None:
+        """#10392 : l'hôte fermé de cet agent, ou None (humain, inconnu, ouvert)."""
+        host = agent_hosts.get(_norm(str(name or "")))
+        if not host:
+            return None
+        info = closed_host_since.get(host)
+        if info is None:
+            if host not in closed_any:
+                return None
+            info = {"reason": "claims closed"}
+        return {
+            "host": host,
+            "reason": info.get("reason") or "claims closed",
+            "since_ts": info.get("since_ts"),
+            "since": _iso(info.get("since_ts")),
+            "age_s": info.get("age_s"),
+            "age": _age_label(info.get("age_s")),
+        }
+
     #: #7634 : les noms de route humaine connus au runtime (canon, `report`
     #: configure, agent externe rattaché à un humain). Un hold qui nomme l'un
     #: d'eux est une attente externe normalisée `avatar` ; un nom ordinaire
@@ -2881,10 +2943,25 @@ def build(*, items: Iterable[Mapping[str, Any]],
                      level=2, human=False, cause=row.get("cause") or None,
                      validated=_iso(validated_ts), **dependents_of(row["lot"]))
         else:
-            add_wait("hold", row, row["since_ts"], row.get("by") or "?",
-                     GESTURES["hold"].format(who=row.get("by") or "?"), level=2,
-                     human=human, flag=row.get("flag"),
-                     **dependents_of(row["lot"]))
+            unreachable = unreachable_host(row.get("by"))
+            if unreachable is not None:
+                # #10392 : relancer un détenteur dont l'hôte a les claims
+                # fermés n'ouvrira aucun tour ; le geste dû est de réaffecter.
+                add_wait("hold", row, row["since_ts"], row.get("by") or "?",
+                         GESTURES["hold_unreachable"].format(
+                             host=unreachable["host"],
+                             who=row.get("by") or "?",
+                             age=unreachable["age"],
+                             reason=unreachable["reason"],
+                             lot=row["lot"]),
+                         level=2, human=human, flag=row.get("flag"),
+                         unwakeable=unreachable,
+                         **dependents_of(row["lot"]))
+            else:
+                add_wait("hold", row, row["since_ts"], row.get("by") or "?",
+                         GESTURES["hold"].format(who=row.get("by") or "?"),
+                         level=2, human=human, flag=row.get("flag"),
+                         **dependents_of(row["lot"]))
     # #10167 : un hold par détenteur (#3219), mais une ligne par lot dans les
     # attentes : la ligne retenue est celle qui ne dépend pas d'un humain si
     # elle existe (elle seule fait sortir `--check` 2), sinon la plus ancienne ;
@@ -3013,11 +3090,24 @@ def build(*, items: Iterable[Mapping[str, Any]],
         reserved = bool(str(by_id[ident].get("external_executor") or "").strip())
         if (row.get("overdue") and ident not in external_lots
                 and not reserved and not answered):
-            add_wait("wake_overdue", row, row["due_ts"],
-                     row.get("assignee") or "?",
-                     GESTURES["wake_overdue"], level=1,
-                     human=_human_wait(state_by_lot.get(int(row["lot"])),
-                                       row.get("why")))
+            human = _human_wait(state_by_lot.get(int(row["lot"])),
+                                row.get("why"))
+            unreachable = unreachable_host(row.get("assignee"))
+            if unreachable is not None:
+                # #10392 : le réveil échu ne peut ouvrir aucun tour sur un
+                # hôte aux claims fermés ; le pilote réaffecte le lot.
+                add_wait("wake_overdue", row, row["due_ts"],
+                         row.get("assignee") or "?",
+                         GESTURES["wake_unreachable"].format(
+                             host=unreachable["host"],
+                             age=unreachable["age"],
+                             reason=unreachable["reason"],
+                             lot=row["lot"]),
+                         level=2, human=human, unwakeable=unreachable)
+            else:
+                add_wait("wake_overdue", row, row["due_ts"],
+                         row.get("assignee") or "?",
+                         GESTURES["wake_overdue"], level=1, human=human)
     waits.sort(key=lambda row: (-float(row["age_s"]), str(row["kind"]),
                                 int(row["lot"] or 0)))
     #: le canon ne vise que les attentes qui ne dépendent pas d'un humain :
@@ -4545,6 +4635,18 @@ def _read(db, *, cfg, now, hours, wait_s, ci_hours, ci_slow_s, canons,
         except Exception as exc:  # noqa: BLE001 - une lecture absente ne couvre rien
             unreadable.append("owner decisions unreadable: %s"
                               % " ".join(str(exc).split())[:160])
+    # #10392 : les hôtes dont les claims sont fermés, pour ne pas prescrire
+    # « relancer » un détenteur qu'aucun tour ne peut joindre. La lecture est
+    # celle du cycle de vie durable (`work.closed_hosts_since`) ; en échec,
+    # les gestes ordinaires restent et le doute se dit — on ne devine pas
+    # qu'un hôte est fermé.
+    host_closed_since: dict[str, dict] = {}
+    try:
+        from . import work as work_mod
+        host_closed_since = work_mod.closed_hosts_since(db, now=now)
+    except Exception as exc:  # noqa: BLE001 - une lecture absente ne ferme rien
+        unreadable.append("closed hosts unreadable: %s"
+                          % " ".join(str(exc).split())[:160])
     # #6105 : les déclarations `system:…` nomment le responsable humain d'une
     # réservation et disent qu'un système retiré ne portera plus son lot. Une
     # lecture en échec laisse le texte générique de #3447 ; elle ne fait pas
@@ -4621,7 +4723,8 @@ def _read(db, *, cfg, now, hours, wait_s, ci_hours, ci_slow_s, canons,
                    external_executors=external_executors,
                    human_routes=human_routes,
                    review_pilots=review_pilots,
-                   closed_hosts=closed_hosts, zone=zone,
+                   closed_hosts=closed_hosts,
+                   host_closed_since=host_closed_since, zone=zone,
                    next_packet=next_packet, verdict_family=verdict_family,
                    canon_repos=_canon_repos(cfg, unreadable))
     annotate_candidate_causes(db, cfg, report, milestones, unreadable)
