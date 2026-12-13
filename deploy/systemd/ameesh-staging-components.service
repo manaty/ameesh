@@ -8,9 +8,10 @@
 #
 # Unité UTILISATEUR posée sur chaque VM d'agents requise (§14), pas sur un
 # serveur reportable : le passage reste effectif même si le serveur sans root
-# est reporté. Les écritures sont idempotentes et la course entre les VM est
-# absorbée par l'index d'empreinte 0492 ; une lecture instable ne fait aucun
-# geste.
+# est reporté. Une seule vue par paire : chaque VM ne réconcilie que ses
+# propres paires (sonde locale) et sa part déterministe des hôtes sans
+# réconciliateur ; l'index d'empreinte 0492 absorbe une reprise ou une course
+# résiduelle, et une lecture instable ne fait aucun geste.
 #
 #   systemctl --user enable --now ameesh-staging-components.timer
 #   journalctl --user -u ameesh-staging-components -n 20

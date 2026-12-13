@@ -154,6 +154,10 @@ class Report:
     #: #10438 : les releases activées avant l'active, la plus récente d'abord,
     #: pour compter les releases actives consécutives qu'un composant manque.
     previous: tuple[Release, ...] = ()
+    #: #10438 : les fiches hôtes lues avec le rapport (``kind`` compris), pour
+    #: que la réconciliation sache quels hôtes portent leur propre sonde sans
+    #: relire le canon. Hors du schéma JSON : c'est la provenance de la lecture.
+    hosts: tuple[HostEntry, ...] = ()
 
     def counts(self, *, required_only: bool = True) -> dict:
         out = {state: 0 for state in dc.STATES}
@@ -388,7 +392,7 @@ def build(registry: dc.Registry, hosts, observations: dict,
                 online=entry.online))
     return Report(release, tuple(pairs), stable=stable, reason=reason,
                   now=now, registry_digest=registry.digest,
-                  previous=tuple(releases))
+                  previous=tuple(releases), hosts=tuple(entries))
 
 
 def merge_process(held: Observation | None,

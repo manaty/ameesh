@@ -71,6 +71,12 @@ NEXT = cr.Release(D, NOW - HOUR, 20, "2.28.0")
 HOSTS = [cr.HostEntry("vm-1", "agents", "agents", True),
          cr.HostEntry("srv", "server", "serveur", True),
          cr.HostEntry("poste", "workstation", "poste", None)]
+#: Deux VM d'agents : chacune a sa sonde locale, et les hôtes sans
+#: réconciliateur propre doivent avoir un seul propriétaire.
+TWO_AGENTS = [cr.HostEntry("vm-1", "agents", "agents", True),
+              cr.HostEntry("vm-2", "agents", "agents", True),
+              cr.HostEntry("srv", "server", "serveur", True),
+              cr.HostEntry("poste", "workstation", "poste", None)]
 BOUNDS = mechanics.DeployedBounds(staging_missed_releases=1,
                                   root_age_seconds=24 * HOUR,
                                   poste_missed_releases=1)
@@ -294,6 +300,76 @@ class ActionsTest(unittest.TestCase):
         self.assertEqual(self.assess(rep, bounds=None), [])
 
 
+class OwnershipTest(unittest.TestCase):
+    """Une seule vue par paire : aucune bascule create/close entre deux vues."""
+
+    def setUp(self):
+        self.rep = report({("vm-1", "runtime"): obs(C),
+                           ("vm-2", "runtime"): obs(C)}, hosts=TWO_AGENTS)
+
+    def test_each_pair_has_exactly_one_owner(self):
+        owners = {}
+        for here in ("vm-1", "vm-2"):
+            owned = cd.owned_hosts(self.rep, here)
+            self.assertIn(here, owned)
+            for pair in self.rep.pairs:
+                if pair.host in owned:
+                    owners.setdefault(pair.host, set()).add(here)
+        self.assertEqual(set(owners), {"vm-1", "vm-2", "srv", "poste"})
+        for host, holders in owners.items():
+            self.assertEqual(len(holders), 1, host)
+
+    def test_no_current_host_means_no_filter(self):
+        # Sans hôte courant, aucune sonde locale n'est lue : tous les passages
+        # voient la même preuve partagée, le filtre serait sans objet.
+        self.assertIsNone(cd.owned_hosts(self.rep, ""))
+
+    def test_non_agent_host_owns_only_itself(self):
+        self.assertEqual(
+            cd.owned_hosts(self.rep, "srv"), {"srv"})
+
+    def test_divergent_views_never_open_then_close_the_same_pair(self):
+        # vm-1 voit sa paire en retard par sa sonde locale : le lot s'ouvre.
+        store = FakeStore()
+        local_behind = report({("vm-1", "runtime"): obs(C),
+                               ("vm-2", "runtime"): obs(C)},
+                              hosts=TWO_AGENTS)
+        actions = cd.reconcile(
+            store, local_behind, BOUNDS, pilot="pilote",
+            owned=cd.owned_hosts(local_behind, "vm-1"))
+        self.assertEqual([a["action"] for a in actions], ["created"])
+        source = cd.source_for("vm-1", "runtime")
+        self.assertIsNotNone(store.open(source))
+
+        # vm-2 lit la preuve partagée, qui dit vm-1 à jour : elle ne possède
+        # pas cette paire et ne doit donc pas clore le lot de vm-1.
+        shared_up = report({("vm-1", "runtime"): obs(B),
+                            ("vm-2", "runtime"): obs(C)},
+                           hosts=TWO_AGENTS)
+        cd.reconcile(store, shared_up, BOUNDS, pilot="pilote",
+                     owned=cd.owned_hosts(shared_up, "vm-2"))
+        self.assertIsNotNone(store.open(source))
+        self.assertNotIn(("close", 1), store.calls)
+
+        # La vue locale de vm-1, elle, clôt sur un a-jour confirmé.
+        local_up = report({("vm-1", "runtime"): obs(B),
+                           ("vm-2", "runtime"): obs(C)},
+                          hosts=TWO_AGENTS)
+        cd.reconcile(store, local_up, BOUNDS, pilot="pilote",
+                     owned=cd.owned_hosts(local_up, "vm-1"))
+        self.assertEqual(store.lots[1]["state"], "closed")
+
+        # L'alternance des deux vues ne rouvre rien : un lot par paire, jamais
+        # de création/clôture en boucle.
+        for _ in range(2):
+            cd.reconcile(store, shared_up, BOUNDS, pilot="pilote",
+                         owned=cd.owned_hosts(shared_up, "vm-2"))
+            cd.reconcile(store, local_up, BOUNDS, pilot="pilote",
+                         owned=cd.owned_hosts(local_up, "vm-1"))
+        self.assertEqual(len(store.lots), 2)
+        self.assertEqual(store.lots[1]["state"], "closed")
+
+
 class FakeStore:
     """Un magasin de lots en mémoire : aucun accès base."""
 
@@ -427,6 +503,21 @@ class WiringTest(unittest.TestCase):
         _store, _report, bounds = reconcile.call_args.args
         self.assertEqual(bounds, BOUNDS)
         self.assertEqual(reconcile.call_args.kwargs["pilot"], "pilote")
+
+    def test_current_host_limits_the_gestures_to_its_view(self):
+        document = SimpleNamespace(deployed=BOUNDS)
+        cfg = SimpleNamespace(project="ameesh", host="vm-1")
+        rep = report({("vm-1", "runtime"): obs(C)}, hosts=HOSTS)
+        with patch.object(mechanics, "configured", return_value=document), \
+                patch.object(cd, "pilot_of", return_value="pilote"), \
+                patch.object(cd, "agents_of", return_value={}), \
+                patch.object(cd, "reconcile", return_value=[]) as reconcile:
+            outcome = cd.reconcile_from_db(object(), cfg, rep)
+        # Seule VM d'agents de HOSTS : elle possède sa paire et les hôtes sans
+        # réconciliateur propre (serveur, poste).
+        self.assertEqual(set(outcome["owned"]), {"vm-1", "srv", "poste"})
+        self.assertEqual(reconcile.call_args.kwargs["owned"],
+                         {"vm-1", "srv", "poste"})
 
     def test_unknown_project_refuses_before_writing(self):
         document = SimpleNamespace(deployed=BOUNDS)

@@ -9,6 +9,11 @@ en tire les lots de pose, sans en ajouter une seconde mesure :
   repéré par l'empreinte ``empreinte:ameesh:deploiement:<hôte>:<composant>``
   (§6, §16). L'empreinte ne porte **pas** la version attendue : une nouvelle
   release met à jour le lot ouvert au lieu d'en ouvrir un autre ;
+* **une seule vue par paire** : chaque VM d'agents ne réconcilie que les
+  paires de son propre hôte (sa sonde locale fait foi) et sa part déterministe
+  des hôtes sans réconciliateur propre ; jamais la paire d'une autre VM, dont
+  la vue partagée peut diverger de la sonde locale et faire alterner création
+  et clôture à chaque passage (``owned_hosts``) ;
 * les bornes viennent de la politique canon compilée (bloc optionnel
   ``deployed``, ``mechanics.DeployedBounds``) : releases actives consécutives
   manquées pour le staging et pour le poste, âge depuis l'activation pour un
@@ -30,7 +35,8 @@ autres. Le module ne touche ni au staging, ni à une release, ni à un hôte.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import hashlib
 import time
 
 from . import component_report as cr
@@ -90,6 +96,43 @@ def source_for(host: str, component: str) -> str:
     """L'empreinte hôte × composant, sans version ni release."""
     return "%s%s:%s" % (PREFIX, str(host).strip().lower(),
                         str(component).strip().lower())
+
+
+def _shard(host: str, count: int) -> int:
+    """Le rang stable d'un hôte parmi les réconciliateurs (jamais ``hash``)."""
+    digest = hashlib.sha256(str(host).strip().lower().encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big") % count
+
+
+def owned_hosts(report: cr.Report, here) -> set[str] | None:
+    """Les hôtes dont ce passage réconcilie les paires (#10438).
+
+    Une seule vue par paire : la sonde locale d'une VM d'agents ne vaut que
+    pour ses propres paires, donc elle ne réconcilie que celles-là — jamais
+    celles d'une autre VM, dont la vue partagée peut diverger (création et
+    clôture alternées à chaque passage). Les hôtes sans réconciliateur propre
+    (``server``, ``workstation``) n'ont qu'une preuve partagée : ils sont
+    répartis entre les VM d'agents par un hachage stable de leur nom, chaque
+    paire ayant exactement un propriétaire ; une VM en panne ne prive que ses
+    paires, et une arrivée ou un départ ne fait pas basculer les autres.
+
+    La règle se lit sur les fiches du rapport (``kind``), jamais sur un nom en
+    dur. Sans hôte courant, aucune sonde locale n'est lue : ``None``, aucun
+    filtre — tous les passages voient la même preuve partagée et peuvent agir.
+    """
+    here = str(here or "").strip()
+    if not here:
+        return None
+    kinds = {entry.name: entry.kind for entry in report.hosts}
+    agents = sorted(name for name, kind in kinds.items() if kind == "agents")
+    owned = {here}
+    if here in agents:
+        mine = agents.index(here)
+        owned.update(
+            name for name, kind in kinds.items()
+            if kind in ("server", "workstation")
+            and _shard(name, len(agents)) == mine)
+    return owned
 
 
 def _one_line(text, limit: int = 400) -> str:
@@ -354,16 +397,22 @@ class WorkLotStore:
 
 def reconcile(store: WorkLotStore, report: cr.Report, bounds, *,
               pilot: str | None = None, agents: dict | None = None,
-              dry_run: bool = False) -> list[dict]:
+              dry_run: bool = False, owned: set[str] | None = None) -> list[dict]:
     """Évalue puis applique les plans ; une erreur ne retient pas les autres.
 
     Une lecture instable ou un bloc ``deployed`` absent rendent ``[]`` sans
     aucune écriture : le rapport reste en observation. Une lecture des lots
     ouverts en échec lève ``DriftError`` : jamais un create à l'aveugle, qui
-    pourrait doubler un lot existant.
+    pourrait doubler un lot existant. ``owned`` (#10438) limite les gestes aux
+    hôtes dont ce passage porte la seule vue (``owned_hosts``) : une paire
+    n'est jamais créée par une vue et close par une autre.
     """
     if bounds is None or not report.stable:
         return []
+    if owned is not None:
+        report = replace(
+            report, pairs=tuple(pair for pair in report.pairs
+                                if pair.host in owned))
     sources = {source_for(pair.host, pair.component): pair
                for pair in report.pairs
                if pair.state in (dc.UP_TO_DATE, dc.BEHIND, dc.DUE_SOON)}
@@ -449,7 +498,15 @@ def reconcile_from_db(db, cfg, report: cr.Report, *, dry_run: bool = False,
                          "de déploiement ne peut être rattaché")
     pilot = pilot_of(cfg, db, project)
     store = WorkLotStore(db, app=project)
+    # #10438 : une seule vue par paire. L'hôte courant ne réconcilie que ses
+    # propres paires (sa sonde locale fait foi) et sa part des hôtes sans
+    # réconciliateur ; jamais la paire d'une autre VM, vue d'une preuve
+    # partagée qui peut diverger de sa sonde locale.
+    here = (getattr(cfg, "host", "") or "").strip()
+    owned = owned_hosts(report, here)
     actions = reconcile(store, report, bounds, pilot=pilot,
-                        agents=agents_of(db), dry_run=dry_run)
+                        agents=agents_of(db), dry_run=dry_run, owned=owned)
     return {"schema": SCHEMA, "bounds": bounds.to_dict(), "dry_run": dry_run,
-            "reason": "", "pilot": pilot, "actions": actions}
+            "reason": "", "pilot": pilot,
+            "owned": sorted(owned) if owned is not None else None,
+            "actions": actions}

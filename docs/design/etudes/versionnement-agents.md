@@ -168,6 +168,17 @@ assigné à l'exécutant déclaré du chemin de pose, par exemple le bureau pour
 un geste root. Il est clos quand la sonde montre une version qui satisfait
 la release active.
 
+**Passage automatique.** Une minuterie d'utilisateur, posée par
+`vm.sh agents installer` sur chaque VM d'agents requise (§14), exécute la
+réconciliation toutes les dix minutes ; elle reste en observation tant que le
+bloc `deployed` n'est pas au canon appliqué (activation après déploiement du
+lecteur). Une seule vue par paire : chaque VM ne réconcilie que les paires de
+son propre hôte, où sa sonde locale fait foi, et sa part déterministe
+(hachage stable du nom) des hôtes sans réconciliateur propre — serveur et
+poste. Elle ne touche jamais la paire d'une autre VM, dont la vue partagée
+peut diverger de la sonde locale et faire alterner ouverture et clôture à
+chaque passage. Un passage instable ne fait aucun geste.
+
 Une échéance proche va au pilote et non à l'exécutant : sa prolongation est
 une décision owner, comme pour #254462.
 
