@@ -313,6 +313,9 @@
         turn_mail_max=20|0 turn_grace_seconds=20m|0
         run settings, effective from the next turn;
   ameesh show <agent>         detailed agent observability;
+  ameesh staging-components [--json] [--no-local]   host × component report
+        against the release active on staging: up to date, behind (age),
+        incompatible, due soon, inconclusive; observation only (#10437);
   ameesh staging-migrations --repo DIR --sha SHA --project P --file PATH
         read-only gate on the applicator's explicit pending SQL inventory;
   ameesh staging-vm-reread --reason TEXT [--json]   after a declared root
@@ -478,6 +481,9 @@ def _dispatch(argv: list[str] | None) -> int:
     if command == "staging-vm-reread":
         from . import vm_checks_reread
         return vm_checks_reread.main(rest)
+    if command == "staging-components":
+        from . import component_report
+        return component_report.main(rest)
     if command == "gate" and rest[:1] == ["act"]:
         from . import credential_gate
         return credential_gate.client_main(rest[1:])

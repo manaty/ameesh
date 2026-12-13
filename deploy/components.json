@@ -7,6 +7,7 @@
       "placement": "staging",
       "executor": "staging",
       "proof": "venv-path",
+      "evidence": "attestation",
       "probe": ["/usr/bin/readlink", "/home/ameesh/.local/share/ameesh/venv-courant"],
       "requires": []
     },
@@ -16,6 +17,7 @@
       "placement": "staging",
       "executor": "staging",
       "proof": "venv-path",
+      "evidence": "attestation",
       "probe": ["/usr/bin/readlink", "/opt/ameesh/venv-courant"],
       "requires": []
     },
@@ -25,6 +27,7 @@
       "placement": "poste",
       "executor": "poste",
       "proof": "venv-path",
+      "evidence": "attestation",
       "probe": ["/usr/bin/readlink", "/home/smichea/.local/share/ameesh/venv-courant"],
       "requires": []
     },
@@ -34,6 +37,7 @@
       "placement": "staging",
       "executor": "staging",
       "proof": "venv-path",
+      "evidence": "executor-tick",
       "probe": ["/usr/bin/readlink", "/home/ameesh-staging/.local/share/ameesh/venv-courant"],
       "requires": []
     },
@@ -43,6 +47,7 @@
       "placement": "root",
       "executor": "bureau",
       "proof": "venv-path",
+      "evidence": "adapter-tick",
       "probe": ["/usr/bin/readlink", "/opt/ameesh-vm-adapter/venv"],
       "requires": [
         {"component": "runtime", "range": ">=2.22.0 <3.0.0"}
