@@ -222,7 +222,8 @@ def counts(rows: Sequence[Mapping[str, Any]] | None,
         "gestes_avec_digest": sum(1 for entry in found
                                   if entry["tied"] is True),
         "gestes_hors_scope": tally[DIFF_CHANGE] + tally[HORS_PERIMETRE],
-        "diffs_changes_apres_avis": tally[DIFF_CHANGE],
+        "diffs_changes_apres_avis": sum(1 for entry in found
+                                         if entry["changed"] is True),
         "diffs_hors_perimetre": tally[HORS_PERIMETRE],
         "lots_sans_plan": tally[SANS_PLAN],
         "plans_incomplets": tally[PLAN_INCOMPLET],

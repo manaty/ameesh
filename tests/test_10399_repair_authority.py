@@ -119,7 +119,7 @@ class ClassifyTest(unittest.TestCase):
         self.assertEqual(counts["lots_sans_plan"], 1)
         self.assertEqual(counts["gestes_avec_digest"], 0)
         self.assertEqual(counts["gestes_hors_scope"], 0)
-        self.assertEqual(counts["diffs_changes_apres_avis"], 0)
+        self.assertEqual(counts["diffs_changes_apres_avis"], 1)
         self.assertEqual(counts["lots_a7_lus"], 0)
 
     def test_plan_incomplet_est_inconnu(self):
