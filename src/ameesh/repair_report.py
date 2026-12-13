@@ -383,9 +383,10 @@ LIMITS = {
         "jalons de gel et de verdict déjà écrits",
         "un geste hors portée est compté, jamais refusé par ce lecteur : "
         "aucune condition de porte, tranche 1 en observation seule",
-        "`gestes_avec_digest` (avis liés au gel) et `gestes_hors_scope` "
-        "(diff changé après avis ou hors du plan) sont deux mesures "
-        "indépendantes : un même lot peut être compté dans les deux",
+        "`gestes_avec_digest` (avis liés au gel, tous `ok` : un refus "
+        "n'autorise rien) et `gestes_hors_scope` (diff changé après avis, "
+        "plan ou non, ou hors du plan) sont deux mesures indépendantes : un "
+        "même lot peut être compté dans les deux",
         "`lots_sans_plan` compte les lots dont le périmètre reste inconnu "
         "même quand leur avis est lié au gel ; `lots_a7_lus` ne compte que "
         "les lots où les deux mesures sont connues",

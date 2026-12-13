@@ -112,13 +112,14 @@ class ClassifyTest(unittest.TestCase):
                                       "diff_heads": None}), ra.SANS_PLAN)
 
     def test_lot_sans_plan_reste_inconnu_meme_si_l_avis_a_change(self):
-        # sans plan, le périmètre n'existe pas : un avis sur une autre tête
-        # n'est pas converti en « geste hors portée » mesuré
+        # sans plan, le périmètre du plan reste inconnu (A7 non lu), mais un
+        # avis sur une autre tête est un geste hors de la portée de l'avis,
+        # compté comme dans `diffs_changes_apres_avis` (#10424)
         counts = ra.counts([row(plan_value=None,
                                 verdicts=(("a", OTHER),))], total=1)
         self.assertEqual(counts["lots_sans_plan"], 1)
         self.assertEqual(counts["gestes_avec_digest"], 0)
-        self.assertEqual(counts["gestes_hors_scope"], 0)
+        self.assertEqual(counts["gestes_hors_scope"], 1)
         self.assertEqual(counts["diffs_changes_apres_avis"], 1)
         self.assertEqual(counts["lots_a7_lus"], 0)
 
@@ -187,6 +188,39 @@ class ClassifyTest(unittest.TestCase):
                     + counts["lots_sans_gel"] + counts["lots_sans_avis"]
                     + counts["portees_inconnues"])
         self.assertEqual(counts["lots"], counts["lots_a7_lus"] + unknowns)
+
+    def test_un_refus_lie_au_gel_n_est_pas_un_avis_lie(self):
+        # #10424 : un dernier verdict `blocked` sur la tête gelée reste lié
+        # (l'état ne change pas) mais n'autorise rien.
+        blocked = row(verdicts=(("a", HEAD),), lot=1)
+        blocked["verdicts"][0]["verdict"] = "blocked"
+        mixed = row(verdicts=(("a", HEAD), ("b", HEAD)), lot=2)
+        mixed["verdicts"][1]["verdict"] = "blocked"
+        granted = row(verdicts=(("a", HEAD),), lot=3)
+        self.assertEqual(ra.classify(blocked), ra.DANS_PERIMETRE)
+        self.assertTrue(ra.facts(blocked)["tied"])
+        self.assertFalse(ra.facts(blocked)["granted"])
+        self.assertFalse(ra.facts(mixed)["granted"])
+        self.assertTrue(ra.facts(granted)["granted"])
+        counts = ra.counts([blocked, mixed, granted], total=3)
+        self.assertEqual(counts["gestes_avec_digest"], 1)
+        self.assertEqual(counts["lots_a7_lus"], 3)
+
+    def test_hors_scope_compte_les_diffs_changes_sans_plan(self):
+        # #10424 : même population que `diffs_changes_apres_avis`.
+        rows = [
+            row(plan_value=None, freeze=OTHER, verdicts=(("a", HEAD),), lot=1),
+            row(plan_value={"schema": rp.SCHEMA}, freeze=OTHER,
+                verdicts=(("a", HEAD),), lot=2),
+            row(freeze=OTHER, verdicts=(("a", HEAD),), lot=3),
+            row(verdicts=(("a", HEAD),), paths=("src/x.py",), lot=4),
+        ]
+        counts = ra.counts(rows, total=4)
+        self.assertEqual(counts["diffs_changes_apres_avis"], 3)
+        self.assertEqual(counts["gestes_hors_scope"], 4)
+        self.assertEqual(counts["gestes_hors_scope"],
+                         counts["diffs_changes_apres_avis"]
+                         + counts["diffs_hors_perimetre"])
 
     def test_rapport_publie_a7_et_n_moins_1_garde_l_inconnue(self):
         cohort = {"lots": 2, "empreinte_lots": 0, "empreinte_cles": 0,

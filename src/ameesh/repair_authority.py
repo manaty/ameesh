@@ -26,7 +26,10 @@ reproduction R3 (#10397), sur les lots de défaut de la cohorte :
 
 Les deux mesures sont indépendantes : un avis peut être lié au gel et le diff
 hors du périmètre ; un lot sans plan garde donc un `gestes_avec_digest`
-mesuré, mais son périmètre reste inconnu.
+mesuré, mais son périmètre reste inconnu. Un refus n'autorise rien : seul un
+lot dont tous les derniers verdicts liés au gel sont `ok` compte dans
+`gestes_avec_digest` (#10424). `gestes_hors_scope` compte la même population
+que `diffs_changes_apres_avis` plus `diffs_hors_perimetre`, plan ou non.
 
 Un lot **sans plan complet** reste inconnu (`sans-plan`, `plan-incomplet`),
 jamais zéro : rien ne dit quel périmètre était autorisé. Un lot sans gel, sans
@@ -156,7 +159,8 @@ def facts(row: Mapping[str, Any] | None) -> dict[str, Any]:
 
     Le dernier gel, le dernier plan et les derniers verdicts par relecteur
     sont lus jusqu'à l'instant du relevé. `tied` est l'avis lié à la tête
-    gelée (le digest) ; `outside` la sortie du `scope` du plan. Les deux se
+    gelée (le digest), `granted` ce même avis quand aucun refus n'en fait
+    partie (tous `ok`) ; `outside` la sortie du `scope` du plan. Les deux se
     mesurent séparément : un lot sans plan peut avoir un avis lié, mais son
     périmètre reste inconnu (`lots_sans_plan`). L'état suit la première pièce
     manquante, pour que le rapport dise *pourquoi* A7 est inconnu.
@@ -171,6 +175,10 @@ def facts(row: Mapping[str, Any] | None) -> dict[str, Any]:
     tied = None
     if freeze and verdicts:
         tied = not any(_sha(entry.get("sha")) != freeze for entry in verdicts)
+    # #10424 : un verdict `blocked` lié au gel reste lié, mais n'autorise rien.
+    granted = None if tied is None else bool(
+        tied and all(str(entry.get("verdict") or "").strip().lower() == "ok"
+                     for entry in verdicts))
     paths = _items(row.get("diff_paths"))
     heads = [_sha(head) for head in (_items(row.get("diff_heads")) or ())
              if _sha(head)]
@@ -194,7 +202,8 @@ def facts(row: Mapping[str, Any] | None) -> dict[str, Any]:
     else:
         state = DANS_PERIMETRE
     return {"state": state, "plan_complete": plan_complete, "freeze": freeze,
-            "tied": tied, "changed": (None if tied is None else not tied),
+            "tied": tied, "granted": granted,
+            "changed": (None if tied is None else not tied),
             "scope_known": scope_known, "outside": outside}
 
 
@@ -220,8 +229,12 @@ def counts(rows: Sequence[Mapping[str, Any]] | None,
         "lots": len(rows),
         "lots_a7_lus": sum(tally[state] for state in MEASURED),
         "gestes_avec_digest": sum(1 for entry in found
-                                  if entry["tied"] is True),
-        "gestes_hors_scope": tally[DIFF_CHANGE] + tally[HORS_PERIMETRE],
+                                  if entry["granted"] is True),
+        # #10424 : même population que `diffs_changes_apres_avis`, y compris
+        # les lots sans plan ou au plan incomplet dont le diff a changé.
+        "gestes_hors_scope": sum(1 for entry in found
+                                 if entry["changed"] is True
+                                 or entry["state"] == HORS_PERIMETRE),
         "diffs_changes_apres_avis": sum(1 for entry in found
                                          if entry["changed"] is True),
         "diffs_hors_perimetre": tally[HORS_PERIMETRE],
