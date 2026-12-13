@@ -36,6 +36,18 @@ def _identity() -> tuple[str, str | None]:
 
 
 VERSION, COMMIT = _identity()
+
+
+def installed_commit() -> str:
+    """The commit of the running installation, or ``''`` when unknown.
+
+    R2 (#10396): an alert producer joins the installed version of its
+    emitting host. A versioned ``venv-<commit>`` gives that commit; a source
+    tree or an unversioned venv gives ``''`` (unknown), never a guess.
+    """
+    return COMMIT or ""
+
+
 # Identifies this process, not the configured runner name: two runners can
 # overlap on one host, and a restarted runner starts a different session.
 PROCESS_ID = str(uuid.uuid4())

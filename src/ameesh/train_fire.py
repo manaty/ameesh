@@ -169,8 +169,17 @@ class Fires:
         current = self.ops.train_fire_read(self.ledger.key, plan["id"])
         if not current or current["id"] != fire_id \
                 or binding(current["plan"]) != fingerprint \
-                or current["state"] not in ("promoting", "landed"):
+                or current["state"] not in ("active", "promoting", "landed"):
             raise TrainError("no matching persisted promotion receipt to reconcile")
+        if current["state"] == "active":
+            # #10225 : crash après la sauvegarde de promoting, avant le claim.
+            # Le claim précède l'effet : sans claim, aucun push n'est en vol,
+            # la cible lue sous bail à la base termine sans promotion.
+            if self.ledger.acquire(epoch) != epoch:
+                raise TrainError("target reservation lost before unclaimed fire reconciliation")
+            if target() != plan["base"]:
+                raise TrainError("target moved without a promotion claim; inspect before proceeding")
+            return None
         observed = target()
         if observed != plan["head"]:
             if observed != plan["base"]:

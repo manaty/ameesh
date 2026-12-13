@@ -28,6 +28,12 @@ jamais attribué par défaut.
 Le lecteur d'enregistrement est strict : un champ inconnu, un schéma
 inconnu, une source inconnue ou un identifiant recalculé différent sont
 refusés.  C'est le contrat que le stockage N-1 devra préserver.
+
+R2 (#10396) : une alerte peut porter ``cause_key`` (type et sujet normalisés,
+bornés, sans donnée brute) et ``observed_version`` (commit installé de l'hôte
+émetteur) ; :func:`from_alert` les transmet dans l'enveloppe. Ce sont des
+champs déjà prévus par le contrat A1, pas une version de schéma nouvelle : une
+alerte N-1 qui ne les porte pas reste valide et laisse ces valeurs inconnues.
 """
 from __future__ import annotations
 
@@ -78,9 +84,9 @@ _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
 __all__ = ["SCHEMA", "SUMMARY_SCHEMA", "SOURCES", "OUTCOMES", "PENDING",
-           "FIELDS", "Signal", "SignalError", "identity", "from_record",
-           "from_thread", "from_inbox", "from_github_watch", "from_alert",
-           "from_source", "ADAPTERS", "summary"]
+           "FIELDS", "Signal", "SignalError", "identity", "cause_key",
+           "from_record", "from_thread", "from_inbox", "from_github_watch",
+           "from_alert", "from_source", "ADAPTERS", "summary"]
 
 
 class SignalError(ValueError):
@@ -106,6 +112,80 @@ def _bounded(value: Any, field_name: str, limit: int, *,
     if len(text) > limit:
         raise SignalError("%s: at most %d characters" % (field_name, limit))
     return text
+
+
+#: une partie de clé de cause : un identifiant technique borné, jamais un
+#: chemin, une adresse ou un texte libre (R2, « aucune donnée brute »)
+_CAUSE_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,63}\Z")
+_CAUSE_KIND_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
+_CAUSE_BAD_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _cause_part(value: Any) -> str:
+    """Une partie de cause normalisée, ou ``''`` si ce n'est pas un identifiant.
+
+    Les nombres entiers (lot, exécution, décision, niveau) sont des
+    identifiants ; les flottants sont des instants d'épisode et ne font pas
+    une cause stable. Une chaîne n'est retenue que si elle est un jeton borné :
+    un chemin absolu, une URL (dont les paramètres peuvent porter un jeton),
+    une adresse, un texte avec espaces ou un secret n'entre jamais dans la clé.
+    """
+    if isinstance(value, bool) or value is None:
+        return ""
+    if isinstance(value, int):
+        return str(value)
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    if not text or len(text) > 64:
+        return ""
+    if text[0] in "/~." or "\\" in text or "@" in text:
+        return ""
+    # une URL entière, ou ses paramètres / son fragment, porte des valeurs
+    # arbitraires (jeton de lecture, signature) : elle ne fait pas une cause.
+    if "://" in text or any(char in text for char in "?=&"):
+        return ""
+    if any(char.isspace() for char in text):
+        return ""
+    text = _CAUSE_BAD_RE.sub("-", text)
+    text = re.sub(r"[^A-Za-z0-9_.:/-]+", "-", text).strip("-.")
+    if not _CAUSE_TOKEN_RE.match(text):
+        return ""
+    return text
+
+
+def cause_key(kind: Any, subject: Iterable[Any] = ()) -> str:
+    """Clé de cause bornée d'une alerte : type et sujet normalisés (R2).
+
+    ``kind`` est le type d'alerte (un jeton) ; ``subject`` les identifiants
+    stables que le producteur associe à l'alerte (hôte, lot, compte, étape,
+    décision…). Les parties sont normalisées : l'ordre reçu est conservé, les
+    doublons et le type lui-même sont retirés, et aucune valeur brute (chemin,
+    adresse, texte, instant) n'est recopiée.
+
+    La clé est stable pour une même cause : deux levées qui ne diffèrent que
+    par ``since``, ``detail`` ou une valeur de diagnostic rendent la même
+    chaîne. Une clé trop longue pour :data:`MAX_CAUSE` garde le type lisible
+    et un digest stable du sujet, jamais une troncature ambiguë.
+    """
+    if not isinstance(kind, str):
+        return ""
+    kind = kind.strip().lower()
+    if not _CAUSE_KIND_RE.match(kind):
+        return ""
+    parts: list[str] = []
+    for value in subject:
+        part = _cause_part(value)
+        if part and part != kind and part not in parts:
+            parts.append(part)
+    if not parts:
+        return kind[:MAX_CAUSE]
+    joined = ":".join(parts)
+    key = kind + ":" + joined
+    if len(key) > MAX_CAUSE:
+        key = "%s:%s" % (kind, hashlib.sha256(
+            joined.encode("utf-8")).hexdigest()[:32])
+    return key
 
 
 def _project(value: Any) -> str:
@@ -438,6 +518,11 @@ def from_alert(alert: Any, *, project: str, environment: str,
     ``value`` et les autres champs de
     diagnostic restent dans le relevé d'alertes.  Un ``project`` porté par
     l'alerte et différent du contexte est refusé, jamais réattribué.
+
+    R2 (#10396) : ``cause_key`` et ``observed_version`` sont lus sur l'alerte
+    quand l'appelant ne les fournit pas. Ce sont des champs du contrat A1 déjà
+    connu, pas un schéma nouveau : un événement qui ne les porte pas reste
+    valide et les laisse inconnus (``''``).
     """
     key = _field(alert, "key")
     if not isinstance(key, str) or not key.strip():
@@ -450,6 +535,14 @@ def from_alert(alert: Any, *, project: str, environment: str,
     schema = _field(alert, "schema")
     if schema not in (None, "", "ameesh-alert/1"):
         raise SignalError("alerts: expected the ameesh-alert/1 schema")
+    # R2 : le producteur d'alerte attache la clé de cause et la version de
+    # l'installation émettrice à l'alerte elle-même ; l'adaptateur les
+    # transmet. Un appelant peut encore les fournir explicitement (lecture
+    # d'un événement N-1 dont les champs sont ailleurs), sans écraser l'alerte.
+    if not cause_key:
+        cause_key = _field(alert, "cause_key") or ""
+    if not observed_version:
+        observed_version = _field(alert, "observed_version") or ""
     observed = _at(_field(alert, "since"), "alert since")
     return _envelope(project=project, environment=environment,
                      source="alerts", native_id=key,

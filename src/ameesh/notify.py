@@ -3273,7 +3273,10 @@ _KEPT = ("module", "rule", "project", "declaration_id", "subject", "action",
          "route_channels", "avatar",
          # #10016 : la note `packet:` du pilote datée, lue à la remise pour
          # décider du mode (info tant qu'elle a moins d'une heure)
-         "packet_note_ts")
+         "packet_note_ts",
+         # R2 (#10396) : clé de cause bornée et version de l'installation
+         # émettrice, jointes par le producteur ; la résolution les conserve
+         "cause_key", "observed_version", "emitter_host")
 
 
 # --------------------------------------------------------------------------
@@ -3965,6 +3968,10 @@ class Notifier:
             if not any(a.get("type") == db_sante.STALE_TYPE for a in health_current):
                 unobserved.add(db_sante.STALE_TYPE)
         current += health_current
+        # R2 (#10396) : même clé de cause et même version installée que la
+        # passe ordinaire, pour toute alerte locale de cet hôte.
+        exploitation.annotate_alerts(
+            current, emitter_host=getattr(self.cfg, "host", "") or "")
         router = Router(self.cfg, None, self.ncfg)
         wanted = {key_of(a): a for a in current if a.get("type") in self.ncfg.types}
         active = self.state["active"]
@@ -4411,6 +4418,12 @@ class Notifier:
         from . import events
         data = {name: alert.get(name) for name in ("agent", "lot", "host")
                 if alert.get(name) is not None}
+        # R2 (#10396) : une valeur absente ou vide reste inconnue, jamais
+        # recopiée comme un identifiant de diagnostic.
+        for name in ("cause_key", "observed_version", "emitter_host"):
+            value = alert.get(name)
+            if value not in (None, ""):
+                data[name] = value
         try:
             events.record(db, kind, ("alert:%s" % alert.get("type"))[:300],
                           project=alert.get("project"), alert=alert.get("type"), key=key,

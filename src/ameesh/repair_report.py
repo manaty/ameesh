@@ -41,6 +41,14 @@ dit (`correlations_par_verdict`, `correlations_raisons`) et le compte, jamais
 un zéro inventé. Un `alert.raised` sans clé d'alerte est refusé et compté,
 jamais identifié par son texte.
 
+#10396 (R2) : le producteur d'alerte joint une **clé de cause bornée** et la
+version installée de l'hôte émetteur (`cause_key`, `observed_version`,
+`emitter_host`) à ses événements `alert.raised`. Le rapport lit la clé dans
+l'enveloppe A1 (`signaux_sans_cle_cause`) et corrèle A4 à l'hôte **émetteur**,
+celui dont la version est portée ; un événement N-1 sans ces champs reste
+lisible et retombe sur le comportement antérieur (`host` comme portée, champs
+inconnus). Ces champs n'ouvrent aucun lot et ne changent aucune admission.
+
 U6 : A2 appelle `repair_triage.qualify` sur ces enveloppes, sans inférer
 un diagnostic depuis une alerte : faits absents = route unknown. Les champs
 `journal_signaux`, `journal_occurrences` et `journal_groupes` lisent le résumé
@@ -506,11 +514,17 @@ _STAGING_SQL = """
 #: éventuelle révision observée sont lus quand l'émetteur les porte.
 #: `_envelopes` regroupe les levées de même clé (occurrence = nombre de
 #: lignes) ; l'ordre chronologique garde la dernière levée comme représentante.
+#: R2 (#10396) : `cause_key` et `emitter_host` sont des champs additifs de
+#: l'événement ; un événement N-1 qui ne les porte pas reste lisible et laisse
+#: ces valeurs inconnues. La version reste `revision` (compatibilité) puis
+#: `observed_version` (nouveaux producteurs).
 _SIGNAL_ALERTS_SQL = """
     SELECT data->>'key' AS cle,
            data->>'host' AS hote,
+           data->>'emitter_host' AS hote_emetteur,
            data->>'revision' AS revision,
            data->>'observed_version' AS version_observee,
+           data->>'cause_key' AS cle_cause,
            data->>'since' AS depuis,
            extract(epoch FROM created_at) AS cree
       FROM ameesh_events
@@ -662,6 +676,11 @@ def _envelopes(rows: Sequence[Mapping[str, Any]],
     et `signaux_occurrences` les levées. La dernière levée représente
     l'enveloppe (version observée et hôte les plus récents) ; un champ qu'elle
     ne porte pas reste inconnu, jamais emprunté à une levée antérieure.
+
+    R2 (#10396) : la clé de cause de l'alerte entre dans l'enveloppe A1. La
+    portée A4 est l'hôte émetteur (`emitter_host`, celui dont la version
+    installée est portée) ; un événement N-1 sans ce champ garde l'hôte
+    historique (`host`), et sans aucun des deux aucune portée n'est supposée.
     """
     last: dict[str, Any] = {}
     scopes: dict[str, list[str]] = {}
@@ -678,6 +697,7 @@ def _envelopes(rows: Sequence[Mapping[str, Any]],
             signal = repair_signals.from_alert(
                 alert, project=project, environment=environment,
                 received_at=received_at,
+                cause_key=(row.get("cle_cause") or ""),
                 observed_version=(row.get("revision")
                                   or row.get("version_observee") or ""))
         except repair_signals.SignalError as exc:
@@ -687,7 +707,7 @@ def _envelopes(rows: Sequence[Mapping[str, Any]],
         if previous is not None:
             signal = replace(signal, occurrence=previous.occurrence + 1)
         last[signal.id] = signal
-        host = row.get("hote")
+        host = row.get("hote_emetteur") or row.get("hote")
         scopes[signal.id] = ([host] if isinstance(host, str) and host.strip()
                              else [])
     signals = list(last.values())
