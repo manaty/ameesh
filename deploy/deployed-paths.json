@@ -1,0 +1,25 @@
+{
+  "schema": "ameesh-deployed-paths/1",
+  "rules": [
+    {
+      "id": "paquet-ameesh",
+      "paths": ["src/ameesh/*", "pyproject.toml"],
+      "components": ["runtime", "runtime-serveur", "runtime-poste", "staging-executor", "vm-adapter"]
+    },
+    {
+      "id": "vm-adapter-unites",
+      "paths": ["deploy/vm-adapter/*"],
+      "components": ["vm-adapter"]
+    },
+    {
+      "id": "helpers-root",
+      "paths": ["deploy/vm-adapter/remote/*"],
+      "components": ["adapter-catchup", "adapter-reinstall"]
+    },
+    {
+      "id": "hors-composant",
+      "paths": ["docs/*", "tests/*"],
+      "components": []
+    }
+  ]
+}
