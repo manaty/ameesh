@@ -86,7 +86,10 @@ donne :
 
 Le moteur ne contient ni nom d'hôte ni nom de client (§7) ; les données
 ameesh (runtime, adaptateur VM, `adapter-catchup`, `adapter-reinstall`,
-runtime du poste) sont dans le dépôt. Un composant sans sonde ou une sonde
+venv de l'exécutant de staging, runtime du poste) sont dans le dépôt. Le venv
+de l'exécutant de staging y figure parce qu'il reste sur la version
+précédente jusqu'à sa prochaine passe complète (#254938) : un correctif de
+l'exécutant (#10374) n'agit pas tant qu'il n'a pas bougé. Un composant sans sonde ou une sonde
 en échec donne l'état non concluant, jamais « à jour ».
 
 ### Axe 5 — attestation de déploiement par hôte
@@ -103,29 +106,95 @@ release active au staging. Chaque paire hôte × composant reçoit l'un des
 - `échéance-proche` ;
 - `non-concluant`.
 
-Les helpers root exposent leur version et leur échéance par une option de
-lecture seule. Root ne lit toujours rien du mesh : la frontière de R3 ne
-change pas. Une échéance codée devient donc visible avant le refus, et non
-plus après.
+La version et l'échéance des helpers root se lisent de façon statique, sans
+les exécuter : empreinte du fichier posé sous `/usr/local/sbin` (lisible) et
+constantes `EXPIRES` et version lues dans le texte. Ni le code root ni la
+règle sudoers de R3 ne changent : root ne lit toujours rien du mesh, et la
+frontière de R3 reste entière. Une échéance codée devient visible avant le
+refus, et non plus après.
 
-Dans cette tranche, rien n'est retenu par ce rapport : ni staging, ni
-release, ni lot. §14 et §12 s'appliquent comme aujourd'hui, et un poste
-éteint ou manaty-mesh-1 reportable restent sans effet. Un décalage au-delà
-d'une borne de la politique canon du projet, ou une échéance proche, ouvre
-un lot repéré par empreinte (§6, §16). Ce lot est assigné à l'exécutant
-déclaré du chemin de pose, par exemple le bureau pour un geste root. Il est
-clos quand la sonde montre la version attendue.
+**Identité de version.** La version observée d'un composant est le commit
+de release d'où il a été posé :
+
+- runtime, venv de l'adaptateur, venv de l'exécutant : le SHA que le venv
+  installé déclare (comme `installe 1ba59648c2f9` dans les rapports de
+  staging) ;
+- helper root : l'empreinte du fichier posé, rapportée au premier tag de
+  release dont l'arbre porte ce même contenu ; une empreinte qu'aucun tag
+  ne porte est `non-concluant` ;
+- poste : le SHA de son runtime installé.
+
+La version attendue est celle de la release active au staging. Pour un
+changement donné (axe 6), un composant le porte si le commit de fusion du
+lot est ancêtre de la version observée (`git merge-base --is-ancestor`). Une
+sonde sans réponse, une empreinte inconnue ou un SHA absent de l'histoire
+donnent `non-concluant`, jamais `à-jour`.
+
+**Ce que le rapport retient.** Le rapport lui-même ne retient rien : ni
+staging, ni release, ni paquet. §14 et §12 s'appliquent comme aujourd'hui.
+
+**Hôtes requis.** Pour chaque composant, les hôtes requis sont les hôtes
+déclarés qui portent ce composant, moins les hôtes que §14 rend
+reportables : un poste éteint (pc-smichea), et manaty-mesh-1 (serveur sans
+root). Leur décalage est rapporté, mais il ne compte jamais pour un lot
+(axe 6). Un poste revenu en ligne et encore en retard au-delà de la borne
+ouvre un lot par empreinte, comme un autre hôte.
+
+**Lots par empreinte.** Un décalage au-delà de la borne de son chemin de
+pose ouvre un lot repéré par empreinte (§6, §16). La borne vient de la
+politique canon compilée :
+
+- staging : un retard plus loin que la release active suivante ;
+- geste root : un âge mesuré depuis l'activation au staging (24 h
+  proposées) ;
+- poste : aucun lot tant qu'il est éteint.
+
+L'empreinte est hôte × composant, sans la version attendue : une nouvelle
+release met à jour le lot ouvert au lieu d'en ouvrir un autre. Ce lot est
+assigné à l'exécutant déclaré du chemin de pose, par exemple le bureau pour
+un geste root. Il est clos quand la sonde montre une version qui satisfait
+la release active.
+
+Une échéance proche va au pilote et non à l'exécutant : sa prolongation est
+une décision owner, comme pour #254462.
 
 ### Axe 6 — dépendance d'un changement envers un composant
 
 **Proposition.** Les chemins d'un diff sont reliés aux composants, avec
 les mêmes règles conservatrices que le registre des contrats : renommage,
-suppression, chemin inconnu. Un lot fusionné qui touche un composant
-posé hors staging, comme `deploy/vm-adapter/remote/**`, est « fusionné,
-en attente de pose ». Il n'est pas fait (§5) tant que l'attestation de
-l'axe 5 ne montre pas sa version sur les hôtes déclarés. #9876 en est
-l'exemple : livré dans le code, il ne prenait effet qu'après une pose
-root. Le débit affiche cet état, et son lot de pose est créé par l'axe 5.
+suppression, chemin inconnu. #9876 montre le besoin : livré dans le code, il
+ne prenait effet qu'après une pose root.
+
+**Aucun nouvel état.** Pour le cycle de vie, on reprend la transition
+`delivered` et l'attente `hold_undeployed` qui existent déjà dans le débit
+(#7847). On n'ajoute ni un état « en attente de pose », ni un second « fait ».
+
+**Règle de cycle de vie.** On part d'un lot fusionné qui touche un
+composant posé hors staging, comme `deploy/vm-adapter/remote/**`. Le lot
+atteint `delivered` comme aujourd'hui, à l'attestation « staging actif » de
+la release qui le contient. Pour chaque composant hors staging qu'il touche,
+il porte en plus un hold de déploiement (`hold_undeployed`). Ce hold nomme
+le composant et la version attendue (identité de l'axe 5).
+
+Le hold est levé automatiquement par la première de ces quatre issues :
+
+1. La sonde montre, sur tous les hôtes requis du composant (axe 5), une
+   version dont le commit de fusion du lot est ancêtre.
+2. Le composant n'a aucun hôte requis, parce que tous ses hôtes sont
+   reportables (§14). Le hold n'est alors pas posé ; le décalage relève du
+   seul lot par empreinte de l'axe 5.
+3. La sonde reste `non-concluant` au-delà de la borne du chemin de pose. Le
+   hold est levé avec la trace « pose non vérifiée ». Un résultat non
+   concluant ne retient rien (§3) ; le lot par empreinte reprend le suivi.
+4. Le décalage atteint la borne du chemin de pose. Le hold est levé, et la
+   note du lot cite le lot par empreinte hôte × composant qui porte la pose.
+   C'est le même motif que la « qualification physique reportée » de §12 :
+   le lot est clos livré et la vérification passe au lot de pose.
+
+Un lot ne reste donc jamais en attente au-delà de la borne de son chemin de
+pose. Un lot qui ne touche que des composants posés par le staging ne
+change pas. Le débit range ces attentes sous `hold_undeployed`, qui n'est
+jamais humain, sans en ajouter une seconde pour le même lot.
 
 **Hors périmètre de la tranche 2.** Commutation de patches, attribution de
 faute par la carte, retrait sans revert, prod, nouveaux droits root ou
@@ -142,13 +211,18 @@ du type H viendra après l'activation sur ameesh).
 Point de départ : les trois cas ci-dessus, tous vus en lisant les
 rapports.
 
+Une part de la mesure de départ se calcule dès maintenant. Les rapports
+« Staging actif » (`staging-AAAA-MM-JJ.jsonl`) portent, à chaque release, la
+version installée de l'adaptateur VM. L'âge de ses décalages depuis le
+05/12 (#9870) en découle sans attendre V3. V1 produit ce chiffre « avant ».
+
 **Activation et repli.** On procède dans l'ordre suivant :
 
 1. lecteurs compatibles ;
 2. données du registre ;
 3. sondes et rapport en observation ;
 4. lots par empreinte ;
-5. état « en attente de pose ».
+5. hold de déploiement des lots (`hold_undeployed`, axe 6).
 
 Chaque étape s'active par la politique canon du projet. Le repli est
 l'état actuel. Aucune tranche n'est laissée éteinte avant que la
@@ -158,16 +232,15 @@ précédente soit active.
 
 | Unité | Livrable et fichiers principaux | Tests ciblés attendus | Dépendances | Coût / capacité | Classe |
 | --- | --- | --- | --- | --- | --- |
-| V1 | Schéma et lecteur du registre des composants (nouveau module sous `src/ameesh/`) ; données ameesh sous `deploy/` | Registre invalide, composant sans sonde, dépendance circulaire, plage invalide, aucun nom d'hôte dans le moteur | Aucune | 3 h, Codex ou DeepSeek | Sensible (déploiement) |
-| V2 | Sondes de version dans la santé des hôtes ; option de version et d'échéance des helpers `adapter-catchup` et `adapter-reinstall`, en lecture seule | argv fixes, sonde en échec = non concluant, helper ancien sans option reconnu comme tel, aucun accès root au mesh | V1 | 3 h, Codex | Sensible (deux familles : code root) |
-| V3 | Rapport hôte × composant en observation (`ameesh staging` ou doctor), sans effet de porte | Cinq états, poste éteint ignoré, manaty-mesh-1 reportable, release active changée en cours de lecture | V1, V2 | 2 h, DeepSeek | Sensible |
-| V4 | Lot par empreinte pour un décalage au-delà de la borne canon ou une échéance proche, assigné à l'exécutant déclaré, clos par la sonde | Empreinte stable, pas de doublon, borne issue du canon compilé, clôture automatique | V3 | 2 h, DeepSeek | Sensible |
-| V5 | Chemins → composants et état « fusionné, en attente de pose » dans le cycle de vie et le débit | Renommage, chemin inconnu conservateur, lot staging seul inchangé, état levé par l'attestation | V1, V3 | 3 h, Codex | Sensible (cycle de vie) |
+| V1 | Schéma et lecteur du registre des composants (nouveau module sous `src/ameesh/`) ; données ameesh sous `deploy/` (dont le venv de l'exécutant de staging) ; mesure de départ des décalages de l'adaptateur depuis le 05/12, tirée des rapports de staging | Registre invalide, composant sans sonde, dépendance circulaire, plage invalide, aucun nom d'hôte dans le moteur, mesure de départ sur un journal d'exemple | Aucune | 3 h, Codex ou DeepSeek | Sensible (déploiement) |
+| V2 | Sondes de version dans la santé des hôtes ; lecture statique (empreinte, `EXPIRES`, version) des helpers `adapter-catchup` et `adapter-reinstall` posés, sans les exécuter | argv fixes, sonde en échec = non concluant, empreinte sans tag = non concluant, helper jamais exécuté, aucun accès root au mesh, code root et sudoers inchangés | V1 | 3 h, Codex | Sensible (déploiement) |
+| V3 | Rapport hôte × composant en observation (`ameesh staging` ou doctor), sans effet de porte ; identité de version par ancêtre du commit de release | Cinq états, hôtes requis moins les reportables (poste éteint, manaty-mesh-1), release active changée en cours de lecture, SHA hors histoire = non concluant | V1, V2 | 2 h, DeepSeek | Sensible |
+| V4 | Lot par empreinte hôte × composant (sans version) au-delà de la borne du chemin de pose, assigné à l'exécutant déclaré, clos par la sonde ; échéance proche au pilote | Empreinte stable d'une release à l'autre, pas de doublon, bornes par chemin issues du canon compilé, poste éteint sans lot, clôture automatique, échéance au pilote | V3 | 2 h, DeepSeek | Sensible |
+| V5 | Chemins → composants ; `hold_undeployed` par composant hors staging sur un lot `delivered`, levé par l'une des quatre issues de l'axe 6 | Renommage, chemin inconnu conservateur, lot staging seul inchangé, composant sans hôte requis sans hold, levée par la sonde, levée à la borne avec renvoi au lot de pose, non concluant levé avec trace, aucune seconde attente au débit | V1, V3, V4 | 3 h, Codex | Sensible (cycle de vie) |
 
-V1 démarre seul. V2 et V5 peuvent avancer en parallèle après V1. V4
-attend le rapport V3. Pour V2, la première pose des helpers dotés de
-l'option de version reste un geste root du chemin autorisé de R3 ; ce lot
-ne la déclenche pas. Les empreintes communes (`exploitation.py`,
+V1 démarre seul. V2 peut avancer après V1. V4 attend le rapport V3. V5
+attend V4, puisque sa quatrième issue renvoie au lot de pose. Comme V2 ne
+fait que lire les helpers posés, il ne demande aucune pose root. Les empreintes communes (`exploitation.py`,
 `mechanics.py`, scripts de staging) sont bornées par le pilote à
 l'attribution.
 
