@@ -56,7 +56,12 @@ l'assigné posé avec son propre réveil (`hold: … --wake-at`, même auteur,
 échéance à moins de `planned_waits.SELF_WAKE_MAX_S`) est rangé de même dans
 `window_waits` (`hold_wake`) jusqu'au réveil. Un lot à plusieurs détenteurs de
 hold n'a qu'une ligne d'attente ; les autres détenteurs sont dans
-`other_holds`.
+`other_holds`. #10410 : un hold posé sur un lot dont la livraison est
+enregistrée (`merged`, `delivered` ou `promoted`) n'est jamais une attente
+d'agent : son objet est passé. Il est listé à part (`residual_holds`, « le
+lever »), hors `slow_waits` et hors `--check` ; seul un hold de déploiement
+(`hold_undeployed`) garde son signal, le contenu livré n'étant pas encore en
+staging (canon §11 bis).
 
 Un lot relu (tous ses avis rendus) dont `branch_target` est la branche d'un
 autre lot **ouvert** n'est pas une attente de paquet : il ne peut entrer
@@ -245,6 +250,11 @@ GESTURES = {
                        "hors créneau (canon §11 bis) ou la levée du hold",
     "hold": "relancer le détenteur du hold ({who}) ; s'il est sans objet, "
             "demander sa levée au pilote",
+    #: #10410 : le hold d'un lot livré n'a plus d'objet ; le geste est de le
+    #: lever, jamais de relancer un agent sur un travail déjà livré.
+    "hold_residual": "lot livré : le hold n'a plus d'objet ; le lever "
+                     "(`unhold: <raison>` par son détenteur, ou par un pilote "
+                     "pour toute la retenue), sans relancer personne",
     "hold_validated": "avis acquis, lot validé sous un hold de pilote : "
                       "demander à {who} si le hold tient encore, le lever "
                       "(`unhold:`) ou en redire la cause (`hold:`) (#6089)",
@@ -2166,6 +2176,8 @@ def build(*, items: Iterable[Mapping[str, Any]],
     window_waits: list[dict] = []
     #: #6215 : holds du lot de découpage couverts par la note d'épuisement
     roadmap_waits: list[dict] = []
+    #: #10410 : holds d'un lot livré, sans objet — listés à part, hors attente.
+    residual_holds: list[dict] = []
     unreadable: list[str] = list(devices.get("unreadable") or ())
 
     for ident, item in by_id.items():
@@ -2935,6 +2947,26 @@ def build(*, items: Iterable[Mapping[str, Any]],
             })
             continue
         state = state_by_lot.get(int(row["lot"]))
+        # #10410 : un lot dont la livraison est enregistrée ne peut plus porter
+        # une attente d'agent : son hold n'a plus d'objet. `merged` est
+        # l'orthographe historique de `delivered` encore lue au journal ;
+        # `delivered` et `promoted` sont terminaux et écartés plus haut. Le
+        # hold résiduel est listé à part, hors `slow_waits` et hors `--check`.
+        # Le hold de déploiement garde son signal distinct : le contenu est
+        # livré, pas encore en staging (canon §11 bis).
+        if state in lifecycle.DELIVERED and not row.get("undeployed"):
+            residual_holds.append({
+                "lot": row["lot"], "title": row.get("title") or "",
+                "app": row.get("app") or None,
+                "assignee": row.get("assignee") or None,
+                "by": row.get("by"), "kind": "hold_residual",
+                "state": state,
+                "since_ts": row.get("since_ts"), "since": row.get("since"),
+                "age_s": row.get("age_s"), "cause": row.get("cause"),
+                "gesture": GESTURES["hold_residual"],
+                **dependents_of(row["lot"]),
+            })
+            continue
         self_hold = bool(row.get("self_hold") and not row.get("pilot"))
         if (self_hold and not row.get("open_decision")
                 and not row.get("open_decision_ids")
@@ -3325,6 +3357,8 @@ def build(*, items: Iterable[Mapping[str, Any]],
         "designation_waits": len([row for row in qa
                                   if row.get("designation_wait")]),
         "holds": len(holds_out),
+        #: #10410 : holds d'un lot livré, hors attente et hors --check.
+        "residual_holds": len(residual_holds),
         #: #9888 : self-holds qui réclament une décision owner sans demande
         #: ouverte (AUDITEUR point 12.1).
         "flagged_holds": len([row for row in holds_out if row.get("flag")]),
@@ -3371,6 +3405,10 @@ def build(*, items: Iterable[Mapping[str, Any]],
         #: #6215 : holds couverts par une note d'épuisement, hors --check
         "roadmap_waits": sorted(
             roadmap_waits,
+            key=lambda row: (-float(row.get("age_s") or 0.0), row["lot"])),
+        #: #10410 : holds résiduels d'un lot livré, hors attente et hors --check
+        "residual_holds": sorted(
+            residual_holds,
             key=lambda row: (-float(row.get("age_s") or 0.0), row["lot"])),
         "qa": sorted(qa, key=lambda row: (-float(row["age_s"] or 0.0), row["lot"])),
         "blocked_reviews": sorted(blocked_reviews,
@@ -5330,6 +5368,18 @@ def format_text(report: Mapping[str, Any]) -> str:
             lines.append("         → %s" % row.get("gesture"))
     else:
         lines.append("Feuilles de route épuisées, hors --check : aucune.")
+    residual = report.get("residual_holds") or []
+    if residual:
+        lines.append("")
+        lines.append("Holds résiduels sur lots livrés, hors --check (%d) — le "
+                     "hold n'a plus d'objet, le lever :" % len(residual))
+        for row in residual[:20]:
+            lines.append("  #%-6d %-16s %8s  %-22s %s"
+                         % (int(row.get("lot") or 0), str(row.get("kind")),
+                            _duration(row.get("age_s")),
+                            str(row.get("by") or "?")[:22],
+                            str(row.get("title") or "")[:48]))
+            lines.append("         → %s" % row.get("gesture"))
     reviews = report.get("reviews_by_reviewer") or []
     lines.append("")
     lines.append("Avis dus par relecteur : %s" % (
