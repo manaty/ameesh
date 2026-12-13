@@ -21,7 +21,9 @@ roadmap) arrive sur `main` après la composition du paquet. §12 dit que ces
 seuls commits ne changent pas le contenu testé. La preuve les tolère, lue
 dans le checkout : le commit poussé a pour parents (ancienne `main`, tête du
 paquet) ; chaque commit de l'ancienne `main` absent du paquet est un
-atterrissage de coupure ; et le diff de la tête du paquet au commit poussé
+atterrissage de coupure, y compris une fusion d'atterrissage
+`M = merge(main, V)` lue contre sa première parente (#10416) ; et le diff de
+la tête du paquet au commit poussé
 ne touche que la ligne de version de `pyproject.toml`, `docs/versions/*.md`
 et une ligne de release de la roadmap (`roadmap_release.valid_patch`), comme
 `cutoff_commit` du job `plan` et `packet_automerge._cutoff_commit`.
@@ -381,9 +383,12 @@ def landing_between(git, sha: str, head: str) -> list:
     `sha` (le commit poussé) doit avoir exactement deux parents, l'ancienne
     `main` puis `head` ; chaque commit de l'ancienne `main` absent de `head`
     est un atterrissage de coupure (`ameesh-release:`, version, notes,
-    roadmap) ; et le diff `head -> sha` lui-même ne touche que ces mêmes
-    lignes (une résolution de conflit ne glisse rien d'autre). Toute autre
-    forme lève `ProofError` : la suite complète reste due.
+    roadmap), lu contre sa première parente : un atterrissage peut être une
+    fusion `M = merge(main, V)` (`release_cutoff`), comme pour
+    `packet_automerge._cutoff_commit` (#10416) ; et le diff `head -> sha`
+    lui-même ne touche que ces mêmes lignes (une résolution de conflit ne
+    glisse rien d'autre). Toute autre forme lève `ProofError` : la suite
+    complète reste due.
     """
     _require(SHA.fullmatch(head or ""), "landing_unreadable")
     parents = git("rev-list", "--parents", "-n", "1", sha).split()
@@ -397,7 +402,10 @@ def landing_between(git, sha: str, head: str) -> list:
         _require(SHA.fullmatch(commit), "landing_unreadable")
         commit_parents = git("rev-list", "--parents", "-n", "1",
                              commit).split()
-        _require(len(commit_parents) == 2, "landing_not_linear")
+        # #10416 : l'atterrissage peut être une fusion `M = merge(main, V)`
+        # (release_cutoff) ; son delta se lit contre sa première parente,
+        # comme `packet_automerge._cutoff_commit`.
+        _require(len(commit_parents) >= 2, "landing_unreadable")
         _landing_delta(git, commit_parents[1], commit, require_release=True)
     _landing_delta(git, head, sha, require_release=False)
     # B ameesh-cx2 #54292 : le diff `head -> sha` doit **reproduire** les

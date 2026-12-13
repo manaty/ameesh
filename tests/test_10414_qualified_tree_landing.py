@@ -9,6 +9,8 @@ contenu testé. La preuve les lit dans un vrai dépôt git (temporaire) :
 
 * une fusion dont l'ancienne `main` n'a avancé que par un atterrissage est
   réutilisée, l'atterrissage nommé ;
+* un atterrissage de coupure en fusion (#10416, `M = merge(main, V)`,
+  `release_cutoff`) est toléré : son delta se lit contre sa première parente ;
 * un commit de code, un atterrissage sans `ameesh-release:`, une ligne de
   `pyproject.toml` autre que la version, une résolution de fusion qui glisse
   du code, qui ne change que le mode d'un fichier (#10417) ou une autre
@@ -93,6 +95,30 @@ class Depot:
             self.write(name, text)
         return self.commit(message)
 
+    def landing_merge(self, message: str = RELEASE, version: str = "1.0.1",
+                      extra: dict | None = None,
+                      tweak: dict | None = None) -> str:
+        """V sur la base, atterrie en fusion M = merge(main, V) (#8544).
+
+        Même forme que `PacketMergeFixture.landing_merge` : une cible rouge
+        reçoit V par une fusion d'atterrissage. `extra` change V ; `tweak`
+        change la résolution de la fusion elle-même.
+        """
+        branch = "release-%s" % version
+        self.git("checkout", "-q", "-b", branch, self.base)
+        self.write("pyproject.toml", PYPROJECT.replace("1.0.0", version))
+        self.write("docs/versions/%s.md" % version, "# %s\n" % version)
+        for name, text in (extra or {}).items():
+            self.write(name, text)
+        self.commit(message)
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "--no-commit", branch)
+        for name, text in (tweak or {}).items():
+            self.write(name, text)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", message)
+        return self.git("rev-parse", "HEAD")
+
     def merge(self, head: str, *, tweak: dict | None = None,
               chmod: str = "") -> str:
         self.git("merge", "-q", "--no-ff", "--no-commit", head)
@@ -126,6 +152,36 @@ class LandingTest(unittest.TestCase):
         self.assertNotEqual(self.depot.git("rev-parse", sha + "^{tree}"),
                             self.depot.git("rev-parse", self.head + "^{tree}"))
         self.assertEqual(self.between(sha), [landing])
+
+    def test_un_atterrissage_de_coupure_en_fusion_est_tolere(self):
+        # #10416 : la coupure atterrit par M = merge(main, V) (release_cutoff,
+        # même forme que PacketMergeFixture.landing_merge). Chaque commit est
+        # lu contre sa première parente, comme `_cutoff_commit` : la fusion
+        # et le commit de version qu'elle porte sont des atterrissages.
+        landing = self.depot.landing_merge()
+        version = self.depot.git("rev-parse", landing + "^2")
+        self.assertEqual(len(self.depot.git("rev-list", "--parents", "-n", "1",
+                                            landing).split()), 3)
+        sha = self.depot.merge(self.head)
+        self.assertNotEqual(self.depot.git("rev-parse", sha + "^{tree}"),
+                            self.depot.git("rev-parse", self.head + "^{tree}"))
+        self.assertEqual(sorted(self.between(sha)), sorted([version, landing]))
+
+    def test_une_fusion_d_atterrissage_qui_glisse_du_code(self):
+        # Le code n'est pas dans V mais dans la résolution de M : le delta de
+        # la fusion contre sa première parente le refuse.
+        self.depot.landing_merge(tweak={"src/c.py": "C = 3\n"})
+        sha = self.depot.merge(self.head)
+        self.assertEqual(self.refus(sha), "landing_touches_code")
+
+    def test_une_resolution_qui_altere_un_atterrissage_en_fusion(self):
+        # #10414 garde sa reproduction exacte : l'atterrissage en fusion
+        # arrive dans l'arbre poussé au blob de `main`, pas à celui d'une
+        # résolution.
+        self.depot.landing_merge()
+        sha = self.depot.merge(self.head, tweak={
+            "pyproject.toml": PYPROJECT.replace("1.0.0", "9.9.9")})
+        self.assertEqual(self.refus(sha), "landing_not_reproduced")
 
     def test_un_commit_de_code_sur_main_garde_la_suite(self):
         self.depot.landing()
