@@ -911,8 +911,9 @@ def corps_courrier(attestation: dict, chemin: Path, *, now=None) -> str:
             if tag:
                 # #9987 : le geste disponible au bureau est R3, pas l'outil
                 # de rattrapage tant qu'il n'est pas posé.
-                # #10000 : R3 expire le 12/12/2026 ; après, nommer le repli
-                # (feu root de l'owner en séance), jamais un geste expiré.
+                # #10000 : R3 expire le 01/02/2027 00:00 UTC (#10401) ; après,
+                # nommer le repli (feu root de l'owner en séance), jamais un
+                # geste expiré.
                 lignes.append("  taguée %s : rattrapage dû au bureau, %s ; "
                               "jamais en dessous."
                               % (tag, vm_adapter.r3_reinstall_guidance(tag, now=now)))
