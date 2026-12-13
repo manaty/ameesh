@@ -14,7 +14,7 @@ from __future__ import annotations
 from typing import Any
 
 from .. import agent_observation, config, storage
-from .database import UnsupportedStorage
+from .database import UnsupportedStorage as DatabaseUnsupportedStorage
 
 #: schema of the returned document
 SCHEMA = agent_observation.BATCH_SCHEMA
@@ -26,6 +26,17 @@ class ObservationError(RuntimeError):
     """The observation was refused; ``code`` is the closed reason."""
 
     code = "observation"
+
+
+class UnsupportedStorage(ObservationError, DatabaseUnsupportedStorage):
+    """The connection is outside the public observation surface.
+
+    It is also the ``UnsupportedStorage`` of :mod:`ameesh.public.database`, so
+    an ``except ObservationError`` catches every refusal of this surface and a
+    caller already catching the database class keeps working.
+    """
+
+    code = "unsupported"
 
 
 class InvalidRequest(ObservationError, ValueError):

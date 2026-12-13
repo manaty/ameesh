@@ -313,15 +313,24 @@ class PublicObservationTest(PgTestCase):
     def test_exported_by_the_public_package(self):
         import ameesh.public
         from ameesh.public import agents as public_agents
+        from ameesh.public import database as public_database
         self.assertIn("agents", ameesh.public.__all__)
         self.assertIs(ameesh.public.agents, public_agents)
         self.assertEqual(public_agents.SCHEMA, "ameesh-agent-observations/1")
         self.assertEqual(public_agents.MAX_AGENTS, 50)
-        self.assertEqual(
-            {error.code for error in (public_agents.InvalidRequest,
-                                      public_agents.ObservationUnavailable,
-                                      public_agents.UnsupportedStorage)},
-            {"invalid", "unavailable", "unsupported"})
+        errors = (public_agents.InvalidRequest,
+                  public_agents.ObservationUnavailable,
+                  public_agents.UnsupportedStorage)
+        self.assertEqual({error.code for error in errors},
+                         {"invalid", "unavailable", "unsupported"})
+        for error in errors:
+            self.assertTrue(issubclass(error, public_agents.ObservationError))
+        # #10429: the documented common base also covers the storage refusal,
+        # without losing the class a caller already catches from the database.
+        self.assertTrue(issubclass(public_agents.UnsupportedStorage,
+                                   public_database.UnsupportedStorage))
+        self.assertTrue(issubclass(public_agents.UnsupportedStorage,
+                                   NotImplementedError))
 
     def test_same_document_as_the_cli(self):
         self.agent("doc-a", team="docs")
@@ -379,11 +388,16 @@ class PublicObservationTest(PgTestCase):
 
     def test_mediated_connection_is_refused(self):
         from ameesh.public import agents as public_agents
+        from ameesh.public import database as public_database
         with mock.patch.object(public_agents.storage, "is_remote",
                                return_value=True), \
                 mock.patch.object(agent_observation, "observe_many") as read, \
-                self.assertRaises(public_agents.UnsupportedStorage) as caught:
+                self.assertRaises(public_agents.ObservationError) as caught:
             public_agents.observe(self.db, ["doc-a"])
+        self.assertIsInstance(caught.exception,
+                              public_agents.UnsupportedStorage)
+        self.assertIsInstance(caught.exception,
+                              public_database.UnsupportedStorage)
         self.assertEqual(caught.exception.code, "unsupported")
         read.assert_not_called()
 
