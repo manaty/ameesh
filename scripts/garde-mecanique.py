@@ -117,6 +117,9 @@ SCHEMA_KEYS = (
     "file.repos_s",
     "file.wake_mail_s",
     "veille.repos_epuise_s",
+    "deployed.staging_missed_releases",
+    "deployed.root_age_seconds",
+    "deployed.poste_missed_releases",
     "auto_take.excluded_families",
     "auto_take.expire",
     "session.max_tokens",
@@ -194,6 +197,10 @@ BINDINGS = {
     "wake_mail_s": "file.wake_mail_s",
     # #8029 : le repos d'un hôte aux routes épuisées
     "repos_epuise_s": "veille.repos_epuise_s",
+    # #10438 : les bornes de déploiement par chemin de pose
+    "staging_missed_releases": "deployed.staging_missed_releases",
+    "root_age_seconds": "deployed.root_age_seconds",
+    "poste_missed_releases": "deployed.poste_missed_releases",
     "production_branch": "production.branch",
     "production_workflows": "production.workflows",
     "production_mode_marked_workflows": "production.mode_marked_workflows",
@@ -269,6 +276,10 @@ DICT_BINDINGS = {
     "repos_s": "file.repos_s",
     "wake_mail_s": "file.wake_mail_s",
     "repos_epuise_s": "veille.repos_epuise_s",
+    # #10438 : les bornes de déploiement par chemin de pose
+    "staging_missed_releases": "deployed.staging_missed_releases",
+    "root_age_seconds": "deployed.root_age_seconds",
+    "poste_missed_releases": "deployed.poste_missed_releases",
     # #4448 : une table de seuils par harnais recopiée dans un mapping
     "max_tokens_by_harness": "session.max_tokens_by_harness",
     # #6046 : une table de réglages par rôle recopiée dans un mapping
@@ -610,6 +621,9 @@ def _valid_binding(key: str, value, name: str, train_context: bool,
         return type(value) is int and value > 0
     if key == "veille.repos_epuise_s":
         # #8029 : le repos d'un hôte aux routes épuisées, en secondes
+        return type(value) is int and value > 0
+    if key.startswith("deployed."):
+        # #10438 : une borne de déploiement, entière strictement positive
         return type(value) is int and value > 0
     if key == "auto_take.excluded_families":
         return isinstance(value, tuple) and bool(value) and all(isinstance(v, str) for v in value)

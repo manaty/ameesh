@@ -60,6 +60,7 @@ def reader_keys() -> set[str]:
             ("packet_tests", mechanics._PACKET_TESTS_KEYS),
             ("file", mechanics._FILE_KEYS),
             ("veille", mechanics._VEILLE_KEYS),
+            ("deployed", mechanics._DEPLOYED_KEYS),
             ("session", mechanics._SESSION_KEYS),
             ("auto_take", mechanics._AUTO_TAKE_KEYS),
             # #3022 : `production.branch` est un bloc **par projet**, pas un
@@ -86,7 +87,7 @@ class SchemaCoverageTest(unittest.TestCase):
                           "staging", "accounts", "paquet", "packet_tests",
                           "file", "session", "auto_take", "projects",
                           "prod_go_max_hours", "post_incident_bounds", "release",
-                          "veille"})
+                          "veille", "deployed"})
         # #3022/#6179 : les blocs propres aux projets restent couverts par
         # leurs clés ci-dessus, sans entrer dans le schéma du document global.
         self.assertLessEqual(set(mechanics._OVERRIDE_KEYS),
@@ -162,6 +163,9 @@ POSITIVE = {
     "file.repos_s": "REPOS_S = 1800\n",
     "file.wake_mail_s": "WAKE_MAIL_S = 1800\n",
     "veille.repos_epuise_s": "REPOS_EPUISE_S = 600\n",
+    "deployed.staging_missed_releases": "STAGING_MISSED_RELEASES = 2\n",
+    "deployed.root_age_seconds": "ROOT_AGE_SECONDS = 86400\n",
+    "deployed.poste_missed_releases": "POSTE_MISSED_RELEASES = 2\n",
     "session.max_tokens": "SESSION_MAX_TOKENS = 150000\n",
     "session.max_tokens_by_harness":
         'SESSION_MAX_TOKENS_BY_HARNESS = {"codex": 2000000}\n',

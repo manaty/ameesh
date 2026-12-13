@@ -2503,6 +2503,24 @@ installer_sentinelle_agents() {
     || { echo "minuterie des identifiants non posée sur $HOTE_AGENTS" >&2; return 1; }
 }
 
+installer_reconciliation_agents() {
+  # #10438 : le passage automatique de réconciliation des lots de pose est une
+  # unité d'hôte requise (§14), jamais dépendante d'un serveur reportable. Il
+  # lit la sonde V3 et reste en observation tant que le bloc `deployed` n'est
+  # pas au canon appliqué (activation après déploiement du lecteur).
+  local court=$1
+  etape "minuterie de réconciliation des composants (#10438) sur $HOTE_AGENTS"
+  utilisateur_agents bash -c "set -euo pipefail
+    S=/home/ameesh/.local/share/ameesh/src-$court
+    U=/home/ameesh/.config/systemd/user
+    install -d -m 0755 \"\$U\"
+    install -m 0644 \"\$S/deploy/systemd/ameesh-staging-components.service\" \\
+                    \"\$S/deploy/systemd/ameesh-staging-components.timer\" \"\$U/\"
+    systemctl --user daemon-reload
+    systemctl --user enable --now ameesh-staging-components.timer" \
+    || { echo "minuterie de réconciliation non posée sur $HOTE_AGENTS" >&2; return 1; }
+}
+
 installer_agents() {
   local ref=${1:-HEAD} sha court avant complet courant journal
   exiger_identite_agents
@@ -2617,6 +2635,12 @@ installer_agents() {
   # passe sans alerte ; l'unité est posée par la mise à jour, pas à la main.
   if ! installer_sentinelle_agents "$court"; then
     echo "code ${sha:0:9} installé mais minuterie des identifiants non posée ; relancer « $0 agents installer ${sha:0:9} » (idempotente)" >&2
+    return 1
+  fi
+  # #10438 : la réconciliation des lots de pose est portée par une VM d'agents
+  # requise, pas par le serveur reportable ; rejouable et idempotente.
+  if ! installer_reconciliation_agents "$court"; then
+    echo "code ${sha:0:9} installé mais minuterie de réconciliation non posée ; relancer « $0 agents installer ${sha:0:9} » (idempotente)" >&2
     return 1
   fi
   echo "installé depuis src-$court (avant $complet). Les exécuteurs tournent encore l'ancien code : « $0 agents redemarrer », puis « $0 agents controler »."
