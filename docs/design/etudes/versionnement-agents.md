@@ -66,6 +66,19 @@ release a demandé un geste root répété, du 05/12 au 13/12. Aucune mesure
 de durée de ces décalages n'existe aujourd'hui ; V3 la produit. On ne
 l'estime pas ici.
 
+**Existant à reprendre.** Pour le seul adaptateur VM, une partie des axes
+5 et 6 est déjà en service. Dans
+[staging_watch.py](../../../src/ameesh/staging_watch.py), l'alerte
+`vm_adapter_drift` compare le commit du venv de l'adaptateur (tick du
+worker) à la release attestée au staging, par ascendance
+(`vm_adapter_descends`). L'attestation de staging consigne aussi un verdict
+`controles_vm` par hôte (#9623) pour les fichiers root restés en retard.
+Ce verdict nomme les lots dont le changement n'est donc pas actif (§5). Une
+relecture après un geste root déclaré met ce verdict à jour (#9845). La
+tranche 2 généralise ces deux mécanismes par le registre : V3 et V5 les
+reprennent sans les dupliquer, et une seconde alerte pour le même décalage
+est un défaut.
+
 Cette tranche reprend la question ouverte de l'exploration sur les
 dépendances explicites, à l'échelle des composants déployés et non des
 patches.
@@ -211,10 +224,12 @@ du type H viendra après l'activation sur ameesh).
 Point de départ : les trois cas ci-dessus, tous vus en lisant les
 rapports.
 
-Une part de la mesure de départ se calcule dès maintenant. Les rapports
-« Staging actif » (`staging-AAAA-MM-JJ.jsonl`) portent, à chaque release, la
-version installée de l'adaptateur VM. L'âge de ses décalages depuis le
-05/12 (#9870) en découle sans attendre V3. V1 produit ce chiffre « avant ».
+Une part de la mesure de départ se calcule dès maintenant. Les
+attestations de staging (`staging-AAAA-MM-JJ.jsonl`) et les alertes
+`vm_adapter_drift` datent, à chaque release, le retard du venv de
+l'adaptateur VM et le verdict `controles_vm` de chaque hôte. L'âge des
+décalages depuis le 05/12 (#9870) en découle sans attendre V3. V1 produit
+ce chiffre « avant ».
 
 **Activation et repli.** On procède dans l'ordre suivant :
 
@@ -234,9 +249,9 @@ précédente soit active.
 | --- | --- | --- | --- | --- | --- |
 | V1 | Schéma et lecteur du registre des composants (nouveau module sous `src/ameesh/`) ; données ameesh sous `deploy/` (dont le venv de l'exécutant de staging) ; mesure de départ des décalages de l'adaptateur depuis le 05/12, tirée des rapports de staging | Registre invalide, composant sans sonde, dépendance circulaire, plage invalide, aucun nom d'hôte dans le moteur, mesure de départ sur un journal d'exemple | Aucune | 3 h, Codex ou DeepSeek | Sensible (déploiement) |
 | V2 | Sondes de version dans la santé des hôtes ; lecture statique (empreinte, `EXPIRES`, version) des helpers `adapter-catchup` et `adapter-reinstall` posés, sans les exécuter | argv fixes, sonde en échec = non concluant, empreinte sans tag = non concluant, helper jamais exécuté, aucun accès root au mesh, code root et sudoers inchangés | V1 | 3 h, Codex | Sensible (déploiement) |
-| V3 | Rapport hôte × composant en observation (`ameesh staging` ou doctor), sans effet de porte ; identité de version par ancêtre du commit de release | Cinq états, hôtes requis moins les reportables (poste éteint, manaty-mesh-1), release active changée en cours de lecture, SHA hors histoire = non concluant | V1, V2 | 2 h, DeepSeek | Sensible |
+| V3 | Rapport hôte × composant en observation (`ameesh staging` ou doctor), sans effet de porte ; identité de version par ancêtre du commit de release ; `vm_adapter_drift` devient le cas « adaptateur » de ce rapport | Cinq états, hôtes requis moins les reportables (poste éteint, manaty-mesh-1), release active changée en cours de lecture, SHA hors histoire = non concluant | V1, V2 | 2 h, DeepSeek | Sensible |
 | V4 | Lot par empreinte hôte × composant (sans version) au-delà de la borne du chemin de pose, assigné à l'exécutant déclaré, clos par la sonde ; échéance proche au pilote | Empreinte stable d'une release à l'autre, pas de doublon, bornes par chemin issues du canon compilé, poste éteint sans lot, clôture automatique, échéance au pilote | V3 | 2 h, DeepSeek | Sensible |
-| V5 | Chemins → composants ; `hold_undeployed` par composant hors staging sur un lot `delivered`, levé par l'une des quatre issues de l'axe 6 | Renommage, chemin inconnu conservateur, lot staging seul inchangé, composant sans hôte requis sans hold, levée par la sonde, levée à la borne avec renvoi au lot de pose, non concluant levé avec trace, aucune seconde attente au débit | V1, V3, V4 | 3 h, Codex | Sensible (cycle de vie) |
+| V5 | Chemins → composants ; `hold_undeployed` par composant hors staging sur un lot `delivered`, levé par l'une des quatre issues de l'axe 6 ; les lots nommés par `controles_vm` (#9623) passent par ce hold | Renommage, chemin inconnu conservateur, lot staging seul inchangé, composant sans hôte requis sans hold, levée par la sonde, levée à la borne avec renvoi au lot de pose, non concluant levé avec trace, aucune seconde attente au débit | V1, V3, V4 | 3 h, Codex | Sensible (cycle de vie) |
 
 V1 démarre seul. V2 peut avancer après V1. V4 attend le rapport V3. V5
 attend V4, puisque sa quatrième issue renvoie au lot de pose. Comme V2 ne
