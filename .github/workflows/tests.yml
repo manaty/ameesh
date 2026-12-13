@@ -1352,17 +1352,24 @@ jobs:
           tests.test_l65_services.KeychainTest
       - name: osascript réel sur le script produit (L66)
         run: |
-          set -euo pipefail
-          script=$(python -c 'from ameesh.platform import notify; print(notify._applescript("ameesh CI", "test L66 — ’accent", "normal"))')
-          test -n "$script"
-          if osascript -e "$script"; then
-            echo "osascript: notification affichée"
-          elif osacompile -e "$script" -o "$RUNNER_TEMP/l66.scpt"; then
-            echo "osascript: pas de session GUI sur le runner; le script compile sans erreur"
-          else
-            echo "osascript: le script AppleScript produit ne compile pas" >&2
-            exit 1
-          fi
+          python - <<'PY'
+          import os
+          import subprocess
+          from ameesh.platform import notify
+
+          script = notify._applescript("ameesh CI", "test L66 — ’accent", "normal")
+          if not script:
+              raise SystemExit("AppleScript vide")
+          try:
+              subprocess.run(["osascript", "-e", script], check=True, timeout=10)
+              print("osascript: notification affichée")
+          except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+              print("osascript indisponible ou expiré; vérification de la compilation")
+              subprocess.run(
+                  ["osacompile", "-e", script, "-o", os.path.join(os.environ["RUNNER_TEMP"], "l66.scpt")],
+                  check=True, timeout=10,
+              )
+          PY
 
   # L161a : PR de documentation seule, ses lecteurs déclarés seulement, sans base
   doc-readers:
