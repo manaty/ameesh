@@ -1201,6 +1201,19 @@ def waiting_project_lots(lots: list, *, db=None, now: float | None = None) -> li
     return [lot for lot in waiting if int(lot["id"]) not in waits]
 
 
+def open_baskets(lots: list) -> list:
+    """#10379 : les paniers (`improvement`) ouverts sans assigné ni exécutant
+    externe. Hors prise spontanée (L165) et hors `waiting_project_lots` (la
+    porte 0037 ne change pas), ils restent du travail dû : le débit et
+    `idle_capacity` demandent au pilote de les assigner avant tout découpage.
+    La garde d'empreinte et les attentes planifiées s'y appliquent comme aux
+    autres lots (`split_startable`)."""
+    return [lot for lot in lots
+            if is_backlog_item(lot)
+            and not (lot.get("external_executor") or "").strip()
+            and lot.get("state") in WAITING_LOT_STATES]
+
+
 def external_project_lots(lots: list) -> list:
     """#3447 : les lots ouverts réservés à un exécutant externe déclaré.
 
@@ -1447,12 +1460,17 @@ def idle_capacity(db, listing: list, now: float, orchestras: list, *,
     # encore l'alerte) ; on croise avec les projets des agents au repos.
     waiting_lots = lots_for_idle(waiting_lots, idle)
     reserved_lots = lots_for_idle(reserved_lots, idle)
-    waits = planned_waits.read(db, waiting_lots, now=now) if waiting_lots else {}
+    # #10379 : les paniers ouverts sans assigné, lus à part (la prise
+    # spontanée ne les prend pas) mais du travail dû que le pilote assigne.
+    baskets = lots_for_idle(open_baskets(lots), idle)
+    held_lots = waiting_lots + baskets
+    waits = planned_waits.read(db, held_lots, now=now) if held_lots else {}
     # #4699 : la garde d'empreinte (#3185) retient un lot d'intake sans porteur
     # que `work assign` refuse ; le même filtre que le débit (#4561), rangé
     # dans `blocked_lots` avec ses bloqueurs.
-    footprint = footprint_blockers(db, waiting_lots, lots) if waiting_lots else {}
+    footprint = footprint_blockers(db, held_lots, lots) if held_lots else {}
     startable_lots, blocked_lots = split_startable(waiting_lots, waits, footprint)
+    startable_baskets, blocked_baskets = split_startable(baskets, waits, footprint)
     backlog = [row for row in listing
                if _state(row) in ("working", "paused") and int(row.get("unread") or 0)
                and row.get("oldest_unread_ts") is not None
@@ -1471,7 +1489,8 @@ def idle_capacity(db, listing: list, now: float, orchestras: list, *,
     # `waiting_lots` en compte 24 sans qu'un agent puisse rien prendre. Les
     # bloqués restent dans le détail d'une alerte levée par autre chose (un
     # courrier en souffrance, le forfait au repos).
-    if not (startable_lots or backlog or aggravating or reserved_lots):
+    if not (startable_lots or startable_baskets or backlog or aggravating
+            or reserved_lots):
         return []
     names = sorted(row["name"] for row in idle)
     # #1677 (b) : le repos se lit sur les lots actionnables, plus sur le temps
@@ -1490,6 +1509,14 @@ def idle_capacity(db, listing: list, now: float, orchestras: list, *,
         if blocked_lots:
             parts.append("%d waiting for a prerequisite: %s" % (
                 len(blocked_lots), waiting_text(blocked_lots)))
+    if startable_baskets:
+        parts.append("%d open basket(s) (improvement) without an assignee: %s" % (
+            len(startable_baskets),
+            ", ".join("#%d" % int(l["id"]) for l in startable_baskets[:8])
+            + (", …" if len(startable_baskets) > 8 else "")))
+    if blocked_baskets:
+        parts.append("%d basket(s) waiting for a prerequisite: %s" % (
+            len(blocked_baskets), waiting_text(blocked_baskets)))
     if reserved_lots:
         parts.append("%d lot(s) reserved to an external executor, not assignable: %s"
                      % (len(reserved_lots), ", ".join(
@@ -1544,6 +1571,12 @@ def idle_capacity(db, listing: list, now: float, orchestras: list, *,
                       ", ".join("#%d" % int(l["id"]) for l in reserved_lots[:5]),
                       ", ".join(sorted({str(l.get("external_executor"))
                                         for l in reserved_lots[:5]}))))
+    if startable_baskets and not startable_lots:
+        # #10379 : un panier libre est du travail dû, avant le découpage ; le
+        # pilote l'assigne (la prise spontanée reste inchangée).
+        action = ("assign the baskets: %s (the pilot: ameesh work assign <lot> "
+                  "<agent>), before any split" % ", ".join(
+                      "#%d" % int(l["id"]) for l in startable_baskets[:8]))
     detail = "; ".join(parts) + ". Action: " + action
     responsible = None
     for name in attached + asleep + list(orchestras):
@@ -1556,7 +1589,9 @@ def idle_capacity(db, listing: list, now: float, orchestras: list, *,
         reason="forfait_au_repos" if aggravating else "travail_en_attente",
         agents=names, lots=[int(l["id"]) for l in waiting_lots[:50]],
         startable_lots=[int(l["id"]) for l in startable_lots[:50]],
-        blocked_lots={str(i): w for i, w in sorted(blocked_lots.items())[:50]},
+        basket_lots=[int(l["id"]) for l in startable_baskets[:50]],
+        blocked_lots={str(i): w for i, w in sorted(
+            {**blocked_lots, **blocked_baskets}.items())[:50]},
         external_lots=[{"lot": int(l["id"]),
                         "executor": str(l.get("external_executor"))}
                        for l in reserved_lots[:50]],
@@ -1591,6 +1626,7 @@ def orchestrator_briefs(alert: dict, listing: list, lot_titles: dict | None = No
     external = [(int(row.get("lot")), str(row.get("executor") or "?"))
                 for row in alert.get("external_lots") or ()
                 if row.get("lot") is not None]
+    baskets = [int(i) for i in alert.get("basket_lots") or ()]
     out = {}
     for orch in list(alert.get("orchestrators") or ()) + list(alert.get("designers") or ()):
         mine = set(projects_mod.agent_projects(by_name.get(orch) or {}))
@@ -1606,8 +1642,12 @@ def orchestrator_briefs(alert: dict, listing: list, lot_titles: dict | None = No
                 for i in startable[:12]) + (" …" if len(startable) > 12 else ""))
         elif lots:
             parts.append("No startable open lot without an agent: %s." % waiting_text(blocked))
-        else:
+        elif not baskets:
             parts.append("No open lot without an agent.")
+        if baskets:
+            parts.append("Open baskets (improvement) without an agent: %s." % ", ".join(
+                "#%d%s" % (i, " \"%s\"" % titles[i] if titles.get(i) else "")
+                for i in baskets[:12]) + (" …" if len(baskets) > 12 else ""))
         if startable and blocked:
             parts.append("Waiting for a prerequisite: %s." % waiting_text(blocked))
         if external:
@@ -1618,6 +1658,9 @@ def orchestrator_briefs(alert: dict, listing: list, lot_titles: dict | None = No
             parts.append("Give them work tied to a lot: ameesh mail send <agent> "
                          "\"…\" --lot <id> (or --new-lot \"title\"), or ameesh work assign <lot> "
                          "<agent> --claim.")
+        elif baskets:
+            parts.append("Assign the baskets before any split (not taken on their own, "
+                         "L165): ameesh work assign <lot> <agent> --claim.")
         elif external:
             parts.append("Do not assign the reserved lots: their external executor acts "
                          "(the pilot can clear a reservation with ameesh work "
