@@ -111,10 +111,11 @@ def owned_hosts(report: cr.Report, here) -> set[str] | None:
     pour ses propres paires, donc elle ne réconcilie que celles-là — jamais
     celles d'une autre VM, dont la vue partagée peut diverger (création et
     clôture alternées à chaque passage). Les hôtes sans réconciliateur propre
-    (``server``, ``workstation``) n'ont qu'une preuve partagée : ils sont
-    répartis entre les VM d'agents par un hachage stable de leur nom, chaque
-    paire ayant exactement un propriétaire ; une VM en panne ne prive que ses
-    paires, et une arrivée ou un départ ne fait pas basculer les autres.
+    — ``server``, ``workstation``, hôte observé hors de la séquence (le worker
+    de l'adaptateur) — n'ont qu'une preuve partagée : ils sont répartis entre
+    les VM d'agents par un hachage stable de leur nom, chaque paire ayant
+    exactement un propriétaire ; une VM en panne ne prive que ses paires, et
+    une arrivée ou un départ ne fait pas basculer les autres.
 
     La règle se lit sur les fiches du rapport (``kind``), jamais sur un nom en
     dur. Sans hôte courant, aucune sonde locale n'est lue : ``None``, aucun
@@ -130,7 +131,7 @@ def owned_hosts(report: cr.Report, here) -> set[str] | None:
         mine = agents.index(here)
         owned.update(
             name for name, kind in kinds.items()
-            if kind in ("server", "workstation")
+            if name != here and kind != "agents"
             and _shard(name, len(agents)) == mine)
     return owned
 

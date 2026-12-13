@@ -328,6 +328,14 @@ class OwnershipTest(unittest.TestCase):
         self.assertEqual(
             cd.owned_hosts(self.rep, "srv"), {"srv"})
 
+    def test_unknown_host_without_reconciler_gets_one_owner(self):
+        # Le worker de l'adaptateur publie un hôte hors séquence (kind None) :
+        # il ne peut pas porter la minuterie, un seul agent le réconcilie.
+        rep = report({("bureau-goal", "runtime"): obs(C)}, hosts=TWO_AGENTS)
+        owners = [here for here in ("vm-1", "vm-2")
+                  if "bureau-goal" in cd.owned_hosts(rep, here)]
+        self.assertEqual(len(owners), 1)
+
     def test_divergent_views_never_open_then_close_the_same_pair(self):
         # vm-1 voit sa paire en retard par sa sonde locale : le lot s'ouvre.
         store = FakeStore()
