@@ -167,12 +167,39 @@ class LauncherModuleBoundTest(unittest.TestCase):
         return _module("test_m8533_suivant",
                        test_ok=lambda self_: self.ran.append("suivant"))
 
-    def run_part(self, names, seconds=0.3, hook=None):
-        borne = parts._BorneModule(seconds)
+    #: #10420 : la part des modules témoins qui suivent le module sous test
+    #: n'est pas ce que le témoin mesure. Elle garde la grâce de fin de
+    #: module : une CI chargée (import, setUpClass) ne la coupe plus (run
+    #: 49089989135 : le setUpClass du témoin avait sauté, 3 sauts au lieu de 2).
+    WITNESS_SHARE_S = parts.MODULE_GRACE_S
+
+    def run_part(self, names, seconds=0.3, hook=None, import_share=False):
+        """Joue `names` sous une part de `seconds` pour le premier module.
+
+        `import_share` : sa part court dès l'import (les témoins d'import) ;
+        sinon le chargement se fait sous une part large et les `seconds`
+        commencent à l'exécution — une CI chargée ne décide pas du témoin.
+        Les modules suivants sont des témoins : ils jouent sous
+        `WITNESS_SHARE_S`.
+        """
+        groupes: dict[str, list[str]] = {}
+        for nom in names:
+            groupes.setdefault(parts._module_nom(nom), []).append(nom)
+        premier, *suivants = list(groupes.values())
+        borne = parts._BorneModule(seconds if import_share else self.WITNESS_SHARE_S)
         borne.installer()
         try:
             start = time.monotonic()
-            suite = parts._load_borne(names, None, borne)
+            suites = list(parts._load_borne(premier, None, borne))
+            if not import_share:
+                for suite in suites:
+                    suite.reste = seconds
+            if suivants:
+                borne.secondes = self.WITNESS_SHARE_S
+                suites += list(parts._load_borne(
+                    [nom for groupe in suivants for nom in groupe], None, borne))
+            borne.secondes = seconds
+            suite = unittest.TestSuite(suites)
             result_cls = parts._result_class(None, {}, None, None, None, borne)
             if hook is not None:
                 result_cls = type("Hooked", (result_cls,), {"stopTest": hook(borne)})
@@ -197,10 +224,33 @@ class LauncherModuleBoundTest(unittest.TestCase):
         self.assertEqual(self.ran, ["suivant"])
 
     def test_a_hung_test_skips_the_rest_of_its_module(self):
+        """Le test pendu est coupé, le reste du module saute, le suivant joue.
+
+        #10420 : le module suivant ne court pas sous la part du module pendu
+        (voir `run_part`) : une CI chargée ne le coupe plus.
+        """
         names = self.install(_module(
             "test_m8533_pendu",
             test_1_pendu=lambda self_: time.sleep(30),
             test_2_suivant=lambda self_: self.ran.append("pendu.2")), self.following())
+        result, seconds = self.run_part(names)
+        self.assert_bounded(result, seconds, 2)
+
+    def test_a_slow_next_module_setup_is_not_cut_by_the_previous_part(self):
+        """#10420 : la part du module pendu ne court pas après lui.
+
+        Sous une CI chargée, le setUpClass du module témoin avait dépassé sa
+        part de 0.3 s (run 49089989135 : 3 sauts au lieu de 2). La part du
+        module suivant n'est pas sous l'horloge de celle du module pendu :
+        son setUpClass de 0.4 s joue.
+        """
+        names = self.install(_module(
+            "test_m8533_pendu",
+            test_1_pendu=lambda self_: time.sleep(30),
+            test_2_suivant=lambda self_: self.ran.append("pendu.2")), _module(
+            "test_m8533_suivant_lent",
+            setUpClass=classmethod(lambda cls: time.sleep(0.4)),
+            test_ok=lambda self_: self.ran.append("suivant")))
         result, seconds = self.run_part(names)
         self.assert_bounded(result, seconds, 2)
 
@@ -226,7 +276,7 @@ class LauncherModuleBoundTest(unittest.TestCase):
             "import time\ntime.sleep(30)\n", encoding="utf-8")
         self.addCleanup(sys.modules.pop, "tests.test_m8533_import", None)
         names = ["test_m8533_import"] + self.install(self.following())
-        result, seconds = self.run_part(names)
+        result, seconds = self.run_part(names, import_share=True)
         self.assert_bounded(result, seconds, 1)
         (test, _why), = result.skipped
         self.assertEqual(parts._module_of(test), "test_m8533_import")
@@ -246,7 +296,7 @@ class LauncherModuleBoundTest(unittest.TestCase):
                 if borne.module == "test_m8533_import_lent":
                     time.sleep(0.05)  # la charge : le reste de la part passe
             return stop_test
-        result, seconds = self.run_part(names, hook=hook)
+        result, seconds = self.run_part(names, hook=hook, import_share=True)
         self.assert_bounded(result, seconds, 1)
         (test, _why), = result.skipped
         self.assertEqual(parts._module_of(test), "test_m8533_import_lent")
@@ -259,7 +309,7 @@ class LauncherModuleBoundTest(unittest.TestCase):
             "    def test_pendu(self):\n        time.sleep(30)\n", encoding="utf-8")
         self.addCleanup(sys.modules.pop, "tests.test_m8533_lent", None)
         names = ["test_m8533_lent"] + self.install(self.following())
-        result, seconds = self.run_part(names, seconds=2.0)
+        result, seconds = self.run_part(names, seconds=2.0, import_share=True)
         # deux parts auraient laissé ~3,5 s au module ; une seule en laisse 2
         self.assertLess(seconds, 3.0)
         self.assert_bounded(result, 0, 1)
