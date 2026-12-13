@@ -14,11 +14,11 @@ from tests.test_1323_actif import charger_actif
 
 NOW = 10000
 SHA = 'a' * 40
-#: #10000 : R3 est bornée à la fin du 12/12/2026 UTC ; le helper refuse dès
-#: le 13/12 00:00 UTC.
-R3_LAST_SECOND = datetime(2026, 12, 12, 23, 59, 59,
+#: #10000 : R3 est bornée à la fin du 31/01/2027 UTC (renouvelée par #254462 a,
+#: #10401) ; le helper refuse dès le 01/02/2027 00:00 UTC.
+R3_LAST_SECOND = datetime(2027, 1, 31, 23, 59, 59,
                           tzinfo=timezone.utc).timestamp()
-R3_EXPIRED = datetime(2026, 12, 13, tzinfo=timezone.utc).timestamp()
+R3_EXPIRED = datetime(2027, 2, 1, tzinfo=timezone.utc).timestamp()
 
 
 def tick(**data):
@@ -138,7 +138,7 @@ class WorkerDriftTest(unittest.TestCase):
         alert, = self.findings(tick(canon_ref='old'), tag='v2.5.1',
                                now=R3_EXPIRED)
         self.assertIn('taguée v2.5.1', alert['detail'])
-        self.assertIn('R3 a expiré à la fin du 12/12/2026', alert['detail'])
+        self.assertIn('R3 a expiré à la fin du 31/01/2027', alert['detail'])
         self.assertIn('#221906', alert['detail'])
         self.assertIn("réinstallation root par l'owner en séance", alert['detail'])
         self.assertNotIn('ameesh-vm-adapter-reinstall', alert['detail'])
@@ -150,7 +150,7 @@ class WorkerDriftTest(unittest.TestCase):
         self.assertIn('ameesh-vm-adapter-reinstall v2.5.1', before)
         self.assertNotIn('expiré', before)
         after = vm_adapter.r3_reinstall_guidance('v2.5.1', now=R3_EXPIRED)
-        self.assertIn('R3 a expiré à la fin du 12/12/2026', after)
+        self.assertIn('R3 a expiré à la fin du 31/01/2027', after)
         self.assertIn('#221906', after)
         self.assertNotIn('ameesh-vm-adapter-reinstall', after)
         self.assertNotIn('R3.md', after)
@@ -307,7 +307,7 @@ class WorkerDriftTest(unittest.TestCase):
                            vm_adapter=report)
         corps = actif.corps_courrier(attestation, 'proof', now=R3_EXPIRED)
         self.assertIn('taguée v2.5.1', corps)
-        self.assertIn('R3 a expiré à la fin du 12/12/2026', corps)
+        self.assertIn('R3 a expiré à la fin du 31/01/2027', corps)
         self.assertIn('#221906', corps)
         self.assertIn("réinstallation root par l'owner en séance", corps)
         self.assertNotIn('ameesh-vm-adapter-reinstall', corps)

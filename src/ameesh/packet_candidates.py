@@ -1128,12 +1128,16 @@ def inventory(db, project, *, repo: str, clone, target: str | None = None,
     # paquet : sa branche n'est pas cherchée sur l'origin du projet (elle y
     # serait déclarée « branch-not-published »), il n'est ni candidat ni en
     # attente. Ses ids sont rendus à part (`canon_lots`).
+    # #10406 : la branche d'un lot du canon ne porte pas toujours `canon/…`
+    # (#10383, `auditeur/…`) ; son dernier gel nomme alors le dépôt du canon
+    # (`ameesh-freeze-repo:`) : les jalons se lisent avant le tri.
     clones = lot_class.canon_clones(cfg)
+    marks = _marks(db, [int(row["id"]) for row in rows])
     canon_lots = sorted(int(row["id"]) for row in rows
-                        if lot_class._canon_lot(row, clones)[0])
+                        if lot_class.canon_lot(row, clones,
+                                               marks.get(int(row["id"]), ())))
     rows = [row for row in rows if int(row["id"]) not in canon_lots]
     ids = [int(row["id"]) for row in rows]
-    marks = _marks(db, ids)
     overrides = _hold_overrides(hold_overrides)
     holds = _pilot_holds(db, ids, cfg=cfg)
     # #6893 : les exceptions de paquet déclarées au journal (même lecture

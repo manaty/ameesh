@@ -216,6 +216,11 @@ GESTURES = {
     #: cadence déclarée, le paquet suit la fusion du paquet en cours.
     "qa_merge": "lot relu, en attente du paquet : rappeler au pilote de le ranger "
                 "dans le paquet de {slot} (canon §11 bis)",
+    #: #10406 : un lot du canon (dépôt manaty/home) ne passe par aucun paquet ;
+    #: sa PR se fusionne à la tête gelée par le pilote (canon §2).
+    "canon_merge": "lot du canon relu, hors paquet : le pilote fusionne la PR "
+                   "du canon à la tête gelée {sha} (`gh pr merge "
+                   "--match-head-commit <tête gelée>`, canon §2)",
     "qa_merge_no_slot": "lot relu, en attente du paquet : rappeler au pilote de "
                         "le ranger dans le paquet suivant, dès la fusion du "
                         "paquet en cours (canon §11 bis)",
@@ -1632,8 +1637,15 @@ def build(*, items: Iterable[Mapping[str, Any]],
           closed_hosts: Iterable[str] = (),
           zone: str = "UTC",
           next_packet: float | None = None,
-          verdict_family=None) -> dict:
+          verdict_family=None,
+          canon_repos: Iterable[str] = ()) -> dict:
     """Le rapport de débit, calculé sans I/O (témoins et tests).
+
+    `canon_repos` (#10406) : les dépôts `owner/repo` des canons lisibles
+    (`lot_class.canon_clones`), fournis par `read`. Un lot relu dont la
+    branche est `canon/…` ou dont le dernier gel nomme l'un d'eux
+    (`ameesh-freeze-repo:`) attend la fusion de sa PR de canon par le pilote
+    (`canon_merge`), jamais un paquet (`qa_merge`).
 
     `verdict_family` (#10240) : la lecture du reçu exact d'un verdict
     (`merge_queue.verdict_family`), fournie par `read` qui a la base. Sans
@@ -2452,6 +2464,9 @@ def build(*, items: Iterable[Mapping[str, Any]],
                            "age_s": age, "who": who, "gesture": gesture,
                            "level": level, "human": bool(human)}, **extra))
 
+    from . import lot_class
+    canon_clones = [("", str(slug).strip().lower())
+                    for slug in canon_repos or () if str(slug or "").strip()]
     if next_packet is not None:
         from zoneinfo import ZoneInfo
         merge_gesture = GESTURES["qa_merge"].format(
@@ -2641,6 +2656,18 @@ def build(*, items: Iterable[Mapping[str, Any]],
                          level=2,
                          human=(_human_wait(state)
                                 or str(assignee).startswith("human:")))
+                continue
+            # #10406 : un lot du canon n'entre dans aucun paquet
+            # (paquet-candidats l'écarte, #9754) : l'attente nomme la fusion
+            # de sa PR de canon par le pilote, à la tête gelée.
+            if lot_class.canon_lot(by_id.get(row_lot) or {}, canon_clones,
+                                   milestones_by_lot.get(row_lot, [])):
+                since = max(row["frozen_ts"], row.get("verdict_ok_ts") or 0.0)
+                add_wait("canon_merge", row, since, "pilote",
+                         GESTURES["canon_merge"].format(
+                             sha=str(row.get("frozen_sha") or "?")[:12]),
+                         level=2, human=_human_wait(state),
+                         **dependents_of(row["lot"]))
                 continue
             member = _open_packet_member(row, packets_by_lot)
             if member is None:
@@ -4269,6 +4296,19 @@ def human_route_names(cfg, agents, canons) -> set[str]:
     return names
 
 
+def _canon_repos(cfg, unreadable: list) -> list[str]:
+    """#10406 : les dépôts des canons lisibles, pour reconnaître un lot du
+    canon à la marque de son gel. Illisibles : consigné, aucun dépôt (la
+    branche `canon/…` reste reconnue)."""
+    try:
+        from . import lot_class
+        return [slug for _path, slug in lot_class.canon_clones(cfg) if slug]
+    except Exception as exc:  # noqa: BLE001 - canons illisibles, consigné
+        unreadable.append("canon repositories unreadable: %s"
+                          % " ".join(str(exc).split())[:160])
+        return []
+
+
 def read(db, *, cfg=None, now: float | None = None, hours: int = DEFAULT_HOURS,
          wait_s: float = DEFAULT_WAIT_S, ci_hours: int = DEFAULT_CI_HOURS,
          ci_slow_s: float = DEFAULT_CI_SLOW_S, canons=None,
@@ -4582,7 +4622,8 @@ def _read(db, *, cfg, now, hours, wait_s, ci_hours, ci_slow_s, canons,
                    human_routes=human_routes,
                    review_pilots=review_pilots,
                    closed_hosts=closed_hosts, zone=zone,
-                   next_packet=next_packet, verdict_family=verdict_family)
+                   next_packet=next_packet, verdict_family=verdict_family,
+                   canon_repos=_canon_repos(cfg, unreadable))
     annotate_candidate_causes(db, cfg, report, milestones, unreadable)
     report["capacity"] = read_capacity(db, cfg=cfg, now=now, hours=hours, turns=turns,
                                        canons=canons, unreadable=unreadable,

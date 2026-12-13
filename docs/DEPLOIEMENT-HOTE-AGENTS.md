@@ -818,7 +818,8 @@ sous ce commit ». La séquence ne peut pas le faire elle-même : en mode serveu
 `vm.sh` passe par `ssh root@$VM`, installe `/opt/ameesh` et écrit
 `/root/.cache/ameesh` ; le compte de staging n’a pas de chemin root vers le
 serveur. Le geste est donc celui du **bureau**, après chaque coupure, sous le
-droit root permanent de la décision owner #219407 (#7372, jusqu’au 12/12/2026 ;
+droit root permanent de la décision owner #219407 (#7372, jusqu’au 12/12/2026),
+renouvelé jusqu’au 31/01/2027 par #254462 a et #254474 (#10401) ;
 #215688 ne couvrait que #7152) :
 depuis le compte de staging, avec son `BASCULE_ENV` (`VM` = adresse du serveur,
 `PERSONAS_VM` vide), `deploy/mise-a-jour/vm.sh verifier`, `vm.sh installer
@@ -849,6 +850,17 @@ release, sous `release.projects.<projet>.staging_rights` :
 ```json
 {"gesture": "root", "beneficiary": "bureau", "host": "manaty-mesh-1",
  "lot": 7372, "decision": 219407, "option": "a", "expires": "2026-12-12"}
+```
+
+**Renouvellement (#10401).** Le 13/12/2026, l’owner a renouvelé ce droit jusqu’au
+31/01/2027, même périmètre (décision #254462 a). Le libellé de #254462 ne nomme
+pas le bénéficiaire, donc la garde le refuse. La décision #254474 (lot #10401)
+reprend ce droit dans la clause ci-dessous. Une fois #254474 a signée, l’entrée
+de configuration devient :
+
+```json
+{"gesture": "root", "beneficiary": "bureau", "host": "manaty-mesh-1",
+ "lot": 10401, "decision": 254474, "option": "a", "expires": "2027-01-31"}
 ```
 
 La décision n’est qu’une référence : à chaque passage, la garde la relit
