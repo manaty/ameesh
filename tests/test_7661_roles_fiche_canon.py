@@ -144,7 +144,7 @@ class RoleTimersTest(unittest.TestCase):
         self.assertTrue(report["auditor"])
         self.assertFalse(report["observation"])
         self.assertEqual([item["name"] for item in report["timers"]],
-                         ["auditeur-court", "estimates"])
+                         ["auditeur-court", "estimates", "repair-sweep"])
 
     def test_a_bare_profile_installs_nothing_special(self):
         report = self.plan(row("dev", []))

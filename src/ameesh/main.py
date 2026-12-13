@@ -254,6 +254,10 @@
         rapport A1–A12 en lecture seule (étude #6308, unité U1) : compteurs de
         la fenêtre UTC, inconnues déclarées ; alertes ≠ défauts, événements
         ≠ runs ;
+  ameesh repair-sweep [--json] [--project P] [--days N] [--at T] [--max-windows N] [--dry-run]
+        passe quotidienne A12 de l'auditeur (étude #6308, U18) : synthèse de
+        U1 et alertes sans lot groupées par clé de cause R2, une par fenêtre,
+        sous le bail ; observation seule, aucun lot ouvert ;
   ameesh replay bench|run|report   banc de rejeu comparatif (#3264 B, L15) :
         trois {works} {delivered} sur leur base gelée, version installée et version
         évaluée, relecture croisée à l'aveugle ;
@@ -582,6 +586,12 @@ def _dispatch(argv: list[str] | None) -> int:
         # UTC fixe, inconnues déclarées ; n'ouvre aucun lot, n'active rien.
         from . import repair_report
         return repair_report.main(rest)
+    if command in ("repair-sweep", "repair_sweep"):
+        # #10400 (étude #6308, U18/R7) : passe quotidienne A12 de l'auditeur,
+        # une synthèse par fenêtre sous le bail ; observation seule, aucun lot
+        # ouvert, aucune réparation.
+        from . import repair_sweep
+        return repair_sweep.main(rest)
     if command in ("model-report", "model_report"):
         # #6660 (étude #6650, M1) : rapport d'évaluation des modèles en lecture
         # seule ; fenêtre UTC fixe, cohortes séparées, inconnues déclarées ;

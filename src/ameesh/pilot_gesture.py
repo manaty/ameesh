@@ -90,11 +90,11 @@ from dataclasses import dataclass, field
 from . import agent_names, identity, registry, storage
 
 #: the pilot gestures, the elected release pass, the nightly reference-table
-#: publication (the auditor's pass, #10186) and the no-op `canary` (EP7 P3,
-#: `ameesh role canary`, #3433); kept explicit so a typo can never create a
-#: new event namespace by accident
+#: publication (the auditor's pass, #10186), the daily A12 synthesis (#10400)
+#: and the no-op `canary` (EP7 P3, `ameesh role canary`, #3433); kept explicit
+#: so a typo can never create a new event namespace by accident
 GESTURES = ("merge", "queue", "assign", "packet", "decision", "canary", "release",
-            "publish")
+            "publish", "sweep")
 #: event type written in `ameesh_events` (append-only, one year by default)
 EVENT = "pilot.gesture"
 #: minimum lease duration used to hold the role while the gesture runs (the
