@@ -1582,7 +1582,7 @@ def vm_adapter_findings(tick, attested, canon_ref, *, now, descends=None,
         # le courrier de staging (deploy/mise-a-jour/actif.py) le nomme.
         # #9987 : nommer le geste réellement posé (R3), pas l'outil de
         # rattrapage, absent tant que sa pose root n'est pas faite.
-        # #10000 : R3 expire le 12/12/2026 ; après, le repli est le feu root
+        # #10000 : R3 expire le 31/01/2027 (#10401) ; après, le repli est le feu root
         # de l'owner en séance, jamais un geste expiré.
         from . import vm_adapter
         following = ('taguée %s : rattrapage dû au geste root, %s. '

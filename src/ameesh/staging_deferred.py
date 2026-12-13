@@ -30,7 +30,8 @@ host's active commit must be the tagged one or a descendant of it (a rollback
 or an old catch-up at an ancestor is still a lag, #7365 review).
 
 #7372: the owner gave the avatar a standing root right for this gesture
-(decision #219407, signed 2026-11-16, until 2026-12-12, revocable). The
+(decision #219407, signed 2026-11-16, until 2026-12-12, revocable; renewed
+until 2027-01-31 by #254462 a, restated as a grant clause in #254474, #10401). The
 right comes from the project configuration (``staging_rights``: host,
 decision, expiry), and the decision is re-read on each pass: a withdrawal or
 a superseding decision takes effect without a release. The avatar's four
