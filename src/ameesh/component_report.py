@@ -37,6 +37,17 @@ Les preuves partagées viennent du journal du mesh, selon le champ
 le tick de l'exécutant de staging, le tick du worker de l'adaptateur. La
 sonde locale (V2) complète la ligne de l'hôte qui lance le rapport : c'est la
 seule lecture des helpers root, toujours statique.
+
+**Processus contre lien installé** (relecture cx2 de 75dc24d8a9eb). Pour un
+composant prouvé par le tick d'un processus (``PROCESS_EVIDENCE`` : exécutant
+de staging, worker de l'adaptateur), la sonde locale ne lit que le lien du
+venv **installé** ; le tick porte le venv **lancé** et, pour l'adaptateur,
+l'alerte ``vm_adapter_drift``. Les deux preuves sont gardées et comparées
+(``merge_process``) : le tick reste l'identité de la ligne, le lien local
+s'ajoute aux identités qui doivent aussi contenir la release (``also``), et
+l'alerte du tick est conservée. Un lien récent ne masque donc jamais un
+processus resté sur l'ancienne release. Un tick périmé, ou absent, reste
+non concluant, quel que soit le lien : le processus n'est pas relevé.
 """
 from __future__ import annotations
 
@@ -53,6 +64,9 @@ DEFERRABLE_KINDS = ("server", "workstation")
 #: Classe du registre ← ``staging.kind`` de la fiche (même table que V2).
 CLASS_BY_KIND = {"agents": "agents", "server": "serveur",
                  "workstation": "poste"}
+
+#: les preuves qui relèvent le venv d'un processus en cours, pas son lien
+PROCESS_EVIDENCE = ("executor-tick", "adapter-tick")
 
 _HEX = re.compile(r"[0-9a-f]{7,40}")
 _SHA = re.compile(r"[0-9a-f]{40}")
@@ -344,6 +358,32 @@ def build(registry: dc.Registry, hosts, observations: dict,
                   now=now, registry_digest=registry.digest)
 
 
+def merge_process(held: Observation | None,
+                  local: Observation) -> Observation:
+    """Le tick d'un processus (``held``) et la sonde locale de son lien
+    installé (``local``), gardés ensemble.
+
+    Le tick reste l'identité ; le lien installé, s'il diffère, doit aussi
+    contenir la release ; l'alerte et le motif du tick sont conservés. Sans
+    tick, ou sur un tick périmé (identité absente), la ligne reste non
+    concluante : le lien seul ne dit pas ce qui tourne."""
+    installed = local.identity
+    if held is None:
+        return Observation(
+            None, "sonde locale (lien installé)", local.observed_at,
+            reason="processus non relevé (aucun tick)%s" % (
+                " ; lien installé %s" % installed[:12] if installed else ""))
+    also = list(held.also)
+    if installed and installed != held.identity and installed not in also:
+        also.append(installed)
+    reason = held.reason
+    if held.identity is None and installed:
+        reason = "%s ; lien installé %s" % (
+            held.reason or "processus non relevé", installed[:12])
+    return replace(held, also=tuple(also), reason=reason,
+                   source=held.source + " + sonde locale")
+
+
 def collect(registry: dc.Registry, read_release, read_observations,
             history: History, *, hosts, now: float, due_soon_s=dc.DUE_SOON_S,
             local=None) -> Report:
@@ -354,7 +394,9 @@ def collect(registry: dc.Registry, read_release, read_observations,
     release qui n'est plus la bonne. ``read_release()`` rend ``(release,
     releases précédentes)`` ; ``read_observations()`` rend ``(observations,
     versions)`` ; ``local`` (hôte, observations) complète la ligne de l'hôte
-    qui lance le rapport, une observation locale concluante l'emportant."""
+    qui lance le rapport, une observation locale concluante l'emportant —
+    sauf pour une preuve de processus (``PROCESS_EVIDENCE``), où les deux
+    sont gardées et comparées (``merge_process``)."""
     release, releases = read_release()
     observations, versions = read_observations()
     observations = dict(observations)
@@ -363,6 +405,14 @@ def collect(registry: dc.Registry, read_release, read_observations,
         host, readings = local
         for name, observation in (readings or {}).items():
             held = observations.get((host, name))
+            try:
+                evidence = registry.get(name).evidence
+            except KeyError:
+                evidence = None
+            if evidence in PROCESS_EVIDENCE:
+                # la version reste celle du processus relevé, jamais du lien
+                observations[(host, name)] = merge_process(held, observation)
+                continue
             if (held is None or held.identity is None
                     or observation.identity is not None
                     or observation.fingerprint is not None):

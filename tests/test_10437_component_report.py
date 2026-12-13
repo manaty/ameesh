@@ -257,6 +257,83 @@ class SharedEvidence(unittest.TestCase):
                          dc.INCONCLUSIVE)
 
 
+PROCESS_REGISTRY = dc.compile_registry(json.dumps({
+    "schema": dc.SCHEMA,
+    "components": [
+        {"name": "executor", "host_classes": ["agents"], "placement": "staging",
+         "executor": "staging", "proof": "venv-path", "evidence": "executor-tick",
+         "probe": ["/usr/bin/readlink", "/z"]},
+        {"name": "adapter", "host_classes": ["agents"], "placement": "root",
+         "executor": "bureau", "proof": "venv-path", "evidence": "adapter-tick",
+         "probe": ["/usr/bin/readlink", "/y"]},
+    ]}))
+
+
+class ProcessAgainstInstalledLink(unittest.TestCase):
+    """Relecture cx2 de 75dc24d8a9eb : un lien installé récent ne masque
+    jamais un processus resté sur l'ancienne release, ni son alerte."""
+
+    def report(self, observations, local):
+        return cr.collect(
+            PROCESS_REGISTRY, lambda: (ACTIVE, OLDER),
+            lambda: (observations, {}), FakeHistory(), hosts=HOSTS, now=NOW,
+            local=("vm-1", local))
+
+    def adapter_tick(self, running, *, ts=NOW - 60):
+        tick = {"id": 7, "ts": ts, "data": {
+            "host": "vm-1", "venv": "venv-" + running[:12],
+            "running_venv": "venv-" + running[:12], "version": "2.27.2",
+            "canon_ref": "x", "failure": None}}
+        return cr.adapter_observations([tick], PROCESS_REGISTRY, sha=B,
+                                       canon_ref="x", now=NOW)
+
+    def test_adapter_recent_link_old_worker_stays_behind_with_alert(self):
+        report = self.report(self.adapter_tick(A), {"adapter": obs(B)})
+        pair = state_of(report, "vm-1", "adapter")
+        self.assertEqual(pair.state, dc.BEHIND)
+        self.assertEqual(pair.alert, "vm_adapter_drift")
+        self.assertEqual(pair.observed, A[:12])
+        self.assertIn("sonde locale", pair.source)
+
+    def test_executor_recent_link_old_process_stays_behind(self):
+        ticks = {("k", "vm-1"): {"id": 3, "ts": NOW - 60, "data": {
+            "executor_venv": {"running": "venv-" + A[:12]}}}}
+        shared = cr.executor_observations(ticks, PROCESS_REGISTRY, now=NOW)
+        report = self.report(shared, {"executor": obs(B)})
+        pair = state_of(report, "vm-1", "executor")
+        self.assertEqual(pair.state, dc.BEHIND)
+        self.assertEqual(pair.observed, A[:12])
+
+    def test_old_link_behind_running_process_is_behind(self):
+        ticks = {("k", "vm-1"): {"id": 3, "ts": NOW - 60, "data": {
+            "executor_venv": {"running": "venv-" + B[:12]}}}}
+        shared = cr.executor_observations(ticks, PROCESS_REGISTRY, now=NOW)
+        report = self.report(shared, {"executor": obs(A)})
+        self.assertEqual(state_of(report, "vm-1", "executor").state, dc.BEHIND)
+
+    def test_stale_tick_stays_inconclusive_whatever_the_link(self):
+        report = self.report(self.adapter_tick(B, ts=NOW - 2 * DAY),
+                             {"adapter": obs(B)})
+        pair = state_of(report, "vm-1", "adapter")
+        self.assertEqual(pair.state, dc.INCONCLUSIVE)
+        self.assertIn("lien installé", pair.detail)
+
+    def test_no_tick_link_alone_proves_nothing(self):
+        report = self.report({}, {"executor": obs(B), "adapter": obs(B)})
+        for name in ("executor", "adapter"):
+            pair = state_of(report, "vm-1", name)
+            self.assertEqual(pair.state, dc.INCONCLUSIVE, name)
+            self.assertIn("aucun tick", pair.detail)
+
+    def test_both_current_is_up_to_date(self):
+        ticks = {("k", "vm-1"): {"id": 3, "ts": NOW - 60, "data": {
+            "executor_venv": {"running": "venv-" + D[:12]}}}}
+        shared = cr.executor_observations(ticks, PROCESS_REGISTRY, now=NOW)
+        report = self.report(shared, {"executor": obs(B)})
+        self.assertEqual(state_of(report, "vm-1", "executor").state,
+                         dc.UP_TO_DATE)
+
+
 class ObservationOnly(unittest.TestCase):
     def test_module_writes_nothing_and_raises_no_alert(self):
         text = (ROOT / "src" / "ameesh" / "component_report.py").read_text()
