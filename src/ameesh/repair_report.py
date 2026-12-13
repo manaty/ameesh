@@ -70,6 +70,15 @@ absente, illisible, invalide ou d'un schéma inconnu reste `inconnu`, avec le
 code du lecteur dans la raison. Tranche 1 : observation seule, le rapport
 n'appelle jamais `repair_policy.admit`.
 
+#10399 (R5) : A7 lit les jalons déjà écrits — le SHA gelé comme digest, les
+derniers verdicts par relecteur liés à la tête gelée, et l'empreinte `diff`
+(#4173) comparée au `scope` du plan R3. Aucun nouveau champ d'avis, aucun
+reçu de réparation : `repair_authority.classify` dit si le contenu a changé
+après avis (`diffs_changes_apres_avis`), si le diff sort du périmètre du plan
+(`diffs_hors_perimetre`) et combien de lots restent inconnus faute de plan
+complet, de gel, d'avis ou d'empreinte à la tête gelée. A7 ne retient ni gel,
+ni avis, ni paquet, ni fusion : c'est une observation de la tranche 1.
+
 Sortie : `ameesh-repair-report/1` en `--json`, un tableau lisible sinon.
 """
 from __future__ import annotations
@@ -83,8 +92,9 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping, Sequence
 
-from . import (reproduction_plan, repair_correlation, repair_policy,
-               repair_proof, repair_signals, repair_triage, storage)
+from . import (reproduction_plan, repair_authority, repair_correlation,
+               repair_policy, repair_proof, repair_signals, repair_triage,
+               storage)
 
 SCHEMA = "ameesh-repair-report/1"
 #: la section « Écart mesuré sur une semaine » et ses requêtes reproductibles
@@ -201,11 +211,32 @@ UNKNOWN = {
         "la couverture A6 n'est pas calculable : les plans ou la cohorte "
         "n'ont pas été lus"),
     "gestes_avec_digest": (
-        "aucun reçu lié à un plan de réparation : l'autorité par digest n'est "
-        "pas mesurée"),
+        "les jalons A7 de la cohorte n'ont pas été lus : le SHA gelé lié au "
+        "dernier verdict n'est pas mesuré"),
     "gestes_hors_scope": (
-        "aucun reçu lié à un plan de réparation : les gestes hors portée ne "
-        "sont pas mesurés"),
+        "les jalons A7 de la cohorte n'ont pas été lus : les gestes hors "
+        "portée ne sont pas mesurés"),
+    "lots_a7_lus": (
+        "les jalons A7 de la cohorte n'ont pas été lus : le nombre de lots "
+        "où A7 n'est plus inconnu n'est pas mesuré"),
+    "diffs_changes_apres_avis": (
+        "les jalons A7 de la cohorte n'ont pas été lus : un diff changé "
+        "après le dernier avis n'est pas mesuré"),
+    "diffs_hors_perimetre": (
+        "les jalons A7 de la cohorte n'ont pas été lus : un diff hors du "
+        "périmètre du plan R3 n'est pas mesuré"),
+    "lots_sans_plan": (
+        "les plans de reproduction de la cohorte n'ont pas été lus : un lot "
+        "sans plan n'est pas compté"),
+    "lots_sans_gel": (
+        "les jalons A7 de la cohorte n'ont pas été lus : un lot sans gel "
+        "n'est pas compté"),
+    "lots_sans_avis": (
+        "les jalons A7 de la cohorte n'ont pas été lus : un lot sans verdict "
+        "n'est pas compté"),
+    "portees_inconnues": (
+        "les empreintes de diff de la cohorte n'ont pas été lues : une "
+        "empreinte absente ou d'une autre tête n'est pas comptée"),
     "preuves_verification": (
         "les preuves avant/après de la cohorte n'ont pas été lues : une "
         "preuve absente n'est pas mesurée par ce rapport"),
@@ -330,10 +361,34 @@ LIMITS = {
         "observation, jamais une autorisation",
     ),
     "A7": (
-        "une preuve (hash, attestation) n'est pas une permission ; aucun reçu "
-        "de réparation n'est lu par ce rapport",
-        "un contenu changé après l'accord doit être hors portée, jamais "
-        "converti en accord sur le nouveau diff",
+        "une preuve (hash, attestation) n'est pas une permission ; ce lecteur "
+        "ne lit aucun reçu de réparation et n'en crée aucun",
+        "un contenu changé après l'accord est hors portée, jamais converti "
+        "en accord sur le nouveau diff",
+        "le digest est le SHA gelé et l'avis le jalon `verdict` déjà écrit "
+        "(§6) : aucun champ d'avis nouveau n'est ajouté",
+        "les verdicts sont lus par relecteur, le dernier de chacun ; un "
+        "réalignement #2442 recopié sur la nouvelle tête reste lié, un regel "
+        "sans report laisse le verdict sur une autre tête",
+        "un relecteur dont le siège a été remplacé après un gel garde son "
+        "dernier verdict sur l'ancienne tête : le lecteur le compte comme un "
+        "diff changé après avis ; la désignation du gel dit si son siège "
+        "était encore requis",
+        "le périmètre comparé est le `scope` du dernier plan R3 complet ; un "
+        "lot sans plan ou au plan incomplet reste inconnu, jamais zéro",
+        "l'empreinte comparée est la source `diff` (#4173), jamais "
+        "l'estimation d'intake ni le périmètre manuel ; une empreinte absente "
+        "ou d'une autre tête rend la portée inconnue",
+        "la lecture ne relit pas le journal #2442 : elle s'appuie sur les "
+        "jalons de gel et de verdict déjà écrits",
+        "un geste hors portée est compté, jamais refusé par ce lecteur : "
+        "aucune condition de porte, tranche 1 en observation seule",
+        "`gestes_avec_digest` (avis liés au gel) et `gestes_hors_scope` "
+        "(diff changé après avis ou hors du plan) sont deux mesures "
+        "indépendantes : un même lot peut être compté dans les deux",
+        "`lots_sans_plan` compte les lots dont le périmètre reste inconnu "
+        "même quand leur avis est lié au gel ; `lots_a7_lus` ne compte que "
+        "les lots où les deux mesures sont connues",
     ),
     "A8": (
         "absence de preuve n'est jamais verte ; le non-concluant ne retient "
@@ -531,6 +586,58 @@ _PROOF_SQL = """
      ORDER BY c.id
 """
 
+#: R5 (#10399) : la lecture A7 — un lot de défaut de la cohorte par ligne,
+#: avec son dernier gel, son dernier plan et les derniers verdicts (un par
+#: relecteur) jusqu'à l'instant du relevé. Les verdicts sont lus par
+#: `DISTINCT ON` avant le gel de l'instant : un verdict postérieur au relevé
+#: n'entre pas. L'empreinte `diff` (#4173) est du domaine dev : le noyau la
+#: lit par le contrat de stockage (`work_footprints.for_items`) et l'attache
+#: après coup, jamais par un SQL propre (test_7650). Le LEFT JOIN garde les
+#: lots sans plan, sans gel ou sans avis.
+_AUTHORITY_SQL = """
+    WITH cohort AS (
+      SELECT id
+        FROM work_items
+       WHERE app = %s AND type = 'bug'
+         AND created_at >= to_timestamp(%s)
+         AND created_at <  to_timestamp(%s)
+    ),
+    latest_verdicts AS (
+      SELECT DISTINCT ON (m.work_item_id, m.actor)
+             m.work_item_id, m.sha, m.verdict, m.actor
+        FROM work_item_milestones m
+        JOIN cohort c ON c.id = m.work_item_id
+       WHERE m.kind = 'verdict'
+         AND m.at <= to_timestamp(%s)
+       ORDER BY m.work_item_id, m.actor, m.at DESC, m.id DESC
+    )
+    SELECT c.id AS work_item_id,
+           f.sha AS freeze_sha,
+           r.evidence AS plan,
+           v.verdicts AS verdicts
+      FROM cohort c
+      LEFT JOIN LATERAL (
+        SELECT sha FROM work_item_milestones
+         WHERE work_item_id = c.id AND kind = 'frozen'
+           AND at <= to_timestamp(%s)
+         ORDER BY at DESC, id DESC LIMIT 1
+      ) f ON true
+      LEFT JOIN LATERAL (
+        SELECT evidence FROM work_item_events
+         WHERE work_item_id = c.id AND evidence IS NOT NULL
+           AND evidence->>'schema' = %s AND created_at <= to_timestamp(%s)
+         ORDER BY id DESC LIMIT 1
+      ) r ON true
+      LEFT JOIN LATERAL (
+        SELECT jsonb_agg(jsonb_build_object(
+                   'sha', l.sha, 'verdict', l.verdict, 'actor', l.actor)
+                 ORDER BY l.actor) AS verdicts
+          FROM latest_verdicts l
+         WHERE l.work_item_id = c.id
+      ) v ON true
+     ORDER BY c.id
+"""
+
 _ALERTS_SQL = """
     SELECT data->>'alert' AS alerte, count(*) AS levees,
            count(*) FILTER (WHERE data->>'lot' IS NULL) AS sans_reference_lot
@@ -656,11 +763,17 @@ def read(db, *, project: str = DEFAULT_PROJECT, now: Any = None,
                                   reproduction_plan.SCHEMA, at)),
             (_PROOF_SQL, (project, start_ts, end_ts, repair_proof.SCHEMA, at,
                           at, reproduction_plan.SCHEMA, at)),
+            (_AUTHORITY_SQL, (project, start_ts, end_ts, at, at,
+                              reproduction_plan.SCHEMA, at)),
         ])
         journal_summary = storage.of(tx).repair_signals.summary(
             project=project, since=start_ts, until=end_ts)
         retry_summary = storage.of(tx).repair_signals.retry_summary(
             project=project, since=start_ts, until=end_ts)
+        # #10399 : l'empreinte `diff` (table dev) est lue par le contrat de
+        # stockage, dans la même transaction en lecture seule.
+        authority_rows = _with_diff_footprints(tx, results[-1], at)
+        results = results[:-1]
     cohort_rows, alert_rows, occurrence_rows, open_rows, link_rows, qa_rows, \
         staging_rows, signal_rows, plan_rows, proof_rows = results
     # #6323 : la vue des attestations et le journal se lisent hors de la
@@ -687,10 +800,54 @@ def read(db, *, project: str = DEFAULT_PROJECT, now: Any = None,
         policy=policy,
         plans=plan_rows,
         proofs=proof_rows,
+        authority=authority_rows,
     )
 
 
 # -- calcul (pur, témoin-testable sans base) ---------------------------------
+
+def _with_diff_footprints(tx, rows: Sequence[Mapping[str, Any]] | None,
+                          at: float) -> list[dict[str, Any]]:
+    """#10399 : attache l'empreinte `diff` (#4173) aux lots de la cohorte.
+
+    `work_item_footprints` est une table du domaine dev : le noyau la lit par
+    le contrat de stockage (`work_footprints.for_items`), jamais par un SQL
+    propre (test_7650). Seules les lignes de source `diff` et créées au plus
+    tard à l'instant du relevé sont retenues ; une empreinte absente, d'une
+    autre tête ou d'une autre source laisse la portée inconnue.
+    """
+    rows = list(rows or ())
+    if not rows:
+        return rows
+    ids = [int(row["work_item_id"]) for row in rows]
+    found = storage.of(tx).work_footprints.for_items(ids)
+    by_lot: dict[int, dict[str, set[str]]] = {}
+    for line in found or ():
+        if str(line.get("source") or "") != "diff":
+            continue
+        created = line.get("created_ts")
+        try:
+            if created is not None and float(created) > float(at):
+                continue
+        except (TypeError, ValueError):
+            continue
+        entry = by_lot.setdefault(int(line["work_item_id"]),
+                                  {"paths": set(), "heads": set()})
+        path = str(line.get("path") or "").strip()
+        if path:
+            entry["paths"].add(path)
+        head = str(line.get("head") or "").strip().lower()
+        if head:
+            entry["heads"].add(head)
+    attached = []
+    for row in rows:
+        row = dict(row)
+        entry = by_lot.get(int(row["work_item_id"]))
+        row["diff_paths"] = sorted(entry["paths"]) if entry else None
+        row["diff_heads"] = sorted(entry["heads"]) if entry else None
+        attached.append(row)
+    return attached
+
 
 def _int(row: Mapping[str, Any] | None, key: str) -> int | None:
     if not row or key not in row or row[key] is None:
@@ -964,7 +1121,8 @@ def build(*, project: str = DEFAULT_PROJECT, at: float,
           retry_summary: Mapping[str, Any] | None = None,
           policy: repair_policy.Policy | None = None,
           plans: Sequence[Mapping[str, Any]] | None = None,
-          proofs: Sequence[Mapping[str, Any]] | None = None) -> dict[str, Any]:
+          proofs: Sequence[Mapping[str, Any]] | None = None,
+          authority: Sequence[Mapping[str, Any]] | None = None) -> dict[str, Any]:
     """Assemble le rapport depuis les lignes lues (aucune base ici).
 
     Chaque mesure vaut `None` quand elle n'a pas pu être lue : le compteur
@@ -990,6 +1148,11 @@ def build(*, project: str = DEFAULT_PROJECT, at: float,
     `proofs` (#10398, R4) est la lecture A8 : une ligne par lot de défaut de
     la cohorte, `{work_item_id, proof, freeze_sha, plan}`. Sans elle
     (appelant N-1), A8 reste inconnu ; une lecture partielle aussi.
+
+    `authority` (#10399, R5) est la lecture A7 : une ligne par lot de défaut
+    de la cohorte, `{work_item_id, freeze_sha, plan, diff_heads,
+    diff_paths, verdicts}`. Sans elle (appelant N-1), A7 reste inconnu ; une
+    lecture partielle aussi.
     """
     if end <= start:
         raise RepairReportError("fenêtre vide ou inversée")
@@ -1023,6 +1186,16 @@ def build(*, project: str = DEFAULT_PROJECT, at: float,
 
     def proof(key):
         return proof_counts[key] if proof_counts is not None else None
+
+    # #10399 (R5) : A7 classe les jalons de chaque lot de défaut de la
+    # cohorte ; un lot sans plan complet, sans gel, sans avis ou sans
+    # empreinte `diff` de la tête gelée reste inconnu, jamais zéro.
+    authority_counts = (repair_authority.counts(
+        authority, total=cohort_counts["lots"])
+        if authority is not None else None)
+
+    def auth(key):
+        return authority_counts[key] if authority_counts is not None else None
 
     # #6323 — A1 : les enveloppes U2 des alertes lues ; A4 : leur corrélation
     # U4. Sans signal lu, aucun compteur n'est un zéro ; sans vue des
@@ -1108,8 +1281,16 @@ def build(*, project: str = DEFAULT_PROJECT, at: float,
                                if plan_counts is not None else None),
         },
         "A7": {
-            "gestes_avec_digest": None,
-            "gestes_hors_scope": None,
+            "lots_a7_lus": auth("lots_a7_lus"),
+            "gestes_avec_digest": auth("gestes_avec_digest"),
+            "gestes_hors_scope": auth("gestes_hors_scope"),
+            "diffs_changes_apres_avis": auth("diffs_changes_apres_avis"),
+            "diffs_hors_perimetre": auth("diffs_hors_perimetre"),
+            "lots_sans_plan": auth("lots_sans_plan"),
+            "plans_incomplets": auth("plans_incomplets"),
+            "lots_sans_gel": auth("lots_sans_gel"),
+            "lots_sans_avis": auth("lots_sans_avis"),
+            "portees_inconnues": auth("portees_inconnues"),
         },
         "A8": {
             "preuves_verification": proof("probantes"),
