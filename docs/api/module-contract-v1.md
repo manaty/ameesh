@@ -1,6 +1,6 @@
 # External module public contract, version 1
 
-Contract revision: **1.36, 13 December 2026**. Scope: an
+Contract revision: **1.37, 13 December 2026**. Scope: an
 installed external module and its client processes. Reference:
 [#5827](https://github.com/manaty/ameesh/issues/5827),
 first document tranche [#5856](https://github.com/manaty/ameesh/issues/5856).
@@ -183,6 +183,12 @@ second call replaces the envelope; `ACCOUNT_BUDGET_SCHEMA` is the feature
 probe. It is additive to 1.34 and changes neither the existing fixture
 states nor `create()`/`close()`.
 Revision 1.36 adds `ameesh.public.agents.observe(db, agents)` (#10428, manaty/ameesh#7539): the in-process read of the batch document `ameesh-agent-observations/1`, identical to `ameesh agent observe --agents … --json` on the same connection, and pins the canon grammar of the declared policy (`session_policy` one of `par-lot`, `taille`, `jamais`, else `null`; `context_max_tokens` and `failure_wait_min` whole numbers ≥ 0, `0` declared and distinct from `null`). No document field is added; it is additive to 1.35.
+Revision 1.37 adds the observation storage refusal is an `ObservationError` on
+`ameesh.public.agents` (#10429): `UnsupportedStorage` derives from both
+`ObservationError` and the `UnsupportedStorage` of `ameesh.public.database`,
+so a caller catching the surface's common error catches every refusal and one
+already catching the database class keeps working; it is additive to
+1.36.
 
 The [Contoso mapping](../design/contoso-public-contract-mapping.md) records the concrete
 consumer and the missing surfaces. This document defines the supported boundary;
