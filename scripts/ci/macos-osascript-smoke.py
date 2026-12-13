@@ -33,12 +33,21 @@ DEFAULT_TIMEOUT_S = 10.0
 DEFAULT_COMPILE_TIMEOUT_S = 30.0
 
 
+#: racine du dépôt (`scripts/ci/<ce script>`)
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+
+
 def _bootstrap() -> pathlib.Path:
-    """Rend le paquet importable quand le script est lancé hors `python -m`."""
-    root = pathlib.Path(__file__).resolve().parents[2]
-    if str(root) not in sys.path:
-        sys.path.insert(0, str(root))
-    return root
+    """Rend le paquet importable hors `python -m` et hors CI.
+
+    La CI pose `PYTHONPATH=src` ; un lancement direct depuis un checkout
+    propre (B d'ameesh-cx2 #54222) n'a pas cette variable : `src/` est donc
+    ajouté au chemin ici.
+    """
+    for candidate in (ROOT / "src", ROOT):
+        if candidate.is_dir() and str(candidate) not in sys.path:
+            sys.path.insert(0, str(candidate))
+    return ROOT
 
 
 def applescript() -> str:
@@ -49,7 +58,7 @@ def applescript() -> str:
     return notify._applescript(TITLE, BODY, "normal")
 
 
-def display(script: str, env: dict, timeout: float) -> tuple[bool, str]:
+def display(env: dict, timeout: float) -> tuple[bool, str]:
     """Tente l'affichage réel par `notify.send()` (chemin produit, borné).
 
     Rend `(affiche, detail)` ; ne lève jamais : un échec ou un délai est le
@@ -105,7 +114,7 @@ def main(argv: list | None = None) -> int:
     if args.osascript:
         env["AMEESH_OSASCRIPT_BIN"] = args.osascript
 
-    affiche, detail = display(script, env, args.timeout)
+    affiche, detail = display(env, args.timeout)
     if affiche:
         print("osascript: notification affichée")
         return 0

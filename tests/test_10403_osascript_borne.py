@@ -17,6 +17,7 @@ jamais.
 from __future__ import annotations
 
 import importlib.util
+import os
 import pathlib
 import subprocess
 import sys
@@ -128,6 +129,22 @@ class OsascriptSmokeTest(unittest.TestCase):
         self.assertIn("display notification", script)
         self.assertIn("ameesh CI", script)
         self.assertIn("’accent", script)
+
+    def test_it_runs_from_a_clean_checkout_without_pythonpath(self):
+        # B d'ameesh-cx2 #54222 : la CI pose `PYTHONPATH=src`, mais un
+        # lancement direct sur un checkout propre n'a pas cette variable ; le
+        # script doit trouver `src/` lui-même, sinon `ModuleNotFoundError`.
+        env = dict(os.environ)
+        env.pop("PYTHONPATH", None)
+        proc = subprocess.run(
+            [sys.executable,
+             str(REPO / "scripts/ci/macos-osascript-smoke.py"),
+             "--osascript", self.osascript("exit 0"),
+             "--osacompile", self.osacompile("exit 1")],
+            cwd=str(REPO), env=env, capture_output=True, text=True,
+            timeout=30, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("notification affichée", proc.stdout)
 
 
 if __name__ == "__main__":  # pragma: no cover
