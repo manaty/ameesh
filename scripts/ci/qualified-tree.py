@@ -407,6 +407,8 @@ def landing_between(git, sha: str, head: str) -> list:
     # au blob exact de l'ancienne `main`. L'arbre poussé est alors l'arbre
     # testé, plus les fichiers d'atterrissage tels que `main` les portait :
     # une résolution qui change la version ou la roadmap garde la suite.
+    # #10417 : on compare l'entrée entière (mode, type, objet), pas le seul
+    # blob : un `chmod +x` de résolution n'est pas un atterrissage reproduit.
     base = git("merge-base", head, old_main)
     _require(SHA.fullmatch(base), "landing_unreadable")
     pushed = set(git("diff", "--name-only", "--no-renames", head,
@@ -415,22 +417,16 @@ def landing_between(git, sha: str, head: str) -> list:
                      old_main).splitlines())
     _require(pushed == landed, "landing_not_reproduced")
     for name in sorted(pushed):
-        _require(_blob(git, base, name) == _blob(git, head, name),
+        _require(_entry(git, base, name) == _entry(git, head, name),
                  "landing_touched_by_packet")
-        _require(_blob(git, sha, name) == _blob(git, old_main, name),
+        _require(_entry(git, sha, name) == _entry(git, old_main, name),
                  "landing_not_reproduced")
     return commits
 
 
-def _exists(git, commit: str, name: str) -> bool:
-    return bool(git("ls-tree", "--name-only", commit, "--", name))
-
-
-def _blob(git, commit: str, name: str) -> str:
-    """Le blob de `name` dans `commit`, ou "" s'il n'y existe pas."""
-    if not _exists(git, commit, name):
-        return ""
-    return git("rev-parse", "%s:%s" % (commit, name))
+def _entry(git, commit: str, name: str) -> str:
+    """L'entrée `mode type objet` de `name` dans `commit`, "" s'il n'y est pas."""
+    return git("ls-tree", "--full-tree", commit, "--", name).split("\t", 1)[0]
 
 
 def decide(env=None, *, get=None, git=None) -> dict:
