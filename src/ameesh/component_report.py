@@ -1,0 +1,765 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Rapport hôte × composant en observation (#10437, étude #10426 V3).
+
+Le registre de V1 (``deployed_components``) dit quels composants une release
+installe et par quel chemin ; les sondes de V2 (``component_probes``) lisent
+leur identité sur un hôte. Ce module compare, pour chaque paire hôte ×
+composant, la version observée à celle de la **release active au staging**,
+et rend l'un des cinq états de l'étude (axe 5) :
+
+* ``a-jour`` : la release active est ancêtre de la version observée
+  (``git merge-base --is-ancestor``), ou, pour un helper root, l'empreinte du
+  fichier posé est celle de sa source dans l'arbre de la release active ;
+* ``en-retard`` : la version observée est connue de l'histoire mais ne
+  contient pas la release active ; l'âge court depuis l'activation au
+  staging de la plus ancienne release encore manquante ;
+* ``incompatible`` : une dépendance déclarée est prouvée hors de sa plage ;
+* ``echeance-proche`` : l'échéance codée d'un helper tombe dans le délai
+  (``DUE_SOON_S``) ou est passée ;
+* ``non-concluant`` : aucune observation, sonde en échec, SHA absent de
+  l'histoire, empreinte sans source dans la release, dépendance non prouvée
+  d'une version sinon à jour, ou release active changée pendant la lecture.
+  Jamais ``a-jour`` par défaut.
+
+**Hôtes requis.** Les hôtes de la séquence staging déclarés par les fiches
+Host du canon (``staging.kind``), moins les reportables de §14 : un serveur
+sans exécutant (``server``) et le poste (``workstation``). Leur décalage est
+rapporté, jamais compté. Aucun nom d'hôte n'est connu de ce module.
+
+**Observation seule.** Le rapport ne retient rien (ni staging, ni release, ni
+paquet, §3, §12, §14), n'écrit aucun événement et n'émet aucune alerte. Le
+décalage de l'adaptateur VM reste porté par la seule alerte
+``vm_adapter_drift`` : sa ligne ici est lue par la même fonction de preuve
+(``staging_watch.vm_adapter_status``) et la nomme, sans seconde alerte.
+
+Les preuves partagées viennent du journal du mesh, selon le champ
+``evidence`` du registre : l'attestation de staging (commit actif par hôte),
+le tick de l'exécutant de staging, le tick du worker de l'adaptateur. La
+sonde locale (V2) complète la ligne de l'hôte qui lance le rapport : c'est la
+seule lecture des helpers root, toujours statique.
+
+**Processus contre lien installé** (relecture cx2 de 75dc24d8a9eb). Pour un
+composant prouvé par le tick d'un processus (``PROCESS_EVIDENCE`` : exécutant
+de staging, worker de l'adaptateur), la sonde locale ne lit que le lien du
+venv **installé** ; le tick porte le venv **lancé** et, pour l'adaptateur,
+l'alerte ``vm_adapter_drift``. Les deux preuves sont gardées et comparées
+(``merge_process``) : le tick reste l'identité de la ligne, le lien local
+s'ajoute aux identités qui doivent aussi contenir la release (``also``), et
+l'alerte du tick est conservée. Un lien récent ne masque donc jamais un
+processus resté sur l'ancienne release. Un tick périmé, ou absent, reste
+non concluant, quel que soit le lien : le processus n'est pas relevé.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+import re
+import time
+
+from . import deployed_components as dc
+
+SCHEMA = "ameesh-component-report/1"
+
+#: Rôles reportables de la séquence staging (§14, ``canon.STAGING_KINDS``).
+DEFERRABLE_KINDS = ("server", "workstation")
+#: Classe du registre ← ``staging.kind`` de la fiche (même table que V2).
+CLASS_BY_KIND = {"agents": "agents", "server": "serveur",
+                 "workstation": "poste"}
+
+#: les preuves qui relèvent le venv d'un processus en cours, pas son lien
+PROCESS_EVIDENCE = ("executor-tick", "adapter-tick")
+
+_HEX = re.compile(r"[0-9a-f]{7,40}")
+_SHA = re.compile(r"[0-9a-f]{40}")
+_TAG = re.compile(r"v?([0-9]+\.[0-9]+\.[0-9]+)")
+
+
+@dataclass(frozen=True)
+class Release:
+    """Une release activée au staging : commit, instant, version si taguée."""
+    sha: str
+    activated_at: float
+    event_id: int = 0
+    version: str | None = None
+
+    def key(self) -> tuple:
+        return (self.sha, self.event_id)
+
+
+@dataclass(frozen=True)
+class Observation:
+    """Ce qu'une preuve dit d'un composant sur un hôte.
+
+    ``identity`` est un commit (preuve ``venv-path``), une version
+    (``version``) ou None ; ``fingerprint`` l'empreinte d'un helper posé ;
+    ``also`` d'autres commits qui doivent aussi contenir la release (le venv
+    installé de l'adaptateur à côté de celui qui tourne)."""
+    identity: str | None
+    source: str
+    observed_at: float | None = None
+    version: str | None = None
+    fingerprint: str | None = None
+    expires_at: float | None = None
+    also: tuple[str, ...] = ()
+    reason: str = ""
+    alert: str | None = None
+
+
+@dataclass(frozen=True)
+class HostEntry:
+    name: str
+    kind: str | None
+    host_class: str | None
+
+    @property
+    def required(self) -> bool:
+        return self.kind not in DEFERRABLE_KINDS
+
+
+@dataclass(frozen=True)
+class Pair:
+    host: str
+    component: str
+    required: bool
+    state: str
+    detail: str = ""
+    age_s: float | None = None
+    observed: str | None = None
+    source: str = ""
+    placement: str = ""
+    executor: str = ""
+    alert: str | None = None
+
+    def to_dict(self) -> dict:
+        return {"host": self.host, "component": self.component,
+                "required": self.required, "state": self.state,
+                "detail": self.detail, "age_s": self.age_s,
+                "observed": self.observed, "source": self.source,
+                "placement": self.placement, "executor": self.executor,
+                "alert": self.alert}
+
+
+@dataclass(frozen=True)
+class Report:
+    release: Release | None
+    pairs: tuple[Pair, ...]
+    stable: bool = True
+    reason: str = ""
+    now: float = 0.0
+    registry_digest: str = ""
+
+    def counts(self, *, required_only: bool = True) -> dict:
+        out = {state: 0 for state in dc.STATES}
+        for pair in self.pairs:
+            if pair.required or not required_only:
+                out[pair.state] += 1
+        return out
+
+    def to_dict(self) -> dict:
+        return {"schema": SCHEMA, "stable": self.stable, "reason": self.reason,
+                "now": self.now, "registry": self.registry_digest,
+                "release": (None if self.release is None else {
+                    "sha": self.release.sha,
+                    "activated_at": self.release.activated_at,
+                    "event_id": self.release.event_id,
+                    "version": self.release.version}),
+                "counts": self.counts(),
+                "pairs": [pair.to_dict() for pair in self.pairs]}
+
+
+class History:
+    """L'histoire Git qui prouve l'ascendance ; le doute ne prouve rien.
+
+    ``resolve(prefix)`` rend le commit complet connu de l'histoire, sinon
+    None ; ``descends(ancestor, descendant)`` dit si le premier est ancêtre du
+    second (commits complets) ; ``blob_fingerprint(sha, path)`` l'empreinte
+    SHA-256 d'un fichier dans l'arbre d'un commit, sinon None."""
+
+    def resolve(self, prefix: str) -> str | None:  # pragma: no cover - interface
+        return None
+
+    def descends(self, ancestor: str, descendant: str) -> bool:  # pragma: no cover
+        return False
+
+    def blob_fingerprint(self, sha: str, path: str) -> str | None:  # pragma: no cover
+        return None
+
+
+def _version_text(value) -> str | None:
+    if not isinstance(value, str):
+        return None
+    match = _TAG.fullmatch(value.strip())
+    return match.group(1) if match else None
+
+
+def _satisfies(history: History, release_sha: str, identity: str) -> bool | None:
+    """True si ``identity`` contient la release, False si connue sans la
+    contenir, None si elle est absente de l'histoire (non concluant)."""
+    if not isinstance(identity, str) or not _HEX.fullmatch(identity):
+        return None
+    full = history.resolve(identity)
+    if full is None:
+        return None
+    if full == release_sha:
+        return True
+    return bool(history.descends(release_sha, full))
+
+
+def _missing_since(history: History, releases, identity: str,
+                   active: Release) -> float:
+    """Activation de la plus ancienne release encore manquante, d'affilée."""
+    since = active.activated_at
+    for older in releases:
+        if older.activated_at >= since or older.sha == active.sha:
+            continue
+        if _satisfies(history, older.sha, identity) is False:
+            since = older.activated_at
+        else:
+            break
+    return since
+
+
+def pair_state(component: dc.Component, observation: Observation | None,
+               release: Release | None, history: History, *, now: float,
+               dependencies=None, releases=(),
+               due_soon_s: float = dc.DUE_SOON_S) -> tuple[str, str, float | None]:
+    """(état, détail, âge) d'une paire hôte × composant.
+
+    ``dependencies`` donne la version (``X.Y.Z``) prouvée de chaque composant
+    dont celui-ci dépend sur ce même hôte ; une absence ne vaut jamais
+    preuve. ``releases`` : activations précédentes, la plus récente d'abord,
+    pour dater le début du retard."""
+    if observation is None:
+        return dc.INCONCLUSIVE, "aucune observation", None
+    if observation.identity is None and observation.fingerprint is None:
+        return (dc.INCONCLUSIVE, observation.reason or "observation sans identité",
+                None)
+    known = dependencies or {}
+    unproven = []
+    for requirement in component.requires:
+        version = known.get(requirement.component)
+        if not isinstance(version, str):
+            unproven.append(requirement.component)
+            continue
+        try:
+            accepted = requirement.accepts(version)
+        except dc.RegistryError:
+            unproven.append(requirement.component)
+            continue
+        if not accepted:
+            return (dc.INCOMPATIBLE, "%s %s hors de %s" % (
+                requirement.component, version,
+                requirement.range.text if requirement.range is not None
+                else ">=" + str(requirement.min_version)), None)
+    if observation.expires_at is not None \
+            and observation.expires_at - now <= due_soon_s:
+        remaining = observation.expires_at - now
+        return (dc.DUE_SOON, "échéance %s%s" % (
+            time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(observation.expires_at)),
+            " dépassée" if remaining <= 0 else ""), None)
+    if release is None or not _SHA.fullmatch(release.sha or ""):
+        return dc.INCONCLUSIVE, "release active inconnue", None
+    if component.proof == "fingerprint":
+        if not component.source or not observation.fingerprint:
+            return dc.INCONCLUSIVE, "empreinte ou source absente", None
+        expected = history.blob_fingerprint(release.sha, component.source)
+        if expected is None:
+            return (dc.INCONCLUSIVE, "source absente de l'arbre de la release",
+                    None)
+        if observation.fingerprint != expected:
+            if observation.identity is None:
+                return (dc.INCONCLUSIVE, observation.reason
+                        or "empreinte sans tag de release", None)
+            return (dc.BEHIND, "posé %s, release %s" % (
+                observation.identity, release.version or release.sha[:12]),
+                max(0.0, now - release.activated_at))
+    elif component.proof == "version":
+        expected = release.version
+        observed = _version_text(observation.identity)
+        if expected is None or observed is None:
+            return dc.INCONCLUSIVE, "version illisible", None
+        if dc.version_key(observed) < dc.version_key(expected):
+            return (dc.BEHIND, "version %s, release %s" % (observed, expected),
+                    max(0.0, now - release.activated_at))
+    else:
+        for identity in (observation.identity,) + tuple(observation.also):
+            verdict = _satisfies(history, release.sha, identity)
+            if verdict is None:
+                return (dc.INCONCLUSIVE, "SHA %s hors de l'histoire" % (
+                    identity or "inconnu")[:12], None)
+            if verdict is False:
+                since = _missing_since(history, releases, identity, release)
+                return (dc.BEHIND, "observé %s, release %s%s" % (
+                    identity[:12], release.version or release.sha[:12],
+                    " ; " + observation.reason if observation.reason else ""),
+                    max(0.0, now - since))
+    if unproven:
+        return (dc.INCONCLUSIVE, "dépendance non prouvée : %s"
+                % ", ".join(unproven), None)
+    return dc.UP_TO_DATE, "", None
+
+
+def build(registry: dc.Registry, hosts, observations: dict,
+          release: Release | None, history: History, *, now: float,
+          releases=(), versions=None, due_soon_s: float = dc.DUE_SOON_S,
+          stable: bool = True, reason: str = "") -> Report:
+    """Le rapport sur ``hosts`` (``HostEntry``) et leurs composants déclarés.
+
+    ``observations`` : ``{(hôte, composant): Observation}`` ; une paire
+    observée sur un hôte hors de la séquence déclarée (le worker de
+    l'adaptateur) est rapportée comme requise. ``versions`` :
+    ``{(hôte, composant): "X.Y.Z"}`` pour les dépendances ; un composant
+    dont dépend un autre et que l'hôte ne porte pas est lu à la version de la
+    release active. ``stable=False`` rend toute paire non concluante."""
+    versions = dict(versions or {})
+    entries = list(hosts)
+    names = {entry.name for entry in entries}
+    for host, _component in sorted(observations):
+        if host not in names:
+            entries.append(HostEntry(host, None, None))
+            names.add(host)
+    pairs = []
+    for entry in entries:
+        carried = list(registry.for_host_class(entry.host_class)) \
+            if entry.host_class else []
+        carried_names = {component.name for component in carried}
+        for (host, name) in sorted(observations):
+            if host == entry.name and name not in carried_names:
+                try:
+                    carried.append(registry.get(name))
+                except KeyError:
+                    continue
+                carried_names.add(name)
+        for component in sorted(carried, key=lambda c: c.name):
+            observation = observations.get((entry.name, component.name))
+            dependencies = {}
+            for requirement in component.requires:
+                if requirement.component in carried_names:
+                    value = versions.get((entry.name, requirement.component))
+                else:
+                    value = release.version if release is not None else None
+                if value is not None:
+                    dependencies[requirement.component] = value
+            if not stable:
+                state, detail, age = (dc.INCONCLUSIVE,
+                                      reason or "lecture instable", None)
+            else:
+                state, detail, age = pair_state(
+                    component, observation, release, history, now=now,
+                    dependencies=dependencies, releases=releases,
+                    due_soon_s=due_soon_s)
+            pairs.append(Pair(
+                host=entry.name, component=component.name,
+                required=entry.required, state=state, detail=detail, age_s=age,
+                observed=(observation.identity if observation else None),
+                source=(observation.source if observation else ""),
+                placement=component.placement, executor=component.executor,
+                alert=(observation.alert if observation else None)))
+    return Report(release, tuple(pairs), stable=stable, reason=reason,
+                  now=now, registry_digest=registry.digest)
+
+
+def merge_process(held: Observation | None,
+                  local: Observation) -> Observation:
+    """Le tick d'un processus (``held``) et la sonde locale de son lien
+    installé (``local``), gardés ensemble.
+
+    Le tick reste l'identité ; le lien installé, s'il diffère, doit aussi
+    contenir la release ; l'alerte et le motif du tick sont conservés. Sans
+    tick, ou sur un tick périmé (identité absente), la ligne reste non
+    concluante : le lien seul ne dit pas ce qui tourne."""
+    installed = local.identity
+    if held is None:
+        return Observation(
+            None, "sonde locale (lien installé)", local.observed_at,
+            reason="processus non relevé (aucun tick)%s" % (
+                " ; lien installé %s" % installed[:12] if installed else ""))
+    also = list(held.also)
+    if installed and installed != held.identity and installed not in also:
+        also.append(installed)
+    reason = held.reason
+    if held.identity is None and installed:
+        reason = "%s ; lien installé %s" % (
+            held.reason or "processus non relevé", installed[:12])
+    return replace(held, also=tuple(also), reason=reason,
+                   source=held.source + " + sonde locale")
+
+
+def collect(registry: dc.Registry, read_release, read_observations,
+            history: History, *, hosts, now: float, due_soon_s=dc.DUE_SOON_S,
+            local=None) -> Report:
+    """Lit la release active, les observations, puis relit la release.
+
+    Une release active changée pendant la lecture rend le rapport non
+    concluant en entier : les observations ont pu être comparées à une
+    release qui n'est plus la bonne. ``read_release()`` rend ``(release,
+    releases précédentes)`` ; ``read_observations()`` rend ``(observations,
+    versions)`` ; ``local`` (hôte, observations) complète la ligne de l'hôte
+    qui lance le rapport, une observation locale concluante l'emportant —
+    sauf pour une preuve de processus (``PROCESS_EVIDENCE``), où les deux
+    sont gardées et comparées (``merge_process``)."""
+    release, releases = read_release()
+    observations, versions = read_observations()
+    observations = dict(observations)
+    versions = dict(versions or {})
+    if local is not None:
+        host, readings = local
+        for name, observation in (readings or {}).items():
+            held = observations.get((host, name))
+            try:
+                evidence = registry.get(name).evidence
+            except KeyError:
+                evidence = None
+            if evidence in PROCESS_EVIDENCE:
+                # la version reste celle du processus relevé, jamais du lien
+                observations[(host, name)] = merge_process(held, observation)
+                continue
+            if (held is None or held.identity is None
+                    or observation.identity is not None
+                    or observation.fingerprint is not None):
+                observations[(host, name)] = observation
+            if observation.version:
+                versions[(host, name)] = observation.version
+    again, _older = read_release()
+    stable = (release is None and again is None) or (
+        release is not None and again is not None
+        and release.key() == again.key())
+    reason = "" if stable else (
+        "release active changée pendant la lecture (%s → %s)" % (
+            release.sha[:12] if release else "aucune",
+            again.sha[:12] if again else "aucune"))
+    return build(registry, hosts, observations, again if stable else release,
+                 history, now=now, releases=releases, versions=versions,
+                 due_soon_s=due_soon_s, stable=stable, reason=reason)
+
+
+# ---------------------------------------------------------------------------
+# Lecture des preuves du mesh (journal partagé, clones locaux)
+# ---------------------------------------------------------------------------
+
+class GitHistory(History):
+    """L'histoire des clones locaux qui prouvent déjà l'ascendance (#5558)."""
+
+    def __init__(self, repos):
+        self.repos = [repo for repo in repos or () if repo]
+        self._resolved: dict = {}
+        self._blobs: dict = {}
+
+    def resolve(self, prefix):
+        from . import canon
+        if not isinstance(prefix, str) or not _HEX.fullmatch(prefix):
+            return None
+        if prefix not in self._resolved:
+            found = None
+            for repo in self.repos:
+                try:
+                    found = canon.git_commit(repo, prefix)
+                except canon.GitError:
+                    found = None
+                if found:
+                    break
+            self._resolved[prefix] = found
+        return self._resolved[prefix]
+
+    def descends(self, ancestor, descendant):
+        from . import canon
+        for repo in self.repos:
+            if canon.git_commit(repo, ancestor) and canon.git_commit(repo, descendant):
+                return canon.git_contains(repo, ancestor, descendant)
+        return False
+
+    def blob_fingerprint(self, sha, path):
+        import hashlib
+        from . import component_probes
+        key = (sha, path)
+        if key not in self._blobs:
+            value = None
+            for repo in self.repos:
+                out = component_probes._git(repo, ["cat-file", "blob",
+                                                   "%s:%s" % (sha, path)])
+                if out is not None:
+                    value = hashlib.sha256(out).hexdigest()
+                    break
+            self._blobs[key] = value
+        return self._blobs[key]
+
+
+def _venv_commit(value) -> str | None:
+    return dc.normalize_identity("venv-path", value) if value else None
+
+
+def releases_from(attested) -> tuple[Release | None, tuple[Release, ...]]:
+    """La release active (attestation la plus récente) et les précédentes."""
+    rows = sorted((row for row in attested or ()
+                   if _SHA.fullmatch(str((row.get("data") or {}).get("sha") or ""))),
+                  key=lambda row: int(row.get("id") or 0), reverse=True)
+    out = []
+    for row in rows:
+        data = row.get("data") or {}
+        tag = (data.get("vm_adapter") or {}).get("tag") \
+            if isinstance(data.get("vm_adapter"), dict) else None
+        release = Release(data["sha"], float(row.get("ts") or 0),
+                          int(row.get("id") or 0), _version_text(tag))
+        if out and out[-1].sha == release.sha:
+            # Même commit réattesté : l'activation est la première.
+            out[-1] = replace(release, event_id=out[-1].event_id,
+                              version=out[-1].version or release.version)
+            continue
+        out.append(release)
+    if not out:
+        return None, ()
+    return out[0], tuple(out[1:])
+
+
+def attestation_observations(attested, registry: dc.Registry, topology) -> dict:
+    """Le commit actif de chaque hôte, de l'attestation la plus récente qui
+    le nomme ; un hôte reporté ensuite garde ce dernier commit actif."""
+    by_class = {}
+    for component in registry.components:
+        if component.evidence == "attestation":
+            for host_class in component.host_classes:
+                by_class.setdefault(host_class, component.name)
+    out = {}
+    deferred = {}
+    for row in sorted(attested or (), key=lambda r: int(r.get("id") or 0),
+                      reverse=True):
+        data = row.get("data") or {}
+        for host, reason in (data.get("reportes") or {}).items():
+            if isinstance(reason, dict):
+                deferred.setdefault(host, str(reason.get("raison") or "reporté"))
+        for host, sheet in (data.get("hotes") or {}).items():
+            entry = topology.get(host)
+            name = by_class.get(entry.host_class) if entry else None
+            if not name or (host, name) in out or not isinstance(sheet, dict):
+                continue
+            actif = sheet.get("actif")
+            if isinstance(actif, str) and _HEX.fullmatch(actif):
+                out[(host, name)] = Observation(
+                    actif, "attestation #%s" % row.get("id"),
+                    float(row.get("ts") or 0),
+                    reason=("reporté : " + deferred[host][:120])
+                    if host in deferred else "")
+    for host, reason in deferred.items():
+        entry = topology.get(host)
+        name = by_class.get(entry.host_class) if entry else None
+        if name and (host, name) not in out:
+            out[(host, name)] = Observation(None, "attestation",
+                                            reason="reporté : " + reason[:120])
+    return out
+
+
+def executor_observations(ticks, registry: dc.Registry, *, now: float) -> dict:
+    """Le venv lancé par l'exécutant de staging, tick le plus récent par hôte."""
+    from . import staging_watch
+    names = [c.name for c in registry.components if c.evidence == "executor-tick"]
+    out = {}
+    newest = {}
+    for (_key, host), tick in (ticks or {}).items():
+        if int(tick.get("id") or 0) > int((newest.get(host) or {}).get("id") or 0):
+            newest[host] = tick
+    for host, tick in newest.items():
+        data = tick.get("data") or {}
+        version = data.get("executor_venv")
+        live = (str(version.get("running") or version.get("live") or "")
+                if isinstance(version, dict) else "")
+        fresh = now - float(tick.get("ts") or 0) <= staging_watch.EXECUTOR_TICK_MAX_S
+        for name in names:
+            out[(host, name)] = Observation(
+                _venv_commit(live) if fresh else None,
+                "tick exécutant #%s" % tick.get("id"), float(tick.get("ts") or 0),
+                reason="" if fresh and live else (
+                    "tick périmé" if not fresh else "venv non relevé"))
+    return out
+
+
+def adapter_observations(ticks, registry: dc.Registry, *, sha: str, canon_ref,
+                         now: float) -> dict:
+    """Le cas « adaptateur » : la preuve du worker, lue par la fonction de
+    l'alerte ``vm_adapter_drift`` ; la ligne la nomme, sans seconde alerte."""
+    from . import staging_watch
+    names = [c.name for c in registry.components if c.evidence == "adapter-tick"]
+    newest = {}
+    for tick in ticks or ():
+        host = (tick.get("data") or {}).get("host")
+        if host and int(tick.get("id") or 0) > int((newest.get(host) or {}).get("id") or 0):
+            newest[host] = tick
+    out = {}
+    for host, tick in newest.items():
+        status = staging_watch.vm_adapter_status(tick, sha, canon_ref, now=now)
+        data = tick.get("data") or {}
+        stale = (now - float(tick.get("ts") or 0) > staging_watch.EXECUTOR_TICK_MAX_S
+                 or bool(data.get("failure")))
+        running = status.get("running") or None
+        installed = status.get("installed") or None
+        for name in names:
+            out[(host, name)] = Observation(
+                None if stale else _venv_commit(running),
+                "tick worker #%s" % tick.get("id"), float(tick.get("ts") or 0),
+                version=_version_text(status.get("version")),
+                also=tuple(value for value in (_venv_commit(installed),)
+                           if value and value != _venv_commit(running)),
+                reason=status.get("detail") if stale else "",
+                alert="vm_adapter_drift" if status.get("state") == "reporte"
+                else None)
+    return out
+
+
+def local_observations(registry: dc.Registry, host_class: str, *, repo=None,
+                       probe_host=None) -> dict:
+    """Les sondes de V2 sur cet hôte (helpers lus statiquement)."""
+    from . import component_probes
+    probe_host = probe_host or component_probes.probe_host
+    out = {}
+    for reading in probe_host(registry, host_class, repo=repo):
+        expires = (reading.expires_at.timestamp()
+                   if reading.expires_at is not None else None)
+        identity = reading.identity
+        if reading.proof == "fingerprint":
+            out[reading.component] = Observation(
+                identity, "sonde locale", time.time(),
+                version=_version_text(identity), fingerprint=reading.fingerprint,
+                expires_at=expires, reason=reading.reason)
+        else:
+            out[reading.component] = Observation(
+                identity, "sonde locale", time.time(), expires_at=expires,
+                reason=reading.reason)
+    return out
+
+
+def topology_hosts(canons) -> dict:
+    """Les hôtes de la séquence staging déclarée, par nom (fiches Host)."""
+    from . import canon as canon_mod
+    topology = canon_mod.staging_topology(canons)
+    out = {}
+    for name in topology.hosts:
+        kind = None
+        for canon in canons or ():
+            host = canon.host(name)
+            if host is not None and host.staging is not None:
+                kind = host.staging.kind
+                break
+        out[name] = HostEntry(name, kind, CLASS_BY_KIND.get(kind))
+    return out
+
+
+ATTESTATION_HISTORY = 200
+ADAPTER_TICKS = 50
+
+
+def report_from_db(db, cfg, *, now: float | None = None, registry=None,
+                   canons=None, local: bool = True) -> Report:
+    """Le rapport lu du journal partagé et, pour cet hôte, des sondes V2."""
+    from . import (canon as canon_mod, component_probes, release_cutoff,
+                   staging_executor, staging_watch, storage, vm_adapter)
+    now = time.time() if now is None else now
+    if registry is None:
+        path = component_probes.registry_path()
+        if path is None:
+            raise dc.RegistryError("registre deploy/components.json absent")
+        registry = dc.load_registry(path)
+    if canons is None:
+        canons = canon_mod.load_configured(cfg)
+    events = storage.of(db).events
+    topology = topology_hosts(canons[:1])
+    history = GitHistory(staging_watch.ancestry_repos(cfg))
+
+    def read_release():
+        attested = events.recent_type(release_cutoff.STAGING_EVENT, 60,
+                                      ATTESTATION_HISTORY)
+        return releases_from(attested)
+
+    def read_observations():
+        attested = events.recent_type(release_cutoff.STAGING_EVENT, 60,
+                                      ATTESTATION_HISTORY)
+        release, _older = releases_from(attested)
+        out = attestation_observations(attested, registry, topology)
+        out.update(executor_observations(staging_watch.executor_ticks(db),
+                                         registry, now=now))
+        ticks = events.recent_type(vm_adapter.WORKER_TICK_EVENT, 60,
+                                   ADAPTER_TICKS, object="vm-adapter:worker")
+        out.update(adapter_observations(
+            ticks, registry, sha=release.sha if release else "",
+            canon_ref=staging_executor.canon_commit(cfg), now=now))
+        versions = {}
+        for key, observation in out.items():
+            if observation.version:
+                versions[key] = observation.version
+            elif observation.identity and _HEX.fullmatch(observation.identity):
+                full = history.resolve(observation.identity)
+                tag = staging_watch.release_tag_of(history.repos, full) \
+                    if full else None
+                if tag:
+                    versions[key] = _version_text(tag)
+        return out, versions
+
+    here = None
+    host = getattr(cfg, "host", "") or ""
+    if local and host:
+        host_class = component_probes.host_class_of(canons, host)
+        if host_class is not None:
+            here = (host, local_observations(
+                registry, host_class, repo=component_probes.repository()))
+    return collect(registry, read_release, read_observations, history,
+                   hosts=list(topology.values()), now=now, local=here)
+
+
+def _age(seconds) -> str:
+    if seconds is None:
+        return ""
+    hours = int(seconds // 3600)
+    return " (%d j %d h)" % divmod(hours, 24) if hours >= 24 \
+        else " (%d h %02d)" % (hours, int(seconds % 3600 // 60))
+
+
+def format_report(report: Report) -> list[str]:
+    """Les lignes du rapport, une par paire ; les reportables marqués."""
+    release = report.release
+    lines = ["release active : %s" % (
+        "inconnue" if release is None else "%s%s, activée %s" % (
+            release.sha[:12], " (v%s)" % release.version if release.version else "",
+            time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(release.activated_at))))]
+    if not report.stable:
+        lines.append("non-concluant : " + report.reason)
+    for pair in report.pairs:
+        line = "%s × %s = %s%s" % (pair.host, pair.component, pair.state,
+                                   _age(pair.age_s))
+        if pair.detail:
+            line += " — " + pair.detail
+        if not pair.required:
+            line += " [reportable §14, non compté]"
+        if pair.alert:
+            line += " [alerte %s]" % pair.alert
+        lines.append(line)
+    counts = report.counts()
+    lines.append("hôtes requis : " + ", ".join(
+        "%s %d" % (state, counts[state]) for state in dc.STATES))
+    return lines
+
+
+def main(argv=None) -> int:
+    import argparse
+    import json
+    import sys
+    parser = argparse.ArgumentParser(
+        prog="ameesh staging-components",
+        description="#10437: host × component report against the release "
+                    "active on staging (observation only, no gate).")
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--no-local", action="store_true",
+                        help="do not probe this host (shared evidence only)")
+    args = parser.parse_args(argv)
+    from . import config, db as db_mod
+    cfg = config.load()
+    conn = db_mod.connect(cfg)
+    try:
+        report = report_from_db(conn, cfg, local=not args.no_local)
+    except dc.RegistryError as exc:
+        print("staging-components: %s" % exc, file=sys.stderr)
+        return 2
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(report.to_dict(), ensure_ascii=False, sort_keys=True))
+    else:
+        for line in format_report(report):
+            print(line)
+    return 0

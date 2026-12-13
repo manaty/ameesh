@@ -48,6 +48,9 @@ un composant prouvé par empreinte (V2, #10436).
   relatif et sans ``..``. C'est la source dont l'empreinte est comparée aux
   tags de release pour nommer la version d'un helper root ; absent, la
   correspondance est impossible et l'état reste ``non-concluant`` ;
+* ``evidence`` (optionnel, V3) : la preuve partagée du mesh qui observe ce
+  composant hôte par hôte (``attestation``, ``executor-tick`` ou
+  ``adapter-tick``) ; absente, seul le doctor de l'hôte le sonde ;
 * ``requires`` : dépendances déclarées, soit la version minimale d'un autre
   composant (``min_version``), soit une plage de versions acceptées
   (``range``), au moins l'une des deux. Une dépendance vers un composant
@@ -86,6 +89,11 @@ import statistics
 SCHEMA = "ameesh-deployed-components/1"
 PLACEMENTS = ("staging", "root", "poste")
 PROOFS = ("venv-path", "version", "fingerprint")
+#: V3 (#10437) : la preuve partagée du mesh qui observe un composant sur chaque
+#: hôte, sans passer par l'hôte lui-même : l'attestation de staging (commit
+#: actif par hôte), le tick de l'exécutant de staging, le tick du worker de
+#: l'adaptateur VM. Absente, seule la sonde locale de l'hôte (doctor) le voit.
+EVIDENCES = ("attestation", "executor-tick", "adapter-tick")
 
 #: États d'une paire hôte × composant (étude, axe 5).
 UP_TO_DATE = "a-jour"
@@ -272,6 +280,8 @@ class Component:
     #: V2 : chemin du fichier dans l'arbre du dépôt, pour une preuve par
     #: empreinte (helper root). None quand la correspondance n'est pas déclarée.
     source: str | None = None
+    #: V3 : la preuve partagée qui l'observe hôte par hôte (``EVIDENCES``).
+    evidence: str | None = None
 
     def requirement_on(self, name: str) -> Requirement | None:
         return next((r for r in self.requires if r.component == name), None)
@@ -407,7 +417,8 @@ def compile_registry(text: str) -> Registry:
         if not isinstance(item, dict):
             raise RegistryError("component must be an object")
         if not set(item) <= {"name", "host_classes", "placement", "executor",
-                             "proof", "probe", "requires", "source"}:
+                             "proof", "probe", "requires", "source",
+                             "evidence"}:
             raise RegistryError("component: invalid keys")
         if not {"name", "host_classes", "placement", "executor",
                 "proof"} <= set(item):
@@ -449,11 +460,16 @@ def compile_registry(text: str) -> Registry:
                 raise RegistryError("component %s: duplicate dependency %s"
                                     % (name, requirement.component))
             parsed.append(requirement)
+        evidence = item.get("evidence")
+        if evidence is not None and evidence not in EVIDENCES:
+            raise RegistryError("component %s: invalid evidence %r"
+                                % (name, evidence))
         components.append(Component(name, host_classes, placement, executor,
                                     proof,
                                     _probe(item.get("probe"), name),
                                     tuple(parsed),
-                                    _source(item.get("source"), name)))
+                                    _source(item.get("source"), name),
+                                    evidence))
     _check_cycles(tuple(components))
     canonical = json.dumps(data, sort_keys=True, separators=(",", ":"),
                            ensure_ascii=True)
