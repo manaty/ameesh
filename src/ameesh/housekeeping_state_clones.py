@@ -46,11 +46,11 @@ only when ALL of this is proved:
 * every local ref and a detached HEAD is proved preserved off-host right
   now (or the clone stays). The proof is the live origin, read again by
   `git ls-remote` (one bounded read per origin, cached for the pass) and
-  only when that origin is a declared forge (`forge_hosts`, `github.com`
-  by default; an SSH host must resolve to one through `ssh -G`). Any other
-  origin is a doubt (#10377): a local path, `file://`, an IP address or a
-  name of this machine would prove nothing off-host, and a name cannot be
-  shown to be another machine without trusting a resolver: an
+  only when that origin is HTTPS to a declared forge (`forge_hosts`,
+  `github.com` by default). Any other origin is a doubt (#10377): a local
+  path, `file://`, an IP address or a name of this machine would prove
+  nothing off-host, and an SSH destination depends on configuration the URL
+  does not show: an
   object named exactly by a live origin ref, a commit reachable from one
   of the commits a live ref names and present in the clone (`git
   rev-list`), or a derived train commit whose parents are proved and whose
@@ -314,70 +314,35 @@ def _derived(path: str, sha: str, reachable, memo: dict, budget,
 
 #: an URL with a scheme (`https://host/...`), its host captured
 _SCHEME_URL = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*)://([^/?#]*)")
-#: the scp-like form `[user@]host:path` (no slash before the colon, as Git)
-_SCP_URL = re.compile(r"^(?:[^@/]+@)?([^:/\[\]]+):")
-#: the transports that reach another machine
-_NETWORK_SCHEMES = {"https", "http", "ssh", "git", "git+ssh", "ssh+git"}
-_SSH_SCHEMES = {"ssh", "git+ssh", "ssh+git"}
 #: forges trusted when the configuration names none (`Config.forge_hosts`)
 DEFAULT_FORGES = ("github.com",)
-SSH_RESOLVE_TIMEOUT_S = 5.0
-
-
-def _ssh_hostname(host: str) -> str | None:
-    """The host `ssh` really connects to for `host` (`HostName` of the SSH
-    configuration, aliases applied), or None if unreadable. `ssh -G` reads
-    the configuration only, it opens no connection."""
-    if host.startswith("-"):
-        return None
-    try:
-        proc = subprocess.run(["ssh", "-G", host], capture_output=True, text=True,
-                              timeout=SSH_RESOLVE_TIMEOUT_S, check=False)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if proc.returncode != 0:
-        return None
-    for line in proc.stdout.splitlines():
-        key, _, value = line.partition(" ")
-        if key.lower() == "hostname" and value.strip():
-            return value.strip().lower().rstrip(".")
-    return None
 
 
 def _off_host(url: str, forges=DEFAULT_FORGES) -> bool:
-    """True when `url` reaches a declared forge, another machine (#10377).
+    """True when `url` is HTTPS to a declared forge, another machine (#10377).
 
-    Only a forge of `forges` (`Config.forge_hosts`) proves off-host: a local
-    path, a `file://` URL, a foreign transport (`ext::`, a remote helper), an
-    IP address or any other name is a doubt. A name or an address may be
-    this machine under another form (a network address of the host, a DNS or
-    SSH alias, ameesh-cx2 on #10377) and the clone of a train whose origin
-    is a repository of the host (an observed
+    Only `https://<forge>/...` with a forge of `forges` (`Config.forge_hosts`)
+    proves off-host: the certificate of the forge establishes the machine
+    that answers. Anything else is a doubt: a local path, a `file://` URL, a
+    remote helper (`ext::`), an IP address or any other name (an address or
+    a DNS alias of this host, ameesh-cx2), and every SSH or `git://` origin,
+    whose real destination depends on the SSH configuration (`Match`,
+    `HostName`, `ProxyCommand`, `ProxyJump`) or on a custom command
+    (`GIT_SSH`, `core.sshCommand`) rather than on the URL (ameesh-cx2). The
+    clone of a train whose origin is a repository of the host (an observed
     `origin=/home/ameesh/work/ameesh-train`) would otherwise be removed on
-    the word of another copy on the same disk. An SSH transport goes where
-    the SSH configuration sends it: its resolved `HostName` must be a forge
-    too. Doubt keeps the clone."""
+    the word of another copy on the same disk. State clones follow the forge
+    URL of their checkout (`resolutions.Replayer.track_forge`), HTTPS on the
+    hosts of the mesh. Doubt keeps the clone."""
     match = _SCHEME_URL.match(url)
-    if match:
-        scheme = match.group(1).lower()
-        if scheme not in _NETWORK_SCHEMES:
-            return False
-        ssh = scheme in _SSH_SCHEMES
-        host = match.group(2).rsplit("@", 1)[-1]
-        if host.startswith("["):
-            return False  # an IP address literal
-        host = host.split(":", 1)[0]
-    else:
-        # `<transport>::<address>` is a remote helper, not a network host
-        match = None if "::" in url else _SCP_URL.match(url)
-        if not match:
-            return False
-        ssh, host = True, match.group(1)
-    trusted = {str(f).strip().lower().rstrip(".") for f in forges or () if str(f).strip()}
-    host = host.lower().rstrip(".")
-    if host not in trusted:
+    if not match or match.group(1).lower() != "https":
         return False
-    return not ssh or _ssh_hostname(host) in trusted
+    host = match.group(2).rsplit("@", 1)[-1]
+    if host.startswith("["):
+        return False  # an IP address literal
+    host = host.split(":", 1)[0].lower().rstrip(".")
+    trusted = {str(f).strip().lower().rstrip(".") for f in forges or () if str(f).strip()}
+    return host in trusted
 
 
 def _origin_url(path: str, budget) -> str | None:

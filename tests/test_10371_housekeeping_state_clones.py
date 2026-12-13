@@ -428,22 +428,14 @@ class StateClonesTest(unittest.TestCase):
 
 
 class OffHostTest(unittest.TestCase):
-    """#10377: only an URL that reaches a declared forge is an off-host proof
-    (an address or an alias of this host is a doubt, ameesh-cx2)."""
-
-    def setUp(self):
-        # the SSH configuration sends each host to itself, unless a test says
-        patcher = mock.patch.object(state_clones, "_ssh_hostname",
-                                    side_effect=lambda host: host)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+    """#10377: only HTTPS to a declared forge is an off-host proof (an
+    address or an alias of this host, an SSH destination set by its
+    configuration: a doubt, ameesh-cx2)."""
 
     def test_forge_urls_are_off_host(self):
         for url in ("https://github.com/manaty/ameesh.git",
                     "https://GitHub.com./manaty/ameesh.git",
-                    "ssh://git@github.com:22/manaty/ameesh.git",
-                    "git://github.com/manaty/ameesh",
-                    "git@github.com:manaty/ameesh.git"):
+                    "https://x-access-token@github.com:443/manaty/ameesh.git"):
             with self.subTest(url=url):
                 self.assertTrue(state_clones._off_host(url))
 
@@ -458,48 +450,24 @@ class OffHostTest(unittest.TestCase):
                     "../ameesh-train", "ameesh-train",
                     "file:///home/ameesh/work/ameesh-train",
                     "ext::ssh -i key github.com %S x", "fd::17",
-                    "https://localhost/x.git", "ssh://127.0.0.1/x",
-                    "ssh://10.78.0.12/chemin", "10.78.0.12:chemin",
-                    "ssh://[::1]/x", "ssh://[2001:db8::1]/x.git", "localhost:x.git",
-                    "ssh://ameesh-agents-2/x", "ameesh-agents-2:x.git",
+                    "https://localhost/x.git", "https://127.0.0.1/x",
+                    "https://10.78.0.12/chemin", "https://[::1]/x",
+                    "https://ameesh-agents-2/x",
                     "https://forge.example/x.git",
                     "https://github.com.example.org/x.git",
+                    "http://github.com/manaty/ameesh.git",
                     "ftp://github.com/x", ""):
             with self.subTest(url=url):
                 self.assertFalse(state_clones._off_host(url))
 
-    def test_an_ssh_alias_goes_where_ssh_sends_it(self):
-        # `Host github.com` / `HostName 10.78.0.12` in the SSH configuration
-        with mock.patch.object(state_clones, "_ssh_hostname",
-                               return_value="10.78.0.12"):
-            self.assertFalse(state_clones._off_host("git@github.com:x/y.git"))
-            self.assertFalse(state_clones._off_host("ssh://github.com/x/y.git"))
-            # HTTPS does not go through the SSH configuration
-            self.assertTrue(state_clones._off_host("https://github.com/x/y.git"))
-        with mock.patch.object(state_clones, "_ssh_hostname", return_value=None):
-            self.assertFalse(state_clones._off_host("git@github.com:x/y.git"))
-
-
-class SshHostnameTest(unittest.TestCase):
-    """#10377: `ssh -G` gives the host an SSH alias really reaches."""
-
-    def test_the_configuration_is_applied(self):
-        if shutil.which("ssh") is None:
-            self.skipTest("ssh client unavailable")
-        with tempfile.TemporaryDirectory() as tmp:
-            config = os.path.join(tmp, "config")
-            with open(config, "w", encoding="utf-8") as f:
-                f.write("Host github.com\n  HostName 10.78.0.12\n")
-            run = subprocess.run
-
-            def ssh_with_config(cmd, **kw):
-                return run([cmd[0], "-F", config, *cmd[1:]], **kw)
-
-            with mock.patch.object(state_clones.subprocess, "run",
-                                   side_effect=ssh_with_config):
-                self.assertEqual("10.78.0.12", state_clones._ssh_hostname("github.com"))
-
-    def test_an_option_is_never_a_host(self):
-        with mock.patch.object(state_clones.subprocess, "run") as run:
-            self.assertIsNone(state_clones._ssh_hostname("-oProxyCommand=x"))
-        run.assert_not_called()
+    def test_ssh_to_the_forge_is_a_doubt(self):
+        """`Match user git` + `HostName`, a port, `ProxyCommand`,
+        `ProxyJump`, `GIT_SSH_COMMAND` or `core.sshCommand` may send an SSH
+        origin named github.com to this host (ameesh-cx2 #254414)."""
+        for url in ("git@github.com:manaty/ameesh.git",
+                    "ssh://git@github.com/manaty/ameesh.git",
+                    "ssh://git@github.com:22/manaty/ameesh.git",
+                    "git+ssh://github.com/manaty/ameesh.git",
+                    "git://github.com/manaty/ameesh"):
+            with self.subTest(url=url):
+                self.assertFalse(state_clones._off_host(url))
