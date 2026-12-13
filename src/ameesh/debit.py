@@ -1604,6 +1604,49 @@ def _quantiles(values: list[float]) -> dict:
             "max_s": max(values) if values else None}
 
 
+def _reproduction_reminders(items: Iterable[Mapping[str, Any]],
+                            plans: Mapping[int, Mapping[str, Any]] | None,
+                            now: float) -> list[dict] | None:
+    """#10397 (R3) : les lots de défaut ouverts sans plan complet, un par lot.
+
+    Le rappel est **informatif** : il n'entre ni dans `slow_waits` ni dans la
+    sortie 2 de `--check`, et ne retient ni gel ni paquet. `plans=None` dit
+    une lecture en échec : le rappel reste inconnu, jamais un faux rappel.
+    Un plan incomplet rappelle son lot une seule fois, avec son état.
+    """
+    if plans is None:
+        return None
+    from . import reproduction_plan
+    out = []
+    seen: set[int] = set()
+    for row in items:
+        ident = int(row["id"])
+        if ident in seen:
+            continue
+        if str(row.get("type") or "") != "bug":
+            continue
+        if str(row.get("state") or "") in lifecycle.COMPLETED:
+            continue
+        evidence = plans.get(ident)
+        if evidence is not None and reproduction_plan.is_complete(evidence):
+            continue
+        seen.add(ident)
+        created = float(row.get("created_ts") or 0.0)
+        out.append({
+            "lot": ident,
+            "title": str(row.get("title") or ""),
+            "app": str(row.get("app") or ""),
+            "state": str(row.get("state") or ""),
+            "assignee": row.get("assignee") or None,
+            "incomplete_plan": evidence is not None,
+            "age_s": max(0.0, now - created) if created else None,
+            "gesture": ("déposer son plan de reproduction structuré "
+                        "(`ameesh work reproduction-plan %d ...`)" % ident),
+        })
+    out.sort(key=lambda row: (-float(row.get("age_s") or 0.0), row["lot"]))
+    return out
+
+
 def build(*, items: Iterable[Mapping[str, Any]],
           milestones: Iterable[Mapping[str, Any]],
           events: Iterable[Mapping[str, Any]],
@@ -1638,7 +1681,8 @@ def build(*, items: Iterable[Mapping[str, Any]],
           zone: str = "UTC",
           next_packet: float | None = None,
           verdict_family=None,
-          canon_repos: Iterable[str] = ()) -> dict:
+          canon_repos: Iterable[str] = (),
+          plans: Mapping[int, Mapping[str, Any]] | None = None) -> dict:
     """Le rapport de débit, calculé sans I/O (témoins et tests).
 
     `canon_repos` (#10406) : les dépôts `owner/repo` des canons lisibles
@@ -3176,6 +3220,7 @@ def build(*, items: Iterable[Mapping[str, Any]],
         zone=zone, now=now)
 
     # -- total et sortie -----------------------------------------------------
+    reproduction_reminders = _reproduction_reminders(by_id.values(), plans, now)
     totals = {
         "lots": len(by_id),
         "qa": len(qa),
@@ -3207,6 +3252,9 @@ def build(*, items: Iterable[Mapping[str, Any]],
         "roadmap_waits": len(roadmap_waits),
         "slow_ci_runs": len([run for run in runs
                              if float(run["duration_s"]) > ci_slow_s]),
+        #: #10397 : rappel informatif, hors --check et hors attentes.
+        "reproduction_reminders": (len(reproduction_reminders)
+                                   if reproduction_reminders is not None else None),
     }
     return {
         "schema": SCHEMA,
@@ -3220,6 +3268,8 @@ def build(*, items: Iterable[Mapping[str, Any]],
                     "unreadable": list(devices.get("unreadable") or ())},
         "qa_merge": qa_merge,
         "totals": totals,
+        #: #10397 (R3) : rappel non bloquant des plans de reproduction.
+        "reproduction_reminders": reproduction_reminders,
         "slow_waits": slow_waits,
         "decision_waits": decision_waits,
         "human_waits": human_waits,
@@ -4117,7 +4167,7 @@ def _rows(db, sql: str, params=()) -> list[dict]:
 #: projet (#6215, `file-decoupage:<projet>`) ; aucun verdict d'attente n'en
 #: dépend.
 _ITEMS_SQL = f"""
-    SELECT w.id, w.title, w.app, w.assignee, w.priority, w.state, w.source,
+    SELECT w.id, w.title, w.app, w.type, w.assignee, w.priority, w.state, w.source,
            to_jsonb(w)->>'external_executor' AS external_executor,
            extract(epoch FROM w.created_at)::float8 AS created_ts,
            w.branch, w.branch_target
@@ -4337,6 +4387,18 @@ def _read(db, *, cfg, now, hours, wait_s, ci_hours, ci_slow_s, canons,
     items = _rows(db, _ITEMS_SQL, (horizon, horizon, MAX_ITEMS))
     if len(items) >= MAX_ITEMS:
         unreadable.append("open-lot limit reached (%d): list truncated" % MAX_ITEMS)
+    # #10397 (R3) : les plans de reproduction des lots de défaut lus. Une
+    # lecture en échec est nommée et laisse le rappel inconnu, jamais un
+    # faux rappel ni un silence.
+    plan_ids = [int(row["id"]) for row in items if row.get("type") == "bug"]
+    plans: dict[int, object] | None = {}
+    try:
+        from . import reproduction_plan
+        plans = reproduction_plan.latest_for(db, plan_ids)
+    except Exception as exc:  # noqa: BLE001 - lecture nommée, jamais devinée
+        plans = None
+        unreadable.append("reproduction plans unreadable: %s"
+                          % " ".join(str(exc).split())[:200])
     # #6215 : une seule lecture des notes de feuille de route, partagée par
     # `build` (hold couvert par l'épuisement) et par la capacité. La règle de
     # verdict est celle de `file_decoupage.roadmap_state`, jamais une copie.
@@ -4623,7 +4685,8 @@ def _read(db, *, cfg, now, hours, wait_s, ci_hours, ci_slow_s, canons,
                    review_pilots=review_pilots,
                    closed_hosts=closed_hosts, zone=zone,
                    next_packet=next_packet, verdict_family=verdict_family,
-                   canon_repos=_canon_repos(cfg, unreadable))
+                   canon_repos=_canon_repos(cfg, unreadable),
+                   plans=plans)
     annotate_candidate_causes(db, cfg, report, milestones, unreadable)
     report["capacity"] = read_capacity(db, cfg=cfg, now=now, hours=hours, turns=turns,
                                        canons=canons, unreadable=unreadable,
@@ -5070,6 +5133,20 @@ def format_text(report: Mapping[str, Any]) -> str:
             lines.append(line)
     else:
         lines.append("Attentes humaines, hors --check : aucune.")
+    plan_reminders = report.get("reproduction_reminders")
+    if plan_reminders:
+        lines.append("")
+        lines.append("Plans de reproduction manquants (%d) — rappel non bloquant, "
+                     "hors --check :" % len(plan_reminders))
+        for row in plan_reminders[:20]:
+            lines.append("  #%-6d %-10s %8s  %-22s %s"
+                         % (int(row.get("lot") or 0),
+                            "bug" + (" (incomplet)" if row.get("incomplete_plan")
+                                     else ""),
+                            _duration(row.get("age_s")),
+                            str(row.get("assignee") or "—")[:22],
+                            str(row.get("title") or "")[:48]))
+            lines.append("         → %s" % row.get("gesture"))
     flagged = report.get("flagged_holds") or []
     if flagged:
         lines.append("")
