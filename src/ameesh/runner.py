@@ -6329,13 +6329,37 @@ class AgentWorker(threading.Thread):
         return {"messages": messages, "family": family, "starved": starved[family],
                 "reason": raison}
 
-    def _pace_relief_turn(self, plan: dict) -> dict:
+    def _pace_relief_turn(self, plan: dict) -> dict | None:
         """#10172 : le tour d'exception, après toutes les gardes du flux
-        normal (`_pick`) : la ligne du compteur au fil, puis le courrier des
-        seules demandes de relecture du plan."""
+        normal (`_pick`) : la pénurie est relue fraîche, puis le courrier des
+        seules demandes de relecture du plan.
+
+        Le compteur (`JOURNAL_ACTION`) n'est écrit qu'au lancement effectif du
+        tour (`_livre_courrier`) : une réservation de courrier refusée ne
+        compte pas un tour qui n'a pas eu lieu (#10231, N ameesh-dev3)."""
         from . import review_pace_relief as relief
-        messages, family, raison = plan["messages"], plan["family"], plan["reason"]
-        servis = sorted({relief.message_lot(m) for m in messages} - {None})
+        # #10231 : `starved` garde 120 s son résultat pour ne pas relire le
+        # journal des lots à chaque sondage. Avant d'ouvrir un tour, la
+        # famille est relue fraîche : une pénurie terminée ne prolonge pas la
+        # dérogation d'allure. La lecture fraîche remplace le cache.
+        fresh = relief.starved(self.cfg, self.db, fresh=True)
+        family = plan["family"]
+        if family not in fresh:
+            self._account = None
+            return None
+        plan = dict(plan, starved=fresh[family])
+        spec = self._courrier_spec("mail", plan["messages"])
+        spec["pace_relief"] = {key: plan[key] for key in ("family", "starved", "reason")}
+        return spec
+
+    def _pace_relief_note(self, plan: dict, rows) -> None:
+        """#10172 : la ligne du compteur, au lancement effectif du tour.
+
+        `rows` sont les messages réellement servis : le compteur nomme les
+        lots qui ont reçu le tour d'exception, jamais ceux seulement prévus."""
+        from . import review_pace_relief as relief
+        family, raison = plan["family"], plan["reason"]
+        servis = sorted({relief.message_lot(m) for m in rows or ()} - {None})
         compte = getattr(self._account, "name", "") or ""
         self._fil_note(
             "Review turn past the pace cap (owner decision %s a): family %s "
@@ -6346,7 +6370,6 @@ class AgentWorker(threading.Thread):
                ", ".join("#%d" % lot for lot in servis), compte or "?", raison),
             meta=relief.journal_meta(agent=self.name, family=family, account=compte,
                                      lots=servis, reason=raison))
-        return self._courrier_spec("mail", messages)
 
     def _critical_fallback(self, raison: str, limites) -> str:
         """L242b (3) : la pause budget d'un agent critique cède à un autre
@@ -10555,6 +10578,12 @@ class AgentWorker(threading.Thread):
         if etapes is not None and livres:
             etapes["delivered_ts"] = time.time()
         self._remise_incertaine(ids, livres)
+        if spec.get("pace_relief"):
+            # #10231 : le compteur ne compte que les tours réellement lancés.
+            # Il n'est plus écrit avant la réservation du courrier : une
+            # réservation refusée (bail perdu, message déjà pris) ne gonfle
+            # plus le compteur de l'auditeur.
+            self._pace_relief_note(spec["pace_relief"], spec.get("rows") or ())
 
     def _remise_incertaine(self, ids, livres) -> None:
         """Signale les messages montrés au harnais mais non soldés (bail perdu,

@@ -2121,6 +2121,13 @@ def briefs(alert: dict, listing: list, lot_titles: dict | None = None,
                      "host_release_standby_exit_failed"):
             text = alert["detail"]
             teams = set()
+            if kind == "host_release_adapter_stalled":
+                # #10382 : le geste est au pilote du projet de l'hôte ou au
+                # bureau, qui exécute l'adaptateur. Un porteur retiré n'est
+                # plus désigné (`sous_utilisation.orchestrators`) ; le bureau
+                # reçoit la copie même quand le pilote est vivant, comme pour
+                # les alertes d'hôte (`host_disk_soon_full`).
+                extra.update(_fallback_avatar(by_name, text, desks))
         elif kind == "fingerprints_source_failing":
             text = alert["detail"]
             teams = {alert["project"]} if alert.get("project") else set()
@@ -2193,7 +2200,11 @@ def briefs(alert: dict, listing: list, lot_titles: dict | None = None,
     # geste des orchestrateurs, pas le sien ; s'il ne reste aucun orchestrateur
     # vivant, l'auditeur prend le relais plus bas (#3036). #7759 : les
     # candidats prêts laissés dehors sont le geste du composeur/pilote.
-    if kind not in ("stale_lot", "plan_underused", "packet_ready_waiting"):
+    # #10382 : l'adaptateur VM bloqué est le geste du pilote de l'hôte ou du
+    # bureau, jamais un repli sur l'auditeur ; celui-ci le lit à sa passe
+    # (`ameesh alerts --json`) comme les autres constats d'exploitation.
+    if kind not in ("stale_lot", "plan_underused", "packet_ready_waiting",
+                    "host_release_adapter_stalled"):
         for name in auditor_names or ():
             if kind == "estimate_bias" and alert.get("agent") in by_name:
                 # #6426 : l'estimateur est briefé ; l'auditeur lit le biais à

@@ -2195,6 +2195,39 @@ def _adapter_provider_state(db, host, *, max_age_s=None):
         return None
 
 
+def _adapter_observation(db, host, *, max_age_s=None):
+    """#10382: last VM adapter observation (`on_ts`, `min_on_s`), or None.
+
+    Read on the same row as the provider state; `max_age_s` keeps a stopped
+    worker's reading from extending the alert bound."""
+    try:
+        from .storage.postgres.vm_adapter import Queue
+        return Queue(db).observation(host, max_age_s=max_age_s)
+    except Exception:
+        return None
+
+
+def _poweroff_since(row, observation):
+    """#10382: start of the stall bound of a durable poweroff intent.
+
+    The adapter never halts a running VM before `on_since + min_on_s`
+    (enrolled power-on hysteresis). An intent written before that window —
+    the observed run restarted after it (staging return, observation gap) —
+    is not stalled before that deadline, so the bound starts at
+    `max(intent, on_since + min_on_s)`. A reading without `min_on_s` (N-1
+    worker, missing column) or another marker keeps the intent's own age."""
+    since = resources.finite_float((row or {}).get("updated_ts"))
+    if since is None:
+        return None
+    if (row or {}).get("result") != "poweroff intent":
+        return since
+    on_ts = resources.finite_float((observation or {}).get("on_ts"))
+    min_on = resources.finite_float((observation or {}).get("min_on_s"))
+    if on_ts is not None and min_on is not None and min_on > 0:
+        since = max(since, on_ts + min_on)
+    return since
+
+
 def alerts(cfg, db, now, *, listing=None, orchestrators=()):
     """Agent-facing warnings derived from the durable release controls."""
     from .exploitation import _alert
@@ -2340,6 +2373,9 @@ def alerts(cfg, db, now, *, listing=None, orchestrators=()):
                     if (row.get("generation"), row.get("release_epoch"))
                     not in live_keys]
         stall = float(cfg.host_release_adapter_stall)
+        #: #10382: start of the poweroff intent's stall bound, extended by the
+        #: power-on hysteresis when the worker's fresh observation proves it.
+        poweroff_since = None
 
         def _age(row):
             since = resources.finite_float(row.get("updated_ts"))
@@ -2361,6 +2397,11 @@ def alerts(cfg, db, now, *, listing=None, orchestrators=()):
             refused = next((row for row in live
                             if row.get("result") == ADAPTER_POWERON_REFUSED), None)
             provider = _adapter_provider_state(db, host)
+            if poweroff is not None:
+                # #10382: only a fresh observation extends the bound; a stopped
+                # worker's last reading must not silence its own stall alert.
+                poweroff_since = _poweroff_since(
+                    poweroff, _adapter_observation(db, host, max_age_s=stall))
             if immediate is not None:
                 stalled = immediate
                 reason = (ADAPTER_IMMEDIATE.get(immediate["result"])
@@ -2376,7 +2417,8 @@ def alerts(cfg, db, now, *, listing=None, orchestrators=()):
                 # Standby without our halt intent: still billed, never
                 # archived automatically (#6074).
                 stalled, reason = oldest, "stopped_in_place"
-            elif poweroff is not None and (_age(poweroff) or 0.0) > stall:
+            elif (poweroff is not None and poweroff_since is not None
+                    and max(0.0, now - poweroff_since) > stall):
                 stalled, reason = poweroff, "poweroff"
             elif ((worker_seen is None or now - worker_seen > stall)
                     and (_age(oldest) or 0.0) > stall):
@@ -2386,7 +2428,10 @@ def alerts(cfg, db, now, *, listing=None, orchestrators=()):
                             if (_age(row) or 0.0) > stall), None)
             reason = "obsolete"
         if stalled is not None:
-            since = resources.finite_float(stalled.get("updated_ts")) or now
+            if reason == "poweroff" and poweroff_since is not None:
+                since = poweroff_since
+            else:
+                since = resources.finite_float(stalled.get("updated_ts")) or now
             if reason == "obsolete":
                 detail = ("Host %s: the VM adapter still has a queued %s request "
                           "for generation %s/epoch %s, %ds old, while the live "
@@ -2464,14 +2509,17 @@ def alerts(cfg, db, now, *, listing=None, orchestrators=()):
                               control.get("hook_state") or "none", host))
             else:
                 detail = ("Host %s: the VM adapter queued idle-drained with a "
-                          "durable poweroff intent %ds ago (stall bound %ds). The VM "
-                          "may be stopped or archiving; claims %s and the "
+                          "durable poweroff intent %ds ago (stall bound %ds). The "
+                          "bound starts at the later of the intent and the fresh "
+                          "observation's `on_since` plus the enrolled `min_on_s`, "
+                          "so a power-on hysteresis is not reported as a stall. "
+                          "The VM may be stopped or archiving; claims %s and the "
                           "acknowledged state (%s) are kept. Check the worker "
                           "timer/journal (`systemctl status "
                           "ameesh-vm-adapter.timer`, `journalctl -u "
                           "ameesh-vm-adapter`) and the provider state; do not "
                           "clear the hook while the VM is stopped." % (
-                              host, int(_age(stalled) or 0.0), int(stall),
+                              host, int(max(0.0, now - since)), int(stall),
                               "open" if control.get("claims_open") else "closed",
                               control.get("hook_state") or "none"))
             wave = _wave_of(control, since, now)

@@ -986,13 +986,18 @@ def orchestrators(cfg, db, listing: list, *, declared=(), canons=None,
     propriétaire de l'agent (#424 r1), ou agent qui a confié des lots
     (délégation ou `work assign`) dans les 30 derniers jours — tant que son
     organisation ne déclare aucun rôle (L242c, `deduces`) — sauf avec
-    `history=False` (#740). Seulement des agents du registre.
+    `history=False` (#740). Seulement des agents du registre, **actifs** :
+    un agent retiré (#3460) n'est jamais désigné — il ne peut ni lire son
+    courrier ni porter le geste (#10382 : `orchestrateur`, retiré le
+    12/12, restait destinataire des alertes d'hôte d'ameesh et produisait un
+    « No live recipient: orchestrateur (retired) » à chaque envoi).
 
     Modèle de rôle (autorité : correction, plan, analyse) : il inclut
     l'historique. Pour les **destinataires d'alerte**, l'historique ne confère
     pas le rôle : `alert_orchestrators` (#1114), qui exclut les assigneurs
     récents non déclarés."""
-    names = {row["name"] for row in listing}
+    names = {row["name"] for row in listing
+             if row.get("retired_ts") is None and not row.get("retired")}
     found = {_bare(n) for n in declared or () if n}
     if canons is None:
         from . import canon as canon_mod
