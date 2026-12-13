@@ -22,6 +22,9 @@ Schéma ``ameesh-deployed-components/1`` (JSON) ::
         "requires": [{"component": "autre", "min_version": "2.24.1"},
                      {"component": "runtime", "range": ">=2.22.0 <3.0.0"}]}]}
 
+``source`` (optionnel) est le chemin du fichier dans l'arbre du dépôt, pour
+un composant prouvé par empreinte (V2, #10436).
+
 * ``name`` : identité unique du composant ;
 * ``host_classes`` : classes d'hôtes qui le portent, jamais des noms d'hôte ;
 * ``placement`` : ``staging``, ``root`` (geste root) ou ``poste`` ;
@@ -39,7 +42,12 @@ Schéma ``ameesh-deployed-components/1`` (JSON) ::
 * ``probe`` : argv **fixes**, exécutés sans shell ; une chaîne unique est
   refusée (elle supposerait un interpréteur de commandes). Un composant sans
   sonde reste lisible mais n'est jamais « à jour » : son état est
-  ``non-concluant`` ;
+  ``non-concluant``. Pour une preuve ``fingerprint``, le dernier argument
+  nomme le fichier posé : V2 le lit statiquement, sans exécuter la sonde ;
+* ``source`` (optionnel, V2) : chemin du fichier **dans l'arbre du dépôt**,
+  relatif et sans ``..``. C'est la source dont l'empreinte est comparée aux
+  tags de release pour nommer la version d'un helper root ; absent, la
+  correspondance est impossible et l'état reste ``non-concluant`` ;
 * ``requires`` : dépendances déclarées, soit la version minimale d'un autre
   composant (``min_version``), soit une plage de versions acceptées
   (``range``), au moins l'une des deux. Une dépendance vers un composant
@@ -261,6 +269,9 @@ class Component:
     proof: str
     probe: tuple[str, ...]
     requires: tuple[Requirement, ...]
+    #: V2 : chemin du fichier dans l'arbre du dépôt, pour une preuve par
+    #: empreinte (helper root). None quand la correspondance n'est pas déclarée.
+    source: str | None = None
 
     def requirement_on(self, name: str) -> Requirement | None:
         return next((r for r in self.requires if r.component == name), None)
@@ -308,6 +319,18 @@ def _probe(value, name: str) -> tuple[str, ...]:
                 or "\x00" in item or "\n" in item or "\r" in item):
             raise RegistryError("component %s: invalid probe argument" % name)
     return tuple(value)
+
+
+def _source(value, name: str) -> str | None:
+    """Chemin relatif, sans remontée ni syntaxe de révision Git (V2)."""
+    if value is None:
+        return None
+    if (not isinstance(value, str) or not value or value != value.strip()
+            or value.startswith("/") or "\\" in value or ":" in value
+            or any(part in ("", ".", "..") for part in value.split("/"))
+            or any(char in value for char in "\x00\n\r")):
+        raise RegistryError("component %s: source must be a relative path" % name)
+    return value
 
 
 def _requirement(item, owner: str, names: tuple[str, ...]) -> Requirement:
@@ -384,7 +407,7 @@ def compile_registry(text: str) -> Registry:
         if not isinstance(item, dict):
             raise RegistryError("component must be an object")
         if not set(item) <= {"name", "host_classes", "placement", "executor",
-                             "proof", "probe", "requires"}:
+                             "proof", "probe", "requires", "source"}:
             raise RegistryError("component: invalid keys")
         if not {"name", "host_classes", "placement", "executor",
                 "proof"} <= set(item):
@@ -429,7 +452,8 @@ def compile_registry(text: str) -> Registry:
         components.append(Component(name, host_classes, placement, executor,
                                     proof,
                                     _probe(item.get("probe"), name),
-                                    tuple(parsed)))
+                                    tuple(parsed),
+                                    _source(item.get("source"), name)))
     _check_cycles(tuple(components))
     canonical = json.dumps(data, sort_keys=True, separators=(",", ":"),
                            ensure_ascii=True)
