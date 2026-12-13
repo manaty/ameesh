@@ -45,7 +45,12 @@ only when ALL of this is proved:
 * no nested Git copy (a nested clone with its own work would go with it);
 * every local ref and a detached HEAD is proved preserved off-host right
   now (or the clone stays). The proof is the live origin, read again by
-  `git ls-remote` (one bounded read per origin, cached for the pass): an
+  `git ls-remote` (one bounded read per origin, cached for the pass) and
+  only when that origin is HTTPS to a declared forge (`forge_hosts`,
+  `github.com` by default). Any other origin is a doubt (#10377): a local
+  path, `file://`, an IP address or a name of this machine would prove
+  nothing off-host, and an SSH destination depends on configuration the URL
+  does not show: an
   object named exactly by a live origin ref, a commit reachable from one
   of the commits a live ref names and present in the clone (`git
   rev-list`), or a derived train commit whose parents are proved and whose
@@ -307,18 +312,55 @@ def _derived(path: str, sha: str, reachable, memo: dict, budget,
     return True
 
 
-def _origin_refs(path: str, cache: dict, budget) -> set | None:
+#: an URL with a scheme (`https://host/...`), its host captured
+_SCHEME_URL = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*)://([^/?#]*)")
+#: forges trusted when the configuration names none (`Config.forge_hosts`)
+DEFAULT_FORGES = ("github.com",)
+
+
+def _off_host(url: str, forges=DEFAULT_FORGES) -> bool:
+    """True when `url` is HTTPS to a declared forge, another machine (#10377).
+
+    Only `https://<forge>/...` with a forge of `forges` (`Config.forge_hosts`)
+    proves off-host: the certificate of the forge establishes the machine
+    that answers. Anything else is a doubt: a local path, a `file://` URL, a
+    remote helper (`ext::`), an IP address or any other name (an address or
+    a DNS alias of this host, ameesh-cx2), and every SSH or `git://` origin,
+    whose real destination depends on the SSH configuration (`Match`,
+    `HostName`, `ProxyCommand`, `ProxyJump`) or on a custom command
+    (`GIT_SSH`, `core.sshCommand`) rather than on the URL (ameesh-cx2). The
+    clone of a train whose origin is a repository of the host (an observed
+    `origin=/home/ameesh/work/ameesh-train`) would otherwise be removed on
+    the word of another copy on the same disk. State clones follow the forge
+    URL of their checkout (`resolutions.Replayer.track_forge`), HTTPS on the
+    hosts of the mesh. Doubt keeps the clone."""
+    match = _SCHEME_URL.match(url)
+    if not match or match.group(1).lower() != "https":
+        return False
+    host = match.group(2).rsplit("@", 1)[-1]
+    if host.startswith("["):
+        return False  # an IP address literal
+    host = host.split(":", 1)[0].lower().rstrip(".")
+    trusted = {str(f).strip().lower().rstrip(".") for f in forges or () if str(f).strip()}
+    return host in trusted
+
+
+def _origin_url(path: str, budget) -> str | None:
+    """The fetch URL of origin as Git resolves it (`insteadOf` applied)."""
+    remote = hk._git(["remote", "get-url", "origin"], path, budget=budget)
+    if remote is None or remote.returncode != 0 or not remote.stdout.strip():
+        return None
+    return remote.stdout.strip()
+
+
+def _origin_refs(path: str, url: str, cache: dict, budget) -> set | None:
     """Every object id a live origin names right now, or None if unreadable.
 
     One `git ls-remote` per origin URL and pass (`cache`); a bound refuses an
     unreasonable listing, and a silent or unreadable forge is a doubt: the
     caller then keeps the clone. The listing is both the exact-name proof and
     the only base of the reachability proof; a cached remote-tracking ref is
-    never one (module docstring)."""
-    remote = hk._git(["remote", "get-url", "origin"], path, budget=budget)
-    if remote is None or remote.returncode != 0 or not remote.stdout.strip():
-        return None
-    url = remote.stdout.strip()
+    never one (module docstring). `url` is off-host (`_off_host`)."""
     if url in cache:
         return cache[url]
     if budget is not None and budget.expired():
@@ -344,7 +386,8 @@ def _origin_refs(path: str, cache: dict, budget) -> set | None:
     return refs
 
 
-def _refs_guards(path: str, *, budget, remote: dict) -> str:
+def _refs_guards(path: str, *, budget, remote: dict,
+                 forges=DEFAULT_FORGES) -> str:
     """Why a local ref is not proved preserved off-host, empty when all are.
 
     No local ref is exempt, including the fetch caches and the
@@ -361,7 +404,12 @@ def _refs_guards(path: str, *, budget, remote: dict) -> str:
         return "local refs unreadable"
     if not rows:
         return ""
-    origin = _origin_refs(path, remote, budget)
+    url = _origin_url(path, budget)
+    if url is not None and not _off_host(url, forges):
+        ref, obj, _commit = rows[0]
+        return ("local ref %s (%s) not proved off-host (origin %s is not a "
+                "declared forge)" % (ref, obj[:12], url))
+    origin = None if url is None else _origin_refs(path, url, remote, budget)
     if origin is None:
         ref, obj, _commit = rows[0]
         return "local ref %s (%s) not proved on origin (origin unreadable)" % (
@@ -387,7 +435,8 @@ def _refs_guards(path: str, *, budget, remote: dict) -> str:
     return ""
 
 
-def _saved_guards(path: str, *, rules, budget, remote: dict) -> str:
+def _saved_guards(path: str, *, rules, budget, remote: dict,
+                  forges=DEFAULT_FORGES) -> str:
     """Why the clone still holds work or an unreadable state, empty if not.
 
     Everything `housekeeping._git_copy_work` proves for a clone, plus the
@@ -433,12 +482,12 @@ def _saved_guards(path: str, *, rules, budget, remote: dict) -> str:
     nested = [copy for copy in copies if _real(copy) != _real(path)]
     if nested:
         return "nested Git copy (%s)" % nested[0]
-    refs = _refs_guards(path, budget=budget, remote=remote)
+    refs = _refs_guards(path, budget=budget, remote=remote, forges=forges)
     if refs:
         return refs
     return ""
 
-def _removal_check(path: str, *, rules, allow) -> str:
+def _removal_check(path: str, *, rules, allow, forges=DEFAULT_FORGES) -> str:
     """Re-run the cheap proofs right before the rename (under the clone lock).
 
     The activity walk is not repeated: a clone that was idle a moment ago is
@@ -450,11 +499,12 @@ def _removal_check(path: str, *, rules, allow) -> str:
         return detail
     # A fresh origin cache: the proof is re-read under the lock, never reused
     # from the plan.
-    return _saved_guards(path, rules=rules, budget=None, remote={})
+    return _saved_guards(path, rules=rules, budget=None, remote={},
+                         forges=forges)
 
 
 def _remove(path: str, *, rules, allow, lock_path, journal_path,
-            state_dir: str, budget) -> tuple[str, int, str]:
+            state_dir: str, budget, forges=DEFAULT_FORGES) -> tuple[str, int, str]:
     """Remove one clone under the host lock and trash journal."""
     if not lock_path or not journal_path:
         return "garde", 0, "neither lock nor housekeeping journal"
@@ -477,7 +527,8 @@ def _remove(path: str, *, rules, allow, lock_path, journal_path,
             done = build_artifacts.remove_worktree_dir(
                 path, (real, ident), parent_id, journal=journal, avoid=avoid,
                 budget=removal_budget,
-                check=lambda: _removal_check(path, rules=rules, allow=allow),
+                check=lambda: _removal_check(path, rules=rules, allow=allow,
+                                             forges=forges),
                 kind="clone")
         except (OSError, ValueError) as exc:
             return "garde", 0, "removal refused: %s" % exc
@@ -513,6 +564,7 @@ def reap(cfg, *, dry_run: bool, now: float, lock_path: str | None = None,
     # one `git ls-remote` per origin URL for the whole pass (the train clones
     # of a project share it); a failed listing is cached as a doubt
     remote: dict = {}
+    forges = tuple(getattr(cfg, "forge_hosts", None) or DEFAULT_FORGES)
     inspected = 0
     for source, parts in ROOTS:
         root = os.path.join(state_dir, *parts)
@@ -573,7 +625,7 @@ def reap(cfg, *, dry_run: bool, now: float, lock_path: str | None = None,
                     entries.append(dict(base, action="signaled", detail=detail))
                 continue
             saved = _saved_guards(path, rules=rules, budget=budget,
-                                  remote=remote)
+                                  remote=remote, forges=forges)
             if saved:
                 detail = "%s; kept" % saved
                 plan.append(dict(base, action="garde", detail=detail, bytes=size))
@@ -609,7 +661,8 @@ def reap(cfg, *, dry_run: bool, now: float, lock_path: str | None = None,
                     path, rules=rules, allow=allow, lock_path=lock_path,
                     journal_path=journal_path, state_dir=state_dir,
                     budget=None if remaining is None else min(remaining,
-                                                              build_artifacts.PASS_BUDGET_S))
+                                                              build_artifacts.PASS_BUDGET_S),
+                    forges=forges)
                 if outcome in ("removed", "partial"):
                     detail = "%s: %s" % (
                         detail, "removed (logged trash)" if outcome == "removed"

@@ -20,6 +20,7 @@ import tempfile
 import time
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 from ameesh import housekeeping as hk
 from ameesh import housekeeping_state_clones as state_clones
@@ -51,6 +52,12 @@ class StateClonesTest(unittest.TestCase):
         self.journal = os.path.join(self.manage, "artifacts.journal")
         # three days later: every clone created by a test is idle
         self.now = time.time() + 3 * 24 * 3600
+        # the origin of these clones is a bare repository of the test disk;
+        # it stands for the forge here (#10377 pins the real rule below)
+        self.off_host = mock.patch.object(state_clones, "_off_host",
+                                          return_value=True)
+        self.off_host.start()
+        self.addCleanup(mock.patch.stopall)
 
     def clone(self, source="trains", name="deadbeef"):
         path = os.path.join(self.state, *source.split("/"), name + ".clone")
@@ -393,3 +400,74 @@ class StateClonesTest(unittest.TestCase):
         row = self.plan_for(path, self.reap())
         self.assertEqual(row["action"], "garde")
         self.assertIn("origin unreadable", row["detail"])
+
+    def test_origin_on_this_host_is_no_proof(self):
+        """#10377: a clone whose origin is a repository of the host (a path,
+        `file://`) is not proved off-host, even when that origin names it."""
+        self.off_host.stop()
+        path = self.clone()
+        _git(path, "checkout", "-q", "-b", "wip")
+        self.commit(path)
+        _git(path, "push", "-q", "origin", "HEAD:refs/heads/wip")
+        row = self.plan_for(path, self.reap())
+        self.assertEqual(row["action"], "garde")
+        self.assertIn("not proved off-host", row["detail"])
+        self.assertIn(self.main, row["detail"])
+
+    def test_the_declared_forges_judge_the_origin(self):
+        """#10377: the pass reads `forge_hosts` of the configuration."""
+        self.off_host.stop()
+        self.cfg.forge_hosts = ("forge.example",)
+        path = self.clone()
+        with mock.patch.object(state_clones, "_off_host",
+                               return_value=False) as off_host:
+            row = self.plan_for(path, self.reap())
+        self.assertEqual(row["action"], "garde")
+        self.assertIn("not a declared forge", row["detail"])
+        off_host.assert_called_with(self.main, ("forge.example",))
+
+
+class OffHostTest(unittest.TestCase):
+    """#10377: only HTTPS to a declared forge is an off-host proof (an
+    address or an alias of this host, an SSH destination set by its
+    configuration: a doubt, ameesh-cx2)."""
+
+    def test_forge_urls_are_off_host(self):
+        for url in ("https://github.com/manaty/ameesh.git",
+                    "https://GitHub.com./manaty/ameesh.git",
+                    "https://x-access-token@github.com:443/manaty/ameesh.git"):
+            with self.subTest(url=url):
+                self.assertTrue(state_clones._off_host(url))
+
+    def test_declared_forges_are_off_host(self):
+        forges = ("github.com", "forge.example")
+        self.assertTrue(state_clones._off_host("https://forge.example/x.git", forges))
+        self.assertFalse(state_clones._off_host("https://github.com/x.git",
+                                                ("forge.example",)))
+
+    def test_other_urls_are_a_doubt(self):
+        for url in ("/home/ameesh/work/ameesh-train",
+                    "../ameesh-train", "ameesh-train",
+                    "file:///home/ameesh/work/ameesh-train",
+                    "ext::ssh -i key github.com %S x", "fd::17",
+                    "https://localhost/x.git", "https://127.0.0.1/x",
+                    "https://10.78.0.12/chemin", "https://[::1]/x",
+                    "https://ameesh-agents-2/x",
+                    "https://forge.example/x.git",
+                    "https://github.com.example.org/x.git",
+                    "http://github.com/manaty/ameesh.git",
+                    "ftp://github.com/x", ""):
+            with self.subTest(url=url):
+                self.assertFalse(state_clones._off_host(url))
+
+    def test_ssh_to_the_forge_is_a_doubt(self):
+        """`Match user git` + `HostName`, a port, `ProxyCommand`,
+        `ProxyJump`, `GIT_SSH_COMMAND` or `core.sshCommand` may send an SSH
+        origin named github.com to this host (ameesh-cx2 #254414)."""
+        for url in ("git@github.com:manaty/ameesh.git",
+                    "ssh://git@github.com/manaty/ameesh.git",
+                    "ssh://git@github.com:22/manaty/ameesh.git",
+                    "git+ssh://github.com/manaty/ameesh.git",
+                    "git://github.com/manaty/ameesh"):
+            with self.subTest(url=url):
+                self.assertFalse(state_clones._off_host(url))
