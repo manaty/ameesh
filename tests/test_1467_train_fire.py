@@ -218,6 +218,20 @@ class TrainFireTest(PgTestCase):
                 restarted.withdraw(item, fire["id"], actor="pilot")
         self.assertEqual(ledger.ops.train_fire_read(ledger.key, item["id"])["state"], "promoting")
 
+    def test_crash_before_claim_terminates_at_base_without_promotion(self):
+        # #10225 : promoting sauvegardé, reçu de feu encore active.
+        ledger, epoch, item, document, fires, fire = self.prepare()
+        self.intent(ledger, epoch, document)
+        epoch2 = ledger.acquire(None)
+        restarted = train_fire.Fires(None, ledger)
+        with self.assertRaisesRegex(train.TrainError, "reservation lost"):
+            restarted.reconcile(item, fire["id"], epoch, target=lambda: item["base"])
+        self.assertIsNone(restarted.reconcile(item, fire["id"], epoch2, target=lambda: item["base"]))
+        for observed in (item["head"], "f" * 40):
+            with self.assertRaisesRegex(train.TrainError, "without a promotion claim"):
+                restarted.reconcile(item, fire["id"], epoch2, target=lambda: observed)
+        self.assertEqual(ledger.ops.train_fire_read(ledger.key, item["id"])["state"], "active")
+
     def test_successful_push_lost_response_reconciles_at_new_epoch_without_replay(self):
         ledger, epoch, item, document, fires, fire = self.prepare()
         self.intent(ledger, epoch, document)
