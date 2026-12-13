@@ -46,8 +46,11 @@ only when ALL of this is proved:
 * every local ref and a detached HEAD is proved preserved off-host right
   now (or the clone stays). The proof is the live origin, read again by
   `git ls-remote` (one bounded read per origin, cached for the pass) and
-  only when that origin is on another machine (a local path, `file://` or
-  this host's name is a doubt, #10377): an
+  only when that origin is a declared forge (`forge_hosts`, `github.com`
+  by default; an SSH host must resolve to one through `ssh -G`). Any other
+  origin is a doubt (#10377): a local path, `file://`, an IP address or a
+  name of this machine would prove nothing off-host, and a name cannot be
+  shown to be another machine without trusting a resolver: an
   object named exactly by a live origin ref, a commit reachable from one
   of the commits a live ref names and present in the clone (`git
   rev-list`), or a derived train commit whose parents are proved and whose
@@ -73,7 +76,6 @@ import fcntl
 import json
 import os
 import re
-import socket
 import stat
 import subprocess
 import time
@@ -316,39 +318,66 @@ _SCHEME_URL = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*)://([^/?#]*)")
 _SCP_URL = re.compile(r"^(?:[^@/]+@)?([^:/\[\]]+):")
 #: the transports that reach another machine
 _NETWORK_SCHEMES = {"https", "http", "ssh", "git", "git+ssh", "ssh+git"}
-#: names of this machine in an URL
-_LOCAL_HOSTS = {"localhost", "localhost.localdomain", "::1", "0.0.0.0"}
+_SSH_SCHEMES = {"ssh", "git+ssh", "ssh+git"}
+#: forges trusted when the configuration names none (`Config.forge_hosts`)
+DEFAULT_FORGES = ("github.com",)
+SSH_RESOLVE_TIMEOUT_S = 5.0
 
 
-def _off_host(url: str) -> bool:
-    """True when `url` reaches another machine (#10377).
+def _ssh_hostname(host: str) -> str | None:
+    """The host `ssh` really connects to for `host` (`HostName` of the SSH
+    configuration, aliases applied), or None if unreadable. `ssh -G` reads
+    the configuration only, it opens no connection."""
+    if host.startswith("-"):
+        return None
+    try:
+        proc = subprocess.run(["ssh", "-G", host], capture_output=True, text=True,
+                              timeout=SSH_RESOLVE_TIMEOUT_S, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    for line in proc.stdout.splitlines():
+        key, _, value = line.partition(" ")
+        if key.lower() == "hostname" and value.strip():
+            return value.strip().lower().rstrip(".")
+    return None
 
-    A local path, a `file://` URL, a foreign transport (`ext::`, a remote
-    helper) or this machine's own name is no off-host proof: the clone of a
-    train whose origin is a repository of the host (an observed
+
+def _off_host(url: str, forges=DEFAULT_FORGES) -> bool:
+    """True when `url` reaches a declared forge, another machine (#10377).
+
+    Only a forge of `forges` (`Config.forge_hosts`) proves off-host: a local
+    path, a `file://` URL, a foreign transport (`ext::`, a remote helper), an
+    IP address or any other name is a doubt. A name or an address may be
+    this machine under another form (a network address of the host, a DNS or
+    SSH alias, ameesh-cx2 on #10377) and the clone of a train whose origin
+    is a repository of the host (an observed
     `origin=/home/ameesh/work/ameesh-train`) would otherwise be removed on
-    the word of another copy on the same disk. Doubt keeps the clone."""
+    the word of another copy on the same disk. An SSH transport goes where
+    the SSH configuration sends it: its resolved `HostName` must be a forge
+    too. Doubt keeps the clone."""
     match = _SCHEME_URL.match(url)
     if match:
-        if match.group(1).lower() not in _NETWORK_SCHEMES:
+        scheme = match.group(1).lower()
+        if scheme not in _NETWORK_SCHEMES:
             return False
+        ssh = scheme in _SSH_SCHEMES
         host = match.group(2).rsplit("@", 1)[-1]
         if host.startswith("["):
-            host = host[1:host.find("]")] if "]" in host else ""
-        else:
-            host = host.split(":", 1)[0]
+            return False  # an IP address literal
+        host = host.split(":", 1)[0]
     else:
         # `<transport>::<address>` is a remote helper, not a network host
         match = None if "::" in url else _SCP_URL.match(url)
         if not match:
             return False
-        host = match.group(1)
+        ssh, host = True, match.group(1)
+    trusted = {str(f).strip().lower().rstrip(".") for f in forges or () if str(f).strip()}
     host = host.lower().rstrip(".")
-    if not host or host in _LOCAL_HOSTS or host.startswith("127."):
+    if host not in trusted:
         return False
-    # this machine under its own name, short or qualified
-    here = socket.gethostname().lower().split(".", 1)[0]
-    return host.split(".", 1)[0] != here
+    return not ssh or _ssh_hostname(host) in trusted
 
 
 def _origin_url(path: str, budget) -> str | None:
@@ -392,7 +421,8 @@ def _origin_refs(path: str, url: str, cache: dict, budget) -> set | None:
     return refs
 
 
-def _refs_guards(path: str, *, budget, remote: dict) -> str:
+def _refs_guards(path: str, *, budget, remote: dict,
+                 forges=DEFAULT_FORGES) -> str:
     """Why a local ref is not proved preserved off-host, empty when all are.
 
     No local ref is exempt, including the fetch caches and the
@@ -410,10 +440,10 @@ def _refs_guards(path: str, *, budget, remote: dict) -> str:
     if not rows:
         return ""
     url = _origin_url(path, budget)
-    if url is not None and not _off_host(url):
+    if url is not None and not _off_host(url, forges):
         ref, obj, _commit = rows[0]
-        return ("local ref %s (%s) not proved off-host (origin %s is on this "
-                "host)" % (ref, obj[:12], url))
+        return ("local ref %s (%s) not proved off-host (origin %s is not a "
+                "declared forge)" % (ref, obj[:12], url))
     origin = None if url is None else _origin_refs(path, url, remote, budget)
     if origin is None:
         ref, obj, _commit = rows[0]
@@ -440,7 +470,8 @@ def _refs_guards(path: str, *, budget, remote: dict) -> str:
     return ""
 
 
-def _saved_guards(path: str, *, rules, budget, remote: dict) -> str:
+def _saved_guards(path: str, *, rules, budget, remote: dict,
+                  forges=DEFAULT_FORGES) -> str:
     """Why the clone still holds work or an unreadable state, empty if not.
 
     Everything `housekeeping._git_copy_work` proves for a clone, plus the
@@ -486,12 +517,12 @@ def _saved_guards(path: str, *, rules, budget, remote: dict) -> str:
     nested = [copy for copy in copies if _real(copy) != _real(path)]
     if nested:
         return "nested Git copy (%s)" % nested[0]
-    refs = _refs_guards(path, budget=budget, remote=remote)
+    refs = _refs_guards(path, budget=budget, remote=remote, forges=forges)
     if refs:
         return refs
     return ""
 
-def _removal_check(path: str, *, rules, allow) -> str:
+def _removal_check(path: str, *, rules, allow, forges=DEFAULT_FORGES) -> str:
     """Re-run the cheap proofs right before the rename (under the clone lock).
 
     The activity walk is not repeated: a clone that was idle a moment ago is
@@ -503,11 +534,12 @@ def _removal_check(path: str, *, rules, allow) -> str:
         return detail
     # A fresh origin cache: the proof is re-read under the lock, never reused
     # from the plan.
-    return _saved_guards(path, rules=rules, budget=None, remote={})
+    return _saved_guards(path, rules=rules, budget=None, remote={},
+                         forges=forges)
 
 
 def _remove(path: str, *, rules, allow, lock_path, journal_path,
-            state_dir: str, budget) -> tuple[str, int, str]:
+            state_dir: str, budget, forges=DEFAULT_FORGES) -> tuple[str, int, str]:
     """Remove one clone under the host lock and trash journal."""
     if not lock_path or not journal_path:
         return "garde", 0, "neither lock nor housekeeping journal"
@@ -530,7 +562,8 @@ def _remove(path: str, *, rules, allow, lock_path, journal_path,
             done = build_artifacts.remove_worktree_dir(
                 path, (real, ident), parent_id, journal=journal, avoid=avoid,
                 budget=removal_budget,
-                check=lambda: _removal_check(path, rules=rules, allow=allow),
+                check=lambda: _removal_check(path, rules=rules, allow=allow,
+                                             forges=forges),
                 kind="clone")
         except (OSError, ValueError) as exc:
             return "garde", 0, "removal refused: %s" % exc
@@ -566,6 +599,7 @@ def reap(cfg, *, dry_run: bool, now: float, lock_path: str | None = None,
     # one `git ls-remote` per origin URL for the whole pass (the train clones
     # of a project share it); a failed listing is cached as a doubt
     remote: dict = {}
+    forges = tuple(getattr(cfg, "forge_hosts", None) or DEFAULT_FORGES)
     inspected = 0
     for source, parts in ROOTS:
         root = os.path.join(state_dir, *parts)
@@ -626,7 +660,7 @@ def reap(cfg, *, dry_run: bool, now: float, lock_path: str | None = None,
                     entries.append(dict(base, action="signaled", detail=detail))
                 continue
             saved = _saved_guards(path, rules=rules, budget=budget,
-                                  remote=remote)
+                                  remote=remote, forges=forges)
             if saved:
                 detail = "%s; kept" % saved
                 plan.append(dict(base, action="garde", detail=detail, bytes=size))
@@ -662,7 +696,8 @@ def reap(cfg, *, dry_run: bool, now: float, lock_path: str | None = None,
                     path, rules=rules, allow=allow, lock_path=lock_path,
                     journal_path=journal_path, state_dir=state_dir,
                     budget=None if remaining is None else min(remaining,
-                                                              build_artifacts.PASS_BUDGET_S))
+                                                              build_artifacts.PASS_BUDGET_S),
+                    forges=forges)
                 if outcome in ("removed", "partial"):
                     detail = "%s: %s" % (
                         detail, "removed (logged trash)" if outcome == "removed"
