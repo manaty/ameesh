@@ -685,6 +685,48 @@ class ExecutorTest(unittest.TestCase):
         self.assertIn("sequence_config", self.request)
         executor.role_run._run_under_lease.assert_not_called()
 
+    def test_a_committed_power_on_is_waited_for_not_refused(self):
+        """#10423 (13/12 11:09Z) : AG1 en cours d'allumage refuse ssh ; la
+        demande reste en attente vivante, sans refus urgent, son échéance
+        de prise portée à la borne du réveil."""
+        until = time.time() + 600
+        self.request.update(deadline=time.time() - 5,
+                            blocked_reason="sequence config: old")
+        executor.sequence_problem.return_value = executor.WakeWait(
+            executor.WAKE_WAIT + "ameesh-agents-1 (…)", until)
+        result = executor.tick(self.db, self.cfg, self.options)
+        self.assertEqual(result["state"], "waiting")
+        self.assertEqual(self.request["state"], "pending")
+        self.assertNotIn("blocked_reason", self.request)
+        self.assertEqual(self.request["deadline"], until)
+        self.assertTrue(self.request["waiting_reason"].startswith(
+            executor.WAKE_WAIT))
+        executor.role_run._run_under_lease.assert_not_called()
+        # the host answers: the request is taken, the wait is not carried
+        executor.sequence_problem.return_value = None
+        result = executor.tick(self.db, self.cfg, self.options)
+        self.assertEqual(result["state"], "completed")
+        self.assertNotIn("waiting_reason", self.request)
+
+    def test_a_wait_never_outlives_its_bound(self):
+        """#10423 : borne passée, l'échéance de prise juge comme avant."""
+        self.request.update(deadline=time.time() - 5)
+        executor.sequence_problem.return_value = executor.WakeWait(
+            executor.WAKE_WAIT + "ameesh-agents-1", time.time() - 1)
+        result = executor.tick(self.db, self.cfg, self.options)
+        self.assertEqual(result["state"], executor.EXPIRED)
+
+    def test_a_wait_does_not_reopen_a_running_request(self):
+        """#10423 : seule une demande pending attend ; une reprise en cours
+        garde le refus nommé."""
+        self.request.update(state="running", host="host-b", run="attempt-b")
+        executor.sequence_problem.return_value = executor.WakeWait(
+            executor.WAKE_WAIT + "ameesh-agents-1", time.time() + 600)
+        result = executor.tick(self.db, self.cfg, self.options)
+        self.assertEqual(result["state"], "blocked")
+        self.assertTrue(self.request["blocked_reason"].startswith(
+            executor.SEQUENCE_REFUSAL + executor.WAKE_WAIT))
+
     def test_a_previous_reason_does_not_survive_a_new_failure(self):
         self.request.update(reason="old failure", exit=2)
         executor.role_run._run_under_lease.side_effect = lambda *a, **k: (1, False)
@@ -888,6 +930,76 @@ class SequenceConfigTest(unittest.TestCase):
                     {}, {"bascule_env": str(path)}, topology, {})
         self.assertTrue(on.startswith(
             "quiescence access: ameesh-agents-1 unreachable"))
+
+    def _probe(self, waking, failing):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bascule.env"
+            path.write_text('HOTES_STAGING="ameesh-agents-1=root@a1 '
+                            'ameesh-agents-2=root@a2"\n', encoding="utf-8")
+            path.chmod(0o600)
+            def run(argv, **_kw):
+                code = 255 if argv[-2] in failing else 0
+                return types.SimpleNamespace(
+                    returncode=code, stdout="",
+                    stderr="ssh: connect: timed out" if code else "")
+            topology = canon.StagingTopology(
+                hosts=("ameesh-agents-1", "ameesh-agents-2"),
+                agents=("ameesh-agents-1", "ameesh-agents-2"))
+            with mock.patch.object(executor, "_program", return_value="ssh"), \
+                 mock.patch.object(executor, "path_problem", return_value=None), \
+                 mock.patch.object(executor.subprocess, "run", side_effect=run):
+                return executor.quiescence_access_problem(
+                    {}, {"bascule_env": str(path)}, topology, {}, waking)
+
+    def test_a_booting_burst_vm_is_a_bounded_wait(self):
+        """#10423 : VM burst dont l'allumage est engagé, injoignable : attente
+        bornée, pas de refus ; joignable : rien à attendre."""
+        until = time.time() + 600
+        problem = self._probe({"ameesh-agents-1": until}, {"root@a1"})
+        self.assertIsInstance(problem, executor.WakeWait)
+        self.assertTrue(problem.startswith(
+            executor.WAKE_WAIT + "ameesh-agents-1"))
+        self.assertEqual(problem.until, until)
+        self.assertIsNone(self._probe({"ameesh-agents-1": until}, set()))
+
+    def test_a_wait_never_hides_another_unreachable_host(self):
+        problem = self._probe({"ameesh-agents-1": time.time() + 600},
+                              {"root@a1", "root@a2"})
+        self.assertNotIsInstance(problem, executor.WakeWait)
+        self.assertTrue(problem.startswith(
+            "quiescence access: ameesh-agents-2 unreachable"))
+        problem = self._probe({}, {"root@a1"})
+        self.assertNotIsInstance(problem, executor.WakeWait)
+        self.assertTrue(problem.startswith(
+            "quiescence access: ameesh-agents-1 unreachable"))
+
+    def test_the_waking_hosts_are_bounded_by_the_wake_delay(self):
+        """#10423 : borne = allumage + max(délai mesuré, défaut) ; hôte non
+        burst, sans allumage engagé ou borne passée : rien n'est attendu."""
+        now = 1_000_000.0
+        topology = canon.StagingTopology(
+            hosts=("ag-1", "ag-2", "ag-3"), agents=("ag-1", "ag-2", "ag-3"))
+        rows = {"ag-1": {"poweron_ts": now - 100, "wake_delay_s": 1200.0},
+                "ag-2": {"poweron_ts": now - 100, "wake_delay_s": 300.0},
+                "ag-3": {"poweron_ts": now - 100, "wake_delay_s": None}}
+        queue = mock.Mock()
+        queue.poweron.side_effect = rows.get
+        classes = {"ag-1": "burst", "ag-2": "burst", "ag-3": "base"}
+        with mock.patch("ameesh.storage.postgres.vm_adapter.Queue",
+                        return_value=queue), \
+             mock.patch("ameesh.host_idle.capacities",
+                        return_value=(classes, {})):
+            waking = executor.staging_waking_hosts(
+                object(), (), topology, now=now)
+            self.assertEqual(waking, {
+                "ag-1": now + 1100,
+                "ag-2": now - 100 + executor.WAKE_WAIT_DEFAULT_S})
+            late = executor.staging_waking_hosts(
+                object(), (), topology, now=now + 1200)
+            self.assertEqual(late, {})
+            rows.clear()
+            self.assertEqual(executor.staging_waking_hosts(
+                object(), (), topology, now=now), {})
 
     def test_a_sequence_problem_includes_the_quiescence_access(self):
         resolved = types.SimpleNamespace(dsn=self.DSN, schema="public")
