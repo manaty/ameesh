@@ -5147,6 +5147,17 @@
         "UnsupportedStorage": "unsupported"
       }
     },
+    "agents": {
+      "module": "ameesh.public.agents",
+      "signatures": {"observe": "(db, agents) -> 'dict'"},
+      "returns": "ameesh-agent-observations/1",
+      "constants": {"SCHEMA": "ameesh-agent-observations/1", "MAX_AGENTS": 50},
+      "errors": {
+        "InvalidRequest": "invalid",
+        "ObservationUnavailable": "unavailable",
+        "UnsupportedStorage": "unsupported"
+      }
+    },
     "people": {
       "module": "ameesh.public.people",
       "signatures": {"avatar_for": "(human: 'str', db) -> 'dict'"},
