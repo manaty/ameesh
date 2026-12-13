@@ -60,9 +60,11 @@ class DeliveredCanonLotTest(unittest.TestCase):
                          [(row["lot"], row["kind"]) for row in report["slow_waits"]])
         self.assertEqual(report["slow_waits"], [])
 
-    def test_a_real_rework_after_the_merge_still_waits_for_the_packet(self):
+    def test_a_real_rework_after_the_merge_waits_for_the_canon_merge(self):
+        # #10406 : relu de nouveau, un lot du canon attend la fusion de sa PR
+        # par le pilote, jamais un paquet (#9754).
         report = self._report(rework=True)
-        self.assertIn((8378, "qa_merge"),
+        self.assertIn((8378, "canon_merge"),
                       [(row["lot"], row["kind"]) for row in report["slow_waits"]])
 
 
