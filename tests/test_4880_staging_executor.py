@@ -698,7 +698,7 @@ class ExecutorTest(unittest.TestCase):
         self.assertEqual(result["state"], "waiting")
         self.assertEqual(self.request["state"], "pending")
         self.assertNotIn("blocked_reason", self.request)
-        self.assertEqual(self.request["deadline"], until)
+        self.assertEqual(self.request["deadline"], until + 300)
         self.assertTrue(self.request["waiting_reason"].startswith(
             executor.WAKE_WAIT))
         executor.role_run._run_under_lease.assert_not_called()
@@ -707,6 +707,41 @@ class ExecutorTest(unittest.TestCase):
         result = executor.tick(self.db, self.cfg, self.options)
         self.assertEqual(result["state"], "completed")
         self.assertNotIn("waiting_reason", self.request)
+
+    def _wait_then_cross_the_bound(self):
+        """Wait with a bound 60 s away, then let the clock cross it."""
+        start = time.time()
+        self.request.update(deadline=start + 10)
+        executor.sequence_problem.return_value = executor.WakeWait(
+            executor.WAKE_WAIT + "ameesh-agents-1", start + 60)
+        self.assertEqual(
+            executor.tick(self.db, self.cfg, self.options)["state"], "waiting")
+        return start + 61
+
+    def test_the_host_back_after_the_bound_is_still_taken(self):
+        """#10423 (B cx2, dev3) : borne franchie, l'hôte répond : la demande
+        part, elle n'expire pas au premier tick après la borne."""
+        later = self._wait_then_cross_the_bound()
+        executor.sequence_problem.return_value = None
+        with mock.patch.object(executor.time, "time", return_value=later):
+            result = executor.tick(self.db, self.cfg, self.options)
+        self.assertEqual(result["state"], "completed")
+
+    def test_a_host_still_down_after_the_bound_is_refused_before_expiry(self):
+        """#10423 (B cx2, dev3) : borne franchie, l'hôte reste injoignable :
+        le refus urgent nommé précède l'expiration, qui vient ensuite."""
+        later = self._wait_then_cross_the_bound()
+        refusal = "quiescence access: ameesh-agents-1 unreachable (exit 255)"
+        executor.sequence_problem.return_value = refusal
+        with mock.patch.object(executor.time, "time", return_value=later):
+            result = executor.tick(self.db, self.cfg, self.options)
+        self.assertEqual(result["state"], "blocked")
+        self.assertEqual(self.request["blocked_reason"],
+                         executor.SEQUENCE_REFUSAL + refusal)
+        with mock.patch.object(executor.time, "time",
+                               return_value=later + 300):
+            result = executor.tick(self.db, self.cfg, self.options)
+        self.assertEqual(result["state"], executor.EXPIRED)
 
     def test_a_wait_never_outlives_its_bound(self):
         """#10423 : borne passée, l'échéance de prise juge comme avant."""

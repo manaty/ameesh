@@ -1906,17 +1906,24 @@ def tick(db, cfg, options) -> dict:
             return {"state": "standby", "reason": "role changed"}
         # #10423: a burst VM being powered on is waited for, bounded by its
         # wake delay: the pending request stays a live handoff (no blocked
-        # reason, no urgent alert) and its start deadline is carried to that
-        # bound, so it neither expires during the boot nor waits beyond it.
+        # reason, no urgent alert). Its start deadline is carried past that
+        # bound by one ordinary start window (B ameesh-cx2, ameesh-dev3): the
+        # first tick after the bound still takes the request if the host
+        # answers, or names the urgent refusal before the expiry if it does
+        # not.
         if (isinstance(sequence_failure, WakeWait)
                 and request.get("state") == "pending"
                 and time.time() < sequence_failure.until):
+            from . import resources
+            window = resources.finite_float(options.get("start_timeout_s"))
+            carried = sequence_failure.until + (
+                window if window is not None and window > 0 else 300.0)
             deadline = request.get("deadline")
             if (isinstance(deadline, (int, float))
                     and not isinstance(deadline, bool)):
-                deadline = max(float(deadline), sequence_failure.until)
+                deadline = max(float(deadline), carried)
             else:
-                deadline = sequence_failure.until
+                deadline = carried
             waiting = dict(request, deadline=deadline,
                            waiting_reason=str(sequence_failure))
             waiting.pop("blocked_reason", None)
