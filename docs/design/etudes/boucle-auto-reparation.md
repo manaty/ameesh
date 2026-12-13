@@ -1,7 +1,7 @@
 ---
 type: Study
 title: "Boucle d'auto-réparation : existant, écarts et mise en œuvre"
-description: "Étude A1 à A12, mesures sur sept jours et découpage proposé après décision owner #200641 a."
+description: "Étude A1 à A12, mesures sur sept jours et découpage proposé après décision owner #200641 a ; révision du 13/12/2026 après décision #254265 a."
 status: draft
 tags: [auto-reparation, signaux, triage, verification, cloture]
 ---
@@ -33,6 +33,168 @@ chantier. Les formats restent génériques et déclarés par projet, sans client
 en dur. A5 est une **proposition de politique** : son inscription au canon et
 l'autorisation d'une nouvelle réparation automatique exigent une décision
 séparée. A9 n'accorde jamais d'approbation par silence, délai ou escalade.
+
+## Révision du 13/12/2026 : état, nouvelle mesure et suite (lot #10381)
+
+Révision demandée par la décision owner #254265, option a, réponse signée du
+13/12/2026 à 00:40 UTC, approbation #1598 (`ameesh decide show 254265` :
+preuve valide). L'owner promeut l'idée « signaux et boucle d'auto-réparation »
+en étude, puis en lots. L'étude existait déjà (#6308) et dix unités sont
+livrées. Cette révision ne refait pas l'étude : elle relève ce qui tourne,
+remesure, et propose la suite, à relire avant toute création de lot.
+
+### Décisions en vigueur
+
+- #200641 a (08/11) : étude et découpage autorisés.
+- #204329 b (10/11) : schéma A5 au canon avec une politique **vide**
+  (observation seule) ; inscrite par #6637 (manaty/home#267, 4879bda2d143).
+- #222968 a (18/11) : A5 reste vide. U9 à U12, U15 et U16 attendent. Rouvrir
+  quand les signaux portent une clé de cause et une révision observée (U2/U4),
+  et que A6 à A8 sont mesurés ; puis second bilan de 7 jours (#7771, retenu).
+- #254265 a (13/12) : reprise du chantier par étude puis lots.
+
+Cette révision ne propose aucune politique A5 non vide et ne lève aucune
+attente de #222968 a. Elle sert à remplir les préconditions de réouverture de
+#222968 a, qui sont aujourd'hui sans lot.
+
+### Unités livrées
+
+| Unité | Lot(s) | Capacité |
+| --- | --- | --- |
+| U1 | #6313, #6323 | rapport A1–A12 (`ameesh repair-report`) |
+| U2 | #6315, #6378 | enveloppes de signal, clé d'alerte normalisée |
+| U3 | #6319 | qualification A2, préfiltre A3 |
+| U4 | #6317 | corrélation A4 à la version active |
+| U5 | #6320 | journal des signaux, curseur, issue de triage |
+| U6 | #6332, #6477 | observation des entrées internes et des alertes sans projet |
+| U7 | #6473, #6484, #6485 | identité de cause, récidive, clés historiques |
+| U8 | #6636, #6637 | schéma et lecteur A5, politique vide au canon |
+| U13 | #6638 | plans A9 reliés à la file de décisions |
+| U14 | #6475, #6487 | journal A11 des reprises, relances du runner |
+
+Restent U9, U10, U11, U12, U15, U16, U17 et U18 : aucun lot ouvert. U9 à U12, U15 et U16 sont retenus par #222968 a.
+
+### Mesure du 06/12 au 13/12
+
+Commande : `ameesh repair-report --start 2026-12-06T00:00:00Z
+--end 2026-12-13T00:00:00Z`, relevée le 13/12 à 00:44Z (staging, mesh-design,
+ameesh-agents-2). Même grille que le bilan #6639 (09/11 → 16/11).
+
+| Indicateur | #6639 (09/11–16/11) | 06/12–13/12 |
+| --- | --- | --- |
+| Signaux reçus (A1) | 54, tous `alerts` | 132, tous `alerts` |
+| Types d'alerte | decision_pending 44, decision_overdue 10 | auth_blocked 103, decision_pending 21, decision_overdue 8 |
+| Sans clé de cause / sans révision observée | 54 / 54 | 132 / 132 |
+| Corrélés à la version active (A4) | 0 | 0 (132 inconnus : révision absente) |
+| Route, nature, confiance (A2) | inconnues 54/54 | inconnues 132/132 |
+| Lots de défaut de la cohorte | 154 | 151 |
+| Lots d'empreinte / clés (A3) | 5 / 5 | 7 / 6 |
+| Récidives par empreinte | 3 | 3 (+3 sur la clé générique du paquet) |
+| Reprises A11 demandées / achevées | 9 / 9 | 11 / 11 |
+| Compteurs inconnus | 13 | 13 |
+
+Trois constats :
+
+1. **Les signaux restent vides.** U2 et U4 savent lire `cause_key` et
+   `observed_version` (`repair_signals.py`), mais aucune source ne les remplit.
+   La première précondition de #222968 a ne dépend donc plus d'un code de lecture : elle
+   dépend des producteurs d'alertes. 103 alertes `auth_blocked` sur 132 n'ont
+   aucune référence de lot.
+2. **Le rapport ignore la politique inscrite.** `politique_presente` reste
+   « inconnu » alors que la politique vide est au canon depuis le 11/11 :
+   `repair_report.py` fixe la valeur à `None` et n'appelle pas le lecteur U8.
+   Sous une politique vide connue, « zéro admission » est une mesure, pas une
+   inconnue.
+3. **A6 à A8 ne peuvent pas être mesurés par le rapport seul.** Aucun lot ne
+   porte de plan de reproduction structuré, de preuve avant/après liée à ce
+   plan, ni d'accord lié à son digest. Tant qu'U9 à U11 n'existent pas, la
+   seconde précondition de #222968 a ne peut pas se remplir, et #7771 reste
+   retenu sans issue. Cette mesure ne requiert pas U9 à U11 : voir la tranche 1.
+
+Les incidents du 12/12 (#10374, hôte burst arrêté non reconnu, alerte urgente
+#254121 ; #10362 et #10368, paquet arrêté 45 min) ont été trouvés par
+l'auditeur et transformés en lots à la main. La chaîne signal → lot existe
+(U5, U7 et `ameesh work fingerprint`), mais elle ne reçoit pas les faits qui
+permettraient de rapprocher ces alertes d'une cause et d'une version.
+
+### Articulation des décisions
+
+#254265 a promeut l'idée en étude puis en lots ; elle ne lève pas #222968 a.
+Les deux se composent. #222968 a dit comment rouvrir : U9 à U12, U15 et U16
+restent en attente jusqu'à ce que les signaux portent une clé de cause et une
+révision observée, et que A6 à A8 soient mesurés. Viennent ensuite un bilan de
+7 jours et une décision owner. La suite se découpe donc en deux tranches :
+
+- **Tranche 1, autorisée maintenant** : seulement ce qui remplit la condition
+  de réouverture de #222968 a. Elle couvre les signaux renseignés et la mesure
+  de A6 à A8 sur les corrections que les agents font déjà. Elle reste en
+  observation seule : aucune admission, aucune réparation, aucun nouveau fichier
+  `repair_execution.py`, aucune nouvelle condition de porte.
+- **Tranche 2, hors lots** : U9 à U12, U15 et U16, plus U17, qui suit U16.
+  Elle reste conditionnée au bilan #7771, puis à la décision owner prévue par
+  #222968 a.
+
+La différence entre la mesure de la tranche 1 et U9 à U11 est la suivante. U9
+à U11 construisent le chemin d'une réparation admise : plan lié à la tête pour
+l'admission, garde sur le diff, porte A7. La tranche 1 se borne à relever,
+sur les lots de défaut ordinaires, les pièces qu'une réparation exigerait. Sans
+ce relevé, la condition « A6 à A8 mesurés » ne peut jamais être remplie.
+
+### Tranche 1 : découpage proposé au pilote
+
+Unités d'au plus une journée, en observation seule, sur le staging ameesh. La
+classe finale est fixée par `ameesh review-class` sur le diff ; en cas de
+doute, sensible (§8).
+
+| Unité | Mesure | Livrable actif | Dépend de | Coût auteur | Classe pressentie |
+| --- | --- | --- | --- | --- | --- |
+| R1 | A5 | `repair_report.py` lit la politique par le lecteur U8 : présente, vide ou en pause ; admissions évaluées 0 sous politique vide ; motif « politique vide » | — | 1 h | Léger |
+| R2 | A1, A4 | Les producteurs d'alertes (`notify`, staging, paquet, runner) joignent une clé de cause bornée et la version installée de l'hôte émetteur ; l'adaptateur d'alerte les transmet ; aucune donnée brute. R2 ne crée aucun lot : le compteur « alertes sans lot » ne baisse qu'avec R7 | — | 3 h | Sensible (journal partagé, tous les hôtes) |
+| R3 | A6 | Plan de reproduction déposé par une commande sur un lot de défaut, en champs structurés et sans texte libre : symptôme, témoin négatif, périmètre, tête. Le débit rappelle le plan aux lots de défaut qui n'en ont pas, sans jamais bloquer. Le rapport publie la couverture : lots de défaut créés dans la fenêtre avec un plan, sur leur total | — | 3 h | Sensible (cycle de lot) |
+| R4 | A8 | Preuve liée au plan R3. « Rouge avant » : le témoin du plan joué sur l'arbre de base, à la tête de la cible au gel. « Vert après » : le même témoin joué sur l'arbre gelé. Un non-concluant reste distinct. Le relecteur ne rejoue rien (§3). **Aucune condition de fusion** : une preuve absente ou non concluante est comptée en A8, sans jamais retenir ni gel, ni avis, ni paquet, ni fusion | R3 | 3 h | Sensible (voisin de la porte) |
+| R5 | A7 | Lecteur des jalons existants, sans nouveau champ d'avis. Le SHA gelé fait déjà office de digest (§6) et l'avis est déjà lié à la tête gelée. Les regels et réalignements après avis sont journalisés (#2442). R5 ajoute seulement la comparaison entre l'empreinte du diff et le périmètre du plan R3 | R3 | 1 h | À confirmer par `review-class` |
+| R7 | A12 (U18, non retenu par #222968 a) | Passe quotidienne de l'auditeur : synthèse du rapport, alertes sans lot regroupées par clé R2 (dont `auth_blocked`), une seule synthèse par fenêtre, sans tempête | R1, R2 | 3 h | Sensible (bail de rôle) |
+
+Total indicatif : **14 h auteur**, hors revue et observation. R1, R2 et R3 sont
+démarrables en parallèle, avec des empreintes distinctes. R4 et R5 suivent R3.
+Les fichiers communs (`role_run.py`, stockage des signaux) sont réservés
+explicitement.
+
+### Critère de sortie de la tranche 1 et levée de #7771
+
+Le fait qu'une unité soit active ne prouve pas que la condition est remplie.
+Selon §4, la retenue de #7771 n'est levée qu'après une preuve mesurée, que
+l'auditeur note sur #7771. Les trois seuils sont mesurés sur **une seule
+fenêtre de 7 jours glissants**, la même pour les trois :
+
+- au moins **80 %** des signaux de la fenêtre portent une clé de cause et une
+  révision observée (les sources exemptées sont listées avec leur motif) ;
+- la couverture R3 atteint au moins **70 %** des lots de défaut créés dans la
+  fenêtre ;
+- A6, A7 et A8 ne sont plus « inconnu » sur au moins **15** lots de défaut de
+  la fenêtre.
+
+Pourquoi une fenêtre unique de 7 jours : #222968 a prescrit un nouveau bilan
+de 7 jours, et c'est ce bilan que l'owner jugera. Mesurer les trois seuils sur
+la même fenêtre évite qu'un seuil passe sur une journée favorable. La
+première fenêtre qui satisfait les trois seuils constitue le bilan de #7771
+(rapport U1, même grille que #6639). Elle est suivie de la question owner sur
+A5 et sur la tranche 2. Un relevé sur 24 h peut servir d'**indicateur de suivi
+quotidien**, nommé ainsi. Il n'est jamais une condition de sortie. Faute de ces
+seuils, le bilan reproduirait #6639 avec un dénominateur vide.
+
+### Activation et retour arrière
+
+Chaque unité est livrée en service. R1 se voit dans le rapport dès sa
+livraison. R2 se voit dans les compteurs « sans clé » et « sans révision ».
+R3 à R5 se voient dans A6 à A8 et dans la couverture, sur les lots de défaut
+ordinaires. Il n'y a pas de tranche éteinte (§5). Aucune unité n'admet quoi
+que ce soit. Retirer l'une d'elles ramène ses compteurs à « inconnu », sans
+supprimer de données ; le N-1 lit les champs nouveaux.
+
+Relectures : avis d'une autre famille (ameesh-cx2). Cette version vise à lever
+ses B #254427 et #254452 ; le verdict lui revient. Lecture de l'auditeur :
+quatre réserves, intégrées ci-dessus.
 
 ## Base examinée et règles applicables
 

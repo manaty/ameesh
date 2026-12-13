@@ -20,4 +20,4 @@ Reproducing the defect before changing anything, correlating the signals and bou
 - Which signals prove that the cause is fixed rather than hidden?
 - When should the loop stop and hand the evidence to a human?
 
-Existing context: [Study of the self-repair loop](../etudes/boucle-auto-reparation.md). These references inform the question; they do not promote this card to a study or to decided work.
+The owner promoted this idea to the [study of the self-repair loop](../etudes/boucle-auto-reparation.md) (decisions #200641 a and #254265 a). Plans and lots reference that study, never this card.
