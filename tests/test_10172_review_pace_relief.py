@@ -169,7 +169,8 @@ class MixedHoldTest(unittest.TestCase):
 class RunnerReliefTest(unittest.TestCase):
     """`AgentWorker._pace_relief_plan/_turn` : la continuité de session tient (B ameesh-dev3)."""
 
-    def spec(self, session_account, *, session_harness="codex", pace_only=True):
+    def spec(self, session_account, *, session_harness="codex", pace_only=True,
+             starved=None):
         from types import SimpleNamespace
         from unittest import mock
         from ameesh import runner, account_turn, accounts, account_budget, lot_workdir, mechanics
@@ -184,12 +185,17 @@ class RunnerReliefTest(unittest.TestCase):
             _courrier_spec=lambda kind, messages: {"kind": kind, "ids": [m["id"] for m in messages]})
         request = {"id": 5, "kind": "request", "work_item_id": 7,
                    "payload": {"review_designation": {"lot": 7}}}
+        short = {"codex": [7, 8, 9]} if starved is None else starved
+        if callable(short):
+            starved_patch = mock.patch.object(relief, "starved", side_effect=short)
+        else:
+            starved_patch = mock.patch.object(relief, "starved", return_value=short)
 
         def choose(w, book, pause=True, probe=False, **_):
             w._account = primary
             return ""
         with mock.patch.object(mechanics, "configured", return_value=SimpleNamespace(families=FAMILIES)), \
-                mock.patch.object(relief, "starved", return_value={"codex": [7, 8, 9]}), \
+                starved_patch, \
                 mock.patch.object(relief, "review_lots", return_value={7}), \
                 mock.patch.object(lot_workdir, "deliverable_unread", return_value=[request]), \
                 mock.patch.object(account_turn, "choose", side_effect=choose), \
@@ -209,12 +215,32 @@ class RunnerReliefTest(unittest.TestCase):
 
     def test_same_session_account_serves_the_review_request(self):
         out, worker = self.spec("primary")
-        self.assertEqual(out, {"kind": "mail", "ids": [5]})
-        self.assertEqual(worker.notes[0]["lots"], [7])
+        self.assertEqual(out, {"kind": "mail", "ids": [5],
+                               "pace_relief": {"family": "codex",
+                                               "starved": [7, 8, 9],
+                                               "reason": PACE}})
+        self.assertEqual(worker.notes, [])
 
     def test_no_session_serves_the_review_request(self):
         out, _worker = self.spec(None)
-        self.assertEqual(out, {"kind": "mail", "ids": [5]})
+        self.assertEqual(out["ids"], [5])
+
+    def test_a_stale_shortage_does_not_open_the_turn(self):
+        calls = iter([{"codex": [7, 8, 9]}, {}])
+        out, worker = self.spec("primary", starved=lambda *args, **kwargs: next(calls))
+        self.assertIsNone(out)
+        self.assertIsNone(worker._account)
+        self.assertEqual(worker.notes, [])
+
+    def test_the_counter_note_names_the_served_lots(self):
+        from ameesh import runner
+        out, worker = self.spec("primary")
+        rows = [{"id": 5, "kind": "request", "work_item_id": 7},
+                {"id": 6, "kind": "request", "work_item_id": 8}]
+        runner.AgentWorker._pace_relief_note(worker, out["pace_relief"], rows)
+        self.assertEqual([meta["lots"] for meta in worker.notes], [[7, 8]])
+        self.assertEqual(worker.notes[0]["action"], relief.JOURNAL_ACTION)
+        self.assertEqual(worker.notes[0]["account"], "primary")
 
     def test_session_on_another_account_keeps_the_pause(self):
         out, worker = self.spec("secondary")
@@ -230,6 +256,58 @@ class RunnerReliefTest(unittest.TestCase):
         out, _worker = self.spec("primary", pace_only=False)
         self.assertIsNone(out)
 
+
+class LaunchCounterTest(unittest.TestCase):
+    """#10231 : le compteur du tour d'exception n'est écrit qu'au lancement
+    effectif, jamais à la composition du spec ni sur une réservation refusée."""
+
+    def test_the_note_is_written_when_the_harness_starts(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        from ameesh import runner
+        worker = SimpleNamespace(
+            name="cx2", db=None, epoch=1,
+            runner=SimpleNamespace(runner_id="r1"),
+            _preparation_phase=object(), _launches=0,
+            _courrier_lance=False,
+            _remise_incertaine=lambda ids, livres: None,
+            _account=SimpleNamespace(name="primary"))
+        worker._pace_relief_note = mock.Mock()
+        plan = {"family": "codex", "starved": [7, 8, 9], "reason": PACE}
+        spec = {"jeton": "t", "ids": [5],
+                "rows": [{"id": 5, "work_item_id": 7}],
+                "pace_relief": plan}
+        with mock.patch.object(runner.mail, "deliver", return_value=[5]):
+            runner.AgentWorker._livre_courrier(worker, spec)
+        worker._pace_relief_note.assert_called_once_with(plan, spec["rows"])
+
+    def test_a_refused_reservation_writes_no_counter_line(self):
+        import threading
+        from types import SimpleNamespace
+        from unittest import mock
+        from ameesh import runner
+        note = mock.Mock()
+        worker = SimpleNamespace(
+            name="cx2", db=None, epoch=1,
+            runner=SimpleNamespace(
+                runner_id="r1", draining=threading.Event(),
+                restart_for_stale=False, gate_holds=lambda: False,
+                host_pressure=lambda: {}, dry_run=False),
+            _with_turn_id=lambda spec: spec,
+            _budget_courrier=lambda: 20000,
+            _retard_avant=lambda: 0,
+            _reservation_ttl=lambda spec: 60,
+            _held_by_pressure=lambda pression: False,
+            _servir=lambda ids: None,
+            _pace_relief_note=note)
+        plan = {"family": "codex", "starved": [7, 8, 9], "reason": PACE}
+        spec = {"kind": "mail", "candidats": [{"id": 5}],
+                "rows": [{"id": 5}], "pace_relief": plan}
+        with mock.patch.object(runner.mail, "prompt_for",
+                               return_value=("", [], 0)), \
+                mock.patch.object(runner.mail, "reserve", return_value=[]):
+            self.assertFalse(runner.AgentWorker._run_guarded_turn(worker, spec))
+        note.assert_not_called()
 
 
 from tests.test_8552_sonde_courrier import ProbeMailBase, PROBE  # noqa: E402
