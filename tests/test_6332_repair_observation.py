@@ -81,6 +81,24 @@ class ObservationTest(PgTestCase):
         self.assertTrue(obs.scan(self.db, 'acme', 'alerts', now=NOW))
         self.assertEqual(len(self.page('alerts')), 1)
 
+    def test_alert_cause_key_reaches_the_journal(self):
+        # #10396 : le champ additif produit par R2 est lu par U5/U6.
+        self.event(cause_key='auth_blocked:h:codex', revision='',
+                   observed_version='b' * 40)
+        self.assertTrue(obs.scan(self.db, 'acme', 'alerts', now=NOW))
+        signal = self.page('alerts')[0]['signal']
+        self.assertEqual(signal['cause_key'], 'auth_blocked:h:codex')
+        self.assertEqual(signal['observed_version'], 'b' * 40)
+
+    def test_n_minus_one_alert_event_leaves_new_fields_unknown(self):
+        # #10396 : un événement antérieur aux champs nouveaux reste lisible ;
+        # la clé absente reste inconnue, jamais inventée.
+        self.event()
+        self.assertTrue(obs.scan(self.db, 'acme', 'alerts', now=NOW))
+        signal = self.page('alerts')[0]['signal']
+        self.assertEqual(signal['cause_key'], '')
+        self.assertEqual(signal['observed_version'], 'a' * 40)
+
     def test_real_anonymized_alert_event_reaches_journal_and_report(self):
         # notify._event shape, anonymized: the key is JSON text, not a digest.
         fixture = Path(__file__).parent / 'fixtures/repair_signals/alert-raised-real.json'

@@ -13,6 +13,9 @@ They are observed under the scope declared by the caller (the mesh project read
 from the configuration, never a built-in name) with a scan position of their
 own: receiving them never advances, nor is skipped by, the project's stream.
 Only metadata is selected; source bodies and exception messages stay private.
+R2 (#10396): the alert producer's bounded ``cause_key`` is read from the event
+and carried into the U2 envelope; an event that does not carry it (N-1) stays
+unknown rather than being given a cause.
 """
 from __future__ import annotations
 
@@ -113,6 +116,9 @@ def _alert_page(db, project, after, *, without_project=False):
     columns = (
         "SELECT id, data->>'key' AS key, data->>'since' AS since,"
         " coalesce(nullif(data->>'revision',''),data->>'observed_version','') AS version,"
+        # R2 (#10396): the producer's bounded cause key travels with the
+        # receipt; an absent field (N-1 event) stays unknown, never invented.
+        " data->>'cause_key' AS cause_key,"
         # #6485: a JSON null or absent key is no alias; any other non-string
         # value becomes '' so that ingest refuses the row, never coerces it.
         " CASE WHEN coalesce(jsonb_typeof(data->'fingerprint_key'),'null')='null'"
@@ -152,7 +158,9 @@ def _alert_inputs(rows, project, occurrences):
         item = {'key': row['id'],
                 'occurrence': max(occurrences.get(key, 0),
                                   page_occurrences.get(key, 1)),
-                'observed_version': row['version'], 'entry': {
+                'observed_version': row['version'],
+                'cause_key': row.get('cause_key') or '',
+                'entry': {
                     'key': key, 'project': project, 'since': since}}
         # #6485: a producer that knows the historical fingerprint of the
         # alert writes it as `fingerprint_key`; absent, no alias is invented.

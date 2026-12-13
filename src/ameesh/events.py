@@ -57,7 +57,10 @@ alike); the insertion emits `pg_notify('ameesh_events', id)`. Types:
   alert.raised         an alert raised, seen by `ameesh notify` (no table: written
   alert.resolved       by the notifier, outside any transaction of the change;
                        `host_idle_reserved` and `baseline_oversized` are
-                       journaled even outside `notify.types`, #5912)
+                       journaled even outside `notify.types`, #5912; the
+                       producer adds `cause_key`, `observed_version` and
+                       `emitter_host` when it knows them (#10396), absent
+                       fields stay unknown for older events)
   pilot.gesture        an elected pilot's gesture (merge, queue, assign,
                        packet, decision, or the drill's no-op canary), in the
                        transaction of its lease check

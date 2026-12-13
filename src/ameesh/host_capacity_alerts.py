@@ -249,6 +249,12 @@ def _event_data(alert):
         data.update(hosts=sorted(alert.get('hosts') or ()),
                     baseline_hosts=alert.get('threshold'),
                     burst_candidates=list(alert.get('burst_candidates') or ()))
+    # R2 (#10396) : la clé de cause et la version de l'installation émettrice
+    # suivent la levée et sa résolution ; absentes, elles restent inconnues.
+    for name in ('cause_key', 'observed_version', 'emitter_host'):
+        value = alert.get(name)
+        if value not in (None, ''):
+            data[name] = value
     return data
 
 
