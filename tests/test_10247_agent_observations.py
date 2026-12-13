@@ -276,3 +276,185 @@ class BatchObservationTest(PgTestCase):
             with self.subTest(argv=argv):
                 out = self.mesh(*argv, env=env)
                 self.assertEqual(out.returncode, 2, (argv, out.stderr))
+
+
+class PublicObservationTest(PgTestCase):
+    """#10428 (manaty/ameesh#7539): `ameesh.public.agents.observe`, the batch
+    document in-process, and the canon grammar of the declared policy."""
+
+    agent = base.AgentObservationTest.agent
+    observe = base.AgentObservationTest.observe
+    policy = BatchObservationTest.policy
+
+    def setUp(self):
+        super().setUp()
+        for table in ("canon_state", "account_reservations", "account_budgets",
+                      "turn_costs", "spend_pending", "agent_name_resolutions",
+                      "sandbox_turns", "turn_resources"):
+            self.db.execute("DELETE FROM " + table)
+
+    def public(self, *agents, **cfg):
+        from ameesh.public import agents as public_agents
+        values = {"host": base.HOST}
+        values.update(cfg)
+        with mock.patch.object(self.db, "cfg",
+                               dataclasses.replace(self.cfg, **values),
+                               create=True):
+            return public_agents.observe(self.db, list(agents))
+
+    @staticmethod
+    def instantless(document):
+        document = json.loads(json.dumps(document))
+        document.pop("observed_ts")
+        for item in document["agents"]:
+            item.pop("observed_ts")
+        return document
+
+    def test_exported_by_the_public_package(self):
+        import ameesh.public
+        from ameesh.public import agents as public_agents
+        self.assertIn("agents", ameesh.public.__all__)
+        self.assertIs(ameesh.public.agents, public_agents)
+        self.assertEqual(public_agents.SCHEMA, "ameesh-agent-observations/1")
+        self.assertEqual(public_agents.MAX_AGENTS, 50)
+        self.assertEqual(
+            {error.code for error in (public_agents.InvalidRequest,
+                                      public_agents.ObservationUnavailable,
+                                      public_agents.UnsupportedStorage)},
+            {"invalid", "unavailable", "unsupported"})
+
+    def test_same_document_as_the_cli(self):
+        self.agent("doc-a", team="docs")
+        self.policy("doc-a", {"fresh_session": True, "session_policy": "jamais",
+                              "failure_wait_min": 30})
+        self.agent("doc-b", team=None)
+        conf = os.path.join(self.tmp, "observer.json")
+        with open(conf, "w", encoding="utf-8") as fh:
+            json.dump({"host": base.HOST}, fh)
+        out = self.mesh("agent", "observe", "--agents", "doc-a,nobody",
+                        "--agents", "doc-b", "--json",
+                        env=self.env(AMEESH_CONFIG=conf))
+        self.assertEqual(out.returncode, 0, out.stderr)
+        cli = json.loads(out.stdout)
+        document = self.public("doc-a,nobody", "doc-b", "doc-a")
+        self.assertEqual(schema_errors(
+            serve.SCHEMAS["ameesh-agent-observations/1"],
+            json.loads(json.dumps(document))), [])
+        self.assertEqual(self.instantless(document), self.instantless(cli))
+        # same keys in the same order, not only the same mapping
+        self.assertEqual(json.dumps(self.instantless(document)),
+                         json.dumps(self.instantless(cli), ensure_ascii=False))
+        self.assertEqual(document["errors"],
+                         [{"agent": "nobody", "code": "unknown_agent"}])
+
+    def test_one_read_only_transaction(self):
+        self.agent("doc-a")
+        self.agent("doc-b")
+        calls = []
+        original = self.db.transaction
+
+        def spy(*args, **kwargs):
+            calls.append(kwargs)
+            return original(*args, **kwargs)
+
+        with mock.patch.object(self.db, "transaction", spy):
+            self.public("doc-a", "doc-b")
+        self.assertEqual(calls, [{"isolation": "REPEATABLE READ",
+                                  "read_only": True}])
+
+    def test_refused_before_any_read(self):
+        from ameesh.public import agents as public_agents
+        too_many = ["a%d" % i for i in range(public_agents.MAX_AGENTS + 1)]
+        with mock.patch.object(agent_observation, "observe_many") as read:
+            for agents in ([], [""], too_many, [",".join(too_many)],
+                           ["bad name"], ["ok", "../CANARY"], "doc-a",
+                           None, [1], ("doc-a", None)):
+                with self.subTest(agents=agents), \
+                        self.assertRaises(public_agents.InvalidRequest) as caught:
+                    public_agents.observe(self.db, agents)
+                self.assertEqual(caught.exception.code, "invalid")
+                self.assertIsInstance(caught.exception, ValueError)
+                self.assertNotIn("CANARY", str(caught.exception))
+            read.assert_not_called()
+
+    def test_mediated_connection_is_refused(self):
+        from ameesh.public import agents as public_agents
+        with mock.patch.object(public_agents.storage, "is_remote",
+                               return_value=True), \
+                mock.patch.object(agent_observation, "observe_many") as read, \
+                self.assertRaises(public_agents.UnsupportedStorage) as caught:
+            public_agents.observe(self.db, ["doc-a"])
+        self.assertEqual(caught.exception.code, "unsupported")
+        read.assert_not_called()
+
+    def test_read_failure_is_redacted_and_whole(self):
+        from ameesh.public import agents as public_agents
+        self.agent("doc-a")
+        self.agent("doc-b")
+        original = agent_observation._build
+
+        def failing(tx, name, **kwargs):
+            if name == "doc-b":
+                raise RuntimeError("postgresql://u:CANARY@h/db /srv/CANARY")
+            return original(tx, name, **kwargs)
+
+        with mock.patch.object(agent_observation, "_build", failing), \
+                self.assertRaises(public_agents.ObservationUnavailable) as caught:
+            self.public("doc-a", "doc-b")
+        self.assertEqual(caught.exception.code, "unavailable")
+        self.assertNotIn("CANARY", str(caught.exception))
+        self.assertIsNone(caught.exception.__cause__)
+
+    def test_never_exposes_prompts_or_secrets(self):
+        self.agent("doc-a", pending_prompt="CANARY-PENDING",
+                   current_prompt="CANARY-CURRENT", cwd="/srv/CANARY-CWD",
+                   election_brief="CANARY-BRIEF")
+        self.policy("doc-a", {"fresh_session": True,
+                              "pending_prompt": "CANARY-POLICY"})
+        raw = json.dumps(self.public("doc-a"))
+        self.assertNotIn("CANARY", raw)
+        self.assertNotIn("pending_prompt", raw)
+
+    # -- the declared policy follows the canon grammar ------------------------
+
+    def test_declared_policy_follows_the_canon_grammar(self):
+        cases = [
+            ({"failure_wait_min": 0}, "failure_wait_min", 0),
+            ({"failure_wait_min": 0.0}, "failure_wait_min", 0),
+            ({"failure_wait_min": 90.0}, "failure_wait_min", 90),
+            ({"failure_wait_min": 1.5}, "failure_wait_min", None),
+            ({"failure_wait_min": -1}, "failure_wait_min", None),
+            ({"context_max_tokens": 0}, "context_max_tokens", 0),
+            ({"context_max_tokens": 2.5}, "context_max_tokens", None),
+            ({"context_max_tokens": -5}, "context_max_tokens", None),
+            ({"session_policy": ""}, "session_policy", None),
+            ({"session_policy": "   "}, "session_policy", None),
+            ({"session_policy": "auto"}, "session_policy", None),
+            ({"session_policy": " taille "}, "session_policy", None),
+            ({"session_policy": "Jamais"}, "session_policy", None),
+            ({"session_policy": 3}, "session_policy", None),
+        ] + [({"session_policy": value}, "session_policy", value)
+             for value in ("par-lot", "taille", "jamais")]
+        for index, (stored, key, expected) in enumerate(cases):
+            name = "p%d" % index
+            self.agent(name)
+            self.policy(name, stored)
+            with self.subTest(stored=stored):
+                declared = self.public(name)["agents"][0]["policy"]["declared"]
+                self.assertEqual(declared[key], expected)
+                self.assertIs(type(declared[key]),
+                              type(expected))  # never a float, never ""
+                # the single-agent document reads the same block
+                self.assertEqual(self.observe(name)["policy"]["declared"],
+                                 declared)
+
+    def test_a_declared_zero_wait_is_not_an_absent_one(self):
+        self.agent("zero")
+        self.policy("zero", {"failure_wait_min": 0})
+        self.agent("absent")
+        zero, absent = self.public("zero", "absent")["agents"]
+        self.assertEqual(zero["policy"]["declared"]["failure_wait_min"], 0)
+        self.assertIsNone(absent["policy"]["declared"]["failure_wait_min"])
+        # the effect is the same: no floor
+        self.assertEqual(zero["policy"]["failure_wait_min"], 0.0)
+        self.assertEqual(absent["policy"]["failure_wait_min"], 0.0)

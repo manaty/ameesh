@@ -441,10 +441,26 @@ def _stored_policy(row: dict) -> dict:
 
 
 def _whole(value):
-    """A declared integer, or None: a boolean or a non-number declares nothing."""
+    """#10428: a declared whole number >= 0, or None.
+
+    The canon writes these keys as integers >= 0 (`canon._card_seconds`,
+    `_card_tokens`); `0` is a declaration (no floor), distinct from None. A
+    boolean, a non-number, a negative or a fractional value declares nothing
+    and is never rounded into one; `0.0` is the JSON number `0`."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return int(value)
+    if isinstance(value, float) and not value.is_integer():
+        return None
+    return int(value) if value >= 0 else None
+
+
+def _session_policy(value):
+    """#10428: a declared `session_policy` of the canon grammar, or None.
+
+    The canon keeps only `config.SESSION_POLICIES` (stripped, lower case);
+    an empty or other stored string declares nothing."""
+    from .config import SESSION_POLICIES
+    return value if isinstance(value, str) and value in SESSION_POLICIES else None
 
 
 def _policy_block(cfg, row: dict) -> dict:
@@ -462,8 +478,7 @@ def _policy_block(cfg, row: dict) -> dict:
     fresh = stored.get("fresh_session")
     session_policy = stored.get("session_policy")
     declared = {
-        "session_policy": (str(session_policy).strip() or None
-                           if isinstance(session_policy, str) else None),
+        "session_policy": _session_policy(session_policy),
         "fresh_session": fresh if isinstance(fresh, bool) else None,
         "context_max_tokens": _whole(stored.get("context_max_tokens")),
         "failure_wait_min": _whole(stored.get("failure_wait_min")),

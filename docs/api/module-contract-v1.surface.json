@@ -1,6 +1,6 @@
 {
   "schema": "ameesh-module-contract-surface/1",
-  "contract": "1.35",
+  "contract": "1.36",
   "document": "docs/api/module-contract-v1.md",
   "baseline": "aeca7e2ebca4994d477cc9e2a7cb2970a4fdf007",
   "cli": {
@@ -5144,6 +5144,17 @@
       "errors": {
         "DatabaseUnavailable": "unavailable",
         "SchemaRefused": "schema",
+        "UnsupportedStorage": "unsupported"
+      }
+    },
+    "agents": {
+      "module": "ameesh.public.agents",
+      "signatures": {"observe": "(db, agents) -> 'dict'"},
+      "returns": "ameesh-agent-observations/1",
+      "constants": {"SCHEMA": "ameesh-agent-observations/1", "MAX_AGENTS": 50},
+      "errors": {
+        "InvalidRequest": "invalid",
+        "ObservationUnavailable": "unavailable",
         "UnsupportedStorage": "unsupported"
       }
     },
