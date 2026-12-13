@@ -89,12 +89,13 @@ WORKER_TICK_EVENT = 'vmadapter.worker'
 # Snapshot before an installation link can move while this tick is running.
 RUNNING_VENV = os.path.basename(os.path.realpath(sys.prefix))
 
-#: #10000 : R3 (décision owner #221906 b) est bornée à la fin du 12/12/2026
-#: UTC ; le helper root refuse dès le 13/12 00:00 UTC
+#: #10000 : R3 (décision owner #221906 b, renouvelée par #254462 a, #10401)
+#: est bornée à la fin du 31/01/2027 UTC ; le helper root refuse dès le
+#: 01/02/2027 00:00 UTC
 #: (deploy/vm-adapter/remote/adapter-reinstall.py). L'alerte et le courrier
 #: de staging partagent cette échéance pour ne jamais prescrire un geste
 #: root expiré.
-R3_EXPIRES = datetime(2026, 12, 13, tzinfo=timezone.utc)
+R3_EXPIRES = datetime(2027, 2, 1, tzinfo=timezone.utc)
 
 
 def r3_reinstall_guidance(tag, *, now=None):
@@ -113,7 +114,7 @@ def r3_reinstall_guidance(tag, *, now=None):
     if moment < R3_EXPIRES:
         return ('R3 : sudo -n /usr/local/sbin/ameesh-vm-adapter-reinstall %s '
                 '(deploy/vm-adapter/remote/R3.md)' % tag)
-    return ("R3 a expiré à la fin du 12/12/2026 : ne plus jouer le helper ; "
+    return ("R3 a expiré à la fin du 31/01/2027 : ne plus jouer le helper ; "
             "repli : réinstallation root par l'owner en séance (décision "
             "#221906), sur commandes préparées et vérifiées avant la séance")
 

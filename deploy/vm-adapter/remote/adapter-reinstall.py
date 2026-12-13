@@ -24,7 +24,8 @@ BASE = Path('/opt/ameesh-vm-adapter')
 UNIT = Path('/etc/systemd/system/ameesh-vm-adapter.service')
 SELF = Path('/usr/local/sbin/ameesh-vm-adapter-reinstall')
 ORIGIN = 'https://github.com/manaty/ameesh.git'
-EXPIRES = dt.datetime(2026, 12, 13, tzinfo=dt.timezone.utc)
+# #10401: R3 renewed by owner decision #254462 a until the end of 2027-01-31 UTC.
+EXPIRES = dt.datetime(2027, 2, 1, tzinfo=dt.timezone.utc)
 TAG = re.compile(r'v(?:0|[1-9][0-9]*)[.](?:0|[1-9][0-9]*)[.](?:0|[1-9][0-9]*)\Z')
 SHA = re.compile(r'[0-9a-f]{40}\Z')
 ENV = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'HOME': '/root',
@@ -77,7 +78,7 @@ def request(args, now):
     if len(args) != 1 or len(args[0]) > 64 or not TAG.fullmatch(args[0]):
         raise Refused('one release tag vX.Y.Z required')
     if now >= EXPIRES:
-        raise Refused('R3 expired after 2026-12-12 UTC')
+        raise Refused('R3 expired after 2027-01-31 UTC')
     return args[0]
 
 
