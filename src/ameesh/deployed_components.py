@@ -17,6 +17,7 @@ Schéma ``ameesh-deployed-components/1`` (JSON) ::
         "host_classes": ["agents"],
         "placement": "staging",
         "executor": "staging",
+        "proof": "venv-path",
         "probe": ["readlink", "/chemin/venv-courant"],
         "requires": [{"component": "autre", "min_version": "2.24.1"},
                      {"component": "runtime", "range": ">=2.22.0 <3.0.0"}]}]}
@@ -25,6 +26,16 @@ Schéma ``ameesh-deployed-components/1`` (JSON) ::
 * ``host_classes`` : classes d'hôtes qui le portent, jamais des noms d'hôte ;
 * ``placement`` : ``staging``, ``root`` (geste root) ou ``poste`` ;
 * ``executor`` : l'exécutant responsable de ce chemin (rôle ou système) ;
+* ``proof`` : la forme de l'identité rendue par la sonde : ``venv-path``
+  (``readlink`` : chemin ou nom ``venv-<sha>[-<build>]``), ``version``
+  (dernier jeton ``X.Y[.Z]``) ou ``fingerprint`` (``sha256sum`` : premier
+  jeton, 64 hexadécimaux ; le chemin qui suit est ignoré). Un helper root se
+  prouve par l'empreinte SHA-256 du fichier posé, jamais par un commit : la
+  correspondance empreinte → tag de release est faite par l'appelant
+  (lecture statique, V2), qui fournit l'empreinte attendue de la release
+  active ; sans elle, l'état reste ``non-concluant``. Une sortie que la
+  preuve ne sait pas normaliser est ``non-concluant``, jamais ``a-jour`` ni
+  ``en-retard`` ;
 * ``probe`` : argv **fixes**, exécutés sans shell ; une chaîne unique est
   refusée (elle supposerait un interpréteur de commandes). Un composant sans
   sonde reste lisible mais n'est jamais « à jour » : son état est
@@ -40,8 +51,9 @@ Une plage vide (``>=3.0.0 <2.0.0``, ``>2.22.0 <=2.22.0``) est invalide.
 
 Les cinq états d'une paire hôte × composant sont ceux de l'étude (axe 5) :
 ``a-jour``, ``en-retard``, ``incompatible``, ``echeance-proche``,
-``non-concluant``. Une sonde absente ou sans réponse, une version illisible et
-une dépendance non prouvée donnent ``non-concluant``, jamais ``a-jour``.
+``non-concluant``. Une sonde absente ou sans réponse, une sortie illisible
+(deux chaînes illisibles identiques comprises) et une dépendance non prouvée
+donnent ``non-concluant``, jamais ``a-jour``.
 
 Mesure de départ (V1). ``journal_lag_episodes`` lit un journal d'événements
 au même format que le journal du mesh (``ameesh_events`` / les attestations
@@ -65,6 +77,7 @@ import statistics
 
 SCHEMA = "ameesh-deployed-components/1"
 PLACEMENTS = ("staging", "root", "poste")
+PROOFS = ("venv-path", "version", "fingerprint")
 
 #: États d'une paire hôte × composant (étude, axe 5).
 UP_TO_DATE = "a-jour"
@@ -90,6 +103,7 @@ OBSERVATION_EVENT = "vmadapter.worker"
 
 _SLUG = re.compile(r"[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*")
 _HEX = re.compile(r"[0-9a-f]{7,40}")
+_FINGERPRINT = re.compile(r"[0-9a-f]{64}")
 _VERSION = re.compile(r"[0-9]+\.[0-9]+(?:\.[0-9]+)?")
 _RANGE_TOKEN = re.compile(r"(>=|<=|==|>|<)?([0-9]+\.[0-9]+(?:\.[0-9]+)?)")
 
@@ -167,31 +181,61 @@ def version_key(version: str) -> tuple[int, int, int]:
     return _version(version)
 
 
-def matches_version(expected, observed, *, descends=None) -> bool:
-    """La version observée satisfait-elle l'identité attendue ?
+def normalize_identity(proof: str, output) -> str | None:
+    """Normalise la sortie d'une sonde en identité de preuve, sinon None.
 
-    Un nom de venv (``venv-<sha>``) est ramené à son commit ; deux commits se
-    comparent par préfixe, puis, si l'appelant le prouve, par ascendance
-    (``descends(expected, observed)`` : l'observé descend de l'attendu). Une
-    version de release ne se compare qu'à l'identique : une chaîne vide ou
-    illisible ne satisfait jamais.
+    Le contrat est celui de ``proof`` : ``venv-path`` lit le dernier jeton,
+    en prend le nom de base, retire ``venv-`` puis un éventuel suffixe de
+    build ``-<interpreter7>`` (#9685) ; un commit nu (l'identité attendue)
+    est accepté tel quel ; ``version`` lit le dernier jeton ;
+    ``fingerprint`` lit le premier jeton d'une sortie ``sha256sum`` et ignore
+    le chemin qui le suit. Une valeur vide, un chemin sans nom de venv, un
+    digest de mauvaise longueur ou un jeton illisible rendent ``None``.
     """
-    left = _identity(expected)
-    right = _identity(observed)
-    if not left or not right:
+    if not isinstance(output, str) or not output.strip():
+        return None
+    tokens = output.split()
+    if not tokens:
+        return None
+    if proof == "venv-path":
+        name = tokens[-1].rstrip("/").rsplit("/", 1)[-1]
+        if name.startswith("venv-"):
+            name = name[len("venv-"):].split("-", 1)[0]
+        return name if _HEX.fullmatch(name) else None
+    if proof == "version":
+        token = tokens[-1]
+        return token if _VERSION.fullmatch(token) else None
+    if proof == "fingerprint":
+        token = tokens[0].lower()
+        return token if _FINGERPRINT.fullmatch(token) else None
+    return None
+
+
+def matches_version(expected, observed, *, proof: str = "venv-path",
+                    descends=None) -> bool:
+    """La sortie observée satisfait-elle l'identité attendue, pour ``proof`` ?
+
+    ``venv-path`` compare deux commits par préfixe, puis par ascendance si
+    l'appelant la prouve (``descends(expected, observed)`` : l'observé
+    descend de l'attendu). ``version`` compare deux versions par valeur
+    (``2.27`` et ``2.27.0`` sont la même). ``fingerprint`` compare deux
+    empreintes à l'identique. Une sortie que la preuve ne sait pas
+    normaliser ne satisfait jamais : deux chaînes illisibles identiques ne
+    sont pas une preuve.
+    """
+    left = normalize_identity(proof, expected)
+    right = normalize_identity(proof, observed)
+    if left is None or right is None:
         return False
+    if proof == "version":
+        return _version(left) == _version(right)
+    if proof == "fingerprint":
+        return left == right
     if left == right:
         return True
-    if _HEX.fullmatch(left) and _HEX.fullmatch(right):
-        if left.startswith(right) or right.startswith(left):
-            return True
-        return bool(descends is not None and descends(left, right))
-    return False
-
-
-def _identity(value) -> str:
-    text = value.strip() if isinstance(value, str) else ""
-    return text[5:] if text.startswith("venv-") else text
+    if left.startswith(right) or right.startswith(left):
+        return True
+    return bool(descends is not None and descends(left, right))
 
 
 @dataclass(frozen=True)
@@ -214,6 +258,7 @@ class Component:
     host_classes: tuple[str, ...]
     placement: str
     executor: str
+    proof: str
     probe: tuple[str, ...]
     requires: tuple[Requirement, ...]
 
@@ -339,11 +384,12 @@ def compile_registry(text: str) -> Registry:
         if not isinstance(item, dict):
             raise RegistryError("component must be an object")
         if not set(item) <= {"name", "host_classes", "placement", "executor",
-                             "probe", "requires"}:
+                             "proof", "probe", "requires"}:
             raise RegistryError("component: invalid keys")
-        if not {"name", "host_classes", "placement", "executor"} <= set(item):
-            raise RegistryError("component: name, host_classes, placement and "
-                                "executor are required")
+        if not {"name", "host_classes", "placement", "executor",
+                "proof"} <= set(item):
+            raise RegistryError("component: name, host_classes, placement, "
+                                "executor and proof are required")
         name = item["name"]
         if not isinstance(name, str) or not _SLUG.fullmatch(name):
             raise RegistryError("invalid component name: %r" % (name,))
@@ -366,6 +412,10 @@ def compile_registry(text: str) -> Registry:
         executor = item["executor"]
         if not isinstance(executor, str) or not _SLUG.fullmatch(executor):
             raise RegistryError("component %s: invalid executor" % name)
+        proof = item["proof"]
+        if proof not in PROOFS:
+            raise RegistryError("component %s: invalid proof %r"
+                                % (name, proof))
         requires = item.get("requires")
         if requires is not None and not isinstance(requires, list):
             raise RegistryError("component %s: requires must be a list" % name)
@@ -377,6 +427,7 @@ def compile_registry(text: str) -> Registry:
                                     % (name, requirement.component))
             parsed.append(requirement)
         components.append(Component(name, host_classes, placement, executor,
+                                    proof,
                                     _probe(item.get("probe"), name),
                                     tuple(parsed)))
     _check_cycles(tuple(components))
@@ -405,7 +456,8 @@ def component_state(component: Component, *, observed=None, expected=None,
     dont dépend celui-ci. Une sonde absente ou vide, une version illisible ou
     une dépendance non prouvée ne valent jamais ``a-jour``.
     """
-    if not component.probe or not isinstance(observed, str) or not observed.strip():
+    if (not component.probe or not isinstance(observed, str)
+            or not observed.strip() or component.proof not in PROOFS):
         return INCONCLUSIVE
     known = versions or {}
     for requirement in component.requires:
@@ -419,10 +471,15 @@ def component_state(component: Component, *, observed=None, expected=None,
             return INCONCLUSIVE
     if expires_in_s is not None and expires_in_s <= due_soon_s:
         return DUE_SOON
-    if expected is None:
+    if expected is None \
+            or normalize_identity(component.proof, expected) is None:
         return INCONCLUSIVE
-    return (UP_TO_DATE if matches_version(expected, observed, descends=descends)
-            else BEHIND)
+    if matches_version(expected, observed, proof=component.proof,
+                       descends=descends):
+        return UP_TO_DATE
+    if normalize_identity(component.proof, observed) is None:
+        return INCONCLUSIVE
+    return BEHIND
 
 
 # ---------------------------------------------------------------------------

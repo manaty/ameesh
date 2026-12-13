@@ -27,7 +27,7 @@ A, B, C, D, E, F = (letter * 40 for letter in "abcdef")
 def component(**overrides):
     base = {"name": "demo", "host_classes": ["agents"],
             "placement": "staging", "executor": "staging",
-            "probe": ["/bin/true"], "requires": []}
+            "proof": "venv-path", "probe": ["/bin/true"], "requires": []}
     base.update(overrides)
     return base
 
@@ -50,9 +50,18 @@ class AmeeshRegistryTest(unittest.TestCase):
         for name in self.registry.names():
             item = self.registry.get(name)
             self.assertIn(item.placement, dc.PLACEMENTS, name)
+            self.assertIn(item.proof, dc.PROOFS, name)
             self.assertTrue(item.host_classes, name)
             self.assertTrue(item.probe, name)
             self.assertTrue(all(isinstance(arg, str) for arg in item.probe))
+        # Les venvs se prouvent par leur nom ; les helpers root par leur
+        # empreinte de fichier, jamais par un commit (V2 fera la lecture
+        # statique qui associe l'empreinte au tag de la release).
+        self.assertEqual("venv-path", self.registry.get("vm-adapter").proof)
+        self.assertEqual("fingerprint",
+                         self.registry.get("adapter-catchup").proof)
+        self.assertEqual("fingerprint",
+                         self.registry.get("adapter-reinstall").proof)
 
     def test_host_classes_never_name_a_host(self):
         agents = {item.name for item in self.registry.for_host_class("agents")}
@@ -92,6 +101,8 @@ class AmeeshRegistryTest(unittest.TestCase):
                 component(host_classes=["AG1"])]}),
             "placement": json.dumps({"schema": dc.SCHEMA, "components": [
                 component(placement="serveur")]}),
+            "proof": json.dumps({"schema": dc.SCHEMA, "components": [
+                component(proof="path")]}),
             "probe-string": json.dumps({"schema": dc.SCHEMA, "components": [
                 component(probe="readlink /x")]}),
             "probe-empty-arg": json.dumps({"schema": dc.SCHEMA, "components": [
@@ -175,20 +186,89 @@ class AmeeshRegistryTest(unittest.TestCase):
 
     def test_state_never_claims_up_to_date_without_evidence(self):
         adapter = self.registry.get("vm-adapter")
+        up_to_date = {"runtime": "2.27.1"}
         self.assertEqual(dc.UP_TO_DATE, dc.component_state(
-            adapter, observed="2.27.1", expected="2.27.1",
-            versions={"runtime": "2.27.1"}))
+            adapter, observed="venv-" + A[:12], expected=A,
+            versions=up_to_date))
         self.assertEqual(dc.INCOMPATIBLE, dc.component_state(
-            adapter, observed="2.27.1", expected="2.27.1",
+            adapter, observed="venv-" + A[:12], expected=A,
             versions={"runtime": "2.21.0"}))
         self.assertEqual(dc.INCONCLUSIVE, dc.component_state(
-            adapter, observed="2.27.1", expected="2.27.1"))
+            adapter, observed="venv-" + A[:12], expected=A))
         self.assertEqual(dc.BEHIND, dc.component_state(
-            adapter, observed="2.22.0", expected="2.27.1",
-            versions={"runtime": "2.27.1"}))
+            adapter, observed="venv-" + B[:12], expected=A,
+            versions=up_to_date))
+        self.assertEqual(dc.INCONCLUSIVE, dc.component_state(
+            adapter, observed="n/a", expected=A, versions=up_to_date))
         self.assertEqual(dc.DUE_SOON, dc.component_state(
-            adapter, observed="2.27.1", expected="2.27.1",
-            versions={"runtime": "2.27.1"}, expires_in_s=3600))
+            adapter, observed="venv-" + A[:12], expected=A,
+            versions=up_to_date, expires_in_s=3600))
+
+    def test_probe_outputs_follow_the_proof_contract(self):
+        """Témoins sur les sorties réelles des sondes et les illisibles."""
+        adapter = self.registry.get("vm-adapter")
+        # `readlink` peut rendre le chemin complet ou le nom relatif ; le
+        # suffixe de build de l'interpréteur (#9685) ne change pas le commit.
+        for output in ("/opt/ameesh-vm-adapter/venv-" + A[:12],
+                       "venv-" + A[:12],
+                       "venv-" + A[:7],
+                       "/opt/ameesh-vm-adapter/venv-" + A[:12] + "-1234567"):
+            with self.subTest(output=output):
+                self.assertEqual(dc.UP_TO_DATE, dc.component_state(
+                    adapter, observed=output, expected=A,
+                    versions={"runtime": "2.27.1"}))
+        for unreadable in ("/opt/ameesh-vm-adapter/current", "venv", "",
+                           "venv-not-a-commit"):
+            with self.subTest(unreadable=unreadable):
+                self.assertEqual(dc.INCONCLUSIVE, dc.component_state(
+                    adapter, observed=unreadable, expected=A,
+                    versions={"runtime": "2.27.1"}))
+        helper = self.registry.get("adapter-catchup")
+        digest = "f" * 64
+        other = "e" * 64
+        path = "/usr/local/sbin/ameesh-vm-adapter-catchup"
+        self.assertEqual(dc.UP_TO_DATE, dc.component_state(
+            helper, observed=digest + "  " + path, expected=digest,
+            versions={"runtime": "2.27.1"}))
+        # Forme binaire de sha256sum : premier jeton, marqueur ignoré.
+        self.assertEqual(dc.UP_TO_DATE, dc.component_state(
+            helper, observed=digest + " *" + path, expected=digest,
+            versions={"runtime": "2.27.1"}))
+        self.assertEqual(dc.BEHIND, dc.component_state(
+            helper, observed=other + "  " + path, expected=digest,
+            versions={"runtime": "2.27.1"}))
+        self.assertEqual(dc.INCONCLUSIVE, dc.component_state(
+            helper, observed="n/a", expected=digest,
+            versions={"runtime": "2.27.1"}))
+        self.assertEqual(dc.INCONCLUSIVE, dc.component_state(
+            helper, observed=digest[:-1] + "  " + path, expected=digest,
+            versions={"runtime": "2.27.1"}))
+        # Empreinte contre commit : formes incompatibles, jamais un retard.
+        self.assertEqual(dc.INCONCLUSIVE, dc.component_state(
+            helper, observed=digest, expected=A,
+            versions={"runtime": "2.27.1"}))
+        # Deux sorties illisibles identiques ne sont pas une preuve.
+        self.assertEqual(dc.INCONCLUSIVE, dc.component_state(
+            helper, observed="n/a", expected="n/a",
+            versions={"runtime": "2.27.1"}))
+        self.assertFalse(dc.matches_version("n/a", "n/a"))
+
+    def test_version_proof_compares_values_not_strings(self):
+        registre = registry(component(proof="version"))
+        item = registre.get("demo")
+        self.assertEqual(dc.UP_TO_DATE, dc.component_state(
+            item, observed="ameesh 2.27.1", expected="2.27.1"))
+        self.assertEqual(dc.UP_TO_DATE, dc.component_state(
+            item, observed="2.27", expected="2.27.0"))
+        self.assertEqual(dc.BEHIND, dc.component_state(
+            item, observed="ameesh 2.26.9", expected="2.27.1"))
+        self.assertEqual(dc.INCONCLUSIVE, dc.component_state(
+            item, observed="ameesh dev", expected="2.27.1"))
+        self.assertTrue(dc.matches_version("2.27.1", "ameesh 2.27.1",
+                                           proof="version"))
+        self.assertTrue(dc.matches_version("2.27", "2.27.0", proof="version"))
+        self.assertFalse(dc.matches_version("2.27.1", "2.27.2",
+                                            proof="version"))
 
     def test_version_identity_accepts_prefix_and_proven_ancestry(self):
         self.assertTrue(dc.matches_version(A, "venv-" + A[:12]))
@@ -196,7 +276,9 @@ class AmeeshRegistryTest(unittest.TestCase):
         self.assertFalse(dc.matches_version(A, B))
         self.assertTrue(dc.matches_version(A, B, descends=lambda a, b: b == B))
         self.assertFalse(dc.matches_version("", A))
+        # Une version de release n'est pas une identité de commit.
         self.assertFalse(dc.matches_version("2.27.1", "2.27.2"))
+        self.assertFalse(dc.matches_version("2.27.1", "2.27.1"))
 
 
 class EngineNamesTest(unittest.TestCase):

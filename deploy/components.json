@@ -6,6 +6,7 @@
       "host_classes": ["agents"],
       "placement": "staging",
       "executor": "staging",
+      "proof": "venv-path",
       "probe": ["/usr/bin/readlink", "/home/ameesh/.local/share/ameesh/venv-courant"],
       "requires": []
     },
@@ -14,6 +15,7 @@
       "host_classes": ["serveur"],
       "placement": "staging",
       "executor": "staging",
+      "proof": "venv-path",
       "probe": ["/usr/bin/readlink", "/opt/ameesh/venv-courant"],
       "requires": []
     },
@@ -22,6 +24,7 @@
       "host_classes": ["poste"],
       "placement": "poste",
       "executor": "poste",
+      "proof": "venv-path",
       "probe": ["/usr/bin/readlink", "/home/smichea/.local/share/ameesh/venv-courant"],
       "requires": []
     },
@@ -30,6 +33,7 @@
       "host_classes": ["agents"],
       "placement": "staging",
       "executor": "staging",
+      "proof": "venv-path",
       "probe": ["/usr/bin/readlink", "/home/ameesh-staging/.local/share/ameesh/venv-courant"],
       "requires": []
     },
@@ -38,6 +42,7 @@
       "host_classes": ["agents"],
       "placement": "root",
       "executor": "bureau",
+      "proof": "venv-path",
       "probe": ["/usr/bin/readlink", "/opt/ameesh-vm-adapter/venv"],
       "requires": [
         {"component": "runtime", "range": ">=2.22.0 <3.0.0"}
@@ -48,6 +53,7 @@
       "host_classes": ["agents"],
       "placement": "root",
       "executor": "bureau",
+      "proof": "fingerprint",
       "probe": ["/usr/bin/sha256sum", "/usr/local/sbin/ameesh-vm-adapter-catchup"],
       "requires": [
         {"component": "runtime", "min_version": "2.24.1"}
@@ -58,6 +64,7 @@
       "host_classes": ["agents"],
       "placement": "root",
       "executor": "bureau",
+      "proof": "fingerprint",
       "probe": ["/usr/bin/sha256sum", "/usr/local/sbin/ameesh-vm-adapter-reinstall"],
       "requires": [
         {"component": "runtime", "min_version": "2.24.1"}
