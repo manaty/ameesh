@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-# #10438 : un passage de réconciliation toutes les dix minutes, sur le serveur
-# du mesh (base, canon et attestations partagées). `Persistent=true` rattrape
-# un passage manqué quand l'hôte était éteint ; la réconciliation ne touche
-# ni au staging, ni à une release, ni à un hôte.
+# #10438 : un passage de réconciliation toutes les dix minutes sur chaque VM
+# d'agents requise (§14), indépendamment du serveur reportable. `Persistent=true`
+# rattrape un passage manqué quand l'hôte était éteint ; la réconciliation ne
+# touche ni au staging, ni à une release, ni à un hôte.
 [Unit]
 Description=ameesh — réconciliation des lots de déploiement, toutes les 10 min (#10438)
 

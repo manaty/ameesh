@@ -444,26 +444,35 @@ class PeriodicPassTest(unittest.TestCase):
     REPO = pathlib.Path(__file__).resolve().parent.parent
 
     def test_service_runs_the_probe_reconciliation(self):
-        service = (self.REPO / "deploy" / "serveur"
+        service = (self.REPO / "deploy" / "systemd"
                    / "ameesh-staging-components.service").read_text()
         self.assertIn("Type=oneshot", service)
         self.assertIn("staging-components --reconcile", service)
-        self.assertIn("User=ameesh", service)
+        # Unité UTILISATEUR d'une VM d'agents (§14) : le venv de l'hôte, jamais
+        # celui du serveur reportable.
+        self.assertIn("%h/.local/share/ameesh/venv/bin/ameesh", service)
+        self.assertNotIn("User=ameesh", service)
         self.assertIn("TimeoutStartSec=", service)
 
     def test_timer_runs_the_service_periodically(self):
-        timer = (self.REPO / "deploy" / "serveur"
+        timer = (self.REPO / "deploy" / "systemd"
                  / "ameesh-staging-components.timer").read_text()
         self.assertIn("OnUnitActiveSec=", timer)
         self.assertIn("Unit=ameesh-staging-components.service", timer)
         self.assertIn("Persistent=true", timer)
         self.assertIn("WantedBy=timers.target", timer)
 
-    def test_server_install_enables_the_timer(self):
+    def test_agents_install_enables_the_timer(self):
+        # Le passage doit être effectif sur une VM d'agents requise, pas
+        # dépendre du serveur sans root reportable (#10438, verdict cx2).
         script = (self.REPO / "deploy" / "mise-a-jour" / "vm.sh").read_text()
-        self.assertIn("ameesh-staging-components.service", script)
-        self.assertIn("ameesh-staging-components.timer", script)
-        self.assertIn("enable --now ameesh-staging-components.timer", script)
+        self.assertIn("installer_reconciliation_agents() {", script)
+        self.assertIn('if ! installer_reconciliation_agents "$court"', script)
+        self.assertIn("deploy/systemd/ameesh-staging-components.service", script)
+        self.assertIn("deploy/systemd/ameesh-staging-components.timer", script)
+        self.assertIn("systemctl --user enable --now ameesh-staging-components.timer",
+                      script)
+        self.assertNotIn("deploy/serveur/ameesh-staging-components", script)
 
 
 if __name__ == "__main__":
