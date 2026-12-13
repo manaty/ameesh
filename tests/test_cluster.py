@@ -52,8 +52,11 @@ SIGNATURES = {
     # #5925: operator queue and observations are internal, no grants added.
     "vm_adapter_requests": {"host", "generation", "release_epoch", "state", "status",
                             "created_at", "updated_at", "result"},
+    # #10382 : hystérésis d'allumage publiée avec l'observation ; même
+    # lecture interne que le reste de la table (#5925), aucun grant ajouté.
     "vm_adapter_observations": {"host", "provider_state", "on_since", "off_since",
-                                "poweron_at", "wake_delay_s", "updated_at"},
+                                "poweron_at", "wake_delay_s", "updated_at",
+                                "min_on_s"},
     "agent_mailbox": {"signature", "signed_payload", "nonce"},
     "mesh_approvals": {"signature", "signed_payload", "nonce"},
     "mesh_approvals_status": {"signature", "signed_payload", "nonce"},

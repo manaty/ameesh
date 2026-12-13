@@ -1216,7 +1216,8 @@ def tick_host(cfg, db, policy, host, provider, *, probe=run_probe, evidence=None
                 with db.transaction() as tx:
                     q = Queue(tx)
                     if q.worker_lock(host):
-                        q.observe(host, tick_state[0], policy['observation_gap_s'])
+                        q.observe(host, tick_state[0], policy['observation_gap_s'],
+                                  policy['min_on_s'])
             except Exception:
                 # Never replace the tick's own failure: the next tick (or the
                 # worker stall alert) carries the database side.
@@ -1376,7 +1377,8 @@ def ci_start(cfg, db, policy, host, provider):
     control = Queue(db).control(host)
     now = Queue(db).now()
     state = provider.state(policy['targets'][host])
-    observed = Queue(db).observe(host, state, policy['observation_gap_s'])
+    observed = Queue(db).observe(host, state, policy['observation_gap_s'],
+                                 policy['min_on_s'])
     if state != 'running':
         return 'provider ' + state
     delay = observed['wake_delay_s'] or policy['wake_delay_s']
@@ -1576,7 +1578,8 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state,
             return 'held'
         state = provider.state(target)
         tick_state.append(state)
-        observed = q.observe(host, state, policy['observation_gap_s'])
+        observed = q.observe(host, state, policy['observation_gap_s'],
+                             policy['min_on_s'])
         delay = observed['wake_delay_s'] or policy['wake_delay_s']
         # Assess the first worker tick of each drain, not the dwindling time
         # on every subsequent tick. The draining request is the durable marker.

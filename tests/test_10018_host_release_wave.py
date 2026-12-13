@@ -93,8 +93,9 @@ class HostReleaseWaveTest(PgTestCase):
         briefs = alert_briefs.briefs(
             alert, listing, auditor_names=("auditor",),
             orchestrator_names=("pilot-a", "pilot-b", "pilot-c"))
-        self.assertEqual(set(briefs),
-                         {"pilot-a", "pilot-b", "pilot-c", "auditor"})
+        # #10382: the stalled adapter is the pilot's/bureau's gesture; the
+        # auditor no longer receives it by fallback (it reads it at its pass).
+        self.assertEqual(set(briefs), {"pilot-a", "pilot-b", "pilot-c"})
         for text in briefs.values():
             for host in ("vm-a", "vm-b", "vm-c"):
                 self.assertIn(host, text)

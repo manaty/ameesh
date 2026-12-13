@@ -37,7 +37,13 @@ pas réconciliée). Ce dernier cas n'alerte que tant que la porte est fermée et
 l'hôte en retrait : une fois le retour acquis, le worker solde la demande
 périmée et l'alerte disparaît. Ces alertes nomment le worker et le couple
 génération/époque ; elles ne demandent pas de retirer le hook d'une VM
-encore arrêtée.
+encore arrêtée. #10382 : pour une intention d'arrêt (`poweroff intent`), la
+borne part de `max(intention, on_since + min_on_s)` — l'adaptateur publie
+`min_on_s` avec chaque observation et `host_release` ne l'applique que si
+l'observation est fraîche. Une reprise du staging qui rouvre `on_since` ne
+produit donc plus un faux « intent bloqué » pendant l'hystérésis d'allumage
+(AG1, 12/12 21:12Z) ; une observation périmée (worker arrêté) garde la borne
+de 900 s.
 La même alerte part sans attendre (#6074, motif `halt_deadline`,
 `archive_refused`, `provider_locked` ou `stopped_in_place`) quand l'arrêt de
 l'OS n'est pas prouvé à l'échéance, quand l'archivage n'est pas permis, quand

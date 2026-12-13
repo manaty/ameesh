@@ -1,0 +1,25 @@
+-- SPDX-License-Identifier: AGPL-3.0-only
+-- 0663_vm_adapter_observation_min_on — #10382 : l'hystérésis d'allumage de
+-- l'adaptateur VM, publiée avec l'observation, pour que l'alerte d'intention
+-- d'arrêt bloquée ne parte pas pendant une attente légitime.
+--
+-- Constat (12/12 21:12Z, #254316) : après une reprise du staging, l'adaptateur
+-- a rouvert `on_since` à 20:58:40 puis retenu l'arrêt par `min_on_s=3600`
+-- (enrôlement). Une intention d'arrêt écrite avant cette réouverture restait
+-- âgée depuis sa seule écriture : `host_release_adapter_stalled` a tiré à
+-- 917 s alors que la VM ne pouvait pas être arrêtée avant 21:58:40, et s'est
+-- arrêtée normalement à 22:05Z.
+--
+-- La borne d'une intention d'arrêt est donc `max(intention, on_since +
+-- min_on_s)` : le worker publie ici la valeur d'enrôlement sur chaque
+-- observation, avec `on_since` qu'il écrit déjà. `host_release` ne lit
+-- l'hystérésis que si l'observation est fraîche (worker vivant) : une
+-- observation périmée ne prolonge plus l'attente et l'alerte de worker
+-- arrêté garde sa borne de 900 s.
+--
+-- Additive : une observation écrite par un worker N-1 garde NULL ; la borne
+-- d'avant s'applique (aucune régression), et le tick suivant du worker la
+-- remplit. Aucun backfill. `min_on_s` n'est pas un secret (durée
+-- d'enrôlement), contrairement aux UUID et commandes de l'inscription.
+alter table vm_adapter_observations
+    add column if not exists min_on_s double precision;
