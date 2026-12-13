@@ -1,6 +1,6 @@
 # External module public contract, version 1
 
-Contract revision: **1.33, 12 December 2026**. Scope: an
+Contract revision: **1.35, 13 December 2026**. Scope: an
 installed external module and its client processes. Reference:
 [#5827](https://github.com/manaty/ameesh/issues/5827),
 first document tranche [#5856](https://github.com/manaty/ameesh/issues/5856).
@@ -169,6 +169,19 @@ snapshot, with the module's `delay_minutes` and `delay_p80_minutes` added to
 delay dates the lot; both are `null` when unknown, and dates never read the
 effort. It is additive to 1.31.
 Revision 1.33 adds public read-only human avatar resolution through `ameesh.public.people`, additive to 1.32 (#10246).
+Revision 1.34 adds `estimate.source` (the lot's `estimate_source`) and
+`estimate.module.level`, `estimate.module.key` and `estimate.module.samples`
+(the module's selected fallback group, null on rows written before migration
+0662) to `ameesh-portfolio-gantt/1`; no field is renamed, additive to
+1.33 (#10181, manaty/ameesh#7323).
+Revision 1.35 adds `Fixture.account_budget(account, usd_per_day, *, tz=None)` on the public
+fixture (#10248, manaty/ameesh#7344): a module test sets and reads the daily
+envelope of a billing account through the core's own `account_put` and usage,
+without an agent, a reservation or a cost row; the amount is finite and
+strictly positive, the zone an IANA zone, both refused before any write, and a
+second call replaces the envelope; `ACCOUNT_BUDGET_SCHEMA` is the feature
+probe. It is additive to 1.34 and changes neither the existing fixture
+states nor `create()`/`close()`.
 
 The [Contoso mapping](../design/contoso-public-contract-mapping.md) records the concrete
 consumer and the missing surfaces. This document defines the supported boundary;
@@ -932,6 +945,27 @@ and a lost key produce them; the fixture writes those two facts itself, inside
 the core package and only on its disposable database. The consumer still
 writes no core table.
 
+### Billing account envelope (#10248)
+
+A module test that exercises a pause, a usage read or an accounting path needs
+the daily envelope of a billing account in place, without a reservation or a
+turn. `Fixture.account_budget` writes it through the core's own
+`account_put` and reads it back with the core's usage (manaty/ameesh#7344):
+
+| Element | Contract |
+| --- | --- |
+| `account_budget(account, usd_per_day, *, tz=None) -> dict` | Set the daily envelope of `account` (a plain billing account name: `[a-z0-9][a-z0-9._-]{0,63}`) on the fixture's database, created or attached, and return its day usage. `usd_per_day` is finite and strictly positive; `tz` is an IANA zone. A new envelope without `tz` takes `Europe/Paris`; an existing one keeps its zone when `tz` is omitted. A second call replaces the cap and, when given, the zone; the same values leave the envelope unchanged. No agent, reservation, cost row or admission is written, and `ameesh reservations --json` gains no row for the account. |
+| Report | `schema` (`ACCOUNT_BUDGET_SCHEMA`, `"ameesh-fixture-account-budget/1"`), `billing_account`, `usd`, `tz`, `period`, `reset_ts`, `settled`, `reserved`, `kept` and `remaining` — the core usage row's names, with `remaining = max(0, usd - settled - reserved - kept)`. The read is taken at the write, in the envelope's zone; a DST day keeps its own bounds. |
+| Refusals | A missing, empty or non-plain `account`, an amount that is zero, negative, non-finite or not a number, and an unknown or non-string zone are `FixtureRefused` (code `refused`) before any write. A database failure is `FixtureStateError` (code `state`), redacted. `create()` and `close()` are unchanged, and the helper never creates, migrates or drops a database. |
+| `ACCOUNT_BUDGET_SCHEMA` | The report schema, `"ameesh-fixture-account-budget/1"`; its presence on `ameesh.public.fixture` is the feature probe of `account_budget`. `ameesh.public.fixture.CONTRACT_VERSION` keeps `"1.7"`; the package revision `ameesh.public.CONTRACT_VERSION` that lists this section is the one to gate on. |
+
+The envelope is the same row `ameesh budget set --account` writes, without its
+human authorisation gesture: the helper is the qualification path on the
+consumer's disposable database only. The account need not be declared in an
+account profile, and no cost row is fabricated: `settled` stays zero until the
+consumer's own turn or public accounting surface writes one, while `reserved`
+and `kept` count any reservation the consumer creates afterwards.
+
 ### Preparing a Process lot (#10058)
 
 A module test that exercises its own Process guards needs a lot pinned on its
@@ -1294,7 +1328,20 @@ delay — after a reassignment, that was the previous agent's. They are null
 for a human estimate in force, when the latest module estimate has no delay,
 and when no module row ever carried one. `estimate.module` carries the latest
 module row's effort and the delay that row carries, as `{minutes,
-p80_minutes, metric, delay_minutes, delay_p80_minutes}`.
+p80_minutes, metric, delay_minutes, delay_p80_minutes, level, key,
+samples}`.
+
+`estimate.source` is the lot's `estimate_source` as recorded (#10181), for
+example `module`, `github-board`, or a source set by an import tool for a
+backlog placeholder or an EPIC plan; it is null when no estimate is in force
+or the author gave none. `estimate.module.level` is the fallback level that
+produced the module effort (`project,type,size,profile`, `project,type,size`,
+`project,type`, or `type` for the widest fallback), `estimate.module.key` the
+group's values in that order (`project=acme,type=bug`) and
+`estimate.module.samples` the group's sample count. The three are stored with
+each module row (migration 0662) and are null on a module row written before
+it. A client may show a `type`-level estimate, or one with few samples, as
+low confidence; the fallback itself is unchanged.
 
 A client dates a lot from the delay and loads it from the effort. The delay
 runs from the request, so a dated end is `request + delay`, never

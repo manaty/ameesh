@@ -154,7 +154,9 @@ def build_parser():
     sub = parser.add_subparsers(dest="command", required=True)
     listing = sub.add_parser("list", help="list active projects and distinct lot counts")
     listing.add_argument("--id", action="append", help="select a qualified project ID (repeatable)")
-    gantt = sub.add_parser("gantt", help="read a Gantt snapshot of active projects")
+    gantt = sub.add_parser(
+        "gantt", help="read a Gantt snapshot of active projects (ameesh-portfolio-gantt/1;"
+        " each lot's estimate carries its source and the module's fallback group)")
     gantt.add_argument("--id", action="append", help="select a qualified project ID (repeatable)")
     detail = sub.add_parser("get", help="read a project and its history, including retired cards")
     detail.add_argument("project")

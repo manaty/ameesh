@@ -928,10 +928,12 @@ INSERT INTO pg_temp.ameesh_contrat (rel, cols) VALUES
     -- jamais un contenu.
     -- #10185 (0661) : le délai estimé du module, distinct de son effort —
     -- le Gantt du portefeuille le lit pour les dates, l'effort pour la charge.
+    -- #10181 (0662) : le groupe du repli d'une ligne du module (niveau, clé
+    -- de dimensions, effectif), lu par le Gantt — de l'ÉTAT, jamais un contenu.
     ('work_item_estimates', ARRAY[
         'id', 'work_item_id', 'minutes', 'source', 'estimated_by',
         'kind', 'p80_minutes', 'metric',
-        'delay_minutes', 'delay_p80_minutes',
+        'delay_minutes', 'delay_p80_minutes', 'level', 'group_key', 'samples',
         'previous_minutes', 'previous_source', 'previous_by', 'previous_at',
         'at'
     ]),

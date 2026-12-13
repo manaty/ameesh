@@ -2942,9 +2942,11 @@ class WorkItems(Domain):
     @abc.abstractmethod
     def estimates(self, item_id: int) -> list[dict]:
         """L157 : l'historique des estimations d'un lot (`minutes`, `source`,
-        `estimated_by`, `kind`, `p80_minutes`, `metric`, `at_ts`), de la plus
-        ancienne à la plus récente. #9775 : `kind` distingue l'estimation
-        humaine de celle du module, qui porte en plus son p80 et sa grandeur.
+        `estimated_by`, `kind`, `p80_minutes`, `metric`, `level`, `group_key`,
+        `samples`, `at_ts`), de la plus ancienne à la plus récente. #9775 :
+        `kind` distingue l'estimation humaine de celle du module, qui porte en
+        plus son p80 et sa grandeur ; #10181 : et son groupe du repli (nul sur
+        les lignes d'avant).
         #9899 : une ligne `kind = 'clear'` a `minutes` NULL et garde
         `previous_minutes`, `previous_source`, `previous_by`,
         `previous_at_ts`. #10185 : une ligne du module porte aussi son délai
@@ -2965,12 +2967,16 @@ class WorkItems(Domain):
     @abc.abstractmethod
     def record_module_estimate(self, item_id: int, *, minutes: int, p80: int | None,
                                metric: str | None, delay: int | None = None,
-                               delay_p80: int | None = None) -> dict | None:
+                               delay_p80: int | None = None, level: str | None = None,
+                               group_key: str | None = None,
+                               samples: int | None = None) -> dict | None:
         """#9775 : écrit l'estimation du module et, si le lot n'a aucune
         estimation en vigueur, la pose comme telle. Une estimation humaine
         n'est jamais écrasée ; None si le lot est terminé. #10185 : `delay` /
         `delay_p80` portent le délai (demande → livraison), distinct de
-        l'effort `minutes`."""
+        l'effort `minutes`. #10181 : `level`, `group_key` et `samples` gardent
+        le groupe du repli retenu pour l'effort (nuls pour un appelant
+        d'avant)."""
 
     @abc.abstractmethod
     def mark_started(self, agent: str, item_ids, note: str) -> list[int]:

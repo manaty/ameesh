@@ -25,6 +25,8 @@ hands back:
   named qualification state (lease, canon, placement, spend marker,
   reservation, cost) through the core's own code, so a module test never
   writes a core table itself;
+* ``account_budget()`` (#10248) — the daily envelope of a billing account,
+  set and read back without an agent, a reservation or a cost row;
 * ``process_lot()`` (#10058) — a lot created and pinned by the documented
   public sequence (``work add``, ``module <name> adopt``), optionally placed at
   a non-initial stage of its card, so a module test reaches a Process stage
@@ -42,6 +44,7 @@ and the attached DSN are secrets: ``dsn`` and the child environment carry them
 """
 from __future__ import annotations
 
+import math
 import os
 import re
 import secrets
@@ -49,8 +52,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zoneinfo
 from typing import Mapping, Optional, Sequence
 
+from .. import accounts as accounts_mod
 from .. import config as config_mod
 from .. import db as db_mod
 from .. import dsn as dsn_mod
@@ -67,6 +72,10 @@ PROCESS_LOT_SCHEMA = process_mod.REPORT_SCHEMA
 #: schema of the report :attr:`Fixture.attachment` carries (#10234); its
 #: presence is the feature probe of :meth:`Fixture.attach`
 ATTACH_SCHEMA = "ameesh-fixture-attach/1"
+
+#: schema of the report :meth:`Fixture.account_budget` returns (#10248); its
+#: presence is the feature probe of the helper
+ACCOUNT_BUDGET_SCHEMA = states_mod.ACCOUNT_BUDGET_SCHEMA
 
 #: revision of the written contract served by this module
 CONTRACT_VERSION = "1.7"
@@ -553,6 +562,34 @@ class Fixture:
         return self._state_call(lambda db: states_mod.reach(
             self, db, name, state, options))
 
+    # -- billing account envelope (#10248) --------------------------------
+    def account_budget(self, account: str, usd_per_day: float, *,
+                       tz: Optional[str] = None) -> dict:
+        """Set the daily envelope of ``account`` and return its day usage.
+
+        The envelope is the core's per-billing-account daily cap, written
+        through the same ``account_put`` as ``ameesh budget set --account``,
+        on this fixture's database only.  No agent, reservation or cost row is
+        created or needed: this is the qualification path for a module test
+        that only needs the cap in place.  ``account`` is a plain billing
+        account name, ``usd_per_day`` a finite amount strictly above zero and
+        ``tz`` an IANA zone (a new envelope defaults to ``Europe/Paris``; an
+        existing one keeps its zone when ``tz`` is omitted).  An invalid call is
+        refused with :class:`FixtureRefused` before any write.  Calling it
+        again replaces the cap and, when given, the zone; the same values leave
+        the envelope unchanged.
+
+        The report carries ``schema`` (:data:`ACCOUNT_BUDGET_SCHEMA`),
+        ``billing_account``, ``usd``, ``tz``, ``period``, ``reset_ts``,
+        ``settled``, ``reserved``, ``kept`` and ``remaining``, read with the
+        core's own usage at the write's instant.
+        """
+        account = _billing_account(account)
+        amount = _positive_usd(usd_per_day, "usd_per_day")
+        zone = _iana_zone(tz) if tz is not None else None
+        return self._state_call(lambda db: states_mod.put_account_budget(
+            db, account, amount, tz=zone))
+
     # -- Process lots (#10058) ------------------------------------------
     def process_lot(self, module: str, *, project: str, assignee: str, lot_type: str,
                     stage: Optional[str] = None,
@@ -767,6 +804,38 @@ def _agent_name(name: str) -> str:
     if not isinstance(name, str) or not config_mod.NAME_RE.match(name):
         raise FixtureRefused("agent name must be a plain registry name: %r" % (name,))
     return name
+
+
+def _billing_account(account: str) -> str:
+    """A billing account name, with the core's own pattern (#10248)."""
+    if not isinstance(account, str) or not accounts_mod.BILLING_RE.match(account):
+        raise FixtureRefused("billing account must be a plain name: %r" % (account,))
+    return account
+
+
+def _positive_usd(value, what: str) -> float:
+    """A finite amount strictly above zero, refused before any write (#10248)."""
+    if isinstance(value, bool):
+        raise FixtureRefused("%s must be a finite number > 0: %r" % (what, value))
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise FixtureRefused("%s must be a finite number > 0: %r"
+                             % (what, value)) from None
+    if not math.isfinite(number) or number <= 0:
+        raise FixtureRefused("%s must be a finite number > 0: %r" % (what, value))
+    return number
+
+
+def _iana_zone(tz: str) -> str:
+    """An IANA zone name, refused before any write (#10248)."""
+    if not isinstance(tz, str):
+        raise FixtureRefused("tz must be an IANA zone name: %r" % (tz,))
+    try:
+        zoneinfo.ZoneInfo(tz)
+    except (ValueError, zoneinfo.ZoneInfoNotFoundError):
+        raise FixtureRefused("tz must be an IANA zone name: %r" % (tz,)) from None
+    return tz
 
 
 def _plain(value, what: str, pattern) -> str:

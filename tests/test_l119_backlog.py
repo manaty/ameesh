@@ -414,14 +414,17 @@ class PriseTest(_Base):
         self.assertEqual([t["item"]["id"] for t in out], [item["id"]])
         self.assertEqual(work.get(self.db, previous["id"])["assignee"], "dev")
 
-    def test_file_non_comptee_comme_travail_en_attente(self):
+    def test_file_comptee_a_part_comme_panier_a_assigner(self):
         # un élément de la file n'est pas un « lot sans assigné » d'idle_capacity
+        # (la porte de prise ne change pas), mais #10379 : un panier libre est
+        # du travail dû, nommé à part avec le geste « assign the baskets ».
         self.agent("claude1", since_s=60)
-        self.element("dette", 50)
+        item = self.element("dette", 50)
         idle = [a for a in exploitation.alerts(self.cfg, self.db, now=self.now,
                                                **_seuils(idle_capacity_s=30))
                 if a["type"] == "idle_capacity"]
-        self.assertEqual(idle, [])
+        self.assertEqual([a["lots"] for a in idle], [[]])
+        self.assertEqual(idle[0]["basket_lots"], [item["id"]])
 
     def test_a_blanc(self):
         self.agent("claude1")

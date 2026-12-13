@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Qualification states of a fixture agent (contract 1.7, #8341, manaty/ameesh#6581).
 
-Private implementation of :meth:`ameesh.public.fixture.Fixture.agent` and
-:meth:`~ameesh.public.fixture.Fixture.agent_state`.  A consumer's module test
+Private implementation of :meth:`ameesh.public.fixture.Fixture.agent`,
+:meth:`~ameesh.public.fixture.Fixture.agent_state` and
+:meth:`~ameesh.public.fixture.Fixture.account_budget`.  A consumer's module test
 asks for a named state; this module reaches it through the core's own code
 (registry, canon synchronisation, budgets, cost ledger) on the fixture's
 disposable database, then reads the agent back through the read-only
@@ -56,6 +57,9 @@ AGENT_STATES = (
     "cost",
     "reservation_kept",
 )
+
+#: schema of the report :meth:`Fixture.account_budget` returns (#10248)
+ACCOUNT_BUDGET_SCHEMA = "ameesh-fixture-account-budget/1"
 
 #: lease owner of ``lease_live`` and ``lease_expired`` (the consumer's runner)
 FIXTURE_OWNER = "fixture-runner"
@@ -485,6 +489,39 @@ def _cost(fixture, db, name, row, options):
     if account:
         report.update(_budget(db, account, spend_key))
     return report
+
+
+def put_account_budget(db, account: str, usd_per_day: float, *,
+                       tz: str | None = None) -> dict:
+    """Set one billing account's daily envelope and read its day (#10248).
+
+    The core's own ``account_put`` writes the cap (and the zone when given); no
+    reservation, cost row, agent or admission is touched.  The report is the
+    core's usage row for the account at that instant, with the same amount
+    names as ``ameesh budget`` plus ``remaining``.
+    """
+    budgets = storage.of(db).budgets
+    budgets.account_put(account, float(usd_per_day), actor=_STATE_ACTOR, tz=tz)
+    rows = budgets.account_usage(account)
+    if not rows:
+        raise StateNotReached("account %s has no envelope after the write" % account)
+    row = rows[0]
+    settled = float(row["settled"])
+    reserved = float(row["reserved"])
+    kept = float(row["kept"])
+    usd = float(row["usd"])
+    return {
+        "schema": ACCOUNT_BUDGET_SCHEMA,
+        "billing_account": row["billing_account"],
+        "usd": round(usd, 6),
+        "tz": row["tz"],
+        "period": row["period"],
+        "reset_ts": round(float(row["reset_ts"]), 6),
+        "settled": round(settled, 6),
+        "reserved": round(reserved, 6),
+        "kept": round(kept, 6),
+        "remaining": round(max(0.0, usd - settled - reserved - kept), 6),
+    }
 
 
 def _reservations(db, name, states, *, account=None):
