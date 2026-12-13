@@ -143,6 +143,32 @@ class LandingTest(unittest.TestCase):
         sha = self.depot.merge(self.head, tweak={"src/b.py": "B = 9\n"})
         self.assertEqual(self.refus(sha), "landing_touches_code")
 
+    def test_une_resolution_qui_change_la_version(self):
+        # B ameesh-cx2 #54292 : une ligne de version valide, mais pas celle
+        # de `main` : l'arbre poussé n'est ni testé ni atterri, suite due.
+        self.depot.landing()
+        sha = self.depot.merge(self.head, tweak={
+            "pyproject.toml": PYPROJECT.replace("1.0.0", "9.9.9")})
+        self.assertEqual(self.refus(sha), "landing_not_reproduced")
+
+    def test_une_resolution_qui_perd_une_note(self):
+        self.depot.landing()
+        sha = self.depot.merge(self.head, tweak={
+            "docs/versions/1.0.1.md": "# autre\n"})
+        self.assertEqual(self.refus(sha), "landing_not_reproduced")
+
+    def test_un_paquet_qui_touche_un_fichier_d_atterrissage(self):
+        # le paquet change `pyproject.toml` hors de la version : la fusion
+        # combine les deux côtés, le fichier poussé n'est plus celui de main
+        self.depot.git("checkout", "-q", "integration/p")
+        self.depot.write("pyproject.toml", "# entête du paquet\n" + PYPROJECT)
+        head = self.depot.commit("#4 : pyproject dans le paquet")
+        self.depot.git("checkout", "-q", "main")
+        self.depot.landing()
+        sha = self.depot.merge(head)
+        self.assertEqual(self.refus(sha, head=head),
+                         "landing_touched_by_packet")
+
     def test_une_autre_tete_ou_un_commit_non_fusion(self):
         self.depot.landing()
         sha = self.depot.merge(self.head)

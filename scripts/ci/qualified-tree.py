@@ -400,7 +400,37 @@ def landing_between(git, sha: str, head: str) -> list:
         _require(len(commit_parents) == 2, "landing_not_linear")
         _landing_delta(git, commit_parents[1], commit, require_release=True)
     _landing_delta(git, head, sha, require_release=False)
+    # B ameesh-cx2 #54292 : le diff `head -> sha` doit **reproduire** les
+    # atterrissages, pas seulement leur ressembler. Mêmes chemins que ceux
+    # que l'ancienne `main` a changés depuis la base commune ; chacun absent
+    # du paquet (aucune fusion des deux côtés) et, dans le commit poussé,
+    # au blob exact de l'ancienne `main`. L'arbre poussé est alors l'arbre
+    # testé, plus les fichiers d'atterrissage tels que `main` les portait :
+    # une résolution qui change la version ou la roadmap garde la suite.
+    base = git("merge-base", head, old_main)
+    _require(SHA.fullmatch(base), "landing_unreadable")
+    pushed = set(git("diff", "--name-only", "--no-renames", head,
+                     sha).splitlines())
+    landed = set(git("diff", "--name-only", "--no-renames", base,
+                     old_main).splitlines())
+    _require(pushed == landed, "landing_not_reproduced")
+    for name in sorted(pushed):
+        _require(_blob(git, base, name) == _blob(git, head, name),
+                 "landing_touched_by_packet")
+        _require(_blob(git, sha, name) == _blob(git, old_main, name),
+                 "landing_not_reproduced")
     return commits
+
+
+def _exists(git, commit: str, name: str) -> bool:
+    return bool(git("ls-tree", "--name-only", commit, "--", name))
+
+
+def _blob(git, commit: str, name: str) -> str:
+    """Le blob de `name` dans `commit`, ou "" s'il n'y existe pas."""
+    if not _exists(git, commit, name):
+        return ""
+    return git("rev-parse", "%s:%s" % (commit, name))
 
 
 def decide(env=None, *, get=None, git=None) -> dict:
