@@ -1386,10 +1386,13 @@ Errors carry a closed `code`: `InvalidRequest` (`invalid`, also a
 `ValueError`) for an empty batch, more than `MAX_AGENTS` (50) names, a name
 outside the agent-name grammar or an `agents` that is not a list of strings,
 raised before any read and without echoing the name; `UnsupportedStorage`
-(`unsupported`, the class of `ameesh.public.database`) for a mediated or
-remote executor connection; `ObservationUnavailable` (`unavailable`) when the
-read fails: no partial document, and no database text, DSN or path in the
-message. `ObservationError` is their common base. `SCHEMA` and `MAX_AGENTS`
+(`unsupported`) for a mediated or remote executor connection, a class that
+derives from both `ObservationError` and `ameesh.public.database`'s
+`UnsupportedStorage`, so `except ObservationError` catches every refusal of
+this surface while a caller already catching the database class keeps
+working; `ObservationUnavailable` (`unavailable`) when the read fails: no
+partial document, and no database text, DSN or path in the message.
+`ObservationError` is their common base. `SCHEMA` and `MAX_AGENTS`
 are published constants. This read confers no authority and changes no state.
 
 The `policy.declared` block, in this document and in
