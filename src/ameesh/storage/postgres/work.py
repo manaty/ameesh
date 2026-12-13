@@ -3439,7 +3439,9 @@ class WorkItems(interface.WorkItems):
                                   "promoted": bool(row["promoted"])} for row in rows}
 
     def release_agent(self, agent, *, reason, actor, measure_actor="",
-                      measure_reason="", dry_run=False, stopped_with=()) -> list[dict]:
+                      measure_reason="", dry_run=False, stopped_with=(),
+                      states=(), item_ids=(),
+                      require_closed_host_s=None) -> list[dict]:
         """#753 : à l'arrêt d'un agent, ses lots ouverts retournent à la file
         d'équipe — assigné effacé, journal au lot (raison), délégation en cours
         annulée —, et ses lots promus (un déploiement porte toujours sa mesure
@@ -3450,12 +3452,41 @@ class WorkItems(interface.WorkItems):
         dans la transaction, et rien n'est rendu s'il n'est plus `stopped` pour
         l'une de ces raisons (reprise entre le relevé et le geste). `dry_run` :
         rien n'est écrit, les lots concernés sont rendus tels quels (clé
-        `assigned_to` pour ceux qui iraient à l'acteur de la mesure)."""
+        `assigned_to` pour ceux qui iraient à l'acteur de la mesure).
+
+        `states`/`item_ids` (#10392) restreignent le geste ; un lot hors de ces
+        états ou de ces ids n'est pas touché. `require_closed_host_s` (#10392) :
+        l'agent est relu et verrouillé, son hôte est relu, et rien n'est rendu
+        si les claims de cet hôte ne sont pas fermés depuis au moins ce délai
+        (retour d'hôte entre le relevé et le geste)."""
         with self.db.transaction() as tx:
             return WorkItems(tx)._release_agent(
                 agent, reason=reason, actor=actor, measure_actor=measure_actor,
                 measure_reason=measure_reason, dry_run=dry_run,
-                stopped_with=stopped_with)
+                stopped_with=stopped_with, states=states, item_ids=item_ids,
+                require_closed_host_s=require_closed_host_s)
+
+    def _host_closed_since(self, host, grace_s) -> bool:
+        """#10392 : les claims de `host` sont-ils fermés depuis `grace_s` ?
+
+        Même lecture que `work.closed_hosts_since` (#10392) : `draining`/`lost`
+        depuis `requested_at`, `returning` prises fermées depuis la demande de
+        retour (à défaut la transition). L'heure comparée est celle de la base.
+        L'appelant tient le verrou de porte de `host` (`Hosts._lock_gate`),
+        celui d'`open_claims` : une réouverture ne peut donc pas se valider
+        entre ce contrôle et l'écriture des lots (#10392, B codex)."""
+        if not host:
+            return False
+        return bool(self.db.query(
+            "SELECT 1 AS closed FROM host_lifecycle"
+            " WHERE host = %s"
+            "   AND (mode IN ('draining', 'lost')"
+            "        OR (mode = 'returning' AND NOT claims_open))"
+            "   AND (CASE WHEN mode = 'returning'"
+            "             THEN coalesce(return_requested_at, updated_at)"
+            "             ELSE requested_at END)"
+            "       <= clock_timestamp() - make_interval(secs => %s)",
+            (host, float(grace_s))))
 
     def _cancel_delegation(self, item_id, actor) -> None:
         """Annule la délégation en cours du lot (L40), dans la transaction."""
@@ -3466,9 +3497,42 @@ class WorkItems(interface.WorkItems):
             (actor or "", int(item_id)))
 
     def _release_agent(self, agent, *, reason, actor, measure_actor="",
-                       measure_reason="", dry_run=False, stopped_with=()) -> list[dict]:
+                       measure_reason="", dry_run=False, stopped_with=(),
+                       states=(), item_ids=(),
+                       require_closed_host_s=None) -> list[dict]:
         """`release_agent` dans la transaction ouverte."""
         lock = "" if dry_run else " FOR NO KEY UPDATE"
+        wanted_states = tuple(dict.fromkeys(str(s) for s in states or ()))
+        wanted_ids = sorted({int(i) for i in item_ids or ()})
+        state_filter, state_params = "", []
+        if wanted_states:
+            state_filter = " AND state IN (%s)" % ", ".join(
+                ["%s"] * len(wanted_states))
+            state_params = list(wanted_states)
+        id_filter, id_params = "", []
+        if wanted_ids:
+            id_filter = " AND id IN (%s)" % ", ".join(["%s"] * len(wanted_ids))
+            id_params = list(wanted_ids)
+        # #10392 (B codex) : la réouverture des claims (`open_claims`) se fait
+        # sous le verrou de porte de l'hôte ; le recontrôle de fermeture doit
+        # donc le prendre aussi, sinon une réouverture validée entre la lecture
+        # et la restitution laisse un tour reprendre sur un lot rendu. Le
+        # verrou est pris AVANT la ligne d'agent, dans l'ordre des autres
+        # transitions d'hôte (`_drain_locked`, `handoffs.reserve` : porte ->
+        # agent). Le pré-relevé d'hôte n'est pas verrouillé ; si la ligne
+        # verrouillée a changé d'hôte entre-temps, rien n'est rendu et la passe
+        # suivante reprend.
+        gate_host = ""
+        if require_closed_host_s is not None:
+            pre = self.db.query(
+                "SELECT host FROM agent_registry WHERE name = %s", (agent,))
+            if not pre:
+                return []
+            gate_host = str(pre[0].get("host") or "")
+            if not gate_host:
+                return []
+            from .hosts import Hosts
+            Hosts._lock_gate(self.db, gate_host)
         # #753 (N3) : recontrôle de l'agent DANS la transaction. Sans lui, une
         # reprise (`ameesh resume`) ou un arrêt d'une autre nature entre le
         # relevé du registre et le geste rendrait les lots d'un agent qui
@@ -3481,31 +3545,44 @@ class WorkItems(interface.WorkItems):
         # lots) ; aucun chemin ne verrouille `work_items` puis
         # `agent_registry`. Le tenir ainsi évite le cycle de verrous que
         # PostgreSQL devrait sinon détecter et abandonner.
-        if stopped_with:
+        if stopped_with or require_closed_host_s is not None:
             rows = self.db.query(
-                "SELECT status, stop_reason FROM agent_registry"
+                "SELECT status, stop_reason, host FROM agent_registry"
                 "   WHERE name = %s" + lock, (agent,))
-            if (not rows or rows[0]["status"] != "stopped"
-                    or rows[0]["stop_reason"] not in tuple(stopped_with)):
+            if not rows:
                 return []
+            current = rows[0]
+            if stopped_with and (
+                    current["status"] != "stopped"
+                    or current["stop_reason"] not in tuple(stopped_with)):
+                return []
+            if require_closed_host_s is not None:
+                if str(current.get("host") or "") != gate_host:
+                    return []
+                if not self._host_closed_since(
+                        gate_host, float(require_closed_host_s)):
+                    return []
         out: list[dict] = []
         # 1. Development lots return to the team; personal follow-ups stay assigned.
-        rows = self.db.query(
-            "SELECT %s FROM work_items WHERE assignee = %%s"
-            f"   AND state NOT IN ('{lifecycle.DELIVERY_RECORDED}', '{lifecycle.PROMOTED}', '{lifecycle.CLOSED}')"
-            "   AND type <> 'follow-up'"
-            " ORDER BY id%s" % (item_columns(self.db), lock), (agent,))
+        sql = ("SELECT " + item_columns(self.db)
+               + " FROM work_items WHERE assignee = %s"
+               f"   AND state NOT IN ('{lifecycle.DELIVERY_RECORDED}', '{lifecycle.PROMOTED}', '{lifecycle.CLOSED}')"
+               "   AND type <> 'follow-up'"
+               + state_filter + id_filter + " ORDER BY id" + lock)
+        rows = self.db.query(sql, (agent, *state_params, *id_params))
         for row in rows:
             if dry_run:
                 out.append(dict(row, dry_run=True))
                 continue
+            sql = ("UPDATE work_items SET assignee = NULL, updated_at = now(),"
+                   "       delegated_by = NULL, delegated_at = NULL, due_at = NULL"
+                   " WHERE id = %s AND assignee = %s"
+                   f"   AND state NOT IN ('{lifecycle.DELIVERY_RECORDED}', '{lifecycle.PROMOTED}', '{lifecycle.CLOSED}')"
+                   "   AND type <> 'follow-up'"
+                   + state_filter + id_filter
+                   + " RETURNING " + item_columns(self.db))
             updated = self.db.query(
-                "UPDATE work_items SET assignee = NULL, updated_at = now(),"
-                "       delegated_by = NULL, delegated_at = NULL, due_at = NULL"
-                " WHERE id = %%s AND assignee = %%s"
-                f"   AND state NOT IN ('{lifecycle.DELIVERY_RECORDED}', '{lifecycle.PROMOTED}', '{lifecycle.CLOSED}')"
-                "   AND type <> 'follow-up'"
-                " RETURNING %s" % item_columns(self.db), (int(row["id"]), agent))
+                sql, (int(row["id"]), agent, *state_params, *id_params))
             if not updated:
                 continue
             self._cancel_delegation(row["id"], actor)
@@ -3515,22 +3592,39 @@ class WorkItems(interface.WorkItems):
         #    `work_item_measures` mesure la duree et le diff de livraison, pas
         #    la mesure d'impact a refaire apres deploiement : elle ne dit donc
         #    pas si l'action est close (revue auditeur, R1 #753).
-        if measure_actor and measure_actor != agent:
+        #    #10392 : un appel restreint à `intake`/`build` ne touche pas les
+        #    promus, même si un acteur de mesure est nommé.
+        promoted_allowed = not wanted_states or (
+            lifecycle.PROMOTED in wanted_states or "promoted" in wanted_states)
+        if measure_actor and measure_actor != agent and promoted_allowed:
             limit = "" if dry_run else " FOR NO KEY UPDATE OF w"
-            rows = self.db.query(
-                "SELECT %s FROM work_items w"
-                f" WHERE w.assignee = %%s AND coalesce(to_jsonb(w)->>'legacy_state', w.state) = 'promoted'"
-                " ORDER BY w.id%s" % (item_columns(self.db, "w"), limit), (agent,))
+            promoted_filter, promoted_params = "", []
+            if wanted_ids:
+                promoted_filter = " AND w.id IN (%s)" % ", ".join(
+                    ["%s"] * len(wanted_ids))
+                promoted_params = list(wanted_ids)
+            sql = ("SELECT " + item_columns(self.db, "w")
+                   + " FROM work_items w"
+                   f" WHERE w.assignee = %s AND coalesce(to_jsonb(w)->>'legacy_state', w.state) = 'promoted'"
+                   + promoted_filter + " ORDER BY w.id" + limit)
+            rows = self.db.query(sql, (agent, *promoted_params))
             for row in rows:
                 if dry_run:
                     out.append(dict(row, dry_run=True, assigned_to=measure_actor))
                     continue
+                promoted_ids, promoted_update_params = "", []
+                if wanted_ids:
+                    promoted_ids = " AND id IN (%s)" % ", ".join(
+                        ["%s"] * len(wanted_ids))
+                    promoted_update_params = list(wanted_ids)
+                sql = ("UPDATE work_items SET assignee = %s, updated_at = now(),"
+                       "       delegated_by = NULL, delegated_at = NULL, due_at = NULL"
+                       f" WHERE id = %s AND assignee = %s AND coalesce(to_jsonb(work_items)->>'legacy_state', state) = 'promoted'"
+                       + promoted_ids
+                       + " RETURNING " + item_columns(self.db))
                 updated = self.db.query(
-                    "UPDATE work_items SET assignee = %%s, updated_at = now(),"
-                    "       delegated_by = NULL, delegated_at = NULL, due_at = NULL"
-                    f" WHERE id = %%s AND assignee = %%s AND coalesce(to_jsonb(work_items)->>'legacy_state', state) = 'promoted'"
-                    " RETURNING %s" % item_columns(self.db),
-                    (measure_actor, int(row["id"]), agent))
+                    sql, (measure_actor, int(row["id"]), agent,
+                          *promoted_update_params))
                 if not updated:
                     continue
                 self._cancel_delegation(row["id"], actor)

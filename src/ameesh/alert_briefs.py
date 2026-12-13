@@ -662,6 +662,23 @@ def _idle_actionable_lot(alert: dict) -> str:
     who = alert.get("agent") or "?"
     title = alert.get("title")
     v = vocab.active()
+    closed = alert.get("host_closed") or {}
+    if closed:
+        # #10392 : l'hôte a les claims fermés — ni un courrier ni `ameesh
+        # resume` n'ouvrira un tour. Le seul geste utile est la réaffectation.
+        host = alert.get("host") or closed.get("host") or "?"
+        age = closed.get("age_s")
+        since = ("for %d min" % int(float(age) // 60)
+                 if age is not None else "and stays closed")
+        return ("Idle with an actionable %s: %s holds #%d%s (%s), and %d wake(s) of its "
+                "runner left the %s unchanged. Its host %s has had claims closed %s: no "
+                "turn can open there, so a nudge or `ameesh resume` is inoperative. "
+                "Expected action, level 1 (reversible): have the %s reassigned by the "
+                "pilot (`ameesh work assign %d <agent>`), or record why it must wait. "
+                "Never twice within an hour for the same agent." % (
+                    v.noun, who, lot, " \"%s\"" % title if title else "",
+                    alert.get("lot_state") or "?", int(alert.get("wakes") or 0),
+                    v.noun, host, since, v.noun, lot))
     if alert.get("runner_live"):
         nudge = ("agent-mail send %s \"…\" --lot %d (what is expected on the %s, or "
                  "ask it to record why it cannot advance: ameesh work note %d \"hold: "

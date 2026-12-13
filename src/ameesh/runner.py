@@ -441,6 +441,12 @@ OPERATOR_PAUSE_EVERY_S = 15.0
 #: rendu à la suivante ; la transaction revérifie toujours l'agent et le lot
 #: (`stopped_with`, #753).
 STOPPED_LOTS_EVERY_S = 10.0
+#: #10392 : le balayage des lots d'un agent dont l'hôte a les claims fermés.
+#: Un hôte drainé reste longtemps dans cet état (vidange du bureau, VM au
+#: repos) ; le relire à chaque passe de chaque exécuteur serait payé pour
+#: presque rien. Toutes les deux minutes suffisent : le seuil de restitution
+#: est de 30 min et la transaction revérifie l'hôte et le lot.
+CLOSED_HOST_LOTS_EVERY_S = 120.0
 #: L85 : rétention du journal d'événements, au plus une fois par heure
 EVENTS_PRUNE_EVERY_S = 3600.0
 #: CTX-02b (#4870) : la qualité d'une session reprise par un worker neuf se
@@ -15944,6 +15950,54 @@ class Runner:
             out.extend(done)
         return out
 
+    @migrations.writer_tick
+    def release_closed_host_lots_once(self) -> list[dict]:
+        """#10392 : un agent dont l'hôte a les claims fermés ne garde pas ses
+        lots actionnables.
+
+        `#10352` est resté ~3 h chez dev5 (hôte `ameesh-agents-1` en vidange) :
+        aucun tour ne pouvait s'y ouvrir, mais l'agent n'était pas `stopped`,
+        donc le balayage #753 le laissait tenir son lot. Ici, après
+        `CLOSED_HOST_LOT_GRACE_S` de fermeture, `work.release_closed_host_lots`
+        rend les lots `intake`/`build` actionnables à la file d'équipe, avec la
+        même écriture que #753 (assigné effacé, journal, délégation annulée).
+        Un lot en `qa`/`validated` reste à son auteur.
+
+        Le balayage ne dépend d'aucun agent : tout exécuteur vivant le fait,
+        idempotent, et la transaction revérifie l'hôte et le lot. Il tourne
+        APRÈS les gardes de passe comme le dessaisissement #753 (un exécuteur
+        sous garde n'agit pas sur la file) : un hôte vidangé n'exécute donc
+        pas ce balayage lui-même, ce que font les autres exécuteurs du mesh.
+        Une erreur de base n'est pas fatale à la passe ; la fenêtre
+        `CLOSED_HOST_LOTS_EVERY_S` évite de relire à chaque NOTIFY. `--dry-run`
+        dit ce qui serait rendu sans écrire."""
+        from . import work as work_mod
+
+        if getattr(self, "mediated", False):
+            return []  # L109 : le registre est tenu par le serveur
+        mono = time.monotonic()
+        if mono < getattr(self, "_closed_host_lots_next", 0.0):
+            return []
+        self._closed_host_lots_next = mono + CLOSED_HOST_LOTS_EVERY_S
+        try:
+            done = work_mod.release_closed_host_lots(
+                self.db, grace_s=work_mod.CLOSED_HOST_LOT_GRACE_S,
+                actor="runner %s" % self.runner_id,
+                dry_run=getattr(self, "dry_run", False))
+        except db_mod.DbError as exc:
+            message = "closed-host lots not released (%s)" % exc
+            if message != getattr(self, "_closed_host_lots_error", None):
+                log_async(message)
+            self._closed_host_lots_error = message
+            return []
+        self._closed_host_lots_error = None
+        for row in done:
+            log_async("lot #%s returned to the team queue (host %s claims "
+                      "closed)%s" % (
+                          row.get("id"), row.get("host_closed") or "?",
+                          " [dry-run]" if row.get("dry_run") else ""))
+        return done
+
     def _tenant_login_pass(self) -> bool:
         """#7911 : une fenêtre de connexion du siège est ouverte pour ce tenant.
 
@@ -16144,6 +16198,10 @@ class Runner:
         # pas avec une logique ancienne. Il précède la reprise des agents : la
         # file est à jour avant les nouvelles prises.
         self.release_stopped_lots_once()
+        # #10392 : même moment, même garde — un hôte vidangé ne garde pas les
+        # lots actionnables de ses agents ; les autres exécuteurs du mesh les
+        # rendent (voir `release_closed_host_lots_once`).
+        self.release_closed_host_lots_once()
         # #7911 : une fenêtre de connexion du siège ouverte suspend les prises
         # et les déplacements du tenant ; le runner a rendu ses baux et son
         # battement publie `login` (design 7633 §7.3). Rien n'est pris tant

@@ -151,6 +151,9 @@ class SweepAfterGuardsTest(_Base):
         # doublure n'a ni porte ni horloge, la passe est neutralisée.
         fake.lift_device_gates_once = lambda: None
         fake.release_stopped_lots_once = mock.Mock(return_value=[])
+        # #10392 : la même passe rend les lots d'un hôte aux claims fermés ;
+        # la doublure n'a ni base d'hôte ni actions d'agent, elle la neutralise.
+        fake.release_closed_host_lots_once = mock.Mock(return_value=[])
         # #5601 : l'ordre d'admission réel, sans réservation sur l'hôte (la
         # liste du registre telle quelle, aucun lot lu)
         fake._host_slot_reservations = None
