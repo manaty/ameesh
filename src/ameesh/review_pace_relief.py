@@ -168,7 +168,11 @@ def compute(items, milestones, events, listing, *, families, now: float,
 def starved(cfg, db, *, now: Optional[float] = None, fresh: bool = False) -> dict:
     """`{famille: [lots]}` lu en base, mis en cache `CACHE_S` secondes.
 
-    Une lecture impossible ne prouve aucune pénurie : `{}` (le rythme tient)."""
+    Le cache ne vaut que pour le choix et la désignation : au moment d'ouvrir
+    un tour d'exception, l'exécuteur relit avec `fresh=True` — une pénurie
+    terminée depuis moins de `CACHE_S` ne prolonge pas la dérogation d'allure
+    (#10231). Une lecture impossible ne prouve aucune pénurie : `{}` (le
+    rythme tient)."""
     from . import mechanics, review_family_paused, storage
     now = time.time() if now is None else float(now)
     key = id(db)
