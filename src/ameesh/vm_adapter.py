@@ -1777,6 +1777,13 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state,
                 quiet_s = max(min(cfg.idle_after_s, rest), policy['min_on_s'], 2 * delay)
             if (quiet is None or now - quiet < quiet_s
                     or observed['on_ts'] is None or now - observed['on_ts'] < policy['min_on_s']):
+                if result == STOP_PREPARED and target.get('kind') != 'ci':
+                    # #10390: a rest reset after the intent (`idle_since`
+                    # moved, quiet_s not yet elapsed) is a deliberate wait,
+                    # like #9921: keep the intent fresh so host_release does
+                    # not report it stalled; a stopped worker still ages it.
+                    # Not for CI: its intent window (#10041) counts from here.
+                    q.touch(request)
                 return 'on hysteresis'
             if result not in (STOP_PREPARED, HALT_INTENT):
                 refusal = staging_hold(tx)
