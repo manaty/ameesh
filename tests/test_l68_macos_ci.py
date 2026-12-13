@@ -88,6 +88,15 @@ class MacosShortJobTest(unittest.TestCase):
         self.assertIn("psutil", self.job)
         self.assertIn("osascript", self.job)
 
+    def test_the_real_osascript_smoke_is_bounded(self):
+        # #10403 : le run 49052643600 a été annulé à 25 min parce que
+        # `osascript -e` n'avait aucune borne (pas de session GUI, démon
+        # bloqué) : `tests` vert, `tests (bilan des parts)` neutral. L'étape
+        # passe par le script CI borné, jamais par un osascript direct.
+        self.assertIn("scripts/ci/macos-osascript-smoke.py", self.job)
+        self.assertIn("timeout-minutes: 2", self.job)
+        self.assertNotIn('osascript -e "$script"', self.job)
+
     def test_the_runner_is_the_standard_x64_image(self):
         # #987 : pas de `macos-latest` arm64, qui n'obtenait pas de capacité.
         self.assertIn("runs-on: macos-26-intel", self.job)
