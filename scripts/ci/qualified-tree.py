@@ -15,6 +15,17 @@ check ni toucher un run :
 * le check `tests` de cette tête et le run `tests.yml` qui l'a publié sont
   terminaux et verts, sur la même tête et la même branche.
 
+#10414 — l'arbre diffère presque toujours : le commit d'atterrissage de la
+coupure précédente (`release: X [skip ci]`, ligne de version, notes, ligne de
+roadmap) arrive sur `main` après la composition du paquet. §12 dit que ces
+seuls commits ne changent pas le contenu testé. La preuve les tolère, lue
+dans le checkout : le commit poussé a pour parents (ancienne `main`, tête du
+paquet) ; chaque commit de l'ancienne `main` absent du paquet est un
+atterrissage de coupure ; et le diff de la tête du paquet au commit poussé
+ne touche que la ligne de version de `pyproject.toml`, `docs/versions/*.md`
+et une ligne de release de la roadmap (`roadmap_release.valid_patch`), comme
+`cutoff_commit` du job `plan` et `packet_automerge._cutoff_commit`.
+
 Toute lecture incomplète, ambiguë, en échec, ou tout autre événement rend
 `reuse=false` : la suite complète reste due (fermé par défaut). La décision
 est un module pur, testable hors Actions (`tests/test_5729_qualified_tree.py`).
@@ -44,6 +55,12 @@ TESTS_WORKFLOW = ".github/workflows/tests.yml"
 #: bornes de lecture : une preuve plus grosse n'est pas lue, donc pas réutilisée
 PAGE_SIZE = 100
 MAX_PAGES = 5
+#: #10414 : au-delà, l'écart n'est pas une coupure ordinaire (suite complète)
+MAX_LANDINGS = 5
+#: #10414 : les chemins qu'un atterrissage de coupure peut toucher
+PYPROJECT = "pyproject.toml"
+NOTES_DIR = "docs/versions"
+VERSION_LINE = re.compile(r'^version\s*=\s*"[^"\s]+"\s*$')
 
 
 class ProofError(RuntimeError):
@@ -187,7 +204,7 @@ def _run_url(server: str, repo: str, run_id: int) -> str:
 
 
 def _read_proof(*, repo: str, sha: str, tree: str, get,
-                server: str = "https://github.com") -> dict:
+                server: str = "https://github.com", landing=None) -> dict:
     prefix = "/repos/" + repo
     associated = _list_all(get, prefix + "/commits/" + sha + "/pulls")
     candidates = [pr for pr in associated if _packet(pr, repo, sha)]
@@ -207,7 +224,22 @@ def _read_proof(*, repo: str, sha: str, tree: str, get,
     commit = get(prefix + "/git/commits/" + head)
     _require(isinstance(commit, dict) and commit.get("sha") == head
              and isinstance(commit.get("tree"), dict)
-             and commit["tree"].get("sha") == tree, "different_tree")
+             and SHA.fullmatch(str(commit["tree"].get("sha") or "")),
+             "head_unreadable")
+    head_tree = commit["tree"]["sha"]
+    landings = []
+    if head_tree != tree:
+        # #10414 : seuls des atterrissages de coupure séparent les deux arbres
+        _require(landing is not None, "different_tree")
+        try:
+            landings = landing(head)
+        except ProofError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - lecture git en panne
+            raise ProofError("landing_unreadable") from exc
+        _require(isinstance(landings, list) and landings
+                 and all(SHA.fullmatch(str(x)) for x in landings),
+                 "different_tree")
 
     checks = _pages(get, prefix + "/commits/" + head
                     + "/check-runs?check_name=tests&filter=all", "check_runs")
@@ -258,16 +290,24 @@ def _read_proof(*, repo: str, sha: str, tree: str, get,
     repository = run.get("repository")
     _require(isinstance(repository, dict)
              and repository.get("full_name") == repo, "run_other_repo")
-    return {"reuse": True, "reason": "qualified_packet_tree",
-            "packet": number, "head": head, "tree": tree, "run": run_id}
+    result = {"reuse": True, "reason": "qualified_packet_tree",
+              "packet": number, "head": head, "tree": tree, "run": run_id}
+    if landings:
+        result.update(reason="qualified_packet_tree_with_landing",
+                      head_tree=head_tree, landing=",".join(landings))
+    return result
 
 
 def qualify(*, event: str, ref: str, repo: str, sha: str, tree: str, get,
-            server: str = "https://github.com") -> dict:
+            server: str = "https://github.com", landing=None) -> dict:
     """La décision pure : `{reuse, reason, packet?, head?, tree?, run?}`.
 
     `get` est un lecteur `chemin -> corps JSON` ; une preuve absente ou
     illisible rend `reuse=false`, jamais une exception vers l'appelant.
+    `landing` (#10414) : `tête du paquet -> [atterrissages]`, qui lève
+    `ProofError` si autre chose que des atterrissages de coupure sépare
+    l'arbre de cette tête de celui du commit poussé ; absent, seule
+    l'égalité stricte d'arbre prouve.
     """
     if event != "push" or ref != MAIN_REF:
         return _no("ordinary_event")
@@ -275,7 +315,8 @@ def qualify(*, event: str, ref: str, repo: str, sha: str, tree: str, get,
             or not SHA.fullmatch(tree or "")):
         return _no("unknown_identity")
     try:
-        return _read_proof(repo=repo, sha=sha, tree=tree, get=get, server=server)
+        return _read_proof(repo=repo, sha=sha, tree=tree, get=get, server=server,
+                           landing=landing)
     except ProofError as exc:
         return _no(str(exc))
     except Exception:  # noqa: BLE001 - une lecture inattendue est une absence
@@ -286,6 +327,80 @@ def _git(*args: str) -> str:
     result = subprocess.run(["git", *args], check=True, capture_output=True,
                             text=True)
     return result.stdout.strip()
+
+
+def _roadmap_patch_valid(patch: str) -> bool:
+    """La ligne de release de la roadmap (`ameesh.roadmap_release`)."""
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..",
+                       "src")
+    if src not in sys.path:
+        sys.path.insert(0, src)
+    from ameesh.roadmap_release import valid_patch
+    return bool(valid_patch(patch))
+
+
+def _version_patch(patch: str) -> bool:
+    """Un diff `-U0` de `pyproject.toml` qui ne change que la ligne de version."""
+    added, removed = [], []
+    for line in patch.splitlines():
+        if line.startswith(("+++", "---")):
+            continue
+        if line.startswith("+"):
+            added.append(line[1:])
+        elif line.startswith("-"):
+            removed.append(line[1:])
+    return (len(added) == 1 and len(removed) == 1
+            and bool(VERSION_LINE.match(added[0].strip()))
+            and bool(VERSION_LINE.match(removed[0].strip())))
+
+
+def _landing_delta(git, old: str, new: str, *, require_release: bool) -> None:
+    """Le diff `old -> new` ne touche que version, notes et roadmap (§12)."""
+    names = git("diff", "--name-only", "--no-renames", old, new).splitlines()
+    _require(names, "landing_empty")
+    for name in names:
+        if name.startswith(NOTES_DIR + "/") and name.endswith(".md"):
+            continue
+        if name == PYPROJECT:
+            _require(_version_patch(git("diff", "-U0", old, new, "--", name)),
+                     "landing_not_version")
+            continue
+        if name == "site/docs/roadmap.md":
+            _require(_roadmap_patch_valid(git("diff", "-U0", old, new, "--",
+                                              name)), "landing_not_roadmap")
+            continue
+        raise ProofError("landing_touches_code")
+    if require_release:
+        message = git("log", "-1", "--format=%B", new)
+        _require("ameesh-release:" in message, "landing_not_release")
+
+
+def landing_between(git, sha: str, head: str) -> list:
+    """#10414 : les atterrissages de coupure qui séparent `head` de `sha`.
+
+    `sha` (le commit poussé) doit avoir exactement deux parents, l'ancienne
+    `main` puis `head` ; chaque commit de l'ancienne `main` absent de `head`
+    est un atterrissage de coupure (`ameesh-release:`, version, notes,
+    roadmap) ; et le diff `head -> sha` lui-même ne touche que ces mêmes
+    lignes (une résolution de conflit ne glisse rien d'autre). Toute autre
+    forme lève `ProofError` : la suite complète reste due.
+    """
+    _require(SHA.fullmatch(head or ""), "landing_unreadable")
+    parents = git("rev-list", "--parents", "-n", "1", sha).split()
+    _require(len(parents) == 3 and parents[0] == sha, "landing_not_merge")
+    old_main, second = parents[1], parents[2]
+    _require(second == head, "landing_other_head")
+    commits = git("rev-list", "--reverse", "%s..%s" % (head, old_main)).split()
+    _require(commits, "landing_none")
+    _require(len(commits) <= MAX_LANDINGS, "landing_too_many")
+    for commit in commits:
+        _require(SHA.fullmatch(commit), "landing_unreadable")
+        commit_parents = git("rev-list", "--parents", "-n", "1",
+                             commit).split()
+        _require(len(commit_parents) == 2, "landing_not_linear")
+        _landing_delta(git, commit_parents[1], commit, require_release=True)
+    _landing_delta(git, head, sha, require_release=False)
+    return commits
 
 
 def decide(env=None, *, get=None, git=None) -> dict:
@@ -312,7 +427,8 @@ def decide(env=None, *, get=None, git=None) -> dict:
             return _no(str(exc))
     result = qualify(event=event, ref=ref, repo=repo, sha=sha, tree=tree,
                      get=get,
-                     server=env.get("GITHUB_SERVER_URL") or "https://github.com")
+                     server=env.get("GITHUB_SERVER_URL") or "https://github.com",
+                     landing=lambda head: landing_between(git, sha, head))
     result["detail"] = _detail(result)
     return result
 
@@ -320,16 +436,25 @@ def decide(env=None, *, get=None, git=None) -> dict:
 def _detail(result: dict) -> str:
     if not result.get("reuse"):
         return ""
-    return "paquet #%d, tête %s, arbre %s, run tests %d" % (
+    detail = "paquet #%d, tête %s, arbre %s, run tests %d" % (
         result["packet"], result["head"], result["tree"], result["run"])
+    if result.get("landing"):
+        detail += ", atterrissage(s) de coupure %s" % result["landing"]
+    return detail
 
 
 def _summary(result: dict, repo: str, server: str) -> str:
     if result.get("reuse"):
-        return ("Arbre qualifié (#5729) : paquet #%d, tête `%s`, arbre `%s` ; "
+        landing = ""
+        if result.get("landing"):
+            landing = (" ; seuls des atterrissages de coupure (version, notes, "
+                       "roadmap, §12) séparent l'arbre de la tête `%s` : %s "
+                       "(#10414)" % (result.get("head_tree", ""),
+                                     result["landing"]))
+        return ("Arbre qualifié (#5729) : paquet #%d, tête `%s`, arbre `%s`%s ; "
                 "run `tests` [%d](%s) SUCCESS — la suite complète n'est pas "
                 "relancée sur ce push.\n"
-                % (result["packet"], result["head"], result["tree"],
+                % (result["packet"], result["head"], result["tree"], landing,
                    result["run"], _run_url(server, repo, result["run"])))
     return ("Pas de réutilisation de qualification (#5729) : `%s` — la suite "
             "complète reste due (fermé par défaut).\n" % result.get("reason"))
@@ -350,7 +475,7 @@ def main(argv=None, env=None) -> int:
     if output:
         with open(output, "a", encoding="utf-8") as fh:
             for key in ("reuse", "reason", "packet", "head", "tree", "run",
-                        "detail"):
+                        "landing", "detail"):
                 value = result.get(key, "")
                 if isinstance(value, bool):
                     value = "true" if value else "false"
