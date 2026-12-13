@@ -820,7 +820,7 @@ sous ce commit ». La séquence ne peut pas le faire elle-même : en mode serveu
 serveur. Le geste est donc celui du **bureau**, après chaque coupure, sous le
 droit root permanent de la décision owner #219407 (#7372, jusqu’au 12/12/2026),
 renouvelé jusqu’au 31/01/2027 par #254462 a et #254474 (#10401) ;
-#215688 ne couvrait que #7152) :
+#215688 ne couvrait que #7152 :
 depuis le compte de staging, avec son `BASCULE_ENV` (`VM` = adresse du serveur,
 `PERSONAS_VM` vide), `deploy/mise-a-jour/vm.sh verifier`, `vm.sh installer
 <commit attesté>`, `vm.sh redemarrer`, `vm.sh controler` ; `vm.sh retour` en cas

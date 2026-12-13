@@ -133,7 +133,7 @@ class WorkerDriftTest(unittest.TestCase):
         self.assertNotIn('attend tag', alert['detail'])
 
     def test_tagged_staging_after_r3_expiry_names_the_owner_fallback(self):
-        # #10000 : après le 12/12, ne jamais prescrire le helper R3 expiré ;
+        # #10000 : après le 01/02/2027 00:00 UTC, ne jamais prescrire le helper R3 expiré ;
         # le repli est la réinstallation root par l'owner en séance.
         alert, = self.findings(tick(canon_ref='old'), tag='v2.5.1',
                                now=R3_EXPIRED)
