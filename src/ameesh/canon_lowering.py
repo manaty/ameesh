@@ -802,16 +802,25 @@ def settle(own: Optional[Detection], entries, *, lifts: bool = False
     # après lui le lèvent ; une baisse mesurée tient toujours.
     if lowerings:
         return _settled(own, lowerings)
-    if measures:
-        reference = open_doubt or (doubts[-1] if doubts else None)
-        valid = [entry for entry in measures
-                 if reference is None or _lifts(entry, reference)]
-        if valid:
-            return _settled(own, valid)
     if open_doubt is not None:
         return dataclasses.replace(
             own, settled_by="journal #%d: doute non levé"
             % int(open_doubt["id"]), settled_floor=2)
+    if measures:
+        # #10322 (B cx2) : la référence est ce doute-ci. Un doute journalisé
+        # de sa base (même comparaison) le date : une mesure de même base ou
+        # écrite après celui-là le lève (#10352). Sans lui, ce doute est
+        # calculé après toutes les entrées : seule une mesure de sa base le
+        # lève, jamais une mesure d'une autre base, ni un doute d'une autre
+        # base déjà levé.
+        same = [doubt for doubt in doubts
+                if str(doubt.get("base") or "").strip() == own.base.strip()]
+        reference = same[-1] if same else {
+            "id": max(int(entry["id"]) for entry in entries) + 1,
+            "base": own.base}
+        valid = [entry for entry in measures if _lifts(entry, reference)]
+        if valid:
+            return _settled(own, valid)
     return own
 
 

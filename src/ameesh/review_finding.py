@@ -25,7 +25,10 @@ constat. Une correction de jugement s'écrit par une nouvelle ligne ; la base
 refuse les UPDATE. Aucun compte d'avis, aucune famille, aucune politique et
 aucune porte de fusion ne sont modifiés : M3 est une observation. M1
 (`model_evaluation_report`) lit l'état effectif pour montrer confirmé /
-infirmé / non tranché.
+infirmé / non tranché. #10367 : la garde de clôture d'une relecture après
+fusion relit ce même état, sans changer le quorum ni les familles, pour savoir
+si le B qui la bloque a été retiré par son relecteur ou si celui-ci a quitté
+le registre.
 
 L'**adjudicateur** doit être indépendant des familles jugées : les auteurs
 prouvés au gel (la marque de désignation), le relecteur du B (le reçu de
@@ -536,6 +539,22 @@ def _latest_resolutions(db, lot: int) -> dict[int, dict]:
     for row in rows or ():
         latest[int(row["milestone_id"])] = dict(row)
     return latest
+
+
+def latest_resolutions(db, lot: int) -> dict[int, dict]:
+    """#10367 : l'état effectif de chaque constat, par identifiant de jalon.
+
+    La garde de clôture d'une relecture après fusion (`review_lot`) relit ces
+    lignes pour savoir si un B a été explicitement tranché (#6669). Le journal
+    reste une observation : il ne change ni le quorum, ni les familles, ni la
+    porte des avis ; la garde s'en sert seulement pour décider si le blocage
+    lui-même est encore en vigueur. Un schéma sans le journal (N-1) rend un
+    dictionnaire vide, comme `read` : aucun constat n'y est tranché, donc aucun
+    ne s'y lève par une résolution.
+    """
+    if not journal_present(db):
+        return {}
+    return _latest_resolutions(db, int(lot))
 
 
 def _verdict_rows(db, lot: int) -> list[dict]:

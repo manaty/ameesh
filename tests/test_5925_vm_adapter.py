@@ -285,6 +285,55 @@ class AdapterTest(PgTestCase):
         return host_release.staging_off_reason(self.cfg, self.db, 'burst',
                                                canons=[canon])
 
+    def stop_then_new_epoch(self):
+        """#10374: stop done in epoch N, observed stopped, then epoch N+1."""
+        control = self.q.control('burst')
+        self.q.request('burst', control['generation'],
+                       control['release_epoch'], 'idle-drained')
+        # As the worker does: the tick observes `stopped`, then settles the stop.
+        self.q.observe('burst', 'stopped', 90)
+        self.q.finish(self.q.pending('burst')[0], 'done', 'compute stopped')
+        self.db.execute("UPDATE host_lifecycle SET release_state='idle-drained' "
+                        "WHERE host='burst'")
+        self.db.execute("UPDATE host_lifecycle SET release_epoch=release_epoch+1 "
+                        "WHERE host='burst'")
+        control = self.q.control('burst')
+        self.q.request('burst', control['generation'],
+                       control['release_epoch'], 'draining')
+        return control
+
+    def test_a_stop_of_the_previous_epoch_stays_the_proof(self):
+        control = self.stop_then_new_epoch()
+        proof = self.staging_proof()
+        self.assertTrue(proof.startswith(host_release.STAGING_OFF_MARKER))
+        self.assertIn('release epoch %s' % control['release_epoch'], proof)
+
+    def test_a_new_epoch_stop_proof_yields_to_doubt(self):
+        cases = {
+            'power-on committed': "UPDATE vm_adapter_observations SET poweron_at=clock_timestamp()",
+            'provider running': "UPDATE vm_adapter_observations SET provider_state='running'",
+            'stale observation': "UPDATE vm_adapter_observations "
+                                 "SET updated_at=clock_timestamp()-interval '1 hour'",
+            'stopped again later': "UPDATE vm_adapter_observations "
+                                   "SET off_since=clock_timestamp()+interval '1 hour'",
+            # B ameesh-cx2: woken then stopped again within seconds of the
+            # stop of epoch N, `poweron_at` already cleared by `healthy`.
+            'woken then stopped again just after': (
+                "UPDATE vm_adapter_observations "
+                "SET off_since=r.updated_at+interval '5 seconds' "
+                "FROM vm_adapter_requests r WHERE r.host='burst' "
+                "AND r.state='idle-drained' AND r.status='done'"),
+            'other generation': "UPDATE host_lifecycle SET generation=generation+1 "
+                                "WHERE host='burst'",
+        }
+        for name, sql in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self.stop_then_new_epoch()
+                self.assertIsNotNone(self.staging_proof())
+                self.db.execute(sql)
+                self.assertIsNone(self.staging_proof())
+
     def test_a_committed_wake_intent_survives_the_provider_effect(self):
         # #9984 B (ameesh-cx2, #51971) : l'intention de reveil est commise
         # avant l'effet ; un worker tue entre l'effet accepte et son journal

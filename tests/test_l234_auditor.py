@@ -111,7 +111,8 @@ class AuditorTest(unittest.TestCase):
                                      unassigned_lots=lambda *a: [] if queue else [item],
                                      project_plan_rows=lambda *a, **kw: [item],
                                      review_proposals=lambda *a, **kw: [],
-                                     backlog=lambda **kw: [item] if queue else [])
+                                     backlog=lambda **kw: [item] if queue else [],
+                                     events_noted=lambda *a, **kw: [])  # #10369 : aucun rendu
         st = types.SimpleNamespace(work=work, operations=types.SimpleNamespace(
             open_lots_activity=lambda *a: []),
             hosts=types.SimpleNamespace(holds=lambda: [],   # #254: no host on hold
