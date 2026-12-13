@@ -1,6 +1,6 @@
 # External module public contract, version 1
 
-Contract revision: **1.33, 12 December 2026**. Scope: an
+Contract revision: **1.35, 13 December 2026**. Scope: an
 installed external module and its client processes. Reference:
 [#5827](https://github.com/manaty/ameesh/issues/5827),
 first document tranche [#5856](https://github.com/manaty/ameesh/issues/5856).
@@ -169,6 +169,19 @@ snapshot, with the module's `delay_minutes` and `delay_p80_minutes` added to
 delay dates the lot; both are `null` when unknown, and dates never read the
 effort. It is additive to 1.31.
 Revision 1.33 adds public read-only human avatar resolution through `ameesh.public.people`, additive to 1.32 (#10246).
+Revision 1.34 adds `estimate.source` (the lot's `estimate_source`) and
+`estimate.module.level`, `estimate.module.key` and `estimate.module.samples`
+(the module's selected fallback group, null on rows written before migration
+0662) to `ameesh-portfolio-gantt/1`; no field is renamed, additive to
+1.33 (#10181, manaty/ameesh#7323).
+Revision 1.35 adds `Fixture.account_budget(account, usd_per_day, *, tz=None)` on the public
+fixture (#10248, manaty/ameesh#7344): a module test sets and reads the daily
+envelope of a billing account through the core's own `account_put` and usage,
+without an agent, a reservation or a cost row; the amount is finite and
+strictly positive, the zone an IANA zone, both refused before any write, and a
+second call replaces the envelope; `ACCOUNT_BUDGET_SCHEMA` is the feature
+probe. It is additive to 1.34 and changes neither the existing fixture
+states nor `create()`/`close()`.
 
 The [Contoso mapping](../design/contoso-public-contract-mapping.md) records the concrete
 consumer and the missing surfaces. This document defines the supported boundary;
