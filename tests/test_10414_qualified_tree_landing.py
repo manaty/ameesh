@@ -11,7 +11,8 @@ contenu testé. La preuve les lit dans un vrai dépôt git (temporaire) :
   réutilisée, l'atterrissage nommé ;
 * un commit de code, un atterrissage sans `ameesh-release:`, une ligne de
   `pyproject.toml` autre que la version, une résolution de fusion qui glisse
-  du code ou une autre tête gardent la suite complète ;
+  du code, qui ne change que le mode d'un fichier (#10417) ou une autre
+  tête gardent la suite complète ;
 * l'agrégat nomme le run et les atterrissages ; le job lit l'historique.
 """
 from __future__ import annotations
@@ -69,6 +70,9 @@ class Depot:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
 
+    def executable(self, name: str) -> None:
+        os.chmod(pathlib.Path(self.root) / name, 0o755)
+
     def commit(self, message: str) -> str:
         self.git("add", "-A")
         self.git("commit", "-q", "-m", message)
@@ -89,10 +93,13 @@ class Depot:
             self.write(name, text)
         return self.commit(message)
 
-    def merge(self, head: str, *, tweak: dict | None = None) -> str:
+    def merge(self, head: str, *, tweak: dict | None = None,
+              chmod: str = "") -> str:
         self.git("merge", "-q", "--no-ff", "--no-commit", head)
         for name, text in (tweak or {}).items():
             self.write(name, text)
+        if chmod:
+            self.executable(chmod)
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "Merge pull request #2 from integration/p")
         return self.git("rev-parse", "HEAD")
@@ -156,6 +163,25 @@ class LandingTest(unittest.TestCase):
         sha = self.depot.merge(self.head, tweak={
             "docs/versions/1.0.1.md": "# autre\n"})
         self.assertEqual(self.refus(sha), "landing_not_reproduced")
+
+    def test_une_resolution_qui_ne_change_que_le_mode(self):
+        # #10417 : même blob que `main`, mode 100644 -> 100755 : l'arbre
+        # poussé n'est pas l'arbre atterri, la suite reste due.
+        self.depot.landing()
+        sha = self.depot.merge(self.head, chmod="pyproject.toml")
+        self.assertEqual(self.depot.git("rev-parse", sha + ":pyproject.toml"),
+                         self.depot.git("rev-parse", "HEAD^1:pyproject.toml"))
+        self.assertEqual(self.refus(sha), "landing_not_reproduced")
+
+    def test_un_paquet_qui_ne_change_que_le_mode_d_un_atterrissage(self):
+        self.depot.git("checkout", "-q", "integration/p")
+        self.depot.executable("pyproject.toml")
+        head = self.depot.commit("#5 : mode de pyproject")
+        self.depot.git("checkout", "-q", "main")
+        self.depot.landing()
+        sha = self.depot.merge(head)
+        self.assertEqual(self.refus(sha, head=head),
+                         "landing_touched_by_packet")
 
     def test_un_paquet_qui_touche_un_fichier_d_atterrissage(self):
         # le paquet change `pyproject.toml` hors de la version : la fusion
