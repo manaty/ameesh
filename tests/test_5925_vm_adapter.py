@@ -463,6 +463,25 @@ class AdapterTest(PgTestCase):
         self.assertEqual(self.tick(), 'stopped')
         self.assertEqual(self.request(), 'done')
 
+    def test_rest_reset_after_poweroff_intent_keeps_intent_fresh(self):
+        # #10390: idle_since moved after the intent; the worker waits on its
+        # own quiet_s and the intent is not left to age into a stall alert.
+        self.request()
+        self.observe_old()
+        self.assertEqual(self.tick(), 'stop prepared')
+        self.db.execute("UPDATE vm_adapter_requests "
+                        "SET updated_at=clock_timestamp()-interval '20 minutes'")
+        with mock.patch('ameesh.vm_adapter.storage.of', return_value=self.store):
+            result = vm.tick_host(self.cfg, self.db, policy(), 'burst', self.provider,
+                                  probe=self.probe,
+                                  evidence=lambda *a, **k: {'idle_since': k['now'] - 60})
+        self.assertEqual(result, 'on hysteresis')
+        row = self.db.query("SELECT result,extract(epoch FROM clock_timestamp()-updated_at)"
+                            "::float8 AS age FROM vm_adapter_requests")[0]
+        self.assertEqual(row['result'], vm.STOP_PREPARED)
+        self.assertLess(row['age'], 60)
+        self.probe.assert_not_called()
+
     def test_real_stop_evidence_covers_hysteresis_and_rejects_busy_or_missing_samples(self):
         # Use the real snapshot/project path, not the injected idle_since of tick().
         self.request()
