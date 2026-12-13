@@ -423,6 +423,11 @@ class FixtureDatabaseTest(unittest.TestCase):
         self.assertEqual(states["reservation_kept"],
                          {"period": "2026-10-24", "kept": 2,
                           "next_day": {"period": "2026-10-25", "hours": 25, "kept": 1}})
+        # #10248: a billing envelope alone, read back by #7345, with no row in
+        # #8343's reservation view.
+        self.assertEqual(states["account_budget"],
+                         {"schema": "ameesh-fixture-account-budget/1", "usd": 25.5,
+                          "tz": "UTC", "remaining": 25.5, "reservation": False})
 
 
 class DeliberateBreakTest(unittest.TestCase):

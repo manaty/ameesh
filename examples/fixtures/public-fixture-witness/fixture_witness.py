@@ -30,7 +30,10 @@ docs/api/module-contract-v1-coverage.md:
 * an agent is put into two qualification states (an expired lease, a stale
   canon) and back with ``Fixture.agent_state`` (1.7, #8341), a ``kept``
   reservation is placed on the eve of a DST day (#10104), never by writing a
-  core table, and an unknown state is refused with its code.
+  core table, and an unknown state is refused with its code;
+* a billing account's daily envelope is set by ``Fixture.account_budget``
+  (#10248), read back through ``ameesh budget account --json`` (#7345) and
+  leaves no row in ``ameesh reservations --json`` (#8343).
 
 Run it with ``AMEESH_FIXTURE_ADMIN_DSN`` set to a DSN allowed to CREATE DATABASE
 (see README.md).  It prints one JSON report and exits 0 only if every check
@@ -591,7 +594,7 @@ def _process_lot(fixture) -> dict:
 
 
 def _states(fixture) -> dict:
-    """Agent states and their reverse, read back from the fixture report."""
+    """Agent states and their reverse, and one bare billing envelope."""
     registered = fixture.agent(STATE_AGENT)
     if registered["lease"]["owner"] or not registered["canon"]["fresh"]:
         raise WitnessFailure("a registered agent is not claimable: %r" % registered)
@@ -620,6 +623,24 @@ def _states(fixture) -> dict:
     if rolled["budget"]["kept"] != 1 or rolled["budget"]["period"] != "2026-10-25":
         raise WitnessFailure("reservation_kept rollover: %r" % rolled["budget"])
     fixture.agent_state(STATE_AGENT, "spend_clear")
+    # #10248: the daily envelope of a billing account, without an agent, a
+    # reservation or a cost row; #7345's public read carries it back.
+    budget = fixture.account_budget("witness-budget", 25.5, tz="UTC")
+    if (budget["schema"] != public_fixture.ACCOUNT_BUDGET_SCHEMA
+            or budget["billing_account"] != "witness-budget"
+            or budget["usd"] != 25.5 or budget["tz"] != "UTC"
+            or budget["settled"] or budget["reserved"] or budget["kept"]
+            or budget["remaining"] != 25.5):
+        raise WitnessFailure("account_budget: %r" % budget)
+    read = _json(fixture.cli("budget", "account", "witness-budget", "--json"),
+                 "budget account")
+    if (not read.get("available") or read.get("usd") != 25.5
+            or read.get("tz") != "UTC" or read.get("remaining_usd") != 25.5):
+        raise WitnessFailure("account budget read: %r" % read)
+    view = _json(fixture.cli("reservations", "--json"), "reservations")
+    if any(row.get("billing_account") == "witness-budget"
+           for row in view.get("reservations") or []):
+        raise WitnessFailure("account_budget created a reservation: %r" % view)
     refusal = _error(lambda: fixture.agent_state(STATE_AGENT, "no_such_state"),
                      "unknown agent state")
     return {"agent": STATE_AGENT,
@@ -635,6 +656,10 @@ def _states(fixture) -> dict:
                              "hours": (rolled["budget"]["reset_ts"]
                                        - rolled["budget"]["day_start_ts"]) / 3600,
                              "kept": rolled["budget"]["kept"]}},
+            "account_budget": {
+                "schema": budget["schema"], "usd": budget["usd"],
+                "tz": budget["tz"], "remaining": budget["remaining"],
+                "reservation": False},
             "unknown": refusal,
             "contract": public_fixture.CONTRACT_VERSION}
 
