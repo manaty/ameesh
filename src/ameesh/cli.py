@@ -3473,6 +3473,16 @@ def cmd_doctor(cfg: Config, notify_test: bool, probe: bool = False,
             print(line)
     except db_mod.DbError:
         pass
+    # #10436 (étude #10426 V2) : la version observée de chaque composant
+    # déclaré, sondée ou lue statiquement (helpers root, jamais exécutés).
+    # Observation seule : aucune porte, aucun changement de verdict.
+    try:
+        from . import component_probes
+        for line in component_probes.doctor_lines(cfg, canons=canons):
+            print("components : %s" % line)
+    except Exception as exc:  # une lecture ne casse jamais le doctor
+        print("components : not checked (%s)"
+              % (" ".join(str(exc).split())[:120],))
     verdict = 1 if channel_ko else 0
     # L98 T2a: an active module that is not installed (or is refused) is a KO.
     if not modules_ok:

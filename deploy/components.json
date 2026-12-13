@@ -55,6 +55,7 @@
       "executor": "bureau",
       "proof": "fingerprint",
       "probe": ["/usr/bin/sha256sum", "/usr/local/sbin/ameesh-vm-adapter-catchup"],
+      "source": "deploy/vm-adapter/remote/adapter-catchup.py",
       "requires": [
         {"component": "runtime", "min_version": "2.24.1"}
       ]
@@ -66,6 +67,7 @@
       "executor": "bureau",
       "proof": "fingerprint",
       "probe": ["/usr/bin/sha256sum", "/usr/local/sbin/ameesh-vm-adapter-reinstall"],
+      "source": "deploy/vm-adapter/remote/adapter-reinstall.py",
       "requires": [
         {"component": "runtime", "min_version": "2.24.1"}
       ]
