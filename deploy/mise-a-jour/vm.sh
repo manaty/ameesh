@@ -2744,6 +2744,14 @@ installer() {
     install -m 0644 $SRC/deploy/serveur/ameesh-releve-hote.service $SRC/deploy/serveur/ameesh-releve-hote.timer /etc/systemd/system/
     systemctl daemon-reload
     systemctl enable --now ameesh-releve-hote.timer"
+  # #10438 : la réconciliation des lots de déploiement suit la sonde V3 ; le
+  # service est rejouable et reste en observation tant que le bloc `deployed`
+  # n'est pas au canon appliqué (activation après déploiement du lecteur).
+  etape "réconciliation des composants (ameesh-staging-components.timer, #10438)"
+  ssh_vm "set -e
+    install -m 0644 $SRC/deploy/serveur/ameesh-staging-components.service $SRC/deploy/serveur/ameesh-staging-components.timer /etc/systemd/system/
+    systemctl daemon-reload
+    systemctl enable --now ameesh-staging-components.timer"
   echo "installé. Les exécuteurs tournent encore l'ancien code : redemarrer, sans tarder."
 }
 

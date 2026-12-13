@@ -2,6 +2,7 @@
 """#10438 (étude #10426 V4) : lots de déploiement par empreinte hôte × composant."""
 import json
 from dataclasses import replace
+import pathlib
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -435,6 +436,34 @@ class WiringTest(unittest.TestCase):
             with self.assertRaises(cd.DriftError):
                 cd.reconcile_from_db(object(), cfg, self.rep)
         reconcile.assert_not_called()
+
+
+class PeriodicPassTest(unittest.TestCase):
+    """Le passage n'est pas qu'une option manuelle : une minuterie le porte."""
+
+    REPO = pathlib.Path(__file__).resolve().parent.parent
+
+    def test_service_runs_the_probe_reconciliation(self):
+        service = (self.REPO / "deploy" / "serveur"
+                   / "ameesh-staging-components.service").read_text()
+        self.assertIn("Type=oneshot", service)
+        self.assertIn("staging-components --reconcile", service)
+        self.assertIn("User=ameesh", service)
+        self.assertIn("TimeoutStartSec=", service)
+
+    def test_timer_runs_the_service_periodically(self):
+        timer = (self.REPO / "deploy" / "serveur"
+                 / "ameesh-staging-components.timer").read_text()
+        self.assertIn("OnUnitActiveSec=", timer)
+        self.assertIn("Unit=ameesh-staging-components.service", timer)
+        self.assertIn("Persistent=true", timer)
+        self.assertIn("WantedBy=timers.target", timer)
+
+    def test_server_install_enables_the_timer(self):
+        script = (self.REPO / "deploy" / "mise-a-jour" / "vm.sh").read_text()
+        self.assertIn("ameesh-staging-components.service", script)
+        self.assertIn("ameesh-staging-components.timer", script)
+        self.assertIn("enable --now ameesh-staging-components.timer", script)
 
 
 if __name__ == "__main__":
