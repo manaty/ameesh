@@ -3504,7 +3504,8 @@
               "auditor.report",
               "auditor.report_skipped",
               "packet.client_types",
-              "packet.defer"
+              "packet.defer",
+              "repair.sweep"
             ]
           }
         },

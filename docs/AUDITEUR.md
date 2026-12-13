@@ -634,6 +634,13 @@ par lui-même (une lecture, pas un sous-agent) :
    --apply --actor auditeur`: the planned dates of the open lots, at the p80
    of the new table, queues chained at the median (dates set by a person
    are kept).
+   La **synthèse A12** de la passe quotidienne (#10400, étude #6308 U18/R7)
+   est déposée par la minuterie `ameesh-repair-sweep` à 03:30Z sous le même
+   bail : lire `ameesh repair-report --json`, capacité A12 (`syntheses`,
+   `derniere_synthese_fenetre`, `alertes_sans_lot_par_cle`,
+   `synthese_sources_defaillantes`) avant les quatre angles. Une source
+   `report` ou `alerts` en échec est un constat nommé à traiter, jamais un
+   zéro ; une fenêtre déjà synthétisée n'est pas réécrite.
 1. **Mesurer** : `ameesh work estimates --json`, puis `--app <projet>` pour
    chaque projet actif. Les groupes `by_type` et `by_author` donnent la
    médiane et le p80 du ratio réel/estimé sur les lots livrés, estimés AVANT
@@ -1377,7 +1384,7 @@ ouvert. Toute lecture en erreur fait jouer la passe — un débit illisible n'es
 jamais un débit vide. Les événements `auditor.pass` des deux issues portent le
 motif, pour la mesure avant/après (#207135 a).
 
-La **publication nocturne de la table de référence** (L157b) est la seconde
+La **publication nocturne de la table de référence** (L157b) est la deuxième
 minuterie du même rôle (#10186) : `ameesh-estimates.service` et `.timer`,
 posés par le même `ameesh role timers --role auditeur --install`, à 02:20Z,
 sous `role run auditeur` :
@@ -1397,6 +1404,27 @@ déclare (`roles: [auditeur]`) : un maillage sans auditeur n'installe pas
 l'unité, et un rôle qui n'est pas l'auditeur est refusé par la porte de
 publication. Si l'unité manque (maillage sans exécuteur du rôle), la commande
 manuelle du point 0 de « Processus d'estimation » reste le repli.
+
+La **synthèse quotidienne A12** (étude #6308, U18/R7, #10400) est la troisième
+minuterie du même rôle : `ameesh-repair-sweep.service` et `.timer`, à 03:30Z,
+sous `role run auditeur` :
+
+```ini
+ExecStart=%h/.local/share/ameesh/venv/bin/ameesh role run auditeur -- %h/.local/share/ameesh/venv/bin/ameesh repair-sweep
+```
+
+La passe lit le rapport U1 et les alertes sans référence de lot, groupées par
+clé de cause R2 (`auth_blocked` comprise), puis écrit **une seule synthèse par
+fenêtre journalière** dans le journal (`repair.sweep`). Le curseur est la
+dernière synthèse durable : une relève du bail reprend la fenêtre suivante,
+une fenêtre déjà écrite n'est pas réécrite, et le renouvellement du bail, le
+geste (`pilot.gesture`, geste `sweep`) et l'insertion sont une seule
+transaction — une relève pendant la lecture refuse l'écriture. Une source
+illisible est nommée (`sources_defaillantes`) et laisse ses compteurs
+inconnus ; la pagination des alertes est bornée et un regroupement tronqué est
+déclaré `tronque`. `ameesh repair-report` publie la dernière synthèse en A12
+(`syntheses`, `alertes_sans_lot_par_cle`, `synthese_sources_defaillantes`).
+Observation seule : aucun lot ouvert, aucune admission, aucune réparation.
 
 L'analyse de la nuit (`ameesh-auditeur-nuit.service` et `.timer`), sur le même
 modèle :
