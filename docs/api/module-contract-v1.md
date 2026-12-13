@@ -1,6 +1,6 @@
 # External module public contract, version 1
 
-Contract revision: **1.35, 13 December 2026**. Scope: an
+Contract revision: **1.36, 13 December 2026**. Scope: an
 installed external module and its client processes. Reference:
 [#5827](https://github.com/manaty/ameesh/issues/5827),
 first document tranche [#5856](https://github.com/manaty/ameesh/issues/5856).
@@ -182,6 +182,7 @@ strictly positive, the zone an IANA zone, both refused before any write, and a
 second call replaces the envelope; `ACCOUNT_BUDGET_SCHEMA` is the feature
 probe. It is additive to 1.34 and changes neither the existing fixture
 states nor `create()`/`close()`.
+Revision 1.36 adds `ameesh.public.agents.observe(db, agents)` (#10428, manaty/ameesh#7539): the in-process read of the batch document `ameesh-agent-observations/1`, identical to `ameesh agent observe --agents … --json` on the same connection, and pins the canon grammar of the declared policy (`session_policy` one of `par-lot`, `taille`, `jamais`, else `null`; `context_max_tokens` and `failure_wait_min` whole numbers ≥ 0, `0` declared and distinct from `null`). No document field is added; it is additive to 1.35.
 
 The [Contoso mapping](../design/contoso-public-contract-mapping.md) records the concrete
 consumer and the missing surfaces. This document defines the supported boundary;
@@ -1366,6 +1367,41 @@ closed; configured canon order otherwise determines the first declaration.
 Unknown humans and unreadable canons do not produce a silent null. No path,
 credential, authority, mail routing or canon reference is returned. This read
 provides no authorization and does not change state.
+
+### In-process batch agent observation (#10428)
+
+`ameesh.public.agents.observe(db, agents)` returns the
+`ameesh-agent-observations/1` document of the batch section above without a
+subprocess. `db` is a connection from `ameesh.public.connect()`; the caller
+owns and closes it. `agents` is a list of names, each possibly
+comma-separated as for `--agents`; order is kept and duplicates are dropped.
+The host settings are the connection's own configuration, read and never
+written. On the same connection and configuration, the document equals the
+CLI's `--json` output, key for key and in the same order, except the
+`observed_ts` instants: one `REPEATABLE READ, READ ONLY` transaction, one
+`observed_ts`, one document per known agent, one `unknown_agent` error per
+unknown name. The account profile is not selectable, as for the CLI batch.
+
+Errors carry a closed `code`: `InvalidRequest` (`invalid`, also a
+`ValueError`) for an empty batch, more than `MAX_AGENTS` (50) names, a name
+outside the agent-name grammar or an `agents` that is not a list of strings,
+raised before any read and without echoing the name; `UnsupportedStorage`
+(`unsupported`, the class of `ameesh.public.database`) for a mediated or
+remote executor connection; `ObservationUnavailable` (`unavailable`) when the
+read fails: no partial document, and no database text, DSN or path in the
+message. `ObservationError` is their common base. `SCHEMA` and `MAX_AGENTS`
+are published constants. This read confers no authority and changes no state.
+
+The `policy.declared` block, in this document and in
+`ameesh-agent-observation/1` alike, follows the canon card's grammar instead of
+re-reading a stored value loosely: `session_policy` is `par-lot`, `taille` or
+`jamais`, and `null` for any other stored value, an empty or blank string
+included; `context_max_tokens` and `failure_wait_min` are whole numbers ≥ 0,
+and `null` for a negative, fractional, boolean or non-numeric value, never a
+rounded one. `failure_wait_min: 0` is a declaration (no floor, as the canon's
+`0s`), distinct from `null` (none declared); both give an effective
+`failure_wait_min` of `0` on the agent's host. A consumer that refuses a zero
+floor applies its own rule to the declared value; the core does not.
 
 <!-- contract-revision-sections: the packet composer folds the sections of the
 pending revision fragments here, in manifest order. Do not remove this anchor
