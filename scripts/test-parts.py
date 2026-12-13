@@ -788,6 +788,8 @@ def nombre_de_parts(poids: dict[str, float], plancher: int, plafond_min: int | N
 
 
 def _module_of(test) -> str:
+    # #10388 : un sous-test (skipTest dans subTest) appartient au module de son test
+    test = getattr(test, "test_case", test)
     module = type(test).__module__
     if module.startswith("unittest"):
         # _ErrorHolder : « setUpClass (tests.test_x.C) », « setUpModule (tests.test_x) » ;
@@ -919,6 +921,11 @@ class _Result(unittest.TextTestResult):
             lignes = self._exc_info_to_string(err, test).rstrip().splitlines()
             extrait = "\n".join(lignes[-EXCERPT_LINES:])
         if test is not self._courant:
+            if getattr(test, "test_case", None) is self._courant is not None:
+                # #10388 : sous-test du test en cours (skipTest dans subTest) :
+                # sa durée est comptée par stopTest du test parent
+                self._emit(test, statut, 0.0, extrait)
+                return
             # erreur hors d'un test : setUpClass, setUpModule, tearDownClass.
             # #10363 : son temps va à son module, qui figure ainsi aux durées
             # même quand toute sa classe saute (setUpClass sauté, hôte hébergé
