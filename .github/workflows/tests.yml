@@ -72,7 +72,9 @@
 # (scripts/ci/qualified-tree.py) prouve, par `git rev-parse <sha>^{tree}` et
 # par la conclusion du run, que le commit poussé est le merge commit d'une PR
 # `integration/**` fusionnée sur `main`, que son arbre est identique à celui
-# de la tête de cette PR, et que le check `tests` et le run `tests.yml` de
+# de la tête de cette PR — ou n'en diffère que par les atterrissages de
+# coupure arrivés sur `main` depuis la composition (version, notes, ligne de
+# roadmap ; §12, #10414) — et que le check `tests` et le run `tests.yml` de
 # cette tête sont verts. `plan` vide alors les parts et l'agrégat `tests`
 # conclut vert en nommant la preuve ; toute lecture incomplète, tout autre
 # push (direct, release/**, arbre différent) garde la suite complète (fermé
@@ -360,11 +362,16 @@ jobs:
       packet: ${{ steps.proof.outputs.packet }}
       head: ${{ steps.proof.outputs.head }}
       tree: ${{ steps.proof.outputs.tree }}
+      run: ${{ steps.proof.outputs.run }}
+      landing: ${{ steps.proof.outputs.landing }}
       detail: ${{ steps.proof.outputs.detail }}
     steps:
+      # #10414 : l'historique sert à lire les atterrissages de coupure qui
+      # séparent l'arbre de la tête du paquet de celui du commit poussé.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
         with:
           persist-credentials: false
+          fetch-depth: 0
       # La décision est dans le script (pur, testé hors Actions) : il refuse
       # par défaut, écrit `reuse=false` et ne fait jamais échouer la preuve.
       - name: preuve d'arbre qualifié (#5729)
@@ -1569,6 +1576,8 @@ jobs:
             --qualified-packet "${{ needs.qualification.outputs.packet }}" \
             --qualified-head "${{ needs.qualification.outputs.head }}" \
             --qualified-tree "${{ needs.qualification.outputs.tree }}" \
+            --qualified-run "${{ needs.qualification.outputs.run }}" \
+            --qualified-landing "${{ needs.qualification.outputs.landing }}" \
             --publish
       # #856 : réconciliation indépendante du publisher — un runner arrêté
       # (#747) tue le publisher ET l'étape `close`, et le check « tests (flux) »

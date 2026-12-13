@@ -265,7 +265,7 @@ def _job_stats(jobs, expected):
 def _classify_qualified(*, event, ref, plan, version, version_only, docs_only,
                         doc_readers, psycopg, psycopg_parts, psql, psql_parts,
                         platform_macos, fs_class, packet, head, tree,
-                        preflight_n1=None) -> dict:
+                        preflight_n1=None, run="", landing="") -> dict:
     """#5729 : le push de main réutilise la suite complète du paquet.
 
     Vert seulement si la preuve est complète **et** qu'aucune part n'a été
@@ -301,6 +301,10 @@ def _classify_qualified(*, event, ref, plan, version, version_only, docs_only,
         problems.append("paquet absent")
     if not SHA.fullmatch(head or "") or not SHA.fullmatch(tree or ""):
         problems.append("preuve d'arbre incomplète")
+    # #10414 : les atterrissages de coupure tolérés sont nommés, jamais vagues
+    landings = [x for x in str(landing or "").split(",") if x]
+    if not all(SHA.fullmatch(x) for x in landings):
+        problems.append("atterrissage illisible")
     if problems:
         return {"state": RED,
                 "red": ["arbre qualifié : " + "; ".join(problems)],
@@ -310,7 +314,9 @@ def _classify_qualified(*, event, ref, plan, version, version_only, docs_only,
     return {"state": GREEN, "red": [], "missing": [], "consigned": [],
             "parts": [{"part": QUALIFIED_ROW, "result": "reuse",
                        "status": GREEN, "parts": ""}],
-            "qualified": {"packet": int(packet), "head": head, "tree": tree}}
+            "qualified": {"packet": int(packet), "head": head, "tree": tree,
+                          "run": str(run or "").strip(),
+                          "landing": landings}}
 
 
 def classify(*, event, plan, version, version_only, docs_only, doc_readers,
@@ -318,7 +324,8 @@ def classify(*, event, plan, version, version_only, docs_only, doc_readers,
              platform_macos=None, fs_class=None, preflight_n1=None,
              psycopg_jobs=None, psql_jobs=None, psql_full=False,
              ref="", qualified=False, qualified_packet="",
-             qualified_head="", qualified_tree="") -> dict:
+             qualified_head="", qualified_tree="", qualified_run="",
+             qualified_landing="") -> dict:
     """Classe l'agrégat sans réseau : `{state, red, missing, consigned, parts}`.
 
     `state` vaut `green` quand la preuve Linux est acquise (chaque famille
@@ -442,7 +449,7 @@ def classify(*, event, plan, version, version_only, docs_only, doc_readers,
             psycopg_parts=psycopg_parts, psql=psql, psql_parts=psql_parts,
             platform_macos=platform_macos, fs_class=fs_class,
             preflight_n1=preflight_n1, packet=qualified_packet, head=qualified_head,
-            tree=qualified_tree)
+            tree=qualified_tree, run=qualified_run, landing=qualified_landing)
     plan_state = _state(plan)
     if plan_state != "success":
         red.append("plan (%s)" % (plan_state or "absent"))
@@ -533,11 +540,20 @@ def _summary(event: str, parts: list[dict], result: dict) -> str:
     if result.get("qualified"):
         proof = result["qualified"]
         lines.append("")
+        if proof.get("landing"):
+            # #10414 : §12, seuls des atterrissages de coupure séparent les arbres
+            same = ("ne diffère de celui de la tête `%s` du paquet #%d que par "
+                    "les atterrissages de coupure %s (version, notes, roadmap)"
+                    % (proof["head"], proof["packet"],
+                       ", ".join("`%s`" % x for x in proof["landing"])))
+        else:
+            same = ("est identique à celui de la tête `%s` du paquet #%d"
+                    % (proof["head"], proof["packet"]))
+        run = (" (run %s)" % proof["run"]) if proof.get("run") else ""
         lines.append("Aucune part relancée (lot #5729) : l'arbre `%s` du commit "
-                     "poussé est identique à celui de la tête `%s` du paquet #%d, "
-                     "dont le check `tests` et le run `tests.yml` sont verts ; "
-                     "la qualification complète est réutilisée."
-                     % (proof["tree"], proof["head"], proof["packet"]))
+                     "poussé %s, dont le check `tests` et le run `tests.yml`%s "
+                     "sont verts ; la qualification complète est réutilisée."
+                     % (proof["tree"], same, run))
     if result["consigned"]:
         lines.append("")
         lines.append("Non concluant (non bloquant, canon §3 ; lot de correction "
@@ -707,6 +723,9 @@ def _parse(argv=None) -> argparse.Namespace:
     parser.add_argument("--qualified-packet", default="")
     parser.add_argument("--qualified-head", default="")
     parser.add_argument("--qualified-tree", default="")
+    parser.add_argument("--qualified-run", default="")
+    parser.add_argument("--qualified-landing", default="",
+                        help="atterrissages de coupure tolérés (#10414)")
     parser.add_argument("--run-id", default=os.environ.get("GITHUB_RUN_ID", ""),
                         help="run dont lire les jobs (défaut : GITHUB_RUN_ID)")
     parser.add_argument("--publish", action="store_true",
@@ -736,7 +755,9 @@ def main(argv=None, gh=None, jobs=None) -> int:
             qualified=args.qualified,
             qualified_packet=args.qualified_packet,
             qualified_head=args.qualified_head,
-            qualified_tree=args.qualified_tree)
+            qualified_tree=args.qualified_tree,
+            qualified_run=args.qualified_run,
+            qualified_landing=args.qualified_landing)
     except (TypeError, ValueError) as exc:  # pragma: no cover - garde-fou
         print("ci-agregat : %s" % exc, file=sys.stderr)
         return 2
