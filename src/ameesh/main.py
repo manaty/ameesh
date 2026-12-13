@@ -313,11 +313,11 @@
         turn_mail_max=20|0 turn_grace_seconds=20m|0
         run settings, effective from the next turn;
   ameesh show <agent>         detailed agent observability;
-  ameesh staging-migrations --repo DIR --sha SHA --project P --file PATH
-        read-only gate on the applicator's explicit pending SQL inventory;
   ameesh staging-components [--json] [--no-local]   host × component report
         against the release active on staging: up to date, behind (age),
         incompatible, due soon, inconclusive; observation only (#10437);
+  ameesh staging-migrations --repo DIR --sha SHA --project P --file PATH
+        read-only gate on the applicator's explicit pending SQL inventory;
   ameesh staging-vm-reread --reason TEXT [--json]   after a declared root
         gesture, re-read this host's /opt/ameesh-vm-adapter against its
         attested staging commit (read-only); updates vm_checks_stale (#9845);
