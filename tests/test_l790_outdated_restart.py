@@ -183,6 +183,8 @@ class NoClaimAfterStaleTest(unittest.TestCase):
         # APRÈS les gardes — sous code périmé, l'exécuteur ne touche pas la
         # file. Seule la reprise est arrêtée ici, et le dessaisissement aussi.
         fake.release_stopped_lots_once = mock.Mock(return_value=[])
+        # #10392 : la passe des hôtes aux claims fermés suit la même garde.
+        fake.release_closed_host_lots_once = mock.Mock(return_value=[])
         with mock.patch.object(registry, "reap", return_value=[]), \
                 mock.patch.object(registry, "claimable") as claimable:
             runner_mod.Runner.sweep(fake)
