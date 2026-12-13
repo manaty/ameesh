@@ -8,10 +8,12 @@ joue le témoin négatif du plan deux fois :
 * **rouge avant** : sur l'arbre de base **enregistré au gel** (le champ
   `base` de la marque de désignation de ce gel, lu en lecture seule par
   `recorded_base`), le fichier du témoin étant pris dans l'arbre gelé — un
-  témoin ajouté par le correctif n'existe pas encore sur la base. Base
-  illisible : repli sur `merge-base(<cible>, tête gelée)`, marqué « base
-  repliée » ; une telle preuve est **non concluante**, jamais probante (une
-  cible qui aurait corrigé le défaut depuis donnerait une fausse preuve) ;
+  témoin ajouté par le correctif n'existe pas encore sur la base. La base
+  est le départ du delta relu (#6365) ; une cible qui a corrigé le défaut
+  entre le départ de la branche et le gel peut donner une fausse preuve.
+  Base illisible : repli sur `merge-base(<cible>, tête gelée)`, marqué
+  « base repliée » ; une telle preuve est **non concluante**, jamais
+  probante : ce n'est pas l'arbre que le gel a relu ;
 * **vert après** : le même témoin sur l'arbre gelé.
 
 Chaque jeu rend `rouge`, `vert` ou `non-concluant` (chargement impossible,
