@@ -243,7 +243,10 @@ class HostsFileTest(unittest.TestCase):
         # #10361 : h-06 (run 48960060684, sans fenêtre carte, mur 35,1 min)
         # mesure ci-2 à 0,57 et ci-3 à 0,85 de ci-1 ; à 1,0, ci-3 est
         # surchargée.
-        expected = {"ameesh-ci-1": 1.0, "ameesh-ci-2": 0.57, "ameesh-ci-3": 0.85}
+        # #10385 : rallumée le 12/12, ci-2 revient sur EPYC 7402P ; à 0,57,
+        # ses parts durent 15,6-17,6 min contre 28-30 (h-10, run
+        # 49034010361) : 0,9.
+        expected = {"ameesh-ci-1": 1.0, "ameesh-ci-2": 0.9, "ameesh-ci-3": 0.85}
         for host, speed in slots:
             self.assertEqual(speed, expected[host])
 
