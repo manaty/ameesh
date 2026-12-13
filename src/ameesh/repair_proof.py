@@ -342,7 +342,7 @@ def latest_for(db, lot: int) -> Any:
 
 
 def _latest_freeze(db, lot: int) -> dict[str, Any] | None:
-    from .modules.dev import plan_git
+    from . import plan_git
     row = plan_git.latest_freeze(storage.of(db).work.milestones(int(lot), None) or [])
     if not row or not plan_git.full_commit_id(row.get("sha")):
         return None
