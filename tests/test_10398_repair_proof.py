@@ -19,6 +19,7 @@ from contextlib import redirect_stdout
 from types import SimpleNamespace
 
 from ameesh import fire, freeze_gate, merge_pr, packet_candidates, repair_report
+from ameesh import review_designation_pg as designation
 from ameesh import repair_proof as rpf
 from ameesh import reproduction_plan as rp
 from ameesh import work
@@ -40,10 +41,11 @@ def run(state, reason="x"):
     return {"state": state, "reason": reason, "result": {}}
 
 
-def proof(lot=1, *, before=rpf.RED, after=rpf.GREEN, sha=FROZEN, the_plan=None):
+def proof(lot=1, *, before=rpf.RED, after=rpf.GREEN, sha=FROZEN, the_plan=None,
+          fallback=False):
     return rpf.build_proof(lot=lot, plan=the_plan or plan(lot),
                            freeze={"id": 9, "sha": sha}, base=HEAD,
-                           base_source="explicite",
+                           base_source="gel:9", fallback=fallback,
                            runs={"before": run(before), "after": run(after)})
 
 
@@ -85,6 +87,9 @@ class StateTest(unittest.TestCase):
         for pair in ((rpf.INCONCLUSIVE, rpf.GREEN), (rpf.RED, rpf.INCONCLUSIVE),
                      (rpf.GREEN, rpf.INCONCLUSIVE)):
             self.assertEqual(rpf.verdict(*pair), rpf.INCONCLUSIVE, pair)
+        # base repliée : jamais probant, même rouge puis vert
+        self.assertEqual(rpf.verdict(rpf.RED, rpf.GREEN, fallback=True),
+                         rpf.INCONCLUSIVE)
 
     def test_nom_pointe_du_temoin(self):
         self.assertEqual(rpf.dotted("tests/test_x.py::Classe::test_cas"),
@@ -122,6 +127,15 @@ class ClassifyTest(unittest.TestCase):
         # une preuve illisible n'est jamais probante
         self.assertEqual(rpf.classify({"schema": rpf.SCHEMA, "verdict": "vert"},
                                       freeze_sha=FROZEN, plan=plan()),
+                         rpf.INCONCLUSIVE)
+
+    def test_base_repliee_ou_non_dite_n_est_jamais_probante(self):
+        self.assertEqual(rpf.classify(proof(fallback=True), freeze_sha=FROZEN,
+                                      plan=plan()), rpf.INCONCLUSIVE)
+        # une preuve qui se dit probante sans base du gel ne l'est pas
+        forged = dict(proof(), base={"sha": HEAD, "source": "?"})
+        self.assertEqual(forged["verdict"], rpf.PROVEN)
+        self.assertEqual(rpf.classify(forged, freeze_sha=FROZEN, plan=plan()),
                          rpf.INCONCLUSIVE)
 
     def test_absence(self):
@@ -262,23 +276,32 @@ class DatabaseTest(PgTestCase):
         self.tmp.cleanup()
         super().tearDown()
 
-    def bug(self, *, with_plan=True, sha=None):
+    def bug(self, *, with_plan=True, sha=None, base="recorded"):
         lot = work.add(self.db, title="défaut", app="ameesh", type="bug",
                        actor="auteur")["id"]
         if with_plan:
             rp.deposit(self.db, work.get(self.db, lot),
                        plan(lot, head=self.repo.base), actor="auteur")
         if sha:
-            self.freeze(lot, sha)
+            self.freeze(lot, sha,
+                        base=self.repo.base if base == "recorded" else base)
         return lot
 
-    def freeze(self, lot, sha):
-        self.db.execute(
+    def freeze(self, lot, sha, *, base=None):
+        """Le jalon de gel et, si `base`, la marque de désignation de ce gel
+        telle que l'écrit la désignation (#6365 : sa base)."""
+        freeze_id = self.db.query(
             "INSERT INTO work_item_milestones (work_item_id, kind, sha, actor, note)"
-            " VALUES (%s, 'frozen', %s, 'test', '')", (lot, sha))
+            " VALUES (%s, 'frozen', %s, 'test', '') RETURNING id", (lot, sha))[0]["id"]
+        if base:
+            work.note(self.db, lot, designation._mark_note(
+                lot, freeze_id, state="designated", required=1, reviewers=(),
+                missing=0, why="", authors=(), policy_ref="canon@x", sha=sha,
+                base=base), actor="ameesh")
+        return freeze_id
 
     def args(self, lot, **over):
-        values = dict(id=lot, repo=self.repo.root, base=self.repo.base,
+        values = dict(id=lot, repo=self.repo.root,
                       remote="origin", timeout=120, json=True, actor="auteur")
         values.update(over)
         return SimpleNamespace(**values)
@@ -300,8 +323,9 @@ class DatabaseTest(PgTestCase):
         payload = self.command(lot)
         self.assertEqual(payload["verdict"], rpf.PROVEN)
         self.assertEqual(payload["freeze"]["sha"], self.repo.fixed)
-        self.assertEqual(payload["base"], {"sha": self.repo.base,
-                                           "source": "explicite"})
+        self.assertEqual(payload["base"]["sha"], self.repo.base)
+        self.assertFalse(payload["base"]["fallback"])
+        self.assertTrue(payload["base"]["source"].startswith("gel:"))
         self.assertEqual(rpf.latest_for(self.db, lot)["verdict"], rpf.PROVEN)
         cap = self.read()
         self.assertEqual(cap["counters"]["preuves_verification"], 1)
@@ -310,10 +334,39 @@ class DatabaseTest(PgTestCase):
     def test_regel_apres_preuve_la_rend_perimee(self):
         lot = self.bug(sha=self.repo.fixed)
         self.command(lot)
-        self.freeze(lot, "d" * 40)
+        self.freeze(lot, "d" * 40, base=self.repo.base)
         cap = self.read()
         self.assertEqual(cap["counters"]["preuves_perimees"], 1)
         self.assertEqual(cap["counters"]["preuves_verification"], 0)
+
+    def test_base_illisible_repli_non_concluant(self):
+        # aucune marque lisible au gel : repli sur le merge-base de la cible,
+        # dit « base repliée », compté non concluant malgré rouge puis vert
+        _git(self.repo.root, "update-ref", "refs/remotes/origin/main", self.repo.base)
+        lot = self.bug(sha=self.repo.fixed, base=None)
+        work.note(self.db, lot, designation.mark_prefix(
+            lot, self.db.query("SELECT max(id) AS id FROM work_item_milestones"
+                               " WHERE work_item_id = %s", (lot,))[0]["id"])
+            + " {illisible", actor="ameesh")
+        payload = self.command(lot)
+        self.assertTrue(payload["base"]["fallback"])
+        self.assertEqual(payload["base"]["sha"], self.repo.base)
+        self.assertEqual(payload["before"]["state"], rpf.RED)
+        self.assertEqual(payload["after"]["state"], rpf.GREEN)
+        self.assertEqual(payload["verdict"], rpf.INCONCLUSIVE)
+        self.assertIn(rpf.FALLBACK_REASON, rpf.note_for(payload))
+        cap = self.read()
+        self.assertEqual(cap["counters"]["non_concluants"], 1)
+        self.assertEqual(cap["counters"]["preuves_verification"], 0)
+
+    def test_base_lue_sur_la_marque_du_dernier_gel(self):
+        lot = self.bug(sha=self.repo.fixed)
+        freeze_id = self.db.query(
+            "SELECT max(id) AS id FROM work_item_milestones WHERE work_item_id = %s",
+            (lot,))[0]["id"]
+        self.assertEqual(rpf.recorded_base(self.db, lot, freeze_id), self.repo.base)
+        # la marque d'un autre gel ne fournit pas la base de celui-ci
+        self.assertIsNone(rpf.recorded_base(self.db, lot, freeze_id + 1000))
 
     def test_absences_comptees_sans_ecriture(self):
         without_plan = self.bug(with_plan=False, sha=self.repo.fixed)

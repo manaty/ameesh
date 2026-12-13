@@ -5,10 +5,13 @@ La **preuve avant/après** liée au plan de reproduction R3 (A8). Sur un lot de
 défaut qui porte un plan complet et un gel, `ameesh work repair-proof <lot>`
 joue le témoin négatif du plan deux fois :
 
-* **rouge avant** : sur l'arbre de base, `merge-base(<cible>, tête gelée)`
-  (l'arbre de la cible sur lequel le correctif a été construit ; `--base`
-  l'impose), le fichier du témoin étant pris dans l'arbre gelé — un témoin
-  ajouté par le correctif n'existe pas encore sur la base ;
+* **rouge avant** : sur l'arbre de base **enregistré au gel** (le champ
+  `base` de la marque de désignation de ce gel, lu en lecture seule par
+  `recorded_base`), le fichier du témoin étant pris dans l'arbre gelé — un
+  témoin ajouté par le correctif n'existe pas encore sur la base. Base
+  illisible : repli sur `merge-base(<cible>, tête gelée)`, marqué « base
+  repliée » ; une telle preuve est **non concluante**, jamais probante (une
+  cible qui aurait corrigé le défaut depuis donnerait une fausse preuve) ;
 * **vert après** : le même témoin sur l'arbre gelé.
 
 Chaque jeu rend `rouge`, `vert` ou `non-concluant` (chargement impossible,
@@ -33,6 +36,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -60,6 +64,12 @@ STALE = "perimee"
 ABSENT = "absente"
 
 DEFAULT_TIMEOUT_S = 600
+#: les marques de désignation d'un gel (`review-designation:<lot>:<gel>: {…}`)
+#: et de continuation, lues ici par leur seul texte : R4 n'importe aucun
+#: module de porte. Leur charge JSON porte `base` (#6365).
+MARK_PREFIXES = ("review-designation:", "review-designation-continued:")
+FALLBACK_REASON = "base repliée"
+_FULL_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
 #: le jeu d'un témoin, exécuté dans l'arbre préparé ; il n'écrit que son
 #: résultat JSON et ne lit que le nom du témoin.
@@ -122,9 +132,12 @@ def run_state(outcome: Mapping[str, Any] | None) -> tuple[str, str]:
     return (RED, "%d échec(s)" % bad) if bad else (GREEN, "%d test(s) verts" % ran)
 
 
-def verdict(before: str, after: str) -> str:
-    """La preuve d'après les deux jeux : seul rouge puis vert est probant."""
-    if INCONCLUSIVE in (before, after):
+def verdict(before: str, after: str, *, fallback: bool = False) -> str:
+    """La preuve d'après les deux jeux : seul rouge puis vert est probant.
+
+    Sur une base repliée (aucune base lisible au gel), la preuve est non
+    concluante quels que soient les jeux."""
+    if fallback or INCONCLUSIVE in (before, after):
         return INCONCLUSIVE
     if before == GREEN:
         return NOT_PROVEN
@@ -153,6 +166,8 @@ def classify(proof: Any, *, freeze_sha: str | None, plan: Any) -> str:
     if not isinstance(proof, Mapping) or proof.get("schema") != SCHEMA \
             or proof.get("verdict") not in VERDICTS:
         return INCONCLUSIVE
+    base = proof.get("base") if isinstance(proof.get("base"), Mapping) else {}
+    fallback = base.get("fallback") is not False
     current = str(freeze_sha or "").strip().lower()
     proved = str((proof.get("freeze") or {}).get("sha") or "").strip().lower()
     if not current or proved != current:
@@ -161,6 +176,9 @@ def classify(proof: Any, *, freeze_sha: str | None, plan: Any) -> str:
     if not reproduction_plan.is_complete(plan) \
             or reproduction_plan.digest(plan) != proof.get("plan_digest"):
         return STALE
+    if fallback:
+        # une base repliée (ou non dite) n'est jamais l'arbre du gel
+        return INCONCLUSIVE
     return str(proof["verdict"])
 
 
@@ -255,7 +273,7 @@ def establish(repo: str, *, witness: str, base: str, frozen: str,
 
 
 def build_proof(*, lot: int, plan: Mapping[str, Any], freeze: Mapping[str, Any],
-                base: str, base_source: str,
+                base: str, base_source: str, fallback: bool,
                 runs: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
     before = runs["before"]["state"]
     after = runs["after"]["state"]
@@ -266,18 +284,51 @@ def build_proof(*, lot: int, plan: Mapping[str, Any], freeze: Mapping[str, Any],
         "witness": plan["negative_witness"]["test"],
         "freeze": {"id": int(freeze.get("id") or 0),
                    "sha": str(freeze.get("sha") or "").lower()},
-        "base": {"sha": base.lower(), "source": base_source},
+        "base": {"sha": base.lower(), "source": base_source,
+                 "fallback": bool(fallback)},
         "before": dict(runs["before"]),
         "after": dict(runs["after"]),
-        "verdict": verdict(before, after),
+        "verdict": verdict(before, after, fallback=fallback),
         "python": "%d.%d.%d" % sys.version_info[:3],
     }
 
 
 def note_for(proof: Mapping[str, Any]) -> str:
-    return "%s%s (gel %s, base %s)" % (
+    return "%s%s (gel %s, base %s%s)" % (
         NOTE_PREFIX, proof["verdict"], proof["freeze"]["sha"][:12],
-        proof["base"]["sha"][:12])
+        proof["base"]["sha"][:12],
+        ", " + FALLBACK_REASON if proof["base"].get("fallback") else "")
+
+
+def recorded_base(db, lot: int, freeze_id: int) -> str | None:
+    """La base enregistrée au gel `freeze_id` du lot, ou None si illisible.
+
+    Lecture seule des marques de désignation de **ce** gel (la plus récente
+    décide), par leur texte : `base`, sinon `risk_trace.base`. Seul un commit
+    complet est une base ; une marque illisible ne fournit rien."""
+    patterns = ["%s%d:%d:%%" % (prefix, int(lot), int(freeze_id))
+                for prefix in MARK_PREFIXES]
+    rows = db.query(
+        "SELECT note FROM work_item_events WHERE work_item_id = %s"
+        " AND (note LIKE %s OR note LIKE %s) ORDER BY id DESC",
+        (int(lot), patterns[0], patterns[1]))
+    for row in rows or ():
+        _, separator, payload = str(row.get("note") or "").partition(": ")
+        if not separator:
+            continue
+        try:
+            mark = json.loads(payload)
+        except ValueError:
+            continue
+        if not isinstance(mark, Mapping):
+            continue
+        trace = mark.get("risk_trace") if isinstance(mark.get("risk_trace"),
+                                                     Mapping) else {}
+        for value in (mark.get("base"), trace.get("base")):
+            text = str(value or "").strip().lower()
+            if _FULL_SHA.fullmatch(text):
+                return text
+    return None
 
 
 def latest_for(db, lot: int) -> Any:
@@ -309,10 +360,9 @@ def add_parser(sub, func):
     p.add_argument("id", type=int)
     p.add_argument("--repo", default=".",
                    help="le dépôt où lire les arbres (défaut : répertoire courant)")
-    p.add_argument("--base", default=None, metavar="SHA",
-                   help="l'arbre de base (défaut : merge-base de la cible "
-                        "distante et de la tête gelée)")
-    p.add_argument("--remote", default="origin")
+    p.add_argument("--remote", default="origin",
+                   help="le dépôt distant de la cible, pour le seul repli "
+                        "(base illisible au gel : preuve non concluante)")
     p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S,
                    metavar="S", help="délai par jeu du témoin")
     p.add_argument("--json", action="store_true")
@@ -341,26 +391,28 @@ def run(cfg, db, args, *, player=play) -> int:
         raise RepairProofError("lot #%s: aucun gel — la preuve porte sur "
                                "l'arbre gelé" % args.id)
     repo = os.path.abspath(args.repo)
-    if args.base:
-        base = _git(repo, "rev-parse", "--verify", args.base + "^{commit}")
-        source = "explicite"
-    else:
+    base = recorded_base(db, int(args.id), freeze["id"])
+    fallback = base is None
+    if fallback:
         target = (item.get("branch_target") or "main").strip() or "main"
         ref = "%s/%s" % (args.remote, target)
         base = _git(repo, "merge-base", ref, freeze["sha"])
-        source = "merge-base:" + ref
+        source = "repli:merge-base:" + ref
+    else:
+        source = "gel:%d" % freeze["id"]
     runs = establish(repo, witness=plan["negative_witness"]["test"], base=base,
                      frozen=freeze["sha"], timeout_s=args.timeout, player=player)
     proof = build_proof(lot=int(args.id), plan=plan, freeze=freeze, base=base,
-                        base_source=source, runs=runs)
+                        base_source=source, fallback=fallback, runs=runs)
     storage.of(db).work.note_evidence(
         int(args.id), str(item.get("state") or ""), note_for(proof),
         args.actor or "", proof)
     if args.json:
         print(json.dumps(proof, ensure_ascii=False, indent=2))
         return 0
-    print("lot #%d: preuve %s (gel %s, base %s)" % (
-        args.id, proof["verdict"], freeze["sha"][:12], base[:12]))
+    print("lot #%d: preuve %s (gel %s, base %s%s)" % (
+        args.id, proof["verdict"], freeze["sha"][:12], base[:12],
+        " — " + FALLBACK_REASON + ", non concluante" if fallback else ""))
     for key, label in (("before", "avant"), ("after", "après")):
         print("  %-5s : %s — %s" % (label, runs[key]["state"], runs[key]["reason"]))
     print("  témoin : %s" % proof["witness"])
