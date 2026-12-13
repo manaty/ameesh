@@ -2416,6 +2416,9 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
         if args.work_command == "footprint":   # #4173 : empreinte de lot (#3185)
             from . import work_footprints
             return work_footprints.run(cfg, db, args)
+        if args.work_command == "reproduction-plan":  # R3, étude #6308
+            from . import reproduction_plan
+            return reproduction_plan.run(cfg, db, args)
         if args.work_command == "footprint-policy":   # #4818 : politique du dépôt
             from . import work_footprints
             return work_footprints.run_policy(cfg, db, args)
@@ -5190,6 +5193,8 @@ def build_parser(vocabulary=None, only: str | None = None) -> argparse.ArgumentP
     from . import work_footprints
     work_footprints.add_parser(work_sub, cmd_work)
     work_footprints.add_policy_parser(work_sub, cmd_work)
+    from . import reproduction_plan
+    reproduction_plan.add_parser(work_sub, cmd_work)  # R3 (étude #6308)
     pw_mig = work_sub.add_parser(
         "migration", help=("reserve the next free migration number for the %s (L122), "
                           "before writing the file; idempotent, visible in work show") % v.noun)

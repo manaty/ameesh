@@ -83,8 +83,8 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping, Sequence
 
-from . import (repair_correlation, repair_policy, repair_signals,
-               repair_triage, storage)
+from . import (reproduction_plan, repair_correlation, repair_policy,
+               repair_signals, repair_triage, storage)
 
 SCHEMA = "ameesh-repair-report/1"
 #: la section « Écart mesuré sur une semaine » et ses requêtes reproductibles
@@ -190,8 +190,16 @@ UNKNOWN = {
     "refus_motives": (
         "politique A5 inconnue : aucun motif de refus d'admission n'est mesuré"),
     "plans_reproduction": (
-        "aucun plan de reproduction structuré (symptôme, témoin négatif, "
-        "périmètre) sur les lots de la cohorte"),
+        "les plans de reproduction de la cohorte n'ont pas été lus : un plan "
+        "absent n'est pas mesuré par ce rapport"),
+    "lots_defaut_fenetre": (
+        "la cohorte des lots de défaut n'a pas été lue avec ses plans"),
+    "plans_incomplets": (
+        "les plans de reproduction de la cohorte n'ont pas été lus : les "
+        "plans incomplets ne sont pas comptés"),
+    "couverture_pct": (
+        "la couverture A6 n'est pas calculable : les plans ou la cohorte "
+        "n'ont pas été lus"),
     "gestes_avec_digest": (
         "aucun reçu lié à un plan de réparation : l'autorité par digest n'est "
         "pas mesurée"),
@@ -302,7 +310,14 @@ LIMITS = {
     "A6": (
         "les retours QA → build constatent des reprises de travail, pas la "
         "reproduction d'un symptôme ni un correctif",
-        "aucune admission de réparation n'est lue ici",
+        "la couverture compte le dernier plan complet de chaque lot de "
+        "défaut créé dans la fenêtre ; un plan incomplet n'est pas couvert et "
+        "reste compté à part",
+        "le plan est lu à son dernier dépôt jusqu'à l'instant du relevé, pas "
+        "à la date de création du lot : un plan posé après la fenêtre compte "
+        "pour un lot créé dans la fenêtre (propriété courante du lot)",
+        "aucune admission de réparation n'est lue ici : un plan est une "
+        "observation, jamais une autorisation",
     ),
     "A7": (
         "une preuve (hash, attestation) n'est pas une permission ; aucun reçu "
@@ -440,6 +455,32 @@ _COHORT_SQL = """
        AND created_at <  to_timestamp(%s)
 """
 
+#: R3 (#10397) : la couverture A6 — un lot de défaut de la cohorte par ligne,
+#: avec le dernier plan structuré déposé jusqu'à l'instant du relevé. Le LEFT
+#: JOIN garde les lots sans plan : le dénominateur est la cohorte entière.
+_PLAN_COVERAGE_SQL = """
+    WITH cohort AS (
+      SELECT id
+        FROM work_items
+       WHERE app = %s AND type = 'bug'
+         AND created_at >= to_timestamp(%s)
+         AND created_at <  to_timestamp(%s)
+    )
+    SELECT c.id AS work_item_id, e.evidence
+      FROM cohort c
+      LEFT JOIN LATERAL (
+        SELECT evidence
+          FROM work_item_events
+         WHERE work_item_id = c.id
+           AND evidence IS NOT NULL
+           AND evidence->>'schema' = %s
+           AND created_at <= to_timestamp(%s)
+         ORDER BY id DESC
+         LIMIT 1
+      ) e ON true
+     ORDER BY c.id
+"""
+
 _ALERTS_SQL = """
     SELECT data->>'alert' AS alerte, count(*) AS levees,
            count(*) FILTER (WHERE data->>'lot' IS NULL) AS sans_reference_lot
@@ -561,13 +602,15 @@ def read(db, *, project: str = DEFAULT_PROJECT, now: Any = None,
             (_QA_RETURNS_SQL, (project, end_ts, start_ts)),
             (_STAGING_SQL, (start_ts, end_ts)),
             (_SIGNAL_ALERTS_SQL, (project, start_ts, end_ts)),
+            (_PLAN_COVERAGE_SQL, (project, start_ts, end_ts,
+                                  reproduction_plan.SCHEMA, at)),
         ])
         journal_summary = storage.of(tx).repair_signals.summary(
             project=project, since=start_ts, until=end_ts)
         retry_summary = storage.of(tx).repair_signals.retry_summary(
             project=project, since=start_ts, until=end_ts)
     cohort_rows, alert_rows, occurrence_rows, open_rows, link_rows, qa_rows, \
-        staging_rows, signal_rows = results
+        staging_rows, signal_rows, plan_rows = results
     # #6323 : la vue des attestations et le journal se lisent hors de la
     # transaction en lecture seule. Sans aucun signal, ces lectures ne
     # servent à rien : les compteurs A4 sont alors des zéros mesurés.
@@ -590,6 +633,7 @@ def read(db, *, project: str = DEFAULT_PROJECT, now: Any = None,
         active=active,
         journal=journal,
         policy=policy,
+        plans=plan_rows,
     )
 
 
@@ -865,7 +909,8 @@ def build(*, project: str = DEFAULT_PROJECT, at: float,
           is_ancestor=None,
           journal_summary: Mapping[str, Any] | None = None,
           retry_summary: Mapping[str, Any] | None = None,
-          policy: repair_policy.Policy | None = None) -> dict[str, Any]:
+          policy: repair_policy.Policy | None = None,
+          plans: Sequence[Mapping[str, Any]] | None = None) -> dict[str, Any]:
     """Assemble le rapport depuis les lignes lues (aucune base ici).
 
     Chaque mesure vaut `None` quand elle n'a pas pu être lue : le compteur
@@ -882,6 +927,11 @@ def build(*, project: str = DEFAULT_PROJECT, at: float,
     de reprise sont inconnus, jamais zéro.
     `policy` est la politique A5 rendue par le lecteur U8 (#10395) : sans
     elle (appelant N-1), A5 reste inconnu.
+
+    `plans` (#10397, R3) est la lecture A6 : une ligne par lot de défaut de
+    la cohorte, `{work_item_id, evidence}`. Sans elle (appelant N-1), la
+    couverture reste inconnue ; une lecture qui ne couvre pas exactement la
+    cohorte est inconnue, jamais un zéro.
     """
     if end <= start:
         raise RepairReportError("fenêtre vide ou inversée")
@@ -903,6 +953,11 @@ def build(*, project: str = DEFAULT_PROJECT, at: float,
     qa_lots = _int(qa_returns, "lots")
     stage = _staging(staging)
     policy_counters, policy_reasons = _policy_counters(policy)
+    # #10397 (R3) : la couverture A6 lit une ligne par lot de défaut de la
+    # cohorte ; le dénominateur est la cohorte, jamais la seule liste des
+    # plans trouvés. Une lecture partielle reste inconnue.
+    plan_counts = (reproduction_plan.coverage(plans, total=cohort_counts["lots"])
+                   if plans is not None else None)
 
     # #6323 — A1 : les enveloppes U2 des alertes lues ; A4 : leur corrélation
     # U4. Sans signal lu, aucun compteur n'est un zéro ; sans vue des
@@ -978,7 +1033,14 @@ def build(*, project: str = DEFAULT_PROJECT, at: float,
         "A6": {
             "retours_qa_build": qa_transitions,
             "lots_repris": qa_lots,
-            "plans_reproduction": None,
+            "lots_defaut_fenetre": (plan_counts["lots"]
+                                    if plan_counts is not None else None),
+            "plans_reproduction": (plan_counts["avec_plan"]
+                                   if plan_counts is not None else None),
+            "plans_incomplets": (plan_counts["incomplets"]
+                                 if plan_counts is not None else None),
+            "couverture_pct": (plan_counts["couverture_pct"]
+                               if plan_counts is not None else None),
         },
         "A7": {
             "gestes_avec_digest": None,
