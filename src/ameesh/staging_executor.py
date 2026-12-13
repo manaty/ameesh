@@ -58,6 +58,12 @@ FINGERPRINT_REFUSAL = "fingerprint: "
 INTERPRETER_REFUSAL = "interpreter: "
 #: #6761: every refusal of the sequence's own configuration starts here.
 SEQUENCE_REFUSAL = "sequence config: "
+#: #10423: a burst agent VM with a committed power-on that does not answer
+#: ssh yet is waited for, never refused, until its bound: the power-on
+#: instant plus the larger of its last measured wake delay and this default
+#: (the adapter's `wake_delay_s`, study #5900 §7).
+WAKE_WAIT_DEFAULT_S = 900.0
+WAKE_WAIT = "quiescence access: waiting for the power-on of "
 #: #6761: the variables `config.load` reads as the DSN, in its priority order.
 DSN_SOURCES = ("AMEESH_DSN", "AGENT_MESH_DSN",
                "AMEESH_DATABASE_URL", "AGENT_MESH_DATABASE_URL")
@@ -498,7 +504,23 @@ def _topology_targets(env, options, topology=None):
     return effective, absent, ssh, None
 
 
-def quiescence_access_problem(env, options, topology=None, off=None) -> str | None:
+class WakeWait(str):
+    """#10423: a quiescence access that only waits for committed power-ons.
+
+    The text names the hosts; `until` is the earliest bound among them,
+    past which the host is no longer waited for and an unreachable host is
+    the urgent refusal again."""
+
+    until: float
+
+    def __new__(cls, text, until):
+        value = super().__new__(cls, text)
+        value.until = float(until)
+        return value
+
+
+def quiescence_access_problem(env, options, topology=None, off=None,
+                              waking=None) -> str | None:
     """#6761: the quiescence probe will reach every staging target, or refuse.
 
     A candidate that cannot deploy, or cannot prove a previous execution
@@ -511,12 +533,17 @@ def quiescence_access_problem(env, options, topology=None, off=None) -> str | No
     #9984: `off` maps a burst host the VM adapter really stopped to the proof
     reason; such a host is unreachable by design and is not a refusal, while
     every other unreachable host still is.
+    #10423: `waking` maps a burst host whose power-on the adapter committed
+    to the bound of that wait; such a host that does not answer yet is a
+    `WakeWait`, returned only when every other target answered.
     """
     targets, absent, ssh, problem = _topology_targets(env, options, topology)
     if problem:
         return "quiescence access: " + problem
     workstation = topology.workstation if topology is not None else None
     off = off or {}
+    waking = waking or {}
+    waiting = {}
     to_check = [(host, target) for host, target in targets
                 if host not in absent and host not in off
                 and host != workstation and target not in ("poste", "local")]
@@ -536,15 +563,26 @@ def quiescence_access_problem(env, options, topology=None, off=None) -> str | No
                  target, "true"], env=dict(env), capture_output=True,
                 text=True, timeout=QUIESCENCE_SSH_TIMEOUT_S)
         except (OSError, subprocess.SubprocessError) as exc:
+            if host in waking:
+                waiting[host] = waking[host]
+                continue
             return ("quiescence access: %s unreachable (%s)"
                     % (host, public_reason(exc, 120)))
         if done.returncode != 0:
+            if host in waking:
+                waiting[host] = waking[host]
+                continue
             detail = public_reason(
                 (done.stderr or done.stdout or "").strip().splitlines()[-1]
                 if (done.stderr or done.stdout or "").strip() else "", 120)
             return ("quiescence access: %s unreachable (exit %s%s)"
                     % (host, done.returncode,
                        (": " + detail) if detail else ""))
+    if waiting:
+        until = min(waiting.values())
+        return WakeWait("%s%s (power-on committed, waited until %s)" % (
+            WAKE_WAIT, ", ".join(sorted(waiting)),
+            time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(until))), until)
     return None
 
 
@@ -563,6 +601,46 @@ def staging_off_hosts(db, canons, topology) -> dict:
             reason = None
         if reason:
             out[host] = reason
+    return out
+
+
+def staging_waking_hosts(db, canons, topology, *, now=None) -> dict:
+    """#10423: {host: bound} of the burst agent VMs being powered on.
+
+    The adapter commits `poweron_at` before its provider command and clears
+    it once the host answers (#51971): while it is set, a VM that refuses
+    ssh is booting, not missing. The wait is bounded by the power-on instant
+    plus the larger of the last measured wake delay and
+    `WAKE_WAIT_DEFAULT_S`; past it, or on any unreadable evidence, the host
+    is absent from the map and an unreachable host is refused as before."""
+    from . import host_idle, resources
+    from .storage.postgres.vm_adapter import Queue
+    agents = list(getattr(topology, "agents", ()) or ())
+    if not agents:
+        return {}
+    moment = time.time() if now is None else now
+    try:
+        classes, _costs = host_idle.capacities(canons, agents)
+    except Exception:  # noqa: BLE001 - an unreadable class waits for nothing
+        return {}
+    queue = Queue(db)
+    out = {}
+    for host in agents:
+        if classes.get(host) != "burst":
+            continue
+        try:
+            row = queue.poweron(host)
+        except Exception:  # noqa: BLE001 - doubt waits for nothing
+            continue
+        if not row:
+            continue
+        started = resources.finite_float(row.get("poweron_ts"))
+        measured = resources.finite_float(row.get("wake_delay_s"))
+        if started is None:
+            continue
+        until = started + max(measured or 0.0, WAKE_WAIT_DEFAULT_S)
+        if started <= moment + 60.0 and moment < until:
+            out[host] = until
     return out
 
 
@@ -612,7 +690,10 @@ def sequence_problem(cfg, env, options=None) -> str | None:
                 canons = ()
                 topology = canon_mod.StagingTopology()
             off = staging_off_hosts(connection, canons, topology) if topology else {}
-            return quiescence_access_problem(env, options, topology, off)
+            waking = (staging_waking_hosts(connection, canons, topology)
+                      if topology else {})
+            return quiescence_access_problem(env, options, topology, off,
+                                             waking)
         finally:
             connection.close()
     except Exception as exc:  # noqa: BLE001 - unreachable is a refusal
@@ -1823,6 +1904,35 @@ def tick(db, cfg, options) -> dict:
         elected = role_run.live(db, options["role"])
         if not elected["held"] or elected.get("holder") != host:
             return {"state": "standby", "reason": "role changed"}
+        # #10423: a burst VM being powered on is waited for, bounded by its
+        # wake delay: the pending request stays a live handoff (no blocked
+        # reason, no urgent alert). Its start deadline is carried past that
+        # bound by one ordinary start window (B ameesh-cx2, ameesh-dev3): the
+        # first tick after the bound still takes the request if the host
+        # answers, or names the urgent refusal before the expiry if it does
+        # not.
+        if (isinstance(sequence_failure, WakeWait)
+                and request.get("state") == "pending"
+                and time.time() < sequence_failure.until):
+            from . import resources
+            window = resources.finite_float(options.get("start_timeout_s"))
+            carried = sequence_failure.until + (
+                window if window is not None and window > 0 else 300.0)
+            deadline = request.get("deadline")
+            if (isinstance(deadline, (int, float))
+                    and not isinstance(deadline, bool)):
+                deadline = max(float(deadline), carried)
+            else:
+                deadline = carried
+            waiting = dict(request, deadline=deadline,
+                           waiting_reason=str(sequence_failure))
+            waiting.pop("blocked_reason", None)
+            if waiting != request and not execution.lost.is_set():
+                _record(db, options["key"], waiting, lease=lease)
+            return {"state": "waiting", "reason": str(sequence_failure)}
+        # The wait, if any, is over: its reason is not carried further.
+        request = dict(request)
+        request.pop("waiting_reason", None)
         # #6776: past its start deadline, a pending request is terminal,
         # blocked or not: no candidate takes it, even after a takeover.
         if start_expired(request):
