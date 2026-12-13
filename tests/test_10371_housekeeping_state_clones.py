@@ -20,6 +20,7 @@ import tempfile
 import time
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 from ameesh import housekeeping as hk
 from ameesh import housekeeping_state_clones as state_clones
@@ -51,6 +52,12 @@ class StateClonesTest(unittest.TestCase):
         self.journal = os.path.join(self.manage, "artifacts.journal")
         # three days later: every clone created by a test is idle
         self.now = time.time() + 3 * 24 * 3600
+        # the origin of these clones is a bare repository of the test disk;
+        # it stands for the forge here (#10377 pins the real rule below)
+        self.off_host = mock.patch.object(state_clones, "_off_host",
+                                          return_value=True)
+        self.off_host.start()
+        self.addCleanup(mock.patch.stopall)
 
     def clone(self, source="trains", name="deadbeef"):
         path = os.path.join(self.state, *source.split("/"), name + ".clone")
@@ -393,3 +400,43 @@ class StateClonesTest(unittest.TestCase):
         row = self.plan_for(path, self.reap())
         self.assertEqual(row["action"], "garde")
         self.assertIn("origin unreadable", row["detail"])
+
+    def test_origin_on_this_host_is_no_proof(self):
+        """#10377: a clone whose origin is a repository of the host (a path,
+        `file://`) is not proved off-host, even when that origin names it."""
+        self.off_host.stop()
+        path = self.clone()
+        _git(path, "checkout", "-q", "-b", "wip")
+        self.commit(path)
+        _git(path, "push", "-q", "origin", "HEAD:refs/heads/wip")
+        row = self.plan_for(path, self.reap())
+        self.assertEqual(row["action"], "garde")
+        self.assertIn("not proved off-host", row["detail"])
+        self.assertIn(self.main, row["detail"])
+
+
+class OffHostTest(unittest.TestCase):
+    """#10377: only an URL that reaches another machine is an off-host proof."""
+
+    def test_forge_urls_are_off_host(self):
+        for url in ("https://github.com/manaty/ameesh.git",
+                    "ssh://git@forge.example:2222/x.git",
+                    "git://forge.example/x",
+                    "git@github.com:manaty/ameesh.git",
+                    "forge.example:team/x.git",
+                    "ssh://[2001:db8::1]/x.git"):
+            with self.subTest(url=url):
+                self.assertTrue(state_clones._off_host(url))
+
+    def test_local_urls_are_a_doubt(self):
+        here = state_clones.socket.gethostname()
+        for url in ("/home/ameesh/work/ameesh-train",
+                    "../ameesh-train", "ameesh-train",
+                    "file:///home/ameesh/work/ameesh-train",
+                    "ext::ssh -i key forge %S x", "fd::17",
+                    "https://localhost/x.git", "ssh://127.0.0.1/x",
+                    "ssh://[::1]/x", "localhost:x.git",
+                    "ssh://%s/x" % here, "%s.example.org:x" % here,
+                    "ftp://forge.example/x", ""):
+            with self.subTest(url=url):
+                self.assertFalse(state_clones._off_host(url))

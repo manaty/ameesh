@@ -45,7 +45,9 @@ only when ALL of this is proved:
 * no nested Git copy (a nested clone with its own work would go with it);
 * every local ref and a detached HEAD is proved preserved off-host right
   now (or the clone stays). The proof is the live origin, read again by
-  `git ls-remote` (one bounded read per origin, cached for the pass): an
+  `git ls-remote` (one bounded read per origin, cached for the pass) and
+  only when that origin is on another machine (a local path, `file://` or
+  this host's name is a doubt, #10377): an
   object named exactly by a live origin ref, a commit reachable from one
   of the commits a live ref names and present in the clone (`git
   rev-list`), or a derived train commit whose parents are proved and whose
@@ -71,6 +73,7 @@ import fcntl
 import json
 import os
 import re
+import socket
 import stat
 import subprocess
 import time
@@ -307,18 +310,63 @@ def _derived(path: str, sha: str, reachable, memo: dict, budget,
     return True
 
 
-def _origin_refs(path: str, cache: dict, budget) -> set | None:
+#: an URL with a scheme (`https://host/...`), its host captured
+_SCHEME_URL = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*)://([^/?#]*)")
+#: the scp-like form `[user@]host:path` (no slash before the colon, as Git)
+_SCP_URL = re.compile(r"^(?:[^@/]+@)?([^:/\[\]]+):")
+#: the transports that reach another machine
+_NETWORK_SCHEMES = {"https", "http", "ssh", "git", "git+ssh", "ssh+git"}
+#: names of this machine in an URL
+_LOCAL_HOSTS = {"localhost", "localhost.localdomain", "::1", "0.0.0.0"}
+
+
+def _off_host(url: str) -> bool:
+    """True when `url` reaches another machine (#10377).
+
+    A local path, a `file://` URL, a foreign transport (`ext::`, a remote
+    helper) or this machine's own name is no off-host proof: the clone of a
+    train whose origin is a repository of the host (an observed
+    `origin=/home/ameesh/work/ameesh-train`) would otherwise be removed on
+    the word of another copy on the same disk. Doubt keeps the clone."""
+    match = _SCHEME_URL.match(url)
+    if match:
+        if match.group(1).lower() not in _NETWORK_SCHEMES:
+            return False
+        host = match.group(2).rsplit("@", 1)[-1]
+        if host.startswith("["):
+            host = host[1:host.find("]")] if "]" in host else ""
+        else:
+            host = host.split(":", 1)[0]
+    else:
+        # `<transport>::<address>` is a remote helper, not a network host
+        match = None if "::" in url else _SCP_URL.match(url)
+        if not match:
+            return False
+        host = match.group(1)
+    host = host.lower().rstrip(".")
+    if not host or host in _LOCAL_HOSTS or host.startswith("127."):
+        return False
+    # this machine under its own name, short or qualified
+    here = socket.gethostname().lower().split(".", 1)[0]
+    return host.split(".", 1)[0] != here
+
+
+def _origin_url(path: str, budget) -> str | None:
+    """The fetch URL of origin as Git resolves it (`insteadOf` applied)."""
+    remote = hk._git(["remote", "get-url", "origin"], path, budget=budget)
+    if remote is None or remote.returncode != 0 or not remote.stdout.strip():
+        return None
+    return remote.stdout.strip()
+
+
+def _origin_refs(path: str, url: str, cache: dict, budget) -> set | None:
     """Every object id a live origin names right now, or None if unreadable.
 
     One `git ls-remote` per origin URL and pass (`cache`); a bound refuses an
     unreasonable listing, and a silent or unreadable forge is a doubt: the
     caller then keeps the clone. The listing is both the exact-name proof and
     the only base of the reachability proof; a cached remote-tracking ref is
-    never one (module docstring)."""
-    remote = hk._git(["remote", "get-url", "origin"], path, budget=budget)
-    if remote is None or remote.returncode != 0 or not remote.stdout.strip():
-        return None
-    url = remote.stdout.strip()
+    never one (module docstring). `url` is off-host (`_off_host`)."""
     if url in cache:
         return cache[url]
     if budget is not None and budget.expired():
@@ -361,7 +409,12 @@ def _refs_guards(path: str, *, budget, remote: dict) -> str:
         return "local refs unreadable"
     if not rows:
         return ""
-    origin = _origin_refs(path, remote, budget)
+    url = _origin_url(path, budget)
+    if url is not None and not _off_host(url):
+        ref, obj, _commit = rows[0]
+        return ("local ref %s (%s) not proved off-host (origin %s is on this "
+                "host)" % (ref, obj[:12], url))
+    origin = None if url is None else _origin_refs(path, url, remote, budget)
     if origin is None:
         ref, obj, _commit = rows[0]
         return "local ref %s (%s) not proved on origin (origin unreadable)" % (
