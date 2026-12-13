@@ -482,6 +482,30 @@ class Queue:
             "FROM vm_adapter_observations WHERE host=%s", (host,))
         return rows[0]["seen_ts"] if rows else None
 
+    def observation(self, host, *, max_age_s=None):
+        """#10382: last provider observation of a host, or None.
+
+        `on_ts` is the start of the uninterrupted observed run and `min_on_s`
+        the enrolled power-on hysteresis the worker publishes with it.
+        `max_age_s` bounds the reading's freshness: past it the stored values
+        no longer prove the worker is alive (stopped worker, failed provider
+        read), as `provider_state` already says (#9640)."""
+        if max_age_s is None:
+            rows = self.db.query(
+                "SELECT provider_state,extract(epoch from on_since)::float8 AS on_ts,"
+                "extract(epoch from off_since)::float8 AS off_ts,min_on_s,"
+                "extract(epoch from updated_at)::float8 AS seen_ts "
+                "FROM vm_adapter_observations WHERE host=%s", (host,))
+        else:
+            rows = self.db.query(
+                "SELECT provider_state,extract(epoch from on_since)::float8 AS on_ts,"
+                "extract(epoch from off_since)::float8 AS off_ts,min_on_s,"
+                "extract(epoch from updated_at)::float8 AS seen_ts "
+                "FROM vm_adapter_observations WHERE host=%s "
+                "AND updated_at >= clock_timestamp()-make_interval(secs=>%s)",
+                (host, float(max_age_s)))
+        return rows[0] if rows else None
+
     def provider_state(self, host, *, max_age_s=None):
         """#6074: provider state of the last worker tick, or None.
 
@@ -491,16 +515,8 @@ class Queue:
         lecture (worker arrêté, lecture fournisseur en échec) et None le dit,
         comme une observation absente. Sans borne (défaut), le dernier état
         reste rendu tel quel : les alertes de l'adaptateur le lisent ainsi."""
-        if max_age_s is None:
-            rows = self.db.query(
-                "SELECT provider_state FROM vm_adapter_observations WHERE host=%s",
-                (host,))
-        else:
-            rows = self.db.query(
-                "SELECT provider_state FROM vm_adapter_observations WHERE host=%s "
-                "AND updated_at >= clock_timestamp()-make_interval(secs=>%s)",
-                (host, float(max_age_s)))
-        return rows[0]['provider_state'] if rows else None
+        observation = self.observation(host, max_age_s=max_age_s)
+        return observation['provider_state'] if observation else None
 
     def finish(self, request, status, result):
         self.db.execute("UPDATE vm_adapter_requests SET status=%s,result=%s,"
@@ -542,11 +558,18 @@ class Queue:
                              (host, generation, epoch))
         return rows[0] if rows else None
 
-    def observe(self, host, state, max_gap_s):
+    def observe(self, host, state, max_gap_s, min_on_s=None):
+        """Record one provider reading; publish the enrolled `min_on_s`.
+
+        #10382: the power-on hysteresis is written with `on_since`, in the
+        same statement, so a reader never sees a fresh observation without
+        the bound that goes with it. A caller that does not pass it (an N-1
+        writer, a test) leaves the stored value alone and the alert keeps its
+        previous bound."""
         return self.db.query("""
-            INSERT INTO vm_adapter_observations(host,provider_state,on_since,off_since)
+            INSERT INTO vm_adapter_observations(host,provider_state,on_since,off_since,min_on_s)
             VALUES (%s,%s,CASE WHEN %s='running' THEN clock_timestamp() END,
-                          CASE WHEN %s='stopped' THEN clock_timestamp() END)
+                          CASE WHEN %s='stopped' THEN clock_timestamp() END,%s)
             ON CONFLICT(host) DO UPDATE SET
               on_since=CASE WHEN excluded.provider_state='running' AND
                   (vm_adapter_observations.provider_state <> 'running' OR
@@ -556,11 +579,14 @@ class Queue:
                   (vm_adapter_observations.provider_state <> 'stopped' OR
                   vm_adapter_observations.updated_at < clock_timestamp()-make_interval(secs=>%s))
                   THEN clock_timestamp() ELSE vm_adapter_observations.off_since END,
+              min_on_s=coalesce(excluded.min_on_s,vm_adapter_observations.min_on_s),
               provider_state=excluded.provider_state,updated_at=clock_timestamp()
             RETURNING extract(epoch FROM on_since)::float8 AS on_ts,
                       extract(epoch FROM off_since)::float8 AS off_ts,
-                      extract(epoch FROM poweron_at)::float8 AS poweron_ts,wake_delay_s
-        """, (host, state, state, state, float(max_gap_s), float(max_gap_s)))[0]
+                      extract(epoch FROM poweron_at)::float8 AS poweron_ts,wake_delay_s,
+                      min_on_s
+        """, (host, state, state, state, min_on_s,
+              float(max_gap_s), float(max_gap_s)))[0]
 
     def started(self, host):
         self.db.execute("UPDATE vm_adapter_observations SET "
