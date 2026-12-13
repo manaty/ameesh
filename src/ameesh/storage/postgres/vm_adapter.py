@@ -390,6 +390,15 @@ class Queue:
             "WHERE host=%s AND poweron_at IS NOT NULL", (host,))
         return bool(rows)
 
+    def poweron(self, host):
+        """#10423: the committed power-on of `host` and its last measured
+        wake delay, `{'poweron_ts', 'wake_delay_s'}`, or None without one."""
+        rows = self.db.query(
+            "SELECT extract(epoch FROM poweron_at)::float8 AS poweron_ts,"
+            "wake_delay_s FROM vm_adapter_observations "
+            "WHERE host=%s AND poweron_at IS NOT NULL", (host,))
+        return rows[0] if rows else None
+
     def stopped_since_done(self, host, generation, epoch, *, max_age_s):
         """#10374: release epoch of the settled stop that still holds, or None.
 

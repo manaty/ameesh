@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -371,6 +372,11 @@ class AdapterTest(PgTestCase):
         self.assertIsNone(seen['proof'])
         # The interrupted tick rolled nothing back: the intent is durable.
         self.assertTrue(self.q.powering('burst'))
+        # #10423: the staging executor reads the committed instant to bound
+        # its wait for the booting host.
+        poweron = self.q.poweron('burst')
+        self.assertIsInstance(poweron['poweron_ts'], float)
+        self.assertLess(abs(poweron['poweron_ts'] - time.time()), 600)
         self.assertIsNone(self.staging_proof())
         busy = self.q.pending('burst')[0]
         self.assertEqual(busy['result'], vm.POWERON_INTENT)
