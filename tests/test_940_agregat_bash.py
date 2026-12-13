@@ -109,6 +109,9 @@ class WorkflowContractTest(unittest.TestCase):
         "needs.qualification.outputs.packet": "--qualified-packet",
         "needs.qualification.outputs.head": "--qualified-head",
         "needs.qualification.outputs.tree": "--qualified-tree",
+        # #10414 : le run ci-full réutilisé et les atterrissages tolérés
+        "needs.qualification.outputs.run": "--qualified-run",
+        "needs.qualification.outputs.landing": "--qualified-landing",
     }
 
     #: les sorties de plan (JSON) sont citées en simple, le reste en double
