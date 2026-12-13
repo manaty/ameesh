@@ -12,9 +12,10 @@ le geste du pilote pendant que des agents dormaient. À l'ouverture du panier
   débit), ni retirés, ni tenus par leur budget (`account_turn.turn_hold`), ni
   sur un hôte fermé, du projet du panier (`backlog.fits`), sous le plafond §4 ;
   ni orchestrateur, ni porteur d'une fiche d'auditeur ;
-* préférence : le harnais dont un compte au forfait perd le plus au reset
-  (`debit.plan_losses`, la `plan_loss_at_reset` du débit), puis le moins chargé
-  (lots en build), puis le repos le plus long ;
+* préférence : l'agent dont le propre compte au forfait (`session_account`)
+  perd le plus au reset (`debit.plan_losses`, la `plan_loss_at_reset` du
+  débit), jamais la perte d'un autre compte du même harnais ; puis le moins
+  chargé (lots en build), puis le repos le plus long ;
 * l'écriture est celle de `ameesh work assign --claim` (`work.assign`) : la
   garde d'empreinte, la file #540 et la prise concurrente refusent comme pour
   le pilote ; un refus laisse le panier tel quel (le débit nomme le geste).
@@ -30,30 +31,44 @@ from typing import Any, Iterable, Mapping
 NOTE = "assigné à la création (#%d) : %s, au repos%s (#10418)"
 
 
-def harness_losses(losses: Iterable[Mapping[str, Any]]) -> dict[str, float]:
-    """`{harnais: perte}` : la plus forte perte au reset lisible parmi les
-    comptes au forfait du harnais (un relevé périmé ne compte pas)."""
-    out: dict[str, float] = {}
+def account_losses(losses: Iterable[Mapping[str, Any]]) -> dict[tuple, float]:
+    """`{(harnais, compte): perte}` : la perte au reset lisible de chaque
+    compte au forfait (un relevé périmé ne compte pas). Le compte par défaut
+    d'un harnais sans comptes nommés a la clé `(harnais, None)`."""
+    out: dict[tuple, float] = {}
     for row in losses or ():
         lost = row.get("lost")
         if row.get("stale") or lost is None:
             continue
         harness = str(row.get("harness") or "").strip().lower()
         if harness:
-            out[harness] = max(out.get(harness, 0.0), float(lost))
+            out[(harness, str(row.get("account") or "").strip() or None)] = float(lost)
     return out
 
 
-def rank(rows: Iterable[Mapping[str, Any]], *, losses: Mapping[str, float],
+def agent_loss(row: Mapping[str, Any], losses: Mapping[tuple, float]) -> float:
+    """La perte au reset du compte de l'agent lui-même (`session_account`,
+    L39) — jamais celle d'un autre compte du même harnais, qui peut être
+    celui d'un autre humain (B de cx2 sur 43c7af99965c). Compte inconnu :
+    seul le compte par défaut d'un harnais sans comptes nommés vaut ; sinon
+    aucune préférence (0)."""
+    harness = str(row.get("harness") or "").strip().lower()
+    account = str(row.get("session_account") or "").strip() or None
+    if account is not None:
+        return float(losses.get((harness, account), 0.0))
+    named = any(key[0] == harness and key[1] is not None for key in losses)
+    return 0.0 if named else float(losses.get((harness, None), 0.0))
+
+
+def rank(rows: Iterable[Mapping[str, Any]], *, losses: Mapping[tuple, float],
          builds: Mapping[str, int]) -> list[dict]:
     """Les candidats dans l'ordre de préférence : perte au reset de leur
-    harnais décroissante, puis le moins de lots en build, puis le repos le
-    plus long, puis le nom."""
+    propre compte décroissante (`agent_loss`), puis le moins de lots en
+    build, puis le repos le plus long, puis le nom."""
     from . import sous_utilisation
 
     def key(row):
-        harness = str(row.get("harness") or "").strip().lower()
-        return (-float(losses.get(harness, 0.0)), int(builds.get(row["name"], 0)),
+        return (-agent_loss(row, losses), int(builds.get(row["name"], 0)),
                 sous_utilisation.idle_since(row) or 0.0, row["name"])
 
     return sorted((dict(row) for row in rows), key=key)
@@ -125,8 +140,8 @@ def assign_at_creation(cfg, db, item: Mapping[str, Any], *, actor: str = "",
     except Exception:  # noqa: BLE001 - plafond illisible : on n'assigne pas
         return None
     builds = {row["name"]: st.work.count_builds(row["name"]) for row in pool}
-    by_harness = harness_losses(losses)
-    for agent in rank(pool, losses=by_harness, builds=builds):
+    by_account = account_losses(losses)
+    for agent in rank(pool, losses=by_account, builds=builds):
         name = agent["name"]
         if builds.get(name, 0) >= cap:
             continue
@@ -143,10 +158,12 @@ def assign_at_creation(cfg, db, item: Mapping[str, Any], *, actor: str = "",
             continue                    # refus propre à cet agent : au suivant
         if done.get("queue_warning"):
             continue                    # #540 : l'agent a déjà un lot non démarré
-        loss = by_harness.get(str(agent.get("harness") or "").strip().lower())
+        loss = agent_loss(agent, by_account)
         work.note(db, int(item["id"]), NOTE % (
             int(item["id"]), name,
-            " ; forfait %s perdu au reset %d %%" % (agent.get("harness"), round(loss * 100))
+            " ; forfait %s/%s perdu au reset %d %%" % (
+                agent.get("harness"), agent.get("session_account") or "défaut",
+                round(loss * 100))
             if loss else ""), actor=actor or "ameesh")
         return {"agent": name, "previous": done.get("previous")}
     return None

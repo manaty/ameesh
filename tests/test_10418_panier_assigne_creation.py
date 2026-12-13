@@ -20,23 +20,43 @@ PATH = "src/ameesh/storage/interface.py"
 
 
 class RankTest(unittest.TestCase):
-    def test_le_forfait_qui_perd_le_plus_puis_le_moins_charge(self):
-        losses = basket_assign.harness_losses([
-            {"harness": "claude", "account": "a", "lost": 0.94},
-            {"harness": "claude", "account": "b", "lost": 0.2},
-            {"harness": "codex", "account": "c", "lost": 0.5},
-            {"harness": "codex", "account": "d", "lost": 0.99, "stale": True},
-            {"harness": "deepseek", "account": None, "lost": None}])
-        self.assertEqual(losses, {"claude": 0.94, "codex": 0.5})
+    LOSSES = [{"harness": "claude", "account": "a", "lost": 0.94},
+              {"harness": "claude", "account": "b", "lost": 0.2},
+              {"harness": "codex", "account": "c", "lost": 0.5},
+              {"harness": "codex", "account": "d", "lost": 0.99, "stale": True},
+              {"harness": "deepseek", "account": None, "lost": None}]
+
+    def test_la_perte_est_lue_par_compte(self):
+        losses = basket_assign.account_losses(self.LOSSES)
+        self.assertEqual(losses, {("claude", "a"): 0.94, ("claude", "b"): 0.2,
+                                  ("codex", "c"): 0.5})
+
+    def test_deux_comptes_du_meme_harnais_chacun_sa_perte(self):
+        # B de cx2 : la perte du compte « a » (un autre humain) ne profite
+        # pas à l'agent du compte « b » du même harnais
+        losses = basket_assign.account_losses(self.LOSSES)
+        rows = [{"name": "clb", "harness": "claude", "session_account": "b"},
+                {"name": "cx", "harness": "codex", "session_account": "c"},
+                {"name": "cla", "harness": "claude", "session_account": "a"},
+                {"name": "ds", "harness": "deepseek"}]
+        ranked = basket_assign.rank(rows, losses=losses, builds={})
+        self.assertEqual([row["name"] for row in ranked], ["cla", "cx", "clb", "ds"])
+        self.assertEqual(basket_assign.agent_loss(rows[0], losses), 0.2)
+
+    def test_compte_inconnu_sans_preference_sauf_compte_par_defaut(self):
+        losses = basket_assign.account_losses(self.LOSSES)
+        self.assertEqual(basket_assign.agent_loss(
+            {"name": "x", "harness": "claude"}, losses), 0.0)
+        losses = basket_assign.account_losses(
+            [{"harness": "claude", "account": None, "lost": 0.7}])
+        self.assertEqual(basket_assign.agent_loss(
+            {"name": "x", "harness": "claude"}, losses), 0.7)
+
+    def test_a_perte_egale_le_moins_charge(self):
         rows = [{"name": "ds", "harness": "deepseek"},
                 {"name": "cx", "harness": "codex"},
-                {"name": "cl2", "harness": "claude"},
-                {"name": "cl1", "harness": "claude"}]
-        ranked = basket_assign.rank(rows, losses=losses,
-                                    builds={"cl2": 1, "cl1": 0})
-        self.assertEqual([row["name"] for row in ranked], ["cl1", "cl2", "cx", "ds"])
-        # sans jauge lisible : le moins chargé d'abord
-        ranked = basket_assign.rank(rows, losses={}, builds={"ds": 1, "cl2": 1, "cl1": 1})
+                {"name": "cl", "harness": "claude"}]
+        ranked = basket_assign.rank(rows, losses={}, builds={"ds": 1, "cl": 1})
         self.assertEqual(ranked[0]["name"], "cx")
 
 
@@ -127,8 +147,14 @@ class AssignAtCreationTest(_Base):
 
     def test_preference_au_forfait_sous_utilise(self):
         self.idle("ds1", harness="deepseek")
+        self.idle("cl0", harness="claude")
         self.idle("cl1", harness="claude")
-        losses = [{"harness": "claude", "account": "a", "lost": 0.9}]
+        registry.set_session(self.db, "cl0", "s-cl0", "b")
+        registry.set_session(self.db, "cl1", "s-cl1", "a")
+        # « cl0 » passe avant « cl1 » à perte égale (nom) : seule la perte
+        # de SON compte « a » fait choisir « cl1 »
+        losses = [{"harness": "claude", "account": "a", "lost": 0.9},
+                  {"harness": "claude", "account": "b", "lost": 0.1}]
         with mock.patch("ameesh.debit.plan_losses", return_value=losses):
             item = self.basket()
         self.assertEqual(work.get(self.db, item["id"])["assignee"], "cl1")
