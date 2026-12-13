@@ -1,10 +1,10 @@
 ---
 type: Study
 status: draft
-title: "Versionnement pour agents : contrats composés et attestations de tests"
+title: "Versionnement pour agents : contrats composés, attestations de tests et versions déployées"
 ---
 
-# Versionnement pour agents : contrats composés et attestations de tests
+# Versionnement pour agents : contrats composés, attestations de tests et versions déployées
 
 ## Décision et résultat attendu
 
@@ -19,6 +19,157 @@ avant de consommer un cycle de CI complète, et de savoir exactement quelle
 preuve peut être conservée quand cet arbre change. Git reste le support des
 branches, SHA, revues, PR et fusions. Ni changement de VCS, ni prod, argent
 ou secrets dans ce chantier.
+
+## Révision du 13/12/2026 : tranche 2, versions réellement déployées (lot #10426)
+
+Décision owner #254833, option a, réponse signée de human:smichea du
+13/12/2026 à 16:50 UTC, approbation #1601 ; preuve relisible par
+`ameesh decide show 254833 --json` (`proof_check.ok = true`). Elle promeut
+la suite de ce chantier en étude puis en lots, en parallèle du bilan de
+7 jours de l'auto-réparation. Comme la première version, cette révision ne
+crée aucun lot et n'active aucune porte : le pilote crée les lots V1 à V5
+après l'avis d'une autre famille et la lecture de l'auditeur.
+
+### État de la tranche 1
+
+Les huit unités A à H sont livrées : #6179 (registre), #6180 (règles
+initiales), #6181 (plan unique), #6182 (contrats de l'arbre composé avant
+poussée), #6183 (reprise de `paquet-horaire.py`), #6184 (format
+d'attestation), #6185 (réutilisation à l'arbre exact), #6186 (plan et
+registre déclarés par projet). D'autres lots les ont ensuite affinés, par
+exemple #6238, #8437, #8533, #9820, #10091 et #10330. #10414 applique
+l'égalité d'arbre à `main` : la suite complète y est sautée quand la fusion
+donne l'arbre déjà testé par la ci-full du paquet. Le reste de l'axe 1
+(attribution de faute, commutation, retrait sans revert) reste hors
+périmètre, comme prévu.
+
+### Constat : l'arbre attesté n'est pas ce qui tourne
+
+La tranche 1 prouve le contenu d'un arbre. Elle ne dit rien des versions
+que les hôtes exécutent. Trois cas relevés les 12 et 13/12 :
+
+| Composant | Constat | Source |
+| --- | --- | --- |
+| Adaptateur VM (`/opt/ameesh-vm-adapter`, AG1 à AG3) | Resté en 2.22.0 alors que la release 2.27.0 est active au staging sur les trois hôtes depuis le 13/12 à 16:23 UTC | Fil ameesh, #10401 |
+| Helper root R3 posé sur BG | La copie posée porte encore l'échéance codée de R3 (fin du 12/12, [R3.md](../../../deploy/vm-adapter/remote/R3.md)). Elle refuse depuis le 13/12 (bureau #254609). Sur `main`, `adapter-reinstall.py` porte déjà l'échéance renouvelée (#10401, décision #254462 a), mais seule une pose root d'une version ≥ 2.24.1 la met en service | #10401, #254609 |
+| Poste pc-smichea | Revenu en ligne vers 09:10 UTC le 13/12 avec ameesh 2.13.4 ; son rattrapage revient au bureau (§14), et #7165 reste ouvert | Fil ameesh, #7165 |
+
+Ces trois cas ont la même forme. Une release installe plusieurs
+composants, chacun par son propre chemin : le runtime des exécuteurs par
+le staging, le venv de l'adaptateur par un helper root, les helpers root
+par un geste root, le poste à son retour. Le staging n'atteste que le
+runtime. Les dépendances entre composants restent implicites : le helper
+attendu pour une release donnée n'est écrit nulle part, pas plus que la
+version de runtime que l'adaptateur accepte. Le décalage n'est donc
+remarqué qu'en lisant les rapports. #9870 en donne un précédent : chaque
+release a demandé un geste root répété, du 05/12 au 13/12. Aucune mesure
+de durée de ces décalages n'existe aujourd'hui ; V3 la produit. On ne
+l'estime pas ici.
+
+Cette tranche reprend la question ouverte de l'exploration sur les
+dépendances explicites, à l'échelle des composants déployés et non des
+patches.
+
+### Axe 4 — composants déclarés d'une release
+
+**Proposition.** Un registre versionné, déclaratif et propre à chaque
+projet, comme le registre des contrats (#6186). Pour chaque composant, il
+donne :
+
+- son nom ;
+- les classes d'hôtes qui le portent ;
+- son chemin de pose : staging, geste root, poste ;
+- l'exécutant responsable de ce chemin ;
+- la sonde de version, avec des argv fixes et sans shell ;
+- ses dépendances : version minimale d'un autre composant, et plage de
+  versions du runtime acceptées.
+
+Le moteur ne contient ni nom d'hôte ni nom de client (§7) ; les données
+ameesh (runtime, adaptateur VM, `adapter-catchup`, `adapter-reinstall`,
+runtime du poste) sont dans le dépôt. Un composant sans sonde ou une sonde
+en échec donne l'état non concluant, jamais « à jour ».
+
+### Axe 5 — attestation de déploiement par hôte
+
+**Proposition.** La santé de chaque hôte (doctor, R2 #10396 qui porte
+déjà la version installée de l'émetteur) relève la version de chaque
+composant déclaré. Un rapport compare cette version à celle qu'attend la
+release active au staging. Chaque paire hôte × composant reçoit l'un des
+états suivants :
+
+- `à-jour` ;
+- `en-retard` (avec l'âge du décalage) ;
+- `incompatible` (une dépendance déclarée n'est pas satisfaite) ;
+- `échéance-proche` ;
+- `non-concluant`.
+
+Les helpers root exposent leur version et leur échéance par une option de
+lecture seule. Root ne lit toujours rien du mesh : la frontière de R3 ne
+change pas. Une échéance codée devient donc visible avant le refus, et non
+plus après.
+
+Dans cette tranche, rien n'est retenu par ce rapport : ni staging, ni
+release, ni lot. §14 et §12 s'appliquent comme aujourd'hui, et un poste
+éteint ou manaty-mesh-1 reportable restent sans effet. Un décalage au-delà
+d'une borne de la politique canon du projet, ou une échéance proche, ouvre
+un lot repéré par empreinte (§6, §16). Ce lot est assigné à l'exécutant
+déclaré du chemin de pose, par exemple le bureau pour un geste root. Il est
+clos quand la sonde montre la version attendue.
+
+### Axe 6 — dépendance d'un changement envers un composant
+
+**Proposition.** Les chemins d'un diff sont reliés aux composants, avec
+les mêmes règles conservatrices que le registre des contrats : renommage,
+suppression, chemin inconnu. Un lot fusionné qui touche un composant
+posé hors staging, comme `deploy/vm-adapter/remote/**`, est « fusionné,
+en attente de pose ». Il n'est pas fait (§5) tant que l'attestation de
+l'axe 5 ne montre pas sa version sur les hôtes déclarés. #9876 en est
+l'exemple : livré dans le code, il ne prenait effet qu'après une pose
+root. Le débit affiche cet état, et son lot de pose est créé par l'axe 5.
+
+**Hors périmètre de la tranche 2.** Commutation de patches, attribution de
+faute par la carte, retrait sans revert, prod, nouveaux droits root ou
+changement de la frontière de R3, adaptation aux autres projets (une unité
+du type H viendra après l'activation sur ameesh).
+
+**Mesure.** On compare avant et après sur le staging réel :
+
+- nombre de décalages et âge médian entre l'activation d'une release au
+  staging et la pose de chaque composant ;
+- part détectée par le rapport plutôt que par une lecture humaine ;
+- échéances vues avant le refus.
+
+Point de départ : les trois cas ci-dessus, tous vus en lisant les
+rapports.
+
+**Activation et repli.** On procède dans l'ordre suivant :
+
+1. lecteurs compatibles ;
+2. données du registre ;
+3. sondes et rapport en observation ;
+4. lots par empreinte ;
+5. état « en attente de pose ».
+
+Chaque étape s'active par la politique canon du projet. Le repli est
+l'état actuel. Aucune tranche n'est laissée éteinte avant que la
+précédente soit active.
+
+### Découpage proposé au pilote (tranche 2)
+
+| Unité | Livrable et fichiers principaux | Tests ciblés attendus | Dépendances | Coût / capacité | Classe |
+| --- | --- | --- | --- | --- | --- |
+| V1 | Schéma et lecteur du registre des composants (nouveau module sous `src/ameesh/`) ; données ameesh sous `deploy/` | Registre invalide, composant sans sonde, dépendance circulaire, plage invalide, aucun nom d'hôte dans le moteur | Aucune | 3 h, Codex ou DeepSeek | Sensible (déploiement) |
+| V2 | Sondes de version dans la santé des hôtes ; option de version et d'échéance des helpers `adapter-catchup` et `adapter-reinstall`, en lecture seule | argv fixes, sonde en échec = non concluant, helper ancien sans option reconnu comme tel, aucun accès root au mesh | V1 | 3 h, Codex | Sensible (deux familles : code root) |
+| V3 | Rapport hôte × composant en observation (`ameesh staging` ou doctor), sans effet de porte | Cinq états, poste éteint ignoré, manaty-mesh-1 reportable, release active changée en cours de lecture | V1, V2 | 2 h, DeepSeek | Sensible |
+| V4 | Lot par empreinte pour un décalage au-delà de la borne canon ou une échéance proche, assigné à l'exécutant déclaré, clos par la sonde | Empreinte stable, pas de doublon, borne issue du canon compilé, clôture automatique | V3 | 2 h, DeepSeek | Sensible |
+| V5 | Chemins → composants et état « fusionné, en attente de pose » dans le cycle de vie et le débit | Renommage, chemin inconnu conservateur, lot staging seul inchangé, état levé par l'attestation | V1, V3 | 3 h, Codex | Sensible (cycle de vie) |
+
+V1 démarre seul. V2 et V5 peuvent avancer en parallèle après V1. V4
+attend le rapport V3. Pour V2, la première pose des helpers dotés de
+l'option de version reste un geste root du chemin autorisé de R3 ; ce lot
+ne la déclenche pas. Les empreintes communes (`exploitation.py`,
+`mechanics.py`, scripts de staging) sont bornées par le pilote à
+l'attribution.
 
 ## Constat et références
 
