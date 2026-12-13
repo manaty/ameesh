@@ -53,6 +53,15 @@ métadonnées déjà persistées (alertes et livraisons GitHub), depuis les entr
 gardées existantes ; elle n'ouvre aucun travail et ne transforme pas une route
 proposée en autorité.
 
+#10395 : A5 lit la politique inscrite au canon
+(`projects.<projet>.repair_policy`) par le lecteur U8 (`repair_policy.load`,
+#6636) au commit exact du canon appliqué. Une politique **vide** ou **en
+pause** est connue : aucune admission n'est possible, `admissions_evaluees`
+vaut alors 0 (une mesure) et `politique_motif` dit pourquoi. Une politique
+absente, illisible, invalide ou d'un schéma inconnu reste `inconnu`, avec le
+code du lecteur dans la raison. Tranche 1 : observation seule, le rapport
+n'appelle jamais `repair_policy.admit`.
+
 Sortie : `ameesh-repair-report/1` en `--json`, un tableau lisible sinon.
 """
 from __future__ import annotations
@@ -66,7 +75,8 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping, Sequence
 
-from . import repair_correlation, repair_signals, repair_triage, storage
+from . import (repair_correlation, repair_policy, repair_signals,
+               repair_triage, storage)
 
 SCHEMA = "ameesh-repair-report/1"
 #: la section « Écart mesuré sur une semaine » et ses requêtes reproductibles
@@ -160,13 +170,17 @@ UNKNOWN = {
         "les raisons des corrélations inconnues n'ont pas été lues : la vue "
         "des attestations manque"),
     "politique_presente": (
-        "aucune politique A5 écrite au canon (décision séparée) : l'absence "
+        "la politique A5 du canon n'a pas été lue : l'absence de lecture "
         "n'est pas une politique observée"),
+    "politique_motif": (
+        "la politique A5 du canon n'a pas été lue : aucun motif n'est connu"),
+    "politique_commit": (
+        "la politique A5 du canon n'a pas été lue : aucun commit du canon"),
     "admissions_evaluees": (
-        "aucune politique A5 : aucune admission de réparation n'a pu être "
+        "politique A5 inconnue : aucune admission de réparation n'a pu être "
         "évaluée ; un vide n'est pas un zéro"),
     "refus_motives": (
-        "aucune politique A5 : aucun motif de refus d'admission n'est mesuré"),
+        "politique A5 inconnue : aucun motif de refus d'admission n'est mesuré"),
     "plans_reproduction": (
         "aucun plan de reproduction structuré (symptôme, témoin négatif, "
         "périmètre) sur les lots de la cohorte"),
@@ -269,6 +283,11 @@ LIMITS = {
     "A5": (
         "politique absente ou inconnue : aucune nouvelle réparation "
         "automatique n'est admise, et ce rapport ne l'active pas",
+        "politique vide ou en pause : zéro admission est une mesure, la "
+        "politique interdisant toute admission nouvelle ; une politique "
+        "présente n'est pas évaluée en tranche 1 (observation seule)",
+        "la politique est lue au commit du canon appliqué au moment du "
+        "relevé, pas à celui de la fenêtre rejouée",
         "l'interrupteur arrête les admissions, jamais brutalement une action "
         "engagée ; ce lecteur n'actionne aucun interrupteur",
     ),
@@ -504,8 +523,12 @@ _SIGNAL_ALERTS_SQL = """
 
 def read(db, *, project: str = DEFAULT_PROJECT, now: Any = None,
          days: int = DEFAULT_DAYS, start: str | None = None,
-         end: str | None = None) -> dict[str, Any]:
+         end: str | None = None,
+         policy: repair_policy.Policy | None = None) -> dict[str, Any]:
     """Lit les mesures de la fenêtre et rend le rapport (`build`).
+
+    `policy` : la politique A5 déjà lue au canon (`load_policy`) ; sans elle,
+    A5 reste inconnu.
 
     Toutes les requêtes sont des SELECT, exécutées dans une transaction
     `READ ONLY` : une écriture accidentelle échouerait avant de modifier quoi
@@ -552,6 +575,7 @@ def read(db, *, project: str = DEFAULT_PROJECT, now: Any = None,
         retry_summary=retry_summary,
         active=active,
         journal=journal,
+        policy=policy,
     )
 
 
@@ -718,9 +742,88 @@ def _correlation_counters(reports: Sequence[Mapping[str, Any]] | None
     }
 
 
+#: #10395 — états A5 connus : une politique vide ou en pause interdit toute
+#: admission nouvelle, d'où un zéro mesuré et un motif explicite.
+POLICY_EMPTY = "vide"
+POLICY_PAUSED = "en pause"
+POLICY_PRESENT = "présente"
+POLICY_MOTIVES = {
+    POLICY_EMPTY: "politique vide",
+    POLICY_PAUSED: "admissions en pause",
+    POLICY_PRESENT: "règles inscrites",
+}
+
+
+def _policy_counters(policy: repair_policy.Policy | None
+                     ) -> tuple[dict[str, Any], dict[str, str]]:
+    """Les compteurs A5 depuis la politique U8, et leurs raisons d'inconnu.
+
+    Vide ou en pause : l'état, le motif et deux zéros mesurés (aucune
+    admission ne peut être évaluée ni refusée par ce rapport). Présente :
+    l'état est connu, les admissions ne sont pas évaluées en tranche 1.
+    Absente, illisible ou invalide : tout reste inconnu, avec le code du
+    lecteur dans la raison.
+    """
+    if policy is None:
+        return {"politique_presente": None, "politique_motif": None,
+                "politique_commit": None, "admissions_evaluees": None,
+                "refus_motives": None}, {}
+    commit = policy.commit or None
+    if policy.reason == "policy-empty":
+        state = POLICY_EMPTY
+    elif not policy.reason and policy.paused:
+        state = POLICY_PAUSED
+    elif not policy.reason:
+        state = POLICY_PRESENT
+    else:
+        why = ("politique A5 %s au canon (%s) : observation seule, ni zéro "
+               "ni politique supposés" % (
+                   "absente" if policy.reason == "policy-absent"
+                   else "illisible", policy.reason))
+        return {"politique_presente": None, "politique_motif": None,
+                "politique_commit": commit, "admissions_evaluees": None,
+                "refus_motives": None}, {
+            "politique_presente": why, "politique_motif": why,
+            "politique_commit": why, "admissions_evaluees": why,
+            "refus_motives": why}
+    measured = 0 if state != POLICY_PRESENT else None
+    why = ("politique présente : aucune admission n'est évaluée en tranche 1 "
+           "(observation seule, U9–U12 retenus)")
+    return {"politique_presente": state,
+            "politique_motif": POLICY_MOTIVES[state],
+            "politique_commit": commit,
+            "admissions_evaluees": measured,
+            "refus_motives": measured}, (
+        {} if measured is not None else
+        {"admissions_evaluees": why, "refus_motives": why})
+
+
+def load_policy(cfg, project: str) -> repair_policy.Policy:
+    """La politique A5 du canon appliqué, par le lecteur U8 (#10395).
+
+    Le premier canon configuré et sa première source git font foi (comme le
+    calendrier de release). Sans canon lisible, la politique est illisible,
+    jamais vide.
+    """
+    from . import canon as canon_mod
+    try:
+        canons = canon_mod.load_configured(cfg)
+        source = next((src for src in canons[0].sources
+                       if src.mode == "git" and src.repo and src.commit),
+                      None) if canons else None
+    except Exception:  # noqa: BLE001 - canon illisible : politique inconnue
+        source = None
+    if source is None:
+        return repair_policy.Policy(
+            project, reason="policy-unreadable",
+            detail="No readable git canon: observation only")
+    return repair_policy.load(source.repo, source.commit, project)
+
+
 def _capability(ident: str, title: str, counters: Mapping[str, Any],
-                limits: Sequence[str]) -> dict[str, Any]:
-    unknown = {key: UNKNOWN.get(key, DEFAULT_UNKNOWN)
+                limits: Sequence[str],
+                reasons: Mapping[str, str] | None = None) -> dict[str, Any]:
+    unknown = {key: (reasons or {}).get(key) or UNKNOWN.get(key, DEFAULT_UNKNOWN)
                for key, value in counters.items() if value is None}
     return {"id": ident, "title": title, "counters": dict(counters),
             "unknown": unknown, "limits": list(limits)}
@@ -741,7 +844,8 @@ def build(*, project: str = DEFAULT_PROJECT, at: float,
           environment: str = SIGNAL_ENVIRONMENT,
           is_ancestor=None,
           journal_summary: Mapping[str, Any] | None = None,
-          retry_summary: Mapping[str, Any] | None = None) -> dict[str, Any]:
+          retry_summary: Mapping[str, Any] | None = None,
+          policy: repair_policy.Policy | None = None) -> dict[str, Any]:
     """Assemble le rapport depuis les lignes lues (aucune base ici).
 
     Chaque mesure vaut `None` quand elle n'a pas pu être lue : le compteur
@@ -756,6 +860,8 @@ def build(*, project: str = DEFAULT_PROJECT, at: float,
     de U4 : sans lui, deux SHA inégaux restent `version-differente`.
     `retry_summary` est le résumé A11 de U14 (#6475) : sans lui, les compteurs
     de reprise sont inconnus, jamais zéro.
+    `policy` est la politique A5 rendue par le lecteur U8 (#10395) : sans
+    elle (appelant N-1), A5 reste inconnu.
     """
     if end <= start:
         raise RepairReportError("fenêtre vide ou inversée")
@@ -776,6 +882,7 @@ def build(*, project: str = DEFAULT_PROJECT, at: float,
     qa_transitions = _int(qa_returns, "reprises")
     qa_lots = _int(qa_returns, "lots")
     stage = _staging(staging)
+    policy_counters, policy_reasons = _policy_counters(policy)
 
     # #6323 — A1 : les enveloppes U2 des alertes lues ; A4 : leur corrélation
     # U4. Sans signal lu, aucun compteur n'est un zéro ; sans vue des
@@ -847,11 +954,7 @@ def build(*, project: str = DEFAULT_PROJECT, at: float,
             "demandes_staging": stage["requests"],
             **_correlation_counters(correlations),
         },
-        "A5": {
-            "politique_presente": None,
-            "admissions_evaluees": None,
-            "refus_motives": None,
-        },
+        "A5": policy_counters,
         "A6": {
             "retours_qa_build": qa_transitions,
             "lots_repris": qa_lots,
@@ -894,7 +997,8 @@ def build(*, project: str = DEFAULT_PROJECT, at: float,
             "syntheses": None,
         },
     }
-    capabilities = [_capability(ident, title, counters[ident], LIMITS[ident])
+    capabilities = [_capability(ident, title, counters[ident], LIMITS[ident],
+                                policy_reasons if ident == "A5" else None)
                     for ident, title in CAPABILITIES]
     span_days = (end - start) / 86400.0
     return {
@@ -997,11 +1101,13 @@ def main(argv: list[str] | None = None) -> int:
         at = _instant(args.at) if args.at is not None else float(int(time.time()))
         window(now=at, days=args.days, start=args.start, end=args.end)
         cfg = config_mod.load()
+        policy = load_policy(cfg, args.project)
         db = db_mod.connect(cfg)
         try:
             db_mod.require_schema(db, defer=True)
             report = read(db, project=args.project, now=at,
-                          days=args.days, start=args.start, end=args.end)
+                          days=args.days, start=args.start, end=args.end,
+                          policy=policy)
         finally:
             db.close()
         if args.json:
