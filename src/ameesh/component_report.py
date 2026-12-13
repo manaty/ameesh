@@ -109,6 +109,9 @@ class HostEntry:
     name: str
     kind: str | None
     host_class: str | None
+    #: #10438 : le poste nommé par la dernière attestation de staging. None =
+    #: aucune attestation lue (jamais « en ligne » par défaut).
+    online: bool | None = None
 
     @property
     def required(self) -> bool:
@@ -128,6 +131,8 @@ class Pair:
     placement: str = ""
     executor: str = ""
     alert: str | None = None
+    #: #10438 : l'hôte est attesté en ligne (utile au poste, reportable §14).
+    online: bool | None = None
 
     def to_dict(self) -> dict:
         return {"host": self.host, "component": self.component,
@@ -135,7 +140,7 @@ class Pair:
                 "detail": self.detail, "age_s": self.age_s,
                 "observed": self.observed, "source": self.source,
                 "placement": self.placement, "executor": self.executor,
-                "alert": self.alert}
+                "alert": self.alert, "online": self.online}
 
 
 @dataclass(frozen=True)
@@ -146,6 +151,9 @@ class Report:
     reason: str = ""
     now: float = 0.0
     registry_digest: str = ""
+    #: #10438 : les releases activées avant l'active, la plus récente d'abord,
+    #: pour compter les releases actives consécutives qu'un composant manque.
+    previous: tuple[Release, ...] = ()
 
     def counts(self, *, required_only: bool = True) -> dict:
         out = {state: 0 for state in dc.STATES}
@@ -218,6 +226,26 @@ def _missing_since(history: History, releases, identity: str,
     return since
 
 
+def _missing_since_fingerprint(history: History, source: str, releases,
+                               fingerprint: str, active: Release) -> float:
+    """#10438 : même datation pour une empreinte de helper root.
+
+    L'empreinte posée satisfait toute release dont l'arbre porte le même
+    contenu ; le retard court depuis l'activation de la plus ancienne release
+    qui ne le porte pas, sans s'arrêter à la seule release active. Une source
+    absente de l'arbre (``None``) arrête la lecture : elle ne prouve rien.
+    """
+    since = active.activated_at
+    for older in releases:
+        if older.activated_at >= since or older.sha == active.sha:
+            continue
+        expected = history.blob_fingerprint(older.sha, source)
+        if expected is None or expected == fingerprint:
+            break
+        since = older.activated_at
+    return since
+
+
 def pair_state(component: dc.Component, observation: Observation | None,
                release: Release | None, history: History, *, now: float,
                dependencies=None, releases=(),
@@ -269,9 +297,12 @@ def pair_state(component: dc.Component, observation: Observation | None,
             if observation.identity is None:
                 return (dc.INCONCLUSIVE, observation.reason
                         or "empreinte sans tag de release", None)
+            since = _missing_since_fingerprint(
+                history, component.source, releases,
+                observation.fingerprint, release)
             return (dc.BEHIND, "posé %s, release %s" % (
                 observation.identity, release.version or release.sha[:12]),
-                max(0.0, now - release.activated_at))
+                max(0.0, now - since))
     elif component.proof == "version":
         expected = release.version
         observed = _version_text(observation.identity)
@@ -353,9 +384,11 @@ def build(registry: dc.Registry, hosts, observations: dict,
                 observed=(observation.identity if observation else None),
                 source=(observation.source if observation else ""),
                 placement=component.placement, executor=component.executor,
-                alert=(observation.alert if observation else None)))
+                alert=(observation.alert if observation else None),
+                online=entry.online))
     return Report(release, tuple(pairs), stable=stable, reason=reason,
-                  now=now, registry_digest=registry.digest)
+                  now=now, registry_digest=registry.digest,
+                  previous=tuple(releases))
 
 
 def merge_process(held: Observation | None,
@@ -396,8 +429,12 @@ def collect(registry: dc.Registry, read_release, read_observations,
     versions)`` ; ``local`` (hôte, observations) complète la ligne de l'hôte
     qui lance le rapport, une observation locale concluante l'emportant —
     sauf pour une preuve de processus (``PROCESS_EVIDENCE``), où les deux
-    sont gardées et comparées (``merge_process``)."""
+    sont gardées et comparées (``merge_process``). ``hosts`` peut être un
+    appelable (#10438) : il est lu après la première release et avant les
+    observations, pour que la liste des hôtes suive l'attestation qui vient
+    d'être lue (poste en ligne)."""
     release, releases = read_release()
+    entries = hosts() if callable(hosts) else hosts
     observations, versions = read_observations()
     observations = dict(observations)
     versions = dict(versions or {})
@@ -427,7 +464,7 @@ def collect(registry: dc.Registry, read_release, read_observations,
         "release active changée pendant la lecture (%s → %s)" % (
             release.sha[:12] if release else "aucune",
             again.sha[:12] if again else "aucune"))
-    return build(registry, hosts, observations, again if stable else release,
+    return build(registry, entries, observations, again if stable else release,
                  history, now=now, releases=releases, versions=versions,
                  due_soon_s=due_soon_s, stable=stable, reason=reason)
 
@@ -625,10 +662,22 @@ def local_observations(registry: dc.Registry, host_class: str, *, repo=None,
     return out
 
 
-def topology_hosts(canons) -> dict:
-    """Les hôtes de la séquence staging déclarée, par nom (fiches Host)."""
+def topology_hosts(canons, attested=None) -> dict:
+    """Les hôtes de la séquence staging déclarée, par nom (fiches Host).
+
+    ``attested`` (#10438) : les attestations déjà lues, la plus récente
+    faisant foi. Un hôte nommé dans ses ``hotes`` est en ligne ; absent (donc
+    dans ``reportes``), il est hors ligne. Sans attestation fournie ou sans
+    aucune attestation, ``online`` reste ``None`` : jamais « en ligne » par
+    défaut.
+    """
     from . import canon as canon_mod
     topology = canon_mod.staging_topology(canons)
+    rows = list(attested) if attested is not None else None
+    online_hosts = None
+    if rows:
+        latest = max(rows, key=lambda row: int(row.get("id") or 0))
+        online_hosts = set((latest.get("data") or {}).get("hotes") or {})
     out = {}
     for name in topology.hosts:
         kind = None
@@ -637,7 +686,8 @@ def topology_hosts(canons) -> dict:
             if host is not None and host.staging is not None:
                 kind = host.staging.kind
                 break
-        out[name] = HostEntry(name, kind, CLASS_BY_KIND.get(kind))
+        online = name in online_hosts if online_hosts is not None else None
+        out[name] = HostEntry(name, kind, CLASS_BY_KIND.get(kind), online)
     return out
 
 
@@ -661,11 +711,19 @@ def report_from_db(db, cfg, *, now: float | None = None, registry=None,
     events = storage.of(db).events
     topology = topology_hosts(canons[:1])
     history = GitHistory(staging_watch.ancestry_repos(cfg))
+    latest = {}
 
     def read_release():
         attested = events.recent_type(release_cutoff.STAGING_EVENT, 60,
                                       ATTESTATION_HISTORY)
+        latest["attested"] = attested
         return releases_from(attested)
+
+    def hosts():
+        # #10438 : l'attestation déjà lue par `read_release` dit si le poste
+        # est en ligne ; aucune lecture supplémentaire, aucun nom en dur.
+        return list(topology_hosts(canons[:1],
+                                   attested=latest.get("attested")).values())
 
     def read_observations():
         attested = events.recent_type(release_cutoff.STAGING_EVENT, 60,
@@ -699,7 +757,7 @@ def report_from_db(db, cfg, *, now: float | None = None, registry=None,
             here = (host, local_observations(
                 registry, host_class, repo=component_probes.repository()))
     return collect(registry, read_release, read_observations, history,
-                   hosts=list(topology.values()), now=now, local=here)
+                   hosts=hosts, now=now, local=here)
 
 
 def _age(seconds) -> str:
@@ -726,6 +784,9 @@ def format_report(report: Report) -> list[str]:
             line += " — " + pair.detail
         if not pair.required:
             line += " [reportable §14, non compté]"
+        if pair.placement == "poste":
+            line += (" [poste en ligne]" if pair.online
+                     else " [poste éteint ou non attesté]")
         if pair.alert:
             line += " [alerte %s]" % pair.alert
         lines.append(line)
@@ -746,20 +807,52 @@ def main(argv=None) -> int:
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--no-local", action="store_true",
                         help="do not probe this host (shared evidence only)")
+    parser.add_argument("--reconcile", action="store_true",
+                        help="#10438: open/update/close the deployment lots "
+                             "allowed by the compiled `deployed` policy")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="with --reconcile: show the plans, write nothing")
     args = parser.parse_args(argv)
+    if args.dry_run and not args.reconcile:
+        parser.error("--dry-run requires --reconcile")
     from . import config, db as db_mod
     cfg = config.load()
     conn = db_mod.connect(cfg)
+    outcome = None
     try:
         report = report_from_db(conn, cfg, local=not args.no_local)
+        if args.reconcile:
+            from . import component_drift
+            try:
+                outcome = component_drift.reconcile_from_db(
+                    conn, cfg, report, dry_run=args.dry_run)
+            except component_drift.DriftError as exc:
+                print("staging-components: %s" % exc, file=sys.stderr)
+                return 2
     except dc.RegistryError as exc:
         print("staging-components: %s" % exc, file=sys.stderr)
         return 2
     finally:
         conn.close()
     if args.json:
-        print(json.dumps(report.to_dict(), ensure_ascii=False, sort_keys=True))
+        payload = report.to_dict()
+        if outcome is not None:
+            payload["reconcile"] = outcome
+        print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
     else:
         for line in format_report(report):
             print(line)
+        if outcome is not None:
+            if outcome.get("bounds") is None:
+                print("réconciliation : " + outcome["reason"])
+            else:
+                actions = outcome.get("actions") or []
+                for action in actions:
+                    print("réconciliation : %s #%s %s × %s — %s" % (
+                        action.get("action"), action.get("lot") or "?",
+                        action.get("host"), action.get("component"),
+                        action.get("reason") or ""))
+                print("réconciliation : %d geste(s)%s" % (
+                    len(actions),
+                    " (simulation, rien écrit)" if args.dry_run else ""))
     return 0
