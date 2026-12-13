@@ -1,0 +1,19 @@
+{"type": "vmadapter.worker", "ts": -60, "data": {"running_venv": "venv-999999999999", "version": "2.21.0"}}
+{"type": "staging.attested", "ts": 0, "data": {"sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+{"type": "staging.attested", "ts": 100, "data": {"sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+{"type": "vmadapter.worker", "ts": 600, "data": {"running_venv": "venv-aaaaaaaaaaaa", "version": "2.22.0"}}
+{"type": "vmadapter.worker", "ts": 3000, "data": {"running_venv": "venv-aaaaaaaaaaaa", "version": "2.22.0"}}
+{"type": "staging.attested", "ts": 3600, "data": {"sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}
+{"type": "vmadapter.worker", "ts": 4800, "data": {"running_venv": "venv-bbbbbbbbbbbb", "version": "2.22.1"}}
+{"type": "vmadapter.worker", "ts": 7000, "data": {"running_venv": "venv-bbbbbbbbbbbb", "version": "2.22.1"}}
+{"type": "staging.attested", "ts": 7200, "data": {"sha": "cccccccccccccccccccccccccccccccccccccccc"}}
+{"type": "vmadapter.worker", "ts": 8900, "data": {"running_venv": "venv-bbbbbbbbbbbb", "version": "2.22.1"}}
+{"type": "staging.attested", "ts": 9000, "data": {"sha": "dddddddddddddddddddddddddddddddddddddddd"}}
+{"type": "vmadapter.worker", "ts": 9600, "data": {"running_venv": "venv-dddddddddddd", "version": "2.23.0"}}
+{"type": "vmadapter.worker", "ts": 11900, "data": {"running_venv": "venv-dddddddddddd", "version": "2.23.0"}}
+{"type": "staging.attested", "ts": 12000, "data": {"sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}}
+{"type": "vmadapter.worker", "ts": 12100, "data": {"failure": "worker absent", "running_venv": "venv-888888888888"}}
+{"type": "vmadapter.worker", "ts": 12200, "data": {"version": "2.23.1"}}
+{"type": "vmadapter.worker", "ts": 12600, "data": {"running_venv": "venv-eeeeeeeeeeee", "version": "2.23.1"}}
+{"type": "vmadapter.worker", "ts": 14900, "data": {"running_venv": "venv-ffffffffffff", "version": "2.24.0"}}
+{"type": "staging.attested", "ts": 15000, "data": {"sha": "ffffffffffffffffffffffffffffffffffffffff"}}
