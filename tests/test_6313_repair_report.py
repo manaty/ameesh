@@ -280,6 +280,8 @@ class _RecordingTx:
             [],
             # #10397 : la couverture A6 lit un plan par lot de défaut
             [],
+            # #10398 : A8 lit une preuve par lot de défaut
+            [],
         ]
 
 
@@ -299,7 +301,7 @@ class ReadOnlyTest(unittest.TestCase):
                                     start=repair_report.iso_z(START),
                                     end=repair_report.iso_z(END))
         self.assertEqual(fake.calls[0], ("execute", "SET TRANSACTION READ ONLY"))
-        self.assertEqual(fake.calls[1], ("query_batch", 9))
+        self.assertEqual(fake.calls[1], ("query_batch", 10))
         self.assertTrue(report["read_only"])
 
 
