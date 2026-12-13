@@ -19,29 +19,34 @@ class EstimateFoldTest(unittest.TestCase):
                         module_p80_minutes=37, module_metric="effort",
                         module_delay_minutes=8640, module_delay_p80_minutes=8700)
         self.assertEqual(row, {"id": 1, "estimate_minutes": 17, "estimate": {
-            "minutes": 17, "kind": "module", "p80_minutes": 37, "metric": "effort",
+            "minutes": 17, "kind": "module", "source": None, "p80_minutes": 37,
+            "metric": "effort",
             "effort_minutes": 17, "effort_p80_minutes": 37,
             "delay_minutes": 8640, "delay_p80_minutes": 8700,
             "module": {"minutes": 17, "p80_minutes": 37, "metric": "effort",
-                       "delay_minutes": 8640, "delay_p80_minutes": 8700}}})
+                       "delay_minutes": 8640, "delay_p80_minutes": 8700,
+                       "level": None, "key": None, "samples": None}}})
 
     def test_human_in_force_has_no_p80_but_keeps_the_module_row(self):
         row = self.fold(estimate_minutes=240, estimate_kind="human", module_minutes=17,
                         module_p80_minutes=37, module_metric="effort",
                         module_delay_minutes=8640, module_delay_p80_minutes=8700)
         self.assertEqual(row["estimate"], {
-            "minutes": 240, "kind": "human", "p80_minutes": None, "metric": None,
+            "minutes": 240, "kind": "human", "source": None, "p80_minutes": None,
+            "metric": None,
             "effort_minutes": None, "effort_p80_minutes": None,
             "delay_minutes": None, "delay_p80_minutes": None,
             "module": {"minutes": 17, "p80_minutes": 37, "metric": "effort",
-                       "delay_minutes": 8640, "delay_p80_minutes": 8700}})
+                       "delay_minutes": 8640, "delay_p80_minutes": 8700,
+                       "level": None, "key": None, "samples": None}})
 
     def test_no_estimate(self):
         row = self.fold(estimate_minutes=None, estimate_kind=None, module_minutes=None,
                         module_p80_minutes=None, module_metric=None,
                         module_delay_minutes=None, module_delay_p80_minutes=None)
         self.assertEqual(row["estimate"], {
-            "minutes": None, "kind": None, "p80_minutes": None, "metric": None,
+            "minutes": None, "kind": None, "source": None, "p80_minutes": None,
+            "metric": None,
             "effort_minutes": None, "effort_p80_minutes": None,
             "delay_minutes": None, "delay_p80_minutes": None, "module": None})
 
@@ -86,19 +91,24 @@ class GanttEstimatePostgresTest(project_links_tests.ProjectLinksTest):
             view = roadmap_gantt.read(tx, ["acme/routing"])
         lots = {item["id"]: item for item in view["projects"][0]["lots"]}
         self.assertEqual(lots[module]["estimate_minutes"], 25)
+        # Rows written without a group (before #10181) read back as null.
+        legacy = {"level": None, "key": None, "samples": None}
         self.assertEqual(lots[module]["estimate"], {
-            "minutes": 25, "kind": "module", "p80_minutes": 50, "metric": "effort",
+            "minutes": 25, "kind": "module", "source": "module", "p80_minutes": 50,
+            "metric": "effort",
             "effort_minutes": 25, "effort_p80_minutes": 50,
             "delay_minutes": 5000, "delay_p80_minutes": 6000,
-            "module": {"minutes": 25, "p80_minutes": 50, "metric": "effort",
-                       "delay_minutes": 5000, "delay_p80_minutes": 6000}})
+            "module": dict({"minutes": 25, "p80_minutes": 50, "metric": "effort",
+                            "delay_minutes": 5000, "delay_p80_minutes": 6000}, **legacy)})
         self.assertEqual(lots[human]["estimate"], {
-            "minutes": 240, "kind": "human", "p80_minutes": None, "metric": None,
+            "minutes": 240, "kind": "human", "source": "triage", "p80_minutes": None,
+            "metric": None,
             "effort_minutes": None, "effort_p80_minutes": None,
             "delay_minutes": None, "delay_p80_minutes": None,
-            "module": {"minutes": 17, "p80_minutes": 37, "metric": "effort",
-                       "delay_minutes": 8640, "delay_p80_minutes": 8700}})
-        empty = {"minutes": None, "kind": None, "p80_minutes": None, "metric": None,
+            "module": dict({"minutes": 17, "p80_minutes": 37, "metric": "effort",
+                            "delay_minutes": 8640, "delay_p80_minutes": 8700}, **legacy)})
+        empty = {"minutes": None, "kind": None, "source": None, "p80_minutes": None,
+                 "metric": None,
                  "effort_minutes": None, "effort_p80_minutes": None,
                  "delay_minutes": None, "delay_p80_minutes": None, "module": None}
         self.assertEqual(lots[none]["estimate"], empty)

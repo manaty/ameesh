@@ -370,10 +370,13 @@ def automatic(db, *, project="", type="", size="", assignee=None,  # noqa: A002
     requester because the result is persisted for all lot readers (§8).
     The result is one compact dict, never the full
     contract: ``{minutes, p80_minutes, metric, delay_minutes,
-    delay_p80_minutes, samples, group}`` — the effort (``minutes``) and the
-    delay (``delay_minutes``) are distinct (#10185, owner decision #250096):
-    effort for the load, delay for the dates. A delay the corpus cannot give
-    stays None; it never blocks the effort. The caller writes the result with
+    delay_p80_minutes, samples, group, level, key}`` — the effort
+    (``minutes``) and the delay (``delay_minutes``) are distinct (#10185,
+    owner decision #250096): effort for the load, delay for the dates. A
+    delay the corpus cannot give stays None; it never blocks the effort.
+    `level` is the fallback level the engine selected for the effort
+    (``type`` for the widest one) and `key` its group values
+    (:func:`group_key`), #10181. The caller writes the result with
     `kind = 'module'`; it never overwrites a human estimate.
     """
     profile = None
@@ -413,7 +416,19 @@ def automatic(db, *, project="", type="", size="", assignee=None,  # noqa: A002
             "delay_p80_minutes": (max(1, int(round(float(delay_p80))))
                                   if delay_p80 is not None else None),
             "samples": int(effort.get("samples") or 0),
-            "group": effort.get("group") or {}}
+            "group": effort.get("group") or {},
+            "level": effort.get("level") or None,
+            "key": group_key(effort.get("level"), effort.get("group"))}
+
+
+def group_key(level, group) -> str | None:
+    """#10181: the selected group as ``dim=value`` pairs in the level's
+    order (``project=acme,type=bug``), or None without a level."""
+    if not level:
+        return None
+    group = group or {}
+    dims = [dim.strip() for dim in str(level).split(",") if dim.strip()]
+    return ",".join("%s=%s" % (dim, group.get(dim, UNKNOWN)) for dim in dims)
 
 
 def estimate(db, lot, *, assignee: str | None = None, cfg=None,

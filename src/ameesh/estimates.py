@@ -497,9 +497,10 @@ def attach_module_delay(db, rows: list[dict]) -> list[dict]:
 def module_of(estimates) -> dict | None:
     """#9775 : la dernière estimation du module dans l'historique du lot
     (`kind = 'module'`), ou None. Rend `{minutes, p80_minutes, metric,
-    delay_minutes, delay_p80_minutes, by, at_ts}` — le p50 et le p80 de
-    l'effort, la grandeur estimée, et #10185 le délai (demande → livraison),
-    distinct de l'effort.
+    delay_minutes, delay_p80_minutes, by, at_ts, level, key, samples}` — le
+    p50 et le p80 de l'effort, la grandeur estimée, et #10185 le délai
+    (demande → livraison), distinct de l'effort ; #10181 le groupe du repli
+    retenu, nul sur une ligne d'avant.
 
     Le délai vient de la dernière ligne du module, celle qui fait l'estimation
     en vigueur : une ligne écrite sans délai (version précédente, ou corpus
@@ -521,7 +522,9 @@ def module_of(estimates) -> dict | None:
             "delay_p80_minutes": (int(delay_p80)
                                   if delay_p80 is not None else None),
             "by": row.get("estimated_by") or "module",
-            "at_ts": _f(row.get("at_ts"))}
+            "at_ts": _f(row.get("at_ts")),
+            "level": row.get("level"), "key": row.get("group_key"),
+            "samples": row.get("samples")}
 
 
 def divergence(v: dict, module: dict | None) -> dict | None:

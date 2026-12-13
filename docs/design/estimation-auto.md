@@ -20,9 +20,11 @@ and the profile of the real assignee (registry couple `model/effort`; a bare
 feed the similar-lots search, never a quantile. The adapter is
 `work_estimate.automatic(...)`; it returns one compact result
 `{minutes, p80_minutes, metric: "effort", delay_minutes, delay_p80_minutes,
-samples, group}`, or `None` when the corpus cannot place the lot. The delay
-fields are null when the corpus cannot give a delay; that never blocks the
-effort.
+samples, group, level, key}`, or `None` when the corpus cannot place the lot.
+The delay fields are null when the corpus cannot give a delay; that never
+blocks the effort. `level` is the fallback level selected for the effort
+(`project,type,size,profile` … `type`) and `key` its group values in the
+level's order (`project=acme,type=bug`), #10181.
 
 The estimate is computed at the entry points that hold the estimate obligation
 (`work add` on the CLI, `mail --new-lot`, both with `require_estimate`), and
@@ -37,7 +39,8 @@ and never cancels the creation, which carries `estimate_warning`. A human
 estimate provided at the entry point is written as before.
 
 The result is written as one `work_item_estimates` row with
-`kind = 'module'`, its `p80_minutes` and its `metric`. `work_items.estimate_*`
+`kind = 'module'`, its `p80_minutes`, its `metric` and its fallback group
+(`level`, `group_key`, `samples`, #10181). `work_items.estimate_*`
 keeps the estimate **in force**:
 
 * no human estimate: the module estimate is in force (`source = module`,
@@ -77,9 +80,9 @@ lot unestimated; the owner chose `auto` (decision #250095, human:smichea,
 
 A lot estimated only from the type group therefore stays in the plan and in
 the totals. The adapter returns the selected `group` (`{"type": …}` for the
-widest level) and its `samples`; the companion lot #10181 carries the level
-with the module row and exposes it, with the sample count, in the persisted
-estimate and in `ameesh-portfolio-gantt/1` `estimate.module`, so a client can
+widest level), its `level` and its `samples`; #10181 stores them with the
+module row (migration 0662) and exposes `level`, `key` and `samples` in
+`ameesh-portfolio-gantt/1` `estimate.module`, so a client can
 display the value as low confidence without dropping the lot. The value stays
 reversible and measurable: a human estimate remains in force in front of it,
 and the reference table (#9774) measures the module like any other estimate.
@@ -138,6 +141,10 @@ Consumers:
 * `work show` and `work plan` print the in-force delay as
   `delay    : 6 d 0 h p50 · 6 d 6 h p80 (for dates, not load)` when the
   estimate comes from the module and carries one.
+
+Migration 0662 (#10181) adds three nullable columns: `level`, `group_key`
+and `samples` (`>= 0`), written only on module rows. Rows written before it,
+human rows and clear rows keep them null and read back unchanged.
 
 ## Divergence with the human estimate
 
