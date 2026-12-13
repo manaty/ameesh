@@ -79,6 +79,13 @@ après avis (`diffs_changes_apres_avis`), si le diff sort du périmètre du plan
 complet, de gel, d'avis ou d'empreinte à la tête gelée. A7 ne retient ni gel,
 ni avis, ni paquet, ni fusion : c'est une observation de la tranche 1.
 
+#10400 (R7/U18) : A12 lit la dernière synthèse déposée par la passe
+quotidienne de l'auditeur (`ameesh repair-sweep`, événement `repair.sweep`).
+La synthèse est une observation seule : compteurs de U1, alertes sans lot
+groupées par clé de cause R2 (`auth_blocked` comprise), pagination bornée et
+sources en échec nommées. Une fenêtre déjà synthétisée n'est jamais réécrite ;
+le rapport ne produit aucune synthèse lui-même et n'ouvre aucun lot.
+
 Sortie : `ameesh-repair-report/1` en `--json`, un tableau lisible sinon.
 """
 from __future__ import annotations
@@ -281,6 +288,24 @@ UNKNOWN = {
     "syntheses": (
         "aucune passe de balayage A12 mesurée ; le rapport ne clôt, ne "
         "supprime et ne répare rien"),
+    "derniere_synthese_fenetre": (
+        "aucune synthèse A12 déposée dans la fenêtre : la passe quotidienne "
+        "n'a pas tourné, ou a échoué avant son écriture"),
+    "derniere_synthese_changee": (
+        "aucune synthèse A12 déposée dans la fenêtre : la passe quotidienne "
+        "n'a pas tourné, ou a échoué avant son écriture"),
+    "derniere_synthese_digest": (
+        "aucune synthèse A12 déposée dans la fenêtre : la passe quotidienne "
+        "n'a pas tourné, ou a échoué avant son écriture"),
+    "derniere_synthese_alertes_sans_lot": (
+        "aucune synthèse A12 déposée dans la fenêtre : le regroupement des "
+        "alertes sans lot n'a pas de source"),
+    "alertes_sans_lot_par_cle": (
+        "aucune synthèse A12 déposée dans la fenêtre : le regroupement par "
+        "clé de cause R2 n'a pas de source"),
+    "synthese_sources_defaillantes": (
+        "aucune synthèse A12 déposée dans la fenêtre : aucune source n'a été "
+        "observée"),
 }
 
 #: Limites de lecture, reprises de « Ce que cela permet de conclure ».
@@ -427,8 +452,20 @@ LIMITS = {
         "journal garde aussi la première tentative comme dénominateur",
     ),
     "A12": (
-        "le balayage et la synthèse A12 ne sont pas encore mesurés ; ce "
-        "rapport ne clôt, ne supprime et ne répare rien",
+        "la passe quotidienne observe et synthétise seulement : elle n'ouvre "
+        "aucun lot, ne ferme rien et ne répare rien (tranche 1, #222968 a)",
+        "une seule synthèse par fenêtre journalière ; une relève du bail "
+        "reprend le curseur, une fenêtre déjà synthétisée n'est pas réécrite",
+        "les alertes sans lot sont groupées par clé de cause R2 ; sans clé "
+        "(N-1), le type d'alerte est le groupe, compté à part "
+        "(`sans_cle_cause`)",
+        "une page et un nombre de pages bornés : un regroupement tronqué est "
+        "partiel (`tronque`), jamais présenté comme un total exact",
+        "une source illisible est nommée dans la synthèse "
+        "(`sources_defaillantes`) et laisse ses compteurs inconnus, jamais à "
+        "zéro",
+        "le rapport lit la dernière synthèse de sa fenêtre ; il n'en produit "
+        "pas et ne relit pas les fenêtres antérieures",
         "une alerte sans référence de lot signale un runner, pas "
         "nécessairement un défaut de code",
     ),
@@ -732,6 +769,19 @@ _SIGNAL_ALERTS_SQL = """
      ORDER BY created_at, id
 """
 
+#: #10400 (R7/U18) : les synthèses A12 déjà déposées dans la fenêtre, la plus
+#: récente d'abord. Le type vient de la passe (`repair_sweep.EVENT`) : le
+#: rapport ne connaît pas le schéma de la synthèse au-delà de ce qu'il publie.
+_SWEEP_SQL = """
+    SELECT id, extract(epoch FROM created_at) AS cree, data
+      FROM ameesh_events
+     WHERE type = %s AND project = %s
+       AND created_at >= to_timestamp(%s)
+       AND created_at <  to_timestamp(%s)
+     ORDER BY id DESC
+     LIMIT 100
+"""
+
 
 def read(db, *, project: str = DEFAULT_PROJECT, now: Any = None,
          days: int = DEFAULT_DAYS, start: str | None = None,
@@ -770,6 +820,13 @@ def read(db, *, project: str = DEFAULT_PROJECT, now: Any = None,
             project=project, since=start_ts, until=end_ts)
         retry_summary = storage.of(tx).repair_signals.retry_summary(
             project=project, since=start_ts, until=end_ts)
+        # #10400 (R7/U18) : les synthèses A12 de la fenêtre, lues dans la même
+        # transaction en lecture seule. Le type est porté par la passe
+        # elle-même ; son absence (journal purgé, passe jamais lancée) est une
+        # liste vide, donc un zéro mesuré, jamais une inconnue.
+        from . import repair_sweep
+        sweeps = tx.query(_SWEEP_SQL, (repair_sweep.EVENT, project,
+                                       start_ts, end_ts))
         # #10399 : l'empreinte `diff` (table dev) est lue par le contrat de
         # stockage, dans la même transaction en lecture seule.
         authority_rows = _with_diff_footprints(tx, results[-1], at)
@@ -801,6 +858,7 @@ def read(db, *, project: str = DEFAULT_PROJECT, now: Any = None,
         plans=plan_rows,
         proofs=proof_rows,
         authority=authority_rows,
+        sweeps=sweeps,
     )
 
 
@@ -1103,6 +1161,74 @@ def _capability(ident: str, title: str, counters: Mapping[str, Any],
             "unknown": unknown, "limits": list(limits)}
 
 
+def _synthesis_counters(rows: Sequence[Mapping[str, Any]] | None
+                        ) -> tuple[dict[str, Any], dict[str, str]]:
+    """#10400 : A12 lit les synthèses déposées, la plus récente d'abord.
+
+    `rows is None` : la lecture n'a pas eu lieu, tout est inconnu. Une liste
+    vide est un zéro mesuré pour `syntheses`, mais les grandeurs de la
+    dernière synthèse restent inconnues (il n'y en a aucune) et leur raison
+    le dit. Une synthèse dont la source des alertes a échoué laisse le
+    regroupement inconnu, jamais un dictionnaire vide.
+    """
+    latest_keys = ("derniere_synthese_fenetre", "derniere_synthese_changee",
+                   "derniere_synthese_digest",
+                   "derniere_synthese_alertes_sans_lot",
+                   "alertes_sans_lot_par_cle", "synthese_sources_defaillantes")
+    if rows is None:
+        return ({"syntheses": None, **{key: None for key in latest_keys}}, {})
+    parsed = []
+    for row in rows:
+        data = row.get("data")
+        if isinstance(data, str):
+            try:
+                data = json.loads(data)
+            except ValueError:
+                data = None
+        parsed.append(data if isinstance(data, dict) else None)
+    counters: dict[str, Any] = {"syntheses": len(rows)}
+    reasons: dict[str, str] = {}
+    # la première ligne est la plus récente : une synthèse illisible ne fait
+    # pas remonter une synthèse antérieure à sa place.
+    latest = parsed[0] if parsed else None
+    if latest is None:
+        why = UNKNOWN["derniere_synthese_fenetre"]
+        counters.update({key: None for key in latest_keys})
+        return counters, {key: why for key in latest_keys}
+    window = latest.get("window") or {}
+    alerts = latest.get("alertes_sans_lot")
+    groups = None if alerts is None else alerts.get("par_cle")
+    by_key = None
+    if groups is not None:
+        by_key = {}
+        for group in groups:
+            if not isinstance(group, Mapping) or group.get("cle") is None:
+                continue
+            count = _int(group, "alertes")
+            if count is not None:
+                by_key[str(group["cle"])] = count
+    counters.update({
+        "derniere_synthese_fenetre": window.get("end"),
+        "derniere_synthese_changee": latest.get("changed"),
+        "derniere_synthese_digest": latest.get("digest"),
+        "derniere_synthese_alertes_sans_lot":
+            None if alerts is None else alerts.get("total"),
+        "alertes_sans_lot_par_cle": by_key,
+        "synthese_sources_defaillantes": latest.get("sources_defaillantes"),
+    })
+    if alerts is None:
+        reasons["derniere_synthese_alertes_sans_lot"] = (
+            "la dernière synthèse A12 déclare la source des alertes en échec : "
+            "aucun regroupement n'est mesuré")
+        reasons["alertes_sans_lot_par_cle"] = reasons[
+            "derniere_synthese_alertes_sans_lot"]
+    if counters["synthese_sources_defaillantes"] is None:
+        reasons["synthese_sources_defaillantes"] = (
+            "la dernière synthèse A12 ne nomme pas ses sources : sa lecture "
+            "est incomplète")
+    return counters, reasons
+
+
 def build(*, project: str = DEFAULT_PROJECT, at: float,
           start: float, end: float,
           cohort: Mapping[str, Any] | None,
@@ -1122,7 +1248,8 @@ def build(*, project: str = DEFAULT_PROJECT, at: float,
           policy: repair_policy.Policy | None = None,
           plans: Sequence[Mapping[str, Any]] | None = None,
           proofs: Sequence[Mapping[str, Any]] | None = None,
-          authority: Sequence[Mapping[str, Any]] | None = None) -> dict[str, Any]:
+          authority: Sequence[Mapping[str, Any]] | None = None,
+          sweeps: Sequence[Mapping[str, Any]] | None = None) -> dict[str, Any]:
     """Assemble le rapport depuis les lignes lues (aucune base ici).
 
     Chaque mesure vaut `None` quand elle n'a pas pu être lue : le compteur
@@ -1139,6 +1266,11 @@ def build(*, project: str = DEFAULT_PROJECT, at: float,
     de reprise sont inconnus, jamais zéro.
     `policy` est la politique A5 rendue par le lecteur U8 (#10395) : sans
     elle (appelant N-1), A5 reste inconnu.
+
+    `sweeps` (#10400, R7/U18) : les événements `repair.sweep` de la fenêtre,
+    du plus récent au plus ancien. Sans eux (appelant N-1), A12 reste
+    inconnu ; une liste vide est un zéro mesuré pour `syntheses`, mais la
+    dernière synthèse n'existe pas et ses grandeurs restent inconnues.
 
     `plans` (#10397, R3) est la lecture A6 : une ligne par lot de défaut de
     la cohorte, `{work_item_id, evidence}`. Sans elle (appelant N-1), la
@@ -1229,6 +1361,10 @@ def build(*, project: str = DEFAULT_PROJECT, at: float,
     def retry_counter(name):
         return (retry_totals.get(name)
                 if retry_totals is not None else None)
+
+    # #10400 (R7/U18) : A12 publie la dernière synthèse déposée par la passe
+    # quotidienne ; le rapport ne la produit pas et ne réécrit rien.
+    sweep_counters, sweep_reasons = _synthesis_counters(sweeps)
 
     counters = {
         "A1": {
@@ -1326,11 +1462,13 @@ def build(*, project: str = DEFAULT_PROJECT, at: float,
         "A12": {
             "alertes_levees": alert_total,
             "alertes_sans_reference_lot": alert_without,
-            "syntheses": None,
+            **sweep_counters,
         },
     }
     capabilities = [_capability(ident, title, counters[ident], LIMITS[ident],
-                                policy_reasons if ident == "A5" else None)
+                                policy_reasons if ident == "A5"
+                                else sweep_reasons if ident == "A12"
+                                else None)
                     for ident, title in CAPABILITIES]
     span_days = (end - start) / 86400.0
     return {

@@ -7,8 +7,9 @@ unité versionnée, alors que la carte canon de l'auditeur dit « un passage cou
 chaque heure ». Témoins : un candidat du rôle `auditeur` reçoit l'unité sous le
 nom de la copie manuelle (remplacée, pas doublée), chaque heure à :15, sous
 `role run auditeur` ; #10186 y ajoute la publication nocturne de la table de
-référence (même rôle, même bail) ; ce rôle ne touche pas au drop-in du
-notificateur ; un maillage sans rôle `auditeur` n'installe rien.
+référence (même rôle, même bail) ; #10400 y ajoute la synthèse quotidienne A12
+(même rôle, même bail, observation seule) ; ce rôle ne touche pas au drop-in
+du notificateur ; un maillage sans rôle `auditeur` n'installe rien.
 """
 from __future__ import annotations
 
@@ -35,11 +36,13 @@ class PlanTest(unittest.TestCase):
     def test_a_candidate_gets_the_auditor_passes(self):
         report = plan()
         self.assertEqual([item["name"] for item in report["timers"]],
-                         ["auditeur-court", "estimates"])
+                         ["auditeur-court", "estimates", "repair-sweep"])
         self.assertEqual([item["unit"] for item in report["timers"]],
-                         ["ameesh-auditeur-court", "ameesh-estimates"])
+                         ["ameesh-auditeur-court", "ameesh-estimates",
+                          "ameesh-repair-sweep"])
         self.assertEqual(report["timers"][0]["interval_s"], 3600)
         self.assertEqual(report["timers"][1]["interval_s"], 86400)
+        self.assertEqual(report["timers"][2]["interval_s"], 86400)
 
     def test_a_non_candidate_gets_nothing(self):
         self.assertEqual(plan(host="poste")["timers"], [])
