@@ -754,7 +754,18 @@ def add(db: Db, *, title: str, expected_value: str, value_score: int,
             impact["policy"] = work_footprints.policy_of(db, project)["unknown_policy"]
             impact["note"] = impact_analysis.note(impact)
     _record_impact(db, item, impact, actor)
-    return dict(item, basket=True)
+    item = dict(item, basket=True)
+    if item.get("basket_opened"):
+        # #10418 : le panier ouvert va à un agent au repos, sans attendre le
+        # geste du pilote ; une panne ne fait jamais tomber la création.
+        from . import basket_assign
+        try:
+            done = basket_assign.assign_at_creation(cfg, db, item, actor=actor, now=now)
+        except Exception:  # noqa: BLE001 - le débit nomme encore le geste
+            done = None
+        if done:
+            item = dict(item, assignee=done["agent"], assigned_at_creation=True)
+    return item
 
 
 def _record_impact(db: Db, item: dict, impact: dict | None, actor: str) -> None:

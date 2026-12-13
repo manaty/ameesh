@@ -84,7 +84,7 @@ from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping, Sequence
 
 from . import (reproduction_plan, repair_correlation, repair_policy,
-               repair_signals, repair_triage, storage)
+               repair_proof, repair_signals, repair_triage, storage)
 
 SCHEMA = "ameesh-repair-report/1"
 #: la section « Écart mesuré sur une semaine » et ses requêtes reproductibles
@@ -207,11 +207,21 @@ UNKNOWN = {
         "aucun reçu lié à un plan de réparation : les gestes hors portée ne "
         "sont pas mesurés"),
     "preuves_verification": (
-        "les preuves de vérification (prevalidation, attestation) ne sont pas "
-        "reliées à un plan de réparation"),
+        "les preuves avant/après de la cohorte n'ont pas été lues : une "
+        "preuve absente n'est pas mesurée par ce rapport"),
     "non_concluants": (
-        "aucune preuve de vérification reliée à un plan : les non-concluants "
-        "ne sont pas mesurés"),
+        "les preuves avant/après de la cohorte n'ont pas été lues : les "
+        "non-concluants ne sont pas mesurés"),
+    "preuves_non_probantes": (
+        "les preuves avant/après de la cohorte n'ont pas été lues"),
+    "preuves_rouges_apres": (
+        "les preuves avant/après de la cohorte n'ont pas été lues"),
+    "preuves_perimees": (
+        "les preuves avant/après de la cohorte n'ont pas été lues : un arbre "
+        "changé après la preuve n'est pas mesuré"),
+    "lots_sans_preuve": (
+        "les preuves avant/après de la cohorte n'ont pas été lues : l'absence "
+        "de preuve n'est pas comptée"),
     "decisions_sans_echeance": (
         "aucune mesure des demandes de décision sans échéance dans la fenêtre"),
     "escalades": (
@@ -329,6 +339,11 @@ LIMITS = {
         "absence de preuve n'est jamais verte ; le non-concluant ne retient "
         "pas à lui seul paquet ou release (canon §3)",
         "le rapport ne rejoue aucun test et ne signe aucune preuve",
+        "une preuve n'est probante que rouge sur l'arbre de base puis verte "
+        "sur l'arbre gelé, pour le dernier gel et le dernier plan du lot ; "
+        "un regel ou un plan changé la rend périmée",
+        "la preuve est une observation : absente ou non concluante, elle ne "
+        "retient ni gel, ni avis, ni paquet, ni fusion",
     ),
     "A9": (
         "une alerte de décision prouve l'usage de la file, pas l'absence de "
@@ -481,6 +496,41 @@ _PLAN_COVERAGE_SQL = """
      ORDER BY c.id
 """
 
+#: R4 (#10398) : la lecture A8 — un lot de défaut de la cohorte par ligne,
+#: avec sa dernière preuve avant/après, son dernier gel et son dernier plan,
+#: tous jusqu'à l'instant du relevé. Le LEFT JOIN garde les lots sans preuve.
+_PROOF_SQL = """
+    WITH cohort AS (
+      SELECT id
+        FROM work_items
+       WHERE app = %s AND type = 'bug'
+         AND created_at >= to_timestamp(%s)
+         AND created_at <  to_timestamp(%s)
+    )
+    SELECT c.id AS work_item_id, p.evidence AS proof, f.sha AS freeze_sha,
+           r.evidence AS plan
+      FROM cohort c
+      LEFT JOIN LATERAL (
+        SELECT evidence FROM work_item_events
+         WHERE work_item_id = c.id AND evidence IS NOT NULL
+           AND evidence->>'schema' = %s AND created_at <= to_timestamp(%s)
+         ORDER BY id DESC LIMIT 1
+      ) p ON true
+      LEFT JOIN LATERAL (
+        SELECT sha FROM work_item_milestones
+         WHERE work_item_id = c.id AND kind = 'frozen'
+           AND at <= to_timestamp(%s)
+         ORDER BY at DESC, id DESC LIMIT 1
+      ) f ON true
+      LEFT JOIN LATERAL (
+        SELECT evidence FROM work_item_events
+         WHERE work_item_id = c.id AND evidence IS NOT NULL
+           AND evidence->>'schema' = %s AND created_at <= to_timestamp(%s)
+         ORDER BY id DESC LIMIT 1
+      ) r ON true
+     ORDER BY c.id
+"""
+
 _ALERTS_SQL = """
     SELECT data->>'alert' AS alerte, count(*) AS levees,
            count(*) FILTER (WHERE data->>'lot' IS NULL) AS sans_reference_lot
@@ -604,13 +654,15 @@ def read(db, *, project: str = DEFAULT_PROJECT, now: Any = None,
             (_SIGNAL_ALERTS_SQL, (project, start_ts, end_ts)),
             (_PLAN_COVERAGE_SQL, (project, start_ts, end_ts,
                                   reproduction_plan.SCHEMA, at)),
+            (_PROOF_SQL, (project, start_ts, end_ts, repair_proof.SCHEMA, at,
+                          at, reproduction_plan.SCHEMA, at)),
         ])
         journal_summary = storage.of(tx).repair_signals.summary(
             project=project, since=start_ts, until=end_ts)
         retry_summary = storage.of(tx).repair_signals.retry_summary(
             project=project, since=start_ts, until=end_ts)
     cohort_rows, alert_rows, occurrence_rows, open_rows, link_rows, qa_rows, \
-        staging_rows, signal_rows, plan_rows = results
+        staging_rows, signal_rows, plan_rows, proof_rows = results
     # #6323 : la vue des attestations et le journal se lisent hors de la
     # transaction en lecture seule. Sans aucun signal, ces lectures ne
     # servent à rien : les compteurs A4 sont alors des zéros mesurés.
@@ -634,6 +686,7 @@ def read(db, *, project: str = DEFAULT_PROJECT, now: Any = None,
         journal=journal,
         policy=policy,
         plans=plan_rows,
+        proofs=proof_rows,
     )
 
 
@@ -910,7 +963,8 @@ def build(*, project: str = DEFAULT_PROJECT, at: float,
           journal_summary: Mapping[str, Any] | None = None,
           retry_summary: Mapping[str, Any] | None = None,
           policy: repair_policy.Policy | None = None,
-          plans: Sequence[Mapping[str, Any]] | None = None) -> dict[str, Any]:
+          plans: Sequence[Mapping[str, Any]] | None = None,
+          proofs: Sequence[Mapping[str, Any]] | None = None) -> dict[str, Any]:
     """Assemble le rapport depuis les lignes lues (aucune base ici).
 
     Chaque mesure vaut `None` quand elle n'a pas pu être lue : le compteur
@@ -932,6 +986,10 @@ def build(*, project: str = DEFAULT_PROJECT, at: float,
     la cohorte, `{work_item_id, evidence}`. Sans elle (appelant N-1), la
     couverture reste inconnue ; une lecture qui ne couvre pas exactement la
     cohorte est inconnue, jamais un zéro.
+
+    `proofs` (#10398, R4) est la lecture A8 : une ligne par lot de défaut de
+    la cohorte, `{work_item_id, proof, freeze_sha, plan}`. Sans elle
+    (appelant N-1), A8 reste inconnu ; une lecture partielle aussi.
     """
     if end <= start:
         raise RepairReportError("fenêtre vide ou inversée")
@@ -958,6 +1016,13 @@ def build(*, project: str = DEFAULT_PROJECT, at: float,
     # plans trouvés. Une lecture partielle reste inconnue.
     plan_counts = (reproduction_plan.coverage(plans, total=cohort_counts["lots"])
                    if plans is not None else None)
+    # #10398 (R4) : A8 classe la dernière preuve de chaque lot de défaut de
+    # la cohorte ; absente, périmée ou non concluante, elle reste comptée.
+    proof_counts = (repair_proof.counts(proofs, total=cohort_counts["lots"])
+                    if proofs is not None else None)
+
+    def proof(key):
+        return proof_counts[key] if proof_counts is not None else None
 
     # #6323 — A1 : les enveloppes U2 des alertes lues ; A4 : leur corrélation
     # U4. Sans signal lu, aucun compteur n'est un zéro ; sans vue des
@@ -1047,8 +1112,12 @@ def build(*, project: str = DEFAULT_PROJECT, at: float,
             "gestes_hors_scope": None,
         },
         "A8": {
-            "preuves_verification": None,
-            "non_concluants": None,
+            "preuves_verification": proof("probantes"),
+            "non_concluants": proof("non_concluants"),
+            "preuves_non_probantes": proof("non_probantes"),
+            "preuves_rouges_apres": proof("rouges_apres"),
+            "preuves_perimees": proof("perimees"),
+            "lots_sans_preuve": proof("sans_preuve"),
         },
         "A9": {
             "alertes_decision": decision_alerts,
