@@ -49,10 +49,12 @@ l'alerte du tick est conservée. Un lien récent ne masque donc jamais un
 processus resté sur l'ancienne release. Un tick périmé, ou absent, reste
 non concluant, quel que soit le lien : le processus n'est pas relevé.
 
-**Hôte hors de l'attestation** (#10469). Un composant prouvé par
-l'attestation, sur un hôte que la dernière attestation ne nomme pas (reporté,
-serveur sans exécutant), n'a plus qu'une attestation ancienne. La ligne prend
-alors la source la plus récente et la plus forte (``strongest``) : la version
+**Source la plus récente** (#10469). Un composant prouvé par l'attestation
+peut n'avoir qu'une attestation ancienne : hôte reporté ou serveur sans
+exécutant, que la dernière attestation ne nomme plus, ou qu'elle nomme avec
+un ``actif`` resté ancien (relecture cx2 de 2ea9067a8c65). Pour **chaque**
+hôte, la ligne prend la source la plus récente et la plus forte
+(``strongest``) : la version
 vivante de la présence de l'hôte (``ameesh hosts``, hôte en ligne) ; à défaut,
 le dernier rattrapage déclaré réussi (``ameesh release catchup``), marqué
 « déclaré, non prouvé » ; à défaut, l'attestation. Une source plus ancienne
@@ -673,17 +675,19 @@ def catchup_observations(declarations) -> dict:
 
 def off_attestation(observations: dict, attested, registry: dc.Registry,
                     topology, *, presence: dict, declared: dict) -> dict:
-    """#10469 : pour chaque hôte que la dernière attestation ne nomme pas,
-    la ligne de ses composants ``attestation`` prend ``strongest``.
+    """#10469 : pour chaque hôte, la ligne de ses composants ``attestation``
+    prend ``strongest`` entre l'attestation qui le nomme, sa présence en
+    ligne et son dernier rattrapage déclaré.
 
-    Un hôte nommé par la dernière attestation garde sa preuve : elle est
-    celle de la release active. Rend un nouveau dictionnaire."""
-    rows = list(attested or ())
-    latest = max(rows, key=lambda row: int(row.get("id") or 0)) if rows else {}
-    covered = set((latest.get("data") or {}).get("hotes") or {})
+    Être nommé par la dernière attestation ne protège pas un ``actif``
+    ancien : une présence ou un rattrapage postérieurs l'emportent, et
+    l'attestation garde la ligne tant que rien de plus récent ne parle.
+    ``attested`` reste accepté (appelants existants). Rend un nouveau
+    dictionnaire."""
+    del attested
     out = dict(observations)
     for host, entry in (topology or {}).items():
-        if host in covered or entry is None or not entry.host_class:
+        if entry is None or not entry.host_class:
             continue
         for component in registry.for_host_class(entry.host_class):
             if component.evidence != "attestation":

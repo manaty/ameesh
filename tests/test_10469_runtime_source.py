@@ -98,10 +98,54 @@ class SourceOrder(unittest.TestCase):
             "srv", B, result="failed")), "srv", "runtime")
         self.assertEqual(pair.state, dc.BEHIND)
 
-    def test_host_named_by_latest_attestation_keeps_its_proof(self):
-        pair = state_of(report([view("vm-1", A[:7])]), "vm-1", "runtime")
+    def test_host_named_by_latest_attestation_without_newer_source(self):
+        pair = state_of(report(), "vm-1", "runtime")
         self.assertEqual(pair.state, dc.UP_TO_DATE)
         self.assertTrue(pair.source.startswith("attestation"))
+
+    def test_named_with_old_active_then_newer_presence_is_up_to_date(self):
+        # relecture cx2 : la dernière attestation nomme srv avec un actif
+        # ancien (hors ligne à l'attestation) ; la présence postérieure dit B
+        rows = [dict(ATTESTED[0], data=dict(
+            ATTESTED[0]["data"], hotes={"vm-1": {"actif": B},
+                                        "srv": {"actif": A, "online": False}},
+            reportes={}))] + ATTESTED[1:]
+        observations = cr.off_attestation(
+            cr.attestation_observations(rows, REGISTRY, TOPOLOGY), rows,
+            REGISTRY, TOPOLOGY,
+            presence=cr.presence_observations([view("srv", B[:7])]),
+            declared={})
+        rep = cr.build(REGISTRY, HOSTS, observations, ACTIVE, FakeHistory(),
+                       now=NOW, releases=OLDER)
+        pair = state_of(rep, "srv", "runtime")
+        self.assertEqual(pair.state, dc.UP_TO_DATE)
+        self.assertEqual(pair.source, cr.PRESENCE)
+        # sans présence, l'actif ancien de l'attestation reste en retard
+        alone = cr.build(REGISTRY, HOSTS, cr.attestation_observations(
+            rows, REGISTRY, TOPOLOGY), ACTIVE, FakeHistory(), now=NOW,
+            releases=OLDER)
+        self.assertEqual(state_of(alone, "srv", "runtime").state, dc.BEHIND)
+
+    def test_named_with_old_active_then_later_catchup_is_declared(self):
+        rows = [dict(ATTESTED[0], data=dict(
+            ATTESTED[0]["data"], hotes={"vm-1": {"actif": B},
+                                        "srv": {"actif": A}},
+            reportes={}))] + ATTESTED[1:]
+        observations = cr.off_attestation(
+            cr.attestation_observations(rows, REGISTRY, TOPOLOGY), rows,
+            REGISTRY, TOPOLOGY, presence={},
+            declared=cr.catchup_observations(declaration("srv", B)))
+        rep = cr.build(REGISTRY, HOSTS, observations, ACTIVE, FakeHistory(),
+                       now=NOW, releases=OLDER)
+        pair = state_of(rep, "srv", "runtime")
+        self.assertEqual(pair.state, dc.UP_TO_DATE)
+        self.assertTrue(pair.declared)
+
+    def test_newer_presence_wins_over_a_current_attestation(self):
+        # la source la plus récente l'emporte aussi quand elle dit moins bien
+        pair = state_of(report([view("vm-1", A[:7])]), "vm-1", "runtime")
+        self.assertEqual(pair.state, dc.BEHIND)
+        self.assertEqual(pair.source, cr.PRESENCE)
 
     def test_format_names_presence(self):
         lines = cr.format_report(report([view("srv", B[:7])]))
