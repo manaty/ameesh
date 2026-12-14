@@ -387,6 +387,8 @@ PAUSED_RC = 4
 #: travail et le pilote est déjà prévenu. Ce n'est pas une panne du composeur,
 #: qui reste rc 1 et ouvre seule un lot d'empreinte §16.
 COMPOSITION_RED_RC = 5
+#: #10465 : refus de gel par `freeze-checks` rouge (src/ameesh/freeze_checks.py).
+FREEZE_CHECKS_RED_RE = re.compile(r"freeze refused \(checks-red\)")
 #: #6891 : la cible a avancé entre la composition et ses tests locaux. Rien
 #: n'est poussé ; le clone est déjà à jour (le `fetch` de `fresh_base`) et
 #: `paquet-horaire.py` relance aussitôt la composition sur la nouvelle tête,
@@ -8609,8 +8611,14 @@ def freeze_carrier(worktree: Path, carrier: int, head: str, note: str) -> str:
            "--sha", head, "--repo", str(worktree), "--note", note]
     proc = run_command(cmd, cwd=worktree, timeout=FREEZE_TIMEOUT)
     if proc.returncode != 0:
-        raise PaquetAutoError(
-            "gel du porteur #%d refusé : %s" % (carrier, _tail(_output(proc))))
+        output = _output(proc)
+        message = "gel du porteur #%d refusé : %s" % (carrier, _tail(output))
+        if FREEZE_CHECKS_RED_RE.search(output):
+            # #10465 : un contrôle de gel rouge (freeze-checks) juge le
+            # contenu composé, pas le composeur : rouge de composition
+            # (#6272), le pilote est prévenu, aucun lot d'empreinte §16.
+            raise CompositionRed(message)
+        raise PaquetAutoError(message)
     return _output(proc)
 
 
