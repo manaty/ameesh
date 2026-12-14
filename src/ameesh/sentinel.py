@@ -334,8 +334,9 @@ def _probe_env(environ, declared, profile, variable: str, home: str) -> dict:
 #: #10472: the fingerprint of a failure where the probe found no credential
 #: at all (no store file, no token, no key). Without it the failure row lost
 #: the fingerprint of the refused credential (the report overwrites it) and
-#: no fresh login could prove itself new: any credential that appears after
-#: an absence is new.
+#: no fresh login could prove itself new. The storage keeps the fingerprint
+#: of a credential already refused (`postgres.credentials.ABSENT`): the
+#: refused one restored stays failing, any other clears.
 ABSENT = "absent"
 
 #: the verdict of a probe during which the credential was replaced
@@ -630,8 +631,9 @@ def kept_failure(current: dict, verdict: Verdict) -> str:
     credential than the LAST failure's (fingerprints differ), replaces it —
     whenever that credential was installed (#210 r4: B installed while a turn
     with A still ran, then A failed). No fingerprint on either side: no
-    proof, kept. A failure that found no credential (`ABSENT`, #10472) is
-    lifted by any credential present since. A server-verified probe can also clear the failure after
+    proof, kept. A failure first seen with no credential (`ABSENT`, #10472)
+    is lifted by any credential present since; an absence after a refusal
+    keeps the refused fingerprint (storage). A server-verified probe can also clear the failure after
     spaced healthy probes (#8200): `check` counts them (`probe_streak`) and
     then treats the verdict as clearing."""
     if current.get("state") != "failing" or verdict.state == "failing":

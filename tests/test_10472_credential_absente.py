@@ -6,7 +6,9 @@ le nouveau login, `auth.json` absent : la sonde écrit « no credentials file »
 sans empreinte, ce qui efface A. Le fichier neuf (B) ne pouvait plus prouver
 qu'il était neuf : « no new credential since the last failure », agent
 `auth_blocked` jusqu'au geste manuel. Un échec sans credential porte désormais
-l'empreinte `ABSENT`, et toute credential présente ensuite la lève.
+l'empreinte `ABSENT` ; le stockage garde celle d'une credential déjà refusée
+(revue ameesh-cx2 #255377) : A → absence → A reste en échec, A → absence → B
+guérit.
 """
 from __future__ import annotations
 
@@ -18,6 +20,8 @@ from types import SimpleNamespace
 from unittest import mock
 
 from ameesh import accounts, sentinel
+from ameesh.storage.postgres import credentials as pg_credentials
+from tests.support import PgTestCase
 
 NOW = 1_800_000_000.0
 
@@ -83,6 +87,67 @@ class AbsentCredentialTest(unittest.TestCase):
         profile = accounts.Profile("codex", "k", kind="api_key_env", env="K_10472")
         v = sentinel.probe_codex(profile, NOW, environ={})
         self.assertEqual((v.state, v.fingerprint), ("failing", sentinel.ABSENT))
+
+
+class AbsenceKeepsRefusedFingerprintTest(PgTestCase):
+    """Le stockage : une absence ne remplace jamais l'empreinte refusée."""
+
+    def setUp(self):
+        super().setUp()
+        self.db.execute("delete from credential_health")
+        self.creds = pg_credentials.Credentials(self.db)
+        self.home = tempfile.mkdtemp(prefix="ameesh-10472-pg-")
+        self.profile = accounts.Profile("codex", "primaire", path=self.home)
+        self.cfg = SimpleNamespace(host="h1", accounts={}, credential_sentinel={})
+
+    def _probe(self, token=None):
+        path = os.path.join(self.home, "auth.json")
+        if token is None:
+            if os.path.exists(path):
+                os.remove(path)
+        else:
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump({"tokens": {"refresh_token": token}}, fh)
+        verdict = sentinel.probe_codex(self.profile, NOW)
+        with mock.patch.object(sentinel, "probe_all", return_value=[verdict]), \
+                mock.patch("ameesh.storage.of",
+                           return_value=SimpleNamespace(credentials=self.creds)), \
+                mock.patch("ameesh.relay.probe_credentials", return_value=[]):
+            return sentinel.check(self.cfg, self.db, now=NOW)[0]
+
+    def _refused(self, token):
+        self.creds.report("h1", "codex", "primaire", "failing", reason="http 401",
+                          source="turn", fingerprint=sentinel._digest(token))
+
+    def _fingerprint(self):
+        return self.creds.health("h1", "codex")["primaire"]["failing_fingerprint"]
+
+    def test_constant_matches_the_sentinel(self):
+        self.assertEqual(pg_credentials.ABSENT, sentinel.ABSENT)
+
+    def test_refused_then_absent_then_restored_stays_failing(self):
+        self._refused("A")
+        self.assertEqual(self._probe(None)["state"], "failing")
+        self.assertEqual(self._fingerprint(), sentinel._digest("A"))
+        row = self._probe("A")
+        self.assertEqual(row["state"], "failing")
+        self.assertIn("no new credential", row["kept"])
+
+    def test_refused_then_absent_then_fresh_login_clears(self):
+        self._refused("A")
+        self._probe(None)
+        self.assertEqual(self._probe("B")["state"], "healthy")
+        self.assertEqual(self.creds.health("h1", "codex")["primaire"]["state"], "healthy")
+
+    def test_first_failure_absent_then_any_credential_clears(self):
+        self.assertEqual(self._probe(None)["state"], "failing")
+        self.assertEqual(self._fingerprint(), sentinel.ABSENT)
+        self.assertEqual(self._probe("A")["state"], "healthy")
+
+    def test_a_refusal_after_an_absence_records_its_fingerprint(self):
+        self._probe(None)
+        self._refused("B")
+        self.assertEqual(self._fingerprint(), sentinel._digest("B"))
 
 
 if __name__ == "__main__":
