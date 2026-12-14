@@ -2502,14 +2502,20 @@ def build(*, items: Iterable[Mapping[str, Any]],
                 # ouverte du lot reconnaît explicitement : c'est la demande
                 # qui tranche, pas l'existence d'un lot du même numéro. Les
                 # autres numéros de lot restent des références de lot.
-                named.difference_update(set(by_id) - open_here)
+                pending_ids = {number for number, status in decision_states.items()
+                               if status == "pending"}
+                explicit = {int(m.group(1)) for m in re.finditer(
+                    r"d[ée]cision(?:\s+owner)?\s*(?:#|n[°o]\s*)?(\d+)\b",
+                    note, re.I)}
+                named.difference_update(set(by_id) - open_here - explicit)
+                open_named = named & pending_ids
                 if ident not in open_here:
                     named.discard(ident)
                 state = state_by_lot.get(ident)
                 entry["open_decision"] = bool(
-                    (named & open_here)
+                    open_named
                     or (state == lifecycle.WAITING_HUMAN and open_here))
-                entry["open_decision_ids"] = sorted(open_here)
+                entry["open_decision_ids"] = sorted(open_here | open_named)
                 entry["decision_claimed"] = bool(
                     _human_wait(state, note)
                     or _OWNER_DECISION_RE.search(note))
@@ -2945,7 +2951,9 @@ def build(*, items: Iterable[Mapping[str, Any]],
             cited = {int(match.group(1)) for match in _CITED_LOT.finditer(
                 str(row.get("cause") or ""))}
             depends = sorted(cited & dependencies_here)
-            if depends:
+            if depends and not any(
+                    state_by_lot.get(blocker) == lifecycle.WAITING_HUMAN
+                    or open_decisions.get(blocker) for blocker in depends):
                 row["depends_on"] = depends
                 continue
         # #6215 : un hold posé sur le lot de découpage avant la note
@@ -2996,6 +3004,22 @@ def build(*, items: Iterable[Mapping[str, Any]],
             })
             continue
         self_hold = bool(row.get("self_hold") and not row.get("pilot"))
+        human_blockers = []
+        if not row.get("undeployed") and not row.get("device"):
+            for blocker in sorted(blocked_by.get(int(row["lot"]), ())):
+                requests = open_decisions.get(blocker, ())
+                if state_by_lot.get(blocker) == lifecycle.WAITING_HUMAN or requests:
+                    human_blockers.append({"lot": blocker, "decisions": sorted(
+                        int(request["id"]) for request in requests if request.get("id") is not None)})
+        if human_blockers:
+            add_wait("hold", row, row["since_ts"], row.get("by") or "?",
+                     "attendre le bloqueur humain : " + ", ".join(
+                         "#%d" % b["lot"] + (" (décisions " + ", ".join(
+                             "#%d" % d for d in b["decisions"]) + ")"
+                             if b["decisions"] else "") for b in human_blockers),
+                     level=2, human=True, blocking_human=human_blockers,
+                     **dependents_of(row["lot"]))
+            continue
         if (self_hold and not row.get("open_decision")
                 and not row.get("open_decision_ids")
                 and row.get("decision_claimed")
