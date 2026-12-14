@@ -85,6 +85,15 @@ mécanique, ce que l'outillage exécute sans agent :
   supposé ; une valeur plus longue que le repos ordinaire ne l'allonge pas.
   Comme #4619, la clé n'entre au canon qu'une fois ce lecteur déployé : un
   lecteur antérieur refuse un bloc inconnu.
+- `deployed` (#10438, bloc optionnel, étude #10426 V4) : les bornes de
+  déploiement par chemin de pose, lues par `ameesh staging-components
+  --reconcile` — `staging_missed_releases` et `poste_missed_releases`
+  (releases actives consécutives tolérées ; un lot s'ouvre **au-delà**) et
+  `root_age_seconds` (âge maximal d'un composant posé par un geste root,
+  depuis l'activation de la plus ancienne release encore manquée). Bloc
+  absent : `None`, aucun lot de déploiement ; le rapport reste en
+  observation. Comme les autres blocs optionnels, la clé n'entre au canon
+  qu'une fois ce lecteur déployé.
 - `accounts.pace_multipliers` et `accounts.underused_loss` (#3647, canon §11,
   décision owner #141793 a) : le multiplicateur de rythme de chaque compte de
   forfait, par harnais et nom de compte (absent : ×1), et la perte prévue au
@@ -155,7 +164,7 @@ _SHA = re.compile(r"^([0-9a-f]{40}|[0-9a-f]{64})$")
 _DOCUMENT_KEYS = ("schema", "timezone", "cutoffs", "packets", "build", "ci", "reviews",
                   "merge", "prevalidation", "backlog", "staging", "accounts",
                   "paquet", "packet_tests", "file", "session", "auto_take", "projects", "prod_go_max_hours",
-                  "post_incident_bounds", "release", "veille")
+                  "post_incident_bounds", "release", "veille", "deployed")
 _OVERRIDE_KEYS = ("timezone", "cutoffs", "packets", "build", "ci", "production",
                   "contract_selection", "repair_policy", "prevalidation")
 _PRODUCTION_KEYS = ("branch", "workflows", "mode_marked_workflows")
@@ -191,6 +200,10 @@ _PACKET_TESTS_OPTIONAL = ("total_timeout_seconds", "contracts_timeout_seconds")
 #: #3256 A : clés du bloc optionnel `file` (déclencheur du lot de découpage)
 _FILE_KEYS = ("repos_part", "repos_s", "wake_mail_s")
 _VEILLE_KEYS = ("repos_epuise_s",)
+#: #10438 : bornes de déploiement par chemin de pose (étude #10426 V4).
+#: Bloc absent = aucun lot de déploiement ; présent, chaque borne est requise.
+_DEPLOYED_KEYS = ("staging_missed_releases", "root_age_seconds",
+                  "poste_missed_releases")
 #: #5005 : routage temporaire des prises automatiques.
 _AUTO_TAKE_KEYS = ("excluded_families", "expire")
 #: #4448 : clés du bloc optionnel `session` (rotation par harnais) ; #6046 :
@@ -317,6 +330,31 @@ class Staging:
         return {"waiting_lots_min": self.waiting_lots_min,
                 "before_cutoff_seconds": self.before_cutoff_seconds,
                 "before_packet_seconds": self.before_packet_seconds}
+
+
+@dataclass(frozen=True)
+class DeployedBounds:
+    """#10438 : bornes de déploiement d'un composant, par chemin de pose.
+
+    La borne est une politique du projet, jamais une constante du moteur :
+    ``staging_missed_releases`` et ``poste_missed_releases`` comptent les
+    releases actives consécutives qu'un composant peut manquer (1 = la release
+    active seule, 2 = la release active et la précédente, c'est-à-dire un
+    retard qui survit à la release suivante) ; un lot de pose s'ouvre
+    **au-delà** de la borne. ``root_age_seconds`` est l'âge maximal, depuis
+    l'activation de la plus ancienne release encore manquée, d'un composant
+    posé par un geste root. Le bloc absent vaut ``None`` : aucun lot de
+    déploiement, le rapport reste en observation.
+    """
+
+    staging_missed_releases: int
+    root_age_seconds: int
+    poste_missed_releases: int
+
+    def to_dict(self) -> dict:
+        return {"staging_missed_releases": self.staging_missed_releases,
+                "root_age_seconds": self.root_age_seconds,
+                "poste_missed_releases": self.poste_missed_releases}
 
 
 @dataclass(frozen=True)
@@ -529,6 +567,8 @@ class Document:
     #: #8029 : repos d'un hôte dont toutes les routes sont épuisées ; None =
     #: bloc absent (repos ordinaire)
     veille_repos_epuise_s: int | None = None
+    #: #10438 : bornes de déploiement par chemin de pose ; None = bloc absent
+    deployed: DeployedBounds | None = None
 
     # #7726: absent means production attestations cannot be issued.
     prod_go_max_hours: int | None = None
@@ -648,6 +688,9 @@ class Document:
         if self.veille_repos_epuise_s is not None:
             # #8029 : absent, la clé n'existe pas (compilation identique)
             payload["veille"] = {"repos_epuise_s": self.veille_repos_epuise_s}
+        if self.deployed is not None:
+            # #10438 : absent, la clé n'existe pas (compilation identique)
+            payload["deployed"] = self.deployed.to_dict()
         return payload
 
 
@@ -1406,6 +1449,25 @@ def _veille(value, where: str) -> int:
     return _positive_int(data.get("repos_epuise_s"), where + ".repos_epuise_s")
 
 
+def _deployed(value, where: str) -> DeployedBounds:
+    """Le bloc `deployed` (#10438) : les trois bornes de pose, entières > 0.
+
+    Aucune n'est optionnelle : un bloc présent mais partiel refuserait de
+    deviner la borne manquante. Le bloc absent vaut `None` et laisse le
+    rapport en observation, jamais un lot.
+    """
+    data = _mapping(value, where, _DEPLOYED_KEYS)
+    return DeployedBounds(
+        staging_missed_releases=_positive_int(
+            data.get("staging_missed_releases"),
+            where + ".staging_missed_releases"),
+        root_age_seconds=_positive_int(data.get("root_age_seconds"),
+                                       where + ".root_age_seconds"),
+        poste_missed_releases=_positive_int(
+            data.get("poste_missed_releases"),
+            where + ".poste_missed_releases"))
+
+
 def _auto_take(value, where: str, families: tuple[str, ...]) -> AutoTake:
     data = _mapping(value, where, _AUTO_TAKE_KEYS)
     excluded = data.get("excluded_families")
@@ -1529,6 +1591,8 @@ def compile_document(text: str, *, source: str = PATH) -> Document:
                  if "session" in parsed else None),
         veille_repos_epuise_s=(_veille(parsed["veille"], source + ".veille")
                                if "veille" in parsed else None),
+        deployed=(_deployed(parsed["deployed"], source + ".deployed")
+                  if "deployed" in parsed else None),
     )
 
 
