@@ -23,6 +23,8 @@ Task-oriented pages. Each one uses only commands that exist in the CLI; see the
   ameesh, one reversible step at a time; upgrade an existing installation.
 - [Migrate from 1.x to 2.0](migrate-to-2.0.md): the additive migrations, the
   optional human-effort role and the delegated roadmap dates.
+- [Releases and staging](releases-and-staging.md): freeze, review, packets
+  and the merge gate, a release per merged packet, staging, burst hosts.
 - [Cluster profile](cluster-profile.md): one persistent agent per Kubernetes
   pod.
 - [Progress view](progress-view.md): lots, agents, milestones and budget, as

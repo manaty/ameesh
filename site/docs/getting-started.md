@@ -72,6 +72,7 @@ export AMEESH_DSN=postgresql://agent_mesh@127.0.0.1:55432/agent_mesh
 export AMEESH_BIN_DIR="$PWD/tests/fakebin"   # fake claude / codex / dsh: no real harness is started
 export AMEESH_HUMANS=alice                   # names that are humans, not agents
 
+python3 -m ameesh --version                  # ameesh 2.29.5 on the current release
 python3 -m ameesh migrate                    # versioned migrations, idempotent
 python3 -m ameesh doctor --notify-test       # driver, schema, migrations, LISTEN/NOTIFY
 
@@ -106,8 +107,10 @@ python3 -m ameesh progress
 
 ## Next steps
 
+- What ameesh adds to a harness: [ameesh and the harness](why-ameesh.md).
 - Install ameesh for real: [Install on a workstation](guides/install.md).
 - Understand the model: [Concepts](concepts/index.md).
 - Describe your own team: [Write a canon](guides/write-a-canon.md).
 - Add domain rules: [Core and modules](concepts/core-and-modules.md) and [Write a module](guides/write-a-module.md).
+- From a merged change to a running host: [Releases and staging](guides/releases-and-staging.md).
 - Every command: [CLI reference](reference/cli.md).
