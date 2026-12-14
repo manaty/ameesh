@@ -823,6 +823,7 @@ def main(argv=None) -> int:
     cfg = config.load()
     conn = db_mod.connect(cfg)
     outcome = None
+    holds_outcome = None
     try:
         report = report_from_db(conn, cfg, local=not args.no_local)
         if args.reconcile:
@@ -831,6 +832,16 @@ def main(argv=None) -> int:
                 outcome = component_drift.reconcile_from_db(
                     conn, cfg, report, dry_run=args.dry_run)
             except component_drift.DriftError as exc:
+                print("staging-components: %s" % exc, file=sys.stderr)
+                return 2
+            # #10439 : les holds par composant hors staging se posent et se
+            # lèvent au même passage, après les lots de pose de V4 (l'issue 4
+            # les cite).
+            from . import undeployed_holds
+            try:
+                holds_outcome = undeployed_holds.reconcile_from_db(
+                    conn, cfg, report, dry_run=args.dry_run)
+            except undeployed_holds.HoldError as exc:
                 print("staging-components: %s" % exc, file=sys.stderr)
                 return 2
     except dc.RegistryError as exc:
@@ -842,6 +853,8 @@ def main(argv=None) -> int:
         payload = report.to_dict()
         if outcome is not None:
             payload["reconcile"] = outcome
+        if holds_outcome is not None:
+            payload["holds"] = holds_outcome
         print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
     else:
         for line in format_report(report):
@@ -858,5 +871,17 @@ def main(argv=None) -> int:
                         action.get("reason") or ""))
                 print("réconciliation : %d geste(s)%s" % (
                     len(actions),
+                    " (simulation, rien écrit)" if args.dry_run else ""))
+        if holds_outcome is not None:
+            if holds_outcome.get("bounds") is None:
+                print("holds : " + holds_outcome["reason"])
+            else:
+                for action in holds_outcome.get("actions") or []:
+                    print("hold : %s #%s %s × %s — %s" % (
+                        action.get("action"), action.get("lot") or "?",
+                        action.get("component"), action.get("placement") or "?",
+                        action.get("reason") or ""))
+                print("holds : %d geste(s)%s" % (
+                    len(holds_outcome.get("actions") or []),
                     " (simulation, rien écrit)" if args.dry_run else ""))
     return 0
