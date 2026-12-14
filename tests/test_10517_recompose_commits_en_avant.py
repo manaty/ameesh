@@ -92,8 +92,11 @@ class ForwardCommitsTest(unittest.TestCase):
         self.commit("lot.txt", "cible", "cible touche lot.txt")
         new_base = git(self.repo, "rev-parse", "HEAD")
         git(self.repo, "checkout", "-q", "paquet")
-        subprocess.run(["git", "-C", str(self.repo), "merge", "-q", "--no-ff",
-                        "main"], capture_output=True)
+        # conflit attendu (rc 1) : identité explicite, sans quoi un hôte
+        # sans identité git refuse la fusion avant de l'ouvrir
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t",
+                        "-c", "user.email=t@t", "merge", "-q", "--no-ff", "main"],
+                       capture_output=True)
         self.commit("lot.txt", "résolu", "mise à jour, conflit résolu")
         merge = git(self.repo, "rev-parse", "HEAD")
         self.assertEqual(len(git(self.repo, "rev-list", "--parents", "-n1",
