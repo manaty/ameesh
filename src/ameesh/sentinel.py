@@ -633,19 +633,26 @@ def kept_failure(current: dict, verdict: Verdict) -> str:
     with A still ran, then A failed). No fingerprint on either side: no
     proof, kept. A failure first seen with no credential (`ABSENT`, #10472)
     is lifted by any credential present since; an absence after a refusal
-    keeps the refused fingerprint (storage). A server-verified probe can also clear the failure after
-    spaced healthy probes (#8200): `check` counts them (`probe_streak`) and
-    then treats the verdict as clearing."""
+    keeps the refused fingerprint (storage). A failure recorded without a
+    fingerprint (older probe) can never be compared: only `ameesh accounts
+    healthy` lifts it, and the reason says so (#10472, pilot decision). A
+    server-verified probe can also clear the failure after spaced healthy
+    probes (#8200): `check` counts them (`probe_streak`) and then treats the
+    verdict as clearing."""
     if current.get("state") != "failing" or verdict.state == "failing":
         return ""
     failed = current.get("failing_fingerprint")
     if verdict.state == "healthy" and failed and verdict.fingerprint \
             and verdict.fingerprint != failed:
         return ""
+    healthy = "`ameesh accounts healthy %s%s`" % (
+        verdict.harness, " " + shlex.quote(verdict.account) if verdict.account else "")
+    if not failed:
+        return ("probe %s (%s) but no fingerprint recorded with the last failure: "
+                "a new login cannot be told apart; still failing — %s once the "
+                "account is checked to work" % (verdict.state, verdict.reason, healthy))
     return ("probe %s (%s) but no new credential since the last failure; still failing — "
-            "log in again, or `ameesh accounts healthy %s%s` once repaired"
-            % (verdict.state, verdict.reason, verdict.harness,
-               " " + shlex.quote(verdict.account) if verdict.account else ""))
+            "log in again, or %s once repaired" % (verdict.state, verdict.reason, healthy))
 
 
 def check(cfg, db, *, now: float | None = None, run=_run, environ=None,

@@ -271,8 +271,7 @@ def health_report(db, cfg: Config, profile, request, *, environ=None, run=None,
     (N2) : un verdict `healthy` sur la même empreinte ne prouve pas une
     credential neuve et ne devient jamais `healthy` ; la ligne existante
     n'est pas réécrite. `_UNMEASURED` (appelant historique/témoin) ne
-    déclenche pas cette preuve. Une empreinte neuve lève l'échec enregistré,
-    même sans empreinte (#10472), sauf si c'est celle de la credential refusée.
+    déclenche pas cette preuve.
 
     L'interface ne change pas (`host_preflight` lit la même table) ; seule
     l'alimentation est nouvelle. Rend l'état de la sonde, `""` si inconnu.
@@ -288,18 +287,10 @@ def health_report(db, cfg: Config, profile, request, *, environ=None, run=None,
     verdict = probe_health(cfg, profile, request.harness, environ=environ, run=run, now=now)
     if verdict is None:
         return ""
-    measured = verdict.state == "healthy" and credential_before is not _UNMEASURED
-    if measured and not _proves_new_credential(credential_before, verdict.fingerprint):
+    if (verdict.state == "healthy" and credential_before is not _UNMEASURED
+            and not _proves_new_credential(credential_before, verdict.fingerprint)):
         return "failing"
-    if measured:
-        # #10472 : la connexion elle-même prouve la credential neuve (empreinte
-        # avant ≠ après) ; une ligne `failing` sans empreinte (ancienne sonde)
-        # n'a rien à comparer et se lève ici. Seule la credential refusée,
-        # réinstallée telle quelle, reste en échec.
-        if current.get("state") == "failing" \
-                and current.get("failing_fingerprint") == verdict.fingerprint:
-            return "failing"
-    elif sentinel.kept_failure(current, verdict):
+    if sentinel.kept_failure(current, verdict):
         return "failing"
     written = store.report(cfg.host, request.harness, request.account, verdict.state,
                  reason=verdict.text(), source="sentinel", expires_at=verdict.expires_at,
