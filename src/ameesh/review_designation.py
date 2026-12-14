@@ -303,10 +303,77 @@ def live_family(row: Mapping, *, families) -> str:
     return family if family in families else ""
 
 
-def is_available(row: Mapping, *, closed_hosts: Iterable[str] = ()) -> bool:
+@dataclass(frozen=True)
+class RunnerLiveness:
+    """#10506 : l'horloge et la fenêtre de la preuve de vie d'un exécuteur.
+
+    `now` et `window_s` sont lus une fois par passe : un candidat n'est retenu
+    que si sa propre ligne de registre porte un `runner_seen_at` plus frais
+    que `window_s`, écrit par un exécuteur sur l'hôte courant de l'agent
+    (`runner_seen_host == host`) sous une identité d'exécuteur
+    (`runner_seen_owner` non vide). Même fenêtre que
+    `relocation.runner_liveness_s` : deux passages de relevé, au moins deux
+    minutes. Fournir cette preuve active le contrôle ; sans elle, les règles
+    de disponibilité antérieures s'appliquent. Doute : une ligne sans preuve
+    n'est pas candidate.
+
+    `now` vient de l'horloge de la base (`clock_timestamp()`, la même que
+    `write_runner_seen`), jamais de l'horloge locale d'un hôte : un décalage
+    d'horloge ferait passer une preuve fraîche pour périmée ou future et
+    viderait le vivier (#10506, relecture auditeur, précédent #2625).
+    """
+
+    now: float
+    window_s: float
+
+    def __post_init__(self):
+        object.__setattr__(self, "now", float(self.now))
+        object.__setattr__(self, "window_s", float(self.window_s))
+
+    @classmethod
+    def from_cfg(cls, cfg, *, now: float) -> "RunnerLiveness":
+        from . import relocation
+        return cls(now=float(now), window_s=relocation.runner_liveness_s(cfg))
+
+
+def has_live_runner(row: Mapping, *, liveness: RunnerLiveness) -> bool:
+    """Whether `row` proves a live runner for this agent on its host (#10506).
+
+    The proof is the runner's own liveness write (`Runner.report_liveness`,
+    #508/#4111): `runner_seen_at` fresh within `liveness.window_s`, on the
+    agent's declared host and under an executor owner. A missing, stale,
+    future, unreadable or other-host proof is not a proof. A host merely
+    having *some* live runner is not enough: on #10492 the host served nine
+    other agents while codex1's own unit was gone, and its `runner_seen_at`
+    had been stale for two days.
+    """
+    row = dict(row or {})
+    host = str(row.get("host") or "").strip()
+    seen_host = str(row.get("runner_seen_host") or "").strip()
+    owner = str(row.get("runner_seen_owner") or "").strip()
+    seen = row.get("runner_seen_ts")
+    if not host or not owner or seen_host != host or seen is None:
+        return False
+    try:
+        seen_ts = float(seen)
+        now = float(liveness.now)
+        window_s = float(liveness.window_s)
+    except (TypeError, ValueError):
+        return False
+    if not (math.isfinite(seen_ts) and math.isfinite(now)
+            and math.isfinite(window_s)) or window_s <= 0.0:
+        return False
+    age = now - seen_ts
+    return 0.0 <= age <= window_s
+
+
+def is_available(row: Mapping, *, closed_hosts: Iterable[str] = (),
+                 runner_liveness: Optional[RunnerLiveness] = None) -> bool:
     """Availability in the registry: neither stopped, nor dead, nor in a lost
     `blocked` pause, nor paused, nor under an operator pause, nor a human
-    session, nor on a host whose claims are closed (#3328, #3415, #4491).
+    session, nor on a host whose claims are closed (#3328, #3415, #4491),
+    nor without a fresh runner-liveness proof when `runner_liveness` is given
+    (#10506 : `has_live_runner`).
 
     An agent in a turn remains available: the mail waits for it and opens its
     next turn. Unavailable are a `stopped`/`dead`/`paused` agent (#3415: a
@@ -353,7 +420,11 @@ def is_available(row: Mapping, *, closed_hosts: Iterable[str] = ()) -> bool:
         return False
     host = str(row.get("host") or "").strip()
     closed = {str(value).strip() for value in closed_hosts or () if str(value).strip()}
-    return not (host and host in closed)
+    if host and host in closed:
+        return False
+    if runner_liveness is not None and not has_live_runner(row, liveness=runner_liveness):
+        return False
+    return True
 
 
 def is_short_window_pause(text: str) -> bool:
@@ -544,7 +615,8 @@ def candidates_from_registry(rows: Iterable[Mapping], *, loads: Optional[Mapping
                              closed_hosts: Iterable[str] = (),
                              unreadable_profiles: Optional[list] = None,
                              relief: Iterable[str] = (),
-                             unproductive: Iterable[str] = ()) -> list[Candidate]:
+                             unproductive: Iterable[str] = (),
+                             runner_liveness: Optional[RunnerLiveness] = None) -> list[Candidate]:
     """The candidates of a project: real family, availability, caller's charge.
 
     `loads` maps a name to the agent's charge (`review_designation_activation.
@@ -580,6 +652,11 @@ def candidates_from_registry(rows: Iterable[Mapping], *, loads: Optional[Mapping
     and bounds the guard; a 0/0 turn whose end is `completed` answered
     (#10256), and an absent, unknown or unreadable measure names nobody
     (doubt).
+    #10506: `runner_liveness` is the machine-read proof that an executor
+    serves each agent on its own host (`has_live_runner`); when the caller
+    passes it, a stale, missing, mismatched or future proof makes the
+    candidate unavailable, including the pace-relief path (a family in
+    shortage never revives a row whose runner is gone).
     """
     from . import review_pace_relief
     relief = {str(value or "").strip().lower() for value in relief or ()} - {""}
@@ -609,9 +686,12 @@ def candidates_from_registry(rows: Iterable[Mapping], *, loads: Optional[Mapping
         row = dict(row or {})
         model = str(row.get("model") or row.get("session_model") or "").strip()
         family = live_family(row, families=families)
-        available = is_available(row, closed_hosts=closed) or (
-            family in relief and review_pace_relief.pace_only_row(row)
-            and str(row.get("host") or "").strip() not in closed)
+        runner_ok = (runner_liveness is None
+                     or has_live_runner(row, liveness=runner_liveness))
+        available = runner_ok and (
+            is_available(row, closed_hosts=closed) or (
+                family in relief and review_pace_relief.pace_only_row(row)
+                and str(row.get("host") or "").strip() not in closed))
         if name in unproductive:
             # #10283 : un tour mesuré à zéro jeton n'a rien produit ; la
             # famille garde ses autres agents, ce nom seul attend un tour

@@ -162,6 +162,21 @@ class _Canon:
         return self.commit
 
 
+def mark_runner_live(db, name):
+    """#10506 : pose la preuve de vie d'un exécuteur sur la ligne de l'agent.
+
+    En production, `Runner.report_liveness` écrit `runner_seen_at/host/owner`
+    à chaque passage ; les témoins qui désignent automatiquement un relecteur
+    doivent donc porter cette preuve sur leur hôte courant. Un témoin du refus
+    la périme ou l'efface explicitement.
+    """
+    db.execute(
+        "UPDATE agent_registry SET runner_seen_at = clock_timestamp(),"
+        " runner_seen_host = host,"
+        " runner_seen_owner = 'runner-' || name || '@' || coalesce(host, '')"
+        " WHERE name = %s", (name,))
+
+
 def register_agent(db, name, **kwargs):
     """#4779 : enregistre un agent de test avec un profil de relecteur prouvé.
 
@@ -169,12 +184,15 @@ def register_agent(db, name, **kwargs):
     de test sans ces champs ne prouve pas la capacité `propose` et ne serait
     plus candidate. Le helper les pose après l'inscription, pour tous les
     agents du fichier (auteurs et pilotes compris, sans effet sur eux).
+    #10506 : il pose aussi la preuve de vie d'un exécuteur (`mark_runner_live`),
+    requise pour qu'un candidat soit retenu par la désignation automatique.
     """
     row = registry.upsert(db, name, **kwargs)
     db.execute(
         "UPDATE agent_registry SET capabilities ="
         " ARRAY['read','report-drift','propose'], roles = ARRAY['implementation']"
         " WHERE name = %s", (row["name"],))
+    mark_runner_live(db, row["name"])
     return row
 
 
@@ -189,6 +207,26 @@ class _ActivationFixture:
         # #2668: the gauge history is shared by the mesh; a test must not
         # inherit another test's plan pace (or the host's live readings)
         self.db.execute("DELETE FROM quota_gauge_readings")
+        # #10506 : comme le profil de relecteur (#4779), la preuve de vie d'un
+        # exécuteur est écrite en production par le runner (`runner_seen_*`).
+        # Un agent créé par un témoin de cette base reçoit cette preuve sur son
+        # hôte courant à l'INSERT ; un témoin du refus la périme ou l'efface
+        # après coup. `register_agent` la pose aussi explicitement pour les
+        # fichiers qui ne passent pas par ce `setUp`.
+        self.db.execute(
+            "CREATE OR REPLACE FUNCTION test_agent_runner_live()"
+            " RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN"
+            " IF NEW.runner_seen_at IS NULL THEN"
+            "  NEW.runner_seen_at := clock_timestamp();"
+            "  NEW.runner_seen_host := NEW.host;"
+            "  NEW.runner_seen_owner :="
+            "   'runner-' || NEW.name || '@' || coalesce(NEW.host, '');"
+            " END IF; RETURN NEW; END $$")
+        self.db.execute(
+            "DROP TRIGGER IF EXISTS test_agent_runner_live ON agent_registry")
+        self.db.execute(
+            "CREATE TRIGGER test_agent_runner_live BEFORE INSERT ON agent_registry"
+            " FOR EACH ROW EXECUTE FUNCTION test_agent_runner_live()")
         # #4779 : les agents de ces témoins sont des relecteurs : une ligne
         # neuve du registre de test reçoit le profil que `canon sync` écrit en
         # production (capacité `propose`, un rôle). Les témoins du refus
@@ -1615,8 +1653,12 @@ class UnreachableDesignationTest(_ActivationFixture, PgTestCase):
                         "DELETE FROM host_lifecycle WHERE host = %s", (host,))
 
     def _move_to_lost(self, name, host=None):
-        self.db.execute("UPDATE agent_registry SET host = %s WHERE name = %s",
-                        (host or self.LOST, name))
+        # #10506 : le déplacement place aussi la preuve de vie de l'exécuteur
+        # sur le nouvel hôte (c'est l'hôte fermé qui écarte l'agent, pas une
+        # preuve restée sur l'ancien hôte).
+        self.db.execute(
+            "UPDATE agent_registry SET host = %s, runner_seen_host = %s"
+            " WHERE name = %s", (host or self.LOST, host or self.LOST, name))
 
     def _designated(self, lot=None):
         shown = act.reviewers(self.cfg, self.db, lot or self.lot)

@@ -25,6 +25,7 @@ from ameesh import review_designation_activation as act
 from ameesh.work_reviewers import designated
 
 from .support import PgTestCase
+from .test_2447_review_designation_activation import mark_runner_live
 
 MECHANICS = """schema: ameesh-mechanics/1
 timezone: Europe/Paris
@@ -203,6 +204,7 @@ class _Fixture(PgTestCase):
                 "UPDATE agent_registry SET team = 'ameesh', capabilities ="
                 " ARRAY['read','report-drift','propose'], roles = ARRAY['implementation']"
                 " WHERE name = %s", (name,))
+            mark_runner_live(setup, name)
         self.item = work.add(setup, title="Désignation au gel", app="ameesh",
                              assignee="author", branch="lot/9-x",
                              branch_target="main")
@@ -286,11 +288,13 @@ class _Fixture(PgTestCase):
                             host=self.cfg.host, cwd=self.repo.root, status="stopped")
             self.db.execute("UPDATE agent_registry SET team = 'ameesh' WHERE name = %s",
                             (name,))
+            mark_runner_live(self.db, name)
         for name, harness in (("rev3", "claude"), ("rev4", "codex")):
             registry.upsert(self.db, name, harness=harness, host=self.cfg.host,
                             cwd=self.repo.root, status="idle")
             self.db.execute("UPDATE agent_registry SET team = 'ameesh' WHERE name = %s",
                             (name,))
+            mark_runner_live(self.db, name)
 
     def config_file(self) -> str:
         path = os.path.join(self.tmp, "config-2487.json")
@@ -601,6 +605,7 @@ class CarriedFreezeTest(_Fixture):
                             host=self.cfg.host, cwd=self.repo.root, status="idle")
             self.db.execute("UPDATE agent_registry SET team = 'ameesh' WHERE name = %s",
                             (name,))
+            mark_runner_live(self.db, name)
         changed = self.repo.author_commit()
         self.receipt(changed)
         self.db.execute("DELETE FROM agent_mailbox")
