@@ -3006,7 +3006,15 @@ def build(*, items: Iterable[Mapping[str, Any]],
         self_hold = bool(row.get("self_hold") and not row.get("pilot"))
         human_blockers = []
         if not row.get("undeployed") and not row.get("device"):
-            for blocker in sorted(blocked_by.get(int(row["lot"]), ())):
+            blockers = set(blocked_by.get(int(row["lot"]), ()))
+            if self_hold:
+                parent = _target_lot(int(row["lot"]), by_id[int(row["lot"])],
+                                     open_branches)
+                cited = {int(match.group(1)) for match in _CITED_LOT.finditer(
+                    str(row.get("cause") or ""))}
+                if parent is not None and parent in cited:
+                    blockers.add(parent)
+            for blocker in sorted(blockers):
                 requests = open_decisions.get(blocker, ())
                 if state_by_lot.get(blocker) == lifecycle.WAITING_HUMAN or requests:
                     human_blockers.append({"lot": blocker, "decisions": sorted(

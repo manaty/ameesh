@@ -218,6 +218,18 @@ class SelfHoldDebitTest(unittest.TestCase):
         self.assertEqual(report["slow_waits"], [])
         self.assertEqual(report["human_waits"], [])
 
+    def test_branche_cible_citee_en_attente_humaine(self):
+        report = run(items=[item(6624, branch="lot/6624-amont"),
+                            item(6625, branch_target="lot/6624-amont")],
+                     events=[event(6624, 1, T - H, "attente owner",
+                                   state="waiting_human"),
+                             event(6625, 2, T - 3 * H,
+                                   "hold: attend #6624 avant la bascule")])
+        self.assertEqual(report["slow_waits"], [])
+        row = next(r for r in report["human_waits"] if r["lot"] == 6625)
+        self.assertEqual(row["blocking_human"][0]["lot"], 6624)
+        self.assertEqual(check(report), 0)
+
     def test_hold_citant_la_branche_cible_d_un_lot_ouvert_n_est_pas_une_attente_d_agent(self):
         report = run(
             items=[item(6624, branch="lot/6624-amont"),
