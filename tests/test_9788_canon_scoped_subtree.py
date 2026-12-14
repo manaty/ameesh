@@ -17,6 +17,7 @@ canon key, undoing the correct sync another writer did of the same commit.
 """
 from __future__ import annotations
 
+import json
 import os
 import types as types_mod
 import unittest
@@ -41,6 +42,19 @@ ROOT_MANIFEST = (
 
 PACKAGE = ("---\ntype: WorkPackage\ntitle: jalon pt\nkind: milestone\n"
            "responsible: human:bob\nteam: contoso\n---\n")
+
+#: #10551 : forme d'un manifeste de fédération partagé — les membres
+#: `knowledge` n'ont ni `workspace_path` ni déclaration ameesh.
+KNOWLEDGE_MANIFEST = (
+    'federation: "0.1"\nid: contoso-engineering\nroot: home\n\nmembers:\n'
+    "  - id: home\n    ref: main\n    bundle: .\n    entrypoint: index.md\n"
+    "    workspace_path: home\n    enforcement: required\n"
+    "  - id: api-gw\n    ref: develop\n    bundle: knowledge\n"
+    "    entrypoint: index.md\n    enforcement: migrating\n"
+    "  - id: customer-portal\n    ref: main\n    bundle: knowledge\n"
+    "    entrypoint: index.md\n    enforcement: migrating\n"
+    "extensions:\n  ameesh:\n    scope: ameesh\n    projects:\n"
+    "      contoso:\n        modules: [contoso]\n")
 
 
 def pairs(db):
@@ -217,6 +231,180 @@ class ScopedSubtreeSyncTest(test_canon._CanonDbCase):
         scoped = canon.load(os.path.join(clone, "ameesh"))
         self.assertIsNotNone(scoped.federation)
         self.assertIs(scoped.federation_partial, True)
+
+    def whole_scope_home(self, member_entry="", ameesh_members=""):
+        _bare, clone = publish(self.make_tmp(), "home")
+        write(clone, "federation.yaml", (
+            'federation: "0.1"\nid: home\nroot: home\nmembers:\n'
+            "  - id: home\n    ref: main\n    bundle: .\n    workspace_path: home\n"
+            "%s"
+            "extensions:\n  ameesh:\n    scope: ameesh\n    projects:\n"
+            "      contoso:\n        modules: [contoso]\n%s"
+            % (member_entry, ameesh_members)))
+        write(clone, "ameesh/plan/pt.md", PACKAGE)
+        commit_all(clone, "home")
+        return clone
+
+    def test_whole_scope_with_knowledge_only_members_applies_modules(self):
+        _bare, clone = publish(self.make_tmp(), "home")
+        write(clone, "federation.yaml", KNOWLEDGE_MANIFEST)
+        write(clone, "ameesh/plan/pt.md", PACKAGE)
+        commit_all(clone, "home")
+        whole = canon.load(clone)
+        scoped = canon.load(os.path.join(clone, "ameesh"))
+        self.assertIs(scoped.federation_partial, False)
+        self.assertEqual(scoped.federation_partial_reason, "")
+        self.assertFalse([f for f in scoped.load_findings
+                          if f.code == "member-absent"])
+        commit = scoped.sources[0].commit
+        with contoso_points():
+            modules.sync(self.db, whole)
+            self.assertEqual(pairs(self.db), [("contoso", "contoso")])
+            result = modules.sync(self.db, scoped)
+        self.assertEqual((result.status, result.reason, result.commit),
+                         ("applied", "", commit))
+        self.assertEqual(result.label, "applied")
+        self.assertEqual(pairs(self.db), [("contoso", "contoso")])
+
+    def test_knowledge_only_members_do_not_make_the_subtree_partial(self):
+        clone = self.whole_scope_home(
+            "  - id: knowledge\n    ref: main\n    bundle: knowledge\n")
+        scoped = canon.load(os.path.join(clone, "ameesh"))
+        self.assertIs(scoped.federation_partial, False)
+        self.assertEqual(scoped.federation_partial_reason, "")
+
+    def test_other_member_declarations_keep_the_subtree_partial(self):
+        cases = [
+            ("workspace_path",
+             "  - id: outil\n    ref: main\n    bundle: .\n    workspace_path: outil\n",
+             "", "read locally"),
+            ("legacy ameesh",
+             "  - id: outil\n    ref: main\n    bundle: .\n"
+             "    ameesh:\n      scope: ameesh\n", "", "declares ameesh"),
+            ("member selection",
+             "  - id: outil\n    ref: main\n    bundle: .\n"
+             "    projects: [contoso]\n", "", "module selections"),
+            ("extensions ameesh",
+             "  - id: outil\n    ref: main\n    bundle: .\n",
+             "    members:\n      outil:\n        scope: ameesh\n",
+             "declares ameesh.members"),
+        ]
+        for label, entry, members, expected in cases:
+            with self.subTest(label=label):
+                clone = self.whole_scope_home(entry, members)
+                scoped = canon.load(os.path.join(clone, "ameesh"))
+                self.assertIs(scoped.federation_partial, True)
+                self.assertIn(expected, scoped.federation_partial_reason)
+
+    def test_partial_subtree_reports_modules_skipped_with_commit(self):
+        clone = self.partial_home()
+        scoped = canon.load(os.path.join(clone, "ameesh"))
+        with contoso_points():
+            result = modules.sync(self.db, scoped)
+        self.assertEqual(result.status, "skipped")
+        self.assertIn("partial canon:", result.label)
+        self.assertIn("scope", result.reason)
+        self.assertEqual(result.commit, scoped.sources[0].commit)
+        self.assertEqual(pairs(self.db), [])
+
+
+class ScopedSubtreeJsonTest(test_canon._CanonDbCase):
+    """#10551: `canon sync --json` reports the modules outcome everywhere."""
+
+    def setUp(self):
+        super().setUp()
+        self.db.execute("DELETE FROM project_modules")
+        self.db.execute("TRUNCATE authenticators, standing_approvals, standing_reservations, "
+                        "authenticator_syncs RESTART IDENTITY CASCADE")
+
+    def home(self, manifest):
+        _bare, clone = publish(self.make_tmp(), "home")
+        write(clone, "federation.yaml", manifest)
+        write(clone, "ameesh/membres/bob.md",
+              "---\ntype: Member\ntitle: bob\nauthenticators: []\n---\n")
+        write(clone, "ameesh/plan/pt.md", PACKAGE)
+        commit_all(clone, "home")
+        return clone
+
+    def sync_cli(self, canon_path, *extra):
+        return self.mesh("canon", "sync", "--json", "--host", "atelier", *extra,
+                         env=self.env(AMEESH_CANON=canon_path))
+
+    @support.needs_builtin_modules
+    def test_json_reports_applied_with_the_commit(self):
+        manifest = KNOWLEDGE_MANIFEST.replace("modules: [contoso]", "modules: [it]")
+        clone = self.home(manifest)
+        scoped = canon.load(os.path.join(clone, "ameesh"))
+        commit = scoped.sources[0].commit
+        proc = self.sync_cli(os.path.join(clone, "ameesh"), "--bootstrap-ref", "main")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["modules"], "applied")
+        self.assertEqual(data["modules_commit"], commit)
+        self.assertEqual(pairs(self.db), [("contoso", "it")])
+
+    @support.needs_builtin_modules
+    def test_json_reports_partial_scope_skipped_with_the_commit(self):
+        manifest = (
+            'federation: "0.1"\nid: home\nroot: home\nmembers:\n'
+            "  - id: home\n    ref: main\n    bundle: .\n    workspace_path: home\n"
+            "extensions:\n  ameesh:\n    scope: [ameesh, autre]\n    modules: [it]\n")
+        clone = self.home(manifest)
+        scoped = canon.load(os.path.join(clone, "ameesh"))
+        commit = scoped.sources[0].commit
+        proc = self.sync_cli(os.path.join(clone, "ameesh"), "--bootstrap-ref", "main")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["modules"].startswith("skipped (partial canon:"),
+                        data["modules"])
+        self.assertIn("scope", data["modules"])
+        self.assertEqual(data["modules_commit"], commit)
+        self.assertEqual(pairs(self.db), [])
+
+    @support.needs_builtin_modules
+    def test_json_reports_partial_reading_skipped_with_the_commit(self):
+        manifest = (
+            'federation: "0.1"\nid: home\nroot: home\nmembers:\n'
+            "  - id: home\n    ref: main\n    bundle: .\n    workspace_path: home\n"
+            "  - id: absent\n    ref: main\n    bundle: .\n"
+            "    workspace_path: absent\n"
+            "extensions:\n  ameesh:\n    scope: ameesh\n    projects:\n"
+            "      contoso:\n        modules: [it]\n")
+        clone = self.home(manifest)
+        loaded = canon.load(clone)
+        commit = loaded.sources[0].commit
+        self.assertIn("member-absent", {f.code for f in loaded.load_findings})
+        proc = self.sync_cli(clone, "--bootstrap-ref", "main")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["modules"].startswith("skipped (canon partially read:"),
+                        data["modules"])
+        self.assertIn("member-absent", data["modules"])
+        self.assertEqual(data["modules_commit"], commit)
+        self.assertEqual(pairs(self.db), [])
+
+    def test_json_reports_refusal_skipped_with_the_commit(self):
+        clone = self.home(KNOWLEDGE_MANIFEST)
+        scoped = canon.load(os.path.join(clone, "ameesh"))
+        commit = scoped.sources[0].commit
+        proc = self.sync_cli(os.path.join(clone, "ameesh"))
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["authenticators"]["status"], "refused")
+        self.assertTrue(data["modules"].startswith("skipped ("), data["modules"])
+        self.assertIn("first bootstrap", data["modules"])
+        self.assertEqual(data["modules_commit"], commit)
+
+    def test_json_reports_unreadable_skipped_with_commit(self):
+        clone = self.home(KNOWLEDGE_MANIFEST)
+        proc = self.sync_cli(os.path.join(clone, "ameesh"),
+                             "--ref", "origin/absente")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["canon_status"], "unreadable")
+        self.assertTrue(data["modules"].startswith("skipped (canon unreadable:"),
+                        data["modules"])
+        self.assertEqual(data["modules_commit"], "")
 
 
 class ScopedSubtreeRevisionTest(_TmpMixin, unittest.TestCase):

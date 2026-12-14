@@ -313,6 +313,9 @@ class AuthenticatorSync:
     canon: str = ""
     #: #3741 : refus dû à une erreur passagère de la base (`transient_db_error`)
     transient: bool = False
+    #: #10551 : issue de `project_modules` (`applied` / `skipped (<raison>)`),
+    #: reprise par `SyncReport` pour `canon sync --json` (absente de to_dict)
+    modules: object = None
 
     @property
     def errors(self) -> list[str]:
@@ -377,6 +380,8 @@ class SyncReport:
     #: différer de celui lu par l'appelant). `periodic_sync` publie celle-ci :
     #: l'instantané partagé doit décrire le registre appliqué, pas l'entrée.
     applied_signature: str = ""
+    #: #10551 : issue de `project_modules` (`applied` / `skipped (<raison>)`)
+    modules: object = None
 
     @property
     def errors(self) -> list[Finding]:
@@ -389,6 +394,7 @@ class SyncReport:
         return self.authenticators.state if self.authenticators is not None else ""
 
     def to_dict(self) -> dict:
+        modules = self.modules
         return {"host": self.host, "source": self.source, "untrusted": self.untrusted,
                 "canon_status": self.status, "diagnostic": self.diagnostic,
                 "auth_status": self.auth_status,
@@ -399,6 +405,9 @@ class SyncReport:
                 "findings": [f.to_dict() for f in self.findings],
                 "authenticators": (self.authenticators.to_dict()
                                    if self.authenticators is not None else None),
+                "modules": (modules.label if modules is not None
+                            else "skipped (no sync result)"),
+                "modules_commit": (modules.commit if modules is not None else ""),
                 "packages": self.packages.to_dict() if self.packages is not None else None,
                 "processes": (self.processes.to_dict()
                               if self.processes is not None else None),
@@ -1278,6 +1287,12 @@ def registry_members(canon: Canon) -> list[dict]:
     return members
 
 
+def _module_skip(canon: Canon, reason: str):
+    """#10551: module outcome when the registry transaction wrote nothing."""
+    from . import modules as project_modules
+    return project_modules.skipped(canon, reason)
+
+
 def sync_authenticators(db: Db, canon: Canon, *, trusted_ref: str | None = None,
                         bootstrap_ref: str = "", host: str = "",
                         key: str | None = None, checkout_block: str = "") -> AuthenticatorSync:
@@ -1324,31 +1339,41 @@ def sync_authenticators(db: Db, canon: Canon, *, trusted_ref: str | None = None,
         trusted_ref = configured_ref(db, canon)
     if not canon.readable:
         return AuthenticatorSync(AUTH_SKIPPED, "unreadable canon: registry unchanged",
-                                 canon=key)
+                                 canon=key, modules=_module_skip(canon, "canon unreadable"))
     if canon.untrusted:
         return AuthenticatorSync(AUTH_SKIPPED, "canon NOT APPROVED (working files): "
                                                "authenticator registry unchanged",
-                                 canon=key)
+                                 canon=key,
+                                 modules=_module_skip(canon, "canon NOT APPROVED "
+                                                             "(working files)"))
     if not canon.sources:
         return AuthenticatorSync(AUTH_SKIPPED, "no source read: registry unchanged",
-                                 canon=key)
+                                 canon=key, modules=_module_skip(canon, "no source read"))
     try:
         return storage.of(db).authenticators.under_registry_lock(
             lambda lock: _sync_locked(lock, canon, trusted_ref, bootstrap_ref, host, key,
                                       checkout_block))
     except receipts.RegistryLockError as exc:
         return AuthenticatorSync(AUTH_REFUSED, "%s: transaction rolled back" % exc, canon=key,
-                                 transient=True)
+                                 transient=True,
+                                 modules=_module_skip(canon, "%s — transaction rolled back"
+                                                      % exc))
     except _Concurrent as exc:
         return AuthenticatorSync(AUTH_REFUSED, "%s: transaction rolled back, authenticator "
-                                               "registry unchanged" % exc, canon=key)
+                                               "registry unchanged" % exc, canon=key,
+                                 modules=_module_skip(canon, "%s — transaction rolled back"
+                                                      % exc))
     except DbError as exc:
         return AuthenticatorSync(AUTH_REFUSED, "database: %s — transaction rolled back, "
                                                "authenticator registry unchanged" % exc,
-                                 canon=key, transient=transient_db_error(exc))
+                                 canon=key, transient=transient_db_error(exc),
+                                 modules=_module_skip(canon, "database: %s — transaction "
+                                                             "rolled back" % exc))
     except ValueError as exc:
         return AuthenticatorSync(AUTH_REFUSED, "module policy: %s — transaction rolled back" % exc,
-                                 canon=key)
+                                 canon=key,
+                                 modules=_module_skip(canon, "module policy: %s — "
+                                                             "transaction rolled back" % exc))
 
 
 def _sync_locked(lock: receipts.RegistryLock, canon: Canon, trusted_ref: str,
@@ -1365,33 +1390,44 @@ def _sync_locked(lock: receipts.RegistryLock, canon: Canon, trusted_ref: str,
     try:
         branch, trust, notes = _verify(canon, last, trusted_ref, bootstrap_ref)
     except _Refused as exc:
-        return AuthenticatorSync(AUTH_REFUSED, str(exc), canon=key)
+        reason = str(exc)
+        return AuthenticatorSync(AUTH_REFUSED, reason, canon=key,
+                                 modules=_module_skip(canon, reason))
     if checkout_block:
         return AuthenticatorSync(AUTH_REFUSED, checkout_block, trust=trust, branch=branch,
-                                 notes=notes, canon=key)
+                                 notes=notes, canon=key,
+                                 modules=_module_skip(canon, checkout_block))
     ahead, unread = _lag(tx, canon, key)
     if ahead:
-        return AuthenticatorSync(AUTH_REFUSED, (
+        reason = (
             "canon behind the authenticator registry (already applied: %s): "
-            "registry unchanged — ameesh canon sync --fetch" % ", ".join(ahead[:5])),
-            trust=trust, branch=branch, notes=notes, canon=key)
+            "registry unchanged — ameesh canon sync --fetch" % ", ".join(ahead[:5]))
+        return AuthenticatorSync(AUTH_REFUSED, reason,
+                                 trust=trust, branch=branch, notes=notes, canon=key,
+                                 modules=_module_skip(canon, reason))
     partial = _partial(canon, unread)
     from . import modules as project_modules
     try:
         project_modules.declarations(canon.federation, canon)
     except ValueError as exc:
-        return AuthenticatorSync(AUTH_REFUSED, str(exc), canon=key)
+        reason = str(exc)
+        return AuthenticatorSync(AUTH_REFUSED, reason, canon=key,
+                                 modules=_module_skip(canon, reason))
     # contrôles faits, verrou détenu : la seule écriture du registre (de CE canon)
     result = receipts._apply_authenticators(
         lock, registry_members(canon), revoke_absent=not partial,
         source_commits={s.member: s.commit for s in canon.sources}, canon=key)
-    if not partial:
-        project_modules.sync(tx, canon)
+    if partial:
+        details = ("; ".join(str(item) for item in partial)
+                   if isinstance(partial, (list, tuple, set)) else str(partial))
+        module_result = _module_skip(canon, "canon partially read: %s" % details)
+    else:
+        module_result = project_modules.sync(tx, canon)
         from . import roadmap_projects
         roadmap_projects.sync_accepted(tx, canon)
     _record(tx, last, canon, branch, trust, host, result, key)
     return AuthenticatorSync(AUTH_SYNCED, "", result, partial, trust=trust, branch=branch,
-                             notes=notes, canon=key)
+                             notes=notes, canon=key, modules=module_result)
 
 
 def _member_of(canon_ref: str | None) -> str:
@@ -2484,7 +2520,8 @@ def sync(db: Db, canon: Canon, host: str, findings: list[Finding] | None = None,
                       actions=actions, findings=findings, status=status,
                       diagnostic=diagnostic, authenticators=authenticators,
                       packages=packages, processes=processes, mechanics=machine,
-                      applied_signature=_sync_signature(db, canon))
+                      applied_signature=_sync_signature(db, canon),
+                      modules=getattr(authenticators, "modules", None))
 
 
 # --------------------------------------------------------------------------
