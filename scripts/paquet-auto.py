@@ -387,8 +387,12 @@ PAUSED_RC = 4
 #: travail et le pilote est déjà prévenu. Ce n'est pas une panne du composeur,
 #: qui reste rc 1 et ouvre seule un lot d'empreinte §16.
 COMPOSITION_RED_RC = 5
-#: #10465 : refus de gel par `freeze-checks` rouge (src/ameesh/freeze_checks.py).
-FREEZE_CHECKS_RED_RE = re.compile(r"freeze refused \(checks-red\)")
+#: #10465 : refus de gel par `freeze-checks` rouge par le contenu
+#: (src/ameesh/freeze_checks.py). `freeze-checks.py` réserve le rc 1 au
+#: contenu rouge ; rc 2 (arbre invalide), mort par signal (rc négatif) ou
+#: autre code sont des pannes et restent rc 1 côté composeur (§16).
+FREEZE_CHECKS_RED_RE = re.compile(
+    r"freeze refused \(checks-red\): \S+ of [0-9a-f]+ exited 1:")
 #: #6891 : la cible a avancé entre la composition et ses tests locaux. Rien
 #: n'est poussé ; le clone est déjà à jour (le `fetch` de `fresh_base`) et
 #: `paquet-horaire.py` relance aussitôt la composition sur la nouvelle tête,

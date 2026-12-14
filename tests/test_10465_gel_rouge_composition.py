@@ -7,8 +7,9 @@ poussée, puis `ameesh work milestone … frozen` refuse le gel du porteur
 le diff de #10439). `freeze_carrier` en faisait un `PaquetAutoError`, donc
 rc 1, et le tic ouvrait le lot d'empreinte §16 #10465.
 
-Attendu : ce refus sort en `CompositionRed` (rc 5, #6272) ; tout autre refus
-de gel garde `PaquetAutoError` (rc 1) avec sa cause.
+Attendu : ce refus, quand `freeze-checks.py` a rendu rc 1 (contenu rouge),
+sort en `CompositionRed` (rc 5, #6272) ; rc 2 (arbre invalide), mort par
+signal et tout autre refus de gel gardent `PaquetAutoError` (rc 1).
 """
 from __future__ import annotations
 
@@ -45,6 +46,22 @@ class GelRougeCompositionTest(unittest.TestCase):
         with self.assertRaises(paquet_auto.PaquetAutoError) as caught:
             self._freeze(1, "error: freeze refused (lot-closed): #10464\n")
         self.assertNotIsInstance(caught.exception, paquet_auto.CompositionRed)
+
+    def test_checks_invalid_tree_stays_composer_failure(self) -> None:
+        # rc 2 de freeze-checks.py : arbre invalide, pas un contenu rouge
+        with self.assertRaises(paquet_auto.PaquetAutoError) as caught:
+            self._freeze(1, CHECKS_RED.replace("exited 1:", "exited 2:"))
+        self.assertNotIsInstance(caught.exception, paquet_auto.CompositionRed)
+
+    def test_checks_killed_by_signal_stays_composer_failure(self) -> None:
+        # mort par signal : returncode négatif rapporté par freeze_checks.py
+        for code in ("-9", "-15", "137"):
+            with self.subTest(code=code), \
+                    self.assertRaises(paquet_auto.PaquetAutoError) as caught:
+                self._freeze(1, CHECKS_RED.replace("exited 1:",
+                                                   "exited %s:" % code))
+            self.assertNotIsInstance(caught.exception,
+                                     paquet_auto.CompositionRed)
 
     def test_freeze_ok(self) -> None:
         self._freeze(0, "frozen #10464\n")
