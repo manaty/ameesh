@@ -3847,6 +3847,22 @@ def capacity(*, agents: Iterable[Mapping[str, Any]],
              and row["name"] not in held
              and not (family_of is not None
                       and family_of(row.get("harness"), known_families) in excluded)]
+    # #10507 : un exécuteur vivant écarté (rôle critique, siège de relecture,
+    # tenue…) est nommé avec sa raison, pour qu'un 0/0 ne se lise pas comme
+    # un projet sans exécutant.
+    awake_names = {row["name"] for row in awake}
+    live_excluded: dict[str, dict[str, int]] = {}
+    for row in rows:
+        if (row["name"] in awake_names or row.get("retired_ts")
+                or not sous_utilisation._awake_runner(row)):
+            continue
+        why = file_decoupage.exclusion(row, list(canons or ()),
+                                       configured=configured)
+        if why is None:
+            why = "tenu" if row["name"] in held else "famille exclue"
+        names = projects_mod.agent_projects(row)
+        reasons = live_excluded.setdefault(names[0] if names else "", {})
+        reasons[why] = reasons.get(why, 0) + 1
     idle_now = {row["name"] for row in sous_utilisation.idle_agents(
         awake, now, min_gap, waiting_free=True, actionable_idle=True)}
     rested = {name for name in idle_now
@@ -4051,6 +4067,8 @@ def capacity(*, agents: Iterable[Mapping[str, Any]],
         entry["basket_lots"] = sorted(basket_by.get(project, []))
         entry["footprint_lots"] = sorted(footprint_by.get(project, []),
                                          key=lambda row: row["lot"])
+        entry["live_excluded"] = dict(sorted(
+            live_excluded.get(project, {}).items()))
         entry["decoupage"] = decoupage.get(project)
         # #8199 : la fenêtre est attachée au lot de découpage pour que le texte
         # dise pourquoi le repli est tenu, et non « sans mouvement ».
@@ -5211,6 +5229,12 @@ def _capacity_text(cap: Mapping[str, Any] | None) -> list[str]:
                     len(row.get("startable_lots") or ()))]
         if row.get("basket_lots"):
             parts.append("dont %d panier(s) à assigner" % len(row["basket_lots"]))
+        live = row.get("live_excluded") or {}
+        if live and not row["wakeable"]:
+            # #10507 : 0/0 avec des exécuteurs vivants, tous écartés à dessein
+            parts.append("%d exécuteur(s) vivant(s) hors capacité (%s)" % (
+                sum(live.values()),
+                ", ".join("%s %d" % item for item in live.items())))
         if row.get("footprint_lots"):
             parts.append("%d en attente d'empreinte" % len(row["footprint_lots"]))
         if row.get("footprint_packet_wait_lots"):
