@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# #10438 (étude #10426 V4) : réconciliation périodique des lots de déploiement
+# par empreinte hôte × composant. La commande lit la sonde de V3
+# (`ameesh staging-components`), puis ouvre, met à jour ou clôt les lots de
+# pose autorisés par le bloc `deployed` du canon compilé. Sans ce bloc, elle
+# reste en observation : aucun lot n'est créé ni clos (le rapport le dit).
+#
+# Unité UTILISATEUR posée sur chaque VM d'agents requise (§14), pas sur un
+# serveur reportable : le passage reste effectif même si le serveur sans root
+# est reporté. Une seule vue par paire : chaque VM ne réconcilie que ses
+# propres paires (sonde locale) et sa part déterministe des hôtes sans
+# réconciliateur ; l'index d'empreinte 0492 absorbe une reprise ou une course
+# résiduelle, et une lecture instable ne fait aucun geste.
+#
+#   systemctl --user enable --now ameesh-staging-components.timer
+#   journalctl --user -u ameesh-staging-components -n 20
+
+[Unit]
+Description=ameesh — réconciliation des lots de déploiement (#10438)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=AMEESH_PROJECT=ameesh
+ExecStart=%h/.local/share/ameesh/venv/bin/ameesh staging-components --reconcile
+TimeoutStartSec=300
+Nice=10
+NoNewPrivileges=yes
