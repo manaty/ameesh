@@ -48,6 +48,23 @@ class HostedJobsTest(unittest.TestCase):
             self.set_jobs([{'status': 'queued', 'labels': labels, 'runner_name': None}])
             self.assertFalse(self.before(), labels)
 
+    def test_unknown_labels_hold(self):
+        # B de ameesh-cx2 : un label inconnu de tous n'est pas une preuve
+        # d'hébergement GitHub.
+        for labels in (['gpu-custom'], ['macos-26', 'gpu-custom'], ['self-hosted', 'macos-26']):
+            self.set_jobs([{'status': 'queued', 'labels': labels, 'runner_name': None}])
+            self.assertFalse(self.before(), labels)
+            self.set_jobs([{'status': 'in_progress', 'labels': labels, 'runner_name': 'x'}])
+            self.assertFalse(self.after(), labels)
+
+    def test_hosted_image_carried_by_a_registered_runner_holds(self):
+        self.runners['runners'][1]['labels'] = LINUX + [{'name': 'ubuntu-24.04'}]
+        self.set_jobs([{'status': 'queued', 'labels': ['ubuntu-24.04'], 'runner_name': None}])
+        self.assertFalse(self.before())
+        for labels in (['ubuntu-latest'], ['windows-2025'], ['macos-26-intel'], ['ubuntu-24.04-arm']):
+            self.set_jobs([{'status': 'queued', 'labels': labels, 'runner_name': None}])
+            self.assertTrue(self.before(), labels)
+
     def test_ambiguous_labels_hold(self):
         for job in ({'status': 'queued'}, {'status': 'queued', 'labels': []},
                     {'status': 'queued', 'labels': None},

@@ -11,6 +11,9 @@ class Unreadable(RuntimeError):
     pass
 
 
+# GitHub-hosted image labels (ubuntu-24.04, macos-26-intel, windows-latest…);
+# any other label is unknown, never proof of hosted capacity.
+HOSTED_LABEL = re.compile(r'(ubuntu|macos|windows)-(latest|[0-9][0-9a-z.]*)(-[a-z0-9]+)*')
 LIVE = ('in_progress', 'queued', 'requested', 'waiting', 'pending')
 BUSY_JOBS = ('queued', 'in_progress')
 
@@ -49,16 +52,18 @@ def _registered(runners):
 
 
 def _github_hosted(job, known, runner_names):
-    """#10554 (as #7935 in ci.py): a job no registered self-hosted runner can
-    take waits for GitHub's capacity and can never land on a target VM.
+    """#10554 (as #7935 in ci.py): a job asking only GitHub-hosted image
+    labels that no registered self-hosted runner carries waits for GitHub's
+    capacity and can never land on a target VM.
 
-    Missing or empty labels, `self-hosted`, an unreadable runner listing or a
-    job already on a registered runner are ambiguous: the job still counts.
+    Missing, empty or unknown labels (`gpu-custom`), `self-hosted`, an
+    unreadable runner listing or a job already on a registered runner are
+    ambiguous: the job still counts.
     """
     if known is None or job.get('labels') is None:
         return False
     labels = _labels(job['labels'], 'job')
-    if not labels or 'self-hosted' in labels:
+    if not labels or not all(HOSTED_LABEL.fullmatch(label) for label in labels):
         return False
     if job.get('runner_name') in runner_names:
         return False
