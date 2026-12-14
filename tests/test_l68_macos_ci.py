@@ -243,6 +243,15 @@ class MacosFullSuiteWorkflowTest(unittest.TestCase):
         self.assertIn("createdb", self.job)
         self.assertIn('AMEESH_REQUIRE_DB: "1"', self.job)
 
+    def test_tcp_logins_prove_their_password_like_the_linux_service(self):
+        # #10455 : sous `--auth=trust`, `system_user` est NULL et la frontière
+        # de #9801 refuse le login humain ; le TCP passe en scram-sha-256,
+        # comme le service postgres:17 de tests.yml.
+        self.assertIn("--auth-host=scram-sha-256", self.job)
+        self.assertNotIn("--auth=trust", self.job)
+        self.assertIn("PGPASSWORD: ameesh-ci", self.job)
+        self.assertIn("-c max_locks_per_transaction=256", self.job)
+
     def test_the_gnu_find_of_the_deployment_scripts_is_installed(self):
         # #3042 : poste.sh utilise `find -printf` (GNU) ; le faux ssh du banc
         # l'exécute sous macOS, où le find BSD refuse cette primaire.
@@ -257,8 +266,12 @@ class MacosFullSuiteWorkflowTest(unittest.TestCase):
         self.assertIn("gnu-sed findutils flock\n", self.job)
         self.assertIn('echo "$(brew --prefix flock)/bin"', self.job)
 
-    def test_the_runner_is_the_standard_x64_image(self):
-        self.assertIn("runs-on: macos-26-intel", self.suite)
+    def test_the_long_suite_runs_on_arm64(self):
+        # #10455 : plus de bouteilles Homebrew x86_64 pour postgresql@17 et
+        # ses dépendances ; sous `macos-26-intel` l'installation compilait
+        # depuis les sources (56 à 88 min par part, run 49141746465).
+        self.assertIn("runs-on: macos-26\n", self.suite)
+        self.assertNotIn("runs-on: macos-26-intel", self.suite)
         # #4063 : une part de 20 à 47 min mesurées, plus l'installation.
         # #8394 : 87,5 min sur le run vert 45618065525 et ~100 min sur le
         # 27/11 ; 120 min = pire durée mesurée plus 20 %.

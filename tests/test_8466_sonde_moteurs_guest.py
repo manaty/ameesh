@@ -137,7 +137,11 @@ class GuestSeriesScriptTest(unittest.TestCase):
         env = dict(os.environ)
         env.update({"PATH": str(self.bin) + os.pathsep + env.get("PATH", ""),
                     "FAKE_TEST_OUT": str(self.out), "FAKE_RC": str(rc)})
-        return subprocess.run(["bash", "-lc", self.script], capture_output=True,
+        # #10455 : `bash -c`, pas `-lc` : sous macOS, le shell de connexion lit
+        # /etc/profile, dont `path_helper` remet /usr/local/bin devant le faux
+        # `python3` ; le vrai interpréteur jouait alors `tests.test_a`
+        # (run 49141746465, part 5/12). Le script est le même dans les deux cas.
+        return subprocess.run(["bash", "-c", self.script], capture_output=True,
                               text=True, env=env, timeout=30)
 
     def test_a_red_series_is_probed_and_keeps_its_code(self):

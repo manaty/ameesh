@@ -165,7 +165,17 @@ jobs:
       || (github.event_name == 'pull_request'
           && github.event.label.name == 'ci-macos'
           && github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: macos-26-intel
+    # #10455 : arm64 (`macos-26`), plus l'image x64 `macos-26-intel`. Homebrew
+    # ne publie plus de bouteilles x86_64 pour postgresql@17 et ses
+    # dépendances mises à jour : sur le run 49141746465 (13/12), l'étape
+    # Homebrew compilait 13 formules depuis les sources (cmake ~30 min, icu4c
+    # ~10 min, openssl ~9 min) et durait 56 à 88 min par part — les parts 4, 6
+    # et 7 atteignaient le plafond de 120 min avant la fin des tests. Sous
+    # arm64 les bouteilles existent. La contrainte de capacité arm64 de #987
+    # visait le job court REQUIS de tests.yml, qui reste sur l'image x64 ; ce
+    # nocturne ne retient rien et relance-hosted.yml rejoue une part annulée
+    # faute de runner.
+    runs-on: macos-26
     strategy:
       # #4557 : deux parts longues au plus par run, même la nuit : le job
       # court requis platform-macos doit pouvoir accéder aux runners hébergés.
@@ -185,9 +195,14 @@ jobs:
     # redécoupage : la part la plus longue change de run en run (4/12 le
     # 25/11, 3/12 et 8/12 le 27/11), et les durées de `durees.json` sont
     # mesurées sous Linux, donc elles ne prédisent pas la lenteur macOS.
+    # #10455 : les tests seuls durent 48 à 60 min (parts 5 et 8 du run
+    # 49141746465) ; le plafond garde sa marge une fois Homebrew en bouteilles.
     timeout-minutes: 120
     env:
       AMEESH_REQUIRE_DB: "1"
+      # #10455 : le mot de passe de la base jetable, comme le service
+      # PostgreSQL de tests.yml (base de CI, sans valeur hors du runner).
+      PGPASSWORD: ameesh-ci
       AMEESH_CI_TETE: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
@@ -241,7 +256,17 @@ jobs:
           export PATH="$(brew --prefix postgresql@17)/bin:$PATH"
           PGDATA="$RUNNER_TEMP/pgdata"
           rm -rf -- "$PGDATA"
-          initdb -D "$PGDATA" -U ameesh --auth=trust --encoding=UTF8 --locale=en_US.UTF-8 --no-sync
+          # #10455 : TCP en scram-sha-256, comme le service postgres:17 de
+          # tests.yml. Sous une authentification trust, `system_user` est NULL : la
+          # frontière de #9801 refuse alors la lecture par le login humain
+          # (« did not prove the login's secret ») et la part 8/12 du run
+          # 49141746465 rougissait sans défaut de code. Le socket local reste
+          # en trust. #8355 : même table de verrous que le service Linux.
+          printf '%s\n' "$PGPASSWORD" > "$RUNNER_TEMP/pgpwfile"
+          initdb -D "$PGDATA" -U ameesh --auth-local=trust --auth-host=scram-sha-256 \
+            --pwfile="$RUNNER_TEMP/pgpwfile" --encoding=UTF8 --locale=en_US.UTF-8 --no-sync \
+            -c max_locks_per_transaction=256
+          rm -f -- "$RUNNER_TEMP/pgpwfile"
           pg_ctl -D "$PGDATA" -l "$RUNNER_TEMP/postgres.log" -o \
             "-p 5432 -k $RUNNER_TEMP -c listen_addresses=127.0.0.1 -c fsync=off -c synchronous_commit=off -c full_page_writes=off" \
             start
