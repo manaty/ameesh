@@ -351,10 +351,6 @@ class AdapterWakeTest(PgTestCase):
         self.assertIsNone(staging_wake.latest(self.db, self.host))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class StagingReveilShellTest(unittest.TestCase):
     """Argumentaire de `staging.sh --reveil` et journal dedie."""
 
@@ -366,8 +362,27 @@ class StagingReveilShellTest(unittest.TestCase):
         self.tmpdir = tempfile.TemporaryDirectory(prefix="ameesh-10501-")
         self.addCleanup(self.tmpdir.cleanup)
         self.root = Path(self.tmpdir.name)
-        self.script = (Path(__file__).resolve().parents[1]
-                       / "deploy/mise-a-jour/staging.sh")
+        # Dépôt jetable : le script résout la cible dans son arbre git
+        # (`git rev-parse`), absent d'un instantané de prévalidation.
+        self.repo = self.root / "repo"
+        self.script = self.repo / "deploy/mise-a-jour/staging.sh"
+        self.script.parent.mkdir(parents=True)
+        self.script.write_text(
+            (Path(__file__).resolve().parents[1]
+             / "deploy/mise-a-jour/staging.sh").read_text(encoding="utf-8"),
+            encoding="utf-8")
+        git_env = dict(
+            __import__("os").environ,
+            GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@invalid",
+            GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@invalid")
+        (self.repo / "marque").write_text("x\n", encoding="utf-8")
+        for argv in (["init", "-q"], ["add", "."],
+                     ["-c", "user.email=t@invalid", "-c", "user.name=t",
+                      "commit", "-qm", "base"],
+                     ["update-ref", "refs/remotes/origin/main", "HEAD"]):
+            self.subprocess.run(
+                ["git", "-C", str(self.repo), *argv], env=git_env,
+                check=True, capture_output=True)
         self.env_file = self.root / "bascule.env"
         self.env_file.write_text(
             'HOTES_STAGING="ameesh-agents-1=root@10.77.0.3 '
@@ -379,8 +394,12 @@ class StagingReveilShellTest(unittest.TestCase):
     def run_script(self, *args, extra_env=None):
         import os
         env = dict(os.environ, HOME=str(self.root),
-                   BASCULE_ENV=str(self.env_file))
-        env.pop("STAGING_JOURNAL", None)
+                   BASCULE_ENV=str(self.env_file),
+                   HOTE_LOCAL="ameesh-agents-1")
+        for name in ("STAGING_JOURNAL", "AMEESH_SEQUENCE_DSN", "AMEESH_DSN",
+                     "AGENT_MESH_DSN", "AMEESH_DATABASE_URL",
+                     "AGENT_MESH_DATABASE_URL", "AMEESH_HOST", "AGENT_MESH_HOST"):
+            env.pop(name, None)
         if extra_env:
             env.update(extra_env)
         return self.subprocess.run(
@@ -571,3 +590,7 @@ class ExecutorWakeTest(PgTestCase):
         self.assertEqual(wake["outcome"], "attested")
         self.assertIsNone(staging_wake.current_target(
             self.db, self.host, topology=topology(self.host)))
+
+
+if __name__ == "__main__":
+    unittest.main()
