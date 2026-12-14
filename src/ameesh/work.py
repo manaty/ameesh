@@ -5643,6 +5643,35 @@ def close_writer_refusal(db: Db) -> str | None:
             "pilot closes the lot")
 
 
+def milestone_writer_refusal(db: Db, kind: str) -> str | None:
+    """#10485 : nomme la route du pilote quand cette connexion ne peut pas
+    écrire un jalon (gel, verdict).
+
+    Le jalon écrit `work_item_milestones` ; la connexion limitée du bureau ne
+    l'a pas (docs/ops/bureau-goal-cli.md). Sans cette sonde, le gel sortait en
+    « permission denied for table work_item_milestones » après la résolution
+    de la tête et les contrôles statiques (#10481). Comme
+    [`close_writer_refusal`], une sonde illisible ne refuse pas à tort.
+    """
+    try:
+        ok = db.query(
+            "SELECT has_table_privilege(current_user, 'work_item_milestones',"
+            " 'INSERT') AS ok")[0]["ok"]
+    except Exception:  # noqa: BLE001 - une sonde ne refuse jamais à tort
+        return None
+    if ok:
+        return None
+    if kind == "frozen":
+        return ("recording a freeze writes work_item_milestones: this connection "
+                "is not a writer (limited role); the freeze is a pilot gesture — "
+                "push the branch, then send the full frozen head to the pilot "
+                "(`agent-mail send <pilot> --lot <lot>`), who records it "
+                "(`ameesh work milestone <lot> frozen --sha <head>`)")
+    return ("recording a %s writes work_item_milestones: this connection is not "
+            "a writer (limited role); a verdict is given by a reviewer of the "
+            "mesh from a writer connection" % kind)
+
+
 def close(db: Db, item_id: int, *, abandoned: bool = False, superseded_by: int | None = None,
           delivered: bool = False, done: bool = False, sha: str = "", note: str = "",
           actor: str = "") -> dict:
