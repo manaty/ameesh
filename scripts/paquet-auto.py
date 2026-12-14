@@ -2014,10 +2014,12 @@ def remote_branch(repo: Path, branch: str) -> str | None:
 #: que paquet-auto pose sur la branche d'un porteur, avec le manifeste
 #: historique (seul fichier `MANIFEST_DIR/MANIFEST_PREFIX*`).
 CONTRACT_FOLD_SUBJECT = "contrat module v1 : révisions "
+#: #10517 : le trailer des fusions d'unités (`paquet-compose.TRAILER_RE`).
+FORWARD_TRAILER_RE = re.compile(r"(?im)^[ \t>*-]*ameesh-work[ \t]*:[ \t]*#?\d+[ \t]*$")
 
 
 def forward_commits(repo: Path, base_sha: str, pushed: str) -> list[tuple[str, str]]:
-    """#10517 : les commits simples de la branche poussée hors composition.
+    """#10517 : les commits de la branche poussée hors composition.
 
     Une recomposition repart de la base et reprend chaque unité à sa source
     composée : un commit posé en avant sur la branche du porteur (correction
@@ -2025,7 +2027,9 @@ def forward_commits(repo: Path, base_sha: str, pushed: str) -> list[tuple[str, s
     `--force-with-lease`. Rend `(sha, sujet)` des commits de la première
     parente de `pushed`, absents de `base_sha` (ni par SHA ni par contenu,
     `--cherry-pick`), qui ne sont ni une fusion ni un commit du composeur
-    (pliage du contrat, manifeste seul).
+    (pliage du contrat, manifeste seul), puis les fusions sans trailer
+    `ameesh-work:` dont le second parent n'est pas dans la base (correction
+    fusionnée, relecture B #54805/#54806).
     """
     proc = git(repo, "rev-list", "--first-parent", "--no-merges", "--cherry-pick",
                "--right-only", "--reverse", "%s...%s" % (base_sha, pushed),
@@ -2042,6 +2046,25 @@ def forward_commits(repo: Path, base_sha: str, pushed: str) -> list[tuple[str, s
                     sha).splitlines()
         if files and all(path.startswith("%s/%s" % (MANIFEST_DIR, MANIFEST_PREFIX))
                          for path in files):
+            continue
+        found.append((sha, subject))
+    # Une correction fusionnée sur la branche (merge --no-ff) échappe à la
+    # passe ci-dessus : toute fusion de la première parente sans trailer
+    # `ameesh-work:` (donc pas une unité composée) dont le second parent n'est
+    # pas déjà dans la base (mise à jour depuis la cible) est nommée aussi.
+    merges = out(repo, "log", "--first-parent", "--merges", "--reverse",
+                 "--format=%H%x1f%P%x1f%s%x1f%B%x1e",
+                 "%s..%s" % (base_sha, pushed))
+    for record in merges.split("\x1e"):
+        fields = record.strip().split("\x1f", 3)
+        if len(fields) < 4:
+            continue
+        sha, parents, subject, body = fields
+        if FORWARD_TRAILER_RE.search(body):
+            continue
+        second = parents.split()[1] if len(parents.split()) > 1 else ""
+        if not second or git(repo, "merge-base", "--is-ancestor", second, base_sha,
+                             check=False).returncode == 0:
             continue
         found.append((sha, subject))
     return found

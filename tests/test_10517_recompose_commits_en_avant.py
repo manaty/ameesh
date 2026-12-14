@@ -67,6 +67,25 @@ class ForwardCommitsTest(unittest.TestCase):
                     paquet_auto.CONTRACT_FOLD_SUBJECT + "v2 (#1)")
         self.assertEqual(self.forward(), [])
 
+    def test_correction_fusionnee_nommee(self):
+        # B #54805/#54806 : une branche corrective fusionnée (--no-ff) sur le
+        # paquet n'est ni sur la première parente ni un commit simple.
+        git(self.repo, "checkout", "-q", "-b", "correction", self.base)
+        self.commit("fix.txt", "fix", "correctif")
+        git(self.repo, "checkout", "-q", "paquet")
+        git(self.repo, "merge", "-q", "--no-ff", "-m", "fusion du correctif",
+            "correction")
+        merge = git(self.repo, "rev-parse", "HEAD")
+        self.assertEqual(self.forward(), [(merge, "fusion du correctif")])
+
+    def test_mise_a_jour_depuis_la_cible_ignoree(self):
+        git(self.repo, "checkout", "-q", "main")
+        self.commit("cible.txt", "c", "cible avancée")
+        new_base = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "checkout", "-q", "paquet")
+        git(self.repo, "merge", "-q", "--no-ff", "-m", "mise à jour", "main")
+        self.assertEqual(self.forward(new_base), [])
+
     def test_correction_deja_sur_la_cible_ignoree(self):
         self.commit("fix.txt", "fix", "correctif")
         git(self.repo, "checkout", "-q", "main")
