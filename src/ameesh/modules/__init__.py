@@ -585,24 +585,70 @@ def declarations(federation, canon=None, *, discovery=None):
     return list(resolve(federation, canon, discovery=discovery).rows)
 
 
-def sync(db, canon):
-    """Called only inside successful, trusted canon application."""
+@dataclass(frozen=True)
+class ModuleSync:
+    """#10551: outcome of one canon's `project_modules` synchronization.
+
+    `status` is ``applied`` when the rows were replaced, ``skipped`` otherwise
+    (`reason` says why); `commit` is the canonical snapshot commit read."""
+
+    status: str = "skipped"
+    reason: str = ""
+    commit: str = ""
+
+    @property
+    def label(self) -> str:
+        """Literal reported by `canon sync --json` (`modules` field)."""
+        if self.status == "applied":
+            return "applied"
+        return "skipped (%s)" % (self.reason or "not applied")
+
+    def to_dict(self) -> dict:
+        return {"status": self.status, "reason": self.reason,
+                "commit": self.commit}
+
+
+def commit_of(canon) -> str:
+    """#10551: commit of the snapshot read for `canon`, if any."""
+    sources = getattr(canon, "sources", None) or ()
+    if not sources:
+        return ""
+    return str(getattr(sources[0], "commit", "") or "")
+
+
+def skipped(canon, reason: str) -> ModuleSync:
+    """#10551: modules were not written, with the reason shown by the CLI."""
+    return ModuleSync("skipped", reason, commit_of(canon))
+
+
+def sync(db, canon) -> ModuleSync:
+    """Called only inside successful, trusted canon application.
+
+    Returns the outcome shown by `canon sync --json` (#10551): ``applied``
+    when `project_modules` was replaced from this canon, ``skipped (<reason>)``
+    otherwise."""
     from .storage import ModuleStore
-    if (not isinstance(canon.federation, dict)
-            or getattr(canon, "federation_partial", False)):
-        # #9788 (manaty/ameesh#7035): a canon without any federation manifest,
-        # or a subtree that is only part of the canon its inherited manifest
-        # describes, is a partial view: its resolution misses projects and
-        # team links, and would delete or rewrite the rows the whole canon's
-        # writer applied for the same key. A reviewed withdrawal arrives with
-        # the whole canon, so nothing is written here.
-        return
+    commit = commit_of(canon)
+    if not isinstance(canon.federation, dict):
+        # #9788 (manaty/ameesh#7035): a canon without any federation manifest
+        # is a partial view: its resolution misses projects and team links, and
+        # would delete the rows the whole canon's writer applied for the same
+        # key. A reviewed withdrawal arrives with the whole canon, so nothing
+        # is written here.
+        return ModuleSync("skipped", "no federation manifest", commit)
+    if getattr(canon, "federation_partial", False):
+        # #9788/#10551: a subtree that is only part of the canon its inherited
+        # manifest describes keeps its hands off the shared rows; #10551 lets a
+        # subtree that is exactly the whole ameesh scope write them.
+        reason = getattr(canon, "federation_partial_reason", "") or "partial canon"
+        return ModuleSync("skipped", "partial canon: %s" % reason, commit)
     resolution = resolve(canon.federation, canon, shared=True)
     # #7860: a host without a module never removes the rows another host
     # applied for it; a removed declaration is no longer missing, so it goes.
     keep = {(project, warning["name"]) for warning in resolution.warnings
             if warning["code"] == MISSING for project in warning["projects"]}
     ModuleStore(db).replace(canon.state_key, list(resolution.rows), keep=keep)
+    return ModuleSync("applied", "", commit)
 
 
 def active(db=None, canons=()):
