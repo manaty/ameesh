@@ -247,7 +247,7 @@ GESTURES = {
     "hold_device": "hold sans objet : demander au pilote de le lever (appareil "
                    "déclaré indisponible, canon §12)",
     "hold_undeployed": "composant hors staging non posé : demander la pose à "
-                       "son exécutant (bureau pour un geste root) ; levée "
+                       "son exécutant déclaré (geste root) ; levée "
                        "automatique par la sonde, la borne ou le lot de pose "
                        "(canon §11 bis)",
     "hold": "relancer le détenteur du hold ({who}) ; s'il est sans objet, "
