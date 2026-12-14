@@ -28,6 +28,49 @@ _COLUMNS = """
 """
 
 
+#: #10453 : délai entre la création d'un porteur par le tic et la prise du bail
+#: de composition par `paquet-auto` (le tic rend son bail de création avant de
+#: lancer la composition) ; un porteur plus jeune est réputé en composition.
+CARRIER_HANDOVER_S = 120
+
+
+def _carrier(alias: str) -> str:
+    """#10453 : SQL « ce lot est un porteur de paquet » — même marque que
+    `packet_composition.is_carrier` (branche `integration/paquet*`, ou titre
+    horaire pour un porteur sans branche)."""
+    a = alias
+    return ("(starts_with(coalesce(" + a + ".branch, ''), 'integration/paquet')"
+            " OR starts_with(coalesce(" + a + ".title, ''), 'Paquet horaire h-'))")
+
+
+def _fresh_carrier(alias: str) -> str:
+    """#10453 : SQL « porteur que le tic vient de créer » : le tic rend son bail
+    de création avant que `paquet-auto` prenne celui du porteur ; pendant ce
+    relais le porteur est réputé en composition."""
+    return ("(" + _carrier(alias) + " AND " + alias + ".created_at > clock_timestamp()"
+            " - make_interval(secs => " + str(int(CARRIER_HANDOVER_S)) + "))")
+
+
+def _composing(db, row: dict) -> bool:
+    """#10453 : le composeur sans agent tient-il ce porteur en ce moment ?
+
+    Le porteur horaire naît assigné au pilote ; tant que `paquet-auto` le
+    compose (bail du porteur, ou bail de création du projet), il n'attend
+    aucun geste du pilote : la règle 1 ne le réveille pas (43 tours « rien à
+    faire » du 13/12, chacun posant un hold que la fusion devait lever). Les
+    baux vivent dans le module `dev` : ils sont lus par
+    `packet_composition.holder`, jamais nommés ici. Un porteur sans bail
+    redevient actionnable (composition morte ou abandonnée : geste dû) ; une
+    lecture impossible ne retient rien."""
+    from ... import packet_composition   # tardif : pas de cycle
+    project = str(row.get("project") or "")
+    try:
+        return bool(packet_composition.holder(db, project, carrier=int(row["id"]))
+                    or packet_composition.holder(db, project))
+    except Exception:  # noqa: BLE001 - le doute laisse le réveil au pilote
+        return False
+
+
 def _moment(ts) -> str:
     """Un instant lisible dans le journal, fuseau du poste : ISO avec offset."""
     return _dt.datetime.fromtimestamp(float(ts)).astimezone().isoformat(
@@ -252,6 +295,7 @@ class LotSessions(interface.LotSessions):
         rows = self.db.query(
             f"""
             SELECT w.id, w.title, w.state, w.priority, w.source AS roadmap_source,
+                   {_carrier("w")} AS packet_carrier,
                    w.app AS project, extract(epoch from w.created_at)::float8 AS created_ts,
                    extract(epoch from greatest(w.updated_at, w.branch_head_at, ev.at, mb.at)
                            )::float8 AS activity_ts,
@@ -275,6 +319,7 @@ class LotSessions(interface.LotSessions):
                     OR """ + owed_by_assignee("w") + """)
                AND NOT """ + start_defers("w", "%s::date") + """
                AND NOT """ + wake_defers("w") + """
+               AND NOT """ + _fresh_carrier("w") + """
                AND NOT EXISTS (SELECT 1 FROM agent_mailbox b
                                 WHERE b.delivered_at IS NULL AND b.kind = 'request'
                                   AND (b.payload -> 'decision') IS NOT NULL
@@ -317,6 +362,9 @@ class LotSessions(interface.LotSessions):
         # (`file_decoupage.roadmap_notes`, sentinelle sous `hold:`/`unhold:`
         # comprise), sinon le quatrième lecteur de la sentinelle diverge des
         # trois autres (revue B : casse et blancs du parseur).
+        # #10453 : un porteur que `paquet-auto` compose reste au composeur.
+        rows = [row for row in rows
+                if not (row.pop("packet_carrier", False) and _composing(self.db, row))]
         from ... import file_decoupage
         projects = {}
         for row in rows:

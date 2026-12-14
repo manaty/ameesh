@@ -7324,7 +7324,9 @@ class LotSessions(Domain):
         ne la lèvent pas une note `wake:` (#2466 : pose ou déclenchement d'un
         réveil programmé), une note de l'outillage (#3992 : composition de
         paquet, runner, git…) ni la note ordinaire d'un autre agent (#4162,
-        comme `planned_waits.active_holds`). Chaque
+        comme `planned_waits.active_holds`). #10453 : ni un porteur de
+        paquet que le composeur sans agent tient (bail de composition
+        vivant, ou porteur créé il y a moins de deux minutes). Chaque
         ligne : `id`, `title`, `state`, `priority`, `activity_ts` (dernier
         signe de vie du lot : lot, journal, pointe de branche, courrier sur
         le lot), `wakes`, `last_wake_ts`, `wake_activity_ts`, `wake_pending`,

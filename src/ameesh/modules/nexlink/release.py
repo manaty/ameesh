@@ -2325,7 +2325,7 @@ def _skip_cutoff(cfg, db, project, slot, at, label, source, now, save, *,
     if db is not None:
         body = ("Nexlink : %s (%s). Aucun tag ni branche créés, aucun "
                 "déploiement produit pour ce créneau." % (message, base[:12]))
-        rc.send_report(cfg, db, project, body, report, urgent=False)
+        rc.send_report(cfg, db, project, body, report, urgent=False, info=True)
     return report
 
 
@@ -2364,7 +2364,7 @@ def _reconciled_cutoff(cfg, db, project, slot, at, label, source, now, save, tag
             "après changement d'hôte de la coupe) : aucune coupe manquée."
             % (when.strftime("%H:%MZ"), when.strftime("%d/%m/%Y"), tag["tag"],
                tag["commit"][:12]))
-        rc.send_report(cfg, db, project, body, report, urgent=False)
+        rc.send_report(cfg, db, project, body, report, urgent=False, info=True)
     return report
 
 

@@ -101,6 +101,7 @@ class ReportErrorTest(unittest.TestCase):
         self.assertIn("Rien à corriger", body)
         self.assertNotIn("Aucun tag", body)
         self.assertIs(send.call_args.kwargs.get("urgent"), False)
+        self.assertIs(send.call_args.kwargs.get("info"), True)
 
     def test_the_same_information_is_mailed_once_per_cutoff(self):
         holder = {"kind": "elected", "active": True,

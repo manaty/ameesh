@@ -517,7 +517,8 @@ def _report_quota_wait(cfg, db, project, slot, state, text, cutoff_at, label,
                 cfg, project, dict(report, version=version))
         except Exception:  # noqa: BLE001 - the alert still goes out
             pass
-    release_cutoff.send_report(cfg, db, project, body, report, urgent=False)
+    # #10453: an automatic resume asks no gesture (« Aucune action attendue »).
+    release_cutoff.send_report(cfg, db, project, body, report, urgent=False, info=True)
 
 
 def _report_error(cfg, db, project, exc, now: float) -> bool:
@@ -617,7 +618,7 @@ def _report_error(cfg, db, project, exc, now: float) -> bool:
                         report["report_path"] = release_cutoff.write_report(
                             cfg, project, dict(report, version=tag["version"]))
                     release_cutoff.send_report(cfg, db, project, body, report,
-                                               urgent=False)
+                                               urgent=False, info=True)
                 return False
             if (slot.get("last_error_key") == alarm_key
                     and slot.get("last_error_cutoff") == cutoff_at):
