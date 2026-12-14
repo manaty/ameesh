@@ -1,6 +1,6 @@
 # Releases
 
-The latest release is **2.29.5** (14 December 2026). Every version is tagged
+The latest release is **2.30.0** (14 December 2026). Every version is tagged
 in the repository, and each one has a generated note in
 [`docs/versions/`](https://github.com/manaty/ameesh/tree/main/docs/versions):
 the packets and lots it contains, its migrations, and why its number is a
@@ -24,13 +24,22 @@ All migrations from 2.0.0 to 2.29.5 are applied by `ameesh migrate`; take a
 database backup first, as for any upgrade. They add tables, columns or
 checks; the only one declared not additive is 0634 (see 2.2 below).
 
-## 2.1 to 2.29, one entry per minor line
+## 2.1 to 2.30, one entry per minor line
 
 Each entry names what an operator or a user can see. Patch releases are
 grouped with their minor line; the links go to the detailed note of the first
 release of the line.
 
-### 2.29 — 14 December 2026 (2.29.0 to 2.29.5)
+### 2.30 — 14 December 2026 (2.30.0)
+
+- The wake-up delay of a CI host is measured when its runners are back, not
+  when they are at rest (migration `0664`).
+- `ameesh staging-components` reads the component carriers from the host
+  registry and shares probes between hosts, so fewer host × component pairs
+  stay inconclusive.
+- [Note 2.30.0](https://github.com/manaty/ameesh/blob/main/docs/versions/2.30.0.md)
+
+### 2.29 — 14 December 2026 (2.29.0 to 2.29.6)
 
 - `ameesh staging-components --reconcile [--dry-run]` opens, updates and
   closes one lot per host × component whose installed version stays behind

@@ -12,7 +12,7 @@ ameesh is free software under **AGPL-3.0-only**. Source code:
 
 !!! note "Where ameesh runs today"
     The **test bench** — a local Postgres container, fake harness binaries, a
-    fake `gh` and a software passkey — runs the latest release, **2.29.5**
+    fake `gh` and a software passkey — runs the latest release, **2.30.0**
     (14 December 2026). The steps to put it in front of real agents are
     described in [Switch from a v0 setup](guides/switch-from-v0.md).
 
