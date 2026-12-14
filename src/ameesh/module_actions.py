@@ -92,8 +92,7 @@ def policy_class(db, connector, project, operation):
     if provider is None:
         # Approval only has a name, and a direct connector normally uses
         # defaults. Neither may stand in for an absent module operation.
-        from .modules.storage import ModuleStore
-        if ModuleStore(db).names_action(project, connector.name, operation):
+        if registry.names_action(db, project, connector.name, operation):
             raise actions.ActionError(actions.CONNECTOR, 'module connector is not installed')
         return None
     schemas = action_schemas.declared(provider, providers[provider])

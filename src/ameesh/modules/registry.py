@@ -327,6 +327,12 @@ def action_connectors(*, providers=None):
     return _action_declarations(providers)
 
 
+def names_action(db, project, connector, operation):
+    """Check canon ownership before falling back to direct connector defaults."""
+    from .storage import ModuleStore
+    return ModuleStore(db).names_action(project, connector, operation)
+
+
 def action_policy(db, project, provider):
     """Applied policy read through the module interface, never its implementation."""
     from .storage import ModuleStore
