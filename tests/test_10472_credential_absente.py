@@ -8,7 +8,9 @@ qu'il était neuf : « no new credential since the last failure », agent
 `auth_blocked` jusqu'au geste manuel. Un échec sans credential porte désormais
 l'empreinte `ABSENT` ; le stockage garde celle d'une credential déjà refusée
 (revue ameesh-cx2 #255377) : A → absence → A reste en échec, A → absence → B
-guérit.
+guérit. Une ligne `failing` sans empreinte (ancienne sonde, comptes déjà
+touchés) ne se lève pas sur un jugement local : le geste `ameesh accounts
+login` (empreinte avant ≠ après) la lève (revue #255385, option b).
 """
 from __future__ import annotations
 
@@ -19,7 +21,7 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from ameesh import accounts, sentinel
+from ameesh import accounts, login_cli, sentinel
 from ameesh.storage.postgres import credentials as pg_credentials
 from tests.support import PgTestCase
 
@@ -148,6 +150,44 @@ class AbsenceKeepsRefusedFingerprintTest(PgTestCase):
         self._probe(None)
         self._refused("B")
         self.assertEqual(self._fingerprint(), sentinel._digest("B"))
+
+    def test_null_failure_then_absence_then_login(self):
+        # ligne laissée par l'ancienne sonde : failing, sans empreinte
+        self.creds.report("h1", "codex", "primaire", "failing",
+                          reason="no credentials file", source="sentinel")
+        self.assertIsNone(self._fingerprint())
+        self._probe(None)
+        self.assertIsNone(self._fingerprint())
+        # un login B hors `ameesh accounts login` : la sonde locale ne lève rien
+        row = self._probe("B")
+        self.assertEqual(row["state"], "failing")
+        self.assertIn("no new credential", row["kept"])
+        # le geste `ameesh accounts login` (avant : absent, après : B) le lève
+        cfg = SimpleNamespace(host="h1", accounts={})
+        request = SimpleNamespace(harness="codex", account="primaire")
+        verdict = sentinel.probe_codex(self.profile, NOW)
+        with mock.patch("ameesh.storage.of",
+                        return_value=SimpleNamespace(credentials=self.creds)), \
+                mock.patch.object(login_cli, "probe_health", return_value=verdict):
+            state = login_cli.health_report(self.db, cfg, self.profile, request,
+                                            credential_before=None)
+        self.assertEqual(state, "healthy")
+        self.assertEqual(self.creds.health("h1", "codex")["primaire"]["state"], "healthy")
+
+    def test_login_reinstalling_the_refused_credential_stays_failing(self):
+        self._refused("A")
+        self._probe(None)
+        self._probe("A")
+        cfg = SimpleNamespace(host="h1", accounts={})
+        request = SimpleNamespace(harness="codex", account="primaire")
+        verdict = sentinel.probe_codex(self.profile, NOW)
+        with mock.patch("ameesh.storage.of",
+                        return_value=SimpleNamespace(credentials=self.creds)), \
+                mock.patch.object(login_cli, "probe_health", return_value=verdict):
+            state = login_cli.health_report(self.db, cfg, self.profile, request,
+                                            credential_before=None)
+        self.assertEqual(state, "failing")
+        self.assertEqual(self.creds.health("h1", "codex")["primaire"]["state"], "failing")
 
 
 if __name__ == "__main__":
