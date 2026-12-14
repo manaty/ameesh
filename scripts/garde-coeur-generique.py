@@ -18,7 +18,8 @@ règle recopiée), dans les deux sens, en ne lisant que ce que le diff gelé
 
 * `test_generic_core`, sur **tout** le cœur, préfiltré au texte `modules`
   (exact : un nom importé est un identifiant, ni échappé ni concaténé ; un
-  fichier non ASCII est relu, l'identifiant étant normalisé NFKC ; ~10 s) :
+  fichier non ASCII est relu si sa forme NFKC le porte, l'identifiant étant
+  normalisé NFKC ; quelques secondes) :
   un fichier `.py` du cœur (hors `modules/`) n'importe une implémentation
   de module que s'il est un alias ou un import déclaré, et un alias déclaré importe encore son implémentation. Les exceptions et
   `MODULE_PACKAGES` sont globales : un lot qui retire une exception ou ajoute
@@ -45,6 +46,7 @@ import argparse
 import json
 import os
 import sys
+import unicodedata
 from collections import Counter
 from pathlib import Path
 
@@ -88,7 +90,11 @@ def generic_findings(generic) -> list[str]:
     module peut rougir un fichier qu'il ne touche pas : on relit tout le cœur.
     Le préfiltre est exact : un import compté nomme `modules` dans le texte
     (`from .modules.dev …`, `from ameesh.modules import dev`) ; un fichier qui
-    ne le porte pas compte 0. Environ 90 fichiers sur 650, ~10 s."""
+    ne le porte pas compte 0. Un fichier non ASCII n'est relu que si sa forme
+    NFKC le porte (un identifiant est normalisé NFKC, et la forme NFKC d'un
+    identifiant se retrouve dans celle du texte) : #10468, presque tout le
+    cœur porte des accents, 564 fichiers relus et 120 s dépassées en CI
+    chargée. Environ 90 fichiers sur 650, quelques secondes."""
     expected = Counter({path: 1 for path in generic.COMPATIBILITY_ALIASES})
     expected.update({path: 1 for path in generic.DECLARED_IMPORTS})
     actual = Counter()
@@ -97,7 +103,9 @@ def generic_findings(generic) -> list[str]:
         if relative.split("/", 1)[0] == "modules":
             continue
         text = path.read_text()
-        if "modules" not in text and text.isascii():
+        if "modules" not in text and (
+                text.isascii()
+                or "modules" not in unicodedata.normalize("NFKC", text)):
             continue
         count = generic.scan_python(text, relative)["module-import"]
         if count:

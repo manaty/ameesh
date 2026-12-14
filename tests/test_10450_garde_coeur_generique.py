@@ -120,11 +120,23 @@ class GenericCoreTest(FakeCoreCase):
 
     def test_identifiant_non_ascii_normalise_est_lu(self):
         # NFKC : `ｍodules` (pleine chasse) est `modules` pour Python ; le
-        # préfiltre textuel relit tout fichier non ASCII.
+        # préfiltre relit le fichier non ASCII dont la forme NFKC le porte.
         self.write("large.py", "from .\uff4dodules.dev import plan_git\n")
         found = guard.generic_findings(generic)
         self.assertEqual(len(found), 1, found)
         self.assertIn("large.py", found[0])
+
+    def test_non_ascii_sans_modules_non_relu(self):
+        # #10468 : presque tout le cœur porte des accents ; relire chaque
+        # fichier non ASCII dépassait 120 s sur un runner CI chargé.
+        self.write("accents.py", "# relecture du cœur\nx = 'été'\n")
+        self.write("large.py", "from .\uff4dodules.dev import plan_git\n")
+        with mock.patch.object(generic, "scan_python",
+                               wraps=generic.scan_python) as scan:
+            found = guard.generic_findings(generic)
+        self.assertEqual([call.args[1] for call in scan.call_args_list],
+                         ["large.py"])
+        self.assertEqual(len(found), 1, found)
 
 
 class ManatyNamesTest(FakeCoreCase):
