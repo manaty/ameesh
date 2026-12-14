@@ -33,11 +33,14 @@ concurrency:
 # les droits passés au reusable sont ceux du workflow : tout ce que tests.yml
 # demande (contents, pull-requests, actions, checks), comme paquet.yml
 # (témoin tests/test_2134_portier_permissions.py pour le portier).
+# #10451 : `actions: write` est demandé par le job `arret-anticipe` de
+# tests.yml ; GitHub le vérifie sans lire son `if:`, mais ce job ne tourne
+# que sur un paquet (`integration/**`), jamais au nocturne.
 permissions:
   contents: read
   pull-requests: read
   checks: write
-  actions: read
+  actions: write
 
 jobs:
   fenetre:
