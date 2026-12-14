@@ -159,6 +159,24 @@ its host audit; see [Write a canon](../guides/write-a-canon.md#3-hosts-and-their
 | `AMEESH_OFFLOAD_HOST` | — | — | SSH destination of the lending VM for `ameesh offload` (L159b); without it, nothing is offloaded |
 | `AMEESH_OFFLOAD_SSH` | — | `ssh` | ssh command used by `ameesh offload` (tests, extra options) |
 
+## Settings added from 2.1 to 2.29
+
+| Variable | Since | Default | Meaning |
+|---|---|---|---|
+| `AMEESH_PRIVATE_REPOS` | 2.2 | — | extra repositories (`owner/repo` or `owner/*`, comma-separated) whose titles and content the publication guard keeps out of public issues |
+| `AMEESH_EXECUTOR_ROLE` | 2.3 | — | name of the executor's database role, for an installation that renamed it |
+| `AMEESH_NOTIFY_HOLD_STRICT` | 2.11 | off | same as `ameesh notify --hold-strict`: the opt-in strict maintenance hold of the alert pusher |
+| `AMEESH_ATTACH_CRITICAL_IDLE_S` (config key `attach_critical_idle_s`) | 2.13 | `1200` | seconds after which an idle `ameesh attach` on a critical agent gives the lease back to the runner; `0` disables it. A human turn in progress is never cut |
+| `AMEESH_SESSION_LOT` | 2.18 | set by the runner | the lot of the running session, empty for a role session; a role session does not rewrite a lot that has its own session. Not meant to be set by hand |
+| `AMEESH_NODE` | 2.20 | `node` on the `PATH` | the Node.js binary used to run a repository's release planner |
+| `AMEESH_PIN_SCHEMA` | 2.21 | off | force `search_path` to the configured schema, even `public`; used by test fixtures attached to a restored database |
+
+The canon policy of a project also gained two optional blocks: `release`
+(`trigger: cutoffs | packet-merge`, `debounce_seconds`; 2.2), described in
+[Releases and staging](../guides/releases-and-staging.md), and `deployed`
+(`staging_missed_releases`, `root_age_seconds`, `poste_missed_releases`;
+2.29), described in [Deployed components](../concepts/deployed-components.md).
+
 ## Host lifecycle and handoff
 
 | Variable | Config key | Default | Meaning |
