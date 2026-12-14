@@ -246,8 +246,10 @@ GESTURES = {
         "propre relance",
     "hold_device": "hold sans objet : demander au pilote de le lever (appareil "
                    "déclaré indisponible, canon §12)",
-    "hold_undeployed": "correctif fusionné non déployé : demander le staging "
-                       "hors créneau (canon §11 bis) ou la levée du hold",
+    "hold_undeployed": "composant hors staging non posé : demander la pose à "
+                       "son exécutant (bureau pour un geste root) ; levée "
+                       "automatique par la sonde, la borne ou le lot de pose "
+                       "(canon §11 bis)",
     "hold": "relancer le détenteur du hold ({who}) ; s'il est sans objet, "
             "demander sa levée au pilote",
     #: #10410 : le hold d'un lot livré n'a plus d'objet ; le geste est de le
@@ -368,6 +370,25 @@ def installed_version() -> str:
 
 def _version_gt(left: tuple[int, int, int], right: tuple[int, int, int] | None) -> bool:
     return right is not None and left > right
+
+
+def _has_undeployed_hold(ident: int, holds, *, known, states,
+                         milestones) -> bool:
+    """#10439 : ce lot livré porte-t-il un hold de déploiement encore actif ?
+
+    Un lot `delivered` n'est plus une attente d'agent (#10410), sauf pour un
+    hold `hold_undeployed` : le contenu est livré, pas encore posé sur un
+    composant hors staging. Il faut alors le lire au lieu de l'écarter comme
+    un lot terminé."""
+    for hold in (holds or {}).values():
+        note = str(hold.get("note") or "")
+        if not _UNDEPLOYED.search(note):
+            continue
+        if _cites_unmerged_fix(note, known=known, states=states,
+                               milestones=milestones, own=ident):
+            continue
+        return True
+    return False
 
 
 def _cites_unmerged_fix(note: Any, *, known: Iterable[int],
@@ -2185,8 +2206,15 @@ def build(*, items: Iterable[Mapping[str, Any]],
         # sans jalon terminal (#3585, fermé « superseded » puis retenu par
         # une note `hold:`) ; ses holds et réveils ne sont pas des attentes.
         # Un lot `merged` reste lu : il peut attendre son déploiement.
-        if state_by_lot.get(ident) in _CLOSED_STATES:
-            continue
+        # #10439 : un lot `delivered` sous un hold de déploiement garde son
+        # attente de composant ; les autres états terminaux n'attendent rien.
+        state_here = state_by_lot.get(ident)
+        if state_here in _CLOSED_STATES:
+            if (state_here != lifecycle.DELIVERY_RECORDED
+                    or not _has_undeployed_hold(
+                        ident, hold_by_lot.get(ident), known=by_id,
+                        states=state_by_lot, milestones=milestones_by_lot)):
+                continue
         lot_milestones = milestones_by_lot.get(ident, [])
         lot_events = events_by_lot.get(ident, [])
         freeze = _latest_freeze(lot_milestones)
@@ -3000,10 +3028,19 @@ def build(*, items: Iterable[Mapping[str, Any]],
                      GESTURES["hold_device"], level=2, device=row["device"],
                      human=human, **dependents_of(row["lot"]))
         elif row.get("undeployed"):
-            add_wait("hold_undeployed", row, row["since_ts"], row.get("by") or "?",
+            # #10439 : le composant vient de l'acteur mécanique
+            # `ameesh:undeployed:<composant>` ; un hold historique sans
+            # composant garde l'acteur comme détenteur.
+            try:
+                from . import undeployed_holds as undeployed_mod
+                component = undeployed_mod.component_of(row.get("by"))
+            except Exception:  # noqa: BLE001 - un nom lisible n'est pas la porte
+                component = None
+            add_wait("hold_undeployed", row, row["since_ts"],
+                     component or row.get("by") or "?",
                      GESTURES["hold_undeployed"], level=2,
-                     version=row.get("version"), human=human,
-                     **dependents_of(row["lot"]))
+                     version=row.get("version"), component=component,
+                     human=human, **dependents_of(row["lot"]))
         elif row.get("pilot") and state == lifecycle.VALIDATED:
             # #6089 : le quorum a validé le lot sous un hold de pilote, qui
             # lui survit (#5758). La condition du hold peut être remplie sans
@@ -3070,6 +3107,8 @@ def build(*, items: Iterable[Mapping[str, Any]],
         if len(rows) > 1:
             kept["other_holds"] = [
                 {"who": row.get("who"), "kind": row["kind"],
+                 "component": row.get("component"),
+                 "version": row.get("version"),
                  "since": row.get("since"), "age_s": row.get("age_s"),
                  "human": bool(row["human"])}
                 for row in rows[1:]]
