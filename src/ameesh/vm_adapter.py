@@ -1500,6 +1500,9 @@ def ci_ready(q, db, host, control, request, *, after, now):
         return activity.get('reason') or 'CI runners unreadable'
     if not activity.get('online'):
         return 'CI runners offline'
+    # #10475: runners all online in a reading after the power-on end the wake,
+    # busy or not; waiting for their rest would charge their jobs to it.
+    q.wake_measured(host)
     if activity.get('busy'):
         return 'CI runner busy after return'
     q.healthy(host)

@@ -601,9 +601,27 @@ class Queue:
         self.db.execute("UPDATE vm_adapter_observations SET "
                         "poweron_at=coalesce(poweron_at,clock_timestamp()) WHERE host=%s", (host,))
 
+    def wake_measured(self, host):
+        """#10475: the wake of this power-on ends now; `poweron_at` stays.
+
+        A CI VM is back when every runner is online in a fresh reading, even if
+        jobs already occupy them; the return itself completes later, once they
+        rest. The delay is written once per episode (`wake_measured_for` is
+        the `poweron_at` it measured) and `poweron_at` is kept: it still bounds
+        the readings and guards the start intent (#9984) until `healthy`."""
+        self.db.execute("UPDATE vm_adapter_observations SET wake_delay_s=greatest(1,"
+                        "extract(epoch FROM clock_timestamp()-poweron_at)),"
+                        "wake_measured_for=poweron_at WHERE host=%s "
+                        "AND poweron_at IS NOT NULL "
+                        "AND wake_measured_for IS DISTINCT FROM poweron_at", (host,))
+
     def healthy(self, host):
+        # #10475: a delay already measured for this power-on is the wake; the
+        # time spent until the return completes is not.
         self.db.execute("UPDATE vm_adapter_observations SET wake_delay_s=CASE "
-                        "WHEN poweron_at IS NOT NULL THEN greatest(1,extract(epoch FROM "
+                        "WHEN poweron_at IS NOT NULL "
+                        "AND wake_measured_for IS DISTINCT FROM poweron_at "
+                        "THEN greatest(1,extract(epoch FROM "
                         "clock_timestamp()-poweron_at)) ELSE wake_delay_s END,"
                         "poweron_at=NULL WHERE host=%s", (host,))
 

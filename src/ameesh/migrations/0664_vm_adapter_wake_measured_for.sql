@@ -1,0 +1,24 @@
+-- SPDX-License-Identifier: AGPL-3.0-only
+-- 0664_vm_adapter_wake_measured_for — #10475 : le délai de réveil d'une VM CI
+-- mesuré au retour de ses runners, pas à la fin de la réconciliation.
+--
+-- Constat (14/12 07:16Z, suivi #8026) : `wake_delay_s` valait 5153/10879/6339 s
+-- pour CI1/CI2/CI3. `ci_ready` rendait « CI runner busy after return » avant
+-- `healthy`, qui calcule le délai depuis `poweron_at` jusqu'à son propre
+-- appel : un runner en ligne qui prend aussitôt des jobs repoussait la mesure
+-- jusqu'à la première inactivité (CI2 : job sur ci-2-1 à 03:18:23Z, « runners
+-- online » à 04:29:14Z le 08/12). L'arrêt au repos attendant `2 × wake_delay_s`,
+-- la VM restait allumée des heures.
+--
+-- `wake_measured_for` porte le `poweron_at` de l'épisode déjà mesuré : le
+-- premier relevé frais de tous les runners en ligne écrit le délai une fois,
+-- sans effacer `poweron_at` (garde de démarrage #9984, borne des relevés) ;
+-- `healthy` ne le réécrit pas pour ce même épisode. Un démarrage suivant a un
+-- autre `poweron_at` : la mesure précédente n'est jamais réutilisée.
+--
+-- Additive : NULL partout au déploiement ; un worker N-1 ne nomme pas la
+-- colonne et garde son calcul d'avant. Aucun backfill. Retour arrière : la
+-- colonne reste (N-1 l'ignore) ; la supprimer n'est permis qu'après le retour
+-- de tous les workers en N-1 (rollback/0664_restore.sql).
+alter table vm_adapter_observations
+    add column if not exists wake_measured_for timestamptz;

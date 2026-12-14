@@ -56,7 +56,7 @@ SIGNATURES = {
     # lecture interne que le reste de la table (#5925), aucun grant ajouté.
     "vm_adapter_observations": {"host", "provider_state", "on_since", "off_since",
                                 "poweron_at", "wake_delay_s", "updated_at",
-                                "min_on_s"},
+                                "min_on_s", "wake_measured_for"},
     "agent_mailbox": {"signature", "signed_payload", "nonce"},
     "mesh_approvals": {"signature", "signed_payload", "nonce"},
     "mesh_approvals_status": {"signature", "signed_payload", "nonce"},

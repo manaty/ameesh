@@ -135,7 +135,12 @@ class SetupTokenTest(unittest.TestCase):
     def test_cli_stdin_import_and_codex_refusal(self):
         cfg = SimpleNamespace(host="host-a", accounts={"claude": [{"name": "primary", "path": self.home}]})
         args = SimpleNamespace(harness="claude", account="primary", token_file="-", expires_at=NOW + 10)
-        with mock.patch.object(login_cli.sys, "stdin", io.StringIO(TOKEN)), \
+        # #10476 : ni l'environnement ni l'identité Unix de l'exécutant (guest
+        # `ameesh-…` = utilisateur locataire) n'entrent dans le test
+        operator = SimpleNamespace(pw_name="operator")
+        with mock.patch.dict(os.environ, {"HOME": self.home, "PATH": os.defpath}, clear=True), \
+                mock.patch("ameesh.tenancy.pwd.getpwuid", return_value=operator), \
+                mock.patch.object(login_cli.sys, "stdin", io.StringIO(TOKEN)), \
                 mock.patch("ameesh.db.open_db") as database, \
                 mock.patch.object(login_cli, "health_report", return_value="healthy"), \
                 contextlib.redirect_stdout(io.StringIO()) as output:
