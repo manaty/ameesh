@@ -24,6 +24,7 @@ from ameesh import review_designation_activation as act
 from ameesh import storage, verdict_carry, work
 
 from .test_2487_designation_carry import _Fixture
+from .test_2447_review_designation_activation import mark_runner_live
 
 
 class _Reviewed(_Fixture):
@@ -218,6 +219,7 @@ class LiveColumnCoverageTest(_Reviewed):
                         cwd=self.repo.root, status="idle")
         self.db.execute("UPDATE agent_registry SET team = 'ameesh'"
                         " WHERE name = 'rev4'")
+        mark_runner_live(self.db, "rev4")
         self.db.execute("UPDATE agent_registry SET status = 'stopped'"
                         " WHERE name = 'rev2'")
         before = int(self.db.query(

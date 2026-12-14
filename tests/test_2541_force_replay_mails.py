@@ -14,6 +14,7 @@ from ameesh import registry, work
 from ameesh import review_designation_activation as act
 
 from .test_2487_designation_carry import _Fixture
+from .test_2447_review_designation_activation import mark_runner_live
 
 
 class ForceReplayMailTest(_Fixture):
@@ -34,6 +35,7 @@ class ForceReplayMailTest(_Fixture):
                         cwd=self.repo.root, status="stopped")
         self.db.execute("UPDATE agent_registry SET team = 'ameesh' WHERE name = %s",
                         (name,))
+        mark_runner_live(self.db, name)
 
     def test_a_force_replay_does_not_mail_a_designation_twice(self):
         # Même gel, mêmes relecteurs : la marque est réécrite, pas les courriels.
@@ -73,6 +75,7 @@ class ForceReplayMailTest(_Fixture):
                             cwd=self.repo.root, status="idle")
             self.db.execute(
                 "UPDATE agent_registry SET team = 'ameesh' WHERE name = %s", (name,))
+            mark_runner_live(self.db, name)
         # #3004 : rev3 is eligible for the same family as rev1 but already
         # carries an open lot; rev1 (one pending review) wins the load tie by
         # name, so the witness still exercises the already-mailed seat.
