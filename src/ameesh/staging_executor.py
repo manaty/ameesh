@@ -31,7 +31,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-from ameesh import canon as canon_mod, role_run, staging_watch, storage
+from ameesh import canon as canon_mod, role_run, staging_wake, staging_watch, storage
 
 EVENT = "staging.request"
 #: One attempt's worktree is named after its run, so the tree kept after a
@@ -1915,6 +1915,309 @@ def resume(db, cfg, options, request_id, *, reason, actor):
         lease.release()
 
 
+def _wake_snapshot_states(db, run: str) -> set:
+    try:
+        rows = storage.of(db).events.recent_type(
+            staging_watch.EVENT, 1, 50, object="staging-run:" + run)
+    except Exception:  # noqa: BLE001 - absent proof is handled by the fallback
+        return set()
+    out = set()
+    for row in rows or ():
+        data = row.get("data") if isinstance(row, dict) else None
+        if isinstance(data, dict) and data.get("state"):
+            out.add(str(data["state"]))
+    return out
+
+
+def _wake_named_error(db, run: str) -> str:
+    try:
+        rows = storage.of(db).events.recent_type(
+            staging_watch.EVENT, 1, 1, object="staging-run:" + run)
+    except Exception:  # noqa: BLE001
+        return ""
+    if not rows:
+        return ""
+    data = rows[0].get("data") if isinstance(rows[0], dict) else None
+    if isinstance(data, dict):
+        return public_reason(data.get("reason"))
+    return ""
+
+
+def _wake_fail(db, host, wake, sha, *, run, started, timeout, notify,
+               reason, code=None, now=None) -> dict:
+    """Terminal failed wake + a failed sequence snapshot for the alert."""
+    at = float(time.time() if now is None else now)
+    failed = staging_wake.update(
+        db, host, wake, state="failed", now=at,
+        reason=public_reason(reason) or "reveil staging en echec",
+        exit=code, finished_ts=at, run=run, outcome="failed")
+    # staging.sh publishes its own terminal failure when it can. Without one
+    # (crash, refused start, invalid proof), the existing staging_interrupted
+    # alert needs this bounded failed snapshot of the same run.
+    if not (_wake_snapshot_states(db, run) & {"failed", "unattested"}):
+        try:
+            staging_watch.record(db, {
+                "run": run, "sha": sha, "state": "failed",
+                "started": float(started),
+                "deadline": float(started) + float(timeout),
+                "notify": notify,
+                "hosts": {host: {"stage": "reveil", "verdict": "ko",
+                                 "since": float(started)}},
+                "reason": public_reason(reason) or "reveil staging en echec",
+            })
+        except Exception:  # noqa: BLE001 - the failed wake remains the proof
+            pass
+    return failed
+
+
+def _wake_complete(db, cfg, host, target, wake, proof, *, run, now):
+    """Merge the wake proof into the target attestation, or close superseded."""
+    from ameesh import release_cutoff
+    topology = release_cutoff.staging_topology_of(cfg)
+    if not getattr(topology, "hosts", ()):
+        raise staging_wake.WakeProofError("topologie staging illisible")
+    current = staging_wake.current_target(db, host, topology=topology)
+    if current is None:
+        # L'hote n'est plus reporte : une attestation plus recente le prouve
+        # deja actif. Aucune nouvelle preuve n'est fabriquee.
+        return staging_wake.update(
+            db, host, wake, state="done", now=now,
+            outcome="deja_atteste", finished_ts=now, run=run)
+    if current.get("sha") != target.get("sha"):
+        return staging_wake.update(
+            db, host, wake, state="failed", now=now,
+            outcome="superseded", finished_ts=now, run=run,
+            reason="cible staging changee (%s)" % str(current.get("sha") or "")[:12])
+    _merged, event_id = staging_wake.complete_attestation(
+        db, current, host, proof, topology=topology, now=now)
+    return staging_wake.update(
+        db, host, wake, state="done", now=now, outcome="attested",
+        attestation_event=event_id, finished_ts=now, run=run)
+
+
+def _wake_tick(db, cfg, options, env, lease, execution,
+               sequence_settings) -> dict | None:
+    """One wake request at a time, only when no staging/release is busy."""
+    pending = staging_wake.pending_requests(db)
+    if not pending:
+        return None
+    busy = staging_wake.release_busy(cfg, db)
+    if busy:
+        return {"state": "waiting", "reason": busy,
+                "wake": pending[0].get("host")}
+    elected = role_run.live(db, options["role"])
+    if not elected["held"] or elected.get("holder") != cfg.host:
+        return {"state": "standby", "reason": "role changed"}
+    wake = pending[0]
+    host = str(wake["host"])
+    sha = str(wake["sha"]).lower()
+    from ameesh import release_cutoff
+    topology = release_cutoff.staging_topology_of(cfg)
+    target = staging_wake.current_target(db, host, topology=topology)
+    if target is None or target.get("sha") != sha:
+        failed = staging_wake.update(
+            db, host, wake, state="failed", now=time.time(),
+            outcome="superseded", finished_ts=time.time(),
+            reason="cible staging absente ou changee")
+        return {"state": "wake_failed", "host": host, "sha": sha,
+                "outcome": "superseded", "wake_state": failed.get("state")}
+    # #6761: same configuration refusal as a normal staging request; the
+    # pending wake stays queued for a later tick.
+    if sequence_settings is None:
+        sequence_settings = sequence_config(cfg, env)
+    failure = sequence_problem(cfg, env, options)
+    if failure:
+        return {"state": "waiting",
+                "reason": SEQUENCE_REFUSAL + str(failure), "wake": host}
+    problem = activation_problem(options, env)
+    if problem:
+        return {"state": "blocked", "reason": "unsafe activation: " + problem,
+                "wake": host}
+    prints, problem = fingerprints(options, env)
+    if problem:
+        return {"state": "blocked", "reason": FINGERPRINT_REFUSAL + problem,
+                "wake": host}
+    now = time.time()
+    repo = str(Path(options["repo"]).resolve())
+    timeout = float(options.get("timeout_s", staging_watch.STAGING_FALLBACK_S))
+    run_id = uuid.uuid4().hex
+    # Best effort fetch: the target commit is already in the clone (it was
+    # attested), the host runtime may be a newer main commit to prove.
+    try:
+        subprocess.run(["git", "-C", repo, "fetch", "--no-tags", "origin"],
+                       check=False, timeout=60, stdout=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    from ameesh import host_release
+    reading = None
+    try:
+        reading = host_release._fresh_reading(cfg, db, host, now=now)
+    except Exception:  # noqa: BLE001 - unreadable runtime means run staging
+        reading = None
+    runtime = str((reading or {}).get("ameesh_commit") or "").strip().lower()
+    if runtime and staging_wake.commit_id(runtime):
+        if sha.startswith(runtime) or runtime.startswith(sha):
+            try:
+                proof = staging_wake.active_proof(sha, runtime)
+                wake = staging_wake.update(
+                    db, host, wake, state="running", now=now, run=run_id,
+                    started=now, deadline=now + timeout, execution=lease.owner,
+                    outcome="")
+                done = _wake_complete(
+                    db, cfg, host, target, wake, proof, run=run_id,
+                    now=time.time())
+                return {"state": "wake_done", "host": host, "sha": sha,
+                        "outcome": done.get("outcome"),
+                        "wake_state": done.get("state")}
+            except Exception as exc:  # noqa: BLE001 - fail closed with alert
+                _wake_fail(db, host, wake, sha, run=run_id, started=now,
+                           timeout=timeout, notify=options["role"],
+                           reason="hote deja a la cible : " + (
+                               str(exc) if isinstance(
+                                   exc, staging_wake.WakeProofError)
+                               else type(exc).__name__))
+                return {"state": "wake_failed", "host": host, "sha": sha,
+                        "outcome": "deja_a_jour"}
+        if _git_ancestor(repo, sha, runtime):
+            # Ne jamais retrograder un runtime descendant de la cible : pas
+            # de staging, pas d'attestation fabriquee a un sha inferieur.
+            done = staging_wake.update(
+                db, host, wake, state="done", now=now,
+                runtime_commit=runtime, outcome="descendant",
+                finished_ts=now)
+            return {"state": "wake_done", "host": host, "sha": sha,
+                    "outcome": "descendant",
+                    "wake_state": done.get("state")}
+    try:
+        wake = staging_wake.update(
+            db, host, wake, state="running", now=now, run=run_id,
+            started=now, deadline=now + timeout, execution=lease.owner,
+            outcome="", reason="")
+    except Exception:
+        # The request itself may already have moved (failed stale); do not
+        # launch a host operation on an untracked wake.
+        return {"state": "waiting", "reason": "wake state not running",
+                "wake": host}
+    folder, tree = release_cutoff._worktree(
+        repo, sha, prefix=_worktree_prefix(run_id))
+    journal = os.path.join(
+        os.path.expanduser("~"), ".local", "state", "ameesh", "mise-a-jour",
+        "reveil-%s.jsonl" % run_id)
+    drop = True
+    try:
+        parent = os.path.dirname(journal)
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+        fd = os.open(journal, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.close(fd)
+        from .platform.child_environment import execution_transport
+        child_env = execution_transport(dict(env))
+        for key in ("AMEESH_TURN_ID", "STAGING_RUN_ID", "STAGING_PREVIOUS_RUN",
+                    "STAGING_PREVIOUS_HOST"):
+            child_env.pop(key, None)
+        child_env["STAGING_RUN_ID"] = run_id
+        child_env["STAGING_JOURNAL"] = journal
+        started = float(wake.get("started") or now)
+        since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started))
+        monitor = staging_watch.Monitor(db, run_id, fallback=wake)
+        try:
+            problem = tree_problem(tree)
+            if problem:
+                raise staging_wake.WakeProofError(
+                    "unsafe activation: worktree: " + problem)
+            argv = ["bash", str(Path(tree) / options.get(
+                "script", "deploy/mise-a-jour/staging.sh")),
+                "--reveil", host, sha]
+            code, lost = role_run._run_under_lease(
+                argv, child_env, lease, execution, watch=False,
+                monitor=monitor.check, interval=staging_watch.WATCH_INTERVAL_S,
+                stop_grace=staging_watch.STOP_GRACE_S)
+        except Exception as exc:  # noqa: BLE001 - before any host mutation
+            reason = (str(exc) if isinstance(exc, staging_wake.WakeProofError)
+                      else "reveil staging : " + type(exc).__name__)
+            _wake_fail(db, host, wake, sha, run=run_id, started=started,
+                       timeout=timeout, notify=options["role"], reason=reason)
+            return {"state": "wake_failed", "host": host, "sha": sha,
+                    "outcome": "failed"}
+        stop_reason = getattr(execution, "stop_reason", None)
+        if isinstance(stop_reason, str) and stop_reason:
+            monitor.stop(stop_reason)
+            _wake_fail(db, host, wake, sha, run=run_id, started=started,
+                       timeout=timeout, notify=options["role"],
+                       reason=public_reason(stop_reason), code=code)
+            return {"state": "wake_failed", "host": host, "sha": sha,
+                    "outcome": "failed"}
+        if lost:
+            drop = False
+            return {"state": "waiting", "reason": "execution lease lost",
+                    "wake": host}
+        if code == staging_watch.BUSY and not _wake_snapshot_states(db, run_id):
+            # Another sequence won the shared start: requeue, no alert.
+            requeued = staging_wake.update(
+                db, host, wake, state="pending", now=time.time(),
+                reason="another staging sequence running", run=None,
+                started=None, deadline=None, execution=None, exit=None,
+                finished_ts=None, outcome="")
+            return {"state": "waiting", "reason": "another staging sequence running",
+                    "wake": host, "wake_state": requeued.get("state")}
+        if code == 0:
+            try:
+                proof = staging_wake.read_proof(
+                    journal, host, sha, since=since)
+                done = _wake_complete(
+                    db, cfg, host, target, wake, proof, run=run_id,
+                    now=time.time())
+            except Exception as exc:  # noqa: BLE001 - no proof, no claims
+                reason = (str(exc) if isinstance(
+                    exc, staging_wake.WakeProofError)
+                    else "preuve de reveil : " + type(exc).__name__)
+                _wake_fail(db, host, wake, sha, run=run_id, started=started,
+                           timeout=timeout, notify=options["role"],
+                           reason=reason, code=code)
+                return {"state": "wake_failed", "host": host, "sha": sha,
+                        "outcome": "failed"}
+            if done.get("state") == "failed":
+                return {"state": "wake_failed", "host": host, "sha": sha,
+                        "outcome": done.get("outcome"),
+                        "wake_state": done.get("state")}
+            return {"state": "wake_done", "host": host, "sha": sha,
+                    "outcome": done.get("outcome"),
+                    "wake_state": done.get("state")}
+        reason = _wake_named_error(db, run_id)
+        if not reason:
+            reason = _wake_journal_error(journal, host)
+        _wake_fail(db, host, wake, sha, run=run_id, started=started,
+                   timeout=timeout, notify=options["role"],
+                   reason=reason or ("staging.sh --reveil exit %s" % code),
+                   code=code)
+        return {"state": "wake_failed", "host": host, "sha": sha,
+                "outcome": "failed"}
+    finally:
+        if drop:
+            try:
+                release_cutoff._drop_worktree(repo, folder, tree)
+            except Exception:  # noqa: BLE001 - tree cleanup is best effort
+                pass
+
+
+def _wake_journal_error(path: str, host: str) -> str:
+    try:
+        with open(path, encoding="utf-8") as stream:
+            lines = stream.read().splitlines()
+    except OSError:
+        return ""
+    reason = ""
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict) or row.get("hote") != host:
+            continue
+        if row.get("verdict") == "ko" and row.get("detail"):
+            reason = public_reason(row.get("detail"))
+    return reason
+
+
 def tick(db, cfg, options) -> dict:
     """Attempt one shared request on the elected, credentialed candidate."""
     host = cfg.host
@@ -1966,7 +2269,9 @@ def tick(db, cfg, options) -> dict:
         renewal.start()
         request = latest(db, options["key"])
         if not request or request["state"] not in ("pending", "running"):
-            return {"state": "idle"}
+            wake_result = _wake_tick(
+                db, cfg, options, env, lease, execution, sequence_settings)
+            return wake_result if wake_result is not None else {"state": "idle"}
         def blocked(reason):
             if not execution.lost.is_set():
                 _record(db, options["key"], dict(

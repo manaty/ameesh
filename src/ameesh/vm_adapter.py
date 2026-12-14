@@ -1912,8 +1912,34 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state,
         if not reconciliation_ok:
             return 'reconciliation pending'
         # Probes cannot substitute for a database reading or reopen claims.
-        if not host_release._fresh_reading(cfg, tx, host, now=q.now(), after=after):
+        reading = host_release._fresh_reading(cfg, tx, host, now=q.now(),
+                                              after=after)
+        if not reading:
             return 'fresh reading pending'
+        # #10501: a burst VM reported in the active staging attestation because
+        # the idle drain stopped it during the sequence comes back on its old
+        # runtime. It stays drained until the staging wake at the attested
+        # commit has run and completed the shared attestation; no claim opens
+        # on a lagging runtime.
+        from . import release_cutoff, staging_wake
+        wake_target = staging_wake.current_target(
+            tx, host, topology=release_cutoff.staging_topology_of(cfg))
+        if wake_target is not None:
+            wake = staging_wake.ensure_request(
+                tx, cfg, host, wake_target,
+                runtime_commit=(reading.get('ameesh_commit')
+                                if isinstance(reading, dict) else None),
+                now=q.now())
+            wake_state = wake.get('state')
+            if wake_state == 'failed':
+                q.refuse_probe(request)
+                return 'wake staging failed'
+            if wake_state == 'pending':
+                return 'wake staging pending'
+            if wake_state == 'requested':
+                return 'wake requested'
+            if wake_state == 'busy':
+                return 'release in progress; wake wait'
         q.healthy(host)
         q.complete(request, 'healthy and reconciled')
         return 'ready'
