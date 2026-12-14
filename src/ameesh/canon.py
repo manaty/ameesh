@@ -1768,6 +1768,9 @@ class Canon:
     #: hérité (autre dossier du périmètre, autre membre) : `modules.sync` n'y
     #: écrit rien, l'écrivain du canon entier fait foi
     federation_partial: bool = False
+    #: #10551 : raison de la vue partielle (vide quand le canon est complet),
+    #: reprise par `canon sync --json` (`modules: skipped (<raison>)`)
+    federation_partial_reason: str = ""
     #: constats de lecture (source, fédération, frontmatter, champs)
     load_findings: list[Finding] = field(default_factory=list)
     #: faux si la racine n'a pas pu être lue : aucune donnée n'est utilisable
@@ -4541,7 +4544,7 @@ class _Loader:
             self._check_repository(root, root_entry)
         inherited = None
         if manifest is None and root.mode == "git" and root.prefix:
-            inherited, complete = self._root_manifest(root)
+            inherited, complete, partial_reason = self._root_manifest(root)
             root_id = str((inherited or {}).get("root") or "canon")
             root_entry = next((m for m in (inherited or {}).get("members") or ()
                                if isinstance(m, dict) and str(m.get("id")) == root_id), None)
@@ -4560,17 +4563,20 @@ class _Loader:
                     return self.canon
                 raw = self._read_manifest(root)
                 manifest = self._parse_manifest(raw, root.member) if raw is not None else None
-                inherited, complete = (None, False) if raw is not None \
-                    else self._root_manifest(root)
+                inherited, complete, partial_reason = (
+                    (None, False, "") if raw is not None
+                    else self._root_manifest(root))
             if inherited is not None:
                 self.canon.federation_root = "federation.yaml@%s" % root.commit
                 self.canon.federation_partial = not complete
+                self.canon.federation_partial_reason = (
+                    partial_reason if not complete else "")
                 self.add("federation-root-inherited", INFO,
                          "%s has no federation.yaml: the repository root manifest at %s "
                          "scopes it (extensions.%s.scope) and applies%s"
                          % (root.prefix, root.commit[:12], SCOPE_KEY,
-                            "" if complete else "; partial view of the canon: canon sync "
-                            "writes no project module"),
+                            "" if complete else "; partial view of the canon (%s): canon "
+                            "sync writes no project module" % partial_reason),
                          member=root.member, path="federation.yaml")
         self.canon.federation = manifest if manifest is not None else inherited
         _identify(self.canon, manifest)   # L42 : avant les fiches (préfixe des références)
@@ -4585,36 +4591,80 @@ class _Loader:
             self.findings[:] = [dataclasses.replace(f, untrusted=True) for f in self.findings]
         return self.canon
 
-    def _root_manifest(self, root: Source) -> tuple[dict | None, bool]:
-        """#9788 (manaty/ameesh#7035) : `(manifeste, complet)` — le
+    def _root_manifest(self, root: Source) -> tuple[dict | None, bool, str]:
+        """#9788 (manaty/ameesh#7035) : `(manifeste, complet, raison)` — le
         `federation.yaml` racine du dépôt, au commit lu, quand il délimite ce
         sous-arbre (`extensions.ameesh.scope` du bundle racine, ou l'ancienne
         forme `ameesh: {scope}`) : tous les lecteurs d'un même instantané voient
         les mêmes modules, rôles et règles. L'identité du canon, ses membres et
         ses fiches ne changent pas (le sous-arbre est déjà le périmètre).
-        `complet` : le sous-arbre est exactement le périmètre, seul, et le
-        manifeste ne déclare aucun autre membre — le canon entier ne lit alors
-        rien de plus ; sinon la vue est partielle. `(None, False)` sinon."""
+        `complet` (#10551) : le sous-arbre est exactement le périmètre et aucun
+        autre membre ne déclare de fiches ameesh ni de sélections de modules —
+        un membre sans `workspace_path` et sans déclaration ameesh (par exemple
+        un membre `knowledge` seulement) n'est pas lu par le canon entier et ne
+        rend donc pas la vue partielle ; `raison` explique le partiel (vide
+        quand complet). `(None, False, "")` sinon."""
         raw = git_read(root.repo, root.commit, "federation.yaml", deadline=self.deadline)
         if raw is None:
-            return None, False
+            return None, False, ""
         try:
             manifest = load_yaml(raw.decode("utf-8"), use_pyyaml=self.use_pyyaml)
         except (UnicodeDecodeError, YamlError):
-            return None, False
+            return None, False, ""
         if not isinstance(manifest, dict) or not isinstance(manifest.get("members", []), list):
-            return None, False
+            return None, False, ""
         ext = manifest.get("extensions")
         ext = ext.get(SCOPE_KEY) if isinstance(ext, dict) else None
         if ext is None:
             ext = manifest.get(SCOPE_KEY)
         scope, problem = parse_scope(ext.get("scope") if isinstance(ext, dict) else None)
         if problem or not scope or not in_scope(root.prefix, scope):
-            return None, False
+            return None, False, ""
         root_id = str(manifest.get("root") or "canon")
-        others = [m for m in manifest.get("members") or ()
-                  if not (isinstance(m, dict) and str(m.get("id")) == root_id)]
-        return manifest, scope == [root.prefix] and not others
+        reason = self._root_partial_reason(manifest, root_id, root, scope, ext)
+        return manifest, not reason, reason
+
+    @staticmethod
+    def _root_partial_reason(manifest: dict, root_id: str, root: Source,
+                             scope: list[str], ext: Any) -> str:
+        """#10551 : ce qui empêche ce sous-arbre d'être le canon ameesh entier.
+
+        Vide quand le périmètre est exactement ce sous-arbre et qu'aucun autre
+        membre ne déclare de fiches ameesh (``workspace_path`` lu par le canon
+        entier, déclaration ``ameesh``/``extensions.ameesh``) ni de sélection
+        de modules (``modules``, ``teams``, ``projects``, ``scope``)."""
+        reasons: list[str] = []
+        if scope != [root.prefix]:
+            reasons.append("the ameesh scope is not the subtree %s"
+                           % (root.prefix or "."))
+        declared = ext.get("members") if isinstance(ext, dict) else None
+        if not isinstance(declared, dict):
+            declared = {}
+        for entry in manifest.get("members") or ():
+            if not isinstance(entry, dict):
+                reasons.append("a federation member entry is malformed")
+                continue
+            member = str(entry.get("id") or "")
+            if member == root_id:
+                continue
+            if member in declared:
+                reasons.append("member %s declares %s.members" % (member, SCOPE_KEY))
+                continue
+            if entry.get("workspace_path"):
+                reasons.append("member %s is read locally (%s)"
+                               % (member, entry.get("workspace_path")))
+                continue
+            nested = entry.get("extensions")
+            if (SCOPE_KEY in entry
+                    or (isinstance(nested, dict) and SCOPE_KEY in nested)):
+                reasons.append("member %s declares %s" % (member, SCOPE_KEY))
+                continue
+            selections = [key for key in ("modules", "teams", "projects", "scope")
+                          if entry.get(key)]
+            if selections:
+                reasons.append("member %s declares module selections (%s)"
+                               % (member, ", ".join(selections)))
+        return "; ".join(reasons)
 
     def _workspace(self, manifest: dict, root: Source) -> str:
         """Dossier de travail commun : tel que workspace/<workspace_path>/<bundle> = racine."""

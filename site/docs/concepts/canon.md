@@ -230,10 +230,17 @@ members:
   `federation-root-inherited`), at the revision the whole canon reads (the
   root member's `ref`). Modules, roles and review policies then match those of
   the whole canon. The canon identity and card references stay those of the
-  folder. If the folder is only part of the canon (the scope has other
-  folders, or the manifest has other members), `canon sync` from it writes no
+  folder. `canon sync` writes `project_modules` from it when the scope is
+  exactly this folder and no other member declares ameesh cards
+  (`workspace_path`, `ameesh`/`extensions.ameesh`) or module selections
+  (#10551); members without `workspace_path` and without an ameesh
+  declaration (for example knowledge-only members) do not make it partial.
+  If the folder is only part of the canon (the scope has other folders, or
+  such a member declares ameesh content), `canon sync` from it writes no
   project module, and neither does a canon with no manifest at all: the whole
-  canon's writer applies them.
+  canon's writer applies them. `canon sync --json` reports `modules`
+  (`applied` or `skipped (<reason>)`) with `modules_commit`, including on a
+  refusal or a partial read.
 
 ### Module activation
 

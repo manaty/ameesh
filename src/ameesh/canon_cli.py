@@ -792,11 +792,14 @@ def _print_stale(args: argparse.Namespace, canon: canon_mod.Canon,
     `canon_state`, responsables et placements restent au dernier passage
     valide ; l'appelant demande un redémarrage entre deux tours."""
     if args.json:
+        from . import modules as project_modules
+        modules = project_modules.skipped(canon, "canon sync outdated: %s" % exc.reason)
         data = {
             "host": exc.host, "source": canon.source_label(),
             "untrusted": canon.untrusted,
             "canon_status": "outdated", "diagnostic": exc.reason,
             "actions": [], "errors": 0, "findings": [],
+            "modules": modules.label, "modules_commit": modules.commit,
         }
         if sink is not None:
             data.update(canon_id=canon.id, default=canon.is_default)
@@ -814,6 +817,8 @@ def _print_unreadable(args: argparse.Namespace, canon: canon_mod.Canon,
                       exc: canon_sync.CanonUnreadable, sink: list | None = None) -> int:
     """Canon illisible : seul l'état `unreadable` a été enregistré."""
     if args.json:
+        from . import modules as project_modules
+        modules = project_modules.skipped(canon, "canon unreadable: %s" % exc.diagnostic)
         data = {
             "host": exc.host, "source": "", "untrusted": canon.untrusted,
             "canon_status": canon_sync.CANON_UNREADABLE, "diagnostic": exc.diagnostic,
@@ -821,6 +826,7 @@ def _print_unreadable(args: argparse.Namespace, canon: canon_mod.Canon,
             "findings": [f.to_dict() for f in exc.findings],
             "authenticators": canon_sync.AuthenticatorSync(
                 canon_sync.AUTH_SKIPPED, "canon unreadable: registry unchanged").to_dict(),
+            "modules": modules.label, "modules_commit": modules.commit,
         }
         if sink is not None:
             data.update(canon_id=canon.id, default=canon.is_default)
