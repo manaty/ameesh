@@ -34,6 +34,7 @@ CFG = SimpleNamespace(resource_interval=60.0, host_release_boot_grace=900.0)
 ACTIVE = {"state": "active", "run": "8efc09705eb34fb8b28d565df9c705e0",
           "sha": "bf8ca2477d97", "started": READING + 1500.0, "hosts": {}}
 IDLE = {"state": "idle"}
+SHA = "bf8ca2477d974d20cd021cec83f03b40aaed0605"
 
 
 def control(**extra) -> dict:
@@ -52,6 +53,7 @@ def control(**extra) -> dict:
 
 class StagingWakeUnsampledTest(unittest.TestCase):
     def alerts(self, *, now=NOW, staging=ACTIVE, last_snapshot=None,
+               last_state="completed", attested=None,
                provider="stopped") -> list[dict]:
         store = mock.MagicMock()
         store.hosts.current.return_value = [
@@ -61,9 +63,15 @@ class StagingWakeUnsampledTest(unittest.TestCase):
         store.turn_resources.orphans.return_value = []
         store.turn_resources.stale_running.return_value = []
         store.host_lifecycle.listing.return_value = [control()]
-        store.events.latest_type.return_value = (
-            [] if last_snapshot is None else
-            [{"id": 1, "type": staging_watch.EVENT, "ts": last_snapshot}])
+        sequence = ([] if last_snapshot is None else
+                    [{"id": 10, "type": staging_watch.EVENT, "ts": last_snapshot,
+                      "data": {"run": ACTIVE["run"], "sha": SHA,
+                               "state": last_state}}])
+        attestations = [{"id": 11, "type": "staging.attested", "ts": ts,
+                         "data": {"sha": sha}}
+                        for sha, ts in (attested or ())]
+        store.events.latest_type.side_effect = lambda kind, _days, _limit: (
+            sequence if kind == staging_watch.EVENT else attestations)
 
         def physical(_canons, host, *, reading=None):
             return {"limits": resources.thresholds(None), "max_agents": 3,
@@ -102,6 +110,27 @@ class StagingWakeUnsampledTest(unittest.TestCase):
         ended = NOW + 600.0
         self.assertEqual(
             self.types(now=ended + 901.0, staging=IDLE, last_snapshot=ended),
+            ["host_unsampled"])
+
+    def test_a_staging_closed_by_its_attestation_counts_from_it(self):
+        # B de ameesh-cx2 sur 2118191702ee : snapshot terminal non publié,
+        # la séquence est close par l'attestation de son commit. La borne
+        # court de l'attestation, pas du dernier snapshot `running`.
+        beat = REQUESTED + 60.0
+        attested = NOW + 3600.0
+        self.assertEqual(
+            self.types(now=attested + 600.0, staging=IDLE, last_snapshot=beat,
+                       last_state="running", attested=[(SHA, attested)]), [])
+        self.assertEqual(
+            self.types(now=attested + 901.0, staging=IDLE, last_snapshot=beat,
+                       last_state="running", attested=[(SHA, attested)]),
+            ["host_unsampled"])
+
+    def test_a_running_snapshot_without_its_attestation_alerts(self):
+        # Fin non datée (attestation d'un autre commit) : le doute alerte.
+        self.assertEqual(
+            self.types(now=NOW + 600.0, staging=IDLE, last_snapshot=NOW,
+                       last_state="running", attested=[("0" * 40, NOW)]),
             ["host_unsampled"])
 
     def test_a_staging_before_the_request_does_not_extend_it(self):
