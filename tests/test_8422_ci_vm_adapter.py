@@ -496,5 +496,107 @@ class CiReturnTickTest(CiDomainTest):
         self.assertEqual(Queue(self.db).control(HOST)["mode"], "draining")
 
 
+class CiWakeDelayTest(CiReturnTickTest):
+    """#10475: the wake ends when the runners are back, not when they rest.
+
+    Before: `healthy` measured `wake_delay_s` from `poweron_at` to the tick
+    that saw no busy runner, so the jobs taken right after the return counted
+    as wake (CI2 on 08/12: 181 min measured, a job on ci-2-1 70 min before
+    « runners online »), and the rest stop waited `2 × wake_delay_s`."""
+
+    def wake_row(self):
+        return self.db.query(
+            "SELECT wake_delay_s, poweron_at, wake_measured_for "
+            "FROM vm_adapter_observations WHERE host=%s", (HOST,))[0]
+
+    def age(self, seconds):
+        """Hours pass: the episode instants move back together."""
+        self.db.execute(
+            "UPDATE vm_adapter_observations SET "
+            "poweron_at=poweron_at-make_interval(secs=>%s),"
+            "wake_measured_for=wake_measured_for-make_interval(secs=>%s),"
+            "on_since=on_since-make_interval(secs=>%s) WHERE host=%s",
+            (seconds, seconds, seconds, HOST))
+
+    def scan_two(self, *, second_online=True, busy=False, seen=None):
+        self.st.ci.observe_runners(REPO, [
+            {"id": i, "name": "%s-%d" % (HOST, i), "busy": busy and online,
+             "job": None, "stuck": False, "labels": list(LABELS),
+             "online": online}
+            for i, online in ((1, True), (2, second_online))])
+        seen = self.now - 10 if seen is None else seen
+        self.db.execute("UPDATE ci_runner_state SET seen_at=to_timestamp(%s),"
+                        "state_seen_at=to_timestamp(%s)", (seen, seen))
+
+    def test_busy_runners_at_the_first_tick_measure_the_wake_there(self):
+        self.wake()
+        self.seed_runner(online=True, busy=True, seen=self.now - 10)
+        self.assertEqual(self.tick(), "CI runner busy after return")
+        row = self.wake_row()
+        self.assertLess(row["wake_delay_s"], 600)
+        # The start guard and the reading bound stay until the return ends.
+        self.assertIsNotNone(row["poweron_at"])
+        self.assertEqual(row["wake_measured_for"], row["poweron_at"])
+        self.assertTrue(Queue(self.db).powering(HOST))
+        control = Queue(self.db).control(HOST)
+        self.assertNotEqual(control["mode"], "available")
+        self.assertFalse(control["claims_open"])
+        self.assertEqual([r["state"] for r in Queue(self.db).pending_all(HOST)
+                          if r["state"] == "busy"], ["busy"])
+        first = row["wake_delay_s"]
+        # Three hours of jobs, then rest: the return completes, the wake stays.
+        self.age(3 * 3600)
+        self.seed_runner(online=True, busy=True, seen=self.now - 5)
+        self.assertEqual(self.tick(), "CI runner busy after return")
+        self.assertEqual(self.wake_row()["wake_delay_s"], first)
+        self.seed_runner(online=True, seen=self.now - 1, last_busy=self.now - 2)
+        self.assertEqual(self.tick(), "ready")
+        row = self.wake_row()
+        self.assertEqual(row["wake_delay_s"], first)
+        self.assertIsNone(row["poweron_at"])
+        self.assertEqual(Queue(self.db).control(HOST)["mode"], "available")
+
+    def test_an_idle_return_measures_once(self):
+        self.wake()
+        self.seed_runner(online=True, seen=self.now - 10,
+                         last_busy=self.now - 3600)
+        self.assertEqual(self.tick(), "ready")
+        row = self.wake_row()
+        self.assertGreaterEqual(row["wake_delay_s"], 100)
+        self.assertLess(row["wake_delay_s"], 600)
+        self.assertIsNone(row["poweron_at"])
+
+    def test_stale_or_partly_offline_readings_do_not_end_the_wake(self):
+        self.wake()
+        self.scan_two(second_online=False)
+        self.assertEqual(self.tick(), "CI runners offline")
+        self.assertIsNone(self.wake_row()["wake_delay_s"])
+        self.scan_two(seen=self.now - 300)  # before the power-on
+        self.assertEqual(self.tick(), "CI runners not measured since the wake")
+        self.assertIsNone(self.wake_row()["wake_delay_s"])
+        self.scan_two(busy=True)
+        self.assertEqual(self.tick(), "CI runner busy after return")
+        self.assertIsNotNone(self.wake_row()["wake_delay_s"])
+
+    def test_the_next_power_on_measures_its_own_wake(self):
+        self.wake()
+        self.seed_runner(online=True, busy=True, seen=self.now - 10)
+        self.assertEqual(self.tick(), "CI runner busy after return")
+        self.db.execute("UPDATE vm_adapter_observations SET wake_delay_s=10879 "
+                        "WHERE host=%s", (HOST,))
+        # Another power-on: its own instant, never the previous measure.
+        self.db.execute("UPDATE vm_adapter_observations SET "
+                        "poweron_at=to_timestamp(%s) WHERE host=%s",
+                        (self.now - 30, HOST))
+        self.assertEqual(self.tick(), "CI runner busy after return")
+        self.assertLess(self.wake_row()["wake_delay_s"], 600)
+        # `healthy` without a measure of this episode keeps the old rule.
+        self.db.execute("UPDATE vm_adapter_observations SET "
+                        "poweron_at=to_timestamp(%s) WHERE host=%s",
+                        (self.now - 2000, HOST))
+        Queue(self.db).healthy(HOST)
+        self.assertGreaterEqual(self.wake_row()["wake_delay_s"], 2000)
+
+
 if __name__ == "__main__":
     unittest.main()
