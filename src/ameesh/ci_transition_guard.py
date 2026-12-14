@@ -25,6 +25,46 @@ def _listing(data, key):
     return items
 
 
+def _labels(values, what):
+    if not isinstance(values, list):
+        raise Unreadable('invalid %s labels' % what)
+    out = set()
+    for value in values:
+        name = value.get('name') if isinstance(value, dict) else value
+        if not isinstance(name, str):
+            raise Unreadable('invalid %s labels' % what)
+        if name.strip():
+            out.add(name.strip().casefold())
+    return out
+
+
+def _registered(runners):
+    """Label sets of every registered runner, or None if any is unreadable."""
+    known = []
+    for runner in runners:
+        if not isinstance(runner.get('labels'), list):
+            return None
+        known.append(_labels(runner['labels'], 'runner'))
+    return known
+
+
+def _github_hosted(job, known, runner_names):
+    """#10554 (as #7935 in ci.py): a job no registered self-hosted runner can
+    take waits for GitHub's capacity and can never land on a target VM.
+
+    Missing or empty labels, `self-hosted`, an unreadable runner listing or a
+    job already on a registered runner are ambiguous: the job still counts.
+    """
+    if known is None or job.get('labels') is None:
+        return False
+    labels = _labels(job['labels'], 'job')
+    if not labels or 'self-hosted' in labels:
+        return False
+    if job.get('runner_name') in runner_names:
+        return False
+    return not any(labels <= runner for runner in known)
+
+
 def before_drain(read, repo, runner_names, *, max_calls=100):
     """Return True only for a complete idle queue and exact idle target set.
 
@@ -61,6 +101,8 @@ def before_drain(read, repo, runner_names, *, max_calls=100):
         raise Unreadable('target runners missing')
     if any(r['busy'] or r['status'] != 'online' for r in matches.values()):
         return False
+    known = _registered(runners)
+    registered = {runner['name'] for runner in runners}
 
     runs = set()
     for status in LIVE:
@@ -77,7 +119,7 @@ def before_drain(read, repo, runner_names, *, max_calls=100):
             status = job.get('status')
             if not isinstance(status, str) or status not in ('queued', 'in_progress', 'completed', 'waiting', 'pending', 'requested'):
                 raise Unreadable('invalid job status')
-            if status in BUSY_JOBS:
+            if status in BUSY_JOBS and not _github_hosted(job, known, registered):
                 return False
     return True
 
@@ -100,6 +142,11 @@ def after_drain(read, repo, runner_names, *, max_calls=100):
         except Exception:
             raise Unreadable('GitHub read failed') from None
 
+    runners = _listing(get('repos/%s/actions/runners?per_page=100' % repo), 'runners')
+    if any(not isinstance(runner.get('name'), str) for runner in runners):
+        raise Unreadable('invalid runner name')
+    known = _registered(runners)
+    registered = {runner['name'] for runner in runners}
     runs = set()
     for status in LIVE:
         for run in _listing(get('repos/%s/actions/runs?status=%s&per_page=100'
@@ -116,7 +163,9 @@ def after_drain(read, repo, runner_names, *, max_calls=100):
                 raise Unreadable('invalid job status')
             if name is not None and not isinstance(name, str):
                 raise Unreadable('invalid job runner')
-            if status == 'in_progress' or (status != 'completed' and name in runner_names):
+            if status == 'in_progress' and not _github_hosted(job, known, registered | runner_names):
+                return False
+            if status != 'completed' and name in runner_names:
                 return False
     return True
 
