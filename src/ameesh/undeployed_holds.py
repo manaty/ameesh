@@ -16,6 +16,15 @@ première de ces quatre issues (étude, axe 6) :
    releases actives manquées pour le poste) : le hold est levé et sa note
    cite le lot de pose hôte × composant de V4 (`component_drift`).
 
+**Un diff prouvé, jamais deviné (#10474).** L'empreinte `diff` n'est qu'une
+photographie d'une tête : quand le lot a été regelé depuis, sa tête ne couvre
+pas le contenu livré et le lot retenait à tort tous les composants hors
+staging (51 holds faux le 14/12). Le gel retenu est celui de la fusion, et à
+défaut de correspondance le diff est recalculé depuis git à la preuve (delta
+entre la tête de l'empreinte et la tête gelée, diff de la cible, ou diff du
+commit de fusion qui a posé le lot). Git muet : le repli conservateur reste,
+rare et compté (`unproven`).
+
 **Aucun nouvel état, aucune nouvelle table.** Le hold est une note `hold:`
 du journal du lot, comme #7847 ; le débit la lit déjà sous
 `hold_undeployed` (jamais humain, une ligne par lot). Chaque composant a son
@@ -414,9 +423,10 @@ def _diff_changes(rows, *, frozen_sha: str = "",
     des composants est complet. Une empreinte absente, sans tête, mêlant
     plusieurs têtes, ou dont la tête ne peut être comparée à aucune preuve de
     gel ou de fusion ne prouve rien : ``([], False)``, et l'appelant traite le
-    lot comme non concluant (B de cx2, #10439). Sans tête de preuve, un
-    snapshot ancien pourrait ne couvrir qu'une partie du diff. Les empreintes
-    `manual`/`intake` sont une estimation, jamais un diff.
+    lot comme non concluant (B de cx2, #10439 ; #10474 : une tête égale à la
+    fusion est une preuve, même quand le gel courant a une autre tête). Sans
+    tête de preuve, un snapshot ancien pourrait ne couvrir qu'une partie du
+    diff. Les empreintes `manual`/`intake` sont une estimation, jamais un diff.
     """
     diff = [row for row in (rows or ())
             if str(row.get("source") or "") == "diff"
@@ -429,35 +439,233 @@ def _diff_changes(rows, *, frozen_sha: str = "",
     head = next(iter(heads))
     if not head:
         return [], False
-    proof = str(frozen_sha or merge_sha or "")
-    if not proof or head != proof:
+    proofs = {str(sha) for sha in (frozen_sha, merge_sha) if str(sha or "")}
+    if head not in proofs:
         return [], False
     paths = sorted({str(row["path"]) for row in diff})
     return [dp.Change("M", path) for path in paths], True
 
 
-def _lot_inputs(db, ident: int, candidate: dict, registry, path_map) -> Lot | None:
+def _delivered_freeze(freezes, merge_sha: str, merged_at: float) -> str:
+    """Le gel qui décrit le contenu livré (#10474).
+
+    `milestones` rend les jalons du plus récent au plus ancien ; garder le
+    dernier lu retenait le **premier** gel du lot, dont l'empreinte n'est pas
+    la tête livrée (constat du 14/12 : 17 lots, 51 holds). On prend le gel de
+    la fusion (même tête), sinon le plus récent antérieur à la fusion, sinon
+    le plus récent : un regel postérieur à la livraison ne décrit pas ce qui
+    est livré.
+    """
+    for sha, at in freezes:
+        if merge_sha and sha == merge_sha:
+            return sha
+    if merged_at:
+        before = [(sha, at) for sha, at in freezes if at and at <= merged_at]
+        if before:
+            return max(before, key=lambda item: item[1])[0]
+    if freezes:
+        return max(freezes, key=lambda item: item[1])[0]
+    return ""
+
+
+def _git(repo: str, *args: str):
+    """Une lecture git du clone, ou None si elle échoue (jamais fatale)."""
+    from . import intake_neighbors
+    try:
+        return intake_neighbors._git(repo, *args)
+    except Exception:  # noqa: BLE001 - un clone illisible ne prouve rien
+        return None
+
+
+def _git_out(repo: str, *args: str) -> str | None:
+    proc = _git(repo, *args)
+    if proc is None or proc.returncode != 0:
+        return None
+    return proc.stdout.decode("utf-8", "replace")
+
+
+def _git_commit(repo: str, ref: str) -> str:
+    """Le commit d'une ref, "" s'il est inconnu du clone."""
+    if not ref:
+        return ""
+    out = _git_out(repo, "rev-parse", "--verify", "--quiet",
+                   str(ref) + "^{commit}")
+    return (out or "").strip().lower()
+
+
+def _git_ref(repo: str, name: str) -> str:
+    """`origin/<nom>` s'il existe, sinon `<nom>` : la cible la plus fraîche."""
+    for ref in ("origin/" + name, name):
+        if _git_commit(repo, ref):
+            return ref
+    return ""
+
+
+def _git_is_ancestor(repo: str, ancestor: str, descendant: str) -> bool:
+    if not ancestor or not descendant:
+        return False
+    proc = _git(repo, "merge-base", "--is-ancestor", ancestor, descendant)
+    return proc is not None and proc.returncode == 0
+
+
+def _git_diff(repo: str, *revs: str) -> list[str] | None:
+    """Les chemins d'un diff git (``--no-renames``), None s'il est illisible."""
+    out = _git_out(repo, "diff", "--name-only", "--no-renames", *revs)
+    if out is None:
+        return None
+    return sorted({line.strip() for line in out.splitlines() if line.strip()})
+
+
+def _git_parents(repo: str, commit: str) -> list[str]:
+    out = _git_out(repo, "show", "-s", "--format=%P", commit)
+    return (out or "").split()
+
+
+def _git_landing_merge(repo: str, head: str, target: str) -> str:
+    """Le commit de fusion qui a fait entrer `head` dans `target`, ou "".
+
+    Le premier commit de fusion de l'histoire ``head..target`` dont un parent
+    autre que le premier porte ``head`` : c'est celui qui a posé le lot, et
+    son diff contre son premier parent est le contenu livré. Un commit de
+    fusion plus lointain (paquet, release) ne prouverait pas le lot seul.
+    """
+    out = _git_out(repo, "rev-list", "--ancestry-path", "--merges",
+                   "--reverse", head + ".." + target)
+    if not out:
+        return ""
+    for line in out.splitlines():
+        merge = line.strip()
+        if not merge:
+            continue
+        parents = _git_parents(repo, merge)
+        if len(parents) < 2:
+            continue
+        if any(_git_is_ancestor(repo, head, parent)
+               for parent in parents[1:]):
+            return merge
+    return ""
+
+
+def _git_changes(item, rows, *, frozen_sha: str = "", merge_sha: str = "",
+                 cfg=None, repo=None,
+                 target: str = "") -> tuple[list[dp.Change], bool, str]:
+    """Le diff du lot recalculé de git à la preuve (#10474), et sa source.
+
+    L'empreinte `diff` peut avoir été écrite à un gel antérieur : sa tête ne
+    prouve alors que ce gel-là. On ne la jette pas pour autant — on l'étend du
+    delta git entre sa tête et la tête de preuve (deux points), ce qui
+    recompose le diff ``base..tête`` quand la première tête est un ancêtre de
+    la seconde. À défaut, git seul refait le diff : ``cible...tête`` tant que
+    la tête n'est pas entrée dans la cible, puis le diff du commit de fusion
+    qui l'a fait entrer (premier parent..fusion). Rendu ``([], False, "")``
+    quand git ne prouve rien : l'appelant garde le repli conservateur.
+    """
+    from . import work_footprints
+    if repo:
+        clone = repo
+    elif cfg is not None:
+        try:
+            clone, declared = work_footprints._clone_and_target(cfg, item)
+        except Exception:  # noqa: BLE001 - clone introuvable : rien n'est prouvé
+            return [], False, ""
+        target = target or declared
+    else:
+        return [], False, ""
+    if not clone:
+        return [], False, ""
+
+    stored = [row for row in (rows or ())
+              if str(row.get("source") or "") == "diff"
+              and str(row.get("path") or "")]
+    heads = {str(row.get("head") or "") for row in stored}
+    stored_head = next(iter(heads)) if len(heads) == 1 else ""
+    stored_paths = {str(row["path"]) for row in stored}
+    proofs = [str(sha) for sha in (frozen_sha, merge_sha) if str(sha or "")]
+
+    # 1. L'empreinte d'un gel antérieur, étendue du delta git entre les deux
+    # têtes : exacte tant que la première est un ancêtre de la seconde.
+    if stored_head:
+        for head in proofs:
+            if head == stored_head:
+                continue
+            if _git_is_ancestor(clone, stored_head, head):
+                delta = _git_diff(clone, stored_head, head)
+                if delta is not None:
+                    paths = sorted(stored_paths | set(delta))
+                    return ([dp.Change("M", path) for path in paths],
+                            True, "git:delta")
+    # 2. La cible, lue à sa ref la plus fraîche : tant que la tête n'est pas
+    # entrée, ``cible...tête`` est le diff de la branche ; une fois entrée,
+    # c'est le commit de fusion qui la porte qui donne le contenu livré.
+    if target:
+        target_ref = _git_ref(clone, target)
+        target_sha = _git_commit(clone, target_ref) if target_ref else ""
+        for head in proofs:
+            if not _git_commit(clone, head):
+                continue
+            if not target_sha or _git_is_ancestor(clone, head, target_sha):
+                merge = _git_landing_merge(clone, head, target_sha) \
+                    if target_sha else ""
+                if not merge:
+                    continue
+                parents = _git_parents(clone, merge)
+                paths = _git_diff(clone, parents[0], merge)
+                if paths is not None:
+                    return ([dp.Change("M", path) for path in paths],
+                            True, "git:landing")
+            else:
+                paths = _git_diff(clone, target_sha + "..." + head)
+                if paths is not None:
+                    return ([dp.Change("M", path) for path in paths],
+                            True, "git:target")
+    # 3. Fusion enregistrée par la forge (commit de fusion à deux parents,
+    # différent du gel : la tête gelée est alors la tête de branche).
+    if merge_sha and merge_sha != frozen_sha:
+        parents = _git_parents(clone, merge_sha)
+        if len(parents) >= 2:
+            paths = _git_diff(clone, parents[0], merge_sha)
+            if paths is not None:
+                return ([dp.Change("M", path) for path in paths],
+                        True, "git:merge")
+    return [], False, ""
+
+
+def _lot_inputs(db, ident: int, candidate: dict, registry, path_map, *,
+                cfg=None, repo=None, target: str = "") -> Lot | None:
+    """Les entrées d'un lot livré, diff compris (#10439, #10474).
+
+    ``repo``/``target`` sont les témoins d'un clone donné ; sans eux, le clone
+    et la cible du projet sont résolus depuis ``cfg``. Sans clone ni preuve,
+    le repli conservateur reste (le lot retient tous les composants).
+    """
     item = work.get(db, int(ident))
     if item is None:
         return None
     state = str(item.get("state") or "")
     merge_sha = ""
     merged_at = 0.0
-    frozen_sha = ""
+    freezes: list[tuple[str, float]] = []
     for milestone in storage.of(db).work.milestones(int(ident), None):
-        if milestone.get("annulled"):
+        if milestone.get("annulled") or not milestone.get("sha"):
             continue
-        if milestone.get("kind") == "merged" and milestone.get("sha"):
+        kind = str(milestone.get("kind") or "")
+        try:
+            at = float(milestone.get("at_ts") or 0.0)
+        except (TypeError, ValueError):
+            at = 0.0
+        if kind == "merged" and not merge_sha:
             merge_sha = str(milestone["sha"])
-            try:
-                merged_at = max(merged_at, float(milestone.get("at_ts") or 0.0))
-            except (TypeError, ValueError):
-                pass
-        elif milestone.get("kind") == "frozen" and milestone.get("sha"):
-            frozen_sha = str(milestone["sha"])
+            merged_at = at
+        elif kind == "frozen":
+            freezes.append((str(milestone["sha"]), at))
+    frozen_sha = _delivered_freeze(freezes, merge_sha, merged_at)
     rows = list(storage.of(db).work_footprints.for_items([int(ident)]) or ())
     changes, complete = _diff_changes(rows, frozen_sha=frozen_sha,
                                       merge_sha=merge_sha)
+    if not complete and state in (lifecycle.DELIVERY_RECORDED, "merged"):
+        changes, complete, _how = _git_changes(
+            item, rows, frozen_sha=frozen_sha, merge_sha=merge_sha,
+            cfg=cfg, repo=repo, target=target)
     impact = dp.components_touched(registry, path_map, changes)
     activated = candidate.get("activated_at") or merged_at or 0.0
     return Lot(id=int(ident), title=str(item.get("title") or ""),
@@ -529,7 +737,7 @@ def reconcile_from_db(db, cfg, report: cr.Report, *, dry_run: bool = False,
     candidates = _candidates(db, attestations)
     lots = []
     for ident, candidate in sorted(candidates.items()):
-        lot = _lot_inputs(db, ident, candidate, registry, path_map)
+        lot = _lot_inputs(db, ident, candidate, registry, path_map, cfg=cfg)
         if lot is not None:
             lots.append(lot)
     current = _current_holds(db, cfg, [lot.id for lot in lots])
@@ -552,6 +760,12 @@ def reconcile_from_db(db, cfg, report: cr.Report, *, dry_run: bool = False,
         actions.append(dict(plan.to_dict(), written=written))
     return {"schema": SCHEMA, "bounds": bounds.to_dict(), "dry_run": dry_run,
             "reason": "", "lots": len(lots),
+            # #10474 : un diff que ni l'empreinte ni git ne prouvent garde le
+            # repli conservateur ; il doit rester rare et il est compté ici.
+            # Un chemin inconnu de la carte est un autre repli (il n'est pas
+            # un défaut de preuve) : il ne se confond pas avec celui-ci.
+            "unproven": sorted(lot.id for lot in lots
+                               if not lot.diff_complete),
             "holds": {str(ident): sorted(names)
                       for ident, names in sorted(current.items())},
             "actions": actions}
