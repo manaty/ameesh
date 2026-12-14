@@ -86,6 +86,28 @@ class ForwardCommitsTest(unittest.TestCase):
         git(self.repo, "merge", "-q", "--no-ff", "-m", "mise à jour", "main")
         self.assertEqual(self.forward(new_base), [])
 
+    def test_resolution_de_conflit_sur_mise_a_jour_nommee(self):
+        # B #54810/#54811 : la résolution n'existe que dans la fusion.
+        git(self.repo, "checkout", "-q", "main")
+        self.commit("lot.txt", "cible", "cible touche lot.txt")
+        new_base = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "checkout", "-q", "paquet")
+        subprocess.run(["git", "-C", str(self.repo), "merge", "-q", "--no-ff",
+                        "main"], capture_output=True)
+        self.commit("lot.txt", "résolu", "mise à jour, conflit résolu")
+        merge = git(self.repo, "rev-parse", "HEAD")
+        self.assertEqual(len(git(self.repo, "rev-list", "--parents", "-n1",
+                                 merge).split()), 3)
+        self.assertEqual(self.forward(new_base),
+                         [(merge, "mise à jour, conflit résolu")])
+
+    def test_fusion_avec_trailer_amendee_nommee(self):
+        (self.repo / "amende.txt").write_text("x", encoding="utf-8")
+        git(self.repo, "add", "amende.txt")
+        git(self.repo, "commit", "-q", "--amend", "--no-edit")
+        merge = git(self.repo, "rev-parse", "HEAD")
+        self.assertEqual(self.forward(), [(merge, "composition : #1 x")])
+
     def test_correction_deja_sur_la_cible_ignoree(self):
         self.commit("fix.txt", "fix", "correctif")
         git(self.repo, "checkout", "-q", "main")

@@ -2018,6 +2018,21 @@ CONTRACT_FOLD_SUBJECT = "contrat module v1 : révisions "
 FORWARD_TRAILER_RE = re.compile(r"(?im)^[ \t>*-]*ameesh-work[ \t]*:[ \t]*#?\d+[ \t]*$")
 
 
+def _merge_has_own_content(repo: Path, merge: str, parents: list[str]) -> bool:
+    """#10517 : la fusion porte-t-elle un contenu hors de la fusion automatique ?
+
+    Même calcul que la vérification de chaîne (`git merge-tree --write-tree`,
+    la stratégie de `paquet-compose`) : un conflit, une fusion à plus de deux
+    parents ou un arbre différent de celui de la fusion propre de ses parents
+    est un apport propre (résolution, amendement)."""
+    if len(parents) != 2:
+        return True
+    merged = git(repo, "merge-tree", "--write-tree", parents[0], parents[1],
+                 check=False)
+    tree = _decode(merged.stdout).split("\n", 1)[0].strip()
+    return merged.returncode != 0 or tree != tree_of(repo, merge)
+
+
 def forward_commits(repo: Path, base_sha: str, pushed: str) -> list[tuple[str, str]]:
     """#10517 : les commits de la branche poussée hors composition.
 
@@ -2029,7 +2044,8 @@ def forward_commits(repo: Path, base_sha: str, pushed: str) -> list[tuple[str, s
     `--cherry-pick`), qui ne sont ni une fusion ni un commit du composeur
     (pliage du contrat, manifeste seul), puis les fusions sans trailer
     `ameesh-work:` dont le second parent n'est pas dans la base (correction
-    fusionnée, relecture B #54805/#54806).
+    fusionnée, relecture B #54805/#54806) et toute fusion dont l'arbre n'est
+    pas la fusion automatique de ses parents (B #54810/#54811).
     """
     proc = git(repo, "rev-list", "--first-parent", "--no-merges", "--cherry-pick",
                "--right-only", "--reverse", "%s...%s" % (base_sha, pushed),
@@ -2052,6 +2068,10 @@ def forward_commits(repo: Path, base_sha: str, pushed: str) -> list[tuple[str, s
     # passe ci-dessus : toute fusion de la première parente sans trailer
     # `ameesh-work:` (donc pas une unité composée) dont le second parent n'est
     # pas déjà dans la base (mise à jour depuis la cible) est nommée aussi.
+    # B #54810/#54811 : avant ces deux exemptions, une fusion dont l'arbre
+    # n'est pas la fusion automatique de ses parents (résolution de conflit,
+    # amendement) porte un contenu propre que la recomposition ne reproduit
+    # pas : elle est nommée, trailer ou non.
     merges = out(repo, "log", "--first-parent", "--merges", "--reverse",
                  "--format=%H%x1f%P%x1f%s%x1f%B%x1e",
                  "%s..%s" % (base_sha, pushed))
@@ -2060,6 +2080,9 @@ def forward_commits(repo: Path, base_sha: str, pushed: str) -> list[tuple[str, s
         if len(fields) < 4:
             continue
         sha, parents, subject, body = fields
+        if _merge_has_own_content(repo, sha, parents.split()):
+            found.append((sha, subject))
+            continue
         if FORWARD_TRAILER_RE.search(body):
             continue
         second = parents.split()[1] if len(parents.split()) > 1 else ""
