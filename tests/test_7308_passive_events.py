@@ -88,6 +88,14 @@ class VerdictTest(unittest.TestCase):
                 ("success", armed, "lot/1-test")):
             self.assertNotIn("info", self.verdict(status, pub, branch))
 
+    def test_green_packet_already_merged_at_its_head_is_info(self):
+        # #10453: the pass merged the head before the CI watcher read the
+        # verdict; the merge mark closed the arming, nothing is left to carry.
+        gone = {"requested": True, "armed": False, "merged": True}
+        self.assertTrue(self.verdict("success", gone)["info"])
+        self.assertNotIn("info", self.verdict("failure", gone))
+        self.assertNotIn("info", self.verdict("success", gone, "lot/1-test"))
+
 
 class ComposerTest(unittest.TestCase):
     def test_clean_publication_is_info_but_refused_waiver_wakes(self):

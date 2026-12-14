@@ -1272,6 +1272,39 @@ timers() {
   "$AMEESH" role timers --install
   # #5863 : le passage court de l'auditeur, s'il est candidat du rôle.
   "$AMEESH" role timers --role auditeur --install
+  # #10470 : la minuterie de présence est posée à la main sur le poste
+  # (#2022), donc sa copie ne suivait aucune mise à jour : elle tournait
+  # encore le gabarit à 5 min de #7654 et pouvait pointer un ancien venv.
+  # Le rattrapage §14 réécrit les unités depuis l'instantané installé, mais
+  # seulement si la minuterie est déjà activée : jamais de nouvelle pose à
+  # côté d'un exécuteur (le commentaire du gabarit l'interdit).
+  etape "minuterie de présence de l'hôte (#10470)"
+  local unites="$HOME/.config/systemd/user"
+  local source="$PARTAGE/src-current/deploy/systemd"
+  if ! systemctl --user is-enabled ameesh-host-publish.timer >/dev/null 2>&1; then
+    echo "minuterie de présence absente ou désactivée : laissée telle quelle"
+  elif [ ! -d "$source" ]; then
+    # Un instantané sans unités (installation antérieure à #1969, ou
+    # installation interrompue) ne prouve pas la version à poser : ne pas
+    # réécrire l'unité vivante depuis un arbre quelconque.
+    echo "minuterie de présence : instantané installé absent ($source) — unité laissée telle quelle" >&2
+  else
+    local nom
+    for nom in ameesh-host-publish.service ameesh-host-publish.timer; do
+      [ -f "$source/$nom" ] || {
+        echo "minuterie de présence : $source/$nom absent de l'instantané installé — réinstallation refusée" >&2
+        return 1
+      }
+    done
+    install -d -m 0755 "$unites"
+    install -m 0644 "$source/ameesh-host-publish.service" \
+                    "$source/ameesh-host-publish.timer" "$unites/"
+    systemctl --user daemon-reload
+    # restart, pas enable --now : il réarme le nouveau OnUnitActiveSec=60s et
+    # la preuve de retour d'hôte tient sous la fenêtre de 180 s (#7654).
+    systemctl --user restart ameesh-host-publish.timer
+    echo "minuterie de présence réécrite depuis l'instantané installé"
+  fi
 }
 
 controler() {

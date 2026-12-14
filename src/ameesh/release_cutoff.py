@@ -4093,7 +4093,8 @@ def report_recipients(cfg, db, project: ProjectRelease) -> list[str]:
 
 
 def send_report(cfg, db, project: ProjectRelease, body: str, payload: dict,
-                *, urgent: bool = False, also: tuple = ()) -> dict[str, bool]:
+                *, urgent: bool = False, info: bool = False,
+                also: tuple = ()) -> dict[str, bool]:
     """Mail a release report and write it in the project's own thread.
 
     #6014: the mailbox alone left a missed cutoff invisible in the project's
@@ -4107,9 +4108,14 @@ def send_report(cfg, db, project: ProjectRelease, body: str, payload: dict,
     catches a mail failure so a report never undoes a release, but a caller
     that hands staging over must know whether its recipient got the message;
     a `None` would make a failed send look reported.
+
+    #10453: `info` marks a report that asks no gesture (release done, staging
+    queued, nothing new, retried next tick): the recipient reads it at its
+    next turn without being woken. An urgent report is never passive.
     """
     from . import fil
-    payload = {**(payload or {}), **({"urgent": True} if urgent else {})}
+    payload = {**(payload or {}), **({"urgent": True} if urgent else
+                                     {"info": True} if info else {})}
     recipients = report_recipients(cfg, db, project)
     recipients += [name for name in also if name and name not in recipients]
     delivered: dict[str, bool] = {}
@@ -4500,7 +4506,7 @@ def _execute_locked(cfg, db, project: ProjectRelease, *, now: float, force: bool
                         "(base %s, tête %s, CI %s). Aucun tag, aucun déploiement."
                         % (label, plan.previous["tag"], plan.base[:12], plan.head[:12],
                            "verte" if reading_is_green(plan.ci) else "non verte"),
-                        report)
+                        report, info=True)
         return report
 
     deviations = _unconcluded_deviation(plan, reruns)
@@ -4574,7 +4580,8 @@ def _execute_locked(cfg, db, project: ProjectRelease, *, now: float, force: bool
                         "Release %s non landée sur %s (%s) : la poussée a été refusée. "
                         "Aucun tag publié ; le créneau n'est pas consommé, la release "
                         "est retentée au prochain tic. %s"
-                        % (plan.version, project.target, label, push_error), report)
+                        % (plan.version, project.target, label, push_error), report,
+                        info=True)
         return report
     if push_error is not None:
         state_slot["last_cutoff"] = at
@@ -4633,10 +4640,19 @@ def _execute_locked(cfg, db, project: ProjectRelease, *, now: float, force: bool
 
 def _kept_active(cfg, db, project, state, slot, at, label, candidate, active,
                  canon_commit):
-    """Durable no-op: a cutoff never rolls staging back (#3291)."""
+    """Durable no-op: a cutoff never rolls staging back (#3291).
+
+    #10453 (review cx2 on 278767b8b428): a candidate that is merely **older**
+    (an ancestor of every active host's commit) asks no gesture and is
+    reported passively. A candidate that **diverges** from an active host
+    (neither contains the other), or whose ancestry cannot be read, is a
+    real block: this path tags nothing, deploys nothing and consumes the
+    slot, so its report keeps waking the recipient."""
+    divergent = _divergent_hosts(project, candidate, active)
     report = {"schema": SCHEMA, "result": "kept-active", "project": project.name,
               "cutoff_at": at, "label": label, "candidate": candidate,
-              "active": active, "canon_commit": canon_commit,
+              "active": active, "divergent": divergent,
+              "canon_commit": canon_commit,
               "completed_at": time.time(),
               "deviations": ["candidate does not contain the active hosts' content; "
                              "no tag, no staging"]}
@@ -4644,10 +4660,40 @@ def _kept_active(cfg, db, project, state, slot, at, label, candidate, active,
     save_state(cfg, state)
     report["report_path"] = write_report(cfg, project, dict(report, version="kept-active"))
     if db is not None:
-        send_report(cfg, db, project,
-                    "Coupure %s : actif conservé, candidate %s plus ancienne ou divergente. "
-                    "Aucun tag, aucun déploiement." % (label, candidate[:12]), report)
+        if divergent:
+            send_report(cfg, db, project,
+                        "Coupure %s : actif conservé, candidate %s divergente du "
+                        "staging actif (%s). Aucun tag, aucun déploiement, créneau "
+                        "consommé : un geste est dû." % (
+                            label, candidate[:12],
+                            ", ".join("%s %s" % (host, str(sha)[:12])
+                                      for host, sha in sorted(divergent.items()))),
+                        report)
+        else:
+            send_report(cfg, db, project,
+                        "Coupure %s : actif conservé, candidate %s plus ancienne que "
+                        "le staging actif. Aucun tag, aucun déploiement."
+                        % (label, candidate[:12]), report, info=True)
     return report
+
+
+def _divergent_hosts(project, candidate: str, active) -> dict:
+    """#10453: the active hosts whose commit does not contain `candidate`.
+
+    The candidate is merely older on a host when it is an ancestor of that
+    host's active commit; otherwise (diverging histories, unreadable commit
+    or ancestry) the host is divergent — doubt keeps the wake-up."""
+    out = {}
+    for host, sha in (active or {}).items():
+        try:
+            result = _git(project.repo, "merge-base", "--is-ancestor",
+                          candidate, str(sha))
+            older = result.returncode == 0
+        except Exception:  # noqa: BLE001 - an unreadable ancestry is doubt
+            older = False
+        if not older:
+            out[host] = sha
+    return out
 
 
 def _staging_step(project: ProjectRelease, release_sha: str, included: list[int],
@@ -5046,7 +5092,7 @@ def finish(cfg, db, project: ProjectRelease, report: dict, state: dict,
                      % (report.get("version", "?"), report.get("tag", "?"),
                         str(report.get("release_sha") or "?")[:12]))
             body += "\n\nRapport JSON: %s" % path
-            send_report(cfg, db, project, body, report, urgent=False)
+            send_report(cfg, db, project, body, report, urgent=False, info=True)
         return report
     state_slot["last_cutoff"] = at
     state_slot["last_label"] = label
@@ -5077,6 +5123,7 @@ def finish(cfg, db, project: ProjectRelease, report: dict, state: dict,
                      % str(report.get("release_sha") or "?")[:12])
         body += "\n\nRapport JSON: %s\nJournal de staging: %s" % (
             path, (staging or {}).get("log", "—"))
-        send_report(cfg, db, project, body, report,
-                    urgent=not report["staging_ok"] or result == "refused-red")
+        # #10453: a release tagged and active in staging asks no gesture.
+        urgent = not report["staging_ok"] or result == "refused-red"
+        send_report(cfg, db, project, body, report, urgent=urgent, info=not urgent)
     return report
