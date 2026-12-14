@@ -43,7 +43,7 @@
     },
     {
       "name": "vm-adapter",
-      "host_classes": ["agents"],
+      "host_classes": ["controleur"],
       "placement": "root",
       "executor": "bureau",
       "proof": "venv-path",
@@ -67,7 +67,7 @@
     },
     {
       "name": "adapter-reinstall",
-      "host_classes": ["agents"],
+      "host_classes": ["controleur"],
       "placement": "root",
       "executor": "bureau",
       "proof": "fingerprint",

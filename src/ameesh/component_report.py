@@ -27,7 +27,8 @@ sans exécutant (``server``) et le poste (``workstation``). Leur décalage est
 rapporté, jamais compté. Aucun nom d'hôte n'est connu de ce module.
 
 **Observation seule.** Le rapport ne retient rien (ni staging, ni release, ni
-paquet, §3, §12, §14), n'écrit aucun événement et n'émet aucune alerte. Le
+paquet, §3, §12, §14) et n'émet aucune alerte ; son seul événement est la
+sonde locale publiée par le passage périodique (#10479, plus bas). Le
 décalage de l'adaptateur VM reste porté par la seule alerte
 ``vm_adapter_drift`` : sa ligne ici est lue par la même fonction de preuve
 (``staging_watch.vm_adapter_status``) et la nomme, sans seconde alerte.
@@ -60,6 +61,18 @@ le dernier rattrapage déclaré réussi (``ameesh release catchup``), marqué
 « déclaré, non prouvé » ; à défaut, l'attestation. Une source plus ancienne
 ne l'emporte jamais sur une plus récente ; une présence hors ligne ne dit
 rien. Une ligne à jour sur la seule déclaration ne clôt aucun lot (#10438).
+
+**Porteurs et sondes partagées** (#10479). L'exécutant de staging est élu :
+il n'est porté que par les candidats que ses ticks déclarent, et requis sur
+le seul détenteur du bail de son rôle ; un autre candidat est une réserve,
+rapportée sans être comptée (sans détenteur lisible, chaque candidat reste
+requis). Un hôte vu par ses seules observations (le worker de l'adaptateur)
+prend la classe que ces composants partagent, et porte donc aussi ses autres
+composants (le helper de réinstallation). Enfin, le passage périodique d'une
+VM (``--reconcile`` hors simulation) publie sa sonde locale
+(``PROBE_EVENT``) ; le rapport d'un autre hôte relit la plus récente si elle
+est fraîche (``PROBE_FRESH_S``), au même titre qu'une sonde locale. C'est la
+seule écriture du rapport : une lecture, jamais une alerte ni un geste.
 """
 from __future__ import annotations
 
@@ -83,6 +96,14 @@ PROCESS_EVIDENCE = ("executor-tick", "adapter-tick")
 _HEX = re.compile(r"[0-9a-f]{7,40}")
 _SHA = re.compile(r"[0-9a-f]{40}")
 _TAG = re.compile(r"v?([0-9]+\.[0-9]+\.[0-9]+)")
+
+#: #10479 : la sonde locale publiée par le passage périodique de chaque VM
+PROBE_EVENT = "staging.components.probe"
+#: republiée au plus tard après ce délai, même inchangée (timer de 10 min)
+PROBE_REPORT_S = 1800
+#: au-delà, une sonde publiée ne prouve plus rien
+PROBE_FRESH_S = 3600
+PROBES_READ = 100
 
 #: #10469 : le marquage d'une ligne prouvée par la seule déclaration
 DECLARED = "déclaré, non prouvé"
@@ -153,6 +174,8 @@ class Pair:
     online: bool | None = None
     #: #10469 : la version vient d'un rattrapage déclaré, non prouvé
     declared: bool = False
+    #: #10479 : candidat d'un processus élu sans en détenir le bail
+    standby: bool = False
 
     def to_dict(self) -> dict:
         return {"host": self.host, "component": self.component,
@@ -161,7 +184,7 @@ class Pair:
                 "observed": self.observed, "source": self.source,
                 "placement": self.placement, "executor": self.executor,
                 "alert": self.alert, "online": self.online,
-                "declared": self.declared}
+                "declared": self.declared, "standby": self.standby}
 
 
 @dataclass(frozen=True)
@@ -354,10 +377,31 @@ def pair_state(component: dc.Component, observation: Observation | None,
     return dc.UP_TO_DATE, DECLARED if observation.declared else "", None
 
 
+def _shared_class(registry: dc.Registry, names) -> str | None:
+    """#10479 : la seule classe que partagent les composants observés."""
+    shared = None
+    for name in names:
+        try:
+            classes = set(registry.get(name).host_classes)
+        except KeyError:
+            continue
+        shared = classes if shared is None else shared & classes
+    return next(iter(shared)) if shared and len(shared) == 1 else None
+
+
+def _absent(component: dc.Component, entry: HostEntry) -> str:
+    """#10479 : pourquoi une paire n'a aucune observation, dit sur la ligne."""
+    if entry.online is False:
+        return "aucune observation : hôte absent de la dernière attestation"
+    if component.evidence is None:
+        return "aucune observation : sonde locale seule, non publiée par l'hôte"
+    return "aucune observation"
+
+
 def build(registry: dc.Registry, hosts, observations: dict,
           release: Release | None, history: History, *, now: float,
           releases=(), versions=None, due_soon_s: float = dc.DUE_SOON_S,
-          stable: bool = True, reason: str = "") -> Report:
+          stable: bool = True, reason: str = "", carriers=None) -> Report:
     """Le rapport sur ``hosts`` (``HostEntry``) et leurs composants déclarés.
 
     ``observations`` : ``{(hôte, composant): Observation}`` ; une paire
@@ -365,13 +409,18 @@ def build(registry: dc.Registry, hosts, observations: dict,
     l'adaptateur) est rapportée comme requise. ``versions`` :
     ``{(hôte, composant): "X.Y.Z"}`` pour les dépendances ; un composant
     dont dépend un autre et que l'hôte ne porte pas est lu à la version de la
-    release active. ``stable=False`` rend toute paire non concluante."""
+    release active. ``stable=False`` rend toute paire non concluante.
+    ``carriers`` (#10479) : ``{composant: (hôtes, détenteur)}`` d'un
+    processus élu ; hors de ces hôtes la paire n'existe pas, et elle n'est
+    requise que sur le détenteur (``None`` : sur chaque candidat)."""
     versions = dict(versions or {})
+    carriers = dict(carriers or {})
     entries = list(hosts)
     names = {entry.name for entry in entries}
-    for host, _component in sorted(observations):
+    for host in sorted({host for host, _component in observations}):
         if host not in names:
-            entries.append(HostEntry(host, None, None))
+            entries.append(HostEntry(host, None, _shared_class(
+                registry, [name for seen, name in observations if seen == host])))
             names.add(host)
     pairs = []
     for entry in entries:
@@ -386,6 +435,12 @@ def build(registry: dc.Registry, hosts, observations: dict,
                     continue
                 carried_names.add(name)
         for component in sorted(carried, key=lambda c: c.name):
+            standby = False
+            if component.name in carriers:
+                elected, holder = carriers[component.name]
+                if entry.name not in elected:
+                    continue
+                standby = holder is not None and entry.name != holder
             observation = observations.get((entry.name, component.name))
             dependencies = {}
             for requirement in component.requires:
@@ -403,9 +458,12 @@ def build(registry: dc.Registry, hosts, observations: dict,
                     component, observation, release, history, now=now,
                     dependencies=dependencies, releases=releases,
                     due_soon_s=due_soon_s)
+                if observation is None:
+                    detail = _absent(component, entry)
             pairs.append(Pair(
                 host=entry.name, component=component.name,
-                required=entry.required, state=state, detail=detail, age_s=age,
+                required=entry.required and not standby, state=state,
+                detail=detail, age_s=age, standby=standby,
                 observed=(observation.identity if observation else None),
                 source=(observation.source if observation else ""),
                 placement=component.placement, executor=component.executor,
@@ -443,9 +501,30 @@ def merge_process(held: Observation | None,
                    source=held.source + " + sonde locale")
 
 
+def _apply_probe(observations: dict, versions: dict, registry: dc.Registry,
+                 host: str, readings) -> None:
+    """Une sonde de l'hôte ``host`` (locale ou publiée) complète sa ligne."""
+    for name, observation in (readings or {}).items():
+        held = observations.get((host, name))
+        try:
+            evidence = registry.get(name).evidence
+        except KeyError:
+            evidence = None
+        if evidence in PROCESS_EVIDENCE:
+            # la version reste celle du processus relevé, jamais du lien
+            observations[(host, name)] = merge_process(held, observation)
+            continue
+        if (held is None or held.identity is None
+                or observation.identity is not None
+                or observation.fingerprint is not None):
+            observations[(host, name)] = observation
+        if observation.version:
+            versions[(host, name)] = observation.version
+
+
 def collect(registry: dc.Registry, read_release, read_observations,
             history: History, *, hosts, now: float, due_soon_s=dc.DUE_SOON_S,
-            local=None) -> Report:
+            local=None, shared=None, carriers=None) -> Report:
     """Lit la release active, les observations, puis relit la release.
 
     Une release active changée pendant la lecture rend le rapport non
@@ -458,30 +537,20 @@ def collect(registry: dc.Registry, read_release, read_observations,
     sont gardées et comparées (``merge_process``). ``hosts`` peut être un
     appelable (#10438) : il est lu après la première release et avant les
     observations, pour que la liste des hôtes suive l'attestation qui vient
-    d'être lue (poste en ligne)."""
+    d'être lue (poste en ligne). ``shared`` (#10479) : ``{hôte:
+    observations}`` des sondes publiées par les autres hôtes, appliquées
+    comme une sonde locale ; celle de l'hôte courant l'emporte."""
     release, releases = read_release()
     entries = hosts() if callable(hosts) else hosts
     observations, versions = read_observations()
     observations = dict(observations)
     versions = dict(versions or {})
+    here = local[0] if local is not None else None
+    for host, readings in sorted((shared or {}).items()):
+        if host != here:
+            _apply_probe(observations, versions, registry, host, readings)
     if local is not None:
-        host, readings = local
-        for name, observation in (readings or {}).items():
-            held = observations.get((host, name))
-            try:
-                evidence = registry.get(name).evidence
-            except KeyError:
-                evidence = None
-            if evidence in PROCESS_EVIDENCE:
-                # la version reste celle du processus relevé, jamais du lien
-                observations[(host, name)] = merge_process(held, observation)
-                continue
-            if (held is None or held.identity is None
-                    or observation.identity is not None
-                    or observation.fingerprint is not None):
-                observations[(host, name)] = observation
-            if observation.version:
-                versions[(host, name)] = observation.version
+        _apply_probe(observations, versions, registry, here, local[1])
     again, _older = read_release()
     stable = (release is None and again is None) or (
         release is not None and again is not None
@@ -492,7 +561,8 @@ def collect(registry: dc.Registry, read_release, read_observations,
             again.sha[:12] if again else "aucune"))
     return build(registry, entries, observations, again if stable else release,
                  history, now=now, releases=releases, versions=versions,
-                 due_soon_s=due_soon_s, stable=stable, reason=reason)
+                 due_soon_s=due_soon_s, stable=stable, reason=reason,
+                 carriers=carriers)
 
 
 # ---------------------------------------------------------------------------
@@ -724,6 +794,37 @@ def executor_observations(ticks, registry: dc.Registry, *, now: float) -> dict:
     return out
 
 
+def executor_carriers(ticks, registry: dc.Registry, holder_of) -> dict:
+    """#10479 : ``{composant: (candidats, détenteur)}`` de l'exécutant élu.
+
+    Les candidats sont ceux que déclarent les ticks (configuration de
+    staging de chaque hôte), plus les hôtes qui tiquent ; le détenteur est
+    l'hôte du bail vivant du rôle nommé par le tick le plus récent
+    (``holder_of(rôle)``), ou None s'il est illisible. Sans tick, rien n'est
+    dit : la classe du registre reste la règle."""
+    names = [c.name for c in registry.components if c.evidence == "executor-tick"]
+    rows = sorted((tick for tick in (ticks or {}).values()
+                   if isinstance(tick.get("data"), dict)),
+                  key=lambda tick: int(tick.get("id") or 0))
+    if not names or not rows:
+        return {}
+    elected = set()
+    for tick in rows:
+        data = tick["data"]
+        if data.get("host"):
+            elected.add(str(data["host"]))
+        elected.update(str(host) for host in data.get("candidates") or ()
+                       if isinstance(host, str) and host)
+    role = str(rows[-1]["data"].get("role") or "")
+    try:
+        holder = holder_of(role) if role else None
+    except Exception:  # noqa: BLE001 - un bail illisible garde chaque candidat requis
+        holder = None
+    if holder not in elected:
+        holder = None
+    return {name: (frozenset(elected), holder) for name in names}
+
+
 def adapter_observations(ticks, registry: dc.Registry, *, sha: str, canon_ref,
                          now: float) -> dict:
     """Le cas « adaptateur » : la preuve du worker, lue par la fonction de
@@ -778,6 +879,88 @@ def local_observations(registry: dc.Registry, host_class: str, *, repo=None,
     return out
 
 
+def probe_payload(host: str, host_class: str, registry: dc.Registry,
+                  readings: dict) -> dict:
+    """#10479 : la sonde locale publiable, sans donnée brute de sortie."""
+    return {"host": host, "class": host_class, "registry": registry.digest,
+            "readings": {name: {"identity": obs.identity,
+                                "fingerprint": obs.fingerprint,
+                                "expires_at": obs.expires_at,
+                                "version": obs.version,
+                                "reason": obs.reason[:160]}
+                         for name, obs in sorted((readings or {}).items())}}
+
+
+def publish_probe(events, payload: dict, *, now: float) -> bool:
+    """#10479 : publie la sonde locale si elle a changé ou vieilli.
+
+    Un échec d'écriture ne casse pas le passage : la sonde reste locale."""
+    obj = "staging-components:%s" % payload["host"]
+    try:
+        rows = events.recent_type(PROBE_EVENT, 1, 1, object=obj)
+        previous = rows[0] if rows else None
+        if (previous is not None
+                and now - float(previous.get("ts") or 0) < PROBE_REPORT_S
+                and (previous.get("data") or {}).get("readings")
+                == payload["readings"]
+                and (previous.get("data") or {}).get("registry")
+                == payload["registry"]):
+            return False
+        events.record(PROBE_EVENT, obj, None, payload)
+    except Exception:  # noqa: BLE001 - la publication n'est qu'une lecture partagée
+        return False
+    return True
+
+
+def _number(value) -> float | None:
+    return float(value) if isinstance(value, (int, float)) \
+        and not isinstance(value, bool) else None
+
+
+def shared_observations(rows, registry: dc.Registry, topology, *,
+                        now: float) -> dict:
+    """#10479 : ``{hôte: {composant: Observation}}`` des sondes publiées.
+
+    La plus récente par hôte, si elle a moins de ``PROBE_FRESH_S`` ; seuls
+    les composants que **ce** registre donne à la classe de l'hôte sont
+    gardés (un hôte resté sur une release antérieure peut en publier
+    d'autres)."""
+    newest = {}
+    for row in rows or ():
+        data = row.get("data") if isinstance(row, dict) else None
+        if not isinstance(data, dict) or not data.get("host"):
+            continue
+        host = str(data["host"])
+        if int(row.get("id") or 0) > int((newest.get(host) or {}).get("id") or 0):
+            newest[host] = row
+    out = {}
+    for host, row in newest.items():
+        ts = float(row.get("ts") or 0)
+        entry = (topology or {}).get(host)
+        if now - ts > PROBE_FRESH_S or entry is None or not entry.host_class:
+            continue
+        carried = {c.name for c in registry.for_host_class(entry.host_class)}
+        readings = (row.get("data") or {}).get("readings")
+        observations = {}
+        for name, item in (readings if isinstance(readings, dict) else {}).items():
+            if name not in carried or not isinstance(item, dict):
+                continue
+            identity = item.get("identity")
+            fingerprint = item.get("fingerprint")
+            version = item.get("version")
+            observations[name] = Observation(
+                identity if isinstance(identity, str) and identity else None,
+                "sonde publiée #%s" % row.get("id"), ts,
+                version=version if isinstance(version, str) else None,
+                fingerprint=fingerprint if isinstance(fingerprint, str)
+                and fingerprint else None,
+                expires_at=_number(item.get("expires_at")),
+                reason=str(item.get("reason") or "")[:160])
+        if observations:
+            out[host] = observations
+    return out
+
+
 def topology_hosts(canons, attested=None) -> dict:
     """Les hôtes de la séquence staging déclarée, par nom (fiches Host).
 
@@ -812,11 +995,15 @@ ADAPTER_TICKS = 50
 
 
 def report_from_db(db, cfg, *, now: float | None = None, registry=None,
-                   canons=None, local: bool = True) -> Report:
-    """Le rapport lu du journal partagé et, pour cet hôte, des sondes V2."""
+                   canons=None, local: bool = True,
+                   publish: bool = False) -> Report:
+    """Le rapport lu du journal partagé et, pour cet hôte, des sondes V2.
+
+    ``publish`` (#10479, passage périodique) publie la sonde locale de cet
+    hôte pour les rapports des autres."""
     from . import (canon as canon_mod, component_probes, release_cutoff,
-                   staging_deferred, staging_executor, staging_watch, storage,
-                   vm_adapter)
+                   role_run, staging_deferred, staging_executor, staging_watch,
+                   storage, vm_adapter)
     now = time.time() if now is None else now
     if registry is None:
         path = component_probes.registry_path()
@@ -893,8 +1080,23 @@ def report_from_db(db, cfg, *, now: float | None = None, registry=None,
         if host_class is not None:
             here = (host, local_observations(
                 registry, host_class, repo=component_probes.repository()))
+            if publish:
+                publish_probe(events, probe_payload(host, host_class, registry,
+                                                    here[1]), now=now)
+    shared = shared_observations(
+        events.recent_type(PROBE_EVENT, 1, PROBES_READ), registry, topology,
+        now=now)
+
+    def holder_of(role):
+        report = role_run.live(db, role)
+        return report.get("host") if report.get("held") \
+            and not report.get("code") else None
+
+    carriers = executor_carriers(staging_watch.executor_ticks(db), registry,
+                                 holder_of)
     return collect(registry, read_release, read_observations, history,
-                   hosts=hosts, now=now, local=here)
+                   hosts=hosts, now=now, local=here, shared=shared,
+                   carriers=carriers)
 
 
 def _age(seconds) -> str:
@@ -919,7 +1121,9 @@ def format_report(report: Report) -> list[str]:
                                    _age(pair.age_s))
         if pair.detail:
             line += " — " + pair.detail
-        if not pair.required:
+        if pair.standby:
+            line += " [candidat hors bail, non compté]"
+        elif not pair.required:
             line += " [reportable §14, non compté]"
         if pair.placement == "poste":
             line += (" [poste en ligne]" if pair.online
@@ -960,7 +1164,8 @@ def main(argv=None) -> int:
     outcome = None
     holds_outcome = None
     try:
-        report = report_from_db(conn, cfg, local=not args.no_local)
+        report = report_from_db(conn, cfg, local=not args.no_local,
+                                publish=args.reconcile and not args.dry_run)
         if args.reconcile:
             from . import component_drift
             try:
