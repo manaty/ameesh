@@ -17,6 +17,7 @@ from ameesh import review_designation_activation as act
 from ameesh import review_designation_pg as pg
 
 from .test_2487_designation_carry import _Fixture
+from .test_2447_review_designation_activation import mark_runner_live
 
 
 class ReplayDedupDurableTest(_Fixture):
@@ -43,6 +44,7 @@ class ReplayDedupDurableTest(_Fixture):
                         cwd=self.repo.root, status="stopped")
         self.db.execute("UPDATE agent_registry SET team = 'ameesh' WHERE name = %s",
                         (name,))
+        mark_runner_live(self.db, name)
 
     def _rename_with_alias(self, old: str, new: str) -> None:
         """Renomme un agent en gardant son ancien nom comme alias."""
@@ -112,6 +114,7 @@ class ReplayDedupDurableTest(_Fixture):
                             cwd=self.repo.root, status="idle")
             self.db.execute(
                 "UPDATE agent_registry SET team = 'ameesh' WHERE name = %s", (name,))
+            mark_runner_live(self.db, name)
         self.db.execute("DELETE FROM agent_mailbox")
         applied = act.designate(self.cfg, self.db, self.lot, force=True)
         self.assertEqual(applied["state"], "designated", applied)
