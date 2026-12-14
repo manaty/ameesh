@@ -274,6 +274,13 @@ def assess(report: cr.Report, bounds, *, open_lots: dict,
                                   pair.placement, "none",
                                   "à jour, aucun lot ouvert"))
                 continue
+            if pair.declared:
+                # #10469 : une déclaration est une trace, jamais une preuve
+                plans.append(Plan(source, pair.host, pair.component,
+                                  pair.placement, "none",
+                                  "à jour sur déclaration, non prouvé : lot "
+                                  "gardé", lot=lot_id))
+                continue
             proof = "sonde : a-jour sur la release %s" % (
                 _release_label(report.release))
             if pair.observed:
