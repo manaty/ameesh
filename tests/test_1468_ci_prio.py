@@ -263,7 +263,8 @@ class RunsOnTest(unittest.TestCase):
     def setUpClass(cls):
         cls.jobs = runs_on_by_job(WORKFLOW.read_text(encoding="utf-8"))
         cls.linux = {j: e for j, e in cls.jobs.items()
-                     if not j.startswith("platform-macos") and j != "python314"}
+                     if not j.startswith("platform-macos")
+                     and j not in ("python314", "arret-anticipe")}
         cls.expr = next(iter(cls.linux.values()))
 
     def route(self, ctx):
@@ -298,6 +299,9 @@ class RunsOnTest(unittest.TestCase):
         self.assertEqual(self.jobs["platform-macos"], "macos-26-intel")
         # #3380: the optional interpreter smoke runs on GitHub, outside the fleet.
         self.assertEqual(self.jobs["python314"], "ubuntu-latest")
+        # #10451: the early stop of a packet runs no repository code and must
+        # not queue behind the parts it cancels in the saturated pool.
+        self.assertEqual(self.jobs["arret-anticipe"], "ubuntu-latest")
 
     def test_switch_off_keeps_previous_routing(self):
         for vars_ in ({}, {"AMEESH_CI_PRIO": "off"}, {"AMEESH_CI_PRIO": ""},

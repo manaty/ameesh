@@ -37,7 +37,8 @@ concurrency:
   cancel-in-progress: true
 
 # la suite appelée publie ses flux (checks: write, L161c), relit l'état
-# terminal de ses jobs (actions: read, #856) et le portier lit les PR
+# terminal de ses jobs (actions: read, #856), annule son run sur un test rouge
+# au profil nu (actions: write, job `arret-anticipe`, #10451) et le portier lit les PR
 # (pull-requests: read) ; lui-même n'écrit aucun check. Un appelant qui
 # déclare `permissions:` reçoit `none` pour toute portée qu'il n'énumère pas :
 # un droit manquant fait refuser le fichier avant tout job (startup_failure,
@@ -47,7 +48,7 @@ permissions:
   contents: read
   pull-requests: read
   checks: write
-  actions: read
+  actions: write
 
 jobs:
   # décide si une PR ouverte couvre exactement cette tête ; ne regarde que des
