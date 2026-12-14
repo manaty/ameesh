@@ -484,6 +484,30 @@ class WakeableTest(unittest.TestCase):
         self.assertEqual(len(cap["alerts"]), 1)
 
 
+    def test_a_zero_count_names_the_live_runners_left_out(self):
+        # #10507 (débit nexlink du 14/12 11:15Z) : trois exécuteurs vivants,
+        # un critique et deux sièges de relecture — 0/0 est juste, mais la
+        # ligne dit qu'ils tournent au lieu de se lire « sans exécutant »
+        agents = [agent("orch", "nexlink"),
+                  agent("rev1", "nexlink", roles=["relecture"]),
+                  agent("rev2", "nexlink", roles=["relecture"]),
+                  agent("gone", "nexlink", lease_live=False)]
+        cap = measure(agents, startable=[{"id": 12, "app": "nexlink"}],
+                      canons=[_Canon({"orch": ["auditeur"]})], configured=True)
+        row = cap["projects"][0]
+        self.assertEqual((row["project"], row["wakeable"]), ("nexlink", 0))
+        self.assertEqual(row["live_excluded"], {"critique": 1, "relecture": 2})
+        self.assertIn("3 exécuteur(s) vivant(s) hors capacité (critique 1, relecture 2)",
+                      "\n".join(debit._capacity_text(cap)))
+
+    def test_a_held_runner_is_named_held_and_counted_rows_stay_silent(self):
+        cap = measure([agent("a"), agent("b")], held={"b": "budget"})
+        row = cap["projects"][0]
+        self.assertEqual(row["live_excluded"], {"tenu": 1})
+        # au moins un réveillable : la ligne reste celle d'avant
+        self.assertNotIn("hors capacité", "\n".join(debit._capacity_text(cap)))
+
+
 class IdleHoursTest(unittest.TestCase):
     def test_gaps_of_thirty_minutes_or_more_count(self):
         # fenêtre de 6 h ; un tour de 1 h au milieu, un trou de 10 min ignoré

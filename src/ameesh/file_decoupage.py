@@ -276,36 +276,50 @@ def wakeable(listing: list, canons, *, configured: bool, closed_hosts=()) -> lis
     même si son statut est resté `idle`. Une pause courte (marqueur d'échec
     d'un tour, `rate_limited` d'une minute) reste, elle, réveillable (#4491).
     """
+    closed = {str(host) for host in (closed_hosts or ())}
+    return [row for row in listing
+            if exclusion(row, canons, configured=configured,
+                         closed_hosts=closed) is None]
+
+
+def exclusion(row, canons, *, configured: bool, closed_hosts=()) -> str | None:
+    """La raison qui écarte `row` de `wakeable`, ou None s'il est réveillable.
+
+    #10507 : le débit dit pourquoi un exécuteur vivant n'est pas compté
+    (`critique`, `relecture`…), pour qu'un 0/0 ne se lise pas comme un projet
+    sans exécutant. L'ordre des refus est celui de `wakeable` : la première
+    raison rencontrée est rendue."""
     from .chat import is_chat_agent
     from . import review_designation as rd
-    closed = {str(host) for host in (closed_hosts or ())}
-    out = []
-    for row in listing:
-        if row.get("ephemeral") or is_chat_agent(row) or row.get("retired_ts"):
-            continue
-        if row.get("host") in closed:
-            continue
-        if not su._awake_runner(row):
-            continue
-        if (row.get("mode") or "execute") != "execute":
-            continue
-        if su._state(row) in ("stopped", "paused"):
-            continue
-        # #8199 (partie b de #8201) : un agent dont la ligne dit `auth_blocked`
-        # (L226b, `status_text` préfixé) ne prend aucun tour tant que le
-        # compte n'est pas sain — même si son statut est resté `idle`. Le
-        # compter diluerait la part au repos et le découpage ouvrirait des
-        # lots pour une capacité qui ne peut pas les porter.
-        if str(row.get("status_text") or "").strip().lower().startswith(
-                rd.AUTH_BLOCKED_PREFIX):
-            continue
-        critical, _unknown = su.critical_verdict(row, canons, configured=configured)
-        if critical:
-            continue
-        if rd.reviewer_role(row):
-            continue
-        out.append(row)
-    return out
+    if row.get("ephemeral"):
+        return "éphémère"
+    if is_chat_agent(row):
+        return "chat"
+    if row.get("retired_ts"):
+        return "retiré"
+    if row.get("host") in {str(host) for host in (closed_hosts or ())}:
+        return "hôte fermé"
+    if not su._awake_runner(row):
+        return "sans exécuteur vivant"
+    if (row.get("mode") or "execute") != "execute":
+        return "mode %s" % row.get("mode")
+    state = su._state(row)
+    if state in ("stopped", "paused"):
+        return "arrêté" if state == "stopped" else "en pause"
+    # #8199 (partie b de #8201) : un agent dont la ligne dit `auth_blocked`
+    # (L226b, `status_text` préfixé) ne prend aucun tour tant que le
+    # compte n'est pas sain — même si son statut est resté `idle`. Le
+    # compter diluerait la part au repos et le découpage ouvrirait des
+    # lots pour une capacité qui ne peut pas les porter.
+    if str(row.get("status_text") or "").strip().lower().startswith(
+            rd.AUTH_BLOCKED_PREFIX):
+        return "auth_blocked"
+    critical, _unknown = su.critical_verdict(row, canons, configured=configured)
+    if critical:
+        return "critique"
+    if rd.reviewer_role(row):
+        return "relecture"
+    return None
 
 
 def measure(listing: list, lots: list, waits: dict, now: float, canons, *,
