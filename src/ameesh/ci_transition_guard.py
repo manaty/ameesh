@@ -11,9 +11,14 @@ class Unreadable(RuntimeError):
     pass
 
 
-# GitHub-hosted image labels (ubuntu-24.04, macos-26-intel, windows-latest…);
-# any other label is unknown, never proof of hosted capacity.
-HOSTED_LABEL = re.compile(r'(ubuntu|macos|windows)-(latest|[0-9][0-9a-z.]*)(-[a-z0-9]+)*')
+# GitHub-hosted image labels, explicitly listed families and suffixes only
+# (ubuntu-24.04-arm, macos-26-intel, windows-2025…); any other label, even
+# shaped alike (`macos-26-gpu-custom`, `ubuntu-99-invented`), is unknown and
+# never proof of hosted capacity (B ameesh-cx2 on #10554).
+HOSTED_LABEL = re.compile(
+    r'ubuntu-(latest|[0-9]{2}\.04)(-arm)?'
+    r'|macos-(latest|[0-9]{2})(-(intel|large|xlarge))?'
+    r'|windows-(latest|20[0-9]{2})|windows-11-arm')
 LIVE = ('in_progress', 'queued', 'requested', 'waiting', 'pending')
 BUSY_JOBS = ('queued', 'in_progress')
 

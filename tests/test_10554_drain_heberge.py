@@ -51,7 +51,9 @@ class HostedJobsTest(unittest.TestCase):
     def test_unknown_labels_hold(self):
         # B de ameesh-cx2 : un label inconnu de tous n'est pas une preuve
         # d'hébergement GitHub.
-        for labels in (['gpu-custom'], ['macos-26', 'gpu-custom'], ['self-hosted', 'macos-26']):
+        for labels in (['gpu-custom'], ['macos-26', 'gpu-custom'], ['self-hosted', 'macos-26'],
+                       ['macos-26-gpu-custom'], ['ubuntu-99-invented'], ['ubuntu-24.04-arm-x'],
+                       ['macos-26-intel-large'], ['windows-latest-gpu']):
             self.set_jobs([{'status': 'queued', 'labels': labels, 'runner_name': None}])
             self.assertFalse(self.before(), labels)
             self.set_jobs([{'status': 'in_progress', 'labels': labels, 'runner_name': 'x'}])
@@ -61,7 +63,8 @@ class HostedJobsTest(unittest.TestCase):
         self.runners['runners'][1]['labels'] = LINUX + [{'name': 'ubuntu-24.04'}]
         self.set_jobs([{'status': 'queued', 'labels': ['ubuntu-24.04'], 'runner_name': None}])
         self.assertFalse(self.before())
-        for labels in (['ubuntu-latest'], ['windows-2025'], ['macos-26-intel'], ['ubuntu-24.04-arm']):
+        for labels in (['ubuntu-latest'], ['windows-2025'], ['macos-26-intel'], ['ubuntu-24.04-arm'],
+                       ['macos-latest-xlarge'], ['windows-11-arm']):
             self.set_jobs([{'status': 'queued', 'labels': labels, 'runner_name': None}])
             self.assertTrue(self.before(), labels)
 
