@@ -8,6 +8,11 @@ from __future__ import annotations
 
 from .. import interface
 
+#: `sentinel.ABSENT` (#10472): a failure where the probe found no credential.
+#: It never replaces the fingerprint of a credential already refused — an
+#: absence proves no new login, the refused one may come back.
+ABSENT = "absent"
+
 #: the columns the supervisor role is granted (role-superviseur.sql): no
 #: fingerprint — `listing` feeds the alerts, which that role reads
 _COLUMNS = ("select host, harness, account, state, reason, source,"
@@ -50,7 +55,10 @@ class Credentials(interface.Credentials):
             "     else coalesce(credential_health.failing_since, now()) end,"
             "   last_failure_at = case when excluded.state = 'failing' then now()"
             "     else credential_health.last_failure_at end,"
-            "   failing_fingerprint = excluded.failing_fingerprint,"
+            "   failing_fingerprint = case when excluded.failing_fingerprint = %s"
+            "     and credential_health.state = 'failing'"
+            "     then credential_health.failing_fingerprint"
+            "     else excluded.failing_fingerprint end,"
             "   healthy_streak = 0, healthy_probe_at = null,"
             "   failures = credential_health.failures + excluded.failures"
             " where excluded.state = 'failing' or %s::int is null"
@@ -60,7 +68,7 @@ class Credentials(interface.Credentials):
              reason or "", source, source, state,
              None if expires_at is None else float(expires_at),
              state, fingerprint if state == "failing" else None, state,
-             expect_failures, expect_failures))
+             ABSENT, expect_failures, expect_failures))
         if not rows and source == "sentinel":
             # #8062 : un échec de tour a gagné la course, le verdict n'est pas
             # écrit, mais la sonde a bien relu l'identifiant : sa date avance.
