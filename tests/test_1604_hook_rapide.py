@@ -296,7 +296,8 @@ class HookRapideTest(PgTestCase):
         self.cli("alias", "alpha", dossier, "chantier")
         self._send("beta", "un message")
         payload = json.dumps({"workspace": {"current_dir": dossier}})
-        env = self.env(AGENT_MAIL_NAME="alpha")
+        # TTL long : un runner lent ne sort pas de la fenêtre du cache (#10483)
+        env = self.env(AGENT_MAIL_NAME="alpha", AMEESH_STATUSLINE_TTL="600")
         premier = self.entry("statusline", env=env, stdin=payload)
         self.assertEqual(premier.returncode, 0, premier.stderr)
         self.assertIn("✉ 1", premier.stdout)
@@ -315,7 +316,9 @@ class HookRapideTest(PgTestCase):
 
     def test_statusline_en_cache_sans_spawn_avec_invocation_heritee(self):
         payload = json.dumps({"workspace": {"current_dir": self.tmp}})
-        env = self.env(AGENT_MAIL_NAME="alpha", INVOCATION_ID="inherited-from-runner")
+        # TTL long : un runner lent ne reprend pas le chemin lent (#10483)
+        env = self.env(AGENT_MAIL_NAME="alpha", INVOCATION_ID="inherited-from-runner",
+                       AMEESH_STATUSLINE_TTL="600")
         first = self.entry("statusline", env=env, stdin=payload)
         self.assertEqual(first.returncode, 0, first.stderr)
         guard = (
