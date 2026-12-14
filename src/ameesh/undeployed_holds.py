@@ -76,11 +76,17 @@ class Lot:
     invalid_changes: int = 0
     paths: tuple[str, ...] = ()
     state: str = lifecycle.DELIVERY_RECORDED
+    #: #10439 (B de cx2) : l'empreinte `diff` prouve-t-elle le diff complet ?
+    #: Absente, sans tête, mêlant plusieurs têtes ou prise sur une autre tête
+    #: que celle gelée/fusionnée, elle ne prouve rien : le lot est non
+    #: concluant et retient tous les composants hors staging.
+    diff_complete: bool = True
 
     @property
     def conclusive(self) -> bool:
         """Le diff est-il entièrement déclaré dans la carte ?"""
-        return not self.unknown_paths and not self.invalid_changes
+        return (self.diff_complete and not self.unknown_paths
+                and not self.invalid_changes)
 
 
 @dataclass(frozen=True)
@@ -310,20 +316,22 @@ def _attestations(db) -> list[dict]:
         "staging.attested", ATTESTATION_WINDOW_DAYS, ATTESTATION_LIMIT) or ())
 
 
-def _candidates(db, attestations, release_sha: str) -> dict[int, dict]:
-    """Les lots livrés à examiner : ceux de la **release active** (actifs ou
-    inactifs, #9623) et ceux qui portent encore une note mécanique.
+def _candidates(db, attestations) -> dict[int, dict]:
+    """Les lots livrés à examiner, **toutes releases récentes confondues**.
 
-    Les attestations d'une release plus ancienne ne sont pas rouvertes : la
-    pose d'un lot d'une release passée relève du lot par empreinte de V4, et
-    une activation de V5 ne doit pas backfiller un historique de holds.
+    Une attestation ne nomme que les lots demandés par son run de staging
+    (`lots`/`lots_inactifs`, #9623), pas tout le contenu actif. Filtrer sur
+    la seule release active perdait donc un lot livré dans une release
+    intermédiaire si une autre s'attestait avant le passage suivant : sans
+    note encore posée, il disparaissait des candidats (B de cx2, #10439).
+    On lit toutes les attestations de la fenêtre et on garde l'activation la
+    plus ancienne connue de chaque lot ; les lots qui portent encore une note
+    mécanique restent candidats pour que leur levée soit toujours possible.
     """
     out: dict[int, dict] = {}
-    wanted = str(release_sha or "")
     for event in reversed(list(attestations or ())):   # du plus ancien au plus récent
         data = event.get("data") or {}
-        sha = str(data.get("sha") or "")
-        if not wanted or sha != wanted:
+        if not str(data.get("sha") or ""):
             continue
         try:
             at = float(event.get("ts") or 0.0)
@@ -335,14 +343,12 @@ def _candidates(db, attestations, release_sha: str) -> dict[int, dict]:
                     ident = int(raw)
                 except (TypeError, ValueError):
                     continue
-                entry = out.setdefault(ident, {"activated_at": at or None,
-                                               "release": data.get("sha") or ""})
+                entry = out.setdefault(ident, {"activated_at": at or None})
                 if at and (entry["activated_at"] is None
                            or at < entry["activated_at"]):
                     entry["activated_at"] = at
     for row in _mechanical_lots(db):
-        out.setdefault(int(row["work_item_id"]), {"activated_at": None,
-                                                  "release": ""})
+        out.setdefault(int(row["work_item_id"]), {"activated_at": None})
     return out
 
 
@@ -398,6 +404,37 @@ def _footprint_lots(db, components, hosts) -> dict[tuple[str, str], int]:
     return out
 
 
+def _diff_changes(rows, *, frozen_sha: str = "",
+                  merge_sha: str = "") -> tuple[list[dp.Change], bool]:
+    """Le diff du lot, reconstruit de son empreinte `diff`, et sa complétude.
+
+    L'empreinte `diff` est écrite d'un seul tenant pour une tête (`head`) par
+    `work_footprints.refresh`, avec ``--no-renames`` : un renommage y figure
+    par ses deux chemins et une suppression par son chemin, donc le mapping
+    des composants est complet. Une empreinte absente, sans tête, mêlant
+    plusieurs têtes ou prise sur une autre tête que celle gelée/fusionnée ne
+    prouve rien : ``([], False)``, et l'appelant traite le lot comme non
+    concluant (B de cx2, #10439). Les empreintes `manual`/`intake` sont une
+    estimation, jamais un diff.
+    """
+    diff = [row for row in (rows or ())
+            if str(row.get("source") or "") == "diff"
+            and str(row.get("path") or "")]
+    if not diff:
+        return [], False
+    heads = {str(row.get("head") or "") for row in diff}
+    if len(heads) != 1:
+        return [], False
+    head = next(iter(heads))
+    if not head:
+        return [], False
+    proof = str(frozen_sha or merge_sha or "")
+    if proof and head != proof:
+        return [], False
+    paths = sorted({str(row["path"]) for row in diff})
+    return [dp.Change("M", path) for path in paths], True
+
+
 def _lot_inputs(db, ident: int, candidate: dict, registry, path_map) -> Lot | None:
     item = work.get(db, int(ident))
     if item is None:
@@ -405,26 +442,29 @@ def _lot_inputs(db, ident: int, candidate: dict, registry, path_map) -> Lot | No
     state = str(item.get("state") or "")
     merge_sha = ""
     merged_at = 0.0
+    frozen_sha = ""
     for milestone in storage.of(db).work.milestones(int(ident), None):
-        if (milestone.get("kind") == "merged" and milestone.get("sha")
-                and not milestone.get("annulled")):
+        if milestone.get("annulled"):
+            continue
+        if milestone.get("kind") == "merged" and milestone.get("sha"):
             merge_sha = str(milestone["sha"])
             try:
                 merged_at = max(merged_at, float(milestone.get("at_ts") or 0.0))
             except (TypeError, ValueError):
                 pass
+        elif milestone.get("kind") == "frozen" and milestone.get("sha"):
+            frozen_sha = str(milestone["sha"])
     rows = list(storage.of(db).work_footprints.for_items([int(ident)]) or ())
-    diff = [row for row in rows if row.get("source") == "diff"]
-    paths = sorted({str(row.get("path") or "") for row in (diff or rows)
-                    if str(row.get("path") or "")})
-    impact = dp.components_touched(
-        registry, path_map, [dp.Change("M", path) for path in paths])
+    changes, complete = _diff_changes(rows, frozen_sha=frozen_sha,
+                                      merge_sha=merge_sha)
+    impact = dp.components_touched(registry, path_map, changes)
     activated = candidate.get("activated_at") or merged_at or 0.0
     return Lot(id=int(ident), title=str(item.get("title") or ""),
                merge_sha=merge_sha, activated_at=float(activated),
                touches=impact.touches, unknown_paths=impact.unknown_paths,
-               invalid_changes=impact.invalid_changes, paths=tuple(paths),
-               state=state)
+               invalid_changes=impact.invalid_changes,
+               paths=tuple(change.path for change in changes),
+               state=state, diff_complete=complete)
 
 
 def _write(db, lot: int, text: str, who: str) -> bool:
@@ -485,7 +525,7 @@ def reconcile_from_db(db, cfg, report: cr.Report, *, dry_run: bool = False,
                 "actions": []}
     registry, path_map = _registry_and_map()
     attestations = _attestations(db)
-    candidates = _candidates(db, attestations, report.release.sha)
+    candidates = _candidates(db, attestations)
     lots = []
     for ident, candidate in sorted(candidates.items()):
         lot = _lot_inputs(db, ident, candidate, registry, path_map)

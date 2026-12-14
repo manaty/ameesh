@@ -207,6 +207,20 @@ class AssessTest(unittest.TestCase):
         self.assertEqual({"vm-adapter"}, posed)
         self.assertIn("attente déploiement", plans[0].note)
 
+    def test_incomplete_diff_holds_every_off_staging_component(self):
+        # B de cx2 : un diff non prouvé (empreinte absente/périmée) retient
+        # tous les composants hors staging, comme un chemin inconnu.
+        impact = dp.components_touched(REGISTRY, MAP, [])
+        unknown = uh.Lot(10439, "lot", "b" * 40, 1000.0, impact.touches,
+                         impact.unknown_paths, impact.invalid_changes,
+                         diff_complete=False)
+        report_ = report([pair("a", "vm-adapter", dc.BEHIND),
+                          pair("a", "adapter-catchup", dc.BEHIND)])
+        plans = uh.assess([unknown], report=report_, bounds=BOUNDS,
+                          registry=REGISTRY, current={}, now=2000.0)
+        posed = {plan.component for plan in plans if plan.action == "pose"}
+        self.assertEqual({"vm-adapter", "adapter-catchup"}, posed)
+
     def test_rename_touches_both_components(self):
         impact = dp.components_touched(
             REGISTRY, MAP, [dp.Change("R100", "deploy/root/a.py",
@@ -286,33 +300,131 @@ class DebitDeliveredHoldTest(unittest.TestCase):
 
 
 class CandidatesTest(unittest.TestCase):
-    """Les lots candidats : la preuve réelle de `staging.attested` (#9623)."""
+    """Les lots candidats : acquisition durable, toutes releases (#10439)."""
 
     SHA = "a" * 40
 
-    def test_active_release_lots_union_and_earliest_activation(self):
+    def test_all_recent_releases_and_earliest_activation(self):
         older = {"id": 1, "ts": 1000.0,
                  "data": {"sha": self.SHA, "lots": ["10439"],
                           "lots_inactifs": []}}
         newer = {"id": 2, "ts": 2000.0,
-                 "data": {"sha": self.SHA, "lots": ["10440"],
+                 "data": {"sha": "b" * 40, "lots": ["10440"],
                           "lots_inactifs": ["10441"]}}
-        other = {"id": 3, "ts": 3000.0,
-                 "data": {"sha": "b" * 40, "lots": ["9999"]}}
         with mock.patch.object(uh, "_mechanical_lots", return_value=[]):
-            found = uh._candidates(None, [newer, older, other], self.SHA)
+            found = uh._candidates(None, [newer, older])
         self.assertEqual({10439, 10440, 10441}, set(found))
         self.assertEqual(1000.0, found[10439]["activated_at"])
         self.assertEqual(2000.0, found[10440]["activated_at"])
-        self.assertNotIn(9999, found)
+
+    def test_two_activations_before_reconciliation_keep_the_first_lot(self):
+        # B de cx2 : la release B s'atteste avant le passage, sans nommer le
+        # lot de la release A ; ce lot n'a aucune note et doit rester candidat.
+        first = {"id": 1, "ts": 1000.0,
+                 "data": {"sha": "a" * 40, "lots": ["10439"],
+                          "lots_inactifs": []}}
+        second = {"id": 2, "ts": 2000.0,
+                  "data": {"sha": "b" * 40, "lots": [],
+                           "lots_inactifs": []}}
+        with mock.patch.object(uh, "_mechanical_lots", return_value=[]):
+            found = uh._candidates(None, [second, first])
+        self.assertIn(10439, found)
+        self.assertEqual(1000.0, found[10439]["activated_at"])
 
     def test_mechanical_lot_is_a_candidate_without_attestation(self):
-        # Une levée doit rester possible quand la release active ne nomme plus
-        # le lot : la note mécanique récente le garde candidat.
+        # Une levée doit rester possible quand aucune attestation récente ne
+        # nomme plus le lot : la note mécanique récente le garde candidat.
         with mock.patch.object(uh, "_mechanical_lots",
                                return_value=[{"work_item_id": 10439}]):
-            found = uh._candidates(None, [], self.SHA)
-        self.assertEqual({10439: {"activated_at": None, "release": ""}}, found)
+            found = uh._candidates(None, [])
+        self.assertEqual({10439: {"activated_at": None}}, found)
+
+
+class DiffFootprintTest(unittest.TestCase):
+    """Reconstruction du diff depuis l'empreinte `diff` (B de cx2, #10439)."""
+
+    HEAD = "c" * 40
+    MERGE = "d" * 40
+
+    @staticmethod
+    def rows(*heads, source="diff"):
+        return [{"work_item_id": 10439, "source": source,
+                 "path": "p%d.py" % index, "head": head}
+                for index, head in enumerate(heads)]
+
+    def test_complete_snapshot_is_conclusive(self):
+        changes, complete = uh._diff_changes(
+            self.rows(self.HEAD, self.HEAD),
+            frozen_sha=self.HEAD, merge_sha=self.MERGE)
+        self.assertTrue(complete)
+        self.assertEqual([("M", "p0.py"), ("M", "p1.py")],
+                         [(change.operation, change.path)
+                          for change in changes])
+
+    def test_missing_diff_rows_are_inconclusive(self):
+        self.assertEqual(([], False), uh._diff_changes(
+            self.rows(source="manual"),
+            frozen_sha=self.HEAD, merge_sha=self.MERGE))
+
+    def test_empty_head_or_mixed_snapshot_is_inconclusive(self):
+        self.assertEqual(([], False), uh._diff_changes(
+            self.rows("", ""), frozen_sha=self.HEAD))
+        self.assertEqual(([], False), uh._diff_changes(
+            self.rows(self.HEAD, self.MERGE), frozen_sha=self.HEAD))
+
+    def test_snapshot_of_another_head_is_inconclusive(self):
+        stale = self.rows("e" * 40, "e" * 40)
+        self.assertEqual(([], False), uh._diff_changes(
+            stale, frozen_sha=self.HEAD, merge_sha=self.MERGE))
+
+    def test_rename_is_two_paths_of_the_same_snapshot(self):
+        # `--no-renames` écrit les deux extrémités : le mapping reste complet.
+        rows = [{"source": "diff", "path": "old.py", "head": self.HEAD},
+                {"source": "diff", "path": "new.py", "head": self.HEAD}]
+        changes, complete = uh._diff_changes(rows, frozen_sha=self.HEAD)
+        self.assertTrue(complete)
+        self.assertEqual({"old.py", "new.py"},
+                         {change.path for change in changes})
+
+
+class LotInputsTest(unittest.TestCase):
+    """L'intégration : l'empreinte absente ou périmée rend le lot non concluant."""
+
+    HEAD = "c" * 40
+    MERGE = "d" * 40
+
+    def call(self, footprints, milestones=None):
+        item = {"id": 10439, "title": "lot", "state": "delivered"}
+        marks = milestones if milestones is not None else [
+            {"kind": "frozen", "sha": self.HEAD, "annulled": False,
+             "at_ts": 1000.0},
+            {"kind": "merged", "sha": self.MERGE, "annulled": False,
+             "at_ts": 1100.0}]
+        with mock.patch.object(uh.work, "get", return_value=item), \
+             mock.patch.object(uh.storage, "of") as of:
+            of.return_value.work.milestones.return_value = marks
+            of.return_value.work_footprints.for_items.return_value = footprints
+            return uh._lot_inputs(object(), 10439, {"activated_at": 1000.0},
+                                  REGISTRY, MAP)
+
+    def test_complete_footprint_maps_the_components(self):
+        rows = [{"source": "diff", "path": "deploy/root/x.py",
+                 "head": self.HEAD},
+                {"source": "diff", "path": "src/ameesh/a.py",
+                 "head": self.HEAD}]
+        lot_ = self.call(rows)
+        self.assertTrue(lot_.conclusive)
+        self.assertEqual({"adapter-catchup", "runtime", "runtime-poste",
+                          "vm-adapter"},
+                         {touch.component for touch in lot_.touches})
+
+    def test_missing_or_stale_footprint_is_inconclusive(self):
+        manual = [{"source": "manual", "path": "deploy/mise-a-jour/actif.py",
+                   "head": None}]
+        self.assertFalse(self.call(manual).conclusive)
+        stale = [{"source": "diff", "path": "deploy/root/x.py",
+                  "head": "e" * 40}]
+        self.assertFalse(self.call(stale).conclusive)
 
 
 class ReconcileTest(unittest.TestCase):
