@@ -192,7 +192,7 @@ def get(name: str, **options) -> Connector:
     found = registry.action_connectors()
     entry = found.get(name)
     if entry is None:
-        raise ConnectorError("unknown connector: %r (known: %s)"
+        raise ConnectorError("unknown connector: %r (module connector is not installed; known: %s)"
                              % (name, ", ".join(sorted([*CORE_NAMES, *found]))))
     _provider, connector = entry
     instance = connector(**options)

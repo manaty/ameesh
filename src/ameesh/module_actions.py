@@ -12,28 +12,51 @@ RULE = 'ameesh.action-classes'
 LEGACY = frozenset(('git-merge',))
 
 
-def compile_policy(name, module, descriptor, classes):
+UNSUPPORTED = 'project-action-unsupported'
+
+
+def supports_operation(schemas, connector, operation):
+    # Pre-schema connectors intentionally take free-form operations. Once
+    # a connector declares an inventory, never fall back to untyped execution.
+    return connector not in schemas or operation in schemas[connector]
+
+
+def compile_policy(name, module, descriptor, classes, *, unsupported=None, shared=False):
+    """Compile the local subset. Only canon sync stores the full, validated
+    policy, since the same database also serves hosts with newer modules.
+    """
     from .actions import ACTION_CLASSES, _IDENT_RE
+    from .modules import NAME
+    from .action_schemas import declared
     if any(rule.get('kind') == RULE for rule in descriptor['rules']):
         raise ValueError('module %s: action classes must come from the canon' % name)
     if not isinstance(classes, dict):
         raise ValueError('module %s: action_classes must be a mapping' % name)
-    declared = getattr(module, 'ACTION_CONNECTORS', {})
+    connectors = getattr(module, 'ACTION_CONNECTORS', {})
+    schemas = declared(name, module)
+    local = {}
     for connector, operations in classes.items():
-        if connector not in declared or not isinstance(operations, dict):
+        if (not isinstance(connector, str) or not NAME.fullmatch(connector)
+                or not isinstance(operations, dict)):
             raise ValueError('module %s: invalid action_classes connector %r' % (name, connector))
         for operation, action_class in operations.items():
             if (not isinstance(operation, str) or not _IDENT_RE.fullmatch(operation)
-                    or action_class not in ACTION_CLASSES):
+                    or not isinstance(action_class, str) or action_class not in ACTION_CLASSES):
                 raise ValueError('module %s: invalid action class for %s/%s'
                                  % (name, connector, operation))
-    if not classes:
+            if connector not in connectors or not supports_operation(schemas, connector, operation):
+                if unsupported is not None:
+                    unsupported.append((connector, operation))
+                continue
+            local.setdefault(connector, {})[operation] = action_class
+    selected = classes if shared else local
+    if not selected:
         return descriptor
     return dict(descriptor, rules=[*descriptor['rules'],
-                                  dict(kind=RULE, types=[], connectors=classes)])
+                                  dict(kind=RULE, types=[], connectors=selected)])
 
 
-def _provider_of(connector, *, require_installed=True):
+def _provider_of(connector, *, require_installed=True, providers=None):
     """Provider serving a module connector name; None for core and legacy APIs.
 
     An installed provider that differs from the wrapper's is always refused:
@@ -46,7 +69,8 @@ def _provider_of(connector, *, require_installed=True):
     from .modules import registry
     if connector.name in connectors.CORE_NAMES:
         return None
-    entry = registry.action_connectors().get(connector.name)
+    served = registry.action_connectors(providers=providers)
+    entry = served.get(connector.name)
     if entry is None:
         if require_installed and isinstance(connector, connectors.ModuleConnector):
             raise actions.ActionError(actions.CONNECTOR, 'module connector is no longer installed')
@@ -59,11 +83,24 @@ def _provider_of(connector, *, require_installed=True):
 
 def policy_class(db, connector, project, operation):
     """Return a module operation's applied class; unregistered legacy APIs keep defaults."""
-    from . import actions
+    from . import action_schemas, actions, connectors
     from .modules import registry
-    provider = _provider_of(connector)
-    if provider is None:
+    if connector.name in connectors.CORE_NAMES:
         return None
+    providers = registry._discover()[0]
+    provider = _provider_of(connector, providers=providers)
+    if provider is None:
+        # Approval only has a name, and a direct connector normally uses
+        # defaults. Neither may stand in for an absent module operation.
+        from .modules.storage import ModuleStore
+        if ModuleStore(db).names_action(project, connector.name, operation):
+            raise actions.ActionError(actions.CONNECTOR, 'module connector is not installed')
+        return None
+    schemas = action_schemas.declared(provider, providers[provider])
+    if not supports_operation(schemas, connector.name, operation):
+        raise actions.ActionError(actions.CONNECTOR,
+                                  '%s/%s not supported by installed module version'
+                                  % (connector.name, operation))
     policy = registry.action_policy(db, project, provider)
     if policy is None and connector.name in LEGACY:
         return None

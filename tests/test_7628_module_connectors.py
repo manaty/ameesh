@@ -65,7 +65,7 @@ class ConnectorDeclarationTest(unittest.TestCase):
         module = sample()
         module.ACTION_CONNECTORS = {'example': lambda: None}
         descriptor = module.descriptor()
-        for classes in ({'unknown': {'send': 'reversible'}},
+        for classes in ({'bad connector': {'send': 'reversible'}},
                         {'example': {'send': 'made-up'}}, [], {'example': []}):
             with self.subTest(classes=classes), self.assertRaises(ValueError):
                 module_actions.compile_policy('sample', module, descriptor, classes)

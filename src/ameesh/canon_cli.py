@@ -287,6 +287,9 @@ def _check_one(cfg: Config, args: argparse.Namespace, canon: canon_mod.Canon,
     recorded = _recorded(cfg, host, canon)
     # L243 : les projets inconnus ne se vérifient qu'avec la base (lots)
     findings = canon_mod.validate(canon, (recorded or {}).get("projects"))
+    if getattr(args, "strict", False):
+        findings = [dataclasses.replace(f, severity=canon_mod.ERROR)
+                    if f.code == "project-action-unsupported" else f for f in findings]
     placements = placement_mod.verdicts(canon) if canon.readable else []
     if placements and (not cfg.host or host == cfg.host):
         # #7868 : --host distant ne connaît pas les modules installés là-bas.
@@ -1361,6 +1364,8 @@ def add_parsers(sub) -> None:
     canon_sub = p_canon.add_subparsers(dest="canon_command")
     p_check = canon_sub.add_parser("check", help="validate the canon (§4.3)")
     _canon_options(p_check)
+    p_check.add_argument("--strict", action="store_true",
+                         help="fail if installed modules lack actions named by the canon")
     p_check.add_argument("--host", default=None,
                          help="host whose state is diagnosed (otherwise AMEESH_HOST / this "
                               "machine)")
