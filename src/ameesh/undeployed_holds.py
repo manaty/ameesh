@@ -447,22 +447,26 @@ def _diff_changes(rows, *, frozen_sha: str = "",
 
 
 def _delivered_freeze(freezes, merge_sha: str, merged_at: float) -> str:
-    """Le gel qui décrit le contenu livré (#10474).
+    """Le gel qui décrit le contenu livré (#10474), ou "" s'il n'est pas sûr.
 
     `milestones` rend les jalons du plus récent au plus ancien ; garder le
     dernier lu retenait le **premier** gel du lot, dont l'empreinte n'est pas
-    la tête livrée (constat du 14/12 : 17 lots, 51 holds). On prend le gel de
-    la fusion (même tête), sinon le plus récent antérieur à la fusion, sinon
-    le plus récent : un regel postérieur à la livraison ne décrit pas ce qui
-    est livré.
+    la tête livrée (constat du 14/12 : 17 lots, 51 holds). Une fusion fait
+    foi : on prend le gel de la fusion (même tête), sinon le plus récent
+    antérieur à la fusion. Un gel postérieur à la fusion (regel après
+    livraison), ou dont l'horodatage manque, ne décrit pas le contenu livré :
+    on ne devine pas et on rend "" — la preuve git ou le repli conservateur
+    tranche (B de cx2). Sans fusion, le gel le plus récent reste la meilleure
+    preuve disponible.
     """
     for sha, at in freezes:
         if merge_sha and sha == merge_sha:
             return sha
-    if merged_at:
+    if merge_sha:
+        if not merged_at:
+            return ""
         before = [(sha, at) for sha, at in freezes if at and at <= merged_at]
-        if before:
-            return max(before, key=lambda item: item[1])[0]
+        return max(before, key=lambda item: item[1])[0] if before else ""
     if freezes:
         return max(freezes, key=lambda item: item[1])[0]
     return ""
@@ -519,6 +523,12 @@ def _git_diff(repo: str, *revs: str) -> list[str] | None:
 def _git_parents(repo: str, commit: str) -> list[str]:
     out = _git_out(repo, "show", "-s", "--format=%P", commit)
     return (out or "").split()
+
+
+def _git_first_parent(repo: str, commit: str, target: str) -> bool:
+    """Vrai si `commit` est sur la première parentèle de `target`."""
+    out = _git_out(repo, "rev-list", "--first-parent", target)
+    return bool(out) and commit in out.split()
 
 
 def _git_landing_merge(repo: str, head: str, target: str) -> str:
@@ -601,10 +611,22 @@ def _git_changes(item, rows, *, frozen_sha: str = "", merge_sha: str = "",
         target_ref = _git_ref(clone, target)
         target_sha = _git_commit(clone, target_ref) if target_ref else ""
         for head in proofs:
-            if not _git_commit(clone, head):
+            head_sha = _git_commit(clone, head)
+            if not head_sha:
                 continue
-            if not target_sha or _git_is_ancestor(clone, head, target_sha):
-                merge = _git_landing_merge(clone, head, target_sha) \
+            parents = _git_parents(clone, head_sha)
+            if (target_sha and len(parents) >= 2
+                    and _git_first_parent(clone, head_sha, target_sha)):
+                # La tête EST le commit de fusion posé sur la cible (fusion
+                # GitHub enregistrée par la forge) : son premier parent donne
+                # le contenu livré. Sinon, c'est un commit de branche qui a
+                # fusionné la cible : le chercher comme fusion fausserait.
+                paths = _git_diff(clone, parents[0], head_sha)
+                if paths is not None:
+                    return ([dp.Change("M", path) for path in paths],
+                            True, "git:merge")
+            if not target_sha or _git_is_ancestor(clone, head_sha, target_sha):
+                merge = _git_landing_merge(clone, head_sha, target_sha) \
                     if target_sha else ""
                 if not merge:
                     continue

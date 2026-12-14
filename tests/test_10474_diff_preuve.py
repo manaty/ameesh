@@ -152,11 +152,25 @@ class DeliveredFreezeTest(unittest.TestCase):
                          [change.path for change in changes])
 
     def test_a_freeze_after_the_merge_is_not_the_delivered_content(self):
-        # Un regel postérieur (même tête ou non) ne décrit pas la livraison :
-        # le gel du contenu est celui de la fusion.
+        # Un regel postérieur (même tête ou non) ne décrit pas la livraison.
         post = "3" * 40
+        self.assertEqual("", uh._delivered_freeze(
+            [(post, 3000.0)], self.LAST, 2000.0))
         self.assertEqual(self.LAST, uh._delivered_freeze(
             [(post, 3000.0), (self.LAST, 1900.0), (self.FIRST, 1000.0)],
+            self.LAST, 2000.0))
+
+    def test_missing_merge_timestamp_does_not_guess_a_freeze(self):
+        # B de cx2 : sans horodatage de fusion, un gel postérieur n'est pas
+        # daté avant elle ; on ne le promeut pas en preuve du contenu livré.
+        self.assertEqual("", uh._delivered_freeze(
+            [("3" * 40, 3000.0)], self.LAST, 0.0))
+
+    def test_the_latest_freeze_before_the_merge_is_kept(self):
+        before = "4" * 40
+        older = "5" * 40
+        self.assertEqual(before, uh._delivered_freeze(
+            [("3" * 40, 3000.0), (before, 1900.0), (older, 1000.0)],
             self.LAST, 2000.0))
 
 
@@ -201,6 +215,72 @@ class GitProofTest(unittest.TestCase):
         self.assertEqual({"adapter-catchup", "adapter-reinstall", "vm-adapter"},
                          {touch.component for touch in lot.touches
                           if touch.placement != "staging"})
+
+    def test_post_merge_freeze_does_not_hide_the_delivered_hold(self):
+        # B de cx2 : fusion livrant les helpers, puis regel doc seule sans
+        # gel antérieur conservé. L'empreinte du regel ne prouve pas la
+        # livraison ; le commit de fusion rend le hold vm-adapter.
+        self.repo.commit("docs/base.md", "base\n", "base")
+        self.repo.checkout("-b", "lot")
+        head = self.repo.commit("deploy/vm-adapter/remote/check.py",
+                                "check\n", "lot")
+        self.repo.checkout("main")
+        self.repo.git("merge", "-q", "--no-ff", "lot", "-m", "composition")
+        self.repo.checkout("lot")
+        post = self.repo.commit("docs/guide.md", "guide\n", "regel post-fusion")
+        marks = milestones(("frozen", post, 3000.0),
+                           ("merged", head, 2000.0))
+        lot = lot_inputs(diff_rows(post, "docs/guide.md"), marks,
+                         repo=self.repo.root, target="main")
+        self.assertTrue(lot.conclusive, "la fusion prouve le contenu livré")
+        self.assertEqual({"adapter-catchup", "adapter-reinstall", "vm-adapter"},
+                         {touch.component for touch in lot.touches
+                          if touch.placement != "staging"})
+        self.assertEqual(("deploy/vm-adapter/remote/check.py",), lot.paths)
+
+    def test_forge_merge_commit_is_proved_by_its_first_parent(self):
+        # Fusion GitHub enregistrée par la forge : la tête de preuve est le
+        # commit de fusion lui-même ; son premier parent donne le contenu.
+        self.repo.commit("docs/base.md", "base\n", "base")
+        self.repo.checkout("-b", "lot")
+        self.repo.commit("deploy/vm-adapter/remote/check.py",
+                         "check\n", "lot")
+        self.repo.checkout("main")
+        self.repo.git("merge", "-q", "--no-ff", "lot", "-m",
+                      "Merge pull request")
+        merge = self.repo.git("rev-parse", "HEAD").stdout.strip()
+        self.repo.checkout("lot")
+        post = self.repo.commit("docs/guide.md", "guide\n", "regel post-fusion")
+        marks = milestones(("frozen", post, 3000.0),
+                           ("merged", merge, 2000.0))
+        lot = lot_inputs(diff_rows(post, "docs/guide.md"), marks,
+                         repo=self.repo.root, target="main")
+        self.assertTrue(lot.conclusive)
+        self.assertEqual(("deploy/vm-adapter/remote/check.py",), lot.paths)
+
+    def test_branch_merge_commit_is_not_taken_for_the_landing(self):
+        # La tête gelée a fusionné la cible dans la branche : son diff contre
+        # son premier parent est la cible, pas le lot. Seule la fusion qui l'a
+        # posée dans la cible prouve le contenu livré.
+        self.repo.commit("docs/base.md", "base\n", "base")
+        self.repo.checkout("-b", "lot")
+        self.repo.commit("deploy/vm-adapter/remote/check.py",
+                         "check\n", "lot")
+        self.repo.checkout("main")
+        self.repo.commit("docs/base.md", "base v2\n", "cible avance")
+        self.repo.checkout("lot")
+        self.repo.git("merge", "-q", "--no-ff", "main", "-m",
+                      "merge de la cible dans la branche")
+        head = self.repo.git("rev-parse", "HEAD").stdout.strip()
+        self.repo.checkout("main")
+        self.repo.git("merge", "-q", "--no-ff", "lot", "-m", "composition")
+        marks = milestones(("merged", head, 2000.0),
+                           ("frozen", head, 1900.0))
+        lot = lot_inputs(diff_rows("f" * 40, "stale.py"), marks,
+                         repo=self.repo.root, target="main")
+        self.assertTrue(lot.conclusive)
+        self.assertEqual(("deploy/vm-adapter/remote/check.py",), lot.paths,
+                         "le diff de la fusion de la cible ne doit pas fuir")
 
     def test_unreadable_git_keeps_the_conservative_fallback(self):
         marks = milestones(("merged", "a" * 40, 2000.0),
