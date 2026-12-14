@@ -14,6 +14,11 @@ Les étapes sont `setup`, `boot`, `verifier`, `inventory`, `runners-before`,
 `venv`, `metadata`, `doctor`, `readiness`, `runners-after` et `publish`. La classe vient
 d’une liste fixe ; une classe inconnue est ramenée à `Exception`. Aucun
 texte d’exception, chemin privé, environnement ou DSN n’est ajouté au diagnostic.
+Sur stderr seulement, un refus connu ajoute un motif fixe (#10452), par
+exemple `vm-health runners-before:ValueError motif=old-venv` : `inactive`,
+`daemon-reload`, `mode`, `old-venv`, `changed`, `lease`… (table `MOTIFS` de
+`health.py`) ; un message inconnu n’ajoute rien, et la `reason` du reçu
+garde la forme `étape:Classe`.
 Le reçu vert conserve son schéma sans champ supplémentaire.
 
 Un échec de lecture ou validation de la carte (`setup`) ne permet pas de
@@ -79,6 +84,22 @@ cette lecture ; s’ils changent encore, le reçu est rouge (`version_mode` et
 `doctor`). Un exécuteur encore transitoire qui revient en mode `dry-run`
 pendant cette lecture rend aussi le reçu rouge, même s’il n’est pas publié :
 un mode faux actif n’est jamais couvert par la preuve des autres.
+
+Déploiement (#10452) : `vm.sh installer` bascule `venv-courant` d’un coup,
+puis `redemarrer` relance les exécuteurs un par un, chacun drainant son tour.
+Jusqu’à son tour, un exécuteur tourne encore sur le venv précédent et le
+vérificateur le refusait (`runners-before:ValueError`, 189 fois sur une VM
+le 13/12 aux heures de staging). Un exécuteur en mode `execute`, lancé avant
+la bascule, dont l’interpréteur vit dans un `venv-*` frère, lu au plus
+`ROLLOUT_S` (2 h) après la bascule (date du lien `venv-courant`), est une
+transition bornée : écarté de l’ensemble prouvé comme un redémarrage. Lancé
+après la bascule sur l’ancien venv, au-delà de la borne, ou en `dry-run`, il
+rend toujours le reçu rouge (`motif=old-venv`). Quand aucun exécuteur n’est
+prouvé et que tous sont en transition bornée (redémarrage ou déploiement),
+la lecture est non concluante : aucun reçu n’est écrit, le précédent expire
+selon les règles habituelles (son `venv` n’est plus le vivant, donc
+`version-mode` le refuse), stderr porte
+`vm-health inconclusive <étape>:transition` et le code de sortie est 0.
 
 Le lecteur SSH garde ses sorties supprimées. `version-mode` accepte un reçu
 dont seul `doctor` est rouge (raison bornée présente) ; `doctor` refuse tout

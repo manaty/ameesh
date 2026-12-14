@@ -228,7 +228,7 @@ class ProducerRestartTest(unittest.TestCase):
         self.assertTrue(receipt['version_mode'])
         self.assertFalse(receipt['doctor'])
         self.assertEqual(receipt['pids'], [PID_NEW, PID_PROBE])
-        self.assertEqual(output, 'vm-health readiness:ValueError\n')
+        self.assertEqual(output, 'vm-health readiness:ValueError motif=lease\n')
 
     def test_a_restart_completed_inside_the_probe_keeps_version_mode(self):
         def states(unit, call):
@@ -284,7 +284,7 @@ class ProducerRestartTest(unittest.TestCase):
         self.assertEqual((code, receipt['reason']), (1, 'runners-after:ValueError'))
         self.assertFalse(receipt['version_mode'])
         self.assertFalse(receipt['doctor'])
-        self.assertEqual(output, 'vm-health runners-after:ValueError\n')
+        self.assertEqual(output, 'vm-health runners-after:ValueError motif=mode\n')
 
     def test_a_process_replaced_after_readiness_is_red(self):
         # #10258 B1: readiness is read for PID_NEW, then the process is
@@ -300,7 +300,7 @@ class ProducerRestartTest(unittest.TestCase):
         self.assertEqual((code, receipt['reason']), (1, 'runners-after:ValueError'))
         self.assertFalse(receipt['version_mode'])
         self.assertFalse(receipt['doctor'])
-        self.assertEqual(output, 'vm-health runners-after:ValueError\n')
+        self.assertEqual(output, 'vm-health runners-after:ValueError motif=changed\n')
 
     def test_a_runner_that_comes_back_in_dry_run_is_red(self):
         def states(unit, call):
@@ -311,7 +311,7 @@ class ProducerRestartTest(unittest.TestCase):
         code, receipt, output = self.run_producer(states)
         self.assertEqual((code, receipt['reason']), (1, 'runners-after:ValueError'))
         self.assertFalse(receipt['version_mode'])
-        self.assertEqual(output, 'vm-health runners-after:ValueError\n')
+        self.assertEqual(output, 'vm-health runners-after:ValueError motif=mode\n')
 
     def test_a_stable_dry_run_runner_is_still_red(self):
         def states(unit, call):
@@ -321,7 +321,7 @@ class ProducerRestartTest(unittest.TestCase):
         code, receipt, output = self.run_producer(states)
         self.assertEqual((code, receipt['reason']), (1, 'runners-before:ValueError'))
         self.assertFalse(receipt['version_mode'])
-        self.assertEqual(output, 'vm-health runners-before:ValueError\n')
+        self.assertEqual(output, 'vm-health runners-before:ValueError motif=mode\n')
 
     def test_a_runner_id_change_during_the_probe_is_red(self):
         def states(unit, call):
@@ -334,14 +334,20 @@ class ProducerRestartTest(unittest.TestCase):
         self.assertEqual((code, receipt['reason']), (1, 'runners-after:ValueError'))
         self.assertFalse(receipt['version_mode'])
 
-    def test_all_runners_transient_proves_nothing_and_is_red(self):
+    def test_all_runners_transient_is_inconclusive_not_red(self):
+        # #10452 (reverses the #10258 choice): with every runner in a
+        # bounded transition nothing is proven either way. No receipt is
+        # written; the previous one expires under the usual rules.
+        previous = dict(schema=health.SCHEMA, version_mode=True, doctor=True)
+        self.receipt.write_text(json.dumps(previous))
+
         def states(unit, call):
             return None
 
         code, receipt, output = self.run_producer(states)
-        self.assertEqual((code, receipt['reason']), (1, 'runners-before:ValueError'))
-        self.assertFalse(receipt['version_mode'])
-        self.assertEqual(output, 'vm-health runners-before:ValueError\n')
+        self.assertEqual(code, 0)
+        self.assertEqual(receipt, previous)
+        self.assertEqual(output, 'vm-health inconclusive runners-before:transition\n')
 
 
 if __name__ == '__main__':

@@ -183,6 +183,9 @@ class ReceiptTest(unittest.TestCase):
             with self.subTest(cmdline=cmdline), self.assertRaises(ValueError):
                 health.runner_state('ameesh-runner-agent@probe.service', Path('/venv'), verifier,
                                     time.monotonic() + 5, proc=self.root / 'proc', run=run)
+        # #10452: the command line is read before the verifier runs.
+        proc.joinpath('cmdline').write_bytes(b'/venv/bin/python\0/venv/bin/ameesh\0run\0'
+                                             b'--runner-id\0runner-probe@vm\0')
         verifier.verifier.side_effect = PermissionError()
         with self.assertRaises(PermissionError):
             health.runner_state('ameesh-runner-agent@probe.service', Path('/venv'), verifier,
