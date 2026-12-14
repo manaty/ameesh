@@ -118,6 +118,15 @@ class GenericCoreTest(FakeCoreCase):
         self.assertEqual(guard.generic_findings(generic), [])
 
 
+    def test_identifiant_non_ascii_normalise_est_lu(self):
+        # NFKC : `ｍodules` (pleine chasse) est `modules` pour Python ; le
+        # préfiltre textuel relit tout fichier non ASCII.
+        self.write("large.py", "from .\uff4dodules.dev import plan_git\n")
+        found = guard.generic_findings(generic)
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("large.py", found[0])
+
+
 class ManatyNamesTest(FakeCoreCase):
     def test_nom_de_role_en_dur_refuse_avec_ses_lignes(self):
         # le cas #10400 : « auditeur » en dur dans repair_sweep.py
@@ -153,39 +162,70 @@ class SelectionTest(FakeCoreCase):
             "tests/test_x.py", "scripts/y.py", "src/ameesh/a.py"]), ["a.py"])
 
     def test_sans_variable_la_garde_s_inactive(self):
-        files, why = guard.selected(None, names)
-        self.assertIsNone(files)
+        files, why = guard.selected(None)
+        self.assertIs(files, False)
         self.assertIn("inactive", why)
 
     def test_variable_illisible_relit_tout_le_coeur(self):
-        self.write("a.py", 'X = "bureau"\n')
-        self.write("b.py", "X = 1\n")
-        self.write("modules/dev/c.py", 'X = "bureau"\n')
-        files, why = guard.selected("pas du json", names)
-        self.assertEqual(files, ["a.py"])
+        files, why = guard.selected("pas du json")
+        self.assertIsNone(files)
         self.assertIn("whole core", why)
 
     def test_diff_ordinaire_ne_relit_que_ses_fichiers(self):
-        self.write("a.py", 'X = "bureau"\n')
-        files, why = guard.selected(json.dumps(["src/ameesh/b.py"]), names)
+        files, why = guard.selected(json.dumps(["src/ameesh/b.py"]))
         self.assertEqual(files, ["b.py"])
 
-    def test_prefiltre_lit_les_identifiants_et_la_casse(self):
-        self.write("ident.py", "MESH_DESIGN = 1\n")
-        self.write("consignes/x.md", "Le Bureau.\n")
-        self.write("notes.txt", "bureau\n")
-        self.assertEqual(guard.name_candidates(names),
-                         ["consignes/x.md", "ident.py"])
+    def test_test_change_relit_tout_le_coeur(self):
+        files, why = guard.selected(json.dumps([guard.NAMES_TEST]))
+        self.assertIsNone(files)
+        self.assertIn(guard.NAMES_TEST, why)
 
-    def test_exception_retiree_relit_tout_le_coeur(self):
-        # B P2 cx2 : le lot change la liste de test_7660 sans toucher le
-        # fichier qui porte encore le nom : tout le cœur préfiltré est relu.
-        self.write("inchange.py", 'ROLE = "auditeur"\n')
-        files, why = guard.selected(json.dumps([guard.NAMES_TEST]), names)
-        self.assertIn("inchange.py", files)
-        self.assertTrue({path for path, _ in names.EXCEPTIONS} <= set(files))
-        found = guard.names_findings(names, files)
-        self.assertTrue(any("inchange.py" in line for line in found), found)
+
+class WholeCoreNamesTest(FakeCoreCase):
+    """Tout le cœur, par les fonctions de test_7660, quand le test change :
+    les cas des relecteurs (B cx2 #255206, mty-amh-docs-01 #255213). Les
+    exceptions réelles sont vidées : seul le cœur fictif compte."""
+
+    def setUp(self):
+        super().setUp()
+        for name in ("EXCEPTIONS", "INSTRUCTION_EXCEPTIONS"):
+            patcher = mock.patch.object(names, name, {})
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def assert_seen(self, relative, text):
+        self.write(relative, text)
+        found = guard.names_findings(names, None)
+        self.assertTrue(any(relative in line for line in found), found)
+
+    def test_fichier_inchange_apres_retrait_d_exception(self):
+        self.write("x.py", 'ROLE = "bureau"\n')
+        with mock.patch.dict(names.EXCEPTIONS, {("x.py", "bureau"): 1}):
+            self.assertEqual(guard.names_findings(names, None), [])
+        self.assert_seen("x.py", 'ROLE = "bureau"\n')
+
+    def test_litteraux_adjacents_concatenes(self):
+        self.assert_seen("concat.py", 'ROLE = ("a" "uditeur")\n')
+
+    def test_litteral_echappe(self):
+        self.assert_seen("echappe.py", 'ROLE = "\\x61uditeur"\n')
+
+    def test_consigne_imbriquee_hors_perimetre(self):
+        # le test ne lit que consignes/*.md : un .md imbriqué ne bloque pas
+        self.write("consignes/sous/x.md", "Écrire au bureau.\n")
+        self.assertEqual(guard.names_findings(names, None), [])
+        self.assertEqual(guard.names_findings(names, ["consignes/sous/x.md"]), [])
+        self.assert_seen("consignes/y.md", "Écrire au bureau.\n")
+
+    def test_meme_constat_que_le_test_entier(self):
+        self.write("a.py", 'X = "nexlink"\n')
+        self.write("b.sql", "SELECT 'manaty';\n")
+        self.write("modules/dev/c.py", 'X = "bureau"\n')
+        expected = {(row[0], row[2]) for row in
+                    names.occurrences.__wrapped__()}
+        found = guard.names_findings(names, None)
+        self.assertEqual(expected, {("a.py", "nexlink"), ("b.sql", "manaty")})
+        self.assertEqual(len(found), 2, found)
 
 
 class ScriptTest(unittest.TestCase):

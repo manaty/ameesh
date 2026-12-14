@@ -17,17 +17,22 @@ règle recopiée), dans les deux sens, en ne lisant que ce que le diff gelé
 (`AMEESH_FREEZE_PATHS`) peut changer :
 
 * `test_generic_core`, sur **tout** le cœur, préfiltré au texte `modules`
-  (exact, ~10 s) : un fichier `.py` du cœur (hors `modules/`) n'importe une
-  implémentation de module que s'il est un alias ou un import déclaré, et un
-  alias déclaré importe encore son implémentation. Les exceptions et
+  (exact : un nom importé est un identifiant, ni échappé ni concaténé ; un
+  fichier non ASCII est relu, l'identifiant étant normalisé NFKC ; ~10 s) :
+  un fichier `.py` du cœur (hors `modules/`) n'importe une implémentation
+  de module que s'il est un alias ou un import déclaré, et un alias déclaré importe encore son implémentation. Les exceptions et
   `MODULE_PACKAGES` sont globales : un lot qui retire une exception ou ajoute
   un module rougit des fichiers qu'il ne touche pas (B P2 cx2) ;
 * `test_7660`, sur les fichiers du cœur du diff : leurs noms Manaty (code,
   SQL, HTML/JS, consignes lues entières) ne dépassent pas leurs exceptions,
   et une exception n'excède pas ce que le fichier porte encore. Quand le lot
-  change le test lui-même (ses listes d'exceptions), tout le cœur préfiltré
-  est relu : une exception retirée rougit un fichier inchangé. Sans variable (composition d'un
-paquet, lancement manuel), la garde s'inactive en le disant : la CI du paquet
+  change le test lui-même (ses listes d'exceptions), tout le cœur est relu
+  par les fonctions du test, sans préfiltre (les constantes Python sont
+  lues après décodage AST : `"a" "uditeur"`, `"\\x61uditeur"`) : une
+  exception retirée rougit un fichier inchangé. Les consignes sont celles
+  du test, `consignes/*.md`, sans sous-répertoire.
+
+Sans variable (composition d'un paquet, lancement manuel), la garde s'inactive en le disant : la CI du paquet
 joue les tests entiers. Une variable illisible est un doute : tout le cœur est
 relu.
 
@@ -92,7 +97,7 @@ def generic_findings(generic) -> list[str]:
         if relative.split("/", 1)[0] == "modules":
             continue
         text = path.read_text()
-        if "modules" not in text:
+        if "modules" not in text and text.isascii():
             continue
         count = generic.scan_python(text, relative)["module-import"]
         if count:
@@ -109,35 +114,20 @@ def generic_findings(generic) -> list[str]:
     return found
 
 
-def name_candidates(names) -> list[str]:
-    """Les fichiers du cœur qui peuvent porter un nom Manaty (préfiltre exact).
-
-    Les motifs de `test_7660` sont insensibles à la casse et commencent par
-    leur nom canonique ; les identifiants y sont lus `_` → `-`. Un fichier
-    dont le texte, ainsi normalisé, ne contient aucun nom canonique n'a aucune
-    occurrence."""
-    canon = sorted({name for family in names.FAMILIES.values() for name in family})
-    out = []
-    for path in sorted(names.SOURCE.rglob("*")):
-        if not path.is_file():
-            continue
-        relative = path.relative_to(names.SOURCE).as_posix()
-        if relative.split("/", 1)[0] == "modules":
-            continue
-        instruction = relative.startswith("consignes/") and relative.endswith(".md")
-        if path.suffix not in names._FILE_SUFFIXES and not instruction:
-            continue
-        text = path.read_text().lower().replace("_", "-")
-        if any(name in text for name in canon):
-            out.append(relative)
-    return out
+def _is_instruction(relative: str) -> bool:
+    """Le périmètre de `instruction_occurrences()` : `consignes/*.md`, sans
+    sous-répertoire (B cx2 #255206 : un `.md` imbriqué n'est pas une
+    consigne lue par test_7660)."""
+    head, _, name = relative.partition("/")
+    return head == "consignes" and "/" not in name and name.endswith(".md")
 
 
 def _name_rows(names, relative: str) -> list:
+    """Les occurrences d'un fichier du cœur, par le scanner de test_7660."""
     path = names.SOURCE / relative
     if not path.is_file():
         return []
-    if relative.startswith("consignes/") and relative.endswith(".md"):
+    if _is_instruction(relative):
         return [(relative, number, canonical, family, actual, "instruction")
                 for number, text in enumerate(path.read_text().splitlines(), 1)
                 for canonical, family, actual, _ in names._find(text)]
@@ -150,50 +140,63 @@ def _name_rows(names, relative: str) -> list:
     return names._script_occurrences(path, html=path.suffix == ".html")
 
 
+def _whole_rows(names) -> list:
+    """Tout le cœur, par les fonctions mêmes de test_7660, sans préfiltre.
+
+    Les constantes Python sont lues après décodage AST (littéraux adjacents
+    concaténés, échappements) : aucun préfiltre textuel n'est exact (B cx2
+    #255206, mty-amh-docs-01 #255213). `occurrences` est relue sans son cache,
+    qui garderait le cœur d'un autre appel."""
+    scan = getattr(names.occurrences, "__wrapped__", names.occurrences)
+    return list(scan()) + list(names.instruction_occurrences())
+
+
 def names_findings(names, files) -> list[str]:
-    """Constats de `test_7660` sur `files` (relatifs au cœur)."""
+    """Constats de `test_7660` sur `files` (relatifs au cœur), ou sur tout le
+    cœur quand `files` est None, dans les deux sens."""
     allowed = Counter(names.EXCEPTIONS) + Counter(names.INSTRUCTION_EXCEPTIONS)
+    if files is None:
+        rows = _whole_rows(names)
+        scope = None
+    else:
+        rows = [row for relative in files for row in _name_rows(names, relative)]
+        scope = set(files)
+    actual = Counter((row[0], row[2]) for row in rows)
+    mine = Counter({key: count for key, count in allowed.items()
+                    if scope is None or key[0] in scope})
     found = []
-    for relative in files:
-        rows = _name_rows(names, relative)
-        actual = Counter((row[0], row[2]) for row in rows)
-        mine = Counter({key: count for key, count in allowed.items()
-                        if key[0] == relative})
-        for key in sorted(actual - mine):
-            lines = ", ".join("%d:%r" % (row[1], row[4]) for row in rows
-                              if (row[0], row[2]) == key)
-            found.append("test_7660 : nom Manaty « %s » en dur dans %s (%s) ; "
-                         "le lire au canon ou sur une fiche Agent/Host"
-                         % (key[1], relative, lines))
-        for key in sorted(mine - actual):
-            found.append("test_7660 : exception obsolète (%s, %s) : %d permise(s), "
-                         "%d trouvée(s) ; baisser le compte ou retirer l'entrée"
-                         % (key[0], key[1], mine[key], actual[key]))
+    for key in sorted(actual - mine):
+        lines = ", ".join("%d:%r" % (row[1], row[4]) for row in rows
+                          if (row[0], row[2]) == key)
+        found.append("test_7660 : nom Manaty « %s » en dur dans %s (%s) ; "
+                     "le lire au canon ou sur une fiche Agent/Host"
+                     % (key[1], key[0], lines))
+    for key in sorted(mine - actual):
+        found.append("test_7660 : exception obsolète (%s, %s) : %d permise(s), "
+                     "%d trouvée(s) ; baisser le compte ou retirer l'entrée"
+                     % (key[0], key[1], mine[key], actual[key]))
     return found
 
 
-def selected(raw, names) -> tuple:
-    """`(fichiers du cœur relus pour test_7660, raison)` d'après la variable,
-    ou `(None, raison)` quand la garde s'inactive.
+def selected(raw, names=None) -> tuple:
+    """`(fichiers du cœur relus pour test_7660, raison)` d'après la variable.
 
-    Les fichiers du diff, et tout le cœur (préfiltré) quand le lot change le
-    test lui-même : une exception retirée peut rougir un fichier inchangé
-    (B P2 cx2). Une variable illisible est un doute : tout le cœur."""
+    `None` en fichiers dit « tout le cœur » : quand le lot change le test
+    lui-même (une exception retirée rougit un fichier inchangé, B P2 cx2) ou
+    quand la variable est illisible (doute). Sans variable, la garde
+    s'inactive : `(False, raison)`."""
     if raw is None:
-        return None, "inactive: no %s (composition or manual run)" % PATHS_ENV
+        return False, "inactive: no %s (composition or manual run)" % PATHS_ENV
     try:
         paths = json.loads(raw)
     except ValueError:
         paths = None
     if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
-        return name_candidates(names), "whole core (diff paths unreadable)"
-    files = set(core_files(paths))
+        return None, "whole core (diff paths unreadable)"
     if NAMES_TEST in paths:
-        files |= set(name_candidates(names))
-        files |= {path for path, _ in names.EXCEPTIONS}
-        files |= {path for path, _ in names.INSTRUCTION_EXCEPTIONS}
-        return sorted(files), "whole core (%s changed)" % NAMES_TEST
-    return sorted(files), "%d core file(s) of the diff" % len(files)
+        return None, "whole core (%s changed)" % NAMES_TEST
+    files = core_files(paths)
+    return files, "%d core file(s) of the diff" % len(files)
 
 
 def main(argv=None) -> int:
@@ -211,7 +214,7 @@ def main(argv=None) -> int:
     except Exception as exc:  # noqa: BLE001 — un test illisible n'est pas un vert
         print("garde-coeur-generique: tests unreadable: %s" % exc, file=sys.stderr)
         return 2
-    files, why = selected(raw, names)
+    files, why = selected(raw)
     found = generic_findings(generic) + names_findings(names, files)
     print("garde-coeur-generique: test_generic_core: whole core; "
           "test_7660: %s" % why)
