@@ -966,7 +966,7 @@ class SequenceConfigTest(unittest.TestCase):
         self.assertTrue(on.startswith(
             "quiescence access: ameesh-agents-1 unreachable"))
 
-    def _probe(self, waking, failing):
+    def _probe(self, waking, failing, stopping=None):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "bascule.env"
             path.write_text('HOTES_STAGING="ameesh-agents-1=root@a1 '
@@ -984,7 +984,8 @@ class SequenceConfigTest(unittest.TestCase):
                  mock.patch.object(executor, "path_problem", return_value=None), \
                  mock.patch.object(executor.subprocess, "run", side_effect=run):
                 return executor.quiescence_access_problem(
-                    {}, {"bascule_env": str(path)}, topology, {}, waking)
+                    {}, {"bascule_env": str(path)}, topology, {}, waking,
+                    stopping)
 
     def test_a_booting_burst_vm_is_a_bounded_wait(self):
         """#10423 : VM burst dont l'allumage est engagé, injoignable : attente
@@ -1034,6 +1035,64 @@ class SequenceConfigTest(unittest.TestCase):
             self.assertEqual(late, {})
             rows.clear()
             self.assertEqual(executor.staging_waking_hosts(
+                object(), (), topology, now=now), {})
+
+    def test_a_stopping_burst_vm_is_a_bounded_wait(self):
+        """#10462 : VM burst à l'arrêt demandé, ssh fermé : attente bornée,
+        jamais au détriment d'un autre hôte injoignable."""
+        until = time.time() + 600
+        problem = self._probe({}, {"root@a1"}, {"ameesh-agents-1": until})
+        self.assertIsInstance(problem, executor.WakeWait)
+        self.assertTrue(problem.startswith(
+            executor.STOP_WAIT + "ameesh-agents-1"))
+        self.assertEqual(problem.until, until)
+        self.assertIsNone(self._probe({}, set(), {"ameesh-agents-1": until}))
+        problem = self._probe({}, {"root@a1", "root@a2"},
+                              {"ameesh-agents-1": until})
+        self.assertNotIsInstance(problem, executor.WakeWait)
+        self.assertTrue(problem.startswith(
+            "quiescence access: ameesh-agents-2 unreachable"))
+
+    def test_the_stopping_hosts_are_bounded_by_the_stop_request(self):
+        """#10462 : seule la demande d'arrêt pendante de la génération et de
+        l'époque courantes, sur un hôte burst en vidange, est attendue."""
+        now = 1_000_000.0
+        hosts = ("ag-1", "ag-2", "ag-3", "ag-4")
+        topology = canon.StagingTopology(hosts=hosts, agents=hosts)
+        control = {"mode": "draining", "release_state": "idle-drained",
+                   "claims_open": False, "return_requested_ts": None,
+                   "generation": 3, "release_epoch": 7}
+        controls = {"ag-1": control, "ag-2": control, "ag-3": control,
+                    "ag-4": dict(control, return_requested_ts=now)}
+        pending = {"state": "idle-drained", "generation": 3,
+                   "release_epoch": 7, "created_ts": now - 100}
+        rows = {"ag-1": [pending], "ag-2": [dict(pending, release_epoch=6)],
+                "ag-3": [pending], "ag-4": [pending]}
+        queue = mock.Mock()
+        queue.powering.return_value = False
+        queue.pending_all.side_effect = rows.get
+        lifecycle = mock.Mock()
+        lifecycle.get.side_effect = controls.get
+        classes = {"ag-1": "burst", "ag-2": "burst", "ag-3": "base",
+                   "ag-4": "burst"}
+        with mock.patch("ameesh.storage.postgres.vm_adapter.Queue",
+                        return_value=queue), \
+             mock.patch("ameesh.storage.of", return_value=types.SimpleNamespace(
+                 host_lifecycle=lifecycle)), \
+             mock.patch("ameesh.host_idle.capacities",
+                        return_value=(classes, {})):
+            self.assertEqual(executor.staging_stopping_hosts(
+                object(), (), topology, now=now),
+                {"ag-1": now - 100 + executor.STOP_WAIT_DEFAULT_S})
+            self.assertEqual(executor.staging_stopping_hosts(
+                object(), (), topology,
+                now=now + executor.STOP_WAIT_DEFAULT_S), {})
+            queue.powering.return_value = True
+            self.assertEqual(executor.staging_stopping_hosts(
+                object(), (), topology, now=now), {})
+            queue.powering.return_value = False
+            queue.pending_all.side_effect = RuntimeError("base")
+            self.assertEqual(executor.staging_stopping_hosts(
                 object(), (), topology, now=now), {})
 
     def test_a_sequence_problem_includes_the_quiescence_access(self):

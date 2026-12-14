@@ -64,6 +64,12 @@ SEQUENCE_REFUSAL = "sequence config: "
 #: (the adapter's `wake_delay_s`, study #5900 §7).
 WAKE_WAIT_DEFAULT_S = 900.0
 WAKE_WAIT = "quiescence access: waiting for the power-on of "
+#: #10462: a burst agent VM whose stop request is pending (ssh already closed
+#: by the drain, provider stop not settled) is waited for the same way, until
+#: the request's creation plus this bound: the settled stop then makes it
+#: `off` (#9984), and past the bound an unreachable host is refused again.
+STOP_WAIT_DEFAULT_S = 900.0
+STOP_WAIT = "quiescence access: waiting for the stop of "
 #: #6761: the variables `config.load` reads as the DSN, in its priority order.
 DSN_SOURCES = ("AMEESH_DSN", "AGENT_MESH_DSN",
                "AMEESH_DATABASE_URL", "AGENT_MESH_DATABASE_URL")
@@ -520,7 +526,7 @@ class WakeWait(str):
 
 
 def quiescence_access_problem(env, options, topology=None, off=None,
-                              waking=None) -> str | None:
+                              waking=None, stopping=None) -> str | None:
     """#6761: the quiescence probe will reach every staging target, or refuse.
 
     A candidate that cannot deploy, or cannot prove a previous execution
@@ -536,6 +542,8 @@ def quiescence_access_problem(env, options, topology=None, off=None,
     #10423: `waking` maps a burst host whose power-on the adapter committed
     to the bound of that wait; such a host that does not answer yet is a
     `WakeWait`, returned only when every other target answered.
+    #10462: `stopping` maps a burst host whose stop request is pending to the
+    bound of that wait, and is a `WakeWait` the same way.
     """
     targets, absent, ssh, problem = _topology_targets(env, options, topology)
     if problem:
@@ -543,7 +551,9 @@ def quiescence_access_problem(env, options, topology=None, off=None,
     workstation = topology.workstation if topology is not None else None
     off = off or {}
     waking = waking or {}
+    stopping = stopping or {}
     waiting = {}
+    halting = {}
     to_check = [(host, target) for host, target in targets
                 if host not in absent and host not in off
                 and host != workstation and target not in ("poste", "local")]
@@ -566,11 +576,17 @@ def quiescence_access_problem(env, options, topology=None, off=None,
             if host in waking:
                 waiting[host] = waking[host]
                 continue
+            if host in stopping:
+                halting[host] = stopping[host]
+                continue
             return ("quiescence access: %s unreachable (%s)"
                     % (host, public_reason(exc, 120)))
         if done.returncode != 0:
             if host in waking:
                 waiting[host] = waking[host]
+                continue
+            if host in stopping:
+                halting[host] = stopping[host]
                 continue
             detail = public_reason(
                 (done.stderr or done.stdout or "").strip().splitlines()[-1]
@@ -579,9 +595,14 @@ def quiescence_access_problem(env, options, topology=None, off=None,
                     % (host, done.returncode,
                        (": " + detail) if detail else ""))
     if waiting:
-        until = min(waiting.values())
+        until = min(list(waiting.values()) + list(halting.values()))
         return WakeWait("%s%s (power-on committed, waited until %s)" % (
             WAKE_WAIT, ", ".join(sorted(waiting)),
+            time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(until))), until)
+    if halting:
+        until = min(halting.values())
+        return WakeWait("%s%s (stop requested, waited until %s)" % (
+            STOP_WAIT, ", ".join(sorted(halting)),
             time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(until))), until)
     return None
 
@@ -644,6 +665,57 @@ def staging_waking_hosts(db, canons, topology, *, now=None) -> dict:
     return out
 
 
+def staging_stopping_hosts(db, canons, topology, *, now=None) -> dict:
+    """#10462: {host: bound} of the burst agent VMs whose stop is pending.
+
+    The burst drain closes ssh, then the adapter settles the provider stop
+    (`idle-drained` request `pending`, about five minutes): in between the
+    host is neither answering nor `off` (#9984). It is waited for while the
+    lifecycle is `draining` toward `idle-drained` with claims closed, no wake
+    requested, no power-on committed and the pending stop request of the
+    current generation and release epoch, bounded by that request's creation
+    plus `STOP_WAIT_DEFAULT_S`. Anything else, or unreadable evidence, waits
+    for nothing: an unreachable host is refused as before."""
+    from . import host_idle, resources, storage
+    from .storage.postgres.vm_adapter import Queue
+    agents = list(getattr(topology, "agents", ()) or ())
+    if not agents:
+        return {}
+    moment = time.time() if now is None else now
+    try:
+        classes, _costs = host_idle.capacities(canons, agents)
+    except Exception:  # noqa: BLE001 - an unreadable class waits for nothing
+        return {}
+    queue = Queue(db)
+    out = {}
+    for host in agents:
+        if classes.get(host) != "burst":
+            continue
+        try:
+            control = storage.of(db).host_lifecycle.get(host)
+            if (not control or str(control.get("mode") or "") != "draining"
+                    or control.get("release_state") != "idle-drained"
+                    or control.get("claims_open")
+                    or control.get("return_requested_ts") is not None
+                    or queue.powering(host)):
+                continue
+            rows = queue.pending_all(host)
+        except Exception:  # noqa: BLE001 - doubt waits for nothing
+            continue
+        for row in rows or ():
+            if (row.get("state") != "idle-drained"
+                    or row.get("generation") != control.get("generation")
+                    or row.get("release_epoch") != control.get("release_epoch")):
+                continue
+            created = resources.finite_float(row.get("created_ts"))
+            if created is None:
+                continue
+            until = created + STOP_WAIT_DEFAULT_S
+            if created <= moment + 60.0 and moment < until:
+                out[host] = until
+    return out
+
+
 def sequence_problem(cfg, env, options=None) -> str | None:
     """#6761: the sequence resolves the executor's base, or a named refusal.
 
@@ -692,8 +764,10 @@ def sequence_problem(cfg, env, options=None) -> str | None:
             off = staging_off_hosts(connection, canons, topology) if topology else {}
             waking = (staging_waking_hosts(connection, canons, topology)
                       if topology else {})
+            stopping = (staging_stopping_hosts(connection, canons, topology)
+                        if topology else {})
             return quiescence_access_problem(env, options, topology, off,
-                                             waking)
+                                             waking, stopping)
         finally:
             connection.close()
     except Exception as exc:  # noqa: BLE001 - unreachable is a refusal
@@ -1905,7 +1979,8 @@ def tick(db, cfg, options) -> dict:
         if not elected["held"] or elected.get("holder") != host:
             return {"state": "standby", "reason": "role changed"}
         # #10423: a burst VM being powered on is waited for, bounded by its
-        # wake delay: the pending request stays a live handoff (no blocked
+        # wake delay (#10462: one whose stop is pending, by the stop bound):
+        # the pending request stays a live handoff (no blocked
         # reason, no urgent alert). Its start deadline is carried past that
         # bound by one ordinary start window (B ameesh-cx2, ameesh-dev3): the
         # first tick after the bound still takes the request if the host
