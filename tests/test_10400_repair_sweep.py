@@ -17,6 +17,7 @@ Le livrable est visible dans `ameesh repair-report` (A12).
 from __future__ import annotations
 
 import json
+import time
 import unittest
 from datetime import datetime, timezone
 from unittest import mock
@@ -29,6 +30,9 @@ from .support import PgTestCase
 #: un minuit UTC complet, borne de fin des fenêtres des témoins
 END = datetime(2026, 12, 13, tzinfo=timezone.utc).timestamp()
 START = END - 7 * 86400
+# la synthèse est datée par l'horloge de la base (created_at = now()) : la
+# fenêtre du rapport couvre l'horloge réelle, sinon le test casse à minuit.
+REPORT_END = repair_report.iso_z(max(END + 86400, time.time() + 86400))
 
 
 def iso(value: float) -> str:
@@ -282,7 +286,7 @@ class RepairSweepDatabaseTest(PgTestCase):
         self.play(now=END + 3600)
         report = repair_report.read(
             self.db, project="ameesh", now=END + 7200,
-            start=iso(START), end=iso(END + 86400))
+            start=iso(START), end=REPORT_END)
         a12 = next(cap for cap in report["capabilities"] if cap["id"] == "A12")
         self.assertEqual(a12["counters"]["syntheses"], 1)
         self.assertEqual(a12["counters"]["derniere_synthese_fenetre"], iso(END))
@@ -294,7 +298,7 @@ class RepairSweepDatabaseTest(PgTestCase):
         self.db.execute("TRUNCATE ameesh_events, ameesh_events_pruned")
         empty = repair_report.read(
             self.db, project="ameesh", now=END + 7200,
-            start=iso(START), end=iso(END + 86400))
+            start=iso(START), end=REPORT_END)
         a12 = next(cap for cap in empty["capabilities"] if cap["id"] == "A12")
         self.assertEqual(a12["counters"]["syntheses"], 0)
         self.assertIsNone(a12["counters"]["alertes_sans_lot_par_cle"])
