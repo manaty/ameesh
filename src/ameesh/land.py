@@ -1032,15 +1032,20 @@ class _Landing:
         who = "merged by GitHub auto-merge, constated by ameesh" if constated else "merged by ameesh"
         reason = "%s (%s)" % (who, merged["sha"][:12])
         gates_text = ", ".join("`%s`" % g for g in project.gates)
+        # #10525 (R3) : le courrier de fusion rappelle le plan de reproduction
+        # d'un lot de défaut qui n'en a pas encore (vide sinon, jamais fatal)
+        from . import reproduction_plan
+        reminder = reproduction_plan.missing_reminder(self.db, self.lot)
         _passive(self.db, row.get("assignee"), self.lot, (
-            "Merge queue of %s, lot #%d « %s »: %s (%s%s)%s. %s The queue records the merge."
+            "Merge queue of %s, lot #%d « %s »: %s (%s%s)%s. %s The queue records the merge.%s"
             % (row["target"], self.lot, row.get("title") or "", who, merged["sha"][:12],
                ", PR #%s" % pr if pr else ", on %s" % (base or "?")[:12],
                "; resolutions replayed by rerere on %s" % ", ".join(merged["files"][:6])
                if merged.get("state") == "replayed" else "",
                "The queue's gates (%s) did not run on the merged tree: only the PR's "
                "required checks did." % gates_text if constated
-               else "Gates passed on the merged tree: %s." % gates_text)),
+               else "Gates passed on the merged tree: %s." % gates_text,
+               " Reminder: %s." % reminder if reminder else "")),
             {"project": project.name, "target": row["target"], "commit": merged["sha"]})
         how = self.record(reason, "merge queue of %s: %s, %s%s" % (
             row["target"], "constated GitHub auto-merge" if constated else "landed by ameesh",

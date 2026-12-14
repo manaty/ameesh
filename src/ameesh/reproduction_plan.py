@@ -312,6 +312,55 @@ def coverage(rows: Iterable[Mapping[str, Any]],
             "incomplets": incomplete, "couverture_pct": couverture}
 
 
+# #10525 : le rappel du débit n'était vu par aucun auteur (0/17 au bilan du
+# 14/12). La commande, avec ses champs, est donc rappelée là où l'auteur
+# regarde : le corps d'un lot de défaut créé, la sortie de son gel et le
+# courrier de fusion qu'il reçoit. Jamais un refus : un rappel illisible
+# n'écrit rien et ne retient rien (R3, étude boucle-auto-reparation l.153).
+#: la marque qui rend le rappel du corps idempotent
+COMMAND = "ameesh work reproduction-plan"
+
+
+def command_hint(lot: int | str | None = None) -> str:
+    """La commande de dépôt, champs nommés, pour le lot (ou `<id>`)."""
+    return ("%s %s --symptom-kind <%s> --witness tests/<fichier>.py::<Classe>::"
+            "<test rouge avant le correctif> --scope <fichier corrigé> "
+            "--head <parent du commit de correctif>"
+            % (COMMAND, lot if lot not in (None, "") else "<id>", "|".join(KINDS)))
+
+
+def creation_body(body: str | None, type_: str | None) -> str:
+    """Le corps d'un lot créé : un lot de défaut porte la commande de dépôt
+    (une fois) ; tout autre type garde son corps inchangé."""
+    text = body or ""
+    if type_ != "bug" or COMMAND in text:
+        return text
+    hint = ("Plan de reproduction (R3, observation, ne bloque rien) : `%s`"
+            % command_hint())
+    return "%s\n\n%s" % (text.rstrip(), hint) if text.strip() else hint
+
+
+def missing_reminder(db, lot: int, item: Mapping[str, Any] | None = None) -> str:
+    """Le rappel d'un lot de défaut sans plan complet, vide sinon.
+
+    Vide aussi pour un lot d'un autre type ou une lecture impossible : le
+    rappel n'est jamais une condition ni une erreur du geste qui le montre.
+    """
+    try:
+        ident = int(lot)
+        if item is None or "type" not in item:
+            from . import work
+            item = work.get(db, ident)
+        if not item or item.get("type") != "bug":
+            return ""
+        if is_complete(latest_for(db, [ident]).get(ident)):
+            return ""
+    except Exception:  # noqa: BLE001 - un rappel n'est jamais fatal
+        return ""
+    return ("lot de défaut #%d sans plan de reproduction complet (R3, non "
+            "bloquant) : `%s`" % (ident, command_hint(ident)))
+
+
 def note_for(plan: Mapping[str, Any]) -> str:
     """La note-index du plan : un digest, jamais le contenu libre."""
     return "%s%s (tête %s)" % (NOTE_PREFIX, digest(plan),

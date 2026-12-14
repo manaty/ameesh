@@ -574,7 +574,8 @@ class Queue:
         same statement, so a reader never sees a fresh observation without
         the bound that goes with it. A caller that does not pass it (an N-1
         writer, a test) leaves the stored value alone and the alert keeps its
-        previous bound."""
+        previous bound. #10522: `wake_measured` says whether `wake_delay_s`
+        was measured to the runners' return (#10475)."""
         return self.db.query("""
             INSERT INTO vm_adapter_observations(host,provider_state,on_since,off_since,min_on_s)
             VALUES (%s,%s,CASE WHEN %s='running' THEN clock_timestamp() END,
@@ -593,7 +594,7 @@ class Queue:
             RETURNING extract(epoch FROM on_since)::float8 AS on_ts,
                       extract(epoch FROM off_since)::float8 AS off_ts,
                       extract(epoch FROM poweron_at)::float8 AS poweron_ts,wake_delay_s,
-                      min_on_s
+                      min_on_s,wake_measured_for IS NOT NULL AS wake_measured
         """, (host, state, state, state, min_on_s,
               float(max_gap_s), float(max_gap_s)))[0]
 
