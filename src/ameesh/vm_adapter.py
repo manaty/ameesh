@@ -1241,6 +1241,21 @@ def tick_host(cfg, db, policy, host, provider, *, probe=run_probe, evidence=None
     return result
 
 
+def wake_delay(observed, policy):
+    """#10522: the measured wake delay, bounded by the health deadline.
+
+    A wake longer than `health_deadline_s` is not a wake: the return would
+    have gone back to `draining` first. A larger stored value (one measured
+    before #10475, ending at the first rest instead of the runners' return)
+    would require a rest of `2 x delay` that never comes, and a new measure
+    needs a stop first: the bound breaks that closed loop. Without a measure
+    the enrolled `wake_delay_s` stands."""
+    measured = observed['wake_delay_s']
+    if not measured:
+        return policy['wake_delay_s']
+    return min(measured, policy['health_deadline_s'])
+
+
 def ci_draining_without_evidence(queue, host, control, slot):
     """#9989: a closed CI host outside an active transition must return when
     the reservation read is unavailable.
@@ -1382,7 +1397,7 @@ def ci_start(cfg, db, policy, host, provider):
                                  policy['min_on_s'])
     if state != 'running':
         return 'provider ' + state
-    delay = observed['wake_delay_s'] or policy['wake_delay_s']
+    delay = wake_delay(observed, policy)
     quiet_s = max(cfg.idle_after_s, policy['min_on_s'], 2 * delay)
     try:
         ci_stop_evidence(cfg, db, host, control or {}, now=now,
@@ -1584,7 +1599,7 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state,
         tick_state.append(state)
         observed = q.observe(host, state, policy['observation_gap_s'],
                              policy['min_on_s'])
-        delay = observed['wake_delay_s'] or policy['wake_delay_s']
+        delay = wake_delay(observed, policy)
         # Assess the first worker tick of each drain, not the dwindling time
         # on every subsequent tick. The draining request is the durable marker.
         drain_status = q.status(host, control['generation'], control['release_epoch'], 'draining')
