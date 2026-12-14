@@ -4,7 +4,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ameesh — accountable teams of humans and AI agents</title>
+<title>ameesh — your harness runs an agent, ameesh runs the team</title>
 <meta name="description" content="ameesh coordinates mixed teams of humans and AI agents across Claude Code, Codex and DeepSeek Harness: canon as code, one runner per host, readable threads, and irreversible actions behind a gate with passkey-signed human receipts. Open source, AGPL-3.0-only.">
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#0f766e">
@@ -206,6 +206,117 @@ footer .cols { display: grid; gap: 20px; grid-template-columns: 1fr; }
 footer ul { list-style: none; margin: 0; padding: 0; }
 footer li { margin: .3rem 0; }
 footer h2 { font-size: 1rem; margin: 0 0 .4rem; color: var(--fg); }
+
+/* motion and comparison (hand-written; the journey block below is generated) */
+.hero { position: relative; isolation: isolate; }
+.hero::before { content: ""; position: absolute; z-index: -1; inset: -80px -10% auto -10%; height: 560px; pointer-events: none;
+  background:
+    radial-gradient(38% 58% at 22% 42%, color-mix(in srgb, var(--accent) 24%, transparent), transparent 70%),
+    radial-gradient(32% 52% at 80% 30%, color-mix(in srgb, var(--warm) 18%, transparent), transparent 70%);
+  filter: blur(12px); }
+h1 em { background: linear-gradient(100deg, var(--accent) 0%, var(--accent) 45%, var(--warm) 100%); background-size: 220% 100%; -webkit-background-clip: text; background-clip: text; color: transparent; }
+.thread .cur { display: inline-block; width: .55em; height: 1.05em; vertical-align: -.18em; background: #5eead4; margin-left: .25em; }
+.stats { list-style: none; margin: 2.4rem 0 0; padding: 0; display: grid; gap: 12px; grid-template-columns: 1fr; }
+@media (min-width: 720px) { .stats { grid-template-columns: repeat(3, 1fr); } }
+.stats li { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 18px; display: flex; gap: .9rem; align-items: baseline; box-shadow: var(--shadow); }
+.stats b { font-size: 2rem; line-height: 1; color: var(--accent); font-variant-numeric: tabular-nums; min-width: 2ch; }
+.stats span { color: var(--muted); font-size: .95rem; }
+.stats span strong { color: var(--fg); font-weight: 600; }
+.cmp-figs { display: grid; gap: 16px; grid-template-columns: 1fr; margin-bottom: 28px; }
+@media (min-width: 900px) { .cmp-figs { grid-template-columns: 1fr 1fr; } }
+.cmp-fig { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; box-shadow: var(--shadow); }
+.cmp-fig.with { border-color: var(--accent); }
+.cmp-fig h3 { display: flex; align-items: center; gap: .5rem; margin-bottom: .6rem; }
+.cmp-fig h3 .badge { flex: none; }
+.cmp-fig svg { display: block; width: 100%; height: auto; }
+.cmp-fig ul { margin: .7rem 0 0; padding: 0; list-style: none; display: grid; gap: .35rem; color: var(--muted); font-size: .95rem; }
+.cmp-fig li { padding-left: 1.3rem; position: relative; }
+.cmp-fig li::before { content: ""; position: absolute; left: .2rem; top: .55em; width: .5rem; height: .5rem; border-radius: 50%; background: var(--warm); }
+.cmp-fig.with li::before { background: var(--accent); }
+.c-term { fill: var(--code-bg); stroke: var(--border); stroke-width: 1.2; }
+.c-tt { fill: var(--code-fg); font: 600 11.5px var(--font); }
+section { scroll-margin-top: 60px; }
+.c-tl { fill: var(--code-muted); font: 11px var(--mono); }
+.c-cur { fill: #5eead4; }
+.c-you { fill: var(--warm-soft); stroke: var(--warm); stroke-width: 1.5; }
+.c-ico { fill: none; stroke: var(--warm); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.c-carry { fill: none; stroke: var(--warm); stroke-width: 1.8; stroke-dasharray: 5 7; stroke-linecap: round; }
+.c-wire { fill: none; stroke: var(--border); stroke-width: 1.5; }
+.c-flow { fill: none; stroke: var(--accent); stroke-width: 4; stroke-dasharray: .1 12; stroke-linecap: round; }
+.c-ask { fill: none; stroke: var(--warm); stroke-width: 4; stroke-dasharray: .1 12; stroke-linecap: round; }
+.c-gate { fill: var(--warm-soft); stroke: var(--warm); stroke-width: 1.5; }
+.c-gate-ok { fill: var(--accent-soft); stroke: var(--ok); stroke-width: 1.8; }
+.c-lw { fill: var(--warm); font: 600 12px var(--font); }
+.c-lo { fill: var(--ok); font: 700 12px var(--font); }
+.c-lm { fill: var(--muted); font: 12px var(--font); }
+.c-pass { fill: none; stroke: var(--ok); stroke-width: 2.4; stroke-linecap: round; }
+.st-wait { opacity: 0; }
+table.cmp { width: 100%; border-collapse: separate; border-spacing: 0; background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); overflow: hidden; }
+table.cmp caption { text-align: left; color: var(--muted); padding: 0 4px .7rem; caption-side: top; }
+table.cmp th, table.cmp td { text-align: left; vertical-align: top; padding: 14px 16px; border-top: 1px solid var(--border); }
+table.cmp thead th { border-top: 0; font-size: .82rem; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); background: var(--bg-alt); }
+table.cmp thead th.w { color: var(--accent); }
+table.cmp tbody th { font-weight: 600; width: 20%; }
+table.cmp td { color: var(--muted); width: 40%; }
+table.cmp td.w { color: var(--fg); background: color-mix(in srgb, var(--accent-soft) 55%, transparent); }
+table.cmp td.w strong { color: var(--accent); font-weight: 600; }
+@media (max-width: 719px) {
+  table.cmp, table.cmp tbody, table.cmp tr, table.cmp th, table.cmp td { display: block; width: auto; }
+  table.cmp thead { position: absolute; left: -9999px; }
+  table.cmp caption { display: block; padding: 12px 16px 0; }
+  table.cmp tbody th { border-top: 1px solid var(--border); padding-bottom: 4px; width: auto; }
+  table.cmp td, table.cmp td.w { width: auto; }
+  table.cmp tbody tr:first-child th { border-top: 0; }
+  table.cmp td { border-top: 0; padding-top: 6px; padding-bottom: 10px; }
+  table.cmp td::before { content: attr(data-h); display: block; font-size: .72rem; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; color: var(--warm); margin-bottom: 2px; }
+  table.cmp td.w::before { color: var(--accent); }
+}
+.card .cmd code { white-space: nowrap; }
+.punch { margin: 22px 0 0; padding: 16px 20px; border-left: 4px solid var(--accent); background: var(--card); border-radius: 0 var(--radius) var(--radius) 0; box-shadow: var(--shadow); max-width: 80ch; }
+.punch strong { color: var(--fg); }
+nav.main a.on { background: var(--accent-soft); }
+@media (prefers-reduced-motion: no-preference) {
+  .hero::before { animation: aura 18s ease-in-out infinite alternate; }
+  h1 em { animation: sheen 9s ease-in-out infinite alternate; }
+  .thread .entry, .thread .gate p { animation: tin .55s cubic-bezier(.2, .7, .2, 1) backwards; }
+  .thread .entry:nth-of-type(2) { animation-delay: .5s; }
+  .thread .entry:nth-of-type(3) { animation-delay: 1.5s; }
+  .thread .gate p:nth-child(1) { animation-delay: 2.6s; }
+  .thread .gate p:nth-child(2) { animation: tin .55s 3.3s backwards, nope .5s 3.9s; }
+  .thread .gate p:nth-child(3) { animation-delay: 4.7s; }
+  .thread .gate p:nth-child(4) { animation: tin .55s 5.6s backwards, glow 2.4s 6.2s ease-out; }
+  .thread .cur { animation: blink 1.1s steps(1, end) infinite; }
+  .js .reveal:not(.in) { opacity: 0; }
+  .js .reveal.in { animation: rise .65s cubic-bezier(.2, .7, .2, 1) var(--d, 0s) backwards; }
+  .card, .cmp-fig, .stats li { transition: transform .2s ease, box-shadow .2s ease, border-color .2s ease; }
+  .card:hover, .stats li:hover { transform: translateY(-3px); border-color: var(--accent); box-shadow: 0 2px 4px rgba(20, 20, 30, .08), 0 14px 32px rgba(20, 20, 30, .12); }
+  .btn { transition: transform .15s ease, box-shadow .15s ease; }
+  .btn:hover { transform: translateY(-1px); }
+  .c-cur { animation: blink 1.1s steps(1, end) infinite; }
+  .c-carry { animation: carry 2.4s ease-in-out infinite alternate; }
+  .c-flow { animation: flow 1.1s linear infinite; }
+  .c-flow.rev { animation-direction: reverse; }
+  .c-ask { animation: flow 1.1s linear infinite, phase-ask 9s linear infinite; }
+  .c-you-ring { animation: phase-ring 9s ease-in-out infinite; transform-box: fill-box; transform-origin: center; }
+  .st-wait { animation: phase-wait 9s linear infinite; }
+  .st-ok { animation: phase-ok 9s linear infinite; }
+}
+@keyframes aura { from { transform: translate3d(-3%, 0, 0) scale(1); } to { transform: translate3d(4%, 3%, 0) scale(1.08); } }
+@keyframes sheen { from { background-position: 0% 0; } to { background-position: 100% 0; } }
+@keyframes tin { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+@keyframes nope { 0%, 100% { transform: none; } 20%, 60% { transform: translateX(-4px); } 40%, 80% { transform: translateX(4px); } }
+@keyframes glow { 0% { text-shadow: 0 0 0 transparent; } 30% { text-shadow: 0 0 14px #86efac; } 100% { text-shadow: 0 0 0 transparent; } }
+@keyframes blink { 0%, 55% { opacity: 1; } 56%, 100% { opacity: 0; } }
+@keyframes rise { from { opacity: 0; transform: translateY(20px); } to { opacity: 1; transform: none; } }
+@keyframes carry { from { stroke-dashoffset: 0; } to { stroke-dashoffset: 36; } }
+@keyframes flow { from { stroke-dashoffset: 12.1; } to { stroke-dashoffset: 0; } }
+@keyframes phase-wait { 0%, 52% { opacity: 1; } 58%, 96% { opacity: 0; } 100% { opacity: 1; } }
+@keyframes phase-ok { 0%, 52% { opacity: 0; } 58%, 96% { opacity: 1; } 100% { opacity: 0; } }
+@keyframes phase-ask { 0%, 8% { opacity: 0; } 14%, 50% { opacity: 1; } 56%, 100% { opacity: 0; } }
+@keyframes phase-ring { 0%, 30% { transform: scale(1); opacity: 0; } 36% { transform: scale(1); opacity: .9; } 52% { transform: scale(1.7); opacity: 0; } 100% { transform: scale(1.7); opacity: 0; } }
+
+.c-you-ring { fill: none; stroke: var(--warm); stroke-width: 2; opacity: 0; }
+.c-ask { opacity: 0; }
 
 /* journey:css:begin (generated by scripts/site_art.py) */
 /* journey: colours of the buggy, coats (one per model) and harnesses (one hue each) */
@@ -781,6 +892,7 @@ footer h2 { font-size: 1rem; margin: 0 0 .4rem; color: var(--fg); }
     </a>
     <nav class="main" aria-label="Main">
       <ul>
+        <li class="hide-sm"><a href="#why">Why ameesh</a></li>
         <li class="hide-sm"><a href="#ideas">Key ideas</a></li>
         <li class="hide-sm"><a href="#approval">Approvals</a></li>
         <li class="hide-sm"><a href="#security">Security</a></li>
@@ -799,15 +911,15 @@ footer h2 { font-size: 1rem; margin: 0 0 .4rem; color: var(--fg); }
     <div>
     <ul class="eyebrow" aria-label="Facts">
       <li>Open source · AGPL-3.0-only</li>
-      <li>v2.0.0</li>
+      <li>v2.29</li>
       <li>Python 3 · Postgres</li>
     </ul>
-    <h1>Humans and AI agents, working as <em>one accountable team</em>.</h1>
-    <p class="lead">ameesh coordinates mixed teams of humans and AI agents across agent harnesses. Every agent has a <strong>human responsible for it</strong>, runs <strong>where its humans decided</strong>, talks in <strong>threads anyone can read</strong>, and cannot merge, send or spend anything irreversible <strong>without a receipt a human signed on their phone</strong>. 2.0 adds <strong>project management</strong>: estimates, human effort, milestone forecasts and delegated roadmap dates.</p>
+    <h1>Your harness runs an agent. <em>ameesh runs the team.</em></h1>
+    <p class="lead">Claude Code, Codex and DeepSeek Harness each drive one agent in one terminal. ameesh is the layer around them: agents from several vendors <strong>write to each other and review each other</strong>, their sessions <strong>keep running without you</strong>, every message stays in <strong>threads anyone can read</strong>, each agent has <strong>a human who answers for it</strong>, and nothing irreversible is merged, sent or spent <strong>without a receipt signed on a phone</strong>.</p>
     <div class="buttons">
       <a class="btn primary" href="docs/getting-started/">Get started</a>
-      <a class="btn" href="docs/">Read the documentation</a>
-      <a class="btn" href="https://github.com/manaty/ameesh">Source on GitHub</a>
+      <a class="btn" href="#why">Harness alone or with ameesh?</a>
+            <a class="btn" href="https://github.com/manaty/ameesh">Source on GitHub</a>
     </div>
     <p class="harnesses"><span>Runs agents in</span> <span class="h">Claude Code</span> <span class="h">Codex</span> <span class="h">DeepSeek Harness</span></p>
     </div>
@@ -825,12 +937,89 @@ footer h2 { font-size: 1rem; margin: 0 0 .4rem; color: var(--fg); }
         <p><span class="p">$</span> ameesh action execute act_…</p>
         <p class="refused">[receipt_required]</p>
         <p><span class="p">$</span> ameesh action fetch-receipt act_…</p>
-        <p class="signed">receipt from human:alice · webauthn · verified</p>
+        <p class="signed">receipt from human:alice · webauthn · verified<span class="cur" aria-hidden="true"></span></p>
       </div>
       <figcaption>Illustration: every message in clear; the merge waits for alice's passkey. Fictitious names, output abridged.</figcaption>
     </figure>
   </div>
+  <div class="wrap">
+    <ul class="stats" aria-label="ameesh in three figures">
+      <li><b data-n="3">3</b><span><strong>harnesses, one team</strong>: Claude Code, Codex and DeepSeek Harness, side by side on the same project.</span></li>
+      <li><b data-n="29">29</b><span><strong>minor versions in the nine days after 2.0</strong>, written, reviewed and released by ameesh's own agents.</span></li>
+      <li><b data-n="0">0</b><span><strong>irreversible actions</strong> pass the gate without a receipt a human signed.</span></li>
+    </ul>
+  </div>
 </div>
+
+<section class="alt" id="why" aria-labelledby="why-h">
+  <div class="wrap">
+    <h2 id="why-h">A harness runs one agent. ameesh runs the team.</h2>
+    <p class="section-lead">Claude Code, Codex and DeepSeek Harness are very good at one thing: one model, one session, one terminal, one person watching. ameesh does not replace them. It starts them, resumes them, connects them, and puts a human signature in front of anything that cannot be undone.</p>
+    <div class="cmp-figs">
+      <figure class="cmp-fig alone">
+        <h3><span class="badge plan">Alone</span> Three harnesses, three islands</h3>
+        <svg viewBox="0 0 520 300" role="img" aria-labelledby="alone-t alone-d">
+          <title id="alone-t">Harnesses used alone</title>
+          <desc id="alone-d">Three terminals, one per harness, are not connected to each other. A person in the middle copies text from one terminal, pastes it into another and has to remember the rest.</desc>
+          <rect class="c-term" x="16" y="14" width="144" height="72" rx="10"/><text class="c-tt" x="28" y="35">Claude Code</text><text class="c-tl" x="28" y="55">&gt; refactor auth</text><text class="c-tl" x="28" y="72">waiting for you</text><rect class="c-cur" x="131" y="63" width="6" height="11"/>
+          <rect class="c-term" x="188" y="14" width="144" height="72" rx="10"/><text class="c-tt" x="200" y="35">Codex</text><text class="c-tl" x="200" y="55">&gt; review the PR</text><text class="c-tl" x="200" y="72">which PR?</text>
+          <rect class="c-term" x="360" y="14" width="144" height="72" rx="10"/><text class="c-tt" x="372" y="35">DeepSeek Harness</text><text class="c-tl" x="372" y="55">&gt; run the tests</text><text class="c-tl" x="372" y="72">session closed</text>
+          <path class="c-carry" d="M88 86C88 170 190 222 234 232"/><path class="c-carry" d="M260 86v124"/><path class="c-carry" d="M432 86C432 170 330 222 286 232"/>
+          <text class="c-lw" x="52" y="170">copy</text><text class="c-lw" x="270" y="150">remember</text><text class="c-lw" x="438" y="170">paste</text>
+          <circle class="c-you" cx="260" cy="236" r="24"/><circle class="c-ico" cx="260" cy="230" r="6"/><path class="c-ico" d="M248 249a12 9 0 0 1 24 0"/>
+          <text class="c-lm" x="260" y="284" text-anchor="middle">you, between three terminals</text>
+        </svg>
+        <ul>
+          <li>The agents cannot write to each other: you carry the messages.</li>
+          <li>Close the terminal and the work stops; the context leaves with it.</li>
+          <li>Nobody can say afterwards who approved the merge, or what it cost.</li>
+        </ul>
+      </figure>
+      <figure class="cmp-fig with">
+        <h3><span class="badge done">With ameesh</span> The same harnesses, one team</h3>
+        <svg viewBox="0 0 520 300" role="img" aria-labelledby="with-t with-d">
+          <title id="with-t">The same harnesses under ameesh</title>
+          <desc id="with-d">The three terminals exchange messages through ameesh, which holds the mailbox, the leases, the readable threads and the budget. Below, an action waits at a gate; a person signs it with a passkey; only then does the action reach the main branch.</desc>
+          <rect class="c-term" x="16" y="14" width="144" height="72" rx="10"/><text class="c-tt" x="28" y="35">Claude Code</text><text class="c-tl" x="28" y="55">turn 41 · lot 7</text><text class="c-tl" x="28" y="72">→ mail to reviewer</text>
+          <rect class="c-term" x="188" y="14" width="144" height="72" rx="10"/><text class="c-tt" x="200" y="35">Codex</text><text class="c-tl" x="200" y="55">turn 12 · review</text><text class="c-tl" x="200" y="72">verdict: ok</text>
+          <rect class="c-term" x="360" y="14" width="144" height="72" rx="10"/><text class="c-tt" x="372" y="35">DeepSeek Harness</text><text class="c-tl" x="372" y="55">turn 8 · tests</text><text class="c-tl" x="372" y="72">green</text>
+          <path class="c-wire" d="M88 86C88 110 180 104 196 124"/><path class="c-wire" d="M260 86v38"/><path class="c-wire" d="M432 86C432 110 340 104 324 124"/>
+          <path class="c-flow" d="M88 86C88 110 180 104 196 124"/><path class="c-flow rev" d="M260 86v38"/><path class="c-flow" d="M432 86C432 110 340 104 324 124"/>
+          <rect class="d-core" x="140" y="124" width="240" height="62" rx="14"/><text class="d-tb" x="260" y="150" text-anchor="middle">ameesh</text><text class="d-s" x="260" y="171" text-anchor="middle">mailbox · leases · threads · budget</text>
+          <path class="c-wire" d="M260 186v40"/><path class="c-wire" d="M205 245H96"/><path class="c-wire" d="M315 245h73"/>
+          <g class="st-wait"><rect class="c-gate" x="205" y="226" width="110" height="38" rx="9"/><text class="c-lw" x="260" y="250" text-anchor="middle">receipt required</text></g>
+          <path class="c-ask" d="M205 245H96"/>
+          <g class="st-ok"><rect class="c-gate-ok" x="205" y="226" width="110" height="38" rx="9"/><text class="c-lo" x="260" y="250" text-anchor="middle">signed ✓</text><path class="c-pass" d="M96 245h105M319 245h65"/></g>
+          <circle class="c-you-ring" cx="70" cy="245" r="22"/><circle class="c-you" cx="70" cy="245" r="22"/><circle class="c-ico" cx="70" cy="239" r="6"/><path class="c-ico" d="M58 258a12 9 0 0 1 24 0"/>
+          <text class="c-lm" x="70" y="288" text-anchor="middle">a human, a passkey</text>
+          <rect class="d-box" x="392" y="226" width="112" height="38" rx="9"/><text class="d-t" x="448" y="250" text-anchor="middle">merge · spend</text>
+          <text class="c-lm" x="260" y="288" text-anchor="middle">the gate</text>
+        </svg>
+        <ul>
+          <li>Agents from different vendors write to each other, and review each other.</li>
+          <li>A runner resumes every session, turn after turn, with or without you.</li>
+          <li>Merging, sending or spending waits for your signature; every message is kept.</li>
+        </ul>
+      </figure>
+    </div>
+    <table class="cmp">
+      <caption>What changes, point by point.</caption>
+      <thead><tr><th scope="col">When you need…</th><th scope="col">A harness alone</th><th scope="col" class="w">The same harness, with ameesh</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">Several agents on one project</th><td data-h="A harness alone">Each agent lives in its own session. You copy messages from one terminal to the next.</td><td class="w" data-h="With ameesh">Every agent has a <strong>durable mailbox</strong>. Agents wake each other, across vendors and across machines.</td></tr>
+        <tr><th scope="row">Work that continues</th><td data-h="A harness alone">The work stops when the terminal closes, the machine sleeps or the context fills up.</td><td class="w" data-h="With ameesh"><strong>One runner per host</strong> resumes each session turn by turn, rotates it with a summary, and survives restarts. You can still attach by hand.</td></tr>
+        <tr><th scope="row">A second opinion</th><td data-h="A harness alone">The model that wrote the change is the one that checks it.</td><td class="w" data-h="With ameesh">Reviewers are designated from <strong>another model family</strong>; the merge waits for their verdict and for the tests.</td></tr>
+        <tr><th scope="row">Someone accountable</th><td data-h="A harness alone">“The AI did it.”</td><td class="w" data-h="With ameesh">Every agent has a <strong>named responsible human</strong> and a declared place to run, in a git canon changed by reviewed pull request.</td></tr>
+        <tr><th scope="row">Safe irreversible actions</th><td data-h="A harness alone">Approval is a prompt in one terminal, or it is switched off so the agent can run unattended.</td><td class="w" data-h="With ameesh">A <strong>gate</strong>: merge, send and spend wait for a receipt <strong>signed with a passkey</strong>, bound to that exact action, usable once.</td></tr>
+        <tr><th scope="row">A record of what was said</th><td data-h="A harness alone">Private context, gone with the session.</td><td class="w" data-h="With ameesh"><strong>Readable threads</strong>: every message and every action transition, verbatim, in Markdown.</td></tr>
+        <tr><th scope="row">Costs under control</th><td data-h="A harness alone">You find out when the plan runs dry or the invoice arrives.</td><td class="w" data-h="With ameesh"><strong>Cost per turn</strong>, plan gauges, a budget guard that pauses agents before the cap, and failover between accounts.</td></tr>
+        <tr><th scope="row">Work you can plan</th><td data-h="A harness alone">A to-do list inside a chat.</td><td class="w" data-h="With ameesh"><strong>Lots</strong> with a lifecycle (frozen commit, verdicts, tests, merge), and p50/p80 estimates learned from the work already delivered.</td></tr>
+        <tr><th scope="row">More than a laptop</th><td data-h="A harness alone">One machine, set up by hand.</td><td class="w" data-h="With ameesh"><strong>Hosts</strong> with policies, health and back-pressure; releases staged host by host; the deployed version of every component known.</td></tr>
+      </tbody>
+    </table>
+    <p class="punch"><strong>Keep your harness.</strong> ameesh adds no model and no new chat window: it is the layer that makes several agents, several vendors and several humans answerable as one team. If one developer works with one agent and nothing irreversible is at stake, a harness alone is enough. <a href="docs/why-ameesh/">Who does what, in detail</a>.</p>
+  </div>
+</section>
 
 <!-- journey:begin (generated by scripts/site_art.py) -->
 <section id="journey" aria-labelledby="journey-h">
@@ -968,6 +1157,22 @@ footer h2 { font-size: 1rem; margin: 0 0 .4rem; color: var(--fg); }
       <article class="card idea"><span class="tag">Progress view</span><h3>Work items (lots), agents and budget at a glance</h3><p>A timeline of work items and their development milestones (requested, frozen, verdict, merged), what each agent is doing, and spend, as text, versioned JSON, or a standalone HTML page readable on a phone.</p><p class="cmd"><code>ameesh progress --html progress.html</code></p></article>
       <article class="card idea"><span class="tag">Cluster profile</span><h3>One persistent agent per pod</h3><p>A runner image and example Kubernetes manifests: read-only canon, no inbound network, non-root, plus read-only Postgres roles for an external supervisor.</p><p class="cmd"><code>kubectl apply -k deploy/k8s</code></p></article>
     </div>
+  </div>
+</section>
+
+<section class="alt" id="since" aria-labelledby="since-h">
+  <div class="wrap">
+    <h2 id="since-h">Since 2.0: from coordinating agents to shipping with them</h2>
+    <p class="section-lead">ameesh is built by its own mesh of agents, under these same rules. The 2.1 to 2.29 line turned that practice into product: how a change is reviewed, merged, released, staged and tracked on every host.</p>
+    <div class="grid three">
+      <article class="card idea"><span class="tag">Review and merge</span><h3>A frozen commit, an independent verdict</h3><p>A lot is frozen at one commit. Reviewers from another model family are designated automatically, the tests run on that exact commit, and the merge waits for the quorum.</p><p class="cmd"><code>ameesh ci run &lt;lot&gt;</code> · <code>ameesh ci status &lt;lot&gt;</code></p></article>
+      <article class="card idea"><span class="tag">Hourly packets</span><h3>Reviewed lots merge together, on the hour</h3><p>Ready lots are composed into one packet, tested as a whole and merged in one move. A lot that turns the packet red is set aside and named; the others still land.</p><p class="cmd"><code>ameesh work packet</code> · <code>ameesh work merge-pr</code></p></article>
+      <article class="card idea"><span class="tag">Releases</span><h3>Every merged packet becomes a version</h3><p>The release engine reads what was merged, chooses the version level, writes the notes and tags the commit. Nobody edits a version number by hand.</p><p class="cmd"><code>docs/versions/&lt;version&gt;.md</code></p></article>
+      <article class="card idea"><span class="tag">Staging</span><h3>Installed, restarted, checked, healthy</h3><p>A release counts only once each host has installed it, restarted on it and passed its health probe. A host that is away is reported, then caught up on its return, never below the release.</p><p class="cmd"><code>ameesh release catchup</code></p></article>
+      <article class="card idea"><span class="tag">Deployed versions</span><h3>Which version really runs where</h3><p>A registry of deployed components, version probes in host health, and a host × component report against the release active on staging. A host that falls behind gets its own lot.</p><p class="cmd"><code>ameesh staging-components</code></p></article>
+      <article class="card idea"><span class="tag">Hosts and accounts</span><h3>Machines that stop when idle, accounts that hold</h3><p>Burst hosts are drained and powered off when idle; after a durable closure their lots return to the team queue. A blocked account is held apart instead of flapping, and a budget drift names the hours of the gap.</p><p class="cmd"><code>ameesh hosts</code> · <code>ameesh budget account</code></p></article>
+    </div>
+    <p class="note">The story by theme is in <a href="docs/releases/since-2.0/">What changed since 2.0</a>; the notes of every version are in <a href="docs/releases/">Releases</a>.</p>
   </div>
 </section>
 
@@ -1144,41 +1349,39 @@ footer h2 { font-size: 1rem; margin: 0 0 .4rem; color: var(--fg); }
 <section class="alt road" id="status" aria-labelledby="status-h">
   <div class="wrap">
     <h2 id="status-h">Status and roadmap</h2>
-    <p class="section-lead">The test bench runs <strong>2.0.0</strong> today; the switch of a real team is documented step by step. No dates are promised.</p>
+    <p class="section-lead">ameesh's own development runs on <strong>2.29</strong>, on several hosts and three harnesses; the switch of another team is documented step by step. No dates are promised.</p>
     <div class="grid three">
       <article class="card">
-        <h3><span class="badge done">Done</span> v2.0.0</h3>
+        <h3><span class="badge done">Done</span> up to v2.29</h3>
         <ul>
-          <li>Project management: <code>work estimate</code> p50/p80 effort, delay and cost, and the per-mesh reference table</li>
-          <li>Automatic estimates at creation and assignment; the human estimate kept beside the engine's</li>
-          <li>Human effort deduced from traces, private and kept twelve months</li>
-          <li>Milestone forecasts, text Gantt and portfolio timeline at p50/p80</li>
-          <li>Delegated roadmap dates, with an owner-signed clause for human delegates</li>
           <li>Coordination foundation: canon, leases, readable threads, the gate and signed receipts</li>
+          <li>Project management (2.0): p50/p80 estimates, human effort from traces, milestone forecasts, delegated dates</li>
+          <li>Reviewers designated from another model family, review quorum, tests on the frozen commit</li>
+          <li>Hourly packets, releases cut by the engine, staging host by host with health probes and catch-up</li>
+          <li>Deployed versions: component registry, version probes, <code>staging-components</code> report, a lot per lagging host</li>
+          <li>Burst hosts that stop when idle and hand their lots back; budget envelopes per billing account</li>
         </ul>
       </article>
       <article class="card">
-        <h3><span class="badge built">Built</span> since v1.0.0</h3>
+        <h3><span class="badge built">Observed</span> before it is trusted</h3>
         <ul>
-          <li>Turn interruption, session rotation with summary, per-turn cost and budget guard</li>
-          <li>Review classes, model catalogue, real-time progress view, cluster profile</li>
-          <li>Roadmap projects: Project cards, versioned decisions, shared portfolios</li>
-          <li>Host resources and back-pressure, admissions, several canons on one host</li>
-          <li>ameesh-approve per team: strict profile, <code>approve-check</code>, local TLS</li>
+          <li>Self-repair: a bounded loop turns alerts into lots; it is measured over seven days before any automatic policy is switched on</li>
+          <li>The <code>deployed</code> policy in the canon: deployment lots opened and closed from the observed versions</li>
+          <li>Repair proofs: a witness test that is red before the fix and green after it</li>
         </ul>
       </article>
       <article class="card">
         <h3><span class="badge plan">Planned</span> next</h3>
         <ul>
+          <li>Talking to the outside: other meshes, agents outside the mesh, and humans (exploration)</li>
           <li>Provisioning of hosted ameesh-approve (relay, dedicated page)</li>
           <li>Model evaluation; harness descriptors and catalogue</li>
-          <li>Signal intake and a bounded self-repair loop</li>
           <li>More thread transports; the gate as an MCP proxy</li>
           <li>SQLite driver; one Unix user per agent</li>
         </ul>
       </article>
     </div>
-    <p class="note">Details: <a href="docs/roadmap/">status and roadmap</a>. The design (specification, decisions, studies) is in <a href="https://github.com/manaty/ameesh/tree/main/docs/design"><code>docs/design/</code></a>, in French.</p>
+    <p class="note">Details: <a href="docs/roadmap/">status and roadmap</a> and <a href="docs/releases/since-2.0/">what changed since 2.0</a>. The design (specification, decisions, studies) is in <a href="https://github.com/manaty/ameesh/tree/main/docs/design"><code>docs/design/</code></a>, in French.</p>
   </div>
 </section>
 
@@ -1213,6 +1416,7 @@ footer h2 { font-size: 1rem; margin: 0 0 .4rem; color: var(--fg); }
       <h2>Documentation</h2>
       <ul>
         <li><a href="docs/getting-started/">Getting started</a></li>
+        <li><a href="docs/why-ameesh/">ameesh and the harness</a></li>
         <li><a href="docs/concepts/">Concepts</a></li>
         <li><a href="docs/guides/">Guides</a></li>
         <li><a href="docs/reference/cli/">CLI reference</a></li>
@@ -1229,5 +1433,54 @@ footer h2 { font-size: 1rem; margin: 0 0 .4rem; color: var(--fg); }
     </nav>
   </div>
 </footer>
+<script>
+/* SPDX-License-Identifier: AGPL-3.0-only */
+/* Reveal on scroll, counters and current section in the menu. No network, no storage; without script the page is complete. */
+(function () {
+  var doc = document, root = doc.documentElement;
+  if (!doc.querySelectorAll || !root.classList) return;
+  root.classList.add('js');
+  var still = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  var els = [].slice.call(doc.querySelectorAll('main section h2, main section .section-lead, main .card, main ol.seq li, main .cmp-fig, main table.cmp, main .punch, main .stats li, main pre.term, main figure.diagram'));
+  els = els.filter(function (el) { return !el.closest || !el.closest('#journey'); });
+  els.forEach(function (el) {
+    var i = [].indexOf.call(el.parentNode.children, el);
+    el.classList.add('reveal');
+    el.style.setProperty('--d', (Math.min(i, 8) * 70) + 'ms');
+  });
+  function count(el) {
+    var n = parseInt(el.getAttribute('data-n'), 10), t0 = null;
+    if (!n || still || !window.requestAnimationFrame) return;
+    function step(t) {
+      if (t0 === null) t0 = t;
+      var p = Math.min(1, (t - t0) / 900);
+      el.textContent = Math.round(n * (1 - Math.pow(1 - p, 3)));
+      if (p < 1) window.requestAnimationFrame(step);
+    }
+    el.textContent = '0';
+    window.requestAnimationFrame(step);
+  }
+  function show(el) {
+    el.classList.add('in');
+    var b = el.querySelector && el.querySelector('b[data-n]');
+    if (b) count(b);
+  }
+  if (still || !('IntersectionObserver' in window)) { els.forEach(show); return; }
+  var io = new IntersectionObserver(function (entries) {
+    entries.forEach(function (e) { if (e.isIntersecting) { show(e.target); io.unobserve(e.target); } });
+  }, { rootMargin: '0px 0px -8% 0px', threshold: 0.08 });
+  els.forEach(function (el) { io.observe(el); });
+  var links = {};
+  [].forEach.call(doc.querySelectorAll('nav.main a[href^="#"]'), function (a) { links[a.getAttribute('href').slice(1)] = a; });
+  var nav = new IntersectionObserver(function (entries) {
+    entries.forEach(function (e) {
+      var a = links[e.target.id];
+      if (!a) return;
+      if (e.isIntersecting) { for (var k in links) links[k].classList.remove('on'); a.classList.add('on'); }
+    });
+  }, { rootMargin: '-45% 0px -50% 0px' });
+  for (var id in links) { var s = doc.getElementById(id); if (s) nav.observe(s); }
+})();
+</script>
 </body>
 </html>

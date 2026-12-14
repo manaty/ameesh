@@ -112,7 +112,7 @@ chmod 700 ~/.config/ameesh
 cat > ~/.config/ameesh/config.json <<'JSON'
 {
   "dsn": "host=db.example.net dbname=ameesh user=ameesh",
-  "host": "macbook-smichea"
+  "host": "alice-laptop"
 }
 JSON
 

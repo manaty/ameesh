@@ -12,9 +12,9 @@ ameesh is free software under **AGPL-3.0-only**. Source code:
 
 !!! note "Where ameesh runs today"
     The **test bench** — a local Postgres container, fake harness binaries, a
-    fake `gh` and a software passkey — runs the latest release, **2.0.0**. The
-    steps to put it in front of real agents are described in [Switch from a v0
-    setup](guides/switch-from-v0.md).
+    fake `gh` and a software passkey — runs the latest release, **2.29.5**
+    (14 December 2026). The steps to put it in front of real agents are
+    described in [Switch from a v0 setup](guides/switch-from-v0.md).
 
 ## What it is made of
 
@@ -28,14 +28,21 @@ ameesh is free software under **AGPL-3.0-only**. Source code:
 | **Actions and the gate** (`ameesh action`) | Effects on the outside world are recorded actions with a stable id and a digest; irreversible or costly ones need a receipt. |
 | **ameesh-approve** | A separate service, under its own Unix user, that shows the action to a human and has them sign it with a passkey. |
 | **Observability** | `ameesh list`, `ameesh alerts`, `ameesh decisions`, `ameesh cost`, `ameesh progress`, `ameesh hosts`; `ameesh notify` pushes alerts to the responsible human. |
+| **Releases and staging** | Reviewed lots are merged in tested packets; each merged packet becomes a release, deployed first to a staging environment. `ameesh staging-components` compares what each host runs with the active release. See [Releases and staging](guides/releases-and-staging.md). |
 
 ## Where to start
 
-- New here: [Getting started](getting-started.md) runs the whole bench scenario
-  on your machine in a few minutes.
-- New in 2.0: [Project management](guides/project-management.md) — estimates,
-  the reference table, human effort, milestone forecasts and delegated roadmap
-  dates. The upgrade path is [Migrate from 1.x to 2.0](guides/migrate-to-2.0.md).
+- New here: [ameesh and the harness: who does what](why-ameesh.md) explains
+  what ameesh adds to Claude Code, Codex or DeepSeek Harness, and when you do
+  not need it. Then [Getting started](getting-started.md) runs the whole bench
+  scenario on your machine in a few minutes.
+- Coming from 2.0: [What changed since 2.0](releases/since-2.0.md) — releases
+  at each merged packet, deployed-component versioning, the repair loop in
+  observation, and the commands added up to 2.29.5.
+- Coming from 1.x: [Project management](guides/project-management.md) —
+  estimates, the reference table, human effort, milestone forecasts and
+  delegated roadmap dates — and the upgrade path,
+  [Migrate from 1.x to 2.0](guides/migrate-to-2.0.md).
 - To understand the model: [Concepts](concepts/index.md).
 - To set up a project: [Write a canon](guides/write-a-canon.md).
 - To evaluate the risk: [Security model](security.md) states what is

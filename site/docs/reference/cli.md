@@ -1,7 +1,8 @@
 # CLI reference
 
-This reference is written from the real `--help` output of ameesh v1 and its
-integrated lots. The built-in help follows the English drive (L148, L156); a
+This reference is written from the real `--help` output of ameesh, compared
+with release **2.29** (the commands added from 2.1 to 2.29 are marked with
+their version). The built-in help follows the English drive (L148, L156); a
 few recently added subcommands still carry French labels, and the French
 spellings of the renamed commands and options remain hidden aliases
 ([Switch from a v0 setup](../guides/switch-from-v0.md)).
@@ -263,7 +264,16 @@ ameesh progress [--json] [--html FILE | --serve [--port 8765]] [--project P] [--
                 [--no-gantt] [--no-versions] [--stale-after S]
 ameesh plan add|list|accept|done|cancel|propose|show   # roadmap and dated commitments (L96)
 ameesh budget [show|set|unset] [--json]    # budget caps stored in the database (L70)
+ameesh budget account BILLING_ACCOUNT [--json]  # daily envelope of one billing account, read-only (ameesh-account-budget/1; 2.17)
+ameesh budget release|reconcile|tranche|cycle|prepaid …  # kept reservations, blocked markers, shared and prepaid envelopes
 ameesh accounts list|use|auto|healthy|check  # provider accounts and failover (L30, L226)
+ameesh accounts profiles                   # declared account profiles, redacted: never a key or a path
+ameesh accounts login <harness> [account] [--approver human:ID] [--wait S]  # private OAuth login challenge, signed by a human
+ameesh accounts exception …                # register a signed one-turn owner exception
+ameesh reservations [--account A] [--agent A] [--state all|open|kept] [--limit N] [--json]
+                                           # account reservations still counted (ameesh-reservations/1)
+ameesh prices [--json]                     # price list in force, per model (ameesh-prices/1)
+ameesh db status [--json]                  # primary, standbys, replay lag; exit 1 on a database cluster alert
 ameesh heavy [--nice N] [--max-duration 90m] -- <command> | --status [--json]
 ameesh harness list|show|check|versions    # harness descriptors and versions per host (L120)
 ameesh serve [--port 8780] [--token-file F] [--human human:ID] | --openapi  # read API (L84)
@@ -374,7 +384,13 @@ exits 3, and `--json` is the contract.
 ameesh github read <path> [--ttl S]        # one REST GET through the host's shared cache (L848, L860)
 ameesh github gestes [--since 24h] [--agent A] [--match S] [--json]  # gh commands journaled per turn
 ameesh github identity <agent> [--json]    # the GitHub identity an agent resolves to
+ameesh github usage [--hours N] [--local] [--json]  # API quota spent per host and hour (2.7)
 ```
+
+`github usage` attributes the quota between hosts, and between the shared
+client and the `gh` commands run directly in turns, against the lowest
+remaining quota seen. `--hours` shows up to 24 closed hours; `--local` shows
+the current hour of this host only, without the database.
 
 `github read` is the watch scripts' entry point: it serves a GitHub REST path
 (`/repos/owner/repo/…`) through the same disk cache as `ameesh notify`, with
@@ -399,6 +415,12 @@ ameesh set <agent> key=value [key=value …]   # model=… effort=… tier=… s
                                              # turn_grace_seconds=20m|0 mail_batch=90s|2m|0
                                              # mode=execute|externe
                                              # (empty value = default; effect at the next turn)
+ameesh agent observe <name> [--account-profile NAME] [--json]
+                                             # read-only snapshot: admitted profile, placement, lease, bounds,
+                                             # redacted budget (ameesh-agent-observation/1)
+ameesh agent observe A B … | --agents A,B [--json]
+                                             # several agents, at most 50, one error per unknown agent
+                                             # (ameesh-agent-observations/1; 2.20)
 ameesh agent review-hold <agent> --reason R [--clear] [--actor A] [--json]
                                              # hold new review designations and verdicts (#5087)
 ameesh alerts [--json] [--follow] [--interval S] [--long-turn S] [--idle-mail S]
@@ -408,6 +430,16 @@ ameesh alerts [--json] [--follow] [--interval S] [--long-turn S] [--idle-mail S]
 ameesh notify [--once] [--dry-run] [--json] [--interval S]
               [--hold-file PATH | --probe] [alert thresholds…]
 ameesh notify --test human:ID [--json]
+ameesh notify --hold-strict …                # opt-in strict maintenance hold (or AMEESH_NOTIFY_HOLD_STRICT; 2.11)
+ameesh notify send --app APP --type KIND (--to human:ID | --route ROUTE) --text TEXT
+              [--key KEY] [--severity normal|urgent] [--require-live] [--actor A] [--json]
+                                             # one-shot application notice, nothing to resolve (2.5)
+ameesh notify raise --app APP --type KIND --key KEY (--to human:ID | --route ROUTE) --text TEXT
+              [--severity normal|urgent] [--update] [--require-live]
+                                             # open an application alert; --update changes its text or severity (2.6)
+ameesh notify resolve --app APP --type KIND --key KEY [--actor A] [--json]
+ameesh notify list [--app APP] [--type KIND] [--all] [--limit N] [--cursor TOKEN] [--json]
+                                             # application alerts, in bounded pages (2.11)
 ameesh watch enable --agent A [--every 30m] | disable --agent A | show [--json]
 ameesh restart <agent> --brief FILE|- [--wait S] [--json]
 ameesh adopt <agent> --session ID --harness claude|codex|deepseek [--account ACCOUNT]
@@ -624,6 +656,7 @@ ameesh work estimates [--app PROJECT] [--json] [--publish] [--bias] [--mesh NAME
                 # reference table v2 (auditor), --bias replays the last 30 days (#9774)
 ameesh work list [--state S] [--assignee A] [--limit N] [--stale-after S] [--json]
 ameesh work show <id> [--json]
+ameesh work reopen <id> --note WHY [--actor A] [--json]   # reopen a closed lot; the reason goes on a `reopened` milestone (2.21)
 ameesh work move <id> <state> [--note N] [--actor A]
                      # state: intake|build|qa|merged|promoted|blocked|waiting_human,
                      #        or requested|in_progress|to_validate|validated|delivered|closed
@@ -647,6 +680,9 @@ ameesh work project-github --app PROJECT [--repo R] [--dry-run]   # one issue pe
 ameesh work resolve <lot> --with <other> [--json]     # prepare a conflict resolution (L160d)
 ameesh work queue add <id> | remove <id> | show [--target BRANCH] [--json]   # merge queue (L160e)
 ameesh work land <id> [--project P] [--json]          # land the queue head (L160e2)
+ameesh work merge-pr <pr> --head SHA --lot LOT [--repo R] [--target T] [--via-api] [--dry-run] [--json]
+                     # merge a frozen, reviewed lot behind every guard; --via-api merges through the
+                     # forge's API instead of pushing, for pull requests that touch CI workflows (2.7)
 ameesh release open <id> --base SHA                   # freeze the release perimeter (L750)
 ameesh release check <id> [--repo R] [--json]         # moved base, full suite on the head (L756)
 ameesh release reason <id> --text "…"                 # record why the release base moved after the freeze
@@ -886,6 +922,9 @@ ameesh work prevalidate <lot> --sha SHA --plan PLAN --host HOST [--profile P] [-
 ameesh work return <id> [--reason R] [--actor A]
         # hand a lot back to the queue (the assignee, a human or a pilot); branch, head, freezes and verdicts stay
 ameesh work reviewer <id> [AGENT] [--remove] [--no-verdict] [--floor N] [--reason R] [--actor A]
+ameesh work reviewer <id> --exclude-family FAMILY [--reason R] | --clear-exclusions
+        # keep a model family out of the review of one lot: never designated, its ok
+        # does not count, the required number is unchanged (2.7)
         # designate (or remove) a reviewer of a lot already in qa, without a build/qa round trip; --no-verdict marks the verdict unnecessary
 ameesh work reviewers <id> [--apply] [--if-corrector AGENT] [--json]
         # read the automatic reviewer designation of the latest freeze, or retry it outside the freeze hook (recovery)
@@ -1061,7 +1100,17 @@ configuration). It reads the canon, not the registry.
 
 ```
 ameesh hosts [HOST] [--history N] [--json]     # host resources (L31); canon state and last lease (#9660)
+ameesh hosts HOST --hold --until 2h --reason R [--lot N] | --release
+        # hold a host on purpose: its agents' alerts stay quiet; --lot names the open lot the
+        # hold waits on, with a reminder one hour before the end (2.12)
 ameesh host drain HOST [--for 8h] | undrain HOST | status [HOST]   # lifecycle (L232e)
+ameesh host wake --all | reconcile HOST | reattach SOURCE AGENT --to NEW_HOST
+ameesh host release-check HOST [--for DURATION] [--json]
+        # what draining the host would interrupt: open lots of its agents, and a wake-up
+        # scheduled inside the drain window (default 2h; --for since 2.8)
+ameesh host staging-off HOST                   # read-only proof that a burst host is stopped (2.9)
+ameesh host minimum-version VERSION|none --by human:ID   # minimum package version of the mesh
+ameesh host tenant add|list|remove human:ID [--host H]   # tenants of a shared host
 ameesh handoff plan AGENT --repository R [--dry-run] | show OPERATION
 ameesh guard check|run|drain                   # capacity guard of a lending VM (L159e)
 ameesh offload run [--host H] [--profile P] [--repo NAME] [--timeout S] [--env K=V]…
@@ -1277,7 +1326,7 @@ unreadable, writable by the group or others, or of an unknown schema is
 refused (fail-closed): the `approvals` source disappears from the snapshot and
 every guard that requires it refuses `source-unavailable`. `source=api` is
 never an authority; only the `github` read counts, and `--source` accepts
-`github` alone. `refresh` runs on `bureau-goal` (it is the only host that talks
+`github` alone. `refresh` runs on the collector host (it is the only host that talks
 to GitHub) and `--dry-run` reads and normalises without writing; `check` and
 `show` make no network call, so an agent host can use them. The source block
 of the configuration (repository, issue, approvers) anchors the projection's
@@ -1298,7 +1347,7 @@ ameesh process-observations revoke --id ID --reason R [--actor A] [--config F] [
 ```
 
 The Contoso observations journal (#4425) is the native path for deployments, QA
-results and human acceptances. The bureau (`bureau-goal`) is the only
+results and human acceptances. The collector host is the only
 collector: it appends to a JSONL journal (0600, directory 0700), whose entries
 are chained by JCS+SHA-256 digests, and derives the read-only
 `ameesh-observations/1` projection. Hosts only read that projection and never
@@ -1482,10 +1531,108 @@ reviews still missing), 1 on a named refusal or an unreachable database, 2 on
 a usage error (`--resume` without `--report`, no subcommand); `bench` and
 `report` exit 0, 1 on a named refusal or an unreachable database.
 
+## Releases, staging and deployed components
+
+The path these commands serve is described in
+[Releases and staging](../guides/releases-and-staging.md) and
+[Deployed components](../concepts/deployed-components.md).
+
+```
+ameesh release cutoff …                        # release at a compiled cut: tag the green head, generate notes, deploy staging
+ameesh release tick                            # run the release when a cut is due (timer)
+ameesh release calendar                        # the compiled cuts and the next one
+ameesh release packet-watch [--project P] [--dry-run] [--json]
+                                               # alert the composer and the pilot when ready lots wait and the target is free
+ameesh release staging-needed [--apply]        # merged fixes holding lots before staging; --apply runs staging without a tag
+ameesh release attest --version V [--sha SHA] [--run WORKFLOW=ID]… [--migration TARGET:VERSION:SHA256]… [--skip --reason R]
+                                               # the staging agent attests a handed-over staging
+ameesh release catchup --sha SHA [--host H] [--result ok|failed] [--note N]
+                                               # declare a manual catch-up of a postponed staging host
+ameesh release retag --version V --sha SHA --reason R    # declare a verified retagged release
+ameesh release abandon …                       # abandon a frozen cut whose test run is conclusively red
+ameesh release stable designate|publish|pin|verify       # weekly stable channel and its pin file
+ameesh staging-migrations --repo DIR --sha SHA --project P (--file PATH… | --files-from FILE)
+                                               # read-only check of the pending SQL inventory
+ameesh staging-vm-reread --reason TEXT [--json]
+                                               # after a declared administrator action, re-read this host's
+                                               # installed files against its attested staging commit (2.1)
+ameesh staging-components [--json] [--no-local]
+                                               # host × component report against the release active on staging (2.28)
+ameesh staging-components --reconcile [--dry-run]
+                                               # open, update and close the deployment lots the canon's `deployed`
+                                               # policy allows (2.29)
+```
+
+`staging-components` gives one of five states per host × component pair: up
+to date, behind (with the age of the gap), incompatible, due soon,
+inconclusive. It observes only. `--no-local` skips the probes of this host and
+uses the shared evidence. `--reconcile` writes lots only when the project's
+canon carries the `deployed` block; `--dry-run` shows the plans and writes
+nothing.
+
+## Repair loop (observation)
+
+```
+ameesh repair-report [--project P] [--days N] [--at T] [--start T] [--end T] [--json]
+                                               # read-only counters of the repair loop over a UTC window (ameesh-repair-report/1)
+ameesh repair-sweep [--project P] [--days N] [--at T] [--max-windows N] [--dry-run] [--json]
+                                               # daily pass: summary of the report and alerts without a lot,
+                                               # grouped by cause, one summary per window (ameesh-repair-sweep/1; 2.27)
+ameesh work reproduction-plan <id> --symptom-kind KIND --witness TEST --scope PATH…
+                [--symptom-ref REF] [--head SHA] [--actor A] [--json]
+                                               # structured reproduction plan of a defect lot (2.25)
+ameesh work repair-proof <id> [--repo R] [--remote REMOTE] [--timeout S] [--actor A] [--json]
+                                               # run the plan's witness on the base tree and on the frozen tree (2.26)
+ameesh model-report [--project P] [--days N] [--at T] [--start T] [--end T] [--json]
+                                               # read-only model evaluation report (ameesh-model-evaluation-report/1)
+```
+
+`--symptom-kind` is one of `crash`, `error`, `wrong-result`, `timeout`,
+`regression`, `missing`, `performance`, `security`; `--witness` names a test
+that fails on the current head and passes after the fix. The plan has no free
+text and is refused when incomplete. Neither the plan nor the proof blocks a
+freeze, a verdict, a packet or a merge: `repair-report` counts them and
+`ameesh debit` reminds the defect lots that have no plan. `repair-sweep` runs
+under the lease of the elected audit role and opens no lot.
+
+## Other commands
+
+```
+ameesh gallery                                 # read-only JSON snapshot for the Claude Code add-on /gallery (2.10)
+ameesh standing register|list [--all] [--json] # standing approvals: register from a receipt, list with cap and expiry
+ameesh action standing request … [--recipient-domain DOMAIN]…
+                                               # ask for a standing approval; an e-mail grant can be bounded to
+                                               # exact recipient domains (2.15)
+ameesh gate pre-act --lot ID --kind kms|key|prod (--since ISO | --wait-until ISO) [--target T] [--dry-run]
+ameesh gate act --lot ID --kind kms|key|prod [--target T] -- COMMAND   # the gate checks the lot, then runs the command
+ameesh gate audit --since ISO [--json]         # sensitive acts whose broker trace is incomplete
+ameesh gate broker serve|check [--config F]    # the credential-gate service, under its own Unix account
+ameesh responder <application> --severity S [--now ISO] [--json]
+                                               # route an incident to the first available human declared by
+                                               # the Application card (ameesh-responder/1)
+ameesh auditor tick [--agent A] [--dry-run] [--json]   # hourly short pass: mail the auditor only when something moved
+ameesh auditor report --recipient NAME --state-file JSON --body-file TEXT --status TEXT
+                [--activity] [--needs-action] [--summary daily|weekly]
+ameesh child report --kind progress|question|final [--body-file F | --text T] [--status completed|failed|expired]
+                                               # an ephemeral child agent reports to its parent
+ameesh attach-grant request <agent> --host H --device-key K [--tenant T] | who <agent> | audit [--agent A]
+                                               # 5-minute signed grant for a remote `ameesh attach`
+ameesh attach-relay serve … | host …           # relay for remote attach: mesh-only service, outgoing host connection
+ameesh carte dispatch [--repo R] [--project P] [--branch B] [--manuel] [--dry-run] [--json]
+                                               # dispatch the workflow that measures the test impact map
+ameesh psql-nocturne dispatch|guard|gate [--repo R] [--dry-run]   # daily bounded psql test workflow
+ameesh pod-provisioner [--once] [--cleanup-only] [--template FILE]   # cluster profile: start requested child pods
+ameesh pod-admission [--set-ca] [--template FILE] [--cert FILE] [--key FILE]   # cluster profile: admission webhook
+ameesh mail returns [--replay] [--agent NAME] [--json]   # return queue of mail closed when an agent was retired
+ameesh harness adopt|tick|show-adoption|rollback-adoption   # adoption of a harness or model version
+```
+
 ## Schema, diagnosis, v0 bridge
 
 ```
-ameesh migrate
+ameesh migrate [--dry-run [--json] | --additive-only]
+        # --dry-run --json: report ameesh-migrate-dry-run/1 (pending, modified, unknown, and since
+        # 2.13 the applied high-water mark per namespace)
 ameesh doctor [--notify-test] [--probe]       # --probe: database, schema, migrations; nothing else
 ameesh import-v0 [--state DIR] [--agents a,b] [--dry-run]
 ameesh export-v0 [--state DIR] [--agents a,b] [--keep]   # --keep: copy instead of move

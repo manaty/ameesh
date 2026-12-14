@@ -1,8 +1,11 @@
 # Status and roadmap
 
-This page lists what each version delivered, up to **2.0.0**, then the
-workstreams in progress. The full release notes are in `docs/versions/`; the
-2.0.0 ones are also published as [release notes](releases/2.0.0.md).
+This page lists what each version delivered, up to **2.29.5** (14 December
+2026), then what is done, what is under observation and what comes next. The
+full release notes are in `docs/versions/`; the 2.0.0 ones are also published
+as [release notes](releases/2.0.0.md), and the releases after it are
+summarised by theme in [What changed since 2.0](releases/since-2.0.md) and by
+version in [Releases](releases/index.md).
 
 ## v1.0.0: done
 
@@ -577,6 +580,49 @@ decision #244975, 05/12/2026). Migrations 0640, 0643 and 0646 are additive; the
 upgrade path is in [Migrate from 1.x to 2.0](guides/migrate-to-2.0.md), and the
 notes are in [Releases](releases/2.0.0.md).
 
+## v2.1 to v2.29: continuous releases, staging and deployed versions
+
+From 2.1 (05/12/2026) to 2.29.5 (14/12/2026) the mesh shipped 89 releases, one
+per merged packet. No command, option or setting was removed. The main
+deliveries, by theme:
+
+- **Release and packets**: a release at each packet merge
+  (`release.trigger: packet-merge`, 2.2) and packets that leave as soon as
+  they are ready (2.4); a red lot returns to its author with the cause
+  (2.5.2); prevalidation at freeze runs the lot's own tests first (2.14,
+  2.15); the target reuses the packet's full run on an identical tree
+  (2.25.2); `work merge-pr --via-api` (2.7). A publication guard keeps private
+  titles and text out of public issues and notes (2.2 – 2.6).
+- **Review**: `work reviewer --exclude-family` (2.7), a need bounded by the
+  eligible model families (2.13), declared fallbacks recorded as a lowering
+  of the requirement (2.13 – 2.19), an owner-signed exception (2.14).
+- **Staging**: `staging-vm-reread` (2.1), `host release-check --for` (2.8),
+  `host staging-off` and the postponement of a stopped burst host (2.9),
+  bounded waits for a burst host that starts or stops (2.26.3, 2.29.3).
+- **Deployed versions**: the registry of deployed components and the version
+  probes (2.27.3, 2.27.4), the host × component report `staging-components`
+  (2.28), one deployment lot per host × component (2.29.0) and the deployment
+  hold of delivered lots (2.29.4). See
+  [Deployed components](concepts/deployed-components.md).
+- **Repair loop, observation only**: cause key and host version on alerts
+  (2.24.2), `work reproduction-plan` (2.25), `work repair-proof` (2.26),
+  `repair-sweep` (2.27).
+- **Hosts**: a host hold that names its lot (2.12), a minimum time on for
+  burst hosts (2.24), lots returned to the team queue after 30 minutes on a
+  closed host (2.25.1).
+- **Accounts and cost**: `budget account` (2.17), `auth_blocked` per account
+  with hysteresis (2.19), `github usage` (2.7).
+- **Humans**: `notify send` (2.5), `notify raise --update` (2.6),
+  `notify list` paging and `--hold-strict` (2.11), `gallery` (2.10),
+  `conversation tail` (2.16).
+- **Project management**: `work set-title` (2.6), `work reopen` (2.21),
+  effort and delay as distinct estimate values (2.22), delegated portfolio
+  moves and `portfolio change` (2.14, 2.16).
+
+Migrations 0634, 0647 to 0652 and 0654 to 0663. All are additive except 0634, which closes
+a compatibility window on roadmap links (2.2). See
+[Releases and staging](guides/releases-and-staging.md).
+
 ## Generated release entries
 
 <!-- generated releases: begin -->
@@ -699,17 +745,54 @@ notes are in [Releases](releases/2.0.0.md).
 
 ## In progress
 
-These workstreams were open when this page was written. Their state is in the
-lots.
+This section is true at 2.29.5. The state of each workstream is in its lots.
 
+### Done since 2.0
+
+- **Continuous releases.** Fixed cut hours and hourly packet slots are gone;
+  a release follows each merged packet and its number follows its content.
+- **Deployed-component versioning, all planned units delivered.** Registry,
+  probes, report, deployment lots, paths-to-components map and deployment
+  holds are in the release.
+- **First slice of the repair loop.** The measuring pieces — policy read by
+  the report, cause key on alerts, reproduction plan, before/after proof,
+  daily sweep — are in service.
+
+### Under observation
+
+- **Deployment lots and holds.** `ameesh staging-components` reports in every
+  installation. The parts that write (lots per host × component, deployment
+  holds) act only for a project whose applied canon carries the `deployed`
+  block. The measure being watched is the number of gaps and their median age
+  between the activation of a release on staging and the installation of each
+  component, and the share found by the report rather than by a person.
+- **Repair loop.** Nothing is repaired automatically. The next decision is
+  taken on a single sliding window of seven days in which at least 80 % of
+  signals carry a cause key and an observed version, at least 70 % of new
+  defect lots carry a reproduction plan, and the plan, authority and proof
+  measures are known on at least 15 defect lots. `ameesh repair-report`
+  publishes these counters.
 - **Mesh standby** (#8026–#8031, manaty/ameesh#6266): when there is no
   activity, only the cheapest VM (the hub) stays on and carries the critical
   services. Delivered: the database standby mode (#8027) and the hub's `Host`
   card, which tracks its hosting bill in the budget (#8030). Validated: elected
   roles hosted on the hub at rest (#8028), and waking a CI VM when a job waits
-  without a runner (#8031). To do: shutting down agent and CI VMs on
-  `roadmap_exhausted` or after 30 minutes at rest, and waking them on the first
-  ready lot (#8029).
+  without a runner (#8031). Shutting down agent and CI VMs at rest and waking
+  them on the first ready lot (#8029) received a first part in 2.3.1 (a
+  shorter rest before a VM stops when its route is exhausted); the stops and
+  wake-ups were then hardened release after release (2.5 to 2.29) and are
+  still being tuned.
+
+### Next
+
+- **Admitted repairs.** The second slice of the repair loop — a repair
+  admitted by policy, with a plan bound to the commit, a guard on the diff and
+  an authority bound to the exact content — waits for the seven-day
+  assessment above and an owner decision. The repair policy in the canon is
+  empty until then.
+- **Deployed components for other projects.** The engine names no host and no
+  project; declaring the registry and the path map of a second project comes
+  after the activation on ameesh itself.
 - **Credential broker** (#7798): the broker and its installer are delivered
   (#7767). Applying it means a dedicated KMS account, a GitHub machine identity
   and removing direct credential paths. It waits for an owner decision.

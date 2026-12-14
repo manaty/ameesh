@@ -56,3 +56,4 @@ receipts with ameesh.
 - [Actions and the gate](actions-and-gate.md)
 - [Receipts and ameesh-approve](receipts-and-approve.md)
 - [Budgets and cost](budgets.md)
+- [Deployed components](deployed-components.md)
