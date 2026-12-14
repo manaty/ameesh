@@ -359,6 +359,70 @@ class BureauRoleLimiteTest(PgTestCase):
         self.assertNotIn("permission denied", proc.stderr)
         self.assertEqual(work.get(self.db, lot)["state"], "intake")
 
+    def test_gel_refuse_au_role_limite_en_nommant_le_pilote(self):
+        """#10485 : le gel écrit `work_item_milestones` ; la connexion limitée
+        le refuse en nommant la route du pilote, avant la tête et les
+        contrôles statiques, au lieu de « permission denied » (#10481)."""
+        lot = self.reserve()
+        self.bind("BG")
+        proc = self.as_bureau("work", "milestone", str(lot), "frozen",
+                              "--sha", "a" * 40)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("the freeze is a pilot gesture", proc.stderr)
+        self.assertNotIn("permission denied", proc.stderr)
+        self.assertNotIn("static checks", proc.stdout + proc.stderr)
+        self.assertEqual(self.db.query(
+            "SELECT count(*)::int AS n FROM work_item_milestones"
+            " WHERE work_item_id = %s AND kind = 'frozen'", (lot,))[0]["n"], 0)
+
+    def _commit_lie(self, session: str) -> tuple[str, str]:
+        """Un commit fait pendant la liaison `session`, sans hooks."""
+        self.bind(session)
+        repo = tempfile.mkdtemp(prefix="ameesh-10485-", dir=self.tmp)
+        subprocess.run(["git", "init", "-q", repo], check=True, capture_output=True)
+        with open(os.path.join(repo, "f.txt"), "w", encoding="utf-8") as fh:
+            fh.write("x\n")
+        env = dict(os.environ, GIT_AUTHOR_NAME="bureau",
+                   GIT_AUTHOR_EMAIL="bureau@ameesh.invalid",
+                   GIT_COMMITTER_NAME="bureau",
+                   GIT_COMMITTER_EMAIL="bureau@ameesh.invalid")
+        subprocess.run(["git", "add", "f.txt"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-q", "--no-verify", "-m", "sans hooks"],
+                       cwd=repo, check=True, capture_output=True, env=env)
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo,
+                                       text=True).strip()
+        return repo, head
+
+    def test_provenance_signee_refusee_en_nommant_la_voie_de_session(self):
+        """#10485 : la voie signée écrit et consomme une approbation, fermée
+        à la connexion limitée ; le refus nomme `record --session`."""
+        repo, head = self._commit_lie("BG")
+        proc = self.as_bureau("provenance", "record", "--signed", "--commit", head,
+                              "--actor", "bureau", "--session", "BG",
+                              "--harness", "claude", "--host", self.cfg.host,
+                              "--approval", "1", "--repo", repo,
+                              AMEESH_CANON=mechanics_canon(os.path.join(self.tmp, "canon-10485s")),
+                              AMEESH_CANON_REF="HEAD")
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("provenance record --session", proc.stderr)
+        self.assertNotIn("permission denied", proc.stderr)
+
+    def test_provenance_de_session_sous_la_connexion_limitee(self):
+        """#10485 : la route déléguée — un commit sans hooks de la session
+        liée reçoit son reçu par `provenance record --session` (#7719)."""
+        from ameesh import review_provenance as prov
+        lot = self.reserve()
+        repo, head = self._commit_lie("BG")
+        proc = self.as_bureau("provenance", "record", "--session", "BG",
+                              "--harness", "claude", "--commit", head,
+                              "--lot", str(lot), "--repo", repo,
+                              AMEESH_CANON=mechanics_canon(os.path.join(self.tmp, "canon-10485")),
+                              AMEESH_CANON_REF="HEAD")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        receipt = prov.receipt_for_commit(self.db, head)
+        self.assertIsNotNone(receipt)
+        self.assertEqual((receipt["actor"], receipt["session"]), ("bureau", "BG"))
+
     def test_l_audit_refuse_un_registre_de_module_illisible(self):
         """#7870 : une table lue par les commandes du bureau manquante au rôle
         fait échouer l'audit ; la réinstallation la rétablit."""

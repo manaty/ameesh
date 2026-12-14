@@ -107,6 +107,19 @@ class DriftHoursTest(unittest.TestCase):
         self.assertIn("the gap sits in 17:00 (+8.00 $) UTC; uncertain ranges (readings "
                       "across an hour boundary): 05:00-09:00 (+10.00 $) UTC", alert["detail"])
 
+    def test_10486_tours_a_cheval_n_effacent_pas_la_rafale(self):
+        # 14/12 : une rafale (ici 12 $) hors turn_costs à 08:00 ; trois tours
+        # consomment dans une heure et sont comptés à leur fin, l'heure
+        # suivante (compté > réel dans celle-ci)
+        shifted = {10: 0.3, 19: 0.2, 2: 0.4}
+        rows, costs = scenario(0.25, 0.25, {8 * H + STEP: 12.0,
+                                            **{h * H + STEP: usd for h, usd in shifted.items()}})
+        costs += [(START + (h + 1) * H + 100, usd) for h, usd in shifted.items()]
+        [alert] = drift(rows, costs)
+        self.assertIn("spend outside the ledger", alert["detail"])
+        self.assertIn("the gap sits in 08:00 (+12.00 $) UTC", alert["detail"])
+        self.assertEqual([h["start_ts"] for h in alert["off_ledger_hours"]], [START + 8 * H])
+
     def test_ecart_uniforme_reste_le_bareme(self):
         # barème sous-évalué d'un tiers : chaque heure s'écarte pareil
         rows, costs = scenario(0.25, 0.375)

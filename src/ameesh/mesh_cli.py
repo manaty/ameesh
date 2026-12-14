@@ -3863,7 +3863,12 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
         if args.work_command == "milestone":
             from . import review_designation_activation as activation
             from . import prevalidation_calls
-            # #4073 : une seule échéance pour le geste de gel entier, créée
+            # #10485 : connexion limitée (bureau) — refus nommé avant la
+            # résolution de la tête et les contrôles statiques
+            refusal = work.milestone_writer_refusal(db, args.kind)
+            if refusal:
+                raise work.WorkError(refusal)
+            # #4073: une seule échéance pour le geste de gel entier, créée
             # avant les contrôles statiques ; la prévalidation ne reçoit que ce
             # qui reste, sous son propre plafond d'appelant, pour que la
             # commande rende la main sous les 600 s du compositeur.

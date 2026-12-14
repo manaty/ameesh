@@ -1243,6 +1243,30 @@ def _consume_signed_approval(db, *, full: str, statement: str, digest: str,
     return int(approval_id)
 
 
+def approval_writer_refusal(db) -> str | None:
+    """#10485 : nomme la route quand cette connexion ne lit pas les approbations.
+
+    La voie signée (`record --signed`, `--historic`) écrit et consomme une
+    approbation owner (`mesh_approvals`), fermée à la connexion limitée du
+    bureau (#6881, docs/ops/bureau-goal-cli.md). Sans cette sonde, le refus
+    sortait en « permission denied for table mesh_approvals » (#10481). Une
+    sonde illisible ne refuse pas à tort.
+    """
+    try:
+        ok = db.query(
+            "SELECT has_table_privilege(current_user, 'mesh_approvals',"
+            " 'SELECT') AS ok")[0]["ok"]
+    except Exception:  # noqa: BLE001 - une sonde ne refuse jamais à tort
+        return None
+    if ok:
+        return None
+    return ("signed provenance writes and consumes an owner approval "
+            "(mesh_approvals): this connection cannot (limited role); a commit "
+            "made by this bound session is recorded with `ameesh provenance "
+            "record --session <id> --commit <sha> [--lot N]` (#7719); an owner "
+            "attestation is signed from a writer connection of the mesh")
+
+
 def record_signed_commit(db, sha, *, actor: str, session: str, harness: str,
                          host: str, families, lot=None,
                          approval_id: int | None = None,
@@ -2145,7 +2169,10 @@ def record_commit(db, sha, *, identity: dict, work_item_id: int | None = None,
     if intent is None:
         raise ProvenanceError(
             "no creation attestation for %s: only a commit created in this turn"
-            " can be recorded" % full[:12])
+            " can be recorded — install the hooks before committing (`ameesh"
+            " provenance install --repo <clone>`), or record a commit of a"
+            " bound session with `ameesh provenance record --session <id>"
+            " --commit <sha>` (#7719, #10485)" % full[:12])
     if (intent["actor"] != identity["actor"] or intent["turn"] != identity["turn"]
             or intent["harness"] != identity["harness"]):
         raise ProvenanceError(
@@ -2562,6 +2589,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     db = _connect()
     try:
+        if args.command == "record" and args.signed:
+            refusal = approval_writer_refusal(db)
+            if refusal:
+                print("error: %s" % refusal, file=sys.stderr)
+                return 2
         if args.command == "record" and args.historic:
             if not args.signed:
                 print("error: --historic requires --signed", file=sys.stderr)
