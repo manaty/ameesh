@@ -241,6 +241,11 @@ class Inputs:
     #: qu'ils n'ont rien produit ; ils ne sont pas candidats et leurs sièges
     #: manuels ne couvrent pas ce gel.
     unproductive: tuple = ()
+    #: #10506 : preuve de vie d'un exécuteur lue avec le vivier ; `prepare` la
+    #: pose toujours. Sans elle (témoins qui construisent `Inputs` à la main),
+    #: le contrôle n'est pas appliqué ; avec elle, une ligne sans preuve n'est
+    #: ni candidate ni siège manuel couvrant.
+    runner_liveness: Optional[rd.RunnerLiveness] = None
     manual: list = field(default_factory=list)
     #: the manual reviewers that prove an independent family (#2627)
     manual_seats: list = field(default_factory=list)
@@ -1802,7 +1807,8 @@ def _candidates(listing: Sequence[Mapping], *, loads: Mapping, project: str, fam
                 pilot: str, closed_hosts: Sequence[str] = (),
                 unreadable_profiles: Optional[list] = None,
                 relief: Sequence[str] = (),
-                unproductive: Sequence[str] = ()) -> list:
+                unproductive: Sequence[str] = (),
+                runner_liveness: Optional[rd.RunnerLiveness] = None) -> list:
     """The project's candidates, its pilot removed.
 
     The project's agents plus the agents of another team that declare it under
@@ -1817,13 +1823,17 @@ def _candidates(listing: Sequence[Mapping], *, loads: Mapping, project: str, fam
     `unproductive` (#10283) names the agents whose recent turns used no token
     **and** whose recorded end proves they produced nothing: a bounded guard
     keeps them out of the candidacy, then they are re-probed.
+    #10506: `runner_liveness` is passed to the selection (`has_live_runner`):
+    a candidate whose own runner proof is missing, stale or from another host
+    is unavailable, even if its host serves other live runners.
     """
     candidates = rd.candidates_from_registry(listing, loads=loads, project=project,
                                              families=families,
                                              closed_hosts=closed_hosts,
                                              unreadable_profiles=unreadable_profiles,
                                              relief=relief,
-                                             unproductive=unproductive)
+                                             unproductive=unproductive,
+                                             runner_liveness=runner_liveness)
     if pilot:
         candidates = [candidate for candidate in candidates if candidate.name != pilot]
     return candidates
@@ -1838,6 +1848,38 @@ def _pace_relief(cfg, db) -> tuple:
         return tuple(sorted(review_pace_relief.starved(cfg, db)))
     except Exception:  # noqa: BLE001 - doute : aucune exception au rythme
         return ()
+
+
+def _runner_liveness(cfg, *, now: Optional[float] = None) -> rd.RunnerLiveness:
+    """#10506 : l'instant et la fenêtre de la preuve de vie d'un exécuteur.
+
+    Une seule lecture par passe, partagée par le vivier et les sièges manuels :
+    la même fenêtre que `resume` et `relocation.runner_liveness_s`."""
+    return rd.RunnerLiveness.from_cfg(cfg, now=now)
+
+
+def _refresh_runner_candidates(candidates, listing, runner_liveness) -> list:
+    """#10506 : réapplique la preuve de vie d'un exécuteur sous le verrou.
+
+    `prepare` a lu la preuve hors transaction ; si un exécuteur s'éteint entre
+    cette lecture et la désignation, la ligne ne doit pas rester candidate.
+    Les candidats absents du registre relu sont aussi écartés (doute)."""
+    if runner_liveness is None:
+        return list(candidates or ())
+    rows = {str((row or {}).get("name") or "").strip(): row
+            for row in listing or () if str((row or {}).get("name") or "").strip()}
+    out = []
+    for candidate in candidates or ():
+        name = str(getattr(candidate, "name", "") or "").strip()
+        row = rows.get(name)
+        if row is not None and rd.has_live_runner(row, liveness=runner_liveness):
+            out.append(candidate)
+            continue
+        try:
+            out.append(dataclasses.replace(candidate, available=False))
+        except (TypeError, ValueError):
+            continue
+    return out
 
 
 def _manual(db, item: Mapping) -> list:
@@ -1938,7 +1980,8 @@ def _manual_seats(manual: Sequence[str], listing: Sequence[Mapping],
                   unproductive: Sequence[str] = (),
                   answered: Sequence[str] = (),
                   commit_families=None, global_families=(),
-                  excluded_families=()) -> list:
+                  excluded_families=(),
+                  runner_liveness: Optional[rd.RunnerLiveness] = None) -> list:
     """The manual reviewers that cover a required seat (#2627).
 
     A manual reviewer is always kept in the column; this only says which ones
@@ -2014,9 +2057,11 @@ def _manual_seats(manual: Sequence[str], listing: Sequence[Mapping],
         if not eligible:
             continue
         # #6664/#7174 : un relecteur que le registre dit indisponible (budget,
-        # arrêt, hôte fermé, pause opérateur) ne couvre pas le siège. Un avis
+        # arrêt, hôte fermé, pause opérateur) ne couvre pas le siège. #10506 :
+        # une preuve de vie d'exécuteur absente ou périmée non plus. Un avis
         # déjà rendu sur la tête gelée reste une preuve.
-        if (not rd.is_available(row, closed_hosts=closed)
+        if (not rd.is_available(row, closed_hosts=closed,
+                                runner_liveness=runner_liveness)
                 or name in unproductive) \
                 and name.casefold() not in answered_names:
             continue
@@ -2318,6 +2363,7 @@ def prepare(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
     manual = _manual(db, item)
     waiver = _effective_waiver(db, item)
     answered = _verdicts_on(db, int(lot), frozen_sha)
+    runner_liveness = _runner_liveness(cfg)
     production_floor = (review_floor.production_decision_floor(db, int(lot))
                         if not paths else "")
     if not paths and not production_floor:
@@ -2333,6 +2379,7 @@ def prepare(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
                                     ref="", commit="", source=""),
                       authors=[], unknown_authors=[], correctors=[], candidates=[],
                       notify="", manual=manual, waiver=waiver, answered=answered,
+                      runner_liveness=runner_liveness,
                       basis=_prepared_basis(item, target, latest))
     policy = _policy(cfg, db, project, paths)
     if isinstance(policy, Unavailable):
@@ -2397,7 +2444,8 @@ def prepare(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
                              closed_hosts=closed_hosts,
                              unreadable_profiles=profile_unreadable,
                              relief=_pace_relief(cfg, db),
-                             unproductive=unproductive)
+                             unproductive=unproductive,
+                             runner_liveness=runner_liveness)
     if unreadable and note_unreadable:
         _note_unreadable(db, int(lot), str(item.get("state") or ""), unreadable)
     if profile_unreadable:
@@ -2444,12 +2492,14 @@ def prepare(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
                                              answered=answered,
                                              commit_families=commit_families,
                                              global_families=global_families,
-                                             excluded_families=excluded),
+                                             excluded_families=excluded,
+                                             runner_liveness=runner_liveness),
                   excluded_families=frozenset(excluded),
                   advances=_advances(db), author_commits=author_commits,
                   commit_families=commit_families,
                   global_families=global_families,
                   unreadable=tuple(unreadable),
+                  runner_liveness=runner_liveness,
                   basis=_prepared_basis(item, target, latest), doubts=doubts)
 
 
@@ -3710,6 +3760,7 @@ def _wake_sleeping_reviewers(tx, item: Mapping, freeze: Mapping,
     from . import file_decoupage as fd
 
     excluded = {str(name or "").strip() for name in excluded or ()} - {""}
+    runner_liveness = getattr(inputs, "runner_liveness", None)
     policy = inputs.policy
     required = int(policy.required or 0)
     if required <= 0 or inputs.unknown_authors:
@@ -3771,7 +3822,8 @@ def _wake_sleeping_reviewers(tx, item: Mapping, freeze: Mapping,
             clear["operator_pause_for"] = ""
             clear["operator_pause_ts"] = None
             clear["operator_pause_until"] = None
-            if rd.is_available(clear, closed_hosts=closed):
+            if rd.is_available(clear, closed_hosts=closed,
+                               runner_liveness=runner_liveness):
                 sleeping.add(name)
         awake_listing.append(clear)
     if not sleeping:
@@ -3796,7 +3848,8 @@ def _wake_sleeping_reviewers(tx, item: Mapping, freeze: Mapping,
         awake_candidates = _candidates(
             awake_listing, loads=loads, project=project, families=families,
             pilot=pilot, closed_hosts=closed,
-            unproductive=getattr(inputs, "unproductive", ()))
+            unproductive=getattr(inputs, "unproductive", ()),
+            runner_liveness=runner_liveness)
         shadow_by_name = {str(candidate.name or "").strip(): candidate
                           for candidate in inputs.candidates or ()}
         # #7174 : un relecteur disponible de la même famille rend le dormeur
@@ -4426,6 +4479,21 @@ def _fresh_prepared(cfg, tx, item: Mapping, freeze: Mapping,
     # un verdict rendu, reporté ou levé pendant la préparation change la
     # sélection préparée.
     listing = registry.overview(tx)
+    # #10506 : la preuve de vie d'un exécuteur est relue sous le verrou : un
+    # exécuteur éteint pendant la lecture Git ne reste ni candidat ni siège
+    # manuel couvrant.
+    runner_liveness = _runner_liveness(cfg)
+    candidates = _refresh_runner_candidates(inputs.candidates, listing,
+                                            runner_liveness)
+    manual_seats = _manual_seats(
+        manual, listing, inputs.authors, inputs.policy.families,
+        correctors=inputs.correctors,
+        closed_hosts=alert_briefs.claims_closed_hosts(tx),
+        unproductive=getattr(inputs, "unproductive", ()),
+        answered=answered,
+        commit_families=getattr(inputs, "commit_families", None),
+        global_families=getattr(inputs, "global_families", ()),
+        runner_liveness=runner_liveness)
     receipts_required = bool(getattr(inputs, "receipts_required", False))
     if not receipts_required and tuple(answered) != tuple(inputs.answered):
         # Un verdict est arrivé pendant la préparation : la classe n'avait pas
@@ -4437,26 +4505,12 @@ def _fresh_prepared(cfg, tx, item: Mapping, freeze: Mapping,
     answered_seats = _answered_seats(
         tx, int(item.get("id") or 0), str(freeze.get("sha") or ""), listing,
         inputs.policy.families, receipts_required=receipts_required)
-    if (list(manual) == list(inputs.manual)
-            and bool(waiver) == bool(inputs.waiver)
-            and tuple(answered) == tuple(inputs.answered)
-            and answered_seats == list(getattr(inputs, "answered_seats", ()) or ())):
-        return dataclasses.replace(inputs, item=dict(item), freeze=dict(freeze),
-                                   answered=answered)
     return dataclasses.replace(
         inputs, item=dict(item), freeze=dict(freeze), manual=list(manual),
         waiver=bool(waiver), answered=answered,
         answered_seats=answered_seats, receipts_required=receipts_required,
-        manual_seats=_manual_seats(manual, listing, inputs.authors,
-                                   inputs.policy.families,
-                                   correctors=inputs.correctors,
-                                   closed_hosts=alert_briefs.claims_closed_hosts(tx),
-                                   unproductive=getattr(inputs, "unproductive", ()),
-                                   answered=answered,
-                                   commit_families=getattr(
-                                       inputs, "commit_families", None),
-                                   global_families=getattr(
-                                       inputs, "global_families", ())))
+        candidates=candidates, runner_liveness=runner_liveness,
+        manual_seats=manual_seats)
 
 
 def _unavailable_in_transaction(cfg, tx, item: Mapping, freeze: Mapping,
@@ -5991,6 +6045,7 @@ def resume_waiting(cfg, db, *, memo: Optional[dict] = None,
         families = mechanics.configured(cfg).families
         listing = registry.overview(db)
         closed = alert_briefs.claims_closed_hosts(db)
+        runner_liveness = _runner_liveness(cfg)
         # #10283 : un tour mesuré à zéro jeton ne rend pas la famille
         # disponible ; le retour d'un tour productif est un vrai retour.
         unproductive = set(_zero_token_reviewers(db, listing))
@@ -6003,7 +6058,8 @@ def resume_waiting(cfg, db, *, memo: Optional[dict] = None,
     turn = int(memo.get("turn") or 0) + 1
     memo["turn"] = turn
     available = {str(row.get("name") or "").strip() for row in listing
-                 if rd.is_available(row, closed_hosts=closed)
+                 if rd.is_available(row, closed_hosts=closed,
+                                    runner_liveness=runner_liveness)
                  and str(row.get("name") or "").strip() not in unproductive}
     available.discard("")
     returned = memo.setdefault("returned", {})
@@ -6031,7 +6087,8 @@ def resume_waiting(cfg, db, *, memo: Optional[dict] = None,
                         listing, loads={}, project=project, families=families,
                         pilot=_notify(cfg, db, project, listing),
                         closed_hosts=closed, relief=_pace_relief(cfg, db),
-                        unproductive=unproductive)
+                        unproductive=unproductive,
+                        runner_liveness=runner_liveness)
                     if candidate.available}
             freeze = _latest_freeze(db, lot)
             if not freeze:
