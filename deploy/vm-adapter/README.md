@@ -136,7 +136,8 @@ minimum allumé, repos prouvé au moins égal au maximum du drainage, du minimum
 allumé et de deux délais de réveil ; minimum éteint avant rallumage. La première
 observation et tout trou de suivi réinitialisent prudemment la preuve de durée.
 Le délai initial est 900 secondes (étude #5900 §7, 05/11/2026), remplacé par
-le délai jusqu'à la santé/réconciliation du premier vrai réveil observé.
+le délai jusqu'à la santé/réconciliation du premier vrai réveil observé
+(cible CI : jusqu'au retour en ligne de ses runners, voir plus bas).
 
 Le worker anticipe le travail non exécutable ailleurs, les réveils de lots
 et les créneaux de release inscrits pour cet hôte, dans cette fenêtre de délai.
@@ -964,6 +965,16 @@ ultérieur : le contrôle revient `available` avec les prises **ouvertes**, et
 le tick suivant les referme en ouvrant le cycle suivant (aucun agent ne prend
 de prise sur une VM CI). Un runner hors ligne ou un relevé antérieur à
 l'allumage laisse le retour ouvert.
+
+Le délai de réveil d'une VM CI (#10475) s'arrête au premier relevé frais, fait
+après l'allumage, où **tous** ses runners sont en ligne, même déjà occupés :
+c'est le retour effectif. Le temps passé ensuite à servir des jobs avant le
+repos qui termine la réconciliation n'est pas du réveil (le 08/12, CI2 a
+mesuré 181 min dont au moins 70 min de jobs). La mesure est écrite une fois
+par allumage (`wake_measured_for` = `poweron_at` mesuré, migration 0664),
+sans effacer `poweron_at`, qui borne encore les relevés et garde l'intention
+de démarrage jusqu'à `runners online`. Un relevé périmé ou partiellement hors
+ligne ne l'avance pas ; un allumage suivant mesure le sien.
 
 La mesure des runners persiste trois colonnes sur `ci_runner_state` (migration
 0616) : `online`, `last_busy_at` (qui survit à la fin du job, contrairement à
