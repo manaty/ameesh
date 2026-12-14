@@ -3,9 +3,11 @@
 # memory, disks, zombies, published to `host_resources` like a
 # runner's, so `ameesh alerts` (host_disk_soon_full, host_zombies) and
 # `ameesh hosts --fleet` see it. Needs only the host name and the database
-# access of `~/.config/ameesh/env`. Started every 5 minutes by
+# access of `~/.config/ameesh/env`. Started every minute by
 # ameesh-host-publish.timer; never install it next to a runner (the runner
-# already publishes).
+# already publishes). On a host updated by `poste.sh`, `timers` refreshes
+# this unit from the installed snapshot when the timer is already enabled
+# (#10470): the copy follows the venv the catch-up switches.
 [Unit]
 Description=ameesh host reading of a host without a runner (#2022)
 After=network-online.target
