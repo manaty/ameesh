@@ -66,6 +66,13 @@ class ModuleStore:
                 self.db.execute("DELETE FROM project_modules WHERE project = %s AND module = %s",
                                 (row["project"], row["module"]))
 
+    def names_action(self, project, connector, operation):
+        from ..module_actions import RULE
+        return any(operation in rule.get("connectors", {}).get(connector, {})
+                   for row in self.db.query("SELECT rules FROM project_modules WHERE project = %s",
+                                            (project,))
+                   for rule in row["rules"] if rule.get("kind") == RULE)
+
     def action_policy(self, project, module):
         rows = self.db.query("SELECT canon, rules FROM project_modules "
                              "WHERE project = %s AND module = %s", (project, module))

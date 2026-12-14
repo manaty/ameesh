@@ -366,7 +366,7 @@ def _project_universe(canon, declared, teams, team_projects):
     return projects
 
 
-def resolve(federation, canon=None, *, discovery=None):
+def resolve(federation, canon=None, *, discovery=None, shared=False):
     """Validate and compile module activation into per-project rows.
 
     `canon` supplies the team → projects mapping (its packages and agents);
@@ -455,7 +455,7 @@ def resolve(federation, canon=None, *, discovery=None):
             if name in missing:
                 continue
             module = implementations[name]
-            from ..module_actions import compile_policy
+            from ..module_actions import UNSUPPORTED, compile_policy
             module_options = dict(options)
             action_classes = module_options.pop("action_classes", {})
             descriptor = module.descriptor(module_options)
@@ -466,7 +466,20 @@ def resolve(federation, canon=None, *, discovery=None):
             _validate_descriptor(name, descriptor,
                                  allow_empty=isinstance(module, PipelineModule) or action_only)
             _check_types(name, module, descriptor)
-            descriptor = compile_policy(name, module, descriptor, action_classes)
+            skipped = []
+            descriptor = compile_policy(name, module, descriptor, action_classes,
+                                        unsupported=skipped, shared=shared)
+            for connector, operation in skipped:
+                info = by_name[name]
+                distribution = info.distribution or name
+                warnings.append({
+                    "code": UNSUPPORTED, "name": name, "module": name, "project": project,
+                    "distribution": distribution, "version": info.version,
+                    "connector": connector, "operation": operation,
+                    "message": "%s: project %s, module %s (%s %s): %s/%s not supported "
+                               "by installed module version" % (
+                                   UNSUPPORTED, project, name, distribution, info.version,
+                                   connector, operation)})
             if seen_types.intersection(descriptor["types"]):
                 raise ValueError("conflicting module types for project %s" % project)
             seen_types.update(descriptor["types"])
@@ -584,7 +597,7 @@ def sync(db, canon):
         # writer applied for the same key. A reviewed withdrawal arrives with
         # the whole canon, so nothing is written here.
         return
-    resolution = resolve(canon.federation, canon)
+    resolution = resolve(canon.federation, canon, shared=True)
     # #7860: a host without a module never removes the rows another host
     # applied for it; a removed declaration is no longer missing, so it goes.
     keep = {(project, warning["name"]) for warning in resolution.warnings
@@ -689,7 +702,7 @@ def doctor_lines(db, canons=()):
         for module in discovery[1]:
             by_name.setdefault(module.name, module)
         try:
-            resolution = resolve(canon.federation, canon, discovery=discovery)
+            resolution = resolve(canon.federation, canon, discovery=discovery, shared=True)
         except ValueError as exc:
             ok = False
             lines.append("modules    : KO — canon %s: %s" % (label, exc))
@@ -697,7 +710,7 @@ def doctor_lines(db, canons=()):
         for row in resolution.rows:
             resolved[(canon.state_key, row["project"], row["module"])] = (canon, row)
         for warning in resolution.warnings:
-            if warning["code"] == "pipeline-module-duplicate":
+            if warning["code"] in ("pipeline-module-duplicate", "project-action-unsupported"):
                 warnings += 1
                 lines.append("warning    : canon %s: %s" % (label, warning["message"]))
                 continue

@@ -595,6 +595,26 @@ def _load_canons(cfg):
         return []
 
 
+def action_warnings(canons):
+    """Report only public version and action identifiers, never module options."""
+    from . import modules
+    from .module_actions import UNSUPPORTED
+    out = []
+    for canon in canons:
+        if not getattr(canon, "federation", None):
+            continue
+        try:
+            resolution = modules.resolve(canon.federation, canon)
+        except ValueError:
+            continue  # invalid declarations remain errors in canon check
+        for warning in resolution.warnings:
+            if warning["code"] == UNSUPPORTED:
+                out.append({key: warning[key] for key in (
+                    "code", "project", "module", "distribution", "version",
+                    "connector", "operation")})
+    return out
+
+
 def doctor_lines(cfg, canons=None, *, registry=None, repo=None,
                  run=subprocess.run, now=None) -> list[str]:
     """Les lignes de composants de cet hôte pour ``ameesh doctor``.

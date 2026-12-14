@@ -1172,8 +1172,9 @@ A malformed declaration refuses the module at discovery, as a malformed
 `ACTION_CONNECTORS` does; `ameesh modules --json` lists the typed operations of
 each module under `action_schemas`. A schema is never permission: only an
 operation with a canon class in the project is described or exposed, and an
-operation without a schema stays exposed as untyped (`target` and free-form
-`args`). The MCP server validates the args, derives the target, then proposes,
+operation on a connector absent from `ACTION_SCHEMAS` stays exposed as untyped
+(`target` and free-form `args`). For connectors listed in `ACTION_SCHEMAS`,
+only the operations listed for that connector are supported on this host. The MCP server validates the args, derives the target, then proposes,
 tries a standing approval and executes through the gate; uncovered, the action
 stays `proposed` and the call answers `needs_ok`. Tool names are a pure function
 of the operation: `<connector>__<operation>` with `-` written `_` when both

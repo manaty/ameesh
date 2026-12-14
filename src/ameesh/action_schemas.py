@@ -46,7 +46,8 @@ verbose mode are refused.
 
 Nothing here admits an operation: only the canon's ``action_classes`` does.
 ``admitted(db, project)`` lists the operations with a canon class in the
-project, typed when the serving module declares a schema, untyped otherwise.
+project supported by this installation. A connector without a schema map
+keeps its untyped operations.
 """
 from __future__ import annotations
 
@@ -663,6 +664,8 @@ def admitted(db, project):
                     continue
                 schemas = declared(provider, providers.get(provider))
                 for operation, action_class in sorted(operations.items()):
+                    if not module_actions.supports_operation(schemas, connector, operation):
+                        continue
                     schema = schemas.get(connector, {}).get(operation)
                     found.append({
                         "connector": connector, "operation": operation,

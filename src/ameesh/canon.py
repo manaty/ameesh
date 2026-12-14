@@ -929,6 +929,7 @@ class Finding:
     application: str = ""   # #7866 : fiche Application concernée (ne bloque aucun agent)
 
     roadmap_project: str = ""
+    action: tuple = ()
 
     def to_dict(self) -> dict:
         out = {"code": self.code, "severity": self.severity, "member": self.member,
@@ -945,6 +946,8 @@ class Finding:
             out["process"] = self.process
         if self.pipeline:
             out["pipeline"] = self.pipeline
+        if self.action:
+            out.update(self.action)
         if self.roadmap_project:
             out["roadmap_project"] = self.roadmap_project
         if self.application:
@@ -7253,7 +7256,11 @@ def validate(canon: Canon, known_projects: Iterable[str] | None = None) -> list[
             # #7860: a module a team or a project selects, absent from this
             # host, is a warning; `canon sync` refuses the placement of the
             # agents of those projects here (`placement_diagnostic`).
-            add(warning["code"], WARNING, warning["message"],
+            action = ()
+            if warning["code"] == "project-action-unsupported":
+                action = tuple((k, warning[k]) for k in (
+                    "project", "module", "distribution", "version", "connector", "operation"))
+            add(warning["code"], WARNING, warning["message"], action=action,
                 **({"member": root_member, "path": "federation.yaml"} if root_member else {}))
     _scoped = review_mod.scoped_from_federation(canon.federation)
     for code, severity, message in _scoped.problems:
