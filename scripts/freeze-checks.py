@@ -84,6 +84,13 @@ fichier (OSError 97). La compilation se replie en série dans ce cas, comme
 quand le TMPDIR est trop long : le contrôle reste réel, il ne dépend plus de
 la famille de socket de l'hôte.
 
+#10450 : `test_generic_core` (import d'une implémentation de module dans le
+cœur) et `test_7660` (nom Manaty en dur) lisent le code comme du texte : la
+prévalidation ne les rend jamais dus et ils ne se voyaient qu'en CI de paquet
+(trois paquets rouges le 13/12). `scripts/garde-coeur-generique.py` applique
+leurs scanners aux fichiers du cœur du diff gelé, dans les deux sens ; sans
+diff (composition, lancement manuel), elle s'inactive en le disant.
+
 Usage : scripts/freeze-checks.py   (à la racine d'un arbre ameesh)
 Sortie : 0 tous verts, 1 au moins un rouge, 2 hors d'un arbre ameesh.
 """
@@ -203,6 +210,12 @@ CHECKS = (
     # en le disant.
     ("renommages de classe #7777",
      ["scripts/garde-renommages-classe.py"]),
+    # #10450 : import d'une implémentation de module dans le cœur
+    # (test_generic_core) et nom Manaty en dur (test_7660) : trois paquets
+    # rouges le 13/12 (#10398, #10400, #10438). Leurs scanners, sur les seuls
+    # fichiers du cœur du diff gelé (`AMEESH_FREEZE_PATHS`) : quelques
+    # secondes, au lieu de 35 à 140 s pour tout le cœur.
+    ("cœur générique #10450", ["scripts/garde-coeur-generique.py", "--root", "."]),
 ) + COHERENCE_CHECKS
 #: #5427 : les contrôles qui **avertissent sans bloquer** le gel. Le lint
 #: d'herméticité tourne sur les tests que le lot change quand le garde
