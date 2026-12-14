@@ -65,8 +65,13 @@ class AmeeshRegistryTest(unittest.TestCase):
 
     def test_host_classes_never_name_a_host(self):
         agents = {item.name for item in self.registry.for_host_class("agents")}
-        self.assertTrue({"runtime", "staging-executor", "vm-adapter",
-                         "adapter-catchup", "adapter-reinstall"} <= agents)
+        self.assertTrue({"runtime", "staging-executor",
+                         "adapter-catchup"} <= agents)
+        # #10479 : le worker de l'adaptateur et son helper R3 vivent sur
+        # l'hôte du contrôleur, hors des VM d'agents qu'il pilote
+        self.assertEqual({"vm-adapter", "adapter-reinstall"},
+                         {item.name for item in
+                          self.registry.for_host_class("controleur")})
         self.assertEqual({"runtime-poste"},
                          {item.name for item in self.registry.for_host_class("poste")})
         self.assertEqual({"runtime-serveur"},
