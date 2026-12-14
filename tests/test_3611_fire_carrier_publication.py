@@ -148,7 +148,7 @@ class PublicationJournalTest(unittest.TestCase):
 
     def test_nothing_journaled(self):
         self.assertEqual(self._publication([]),
-                         {"requested": False, "armed": False, "pr": None, "base": ""})
+                         {"requested": False, "armed": False, "pr": None, "base": "", "merged": False})
 
     def test_applied_full_request_and_armed_merge(self):
         label = "ci-full-%s" % A
@@ -157,7 +157,17 @@ class PublicationJournalTest(unittest.TestCase):
                  "auto-merge armed repo=manaty/ameesh pr=2794 sha=%s base=main method=merge "
                  "required=tests — ameesh merges" % A]
         self.assertEqual(self._publication(notes),
-                         {"requested": True, "armed": True, "pr": 2794, "base": "main"})
+                         {"requested": True, "armed": True, "pr": 2794, "base": "main", "merged": False})
+
+    def test_merged_mark_at_the_head_closes_the_arming(self):
+        # #10453 : un vert relu après la fusion de cette tête n'attend rien.
+        notes = ["auto-merge armed repo=manaty/ameesh pr=2794 sha=%s base=main method=merge "
+                 "required=tests" % A,
+                 "auto-merge merged repo=manaty/ameesh pr=2794 sha=%s base=main "
+                 "commit=%s — merged" % (A, "f" * 40)]
+        self.assertEqual(self._publication(notes),
+                         {"requested": False, "armed": False, "pr": None, "base": "",
+                          "merged": True})
 
     def test_lot_request_or_other_head_does_not_count(self):
         other = "e" * 40
@@ -169,7 +179,7 @@ class PublicationJournalTest(unittest.TestCase):
                  "required=tests" % A,
                  "auto-merge disarmed repo=manaty/ameesh pr=2794 sha=%s — pushed" % A]
         self.assertEqual(self._publication(notes),
-                         {"requested": False, "armed": False, "pr": None, "base": ""})
+                         {"requested": False, "armed": False, "pr": None, "base": "", "merged": False})
 
 
 class CiStatusCarrierTest(unittest.TestCase):

@@ -203,7 +203,8 @@ def publication(db, lot: int, sha: str) -> dict:
 
     `requested` : une demande `ci-full-<sha>` posée par `ameesh ci run --full`
     (marque `ci-label applied`) ; `armed` : la fusion automatique armée sur
-    cette tête (`active`), avec sa PR et sa cible. Lecture locale seulement :
+    cette tête (`active`), avec sa PR et sa cible ; `merged` (#10453) : la
+    fusion automatique de cette tête déjà faite. Lecture locale seulement :
     la lecture porte sur les seules notes `ci-label `, comme `marks` (#3279)."""
     from . import ci
     sha = str(sha or "").strip().lower()
@@ -213,22 +214,16 @@ def publication(db, lot: int, sha: str) -> dict:
         if m and m.group("state") == "applied" and m.group("mode") == "full" \
                 and fire._same_head(m.group("sha"), sha):
             requested = True
-    current = active(marks(db, lot))
+    rows = marks(db, lot)
+    current = active(rows)
     armed = bool(current and fire._same_head(current["sha"], sha))
+    # #10453 : la marque `merged` clôt l'armement ; un vert relevé après la
+    # fusion de cette tête n'a plus rien à porter.
+    merged = any(row["state"] == "merged" and fire._same_head(row["sha"], sha)
+                 for row in rows)
     return {"requested": requested, "armed": armed,
             "pr": current["pr"] if armed else None,
-            "base": current["base"] if armed else ""}
-
-
-def merged(db, lot: int, sha: str) -> bool:
-    """#10453 : le journal du porteur dit-il sa fusion automatique à `sha` ?
-
-    Un vert relevé après la fusion (le passage fusionne dès le check requis,
-    le verdict du veilleur CI arrive ensuite) ne demande plus aucun geste :
-    l'armement est clos par la marque `merged`, `publication` ne le voit plus."""
-    sha = str(sha or "").strip().lower()
-    return any(row["state"] == "merged" and fire._same_head(row["sha"], sha)
-               for row in marks(db, lot))
+            "base": current["base"] if armed else "", "merged": merged}
 
 
 def _note(db, lot: int, state: str, slug: str, number: int, sha: str, rest: str,

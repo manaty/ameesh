@@ -3450,9 +3450,7 @@ class Watcher:
                                        and published.get("requested"))
                 # #10453 : un vert relevé après la fusion automatique de
                 # cette tête n'a plus rien à porter.
-                if not armed_requested:
-                    armed_requested = packet_automerge.merged(
-                        db, int(lot["id"]), row["head_sha"])
+                armed_requested = armed_requested or bool(published.get("merged"))
                 if armed_requested:
                     payload["info"] = True
                 pilot = self._merge_pilot(db, repo, lot)
