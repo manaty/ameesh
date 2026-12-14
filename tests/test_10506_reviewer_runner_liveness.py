@@ -17,10 +17,13 @@ from __future__ import annotations
 
 import time
 import unittest
+from unittest import mock
 
 from ameesh import review_designation as rd
 from ameesh import registry
 from ameesh import review_designation_activation as act
+from ameesh import review_exclusion, work
+from ameesh.work_reviewers import designated
 
 from .support import PgTestCase
 from .test_2447_review_designation_activation import _ActivationFixture, register_agent
@@ -187,7 +190,9 @@ class RunnerLivenessDesignationTest(_ActivationFixture, PgTestCase):
         self._stale("r1")
         listing = [r for r in registry.overview(self.db)
                    if r["name"] in ("r1", "r3")]
-        live = rd.RunnerLiveness(now=time.time(), window_s=120.0)
+        db_now = self.db.query(
+            "SELECT extract(epoch from clock_timestamp())::float8 AS ts")[0]["ts"]
+        live = rd.RunnerLiveness(now=db_now, window_s=120.0)
         seats = act._manual_seats(
             ["r1"], listing,
             [{"name": "author", "family": "deepseek"}], FAMILIES,
@@ -198,3 +203,40 @@ class RunnerLivenessDesignationTest(_ActivationFixture, PgTestCase):
             [{"name": "author", "family": "deepseek"}], FAMILIES,
             runner_liveness=live)
         self.assertEqual([seat["name"] for seat in fresh], ["r3"])
+
+    def test_a_local_clock_ahead_by_90s_keeps_a_fresh_proof(self):
+        real_time = time.time
+        with mock.patch("time.time", side_effect=lambda: real_time() + 90.0):
+            live = act._runner_liveness(self.cfg, self.db)
+            db_now = self.db.query(
+                "SELECT extract(epoch from clock_timestamp())::float8 AS ts")[0]["ts"]
+            self.assertLess(abs(live.now - db_now), 5.0)
+            _mark, out = self.freeze()
+        self.assertEqual(out["state"], rd.DESIGNATED, out)
+        self.assertEqual(sorted(r["name"] for r in out["reviewers"]),
+                         ["r1", "r2"])
+
+    def test_a_local_clock_late_by_90s_keeps_a_fresh_proof(self):
+        real_time = time.time
+        with mock.patch("time.time", side_effect=lambda: real_time() - 90.0):
+            live = act._runner_liveness(self.cfg, self.db)
+            db_now = self.db.query(
+                "SELECT extract(epoch from clock_timestamp())::float8 AS ts")[0]["ts"]
+            self.assertLess(abs(live.now - db_now), 5.0)
+            _mark, out = self.freeze()
+        self.assertEqual(out["state"], rd.DESIGNATED, out)
+        self.assertEqual(sorted(r["name"] for r in out["reviewers"]),
+                         ["r1", "r2"])
+
+    def test_a_manual_seat_of_an_excluded_family_does_not_cover_the_freeze(self):
+        self.four_families()
+        work.move(self.db, self.lot, "qa")
+        work.designate_reviewer(self.cfg, self.db, self.lot, "r2",
+                                actor="human:smichea")
+        review_exclusion.set_families(
+            self.cfg, self.db, self.lot, ["codex"],
+            reason="lot confidentiel", actor="human:smichea")
+        _mark, out = self.freeze()
+        self.assertEqual(out["state"], rd.WAITING, out)
+        self.assertEqual([r["name"] for r in out["reviewers"]], ["r1"])
+        self.assertEqual(set(designated(work.get(self.db, self.lot))), {"r1", "r2"})

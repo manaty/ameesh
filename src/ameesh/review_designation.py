@@ -45,7 +45,6 @@ from __future__ import annotations
 import json
 import math
 import re
-import time
 from dataclasses import dataclass, field
 from typing import Iterable, Mapping, Optional, Protocol, Sequence
 
@@ -317,6 +316,11 @@ class RunnerLiveness:
     minutes. Fournir cette preuve active le contrôle ; sans elle, les règles
     de disponibilité antérieures s'appliquent. Doute : une ligne sans preuve
     n'est pas candidate.
+
+    `now` vient de l'horloge de la base (`clock_timestamp()`, la même que
+    `write_runner_seen`), jamais de l'horloge locale d'un hôte : un décalage
+    d'horloge ferait passer une preuve fraîche pour périmée ou future et
+    viderait le vivier (#10506, relecture auditeur, précédent #2625).
     """
 
     now: float
@@ -327,10 +331,9 @@ class RunnerLiveness:
         object.__setattr__(self, "window_s", float(self.window_s))
 
     @classmethod
-    def from_cfg(cls, cfg, *, now: Optional[float] = None) -> "RunnerLiveness":
+    def from_cfg(cls, cfg, *, now: float) -> "RunnerLiveness":
         from . import relocation
-        now = time.time() if now is None else float(now)
-        return cls(now=now, window_s=relocation.runner_liveness_s(cfg))
+        return cls(now=float(now), window_s=relocation.runner_liveness_s(cfg))
 
 
 def has_live_runner(row: Mapping, *, liveness: RunnerLiveness) -> bool:

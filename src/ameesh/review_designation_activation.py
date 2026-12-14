@@ -1850,11 +1850,20 @@ def _pace_relief(cfg, db) -> tuple:
         return ()
 
 
-def _runner_liveness(cfg, *, now: Optional[float] = None) -> rd.RunnerLiveness:
+def _runner_liveness(cfg, db, *, now: Optional[float] = None) -> rd.RunnerLiveness:
     """#10506 : l'instant et la fenêtre de la preuve de vie d'un exécuteur.
 
     Une seule lecture par passe, partagée par le vivier et les sièges manuels :
-    la même fenêtre que `resume` et `relocation.runner_liveness_s`."""
+    la même fenêtre que `resume` et `relocation.runner_liveness_s`. L'instant
+    est celui de la base (`clock_timestamp()`, l'horloge qui écrit
+    `runner_seen_at`), jamais `time.time()` local : un hôte dont l'horloge
+    retarde ou avance de plus d'une minute ferait sinon passer une preuve
+    fraîche pour future ou périmée et viderait le vivier (#10506, relecture
+    auditeur, précédent `reprise.py` #2625)."""
+    if now is None:
+        rows = db.query(
+            "SELECT extract(epoch from clock_timestamp())::float8 AS ts")
+        now = float(rows[0]["ts"])
     return rd.RunnerLiveness.from_cfg(cfg, now=now)
 
 
@@ -2363,7 +2372,7 @@ def prepare(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
     manual = _manual(db, item)
     waiver = _effective_waiver(db, item)
     answered = _verdicts_on(db, int(lot), frozen_sha)
-    runner_liveness = _runner_liveness(cfg)
+    runner_liveness = _runner_liveness(cfg, db)
     production_floor = (review_floor.production_decision_floor(db, int(lot))
                         if not paths else "")
     if not paths and not production_floor:
@@ -4482,7 +4491,7 @@ def _fresh_prepared(cfg, tx, item: Mapping, freeze: Mapping,
     # #10506 : la preuve de vie d'un exécuteur est relue sous le verrou : un
     # exécuteur éteint pendant la lecture Git ne reste ni candidat ni siège
     # manuel couvrant.
-    runner_liveness = _runner_liveness(cfg)
+    runner_liveness = _runner_liveness(cfg, tx)
     candidates = _refresh_runner_candidates(inputs.candidates, listing,
                                             runner_liveness)
     manual_seats = _manual_seats(
@@ -4493,6 +4502,7 @@ def _fresh_prepared(cfg, tx, item: Mapping, freeze: Mapping,
         answered=answered,
         commit_families=getattr(inputs, "commit_families", None),
         global_families=getattr(inputs, "global_families", ()),
+        excluded_families=getattr(inputs, "excluded_families", ()),
         runner_liveness=runner_liveness)
     receipts_required = bool(getattr(inputs, "receipts_required", False))
     if not receipts_required and tuple(answered) != tuple(inputs.answered):
@@ -6045,7 +6055,7 @@ def resume_waiting(cfg, db, *, memo: Optional[dict] = None,
         families = mechanics.configured(cfg).families
         listing = registry.overview(db)
         closed = alert_briefs.claims_closed_hosts(db)
-        runner_liveness = _runner_liveness(cfg)
+        runner_liveness = _runner_liveness(cfg, db)
         # #10283 : un tour mesuré à zéro jeton ne rend pas la famille
         # disponible ; le retour d'un tour productif est un vrai retour.
         unproductive = set(_zero_token_reviewers(db, listing))
