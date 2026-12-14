@@ -1679,8 +1679,9 @@ jobs:
   # intégré : registre, modules de projet et frontière L97 (test_generic_core),
   # puis `ameesh modules` et `canon check` sur le canon d'exemple sans
   # extensions. Profil de CI et de test seulement (décision 2, #4405) ; hors de
-  # l'agrégat requis `tests` : son rouge se voit sur la PR sans retenir le
-  # paquet tant qu'il n'y est pas versé.
+  # l'agrégat requis `tests` : sur une PR de lot, son rouge se voit sans
+  # retenir le lot. #10451 : sur un paquet, un test rouge ici est un négatif
+  # (canon §3) — `arret-anticipe` ci-dessous annule alors le run.
   profil-nu:
     name: profil nu (modules)
     needs: plan
@@ -1689,6 +1690,9 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+    # #10451 : `negatif` dit qu'un test a échoué (pas l'installation)
+    outputs:
+      negatif: ${{ steps.negatif.outputs.negatif }}
     env:
       AMEESH_MODULES: bare
       AMEESH_REQUIRE_DB: "0"
@@ -1703,11 +1707,13 @@ jobs:
           python -m venv "$RUNNER_TEMP/nu"
           "$RUNNER_TEMP/nu/bin/python" -m pip install -q . 'pyyaml>=6'
       - name: tests au profil nu
+        id: tests-nu
         run: |
           "$RUNNER_TEMP/nu/bin/python" -m unittest -v tests.test_l98_bare_profile \
             tests.test_l98_modules_registry tests.test_l317_project_modules \
             tests.test_generic_core
       - name: ameesh modules et canon check sur le canon d'exemple
+        id: canon-nu
         run: |
           set -euo pipefail
           echo '{}' > "$RUNNER_TEMP/config.json"
@@ -1718,3 +1724,53 @@ jobs:
           git -C "$RUNNER_TEMP/canon" add -A
           git -C "$RUNNER_TEMP/canon" -c user.name=ci -c user.email=ci@example.invalid commit -qm exemple
           "$RUNNER_TEMP/nu/bin/ameesh" canon check --canon "$RUNNER_TEMP/canon" --ref HEAD --host banc
+      - name: test négatif ?
+        id: negatif
+        if: failure() && (steps.tests-nu.outcome == 'failure' || steps.canon-nu.outcome == 'failure')
+        run: echo "negatif=true" >> "$GITHUB_OUTPUT"
+
+  # #10451 : arrêt anticipé du paquet. « profil nu » conclut en ~1 min ; les
+  # parts psql et psycopg en prennent 15 à 25 et tenaient la cible réservée
+  # (§12) jusqu'à une annulation à la main (h-09, run 49086444859 ;
+  # h-20261214-02, run 49182734220). Sur un run de paquet (`integration/**` :
+  # PR du paquet ou appel de paquet.yml), un test rouge au profil nu — un
+  # négatif, canon §3 — annule le run : l'agrégat `tests` conclut rouge (étape
+  # « run annulé », #3251), le job « profil nu » garde son échec et son log,
+  # et le train refusait déjà ce run (conclusion rouge sans job requis rouge).
+  # Une installation en échec (`negatif` vide) est un non-concluant : rien
+  # n'est annulé. Une PR de lot, main, release et le nocturne ne sont pas
+  # concernés (l'étape le décide sur la branche, passée par `env:` comme au
+  # plan, #1237) ; un vert ne change rien. Aucun checkout : le jeton `actions:
+  # write` ne sert qu'à l'appel d'annulation, sans code du dépôt. Hébergé
+  # (`ubuntu-latest`, comme relance-hosted.yml) : les 24 parts occupent le
+  # pool, ce job n'y attendrait pas son tour derrière celles qu'il arrête.
+  arret-anticipe:
+    name: arrêt anticipé (profil nu rouge)
+    needs: profil-nu
+    if: ${{ !cancelled() && needs.profil-nu.outputs.negatif == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: annulation du run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.api_url }}/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          # #1237 : le nom de branche passe par l'environnement, jamais par `if:`
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          paquet=
+          case "$GITHUB_EVENT_NAME:$GITHUB_REF:$HEAD_REF" in
+            pull_request:*:integration/?*) paquet=1 ;;
+            pull_request:*) ;;
+            *:refs/heads/integration/?*:*) paquet=1 ;;
+          esac
+          if [ -z "$paquet" ]; then
+            echo "::notice::profil nu rouge hors paquet ($GITHUB_EVENT_NAME) : rien n'est annulé (#10451)."
+            exit 0
+          fi
+          echo "::error title=profil nu rouge : run annulé (#10451)::un test du profil nu a échoué (voir le job « profil nu (modules) ») ; les parts psql et psycopg sont annulées."
+          printf '**Arrêt anticipé (#10451)** : test rouge au profil nu ; run %s annulé, parts psql/psycopg arrêtées.\n' "$GITHUB_RUN_ID" >> "$GITHUB_STEP_SUMMARY"
+          curl -fsS --retry 3 -X POST -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" "$RUN_URL/cancel"
