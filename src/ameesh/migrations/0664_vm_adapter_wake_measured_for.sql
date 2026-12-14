@@ -17,6 +17,8 @@
 -- autre `poweron_at` : la mesure précédente n'est jamais réutilisée.
 --
 -- Additive : NULL partout au déploiement ; un worker N-1 ne nomme pas la
--- colonne et garde son calcul d'avant. Aucun backfill.
+-- colonne et garde son calcul d'avant. Aucun backfill. Retour arrière : la
+-- colonne reste (N-1 l'ignore) ; la supprimer n'est permis qu'après le retour
+-- de tous les workers en N-1 (rollback/0664_restore.sql).
 alter table vm_adapter_observations
     add column if not exists wake_measured_for timestamptz;
