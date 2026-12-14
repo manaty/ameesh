@@ -463,9 +463,20 @@ def reconcile(store: WorkLotStore, report: cr.Report, bounds, *,
 
 
 def pilot_of(cfg, db, project: str) -> str | None:
-    """Le pilote du projet, par la lecture d'alerte (aucun nom en dur)."""
-    from .modules.dev import plan_github
-    return plan_github.project_pilot(cfg, db, project)
+    """Le pilote du projet, par la lecture d'alerte (aucun nom en dur).
+
+    Le noyau lit le rôle `orchestrateur` par ``alert_briefs`` (#2935), sans
+    importer l'implémentation du module ``dev`` (#7650) : la réconciliation
+    est un lecteur du noyau, pas un client du module.
+    """
+    from . import alert_briefs, canon as canon_mod, storage
+    try:
+        pilots = alert_briefs.project_pilots(
+            project, storage.of(db).operations.listing(), cfg=cfg, db=db,
+            canons=canon_mod.load_configured(cfg))
+    except Exception:  # noqa: BLE001 - une lecture impossible ne devine rien
+        return None
+    return pilots[0] if pilots else None
 
 
 def agents_of(db) -> dict:
