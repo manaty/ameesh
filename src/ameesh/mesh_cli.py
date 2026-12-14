@@ -3925,6 +3925,12 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                 if advice:
                     print("warning: %s" % advice, file=sys.stderr)
             if args.kind == "frozen":
+                # #10525 (R3) : un lot de défaut gelé sans plan de
+                # reproduction le rappelle, sans retenir le gel.
+                from . import reproduction_plan
+                reminder = reproduction_plan.missing_reminder(db, args.id)
+                if reminder:
+                    print("warning: %s" % reminder, file=sys.stderr)
                 # #2962 : l'avertissement de publication (ou de gel distant non
                 # vérifié) est dans la note du jalon ; la sortie le dit aussi,
                 # sans en faire un refus.
