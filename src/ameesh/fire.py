@@ -345,6 +345,14 @@ def _passive(db, to, lot: int, text: str, data: dict) -> None:
         pass
 
 
+def _plan_reminder(db, lot: int) -> str:
+    """#10525 (R3) : le rappel du plan de reproduction d'un lot de défaut qui
+    n'en a pas, ajouté au courrier de fusion ; vide sinon, jamais fatal."""
+    from . import reproduction_plan
+    text = reproduction_plan.missing_reminder(db, lot)
+    return " Reminder: %s." % text if text else ""
+
+
 def _wake(db, to, lot: int, text: str, data: dict) -> int | None:
     """Un courrier ordinaire (il réveille, L125) : il y a une geste à faire."""
     from . import mail
@@ -2769,11 +2777,12 @@ def _reconcile(db, row: dict, marks: list, status: dict, *, slug: str, repo: str
     out.update(result=done["result"], detail=done["detail"])
     if done["result"] == "merged":
         _passive(db, row.get("assignee"), lot, (
-            "Fire on lot #%d « %s »: PR #%s merged (%s)%s. The merge is recorded; the lot is closed."
+            "Fire on lot #%d « %s »: PR #%s merged (%s)%s. The merge is recorded; the lot is closed.%s"
             % (lot, row.get("title") or "", status.get("number"),
                (status.get("merge_commit") or "?")[:12],
                "" if covered else ". WARNING: the merged head is not the one the fire covered; "
-               "the fire is to be given again on a new freeze")),
+               "the fire is to be given again on a new freeze",
+               _plan_reminder(db, lot))),
             {"project": row.get("app") or "", "pr": status.get("number"), "merged": True})
         # #2374 : la relecture est ouverte par `close_merged` (une seule fois,
         # sur le diff que la fusion a fait entrer), pas recalculée ici sur
@@ -3422,9 +3431,9 @@ def _merge_direct(cfg, db, row: dict, marks: list, fire: dict, status: dict, *, 
                 return _reconcile(db, fresh_row, fresh_marks, after, slug=slug, repo=repo,
                                   target=target, dry_run=dry_run)
             _passive(db, fresh_row.get("assignee"), lot, (
-                "Fire on lot #%d « %s »: PR #%s merged on %s (class %s)."
+                "Fire on lot #%d « %s »: PR #%s merged on %s (class %s).%s"
                 % (lot, fresh_row.get("title") or "", status.get("number"), head[:12],
-                   klass.get("class") or "?")),
+                   klass.get("class") or "?", _plan_reminder(db, lot))),
                 {"project": fresh_row.get("app") or "", "pr": status.get("number"), "sha": head})
             return out
         # la fusion a échoué : relire la PR avant de conclure

@@ -1315,6 +1315,11 @@ def _create(db: Db, *, title, type="evolution", source="", app="",  # noqa: A002
                + ("; %s" % note if note else ""))
 
 
+    # #10525 (R3) : un lot de défaut porte dans son corps la commande de dépôt
+    # de son plan de reproduction ; rappel seul, rien n'est refusé.
+    from . import reproduction_plan
+    body = reproduction_plan.creation_body(body, type)
+
     def create(tx):
         return storage.of(tx).work.add(
             type=type, source=source, app=app, title=title.strip(), body=body,
