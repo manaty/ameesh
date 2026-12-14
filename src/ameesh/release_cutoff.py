@@ -4640,10 +4640,19 @@ def _execute_locked(cfg, db, project: ProjectRelease, *, now: float, force: bool
 
 def _kept_active(cfg, db, project, state, slot, at, label, candidate, active,
                  canon_commit):
-    """Durable no-op: a cutoff never rolls staging back (#3291)."""
+    """Durable no-op: a cutoff never rolls staging back (#3291).
+
+    #10453 (review cx2 on 278767b8b428): a candidate that is merely **older**
+    (an ancestor of every active host's commit) asks no gesture and is
+    reported passively. A candidate that **diverges** from an active host
+    (neither contains the other), or whose ancestry cannot be read, is a
+    real block: this path tags nothing, deploys nothing and consumes the
+    slot, so its report keeps waking the recipient."""
+    divergent = _divergent_hosts(project, candidate, active)
     report = {"schema": SCHEMA, "result": "kept-active", "project": project.name,
               "cutoff_at": at, "label": label, "candidate": candidate,
-              "active": active, "canon_commit": canon_commit,
+              "active": active, "divergent": divergent,
+              "canon_commit": canon_commit,
               "completed_at": time.time(),
               "deviations": ["candidate does not contain the active hosts' content; "
                              "no tag, no staging"]}
@@ -4651,11 +4660,40 @@ def _kept_active(cfg, db, project, state, slot, at, label, candidate, active,
     save_state(cfg, state)
     report["report_path"] = write_report(cfg, project, dict(report, version="kept-active"))
     if db is not None:
-        send_report(cfg, db, project,
-                    "Coupure %s : actif conservé, candidate %s plus ancienne ou divergente. "
-                    "Aucun tag, aucun déploiement." % (label, candidate[:12]), report,
-                    info=True)
+        if divergent:
+            send_report(cfg, db, project,
+                        "Coupure %s : actif conservé, candidate %s divergente du "
+                        "staging actif (%s). Aucun tag, aucun déploiement, créneau "
+                        "consommé : un geste est dû." % (
+                            label, candidate[:12],
+                            ", ".join("%s %s" % (host, str(sha)[:12])
+                                      for host, sha in sorted(divergent.items()))),
+                        report)
+        else:
+            send_report(cfg, db, project,
+                        "Coupure %s : actif conservé, candidate %s plus ancienne que "
+                        "le staging actif. Aucun tag, aucun déploiement."
+                        % (label, candidate[:12]), report, info=True)
     return report
+
+
+def _divergent_hosts(project, candidate: str, active) -> dict:
+    """#10453: the active hosts whose commit does not contain `candidate`.
+
+    The candidate is merely older on a host when it is an ancestor of that
+    host's active commit; otherwise (diverging histories, unreadable commit
+    or ancestry) the host is divergent — doubt keeps the wake-up."""
+    out = {}
+    for host, sha in (active or {}).items():
+        try:
+            result = _git(project.repo, "merge-base", "--is-ancestor",
+                          candidate, str(sha))
+            older = result.returncode == 0
+        except Exception:  # noqa: BLE001 - an unreadable ancestry is doubt
+            older = False
+        if not older:
+            out[host] = sha
+    return out
 
 
 def _staging_step(project: ProjectRelease, release_sha: str, included: list[int],

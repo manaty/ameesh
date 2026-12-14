@@ -102,3 +102,63 @@ class CarrierLotWakeTest(PgTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class KeptActiveDivergenceTest(unittest.TestCase):
+    """Relecture cx2 de 278767b8b428 : une candidate seulement plus ancienne
+    est un avis passif ; une candidate divergente du staging actif (aucun
+    tag, aucun déploiement, créneau consommé) garde le réveil."""
+
+    def setUp(self):
+        import subprocess
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        repo = self.tmp.name
+
+        def git(*args):
+            return subprocess.run(["git", "-C", repo, *args], check=True,
+                                  capture_output=True, text=True).stdout.strip()
+
+        git("init", "-q", "-b", "main")
+        git("config", "user.email", "t@ameesh.invalid")
+        git("config", "user.name", "t")
+        git("commit", "-q", "--allow-empty", "-m", "old")
+        self.old = git("rev-parse", "HEAD")
+        git("commit", "-q", "--allow-empty", "-m", "active")
+        self.active = git("rev-parse", "HEAD")
+        git("checkout", "-q", "-b", "side", self.old)
+        git("commit", "-q", "--allow-empty", "-m", "divergent")
+        self.divergent = git("rev-parse", "HEAD")
+        self.project = release_cutoff.ProjectRelease(name="ameesh", repo=repo,
+                                                     target="main")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def kept(self, candidate, active):
+        with mock.patch.object(release_cutoff, "send_report") as send, \
+                mock.patch.object(release_cutoff, "save_state"), \
+                mock.patch.object(release_cutoff, "write_report", return_value="/r"):
+            report = release_cutoff._kept_active(
+                config.Config(), object(), self.project, {}, {}, 1.0, "23:00",
+                candidate, active, "canon")
+        self.assertEqual(send.call_count, 1)
+        return report, send.call_args
+
+    def test_older_candidate_is_passive(self):
+        report, call = self.kept(self.old, {"vm": self.active})
+        self.assertEqual(report["divergent"], {})
+        self.assertTrue(call.kwargs.get("info"))
+        self.assertIn("plus ancienne", call.args[3])
+
+    def test_divergent_candidate_keeps_the_wake(self):
+        report, call = self.kept(self.divergent, {"vm": self.active})
+        self.assertEqual(report["divergent"], {"vm": self.active})
+        self.assertFalse(call.kwargs.get("info"))
+        self.assertIn("divergente", call.args[3])
+        self.assertIn("geste est dû", call.args[3])
+
+    def test_unreadable_ancestry_keeps_the_wake(self):
+        report, call = self.kept(self.old, {"vm": "f" * 40})
+        self.assertEqual(report["divergent"], {"vm": "f" * 40})
+        self.assertFalse(call.kwargs.get("info"))
