@@ -316,13 +316,21 @@ def _action_declarations(providers):
     return found
 
 
-def action_connectors():
+def action_connectors(*, providers=None):
     """`{name: (provider, connector)}` of the action connectors modules declare
     in ``ACTION_CONNECTORS``; a name taken twice, or by the core, is refused.
 
     L100 T1 (#4382): the registry is the core's only way to the development
     module's action connectors (`git-merge`); the core keeps `shell-noop`."""
-    return _action_declarations(_connector_providers(external=True))
+    if providers is None:
+        providers = _connector_providers(external=True)
+    return _action_declarations(providers)
+
+
+def names_action(db, project, connector, operation):
+    """Check canon ownership before falling back to direct connector defaults."""
+    from .storage import ModuleStore
+    return ModuleStore(db).names_action(project, connector, operation)
 
 
 def action_policy(db, project, provider):

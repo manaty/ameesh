@@ -206,6 +206,7 @@ class Report:
     #: que la réconciliation sache quels hôtes portent leur propre sonde sans
     #: relire le canon. Hors du schéma JSON : c'est la provenance de la lecture.
     hosts: tuple[HostEntry, ...] = ()
+    action_warnings: tuple[dict, ...] = ()
 
     def counts(self, *, required_only: bool = True) -> dict:
         out = {state: 0 for state in dc.STATES}
@@ -223,6 +224,7 @@ class Report:
                     "event_id": self.release.event_id,
                     "version": self.release.version}),
                 "counts": self.counts(),
+                "action_warnings": list(self.action_warnings),
                 "pairs": [pair.to_dict() for pair in self.pairs]}
 
 
@@ -884,9 +886,10 @@ def local_observations(registry: dc.Registry, host_class: str, *, repo=None,
 
 
 def probe_payload(host: str, host_class: str, registry: dc.Registry,
-                  readings: dict) -> dict:
+                  readings: dict, *, action_warnings=()) -> dict:
     """#10479 : la sonde locale publiable, sans donnée brute de sortie."""
     return {"host": host, "class": host_class, "registry": registry.digest,
+            "action_warnings": list(action_warnings),
             "readings": {name: {"identity": obs.identity,
                                 "fingerprint": obs.fingerprint,
                                 "expires_at": obs.expires_at,
@@ -908,7 +911,9 @@ def publish_probe(events, payload: dict, *, now: float) -> bool:
                 and (previous.get("data") or {}).get("readings")
                 == payload["readings"]
                 and (previous.get("data") or {}).get("registry")
-                == payload["registry"]):
+                == payload["registry"]
+                and (previous.get("data") or {}).get("action_warnings", [])
+                == payload.get("action_warnings", [])):
             return False
         events.record(PROBE_EVENT, obj, None, payload)
     except Exception:  # noqa: BLE001 - la publication n'est qu'une lecture partagée
@@ -922,7 +927,7 @@ def _number(value) -> float | None:
 
 
 def shared_observations(rows, registry: dc.Registry, topology, *,
-                        now: float) -> dict:
+                        now: float, warnings_by_host=None) -> dict:
     """#10479 : ``{hôte: {composant: Observation}}`` des sondes publiées.
 
     La plus récente par hôte, si elle a moins de ``PROBE_FRESH_S`` ; seuls
@@ -943,6 +948,16 @@ def shared_observations(rows, registry: dc.Registry, topology, *,
         entry = (topology or {}).get(host)
         if now - ts > PROBE_FRESH_S or entry is None or not entry.host_class:
             continue
+        if warnings_by_host is not None:
+            warnings = row["data"].get("action_warnings")
+            if isinstance(warnings, list):
+                keys = ("project", "module", "distribution", "version", "connector", "operation")
+                warnings_by_host[host] = [
+                    {"code": "project-action-unsupported", **{k: w[k] for k in keys}}
+                    for w in warnings if isinstance(w, dict)
+                    and w.get("code") == "project-action-unsupported"
+                    and all(isinstance(w.get(k), str) or (k == "version" and k in w
+                                                         and w[k] is None) for k in keys)]
         carried = {c.name for c in registry.for_host_class(entry.host_class)}
         readings = (row.get("data") or {}).get("readings")
         observations = {}
@@ -1108,18 +1123,22 @@ def report_from_db(db, cfg, *, now: float | None = None, registry=None,
         return out, versions
 
     here = None
+    warnings_by_host = {}
     host = getattr(cfg, "host", "") or ""
     if local and host:
         host_class = component_probes.host_class_of(canons, host)
         if host_class is not None:
             here = (host, local_observations(
                 registry, host_class, repo=component_probes.repository()))
+            warnings = component_probes.action_warnings(canons)
             if publish:
                 publish_probe(events, probe_payload(host, host_class, registry,
-                                                    here[1]), now=now)
+                                                    here[1], action_warnings=warnings), now=now)
     shared = shared_observations(
         events.recent_type(PROBE_EVENT, 1, PROBES_READ), registry, topology,
-        now=now)
+        now=now, warnings_by_host=warnings_by_host)
+    if here is not None:
+        warnings_by_host[host] = warnings
 
     def holder_of(role):
         report = role_run.live(db, role)
@@ -1128,9 +1147,11 @@ def report_from_db(db, cfg, *, now: float | None = None, registry=None,
 
     carriers = executor_carriers(staging_watch.executor_ticks(db), registry,
                                  holder_of)
-    return collect(registry, read_release, read_observations, history,
-                   hosts=hosts, now=now, local=here, shared=shared,
-                   carriers=carriers)
+    report = collect(registry, read_release, read_observations, history,
+                     hosts=hosts, now=now, local=here, shared=shared,
+                     carriers=carriers)
+    return replace(report, action_warnings=tuple(
+        dict(w, host=name) for name, items in sorted(warnings_by_host.items()) for w in items))
 
 
 def _age(seconds) -> str:
@@ -1170,6 +1191,9 @@ def format_report(report: Report) -> list[str]:
     counts = report.counts()
     lines.append("hôtes requis : " + ", ".join(
         "%s %d" % (state, counts[state]) for state in dc.STATES))
+    for warning in report.action_warnings:
+        lines.append("{host} {code} {project} {module} ({distribution} {version}) "
+                     "{connector}/{operation}".format(**warning))
     return lines
 
 
