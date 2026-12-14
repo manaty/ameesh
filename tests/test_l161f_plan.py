@@ -2253,12 +2253,21 @@ class PlanTest(unittest.TestCase):
             p = plan.make_plan("push", None, NOW, repo=str(REPO))
         self.assertEqual([ps["of"] for ps in p["parts"]["psql"]],
                          _full_suite_parts("psql"))
+        # #10517 : la référence est `parts.weight` sur la liste entière, pas
+        # `table[m]` : un module ajouté au pilote sans poids mesuré (#10501)
+        # est pesé par le repli du planificateur, sans KeyError ici.
         table = json.loads(parts.TABLE.read_text(encoding="utf-8"))["psql"]
+        modules = [m for ps in p["parts"]["psql"] for m in ps["modules"]]
+        reference, _fallback = parts.weight(modules, "psql")
+        for module in modules:
+            if module in table:
+                self.assertAlmostEqual(
+                    reference[module],
+                    max(float(table[module]), parts.MIN_WEIGHT), places=6)
         for ps in p["parts"]["psql"]:
             self.assertAlmostEqual(
                 ps["estimate_s"],
-                round(sum(max(float(table[m]), parts.MIN_WEIGHT)
-                          for m in ps["modules"]), 1), places=1)
+                round(sum(reference[m] for m in ps["modules"]), 1), places=1)
 
     def test_push_full_suite_skips_import_resolution(self):
         # #7590 : une poussée (main/release) ou un paquet a déjà la suite

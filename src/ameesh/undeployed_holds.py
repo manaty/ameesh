@@ -724,7 +724,35 @@ def _lot_inputs(db, ident: int, candidate: dict, registry, path_map, *,
                state=state, diff_complete=complete)
 
 
-def _write(db, lot: int, text: str, who: str) -> bool:
+def _held_by(db, lot: int, who: str, cfg=None) -> bool:
+    """La retenue mécanique de cet acteur est-elle active sur le lot ?"""
+    events = storage.of(db).progress.lot_hold_events(
+        [int(lot)], planned_waits.HOLD_NOTE_PATTERNS)
+    holds = planned_waits.active_holds(db, events, cfg=cfg)
+    return who in (holds.get(int(lot)) or {})
+
+
+def _needs_write(db, lot: int, text: str, who: str, cfg=None) -> bool:
+    """Le geste a-t-il encore un effet, sous le verrou du lot ?
+
+    #10516 : `work.note(once=True)` déduplique le texte exact sur tout
+    l'historique du lot. Une retenue reposée après une levée identique (un
+    évaluateur ancien pendant un déploiement roulant, 14/12) ne pouvait donc
+    plus jamais être relevée : la levée, identique à la précédente, était
+    silencieusement écartée. La décision se prend désormais sur l'état actif
+    de la retenue : une pose ne s'écrit que sans retenue active, une levée
+    que si elle en a encore une. Deux passages concurrents restent idempotents
+    et une même levée se réécrit après une nouvelle pose.
+    """
+    held = _held_by(db, lot, who, cfg=cfg)
+    if planned_waits.is_lift_note(text):
+        return held
+    if planned_waits.is_hold_note(text):
+        return not held
+    return False
+
+
+def _write(db, lot: int, text: str, who: str, *, cfg=None) -> bool:
     """Écrit une note mécanique sous le verrou du lot, sans passer par les
     gardes de `work.note` (acteur synthétique sans identité liée).
 
@@ -735,13 +763,17 @@ def _write(db, lot: int, text: str, who: str) -> bool:
         row = work.get(db, lot)
         if row is None or row.get("state") not in lifecycle.DELIVERED:
             return False
-        storage.of(db).work.note(lot, row["state"], text, who, once=True)
+        if not _needs_write(db, lot, text, who, cfg=cfg):
+            return False
+        storage.of(db).work.note(lot, row["state"], text, who)
         return True
     with db.transaction() as tx:
         row = storage.of(tx).work.lock(lot)
         if row is None or row.get("state") not in lifecycle.DELIVERED:
             return False
-        storage.of(tx).work.note(lot, row["state"], text, who, once=True)
+        if not _needs_write(tx, lot, text, who, cfg=cfg):
+            return False
+        storage.of(tx).work.note(lot, row["state"], text, who)
     return True
 
 
@@ -811,7 +843,8 @@ def reconcile_from_db(db, cfg, report: cr.Report, *, dry_run: bool = False,
             continue
         written = False
         if not dry_run:
-            written = _write(db, plan.lot, plan.note, actor(plan.component))
+            written = _write(db, plan.lot, plan.note, actor(plan.component),
+                             cfg=cfg)
         actions.append(dict(plan.to_dict(), written=written))
     return {"schema": SCHEMA, "bounds": bounds.to_dict(), "dry_run": dry_run,
             "reason": "", "lots": len(lots),

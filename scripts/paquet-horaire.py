@@ -356,6 +356,11 @@ PROOF_CLIENT_GUARD = "client-guard"
 MAX_ATTEMPTS = 3
 #: un porteur sans tentative plus jeune que ce délai : création en cours
 CREATION_GRACE = 300
+#: #10515 (récidive de #10237) : délai laissé à un regel à la main (correction
+#: en avant poussée sur le paquet) pour enregistrer l'instantané de sa
+#: composition ; avant ce délai, une tête gelée sans composition lisible
+#: attend le tic suivant au lieu de le faire échouer.
+SNAPSHOT_GRACE = 15 * 60
 #: #4113, mesure auditeur #153989 du 28/10 : médiane 164 min, 112 paquets.
 CARRIER_ESTIMATE = "165m"
 CARRIER_ESTIMATE_SOURCE = "auditeur #153989, 28/10/2026 : médiane 164 min sur 112 paquets (#4113)"
@@ -2635,6 +2640,24 @@ def contract_result_at(ctx: Context, item: dict, sha: str):
     return read(item, head=sha, tree=tree, target=ctx.target) if tree else None
 
 
+def snapshot_pending(ctx: Context, item: dict, sha: str, exc: HoraireError) -> str:
+    """#10515 : une tête gelée depuis moins de `SNAPSHOT_GRACE` dont la
+    composition est illisible attend le tic suivant.
+
+    Un regel à la main (correction en avant poussée sur le paquet) précède
+    l'enregistrement de l'instantané de sa composition ; un tic tombé entre
+    les deux sortait en rc 1 et rouvrait l'empreinte. Passé le délai, ou sans
+    horodatage de gel, l'absence reste un échec, comme avant.
+    """
+    frozen = frozen_ts(item)
+    if not frozen or ctx.now - frozen >= SNAPSHOT_GRACE:
+        raise exc
+    return ("#%d : tête gelée %s il y a %d min sans composition lisible "
+            "(instantané attendu, délai %d min) : le tic suivant relit ; %s"
+            % (int(item["id"]), sha[:12], int(ctx.now - frozen) // 60,
+               SNAPSHOT_GRACE // 60, exc))
+
+
 def waived(item: dict) -> bool:
     """#6933 : « verdict non requis » déjà posé (pose automatique d'un
     véhicule sans delta propre, #4109, ou tic précédent)."""
@@ -2696,7 +2719,10 @@ def publish(ctx: Context, item: dict) -> str:
             ctx.note(carrier, MARK_CI + sha)
         return finished_red(ctx, item, sha, run, noted)
     if publication_mode(ctx) != "legacy":
-        proof = contract_result_at(ctx, item, sha)
+        try:
+            proof = contract_result_at(ctx, item, sha)
+        except HoraireError as exc:
+            return snapshot_pending(ctx, item, sha, exc)
         if proof is None or proof["result"]["state"] == "red":
             return attempt(ctx, carrier, auto.package_name(str(item.get("branch") or "")),
                            Attempt(RECOMPOSITION, 1, sha, run_id=CONTRACT_PROOF_RUN,
@@ -3002,7 +3028,10 @@ def follow(ctx: Context, item: dict) -> str:
     if MARK_CI + sha not in noted:
         return publish(ctx, item)
     if publication_mode(ctx) != "legacy":
-        proof = contract_result_at(ctx, item, sha)
+        try:
+            proof = contract_result_at(ctx, item, sha)
+        except HoraireError as exc:
+            return snapshot_pending(ctx, item, sha, exc)
         state = proof["result"]["state"] if proof else "absent (non qualifié)"
         ctx.say("#%d : résultat contrats %s sur %s ; résultat ci-full lu séparément"
                 % (carrier, state, sha[:12]))
