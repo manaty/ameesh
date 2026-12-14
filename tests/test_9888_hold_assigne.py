@@ -130,15 +130,25 @@ class SelfHoldDebitTest(unittest.TestCase):
         self.assertEqual([row["lot"] for row in report["human_waits"]], [6625])
         self.assertEqual(report["totals"]["flagged_holds"], 0)
 
-    def test_decision_ouverte_d_un_autre_lot_ne_couvre_pas_le_hold(self):
+    def test_decision_citee_d_un_autre_lot_couvre_le_hold(self):
         report = run(
             items=[item(6625)],
             events=[event(6625, 1, T - 3 * H,
                           "hold: décision owner #246019 sur la prod")],
             decisions=[{"id": 246019, "lot": 1234,
                         "due_ts": T + 2 * H, "state": "pending"}])
-        self.assertEqual([row["kind"] for row in report["slow_waits"]], ["hold"])
-        self.assertEqual(report["totals"]["flagged_holds"], 1)
+        self.assertEqual(report["slow_waits"], [])
+        self.assertEqual([row["lot"] for row in report["human_waits"]], [6625])
+        self.assertEqual(report["totals"]["flagged_holds"], 0)
+
+    def test_decision_compagnon_close_ou_absente_ne_couvre_pas(self):
+        for history in ([], [{"id": 246019, "lot": 1234, "state": "closed"}]):
+            with self.subTest(history=history):
+                report = run(items=[item(6625)], events=[event(
+                    6625, 1, T - 3 * H, "hold: décision owner #246019")],
+                    decision_history=history)
+                self.assertEqual(report["totals"]["flagged_holds"], 1)
+                self.assertEqual(check(report), 2)
 
     def test_decision_ouverte_en_collision_avec_un_numero_de_lot_reste_humaine(self):
         # #9888 : décisions et lots sont deux espaces d'identifiants. Une
@@ -181,6 +191,22 @@ class SelfHoldDebitTest(unittest.TestCase):
         self.assertEqual([row["kind"] for row in report["slow_waits"]], ["hold"])
         self.assertEqual(report["human_waits"], [])
 
+    def test_dependance_humaine_declaree_couvre_le_hold(self):
+        for state, decisions in (("waiting_human", []),
+                                 ("build", [{"id": 246019, "lot": 6624}])):
+            with self.subTest(state=state):
+                report = run(items=[item(6624), item(6625)],
+                    events=[event(6624, 1, T - H, "attente", state=state),
+                            event(6625, 2, T - 3 * H, "hold: attend #6624")],
+                    dependencies={6625: [{"blocking": True, "blocker_id": 6624}]},
+                    decisions=decisions)
+                self.assertEqual(report["slow_waits"], [])
+                row = next(r for r in report["human_waits"] if r["lot"] == 6625)
+                self.assertEqual(row["blocking_human"][0]["lot"], 6624)
+                self.assertEqual(row["blocking_human"][0]["decisions"],
+                                 [246019] if decisions else [])
+                self.assertEqual(check(report), 0)
+
     def test_hold_citant_une_dependance_declaree_n_est_pas_une_attente_d_agent(self):
         report = run(
             items=[item(6624, branch="lot/6624-amont"),
@@ -191,6 +217,18 @@ class SelfHoldDebitTest(unittest.TestCase):
             dependencies={6625: [{"blocking": True, "blocker_id": 6624}]})
         self.assertEqual(report["slow_waits"], [])
         self.assertEqual(report["human_waits"], [])
+
+    def test_branche_cible_citee_en_attente_humaine(self):
+        report = run(items=[item(6624, branch="lot/6624-amont"),
+                            item(6625, branch_target="lot/6624-amont")],
+                     events=[event(6624, 1, T - H, "attente owner",
+                                   state="waiting_human"),
+                             event(6625, 2, T - 3 * H,
+                                   "hold: attend #6624 avant la bascule")])
+        self.assertEqual(report["slow_waits"], [])
+        row = next(r for r in report["human_waits"] if r["lot"] == 6625)
+        self.assertEqual(row["blocking_human"][0]["lot"], 6624)
+        self.assertEqual(check(report), 0)
 
     def test_hold_citant_la_branche_cible_d_un_lot_ouvert_n_est_pas_une_attente_d_agent(self):
         report = run(

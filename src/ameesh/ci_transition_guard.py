@@ -11,6 +11,14 @@ class Unreadable(RuntimeError):
     pass
 
 
+# GitHub-hosted image labels, explicitly listed families and suffixes only
+# (ubuntu-24.04-arm, macos-26-intel, windows-2025…); any other label, even
+# shaped alike (`macos-26-gpu-custom`, `ubuntu-99-invented`), is unknown and
+# never proof of hosted capacity (B ameesh-cx2 on #10554).
+HOSTED_LABEL = re.compile(
+    r'ubuntu-(latest|[0-9]{2}\.04)(-arm)?'
+    r'|macos-(latest|[0-9]{2})(-(intel|large|xlarge))?'
+    r'|windows-(latest|20[0-9]{2})|windows-11-arm')
 LIVE = ('in_progress', 'queued', 'requested', 'waiting', 'pending')
 BUSY_JOBS = ('queued', 'in_progress')
 
@@ -23,6 +31,48 @@ def _listing(data, key):
             or count != len(items) or any(not isinstance(item, dict) for item in items)):
         raise Unreadable('incomplete GitHub listing')
     return items
+
+
+def _labels(values, what):
+    if not isinstance(values, list):
+        raise Unreadable('invalid %s labels' % what)
+    out = set()
+    for value in values:
+        name = value.get('name') if isinstance(value, dict) else value
+        if not isinstance(name, str):
+            raise Unreadable('invalid %s labels' % what)
+        if name.strip():
+            out.add(name.strip().casefold())
+    return out
+
+
+def _registered(runners):
+    """Label sets of every registered runner, or None if any is unreadable."""
+    known = []
+    for runner in runners:
+        if not isinstance(runner.get('labels'), list):
+            return None
+        known.append(_labels(runner['labels'], 'runner'))
+    return known
+
+
+def _github_hosted(job, known, runner_names):
+    """#10554 (as #7935 in ci.py): a job asking only GitHub-hosted image
+    labels that no registered self-hosted runner carries waits for GitHub's
+    capacity and can never land on a target VM.
+
+    Missing, empty or unknown labels (`gpu-custom`), `self-hosted`, an
+    unreadable runner listing or a job already on a registered runner are
+    ambiguous: the job still counts.
+    """
+    if known is None or job.get('labels') is None:
+        return False
+    labels = _labels(job['labels'], 'job')
+    if not labels or not all(HOSTED_LABEL.fullmatch(label) for label in labels):
+        return False
+    if job.get('runner_name') in runner_names:
+        return False
+    return not any(labels <= runner for runner in known)
 
 
 def before_drain(read, repo, runner_names, *, max_calls=100):
@@ -61,6 +111,8 @@ def before_drain(read, repo, runner_names, *, max_calls=100):
         raise Unreadable('target runners missing')
     if any(r['busy'] or r['status'] != 'online' for r in matches.values()):
         return False
+    known = _registered(runners)
+    registered = {runner['name'] for runner in runners}
 
     runs = set()
     for status in LIVE:
@@ -77,7 +129,7 @@ def before_drain(read, repo, runner_names, *, max_calls=100):
             status = job.get('status')
             if not isinstance(status, str) or status not in ('queued', 'in_progress', 'completed', 'waiting', 'pending', 'requested'):
                 raise Unreadable('invalid job status')
-            if status in BUSY_JOBS:
+            if status in BUSY_JOBS and not _github_hosted(job, known, registered):
                 return False
     return True
 
@@ -100,6 +152,11 @@ def after_drain(read, repo, runner_names, *, max_calls=100):
         except Exception:
             raise Unreadable('GitHub read failed') from None
 
+    runners = _listing(get('repos/%s/actions/runners?per_page=100' % repo), 'runners')
+    if any(not isinstance(runner.get('name'), str) for runner in runners):
+        raise Unreadable('invalid runner name')
+    known = _registered(runners)
+    registered = {runner['name'] for runner in runners}
     runs = set()
     for status in LIVE:
         for run in _listing(get('repos/%s/actions/runs?status=%s&per_page=100'
@@ -116,7 +173,9 @@ def after_drain(read, repo, runner_names, *, max_calls=100):
                 raise Unreadable('invalid job status')
             if name is not None and not isinstance(name, str):
                 raise Unreadable('invalid job runner')
-            if status == 'in_progress' or (status != 'completed' and name in runner_names):
+            if status == 'in_progress' and not _github_hosted(job, known, registered | runner_names):
+                return False
+            if status != 'completed' and name in runner_names:
                 return False
     return True
 
