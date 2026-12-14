@@ -1077,8 +1077,9 @@ Tous ses rapports vont à `mesh-design`, l'orchestrateur du projet ameesh, dans
 le fil du projet que lit le propriétaire.
 
 * **Chaque passage court** : préparer un rapport court, en langage courant.
-  L'envoyer avec `ameesh auditor report` selon le filtre ci-dessous. Trois parties
-  au plus : ce qui va mal, ce qu'il a fait (avec l'inverse), ce qu'il propose.
+  Ne l'envoyer que selon le filtre ci-dessous, avec `ameesh auditor report`.
+  Trois parties au plus : ce qui va mal, ce qu'il a fait (avec l'inverse), ce
+  qu'il propose.
   Il **commence par le tableau de débit** (`ameesh debit`) et, pour chaque
   attente de plus de 2 h, par le geste fait (niveau 1) ou le pilote nommé.
   Il donne aussi les **heures-agent au repos** et la **perte au reset** par
@@ -1088,17 +1089,40 @@ le fil du projet que lit le propriétaire.
   d'agents réveillables au repos (#3256), est un défaut.
 
   **Filtre du rapport vers mesh-design (#7894)** — règle de l'auditeur,
-  acceptée par auditeur le 20/11/2026, courrier #228530 (analyse #228274,
-  proposition e) ; `expire: 2026-12-20`. Ce filtre concerne le compte
-  rendu sortant ; le réveil horaire reste régi par #6643.
-  Comparer au **dernier rapport envoyé**, sans limite horaire : code de sortie
-  du débit ; attentes de plus de 2 h avec leur identifiant, pilote et geste ;
-  identifiants d'alertes ; tranche des agents réveillables au repos (seuil du
-  canon, #3256). Ne pas inclure les âges, horodatages ni la formulation du
-  rapport. Chaque attente nouvelle, changement de pilote ou de geste, alerte
-  nouvelle, ou franchissement du seuil de repos dans un sens ou l'autre fait
-  donc partir le rapport. Une disparition de ces éléments est aussi une
-  information nouvelle.
+  révisée le 14/12/2026 (analyse de nuit #255151, proposition 2 ; accord
+  mesh-design #255155 (2) ; lot #10454) ; elle remplace la règle du
+  20/11/2026 (#228530, analyse #228274, proposition e) ; `expire: 2027-01-13`.
+  Ce filtre concerne le compte rendu sortant ; le réveil horaire reste régi
+  par #6643.
+
+  Le rapport ne part que sur un **écart nouveau**, un **geste dû**, ou sur
+  l'une des exceptions explicites ci-dessous (`--activity`, `--summary`). Un
+  écart nouveau est un débit qui passe en code 2 (rouge) ; une attente
+  nouvelle de plus de 2 h (blocage), avec son identifiant, son pilote et son
+  geste ; une alerte nouvelle ; le seuil des agents réveillables au repos
+  (20 %, #3256) franchi vers le haut (dérive hors seuil). Un geste dû est une
+  action attendue de mesh-design — un avis à rendre, une fusion à faire, un
+  hold à lever, une décision à prendre — que l'auditeur signale par
+  `--needs-action`.
+
+  Le reste ne justifie pas de rapport immédiat : changement de pilote ou de
+  geste sur une attente déjà connue, disparition d'une attente ou d'une alerte,
+  retour sous le seuil de repos, débit redevenu vert. Il va au résumé
+  quotidien, ou en `--info` (sans réveil) si l'auditeur juge utile de le
+  porter avant ; un geste de niveau 1 effectué ou une proposition faite suit
+  `--activity`. Un écart déjà signalé qui persiste sans changement ne se
+  répète pas : le dernier rapport le porte, et le résumé quotidien le rappelle.
+
+  L'auditeur n'appelle `ameesh auditor report` que sur un écart nouveau, un
+  geste dû, ou l'une des exceptions (`--activity`, `--summary`). La commande
+  compare au **dernier rapport envoyé**, sans limite horaire, les quatre
+  observations ci-dessus — code de sortie du débit, attentes de plus de 2 h,
+  identifiants d'alertes, tranche des agents réveillables au repos — et évite
+  de répéter un rapport inchangé. Elle ne connaît pas encore la notion
+  d'écart nouveau : c'est l'appel de l'auditeur qui la porte, et un débit
+  rouge y reste renvoyé à chaque passage ; un lot de suite alignera ce
+  déclencheur sur la règle. Ne pas inclure les âges, horodatages ni la
+  formulation du rapport.
 
   Fournir ces observations dans un fichier JSON sous `$TMPDIR`, par exemple :
   `{"debit_check":0,"waits":[],"alerts":[],"idle_over_threshold":false}`.
@@ -1117,18 +1141,20 @@ le fil du projet que lit le propriétaire.
   ```
 
   Ajouter `--activity` pour un geste de niveau 1 effectué ou une proposition
-  faite pendant ce passage : ils imposent un rapport même si les observations
-  restent identiques. Ajouter `--needs-action` quand mesh-design doit agir :
-  le rapport part alors normalement et le réveille. Sinon, il part en `info`,
-  sans réveil. Ajouter `--summary daily` au premier passage après 08:00 et
-  `--summary weekly` pour le résumé du lundi : ils partent toujours, servent
-  de signe de vie et établissent une nouvelle référence de comparaison.
-  Si le débit vaut 0, que les observations sont identiques et qu'aucune de
-  ces exceptions ne s'applique, **aucun courrier**, même « rien à signaler ».
-  La commande met à jour le texte de statut (`agent-mail status`) dans les
-  deux cas. Le journal porte `auditor.report` à l'envoi, avec l'empreinte
-  comparée et l'identifiant du courrier, ou `auditor.report_skipped` au saut ;
-  un saut ne remplace pas la référence du dernier envoi.
+  faite pendant ce passage : ils imposent un rapport `info`, même si les
+  observations restent identiques. Ajouter `--needs-action` quand mesh-design
+  doit agir : le rapport part alors normalement et le réveille. Sinon, un
+  rapport part en `info`, sans réveil. Ajouter `--summary daily` au premier
+  passage après 08:00 et `--summary weekly` pour le résumé du lundi : ils
+  partent toujours, servent de signe de vie et établissent une nouvelle
+  référence de comparaison. Si le passage ne présente ni écart, ni geste dû,
+  ni geste fait, ni résumé, **aucun courrier**, même « rien à signaler » :
+  l'auditeur n'appelle pas la commande et le résumé quotidien porte le reste.
+  La commande, quand elle est appelée, met à jour le texte de statut
+  (`agent-mail status`) dans les deux cas. Le journal porte `auditor.report` à
+  l'envoi, avec l'empreinte comparée et l'identifiant du courrier, ou
+  `auditor.report_skipped` au saut ; un saut ne remplace pas la référence du
+  dernier envoi.
 * **Un corps qui cite une commande** (backticks, `$(…)`) ne part jamais entre
   guillemets doubles : le shell de l'auditeur l'exécuterait avant l'envoi.
   Envoyer le corps sur l'entrée standard, avec un délimiteur entre apostrophes
@@ -1145,7 +1171,9 @@ le fil du projet que lit le propriétaire.
   `--kind event --urgent` à `mesh-design`, que l'exécuteur traite en priorité.
 * **Résumé quotidien**, au premier passage après 08:00 : dépense de la veille,
   capacité de forfait perdue, gestes faits, correctifs déployés, propositions
-  en attente.
+  en attente, et les changements sans écart du filtre (pilote ou geste d'une
+  attente connue, disparition d'attente ou d'alerte, retour sous le seuil,
+  débit redevenu vert).
 * **Résumé hebdomadaire**, le lundi au premier passage après 08:00 : la mesure
   de son utilité.
 * `agent-mail status "audit 14:00 : <une ligne>"` à la fin de chaque passage.
