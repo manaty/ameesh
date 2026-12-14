@@ -3,8 +3,9 @@
 
 Les témoins portent sur les règles conservatrices (renommage entre deux
 composants, suppression, chemin inconnu non concluant), sur un lot qui ne
-touche que le staging, sur la carte du dépôt (``deploy/vm-adapter/remote/``
-relié aux helpers root), sur le refus d'une carte invalide et sur l'absence
+touche que le staging, sur la carte du dépôt (``deploy/vm-adapter/remote/`` : chaque
+helper a son script, ``checks/**`` n'est porté par aucun composant),
+sur le refus d'une carte invalide et sur l'absence
 de nom d'hôte ou de client dans le moteur (§7). Aucun hold, aucun cycle de
 vie : c'est la part de #10439.
 """
@@ -188,19 +189,43 @@ class AmeeshMapTest(unittest.TestCase):
     def impact(self, *changes):
         return dp.components_touched(self.registry, self.map, changes)
 
-    def test_remote_tree_is_tied_to_the_root_helpers(self):
-        for path in ("deploy/vm-adapter/remote/vm-remote.py",
-                     "deploy/vm-adapter/remote/adapter-reinstall.py",
-                     "deploy/vm-adapter/remote/checks/x"):
+    def test_each_helper_script_is_its_own_root_component(self):
+        # #10488 : la règle « remote/* » rangeait aussi checks/** et les
+        # fichiers reposés par le staging ; chaque helper ne porte plus que
+        # son propre script, jamais celui de l'autre.
+        for path, name in (
+                ("deploy/vm-adapter/remote/adapter-catchup.py",
+                 "adapter-catchup"),
+                ("deploy/vm-adapter/remote/adapter-reinstall.py",
+                 "adapter-reinstall")):
             with self.subTest(path=path):
                 impact = self.impact(Change("M", path))
                 self.assertTrue(impact.conclusive)
-                self.assertTrue({"adapter-catchup", "adapter-reinstall"}
-                                <= set(impact.components()))
+                self.assertEqual((name,), impact.components())
                 self.assertEqual({"root"},
                                  {t.placement for t in impact.off_staging()})
                 self.assertEqual({"bureau"},
                                  {t.executor for t in impact.off_staging()})
+
+    def test_checks_and_staging_root_files_hold_no_component(self):
+        # Posés par le staging lui-même (adapter-catchup, #9837), leur retard
+        # est suivi par controles-vm ; aucun hold root.
+        for path in ("deploy/vm-adapter/remote/checks/health.py",
+                     "deploy/vm-adapter/remote/checks/x",
+                     "deploy/vm-adapter/remote/vm-remote.py"):
+            with self.subTest(path=path):
+                impact = self.impact(Change("M", path))
+                self.assertTrue(impact.conclusive)
+                self.assertEqual((), impact.components())
+
+    def test_vm_adapter_units_keep_the_vm_adapter_component(self):
+        for path in ("deploy/vm-adapter/ameesh-vm-adapter.service",
+                     "deploy/vm-adapter/ameesh-vm-adapter.timer",
+                     "deploy/vm-adapter/commandes/vm-commande.py"):
+            with self.subTest(path=path):
+                impact = self.impact(Change("M", path))
+                self.assertTrue(impact.conclusive)
+                self.assertEqual(("vm-adapter",), impact.components())
 
     def test_package_code_reaches_every_installed_venv(self):
         impact = self.impact(Change("M", "src/ameesh/vm_adapter.py"))

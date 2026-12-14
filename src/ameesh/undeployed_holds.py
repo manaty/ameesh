@@ -191,12 +191,22 @@ def assess(lots, *, report: cr.Report, bounds, registry: dc.Registry,
     ``lots`` : les ``Lot`` candidats ; ``current`` : ``{lot: {composant:
     since}}`` des retenues mécaniques encore actives ; ``footprint_lots`` :
     ``{(hôte, composant): lot}`` des lots de pose V4 ouverts.
+
+    #10488 : le rapport et le registre en vigueur doivent décrire le même
+    monde. Si ``report.registry_digest`` diffère du registre donné (registre
+    changé entre la lecture du rapport et ce passage), les paires ne sont
+    plus une preuve : aucun geste de sonde n'est décidé, seules les retenues
+    dont le composant n'est plus hors staging sont levées. Le passage suivant,
+    avec un rapport du registre courant, tranche.
     """
     now = time.time() if now is None else float(now)
     if bounds is None or report.release is None or not report.stable:
         return ()
     current = current or {}
     footprint_lots = dict(footprint_lots or ())
+    known = set(registry.names())
+    registry_changed = bool(getattr(report, "registry_digest", "")
+                            and report.registry_digest != registry.digest)
     plans: list[Plan] = []
     for lot in lots:
         held = dict(current.get(int(lot.id)) or {})
@@ -210,8 +220,11 @@ def assess(lots, *, report: cr.Report, bounds, registry: dc.Registry,
                          "d'objet" % name,
                     version=_release_label(report.release)))
             continue
+        touched = {touch.component: touch for touch in lot.touches}
         components = _components(lot, registry)
-        for name in sorted(components):
+        # Rapport d'un autre registre : ses paires ne prouvent plus rien.
+        names = () if registry_changed else sorted(components)
+        for name in names:
             component = components[name]
             pairs = _required_pairs(report, name)
             if not pairs:
@@ -303,16 +316,29 @@ def assess(lots, *, report: cr.Report, bounds, registry: dc.Registry,
                     "composant hors staging non posé sur tous les hôtes requis",
                     note=note, version=_release_label(report.release),
                     hosts=tuple(sorted(pair.host for pair in pairs))))
-        if lot.conclusive:
-            for name in sorted(set(held) - set(components)):
-                # Le composant n'est plus déclaré par la carte : la
-                # dépendance a disparu, la retenue n'a plus d'objet.
-                plans.append(Plan(
-                    int(lot.id), name, "", "lift",
-                    "composant plus touché par le diff",
-                    note="unhold: composant plus touché — %s : la carte du "
-                         "diff ne le déclare plus" % name,
-                    version=_release_label(report.release)))
+        for name in sorted(set(held) - set(components)):
+            # #10488 : une retenue existante est recalculée à chaque passage
+            # avec le registre et la carte en vigueur. Un composant retiré du
+            # registre ou désormais posé par le staging n'a plus d'objet ; un
+            # diff non prouvé reste conservateur pour un composant connu qui
+            # n'est pas devenu staging.
+            if name not in known:
+                reason = "registre changé : composant retiré du registre"
+                note = ("unhold: registre changé — %s : le composant n'est "
+                        "plus déclaré par le registre des composants" % name)
+            elif registry.get(name).placement == "staging":
+                reason = "registre changé : composant plus posé hors staging"
+                note = ("unhold: registre changé — %s : le registre le "
+                        "déclare désormais posé par le staging" % name)
+            elif lot.conclusive:
+                reason = "registre changé : la carte du diff ne le déclare plus"
+                note = ("unhold: registre changé — %s : la carte du diff ne "
+                        "le déclare plus" % name)
+            else:
+                continue
+            plans.append(Plan(
+                int(lot.id), name, "", "lift", reason, note=note,
+                version=_release_label(report.release)))
     return tuple(plans)
 
 
@@ -728,7 +754,14 @@ def _registry_and_map():
     map_path = path.parent / "deployed-paths.json"
     if not map_path.is_file():
         raise HoldError("carte deploy/deployed-paths.json absente")
-    return registry, dp.load_path_map(map_path, registry)
+    try:
+        path_map = dp.load_path_map(map_path, registry)
+    except dp.RegistryError as exc:
+        # Un composant retiré du registre peut rester nommé par la carte le
+        # temps d'un passage : la carte est inutilisable, aucun lot n'est
+        # deviné, et le message nomme l'incohérence (pas de traceback).
+        raise HoldError("carte et registre incohérents : %s" % exc) from exc
+    return registry, path_map
 
 
 def reconcile_from_db(db, cfg, report: cr.Report, *, dry_run: bool = False,
