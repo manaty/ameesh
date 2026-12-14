@@ -537,9 +537,13 @@ class VmAgentsHarness(unittest.TestCase):
             shutil.copy2(DEPLOY / nom, cible)
         # #8062 : la sentinelle des identifiants est posee par `installer` depuis
         # l'instantane du code cible ; ses unites doivent y etre.
+        # #10438 : la reconciliation des composants est posee par le meme
+        # `installer`, donc ses unites aussi.
         cible = self.origin / 'deploy/systemd'
         cible.mkdir(parents=True, exist_ok=True)
-        for nom in ('ameesh-credentials.service', 'ameesh-credentials.timer'):
+        for nom in ('ameesh-credentials.service', 'ameesh-credentials.timer',
+                    'ameesh-staging-components.service',
+                    'ameesh-staging-components.timer'):
             shutil.copy2(ROOT / 'deploy/systemd' / nom, cible / nom)
         shutil.copy2(ROOT / '.gitignore', self.origin / '.gitignore')
         (self.origin / 'src/ameesh/migrations').mkdir(parents=True)
@@ -689,6 +693,20 @@ class VmAgentsInstallTest(VmAgentsHarness):
         self.assertIn('--user enable --now ameesh-credentials.timer', log)
         self.assertIn('--user daemon-reload', log)
         self.assertIn('minuterie des identifiants', p.stdout)
+
+    def test_install_installs_and_enables_the_components_reconciler(self):
+        # #10438 : la réconciliation des lots de pose est posée par le même
+        # `installer`, sur chaque VM d'agents requise ; sans elle, un décalage
+        # au-delà de la borne reste sans lot.
+        p = self.run_vm('installer', self.target)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        unites = self.vmhome / '.config/systemd/user'
+        for nom in ('ameesh-staging-components.service',
+                    'ameesh-staging-components.timer'):
+            self.assertTrue((unites / nom).is_file(), nom)
+        log = (self.state / 'systemctl.log').read_text()
+        self.assertIn('--user enable --now ameesh-staging-components.timer', log)
+        self.assertIn('minuterie de réconciliation', p.stdout)
 
     def test_a_stopped_persona_active_unit_is_reloaded_into_the_new_code(self):
         # #1131/#1633 : la persona arrêtée par le propriétaire n'est pas
