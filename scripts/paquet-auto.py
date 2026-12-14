@@ -2010,6 +2010,89 @@ def remote_branch(repo: Path, branch: str) -> str | None:
     return text.split()[0] if text else None
 
 
+#: #10517 : sujet du commit de pliage du contrat (#8395), le seul commit simple
+#: que paquet-auto pose sur la branche d'un porteur, avec le manifeste
+#: historique (seul fichier `MANIFEST_DIR/MANIFEST_PREFIX*`).
+CONTRACT_FOLD_SUBJECT = "contrat module v1 : révisions "
+#: #10517 : le trailer des fusions d'unités (`paquet-compose.TRAILER_RE`).
+FORWARD_TRAILER_RE = re.compile(r"(?im)^[ \t>*-]*ameesh-work[ \t]*:[ \t]*#?\d+[ \t]*$")
+
+
+def _merge_has_own_content(repo: Path, merge: str, parents: list[str]) -> bool:
+    """#10517 : la fusion porte-t-elle un contenu hors de la fusion automatique ?
+
+    Même calcul que la vérification de chaîne (`git merge-tree --write-tree`,
+    la stratégie de `paquet-compose`) : un conflit, une fusion à plus de deux
+    parents ou un arbre différent de celui de la fusion propre de ses parents
+    est un apport propre (résolution, amendement)."""
+    if len(parents) != 2:
+        return True
+    merged = git(repo, "merge-tree", "--write-tree", parents[0], parents[1],
+                 check=False)
+    tree = _decode(merged.stdout).split("\n", 1)[0].strip()
+    return merged.returncode != 0 or tree != tree_of(repo, merge)
+
+
+def forward_commits(repo: Path, base_sha: str, pushed: str) -> list[tuple[str, str]]:
+    """#10517 : les commits de la branche poussée hors composition.
+
+    Une recomposition repart de la base et reprend chaque unité à sa source
+    composée : un commit posé en avant sur la branche du porteur (correction
+    du pilote, h-20261214-16 : f6da0c18 perdu en 7525f09f) disparaîtrait sous
+    `--force-with-lease`. Rend `(sha, sujet)` des commits de la première
+    parente de `pushed`, absents de `base_sha` (ni par SHA ni par contenu,
+    `--cherry-pick`), qui ne sont ni une fusion ni un commit du composeur
+    (pliage du contrat, manifeste seul), puis les fusions sans trailer
+    `ameesh-work:` dont le second parent n'est pas dans la base (correction
+    fusionnée, relecture B #54805/#54806) et toute fusion dont l'arbre n'est
+    pas la fusion automatique de ses parents (B #54810/#54811).
+    """
+    proc = git(repo, "rev-list", "--first-parent", "--no-merges", "--cherry-pick",
+               "--right-only", "--reverse", "%s...%s" % (base_sha, pushed),
+               check=False)
+    if proc.returncode != 0:
+        raise PaquetAutoError("rev-list %s...%s : %s"
+                              % (base_sha[:12], pushed[:12], _tail(_decode(proc.stderr))))
+    found: list[tuple[str, str]] = []
+    for sha in _decode(proc.stdout).split():
+        subject = out(repo, "log", "-1", "--format=%s", sha)
+        if subject.startswith(CONTRACT_FOLD_SUBJECT):
+            continue
+        files = out(repo, "diff-tree", "--no-commit-id", "--name-only", "-r",
+                    sha).splitlines()
+        if files and all(path.startswith("%s/%s" % (MANIFEST_DIR, MANIFEST_PREFIX))
+                         for path in files):
+            continue
+        found.append((sha, subject))
+    # Une correction fusionnée sur la branche (merge --no-ff) échappe à la
+    # passe ci-dessus : toute fusion de la première parente sans trailer
+    # `ameesh-work:` (donc pas une unité composée) dont le second parent n'est
+    # pas déjà dans la base (mise à jour depuis la cible) est nommée aussi.
+    # B #54810/#54811 : avant ces deux exemptions, une fusion dont l'arbre
+    # n'est pas la fusion automatique de ses parents (résolution de conflit,
+    # amendement) porte un contenu propre que la recomposition ne reproduit
+    # pas : elle est nommée, trailer ou non.
+    merges = out(repo, "log", "--first-parent", "--merges", "--reverse",
+                 "--format=%H%x1f%P%x1f%s%x1f%B%x1e",
+                 "%s..%s" % (base_sha, pushed))
+    for record in merges.split("\x1e"):
+        fields = record.strip().split("\x1f", 3)
+        if len(fields) < 4:
+            continue
+        sha, parents, subject, body = fields
+        if _merge_has_own_content(repo, sha, parents.split()):
+            found.append((sha, subject))
+            continue
+        if FORWARD_TRAILER_RE.search(body):
+            continue
+        second = parents.split()[1] if len(parents.split()) > 1 else ""
+        if not second or git(repo, "merge-base", "--is-ancestor", second, base_sha,
+                             check=False).returncode == 0:
+            continue
+        found.append((sha, subject))
+    return found
+
+
 # ---------------------------------------------------------------------------
 # Verrou de composition (#4329)
 # ---------------------------------------------------------------------------
@@ -9769,6 +9852,22 @@ def compose_packet(args: argparse.Namespace) -> int:
             if remote_sha:
                 git(repo, "fetch", "--no-tags", "origin", branch, check=False)
                 remote_sha = rev(repo, "origin/" + branch) or remote_sha
+                # #10517 : une recomposition ne perd jamais en silence un
+                # commit posé en avant sur la branche (correction du pilote) :
+                # elle refuse et le nomme, sauf abandon explicite.
+                ahead = forward_commits(repo, base_sha, remote_sha)
+                if ahead and not getattr(args, "drop_forward", False):
+                    raise InputError(
+                        "%s porte %d commit(s) hors des unités composées : %s ; "
+                        "une recomposition les perdrait (#10517). Les rejouer "
+                        "dans un lot (ou sur la tête recomposée), ou relancer "
+                        "avec --drop-forward pour les abandonner"
+                        % (branch, len(ahead),
+                           ", ".join("%s « %s »" % (sha[:12], subject)
+                                     for sha, subject in ahead)))
+                for sha, subject in ahead:
+                    print("--drop-forward : commit en avant %s « %s » abandonné"
+                          % (sha[:12], subject), flush=True)
             ensure_carrier_branch(repo, args.carrier, branch, args.target)
         if args.force:
             clear_local_branch(repo, branch, log=lambda line: print(line, flush=True))
@@ -10706,6 +10805,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="recomposer un paquet existant : réécrit la "
                              "branche distante sous --force-with-lease (retirer "
                              "la CI et le feu avant)")
+    parser.add_argument("--drop-forward", action="store_true",
+                        help="#10517 : avec --force, abandonner les commits "
+                             "posés en avant sur la branche hors des unités "
+                             "(sans lui, la recomposition les nomme et refuse)")
     parser.add_argument("--exclude", type=int, action="append", default=[],
                         metavar="LOT",
                         help="#3845 : ne pas composer ce lot prêt (répétable) ; "
