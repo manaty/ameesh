@@ -61,28 +61,61 @@ class FakeCoreCase(unittest.TestCase):
 
 
 class GenericCoreTest(FakeCoreCase):
+    """Tout le cœur fictif est relu ; les exceptions réelles sont vidées pour
+    que seul le fichier du test compte, sauf quand le test les nomme."""
+
+    def setUp(self):
+        super().setUp()
+        for name in ("COMPATIBILITY_ALIASES", "DECLARED_IMPORTS"):
+            patcher = mock.patch.object(generic, name, {})
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
     def test_import_d_une_implementation_de_module_refuse(self):
         # le cas #10398/#10438 : `from .modules.dev import plan_git`
         self.write("repair_proof.py", "from .modules.dev import plan_git\n")
-        found = guard.generic_findings(generic, ["repair_proof.py"])
+        found = guard.generic_findings(generic)
         self.assertEqual(len(found), 1)
         self.assertIn("repair_proof.py", found[0])
         self.assertIn("test_generic_core", found[0])
 
     def test_import_par_le_registre_reste_vert(self):
         self.write("ok.py", "from .modules import registry\nimport json\n")
-        self.assertEqual(guard.generic_findings(generic, ["ok.py"]), [])
+        self.assertEqual(guard.generic_findings(generic), [])
 
     def test_alias_declare_qui_n_importe_plus_est_obsolete(self):
-        alias = sorted(generic.COMPATIBILITY_ALIASES)[0]
-        self.write(alias, "VALUE = 1\n")
-        found = guard.generic_findings(generic, [alias])
+        self.write("alias.py", "VALUE = 1\n")
+        with mock.patch.dict(generic.COMPATIBILITY_ALIASES,
+                             {"alias.py": ("#1", "2026-01-01", "r", "x")}):
+            found = guard.generic_findings(generic)
         self.assertEqual(len(found), 1)
         self.assertIn("obsolète", found[0])
 
-    def test_un_fichier_non_python_n_est_pas_lu(self):
+    def test_exception_retiree_rougit_un_fichier_inchange(self):
+        # B P2 cx2 : le lot retire l'entrée sans toucher le fichier ; la garde
+        # relit tout le cœur, le fichier inchangé est vu.
+        self.write("ancien_alias.py", "from .modules.dev import plan_git\n")
+        self.assertEqual(len(guard.generic_findings(generic)), 1)
+        with mock.patch.dict(generic.DECLARED_IMPORTS,
+                             {"ancien_alias.py": ("#1", "2026-01-01", "r")}):
+            self.assertEqual(guard.generic_findings(generic), [])
+
+    def test_nouveau_module_rougit_un_import_inchange(self):
+        # B P2 cx2 : MODULE_PACKAGES vient de src/ameesh/modules ; un module
+        # ajouté rend interdit `from .modules import neuf` dans un fichier
+        # que le lot ne touche pas.
+        self.write("lecteur.py", "from .modules import neuf\n")
+        self.assertEqual(guard.generic_findings(generic), [])
+        with mock.patch.object(generic, "MODULE_PACKAGES",
+                               set(generic.MODULE_PACKAGES) | {"neuf"}):
+            found = guard.generic_findings(generic)
+        self.assertEqual(len(found), 1)
+        self.assertIn("lecteur.py", found[0])
+
+    def test_fichiers_des_modules_et_non_python_ignores(self):
+        self.write("modules/dev/x.py", "from ameesh.modules.dev import y\n")
         self.write("page.html", "from .modules.dev import x\n")
-        self.assertEqual(guard.generic_findings(generic, ["page.html"]), [])
+        self.assertEqual(guard.generic_findings(generic), [])
 
 
 class ManatyNamesTest(FakeCoreCase):
@@ -120,22 +153,39 @@ class SelectionTest(FakeCoreCase):
             "tests/test_x.py", "scripts/y.py", "src/ameesh/a.py"]), ["a.py"])
 
     def test_sans_variable_la_garde_s_inactive(self):
-        files, why = guard.selected(None, generic, names)
+        files, why = guard.selected(None, names)
         self.assertIsNone(files)
         self.assertIn("inactive", why)
 
     def test_variable_illisible_relit_tout_le_coeur(self):
-        self.write("a.py", "")
-        self.write("modules/dev/b.py", "")
-        files, why = guard.selected("pas du json", generic, names)
+        self.write("a.py", 'X = "bureau"\n')
+        self.write("b.py", "X = 1\n")
+        self.write("modules/dev/c.py", 'X = "bureau"\n')
+        files, why = guard.selected("pas du json", names)
         self.assertEqual(files, ["a.py"])
         self.assertIn("whole core", why)
 
-    def test_listes_d_exceptions_changees_relisent_leurs_fichiers(self):
-        files, _ = guard.selected(json.dumps([guard.NAMES_TEST]), generic, names)
+    def test_diff_ordinaire_ne_relit_que_ses_fichiers(self):
+        self.write("a.py", 'X = "bureau"\n')
+        files, why = guard.selected(json.dumps(["src/ameesh/b.py"]), names)
+        self.assertEqual(files, ["b.py"])
+
+    def test_prefiltre_lit_les_identifiants_et_la_casse(self):
+        self.write("ident.py", "MESH_DESIGN = 1\n")
+        self.write("consignes/x.md", "Le Bureau.\n")
+        self.write("notes.txt", "bureau\n")
+        self.assertEqual(guard.name_candidates(names),
+                         ["consignes/x.md", "ident.py"])
+
+    def test_exception_retiree_relit_tout_le_coeur(self):
+        # B P2 cx2 : le lot change la liste de test_7660 sans toucher le
+        # fichier qui porte encore le nom : tout le cœur préfiltré est relu.
+        self.write("inchange.py", 'ROLE = "auditeur"\n')
+        files, why = guard.selected(json.dumps([guard.NAMES_TEST]), names)
+        self.assertIn("inchange.py", files)
         self.assertTrue({path for path, _ in names.EXCEPTIONS} <= set(files))
-        files, _ = guard.selected(json.dumps([guard.GENERIC_TEST]), generic, names)
-        self.assertTrue(set(generic.COMPATIBILITY_ALIASES) <= set(files))
+        found = guard.names_findings(names, files)
+        self.assertTrue(any("inchange.py" in line for line in found), found)
 
 
 class ScriptTest(unittest.TestCase):
@@ -153,9 +203,11 @@ class ScriptTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("inactive", proc.stdout)
 
-    def test_diff_sans_fichier_du_coeur_vert(self):
+    def test_diff_sans_fichier_du_coeur_vert_et_coeur_reel_relu(self):
+        # le contrat des imports relit tout le cœur réel, vert sur la tête
         proc = self.run_script(["docs/x.md", "tests/test_x.py"])
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("test_generic_core: whole core", proc.stdout)
         self.assertIn("0 core file(s)", proc.stdout)
 
     def test_inscrite_au_gel(self):

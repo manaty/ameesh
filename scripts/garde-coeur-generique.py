@@ -13,18 +13,20 @@ importateurs, et la part « contrats » du repli est coupée par le budget.
 Les deux tests entiers lisent tout le cœur (650 fichiers, 35 à 140 s selon la
 charge de l'hôte) : trop pour un gel qui partage 570 s avec la prévalidation.
 Cette garde applique **leurs propres scanners**, importés de la suite (aucune
-règle recopiée), aux seuls fichiers du cœur que le diff gelé touche
-(`AMEESH_FREEZE_PATHS`), dans les deux sens, fichier par fichier :
+règle recopiée), dans les deux sens, en ne lisant que ce que le diff gelé
+(`AMEESH_FREEZE_PATHS`) peut changer :
 
-* `test_generic_core` : un fichier `.py` du cœur (hors `modules/`) n'importe
-  une implémentation de module que s'il est un alias ou un import déclaré, et
-  un alias déclaré importe encore son implémentation ;
-* `test_7660` : les noms Manaty d'un fichier du cœur (code, SQL, HTML/JS, et
-  consignes lues entières) ne dépassent pas ses exceptions, et une exception
-  n'excède pas ce que le fichier porte encore (la liste ne fait que baisser).
-
-Quand le lot change l'un des deux tests (listes d'exceptions), les fichiers
-nommés par ces listes sont relus aussi. Sans variable (composition d'un
+* `test_generic_core`, sur **tout** le cœur, préfiltré au texte `modules`
+  (exact, ~10 s) : un fichier `.py` du cœur (hors `modules/`) n'importe une
+  implémentation de module que s'il est un alias ou un import déclaré, et un
+  alias déclaré importe encore son implémentation. Les exceptions et
+  `MODULE_PACKAGES` sont globales : un lot qui retire une exception ou ajoute
+  un module rougit des fichiers qu'il ne touche pas (B P2 cx2) ;
+* `test_7660`, sur les fichiers du cœur du diff : leurs noms Manaty (code,
+  SQL, HTML/JS, consignes lues entières) ne dépassent pas leurs exceptions,
+  et une exception n'excède pas ce que le fichier porte encore. Quand le lot
+  change le test lui-même (ses listes d'exceptions), tout le cœur préfiltré
+  est relu : une exception retirée rougit un fichier inchangé. Sans variable (composition d'un
 paquet, lancement manuel), la garde s'inactive en le disant : la CI du paquet
 joue les tests entiers. Une variable illisible est un doute : tout le cœur est
 relu.
@@ -44,7 +46,6 @@ from pathlib import Path
 #: #5427 : les chemins du diff gelé, posés par `ameesh.freeze_checks`
 PATHS_ENV = "AMEESH_FREEZE_PATHS"
 CORE = "src/ameesh/"
-GENERIC_TEST = "tests/test_generic_core.py"
 NAMES_TEST = "tests/test_7660_coeur_sans_noms_manaty.py"
 
 
@@ -73,27 +74,63 @@ def core_files(paths) -> list[str]:
     return sorted(set(out))
 
 
-def generic_findings(generic, files) -> list[str]:
-    """Constats de `test_generic_core` sur `files` (relatifs au cœur)."""
-    allowed = set(generic.COMPATIBILITY_ALIASES) | set(generic.DECLARED_IMPORTS)
-    found = []
-    for relative in files:
-        if not relative.endswith(".py"):
+def generic_findings(generic) -> list[str]:
+    """Constats de `test_generic_core` sur **tout** le cœur (B P2 cx2).
+
+    Le compte dépend de données globales : les exceptions
+    (`COMPATIBILITY_ALIASES`, `DECLARED_IMPORTS`) et `MODULE_PACKAGES`, dérivé
+    de `src/ameesh/modules`. Un lot qui retire une exception ou ajoute un
+    module peut rougir un fichier qu'il ne touche pas : on relit tout le cœur.
+    Le préfiltre est exact : un import compté nomme `modules` dans le texte
+    (`from .modules.dev …`, `from ameesh.modules import dev`) ; un fichier qui
+    ne le porte pas compte 0. Environ 90 fichiers sur 650, ~10 s."""
+    expected = Counter({path: 1 for path in generic.COMPATIBILITY_ALIASES})
+    expected.update({path: 1 for path in generic.DECLARED_IMPORTS})
+    actual = Counter()
+    for path in sorted(generic.SOURCE.rglob("*.py")):
+        relative = path.relative_to(generic.SOURCE).as_posix()
+        if relative.split("/", 1)[0] == "modules":
             continue
-        path = generic.SOURCE / relative
-        count = 0
-        if path.is_file():
-            count = generic.scan_python(path.read_text(), relative)["module-import"]
-        expected = 1 if relative in allowed else 0
-        if count > expected:
-            found.append("test_generic_core : %s importe une implémentation de "
-                         "module (%d) ; passer par le registre (ameesh.modules)"
-                         % (relative, count))
-        elif count < expected:
-            found.append("test_generic_core : exception obsolète pour %s "
-                         "(COMPATIBILITY_ALIASES/DECLARED_IMPORTS) : la retirer"
-                         % relative)
+        text = path.read_text()
+        if "modules" not in text:
+            continue
+        count = generic.scan_python(text, relative)["module-import"]
+        if count:
+            actual[relative] = count
+    found = []
+    for relative in sorted(actual - expected):
+        found.append("test_generic_core : %s importe une implémentation de "
+                     "module (%d) ; passer par le registre (ameesh.modules)"
+                     % (relative, actual[relative]))
+    for relative in sorted(expected - actual):
+        found.append("test_generic_core : exception obsolète pour %s "
+                     "(COMPATIBILITY_ALIASES/DECLARED_IMPORTS) : la retirer"
+                     % relative)
     return found
+
+
+def name_candidates(names) -> list[str]:
+    """Les fichiers du cœur qui peuvent porter un nom Manaty (préfiltre exact).
+
+    Les motifs de `test_7660` sont insensibles à la casse et commencent par
+    leur nom canonique ; les identifiants y sont lus `_` → `-`. Un fichier
+    dont le texte, ainsi normalisé, ne contient aucun nom canonique n'a aucune
+    occurrence."""
+    canon = sorted({name for family in names.FAMILIES.values() for name in family})
+    out = []
+    for path in sorted(names.SOURCE.rglob("*")):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(names.SOURCE).as_posix()
+        if relative.split("/", 1)[0] == "modules":
+            continue
+        instruction = relative.startswith("consignes/") and relative.endswith(".md")
+        if path.suffix not in names._FILE_SUFFIXES and not instruction:
+            continue
+        text = path.read_text().lower().replace("_", "-")
+        if any(name in text for name in canon):
+            out.append(relative)
+    return out
 
 
 def _name_rows(names, relative: str) -> list:
@@ -135,9 +172,13 @@ def names_findings(names, files) -> list[str]:
     return found
 
 
-def selected(raw, generic, names) -> tuple:
-    """`(fichiers du cœur, raison)` d'après la variable, ou `(None, raison)`
-    quand la garde s'inactive."""
+def selected(raw, names) -> tuple:
+    """`(fichiers du cœur relus pour test_7660, raison)` d'après la variable,
+    ou `(None, raison)` quand la garde s'inactive.
+
+    Les fichiers du diff, et tout le cœur (préfiltré) quand le lot change le
+    test lui-même : une exception retirée peut rougir un fichier inchangé
+    (B P2 cx2). Une variable illisible est un doute : tout le cœur."""
     if raw is None:
         return None, "inactive: no %s (composition or manual run)" % PATHS_ENV
     try:
@@ -145,15 +186,13 @@ def selected(raw, generic, names) -> tuple:
     except ValueError:
         paths = None
     if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
-        every = sorted(path.relative_to(generic.SOURCE).as_posix()
-                       for path in generic.SOURCE.rglob("*") if path.is_file())
-        return core_files(CORE + p for p in every), "whole core (diff paths unreadable)"
+        return name_candidates(names), "whole core (diff paths unreadable)"
     files = set(core_files(paths))
-    if GENERIC_TEST in paths:
-        files |= set(generic.COMPATIBILITY_ALIASES) | set(generic.DECLARED_IMPORTS)
     if NAMES_TEST in paths:
+        files |= set(name_candidates(names))
         files |= {path for path, _ in names.EXCEPTIONS}
         files |= {path for path, _ in names.INSTRUCTION_EXCEPTIONS}
+        return sorted(files), "whole core (%s changed)" % NAMES_TEST
     return sorted(files), "%d core file(s) of the diff" % len(files)
 
 
@@ -172,9 +211,10 @@ def main(argv=None) -> int:
     except Exception as exc:  # noqa: BLE001 — un test illisible n'est pas un vert
         print("garde-coeur-generique: tests unreadable: %s" % exc, file=sys.stderr)
         return 2
-    files, why = selected(raw, generic, names)
-    found = generic_findings(generic, files) + names_findings(names, files)
-    print("garde-coeur-generique: %s" % why)
+    files, why = selected(raw, names)
+    found = generic_findings(generic) + names_findings(names, files)
+    print("garde-coeur-generique: test_generic_core: whole core; "
+          "test_7660: %s" % why)
     for line in found:
         print("  " + line)
     return 1 if found else 0
