@@ -90,9 +90,10 @@ alike); the insertion emits `pg_notify('ameesh_events', id)`. Types:
                        change, no deadline), with the gate state it compared
                        (no table: written by `auditor_pass`, #6643)
   auditor.report       a sent short-pass report: observation fingerprint,
-                       reason and mail id; last sent comparison baseline (#7894)
-  auditor.report_skipped unchanged observations, no mail; does not replace
-                       the last sent comparison baseline (#7894)
+                       stable gap ids and states, reason and mail id; last sent
+                       comparison baseline (#7894, #10456)
+  auditor.report_skipped no new gap, no mail; does not replace the last sent
+                       comparison baseline (#7894, #10456)
 
 `data` holds identifiers and states, never free text: the client rereads the
 object through the API. One bounded exception: `packet.pause` carries the
