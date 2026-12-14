@@ -1,6 +1,6 @@
 # External module public contract, version 1
 
-Contract revision: **1.37, 13 December 2026**. Scope: an
+Contract revision: **1.38, 14 December 2026**. Scope: an
 installed external module and its client processes. Reference:
 [#5827](https://github.com/manaty/ameesh/issues/5827),
 first document tranche [#5856](https://github.com/manaty/ameesh/issues/5856).
@@ -189,6 +189,8 @@ Revision 1.37 adds the observation storage refusal is an `ObservationError` on
 so a caller catching the surface's common error catches every refusal and one
 already catching the database class keeps working; it is additive to
 1.36.
+Revision 1.38 adds per-host action availability (#10518, manaty/ameesh#7634). A newer canon
+can name actions that an older installation does not yet serve.
 
 The [Contoso mapping](../design/contoso-public-contract-mapping.md) records the concrete
 consumer and the missing surfaces. This document defines the supported boundary;
@@ -1412,6 +1414,24 @@ rounded one. `failure_wait_min: 0` is a declaration (no floor, as the canon's
 `0s`), distinct from `null` (none declared); both give an effective
 `failure_wait_min` of `0` on the agent's host. A consumer that refuses a zero
 floor applies its own rule to the declared value; the core does not.
+
+## Rolling out action connectors (#10518)
+
+Install a core supporting this revision on each host before extending the
+shared canon. Module versions can then differ. For each connector listed in
+`ACTION_SCHEMAS`, declare every operation that the installed version serves.
+A connector without an operation inventory keeps its untyped contract.
+
+A missing connector or an operation absent from that connector's inventory
+produces `project-action-unsupported` per project and action on this host.
+The remaining actions and agents keep working. The local gate refuses the
+unsupported operation even after another host synchronizes the shared policy.
+An upgrade makes the action available under its canon class. Invalid modules,
+identifiers, classes and policy structures still fail validation.
+
+Check the local installation with `ameesh doctor` or `ameesh canon check --json`.
+Use `ameesh canon check --strict` to require all declared actions before rollout.
+The component report lists fresh host diagnostics under `action_warnings`.
 
 <!-- contract-revision-sections: the packet composer folds the sections of the
 pending revision fragments here, in manifest order. Do not remove this anchor
