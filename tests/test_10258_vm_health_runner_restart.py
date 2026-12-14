@@ -350,5 +350,43 @@ class ProducerRestartTest(unittest.TestCase):
         self.assertEqual(output, 'vm-health inconclusive runners-before:transition\n')
 
 
+    def test_all_runners_transient_after_the_probe_is_inconclusive(self):
+        previous = dict(schema=health.SCHEMA, version_mode=True, doctor=True)
+        self.receipt.write_text(json.dumps(previous))
+
+        def states(unit, call):
+            return (PID_PROBE, 'execute', RUNNER[PROBE]) if call == 1 else None
+
+        code, receipt, output = self.run_producer(states)
+        self.assertEqual(code, 0)
+        self.assertEqual(receipt, previous)
+        self.assertEqual(output, 'vm-health inconclusive runners-after:transition\n')
+
+    def test_a_red_doctor_is_kept_when_every_runner_restarts_after_it(self):
+        # #10452 B (ameesh-cx2): doctor fails after a proven runners-before,
+        # then every runner enters a transition before runners-after. The
+        # failure must be published red, never dropped as inconclusive while
+        # the previous green receipt is still valid.
+        previous = dict(schema=health.SCHEMA, version_mode=True, doctor=True)
+        self.receipt.write_text(json.dumps(previous))
+        command = self.command
+
+        def failing(argv, end, **kw):
+            if 'doctor' in argv:
+                raise ValueError('doctor red')
+            return command(argv, end, **kw)
+        self.command = failing
+
+        def states(unit, call):
+            return (PID_PROBE, 'execute', RUNNER[PROBE]) if call == 1 else None
+
+        code, receipt, output = self.run_producer(states)
+        self.assertEqual(code, 1)
+        self.assertFalse(receipt['version_mode'] or receipt['doctor'])
+        self.assertEqual(receipt['reason'], 'runners-after:ValueError')
+        self.assertEqual(output, 'vm-health doctor:ValueError\n'
+                                 'vm-health runners-after:ValueError motif=none-proven\n')
+
+
 if __name__ == '__main__':
     unittest.main()

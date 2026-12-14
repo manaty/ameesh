@@ -100,6 +100,10 @@ la lecture est non concluante : aucun reçu n’est écrit, le précédent expir
 selon les règles habituelles (son `venv` n’est plus le vivant, donc
 `version-mode` le refuse), stderr porte
 `vm-health inconclusive <étape>:transition` et le code de sortie est 0.
+À `runners-after`, ce cas n’est non concluant que si `doctor` était vert :
+un échec de `doctor` suivi d’une vague où tous les exécuteurs redémarrent
+publie le reçu rouge (`runners-after:ValueError motif=none-proven`), jamais
+masqué par le reçu vert précédent.
 
 Le lecteur SSH garde ses sorties supprimées. `version-mode` accepte un reçu
 dont seul `doctor` est rouge (raison bornée présente) ; `doctor` refuse tout

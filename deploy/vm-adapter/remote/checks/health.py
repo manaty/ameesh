@@ -448,11 +448,15 @@ def failure(stage, error):
     return reason
 
 
-def proven_execute(states):
-    """#10452: the proven runners of one read; none proven is inconclusive."""
+def proven_execute(states, *, inconclusive=True):
+    """#10452: the proven runners of one read; none proven is inconclusive,
+    unless the probe already failed (B ameesh-cx2: a red doctor is never
+    dropped because every runner restarts before runners-after)."""
     proven = [state for state in states if state is not None]
     if not proven:
-        raise Inconclusive('no runner proven')
+        if inconclusive:
+            raise Inconclusive('no runner proven')
+        raise ValueError('no runner proven')
     if {state[1] for state in proven} != {'execute'}:
         raise ValueError('runner mode is not execute')
     return proven
@@ -526,7 +530,7 @@ def produce(*, card=CARD, boot=BOOT, reader=document):
             healthy = True
         stage = 'runners-after'
         after = [runner_state(unit, venv, verifier, end) for unit in units]
-        proven_after = proven_execute(after)
+        proven_after = proven_execute(after, inconclusive=healthy)
         # #10258: a controlled restart may start or finish inside the probe;
         # that move is not a version change. A runner proven on both sides
         # must keep its id and mode; only its pid may change as it restarts.
