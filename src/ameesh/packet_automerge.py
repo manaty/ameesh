@@ -220,6 +220,17 @@ def publication(db, lot: int, sha: str) -> dict:
             "base": current["base"] if armed else ""}
 
 
+def merged(db, lot: int, sha: str) -> bool:
+    """#10453 : le journal du porteur dit-il sa fusion automatique à `sha` ?
+
+    Un vert relevé après la fusion (le passage fusionne dès le check requis,
+    le verdict du veilleur CI arrive ensuite) ne demande plus aucun geste :
+    l'armement est clos par la marque `merged`, `publication` ne le voit plus."""
+    sha = str(sha or "").strip().lower()
+    return any(row["state"] == "merged" and fire._same_head(row["sha"], sha)
+               for row in marks(db, lot))
+
+
 def _note(db, lot: int, state: str, slug: str, number: int, sha: str, rest: str,
           actor: str) -> None:
     work.note(db, int(lot), "auto-merge %s repo=%s pr=%d sha=%s %s"

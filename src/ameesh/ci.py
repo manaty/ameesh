@@ -3448,6 +3448,11 @@ class Watcher:
                 published = packet_automerge.publication(db, int(lot["id"]), row["head_sha"])
                 armed_requested = bool(published.get("armed")
                                        and published.get("requested"))
+                # #10453 : un vert relevé après la fusion automatique de
+                # cette tête n'a plus rien à porter.
+                if not armed_requested:
+                    armed_requested = packet_automerge.merged(
+                        db, int(lot["id"]), row["head_sha"])
                 if armed_requested:
                     payload["info"] = True
                 pilot = self._merge_pilot(db, repo, lot)
@@ -3461,7 +3466,7 @@ class Watcher:
             mode = _mode_of(pilot_payload)
             reason = ("green packet CI: the pilot carries the merge"
                       if mode == "wake" else
-                      "green packet CI armed: no action due")
+                      "green packet CI armed or merged: no action due")
             note = ("\n\nPacket merge: you carry it"
                     + (("; the lot holder %s receives this verdict for "
                         "information." % to) if to else "."))
@@ -3503,7 +3508,7 @@ class Watcher:
             reason = ("green CI: the holder's next gesture is due" if status == "success"
                       else "red CI: the holder fixes or decides")
         elif armed_requested:
-            reason = "green packet CI armed: no action due"
+            reason = "green packet CI armed or merged: no action due"
         elif payload.get("info") and _same_lot(row, pending):
             reason = "another workflow of the head still runs: the last verdict wakes"
         else:

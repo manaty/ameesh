@@ -28,6 +28,37 @@ _COLUMNS = """
 """
 
 
+#: #10453 : délai entre la création d'un porteur par le tic et la prise du bail
+#: de composition par `paquet-auto` (le tic rend son bail de création avant de
+#: lancer la composition) ; un porteur plus jeune est réputé en composition.
+CARRIER_HANDOVER_S = 120
+
+
+def _composing_carrier(alias: str) -> str:
+    """#10453 : SQL « ce lot est un porteur de paquet que le composeur sans
+    agent tient en ce moment ».
+
+    Le porteur horaire naît assigné au pilote ; tant que `paquet-auto` le
+    compose (bail `packet-compose:carrier:<projet>:<id>` vivant, même clé que
+    `packet_composition.key`), ou que le tic vient de le créer, il n'attend
+    aucun geste du pilote : la règle 1 ne le réveille pas (43 tours « rien à
+    faire » du 13/12, chacun posant un hold que la fusion devait lever). Un
+    porteur sans bail ni création récente redevient actionnable : composition
+    morte ou abandonnée, le pilote a un geste dû. Même marque de porteur que
+    `packet_composition.is_carrier` (branche `integration/paquet*`, ou titre
+    horaire pour un porteur sans branche)."""
+    a = alias
+    return ("((starts_with(coalesce(" + a + ".branch, ''), 'integration/paquet')"
+            " OR starts_with(coalesce(" + a + ".title, ''), 'Paquet horaire h-'))"
+            " AND (" + a + ".created_at > clock_timestamp() - make_interval(secs => "
+            + str(int(CARRIER_HANDOVER_S)) + ")"
+            " OR EXISTS (SELECT 1 FROM merge_locks k"
+            " WHERE k.target IN ('packet-compose:carrier:' || coalesce(" + a + ".app, '')"
+            " || ':' || " + a + ".id::text,"
+            " 'packet-compose:' || coalesce(" + a + ".app, ''))"
+            " AND k.owner IS NOT NULL AND k.expires_at > clock_timestamp())))")
+
+
 def _moment(ts) -> str:
     """Un instant lisible dans le journal, fuseau du poste : ISO avec offset."""
     return _dt.datetime.fromtimestamp(float(ts)).astimezone().isoformat(
@@ -275,6 +306,7 @@ class LotSessions(interface.LotSessions):
                     OR """ + owed_by_assignee("w") + """)
                AND NOT """ + start_defers("w", "%s::date") + """
                AND NOT """ + wake_defers("w") + """
+               AND NOT """ + _composing_carrier("w") + """
                AND NOT EXISTS (SELECT 1 FROM agent_mailbox b
                                 WHERE b.delivered_at IS NULL AND b.kind = 'request'
                                   AND (b.payload -> 'decision') IS NOT NULL

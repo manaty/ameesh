@@ -62,7 +62,7 @@ class AlertTest(unittest.TestCase):
 
 
 class VerdictTest(unittest.TestCase):
-    def verdict(self, status, published, branch="integration/paquet-h-test"):
+    def verdict(self, status, published, branch="integration/paquet-h-test", merged=False):
         lot = {"id": 1, "branch": branch, "assignee": "pilot"}
         row = dict(work_item_id=1, run_id=2, head_sha=HEAD, branch=branch)
         st = SimpleNamespace(ci=mock.Mock())
@@ -74,6 +74,7 @@ class VerdictTest(unittest.TestCase):
                 mock.patch.object(watcher, "_attribution", return_value=None), \
                 mock.patch.object(ci, "verdict_text", return_value="verdict"), \
                 mock.patch.object(packet_automerge, "publication", return_value=published), \
+                mock.patch.object(packet_automerge, "merged", return_value=merged), \
                 mock.patch.object(ci, "_send_posed", return_value=3) as send:
             watcher._verdict(None, "org/repo", row, {}, status)
             return send.call_args.kwargs["payload"]
@@ -87,6 +88,14 @@ class VerdictTest(unittest.TestCase):
                 ("success", {"requested": False, "armed": True}, "integration/paquet-h-test"),
                 ("success", armed, "lot/1-test")):
             self.assertNotIn("info", self.verdict(status, pub, branch))
+
+    def test_green_packet_already_merged_at_its_head_is_info(self):
+        # #10453: the pass merged the head before the CI watcher read the
+        # verdict; the merge mark closed the arming, nothing is left to carry.
+        gone = {"requested": True, "armed": False}
+        self.assertTrue(self.verdict("success", gone, merged=True)["info"])
+        self.assertNotIn("info", self.verdict("failure", gone, merged=True))
+        self.assertNotIn("info", self.verdict("success", gone, "lot/1-test", merged=True))
 
 
 class ComposerTest(unittest.TestCase):

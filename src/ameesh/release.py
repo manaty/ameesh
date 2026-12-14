@@ -517,7 +517,8 @@ def _report_quota_wait(cfg, db, project, slot, state, text, cutoff_at, label,
                 cfg, project, dict(report, version=version))
         except Exception:  # noqa: BLE001 - the alert still goes out
             pass
-    release_cutoff.send_report(cfg, db, project, body, report, urgent=False)
+    # #10453: an automatic resume asks no gesture (« Aucune action attendue »).
+    release_cutoff.send_report(cfg, db, project, body, report, urgent=False, info=True)
 
 
 def _report_error(cfg, db, project, exc, now: float) -> bool:
@@ -617,7 +618,7 @@ def _report_error(cfg, db, project, exc, now: float) -> bool:
                         report["report_path"] = release_cutoff.write_report(
                             cfg, project, dict(report, version=tag["version"]))
                     release_cutoff.send_report(cfg, db, project, body, report,
-                                               urgent=False)
+                                               urgent=False, info=True)
                 return False
             if (slot.get("last_error_key") == alarm_key
                     and slot.get("last_error_cutoff") == cutoff_at):
@@ -631,11 +632,22 @@ def _report_error(cfg, db, project, exc, now: float) -> bool:
                 detail = (" Le staging est tenu par %s."
                           % release_cutoff.staging_holders_text(holders)
                           if holders else " Détenteur du verrou non lisible.")
+                # #10453: the cutoff is tagged and another staging runs under
+                # a live lease (the previous release still deploying): the
+                # next tick retries, nothing is due. A holder gone, orphan or
+                # unreadable changes the alarm key and wakes again.
+                queued = bool(tag and busy and holders
+                              and all(holder.get("active")
+                                      and holder.get("state") == "running"
+                                      for holder in holders))
                 if tag:
                     body = ("Release %s : coupure %s déjà taguée (%s sur %s). %s%s\n\n"
-                            "Aucun second tag ne sera posé ; corriger la cause nommée."
+                            "Aucun second tag ne sera posé ; %s"
                             % (tag["version"], _label, tag["tag"],
-                               tag["commit"][:12], text, detail))
+                               tag["commit"][:12], text, detail,
+                               "le prochain tick relance le staging de cette "
+                               "coupure à la fin du détenteur, rien à corriger."
+                               if queued else "corriger la cause nommée."))
                 else:
                     body = ("Release %s NON faite%s : %s%s\n\n"
                             "Aucun tag, aucun déploiement. Corrige la cause ; le "
@@ -657,7 +669,8 @@ def _report_error(cfg, db, project, exc, now: float) -> bool:
                     report["report_path"] = release_cutoff.write_report(
                         cfg, project, dict(report,
                                            version=tag["version"] if tag else "refused"))
-                release_cutoff.send_report(cfg, db, project, body, report, urgent=True)
+                release_cutoff.send_report(cfg, db, project, body, report,
+                                           urgent=not queued, info=queued)
             return False
         if (slot.get("last_error") == text
                 and slot.get("last_error_cutoff") == cutoff_at):
