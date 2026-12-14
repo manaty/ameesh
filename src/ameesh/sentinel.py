@@ -331,6 +331,14 @@ def _probe_env(environ, declared, profile, variable: str, home: str) -> dict:
     return env
 
 
+#: #10472: the fingerprint of a failure where the probe found no credential
+#: at all (no store file, no token, no key). Without it the failure row lost
+#: the fingerprint of the refused credential (the report overwrites it) and
+#: no fresh login could prove itself new. The storage keeps the fingerprint
+#: of a credential already refused (`postgres.credentials.ABSENT`): the
+#: refused one restored stays failing, any other clears.
+ABSENT = "absent"
+
 #: the verdict of a probe during which the credential was replaced
 REPLACED = "credential replaced during the probe; the next probe decides"
 
@@ -348,7 +356,7 @@ def probe_claude(profile, now: float, environ=None, run=None,
         return Verdict("claude", name, "healthy" if ok else "failing",
                        "API key present" if ok else "API key missing",
                        fix="set the key of account %s" % (name or "default"),
-                       fingerprint=fingerprint("claude", profile, environ))
+                       fingerprint=fingerprint("claude", profile, environ) if ok else ABSENT)
     from . import setup_token
     if setup_token.present(profile, environ):
         fix = login_command("claude", name, profile.kind)
@@ -400,7 +408,8 @@ def probe_claude(profile, now: float, environ=None, run=None,
         return Verdict("claude", name, "unknown", REPLACED, expires)
     if not isinstance(status, dict) or not status.get("loggedIn"):
         return Verdict("claude", name, "failing", "claude auth status: not logged in",
-                       expires, fix, fingerprint=held)
+                       expires, fix,
+                       fingerprint=held or (None if os.path.exists(path) else ABSENT))
     if expires is not None and expires <= now:
         return Verdict("claude", name, "failing", "refresh token expired", expires, fix,
                        fingerprint=held)
@@ -417,13 +426,14 @@ def probe_codex(profile, now: float, environ=None) -> Verdict | None:
         return Verdict("codex", name, "healthy" if ok else "failing",
                        "API key present" if ok else "API key missing",
                        fix="set the key of account %s" % (name or "default"),
-                       fingerprint=fingerprint("codex", profile, environ))
+                       fingerprint=fingerprint("codex", profile, environ) if ok else ABSENT)
     path = os.path.join(profile.home(environ), "auth.json")
     fix = login_command("codex", name, profile.kind)
     if not os.path.exists(path):
         if not profile.name and not profile.path:
             return None
-        return Verdict("codex", name, "failing", "no credentials file %s" % path, fix=fix)
+        return Verdict("codex", name, "failing", "no credentials file %s" % path, fix=fix,
+                       fingerprint=ABSENT)
     try:
         with open(path, encoding="utf-8") as fh:
             auth = json.load(fh)
@@ -436,7 +446,8 @@ def probe_codex(profile, now: float, environ=None) -> Verdict | None:
         # #210 r5: the fingerprint of the file read, not of a second read
         return Verdict("codex", name, "healthy", "refresh token present", fix=fix,
                        fingerprint=_codex_fingerprint(auth))
-    return Verdict("codex", name, "failing", "no refresh token nor API key", fix=fix)
+    return Verdict("codex", name, "failing", "no refresh token nor API key", fix=fix,
+                   fingerprint=ABSENT)
 
 
 def gcloud_config_dir(environ=None) -> str:
@@ -620,19 +631,28 @@ def kept_failure(current: dict, verdict: Verdict) -> str:
     credential than the LAST failure's (fingerprints differ), replaces it —
     whenever that credential was installed (#210 r4: B installed while a turn
     with A still ran, then A failed). No fingerprint on either side: no
-    proof, kept. A server-verified probe can also clear the failure after
-    spaced healthy probes (#8200): `check` counts them (`probe_streak`) and
-    then treats the verdict as clearing."""
+    proof, kept. A failure first seen with no credential (`ABSENT`, #10472)
+    is lifted by any credential present since; an absence after a refusal
+    keeps the refused fingerprint (storage). A failure recorded without a
+    fingerprint (older probe) can never be compared: only `ameesh accounts
+    healthy` lifts it, and the reason says so (#10472, pilot decision). A
+    server-verified probe can also clear the failure after spaced healthy
+    probes (#8200): `check` counts them (`probe_streak`) and then treats the
+    verdict as clearing."""
     if current.get("state") != "failing" or verdict.state == "failing":
         return ""
     failed = current.get("failing_fingerprint")
     if verdict.state == "healthy" and failed and verdict.fingerprint \
             and verdict.fingerprint != failed:
         return ""
+    healthy = "`ameesh accounts healthy %s%s`" % (
+        verdict.harness, " " + shlex.quote(verdict.account) if verdict.account else "")
+    if not failed:
+        return ("probe %s (%s) but no fingerprint recorded with the last failure: "
+                "a new login cannot be told apart; still failing — %s once the "
+                "account is checked to work" % (verdict.state, verdict.reason, healthy))
     return ("probe %s (%s) but no new credential since the last failure; still failing — "
-            "log in again, or `ameesh accounts healthy %s%s` once repaired"
-            % (verdict.state, verdict.reason, verdict.harness,
-               " " + shlex.quote(verdict.account) if verdict.account else ""))
+            "log in again, or %s once repaired" % (verdict.state, verdict.reason, healthy))
 
 
 def check(cfg, db, *, now: float | None = None, run=_run, environ=None,
