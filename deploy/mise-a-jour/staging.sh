@@ -12,12 +12,21 @@
 #                                [--sans-poste] [--absent nom=raison]
 #                                [--sans-retour[=ROLLBACK]] [REF]
 #   deploy/mise-a-jour/staging.sh --retour-sur-arret FICHIER [REF]
+#   deploy/mise-a-jour/staging.sh --reveil HOTE [REF]
 #
 # --retour-sur-arret : etape interne (#5450), lancee par le superviseur qui a
 # arrete une sequence (staging_executor.tick ou run_staging). FICHIER est
 # l'etat ecrit par le piege TERM (hote, etape, previous-sha, outil, journal) ;
 # elle rejoue `retour` puis `controler` sur cet hote, hors du groupe tue,
 # trace le resultat et, en echec, remet la marche manuelle au pilote.
+#
+# --reveil HOTE : etape interne (#10501), lancee par l'executeur de staging
+# quand une VM d'agents `burst` reportee dans l'attestation active se reveille
+# sur une version en retard. Un seul hote (agents, dans HOTES_STAGING),
+# incompatible avec --hotes : ni sauvegarde, ni migration, ni autre hote ;
+# installer, redemarrer, timers, controles, controler, sante, puis trace finale
+# `actif ok <sha>` apres relecture du checkout et du venv vivant. La sequence
+# est partielle par construction : aucune attestation n'est ecrite ici.
 #
 # REF : commit, branche ou etiquette du depot (defaut : HEAD). Il doit etre un
 # ancetre de origin/main, sauf HORS_MAIN=1 (BRANCHE_MAIN pour viser une autre
@@ -215,7 +224,7 @@ PARTAGE="$HOME/.local/share/ameesh"
 VENV="$PARTAGE/venv"
 AMEESH="$VENV/bin/ameesh"
 TRAVAIL="$HOME/.local/state/ameesh/mise-a-jour"
-JOURNAL="$TRAVAIL/staging-$(date +%F).jsonl"
+JOURNAL=${STAGING_JOURNAL:-"$TRAVAIL/staging-$(date +%F).jsonl"}
 #: #3981 : etat de l'utilisateur ameesh sur HOTE_OUTILS, ou actif.py tourne
 #: quand le lanceur n'a ni venv ni base (bureau-goal). Meme arbre que
 #: py_sequence, qui y vise le venv et l'instantane src.
@@ -320,6 +329,7 @@ A_BLANC=0
 SAUVER=1
 SONDE=1
 HOTES_FILTRE=""
+REVEIL_HOTE=""
 REF=HEAD
 POSITIONNELS=0
 #: #4616 : 1 = aucun retour automatique (migration non additive posee)
@@ -335,7 +345,7 @@ ARRET_SUPERVISE=0
 #: #5450 : un echec d'hote est deja en cours de traitement (retour, courrier)
 ECHEC_EN_COURS=0
 
-usage() { sed -n '9,20p' "$0"; }
+usage() { sed -n '9,29p' "$0"; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -358,6 +368,7 @@ while [ $# -gt 0 ]; do
       ABSENT_DECLARE[${_absent%%=*}]=${_absent#*=}
       ;;
     --hotes) HOTES_FILTRE=${2:?--hotes attend une liste de noms}; shift ;;
+    --reveil) REVEIL_HOTE=${2:?--reveil attend un nom d hote}; shift ;;
     --lots) LOTS_VERIF=${2:?--lots attend une liste de lots}; shift ;;
     --rapporteurs) RAPPORTEURS_VERIF=${2:?--rapporteurs attend une liste d agents}; shift ;;
     -h|--aide|--help) usage; exit 0 ;;
@@ -526,6 +537,14 @@ fi
 PERSONAS_VM_VAL=${PERSONAS_VM:-}
 
 # --- selection ------------------------------------------------------------
+if [ -n "$REVEIL_HOTE" ]; then
+  [ -z "$HOTES_FILTRE" ] || { echo "--reveil : incompatible avec --hotes" >&2; exit 2; }
+  [ -n "${CIBLE[$REVEIL_HOTE]:-}" ] \
+    || { echo "--reveil : « $REVEIL_HOTE » n'est pas dans HOTES_STAGING" >&2; exit 2; }
+  [ "$(mode_de "$REVEIL_HOTE")" = agents ] \
+    || { echo "--reveil : « $REVEIL_HOTE » doit etre une VM d'agents" >&2; exit 2; }
+  HOTES_FILTRE=$REVEIL_HOTE
+fi
 if [ -n "$HOTES_FILTRE" ]; then
   # Selection normalisee : un nom connu compte une seule fois, quel que soit
   # le separateur (espace, tabulation, nouvelle ligne) ; le globbing est
@@ -582,6 +601,11 @@ fi
 if [ "$POSTE_ABSENT" = 0 ]; then
   case " ${HOTES[*]} " in *" pc-smichea "*) ;; *) SEQUENCE_COMPLETE=0 ;; esac
 fi
+# #10501 : un reveil ne publie jamais d'attestation lui-meme (la preuve
+# complete l'attestation partagee existante via l'executeur).
+if [ -n "$REVEIL_HOTE" ]; then
+  SEQUENCE_COMPLETE=0
+fi
 
 # --- VM d'agents burst arretees par l'adaptateur VM (#9984) ----------------
 # Un arret solde (`ameesh host staging-off`, prefixe exact) vaut un poste
@@ -617,7 +641,7 @@ revalider_reportees() {
   done
   return 0
 }
-if [ "$A_BLANC" = 0 ]; then
+if [ "$A_BLANC" = 0 ] && [ -z "$REVEIL_HOTE" ]; then
   restauration=()
   for nom in "${HOTES[@]}"; do
     if [ "$(mode_de "$nom")" = agents ] && raison=$(arrete_burst "$nom"); then
@@ -671,7 +695,7 @@ choisir_hote_migrations() {
     *) echo "HOTE_MIGRATIONS (« $HOTE_MIGRATIONS ») n'est pas dans la sequence (${HOTES[*]})" >&2; return 2 ;;
   esac
 }
-if [ "$POSTE_ABSENT" = 1 ]; then
+if [ "$POSTE_ABSENT" = 1 ] && [ -z "$REVEIL_HOTE" ]; then
   choisir_hote_migrations || exit $?
 fi
 
@@ -683,7 +707,7 @@ fi
 OUTILS_DISTANTS=0
 if [ "$(mode_de "$HOTE_LOCAL")" != poste ] && [ "$(mode_de "$HOTE_LOCAL")" != agents ]; then
   OUTILS_DISTANTS=1
-  HOTE_OUTILS=${HOTE_OUTILS:-$HOTE_MIGRATIONS}
+  HOTE_OUTILS=${HOTE_OUTILS:-${HOTE_MIGRATIONS:-$REVEIL_HOTE}}
   if [ -z "$HOTE_OUTILS" ] || [ "$(mode_de "$HOTE_OUTILS")" != agents ]; then
     echo "HOTE_OUTILS (« ${HOTE_OUTILS:-absent} ») doit etre une VM d'agents de la sequence" >&2
     exit 2
@@ -705,6 +729,7 @@ if [ "${HORS_MAIN:-0}" != 1 ]; then
 fi
 
 mkdir -p "$TRAVAIL"; chmod 700 "$TRAVAIL"
+mkdir -p "$(dirname "$JOURNAL")"
 touch "$JOURNAL"; chmod 600 "$JOURNAL"
 
 # Operateur unique (#2448) : le staging est une sequence d'hotes, jamais deux a
@@ -1780,7 +1805,9 @@ if [ "$SERVEUR_ABSENT" = 1 ]; then
   printf '  %-16s %-8s %s\n' manaty-mesh-1 absent "reporte — $SERVEUR_RAISON"
 fi
 if [ "$A_BLANC" = 1 ]; then
-  if [ "$POSTE_ABSENT" = 1 ]; then
+  if [ -n "$REVEIL_HOTE" ]; then
+    echo "  etapes : reveil staging de ${REVEIL_HOTE} seul — installer, redemarrer, controler, sante au commit actif ; aucune migration ni sauvegarde"
+  elif [ "$POSTE_ABSENT" = 1 ]; then
     echo "  etapes : verifier les VM de la sequence ; sauvegarde du serveur sur manaty-mesh-1 (poste absent ; sautee si le serveur est reporte) ; migrations appliquees depuis une VM d'agents (additif, dry-run d'abord) ; puis par hote installer, redemarrer, timers (agents et poste), controler, sante"
   else
     echo "  etapes : verifier partout, sauvegarder+migrer ${SHA_TRAVE} (additif), puis par hote installer, redemarrer, timers (agents et poste), controler, sante"
@@ -1830,6 +1857,7 @@ if ! revalider_reportees; then
   SUIVI_DEMARRE=0
   exit 1
 fi
+if [ -z "$REVEIL_HOTE" ]; then
 if [ "$POSTE_ABSENT" = 1 ]; then
   trace pc-smichea absent reporte "$POSTE_RAISON"
   echo "  pc-smichea : absent (reporte) — $POSTE_RAISON"
@@ -2068,6 +2096,11 @@ else
   # et interromprait l'operateur avant les VM, sur une base deja migree.
   MIGRER_SANS_REDEMARRAGE=1 "$POSTE_SH" migrer --additif-seulement "$SHA" || { echo "migrations en echec : aucune installation" >&2; exit 1; }
   trace poste migrations ok "migrations de $SHA_TRAVE passees avant toute installation"
+fi
+else
+  # #10501 : reveil d'une seule VM d'agents, deja attestee cible : aucune
+  # sauvegarde, migration, preflight global ni autre hote.
+  etape "reveil staging : $REVEIL_HOTE sur $SHA_TRAVE (hote seul, sans sauvegarde ni migration)"
 fi
 
 # #9623 / #9794 : comparer les copies root et le venv cible de l'adaptateur VM
@@ -2369,6 +2402,22 @@ print("%s\t%s\t%s" % (data.get("verdict") or "non-concluant",
   # objet `rapport` pour la lecture structuree de la trace (#2190).
   trace "$nom" sante ok "$SANTE_DETAIL" "$SANTE_DETAIL"
 done
+
+if [ -n "$REVEIL_HOTE" ]; then
+  # #10501 : preuve finale hors de la boucle (une sante non concluante ou sans
+  # objet fait `continue`) : le checkout ET le venv vivant doivent etre a la
+  # cible, puis la trace `actif ok <sha>` ferme le journal du reveil.
+  installe_reveil=$(sha_installe "$REVEIL_HOTE" || true)
+  vivant_reveil=$(sha_venv_agents "$REVEIL_HOTE" || true)
+  if sha_cible "$installe_reveil" && sha_cible "$vivant_reveil"; then
+    trace "$REVEIL_HOTE" actif ok "${installe_reveil,,}"
+  else
+    detail_reveil="installation non prouvee a la cible : checkout ${installe_reveil:-illisible}, venv vivant ${vivant_reveil:-illisible}"
+    trace "$REVEIL_HOTE" actif ko "$detail_reveil"
+    echo "reveil staging en echec sur $REVEIL_HOTE : $detail_reveil" >&2
+    exit 1
+  fi
+fi
 
 # #9623 : une divergence des copies root est un fait durable, pas une panne de
 # l'hote. La demande part au bureau (seul detenteur du geste root), une seule

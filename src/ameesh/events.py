@@ -67,6 +67,8 @@ alike); the insertion emits `pg_notify('ameesh_events', id)`. Types:
   vmadapter.worker     VM adapter worker tick and runtime evidence (#8547)
   staging.attested     a complete staging sequence, its active hosts and its
                        commit (no table: written by `actif.py`, #3981)
+  staging.wake         durable wake of a burst VM reported in the active staging
+                       attestation: pending, running, done or failed (#10501)
   staging.sequence     bounded progress snapshot and fixed deadline, written
                        before staging mutations and at each step (#4880)
   staging.request      queued commit and elected execution attempt; survives
@@ -148,7 +150,8 @@ TYPES = ("incident.detached", "lot.updated", "turn.started", "turn.ended", "turn
          "host.memory_unavailable", "host.canon_sync_incomplete",
          "cost.recorded", "thread.entry", "decision.created", "decision.closed",
          "action.updated", "receipt.attached", "approval.recorded", "alert.raised",
-         "alert.resolved", "pilot.gesture", "staging.attested", "staging.sequence", "staging.request", "git.lock_removed",
+         "alert.resolved", "pilot.gesture", "staging.attested", "staging.wake",
+         "staging.sequence", "staging.request", "git.lock_removed",
          "mail.export", "packet.pause", "auditor.pass", "auditor.report",
          "auditor.report_skipped", "packet.client_types", "packet.defer",
          "repair.sweep")

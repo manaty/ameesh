@@ -3495,6 +3495,7 @@
               "alert.resolved",
               "pilot.gesture",
               "staging.attested",
+              "staging.wake",
               "staging.sequence",
               "staging.request",
               "git.lock_removed",
