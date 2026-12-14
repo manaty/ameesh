@@ -387,6 +387,13 @@ class DiffFootprintTest(unittest.TestCase):
                          {change.path for change in changes})
 
 
+    def test_snapshot_without_milestone_proof_is_inconclusive(self):
+        # B de cx2 : une tête non vide ne suffit pas ; sans gel ni fusion qui
+        # la prouve, le snapshot peut ne couvrir qu'une partie du diff.
+        self.assertEqual(([], False), uh._diff_changes(
+            self.rows(self.HEAD, self.HEAD)))
+
+
 class LotInputsTest(unittest.TestCase):
     """L'intégration : l'empreinte absente ou périmée rend le lot non concluant."""
 
@@ -422,6 +429,11 @@ class LotInputsTest(unittest.TestCase):
         manual = [{"source": "manual", "path": "deploy/mise-a-jour/actif.py",
                    "head": None}]
         self.assertFalse(self.call(manual).conclusive)
+
+    def test_diff_without_milestone_proof_is_inconclusive(self):
+        rows = [{"source": "diff", "path": "src/ameesh/a.py",
+                 "head": self.HEAD}]
+        self.assertFalse(self.call(rows, milestones=[]).conclusive)
         stale = [{"source": "diff", "path": "deploy/root/x.py",
                   "head": "e" * 40}]
         self.assertFalse(self.call(stale).conclusive)

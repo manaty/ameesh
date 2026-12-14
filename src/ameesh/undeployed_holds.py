@@ -412,10 +412,11 @@ def _diff_changes(rows, *, frozen_sha: str = "",
     `work_footprints.refresh`, avec ``--no-renames`` : un renommage y figure
     par ses deux chemins et une suppression par son chemin, donc le mapping
     des composants est complet. Une empreinte absente, sans tête, mêlant
-    plusieurs têtes ou prise sur une autre tête que celle gelée/fusionnée ne
-    prouve rien : ``([], False)``, et l'appelant traite le lot comme non
-    concluant (B de cx2, #10439). Les empreintes `manual`/`intake` sont une
-    estimation, jamais un diff.
+    plusieurs têtes, ou dont la tête ne peut être comparée à aucune preuve de
+    gel ou de fusion ne prouve rien : ``([], False)``, et l'appelant traite le
+    lot comme non concluant (B de cx2, #10439). Sans tête de preuve, un
+    snapshot ancien pourrait ne couvrir qu'une partie du diff. Les empreintes
+    `manual`/`intake` sont une estimation, jamais un diff.
     """
     diff = [row for row in (rows or ())
             if str(row.get("source") or "") == "diff"
@@ -429,7 +430,7 @@ def _diff_changes(rows, *, frozen_sha: str = "",
     if not head:
         return [], False
     proof = str(frozen_sha or merge_sha or "")
-    if proof and head != proof:
+    if not proof or head != proof:
         return [], False
     paths = sorted({str(row["path"]) for row in diff})
     return [dp.Change("M", path) for path in paths], True
