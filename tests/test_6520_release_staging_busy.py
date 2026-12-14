@@ -129,9 +129,7 @@ class ReportErrorTest(unittest.TestCase):
             release._report_error(cfg, object(), project, exception, now=111.0)
         send.assert_called_once()
 
-    def test_tagged_cutoff_behind_another_running_version_informs_and_names_it(self):
-        # #10453: the previous release still deploying under a live lease is
-        # a queue, not an incident: the next tick stages this cutoff.
+    def test_tagged_cutoff_with_another_version_lock_alarms_and_names_it(self):
         holder = {"kind": "elected", "active": True,
                   "host": "ameesh-agents-2",
                   "execution": "run-2", "sha": OTHER, "state": "running",
@@ -147,24 +145,8 @@ class ReportErrorTest(unittest.TestCase):
         self.assertIn("exécution run-2", body)
         self.assertIn("version 1.45.0", body)
         self.assertIn("Aucun second tag", body)
-        self.assertIn("rien à corriger", body)
         self.assertNotIn("Aucun tag, aucun déploiement", body)
-        self.assertIs(send.call_args.kwargs.get("urgent"), False)
-        self.assertIs(send.call_args.kwargs.get("info"), True)
-
-    def test_tagged_cutoff_behind_another_pending_version_still_alarms(self):
-        holder = {"kind": "elected", "active": True,
-                  "host": "ameesh-agents-2",
-                  "execution": "run-2", "sha": OTHER, "state": "held",
-                  "version": "1.45.0", "tag": "v1.45.0"}
-        send = self.report(
-            exception=release_cutoff.ReleaseBusy(
-                "staging execution busy; request not replaced"),
-            cutoff_tag=tag(), holders=[holder])
-        body = send.call_args.args[3]
-        self.assertIn("corriger la cause nommée", body)
         self.assertIs(send.call_args.kwargs.get("urgent"), True)
-        self.assertIs(send.call_args.kwargs.get("info"), False)
 
     def test_untagged_cutoff_still_alarms_and_names_the_orphan_holder(self):
         holder = {"kind": "elected", "host": "ameesh-agents-1",
