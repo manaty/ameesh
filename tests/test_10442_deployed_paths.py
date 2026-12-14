@@ -215,9 +215,12 @@ class AmeeshMapTest(unittest.TestCase):
         self.assertEqual((), impact.components())
 
     def test_undeclared_path_stays_inconclusive(self):
-        impact = self.impact(Change("M", "scripts/test-parts.py"))
+        # #10439 : les arbres hors composant (scripts, tests, docs, deploy)
+        # sont déclarés dans la carte ; un arbre réellement inconnu reste
+        # non concluant, le sens conservateur.
+        impact = self.impact(Change("M", "vendor/not-declared/x.py"))
         self.assertFalse(impact.conclusive)
-        self.assertEqual(("scripts/test-parts.py",), impact.unknown_paths)
+        self.assertEqual(("vendor/not-declared/x.py",), impact.unknown_paths)
 
 
 class EngineNamesTest(unittest.TestCase):

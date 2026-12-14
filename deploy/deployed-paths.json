@@ -4,7 +4,13 @@
     {
       "id": "paquet-ameesh",
       "paths": ["src/ameesh/*", "pyproject.toml"],
-      "components": ["runtime", "runtime-serveur", "runtime-poste", "staging-executor", "vm-adapter"]
+      "components": ["runtime", "runtime-serveur", "runtime-poste", "staging-executor"]
+    },
+    {
+      "id": "vm-adapter-code",
+      "paths": ["src/ameesh/*"],
+      "modules": ["ameesh.vm_adapter"],
+      "components": ["vm-adapter"]
     },
     {
       "id": "vm-adapter-unites",
@@ -18,7 +24,14 @@
     },
     {
       "id": "hors-composant",
-      "paths": ["docs/*", "tests/*"],
+      "paths": [
+        "docs/*", "tests/*", "scripts/*", "reviews/*", "paquets/*",
+        "site/*", "ui/*", "chatbot/*", "dossiers/*", "examples/*",
+        "extras/*", "deploy/*", ".github/*", "*.md",
+        ".dockerignore", ".gitattributes", ".gitignore", "Dockerfile",
+        "LICENSE", "MESH-SPEC.md", "Makefile", "mkdocs.yml",
+        "agent-mail.v0.py", "nexlink-agent.v0.sh"
+      ],
       "components": []
     }
   ]

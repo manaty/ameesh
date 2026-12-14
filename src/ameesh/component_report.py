@@ -48,6 +48,18 @@ s'ajoute aux identités qui doivent aussi contenir la release (``also``), et
 l'alerte du tick est conservée. Un lien récent ne masque donc jamais un
 processus resté sur l'ancienne release. Un tick périmé, ou absent, reste
 non concluant, quel que soit le lien : le processus n'est pas relevé.
+
+**Source la plus récente** (#10469). Un composant prouvé par l'attestation
+peut n'avoir qu'une attestation ancienne : hôte reporté ou serveur sans
+exécutant, que la dernière attestation ne nomme plus, ou qu'elle nomme avec
+un ``actif`` resté ancien (relecture cx2 de 2ea9067a8c65). Pour **chaque**
+hôte, la ligne prend la source la plus récente et la plus forte
+(``strongest``) : la version
+vivante de la présence de l'hôte (``ameesh hosts``, hôte en ligne) ; à défaut,
+le dernier rattrapage déclaré réussi (``ameesh release catchup``), marqué
+« déclaré, non prouvé » ; à défaut, l'attestation. Une source plus ancienne
+ne l'emporte jamais sur une plus récente ; une présence hors ligne ne dit
+rien. Une ligne à jour sur la seule déclaration ne clôt aucun lot (#10438).
 """
 from __future__ import annotations
 
@@ -71,6 +83,10 @@ PROCESS_EVIDENCE = ("executor-tick", "adapter-tick")
 _HEX = re.compile(r"[0-9a-f]{7,40}")
 _SHA = re.compile(r"[0-9a-f]{40}")
 _TAG = re.compile(r"v?([0-9]+\.[0-9]+\.[0-9]+)")
+
+#: #10469 : le marquage d'une ligne prouvée par la seule déclaration
+DECLARED = "déclaré, non prouvé"
+PRESENCE = "présence en ligne"
 
 
 @dataclass(frozen=True)
@@ -102,6 +118,8 @@ class Observation:
     also: tuple[str, ...] = ()
     reason: str = ""
     alert: str | None = None
+    #: #10469 : un rattrapage déclaré, trace sans valeur de preuve
+    declared: bool = False
 
 
 @dataclass(frozen=True)
@@ -133,6 +151,8 @@ class Pair:
     alert: str | None = None
     #: #10438 : l'hôte est attesté en ligne (utile au poste, reportable §14).
     online: bool | None = None
+    #: #10469 : la version vient d'un rattrapage déclaré, non prouvé
+    declared: bool = False
 
     def to_dict(self) -> dict:
         return {"host": self.host, "component": self.component,
@@ -140,7 +160,8 @@ class Pair:
                 "detail": self.detail, "age_s": self.age_s,
                 "observed": self.observed, "source": self.source,
                 "placement": self.placement, "executor": self.executor,
-                "alert": self.alert, "online": self.online}
+                "alert": self.alert, "online": self.online,
+                "declared": self.declared}
 
 
 @dataclass(frozen=True)
@@ -330,7 +351,7 @@ def pair_state(component: dc.Component, observation: Observation | None,
     if unproven:
         return (dc.INCONCLUSIVE, "dépendance non prouvée : %s"
                 % ", ".join(unproven), None)
-    return dc.UP_TO_DATE, "", None
+    return dc.UP_TO_DATE, DECLARED if observation.declared else "", None
 
 
 def build(registry: dc.Registry, hosts, observations: dict,
@@ -389,7 +410,8 @@ def build(registry: dc.Registry, hosts, observations: dict,
                 source=(observation.source if observation else ""),
                 placement=component.placement, executor=component.executor,
                 alert=(observation.alert if observation else None),
-                online=entry.online))
+                online=entry.online,
+                declared=bool(observation and observation.declared)))
     return Report(release, tuple(pairs), stable=stable, reason=reason,
                   now=now, registry_digest=registry.digest,
                   previous=tuple(releases), hosts=tuple(entries))
@@ -588,6 +610,96 @@ def attestation_observations(attested, registry: dc.Registry, topology) -> dict:
     return out
 
 
+def strongest(attested: Observation | None, presence: Observation | None,
+              declared: Observation | None) -> Observation | None:
+    """#10469 : la source la plus récente, à égalité la plus forte.
+
+    Force décroissante : présence vivante, rattrapage déclaré, attestation.
+    Une source sans identité ou sans date ne concourt pas ; l'attestation
+    reste la ligne si rien d'autre ne parle (y compris son motif « reporté »).
+    """
+    ranked = [(observation.observed_at, -strength, observation)
+              for strength, observation in enumerate((presence, declared, attested))
+              if observation is not None and observation.identity
+              and observation.observed_at is not None]
+    if not ranked:
+        return attested
+    return max(ranked, key=lambda item: item[:2])[2]
+
+
+def presence_observations(views, *, project: str = "") -> dict:
+    """#10469 : la version vivante de chaque hôte en ligne, ``{hôte: obs}``.
+
+    ``views`` : les objets ``ameesh-host/1`` (``host_roster.remote_views``).
+    Un hôte hors ligne, sans commit lisible ou sans date ne dit rien."""
+    out = {}
+    for view in views or ():
+        if not isinstance(view, dict) or view.get("online") is not True:
+            continue
+        commit = str(view.get("ameesh_commit") or "").strip().lower()
+        seen = view.get("last_seen_ts")
+        if not _HEX.fullmatch(commit) or not isinstance(seen, (int, float)):
+            continue
+        out[str(view.get("host"))] = Observation(
+            commit, PRESENCE, float(seen),
+            version=_version_text(view.get("ameesh_version")))
+    return out
+
+
+def catchup_observations(declarations) -> dict:
+    """#10469 : le dernier rattrapage déclaré réussi, ``{hôte: obs}``.
+
+    ``declarations`` : ``staging_deferred.declarations`` (le plus récent par
+    hôte). Un échec déclaré, un commit illisible ou une date illisible ne
+    disent rien ; la ligne reste marquée « déclaré, non prouvé »."""
+    import datetime as _dt
+    out = {}
+    for host, data in (declarations or {}).items():
+        if not isinstance(data, dict) or data.get("result") != "ok":
+            continue
+        sha = str(data.get("sha") or "")
+        try:
+            when = _dt.datetime.strptime(
+                str(data.get("date") or ""), "%Y-%m-%dT%H:%M:%SZ").replace(
+                    tzinfo=_dt.timezone.utc).timestamp()
+        except ValueError:
+            continue
+        if not _SHA.fullmatch(sha):
+            continue
+        out[host] = Observation(
+            sha, "rattrapage déclaré (%s)" % (data.get("actor") or "?"), when,
+            version=_version_text(data.get("tag")), reason=DECLARED,
+            declared=True)
+    return out
+
+
+def off_attestation(observations: dict, attested, registry: dc.Registry,
+                    topology, *, presence: dict, declared: dict) -> dict:
+    """#10469 : pour chaque hôte, la ligne de ses composants ``attestation``
+    prend ``strongest`` entre l'attestation qui le nomme, sa présence en
+    ligne et son dernier rattrapage déclaré.
+
+    Être nommé par la dernière attestation ne protège pas un ``actif``
+    ancien : une présence ou un rattrapage postérieurs l'emportent, et
+    l'attestation garde la ligne tant que rien de plus récent ne parle.
+    ``attested`` reste accepté (appelants existants). Rend un nouveau
+    dictionnaire."""
+    del attested
+    out = dict(observations)
+    for host, entry in (topology or {}).items():
+        if entry is None or not entry.host_class:
+            continue
+        for component in registry.for_host_class(entry.host_class):
+            if component.evidence != "attestation":
+                continue
+            key = (host, component.name)
+            chosen = strongest(out.get(key), presence.get(host),
+                               declared.get(host))
+            if chosen is not None:
+                out[key] = chosen
+    return out
+
+
 def executor_observations(ticks, registry: dc.Registry, *, now: float) -> dict:
     """Le venv lancé par l'exécutant de staging, tick le plus récent par hôte."""
     from . import staging_watch
@@ -703,7 +815,8 @@ def report_from_db(db, cfg, *, now: float | None = None, registry=None,
                    canons=None, local: bool = True) -> Report:
     """Le rapport lu du journal partagé et, pour cet hôte, des sondes V2."""
     from . import (canon as canon_mod, component_probes, release_cutoff,
-                   staging_executor, staging_watch, storage, vm_adapter)
+                   staging_deferred, staging_executor, staging_watch, storage,
+                   vm_adapter)
     now = time.time() if now is None else now
     if registry is None:
         path = component_probes.registry_path()
@@ -716,6 +829,23 @@ def report_from_db(db, cfg, *, now: float | None = None, registry=None,
     topology = topology_hosts(canons[:1])
     history = GitHistory(staging_watch.ancestry_repos(cfg))
     latest = {}
+
+    def live_presence():
+        # #10469 : la présence d'``ameesh hosts`` ; illisible, elle se tait
+        from . import host_roster
+        try:
+            return presence_observations(host_roster.remote_views(cfg, db))
+        except Exception:  # noqa: BLE001 - une présence illisible ne prouve rien
+            return {}
+
+    def declared_catchups():
+        # #10469 : les rattrapages déclarés du projet par défaut, s'il existe
+        try:
+            project = release_cutoff.default_project(cfg)
+        except Exception:  # noqa: BLE001 - sans projet, aucune déclaration lue
+            return {}
+        return catchup_observations(
+            staging_deferred.declarations(db, project))
 
     def read_release():
         attested = events.recent_type(release_cutoff.STAGING_EVENT, 60,
@@ -734,6 +864,9 @@ def report_from_db(db, cfg, *, now: float | None = None, registry=None,
                                       ATTESTATION_HISTORY)
         release, _older = releases_from(attested)
         out = attestation_observations(attested, registry, topology)
+        out = off_attestation(out, attested, registry, topology,
+                              presence=live_presence(),
+                              declared=declared_catchups())
         out.update(executor_observations(staging_watch.executor_ticks(db),
                                          registry, now=now))
         ticks = events.recent_type(vm_adapter.WORKER_TICK_EVENT, 60,
@@ -793,6 +926,8 @@ def format_report(report: Report) -> list[str]:
                      else " [poste éteint ou non attesté]")
         if pair.alert:
             line += " [alerte %s]" % pair.alert
+        if pair.source == PRESENCE:
+            line += " [source : %s]" % PRESENCE
         lines.append(line)
     counts = report.counts()
     lines.append("hôtes requis : " + ", ".join(
@@ -823,6 +958,7 @@ def main(argv=None) -> int:
     cfg = config.load()
     conn = db_mod.connect(cfg)
     outcome = None
+    holds_outcome = None
     try:
         report = report_from_db(conn, cfg, local=not args.no_local)
         if args.reconcile:
@@ -831,6 +967,16 @@ def main(argv=None) -> int:
                 outcome = component_drift.reconcile_from_db(
                     conn, cfg, report, dry_run=args.dry_run)
             except component_drift.DriftError as exc:
+                print("staging-components: %s" % exc, file=sys.stderr)
+                return 2
+            # #10439 : les holds par composant hors staging se posent et se
+            # lèvent au même passage, après les lots de pose de V4 (l'issue 4
+            # les cite).
+            from . import undeployed_holds
+            try:
+                holds_outcome = undeployed_holds.reconcile_from_db(
+                    conn, cfg, report, dry_run=args.dry_run)
+            except undeployed_holds.HoldError as exc:
                 print("staging-components: %s" % exc, file=sys.stderr)
                 return 2
     except dc.RegistryError as exc:
@@ -842,6 +988,8 @@ def main(argv=None) -> int:
         payload = report.to_dict()
         if outcome is not None:
             payload["reconcile"] = outcome
+        if holds_outcome is not None:
+            payload["holds"] = holds_outcome
         print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
     else:
         for line in format_report(report):
@@ -858,5 +1006,17 @@ def main(argv=None) -> int:
                         action.get("reason") or ""))
                 print("réconciliation : %d geste(s)%s" % (
                     len(actions),
+                    " (simulation, rien écrit)" if args.dry_run else ""))
+        if holds_outcome is not None:
+            if holds_outcome.get("bounds") is None:
+                print("holds : " + holds_outcome["reason"])
+            else:
+                for action in holds_outcome.get("actions") or []:
+                    print("hold : %s #%s %s × %s — %s" % (
+                        action.get("action"), action.get("lot") or "?",
+                        action.get("component"), action.get("placement") or "?",
+                        action.get("reason") or ""))
+                print("holds : %d geste(s)%s" % (
+                    len(holds_outcome.get("actions") or []),
                     " (simulation, rien écrit)" if args.dry_run else ""))
     return 0
