@@ -305,10 +305,24 @@ class MapProofTest(unittest.TestCase):
             self.registry, self.map,
             [dp.Change("M", path) for path in paths])
 
-    def test_remote_helpers_hold_both_helpers(self):
+    def test_remote_helper_scripts_hold_their_own_component(self):
+        # #10488 : la carte ne range plus tout ``remote/*`` sous les deux
+        # helpers ; chaque script porte le sien.
+        for path, name in (
+                ("deploy/vm-adapter/remote/adapter-catchup.py",
+                 "adapter-catchup"),
+                ("deploy/vm-adapter/remote/adapter-reinstall.py",
+                 "adapter-reinstall")):
+            with self.subTest(path=path):
+                self.assertEqual((name,),
+                                 self.touched(path).components())
+
+    def test_checks_file_holds_no_helper(self):
+        # #10452 : health.py est reposé par le staging (adapter-catchup) ; il
+        # ne doit plus retenir les helpers root.
         impact = self.touched("deploy/vm-adapter/remote/checks/health.py")
-        self.assertTrue({"adapter-catchup", "adapter-reinstall"}
-                        <= set(impact.components()))
+        self.assertTrue(impact.conclusive)
+        self.assertEqual((), impact.components())
 
     def test_package_code_outside_the_closure_does_not_hold_vm_adapter(self):
         impact = self.touched("src/ameesh/debit.py")

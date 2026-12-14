@@ -14,13 +14,23 @@
     },
     {
       "id": "vm-adapter-unites",
-      "paths": ["deploy/vm-adapter/*"],
+      "paths": [
+        "deploy/vm-adapter/ameesh-vm-adapter.service",
+        "deploy/vm-adapter/ameesh-vm-adapter.timer",
+        "deploy/vm-adapter/ameesh-vm-adapter.service.d/*",
+        "deploy/vm-adapter/commandes/*"
+      ],
       "components": ["vm-adapter"]
     },
     {
-      "id": "helpers-root",
-      "paths": ["deploy/vm-adapter/remote/*"],
-      "components": ["adapter-catchup", "adapter-reinstall"]
+      "id": "helper-catchup",
+      "paths": ["deploy/vm-adapter/remote/adapter-catchup.py"],
+      "components": ["adapter-catchup"]
+    },
+    {
+      "id": "helper-reinstall",
+      "paths": ["deploy/vm-adapter/remote/adapter-reinstall.py"],
+      "components": ["adapter-reinstall"]
     },
     {
       "id": "hors-composant",

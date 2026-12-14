@@ -151,10 +151,14 @@ class HostEntry:
     #: #10438 : le poste nommé par la dernière attestation de staging. None =
     #: aucune attestation lue (jamais « en ligne » par défaut).
     online: bool | None = None
+    #: #10488 : VM d'agents `burst` dont l'arrêt est soldé par l'adaptateur
+    #: (`host staging-off`, préfixe exact). Elle est reportée comme le poste
+    #: éteint de §14 : jamais requise, sa mise à jour attend son réveil.
+    settled_off: bool = False
 
     @property
     def required(self) -> bool:
-        return self.kind not in DEFERRABLE_KINDS
+        return self.kind not in DEFERRABLE_KINDS and not self.settled_off
 
 
 @dataclass(frozen=True)
@@ -961,14 +965,16 @@ def shared_observations(rows, registry: dc.Registry, topology, *,
     return out
 
 
-def topology_hosts(canons, attested=None) -> dict:
+def topology_hosts(canons, attested=None, *, settled_off=()) -> dict:
     """Les hôtes de la séquence staging déclarée, par nom (fiches Host).
 
     ``attested`` (#10438) : les attestations déjà lues, la plus récente
     faisant foi. Un hôte nommé dans ses ``hotes`` est en ligne ; absent (donc
     dans ``reportes``), il est hors ligne. Sans attestation fournie ou sans
     aucune attestation, ``online`` reste ``None`` : jamais « en ligne » par
-    défaut.
+    défaut. ``settled_off`` (#10488) : les VM d'agents `burst` dont l'arrêt
+    est soldé (`host staging-off`) ; elles restent lisibles mais ne sont
+    jamais requises (§14).
     """
     from . import canon as canon_mod
     topology = canon_mod.staging_topology(canons)
@@ -977,6 +983,7 @@ def topology_hosts(canons, attested=None) -> dict:
     if rows:
         latest = max(rows, key=lambda row: int(row.get("id") or 0))
         online_hosts = set((latest.get("data") or {}).get("hotes") or {})
+    settled = frozenset(settled_off or ())
     out = {}
     for name in topology.hosts:
         kind = None
@@ -986,8 +993,37 @@ def topology_hosts(canons, attested=None) -> dict:
                 kind = host.staging.kind
                 break
         online = name in online_hosts if online_hosts is not None else None
-        out[name] = HostEntry(name, kind, CLASS_BY_KIND.get(kind), online)
+        out[name] = HostEntry(name, kind, CLASS_BY_KIND.get(kind), online,
+                              settled_off=name in settled)
     return out
+
+
+def settled_off_hosts(db, canons, topology) -> frozenset[str]:
+    """#10488 : les VM d'agents `burst` dont l'arrêt est soldé.
+
+    La preuve est celle de #9984 (`host_release.staging_off_reason`, préfixe
+    exact `burst idle-drained`), lue par l'adaptateur VM. Toute lecture
+    illisible rend l'ensemble vide : le doute garde l'hôte requis.
+    """
+    from . import staging_executor
+    try:
+        return frozenset(staging_executor.staging_off_hosts(
+            db, canons, topology))
+    except Exception:  # noqa: BLE001 - le doute ne reporte jamais un hôte
+        return frozenset()
+
+
+def report_hosts(db, canons, attested) -> list[HostEntry]:
+    """Les hôtes du rapport en vigueur (#10438, #10488).
+
+    L'attestation déjà lue dit si le poste est en ligne ; l'arrêt soldé d'une
+    VM burst la rend reportable (§14). Aucune lecture d'hôte en dur.
+    """
+    from . import canon as canon_mod
+    settled = settled_off_hosts(
+        db, canons, canon_mod.staging_topology(canons[:1]))
+    return list(topology_hosts(canons[:1], attested=attested,
+                               settled_off=settled).values())
 
 
 ATTESTATION_HISTORY = 200
@@ -1041,10 +1077,8 @@ def report_from_db(db, cfg, *, now: float | None = None, registry=None,
         return releases_from(attested)
 
     def hosts():
-        # #10438 : l'attestation déjà lue par `read_release` dit si le poste
-        # est en ligne ; aucune lecture supplémentaire, aucun nom en dur.
-        return list(topology_hosts(canons[:1],
-                                   attested=latest.get("attested")).values())
+        # #10438/#10488 : hôtes de la séquence lue, arrêt soldé compris.
+        return report_hosts(db, canons, latest.get("attested"))
 
     def read_observations():
         attested = events.recent_type(release_cutoff.STAGING_EVENT, 60,
