@@ -1113,16 +1113,15 @@ le fil du projet que lit le propriétaire.
   `--activity`. Un écart déjà signalé qui persiste sans changement ne se
   répète pas : le dernier rapport le porte, et le résumé quotidien le rappelle.
 
-  L'auditeur n'appelle `ameesh auditor report` que sur un écart nouveau, un
-  geste dû, ou l'une des exceptions (`--activity`, `--summary`). La commande
-  compare au **dernier rapport envoyé**, sans limite horaire, les quatre
-  observations ci-dessus — code de sortie du débit, attentes de plus de 2 h,
-  identifiants d'alertes, tranche des agents réveillables au repos — et évite
-  de répéter un rapport inchangé. Elle ne connaît pas encore la notion
-  d'écart nouveau : c'est l'appel de l'auditeur qui la porte, et un débit
-  rouge y reste renvoyé à chaque passage ; un lot de suite alignera ce
-  déclencheur sur la règle. Ne pas inclure les âges, horodatages ni la
-  formulation du rapport.
+  L'auditeur appelle `ameesh auditor report` à chaque passage ; la commande
+  applique elle-même le filtre (#10456). Elle compare au **dernier rapport
+  envoyé**, sans limite horaire, les quatre observations ci-dessus — code de
+  sortie du débit, attentes de plus de 2 h, identifiants d'alertes, tranche
+  des agents réveillables au repos — et n'envoie que sur un écart nouveau :
+  un débit qui passe au rouge, une attente ou une alerte dont l'identifiant
+  apparaît, le seuil de repos franchi vers le haut. Un rouge persistant, une
+  disparition, un changement de pilote ou de geste et un retour au vert sont
+  sautés. Ne pas inclure les âges, horodatages ni la formulation du rapport.
 
   Fournir ces observations dans un fichier JSON sous `$TMPDIR`, par exemple :
   `{"debit_check":0,"waits":[],"alerts":[],"idle_over_threshold":false}`.
@@ -1147,12 +1146,12 @@ le fil du projet que lit le propriétaire.
   rapport part en `info`, sans réveil. Ajouter `--summary daily` au premier
   passage après 08:00 et `--summary weekly` pour le résumé du lundi : ils
   partent toujours, servent de signe de vie et établissent une nouvelle
-  référence de comparaison. Si le passage ne présente ni écart, ni geste dû,
-  ni geste fait, ni résumé, **aucun courrier**, même « rien à signaler » :
-  l'auditeur n'appelle pas la commande et le résumé quotidien porte le reste.
-  La commande, quand elle est appelée, met à jour le texte de statut
-  (`agent-mail status`) dans les deux cas. Le journal porte `auditor.report` à
-  l'envoi, avec l'empreinte comparée et l'identifiant du courrier, ou
+  référence de comparaison. Si le passage ne présente ni écart nouveau, ni
+  geste dû, ni geste fait, ni résumé, **aucun courrier**, même « rien à
+  signaler » : la commande saute le passage et le résumé quotidien porte le
+  reste. Elle met à jour le texte de statut (`agent-mail status`) dans les
+  deux cas. Le journal porte `auditor.report` à l'envoi, avec l'empreinte
+  comparée, les identifiants stables comparés et l'identifiant du courrier, ou
   `auditor.report_skipped` au saut ; un saut ne remplace pas la référence du
   dernier envoi.
 * **Un corps qui cite une commande** (backticks, `$(…)`) ne part jamais entre
