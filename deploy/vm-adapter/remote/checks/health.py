@@ -27,6 +27,17 @@ readiness is read on that same set, then their identity is re-probed. A
 runner that came back without a lease, or a process replaced during the
 probe, is never covered by the earlier snapshot; one that finishes its
 transition in a bad mode during the last read still refuses.
+
+#10452: `vm.sh installer` flips `venv-courant` in one rename, then
+`redemarrer` restarts the runners one by one, each draining its turn. Until
+its turn comes, a runner still runs the previous versioned venv and the
+verifier refused it (`runners-before:ValueError`, 189 times on one VM on
+13/12). A runner in execute mode, started before the flip on a sibling
+`venv-*` and read at most ROLLOUT_S after it, is a bounded rollout
+transition: left out of the proven set like a restart. When no runner at all
+is proven and every one is in a bounded transition, the read is
+inconclusive: no receipt is written (the previous one expires as usual) and
+stderr says so. stderr also names a fixed motif for the known refusals.
 """
 import importlib.util
 import json
@@ -54,6 +65,42 @@ RUNNER_ID = r'runner-([A-Za-z0-9_.-]+)@([A-Za-z0-9][A-Za-z0-9._-]{0,63})'
 # short `inactive` gap between a clean stop and the queued start needs its
 # own margin; a stable stopped unit is refused after it.
 RESTART_GAP_S = 30
+# #10452: the longest a runner may still run the previous venv after the
+# `venv-courant` flip. `redemarrer` restarts the runners one at a time, each
+# draining its turn up to its TimeoutStopSec (35 min on agent VMs); a wave
+# lasted about 47 min on 13/12. Past this bound the old process is stale.
+ROLLOUT_S = 2 * 3600
+# #10452: fixed motifs for the known refusals, printed on stderr only (the
+# receipt reason keeps its `stage:Class` schema). An unknown message prints
+# nothing: exception text never reaches the journal.
+MOTIFS = {
+    'runner inactive or stopped': 'inactive',
+    'runner configuration stale': 'daemon-reload',
+    'runner mode is not execute': 'mode',
+    'no runner proven': 'none-proven',
+    'runner changed during health probe': 'changed',
+    'unexpected live command': 'command',
+    'finite runner is not a permanent service': 'finite',
+    'runner id not proven': 'runner-id',
+    'MainPID absent ou invalide': 'pid',
+    'cmdline vide': 'cmdline',
+    "le processus vivant n'exécute pas le venv courant": 'old-venv',
+    "l'exécutable vivant ne correspond pas à son interpréteur": 'exe',
+    "l'exécutable attesté ne correspond pas à son interpréteur": 'attestation',
+    'attestation absente ou périmée': 'attestation',
+    'runner inventory empty or unbounded': 'inventory',
+    'runner inventory unreadable': 'inventory',
+    'no permanent runner': 'inventory',
+    'runner host not proven': 'host',
+    'probe holds no lease': 'lease',
+    'runner holds no lease': 'lease',
+    'runner lease expired': 'lease',
+    'runner reports host not ready': 'host-not-ready',
+}
+
+
+class Inconclusive(Exception):
+    """#10452: no runner proven, every expected one in a bounded transition."""
 
 
 def document(path, uid, mode):
@@ -164,13 +211,14 @@ def runner_state(unit, venv, verifier, end, *, proc=Path('/proc'), run=command,
                  'Result,InactiveEnterTimestampMonotonic'], end)
     values = dict(line.split('=', 1) for line in props.splitlines() if '=' in line)
     if values.get('NeedDaemonReload') != 'no':
-        raise ValueError('runner inactive or configuration stale')
+        raise ValueError('runner configuration stale')
     if values.get('ActiveState') != 'active' or values.get('SubState') != 'running':
         if restarting(values, now):
             return None
-        raise ValueError('runner inactive or configuration stale')
+        raise ValueError('runner inactive or stopped')
     pid = values['MainPID']
-    verifier.verifier(pid, venv)
+    if not pid.isascii() or not pid.isdecimal() or int(pid) <= 0:
+        raise ValueError('MainPID absent ou invalide')
     argv = (proc / pid / 'cmdline').read_bytes().split(b'\0')
     # The stable ameesh launcher execs the versioned Python + ameesh script.
     if len(argv) < 4 or Path(os.fsdecode(argv[1])).name != 'ameesh' or argv[2] != b'run':
@@ -181,7 +229,40 @@ def runner_state(unit, venv, verifier, end, *, proc=Path('/proc'), run=command,
     ids = [argv[i + 1] for i, arg in enumerate(argv[:-1]) if arg == b'--runner-id']
     if len(ids) != 1 or not re.fullmatch(rb'[A-Za-z0-9_.@-]{1,200}', ids[0]):
         raise ValueError('runner id not proven')
+    # #10452: a dry-run runner is never a rollout transition; the verifier
+    # refuses it on the old venv like any stale process.
+    if mode == 'execute' and rolling_out(pid, argv, venv, verifier, proc=proc):
+        return None
+    verifier.verifier(pid, venv)
     return int(pid), mode, ids[0].decode()
+
+
+def rolling_out(pid, argv, venv, verifier, *, proc=Path('/proc'), wall=time.time):
+    """#10452: the runner still runs the previous venv inside a rollout.
+
+    True only when `venv-courant` was flipped at most ROLLOUT_S ago, the
+    process started before that flip, and its concrete interpreter lives in
+    a sibling `venv-*` other than the live one. The process is not proven
+    (never published); a stale one past the bound is refused by the verifier.
+    """
+    current = venv.parent / 'venv-courant'
+    if not current.is_symlink():
+        return False
+    flipped = current.lstat().st_mtime
+    if not 0 <= wall() - flipped <= ROLLOUT_S:
+        return False
+    ran = Path(os.fsdecode(argv[0])).parent
+    old = ran.parent
+    if (ran.name != 'bin' or not re.fullmatch(r'venv-[A-Za-z0-9._-]+', old.name)
+            or os.path.realpath(old.parent) != os.path.realpath(venv.parent)
+            or os.path.realpath(old) == str(verifier.venv_installe(venv))):
+        return False
+    ticks = int((proc / pid / 'stat').read_text().rsplit(')', 1)[1].split()[19])
+    btime = next(int(line.split()[1]) for line in (proc / 'stat').read_text().splitlines()
+                 if line.startswith('btime '))
+    # The launcher resolves `venv-courant` once at start; btime is whole
+    # seconds, hence the one-second margin.
+    return btime + ticks / os.sysconf('SC_CLK_TCK') < flipped + 1
 
 
 
@@ -361,8 +442,24 @@ def failure(stage, error):
                ImportError, Exception)
     name = next(cls.__name__ for cls in classes if isinstance(error, cls))
     reason = stage + ':' + name
-    print('vm-health ' + reason, file=sys.stderr)
+    motif = MOTIFS.get(error.args[0]) if len(error.args) == 1 and isinstance(
+        error.args[0], str) else None
+    print('vm-health ' + reason + (' motif=' + motif if motif else ''), file=sys.stderr)
     return reason
+
+
+def proven_execute(states, *, inconclusive=True):
+    """#10452: the proven runners of one read; none proven is inconclusive,
+    unless the probe already failed (B ameesh-cx2: a red doctor is never
+    dropped because every runner restarts before runners-after)."""
+    proven = [state for state in states if state is not None]
+    if not proven:
+        if inconclusive:
+            raise Inconclusive('no runner proven')
+        raise ValueError('no runner proven')
+    if {state[1] for state in proven} != {'execute'}:
+        raise ValueError('runner mode is not execute')
+    return proven
 
 
 def produce(*, card=CARD, boot=BOOT, reader=document):
@@ -394,11 +491,10 @@ def produce(*, card=CARD, boot=BOOT, reader=document):
         units = runner_units(end)
         stage = 'runners-before'
         # #10258: a runner in a bounded controlled restart (drain, gap, start)
-        # is not a bad mode; it is left out of the proven set below.
+        # or (#10452) still on the previous venv during a rollout is not a
+        # bad mode; it is left out of the proven set below.
         before = [runner_state(unit, venv, verifier, end) for unit in units]
-        proven = [state for state in before if state is not None]
-        if not proven or {state[1] for state in proven} != {'execute'}:
-            raise ValueError('runner mode is not execute')
+        proven = proven_execute(before)
         stage = 'venv'
         live = verifier.venv_installe(venv)
         python = live / 'bin/python'
@@ -434,9 +530,7 @@ def produce(*, card=CARD, boot=BOOT, reader=document):
             healthy = True
         stage = 'runners-after'
         after = [runner_state(unit, venv, verifier, end) for unit in units]
-        proven_after = [state for state in after if state is not None]
-        if not proven_after or {state[1] for state in proven_after} != {'execute'}:
-            raise ValueError('runner mode is not execute')
+        proven_after = proven_execute(after, inconclusive=healthy)
         # #10258: a controlled restart may start or finish inside the probe;
         # that move is not a version change. A runner proven on both sides
         # must keep its id and mode; only its pid may change as it restarts.
@@ -489,6 +583,11 @@ def produce(*, card=CARD, boot=BOOT, reader=document):
                       pids=[state[0] for state in proven_after])
         if not healthy:
             result['reason'] = reason
+    except Inconclusive:
+        # #10452: no verdict while every runner is in a bounded transition;
+        # the previous receipt is kept and expires under the usual rules.
+        print('vm-health inconclusive ' + stage + ':transition', file=sys.stderr)
+        return 0
     except Exception as error:
         reason = failure(stage, error)
         if result is None:
