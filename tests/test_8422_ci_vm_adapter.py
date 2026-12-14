@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime, timezone
+import os
 import time
 from types import SimpleNamespace
 import unittest
@@ -496,6 +497,17 @@ class CiReturnTickTest(CiDomainTest):
         self.assertEqual(Queue(self.db).control(HOST)["mode"], "draining")
 
 
+# #10482: the v2.29.4 writers of a wake (`Queue.started`, `Queue.healthy`),
+# copied from their storage; they never name `wake_measured_for` (0664).
+N1_STARTED = ("UPDATE vm_adapter_observations SET "
+              "poweron_at=coalesce(poweron_at,clock_timestamp()) WHERE host=%s")
+N1_HEALTHY = ("UPDATE vm_adapter_observations SET wake_delay_s=CASE "
+              "WHEN poweron_at IS NOT NULL THEN greatest(1,extract(epoch FROM "
+              "clock_timestamp()-poweron_at)) ELSE wake_delay_s END,"
+              "poweron_at=NULL WHERE host=%s")
+ADDED_0664 = ("wake_measured_for",)
+
+
 class CiWakeDelayTest(CiReturnTickTest):
     """#10475: the wake ends when the runners are back, not when they rest.
 
@@ -596,6 +608,64 @@ class CiWakeDelayTest(CiReturnTickTest):
                         (self.now - 2000, HOST))
         Queue(self.db).healthy(HOST)
         self.assertGreaterEqual(self.wake_row()["wake_delay_s"], 2000)
+
+    def n1_started(self, *, ago=120):
+        """A v2.29.4 worker commits the power-on, `ago` seconds back."""
+        self.db.execute("UPDATE vm_adapter_observations SET poweron_at=NULL "
+                        "WHERE host=%s", (HOST,))
+        self.previous_write(N1_STARTED, (HOST,), added=ADDED_0664)
+        self.db.execute("UPDATE vm_adapter_observations SET "
+                        "poweron_at=poweron_at-make_interval(secs=>%s) "
+                        "WHERE host=%s", (ago, HOST))
+
+    def test_a_power_on_by_n1_is_measured_by_n(self):
+        self.wake()
+        self.n1_started()
+        self.seed_runner(online=True, busy=True, seen=self.now - 10)
+        self.assertEqual(self.tick(), "CI runner busy after return")
+        row = self.wake_row()
+        self.assertLess(row["wake_delay_s"], 600)
+        self.assertEqual(row["wake_measured_for"], row["poweron_at"])
+
+    def test_n1_healthy_inflates_a_measured_episode_never_the_next(self):
+        self.wake()
+        self.seed_runner(online=True, busy=True, seen=self.now - 10)
+        self.assertEqual(self.tick(), "CI runner busy after return")
+        stale = self.wake_row()["wake_measured_for"]
+        self.age(3 * 3600)
+        # The loss the rollback notice states: N-1 completes the return with
+        # its own rule, the jobs count as wake again.
+        self.previous_write(N1_HEALTHY, (HOST,), added=ADDED_0664)
+        row = self.wake_row()
+        self.assertGreaterEqual(row["wake_delay_s"], 3 * 3600)
+        self.assertIsNone(row["poweron_at"])
+        self.assertIsNotNone(row["wake_measured_for"])
+        # The marker left behind never matches another power-on.
+        self.n1_started()
+        self.seed_runner(online=True, busy=True, seen=self.now - 10)
+        self.assertEqual(self.tick(), "CI runner busy after return")
+        row = self.wake_row()
+        self.assertLess(row["wake_delay_s"], 600)
+        self.assertNotEqual(row["wake_measured_for"], stale)
+        self.assertEqual(row["wake_measured_for"], row["poweron_at"])
+
+    def test_the_restore_drop_then_n_again_measures_the_episode_anew(self):
+        self.wake()
+        self.seed_runner(online=True, busy=True, seen=self.now - 10)
+        self.assertEqual(self.tick(), "CI runner busy after return")
+        self.age(3 * 3600)
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        for path in ("rollback/0664_restore.sql",
+                     "0664_vm_adapter_wake_measured_for.sql"):
+            with open(os.path.join(root, "src/ameesh/migrations", path),
+                      encoding="utf-8") as fh:
+                self.db.script(fh.read())
+        # The marker is gone with the column: N measures the same power-on
+        # again, its jobs included.
+        self.assertIsNone(self.wake_row()["wake_measured_for"])
+        self.seed_runner(online=True, busy=True, seen=self.now - 5)
+        self.assertEqual(self.tick(), "CI runner busy after return")
+        self.assertGreaterEqual(self.wake_row()["wake_delay_s"], 3 * 3600)
 
 
 if __name__ == "__main__":

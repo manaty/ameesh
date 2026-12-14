@@ -7,9 +7,16 @@
 -- `healthy` la lisent : la supprimer avant ferait échouer le retour d'une VM
 -- CI).
 --
+-- Ce qui se perd, colonne gardée ou non : un épisode mesuré par N mais pas
+-- encore revenu (`poweron_at` posé) est achevé par le `healthy` de N-1, qui
+-- réécrit `wake_delay_s` à sa façon, jobs servis après le retour compris
+-- (#10475) ; le marqueur restant ne vaut pour aucun démarrage suivant.
+--
 -- Étape facultative, seulement APRÈS le retour complet de tous les workers en
--- N-1 (VM CI comprises) : la colonne disparaît alors sans perte (le délai déjà
--- mesuré reste dans `wake_delay_s`). Script manuel, non rejoué par
--- l'applicateur.
+-- N-1 (VM CI comprises) : la colonne disparaît avec le marqueur. Si N revient
+-- ensuite (0664 rejouée, colonne NULL) pendant un épisode encore ouvert, il le
+-- remesure jusqu'à son premier relevé, au-delà du vrai délai de réveil.
+-- Témoins : tests/test_8422_ci_vm_adapter.py (CiWakeDelayTest, #10482).
+-- Script manuel, non rejoué par l'applicateur.
 alter table vm_adapter_observations
     drop column if exists wake_measured_for;
