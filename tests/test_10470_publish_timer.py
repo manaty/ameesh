@@ -100,12 +100,22 @@ class TimersTest(unittest.TestCase):
         (self.share / "src-current").symlink_to(self.snapshot.name)
         (self.home / ".config/ameesh").mkdir(parents=True)
         (self.home / ".config/ameesh/bascule.env").write_text("VM=simulation\n")
+        # Le guest d'offload reçoit un instantané sans `.git` : le script tire
+        # son DEPOT de `git rev-parse`, donc le banc lui donne un petit dépôt.
+        self.repo = self.root / "repo"
+        (self.repo / "deploy/mise-a-jour").mkdir(parents=True)
+        shutil.copy2(SCRIPT, self.repo / "deploy/mise-a-jour/poste.sh")
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True,
+                       env=dict(os.environ, GIT_CONFIG_NOSYSTEM="1",
+                                GIT_CONFIG_GLOBAL=os.devnull))
+        self.script = self.repo / "deploy/mise-a-jour/poste.sh"
         self.units = self.home / ".config/systemd/user"
         self.env = dict(
             os.environ, HOME=str(self.home), BASCULE_ENV=str(
                 self.home / ".config/ameesh/bascule.env"),
             PATH=str(self.bin) + os.pathsep + os.environ.get("PATH", ""),
-            TEST_LOG=str(self.log), PUBLISH_ENABLED="1")
+            TEST_LOG=str(self.log), PUBLISH_ENABLED="1",
+            GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
 
     @staticmethod
     def write(path, text):
@@ -115,7 +125,7 @@ class TimersTest(unittest.TestCase):
     def run_timers(self, **overrides):
         env = dict(self.env)
         env.update(overrides)
-        return subprocess.run(["bash", str(SCRIPT), "timers"], env=env,
+        return subprocess.run(["bash", str(self.script), "timers"], env=env,
                               capture_output=True, text=True)
 
     def test_enabled_timer_is_rewritten_from_the_installed_snapshot(self):
