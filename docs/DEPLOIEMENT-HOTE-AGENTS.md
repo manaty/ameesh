@@ -367,9 +367,14 @@ sa `raison` en clair. La séquence trace `sante`/`sans-objet`, ne notifie pas
 d’échec et poursuit : l’hôte reste prouvé par
 `installer`/`redemarrer`/`controler`, et l’attestation le range dans
 `sans_objet` (jamais dans `non_concluants`, sans report « staging suivant »).
-Le motif ne s’applique qu’à `--sonde auto` : une sonde nommée, forcée ou
-désactivée garde la classification de l’opérateur ; une remise réellement
-partie, même sans réponse, reste `non-concluant` ; un négatif reste `ko`. La
+Le motif s’applique à `--sonde auto` ; une sonde nommée, forcée ou désactivée
+sans envoi garde la classification de l’opérateur. Depuis #10630, sur un hôte
+prouvé fermé, une sonde réellement envoyée mais jamais remise (aucune remise,
+aucun tour en échec) est aussi `sans-objet`, nommée ou non : les prises
+fermées interdisent toute remise avant le retour (cas d’un hôte burst en
+`returning` qui rattrape son retard). Une remise réellement partie, même sans
+réponse, reste `non-concluant` ; un négatif (tour en échec, ou hôte ouvert dont
+le tour n’est pas remis) reste `ko`. La
 sonde croisée d’un serveur sans exécutant n’est jamais sans objet : l’absence
 de persona locale y est la règle, pas un motif. Un état sans objet ne prouve
 pas la chaîne pour autant : sans au moins une sonde réellement remise sur
