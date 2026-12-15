@@ -743,7 +743,7 @@ _AMEESH_GUARD = (
     "scripts/garde-confidentialite-clients.py",
     "tests/client_fingerprints.txt",
 )
-_NEXLINK_GUARD = (
+_JS_GUARD = (
     "scripts/client-confidentiality-guard.mjs",
     "scripts/client-confidentiality.fingerprints",
 )
@@ -870,11 +870,11 @@ def _conventional_check(repo, base):
                   "--fingerprints", "{trusted}/" + _AMEESH_GUARD[1],
                   "--commits", "{range}"),
         )
-    if all(path in names for path in _NEXLINK_GUARD):
+    if all(path in names for path in _JS_GUARD):
         return TrustedCheck(
             name="confidentialite",
-            files=_NEXLINK_GUARD,
-            argv=("{node}", "{trusted}/" + _NEXLINK_GUARD[0],
+            files=_JS_GUARD,
+            argv=("{node}", "{trusted}/" + _JS_GUARD[0],
                   "--messages", "{range}"),
         )
     return None
