@@ -1,11 +1,18 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # #5630 : une sonde légère par VM, sans dépendre des suites de tests.
 # Le bureau pose le label machine sur tous les runners correspondants.
+# #10562 : aucun `schedule` — le calendrier GitHub ne sait pas quelle VM dort
+# et son job en file la réveillait. Le veilleur d'ameesh dispatche chaque heure
+# la liste `hosts` des seules VM éveillées ; sans entrée (geste manuel, VM
+# encore inconnues), la matrice vise les trois.
 name: disque CI
 on:
-  schedule:
-    - cron: '17 * * * *'
   workflow_dispatch:
+    inputs:
+      hosts:
+        description: 'VM à sonder (liste JSON de labels machine)'
+        required: false
+        default: '["ameesh-ci-1", "ameesh-ci-2", "ameesh-ci-3"]'
 permissions:
   contents: read
 concurrency:
@@ -19,8 +26,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        host: [ameesh-ci-1, ameesh-ci-2, ameesh-ci-3]
+        host: ${{ fromJSON(inputs.hosts || '["ameesh-ci-1", "ameesh-ci-2", "ameesh-ci-3"]') }}
     steps:
       # Script installé : aucun checkout à écrire sur un disque saturé.
+      # L'hôte passe par l'environnement : une entrée n'est jamais du code.
       - name: mesure structurée (#5630)
-        run: /usr/bin/python3 -I /usr/local/lib/ameesh-ci/ci-disque.py publication --host '${{ matrix.host }}'
+        env:
+          HOST: ${{ matrix.host }}
+        run: /usr/bin/python3 -I /usr/local/lib/ameesh-ci/ci-disque.py publication --host "$HOST"

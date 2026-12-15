@@ -36,6 +36,17 @@ VOLUME_LABELS = {'root': 'racine (/)', 'runner_temp': 'RUNNER_TEMP',
 #: lignes illisibles occupent la fenêtre de 100 de la boîte durable.
 REFUSAL_SCAN = 500
 REFUSAL_WINDOW = 100
+#: #10562 : le calendrier GitHub ne sait pas quelle VM dort ; le veilleur est
+#: le seul planificateur et ne vise que les hôtes éveillés. Une exécution de ce
+#: chemin, sur la base, par schedule ou workflow_dispatch, est une sonde.
+PATH = '.github/workflows/' + WORKFLOW
+EVENTS = ('schedule', 'workflow_dispatch')
+#: #10562 : un job sonde en file pour un hôte sans runner en ligne n'appelle
+#: aucun réveil ; passé ce délai, son exécution est annulée pour ne pas
+#: retenir before_drain des autres VM.
+STUCK_AGE = 10 * 60
+#: #10562 : relevé des runners et observation fournisseur plus vieux : doute.
+POWER_FRESH = 1800
 
 
 def annotation(row, host):
@@ -54,7 +65,72 @@ def annotation(row, host):
     return dict(host=host, volume='/', free_bytes=free, total_bytes=total)
 
 
-def collect(api, repo, branch, store):
+def probe_run(run, bases):
+    """#10562 : l'exécution est une sonde disque sur la base."""
+    return (isinstance(run, dict) and run.get('path') == PATH
+            and run.get('event') in EVENTS and run.get('head_branch') in tuple(bases))
+
+
+def power(hosts, runners, observations, now, fresh_s=POWER_FRESH):
+    """#10562 : état d'alimentation mesuré de chaque hôte, sans appel externe.
+
+    `awake` (un runner en ligne ; `since` = début de la marche observée, ou
+    None), `asleep` (tous ses runners hors ligne ET arrêt fournisseur
+    observé ; `since` = début de l'arrêt) ou `offline` (runners hors ligne,
+    arrêt non prouvé). Un hôte sans runner relevé, ou au relevé périmé ou non
+    daté par sa passe, est absent : inconnu, il garde toutes ses alertes.
+    """
+    from .host_release import _host_runner
+    seen = {o.get('host'): o for o in observations or ()}
+    out = {}
+    for host in hosts:
+        rows = [r for r in runners or () if _host_runner(r, host)]
+        if not rows or any(
+                not timestamp(r.get('state_seen_ts'), now) or r.get('seen_ts') != r['state_seen_ts']
+                or now - r['state_seen_ts'] > fresh_s for r in rows):
+            continue
+        obs = seen.get(host) or {}
+        fresh = timestamp(obs.get('seen_ts'), now) and now - obs['seen_ts'] <= fresh_s
+        if any(r.get('online') for r in rows):
+            on = obs.get('on_ts')
+            out[host] = ('awake', on if fresh and obs.get('provider_state') == 'running'
+                         and timestamp(on, now) else None)
+        elif (fresh and obs.get('provider_state') == 'stopped'
+              and timestamp(obs.get('off_ts'), now)):
+            out[host] = ('asleep', obs['off_ts'])
+        else:
+            out[host] = ('offline', None)
+    return out
+
+
+def measured_power(db, now):
+    """#10562 : `power` des hôtes connus de ci_disk_state ; illisible : {}
+    (doute, toutes les alertes restent)."""
+    try:
+        from . import storage
+        from .storage.postgres.vm_adapter import Queue
+        store = storage.of(db).ci
+        return power(sorted({r['host'] for r in store.disks()}), store.all_runners(),
+                     Queue(db).observations(), now)
+    except Exception:  # noqa: BLE001 - doute, jamais une alerte en moins
+        return {}
+
+
+def retired(hosts, runners, repo, now, fresh_s=POWER_FRESH):
+    """#10562 : hôtes connus qui n'ont plus AUCUN runner inscrit au dépôt,
+    prouvé par un relevé des runners frais et daté par sa passe. Seuls
+    ceux-là sortent du périmètre (ligne oubliée après FORGET_AGE) ; un
+    relevé absent, périmé ou non daté ne retire personne."""
+    from .host_release import _host_runner
+    rows = [r for r in runners or () if r.get('repo') == repo]
+    if not rows or any(
+            not timestamp(r.get('state_seen_ts'), now) or r.get('seen_ts') != r['state_seen_ts']
+            or now - r['state_seen_ts'] > fresh_s for r in rows):
+        return set()
+    return {h for h in hosts if not any(_host_runner(r, h) for r in rows)}
+
+
+def collect(api, repo, branch, store, *, states=None, now=None, stuck=None, keep=None):
     """Au plus 5 runs / 100 jobs / 100 annotations par job, sur la base seule.
 
     Un job en attente est enregistré sans mesure. Une mesure absente ou
@@ -64,6 +140,13 @@ def collect(api, repo, branch, store):
     matrice du workflow) ; une VM absente depuis FORGET_AGE en est oubliée.
     Aucun ensemble de noms vu (lecture vide ou en échec) n'oublie rien, et un
     échec de lecture lève avant l'oubli : les dernières mesures restent.
+
+    #10562 : la sonde ne vise plus que les hôtes éveillés, donc l'absence
+    des jobs ne prouve plus une sortie de matrice. `keep` (hôtes connus non
+    `retired`) n'est jamais oublié, qu'il dorme, soit hors ligne ou inconnu ;
+    `keep=False` (doute du veilleur) n'oublie rien. `states` désigne dans `stuck` les exécutions
+    dont tous les jobs non conclus attendent un hôte sans runner en ligne
+    (`stuck_run`).
     """
     from .ci import _iso_ts
     runs = api('repos/%s/actions/workflows/%s/runs?branch=%s&per_page=5'
@@ -101,13 +184,42 @@ def collect(api, repo, branch, store):
                     physical = document.get('sampled_ts', sampled)
                     if timestamp(physical, sampled):
                         store.observe_disk(repo, run_id=int(run['id']), sampled_ts=physical, **data)
-    if hosts_vus:
-        store.forget_disks(repo, hosts_vus, older_than_s=FORGET_AGE)
-    return any(r.get('status') in ('queued', 'in_progress', 'waiting', 'pending')
-               for r in candidates)
+        if (stuck is not None and now is not None and run.get('status') in PENDING
+                and stuck_run(jobs.get('jobs', ()), states, now)):
+            stuck.append(int(run['id']))
+    if hosts_vus and keep is not False:
+        store.forget_disks(repo, hosts_vus | set(keep or ()), older_than_s=FORGET_AGE)
+    return any(r.get('status') in PENDING for r in candidates)
+
+
+PENDING = ('queued', 'in_progress', 'waiting', 'pending')
+
+
+def stuck_run(jobs, states, now):
+    """#10562 : une sonde n'est annulable que si TOUS ses jobs non conclus
+    sont des jobs `disque <hôte>` encore `queued` depuis STUCK_AGE, chacun
+    pour un hôte sans runner en ligne (`asleep`/`offline` mesuré). Un job
+    démarré, d'un autre nom, d'un hôte éveillé ou inconnu la garde."""
+    from .ci import _iso_ts
+    pending = [job for job in jobs or () if job.get('status') != 'completed']
+    if not pending:
+        return False
+    for job in pending:
+        name = str(job.get('name') or '')
+        host = name.removeprefix('disque ')
+        queued = _iso_ts(job.get('created_at'))
+        if (not name.startswith('disque ') or not HOST.fullmatch(host)
+                or job.get('status') != 'queued' or queued is None
+                or now - queued < STUCK_AGE
+                or (states or {}).get(host, ('?',))[0] not in ('asleep', 'offline')):
+            return False
+    return True
 
 
 DISPATCH_AGE = 60 * 60  # +45 min de part en file +5 min de sonde < MAX_AGE
+#: #10562 : un hôte qui vient de se réveiller attend sa sonde (au plus une
+#: intention par heure et par dépôt, puis la part) sans alerte de mesure vieille.
+WAKE_GRACE = DISPATCH_AGE + 30 * 60
 
 
 def needs_dispatch(rows, now):
@@ -115,7 +227,7 @@ def needs_dispatch(rows, now):
                            or now - row['sampled_ts'] >= DISPATCH_AGE for row in rows)
 
 
-def findings(rows, canons, now, signals=()):
+def findings(rows, canons, now, signals=(), states=None):
     """Seuils physiques des Hosts ; une mesure saine seule résout le rouge.
 
     #5633 : une VM tout juste vue par ``expect_disk`` n'a pas encore de
@@ -125,6 +237,11 @@ def findings(rows, canons, now, signals=()):
     sans jamais produire de mesure alerte après MAX_AGE. Une mesure déjà
     acquise puis devenue vieille, elle, alerte toujours (la sonde ne remonte
     plus).
+
+    #10562 : `states` (voir `power`). Un hôte en sommeil confirmé garde sa
+    dernière mesure, gelée avec le disque, si elle était fraîche à l'arrêt ;
+    un hôte réveillé depuis moins de WAKE_GRACE attend sa sonde. Un hôte
+    `offline` ou inconnu alerte comme avant ; un relevé bas reste signalé.
     """
     out = []
     trusted = {(r['repo'], r['host']): r.get('sampled_ts') for r in rows}
@@ -144,6 +261,12 @@ def findings(rows, canons, now, signals=()):
         grace = sampled is None and first is not None and now - first <= MAX_AGE
         stale = not grace and (sampled is None or now - sampled > MAX_AGE
                                or sampled > now + 300)
+        kind, since = (states or {}).get(host, (None, None))
+        if stale and since is not None and (sampled is None or sampled <= now + 300):
+            if kind == 'asleep' and sampled is not None and sampled >= since - MAX_AGE:
+                stale = False
+            elif kind == 'awake' and now - since <= WAKE_GRACE and (sampled is None or sampled < since):
+                stale = False
         common = dict(agent=None, since=sampled, host=host, repo=repo,
                       reason='%s:%s:%s' % (repo, host, row['volume']), run_id=row.get('run_id'))
         if stale and not row.get('signal_only'):
