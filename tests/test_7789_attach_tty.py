@@ -177,6 +177,27 @@ class AttachTerminalTest(PgTestCase):
         attach.INPUT_DELAY = 10 ** 9
         attach.INPUT_CHECK = 0.02
 
+        # #10636 : la préparation dépasse volontairement le seuil de l'avis
+        # d'échéance (`attach ends in`), pour que la course ne dépende plus de
+        # la charge de la CI. Le veilleur ne démarre qu'après `terminal.enter()` :
+        # son avis part au journal, jamais au pty du harnais.
+        original_deadline = attach.Deadline
+        deadlines: list = []
+
+        class SlowDeadline(original_deadline):
+            def __init__(self, seconds):
+                super().__init__(seconds)
+                deadlines.append(self)
+
+        original_record = runner.avatar_tools.record
+
+        def slow_record(*args, **kwargs):
+            if deadlines:
+                remaining = deadlines[-1].notice_at - time.monotonic()
+                if remaining > 0:
+                    time.sleep(remaining + 0.05)
+            return original_record(*args, **kwargs)
+
         master, slave = pty.openpty()
         saved = {0: os.dup(0), 1: os.dup(1), 2: os.dup(2)}
         for which in (0, 1, 2):
@@ -216,9 +237,12 @@ class AttachTerminalTest(PgTestCase):
         controleur = threading.Thread(target=reveiller, daemon=True)
         controleur.start()
         try:
-            with mock.patch.dict(os.environ, env):
+            with mock.patch.object(attach, "Deadline", SlowDeadline), \
+                    mock.patch.object(runner.avatar_tools, "record",
+                                      side_effect=slow_record), \
+                    mock.patch.dict(os.environ, env):
                 code = run_attach(self.cfg, self.db, "att82", ttl=30,
-                                  max_seconds=2.5)
+                                  max_seconds=4.0)
         finally:
             arret.set()
             for which, fd in saved.items():
