@@ -37,22 +37,36 @@ class BootStorageTest(PgTestCase):
                     boot_time=None)
         self.assertIsNone(self.queue.ci_boot_evidence('ci-a', 'manaty/ameesh'))
 
-    def older_writer(self, repo, sampled, host='ci-a', volume='/'):
-        # N-1 observe_disk: advances the sample, leaves the boot identity.
-        self.db.execute(
-            "INSERT INTO ci_disk_state AS d (repo, host, volume, run_id, sampled_at, "
-            "free_bytes, total_bytes) VALUES (%s, %s, %s, 1, to_timestamp(%s), 1, 2) "
-            "ON CONFLICT (repo, host, volume) DO UPDATE SET sampled_at=excluded.sampled_at, "
-            "seen_at=now() WHERE d.sampled_at IS NULL OR excluded.sampled_at > d.sampled_at",
-            (repo, host, volume, sampled))
+    #: Earlier observe_disk writers: before #10606 (boot identity untouched)
+    #: and #10606 itself (boot identity without boot_sampled_at, #10613).
+    OLDER_WRITERS = (
+        "INSERT INTO ci_disk_state AS d (repo, host, volume, run_id, sampled_at, "
+        "free_bytes, total_bytes) VALUES (%s, %s, %s, 1, to_timestamp(%s), 1, 2) "
+        "ON CONFLICT (repo, host, volume) DO UPDATE SET sampled_at=excluded.sampled_at, "
+        "seen_at=now() WHERE d.sampled_at IS NULL OR excluded.sampled_at > d.sampled_at",
+        "INSERT INTO ci_disk_state AS d (repo, host, volume, run_id, sampled_at, "
+        "free_bytes, total_bytes, boot_id, boot_time) VALUES (%s, %s, %s, 1, "
+        "to_timestamp(%s), 1, 2, '01234567-89ab-cdef-0123-456789abcdef', 100) "
+        "ON CONFLICT (repo, host, volume) DO UPDATE SET sampled_at=excluded.sampled_at, "
+        "boot_id=excluded.boot_id, boot_time=excluded.boot_time, seen_at=now() "
+        "WHERE d.sampled_at IS NULL OR excluded.sampled_at > d.sampled_at",
+    )
+
+    def older_writer(self, sql, repo, sampled, host='ci-a', volume='/'):
+        self.previous_write(sql, (repo, host, volume, sampled), added=('boot_sampled_at',))
 
     def test_older_writer_sample_carries_no_boot_identity(self):
-        self.sample('manaty/ameesh')
-        self.assertEqual(self.queue.ci_boot_evidence('ci-a', 'manaty/ameesh')['sampled_ts'], 200)
-        self.older_writer('manaty/ameesh', 300)
-        self.assertIsNone(self.queue.ci_boot_evidence('ci-a', 'manaty/ameesh'))
-        self.sample('manaty/ameesh', sampled=400)
-        self.assertEqual(self.queue.ci_boot_evidence('ci-a', 'manaty/ameesh')['sampled_ts'], 400)
+        for n, sql in enumerate(self.OLDER_WRITERS):
+            with self.subTest(writer=n):
+                self.db.execute('TRUNCATE ci_disk_state')
+                self.sample('manaty/ameesh')
+                self.assertEqual(
+                    self.queue.ci_boot_evidence('ci-a', 'manaty/ameesh')['sampled_ts'], 200)
+                self.older_writer(sql, 'manaty/ameesh', 300)
+                self.assertIsNone(self.queue.ci_boot_evidence('ci-a', 'manaty/ameesh'))
+                self.sample('manaty/ameesh', sampled=400)
+                self.assertEqual(
+                    self.queue.ci_boot_evidence('ci-a', 'manaty/ameesh')['sampled_ts'], 400)
 
     def prepare_gap(self, conflict=False):
         repo = 'manaty/ameesh'
@@ -89,7 +103,7 @@ class BootStorageTest(PgTestCase):
     def test_older_writer_after_gap_cannot_restore(self):
         # #10613: a reboot inside the gap, seen only by an N-1 collector.
         repo, _, reset = self.prepare_gap()
-        self.older_writer(repo, reset + 301)
+        self.older_writer(self.OLDER_WRITERS[0], repo, reset + 301)
         self.assertEqual(self.queue.observe('ci-a', 'running', 90, repo=repo)['on_ts'], reset)
 
     def test_changed_boot_and_conflicting_volumes_keep_reset(self):
