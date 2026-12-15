@@ -16,6 +16,7 @@ class Queue:
         """Last provider observation and its uninterrupted observed interval."""
         return self.db.query("SELECT host,provider_state,"
                              "extract(epoch from on_since)::float8 AS on_ts,"
+                             "extract(epoch from off_since)::float8 AS off_ts,"
                              "extract(epoch from updated_at)::float8 AS seen_ts "
                              "FROM vm_adapter_observations")
 
