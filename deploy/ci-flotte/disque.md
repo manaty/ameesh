@@ -292,6 +292,29 @@ lecture seule sauf ce répertoire, capacités retirées, délai de trente
 secondes. Le ménage reste sous runner sur son timer de trente minutes.
 Aucune clé, aucun compte d'accès entrant ni DSN n'est ajouté aux VM.
 
+#10578 : le timer porte une ancre absolue `OnCalendar=*:0/5` et
+`Persistent=true`, en plus de `OnBootSec=30s`. Une ancre relative seule
+(`OnBootSec` + `OnUnitActiveSec`) peut rester sans prochaine échéance après
+un redémarrage de la minuterie ou une ancre de démarrage déjà passée : le
+timer reste `active`, `NextElapseUSecMonotonic=infinity`, mais la mesure ne
+part plus et le snapshot se fige jusqu'au prochain réveil ou reboot. Le
+calendrier absolu et la persistance couvrent le réveil et rattrapent les
+passages manqués sans réveiller une VM du sommeil confirmé (#10562).
+
+`install-disque.sh --check` vérifie aussi la fraîcheur du snapshot par
+`ci-disque.py fraicheur` (âge de `sampled_ts` au plus 15 min, trois cycles),
+et refuse un timer sans prochaine échéance. Il lit les deux horloges de
+systemd (`NextElapseUSecRealtime` pour `OnCalendar`, `NextElapseUSecMonotonic`
+pour une ancre relative) : un timer calendaire sain peut n'avoir aucune
+échéance monotone (`0` ou vide). Ce contrôle lit le fichier sans
+jamais réécrire `sampled_ts` : une mesure périmée reste périmée et l'alerte
+`ci_disk_unreadable` n'est pas retardée par une coupure d'observation de
+l'adaptateur (la grâce de réveil suit `poweron_at`, le `wake_measured_for`
+de l'épisode courant, sinon `on_since`, jamais `off_since`). Après pose ou
+réintégration, vérifier sur les VM actives que
+`sampled_ts` avance sur deux cycles de cinq minutes, puis contrôler le
+réveil suivant sans réveil artificiel d'une VM endormie.
+
 Le répertoire de mesure est root:root 0755, le snapshot root:root 0644.
 Le lecteur refuse un fichier ou un parent inscriptible par l'uid des PR,
 un lien et un fichier spécial. Le workflow ci-disque.yml de la base appelle
