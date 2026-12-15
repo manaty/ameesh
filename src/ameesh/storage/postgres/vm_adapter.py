@@ -600,7 +600,81 @@ class Queue:
                              (host, generation, epoch))
         return rows[0] if rows else None
 
-    def observe(self, host, state, max_gap_s, min_on_s=None):
+    def observe(self, host, state, max_gap_s, min_on_s=None, repo=None):
+        """Record a reading and reconcile only proven CI continuity."""
+        with self.db.transaction() as tx:
+            q = Queue(tx)
+            # Also serialize first observations, for which there is no row to lock.
+            tx.query("SELECT pg_advisory_xact_lock(hashtextextended(%s,0)) AS locked",
+                     ('vm-observation:' + host,))
+            rows = tx.query("""
+                SELECT provider_state, extract(epoch FROM on_since)::float8 AS on_ts,
+                  extract(epoch FROM updated_at)::float8 AS seen_ts,
+                  boot_evidence_repo, boot_evidence_id,
+                  extract(epoch FROM boot_evidence_sampled_at)::float8 AS boot_ts,
+                  extract(epoch FROM boot_evidence_on_since)::float8 AS boot_on_ts,
+                  gap_repo, gap_boot_id,
+                  extract(epoch FROM gap_previous_on_since)::float8 AS gap_on_ts,
+                  extract(epoch FROM gap_ended_at)::float8 AS gap_end_ts,
+                  extract(epoch FROM gap_reset_on_since)::float8 AS gap_reset_ts
+                FROM vm_adapter_observations WHERE host=%s FOR UPDATE
+            """, (host,))
+            old = rows[0] if rows else None
+            now = q.now()
+            evidence = q.ci_boot_evidence(host, repo) if repo and state == 'running' else None
+            result = q._observe_raw(host, state, max_gap_s, min_on_s)
+            same_repo = lambda a, b: bool(a and b and a.lower() == b.lower())
+            gap = (old and old['provider_state'] == 'running' and state == 'running'
+                   and old['on_ts'] != result['on_ts'])
+            if gap:
+                valid = (old['gap_end_ts'] is None and old['on_ts'] is not None
+                         and old['boot_on_ts'] == old['on_ts'] and old['boot_ts'] is not None
+                         and old['boot_ts'] <= old['seen_ts'] - 300
+                         and old['boot_evidence_id']
+                         and evidence and evidence['boot_id'] == old['boot_evidence_id']
+                         and same_repo(old['boot_evidence_repo'], repo))
+                tx.execute("""UPDATE vm_adapter_observations SET
+                    gap_previous_on_since=to_timestamp(%s), gap_ended_at=on_since,
+                    gap_boot_id=%s, gap_repo=%s, gap_reset_on_since=on_since,
+                    boot_evidence_repo=NULL, boot_evidence_id=NULL,
+                    boot_evidence_sampled_at=NULL, boot_evidence_on_since=NULL
+                    WHERE host=%s""", (old['on_ts'] if valid else None,
+                    old['boot_evidence_id'] if valid else None, repo if valid else None, host))
+                if not valid:
+                    tx.execute("UPDATE vm_adapter_observations SET gap_ended_at=NULL, "
+                               "gap_reset_on_since=NULL WHERE host=%s", (host,))
+            elif (state == 'running' and old and old['gap_end_ts'] is not None
+                  and old['provider_state'] == 'running'
+                  and old['on_ts'] == old['gap_reset_ts']
+                  and same_repo(old['gap_repo'], repo)):
+                if evidence and evidence['sampled_ts'] >= old['gap_end_ts'] + 300:
+                    if evidence['boot_id'] == old['gap_boot_id']:
+                        tx.execute("UPDATE vm_adapter_observations SET on_since=gap_previous_on_since "
+                                   "WHERE host=%s", (host,))
+                        result['on_ts'] = old['gap_on_ts']
+                    self._clear_gap(tx, host)
+            else:
+                self._clear_gap(tx, host)
+            if (state == 'running' and evidence and result['on_ts'] is not None
+                    and evidence['sampled_ts'] >= result['on_ts'] + 300
+                    and evidence['sampled_ts'] <= now - 300):
+                tx.execute("""UPDATE vm_adapter_observations SET boot_evidence_repo=%s,
+                    boot_evidence_id=%s, boot_evidence_sampled_at=to_timestamp(%s),
+                    boot_evidence_on_since=on_since WHERE host=%s AND gap_ended_at IS NULL""",
+                    (repo, evidence['boot_id'], evidence['sampled_ts'], host))
+            if state != 'running':
+                tx.execute("""UPDATE vm_adapter_observations SET boot_evidence_repo=NULL,
+                    boot_evidence_id=NULL, boot_evidence_sampled_at=NULL,
+                    boot_evidence_on_since=NULL WHERE host=%s""", (host,))
+            return result
+
+    @staticmethod
+    def _clear_gap(tx, host):
+        tx.execute("""UPDATE vm_adapter_observations SET gap_previous_on_since=NULL,
+            gap_ended_at=NULL, gap_boot_id=NULL, gap_repo=NULL, gap_reset_on_since=NULL
+            WHERE host=%s""", (host,))
+
+    def _observe_raw(self, host, state, max_gap_s, min_on_s=None):
         """Record one provider reading; publish the enrolled `min_on_s`.
 
         #10382: the power-on hysteresis is written with `on_since`, in the

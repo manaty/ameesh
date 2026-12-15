@@ -236,6 +236,13 @@ def run_ci_inspection_tick(db, credentials_directory):
         lambda obligation, candidate: ci_loss_inspection.github_candidate(read, obligation, candidate))
 
 
+def ci_observation_repo(target):
+    """Use only the repository enrolled for this CI target."""
+    if target.get('kind') != 'ci' or not target.get('ci_transition'):
+        return None
+    return ci_transition_settings(target)['repo']
+
+
 def ci_transition_settings(target):
     """Validate the operator-enrolled identities for a fenced CI target."""
     import ipaddress
@@ -1218,7 +1225,7 @@ def tick_host(cfg, db, policy, host, provider, *, probe=run_probe, evidence=None
                     q = Queue(tx)
                     if q.worker_lock(host):
                         q.observe(host, tick_state[0], policy['observation_gap_s'],
-                                  policy['min_on_s'])
+                                  policy['min_on_s'], ci_observation_repo(policy['targets'][host]))
             except Exception:
                 # Never replace the tick's own failure: the next tick (or the
                 # worker stall alert) carries the database side.
@@ -1361,7 +1368,8 @@ def ci_observe(policy, host, provider, queue, result):
     A provider failure keeps the tick's own result."""
     try:
         queue.observe(host, provider.state(policy['targets'][host]),
-                      policy['observation_gap_s'], policy['min_on_s'])
+                      policy['observation_gap_s'], policy['min_on_s'],
+                      ci_observation_repo(policy['targets'][host]))
     except Exception:  # noqa: BLE001 - the reading is evidence, not the tick
         pass
     return result
@@ -1417,7 +1425,7 @@ def ci_start(cfg, db, policy, host, provider):
     now = Queue(db).now()
     state = provider.state(policy['targets'][host])
     observed = Queue(db).observe(host, state, policy['observation_gap_s'],
-                                 policy['min_on_s'])
+                                 policy['min_on_s'], ci_observation_repo(policy['targets'][host]))
     if state != 'running':
         return 'provider ' + state
     delay = wake_delay(observed, policy, policy['targets'][host])
@@ -1621,7 +1629,7 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state,
         state = provider.state(target)
         tick_state.append(state)
         observed = q.observe(host, state, policy['observation_gap_s'],
-                             policy['min_on_s'])
+                             policy['min_on_s'], ci_observation_repo(target))
         delay = wake_delay(observed, policy, target)
         # Assess the first worker tick of each drain, not the dwindling time
         # on every subsequent tick. The draining request is the durable marker.

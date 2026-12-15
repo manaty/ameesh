@@ -3,6 +3,7 @@
 from .support import PgTestCase
 from ameesh import storage
 from ameesh.storage.postgres.vm_adapter import Queue
+import time
 
 
 class BootStorageTest(PgTestCase):
@@ -35,3 +36,52 @@ class BootStorageTest(PgTestCase):
         self.sample('manaty/ameesh', volume='/other', sampled=300, boot=None,
                     boot_time=None)
         self.assertIsNone(self.queue.ci_boot_evidence('ci-a', 'manaty/ameesh'))
+
+    def prepare_gap(self, conflict=False):
+        repo = 'manaty/ameesh'
+        now = time.time()
+        self.queue.observe('ci-a', 'running', 90, repo=repo)
+        self.db.execute("UPDATE vm_adapter_observations SET on_since=to_timestamp(%s) "
+                        "WHERE host='ci-a'", (now - 3600,))
+        self.sample(repo, sampled=now - 1200)
+        self.queue.observe('ci-a', 'running', 90, repo=repo)
+        if conflict:
+            self.sample(repo, volume='/other', sampled=now - 1200, boot='different')
+        self.db.execute("UPDATE vm_adapter_observations SET updated_at=clock_timestamp()-interval '200 seconds' "
+                        "WHERE host='ci-a'")
+        reset = self.queue.observe('ci-a', 'running', 90, repo=repo)['on_ts']
+        self.assertGreater(reset, now - 10)
+        return repo, now, reset
+
+    def test_conflict_at_gap_invalidates_anchor(self):
+        repo, _, reset = self.prepare_gap(conflict=True)
+        self.sample(repo, sampled=reset + 301)
+        self.assertEqual(self.queue.observe('ci-a', 'running', 90, repo=repo)['on_ts'], reset)
+
+    def test_gap_requires_late_matching_proof(self):
+        repo, now, reset = self.prepare_gap()
+        # A pre-gap sample on a VM clock four minutes fast cannot restore.
+        self.sample(repo, sampled=reset + 240)
+        self.assertEqual(self.queue.observe('ci-a', 'running', 90, repo=repo)['on_ts'], reset)
+        self.sample('other/repo', sampled=reset + 301)
+        self.assertEqual(self.queue.observe('ci-a', 'running', 90, repo=repo)['on_ts'], reset)
+        self.sample(repo, sampled=reset + 301)
+        self.assertAlmostEqual(self.queue.observe('ci-a', 'running', 90, repo=repo)['on_ts'],
+                               now - 3600, delta=0.01)
+
+    def test_changed_boot_and_conflicting_volumes_keep_reset(self):
+        repo, _, reset = self.prepare_gap()
+        self.sample(repo, sampled=reset + 301)
+        self.sample(repo, volume='/other', sampled=reset + 301, boot='different')
+        self.assertEqual(self.queue.observe('ci-a', 'running', 90, repo=repo)['on_ts'], reset)
+        self.sample(repo, sampled=reset + 302, boot='different')
+        self.assertEqual(self.queue.observe('ci-a', 'running', 90, repo=repo)['on_ts'], reset)
+        self.sample(repo, sampled=reset + 303)
+        self.assertEqual(self.queue.observe('ci-a', 'running', 90, repo=repo)['on_ts'], reset)
+
+    def test_intervening_provider_state_discards_provisional_proof(self):
+        repo, _, reset = self.prepare_gap()
+        self.queue.observe('ci-a', 'unknown', 90, repo=repo)
+        restarted = self.queue.observe('ci-a', 'running', 90, repo=repo)['on_ts']
+        self.sample(repo, sampled=reset + 301)
+        self.assertEqual(self.queue.observe('ci-a', 'running', 90, repo=repo)['on_ts'], restarted)
