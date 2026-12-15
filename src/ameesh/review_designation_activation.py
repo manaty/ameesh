@@ -5098,9 +5098,9 @@ def _stale(freeze: Mapping, why: str = "") -> dict:
             "why": str(why or default)}
 
 
-def designate(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
-              force: bool = False, refresh_policy: bool = False,
-              expected_mark: Optional[int] = None, released=()) -> dict:
+def _designate_impl(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
+                    force: bool = False, refresh_policy: bool = False,
+                    expected_mark: Optional[int] = None, released=()) -> dict:
     """Replays the latest freeze outside the hook (recovery, CLI).
 
     The selection's mark, its mails and the reviewer column are written in ONE
@@ -5487,8 +5487,8 @@ def designate(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
         return out
     except _ForceSuperseded:
         del threads[checkpoint:]
-        return designate(cfg, db, int(lot), freeze=freeze,
-                         refresh_policy=refresh_policy)
+        return _designate_impl(cfg, db, int(lot), freeze=freeze,
+                               refresh_policy=refresh_policy)
     except (rd.StaleFreeze, _SeatsMoved) as exc:
         # The port or the column guard refused an old freeze before any
         # write: never clear or re-register the newer head's reviewers.
@@ -5514,6 +5514,31 @@ def designate(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
     except BaseException:
         del threads[checkpoint:]
         raise
+
+
+def designate(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
+              force: bool = False, refresh_policy: bool = False,
+              expected_mark: Optional[int] = None, released=()) -> dict:
+    """Rejoue la désignation hors du hook (reprise, CLI) et réconcilie le quorum.
+
+    #10608 : une désignation qui remplace un siège sur un lot déjà `validated`
+    (contrôle du canon, exclusion de famille, plancher) peut faire perdre le
+    quorum sans changer l'état. La porte est relue après l'écriture : un refus
+    **définitif** rend le lot à `qa` pour que le siège dû redevienne visible
+    (`pending-reviews`, file, SLO) ; une porte ouverte, `None` ou illisible ne
+    touche pas au lot. L'état `stale`/`unavailable`/`unfrozen` ne conclut rien
+    et n'est pas réconcilié.
+    """
+    out = _designate_impl(cfg, db, lot, freeze=freeze, force=force,
+                          refresh_policy=refresh_policy,
+                          expected_mark=expected_mark, released=released)
+    state = str((out or {}).get("state") or "")
+    if state not in ("stale", "unavailable", "unfrozen"):
+        try:
+            storage.of(db).work.reconcile_validated_quorum(int(lot))
+        except Exception:  # noqa: BLE001 - la désignation rendue n'est pas défaite
+            pass
+    return out
 
 
 def _replay_designation(cfg, db, lot: int, freeze: Mapping, item: Mapping,
