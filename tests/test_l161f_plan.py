@@ -2764,14 +2764,20 @@ class LotBranchTest(unittest.TestCase):
         # #10243 : un lot très large relève ses parts sous le plafond du job,
         # jamais au-delà de LOT_PARTS_MAX : la sélection n'est plus figée à quatre
         # parts psycopg et trois psql (CI 48608132501 : psql 3/3 à 57 min).
-        # 60 s par module (~117 000 s) : douze parts dépassent la cible, le
-        # plan va au-delà de PARTS (option b, décision mesh-design du 11/12).
+        # Charge totale fixe de 18 parts de cible : douze parts dépassent la
+        # cible, le plan va au-delà de PARTS (option b, décision mesh-design du
+        # 11/12) sans atteindre LOT_PARTS_MAX. #10607 : la durée par module
+        # suit le nombre de modules du dépôt ; 60 s fixes (~117 000 s en
+        # décembre) atteignaient le plafond des 24 parts à 2065 modules.
+        total = 18 * min(plan.part_target_s(d) for d in ("psycopg", "psql"))
+        self.assertLessEqual(18, min(plan.LOT_PARTS_MAX.values()) - 4)
+        seconds = total / len(self.mods)
         classes = self._classes(**{m: "x" for m in self.mods})
         p = self._plan(classes=classes, card={
-            # daté après la table statique : les 60 s de la carte font foi,
+            # daté après la table statique : les durées de la carte font foi,
             # sinon `weights` reprend les durées mesurées de la suite entière.
             "genere": "2099-01-01T00:00:00+00:00", "modules": {
-                m: {"durees": {"psycopg": 60.0, "psql": 60.0}}
+                m: {"durees": {"psycopg": seconds, "psql": seconds}}
                 for m in self.mods}})
         self.assertEqual(p["selection"]["mode"], "impacted")
         for driver in ("psycopg", "psql"):
