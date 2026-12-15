@@ -201,7 +201,7 @@ class RestitutionTest(_Base):
         work.move(self.db, lot["id"], "qa", note="en revue", actor="dev1")
         with self.assertRaises(work.WorkError) as cm:
             work.return_to_queue(self.db, lot["id"], actor="dev1", cfg=self.cfg)
-        self.assertIn("only an intake or build", str(cm.exception))
+        self.assertIn("only an intake, build or waiting_human", str(cm.exception))
         self.assertEqual(work.get(self.db, lot["id"])["assignee"], "dev1")
         # la course : un lot passé en qa entre la lecture et l'écriture ne se
         # rend pas non plus (l'état est relu dans la transaction qui écrit)
