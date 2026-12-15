@@ -240,7 +240,12 @@ def ci_observation_repo(target):
     """Use only the repository enrolled for this CI target."""
     if target.get('kind') != 'ci' or not target.get('ci_transition'):
         return None
-    return ci_transition_settings(target)['repo']
+    try:
+        return ci_transition_settings(target)['repo']
+    except Refused:
+        # An incomplete enrollment cannot prove continuity, but must not
+        # prevent recording the provider's observation.
+        return None
 
 
 def ci_transition_settings(target):

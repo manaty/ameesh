@@ -3,10 +3,14 @@ import unittest
 from unittest import mock
 
 from .test_5325_ci_disque import disque
-from ameesh import ci_disk
+from ameesh import ci_disk, vm_adapter
 
 
 class BootEvidenceTest(unittest.TestCase):
+    def test_incomplete_ci_enrollment_cannot_supply_a_repository(self):
+        target = {'kind': 'ci', 'ci_transition': {'repo': 'manaty/ameesh'}}
+        self.assertIsNone(vm_adapter.ci_observation_repo(target))
+
     def test_collector_requires_the_physical_timestamp_and_valid_identity(self):
         sample = {'boot_id': '01234567-89ab-cdef-0123-456789abcdef',
                   'btime': 100, 'sampled_ts': 200}
