@@ -18,7 +18,12 @@ def _sha(value):
 
 
 def record_cutoff(db, project, role, target, head, base, landing, cutoff_at):
-    """Replace coverage for a slot, invalidating any earlier observation."""
+    """Replace coverage for a slot, invalidating any earlier observation.
+
+    A cutoff without a certified base (base=None) records the observed target
+    head but leaves the last certified published head and its landing
+    unchanged; NULL coverage is only stored when none was certified before.
+    """
     if not project or not role or not target or not _sha(head):
         raise ValueError("project, role, target and full target head required")
     if base is not None and not _sha(base):
@@ -28,8 +33,11 @@ def record_cutoff(db, project, role, target, head, base, landing, cutoff_at):
     db.execute(
         "INSERT INTO release_progress(project,role,target,cutoff_head,published_head,landing_sha,cutoff_at,coverage_changed_at) "
         "VALUES (%s,%s,%s,%s,%s,%s,to_timestamp(%s),clock_timestamp()) ON CONFLICT(project,target) DO UPDATE SET "
-        "role=EXCLUDED.role,cutoff_head=EXCLUDED.cutoff_head,published_head=EXCLUDED.published_head, "
-        "landing_sha=EXCLUDED.landing_sha,cutoff_at=EXCLUDED.cutoff_at,unpublished=NULL, "
+        "role=EXCLUDED.role,cutoff_head=EXCLUDED.cutoff_head,"
+        "published_head=COALESCE(EXCLUDED.published_head,release_progress.published_head), "
+        "landing_sha=CASE WHEN EXCLUDED.published_head IS NULL "
+        "THEN release_progress.landing_sha ELSE EXCLUDED.landing_sha END,"
+        "cutoff_at=EXCLUDED.cutoff_at,unpublished=NULL, "
         "observed_at=NULL,coverage_changed_at=clock_timestamp(),updated_at=clock_timestamp() WHERE release_progress.cutoff_at IS NULL "
         "OR release_progress.cutoff_at <= EXCLUDED.cutoff_at",
         (project, role, target, head, base, landing, cutoff_at))
