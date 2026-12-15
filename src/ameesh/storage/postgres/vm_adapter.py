@@ -13,10 +13,17 @@ IDLE_IN_TRANSACTION_S = 120
 
 class Queue:
     def observations(self):
-        """Last provider observation and its uninterrupted observed interval."""
+        """Last provider observation and its uninterrupted observed interval.
+
+        `poweron_ts`/`wake_measured_ts` gardent l'heure de réveil décorrélée
+        de la continuité d'observation (`on_ts`, réinitialisée après une
+        coupure du worker, #10578).
+        """
         return self.db.query("SELECT host,provider_state,"
                              "extract(epoch from on_since)::float8 AS on_ts,"
                              "extract(epoch from off_since)::float8 AS off_ts,"
+                             "extract(epoch from poweron_at)::float8 AS poweron_ts,"
+                             "extract(epoch from wake_measured_for)::float8 AS wake_measured_ts,"
                              "extract(epoch from updated_at)::float8 AS seen_ts "
                              "FROM vm_adapter_observations")
 

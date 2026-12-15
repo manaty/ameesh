@@ -48,6 +48,8 @@ soit.
 
 Usage :
   scripts/ci-disque.py mesure --host <label-machine>
+  scripts/ci-disque.py publication --host <label-machine>
+  scripts/ci-disque.py fraicheur [--snapshot FICHIER] [--max-age S]
   scripts/ci-disque.py rapport [--complet] [--seuil-gib N]
   scripts/ci-disque.py menage [--dry-run] [--force] [--images-inutilisees]
 """
@@ -59,6 +61,7 @@ import fcntl
 import gzip
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -78,6 +81,9 @@ AGE_IMAGES_HEURES = 24.0    # images dangling et cache de construction
 AGE_TEMP_HEURES = 48.0      # fichiers abandonnés sous _work/_temp et /tmp
 AGE_DIAG_JOURS = 7          # journaux du runner (_diag)
 AGE_INUTILISEES_HEURES = 168.0  # images sans conteneur (7 jours)
+#: #10578 : trois cycles de la minuterie de mesure (5 min) ; au-delà, le
+#: snapshot est périmé et le contrôle opérateur le dit sans le rajeunir.
+FRAICHEUR_MAX_S = 15 * 60.0
 MAX_VOLUMES_INSPECT = 100   # par appel docker (borne la ligne de commande)
 MAX_LIGNES_DFV = 400        # `docker system df -v` : les 400 premières lignes
 MAX_FICHIERS_DIAG = 128     # par passe : les fichiers _diag compressés ou retirés
@@ -391,6 +397,28 @@ def publication(hote):
     if snapshot.get("schema") != "ameesh-ci-disk/1" or snapshot.get("host") != hote:
         raise ValueError("snapshot de la sonde absent ou hôte différent")
     print("::notice title=ameesh-ci-disk/1::" + json.dumps(snapshot, separators=(",", ":")))
+
+
+def fraicheur(chemin=None, *, max_age_s=FRAICHEUR_MAX_S, maintenant=None):
+    """#10578 : lit le snapshot sans le modifier et refuse une mesure périmée.
+
+    Le contrôle opérateur ne rajeunit jamais `sampled_ts` : un snapshot figé
+    reste figé et le dit, même si le timer est encore `active`.
+    """
+    chemin = Path(chemin) if chemin is not None else NATIVE_DIR / "snapshot.json"
+    document = _document_natif(chemin)
+    if not isinstance(document, dict) or document.get("schema") != "ameesh-ci-disk/1":
+        raise ValueError("schéma de snapshot inconnu")
+    stamp = document.get("sampled_ts")
+    now = time.time() if maintenant is None else float(maintenant)
+    if (type(stamp) not in (int, float) or not math.isfinite(stamp)
+            or stamp <= 0 or stamp > now + 300):
+        raise ValueError("horodatage de snapshot invalide")
+    age = now - stamp
+    if age > float(max_age_s):
+        raise ValueError("mesure périmée (%d s > %d s)"
+                         % (age, int(float(max_age_s))))
+    return {"sampled_ts": stamp, "age_s": age, "max_age_s": float(max_age_s)}
 
 
 def _resume_rapport(etat: dict) -> None:
@@ -1719,6 +1747,12 @@ def _analyse(argv=None):
                                help="conserve le relevé horodaté natif (#5751)")
     publication_parser = sous.add_parser("publication", help="publie le relevé physique protégé sur la base")
     publication_parser.add_argument("--host", required=True)
+    fraicheur_parser = sous.add_parser(
+        "fraicheur", help="vérifie la fraîcheur du snapshot sans le modifier (#10578)")
+    fraicheur_parser.add_argument("--snapshot", default=None,
+                                  help="chemin du snapshot (défaut %s)" % (NATIVE_DIR / "snapshot.json"))
+    fraicheur_parser.add_argument("--max-age", type=float, default=FRAICHEUR_MAX_S,
+                                  help="âge maximal en secondes (défaut %(default)s)")
     menage_parser = sous.add_parser("menage", help="élague ce qui n'est plus utilisé")
     menage_parser.add_argument("--dry-run", action="store_true",
                                help="imprime les commandes, ne supprime rien")
@@ -1737,6 +1771,14 @@ def main(argv=None) -> int:
         return 0
     if args.mode == "publication":
         publication(args.host)
+        return 0
+    if args.mode == "fraicheur":
+        try:
+            result = fraicheur(args.snapshot, max_age_s=args.max_age)
+        except (OSError, ValueError, PermissionError) as exc:
+            print("KO %s" % exc)
+            return 1
+        print("OK mesure fraîche (%d s)" % result["age_s"])
         return 0
     if args.mode == "rapport":
         rapport(complet=args.complet, seuil_gib=args.seuil_gib)

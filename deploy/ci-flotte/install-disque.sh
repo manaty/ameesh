@@ -18,18 +18,29 @@ case "${1:-}" in
 esac
 [ $# = 1 ] || exit 2
 check() {
-  local ko=0 pair src dest
+  local controle=${1:-full} ko=0 pair src dest snap next
   for pair in "../../scripts/ci-disque.py:$TOOL" "$SERVICE:$UNITS/$SERVICE" "$TIMER:$UNITS/$TIMER" "$MEASURE_SERVICE:$UNITS/$MEASURE_SERVICE" "$MEASURE_TIMER:$UNITS/$MEASURE_TIMER"; do
     src=$HERE/${pair%%:*}; dest=$R${pair#*:}
     if ! cmp -s "$src" "$dest"; then echo "KO missing or differs: $dest"; ko=1
     else echo "OK $dest"; fi
   done
   [ -d "$R/var/lib/ameesh-ci-disk" ] || { echo 'KO native disk spool absent'; ko=1; }
+  snap=$R/var/lib/ameesh-ci-disk/snapshot.json
+  if [ "$controle" = full ] && { [ -z "$R" ] || [ -e "$snap" ]; }; then
+    if [ ! -f "$snap" ]; then echo 'KO missing physical snapshot'; ko=1
+    elif ! /usr/bin/python3 -I "$R$TOOL" fraicheur --snapshot "$snap"; then
+      echo 'KO stale or unreadable physical snapshot'; ko=1
+    fi
+  fi
   if [ -z "$R" ]; then
     [ "$(stat -c %u:%a /var/lib/ameesh-ci-disk)" = 0:755 ] || { echo 'KO protected measurement directory'; ko=1; }
     [ "$(stat -c %u:%a /usr/local/lib/ameesh-ci)" = 0:755 ] || { echo 'KO protected executable directory'; ko=1; }
     [ "$(stat -c %u:%a /usr/local/lib/ameesh-ci/ci-disque.py)" = 0:755 ] || { echo 'KO protected probe executable'; ko=1; }
     systemctl is-active --quiet "$MEASURE_TIMER" || { echo "KO $MEASURE_TIMER inactive"; ko=1; }
+    next=$(systemctl show --property=NextElapseUSecMonotonic --value "$MEASURE_TIMER" 2>/dev/null || true)
+    case "$next" in ''|infinity|n/a)
+      echo "KO $MEASURE_TIMER has no next elapse"; ko=1 ;;
+    esac
     [ -f /etc/ameesh-ci-disque.env ] || { echo 'KO /etc/ameesh-ci-disque.env absent'; ko=1; }
     systemctl is-active --quiet "$TIMER" || { echo "KO $TIMER inactive"; ko=1; }
   fi
@@ -57,9 +68,9 @@ case "$MODE" in
       systemctl daemon-reload
       systemctl enable --now "$TIMER" "$MEASURE_TIMER"
     fi
-    check
+    check structure
     ;;
-  check) check ;;
+  check) check full ;;
   remove)
     if [ -z "$R" ]; then systemctl disable --now "$TIMER" "$MEASURE_TIMER"; systemctl stop "$SERVICE" "$MEASURE_SERVICE"; fi
     rm -f "$R$TOOL" "$R$UNITS/$SERVICE" "$R$UNITS/$TIMER" "$R$UNITS/$MEASURE_SERVICE" "$R$UNITS/$MEASURE_TIMER"

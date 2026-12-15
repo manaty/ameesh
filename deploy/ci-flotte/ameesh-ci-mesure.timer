@@ -1,10 +1,15 @@
 # SPDX-License-Identifier: AGPL-3.0-only
+# #10578 : ancre absolue. `OnBootSec` + `OnUnitActiveSec` sans `OnCalendar`
+# laisse systemd sans prochaine échéance (NextElapse=infinity) dès que la
+# minuterie redémarre ou que l'ancre de démarrage est déjà passée : la mesure
+# se fige alors que le timer reste `active`. `OnCalendar` + `Persistent`
+# reprend au réveil et rattrape les passages manqués, sans réveiller une VM.
 [Unit]
 Description=ameesh CI — mesure physique protégée toutes les cinq minutes
 
 [Timer]
 OnBootSec=30s
-OnUnitActiveSec=5min
+OnCalendar=*:0/5
 RandomizedDelaySec=15s
 Persistent=true
 
