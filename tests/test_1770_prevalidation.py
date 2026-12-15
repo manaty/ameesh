@@ -175,6 +175,22 @@ class SelectionTest(unittest.TestCase):
         self.assertIn("card-stale", sel.causes)
         self.assertIn("périmée", sel.why)
 
+    def test_socle_modifie_nomme_avant_la_carte_perimee(self):
+        # #10570 : un changement de socle impose la suite complète ; le refus
+        # le dit en premier, pas « card-stale » qui l'accompagne.
+        plan = plan_sain()
+        plan["map"] = {"commit": B, "used": True, "problem": None,
+                       "age_h": 176.0, "stale": True}
+        plan["foundation"] = ["tests/conftest.py"]
+        plan["phase2_safe"] = False
+        plan["phase2_why"] = "test infrastructure changed: tests/conftest.py"
+        plan["selection"] = {"mode": "full", "why": "phase 2 unsafe",
+                             "modules": 0, "selected": 0}
+        sel = pv.selection(plan, head=A)
+        self.assertEqual(sel.causes[0], "foundation-changed")
+        self.assertIn("card-stale", sel.causes)
+        self.assertIn("tests/conftest.py", sel.why)
+
     def test_tete_changee_refusee(self):
         plan = plan_sain()
         plan["head"] = B
