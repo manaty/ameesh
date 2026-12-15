@@ -148,8 +148,22 @@ relevé suivant.
 
 ## Surveillance via GitHub, sans identifiant nouveau sur les VM
 
-Le workflow `ci-disque.yml` s'exécute chaque heure et cible chacune des trois
-VM par son **label de machine**. Le bureau doit d'abord ajouter le label
+Le workflow `ci-disque.yml` cible chaque VM par son **label de machine**.
+Depuis #10562, il n'a plus de `schedule` : un job en file pour une VM arrêtée
+la réveillait et retenait l'arrêt des autres. Le veilleur le dispatche chaque
+heure avec l'entrée `hosts`, la liste des seules VM éveillées (un runner en
+ligne) ; une VM en sommeil confirmé (runners hors ligne et arrêt observé par
+l'adaptateur) garde sa dernière mesure, sans alerte si elle était fraîche à
+l'arrêt. Comme la sonde ne vise plus toutes les VM, l'absence d'un job ne
+retire plus une VM : seule une VM sans aucun runner inscrit au dépôt (relevé
+frais) est oubliée après 24 h ; endormie, hors ligne ou d'état illisible,
+elle garde sa ligne et ses alertes. Une VM réveillée attend sa sonde jusqu'à
+90 minutes. Une VM hors ligne sans arrêt prouvé, ou d'état illisible, alerte
+comme avant. Une sonde ne forme jamais de groupe de réveil. Le veilleur
+annule une exécution de `ci-disque.yml` sur la base seulement si tous ses jobs
+non conclus sont des sondes en file depuis 10 minutes pour des VM sans runner
+en ligne ; un job démarré, un autre job ou une VM éveillée la garde.
+Un dispatch manuel sans entrée vise les trois VM. Le bureau doit d'abord ajouter le label
 `ameesh-ci-1`, `ameesh-ci-2` ou `ameesh-ci-3` aux runners de la VM correspondante.
 Le nom du runner ne constitue pas automatiquement un label. Une matrice de
 slots sans affinité ne garantit pas de visiter chaque VM.

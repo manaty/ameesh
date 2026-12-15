@@ -1211,6 +1211,8 @@ class Watcher:
         #: l'écriture d'annulation GitHub (`repos/<repo>/actions/runs/<id>/cancel`) ;
         #: None : `gh api -X POST` en production, jamais en test sans le dire
         self.cancel = cancel
+        #: #10562 : base de la sonde disque par dépôt, posée par `_guard`
+        self._probe_bases: dict[str, tuple] = {}
         self.log = log or (lambda _text: None)
         self.clock = clock or time.time
         self.dry_run = bool(dry_run)
@@ -1694,7 +1696,7 @@ class Watcher:
         # #845 : la garde passe après les échecs et les verdicts — un relevé de
         # runners coûte une requête par exécution non conclue (quelques
         # dizaines de secondes en saturation) et ne doit pas les retarder
-        self._guard(db, repo)
+        self._guard(db, repo, bases)
         out += self._undispatched_parts(db, repo, lots)
         self._map(db, repo, bases)
         self._disks(db, repo, bases)
@@ -1711,25 +1713,83 @@ class Watcher:
         try:
             store = storage.of(db).ci
             branch = (tuple(bases) or BASE_BRANCHES)[0]
-            pending = ci_disk.collect(self.api, repo, branch, store)
+            # #10562 : le veilleur seul planifie la sonde, vers les hôtes
+            # éveillés ; un hôte endormi n'est ni sondé ni oublié.
+            known: list[str] = []
+            try:
+                known = sorted({r['host'] for r in store.disks() if r['repo'] == repo})
+                from .storage.postgres.vm_adapter import Queue
+                runners = store.all_runners()
+                states = ci_disk.power(known, runners, Queue(db).observations(), now)
+                # seul un hôte sans aucun runner inscrit sort de l'inventaire
+                keep = set(known) - ci_disk.retired(known, runners, repo, now)
+            except Exception as exc:  # noqa: BLE001 — doute : aucun hôte sondé ni oublié, l'âge alerte
+                states, keep = {}, False
+                self.log('CI %s: CI host power unreadable (%s)' % (repo, str(exc)[:200]))
+            stuck: list[int] = []
+            pending = ci_disk.collect(self.api, repo, branch, store,
+                                      states=states, now=now, stuck=stuck, keep=keep)
+            for run_id in stuck:
+                if self._cancel_disk_probe(repo, run_id, branch, states, now):
+                    self.log("CI %s: disk probe run %s cancelled, its host has no "
+                             "online runner (#10562)" % (repo, run_id))
             rows = [r for r in store.disks() if r['repo'] == repo]
-            if (not pending and ci_disk.needs_dispatch(rows, now)
+            awake = sorted(h for h in known if states.get(h, ('?',))[0] == 'awake')
+            due = [r for r in rows if r['host'] in awake]
+            if (not pending and (not rows or (due and ci_disk.needs_dispatch(due, now)))
                     and store.claim_disk_dispatch(repo, now=now, interval_s=ci_disk.DISPATCH_AGE)):
-                self._dispatch_disk(repo, branch)
+                if rows:
+                    self._dispatch_disk(repo, branch, awake)
+                else:
+                    self._dispatch_disk(repo, branch)
         except plan_github.GithubRateLimited:
             raise
         except Exception as exc:  # noqa: BLE001 — garde les dernières mesures, leur âge alerte
             self.log('CI %s: disk annotations unreadable (%s)' % (repo, str(exc)[:200]))
 
-    def _dispatch_disk(self, repo, branch):
+    def _cancel_disk_probe(self, repo, run_id, branch, states, now) -> bool:
+        """#10562 : annule une sonde disque de la base encore active, relue
+        avec ses jobs juste avant le POST : jamais une autre exécution, ni une
+        sonde dont un job a démarré ou vise un hôte en ligne (`stuck_run`)."""
+        from . import ci_disk
+        try:
+            run = self.api("repos/%s/actions/runs/%s" % (repo, run_id)) or {}
+            if not ci_disk.probe_run(run, (branch,)) or run.get("status") not in ci_disk.PENDING:
+                return False
+            jobs = self.api("repos/%s/actions/runs/%s/jobs?per_page=100" % (repo, run_id)) or {}
+            listed = jobs.get("jobs")
+            if (not isinstance(listed, list) or jobs.get("total_count") != len(listed)
+                    or not ci_disk.stuck_run(listed, states, now)):
+                return False
+            if self.dry_run:
+                return False
+            if self.cancel is None:
+                from . import plan_github
+                plan_github._json(plan_github.Gh(), [
+                    "api", "-X", "POST", "repos/%s/actions/runs/%s/cancel" % (repo, run_id)])
+            else:
+                self.cancel(repo, int(run_id))
+            return True
+        except Exception as exc:  # noqa: BLE001 - jamais fatal au relevé
+            self.log("CI %s: cancel of disk probe %s failed (%s)"
+                     % (repo, run_id, " ".join(str(exc).split())[:200]))
+            return False
+
+    def _dispatch_disk(self, repo, branch, hosts=None):
+        """#10562 : `hosts` borne la matrice aux hôtes éveillés ; None (aucune
+        VM encore connue) laisse la matrice par défaut du workflow."""
         from . import plan_github, ci_disk
+        body = {"ref": branch}
+        if hosts is not None:
+            body["inputs"] = {"hosts": json.dumps(sorted(hosts))}
         gh = plan_github.Gh()
         code, _, _ = gh.run(["api", "-X", "POST",
             "repos/%s/actions/workflows/%s/dispatches" % (repo, ci_disk.WORKFLOW),
-            "--input", "-"], json.dumps({"ref": branch}))
+            "--input", "-"], json.dumps(body))
         if code:
             raise RuntimeError("disk workflow dispatch failed or ambiguous; intent retained")
-        self.log("CI %s: disk probe requested on base %s" % (repo, branch))
+        self.log("CI %s: disk probe requested on base %s%s" % (
+            repo, branch, "" if hosts is None else " for %s" % ", ".join(sorted(hosts))))
 
     def _disk_refusal_messages(self, db, repo):
         from . import ci_disk
@@ -2340,7 +2400,7 @@ class Watcher:
         return self._verdict(db, repo, row, run, status, pending=pending)
 
     # -- #845 : la garde de la CI ---------------------------------------------
-    def _guard(self, db, repo: str) -> None:
+    def _guard(self, db, repo: str, bases=BASE_BRANCHES) -> None:
         """#845 : l'état des runners et de la file, relevé par l'API (sans SSH).
 
         La file est l'âge du plus vieux **job** encore `queued` qu'aucun
@@ -2382,6 +2442,8 @@ class Watcher:
         """
         from . import plan_github
         try:
+            # #10562 : la base de la sonde disque, sans changer l'appel
+            self._probe_bases[repo] = (tuple(bases) or BASE_BRANCHES)[:1]
             self._guard_state(db, repo)
         except plan_github.GithubRateLimited:
             # N5 #848 : un quota épuisé arrête le passage (tick le rattrape),
@@ -2391,6 +2453,7 @@ class Watcher:
             self.log("CI %s: guard failed (%s)" % (repo, " ".join(str(exc).split())[:200]))
 
     def _guard_state(self, db, repo) -> None:
+        from . import ci_disk
         st = storage.of(db)
         now = float(self.clock())
         # #845 (revue N/P2 2328) : la fenêtre est revendiquée AVANT le premier
@@ -2465,9 +2528,11 @@ class Watcher:
                         queued=int(snap["queued"]), oldest_id=snap["oldest_id"],
                         oldest_at=snap["oldest_at"], runners=snap["runners"])
                     covered += 1
+                    probe = ci_disk.probe_run(run, self._probe_bases.get(repo, BASE_BRANCHES[:1]))
                     for job in snap.get("queued_jobs") or ():
                         queued_jobs.append(dict(job, run_active=bool(snap.get("active")),
-                                                run_progress=snap.get("progress")))
+                                                run_progress=snap.get("progress"),
+                                                disk_probe=probe))
                     holding.update(snap.get("runners") or {})
                 if reason is None:
                     data = api("repos/%s/actions/runners?per_page=%d"
@@ -2511,8 +2576,13 @@ class Watcher:
                         # sera pris au prochain créneau. Seul un job qu'aucun
                         # runner en ligne ne peut servir prouve qu'une VM
                         # arrêtée manque à la file.
+                        # #10562 : une sonde disque de la base ne réveille
+                        # jamais une VM (le veilleur annule celle qui attend
+                        # un hôte arrêté) ; elle reste comptée par la file de
+                        # capacité et par la garde d'arrêt.
                         unserved = [job for job in queued_jobs
-                                    if not _github_hosted(job, known)
+                                    if not job.get("disk_probe")
+                                    and not _github_hosted(job, known)
                                     and not any(job["labels"] <= labels
                                                 for labels in online)]
                         # #8031 : publier la file groupée AVANT la ligne de
