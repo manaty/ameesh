@@ -23,7 +23,7 @@ class Recorder:
     def __init__(self):
         self.calls = []
 
-    def reserve(self, row, path, old, number, target):
+    def reserve(self, row, path, old, number, target, base=None):
         self.calls.append((row["work_item_id"], old, number))
 
 
@@ -337,3 +337,129 @@ class AllocatorTest(PgTestCase):
         self.assertTrue(any("migration mapping 525, 526 -> 517, 518" in note
                             for note in notes), notes)
         self.assertEqual(_git(self.repo, "rev-parse", "develop"), head)
+
+
+class NamedSlotTest(PgTestCase):
+    """#10582 : a lot holding named slots (L122 ``--slot``) is composed
+    without the legacy reservation, which refuses named lots (Nexlink #10491,
+    834 -> 834). Repository, target, lot, slot and target SHA are checked."""
+
+    def setUp(self):
+        super().setUp()
+        from ameesh import migration_reservations
+        self.slots = migration_reservations
+        self.repo = _depot(os.path.join(self.tmp, "nexlink"), "manaty/nexlink",
+                           NEXLINK.directory, ["516_base.sql"])
+        self.layout = train_migrations.layout(types.SimpleNamespace(
+            migrations=NEXLINK.directory, github="manaty/nexlink", repo=self.repo))
+        self.cfg = _declare(self.db, self.cfg,
+                            nexlink=(self.repo, "manaty/nexlink", NEXLINK.directory))
+        self.lot = work.add(self.db, title="oauth", issue_ref="manaty/nexlink#10491",
+                            app="nexlink", actor="test", branch="lot/oauth",
+                            branch_target="develop")
+        self.row = dict(work_item_id=self.lot["id"], branch="lot/oauth", target="develop",
+                        generation=1, frozen_id=1, frozen_sha="0" * 40,
+                        source="github.com/manaty/nexlink")
+        self.reserved_at = _git(self.repo, "rev-parse", "HEAD")
+        self.reserve(self.lot, ["oauth-clients", "oauth-codes"])
+        # the lot's branch, from the reservation SHA
+        _git(self.repo, "checkout", "-q", "-b", "lot/oauth")
+        _commit(self.repo, NEXLINK.directory, "517_oauth_clients.sql", "518_oauth_codes.sql")
+        self.frozen = _git(self.repo, "rev-parse", "HEAD")
+        # the target advances without a migration (develop 8ba68a14 after cd0d8e53)
+        _git(self.repo, "checkout", "-q", "develop")
+        _commit(self.repo, "app", "unrelated.ts")
+        self.base = _git(self.repo, "rev-parse", "HEAD")
+
+    def reserve(self, lot, slots, sha=None):
+        return self.slots.update(self.db, lot["id"], slots, target_branch="develop",
+                                 target_sha=sha or _git(self.repo, "rev-parse", "HEAD"),
+                                 repo=self.repo, actor="dev", cfg=self.cfg)
+
+    def records(self, lot=None):
+        return [(row["slot"], row["number"], row["status"], row["targetSha"])
+                for row in self.slots.listing(self.db, (lot or self.lot)["id"])]
+
+    def compose(self):
+        """The train's merge of the lot on the advanced target."""
+        _git(self.repo, "checkout", "-q", "-B", "compose", self.base)
+        _git(self.repo, "merge", "-q", "--no-ff", "-m",
+             "Merge lot\n\nameesh-work: %d\n" % self.lot["id"], self.frozen)
+        return _git(self.repo, "rev-parse", "HEAD")
+
+    def test_held_numbers_compose_resume_and_are_released_after_landing(self):
+        before = self.records()
+        events = len(work.events(self.db, self.lot["id"]))
+        head = self.compose()
+        allocator = train_migrations.Allocator(self.db, self.cfg)
+        out = train_migrations.rewrite(self.repo, self.base, head, self.layout, self.row,
+                                       allocator=allocator)
+        self.assertEqual([(m["reserved"], m["landed"]) for m in out["migrations"]],
+                         [(517, 517), (518, 518)])
+        # resumed composition: the same check, still no write
+        train_migrations.rewrite(self.repo, self.base, head, self.layout, self.row,
+                                 allocator=allocator)
+        self.assertEqual(self.records(), before)
+        self.assertEqual(len(work.events(self.db, self.lot["id"])), events)
+        self.assertEqual(work.get(self.db, self.lot["id"])["migration"], None)
+
+        _git(self.repo, "checkout", "-q", "develop")
+        plan = dict(target="develop", base=self.base, head=head,
+                    migrations=out["migrations"])
+        self.assertEqual(allocator.landed(plan, path=self.repo), [])
+        item = work.get(self.db, self.lot["id"])
+        self.assertEqual((item["state"], item["migration_landed"]), ("delivered", 517))
+        self.assertEqual({status for _slot, _n, status, _sha in self.records()}, {"released"})
+
+    def test_renumbering_a_named_slot_is_deferred(self):
+        _commit(self.repo, NEXLINK.directory, "517_landed_elsewhere.sql")
+        self.base = _git(self.repo, "rev-parse", "HEAD")
+        head = self.compose()
+        with self.assertRaisesRegex(train.MemberDeferred,
+                                    "named slot oauth-clients .* holds 517; the composition "
+                                    "needs 518: release and reserve"):
+            train_migrations.rewrite(self.repo, self.base, head, self.layout, self.row,
+                                     allocator=train_migrations.Allocator(self.db, self.cfg))
+
+    def test_a_held_number_already_on_the_base_is_deferred(self):
+        _commit(self.repo, NEXLINK.directory, "517_collision.sql")
+        base = _git(self.repo, "rev-parse", "HEAD")
+        with self.assertRaisesRegex(train.MemberDeferred, "517 already on the composed base"):
+            train_migrations.Allocator(self.db, self.cfg).reserve(
+                self.row, self.repo, 517, 517, self.layout, base=base)
+
+    def test_slot_of_another_target_or_a_stale_sha_is_deferred(self):
+        allocator = train_migrations.Allocator(self.db, self.cfg)
+        with self.assertRaisesRegex(train.MemberDeferred,
+                                    "targets branch develop, not the composed target main"):
+            allocator.reserve(dict(self.row, target="origin/main"), self.repo, 517, 517,
+                              self.layout, base=self.base)
+        _git(self.repo, "remote", "set-url", "origin", "git@github.com:manaty/other.git")
+        with self.assertRaisesRegex(train.MemberDeferred,
+                                    "not the composed repository github.com/manaty/other"):
+            allocator.reserve(self.row, self.repo, 517, 517, self.layout, base=self.base)
+        _git(self.repo, "remote", "set-url", "origin", "git@github.com:manaty/nexlink.git")
+        # a base that does not contain the reservation SHA (target rewritten)
+        _git(self.repo, "checkout", "-q", "--orphan", "rewritten")
+        _commit(self.repo, NEXLINK.directory, "516_base.sql")
+        orphan = _git(self.repo, "rev-parse", "HEAD")
+        with self.assertRaisesRegex(train.MemberDeferred, "not an ancestor of the composed base"):
+            allocator.reserve(self.row, self.repo, 517, 517, self.layout, base=orphan)
+        with self.assertRaisesRegex(train.MemberDeferred, "no target SHA or composed base"):
+            allocator.reserve(self.row, self.repo, 517, 517, self.layout)
+
+    def test_unheld_number_keeps_the_legacy_guard_and_collisions(self):
+        allocator = train_migrations.Allocator(self.db, self.cfg)
+        with self.assertRaisesRegex(train.MemberDeferred,
+                                    "named migration slots require --slot"):
+            allocator.reserve(self.row, self.repo, 530, 530, self.layout, base=self.base)
+        # another lot's slot never covers this lot, and a legacy lot cannot
+        # take a number a named slot holds
+        other = work.add(self.db, title="legacy", issue_ref="manaty/nexlink#2",
+                         app="nexlink", actor="test", branch="lot/legacy",
+                         branch_target="develop")
+        row = dict(self.row, work_item_id=other["id"], branch="lot/legacy")
+        with self.assertRaisesRegex(train.MemberDeferred, "already reserved by lot #%d"
+                                    % self.lot["id"]):
+            allocator.reserve(row, self.repo, 600, 517, self.layout, base=self.base)
+        self.assertEqual({status for _slot, _n, status, _sha in self.records()}, {"reserved"})
