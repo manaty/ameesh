@@ -100,6 +100,16 @@ class VmChecksTest(unittest.TestCase):
         self.assertEqual(staging_watch.vm_checks_findings(
             [attestation_row(10, {'verdict': 'ok', 'hotes': {}}), retard]), [])
 
+    def test_une_attestation_partielle_ne_choisit_pas_le_dernier_verdict(self):
+        """#10564 : une preuve partielle ne masque pas un retard complet."""
+        retard = attestation_row(9, {'verdict': 'retard', 'hotes': {
+            'ameesh-agents-1': {'verdict': 'retard'}}})
+        partielle = attestation_row(10, {'verdict': 'ok', 'hotes': {}})
+        partielle['data']['partiel'] = True
+        partielle['data']['non_attestes'] = {
+            'ameesh-agents-2': {'raison': 'ko', 'etat': 'ko'}}
+        self.assertEqual(len(staging_watch.vm_checks_findings([retard, partielle])), 1)
+
     def test_alerts_relaie_le_retard_du_journal_partage(self):
         store = mock.Mock()
         store.events.latest_type.side_effect = (
@@ -684,6 +694,27 @@ class WatchTest(unittest.TestCase):
                 [running, terminal], now=250, attested=[other])), 1)
         self.assertEqual(len(staging_watch.findings(
             [terminal], now=250, attested=[proof])), 1)
+
+    def test_partial_attestation_does_not_settle_failed_run_or_request(self):
+        """#10564 : une preuve partielle peut omettre l'hote en echec ; elle
+        solde un run en vol mais jamais un echec ni une demande en attente."""
+        failed = row(2, state="failed", sha="a" * 40)
+        partial = dict(id=3, data=dict(
+            sha="a" * 40, partiel=True,
+            non_attestes={"vm-2": {"raison": "ko", "etat": "ko"}}))
+        complete = dict(id=4, data=dict(sha="a" * 40))
+        self.assertEqual(len(staging_watch.findings(
+            [failed], now=250, attested=[partial])), 1)
+        self.assertEqual(staging_watch.findings(
+            [failed], now=250, attested=[complete]), [])
+        request = request_row(1, "old", sha="a" * 40)
+        self.assertEqual(len(staging_watch.request_findings(
+            [request], now=250, attested=[partial])), 1)
+        self.assertEqual(staging_watch.request_findings(
+            [request], now=250, attested=[complete]), [])
+        running = row(2, run="run-a", state="running", sha="a" * 40)
+        self.assertEqual(staging_watch.in_flight(
+            [running], attested=[partial]), {})
 
     def test_local_writer_imports_without_platform_shadowing(self):
         import os

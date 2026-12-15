@@ -12,8 +12,11 @@ journal append-only d'etats `pending`, `running`, `done`, `failed`. Elle est
 creee par l'adaptateur VM au retour de l'hote, consommee par l'executeur de
 staging elu quand aucune release ni sequence n'est en cours, et la preuve du
 journal de `staging.sh --reveil` complete l'attestation partagee (l'hote
-quitte `reportes`). Un echec est terminal pour ce couple hote/commit : l'hote
-reste `draining`, alerte, jamais remis au service sur un runtime en retard.
+quitte `reportes`). Un echec est terminal pour cette preuve (hote/commit/
+evenement d'attestation) : l'hote reste `draining`, alerte, jamais remis au
+service sur un runtime en retard. Une nouvelle preuve partielle du meme commit
+(nouvel evenement) rearre une demande, meme si la precedente etait `done` ou
+`failed` (#10564 B ameesh-cx2).
 """
 from __future__ import annotations
 
@@ -79,6 +82,19 @@ def commit_id(value) -> str:
     return text if _HEX_COMMIT.fullmatch(text) else ""
 
 
+def _event_id(value) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def target_event_id(target) -> int | None:
+    """Evenement d'attestation qui identifie la preuve cible d'un wake."""
+    if not isinstance(target, dict):
+        return None
+    return _event_id(target.get("event_id"))
+
+
 def _same_commit(target: str, seen: str) -> bool:
     target, seen = str(target or "").lower(), str(seen or "").lower()
     if not _HEX_COMMIT.fullmatch(target) or not _HEX_COMMIT.fullmatch(seen):
@@ -131,6 +147,9 @@ def _payload(host: str, data: dict, *, now: float | None = None) -> dict:
     event = data.get("attestation_event")
     if isinstance(event, int) and not isinstance(event, bool):
         out["attestation_event"] = event
+    proof = _event_id(data.get("proof_event"))
+    if proof is not None:
+        out["proof_event"] = proof
     for key in ("run", "outcome", "execution"):
         text = str(data.get(key) or "").strip()
         if text:
@@ -217,6 +236,12 @@ def current_target(db, host: str, topology=None) -> dict | None:
     represente pas l'attestation de reference. None si l'hote est actif dans
     la derniere attestation valide, si la topologie est vide/illisible, ou si
     l'absence n'est pas le report d'une VM burst par arret solde.
+
+    #10564 : une attestation *partielle* valide est aussi lue. Si elle reporte
+    `host` burst (reveil constate pendant la sequence, non verifie), elle est
+    la cible du rattrapage ; une partielle qui ne nomme pas `host` ne le
+    prouve ni actif ni reporte et la lecture continue vers une preuve plus
+    ancienne.
     """
     if topology is None:
         cfg = getattr(db, "cfg", None)
@@ -231,13 +256,19 @@ def current_target(db, host: str, topology=None) -> dict | None:
         sha = str(data.get("sha") or "").lower()
         if not _SHA.fullmatch(sha):
             continue
-        if not release_cutoff._attestation_valid(data, sha, topology):
+        partielle = bool(data.get("partiel"))
+        if partielle:
+            if not release_cutoff.partial_attestation_valid(data, sha, topology):
+                continue
+        elif not release_cutoff._attestation_valid(data, sha, topology):
             continue
         hosts = data.get("hotes") or {}
         if isinstance(hosts, dict) and host in hosts:
             return None
         reportes = data.get("reportes") or {}
         if not isinstance(reportes, dict) or host not in reportes:
+            if partielle:
+                continue
             return None
         detail = reportes.get(host)
         raison = (str(detail.get("raison") or "").strip()
@@ -275,18 +306,23 @@ def release_busy(cfg, db) -> str | None:
 
 
 def ensure_request(db, cfg, host: str, target: dict, *,
-                   runtime_commit=None, now: float | None = None) -> dict:
+                   runtime_commit=None, now: float | None = None,
+                   allow_busy: bool = False) -> dict:
     """Idempotent pending wake for `host` at the attested target commit.
 
     Returns `{state, wake?, reason?}` where state is one of `done`, `failed`,
     `pending`, `busy`, `requested`. A failed request for the same host/commit
     is terminal (no new request is created); a stale `running` request is
-    traced failed. No request is created while a release/sequence is busy.
+    traced failed. No request is created while a release/sequence is busy,
+    unless `allow_busy` is set: the post-attestation catch-up (#10564) records
+    the request from the sequence's own fresh proof while that sequence is
+    still closing; the elected executor consumes it only once nothing runs.
     """
     at = float(time.time() if now is None else now)
     sha = str(target.get("sha") or "").lower()
     if not _SHA.fullmatch(sha):
         raise ValueError("invalid staging wake target")
+    proof = target_event_id(target)
     wake = latest(db, host)
     if wake and str(wake.get("sha") or "").lower() == sha:
         state = wake.get("state")
@@ -294,15 +330,19 @@ def ensure_request(db, cfg, host: str, target: dict, *,
             wake = update(db, host, wake, state="failed", now=at,
                           reason="staging wake running stale (crash)")
             state = "failed"
-        if state == "done":
-            return {"state": "done", "wake": wake}
-        if state == "failed":
-            return {"state": "failed", "wake": wake}
         if state in ("pending", "running"):
             return {"state": "pending", "wake": wake}
-    busy = release_busy(cfg, db)
-    if busy:
-        return {"state": "busy", "reason": busy}
+        if state in ("done", "failed"):
+            # #10564 B (ameesh-cx2) : la preuve identifie la generation. Un
+            # wake done/failed d'une preuve precedente du meme commit ne
+            # couvre pas une nouvelle partielle qui reporte encore l'hote.
+            same_proof = proof is None or wake.get("proof_event") == proof
+            if same_proof:
+                return {"state": state, "wake": wake}
+    if not allow_busy:
+        busy = release_busy(cfg, db)
+        if busy:
+            return {"state": "busy", "reason": busy}
     data = {
         "schema": SCHEMA,
         "host": host,
@@ -314,6 +354,8 @@ def ensure_request(db, cfg, host: str, target: dict, *,
         "updated_ts": at,
         "raison": _public_reason(target.get("raison")),
     }
+    if proof is not None:
+        data["proof_event"] = proof
     payload = _payload(host, data, now=at)
     record(db, host, payload, now=at)
     return {"state": "requested", "wake": payload}
@@ -477,11 +519,17 @@ def read_proof(path: str, host: str, sha: str, *,
 
 def merge_attestation(target: dict, host: str, proof: dict, *,
                       topology, now: float | None = None) -> dict:
-    """Complete l'attestation du commit cible pour `host`, sans la muter."""
+    """Complete l'attestation du commit cible pour `host`, sans la muter.
+
+    #10564 : une cible *partielle* (hôte en réveil non vérifié, ou autre hôte
+    non attesté) est complétée puis promue en preuve complète si elle n'a plus
+    ni non-attesté ni réveillé ; sinon elle reste explicitement partielle.
+    """
     sha = str(target.get("sha") or "").lower()
     base = copy.deepcopy(target.get("attestation"))
     if not isinstance(base, dict) or not _SHA.fullmatch(sha):
         raise WakeProofError("attestation cible illisible")
+    partielle = bool(base.get("partiel"))
     hosts = base.get("hotes")
     if not isinstance(hosts, dict):
         hosts = {}
@@ -503,6 +551,12 @@ def merge_attestation(target: dict, host: str, proof: dict, *,
     non_concluants.pop(host, None)
     sans_objet = dict(base.get("sans_objet") or {})
     sans_objet.pop(host, None)
+    non_attestes = dict(base.get("non_attestes") or {}) if partielle else {}
+    non_attestes.pop(host, None)
+    reveilles = [h for h in (base.get("reveilles") or [])
+                 if h != host] if partielle else []
+    topo = release_cutoff.topology_for(None, topology)
+    reste_partielle = partielle and bool(non_attestes or reveilles)
     at = float(time.time() if now is None else now)
     old = _parse_iso(base.get("date"))
     # Date strictement plus recente : l'attestation complete doit primer le
@@ -514,9 +568,10 @@ def merge_attestation(target: dict, host: str, proof: dict, *,
     merged.pop("evenement_id", None)
     merged.update({
         "schema": base.get("schema") or "ameesh-staging-actif/1",
-        "cle": "%s-%dhotes%s" % (
+        "cle": "%s-%dhotes%s%s" % (
             sha[:12], len(hosts),
-            ("-%dreporte" % len(reportes)) if reportes else ""),
+            ("-%dreporte" % len(reportes)) if reportes else "",
+            "-partiel" if reste_partielle else ""),
         "date": _iso(float(stamp)),
         "sha": sha,
         "sha_court": sha[:9],
@@ -525,9 +580,18 @@ def merge_attestation(target: dict, host: str, proof: dict, *,
         "non_concluants": non_concluants,
         "sans_objet": sans_objet,
     })
-    if not release_cutoff._attestation_valid(
-            merged, sha, release_cutoff.topology_for(None, topology)):
-        raise WakeProofError("%s : attestation completee invalide" % host)
+    if reste_partielle:
+        merged["partiel"] = True
+        merged["non_attestes"] = non_attestes
+        merged["reveilles"] = sorted(reveilles)
+        if not release_cutoff.partial_attestation_valid(merged, sha, topo):
+            raise WakeProofError("%s : attestation partielle completee invalide" % host)
+    else:
+        merged.pop("partiel", None)
+        merged.pop("non_attestes", None)
+        merged.pop("reveilles", None)
+        if not release_cutoff._attestation_valid(merged, sha, topo):
+            raise WakeProofError("%s : attestation completee invalide" % host)
     return merged
 
 

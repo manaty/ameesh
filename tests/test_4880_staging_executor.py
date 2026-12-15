@@ -198,6 +198,19 @@ class ExecutorTest(unittest.TestCase):
         self.assertEqual(executor.tick(self.db, self.cfg, self.options)["state"],
                          "completed")
 
+    def test_partial_attestation_fallback_is_partial_not_completed(self):
+        """#10564 : sans snapshot terminal, une preuve partielle ne devient
+        jamais `completed`."""
+        def child(*args, **kwargs):
+            self.proofs = []
+            self.attested = [dict(id=5, data=dict(
+                sha="a" * 40, partiel=True,
+                non_attestes={"vm-2": {"raison": "ko", "etat": "ko"}}))]
+            return 0, False
+        executor.role_run._run_under_lease.side_effect = child
+        self.assertEqual(executor.tick(self.db, self.cfg, self.options)["state"],
+                         "partial")
+
     def test_attestation_older_than_the_attempt_does_not_settle_it(self):
         def child(*args, **kwargs):
             self.proofs = []

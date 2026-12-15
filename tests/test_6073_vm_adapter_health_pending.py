@@ -54,6 +54,7 @@ class HealthPendingTest(PgTestCase):
         hosts = mock.Mock()
         hosts.holds.return_value = []
         self.store = SimpleNamespace(host_lifecycle=storage.of(self.db).host_lifecycle,
+                                     events=storage.of(self.db).events,
                                      operations=operations, hosts=hosts)
         self.probe = mock.Mock(return_value='pending')
         control = self.q.control('burst')
