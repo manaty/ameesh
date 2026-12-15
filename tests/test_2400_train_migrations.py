@@ -136,6 +136,16 @@ class RewriteTest(unittest.TestCase):
             train_migrations.rewrite(self.repo, self.base, head, self.layout,
                                      self.row, expected=changed)
 
+    def test_the_shadow_port_replays_the_guard_with_the_real_call(self):
+        """#10582 (B ameesh-dev3) : le port ombre reçoit l'appel réel (base=),
+        rejoue la garde et ne réserve rien."""
+        from ameesh import train_shadow
+        _, head = self.merge("lot/1", self.files())
+        out = train_migrations.rewrite(self.repo, self.base, head, self.layout,
+                                       self.row, allocator=train_shadow._ShadowMigrations())
+        self.assertEqual([(entry["reserved"], entry["landed"])
+                          for entry in out["migrations"]], [(525, 517)])
+
     def test_two_migrations_take_consecutive_numbers_with_their_own_files(self):
         """#2481 : un lot à deux migrations les renumérote toutes les deux."""
         _, head = self.merge("lot/1", {
