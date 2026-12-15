@@ -3953,7 +3953,9 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                 from . import verdict_carry
                 deferred = bool(outcome.get("deferred"))
                 carried = outcome.get("carry")
-                carry_repo = verdict_carry._repo_path(args.repo) if args.repo else None
+                # #10579 : sans `--repo`, le dépôt où le gel a résolu sa tête.
+                carry_repo = verdict_carry._repo_path(
+                    args.repo or outcome.get("carry_repo") or "") or None
                 if deferred or carried is None:
                     carried = verdict_carry.carry(cfg, db, args.id, repo=carry_repo)
                     outcome["carry"] = carried
