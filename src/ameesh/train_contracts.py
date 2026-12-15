@@ -19,7 +19,32 @@ macOS suite is no longer part of the packet run (it moved to ``macos.yml``,
 nightly and on the ``ci-macos`` label); what this contract requires is the
 short platform verdict (L63/L66) that stays in ``tests.yml``.
 """
-from .train_ci import Workflow
+from .train_ci import TrustedCheck, Workflow
+
+
+#: #10599 : contrôle de confiance déclaré par le projet ameesh. Les fichiers
+#: (garde et empreintes) sont lus au commit de base du train, jamais dans
+#: l'arbre candidat ; seules des sorties chemin/ligne/commit sont relues.
+TRUSTED_CHECKS = (
+    TrustedCheck(
+        name="confidentialite",
+        files=("scripts/garde-confidentialite-clients.py",
+               "tests/client_fingerprints.txt"),
+        argv=("{python}", "{trusted}/scripts/garde-confidentialite-clients.py",
+              "--root", "{root}",
+              "--fingerprints", "{trusted}/tests/client_fingerprints.txt",
+              "--commits", "{range}"),
+    ),
+)
+
+
+class Contracts(tuple):
+    """Les workflows audités et les contrôles de confiance du projet (#10599)."""
+
+    def __new__(cls, workflows, *, checks=()):
+        instance = super().__new__(cls, workflows)
+        instance.trusted_checks = tuple(checks)
+        return instance
 
 
 def ameesh() -> tuple[Workflow, ...]:
@@ -56,7 +81,7 @@ def ameesh() -> tuple[Workflow, ...]:
     The jobs expression must stay statically readable (constants, tuples,
     star unpacking, single `range` comprehensions, `%` formatting).
     """
-    return (Workflow(
+    return Contracts((Workflow(
         path=".github/workflows/paquet.yml",
         jobs=("plan",
               *("psycopg %d/12" % n for n in range(1, 13)),
@@ -73,7 +98,7 @@ def ameesh() -> tuple[Workflow, ...]:
                  ("scripts/ci-agregat.py", "89ac960f038d28e63e2e98a40296095ba1a22b31"),
                  ("scripts/map.py", "f12aac2eaf022b7ebcfabce597616249a6c5ca76")),
         pins_at="src/ameesh/train_contracts.py",
-    ),)
+    ),), checks=TRUSTED_CHECKS)
 
 
 def stale_pins(root: str, workflows=None) -> list[tuple[str, str | None, str, str]]:

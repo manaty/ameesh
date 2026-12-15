@@ -44,6 +44,20 @@ _NEXLINK_SOURCES = {
     _NEXLINK_FETCH_RETRY[0]: _NEXLINK_FETCH_RETRY[1],
 }
 
+#: #10599 : contrôle de confidentialité déclaré par Nexlink. La garde et ses
+#: empreintes sont lues au commit de base du train (jamais celles de la tête,
+#: qui pourraient être modifiées ou supprimées par le paquet) et exécutées
+#: sur l'arbre et les messages de la plage `base..head`.
+_NEXLINK_TRUSTED_CHECKS = (
+    train_ci.TrustedCheck(
+        name="confidentialite",
+        files=("scripts/client-confidentiality-guard.mjs",
+               "scripts/client-confidentiality.fingerprints"),
+        argv=("{node}", "{trusted}/scripts/client-confidentiality-guard.mjs",
+              "--messages", "{range}"),
+    ),
+)
+
 
 class Nexlink:
     """Dynamic Nexlink packet contract (#2503).
@@ -78,6 +92,8 @@ class Nexlink:
         #: base is a new proof. A long packet CI is re-read at each service
         #: step and must not re-fetch the shared blobs at every poll.
         self.verified_heads = set()
+        #: #10599 : contrôle de confiance déclaré par le projet.
+        self.trusted_checks = _NEXLINK_TRUSTED_CHECKS
 
     def digest(self):
         """The shared contract identity, never a frozen list of the 23 suites."""

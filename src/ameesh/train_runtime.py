@@ -168,21 +168,35 @@ class Runtime:
         return self.repository.compose(self.target_branch, base, rows, nonce, sync=sync)
 
     def preflight(self, plan):
-        """#8305: defer the only lot whose composed delta breaks the CI sources.
+        """#8305/#10599: defer the only lot whose composed delta breaks CI or privacy.
 
         The attribution is read from exact Git tree values and the audited
         contract; it never names a member on an inherited base mismatch, a
         mechanical main sync or an unreadable read. The lot keeps its journal
-        trace even while the rest of the packet is published.
+        trace even while the rest of the packet is published. A privacy check
+        that cannot prove a finding (incomplete proof) names nobody and is
+        reported while CI remains the proof; an unattributable novel finding
+        stops the composition without naming a lot.
         """
         self._belongs(plan)
         self._materialize(plan)
+        rows = plan.get("members") or ()
         found = train_ci.deferred_source_member(
-            self.repository.clone.path, plan, self.ci_adapter.workflows,
-            plan.get("members") or ())
-        if found is None:
-            return
-        row, reason = found
+            self.repository.clone.path, plan, self.ci_adapter.workflows, rows)
+        if found is not None:
+            self._defer_member(found[0], found[1])
+        row, reason, status = train_ci.privacy_preflight(
+            self.repository.clone.path, plan, self.ci_adapter.workflows, rows)
+        if status == "faults":
+            self._defer_member(row, reason)
+        if status == "unattributable":
+            raise TrainError("train privacy preflight: %s" % (reason or status))
+        if status == "incomplete":
+            self.notify("train privacy preflight incomplete, no lot deferred: %s"
+                        % (reason or "preuve incomplète"), plan)
+
+    def _defer_member(self, row, reason):
+        """Journal the deferral once and raise it for the composing engine."""
         note = getattr(self.admissions, "note_deferred", None)
         if callable(note):
             problem = note(row, reason)

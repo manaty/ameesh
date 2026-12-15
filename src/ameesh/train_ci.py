@@ -9,8 +9,14 @@ from __future__ import annotations
 
 import ast
 from dataclasses import asdict, dataclass
+import hashlib
 import json
+import os
 import re
+import shutil
+import subprocess
+import sys
+import tempfile
 from urllib.parse import quote
 
 from . import land, resolutions
@@ -725,6 +731,589 @@ def deferred_source_member(path, plan, workflows, rows):
     return None
 
 
+# ---------------------------------------------------------------------------
+# #10599 : contrôle de confidentialité déclaré par projet, avant publication
+# ---------------------------------------------------------------------------
+
+#: Project guard conventions accepted when no explicit ``TrustedCheck`` is
+#: declared by the contract object.  A project contract should declare its
+#: check; the conventions keep older test/contract tuples usable.  These are
+#: paths, never client names or fingerprints: the fingerprints and the guard
+#: script are read from the trusted base commit, never from the candidate.
+_AMEESH_GUARD = (
+    "scripts/garde-confidentialite-clients.py",
+    "tests/client_fingerprints.txt",
+)
+_JS_GUARD = (
+    "scripts/client-confidentiality-guard.mjs",
+    "scripts/client-confidentiality.fingerprints",
+)
+
+
+@dataclass(frozen=True)
+class TrustedCheck:
+    """#10599 : un contrôle de confiance déclaré par un projet.
+
+    ``files`` sont lus au **commit de base** du train et copiés dans un
+    répertoire temporaire : le code candidat (garde, empreintes modifiées ou
+    supprimées à la tête) n'est jamais exécuté sur le gestionnaire. ``argv``
+    reçoit le contenu candidat comme donnée, dans un worktree détaché de la
+    tête. Espaces réservés : ``{trusted}`` (copie temporaire des fichiers de
+    base), ``{root}`` (worktree candidat), ``{base}``, ``{head}``,
+    ``{range}`` (``base..head``), ``{python}``, ``{node}``.
+
+    Sortie 0 = vert, 1 = rouge (findings lisibles), autre = preuve
+    incomplète : aucun lot n'est alors attribué.
+    """
+
+    name: str
+    files: tuple[str, ...]
+    argv: tuple[str, ...]
+    timeout: int = 120
+
+    def __post_init__(self):
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise ValueError("trusted check name expected")
+        if not isinstance(self.files, (tuple, list)) or not self.files:
+            raise ValueError("trusted check files expected")
+        for path in self.files:
+            if (not isinstance(path, str) or not path or path.startswith("/")
+                    or any(part in ("", ".", "..") for part in path.split("/"))):
+                raise ValueError("trusted check files: repository-relative paths expected")
+        if (not isinstance(self.argv, (tuple, list)) or not self.argv
+                or not all(isinstance(arg, str) and arg for arg in self.argv)):
+            raise ValueError("trusted check argv expected")
+        if type(self.timeout) is not int or self.timeout <= 0:
+            raise ValueError("trusted check timeout must be positive")
+
+
+def trusted_checks(workflows) -> tuple:
+    """#10599 : les contrôles de confiance déclarés par le contrat du projet.
+
+    Les déclarations invalides sont conservées telles quelles : le contrôle
+    les refuse en « preuve incomplète » au lieu de laisser passer un vert
+    muet. Un objet sans déclaration (mock de banc) ne vaut pas déclaration.
+    """
+    def declared_of(holder):
+        value = getattr(holder, "trusted_checks", ())
+        if callable(value):
+            try:
+                value = value()
+            except TypeError:
+                value = ()
+        if isinstance(value, (tuple, list)):
+            return list(value)
+        if isinstance(value, TrustedCheck):
+            return [value]
+        return []
+
+    found = declared_of(workflows)
+    if not found:
+        try:
+            items = list(workflows or ())
+        except TypeError:
+            items = []
+        for workflow in items:
+            found.extend(declared_of(workflow))
+    return tuple(found)
+
+
+def _git_text(repo, *args, what="git read"):
+    try:
+        proc = subprocess.run(["git", "-C", str(repo), *args],
+                              capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise TrainError("%s failed: %s" % (what, exc)) from exc
+    if proc.returncode:
+        detail = (proc.stderr or proc.stdout or b"").decode("utf-8", "replace").strip()
+        raise TrainError("%s failed: %s" % (what, detail[-200:]))
+    return proc.stdout
+
+
+def _git_ok(repo, *args) -> bool:
+    try:
+        proc = subprocess.run(["git", "-C", str(repo), *args],
+                              capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
+
+
+def _check_argv(check, *, trusted, root, base, head):
+    values = {
+        "trusted": trusted,
+        "root": root,
+        "base": base,
+        "head": head,
+        "range": "%s..%s" % (base, head),
+        "python": sys.executable or "python3",
+        "node": shutil.which("node") or "node",
+    }
+    try:
+        return [part.format(**values) for part in check.argv]
+    except (KeyError, IndexError, ValueError) as exc:
+        raise TrainError("trusted check %s argv: %s" % (check.name, exc)) from exc
+
+
+def _conventional_check(repo, base):
+    """Convention de secours quand le contrat ne déclare pas de contrôle."""
+    try:
+        out = _git_text(repo, "ls-tree", "-r", "--name-only", base,
+                        what="trusted check tree").decode("utf-8", "replace")
+    except TrainError:
+        return None
+    names = {line.strip() for line in out.splitlines() if line.strip()}
+    if all(path in names for path in _AMEESH_GUARD):
+        return TrustedCheck(
+            name="confidentialite",
+            files=_AMEESH_GUARD,
+            argv=("{python}", "{trusted}/" + _AMEESH_GUARD[0], "--root", "{root}",
+                  "--fingerprints", "{trusted}/" + _AMEESH_GUARD[1],
+                  "--commits", "{range}"),
+        )
+    if all(path in names for path in _JS_GUARD):
+        return TrustedCheck(
+            name="confidentialite",
+            files=_JS_GUARD,
+            argv=("{node}", "{trusted}/" + _JS_GUARD[0],
+                  "--messages", "{range}"),
+        )
+    return None
+
+
+def _copy_trusted(repo, base, check, trusted):
+    for rel in check.files:
+        spec = "%s:%s" % (base, rel)
+        data = _git_text(repo, "show", spec, what="trusted check file %s" % rel)
+        target = os.path.join(trusted, *rel.split("/"))
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "wb") as handle:
+            handle.write(data)
+
+
+def _run_check(check, *, repo, trusted, worktree, base, head):
+    """Joue le contrôle de confiance ; rend ``(code, sortie)`` lisible."""
+    argv = _check_argv(check, trusted=trusted, root=worktree, base=base, head=head)
+    env = {"PATH": os.environ.get("PATH") or os.defpath,
+           "HOME": os.path.dirname(trusted), "TMPDIR": os.path.dirname(trusted),
+           "LC_ALL": "C", "LANG": "C"}
+    if os.environ.get("LD_LIBRARY_PATH"):
+        env["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
+    try:
+        proc = subprocess.run(argv, cwd=worktree, env=env, stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=check.timeout)
+    except FileNotFoundError:
+        return 2, "interpréteur ou commande absente : %s" % argv[0]
+    except subprocess.TimeoutExpired:
+        return 2, "contrôle %s expiré après %d s" % (check.name, check.timeout)
+    except OSError as exc:
+        return 2, "contrôle %s impossible : %s" % (check.name, exc)
+    output = (proc.stderr or b"").decode("utf-8", "replace")
+    output += "\n" + (proc.stdout or b"").decode("utf-8", "replace")
+    if proc.returncode not in (0, 1):
+        return 2, output.strip()[-400:] or "code %d" % proc.returncode
+    return proc.returncode, output
+
+
+_FINDING_COMMIT = re.compile(
+    r"^commit\s+([0-9a-f]{7,64})(?:\s+message)?:(\d+)$")
+_FINDING_ANNOTATION = re.compile(
+    r"\s+\((?:chemin|fingerprint[^)]*|(?:cs:)?[0-9a-f]{6,64})\)$")
+
+
+def _path_fingerprint(path):
+    """Empreinte affichable d'un chemin, sans jamais recopier le chemin brut."""
+    return hashlib.sha256(
+        ("ameesh-privacy-path:" + str(path)).encode("utf-8", "surrogateescape")
+    ).hexdigest()[:12]
+
+
+def _masked_path(path, line):
+    """Diagnostic public d'un chemin sensible : empreinte et ligne, pas le nom."""
+    label = "chemin %s" % _path_fingerprint(path)
+    return "%s:%d" % (label, line) if line > 0 else "%s (chemin)" % label
+
+
+def _mask_sensitive_finding_displays(findings, sensitive_paths):
+    """Masque tout affichage d'un chemin signalé comme sensible."""
+    for finding in findings:
+        if finding["kind"] == "path" and finding["value"] in sensitive_paths:
+            finding["display"] = _masked_path(finding["value"], finding["line"])
+
+
+def _parse_findings(output):
+    """Normalise les findings des gardes projet (sans jamais relire un nom).
+
+    Rend une liste de dicts ``kind`` (``path`` | ``commit``), ``value``,
+    ``line``, ``display``. Les chemins signalés comme sensibles par la garde
+    (finding de chemin, ou ``:path``) sont remplacés par une empreinte dans
+    ``display`` avant toute raison ou journal ; ``value`` reste le chemin brut
+    pour l'attribution Git. Les lignes d'en-tête et les sorties de texte libre
+    ne sont pas des findings.
+    """
+    raw_findings = []
+    for raw in str(output or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        path_only = False
+        if line.endswith(" (chemin)"):
+            line = line[:-len(" (chemin)")]
+            path_only = True
+        else:
+            line = _FINDING_ANNOTATION.sub("", line)
+        match = _FINDING_COMMIT.fullmatch(line)
+        if match:
+            sha, number = match.group(1), int(match.group(2))
+            raw_findings.append(dict(kind="commit", value=sha, line=number))
+            continue
+        if ":" in line and not path_only:
+            path, _, number = line.rpartition(":")
+            if number.isdigit() and path and not path.endswith(":"):
+                raw_findings.append(dict(kind="path", value=path, line=int(number)))
+                continue
+            if number == "path" and path and not path.endswith(":"):
+                raw_findings.append(dict(kind="path", value=path, line=0))
+                continue
+        if path_only and line:
+            raw_findings.append(dict(kind="path", value=line, line=0))
+    sensitive = {f["value"] for f in raw_findings
+                 if f["kind"] == "path" and f["line"] == 0}
+    findings = []
+    for finding in raw_findings:
+        if finding["kind"] == "commit":
+            display = "commit %s:%d" % (finding["value"][:12], finding["line"])
+        elif finding["value"] in sensitive:
+            display = _masked_path(finding["value"], finding["line"])
+        elif finding["line"] > 0:
+            display = "%s:%d" % (finding["value"], finding["line"])
+        else:
+            display = "%s (chemin)" % finding["value"]
+        finding["display"] = display
+        findings.append(finding)
+    return findings
+
+
+def _member_ranges(repo, plan, rows):
+    """Delta propre de chaque membre : ``lot -> {tip, start, commits, paths}``.
+
+    Un transport qualifié porte sa propre base (`receipt["base"]`) et sa tête
+    (`receipt["head"]`) : sa plage et son diff sont `base..head` du transport,
+    jamais ceux des membres précédents. Un membre ordinaire part de son
+    ancêtre commun avec la base du train. Lecture illisible : ``{}``.
+    """
+    receipts = []
+    for receipt in plan.get("transports") or ():
+        if isinstance(receipt, dict) and isinstance(receipt.get("head"), str) \
+                and isinstance(receipt.get("base"), str) \
+                and isinstance(receipt.get("admission"), (list, tuple)):
+            receipts.append(receipt)
+    ranges = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            return {}
+        lot = row.get("work_item_id")
+        if type(lot) is not int:
+            return {}
+        wanted = list(identity(row))
+        receipt = next((candidate for candidate in receipts
+                        if digest(list(candidate["admission"])) == digest(wanted)),
+                       None)
+        if receipt is not None:
+            tip, start = receipt["head"], receipt["base"]
+        else:
+            tip = row.get("frozen_sha")
+            if not isinstance(tip, str) \
+                    or not _git_ok(repo, "cat-file", "-e", tip + "^{commit}"):
+                return {}
+            try:
+                start = _merge_base(repo, plan.get("base", ""), tip)
+            except TrainError:
+                return {}
+        if not _git_ok(repo, "cat-file", "-e", start + "^{commit}"):
+            return {}
+        try:
+            commit_out = _git_text(repo, "rev-list", "%s..%s" % (start, tip),
+                                   what="trusted check member commits")
+            diff_out = _git_text(repo, "diff", "--name-only", "-z", "--no-renames",
+                                 start, tip, what="trusted check member diff")
+        except TrainError:
+            return {}
+        commits = [line.strip() for line in
+                   commit_out.decode("ascii", "replace").splitlines() if line.strip()]
+        paths = {name.decode("utf-8", "surrogateescape")
+                 for name in diff_out.split(b"\0") if name}
+        ranges[lot] = dict(tip=tip, start=start, commits=commits, paths=paths)
+    return ranges
+
+
+def _blame_commit(repo, head, path, line):
+    if line <= 0:
+        return ""
+    try:
+        out = _git_text(repo, "blame", "--porcelain", "-L", "%d,%d" % (line, line),
+                        head, "--", path, what="trusted check blame")
+    except TrainError:
+        return ""
+    first = out.decode("ascii", "replace").split(" ", 1)[0].strip()
+    return first if re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", first) else ""
+
+
+def _path_added_commit(repo, base, head, path):
+    try:
+        out = _git_text(repo, "log", "--diff-filter=A", "--format=%H",
+                        "%s..%s" % (base, head), "--", path,
+                        what="trusted check path history")
+    except TrainError:
+        return ""
+    lines = [line.strip() for line in out.decode("ascii", "replace").splitlines()
+             if line.strip()]
+    return lines[0] if lines else ""
+
+
+def _commit_owners(sha, commits):
+    return [lot for lot, values in commits.items()
+            if any(commit.startswith(sha) for commit in values)]
+
+
+def _is_ancestor(repo, sha, base):
+    return bool(sha) and _git_ok(repo, "merge-base", "--is-ancestor", sha, base)
+
+
+def _privacy_verdict(repo, plan, workflows, rows, *, check=None, log=None):
+    """#10599 : attribue les findings de confidentialité aux membres du train.
+
+    Une tête verte ne nomme personne. Un rouge est attribué au delta exact du
+    membre (fichier changé et ligne blâmée dans sa plage, ou commit de sa
+    plage ``start..tip``) ; un finding hérité de la base, un fichier de sync
+    ou une preuve incomplète (garde illisible, fichier absent de la base) ne
+    nomment personne. Aucun nom de client n'est relu ni journalisé.
+    """
+    if not isinstance(rows, (list, tuple)) or not rows:
+        return {"faults": {}, "why": "", "status": "green"}
+    rows = list(rows)
+    base, head = plan.get("base"), plan.get("head")
+    if not isinstance(base, str) or not isinstance(head, str):
+        return {"faults": {}, "why": "", "status": "green"}
+    repo_path = os.fspath(repo) if isinstance(repo, (str, os.PathLike)) else repo
+    checks = ((check,) if check is not None else trusted_checks(workflows))
+    if not checks:
+        if isinstance(repo_path, (str, bytes)) and os.path.isdir(repo_path):
+            found = _conventional_check(repo_path, base)
+            checks = (found,) if found is not None else ()
+        if not checks:
+            return {"faults": {}, "why": "", "status": "green"}
+    for item in checks:
+        if not isinstance(item, TrustedCheck):
+            return {"faults": {}, "why": "contrôle de confiance invalide",
+                    "status": "incomplete"}
+    # Chemins réels : la garde Node compare `process.argv[1]` à
+    # `import.meta.url` (chemin résolu) ; un TMPDIR symbolique ferait sauter
+    # son `main` en silence avec un code 0.
+    tmp = os.path.realpath(tempfile.mkdtemp(prefix="ameesh-train-check-"))
+    worktrees = []
+    head_root = base_root = None
+    try:
+        ranges = _member_ranges(repo_path, plan, rows)
+        if len(ranges) != len(rows):
+            return {"faults": {}, "why": "delta d'un membre illisible",
+                    "status": "incomplete"}
+        commits = {lot: info["commits"] for lot, info in ranges.items()}
+        paths = {lot: info["paths"] for lot, info in ranges.items()}
+        for index, item in enumerate(checks):
+            trusted = os.path.join(tmp, "trusted-%d" % index)
+            os.makedirs(trusted)
+            try:
+                _copy_trusted(repo_path, base, item, trusted)
+            except TrainError as exc:
+                return {"faults": {}, "why": "preuve incomplète : %s" % exc,
+                        "status": "incomplete"}
+            if head_root is None:
+                head_root = os.path.join(tmp, "head")
+                head_add = subprocess.run(
+                    ["git", "-C", str(repo_path), "worktree", "add", "--detach",
+                     "--quiet", head_root, head],
+                    capture_output=True, timeout=120)
+                if head_add.returncode:
+                    return {"faults": {}, "why": "worktree de la tête impossible",
+                            "status": "incomplete"}
+                worktrees.append(head_root)
+            rc, output = _run_check(item, repo=repo_path, trusted=trusted,
+                                    worktree=head_root, base=base, head=head)
+            if rc == 0:
+                continue
+            if rc != 1:
+                return {"faults": {}, "why": "preuve incomplète : %s" % output,
+                        "status": "incomplete"}
+            findings = _parse_findings(output)
+            if not findings:
+                return {"faults": {}, "why": "rouge sans finding lisible",
+                        "status": "incomplete"}
+            # Base déjà fautive : la base n'est relue qu'après un rouge, et
+            # ses findings sont hérités, jamais attribués à un membre.
+            if base_root is None:
+                base_root = os.path.join(tmp, "base")
+                base_add = subprocess.run(
+                    ["git", "-C", str(repo_path), "worktree", "add", "--detach",
+                     "--quiet", base_root, base],
+                    capture_output=True, timeout=120)
+                if base_add.returncode:
+                    return {"faults": {}, "why": "worktree de la base impossible",
+                            "status": "incomplete"}
+                worktrees.append(base_root)
+            base_rc, base_output = _run_check(
+                item, repo=repo_path, trusted=trusted, worktree=base_root,
+                base=base, head=base)
+            if base_rc not in (0, 1):
+                return {"faults": {}, "why": "preuve incomplète (base) : %s"
+                        % base_output, "status": "incomplete"}
+            base_findings = _parse_findings(base_output) if base_rc == 1 else []
+            sensitive_paths = {f["value"] for f in findings + base_findings
+                               if f["kind"] == "path" and f["line"] == 0}
+            _mask_sensitive_finding_displays(findings, sensitive_paths)
+            inherited = {(f["kind"], f["value"], f["line"])
+                         for f in base_findings}
+            blamed = {}
+            unattributed = []
+            for finding in findings:
+                key = (finding["kind"], finding["value"], finding["line"])
+                # Un finding de contenu (ligne > 0) n'est jamais classé
+                # hérité sur le seul triplet : le lot a pu remplacer la
+                # citation par une autre au même numéro de ligne. C'est
+                # `git blame` qui tranche la provenance de la ligne.
+                if finding["kind"] == "path" and finding["line"] == 0 \
+                        and key in inherited:
+                    continue
+                if finding["kind"] == "commit":
+                    owners = _commit_owners(finding["value"], commits)
+                    if not owners:
+                        # Message d'un commit hors des plages des membres (sync,
+                        # intégration) : aucun membre ne l'a écrit.
+                        if not _is_ancestor(repo_path, finding["value"], base):
+                            unattributed.append(finding["display"])
+                        continue
+                    blamed.setdefault(min(owners), []).append(finding["display"])
+                    continue
+                path = finding["value"]
+                owners = sorted(lot for lot, changed in paths.items()
+                                if path in changed)
+                if not owners:
+                    # Fichier non touché par un membre : finding hérité de la
+                    # base ou apporté par le sync mécanique de main.
+                    continue
+                line = finding["line"]
+                if line > 0:
+                    blame = _blame_commit(repo_path, head, path, line)
+                    if not blame:
+                        return {"faults": {}, "why": "blame illisible : %s"
+                                % _masked_path(path, line), "status": "incomplete"}
+                    mapped = [lot for lot in _commit_owners(blame, commits)
+                              if lot in owners] or _commit_owners(blame, commits)
+                    if mapped:
+                        blamed.setdefault(min(mapped), []).append(finding["display"])
+                    elif _is_ancestor(repo_path, blame, base):
+                        # La ligne vient de la base : hérité, pas membre.
+                        continue
+                    else:
+                        unattributed.append(finding["display"])
+                    continue
+                added = _path_added_commit(repo_path, base, head, path)
+                mapped = [lot for lot in _commit_owners(added, commits)
+                          if lot in owners] or _commit_owners(added, commits)
+                if mapped:
+                    blamed.setdefault(min(mapped), []).append(finding["display"])
+                elif added and _is_ancestor(repo_path, added, base):
+                    continue
+                elif not added and _git_ok(repo_path, "cat-file", "-e",
+                                           "%s:%s" % (base, path)):
+                    continue
+                elif len(owners) == 1:
+                    blamed.setdefault(owners[0], []).append(finding["display"])
+                else:
+                    unattributed.append(finding["display"])
+            if unattributed:
+                return {"faults": {}, "why": "findings non attribuables : %s"
+                        % ", ".join(unattributed[:5]), "status": "unattributable"}
+            if blamed:
+                if log is not None:
+                    log("contrôle de confiance %s : %s"
+                        % (item.name, ", ".join(
+                            "#%s (%d)" % (lot, len(items))
+                            for lot, items in sorted(blamed.items()))))
+                return {"faults": blamed, "why": "", "status": "faults"}
+        return {"faults": {}, "why": "", "status": "green"}
+    except Exception as exc:  # noqa: BLE001 - un contrôle illisible ne nomme personne
+        return {"faults": {}, "why": "preuve incomplète : %s: %s"
+                % (type(exc).__name__, str(exc)[:200]), "status": "incomplete"}
+    finally:
+        for root in worktrees:
+            try:
+                subprocess.run(["git", "-C", str(repo_path), "worktree", "remove",
+                                "--force", root], capture_output=True, timeout=120)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def privacy_check_faults(path, plan, workflows, rows, *, check=None, log=None):
+    """#10599 : ``(faults, why)`` du contrôle de confidentialité du train.
+
+    ``faults`` associe l'identifiant de lot aux findings normalisés (chemin ou
+    commit), jamais le nom du client. ``why`` est vide pour un vert ou des
+    findings hérités de la base (aucun lot nommé) ; il décrit une preuve
+    incomplète ou un rouge non attribuable, qui ne retire alors aucun lot.
+    """
+    verdict = _privacy_verdict(path, plan, workflows, rows, check=check, log=log)
+    if verdict["status"] in ("faults", "unattributable"):
+        return verdict["faults"], verdict["why"] if verdict["status"] == "unattributable" else ""
+    if verdict["status"] == "incomplete":
+        return {}, verdict["why"]
+    return {}, ""
+
+
+def _privacy_reason(check_name, row, findings):
+    frozen = str(row.get("frozen_sha") or "")[:12]
+    sample = ", ".join(findings[:3])
+    more = " (+%d)" % (len(findings) - 3) if len(findings) > 3 else ""
+    return ("contrôle de confidentialité (%s) rouge à la tête composée "
+            "(lot #%s, gel %s) : %d signalement(s) [%s%s] ; lot différé seul, "
+            "le train continue avec les autres lots"
+            % (check_name, row.get("work_item_id"), frozen, len(findings),
+               sample, more))
+
+
+def privacy_preflight(path, plan, workflows, rows, *, check=None, log=None):
+    """#10599 : prévol du train ; rend ``(row, reason, status)``.
+
+    Seul un rouge attribuable nomme un lot (``row`` non nul). Une preuve
+    incomplète ou un finding hérité ne nomme personne ; un rouge non
+    attribuable nomme personne et n'est pas un vert (``status`` le dit).
+    """
+    verdict = _privacy_verdict(path, plan, workflows, rows, check=check, log=log)
+    if verdict["status"] != "faults":
+        return None, verdict["why"], verdict["status"]
+    faults = verdict["faults"]
+    row = min((r for r in rows if r.get("work_item_id") in faults),
+              key=lambda r: (int(r["work_item_id"]), str(r.get("frozen_sha") or "")))
+    names = ((check.name,) if check is not None else
+             tuple(item.name for item in trusted_checks(workflows)) or
+             ("confidentialite",))
+    return row, _privacy_reason(names[0], row, faults[row["work_item_id"]]), "faults"
+
+
+def deferred_privacy_member(path, plan, workflows, rows):
+    """#10599 : le lot à différer par le prévol de confidentialité, ou None."""
+    verdict = _privacy_verdict(path, plan, workflows, rows)
+    if verdict["status"] != "faults":
+        return None
+    faults = verdict["faults"]
+    row = min((r for r in rows if r.get("work_item_id") in faults),
+              key=lambda r: (int(r["work_item_id"]), str(r.get("frozen_sha") or "")))
+    checks = trusted_checks(workflows)
+    name = checks[0].name if checks else "confidentialite"
+    return row, _privacy_reason(name, row, faults[row["work_item_id"]])
+
+
 class GitHub:
     def __init__(self, slug: str, workflows, *, gh=land._gh, repo=None, cache=None):
         from . import radar
@@ -740,7 +1329,10 @@ class GitHub:
                 raise ValueError("repository and complete required workflow contract expected")
             if len({w.path for w in items}) != len(items):
                 raise ValueError("duplicate workflow contract")
-            self.workflows = items
+            # #10599: keep a tuple subclass that carries the project-declared
+            # trusted checks; a plain tuple stays a plain tuple.
+            self.workflows = (workflows if trusted_checks(workflows)
+                              else items)
         self.slug, self.gh = slug, gh
         #: #2503: the private train clone and the due-parts proof cache. A
         #: static contract ignores both; a dynamic contract resolves its due
