@@ -73,6 +73,19 @@ class RetourDecisionOuverteTest(PgTestCase):
             work.return_to_queue(self.db, lot["id"], actor="dev1", cfg=self.cfg)
         self.assertIn("ameesh work move %d build" % lot["id"], str(cm.exception))
 
+    def test_refus_bloque_nomme_le_geste(self):
+        lot = work.add(self.db, title="Bloqué", app="ameesh", assignee="dev1",
+                       actor="orchestrateur")
+        work.move(self.db, lot["id"], "blocked", note="attente", actor="dev1")
+        with self.assertRaises(work.WorkError) as cm:
+            work.return_to_queue(self.db, lot["id"], actor="dev1", cfg=self.cfg)
+        self.assertIn("ameesh work move %d intake" % lot["id"], str(cm.exception))
+        self.assertNotIn("work wait", str(cm.exception))
+        with self.assertRaises(work.WorkError) as cm:
+            work.set_external_executor(self.db, lot["id"], "human:bureau",
+                                       actor="human:proprio", cfg=self.cfg)
+        self.assertIn("ameesh work move %d intake" % lot["id"], str(cm.exception))
+
     def _cli(self, *argv):
         out, err = io.StringIO(), io.StringIO()
         with mock.patch("ameesh.config.load", return_value=self.cfg), \

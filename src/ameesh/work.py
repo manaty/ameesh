@@ -3642,10 +3642,13 @@ def set_external_executor(db: Db, item_id: int, executor: str | None, *,
         name = check_external_executor(db, executor or "", cfg=cfg)
         if item.get("assignee"):
             # #10589 : le refus nomme le geste qui le lève.
+            lift = _state_return_hint(item)
+            extra = (" (first bring it back to a returnable state: %s)" % lift
+                     if lift else "")
             raise WorkError("lot %s is assigned to %s: clear the assignment first "
                             "(one executor per lot): ameesh work assign %s --clear "
-                            "(or ameesh work return %s), then reserve it"
-                            % (item_id, item["assignee"], item_id, item_id))
+                            "(or ameesh work return %s), then reserve it%s"
+                            % (item_id, item["assignee"], item_id, item_id, extra))
         claim = (item.get("external_claim_session") or "").strip() or None
         if claim:
             raise WorkError("lot %s is claimed by session %s at %s: release it first "
@@ -4136,15 +4139,30 @@ def return_to_queue(db: Db, item_id: int, *, actor: str = "", cfg=None,
     return row
 
 
-def _return_lift_hint(item: dict) -> str:
-    """#10589 : le geste qui lève le refus d'un `work return`, selon l'état."""
+def _state_return_hint(item: dict) -> str:
+    """#10589 : la commande qui remet le lot dans un état rendable."""
     state = item.get("state")
     if state in lifecycle.TO_VALIDATE:
-        return ("; a lot in review goes back to build first (ameesh work move %s build), "
-                "then returns" % item["id"])
+        return "ameesh work move %s build" % item["id"]
     if state == lifecycle.BLOCKED:
-        return ("; reassign it (ameesh work assign %s <agent>) or move it back to intake "
-                "(ameesh work wait %s --clear) first" % (item["id"], item["id"]))
+        if item.get("type") == lifecycle.FOLLOW_UP:
+            return "ameesh work wait %s --clear" % item["id"]
+        return "ameesh work move %s intake" % item["id"]
+    return ""
+
+
+def _return_lift_hint(item: dict) -> str:
+    """#10589 : le geste qui lève le refus d'un `work return`, selon l'état."""
+    lift = _state_return_hint(item)
+    if not lift:
+        return ""
+    state = item.get("state")
+    if state in lifecycle.TO_VALIDATE:
+        return ("; a lot in review goes back to build first (%s), then returns" % lift)
+    if state == lifecycle.BLOCKED:
+        if item.get("type") == lifecycle.FOLLOW_UP:
+            return "; clear its wait first (%s), then return it" % lift
+        return "; move it back to intake first (%s), then return it" % lift
     return ""
 
 
