@@ -87,6 +87,58 @@ class FraicheurTest(unittest.TestCase):
                     disque.fraicheur(path, maintenant=NOW)
 
 
+FAKE_SYSTEMCTL = r"""#!/usr/bin/env bash
+set -euo pipefail
+prop=
+for arg in "$@"; do
+  case "$arg" in
+    --property=*) prop=${arg#--property=} ;;
+  esac
+done
+if [ "${1:-}" != show ]; then exit 0; fi
+case "$prop" in
+  NextElapseUSecRealtime) printf '%s\n' "${FAKE_REALTIME-}" ;;
+  NextElapseUSecMonotonic) printf '%s\n' "${FAKE_MONOTONIC-}" ;;
+esac
+"""
+
+
+class TimerElapseCheckTest(unittest.TestCase):
+    installer = ROOT / "deploy/ci-flotte/install-disque.sh"
+
+    def check(self, realtime, monotonic):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "systemctl"
+            fake.write_text(FAKE_SYSTEMCTL)
+            fake.chmod(0o755)
+            env = dict(os.environ,
+                       PATH=f"{tmp}{os.pathsep}{os.environ.get('PATH', '')}",
+                       FAKE_REALTIME=realtime, FAKE_MONOTONIC=monotonic)
+            return subprocess.run(
+                ["bash", "-c",
+                 'source "$1"; has_next_elapse ameesh-ci-mesure.timer',
+                 "bash", str(self.installer)],
+                env=env, text=True, capture_output=True)
+
+    def test_calendar_timer_without_monotonic_elapse_is_healthy(self):
+        # Cas réel d'un timer OnCalendar actif : l'échéance est portée par
+        # NextElapseUSecRealtime et NextElapseUSecMonotonic vaut 0.
+        result = self.check("Tue 2026-12-15 05:00:00 UTC", "0")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_monotonic_timer_elapse_is_accepted(self):
+        result = self.check("", "5min")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_no_next_elapse_is_refused(self):
+        for realtime, monotonic in (("", "infinity"), ("0", "0"),
+                                    ("", "n/a"), ("", "")):
+            with self.subTest(realtime=realtime, monotonic=monotonic):
+                result = self.check(realtime, monotonic)
+                self.assertNotEqual(result.returncode, 0,
+                                    result.stdout + result.stderr)
+
+
 class InstallationCheckTest(unittest.TestCase):
     def test_check_reads_freshness_without_rejuvenating_the_snapshot(self):
         installer = ROOT / "deploy/ci-flotte/install-disque.sh"
@@ -147,6 +199,29 @@ class WakeGraceTest(unittest.TestCase):
         self.assertEqual(
             ci_disk.power(["ci-a"], [self.runner()], [obs], NOW),
             {"ci-a": ("awake", NOW - 2900)})
+
+    def test_manual_wake_after_sleep_uses_the_current_episode_anchor(self):
+        # Réveil adaptateur jour 1, arrêt jour 2, réveil manuel ou fournisseur
+        # jour 3 : la mesure du jour 1 et l'heure d'arrêt sont d'un autre
+        # épisode ; on_ts porte le réveil courant et la grâce reste ouverte.
+        obs = self.observation(poweron_ts=None,
+                               wake_measured_ts=NOW - 3 * 86400,
+                               off_ts=NOW - 2 * 86400, on_ts=NOW - 60)
+        states = ci_disk.power(["ci-a"], [self.runner()], [obs], NOW)
+        self.assertEqual(states, {"ci-a": ("awake", NOW - 60)})
+        row = {"repo": "acme/widget", "host": "ci-a", "volume": "/", "run_id": 1,
+               "free_bytes": 40 * 1024**3, "total_bytes": 80 * 1024**3,
+               "sampled_ts": NOW - 4 * 3600, "first_seen_ts": NOW - 86400}
+        self.assertEqual(ci_disk.findings([row], [], NOW, states=states), [])
+
+    def test_off_since_is_never_a_wake_time(self):
+        # Jamais de réveil adaptateur mesuré : l'arrêt reste l'ancre du
+        # sommeil, pas celle du réveil manuel ou fournisseur.
+        obs = self.observation(poweron_ts=None, wake_measured_ts=None,
+                               off_ts=NOW - 3 * 86400, on_ts=NOW - 60)
+        self.assertEqual(
+            ci_disk.power(["ci-a"], [self.runner()], [obs], NOW),
+            {"ci-a": ("awake", NOW - 60)})
 
     def test_confirmed_sleep_keeps_its_last_fresh_measurement(self):
         row = {"repo": "acme/widget", "host": "ci-a", "volume": "/", "run_id": 1,

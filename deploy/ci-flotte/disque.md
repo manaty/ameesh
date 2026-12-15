@@ -303,11 +303,15 @@ passages manqués sans réveiller une VM du sommeil confirmé (#10562).
 
 `install-disque.sh --check` vérifie aussi la fraîcheur du snapshot par
 `ci-disque.py fraicheur` (âge de `sampled_ts` au plus 15 min, trois cycles),
-et refuse un timer sans prochaine échéance. Ce contrôle lit le fichier sans
+et refuse un timer sans prochaine échéance. Il lit les deux horloges de
+systemd (`NextElapseUSecRealtime` pour `OnCalendar`, `NextElapseUSecMonotonic`
+pour une ancre relative) : un timer calendaire sain peut n'avoir aucune
+échéance monotone (`0` ou vide). Ce contrôle lit le fichier sans
 jamais réécrire `sampled_ts` : une mesure périmée reste périmée et l'alerte
 `ci_disk_unreadable` n'est pas retardée par une coupure d'observation de
-l'adaptateur (la grâce de réveil suit `poweron_at`/`wake_measured_for`, pas
-`on_since`). Après pose ou réintégration, vérifier sur les VM actives que
+l'adaptateur (la grâce de réveil suit `poweron_at`, le `wake_measured_for`
+de l'épisode courant, sinon `on_since`, jamais `off_since`). Après pose ou
+réintégration, vérifier sur les VM actives que
 `sampled_ts` avance sur deux cycles de cinq minutes, puis contrôler le
 réveil suivant sans réveil artificiel d'une VM endormie.
 
