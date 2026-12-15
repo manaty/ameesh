@@ -132,6 +132,25 @@ class PretAuCreneauTest(_SloBase):
         self.assertEqual(exploitation._slo_covered_by_train([train, alert]),
                          [train, alert])
 
+    def test_release_en_vol_nommee_dans_l_avis(self):
+        # #10621 : nexlink 15/12 17:00Z, 11ef attendait son attestation ;
+        # l'avis disait « no packet in flight and no composition lease held ».
+        from ameesh.modules.nexlink import release as nexlink_release
+        handoff = work.add(self.db, title="staging ameesh 11ef : attestation",
+                           source=nexlink_release.handoff_source("ameesh", "11ef"),
+                           app="ameesh", actor="test")
+        work.add(self.db, title="autre projet",
+                 source=nexlink_release.handoff_source("other", "9z"),
+                 app="other", actor="test")
+        alert = self.of(self.all_alerts(self.first + HEURE + 50 * 60),
+                        "packet_ready_waiting")[0]
+        named = "release ameesh 11ef in flight (waiting-attestation, lot #%d)" % handoff["id"]
+        self.assertIn(named + " holds the target", alert["detail"])
+        self.assertNotIn("composition lease held", alert["detail"])
+        self.assertNotIn("other", alert["detail"])
+        self.assertEqual(alert["releases_in_flight"], [named])
+        self.assertIn(named, self.briefs(alert)["orch"])
+
     def test_paquet_en_vol_tait_l_alerte_groupee(self):
         work.add(self.db, title="porteur", body="unités : #999999 @ cafebabe",
                  branch="integration/paquet-7759", app="ameesh", actor="test")
