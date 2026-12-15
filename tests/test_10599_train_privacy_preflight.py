@@ -163,22 +163,42 @@ class PrivacyPreflightTest(unittest.TestCase):
                   for f in train_ci._parse_findings(output)]
         self.assertEqual(parsed, [
             ("path", "backend/src/a.ts", 12, "backend/src/a.ts:12"),
-            ("path", "%s.txt" % FAKE, 0, "%s.txt (chemin)" % FAKE),
+            ("path", "%s.txt" % FAKE, 0,
+             train_ci._masked_path("%s.txt" % FAKE, 0)),
             ("commit", "fba0fe6598ea", 3, "commit fba0fe6598ea:3"),
             ("path", "src/x.py", 4, "src/x.py:4"),
-            ("path", "src/y.py", 0, "src/y.py (chemin)"),
+            ("path", "src/y.py", 0, train_ci._masked_path("src/y.py", 0)),
             ("commit", "2a064352e848", 2, "commit 2a064352e848:2"),
         ])
+        displays = [entry[3] for entry in parsed]
+        self.assertNotIn(FAKE, str(displays))
+        self.assertNotIn("src/y.py", displays[4])
 
     def test_a_path_only_finding_names_the_lot_that_added_the_path(self):
         bad = self.repo.branch("lot/1-path", {"%s.txt" % FAKE: "clean\n"})
         good = self.repo.branch("lot/2-good", {"pkg/b.txt": "b\n"})
         head = self.repo.compose([bad, good])
-        found, reason, status = self.verdict(head, [member(1, bad), member(2, good)])
+        members = [member(1, bad), member(2, good)]
+        found, reason, status = self.verdict(head, members)
         self.assertEqual(status, "faults")
         self.assertEqual(found["work_item_id"], 1)
-        self.assertIn("%s.txt (chemin)" % FAKE, reason)
-        self.assertNotIn(FAKE, reason.replace("%s.txt" % FAKE, ""))
+        self.assertNotIn(FAKE, reason)
+        self.assertIn(train_ci._path_fingerprint("%s.txt" % FAKE), reason)
+        self.assertIn("(chemin)", reason)
+        deferred = train_ci.deferred_privacy_member(
+            str(self.repo.root), self.plan(head, members), Contract(), members)
+        self.assertEqual(deferred[0]["work_item_id"], 1)
+        self.assertNotIn(FAKE, deferred[1])
+
+    def test_a_path_finding_on_a_faulty_file_masks_the_path_too(self):
+        bad = self.repo.branch(
+            "lot/1-path-line", {"%s.txt" % FAKE: "# %s\n" % FAKE})
+        head = self.repo.compose([bad])
+        found, reason, status = self.verdict(head, [member(1, bad)])
+        self.assertEqual(status, "faults")
+        self.assertEqual(found["work_item_id"], 1)
+        self.assertNotIn(FAKE, reason)
+        self.assertIn(train_ci._path_fingerprint("%s.txt" % FAKE), reason)
 
     def test_shared_file_line_is_blamed_on_the_lot_that_introduced_it(self):
         bad = self.repo.branch("lot/1-first", {"shared.txt": "ligne\n# %s\n" % FAKE})

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 from dataclasses import asdict, dataclass
+import hashlib
 import json
 import os
 import re
@@ -920,14 +921,37 @@ _FINDING_ANNOTATION = re.compile(
     r"\s+\((?:chemin|fingerprint[^)]*|(?:cs:)?[0-9a-f]{6,64})\)$")
 
 
+def _path_fingerprint(path):
+    """Empreinte affichable d'un chemin, sans jamais recopier le chemin brut."""
+    return hashlib.sha256(
+        ("ameesh-privacy-path:" + str(path)).encode("utf-8", "surrogateescape")
+    ).hexdigest()[:12]
+
+
+def _masked_path(path, line):
+    """Diagnostic public d'un chemin sensible : empreinte et ligne, pas le nom."""
+    label = "chemin %s" % _path_fingerprint(path)
+    return "%s:%d" % (label, line) if line > 0 else "%s (chemin)" % label
+
+
+def _mask_sensitive_finding_displays(findings, sensitive_paths):
+    """Masque tout affichage d'un chemin signalé comme sensible."""
+    for finding in findings:
+        if finding["kind"] == "path" and finding["value"] in sensitive_paths:
+            finding["display"] = _masked_path(finding["value"], finding["line"])
+
+
 def _parse_findings(output):
     """Normalise les findings des gardes projet (sans jamais relire un nom).
 
     Rend une liste de dicts ``kind`` (``path`` | ``commit``), ``value``,
-    ``line``, ``display``. Les lignes d'en-tête et les sorties de texte libre
+    ``line``, ``display``. Les chemins signalés comme sensibles par la garde
+    (finding de chemin, ou ``:path``) sont remplacés par une empreinte dans
+    ``display`` avant toute raison ou journal ; ``value`` reste le chemin brut
+    pour l'attribution Git. Les lignes d'en-tête et les sorties de texte libre
     ne sont pas des findings.
     """
-    findings = []
+    raw_findings = []
     for raw in str(output or "").splitlines():
         line = raw.strip()
         if not line:
@@ -941,22 +965,32 @@ def _parse_findings(output):
         match = _FINDING_COMMIT.fullmatch(line)
         if match:
             sha, number = match.group(1), int(match.group(2))
-            findings.append(dict(kind="commit", value=sha, line=number,
-                                 display="commit %s:%d" % (sha[:12], number)))
+            raw_findings.append(dict(kind="commit", value=sha, line=number))
             continue
         if ":" in line and not path_only:
             path, _, number = line.rpartition(":")
             if number.isdigit() and path and not path.endswith(":"):
-                findings.append(dict(kind="path", value=path, line=int(number),
-                                     display="%s:%s" % (path, number)))
+                raw_findings.append(dict(kind="path", value=path, line=int(number)))
                 continue
             if number == "path" and path and not path.endswith(":"):
-                findings.append(dict(kind="path", value=path, line=0,
-                                     display="%s (chemin)" % path))
+                raw_findings.append(dict(kind="path", value=path, line=0))
                 continue
         if path_only and line:
-            findings.append(dict(kind="path", value=line, line=0,
-                                 display="%s (chemin)" % line))
+            raw_findings.append(dict(kind="path", value=line, line=0))
+    sensitive = {f["value"] for f in raw_findings
+                 if f["kind"] == "path" and f["line"] == 0}
+    findings = []
+    for finding in raw_findings:
+        if finding["kind"] == "commit":
+            display = "commit %s:%d" % (finding["value"][:12], finding["line"])
+        elif finding["value"] in sensitive:
+            display = _masked_path(finding["value"], finding["line"])
+        elif finding["line"] > 0:
+            display = "%s:%d" % (finding["value"], finding["line"])
+        else:
+            display = "%s (chemin)" % finding["value"]
+        finding["display"] = display
+        findings.append(finding)
     return findings
 
 
@@ -1134,6 +1168,9 @@ def _privacy_verdict(repo, plan, workflows, rows, *, check=None, log=None):
                 return {"faults": {}, "why": "preuve incomplète (base) : %s"
                         % base_output, "status": "incomplete"}
             base_findings = _parse_findings(base_output) if base_rc == 1 else []
+            sensitive_paths = {f["value"] for f in findings + base_findings
+                               if f["kind"] == "path" and f["line"] == 0}
+            _mask_sensitive_finding_displays(findings, sensitive_paths)
             inherited = {(f["kind"], f["value"], f["line"])
                          for f in base_findings}
             blamed = {}
@@ -1168,8 +1205,8 @@ def _privacy_verdict(repo, plan, workflows, rows, *, check=None, log=None):
                 if line > 0:
                     blame = _blame_commit(repo_path, head, path, line)
                     if not blame:
-                        return {"faults": {}, "why": "blame illisible : %s:%d"
-                                % (path, line), "status": "incomplete"}
+                        return {"faults": {}, "why": "blame illisible : %s"
+                                % _masked_path(path, line), "status": "incomplete"}
                     mapped = [lot for lot in _commit_owners(blame, commits)
                               if lot in owners] or _commit_owners(blame, commits)
                     if mapped:
