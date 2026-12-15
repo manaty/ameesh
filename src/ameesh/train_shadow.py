@@ -97,7 +97,7 @@ class _ShadowMigrations:
     """
 
     @staticmethod
-    def reserve(row, path, old, number, target):
+    def reserve(row, path, old, number, target, *, base=None):
         return None
 
 
