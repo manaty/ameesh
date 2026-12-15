@@ -712,6 +712,137 @@ def last_hold_release(events: Iterable[dict],
     return lifted
 
 
+def _intake_wake_pause(item: dict, events: Iterable[dict], now: float,
+                       hold_releases: Iterable[float] = ()) -> tuple[bool, float | None]:
+    """#10602 : le réveil programmé qui suspend les deux pas d'avant le départ.
+
+    Rend `(suspendu, reprise_ts)`. `suspendu` est vrai quand un réveil encore
+    armé et futur retient le lot : la colonne `wake_ts` ou une note du journal
+    (`[réveil programmé: …]`, `wake: … (due …)`), lue par le même lecteur que
+    le débit (`debit.wake_state`). Un hold humain vivant, sans échéance
+    encore levée, suspend aussi ; il repart de sa levée. Une levée de hold
+    postérieure à la pose du réveil l'abandonne (fenêtre close avant
+    l'échéance) : le lot ne reste pas suspendu jusqu'à cette échéance.
+    `reprise_ts` est la dernière borne déjà échue — échéance d'un réveil échu
+    ou livré, levée passée par l'appelant
+    (`hold_releases`) ou note de levée explicite (`unhold:`, …) : l'horloge
+    repart de là, jamais de la création. Les bornes futures n'en datent
+    aucune.
+    """
+    from . import debit, planned_waits  # imports tardifs : pas de cycle
+
+    now = float(now)
+    releases = []
+    for stamp in hold_releases or ():
+        try:
+            releases.append(float(stamp))
+        except (TypeError, ValueError):
+            continue
+    event_list = list(events or ())
+    if not releases and item.get("wake_ts") is None:
+        relevant = False
+        for ev in event_list:
+            text = str(ev.get("note") or "").strip().lower()
+            if text and ("réveil programmé" in text
+                         or text.startswith(("wake:", "hold:", "unhold:",
+                                             "unhold ", "hold lifted",
+                                             "hold released", "hold cleared"))):
+                relevant = True
+                break
+        if not relevant:
+            return False, None
+    ordered = []
+    lifts = []
+    for ev in event_list:
+        row = dict(ev)
+        if row.get("at_ts") is None and row.get("created_ts") is not None:
+            row["at_ts"] = row.get("created_ts")
+        ordered.append(row)
+    ordered.sort(key=lambda e: (float(e.get("at_ts") or 0.0),
+                                int(e.get("id") or 0)))
+    for ev in ordered:
+        text = str(ev.get("note") or "").strip()
+        at = ev.get("at_ts")
+        if text and planned_waits.is_lift_note(text) and at is not None:
+            lifts.append(float(at))
+    releases = sorted({*releases, *lifts})
+    past_releases = [value for value in releases if value <= now]
+
+    wakes = []  # (échéance, pose, peut être abandonnée par une levée)
+    armed = debit.wake_state(ordered)
+    if armed and armed.get("due_ts") is not None:
+        wakes.append((float(armed["due_ts"]), armed.get("since"), True))
+    active_hold_since = None
+    previous_state = None
+    for ev in ordered:
+        state = ev.get("state")
+        if previous_state is not None and state != previous_state:
+            active_hold_since = None
+        previous_state = state
+        text = str(ev.get("note") or "").strip()
+        if not text:
+            continue
+        low = text.lower()
+        at = ev.get("at_ts")
+        if planned_waits.is_hold_note(text):
+            # #1664 : seul un pilote retient le lot. Sans base ni rôles, le
+            # préfixe humain est la seule autorité lisible ici ; les holds
+            # d'agents sont lus par l'appelant (`planned_waits.pilot_holds`).
+            if (str(ev.get("actor") or "").startswith("human:")
+                    and at is not None):
+                active_hold_since = float(at)
+        elif planned_waits.is_lift_note(text):
+            active_hold_since = None
+        if low.startswith("wake:"):
+            if "scheduled wake delivered" in low:
+                due = debit.parse_wake_due(text)
+                if due is not None:
+                    wakes.append((float(due), None, False))
+            continue
+        # Une fenêtre d'observation peut porter son échéance en clair
+        # (`(due …)`) sans note de réveil séparée (#4235, #10602).
+        if planned_waits.is_hold_note(text):
+            _, due = planned_waits.observation_due(text)
+            if due is not None:
+                wakes.append((float(due), at, True))
+    if (active_hold_since is not None
+            and any(value > active_hold_since for value in past_releases)):
+        active_hold_since = None
+    column = item.get("wake_ts")
+    if column is not None:
+        try:
+            column = float(column)
+        except (TypeError, ValueError):
+            column = None
+    if column is not None and not any(abs(due - column) < 0.001
+                                      for due, _, _ in wakes):
+        arm = item.get("updated_ts")
+        if arm is None:
+            arm = item.get("created_ts")
+        wakes.append((column, arm, True))
+
+    suspended = False
+    candidates = []
+    hold_wake = False
+    for due, arm, abandonable in wakes:
+        superseded = False
+        if abandonable and arm is not None:
+            superseded = any(value > float(arm) for value in past_releases)
+        if superseded:
+            continue
+        if (active_hold_since is None or abandonable
+                or due > active_hold_since):
+            hold_wake = True
+        if due > now:
+            suspended = True
+        else:
+            candidates.append(due)
+    if active_hold_since is not None and not hold_wake:
+        suspended = True
+    candidates.extend(past_releases)
+    return suspended, (max(candidates) if candidates else None)
+
+
 def current_hold_start(events: Iterable[dict], state: str | None) -> float | None:
     """L'instant où la retenue courante a commencé (`None` hors retenue).
 
@@ -1278,6 +1409,13 @@ def lot_steps(item: dict, jalons: dict, events: Iterable[dict], *,
     `external_done` : le lot est **à clore**, pas « unassigned », et le brief
     ne prescrit pas de le réassigner. La preuve est chronologique : une note
     négative postérieure (« smoke failed ») l'annule.
+
+    #10602 : un hold de pilote vivant ou un réveil programmé futur suspend les
+    deux pas d'avant le départ (`signal_assigned`, `intake_started`) : aucune
+    ligne tant qu'ils courent, comme une dépendance ouverte. Échus ou levés,
+    les deux pas repartent du réveil ou de la levée (`_intake_wake_pause`,
+    `hold_releases`), jamais de la création ; une mesure déjà acquise
+    (`done_ts`) n'est pas réécrite.
     """
     events = list(events)
     fixes = list(fixes or ())
@@ -1317,6 +1455,8 @@ def lot_steps(item: dict, jalons: dict, events: Iterable[dict], *,
 
     requested = jalons.get("requested") or item.get("created_ts")
     assigned = assigned_ts(item, events)
+    wake_suspended, wake_resume = _intake_wake_pause(
+        item, events, now, hold_releases)
     if requested is not None:
         step = step_of("signal_assigned")
         if assigned is not None:
@@ -1328,16 +1468,23 @@ def lot_steps(item: dict, jalons: dict, events: Iterable[dict], *,
                                     started=float(assigned))
             start = float(ready) if ready is not None else float(requested)
             start, extra = _fp_start(start, assigned)
+            if (wake_resume is not None and start < wake_resume
+                    <= float(assigned)):
+                start = wake_resume
             out.append(_row(step, start, now=now, critical=critical,
                             done_ts=round(assigned, 3),
                             elapsed_s=int(max(0.0, assigned - start)), **extra))
-        elif not blocked:
+        elif not blocked and not wake_suspended:
             # #6255 A1 : aucune horloge tant qu'une arête bloquante est
             # ouverte — le lot n'est pas attribuable dans l'intervalle, et
             # `work assign` le refuserait. Levée, le départ est sa levée.
+            # #10602 : sous un hold vivant ou un réveil futur, le pas est
+            # suspendu ; échu/levé, il repart de cette borne.
             ready = intake_ready_ts(None, requested, dependencies)
             if ready is not None:
                 start, extra = _fp_start(float(ready))
+                if wake_resume is not None and wake_resume > start:
+                    start = wake_resume
                 out.append(_row(step, start, now=now, critical=critical,
                                 **extra))
 
@@ -1358,6 +1505,10 @@ def lot_steps(item: dict, jalons: dict, events: Iterable[dict], *,
                 continue
             if released is None or value > float(released):
                 released = value
+        if (wake_resume is not None
+                and (started is None or wake_resume <= float(started))):
+            if released is None or wake_resume > float(released):
+                released = wake_resume
         if ready is not None and released is not None:
             ready = max(float(ready), released)
         # #2562 : un report planifié ne constitue pas un retard intake.
@@ -1404,6 +1555,10 @@ def lot_steps(item: dict, jalons: dict, events: Iterable[dict], *,
             # #2551 : dépendance bloquante ouverte — le lot n'est pas prêt,
             # aucun délai ne court : son porteur ne peut rien faire avant la
             # levée du prérequis. La mesure repart de cette levée.
+            pass
+        elif wake_suspended and started is None:
+            # #10602 : hold vivant ou réveil programmé futur — rien ne court
+            # avant la levée ou l'échéance.
             pass
         elif started is not None:
             out.append(_row(step, ready, now=now, critical=critical,
