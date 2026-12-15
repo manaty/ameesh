@@ -21417,8 +21417,6 @@ def _run_attach(cfg: Config, db: db_mod.Db, name: str, *, wait: bool,
         # `finally` — an error or a Ctrl-C while preparing (unreadable setting,
         # slow `claude --help`) still releases the lease
         thread.start()
-        veille.start()
-        inputs.start()
         # A wait for the resident to hand back its session may outlive a canon
         # publication. Re-read the card immediately before constructing argv.
         try:
@@ -21550,6 +21548,14 @@ def _run_attach(cfg: Config, db: db_mod.Db, name: str, *, wait: bool,
         # session, avant le diagnostic de sortie.
         terminal = _HarnessTerminal(cfg.agent_dir(name))
         terminal.enter()
+        # #10636 : le veilleur et l'attente d'inputs journalisent ; ils ne
+        # démarrent qu'une fois le terminal pris hors de l'attach. Lancés
+        # avant `terminal.enter()`, un avis (`attach ends in`) émis pendant la
+        # préparation partait sur le pty du harnais. Le battement, lui, tourne
+        # dès la prise du bail pour le renouveler pendant une préparation
+        # lente.
+        veille.start()
+        inputs.start()
         winch = _WinchRelay()
         try:
             winch.arm()
