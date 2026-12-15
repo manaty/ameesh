@@ -61,6 +61,12 @@
 # persistant le dit (« hote revenu a HH:MM, executeurs pas encore rouverts »),
 # avec la cause.
 #
+# #10573 : avant de declarer une VM burst reveillee (revalidation de depart ou
+# de fin), la preuve d'arret solde `arrete_burst` est relue
+# STAGING_BURST_ESSAIS fois (3 au total, 2 s d'ecart par STAGING_BURST_ECART_S) :
+# une panne passagere de la lecture (base ou canon illisible, timeout) ne
+# produit ni preuve partielle ni demande de reveil sur une VM eteinte.
+#
 # Les outils python de la sequence (sonde de courrier, notification, et
 # actif.py en fin de sequence) tournent avec le venv du lanceur sur le poste et
 # les VM d'agents ; ailleurs (bureau-goal, sans venv ameesh ni route vers la
@@ -248,6 +254,12 @@ STAGING_PREFLIGHT_PAUSE_S=${STAGING_PREFLIGHT_PAUSE_S:-15}
   || STAGING_PREFLIGHT_REESSAI_S=300
 [[ $STAGING_PREFLIGHT_PAUSE_S =~ ^[0-9]+$ ]] && [ "$STAGING_PREFLIGHT_PAUSE_S" -gt 0 ] \
   || STAGING_PREFLIGHT_PAUSE_S=15
+#: #10573 : lectures de la preuve d'arret solde avant de declarer une VM burst
+#: reveillee, et ecart en secondes entre deux lectures (0 admis pour les bancs).
+STAGING_BURST_ESSAIS=${STAGING_BURST_ESSAIS:-3}
+STAGING_BURST_ECART_S=${STAGING_BURST_ECART_S:-2}
+[[ $STAGING_BURST_ESSAIS =~ ^[1-9][0-9]*$ ]] || STAGING_BURST_ESSAIS=3
+[[ $STAGING_BURST_ECART_S =~ ^[0-9]+$ ]] || STAGING_BURST_ECART_S=2
 #: hotes dont la sonde n'a pas conclu (#4126) : nommes en fin de sequence
 NON_CONCLUANTS=()
 #: #9946 : hotes dont la sonde est sans objet (en drainage ou sans persona
@@ -624,17 +636,35 @@ arrete_burst() {  # nom : 0 et la raison sur stdout si l'arret est solde
   esac
   return 1
 }
+# #10573 : relit la preuve avant de conclure a sa perte. Une panne passagere
+# d'arrete_burst (base ou canon illisible, timeout 20 s) n'est pas un reveil :
+# seule une absence persistante de preuve apres STAGING_BURST_ESSAIS lectures
+# (espacees de STAGING_BURST_ECART_S) declare l'hote perdu.
+arrete_burst_relu() {  # nom : 0 et la raison sur stdout si l'arret est solde
+  local nom=$1 raison essai
+  for ((essai = 1; essai <= STAGING_BURST_ESSAIS; essai++)); do
+    if raison=$(arrete_burst "$nom"); then
+      printf '%s\n' "$raison"
+      return 0
+    fi
+    if ((essai < STAGING_BURST_ESSAIS)); then
+      sleep "$STAGING_BURST_ECART_S"
+    fi
+  done
+  return 1
+}
 # #9984 B (ameesh-cx2) : la detection precede le verrou et le debut exclusif.
 # Revalide chaque VM reportee : au depart comme a la fin, un reveil dans
 # l'intervalle laisse la VM reportee (raison `burst idle-drained`), jamais
 # tracee `verifier ko` ; la preuve reste PARTIELLE et l'hote y reste reporte
-# sans avoir ete verifie ni mis a jour (#10564).
+# sans avoir ete verifie ni mis a jour (#10564). Chaque lecture est relue
+# avant de declarer la preuve perdue (#10573).
 DRAINED_PERDUES=()
 revalider_reportees() {
   local nom raison
   DRAINED_PERDUES=()
   for nom in ${DRAINED_AGENTS[@]+"${DRAINED_AGENTS[@]}"}; do
-    if raison=$(arrete_burst "$nom"); then
+    if raison=$(arrete_burst_relu "$nom"); then
       DRAINED_RAISON[$nom]=$raison
     else
       DRAINED_PERDUES+=("$nom")

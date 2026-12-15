@@ -584,6 +584,9 @@ class StagingTest(unittest.TestCase):
                         # absent et les sequences completes ne testeraient plus
                         # les cinq hotes.
                         HOTE_LOCAL='pc-smichea',
+                        # #10573 : les relectures de la preuve burst ne
+                        # paient pas de pause reelle dans le banc.
+                        STAGING_BURST_ECART_S='0',
                         # #9623 : /opt remplace par un bac ; sans copie, le
                         # verdict est `absent`, jamais bloquant.
                         CONTROLES_VM_DIR=str(self.controles),
@@ -2191,6 +2194,29 @@ class StagingTest(unittest.TestCase):
         self.assertNotIn('--partiel', ligne)
         self.assertNotIn('--reveille', ligne)
         self.assertNotIn('aucune attestation', p.stderr)
+        snapshots = [json.loads(l) for l in
+                     (self.state / 'staging-snapshots.jsonl').read_text().splitlines()]
+        self.assertEqual(snapshots[-1]['state'], 'completed', snapshots[-1])
+
+    def test_burst_proof_transient_panne_at_end_revalidation_is_complete(self):
+        """#10573 : une panne passagere d'arrete_burst a la revalidation de
+        FIN est relue avant de declarer la VM reveillee ; la VM etant toujours
+        arretee, la preuve reste complete (ni partielle ni reveil demande)."""
+        (self.state / 'scenario').write_text(
+            'burst-panne=3=ameesh-agents-2\n')
+        p = self.run_vm()
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        self.assertFalse([a for a in self.actions() if a[0] == 'ameesh-agents-2'])
+        self.assertIn(('ameesh-agents-1', 'installer'), self.actions())
+        absents = [t for t in self.traces()
+                   if t['hote'] == 'ameesh-agents-2' and t['etape'] == 'absent']
+        self.assertTrue(absents, self.traces())
+        self.assertEqual(absents[-1]['verdict'], 'reporte')
+        self.assertIn('burst idle-drained', absents[-1]['detail'])
+        ligne = self.actif_args()
+        self.assertIn('--absent ameesh-agents-2=burst idle-drained', ligne)
+        self.assertNotIn('--partiel', ligne)
+        self.assertNotIn('--reveille', ligne)
         snapshots = [json.loads(l) for l in
                      (self.state / 'staging-snapshots.jsonl').read_text().splitlines()]
         self.assertEqual(snapshots[-1]['state'], 'completed', snapshots[-1])
