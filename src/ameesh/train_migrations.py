@@ -280,7 +280,7 @@ def rewrite(path: str, base: str, head: str, target: Layout, row: dict, *,
                                  % row["work_item_id"])
     if allocator is not None and expected is None:
         for old, new, _name in assigned:
-            allocator.reserve(row, path, old, new, target)
+            allocator.reserve(row, path, old, new, target, base=base)
     if not renames:
         # The member already continues the target: no byte changes, but the
         # reservations are still moved before publication.
@@ -402,7 +402,7 @@ class Allocator:
         self.db, self.cfg, self.actor = db, cfg, actor
 
     def reserve(self, row: dict, path: str, old: int, number: int,
-                target: Layout) -> None:
+                target: Layout, *, base: str | None = None) -> None:
         """Reserve ``number`` for the member, keeping its previous slots.
 
         The reservation is added before the rewritten tree is published; a
@@ -410,9 +410,15 @@ class Allocator:
         number. The previous number (``old``) is not released here: the plan's
         mapping keeps it meaningful until the lot lands and ``landed`` frees
         the whole set.
+
+        #10582 : a number the lot already holds in a named slot (L122
+        ``--slot``) is checked, never re-reserved through the legacy path
+        (which refuses named lots). ``base`` is the composed prefix.
         """
         from . import work
 
+        if self._named(row, path, old, number, target, base):
+            return
         try:
             work.reserve_migration(
                 self.db, row["work_item_id"], number, repo=path, cfg=self.cfg,
@@ -424,6 +430,69 @@ class Allocator:
         except Exception as exc:
             raise TrainError("cannot reserve migration %s -> %s for lot #%s: %s" % (
                 target.label(old), target.label(number), row["work_item_id"], exc)) from exc
+
+    def _named(self, row: dict, path: str, old: int, number: int,
+               target: Layout, base: str | None) -> bool:
+        """#10582 : True when ``old`` is the number of an active named slot of
+        the lot that stays valid for this composition, which then needs no
+        new reservation. The slot must concord with the composed repository
+        and target branch, its ``targetSha`` must be an ancestor of ``base``
+        and its number still free there; otherwise the member is deferred.
+        A renumbered named slot is deferred too: re-reserving it is the
+        slot owner's explicit act, never a legacy number added here.
+        False (no active named slot holds ``old``) keeps the legacy path and
+        its guard against named lots unchanged. Nothing is written.
+        """
+        from . import merge_queue, storage
+
+        lot = int(row["work_item_id"])
+        try:
+            rows = storage.of(self.db).migration_reservations.for_lot(lot)
+        except Exception as exc:
+            raise TrainError("cannot read migration slots of lot #%s: %s" % (lot, exc)) from exc
+        holding = [slot for slot in rows
+                   if slot["status"] == "reserved" and int(slot["number"]) == int(old)
+                   and slot["slot"] != "default"
+                   and not (slot["slot"] == "legacy-%d" % int(slot["number"])
+                            and slot.get("target_sha") is None)]
+        if not holding:
+            return False
+        slot = holding[0]
+        where = "migration %s -> %s: named slot %s of lot #%s" % (
+            target.label(old), target.label(number), slot["slot"], lot)
+        if int(slot["work_item_id"]) != lot:
+            raise TrainError("%s read from lot #%s" % (where, slot["work_item_id"]))
+        if number != old:
+            raise MemberDeferred(row, "%s holds %s; the composition needs %s: release and "
+                                 "reserve the slot again on the target (`ameesh work "
+                                 "migration %s --slot %s`)" % (
+                                     where, target.label(old), target.label(number),
+                                     lot, slot["slot"]))
+        host, _, repo = merge_queue.source_of(path).partition("/")
+        composed = "github.com/" + repo.lower() if (
+            host.split(":", 1)[0].lower() == "github.com") else host + "/" + repo
+        if (slot["target_repo"] or "").lower() != composed:
+            raise MemberDeferred(row, "%s targets %s, not the composed repository %s" % (
+                where, slot["target_repo"], composed))
+        branch = merge_queue._remote_branch((row.get("target") or "").strip())
+        if not branch or slot["target_branch"] != branch:
+            raise MemberDeferred(row, "%s targets branch %s, not the composed target %s" % (
+                where, slot["target_branch"] or "unknown", branch or "unknown"))
+        if not base or not slot.get("target_sha"):
+            raise MemberDeferred(row, "%s: no target SHA or composed base to check" % where)
+        ancestry = _run(path, "merge-base", "--is-ancestor", slot["target_sha"], base)
+        if ancestry.returncode == 1:
+            raise MemberDeferred(row, "%s was reserved at %s, not an ancestor of the "
+                                 "composed base %s: requalify the slot" % (
+                                     where, slot["target_sha"][:12], base[:12]))
+        if ancestry.returncode:
+            raise TrainError("%s: ancestry of %s unreadable: %s" % (
+                where, slot["target_sha"][:12], resolutions._err(ancestry)[:300]))
+        present = _numbered(path, base, target).get(int(number))
+        if present:
+            raise MemberDeferred(row, "%s: %s already on the composed base (%s)" % (
+                where, target.label(number), ", ".join(sorted(present)[:3])))
+        return True
 
     def landed(self, plan: dict, *, path: str | None = None) -> list[str]:
         """Record the landed number and free the reservations, after promotion.

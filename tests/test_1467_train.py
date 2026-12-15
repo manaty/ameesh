@@ -600,7 +600,7 @@ class Recorder:
     def __init__(self, fail=False):
         self.calls, self.fail = [], fail
 
-    def reserve(self, row, path, old, number, target):
+    def reserve(self, row, path, old, number, target, base=None):
         self.calls.append((row["work_item_id"], old, number))
         if self.fail:
             raise train.MemberDeferred(row, "reservation refused by fixture")
