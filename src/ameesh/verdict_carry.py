@@ -606,6 +606,9 @@ def realigned(repo: str, reviewed: str, frozen: str, tip: str) -> tuple:
     if ours != theirs:
         return False, ("landing the frozen head would not land the reviewed content: "
                        "the merge results differ")
+    same_tree, how = same_tree_rebase(repo, reviewed, frozen, tip)
+    if same_tree:
+        return True, how
     history, why = mechanical_history(repo, reviewed, frozen, tip)
     if not history:
         return False, why
@@ -623,6 +626,71 @@ def realigned(repo: str, reviewed: str, frozen: str, tip: str) -> tuple:
                            % (same.get("detail") or "?", why))
         reason += " (%s)" % why
     return True, reason
+
+
+def same_tree_rebase(repo: str, reviewed: str, frozen: str, tip: str) -> tuple:
+    """#10579 : `frozen` a-t-elle **l'arbre exact** de la tête relue `reviewed`,
+    sur la **même base de fusion** avec la cible `tip`, sans contenu neuf dans
+    son historique ? Cas du lot nexlink #10493 (15/12) : un rebase linéaire qui
+    réécrit ou fusionne les commits relus garde l'arbre, mais aucun commit
+    nouveau n'est la reprise d'un commit relu (`mechanical_history` refuse).
+
+    Preuves, toutes déterministes : même arbre ; même base de fusion unique avec
+    `tip` (atterrir l'un, c'est atterrir l'autre, et le delta du lot est le
+    même diff) ; aucun **blob** atteignable depuis `frozen` qui ne le soit ni
+    depuis `reviewed` ni depuis `tip` — un contenu ajouté puis retiré dans
+    l'historique (un secret, par exemple) ou une résolution de fusion nouvelle
+    refuse le report. L'appelant prouve déjà que les fusions d'essai propres
+    sont identiques. Rend `(oui, raison)`."""
+    if not _complete_history(repo):
+        return False, "complete Git history required; shallow clone refused"
+    trees = [plan_git._out(repo, "rev-parse", head + "^{tree}") for head in (reviewed, frozen)]
+    if not trees[0] or trees[0] != trees[1]:
+        return False, "the frozen tree differs from the reviewed tree"
+    bases = [_lines_of(repo, "merge-base", "--all", head, tip) for head in (reviewed, frozen)]
+    if not bases[0] or len(bases[0]) != 1 or bases[0] != bases[1]:
+        return False, "the merge base with the target differs"
+    commits = _lines_of(repo, "rev-list", frozen, "--not", reviewed, tip)
+    if commits is None:
+        return False, "the new commits cannot be listed"
+    if len(commits) > MAX_NEW_COMMITS:
+        return False, "too many new commits to prove (%d)" % len(commits)
+    # Contenus connus : tout objet de l'historique relu (au-delà de la cible),
+    # les fichiers de la tête relue, de la base et de la pointe de la cible.
+    # Large par excès, jamais neuf.
+    known = _lines_of(repo, "rev-list", "--objects", "--no-object-names", reviewed,
+                      "--not", tip)
+    if known is None:
+        return False, "the known contents cannot be listed"
+    known = set(known)
+    for rev in (reviewed, bases[0][0], tip):
+        listing = plan_git._git(repo, "ls-tree", "-r", "-z", rev)
+        if listing.returncode != 0:
+            return False, "the known contents cannot be listed"
+        for entry in listing.stdout.split(b"\0"):
+            fields = entry.split(b"\t", 1)[0].split()
+            if len(fields) == 3:
+                known.add(fields[2].decode("ascii", "replace"))
+    unknown: set = set()
+    for commit in commits:
+        diff = plan_git._git(repo, "diff-tree", "-r", "-m", "--root", "--no-commit-id",
+                             "--no-renames", "-z", "--raw", commit)
+        if diff.returncode != 0:
+            return False, "commit %s cannot be read" % commit[:12]
+        for field in diff.stdout.split(b"\0"):
+            if not field.startswith(b":"):
+                continue
+            parts = field[1:].split()
+            if len(parts) < 5:
+                return False, "commit %s cannot be read" % commit[:12]
+            blob = parts[3].decode("ascii", "replace")
+            if set(blob) != {"0"} and blob not in known:
+                unknown.add(blob)
+    if unknown:
+        return False, ("same tree, but the history brings %d file content(s) absent "
+                       "from the reviewed history and the target" % len(unknown))
+    return True, ("same tree as the reviewed head on the same target base, no new file "
+                  "content in the history (rewritten history: %d commit(s))" % len(commits))
 
 
 def _adaptable_test(path: str) -> bool:
@@ -1691,6 +1759,34 @@ def _carry(cfg, db, lot: int, out: dict, *, repo, clone, dry_run: bool, lock: bo
             fire._unlock(handle)
 
 
+def _lot_repository(cfg, row: Mapping, marks) -> str:
+    """Le dépôt local où lire le lot : `lot_class.repository` (réglages radar),
+    sinon (#10579) un clone de l'hôte dont l'`origin` est le dépôt que nomme la
+    marque machine du dernier gel (`ameesh-freeze-repo`, #6735), sinon un clone
+    que l'hôte déclare pour l'app (`packet_watch`, `release`). Constat #10493 :
+    un gel nexlink fait depuis un hôte sans `radar.projects.nexlink` et sans
+    `--repo` rendait `no-repository` alors que sa marque nommait manaty/nexlink.
+    Un chemin n'est qu'une piste : seul le commit exact décide (`pinned`)."""
+    from . import lot_class, review_authors
+    try:
+        path = lot_class.repository(cfg, dict(row))
+    except Exception:  # noqa: BLE001 - réglages illisibles : les pistes suivantes
+        path = None
+    if path:
+        return path
+    slug = review_authors.freeze_repository(plan_git.latest_freeze(
+        [m for m in marks or () if m.get("kind") == "frozen"]))
+    try:
+        candidates = (lot_class.named_repo_paths(cfg, dict(row), slug) if slug
+                      else lot_class.declared_repo_paths(cfg, dict(row)))
+    except Exception:  # noqa: BLE001 - configuration illisible : aucun dépôt
+        candidates = []
+    for candidate in candidates:
+        if candidate and os.path.isdir(candidate):
+            return candidate
+    return ""
+
+
 def _plan_for(cfg, db, lot: int, out: dict, declared: str, *, repo, clone, notes,
               fetched: dict) -> tuple:
     """Le plan du report pour `declared` : `(out, plan, refused, where)`.
@@ -1721,7 +1817,7 @@ def _plan_for(cfg, db, lot: int, out: dict, declared: str, *, repo, clone, notes
     if all(_decided(notes, m.get("sha"), declared) for m in candidates.values()):
         out["detail"] = "already decided for this freeze"
         return out, [], [], ""
-    repo = _repo_path(repo or lot_class.repository(cfg, row))
+    repo = _repo_path(repo or _lot_repository(cfg, row, marks))
     if not repo:
         out.update(result="no-repository", detail="no repository known for the lot on this "
                    "host: the executor's branch sweep retries")
@@ -2298,7 +2394,7 @@ def _auto_refreeze(cfg, db, lot: int, out: dict, *, repo, clone, dry_run: bool,
         out.update(result="not-applicable", detail="no branch")
         return out
     out["frozen"] = declared
-    repo = _repo_path(repo or lot_class.repository(cfg, row))
+    repo = _repo_path(repo or _lot_repository(cfg, row, marks))
     if not repo:
         out.update(result="no-repository",
                    detail="no repository known for the lot on this host")
