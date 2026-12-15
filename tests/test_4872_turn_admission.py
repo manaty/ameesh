@@ -102,6 +102,35 @@ class TurnAdmissionTest(PgTestCase):
         self.refusal('replay-mismatch',self.admit,usd=3)
         self.assertEqual(self.db.query('select count(*) as n from account_reservations')[0]['n'],1)
 
+    def test_duplicate_committed_between_replay_reads_is_replayed(self):
+        # #10614: the concurrent duplicate commits right after the first replay
+        # read; in READ COMMITTED a second read would see it half-admitted.
+        other = self.connect(); self.addCleanup(other.close)
+        test = self
+        class Tx:
+            def __init__(self, tx): self.tx, self.fired = tx, False
+            def query(self, sql, *args):
+                rows = self.tx.query(sql, *args)
+                if not self.fired and not rows and 'account_reservations' in sql:
+                    self.fired = True
+                    test.assertFalse(test.admit(db=other)['replayed'])
+                return rows
+            def __getattr__(self, name): return getattr(self.tx, name)
+        class Db:
+            def transaction(self):
+                outer = test.db.transaction()
+                class Ctx:
+                    def __enter__(self): return Tx(outer.__enter__())
+                    def __exit__(self, *exc): return outer.__exit__(*exc)
+                return Ctx()
+        self.assertTrue(self.admit(db=Db())['replayed'])
+        self.assertEqual(self.db.query('select count(*) as n from account_reservations')[0]['n'],1)
+
+    def test_account_reservation_outside_boundary_is_not_adopted(self):
+        storage.of(self.db).budgets.account_reserve('provider','agent',2,'key')
+        self.refusal('replay-mismatch',self.admit)
+        self.assertFalse(self.db.query('select * from tranche_reservations'))
+
     def test_unknown_kept_and_human_release_both_envelopes(self):
         got=self.admit(); api.ameesh_settle_turn(self.db,'key',None)
         self.assertEqual(self.reservation()['state'],'kept')

@@ -33,6 +33,8 @@ K8S = os.path.join(REPO, "deploy", "k8s")
 #: matériel de signature, de reçu et clés : refusé à TOUS les rôles superviseurs
 #: (miroir de l'en-tête de role-superviseur.sql)
 SIGNATURES = {
+    # #10606: boot identity and boot time remain internal CI evidence.
+    "ci_disk_state": {"boot_id", "boot_time"},
     # #9579: relay bearer digest and selection state are internal to the relay.
     "mediated_relay_grants": {"token_sha256", "executor_id", "agent", "lease_epoch",
                               "run_ref", "tier", "policy_ref", "responsible",
@@ -56,7 +58,11 @@ SIGNATURES = {
     # lecture interne que le reste de la table (#5925), aucun grant ajouté.
     "vm_adapter_observations": {"host", "provider_state", "on_since", "off_since",
                                 "poweron_at", "wake_delay_s", "updated_at",
-                                "min_on_s", "wake_measured_for"},
+                                "min_on_s", "wake_measured_for", "boot_evidence_repo",
+                                "boot_evidence_id", "boot_evidence_sampled_at",
+                                "boot_evidence_on_since", "gap_previous_on_since",
+                                "gap_ended_at", "gap_boot_id", "gap_repo",
+                                "gap_reset_on_since"},
     "agent_mailbox": {"signature", "signed_payload", "nonce"},
     "mesh_approvals": {"signature", "signed_payload", "nonce"},
     "mesh_approvals_status": {"signature", "signed_payload", "nonce"},

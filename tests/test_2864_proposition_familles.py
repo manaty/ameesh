@@ -69,9 +69,13 @@ class _Stacked(_ActivationFixture):
         work.move(self.db, self.lot, "qa")
 
     def take(self):
+        # #10611 : l'avis de capacité au pilote est devenu passif : il ne le
+        # retient plus hors du repos. Les orchestrateurs restent lus du canon
+        # (comme en production) pour que le pilote ne soit pas proposé — la
+        # famille claude disponible pour la relecture est r1.
         return backlog.auto_take(
             self.cfg, self.db, now=time.time(), paid=("deepseek",),
-            budget_check=lambda name: "", orchestras=[])
+            budget_check=lambda name: "")
 
     def mails(self, recipient):
         return self.db.query(

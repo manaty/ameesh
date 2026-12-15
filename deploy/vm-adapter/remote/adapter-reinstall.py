@@ -9,6 +9,7 @@ The bureau checks staging separately as described in R3.md.
 from __future__ import annotations
 
 import datetime as dt
+from contextlib import contextmanager
 import fcntl
 import os
 from pathlib import Path, PurePosixPath
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 
 BASE = Path('/opt/ameesh-vm-adapter')
 UNIT = Path('/etc/systemd/system/ameesh-vm-adapter.service')
@@ -40,6 +42,17 @@ MAX_ARCHIVE = 128 * 1024 * 1024
 
 class Refused(ValueError):
     pass
+
+
+@contextmanager
+def phase(name):
+    """Report bounded timings without exposing command output or credentials."""
+    start = time.monotonic()
+    try:
+        yield
+    finally:
+        print('R3 phase %s duration_s=%.3f' % (name, time.monotonic() - start),
+              flush=True)
 
 
 def trusted(path, *, directory=False):
@@ -241,7 +254,8 @@ def install(tag):
         no_downgrade(tag, previous)
         with tempfile.TemporaryDirectory(prefix='.r3-', dir=BASE) as directory:
             work = Path(directory)
-            sha, git = fetch(tag, work)
+            with phase('fetch'):
+                sha, git = fetch(tag, work)
             print('R3 resolved %s %s' % (tag, sha), flush=True)
             source, venv = BASE / ('src-' + sha[:12]), BASE / ('venv-' + sha[:12])
             if os.path.lexists(source) or os.path.lexists(venv):
@@ -249,17 +263,21 @@ def install(tag):
             source.mkdir(mode=0o755)
             switched = False
             try:
-                extract(sha, git, source, work)
-                check_unit(source)
-                build(source, venv)
+                with phase('extract'):
+                    extract(sha, git, source, work)
+                with phase('check_unit'):
+                    check_unit(source)
+                with phase('build'):
+                    build(source, venv)
                 # Expiry/timer can change during a long network/build operation.
                 request([tag], dt.datetime.now(dt.timezone.utc))
                 idle()
                 if previous_venv() != previous:
                     raise Refused('current venv changed during installation')
                 no_downgrade(tag, previous)
-                point(BASE / 'venv-previous', previous, work)
-                point(BASE / 'venv', venv, work)
+                with phase('switch'):
+                    point(BASE / 'venv-previous', previous, work)
+                    point(BASE / 'venv', venv, work)
                 switched = True
                 print('R3 installed %s %s; previous=%s; timer left inactive' %
                       (tag, sha, previous.name))

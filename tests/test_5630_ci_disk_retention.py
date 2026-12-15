@@ -429,6 +429,27 @@ class DiskTransportTest(unittest.TestCase):
         self.assertEqual(forgotten, [(self.repo, {self.host},
                                       {'older_than_s': self.disk.FORGET_AGE})])
 
+    def test_collector_forwards_boot_only_with_physical_time(self):
+        from types import SimpleNamespace
+        measures = []
+        boot = '01234567-89ab-cdef-0123-456789abcdef'
+        def api(path):
+            if '/workflows/' in path:
+                return {'workflow_runs': [dict(id=42, head_branch='main', event='schedule')]}
+            if '/jobs?' in path:
+                return {'jobs': [dict(name='disque ci-a', conclusion='success',
+                    completed_at='2026-11-03T10:00:00Z',
+                    check_run_url='https://api.github.com/repos/acme/widget/check-runs/99')]}
+            return [self.annotation(boot_id=boot, btime=self.now - 100,
+                                    sampled_ts=self.now - 10)]
+        store = SimpleNamespace(expect_disk=lambda *a, **kw: None,
+                                observe_disk=lambda *a, **kw: measures.append(kw),
+                                forget_disks=lambda *a, **kw: None)
+        self.disk.collect(api, self.repo, 'main', store)
+        self.assertEqual(measures[0]['sampled_ts'], self.now - 10)
+        self.assertEqual((measures[0]['boot_id'], measures[0]['boot_time']),
+                         (boot, self.now - 100))
+
     def test_no_job_seen_forgets_nothing(self):
         from types import SimpleNamespace
         forgotten = []
