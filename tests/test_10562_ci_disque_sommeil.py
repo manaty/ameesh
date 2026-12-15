@@ -110,6 +110,18 @@ class FindingsTest(unittest.TestCase):
                          ["ameesh-ci-1"])
         self.assertEqual(self.unreadable(rows, {"ameesh-ci-1": ("awake", None)}), ["ameesh-ci-1"])
 
+    def test_an_awake_host_without_fresh_probe_alerts_when_the_watcher_stops(self):
+        # condition 1 : le veilleur seul planifie ; un hôte éveillé dont la
+        # mesure dépasse 2 × DISPATCH_AGE alerte, quel que soit son réveil
+        # au-delà de la grâce.
+        self.assertEqual(ci_disk.MAX_AGE, 2 * ci_disk.DISPATCH_AGE)
+        rows = [disk("ameesh-ci-1", NOW - 2 * ci_disk.DISPATCH_AGE - 60)]
+        for state in (("awake", None), ("awake", NOW - 86400),
+                      ("awake", NOW - ci_disk.WAKE_GRACE - 1)):
+            self.assertEqual(self.unreadable(rows, {"ameesh-ci-1": state}), ["ameesh-ci-1"], state)
+        self.assertEqual(self.unreadable([disk("ameesh-ci-1", NOW - 3600)],
+                                         {"ameesh-ci-1": ("awake", None)}), [])
+
     def test_a_low_measure_of_a_sleeping_host_stays_raised(self):
         low = dict(disk("ameesh-ci-2", NOW - 10 * 3600), free_bytes=1024**3)
         found = ci_disk.findings([low], [], NOW, states={"ameesh-ci-2": ("asleep", NOW - 9.5 * 3600)})
@@ -142,6 +154,31 @@ class CollectTest(unittest.TestCase):
         self.assertEqual(stuck, [7])
         kept = store.forget_disks.call_args.args[1]
         self.assertIn("ameesh-ci-4", kept)
+
+    def test_only_runs_whose_every_pending_job_waits_a_dark_host(self):
+        # condition 2 (mesh-design #256544) : un job démarré, un vrai job ou
+        # un hôte éveillé dans la même exécution la garde.
+        dark = {"ameesh-ci-1": ("asleep", NOW - 600), "ameesh-ci-2": ("offline", None),
+                "ameesh-ci-3": ("awake", None)}
+        old = iso(NOW - 700)
+        cases = {
+            "probe + real job": [dict(name="disque ameesh-ci-1", status="queued", created_at=old),
+                                 dict(name="tests", status="queued", created_at=old)],
+            "probe in_progress": [dict(name="disque ameesh-ci-1", status="queued", created_at=old),
+                                  dict(name="disque ameesh-ci-2", status="in_progress",
+                                       created_at=old)],
+            "awake host waits": [dict(name="disque ameesh-ci-1", status="queued", created_at=old),
+                                 dict(name="disque ameesh-ci-3", status="queued", created_at=old)],
+            "waiting status": [dict(name="disque ameesh-ci-1", status="waiting", created_at=old)],
+            "nothing pending": [dict(name="disque ameesh-ci-1", status="completed")],
+        }
+        runs = [dict(id=7, head_branch="main", event="workflow_dispatch", status="in_progress")]
+        for label, listed in cases.items():
+            stuck = []
+            ci_disk.collect(self.api(runs, {7: listed}), REPO, "main", self.store(),
+                            states=dark, now=NOW, stuck=stuck)
+            self.assertEqual(stuck, [], label)
+            self.assertFalse(ci_disk.stuck_run(listed, dark, NOW), label)
 
     def test_young_or_unknown_or_served_probe_is_left(self):
         runs = [dict(id=7, head_branch="main", event="workflow_dispatch", status="queued")]
@@ -248,7 +285,7 @@ class DispatchTest(PgTestCase):
 
     def test_stuck_probe_is_cancelled(self):
         _, cancel = self.run_disks({}, pending=True, stuck=[77])
-        cancel.assert_called_once_with(REPO, 77, "main")
+        self.assertEqual(cancel.call_args.args[:3], (REPO, 77, "main"))
 
     def test_dispatch_body_names_the_hosts(self):
         watcher = ci.Watcher(config.Config(), api=lambda _p: {}, log=lambda _t: None)
@@ -259,17 +296,51 @@ class DispatchTest(PgTestCase):
         self.assertEqual(body, {"ref": "main",
                                 "inputs": {"hosts": '["ameesh-ci-1", "ameesh-ci-3"]'}})
 
-    def test_cancel_rereads_the_run_and_spares_others(self):
+    def test_cancel_rereads_the_run_and_its_jobs_and_spares_others(self):
         cancel = mock.Mock()
+        dark = {"ameesh-ci-1": ("asleep", NOW - 600)}
+        queued = [dict(name="disque ameesh-ci-1", status="queued", created_at=iso(NOW - 700))]
+        mixed = queued + [dict(name="tests", status="queued", created_at=iso(NOW - 700))]
+        started = [dict(queued[0], status="in_progress")]
         runs = {5: probe_run(5), 6: dict(probe_run(6), path=".github/workflows/tests.yml"),
-                8: probe_run(8, status="completed")}
-        watcher = ci.Watcher(config.Config(), api=lambda p: runs[int(p.rsplit("/", 1)[1])],
-                             log=lambda _t: None, cancel=cancel)
-        self.assertTrue(watcher._cancel_disk_probe(REPO, 5, "main"))
-        self.assertFalse(watcher._cancel_disk_probe(REPO, 6, "main"))
-        self.assertFalse(watcher._cancel_disk_probe(REPO, 8, "main"))
+                8: probe_run(8, status="completed"), 9: probe_run(9), 10: probe_run(10),
+                11: probe_run(11, branch="lot/x")}
+        jobs = {5: queued, 6: queued, 8: queued, 9: mixed, 10: started, 11: queued}
+
+        def api(path):
+            run_id = int(path.split("/runs/")[1].split("/")[0])
+            if path.endswith("/jobs?per_page=100"):
+                return {"total_count": len(jobs[run_id]), "jobs": jobs[run_id]}
+            return runs[run_id]
+        watcher = ci.Watcher(config.Config(), api=api, log=lambda _t: None, cancel=cancel)
+        self.assertTrue(watcher._cancel_disk_probe(REPO, 5, "main", dark, NOW))
+        for run_id in (6, 8, 9, 10, 11):
+            self.assertFalse(watcher._cancel_disk_probe(REPO, run_id, "main", dark, NOW), run_id)
         cancel.assert_called_once_with(REPO, 5)
 
+    def test_a_host_woken_after_the_dispatch_waits_for_the_next_cycle(self):
+        # condition 3 : aucune relance dans le même cycle ; mesuré au suivant.
+        watcher = ci.Watcher(config.Config(), api=lambda _p: {}, log=lambda _t: None)
+        clock = [NOW]
+        watcher.clock = lambda: clock[0]
+        states = [{"ameesh-ci-1": ("awake", None), "ameesh-ci-2": ("asleep", NOW - 3600)}]
+        with mock.patch.object(watcher, "discovered_workflows", return_value=(ci_disk.WORKFLOW,)), \
+                mock.patch.object(ci_disk, "power", side_effect=lambda *a, **k: states[0]), \
+                mock.patch.object(ci_disk, "collect", return_value=False), \
+                mock.patch.object(watcher, "_dispatch_disk") as dispatch:
+            watcher._disks(self.db, REPO, ("main",))
+            dispatch.assert_called_once_with(REPO, "main", ["ameesh-ci-1"])
+            states[0] = {"ameesh-ci-1": ("awake", None), "ameesh-ci-2": ("awake", NOW + 600)}
+            for at in (ci_disk.READ_INTERVAL, ci_disk.DISPATCH_AGE - 1):
+                clock[0] = NOW + at
+                watcher._disk_reads.clear()
+                watcher._disks(self.db, REPO, ("main",))
+            self.assertEqual(dispatch.call_count, 1)
+            clock[0] = NOW + ci_disk.DISPATCH_AGE
+            watcher._disk_reads.clear()
+            watcher._disks(self.db, REPO, ("main",))
+            self.assertEqual(dispatch.call_count, 2)
+            self.assertEqual(dispatch.call_args.args, (REPO, "main", ["ameesh-ci-1", "ameesh-ci-2"]))
 
 if __name__ == "__main__":
     unittest.main()

@@ -1726,7 +1726,7 @@ class Watcher:
             pending = ci_disk.collect(self.api, repo, branch, store,
                                       states=states, now=now, stuck=stuck)
             for run_id in stuck:
-                if self._cancel_disk_probe(repo, run_id, branch):
+                if self._cancel_disk_probe(repo, run_id, branch, states, now):
                     self.log("CI %s: disk probe run %s cancelled, its host has no "
                              "online runner (#10562)" % (repo, run_id))
             rows = [r for r in store.disks() if r['repo'] == repo]
@@ -1743,13 +1743,19 @@ class Watcher:
         except Exception as exc:  # noqa: BLE001 — garde les dernières mesures, leur âge alerte
             self.log('CI %s: disk annotations unreadable (%s)' % (repo, str(exc)[:200]))
 
-    def _cancel_disk_probe(self, repo, run_id, branch) -> bool:
+    def _cancel_disk_probe(self, repo, run_id, branch, states, now) -> bool:
         """#10562 : annule une sonde disque de la base encore active, relue
-        juste avant le POST ; jamais une autre exécution."""
+        avec ses jobs juste avant le POST : jamais une autre exécution, ni une
+        sonde dont un job a démarré ou vise un hôte en ligne (`stuck_run`)."""
         from . import ci_disk
         try:
             run = self.api("repos/%s/actions/runs/%s" % (repo, run_id)) or {}
             if not ci_disk.probe_run(run, (branch,)) or run.get("status") not in ci_disk.PENDING:
+                return False
+            jobs = self.api("repos/%s/actions/runs/%s/jobs?per_page=100" % (repo, run_id)) or {}
+            listed = jobs.get("jobs")
+            if (not isinstance(listed, list) or jobs.get("total_count") != len(listed)
+                    or not ci_disk.stuck_run(listed, states, now)):
                 return False
             if self.dry_run:
                 return False

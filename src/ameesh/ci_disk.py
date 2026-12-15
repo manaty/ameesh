@@ -129,7 +129,8 @@ def collect(api, repo, branch, store, *, states=None, now=None, stuck=None):
 
     #10562 : `states` (voir `power`) garde l'inventaire des hôtes endormis,
     qui ne reçoivent plus de sonde, et désigne dans `stuck` les exécutions
-    dont un job attend depuis STUCK_AGE un hôte sans runner en ligne.
+    dont tous les jobs non conclus attendent un hôte sans runner en ligne
+    (`stuck_run`).
     """
     from .ci import _iso_ts
     runs = api('repos/%s/actions/workflows/%s/runs?branch=%s&per_page=5'
@@ -149,12 +150,6 @@ def collect(api, repo, branch, store, *, states=None, now=None, stuck=None):
                 continue
             hosts_vus.add(host)
             store.expect_disk(repo, host=host, volume='/')
-            queued = _iso_ts(job.get('created_at'))
-            if (stuck is not None and now is not None and job.get('status') == 'queued'
-                    and (states or {}).get(host, ('?',))[0] in ('asleep', 'offline')
-                    and queued is not None and now - queued >= STUCK_AGE
-                    and run.get('status') in PENDING and int(run['id']) not in stuck):
-                stuck.append(int(run['id']))
             sampled = _iso_ts(job.get('completed_at'))
             if job.get('conclusion') != 'success' or sampled is None:
                 continue
@@ -173,6 +168,9 @@ def collect(api, repo, branch, store, *, states=None, now=None, stuck=None):
                     physical = document.get('sampled_ts', sampled)
                     if timestamp(physical, sampled):
                         store.observe_disk(repo, run_id=int(run['id']), sampled_ts=physical, **data)
+        if (stuck is not None and now is not None and run.get('status') in PENDING
+                and stuck_run(jobs.get('jobs', ()), states, now)):
+            stuck.append(int(run['id']))
     if hosts_vus:
         asleep = {h for h, (kind, _) in (states or {}).items() if kind == 'asleep'}
         store.forget_disks(repo, hosts_vus | asleep, older_than_s=FORGET_AGE)
@@ -180,6 +178,27 @@ def collect(api, repo, branch, store, *, states=None, now=None, stuck=None):
 
 
 PENDING = ('queued', 'in_progress', 'waiting', 'pending')
+
+
+def stuck_run(jobs, states, now):
+    """#10562 : une sonde n'est annulable que si TOUS ses jobs non conclus
+    sont des jobs `disque <hôte>` encore `queued` depuis STUCK_AGE, chacun
+    pour un hôte sans runner en ligne (`asleep`/`offline` mesuré). Un job
+    démarré, d'un autre nom, d'un hôte éveillé ou inconnu la garde."""
+    from .ci import _iso_ts
+    pending = [job for job in jobs or () if job.get('status') != 'completed']
+    if not pending:
+        return False
+    for job in pending:
+        name = str(job.get('name') or '')
+        host = name.removeprefix('disque ')
+        queued = _iso_ts(job.get('created_at'))
+        if (not name.startswith('disque ') or not HOST.fullmatch(host)
+                or job.get('status') != 'queued' or queued is None
+                or now - queued < STUCK_AGE
+                or (states or {}).get(host, ('?',))[0] not in ('asleep', 'offline')):
+            return False
+    return True
 
 
 DISPATCH_AGE = 60 * 60  # +45 min de part en file +5 min de sonde < MAX_AGE

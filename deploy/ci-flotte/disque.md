@@ -156,8 +156,10 @@ ligne) ; une VM en sommeil confirmé (runners hors ligne et arrêt observé par
 l'adaptateur) garde sa dernière mesure, sans alerte si elle était fraîche à
 l'arrêt, et n'est pas oubliée. Une VM réveillée attend sa sonde jusqu'à
 90 minutes. Une VM hors ligne sans arrêt prouvé, ou d'état illisible, alerte
-comme avant. Une sonde ne forme jamais de groupe de réveil ; celle qui attend
-depuis 10 minutes une VM sans runner en ligne est annulée par le veilleur.
+comme avant. Une sonde ne forme jamais de groupe de réveil. Le veilleur
+annule une exécution de `ci-disque.yml` sur la base seulement si tous ses jobs
+non conclus sont des sondes en file depuis 10 minutes pour des VM sans runner
+en ligne ; un job démarré, un autre job ou une VM éveillée la garde.
 Un dispatch manuel sans entrée vise les trois VM. Le bureau doit d'abord ajouter le label
 `ameesh-ci-1`, `ameesh-ci-2` ou `ameesh-ci-3` aux runners de la VM correspondante.
 Le nom du runner ne constitue pas automatiquement un label. Une matrice de
