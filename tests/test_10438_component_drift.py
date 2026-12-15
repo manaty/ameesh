@@ -566,10 +566,12 @@ class WakeCatchupTest(unittest.TestCase):
                                waking={"vm-1"})
         self.assertEqual([a["action"] for a in actions], ["closed"])
 
-    def wake(self, latest, target):
-        from ameesh import release_cutoff, staging_wake
+    def wake(self, latest, target, run=None):
+        from ameesh import release_cutoff, staging_wake, staging_watch
         cfg = SimpleNamespace(project="ameesh")
-        with patch.object(release_cutoff, "staging_topology_of",
+        with patch.object(staging_watch, "active_run",
+                          return_value=run or {"state": "idle"}), \
+                patch.object(release_cutoff, "staging_topology_of",
                           return_value=SimpleNamespace(hosts=("vm-1",))), \
                 patch.object(staging_wake, "latest",
                              side_effect=lambda db, host: latest.get(host)), \
@@ -583,16 +585,37 @@ class WakeCatchupTest(unittest.TestCase):
                                    {}), {"vm-1"})
         # Reporté burst, demande pas encore créée : rattrapage à venir.
         self.assertEqual(self.wake({}, {"vm-2": {"sha": B}}), {"vm-2"})
-        # Rattrapage en échec pour ce commit : la règle commune reprend.
-        self.assertEqual(self.wake({"vm-2": {"state": "failed", "sha": B}},
-                                   {"vm-2": {"sha": B}}), frozenset())
+        # Rattrapage en échec pour cette preuve : la règle commune reprend.
+        self.assertEqual(self.wake({"vm-2": {"state": "failed", "sha": B,
+                                             "proof_event": 7}},
+                                   {"vm-2": {"sha": B, "event_id": 7}}),
+                         frozenset())
+        # Même commit, nouvelle génération de preuve : l'échec précédent ne
+        # la couvre pas (staging_wake.ensure_request, #10564).
+        self.assertEqual(self.wake({"vm-2": {"state": "failed", "sha": B,
+                                             "proof_event": 7}},
+                                   {"vm-2": {"sha": B, "event_id": 9}}),
+                         {"vm-2"})
         # Rattrapage fini : l'hôte n'est plus reporté.
         self.assertEqual(self.wake({"vm-1": {"state": "done", "sha": B}},
                                    {}), frozenset())
 
+    def test_staging_pass_in_progress_on_the_host_is_the_catchup(self):
+        # Passage staging ordinaire (sans demande wake) et dernière
+        # attestation qui dit encore l'hôte actif : le passage rattrape.
+        run = {"state": "active", "run": "r1", "sha": D,
+               "hosts": {"vm-1": "installer"}}
+        self.assertEqual(self.wake({}, {}, run), {"vm-1"})
+        # Un passage qui ne nomme aucun hôte couvre toute la séquence.
+        self.assertEqual(self.wake({}, {}, dict(run, hosts={})),
+                         {"vm-1", "vm-2"})
+        self.assertEqual(self.wake({}, {}, {"state": "unknown"}), frozenset())
+
     def test_unreadable_wake_state_holds_nothing(self):
-        from ameesh import release_cutoff, staging_wake
-        with patch.object(release_cutoff, "staging_topology_of",
+        from ameesh import release_cutoff, staging_wake, staging_watch
+        with patch.object(staging_watch, "active_run",
+                          side_effect=RuntimeError("base")), \
+                patch.object(release_cutoff, "staging_topology_of",
                           return_value=SimpleNamespace(hosts=("vm-1",))), \
                 patch.object(staging_wake, "latest",
                              side_effect=RuntimeError("base")):

@@ -513,24 +513,41 @@ def agents_of(db) -> dict:
 
 
 def waking_hosts(db, cfg, hosts) -> frozenset[str]:
-    """#10628 : les hôtes dont le rattrapage de réveil n'est pas terminé.
+    """#10628 : les hôtes dont le rattrapage n'est pas terminé.
 
-    Un hôte rattrape tant que sa dernière demande ``staging.wake`` est
-    ``pending`` ou ``running``, ou tant qu'il reste reporté burst dans
-    l'attestation active (``current_target``) sans échec de rattrapage pour
-    ce commit (demande pas encore créée par l'adaptateur VM). Une lecture
-    impossible ne retient rien : le retard suit la règle commune.
+    Un hôte rattrape :
+
+    * tant qu'un passage staging est en cours sur lui (``staging_watch.
+      active_run`` le nomme, ou ne nomme aucun hôte) : ce passage est
+      lui-même le rattrapage (note mesh-design du 15/12 20:43) ;
+    * tant que sa dernière demande ``staging.wake`` est ``pending`` ou
+      ``running`` ;
+    * tant qu'il reste reporté burst dans l'attestation active
+      (``current_target``) sans échec de rattrapage pour cette preuve (même
+      commit et même évènement d'attestation, comme ``ensure_request``) :
+      demande pas encore créée par l'adaptateur VM, ou nouvelle génération.
+
+    Une lecture impossible ne retient rien : le retard suit la règle commune.
     """
-    from . import release_cutoff, staging_wake
+    from . import release_cutoff, staging_watch, staging_wake
     hosts = sorted({str(host) for host in hosts or () if host})
     if not hosts:
         return frozenset()
+    out = set()
+    try:
+        run = staging_watch.active_run(db)
+    except Exception:  # noqa: BLE001 - une lecture impossible ne retient rien
+        run = {}
+    if isinstance(run, dict) and run.get("state") == "active":
+        named = run.get("hosts") or {}
+        out.update(host for host in hosts if not named or host in named)
     try:
         topology = release_cutoff.staging_topology_of(cfg)
-    except Exception:  # noqa: BLE001 - une lecture impossible ne retient rien
-        return frozenset()
-    out = set()
+    except Exception:  # noqa: BLE001 - idem
+        return frozenset(out)
     for host in hosts:
+        if host in out:
+            continue
         try:
             wake = staging_wake.latest(db, host) or {}
             state = wake.get("state")
@@ -542,8 +559,11 @@ def waking_hosts(db, cfg, hosts) -> frozenset[str]:
             continue
         if target is None:
             continue
-        failed = (state == "failed" and str(wake.get("sha") or "").lower()
-                  == str(target.get("sha") or "").lower())
+        proof = staging_wake.target_event_id(target)
+        failed = (state == "failed"
+                  and str(wake.get("sha") or "").lower()
+                  == str(target.get("sha") or "").lower()
+                  and (proof is None or wake.get("proof_event") == proof))
         if not failed:
             out.add(host)
     return frozenset(out)
