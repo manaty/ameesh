@@ -182,15 +182,19 @@ import builtins
 import collections
 import datetime
 import importlib.util
+import io
 import json
 import math
 import os
 import pathlib
 import re
+import statistics
 import subprocess
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 SCRIPTS = REPO / "scripts"
@@ -1957,6 +1961,394 @@ def hosts_from_file(path: str | os.PathLike) -> tuple[str, str]:
     return json.dumps(spec), ""
 
 
+#: #10571 — recalibrage automatique des vitesses d'hôtes quand le placement
+#: des VM change. Les mesures viennent des paquets **déjà passés** (API
+#: Actions en lecture seule : jobs et leur plan), jamais d'un run dédié ni
+#: d'un réveil de VM. Pour chaque part réussie d'un paquet routé, la charge
+#: estimée (`estimate_s` du plan) divisée par la durée réelle de l'étape
+#: `part` donne une charge par seconde ; par pilote et par hôte sa médiane
+#: est normalisée sur l'hôte le plus rapide, puis les deux pilotes sont
+#: combinés par la médiane. La variable `AMEESH_CI_HOSTS` reste prioritaire
+#: (réglage explicite, y compris `off`) ; à défaut, une mesure fraîche
+#: remplace les vitesses du fichier livré ; mesure absente, périmée ou
+#: incomplète : le fichier livré reste le repli.
+CALIBRATION_SCHEMA = "ameesh-ci-host-measure/1"
+CALIBRATION_WORKFLOW = "tests.yml"
+CALIBRATION_BRANCH_PREFIXES = ("integration/", "release/")
+CALIBRATION_MAX_AGE_H = 24
+CALIBRATION_MIN_SAMPLES = 2
+CALIBRATION_RUN_LIMIT = 3
+
+
+class CalibrationError(Exception):
+    """#10571 : la mesure d'hôtes est absente, périmée ou illisible."""
+
+
+def _iso_datetime(value) -> datetime.datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+    return parsed.astimezone(datetime.timezone.utc)
+
+
+def _runner_host(runner_name: str, labels: list[str]) -> str:
+    """#10571 — l'hôte d'un runner (`ameesh-ci-2-7` → `ameesh-ci-2`)."""
+    name = (runner_name or "").strip()
+    for label in sorted(labels, key=len, reverse=True):
+        suffix = name[len(label) + 1:] if name.startswith(label + "-") else None
+        if suffix is not None and suffix.isdigit():
+            return label
+    return ""
+
+
+def _part_duration_seconds(job: dict) -> tuple[float, str]:
+    """#10571 — durée de l'étape `part` d'un job, sinon du job entier.
+
+    L'étape `part` isole le temps de tests de la mise en place et du ménage
+    du job (le temps incompressible) ; la durée du job reste le repli si
+    l'étape manque ou n'a pas d'horodatage exploitable."""
+    for step in job.get("steps") or []:
+        if not isinstance(step, dict):
+            continue
+        name = step.get("name") or ""
+        if name != "part" and not name.startswith("part "):
+            continue
+        if step.get("conclusion") not in (None, "success"):
+            continue
+        start, end = _iso_datetime(step.get("started_at")), _iso_datetime(step.get("completed_at"))
+        if start is not None and end is not None and end > start:
+            return (end - start).total_seconds(), "step"
+    start, end = _iso_datetime(job.get("started_at")), _iso_datetime(job.get("completed_at"))
+    if start is not None and end is not None and end > start:
+        return (end - start).total_seconds(), "job"
+    return 0.0, ""
+
+
+def measure_run(plan_doc: dict, jobs: list[dict], labels: list[str],
+                run_id: int, completed_at: datetime.datetime) -> dict:
+    """#10571 — charge par seconde par pilote et par hôte d'un run routé.
+
+    Ne garde que les parts du plan routé dont le job a réussi et dont le
+    runner appartient à l'hôte annoncé par le plan ; la charge est
+    `estimate_s` du plan (poids statiques du découpage), jamais la durée
+    mesurée des tests (qui ralentit avec l'hôte et annulerait le quotient,
+    #10064). Exige `CALIBRATION_MIN_SAMPLES` parts par pilote et par hôte,
+    pour qu'un run incomplet ne pilote pas la répartition."""
+    if not isinstance(plan_doc, dict) or not isinstance(jobs, list):
+        raise CalibrationError("plan ou jobs illisibles")
+    routing = plan_doc.get("routing")
+    if not isinstance(routing, dict) or not routing.get("routed"):
+        raise CalibrationError("run sans routage par hôte")
+    labels = sorted(set(labels))
+    if not labels:
+        raise CalibrationError("aucun hôte configuré")
+    parts: dict[str, tuple[str, str, float]] = {}
+    for driver in ("psql", "psycopg"):
+        entries = (plan_doc.get("parts") or {}).get(driver)
+        if not isinstance(entries, list):
+            raise CalibrationError(f"plan sans parts {driver}")
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            label, host, estimate = entry.get("label"), entry.get("host"), entry.get("estimate_s")
+            if (isinstance(label, str) and label and host in labels
+                    and not isinstance(estimate, bool)
+                    and isinstance(estimate, (int, float))
+                    and math.isfinite(estimate) and estimate > 0):
+                parts[label] = (driver, host, float(estimate))
+    if not parts:
+        raise CalibrationError("plan sans part routée exploitable")
+    best_jobs: dict[str, dict] = {}
+    for job in jobs:
+        if not isinstance(job, dict):
+            continue
+        name = job.get("name")
+        if name not in parts or job.get("conclusion") != "success":
+            continue
+        previous = best_jobs.get(name)
+        if previous is None or (job.get("completed_at") or "") >= (previous.get("completed_at") or ""):
+            best_jobs[name] = job
+    samples: dict[tuple[str, str], list[float]] = {
+        (driver, label): [] for driver in ("psql", "psycopg") for label in labels}
+    for label, (driver, host, estimate) in parts.items():
+        job = best_jobs.get(label)
+        if job is None:
+            continue
+        actual = _runner_host(job.get("runner_name") or "", labels)
+        if actual != host:
+            continue
+        duration, _source = _part_duration_seconds(job)
+        if duration <= 0:
+            continue
+        samples[(driver, host)].append(estimate / duration)
+    missing = [
+        f"{driver}/{host} ({len(samples[(driver, host)])} < {CALIBRATION_MIN_SAMPLES})"
+        for driver in ("psql", "psycopg") for host in labels
+        if len(samples[(driver, host)]) < CALIBRATION_MIN_SAMPLES]
+    if missing:
+        raise CalibrationError("mesures incomplètes: " + ", ".join(missing))
+    drivers: dict[str, dict[str, dict]] = {}
+    ratios: dict[str, list[float]] = {host: [] for host in labels}
+    for driver in ("psql", "psycopg"):
+        medians = {host: statistics.median(samples[(driver, host)]) for host in labels}
+        fastest = max(medians.values())
+        if fastest <= 0:
+            raise CalibrationError(f"charge par seconde nulle pour {driver}")
+        drivers[driver] = {
+            host: {"charge_per_s": round(medians[host], 3),
+                   "samples": len(samples[(driver, host)])}
+            for host in labels}
+        for host in labels:
+            ratios[host].append(medians[host] / fastest)
+    hosts = {}
+    for host in labels:
+        speed = round(statistics.median(ratios[host]), 3)
+        if not (math.isfinite(speed) and 0 < speed <= 10):
+            raise CalibrationError(f"vitesse mesurée invalide pour {host}: {speed!r}")
+        hosts[host] = {
+            "speed": speed,
+            "samples": sum(len(samples[(d, host)]) for d in ("psql", "psycopg")),
+        }
+    return {
+        "schema": CALIBRATION_SCHEMA,
+        "run": int(run_id) if isinstance(run_id, int) else run_id,
+        "completed_at": completed_at.astimezone(datetime.timezone.utc)
+        .isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "hosts": hosts,
+        "drivers": drivers,
+    }
+
+
+class GitHubCiReader:
+    """#10571 — lecture seule des runs, jobs et plans d'un dépôt (API Actions).
+
+    Un jeton en lecture seule (`actions: read`) suffit ; l'URL signée d'un
+    artefact est téléchargée sans l'en-tête Authorization (même règle que
+    `scripts/ci-agregat.py`). Toute réponse inattendue lève
+    `CalibrationError` : le plan retombe alors sur le fichier livré."""
+
+    MAX_ARTIFACT_BYTES = 8 * 1024 * 1024
+
+    def __init__(self, repo: str, token: str, api: str = "https://api.github.com",
+                 opener=None, timeout: float = 8.0):
+        self.repo = repo
+        self.token = token
+        self.api = (api or "https://api.github.com").rstrip("/")
+        self.opener = opener
+        self.timeout = timeout
+
+    def _read(self, path: str) -> bytes:
+        request = urllib.request.Request(
+            self.api + path,
+            headers={"Authorization": f"Bearer {self.token}",
+                     "Accept": "application/vnd.github+json",
+                     "X-GitHub-Api-Version": "2022-11-28",
+                     "User-Agent": "ameesh-ci-host-measure"})
+        lire = self.opener or urllib.request.urlopen
+        try:
+            with lire(request, timeout=self.timeout) as response:
+                return response.read()
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", "replace")[:200]
+            raise CalibrationError(f"API HTTP {exc.code} {detail}") from exc
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            raise CalibrationError(f"API illisible: {exc}") from exc
+
+    def _json(self, path: str) -> dict:
+        try:
+            data = json.loads(self._read(path).decode("utf-8"))
+        except ValueError as exc:
+            raise CalibrationError(f"réponse JSON illisible: {exc}") from exc
+        if not isinstance(data, dict):
+            raise CalibrationError("réponse API inattendue")
+        return data
+
+    def runs(self) -> list[dict]:
+        body = self._json(f"/repos/{self.repo}/actions/workflows/"
+                          f"{CALIBRATION_WORKFLOW}/runs?status=completed&per_page=30")
+        runs = body.get("workflow_runs")
+        if not isinstance(runs, list):
+            raise CalibrationError("liste des runs illisible")
+        return runs
+
+    def jobs(self, run_id: int) -> list[dict]:
+        body = self._json(f"/repos/{self.repo}/actions/runs/{int(run_id)}/jobs"
+                          "?per_page=100&filter=latest")
+        jobs = body.get("jobs")
+        total = body.get("total_count")
+        if not isinstance(jobs, list) or type(total) is not int or total != len(jobs) \
+                or total >= 100:
+            raise CalibrationError(f"jobs du run {run_id} illisibles ou tronqués")
+        return jobs
+
+    def plan(self, run_id: int) -> dict:
+        body = self._json(f"/repos/{self.repo}/actions/runs/{int(run_id)}/artifacts"
+                          "?per_page=100")
+        artifacts = body.get("artifacts")
+        if not isinstance(artifacts, list):
+            raise CalibrationError(f"artefacts du run {run_id} illisibles")
+        plans = [a for a in artifacts if isinstance(a, dict) and a.get("name") == "plan"
+                 and not a.get("expired") and isinstance(a.get("id"), int)]
+        if not plans:
+            raise CalibrationError(f"artefact plan absent ou expiré pour le run {run_id}")
+        artifact = max(plans, key=lambda a: (a.get("created_at") or "", a["id"]))
+        data = self._artifact_zip(artifact["id"])
+        try:
+            archive = zipfile.ZipFile(io.BytesIO(data))
+        except zipfile.BadZipFile as exc:
+            raise CalibrationError(f"archive plan illisible: {exc}") from exc
+        names = [n for n in archive.namelist()
+                 if n == "plan.json" or n.endswith("/plan.json")]
+        if not names:
+            raise CalibrationError(f"plan.json absent de l'artefact du run {run_id}")
+        try:
+            plan_doc = json.loads(archive.read(names[0]).decode("utf-8"))
+        except (ValueError, KeyError) as exc:
+            raise CalibrationError(f"plan.json illisible: {exc}") from exc
+        if not isinstance(plan_doc, dict):
+            raise CalibrationError("plan.json inattendu")
+        return plan_doc
+
+    def _artifact_zip(self, artifact_id: int) -> bytes:
+        class _NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *args, **kwargs):
+                return None
+
+        request = urllib.request.Request(
+            f"{self.api}/repos/{self.repo}/actions/artifacts/{int(artifact_id)}/zip",
+            headers={"Authorization": f"Bearer {self.token}",
+                     "Accept": "application/vnd.github+json",
+                     "X-GitHub-Api-Version": "2022-11-28",
+                     "User-Agent": "ameesh-ci-host-measure"})
+        try:
+            response = urllib.request.build_opener(_NoRedirect()).open(
+                request, timeout=self.timeout)
+        except urllib.error.HTTPError as exc:
+            if exc.code != 302:
+                raise CalibrationError(f"artefact: HTTP {exc.code}") from exc
+            location = exc.headers.get("Location", "")
+            parsed = urllib.parse.urlsplit(location)
+            if (parsed.scheme != "https" or not parsed.netloc
+                    or parsed.username or parsed.password):
+                raise CalibrationError("artefact: redirection invalide") from exc
+            response = urllib.request.urlopen(location, timeout=self.timeout)
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            raise CalibrationError(f"artefact illisible: {exc}") from exc
+        with response:
+            data = response.read(self.MAX_ARTIFACT_BYTES + 1)
+        if len(data) > self.MAX_ARTIFACT_BYTES:
+            raise CalibrationError("artefact plan tronqué")
+        return data
+
+
+def measure_from_reader(reader, labels: list[str], now: datetime.datetime,
+                        max_age_h: float = CALIBRATION_MAX_AGE_H,
+                        limit: int = CALIBRATION_RUN_LIMIT,
+                        current_run: int | None = None) -> dict:
+    """#10571 — la mesure fraîche du paquet routé le plus récent.
+
+    Ne lit que des runs terminés sur `integration/**` ou `release/**` (les
+    paquets et releases normaux), les plus récents d'abord ; un run plus
+    vieux que `max_age_h` arrête la recherche (mesures périmées). Les
+    artefacts/jobs d'un run illisible ou incomplet sont consignés et le run
+    précédent est essayé, au plus `limit` runs."""
+    candidates = []
+    for run in reader.runs():
+        if not isinstance(run, dict):
+            continue
+        branch = run.get("head_branch") or ""
+        if not isinstance(branch, str) or not branch.startswith(CALIBRATION_BRANCH_PREFIXES):
+            continue
+        completed = _iso_datetime(run.get("updated_at") or run.get("completed_at"))
+        run_id = run.get("id")
+        if (completed is None or type(run_id) is not int or run_id <= 0
+                or (current_run is not None and run_id == current_run)):
+            continue
+        candidates.append((completed, run_id, run))
+    if not candidates:
+        raise CalibrationError("aucun run de paquet terminé trouvé")
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    now = now.astimezone(datetime.timezone.utc)
+    if (now - candidates[0][0]).total_seconds() / 3600.0 > max_age_h:
+        age = (now - candidates[0][0]).total_seconds() / 3600.0
+        raise CalibrationError(f"mesures périmées (dernier paquet il y a {age:.1f} h "
+                               f"> {max_age_h:g} h)")
+    last_error = "aucune mesure exploitable"
+    for completed, run_id, _run in candidates[:max(1, int(limit))]:
+        age_h = (now - completed).total_seconds() / 3600.0
+        if age_h > max_age_h:
+            break
+        try:
+            plan_doc = reader.plan(run_id)
+            jobs = reader.jobs(run_id)
+            return measure_run(plan_doc, jobs, labels, run_id, completed)
+        except CalibrationError as exc:
+            last_error = f"run {run_id}: {exc}"
+        except Exception as exc:  # noqa: BLE001 - la calibration ne casse jamais le plan
+            last_error = f"run {run_id}: {type(exc).__name__}: {exc}"
+    raise CalibrationError(last_error)
+
+
+def apply_calibration(spec_json: str, calibration: dict,
+                      now: datetime.datetime) -> tuple[str, dict]:
+    """#10571 — vitesses du fichier remplacées par une mesure fraîche.
+
+    Rend `(spec json, info)` ; `info["applied"]` dit si les vitesses ont été
+    remplacées (les runners et les autres champs du fichier sont conservés).
+    Une mesure de plus de `CALIBRATION_MAX_AGE_H` ou sans vitesse valide
+    pour chaque hôte du fichier n'est pas appliquée : le fichier reste le
+    repli."""
+    try:
+        base = json.loads(spec_json) if isinstance(spec_json, str) else spec_json
+    except ValueError as exc:
+        return spec_json, {"applied": False, "why": f"spec d'hôtes illisible ({exc})"}
+    if not isinstance(base, dict) or not base:
+        return spec_json, {"applied": False, "why": "spec d'hôtes vide"}
+    if not isinstance(calibration, dict) or calibration.get("schema") != CALIBRATION_SCHEMA:
+        return spec_json, {"applied": False, "why": "mesure illisible (schéma inattendu)"}
+    completed = _iso_datetime(calibration.get("completed_at"))
+    if completed is None:
+        return spec_json, {"applied": False, "why": "mesure sans horodatage lisible"}
+    now = now.astimezone(datetime.timezone.utc)
+    age_h = (now - completed).total_seconds() / 3600.0
+    if age_h > CALIBRATION_MAX_AGE_H:
+        return spec_json, {"applied": False,
+                           "why": f"mesures périmées ({age_h:.1f} h > {CALIBRATION_MAX_AGE_H} h)"}
+    if age_h < -1.0:
+        return spec_json, {"applied": False,
+                           "why": "mesure datée dans le futur (horloge à vérifier)"}
+    hosts = calibration.get("hosts")
+    if not isinstance(hosts, dict):
+        return spec_json, {"applied": False, "why": "mesure sans hôtes"}
+    merged = {}
+    invalid = []
+    speeds = {}
+    for label, spec in base.items():
+        entry = hosts.get(label)
+        speed = entry.get("speed") if isinstance(entry, dict) else None
+        if (not isinstance(spec, dict) or isinstance(speed, bool)
+                or not isinstance(speed, (int, float))
+                or not math.isfinite(speed) or not 0 < speed <= 10):
+            invalid.append(label)
+            continue
+        merged[label] = {**spec, "speed": float(speed)}
+        speeds[label] = round(float(speed), 3)
+    if invalid:
+        return spec_json, {"applied": False,
+                           "why": "hôtes sans mesure valide: " + ", ".join(sorted(invalid))}
+    info = {"applied": True, "run": calibration.get("run"),
+            "completed_at": calibration.get("completed_at"),
+            "age_h": round(max(0.0, age_h), 2), "speeds": speeds}
+    if isinstance(calibration.get("drivers"), dict):
+        info["drivers"] = calibration["drivers"]
+    return json.dumps(merged), info
+
+
 def deal_slots(slots: list[tuple[str, float]],
                counts: dict[str, int]) -> dict[str, list[tuple[str, float]]]:
     """#8549 — les places, des plus rapides aux plus lentes, données tour à
@@ -2288,7 +2680,9 @@ def make_plan(event: str, card: dict | None, now: datetime.datetime | None = Non
               reuse: bool = False, reuse_detail: str = "",
               contract_policy="configured", project: str = "ameesh",
               hosts: str = "", hosts_file: str | os.PathLike | None = None,
-              priority: bool | None = None) -> dict:
+              priority: bool | None = None,
+              hosts_measured: dict | None = None,
+              calibration_fetcher=None) -> dict:
     """The plan of one run; `mode` says which CI this is (canon §3).
 
     `auto` (default): inferred from the event, as before — a pull request
@@ -2313,6 +2707,12 @@ def make_plan(event: str, card: dict | None, now: datetime.datetime | None = Non
     #6186 : `project` nomme le projet dont le canon déclare le registre de
     contrats (`projects.<projet>.contract_selection.registry`) ; il vient de
     `--project` ou d'`AMEESH_PROJECT`, jamais d'un littéral du moteur.
+
+    #10571 : quand le routage vient du fichier livré (pas de la variable
+    `AMEESH_CI_HOSTS`), `calibration_fetcher(hosts, now)` (ou une mesure déjà
+    lue dans `hosts_measured`) fournit les vitesses mesurées des paquets
+    précédents ; une mesure fraîche remplace les vitesses du fichier, sinon
+    le fichier reste le repli (mesure absente, périmée ou illisible).
     """
     now = now or datetime.datetime.now(datetime.timezone.utc)
     base_ref = _env_ref("GITHUB_BASE_REF", base_ref)
@@ -2526,14 +2926,19 @@ def make_plan(event: str, card: dict | None, now: datetime.datetime | None = Non
     #: #8549 : un paquet ou une release (les runs du pool prioritaire) pèse
     #: ses parts par la vitesse de l'hôte de chaque place ; ailleurs (lot,
     #: main, nocturne), parts égales sans étiquette.
+    #: #10571 : si la source est le fichier livré (la variable explicite est
+    #: absente), une mesure fraîche des paquets précédents remplace ses
+    #: vitesses ; sans mesure valide et fraîche, le fichier reste le repli.
     dealt: dict[str, list[tuple[str, float]]] = {}
     raw_hosts = (hosts or "").strip()
     hosts_off = raw_hosts.lower() == "off"
     slots, routing_why = host_slots(hosts)
     source = "variable" if raw_hosts and not hosts_off else ""
+    base_spec = ""
     if not source and not hosts_off and hosts_file is not None:
         spec, file_why = hosts_from_file(hosts_file)
         if spec:
+            base_spec = spec
             slots, routing_why = host_slots(spec, name=pathlib.Path(hosts_file).name)
             source = "file"
         elif file_why:
@@ -2553,19 +2958,54 @@ def make_plan(event: str, card: dict | None, now: datetime.datetime | None = Non
     #: dépasse 30 min. Le routage ne s'active que si `AMEESH_CI_PRIO` est on,
     #: puisque l'étiquette d'hôte n'est lue que dans ce pool.
     prio_main = prio and event == "push" and _branch(ref) == "main"
+    calibration_info = None
     if (slots and prio and not lot and chosen_set is None
             and not psql_full and pending):
         counts = {d: n for d, (_, n, _) in pending.items()}
+        eligible = True
         if not any(b.startswith(RELEASE_PREFIXES) for b in branches) and not prio_main:
             routing_why = ("not a package, release or priority main push: "
                            "equal parts, no host label")
+            eligible = False
         elif len(slots) < sum(counts.values()):
             routing_why = (f"{HOSTS_VAR}: {len(slots)} runner(s) for "
                            f"{sum(counts.values())} parts: equal parts, no host label")
-        else:
+            eligible = False
+        if eligible and source == "file" and base_spec and (
+                hosts_measured is not None or calibration_fetcher is not None):
+            measured = hosts_measured
+            error = ""
+            if measured is None:
+                try:
+                    measured = calibration_fetcher(json.loads(base_spec), now)
+                except CalibrationError as exc:
+                    error = str(exc)
+                except Exception as exc:  # noqa: BLE001 - repli sur le fichier livré
+                    error = f"{type(exc).__name__}: {exc}"
+            if error:
+                calibration_info = {"applied": False, "why": error}
+            elif measured is not None:
+                merged, calibration_info = apply_calibration(base_spec, measured, now)
+                if calibration_info.get("applied"):
+                    merged_slots, merged_why = host_slots(
+                        merged, name=pathlib.Path(hosts_file).name if hosts_file else "mesures")
+                    if merged_slots and not merged_why:
+                        slots = merged_slots
+                    else:
+                        calibration_info = {"applied": False,
+                                            "why": merged_why or "mesure illisible"}
+            if calibration_info is None:
+                calibration_info = {"applied": False, "why": "aucune mesure exploitable"}
+        elif source == "variable" and calibration_fetcher is not None:
+            calibration_info = {"applied": False,
+                                "why": "réglage explicite AMEESH_CI_HOSTS prioritaire"}
+        if eligible:
             dealt = deal_slots(slots, counts)
     if slots or routing_why:
-        plan["routing"] = {"routed": bool(dealt), "why": routing_why, "source": source}
+        routing = {"routed": bool(dealt), "why": routing_why, "source": source}
+        if calibration_info is not None:
+            routing["calibration"] = calibration_info
+        plan["routing"] = routing
     for driver, (selected, n, weighed) in pending.items():
         plan["parts"][driver] = split(selected, driver, n, card, classes,
                                       weighed=weighed, slots=dealt.get(driver))
@@ -2828,6 +3268,28 @@ def summary(plan: dict) -> str:
                     " s of tests at host speed")
     elif routing and routing.get("why"):
         lines.append(f"* host routing (#8549): {routing['why']}")
+    calibration = (routing or {}).get("calibration")
+    if isinstance(calibration, dict):
+        if calibration.get("applied"):
+            speeds = ", ".join(f"`{h}` {v:g}" for h, v in
+                               sorted((calibration.get("speeds") or {}).items()))
+            charges = []
+            drivers = calibration.get("drivers") if isinstance(
+                calibration.get("drivers"), dict) else {}
+            for driver in ("psql", "psycopg"):
+                per_host = drivers.get(driver)
+                if isinstance(per_host, dict) and per_host:
+                    charges.append(f"{driver} " + " / ".join(
+                        f"`{h}` {v.get('charge_per_s', 0):g}"
+                        for h, v in sorted(per_host.items()) if isinstance(v, dict)))
+            line = (f"* host calibration (#10571, run {calibration.get('run')}, "
+                    f"{calibration.get('age_h', 0):g} h): speeds {speeds}")
+            if charges:
+                line += "; charge/s " + "; ".join(charges)
+            lines.append(line)
+        elif calibration.get("why"):
+            lines.append("* host calibration (#10571): not applied "
+                         f"({calibration['why']}); file or configured speeds kept")
     lines.append(f"* selection sure: {'yes' if plan['sure'] else 'no'}; impacted-only safe: "
                  f"{'yes' if plan['phase2_safe'] else 'no'}"
                  + (f" ({plan['phase2_why']})" if plan.get("phase2_why") else ""))
@@ -3012,6 +3474,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--hosts-file", default=str(HOSTS_FILE),
                    help="#9847: committed host speeds ({hosts: {...}}), read "
                         "when $AMEESH_CI_HOSTS is empty (default: tests/parts/hotes.json)")
+    p.add_argument("--hosts-calibration", choices=("auto", "off"), default="off",
+                   help="#10571: auto replaces the committed host speeds with "
+                        "the fresh measurement of the last completed package runs "
+                        "(GitHub API, GH_TOKEN/GITHUB_TOKEN); off: committed file "
+                        "only (default)")
     p.add_argument("--github-output", help="appends the job outputs to this file")
     p.add_argument("--summary", help="appends the Markdown summary to this file")
     p.add_argument("--annotations", action="store_true",
@@ -3058,13 +3525,26 @@ def main(argv: list[str] | None = None) -> int:
                 REPO, attribution.repository_slug(REPO), pathlib.Path(config.load().state_dir))
         if card is None and args.map:
             print(f"map: {why}", file=sys.stderr)
+        calibration_fetcher = None
+        if args.hosts_calibration == "auto":
+            def calibration_fetcher(base_spec, now):
+                token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
+                repo = os.environ.get("GITHUB_REPOSITORY", "")
+                api = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+                if not token or not repo:
+                    raise CalibrationError("jeton GitHub ou dépôt absent")
+                current = os.environ.get("GITHUB_RUN_ID", "")
+                return measure_from_reader(
+                    GitHubCiReader(repo, token, api), sorted(base_spec), now,
+                    current_run=int(current) if current.isdigit() else None)
         try:
             plan = make_plan(args.event, card, base=args.base, ref=args.ref,
                              base_ref=args.base_ref, head_ref=args.head_ref,
                              mode=args.mode, psql_full=psql_full,
                              reuse=reuse, reuse_detail=args.reuse_detail,
                              project=args.project, hosts=args.hosts,
-                             hosts_file=args.hosts_file)
+                             hosts_file=args.hosts_file,
+                             calibration_fetcher=calibration_fetcher)
         except PlanRefused as exc:
             #: #10243 : refus explicite, jamais le repli sur la suite complète :
             #: la part au-delà du plafond y resterait, et la matrice serait

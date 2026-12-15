@@ -246,7 +246,10 @@ class HostsFileTest(unittest.TestCase):
         # #10385 : rallumée le 12/12, ci-2 revient sur EPYC 7402P ; à 0,57,
         # ses parts durent 15,6-17,6 min contre 28-30 (h-10, run
         # 49034010361) : 0,9.
-        expected = {"ameesh-ci-1": 1.0, "ameesh-ci-2": 0.9, "ameesh-ci-3": 0.85}
+        # #10571 : le plan recalibre seul depuis le dernier paquet routé
+        # (run 49438553069 : ci-1/ci-2 sur 7401P, ci-3 sur 7402P) et ce
+        # fichier devient le repli : 0,741 / 0,776 / 1,0.
+        expected = {"ameesh-ci-1": 0.741, "ameesh-ci-2": 0.776, "ameesh-ci-3": 1.0}
         for host, speed in slots:
             self.assertEqual(speed, expected[host])
 
