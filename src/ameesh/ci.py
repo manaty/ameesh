@@ -3957,7 +3957,8 @@ REQUEST_RE = re.compile(
     r"label=(?P<label>ci-(?:lot|full)-[0-9a-f]{40}) sha=(?P<sha>[0-9a-f]{40}) "
     r"base=(?P<base>[0-9a-f]{40}) mode=(?P<mode>lot|full) token=(?P<token>[0-9a-f]{16})"
     r"(?: reviewed=(?P<reviewed>[0-9a-f]{40}))?"
-    r"(?: avis=(?P<avis>\d+))?(?: seen=(?P<seen>\d+))?\b")
+    r"(?: avis=(?P<avis>\d+))?(?: seen=(?P<seen>\d+))?"
+    r"(?: repo=(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?\b")
 #: l'acteur du `GITHUB_TOKEN` d'Actions : ses étiquettes ne déclenchent rien
 ACTIONS_BOT = "github-actions[bot]"
 
@@ -4816,7 +4817,7 @@ def _latest_check(api, repo: str, sha: str) -> dict | None:
 def _request_note(state: str, number: int, label: str, sha: str, base: str,
                   mode: str, token: str, text: str = "",
                   avis: int | None = None, seen: int | None = None,
-                  reviewed: str = "") -> str:
+                  reviewed: str = "", repo: str = "") -> str:
     marker = ("ci-label %s pr=%d label=%s sha=%s base=%s mode=%s token=%s"
               % (state, number, label, sha, base, mode, token))
     if reviewed and reviewed != sha:
@@ -4829,12 +4830,17 @@ def _request_note(state: str, number: int, label: str, sha: str, base: str,
         marker += " avis=%d" % avis
     if seen is not None:
         marker += " seen=%d" % seen
+    if repo:
+        #: #10634 : le dépôt de la demande avant le ticket miroir du paquet ;
+        #: la projection des réservations le lit sans configuration locale.
+        marker += " repo=%s" % repo
     return "%s: %s" % (marker, text.strip()) if text.strip() else marker
 
 
 def request_events(db, item_id: int, *, limit: int = 200) -> list[dict]:
     """Les marques de demande du lot, de la plus ancienne à la plus récente."""
     from . import work
+    from .migrations import repo_key
     out = []
     for ev in work.events(db, int(item_id), limit=limit):
         m = REQUEST_RE.match((ev.get("note") or "").strip())
@@ -4847,6 +4853,7 @@ def request_events(db, item_id: int, *, limit: int = 200) -> list[dict]:
                     "reviewed": m.group("reviewed") or "",
                     "avis": int(m.group("avis")) if m.group("avis") is not None else None,
                     "seen": int(m.group("seen")) if m.group("seen") is not None else None,
+                    "repo": repo_key(m.group("repo")) if m.group("repo") else "",
                     "ts": float(ev.get("created_ts") or 0.0)})
     return sorted(out, key=lambda e: e["id"])
 
@@ -5576,7 +5583,8 @@ def _request_once(db, item_id: int, decision: dict, *, api, gh, force: bool,
             work.note(tx, int(item_id),
                       _request_note(state, number, label, sha, base, mode, token, text,
                                     avis=int(decision.get("avis") or 0), seen=seen,
-                                    reviewed=str(decision.get("reviewed") or "")))
+                                    reviewed=str(decision.get("reviewed") or ""),
+                                    repo=str(decision.get("repo") or "")))
 
         note("reserve", "freeze CI requested")
         known, carried = (_dispatch_request_runs(tx, item_id, api, decision)
