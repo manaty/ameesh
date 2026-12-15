@@ -347,6 +347,21 @@ def rapport(complet: bool = False, seuil_gib: float | None = None) -> dict:
     return etat
 
 
+def identite_demarrage():
+    """Return kernel boot evidence, or no evidence when either read fails."""
+    try:
+        boot_id = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        if not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', boot_id):
+            return {}
+        lignes = Path('/proc/stat').read_text().splitlines()
+        dates = [line.split()[1] for line in lignes if line.startswith('btime ')]
+        if len(dates) != 1 or not dates[0].isdigit() or int(dates[0]) <= 0:
+            return {}
+        return {'boot_id': boot_id, 'btime': int(dates[0])}
+    except (OSError, IndexError, UnicodeError):
+        return {}
+
+
 def mesure(hote=None, *, snapshot=False):
     """#5630 : petite sonde indépendante de docker, lisible via Checks API."""
     disque = espace("/")
@@ -354,6 +369,7 @@ def mesure(hote=None, *, snapshot=False):
                 "volume": disque["chemin"], "free_bytes": disque["libre"],
                 "total_bytes": disque["total"], "used_pct": disque["utilise_pct"],
                 "hostname": socket.gethostname(), "sampled_ts": time.time()}
+    document.update(identite_demarrage())
     if snapshot:
         if os.geteuid() != 0:
             raise PermissionError("le snapshot physique exige l'identité de la sonde protégée")
