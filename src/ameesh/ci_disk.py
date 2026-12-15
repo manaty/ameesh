@@ -49,6 +49,26 @@ STUCK_AGE = 10 * 60
 POWER_FRESH = 1800
 
 
+def boot_evidence(data, completed_ts):
+    """Return only explicitly dated, valid kernel evidence from a snapshot.
+
+    The job completion time is not a substitute for the physical sample time:
+    publication may replay an older snapshot after an adapter gap.
+    """
+    if not isinstance(data, dict):
+        return None
+    boot = data.get('boot_id')
+    btime = data.get('btime')
+    sampled = data.get('sampled_ts')
+    if (type(completed_ts) not in (int, float) or not math.isfinite(completed_ts)
+            or not isinstance(boot, str)
+            or not re.fullmatch(r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}', boot)
+            or type(btime) is not int or btime <= 0
+            or not timestamp(sampled, completed_ts) or btime > sampled):
+        return None
+    return {'boot_id': boot, 'btime': btime, 'sampled_ts': sampled}
+
+
 def annotation(row, host):
     if row.get('title') != SCHEMA:
         return None
