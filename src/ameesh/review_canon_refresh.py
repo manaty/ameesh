@@ -167,11 +167,15 @@ def _record(cfg, db, item, freeze, prefix, result, *, refs=(), recorded_policy="
             notify = act._notify(cfg, tx, str(item.get("app") or ""),
                                  registry.overview(tx))
             if notify:
+                # #10611 : avis de suivi sans geste immédiat — le pilote le
+                # lit à son tour suivant, sans réveil (même mécanique que
+                # #10453).
                 mail.send(tx, act.SENDER, notify,
                           "Lot #%d: canon policy changed; reviewer completion needs "
                           "attention on freeze #%s (%s). %s" % (
                               lot, freeze["id"], freeze["sha"], text),
-                          work_item_id=str(lot), after_commit=threads)
+                          work_item_id=str(lot), payload={"info": True},
+                          after_commit=threads)
         if terminal and not journal.events_noted(checked, 0.0, ids=[lot]):
             # Un échec terminal ne redevient pas lisible en relisant la même
             # époque : la signature est marquée close, une nouvelle époque du
