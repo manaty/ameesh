@@ -203,7 +203,8 @@ def add_parsers(work_sub, func) -> None:
                    help="default: the session's bound identity (AGENT_MAIL_NAME)")
     p.set_defaults(func=func)
     p_ret = work_sub.add_parser(
-        "return", help="return an intake or build lot to the team queue (§4): "
+        "return", help="return an intake, build or waiting_human lot to the team "
+                       "queue (§4; #10589: an open decision stays on the lot): "
                        "assignment removed, branch/SHA/reviews kept, a free agent "
                        "can take it again")
     p_ret.add_argument("id", type=int)
@@ -225,8 +226,14 @@ def run(db: Db, args, cfg=None) -> int:
             return 1
         print("lot #%d returned to the team queue (state %s, branch %s)" % (
             item["id"], item["state"], item.get("branch") or "—"))
-        print("branch, head and reviews kept; a free agent of the team can take it "
-              "(ameesh work list --state build)")
+        if item["state"] == "waiting_human":
+            # #10589 : la décision reste attachée au lot, pas à l'assigné.
+            print("its open decision stays attached to the lot: on the answer, it returns "
+                  "to its previous state unassigned (reserve it with ameesh work "
+                  "external-executor %d <executor> if needed)" % item["id"])
+        else:
+            print("branch, head and reviews kept; a free agent of the team can take it "
+                  "(ameesh work list --state build)")
         if item.get("reassignment_warning"):
             # #5025 N7 : le retour est écrit, l'avis peut manquer ; le dire.
             print("warning: %s" % item["reassignment_warning"], file=sys.stderr)

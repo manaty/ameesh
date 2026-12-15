@@ -21,7 +21,7 @@
   agent-mesh work wake <id> --at ISO | --in DURATION | --cancel   scheduled wake, even under hold (#2466)
   agent-mesh work wait <id> --on WHO [--wake-in D] | --clear   a follow-up waits on someone, or reopens (#8197)
   agent-mesh work list --assignee N --type follow-up [--by-subject] [--json]   open follow-ups inventory (#8197)
-  agent-mesh work assign <id> <agent> [--externe] [--actor A]   reassign (guarded assignment)
+  agent-mesh work assign <id> <agent> [--externe] [--actor A] | --clear   reassign (guarded assignment), or clear it (#10589)
   agent-mesh work external-executor <id> <agent> [--session S] | --clear   reserve a {work} to an external executor (#3447, #6839)
   agent-mesh work claim <id> --session S [--release] [--force]   take the external gesture exclusively, before acting (#6839)
   agent-mesh work external-executor --declare system:<nom> --responsible human:H | --list | --retire system:<nom>   declare a non-agent executor (#6091)
@@ -2733,6 +2733,22 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                 print(('%s #%d already open for %s: occurrence noted%s') % (v.noun, result["lot"], result["source"], " (P1: a user is touched)" if result.get("escalated")
                          else ""))
             return 0
+        if args.work_command == "assign" and args.clear:
+            # #10589 : retrait d'assignation = le retour à la file (§4).
+            if args.agent or args.force or args.externe or args.claim or args.if_holder \
+                    or args.branch or args.target or args.wip_exception:
+                raise work.WorkError("--clear goes alone (no agent, no other option)")
+            item = work.return_to_queue(db, args.id, actor=args.actor, cfg=cfg,
+                                        reason="assignment cleared (work assign --clear)")
+            print("%s #%d: assignment cleared, returned to the team queue (state %s)%s" % (
+                v.noun, item["id"], item["state"],
+                "; its open decision stays attached to it" if item["state"]
+                == "waiting_human" else ""))
+            if item.get("reassignment_warning"):
+                print("warning: %s" % item["reassignment_warning"], file=sys.stderr)
+            return 0
+        if args.work_command == "assign" and not args.agent:
+            raise work.WorkError("name the agent, or pass --clear")
         if args.work_command == "assign":
             out = work.assign(db, args.id, args.agent, externe=args.externe,
                               actor=args.actor, cfg=cfg, branch=args.branch,
@@ -5402,7 +5418,13 @@ def build_parser(vocabulary=None, only: str | None = None) -> argparse.ArgumentP
     pw_assign.add_argument("--force", metavar="REASON",
                            help=("#540: assign even though the agent already has a %s not "
                                 "started (the reason goes to the %s's journal)") % (v.noun, v.noun))
-    pw_assign.add_argument("agent")
+    pw_assign.add_argument("agent", nargs="?", default=None,
+                           help="the new assignee; omitted with --clear")
+    pw_assign.add_argument("--clear", action="store_true",
+                           help=("#10589: remove the assignment (journaled): the %s returns "
+                                 "to the team queue like `work return` — assignee itself, a "
+                                 "human or a pilot; an intake, build or waiting_human %s "
+                                 "(its open decision stays attached to it)") % (v.noun, v.noun))
     pw_assign.add_argument("--externe", action="store_true",
                            help="force assignment to an external agent that has a "
                                 "human responsible")
