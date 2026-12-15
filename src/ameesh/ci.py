@@ -1719,14 +1719,16 @@ class Watcher:
             try:
                 known = sorted({r['host'] for r in store.disks() if r['repo'] == repo})
                 from .storage.postgres.vm_adapter import Queue
-                states = ci_disk.power(known, store.all_runners(),
-                                       Queue(db).observations(), now)
-            except Exception as exc:  # noqa: BLE001 — doute : aucun hôte sondé, l'âge alerte
-                states = {}
+                runners = store.all_runners()
+                states = ci_disk.power(known, runners, Queue(db).observations(), now)
+                # seul un hôte sans aucun runner inscrit sort de l'inventaire
+                keep = set(known) - ci_disk.retired(known, runners, repo, now)
+            except Exception as exc:  # noqa: BLE001 — doute : aucun hôte sondé ni oublié, l'âge alerte
+                states, keep = {}, False
                 self.log('CI %s: CI host power unreadable (%s)' % (repo, str(exc)[:200]))
             stuck: list[int] = []
             pending = ci_disk.collect(self.api, repo, branch, store,
-                                      states=states, now=now, stuck=stuck)
+                                      states=states, now=now, stuck=stuck, keep=keep)
             for run_id in stuck:
                 if self._cancel_disk_probe(repo, run_id, branch, states, now):
                     self.log("CI %s: disk probe run %s cancelled, its host has no "

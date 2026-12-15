@@ -116,7 +116,21 @@ def measured_power(db, now):
         return {}
 
 
-def collect(api, repo, branch, store, *, states=None, now=None, stuck=None):
+def retired(hosts, runners, repo, now, fresh_s=POWER_FRESH):
+    """#10562 : hôtes connus qui n'ont plus AUCUN runner inscrit au dépôt,
+    prouvé par un relevé des runners frais et daté par sa passe. Seuls
+    ceux-là sortent du périmètre (ligne oubliée après FORGET_AGE) ; un
+    relevé absent, périmé ou non daté ne retire personne."""
+    from .host_release import _host_runner
+    rows = [r for r in runners or () if r.get('repo') == repo]
+    if not rows or any(
+            not timestamp(r.get('state_seen_ts'), now) or r.get('seen_ts') != r['state_seen_ts']
+            or now - r['state_seen_ts'] > fresh_s for r in rows):
+        return set()
+    return {h for h in hosts if not any(_host_runner(r, h) for r in rows)}
+
+
+def collect(api, repo, branch, store, *, states=None, now=None, stuck=None, keep=None):
     """Au plus 5 runs / 100 jobs / 100 annotations par job, sur la base seule.
 
     Un job en attente est enregistré sans mesure. Une mesure absente ou
@@ -127,8 +141,10 @@ def collect(api, repo, branch, store, *, states=None, now=None, stuck=None):
     Aucun ensemble de noms vu (lecture vide ou en échec) n'oublie rien, et un
     échec de lecture lève avant l'oubli : les dernières mesures restent.
 
-    #10562 : `states` (voir `power`) garde l'inventaire des hôtes endormis,
-    qui ne reçoivent plus de sonde, et désigne dans `stuck` les exécutions
+    #10562 : la sonde ne vise plus que les hôtes éveillés, donc l'absence
+    des jobs ne prouve plus une sortie de matrice. `keep` (hôtes connus non
+    `retired`) n'est jamais oublié, qu'il dorme, soit hors ligne ou inconnu ;
+    `keep=False` (doute du veilleur) n'oublie rien. `states` désigne dans `stuck` les exécutions
     dont tous les jobs non conclus attendent un hôte sans runner en ligne
     (`stuck_run`).
     """
@@ -171,9 +187,8 @@ def collect(api, repo, branch, store, *, states=None, now=None, stuck=None):
         if (stuck is not None and now is not None and run.get('status') in PENDING
                 and stuck_run(jobs.get('jobs', ()), states, now)):
             stuck.append(int(run['id']))
-    if hosts_vus:
-        asleep = {h for h, (kind, _) in (states or {}).items() if kind == 'asleep'}
-        store.forget_disks(repo, hosts_vus | asleep, older_than_s=FORGET_AGE)
+    if hosts_vus and keep is not False:
+        store.forget_disks(repo, hosts_vus | set(keep or ()), older_than_s=FORGET_AGE)
     return any(r.get('status') in PENDING for r in candidates)
 
 

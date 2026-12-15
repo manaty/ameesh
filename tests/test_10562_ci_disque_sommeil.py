@@ -150,7 +150,8 @@ class CollectTest(unittest.TestCase):
         states = {"ameesh-ci-1": ("asleep", NOW - 600), "ameesh-ci-2": ("offline", None),
                   "ameesh-ci-3": ("awake", None), "ameesh-ci-4": ("asleep", NOW - 3 * 86400)}
         self.assertTrue(ci_disk.collect(self.api(runs, jobs), REPO, "main", store,
-                                        states=states, now=NOW, stuck=stuck))
+                                        states=states, now=NOW, stuck=stuck,
+                                        keep={"ameesh-ci-4"}))
         self.assertEqual(stuck, [7])
         kept = store.forget_disks.call_args.args[1]
         self.assertIn("ameesh-ci-4", kept)
@@ -295,6 +296,56 @@ class DispatchTest(PgTestCase):
         body = json.loads(gh.return_value.run.call_args.args[1])
         self.assertEqual(body, {"ref": "main",
                                 "inputs": {"hosts": '["ameesh-ci-1", "ameesh-ci-3"]'}})
+
+    def test_inventory_beyond_forget_age_only_drops_hosts_without_runners(self):
+        # B de ameesh-cx2 / ameesh-dev3 (#55005, #55006) : un hôte endormi,
+        # hors ligne ou d'état inconnu, non sondé depuis plus de FORGET_AGE,
+        # garde sa ligne et ses alertes ; seul un hôte sans aucun runner
+        # inscrit (relevé frais) sort de l'inventaire.
+        self.db.execute("TRUNCATE ci_disk_state")
+        hosts = ("ameesh-ci-1", "ameesh-ci-2", "ameesh-ci-3", "ameesh-ci-4", "ameesh-ci-9")
+        now = time.time()
+        for host in hosts:
+            self.st.observe_disk(REPO, host=host, volume="/", run_id=1, sampled_ts=now - 3 * 86400,
+                                 free_bytes=40 * 1024**3, total_bytes=80 * 1024**3)
+        self.db.execute("UPDATE ci_disk_state SET seen_at = now() - interval '3 days'")
+        fresh = now - 60
+        runners = [dict(runner("ameesh-ci-1-1", True), seen_ts=fresh, state_seen_ts=fresh),
+                   dict(runner("ameesh-ci-2-1", False), seen_ts=fresh, state_seen_ts=fresh),
+                   dict(runner("ameesh-ci-3-1", False), seen_ts=fresh, state_seen_ts=fresh),
+                   dict(runner("ameesh-ci-4-1", False), seen_ts=fresh, state_seen_ts=fresh)]
+        states = {"ameesh-ci-1": ("awake", None), "ameesh-ci-2": ("asleep", now - 3 * 86400 + 60),
+                  "ameesh-ci-3": ("offline", None)}  # ameesh-ci-4 : inconnu
+        run = dict(id=50, head_branch="main", event="workflow_dispatch", status="completed")
+        api = CollectTest().api([run], {50: [dict(name="disque ameesh-ci-1", status="completed",
+                                                  conclusion="failure")]})
+        watcher = ci.Watcher(config.Config(), api=api, clock=lambda: now, log=lambda _t: None)
+        store_type = type(self.st)
+        with mock.patch.object(watcher, "discovered_workflows", return_value=(ci_disk.WORKFLOW,)), \
+                mock.patch.object(store_type, "all_runners", return_value=runners), \
+                mock.patch.object(ci_disk, "power", return_value=states), \
+                mock.patch.object(watcher, "_dispatch_disk"):
+            watcher._disks(self.db, REPO, ("main",))
+        left = sorted(r["host"] for r in self.st.disks())
+        self.assertEqual(left, ["ameesh-ci-1", "ameesh-ci-2", "ameesh-ci-3", "ameesh-ci-4"])
+        unreadable = sorted(f["host"] for f in ci_disk.findings(self.st.disks(), [], now, states=states)
+                            if f["type"] == "ci_disk_unreadable")
+        # éveillé sans sonde fraîche, hors ligne et inconnu alertent ; le
+        # sommeil confirmé garde sa mesure gelée sans alerte
+        self.assertEqual(unreadable, ["ameesh-ci-1", "ameesh-ci-3", "ameesh-ci-4"])
+
+    def test_doubt_on_the_runners_forgets_nothing(self):
+        self.assertEqual(ci_disk.retired(["ameesh-ci-9"], [], REPO, NOW), set())
+        stale = [runner("ameesh-ci-1-1", True, seen=NOW - 4000)]
+        self.assertEqual(ci_disk.retired(["ameesh-ci-9"], stale, REPO, NOW), set())
+        self.assertEqual(ci_disk.retired(["ameesh-ci-1", "ameesh-ci-9"], [runner("ameesh-ci-1-1", True)],
+                                         REPO, NOW), {"ameesh-ci-9"})
+        store = mock.Mock()
+        run = dict(id=7, head_branch="main", event="schedule", status="completed")
+        ci_disk.collect(CollectTest().api([run], {7: [dict(name="disque ameesh-ci-1",
+                                                            status="completed")]}),
+                        REPO, "main", store, keep=False)
+        store.forget_disks.assert_not_called()
 
     def test_cancel_rereads_the_run_and_its_jobs_and_spares_others(self):
         cancel = mock.Mock()

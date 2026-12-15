@@ -154,7 +154,10 @@ la réveillait et retenait l'arrêt des autres. Le veilleur le dispatche chaque
 heure avec l'entrée `hosts`, la liste des seules VM éveillées (un runner en
 ligne) ; une VM en sommeil confirmé (runners hors ligne et arrêt observé par
 l'adaptateur) garde sa dernière mesure, sans alerte si elle était fraîche à
-l'arrêt, et n'est pas oubliée. Une VM réveillée attend sa sonde jusqu'à
+l'arrêt. Comme la sonde ne vise plus toutes les VM, l'absence d'un job ne
+retire plus une VM : seule une VM sans aucun runner inscrit au dépôt (relevé
+frais) est oubliée après 24 h ; endormie, hors ligne ou d'état illisible,
+elle garde sa ligne et ses alertes. Une VM réveillée attend sa sonde jusqu'à
 90 minutes. Une VM hors ligne sans arrêt prouvé, ou d'état illisible, alerte
 comme avant. Une sonde ne forme jamais de groupe de réveil. Le veilleur
 annule une exécution de `ci-disque.yml` sur la base seulement si tous ses jobs
