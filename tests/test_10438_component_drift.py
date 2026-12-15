@@ -537,6 +537,107 @@ class WiringTest(unittest.TestCase):
         reconcile.assert_not_called()
 
 
+class WakeCatchupTest(unittest.TestCase):
+    """#10628 : aucun lot de retard au réveil d'un hôte burst avant la fin de
+    son rattrapage (constat #10627 : lot P2 ouvert à OnBootSec sur la sonde
+    locale encore à l'ancienne version)."""
+
+    def test_waking_host_opens_no_lot_while_catching_up(self):
+        store = FakeStore()
+        rep = report({("vm-1", "runtime"): obs(C)})
+        actions = cd.reconcile(store, rep, BOUNDS, pilot="pilote",
+                               waking={"vm-1"})
+        self.assertEqual(actions, [])
+        self.assertEqual(store.calls, [])
+        plan = plan_of(cd.assess(rep, BOUNDS, open_lots={}, pilot="pilote",
+                                 waking={"vm-1"}), "vm-1", "runtime")
+        self.assertEqual(plan.action, "none")
+        self.assertIn("rattrapage de réveil", plan.reason)
+        # Rattrapage fini (ou en échec) : la règle commune reprend.
+        actions = cd.reconcile(store, rep, BOUNDS, pilot="pilote")
+        self.assertEqual([a["action"] for a in actions], ["created"])
+
+    def test_waking_host_keeps_an_open_lot_followed(self):
+        store = FakeStore()
+        rep = report({("vm-1", "runtime"): obs(C)})
+        cd.reconcile(store, rep, BOUNDS, pilot="pilote")
+        up = report({("vm-1", "runtime"): obs(B)})
+        actions = cd.reconcile(store, up, BOUNDS, pilot="pilote",
+                               waking={"vm-1"})
+        self.assertEqual([a["action"] for a in actions], ["closed"])
+
+    def wake(self, latest, target, run=None):
+        from ameesh import release_cutoff, staging_wake, staging_watch
+        cfg = SimpleNamespace(project="ameesh")
+        with patch.object(staging_watch, "active_run",
+                          return_value=run or {"state": "idle"}), \
+                patch.object(release_cutoff, "staging_topology_of",
+                          return_value=SimpleNamespace(hosts=("vm-1",))), \
+                patch.object(staging_wake, "latest",
+                             side_effect=lambda db, host: latest.get(host)), \
+                patch.object(staging_wake, "current_target",
+                             side_effect=lambda db, host, topology=None:
+                             target.get(host)):
+            return cd.waking_hosts(object(), cfg, {"vm-1", "vm-2"})
+
+    def test_waking_hosts_reads_the_wake_journal_and_the_attestation(self):
+        self.assertEqual(self.wake({"vm-1": {"state": "running", "sha": B}},
+                                   {}), {"vm-1"})
+        # Reporté burst, demande pas encore créée : rattrapage à venir.
+        self.assertEqual(self.wake({}, {"vm-2": {"sha": B}}), {"vm-2"})
+        # Rattrapage en échec pour cette preuve : la règle commune reprend.
+        self.assertEqual(self.wake({"vm-2": {"state": "failed", "sha": B,
+                                             "proof_event": 7}},
+                                   {"vm-2": {"sha": B, "event_id": 7}}),
+                         frozenset())
+        # Même commit, nouvelle génération de preuve : l'échec précédent ne
+        # la couvre pas (staging_wake.ensure_request, #10564).
+        self.assertEqual(self.wake({"vm-2": {"state": "failed", "sha": B,
+                                             "proof_event": 7}},
+                                   {"vm-2": {"sha": B, "event_id": 9}}),
+                         {"vm-2"})
+        # Rattrapage fini : l'hôte n'est plus reporté.
+        self.assertEqual(self.wake({"vm-1": {"state": "done", "sha": B}},
+                                   {}), frozenset())
+
+    def test_staging_pass_in_progress_on_the_host_is_the_catchup(self):
+        # Passage staging ordinaire (sans demande wake) et dernière
+        # attestation qui dit encore l'hôte actif : le passage rattrape.
+        run = {"state": "active", "run": "r1", "sha": D,
+               "hosts": {"vm-1": "installer"}}
+        self.assertEqual(self.wake({}, {}, run), {"vm-1"})
+        # Un passage qui ne nomme aucun hôte couvre toute la séquence.
+        self.assertEqual(self.wake({}, {}, dict(run, hosts={})),
+                         {"vm-1", "vm-2"})
+        self.assertEqual(self.wake({}, {}, {"state": "unknown"}), frozenset())
+
+    def test_unreadable_wake_state_holds_nothing(self):
+        from ameesh import release_cutoff, staging_wake, staging_watch
+        with patch.object(staging_watch, "active_run",
+                          side_effect=RuntimeError("base")), \
+                patch.object(release_cutoff, "staging_topology_of",
+                          return_value=SimpleNamespace(hosts=("vm-1",))), \
+                patch.object(staging_wake, "latest",
+                             side_effect=RuntimeError("base")):
+            self.assertEqual(cd.waking_hosts(object(), None, {"vm-1"}),
+                             frozenset())
+
+    def test_entry_point_passes_the_waking_hosts(self):
+        document = SimpleNamespace(deployed=BOUNDS)
+        cfg = SimpleNamespace(project="ameesh", host="vm-1")
+        rep = report({("vm-1", "runtime"): obs(C)})
+        with patch.object(mechanics, "configured", return_value=document), \
+                patch.object(cd, "pilot_of", return_value="pilote"), \
+                patch.object(cd, "agents_of", return_value={}), \
+                patch.object(cd, "waking_hosts",
+                             return_value=frozenset({"vm-1"})) as waking, \
+                patch.object(cd, "reconcile", return_value=[]) as reconcile:
+            outcome = cd.reconcile_from_db(object(), cfg, rep)
+        self.assertEqual(waking.call_args.args[2], {"vm-1"})
+        self.assertEqual(reconcile.call_args.kwargs["waking"], {"vm-1"})
+        self.assertEqual(outcome["waking"], ["vm-1"])
+
+
 class PeriodicPassTest(unittest.TestCase):
     """Le passage n'est pas qu'une option manuelle : une minuterie le porte."""
 
