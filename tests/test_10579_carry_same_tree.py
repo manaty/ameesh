@@ -12,7 +12,9 @@ import tempfile
 import unittest
 from unittest import mock
 
-from ameesh import lot_class, verdict_carry
+from ameesh import freeze_gate, lot_class, verdict_carry, work
+
+from .test_5481_report_before_designation import _Reviewed
 
 ENV = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
            GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
@@ -118,6 +120,38 @@ class LotRepositoryTest(unittest.TestCase):
         with mock.patch.object(lot_class, "repository", return_value=None), \
                 mock.patch.object(lot_class, "declared_repo_paths", return_value=[]):
             self.assertEqual(verdict_carry._lot_repository(object(), {"app": "x"}, []), "")
+
+    def test_mirror_is_the_last_resort_for_a_named_repository(self) -> None:
+        with mock.patch.object(lot_class, "repository", return_value=None), \
+                mock.patch.object(lot_class, "named_repo_paths", return_value=[]), \
+                mock.patch.object(lot_class, "ensure_mirror",
+                                  return_value="/state/mirrors/manaty/nexlink") as mirror:
+            got = verdict_carry._lot_repository(object(), {"app": "nexlink"}, self.MARKS)
+        self.assertEqual(got, "/state/mirrors/manaty/nexlink")
+        self.assertEqual(mirror.call_args.args[2], "manaty/nexlink")
+
+
+class FreezeRepositoryFlowTest(_Reviewed):
+    """R1 dev3 : au premier gel, sans `--repo` ni radar, le report lit le dépôt
+    où le gel a résolu sa tête (`outcome["carry_repo"]`, repris par la CLI)."""
+
+    def test_the_freeze_hands_its_repository_to_the_carry(self) -> None:
+        import dataclasses
+        self.reviewed_freeze()
+        frozen = self.repo.adapt_test()
+        self.receipt(frozen)
+        no_radar = dataclasses.replace(self.cfg, radar={"projects": {}})
+        outcome: dict = {}
+        with mock.patch.object(freeze_gate, "_head_repos", return_value=[self.repo.root]):
+            work.milestone(self.db, self.lot, "frozen", sha=frozen, actor="author",
+                           outcome=outcome, defer_designation=True)
+        self.assertEqual(outcome.get("carry_repo"), self.repo.root, outcome)
+        with mock.patch.object(lot_class, "declared_repo_paths", return_value=[]):
+            lost = verdict_carry.would_carry(no_radar, self.db, self.lot, frozen)
+            self.assertEqual(lost["result"], "no-repository", lost)
+            carried = verdict_carry.carry(no_radar, self.db, self.lot,
+                                          repo=outcome["carry_repo"])
+        self.assertEqual(carried["result"], "carried", carried)
 
 
 if __name__ == "__main__":

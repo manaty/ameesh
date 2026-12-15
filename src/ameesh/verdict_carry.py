@@ -1766,6 +1766,8 @@ def _lot_repository(cfg, row: Mapping, marks) -> str:
     que l'hôte déclare pour l'app (`packet_watch`, `release`). Constat #10493 :
     un gel nexlink fait depuis un hôte sans `radar.projects.nexlink` et sans
     `--repo` rendait `no-repository` alors que sa marque nommait manaty/nexlink.
+    En dernier recours, le miroir nu de l'hôte pour ce dépôt (#9812). Au gel,
+    l'appelant passe d'abord le dépôt où la tête a été résolue (`carry_repo`).
     Un chemin n'est qu'une piste : seul le commit exact décide (`pinned`)."""
     from . import lot_class, review_authors
     try:
@@ -1784,6 +1786,13 @@ def _lot_repository(cfg, row: Mapping, marks) -> str:
     for candidate in candidates:
         if candidate and os.path.isdir(candidate):
             return candidate
+    if slug:
+        # #9812 : le miroir nu de l'hôte pour ce dépôt, ouvert au besoin (même
+        # garde de propriétaire que la porte) ; seule la tête exacte décide.
+        try:
+            return lot_class.ensure_mirror(cfg, dict(row), slug) or ""
+        except Exception:  # noqa: BLE001 - miroir impossible : aucun dépôt
+            return ""
     return ""
 
 
