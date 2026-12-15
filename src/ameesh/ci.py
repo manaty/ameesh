@@ -1211,6 +1211,8 @@ class Watcher:
         #: l'écriture d'annulation GitHub (`repos/<repo>/actions/runs/<id>/cancel`) ;
         #: None : `gh api -X POST` en production, jamais en test sans le dire
         self.cancel = cancel
+        #: #10562 : base de la sonde disque par dépôt, posée par `_guard`
+        self._probe_bases: dict[str, tuple] = {}
         self.log = log or (lambda _text: None)
         self.clock = clock or time.time
         self.dry_run = bool(dry_run)
@@ -2438,7 +2440,9 @@ class Watcher:
         """
         from . import plan_github
         try:
-            self._guard_state(db, repo, bases)
+            # #10562 : la base de la sonde disque, sans changer l'appel
+            self._probe_bases[repo] = (tuple(bases) or BASE_BRANCHES)[:1]
+            self._guard_state(db, repo)
         except plan_github.GithubRateLimited:
             # N5 #848 : un quota épuisé arrête le passage (tick le rattrape),
             # il n'est pas journalisé comme un échec de la garde.
@@ -2446,7 +2450,7 @@ class Watcher:
         except Exception as exc:  # noqa: BLE001 - jamais fatal au passage
             self.log("CI %s: guard failed (%s)" % (repo, " ".join(str(exc).split())[:200]))
 
-    def _guard_state(self, db, repo, bases=BASE_BRANCHES) -> None:
+    def _guard_state(self, db, repo) -> None:
         from . import ci_disk
         st = storage.of(db)
         now = float(self.clock())
@@ -2522,7 +2526,7 @@ class Watcher:
                         queued=int(snap["queued"]), oldest_id=snap["oldest_id"],
                         oldest_at=snap["oldest_at"], runners=snap["runners"])
                     covered += 1
-                    probe = ci_disk.probe_run(run, (tuple(bases) or BASE_BRANCHES)[:1])
+                    probe = ci_disk.probe_run(run, self._probe_bases.get(repo, BASE_BRANCHES[:1]))
                     for job in snap.get("queued_jobs") or ():
                         queued_jobs.append(dict(job, run_active=bool(snap.get("active")),
                                                 run_progress=snap.get("progress"),
