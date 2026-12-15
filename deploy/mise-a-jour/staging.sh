@@ -625,18 +625,20 @@ arrete_burst() {  # nom : 0 et la raison sur stdout si l'arret est solde
   return 1
 }
 # #9984 B (ameesh-cx2) : la detection precede le verrou et le debut exclusif.
-# Revalide chaque VM reportee : au depart, un reveil dans l'intervalle arrete
-# la sequence avant toute mutation ; a la fin, il interdit l'attestation.
-DRAINED_PERDUE=
+# Revalide chaque VM reportee : au depart comme a la fin, un reveil dans
+# l'intervalle laisse la VM reportee (raison `burst idle-drained`), jamais
+# tracee `verifier ko` ; la preuve reste PARTIELLE et l'hote y reste reporte
+# sans avoir ete verifie ni mis a jour (#10564).
+DRAINED_PERDUES=()
 revalider_reportees() {
   local nom raison
-  DRAINED_PERDUE=
+  DRAINED_PERDUES=()
   for nom in ${DRAINED_AGENTS[@]+"${DRAINED_AGENTS[@]}"}; do
     if raison=$(arrete_burst "$nom"); then
       DRAINED_RAISON[$nom]=$raison
     else
-      DRAINED_PERDUE=$nom
-      return 1
+      DRAINED_PERDUES+=("$nom")
+      DRAINED_RAISON[$nom]="$MARQUEUR_BURST : reveil constate avant ou pendant la sequence, hote non verifie ; mise a jour a son retour, jamais en dessous"
     fi
   done
   return 0
@@ -1817,8 +1819,10 @@ if [ "$A_BLANC" = 1 ]; then
   fi
   if [ "$SEQUENCE_COMPLETE" = 1 ]; then
     echo "  sequence complete et saine : attestation « staging actif » et courrier aux rapporteurs"
-  else
+  elif [ -n "$REVEIL_HOTE" ]; then
     echo "  sequence partielle : aucune attestation staging"
+  else
+    echo "  sequence partielle : attestation partielle des hotes actifs et courrier aux rapporteurs"
   fi
   exit 0
 fi
@@ -1848,15 +1852,14 @@ lancer_battement
 # #9984 B (ameesh-cx2) : la detection a eu lieu avant le verrou et le debut
 # exclusif. Une fois la sequence publiee `running`, revalide la preuve : un
 # reveil dans l'intervalle est vu, et l'adaptateur refuse tout poweron tant
-# que la sequence tient le journal partage. Rien n'a encore ete modifie.
-if ! revalider_reportees; then
-  echo "  $DRAINED_PERDUE : preuve d'arret solde perdue (reveil en cours) ; sequence arretee avant toute mutation" >&2
-  trace "$DRAINED_PERDUE" verifier ko "preuve d'arret solde perdue : reveil en cours, sequence arretee avant toute mutation"
-  arreter_battement
-  publier_suivi failed || true
-  SUIVI_DEMARRE=0
-  exit 1
-fi
+# que la sequence tient le journal partage. #10564 : l'hote reveille reste
+# reporte (`burst idle-drained`) ; seule la revalidation de FIN decide de la
+# preuve partielle (une panne passagere au depart puis preuve retrouvee en fin
+# doit donner une attestation complete, #10564 B1 auditeur).
+revalider_reportees
+for nom in ${DRAINED_PERDUES[@]+"${DRAINED_PERDUES[@]}"}; do
+  echo "  $nom : preuve d'arret solde perdue (reveil en cours) — reporte, non verifie, preuve partielle" >&2
+done
 if [ -z "$REVEIL_HOTE" ]; then
 if [ "$POSTE_ABSENT" = 1 ]; then
   trace pc-smichea absent reporte "$POSTE_RAISON"
@@ -2472,14 +2475,18 @@ if [ "${#NON_CONCLUANTS[@]}" -gt 0 ]; then
   echo "sonde non concluante (reportee au staging suivant) : ${NON_CONCLUANTS[*]}" >&2
 fi
 # #9984 B (ameesh-cx2) : revalide la preuve d'arret avant d'attester. Un
-# reveil survenu pendant la sequence (ou un poweron deja engage) interdit de
-# presenter cet hote comme absent : la sequence finit partielle, sans
-# attestation, et le staging suivant le prendra a son reveil.
-if ! revalider_reportees; then
+# reveil survenu pendant la sequence (ou un poweron deja engage) laisse
+# l'hote reporte (`burst idle-drained`), jamais ko ni absent non prouve ;
+# mais l'hote n'a ete ni verifie ni mis a jour : la preuve reste PARTIELLE
+# et un reveil de rattrapage est demande apres l'attestation (#10564).
+revalider_reportees
+if [ "${#DRAINED_PERDUES[@]}" -gt 0 ]; then
   SEQUENCE_COMPLETE=0
-  echo "  $DRAINED_PERDUE : preuve d'arret solde perdue avant l'attestation (reveil en cours) ; aucune attestation staging" >&2
-  trace "$DRAINED_PERDUE" verifier ko "preuve d'arret solde perdue avant attestation : reveil en cours, aucune attestation"
 fi
+for nom in ${DRAINED_PERDUES[@]+"${DRAINED_PERDUES[@]}"}; do
+  echo "  $nom : preuve d'arret solde perdue avant l'attestation (reveil en cours) — reporte, non verifie, preuve partielle, reveil de rattrapage demande" >&2
+  trace "$nom" absent reporte "${DRAINED_RAISON[$nom]}"
+done
 echo "traces : $JOURNAL"
 trace sequence sequence ok
 
@@ -2489,13 +2496,25 @@ trace sequence sequence ok
 # sante reelle) et si le commit relu apres la sequence est la cible ; chaque
 # rapporteur n'est reveille qu'une fois par commit. Un poste absent est admis :
 # l'attestation porte les quatre VM et `reportes` nomme le poste et sa mise a
-# jour a son retour. Un echec d'emission ne remet pas en cause le deploiement :
-# l'attestation reste, le relais operateur prend le courrier.
+# jour a son retour. #10564 : une sequence partielle (sous-ensemble, hote en
+# echec) publie une attestation PARTIELLE des seuls hotes actifs, qui nomme
+# reportes et non attestes ; elle n'est jamais une preuve complete. Un reveil
+# (#10501) n'ecrit toujours aucune attestation ici. Un echec d'emission ne
+# remet pas en cause le deploiement : l'attestation reste, le relais operateur
+# prend le courrier.
+SIGNAL_ACTIF=1
 if [ "$SEQUENCE_COMPLETE" != 1 ]; then
-  echo "signal actif : sequence partielle (${HOTES[*]}), aucune attestation staging" >&2
-else
+  if [ -n "$REVEIL_HOTE" ]; then
+    SIGNAL_ACTIF=0
+    echo "signal actif : sequence partielle (${HOTES[*]}), aucune attestation staging" >&2
+  else
+    echo "signal actif : sequence partielle (${HOTES[*]}), attestation partielle des hotes actifs" >&2
+  fi
+fi
+if [ "$SIGNAL_ACTIF" = 1 ]; then
   etape "signal actif staging ($SHA_TRAVE)"
   ARGS_ACTIF=(--sha "$SHA" --depuis "$DEPUIS")
+  [ "$SEQUENCE_COMPLETE" = 1 ] || ARGS_ACTIF+=(--partiel)
   [ "$SONDE" = 1 ] || ARGS_ACTIF+=(--sans-sonde)
   [ "$SANS_RETOUR" = 0 ] || ARGS_ACTIF+=(--sans-retour)
   for nom in "${HOTES[@]}"; do
@@ -2508,9 +2527,33 @@ else
   if [ "$SERVEUR_ABSENT" = 1 ]; then
     ARGS_ACTIF+=(--absent "$HOTE_SERVEUR=$SERVEUR_RAISON")
   fi
-  for nom in "${DRAINED_AGENTS[@]}"; do
+  for nom in ${DRAINED_AGENTS[@]+"${DRAINED_AGENTS[@]}"}; do
     ARGS_ACTIF+=(--absent "$nom=${DRAINED_RAISON[$nom]}")
   done
+  if [ "$SEQUENCE_COMPLETE" != 1 ]; then
+    # Une VM burst dont la preuve d'arret est perdue est reportee non
+    # verifiee : actif.py demande son reveil de rattrapage apres l'attestation.
+    for nom in ${DRAINED_PERDUES[@]+"${DRAINED_PERDUES[@]}"}; do
+      ARGS_ACTIF+=(--reveille "$nom")
+    done
+    # Un hote canonique ni actif ni reporte est nomme non atteste dans la
+    # preuve partielle (sous-ensemble --hotes, hote absent du tour).
+    for nom in "${ORDRE[@]}"; do
+      dans_hotes=0
+      for hote in "${HOTES[@]}"; do
+        [ "$hote" = "$nom" ] && { dans_hotes=1; break; }
+      done
+      [ "$dans_hotes" = 0 ] || continue
+      if [ "$nom" = pc-smichea ] && [ "$POSTE_ABSENT" = 1 ]; then continue; fi
+      if [ "$nom" = "$HOTE_SERVEUR" ] && [ "$SERVEUR_ABSENT" = 1 ]; then continue; fi
+      dans_drained=0
+      for hote in ${DRAINED_AGENTS[@]+"${DRAINED_AGENTS[@]}"}; do
+        [ "$hote" = "$nom" ] && { dans_drained=1; break; }
+      done
+      [ "$dans_drained" = 0 ] || continue
+      ARGS_ACTIF+=(--non-atteste "$nom=hors sequence partielle : non atteste")
+    done
+  fi
   for lot in ${VERIF_LOTS[@]+"${VERIF_LOTS[@]}"}; do
     ARGS_ACTIF+=(--lot "$lot")
   done
@@ -2518,13 +2561,15 @@ else
     ARGS_ACTIF+=(--rapporteur "$rapporteur")
   done
   rc=0
-  ATTESTATION_ACTIF="$TRAVAIL/actif-${SHA:0:12}.json"
+  suffixe_actif=""
+  [ "$SEQUENCE_COMPLETE" = 1 ] || suffixe_actif="-partiel"
+  ATTESTATION_ACTIF="$TRAVAIL/actif-${SHA:0:12}${suffixe_actif}.json"
   JOURNAL_ACTIF="$JOURNAL"
   # #3981 : depuis bureau-goal, actif.py tourne sur HOTE_OUTILS avec le venv et
   # la base d'une VM ; le journal local part avec lui. La preuve partagee est
   # un evenement `ameesh_events` que release_cutoff relit sur le poste.
   if [ "$OUTILS_DISTANTS" = 1 ]; then
-    ATTESTATION_ACTIF="$TRAVAIL_OUTILS/actif-${SHA:0:12}.json"
+    ATTESTATION_ACTIF="$TRAVAIL_OUTILS/actif-${SHA:0:12}${suffixe_actif}.json"
     JOURNAL_ACTIF="$TRAVAIL_OUTILS/staging-$(date +%F)-$$.jsonl"
     if copier_journal_outils "$JOURNAL" "$JOURNAL_ACTIF"; then
       py_sequence "$ACTIF_PY" --journal "$JOURNAL_ACTIF" "${ARGS_ACTIF[@]}" || rc=$?

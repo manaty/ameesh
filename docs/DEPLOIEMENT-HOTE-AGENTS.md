@@ -591,7 +591,13 @@ déclare absent (`absent`/`reporte` dans le journal), saute ses étapes
 déployés normalement ; l’attestation porte leurs preuves et le champ
 `reportes` nomme le poste, la raison et sa mise à jour « à son retour, jamais
 en dessous ». Un poste absent ne retient ni staging ni lots ; un poste présent
-mais omis de `--hotes` reste une séquence partielle, sans attestation. Un
+mais omis de `--hotes` reste une séquence partielle : elle publie une
+**attestation partielle** des seuls hôtes actifs (#10564), marquée
+`partiel: true`, qui nomme les reportés (`reportes`) et les non attestés
+(`non_attestes`, avec leur raison et l’état `ko` ou `non-atteste`), dans un
+fichier distinct `actif-<commit>-partiel.json`. Elle n’est jamais une preuve
+complète : `release_cutoff` la rejette comme telle, et son courrier porte
+l’en-tête « Staging partiel » avec chaque reporté, non attesté et KO nommé. Un
 **serveur sans accès root** (`manaty-mesh-1`, aucun exécutant, sauvegarde
 seulement) peut être reporté de la même façon avec
 `--absent manaty-mesh-1=raison` : les trois VM d’agents restent requises et
@@ -604,7 +610,29 @@ la preuve préfixée `burst idle-drained` (contrôle `draining`, libération
 la séquence la déclare `absent`/`reporte`, saute ses étapes et la nomme dans
 `reportes` — sans attendre son réveil, sans bloquer ni la prise de la demande,
 ni la quiescence, ni l’attestation. Le staging suivant, après réveil, la
-déploie ; elle n’est jamais laissée en dessous du commit attesté. Toute autre
+déploie ; elle n’est jamais laissée en dessous du commit attesté. Si la preuve
+d’arrêt soldé est perdue au départ après le verrou ou avant l’attestation
+(réveil constaté pendant la séquence, #10564), la VM reste reportée avec une
+raison préfixée `burst idle-drained` (« reveil constate avant ou pendant la
+sequence, hote non verifie ; mise a jour a son retour »), tracée
+`absent`/`reporte` au départ comme à la fin : elle n’est **jamais** tracée
+`verifier ko` et n’arrête plus la séquence, mais elle n’a été ni vérifiée ni
+mise à jour : la séquence publie donc une **preuve partielle** (`--partiel`)
+qui nomme le réveil non vérifié dans `reveilles` (et le reporté dans
+`reportes`). Après l’attestation, `actif.py` demande le réveil de rattrapage
+(`staging.wake`, cible le commit attesté) même pendant la fermeture de la
+séquence (`allow_busy`) ; l’adaptateur VM ne rouvre pas les prises d’un hôte
+qui atteint `ready` tant que la séquence tient le verrou (`staging_hold`),
+puis lit la preuve partielle comme cible et attend le réveil avant de rendre
+l’hôte. La preuve du réveil complète la partielle et la promeut en preuve
+complète quand plus aucun hôte n’est non attesté ni en réveil ; sinon elle
+reste partielle. Seule la revalidation de **fin** décide du caractère partiel :
+une panne passagère à la revalidation de départ suivie d’une preuve retrouvée
+à la fin donne une attestation complète. La demande de réveil est dédupliquée
+par hôte, commit **et preuve** (événement d’attestation courant) : une nouvelle
+preuve partielle du même commit réarme une demande, même si la précédente
+était `done` ou `failed` ; un wake `pending`/`running` du même commit couvre
+la nouvelle preuve. Toute autre
 VM d’agents (classe `baseline`, hôte `lost`, prises ouvertes, requête
 pendante, canon ou base illisible) reste requise, et une absence déclarée à
 la main pour une VM d’agents est refusée : seule la preuve de l’adaptateur
@@ -748,8 +776,18 @@ réellement installé par la séquence garde le retour `previous-sha` habituel.
 
 Le courrier nomme les hôtes prouvés, le commit **relu actif** sur chacun après
 la séquence, les preuves `installer`/`redemarrer`/`controler`/`sante`, les lots
-concernés et, s’il y a lieu, le poste reporté avec sa raison. Un échec, un
-retour automatique, une séquence partielle de VM (`--hotes`), un journal d’une
+concernés et, s’il y a lieu, le poste reporté avec sa raison. Une séquence
+partielle (#10564 : sous-ensemble `--hotes`, hôte en échec) appelle
+`actif.py --partiel` : la preuve des hôtes actifs reste aussi stricte qu’une
+séquence complète (mêmes étapes, même sonde réelle, au moins une sonde
+concluante), et l’attestation partielle nomme les reportés et les non
+attestés (`non_attestes`, raison et état `ko`/`non-atteste`) ; le courrier
+porte l’en-tête « Staging partiel », les lignes `KO` / `NON ATTESTE` et sa clé
+d’émission propre (`:partiel`). Une preuve partielle n’est jamais lue comme
+une preuve complète (`release_cutoff` la rejette), sauf par le rattrapage de
+réveil (`staging_wake.current_target`, `partial_attestation_valid`) qui en
+tire la cible d’un reporté burst en réveil non vérifié. Un échec, un
+retour automatique, un journal d’une
 autre exécution ou une santé sans sonde de remise réelle (`--sans-sonde`,
 `SONDE_<HOTE>=jamais`, ou toutes les personas menées occupées ou en pause)
 n’émettent **aucun signal de réussite** ; un hôte `sans-objet` (#9946 :
@@ -1186,7 +1224,10 @@ La passe ordinaire d'alertes lit ces événements depuis la base : un lanceur
 tué, figé ou privé de réseau n'a pas besoin de survivre pour que le retard soit
 signalé au pilote. Une sortie sans
 attestation reste `unattested`, jamais `completed`. Un sous-ensemble demandé
-explicitement se termine `partial`, sans prétendre attester le mesh.
+explicitement se termine `partial` et publie l'attestation partielle des seuls
+hôtes actifs (#10564), sans prétendre attester le mesh ; une attestation
+partielle ne solde ni une demande en échec ni un run `completed` dans les
+alertes ou l'exécuteur (au mieux `partial`).
 
 Le chemin avec relève utilise `ameesh.staging_executor` : la demande vit dans
 `staging.request`, et un service utilisateur dédié l'exécute depuis un arbre

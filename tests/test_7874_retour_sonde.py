@@ -84,6 +84,7 @@ class ClaimableReturnProbeTest(PgTestCase):
         hosts = mock.Mock()
         hosts.holds.return_value = []
         store = SimpleNamespace(host_lifecycle=storage.of(self.db).host_lifecycle,
+                                events=storage.of(self.db).events,
                                 operations=operations, hosts=hosts)
         played = []
 

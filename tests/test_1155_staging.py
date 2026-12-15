@@ -148,6 +148,19 @@ if [ "${1:-}" = -m ] && [ "${2:-}" = ameesh.host_cli ]; then
   # #10099 : la forme reelle du parseur, `host staging-off <hote>`.
   if [ "${3:-}" = host ] && [ "${4:-}" = staging-off ]; then
     set -- "$1" "$2" staging-off "$5"
+    # #10564 B1 (auditeur) : panne passagere sur une seule lecture (N), les
+    # autres lectures soldent l'arret (perte au depart puis preuve retrouvee).
+    panne=$(sed -n "s/^burst-panne=\([0-9][0-9]*\)=$4\$/\1/p" "$state/scenario" 2>/dev/null | head -1)
+    if [ -n "$panne" ]; then
+      compte=$(cat "$state/burst-$4.count" 2>/dev/null || echo 0)
+      compte=$((compte + 1))
+      printf '%s\n' "$compte" > "$state/burst-$4.count"
+      if [ "$compte" -eq "$panne" ]; then
+        exit 1
+      fi
+      echo "burst idle-drained: stop request done (generation 1, release epoch 1), claims closed"
+      exit 0
+    fi
     # #9984 B (ameesh-cx2) : preuve qui ne tient que N lectures, pour eprouver
     # la revalidation apres le verrou puis avant l'attestation.
     limite=$(sed -n "s/^burst-\([0-9][0-9]*\)=$4\$/\1/p" "$state/scenario" 2>/dev/null | head -1)
@@ -1921,7 +1934,7 @@ class StagingTest(unittest.TestCase):
         self.assertIn('non reportable', p.stderr)
         self.assertEqual(self.calls(), [])
 
-    def test_third_agent_alone_can_run_migrations_but_cannot_attest(self):
+    def test_third_agent_alone_can_run_migrations_and_attests_partially(self):
         p = self.run_vm('--hotes', 'ameesh-agents-3')
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual([a for a in self.actions() if a[1] == 'installer'],
@@ -1938,7 +1951,13 @@ class StagingTest(unittest.TestCase):
         # #5692 : dry-run du preflight, puis application.
         self.assertEqual(len(migrations), 2, self.calls())
         self.assertLess(sondes[0], migrations[0])
-        self.assertNotIn('actif.py', ' '.join(self.calls()))
+        ligne = self.actif_args()
+        self.assertIn('--partiel', ligne)
+        self.assertIn('--hote ameesh-agents-3=', ligne)
+        self.assertIn('--absent pc-smichea=', ligne)
+        self.assertIn('--non-atteste ameesh-agents-1=', ligne)
+        self.assertIn('--non-atteste ameesh-agents-2=', ligne)
+        self.assertIn('--non-atteste manaty-mesh-1=', ligne)
 
     def test_vm_migration_host_without_clone_is_refused_before_mutation(self):
         """#4050 : hote neuf sans clone de migrations (~/work/ameesh-release) :
@@ -2119,29 +2138,110 @@ class StagingTest(unittest.TestCase):
         self.assertIn('--absent ameesh-agents-2=burst idle-drained', ligne)
         self.assertIn('--hote ameesh-agents-1=', ligne)
         self.assertIn('--hote ameesh-agents-3=', ligne)
+        self.assertNotIn('--partiel', ligne)
+        self.assertNotIn('--reveille', ligne)
 
-    def test_burst_proof_lost_before_start_stops_the_sequence(self):
-        """#9984 B (ameesh-cx2) : la preuve lue avant le verrou est revalidee
-        une fois la sequence publiee `running`. Perdue, rien n'est mute."""
+    def test_burst_proof_lost_before_start_stays_reported(self):
+        """#10564 : la preuve relue avant le debut, perdue apres le verrou,
+        laisse la VM burst reportee (`burst idle-drained`) sans arreter la
+        sequence ni la tracer `ko` ; la preuve est PARTIELLE et demande son
+        reveil de rattrapage (#10564 B1)."""
         (self.state / 'scenario').write_text('burst-1=ameesh-agents-2\n')
         p = self.run_vm()
-        self.assertEqual(p.returncode, 1, p.stderr + p.stdout)
-        self.assertIn("preuve d'arret solde perdue", p.stderr)
-        self.assertEqual(self.actions(), [])
-        self.assertFalse([t for t in self.traces()
-                          if t['hote'] == 'ameesh-agents-2' and t['etape'] == 'absent'])
-        self.assertFalse([l for l in self.calls() if 'actif.py' in l])
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        self.assertFalse([a for a in self.actions() if a[0] == 'ameesh-agents-2'])
+        self.assertIn(('ameesh-agents-1', 'installer'), self.actions())
+        traces = self.traces()
+        self.assertFalse([t for t in traces
+                          if t['hote'] == 'ameesh-agents-2'
+                          and t['etape'] != 'absent'], traces)
+        absents = [t for t in traces
+                   if t['hote'] == 'ameesh-agents-2' and t['etape'] == 'absent']
+        self.assertTrue(absents, traces)
+        self.assertTrue(all(t['verdict'] == 'reporte' for t in absents), absents)
+        self.assertIn('burst idle-drained', absents[-1]['detail'])
+        self.assertIn('reveil', absents[-1]['detail'])
+        ligne = self.actif_args()
+        self.assertIn('--absent ameesh-agents-2=burst idle-drained', ligne)
+        self.assertNotIn('--hote ameesh-agents-2=', ligne)
+        self.assertIn('--partiel', ligne)
+        self.assertIn('--reveille ameesh-agents-2', ligne)
+        snapshots = [json.loads(l) for l in
+                     (self.state / 'staging-snapshots.jsonl').read_text().splitlines()]
+        self.assertEqual(snapshots[-1]['state'], 'partial', snapshots[-1])
 
-    def test_burst_proof_lost_before_attestation_withholds_it(self):
-        """#9984 B (ameesh-cx2) : un reveil survenu pendant la sequence
-        n'est jamais presente comme absent dans l'attestation."""
-        (self.state / 'scenario').write_text('burst-2=ameesh-agents-2\n')
+    def test_burst_proof_recovered_before_attestation_is_complete(self):
+        """#10564 B1 (auditeur) : panne passagere a la revalidation de depart
+        (preuve perdue) puis preuve retrouvee a la fin : la VM est reellement
+        arretee et soldee, la preuve est COMPLETE (pas de partielle orpheline
+        sans non-atteste ni reveil)."""
+        (self.state / 'scenario').write_text(
+            'burst-panne=2=ameesh-agents-2\n')
         p = self.run_vm()
         self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
-        self.assertIn("preuve d'arret solde perdue avant l'attestation", p.stderr)
-        self.assertIn('aucune attestation staging', p.stderr)
+        self.assertFalse([a for a in self.actions() if a[0] == 'ameesh-agents-2'])
         self.assertIn(('ameesh-agents-1', 'installer'), self.actions())
-        self.assertFalse([l for l in self.calls() if 'actif.py' in l])
+        absents = [t for t in self.traces()
+                   if t['hote'] == 'ameesh-agents-2' and t['etape'] == 'absent']
+        self.assertTrue(absents, self.traces())
+        self.assertEqual(absents[-1]['verdict'], 'reporte')
+        self.assertIn('burst idle-drained', absents[-1]['detail'])
+        ligne = self.actif_args()
+        self.assertIn('--absent ameesh-agents-2=burst idle-drained', ligne)
+        self.assertNotIn('--partiel', ligne)
+        self.assertNotIn('--reveille', ligne)
+        self.assertNotIn('aucune attestation', p.stderr)
+        snapshots = [json.loads(l) for l in
+                     (self.state / 'staging-snapshots.jsonl').read_text().splitlines()]
+        self.assertEqual(snapshots[-1]['state'], 'completed', snapshots[-1])
+
+    def test_burst_proof_lost_before_attestation_keeps_it_reported(self):
+        """#10564 : un reveil pendant la sequence laisse la VM reportee
+        (`burst idle-drained`), jamais ko ; la preuve reste partielle et son
+        reveil de rattrapage est demande, jamais une complete non verifiee."""
+        (self.state / 'scenario').write_text('burst-2=ameesh-agents-2\n')
+        p = self.run_vm('--rapporteurs', 'docs01')
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        self.assertIn(('ameesh-agents-1', 'installer'), self.actions())
+        traces = self.traces()
+        self.assertFalse([t for t in traces
+                          if t['hote'] == 'ameesh-agents-2'
+                          and t['etape'] != 'absent'], traces)
+        absents = [t for t in traces
+                   if t['hote'] == 'ameesh-agents-2' and t['etape'] == 'absent']
+        self.assertTrue(absents, traces)
+        self.assertIn('burst idle-drained', absents[-1]['detail'])
+        self.assertIn('reveil', absents[-1]['detail'])
+        self.assertIn('a son retour', absents[-1]['detail'])
+        ligne = self.actif_args()
+        self.assertIn('--absent ameesh-agents-2=burst idle-drained', ligne)
+        self.assertIn('--partiel', ligne)
+        self.assertIn('--reveille ameesh-agents-2', ligne)
+        self.assertNotIn('--hote ameesh-agents-2=', ligne)
+        self.assertNotIn('aucune attestation', p.stderr)
+        snapshots = [json.loads(l) for l in
+                     (self.state / 'staging-snapshots.jsonl').read_text().splitlines()]
+        self.assertEqual(snapshots[-1]['state'], 'partial', snapshots[-1])
+
+    def test_10564_subset_partiel_publie_attestation_des_actifs(self):
+        """#10564 : un `partial` publie l'attestation des seuls hotes actifs
+        et le courrier de fin, en nommant reportes et non attestes."""
+        p = self.run_vm('--hotes', 'ameesh-agents-1 ameesh-agents-2',
+                        '--rapporteurs', 'docs01')
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        self.assertIn('sequence partielle', p.stderr)
+        ligne = self.actif_args()
+        self.assertIn('--partiel', ligne)
+        self.assertIn('--hote ameesh-agents-1=', ligne)
+        self.assertIn('--hote ameesh-agents-2=', ligne)
+        self.assertNotIn('--hote ameesh-agents-3=', ligne)
+        self.assertIn('--absent pc-smichea=', ligne)
+        self.assertIn('--non-atteste ameesh-agents-3=', ligne)
+        self.assertIn('--non-atteste manaty-mesh-1=', ligne)
+        self.assertIn('--rapporteur docs01', ligne)
+        snapshots = [json.loads(l) for l in
+                     (self.state / 'staging-snapshots.jsonl').read_text().splitlines()]
+        self.assertEqual(snapshots[-1]['state'], 'partial', snapshots[-1])
 
     def test_vm_backup_failure_migrates_nothing(self):
         """Dump serveur en echec : ni migration ni installation."""
@@ -2248,11 +2348,23 @@ class StagingTest(unittest.TestCase):
         self.assertIn("declare absent par l'operateur", p.stdout)
         self.assertIn('--absent pc-smichea=', self.actif_args())
 
-    def test_vm_subset_of_two_vms_still_attests_nothing(self):
+    def test_vm_subset_of_two_vms_publishes_partial_attestation(self):
+        """#10564 : un sous-ensemble publie une attestation partielle des
+        seuls hotes actifs, nomme le reste non atteste, et le suivi `partial`."""
         p = self.run_vm('--hotes', 'ameesh-agents-1 ameesh-agents-2')
         self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
         self.assertIn('sequence partielle', p.stderr)
-        self.assertNotIn('actif.py', ' '.join(self.calls()))
+        ligne = self.actif_args()
+        self.assertIn('--partiel', ligne)
+        self.assertIn('--hote ameesh-agents-1=', ligne)
+        self.assertIn('--hote ameesh-agents-2=', ligne)
+        self.assertNotIn('--hote ameesh-agents-3=', ligne)
+        self.assertIn('--absent pc-smichea=', ligne)
+        self.assertIn('--non-atteste ameesh-agents-3=', ligne)
+        self.assertIn('--non-atteste manaty-mesh-1=', ligne)
+        snapshots = [json.loads(l) for l in
+                     (self.state / 'staging-snapshots.jsonl').read_text().splitlines()]
+        self.assertEqual(snapshots[-1]['state'], 'partial', snapshots[-1])
 
     def test_vm_hotes_naming_absent_poste_ignores_it(self):
         """Poste absent : nomme dans --hotes, il est ignore ; le reste est une
@@ -2264,7 +2376,13 @@ class StagingTest(unittest.TestCase):
         self.assertEqual([a for a in self.actions() if a[1] == 'installer'],
                          [('ameesh-agents-1', 'installer')])
         self.assertIn('sequence partielle', p.stderr)
-        self.assertNotIn('actif.py', ' '.join(self.calls()))
+        ligne = self.actif_args()
+        self.assertIn('--partiel', ligne)
+        self.assertIn('--hote ameesh-agents-1=', ligne)
+        self.assertIn('--non-atteste ameesh-agents-2=', ligne)
+        self.assertIn('--non-atteste ameesh-agents-3=', ligne)
+        self.assertIn('--non-atteste manaty-mesh-1=', ligne)
+        (self.state / 'calls.log').write_text('')
         p = self.run_vm('--hotes', 'pc-smichea ameesh-agents-1 ameesh-agents-2 ameesh-agents-3 manaty-mesh-1')
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn('--absent pc-smichea=', self.actif_args())
