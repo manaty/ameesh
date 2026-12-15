@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from unittest import mock
 
-from ameesh import exploitation, packet_candidates, packet_composition, work
+from ameesh import exploitation, packet_candidates, packet_composition, storage, work
 
 from .test_4572_slo_candidate_cause import _SloBase, _seuils
 from .test_5860_slo_creneau_manque import HEURE, _Cadence
@@ -110,6 +110,27 @@ class PretAuCreneauTest(_SloBase):
         lot = next(row for row in alert["lots"] if row["lot"] == self.lot["id"])
         self.assertEqual(lot["enrollment_deferred"]["checked_ts"], checked)
         self.assertIn("qualification failed", self.briefs(alert)["orch"])
+
+    def test_ejected_conflict_goes_to_holder_not_ready_group(self):
+        queue = [{"work_item_id": self.lot["id"], "state": "ejected",
+                  "reason": "stacked trial: conflict not covered on shared.py"}]
+        with mock.patch.object(type(storage.of(self.db).work), "queue", return_value=queue):
+            alerts = self.all_alerts(self.first + HEURE + 50 * 60)
+        grouped = self.of(alerts, "packet_ready_waiting")
+        self.assertEqual([x["lot"] for x in grouped[0]["lots"]], [self.other["id"]])
+        breach = next(a for a in self.of(alerts, "slo_breach")
+                      if a["lot"] == self.lot["id"])
+        self.assertIn("assignee", breach["targets"])
+        self.assertIn("queue remove", self.briefs(breach)["dev1"])
+        self.assertIn("shared.py", self.briefs(breach)["dev1"])
+
+    def test_ejected_alert_survives_stuck_train(self):
+        alert = {"type": "slo_breach", "step": "verdict_merge",
+                 "merge_target": "ameesh:main",
+                 "waiting": {"candidate": {"code": "queue-ejected"}}}
+        train = {"type": "train_stuck", "target": "ameesh:main"}
+        self.assertEqual(exploitation._slo_covered_by_train([train, alert]),
+                         [train, alert])
 
     def test_paquet_en_vol_tait_l_alerte_groupee(self):
         work.add(self.db, title="porteur", body="unités : #999999 @ cafebabe",
