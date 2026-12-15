@@ -452,6 +452,8 @@ class PassTest(PgTestCase):
         self.assertEqual(len(alerts), 1)
         self.assertEqual((alerts[0]["type"], alerts[0]["lot"], alerts[0]["responsible"]),
                          ("roadmap_exhausted", lot, "human:alice"))
+        # #10570 : sans lot en intake (hors le découpage), l'action d'avant
+        self.assertIn("add roadmap items", alerts[0]["detail"])
         # le premier lot démarrable réveille les dormeurs
         work.add(self.db, title="nouvelle étape", app="ameesh", actor="owner")
         asleep = [dict(registry.get(self.db, n), projects=["ameesh"], mode="execute")
@@ -460,6 +462,27 @@ class PassTest(PgTestCase):
         woken = [g for g in out if g["kind"] == "wake"]
         self.assertEqual(woken[0]["agents"], ["dev0", "dev1"])
         self.assertFalse(registry.get(self.db, "dev0")["operator_paused"])
+
+    def test_exhausted_alert_names_intake_lots_and_their_blocker(self):
+        # #10570 : l'alerte nomme les lots en intake et ce qui les retient, au
+        # lieu de « add roadmap items » quand du travail attend déjà.
+        self.run_pass(0)
+        self.run_pass(1800)
+        split = int(self.split_lots()[0]["id"])
+        work.note(self.db, split, "roadmap: épuisée ameesh (docs/ROADMAP.md)",
+                  actor="pilote")
+        held = int(work.add(self.db, title="étape confiée", app="ameesh",
+                            actor="owner")["id"])
+        self.db.execute("UPDATE work_items SET assignee = 'dev4' WHERE id = %s",
+                        (held,))
+        listing = self.listing() + [agent("auditeur", roles=["auditeur"])]
+        alerts = fd.exhausted_alerts(self.db, listing)
+        self.assertEqual(len(alerts), 1)
+        message = alerts[0]["detail"]
+        self.assertIn("1 lot(s) in intake", message)
+        self.assertIn("#%d assigned to dev4" % held, message)
+        self.assertNotIn("#%d " % split, message.split("Action:")[1].split("close")[0])
+        self.assertNotIn("add roadmap items", message)
 
 
 if __name__ == "__main__":
