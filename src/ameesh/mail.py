@@ -433,6 +433,64 @@ def _review_notice_head(db: Db, sender: str, recipient: str, kind: str,
         return ""
 
 
+#: #10609 : fenêtre dans laquelle un porteur « composition automatique » créé
+#: pour le destinataire prouve que `paquet-auto` compose ce projet (le tic est
+#: horaire ; trois créneaux couvrent un créneau sauté sans paquet).
+PACKET_AUTO_WINDOW_S = 3 * 3600
+_PACKET_AUTO_TITLE = "composition automatique"
+
+
+def _packet_ready_notice(db: Db, sender: str, recipient: str, kind: str,
+                         payload: dict | None, work_item_id: str | None,
+                         body: str) -> bool:
+    """#10609 : l'avis « lot prêt pour le paquet » d'un auteur à son pilote,
+    pendant que `paquet-auto` compose, part-il sans réveil ?
+
+    Vrai quand `sender` porte le lot, que le lot est `validated` (verdicts
+    acquis, il attend son paquet) et que `recipient` tient un porteur
+    « composition automatique » du même projet créé depuis moins de
+    `PACKET_AUTO_WINDOW_S` : le composeur sans agent prend les candidats
+    prêts, le pilote n'a aucun geste à faire (environ 5 tours de mesh-design
+    par jour sans geste, mesure de l'auditeur du 15/12). Le message reste lu
+    au tour suivant du pilote. Un urgent, un humain, une question, une
+    réponse, un lot dans un autre état ou une lecture impossible gardent le
+    réveil.
+    """
+    if kind != "notify" or "?" in str(body or ""):
+        return False
+    if payload is not None and not isinstance(payload, dict):
+        return False
+    if (payload or {}).get("urgent") or (payload or {}).get("human"):
+        return False
+    if not str(work_item_id or "").strip().isdigit():
+        return False
+    if not sender or sender.startswith("human:") or sender == "ameesh":
+        return False
+    if storage.is_remote(db):
+        return False
+    try:
+        from . import packet_composition
+        work = storage.of(db).work
+        lot = work.get_brief(int(work_item_id))
+        if not lot or lot.get("state") != "validated" \
+                or str(lot.get("assignee") or "") != sender \
+                or packet_composition.is_carrier(branch=str(lot.get("branch") or ""),
+                                                 title=str(lot.get("title") or "")):
+            return False
+        app = str(lot.get("app") or "")
+        since = time.time() - PACKET_AUTO_WINDOW_S
+        for row in work.items(state=None, assignee=recipient, limit=30):
+            title = str(row.get("title") or "")
+            if (str(row.get("app") or "") == app
+                    and packet_composition.HOURLY_TITLE_RE.match(title)
+                    and _PACKET_AUTO_TITLE in title
+                    and float(row.get("created_ts") or 0.0) >= since):
+                return True
+        return False
+    except Exception:  # noqa: BLE001 - un avis reste actif plutôt que perdu
+        return False
+
+
 def _recipient_primary(db: Db, recipient: str) -> str:
     """Nom primaire du destinataire, celui sous lequel sa boîte est lue.
 
@@ -571,6 +629,9 @@ def send(
     if in_reply_to is None:
         passive_head = _review_notice_head(db, sender, recipient, kind,
                                            payload, work_item_id, body)
+        if not passive_head and _packet_ready_notice(
+                db, sender, recipient, kind, payload, work_item_id, body):
+            payload = dict(payload or {}, info=True, packet_auto=True)
     # #9886 (B relecteur impl-11) : la classification d'un verdict de blocage
     # et son dépôt forment une seule opération sous le verrou du lot. Le gel
     # tient la ligne `work_items` `FOR NO KEY UPDATE` jusqu'à son commit ; la

@@ -939,8 +939,12 @@ def porteurs_actifs(lots) -> set[str]:
     porteur est reveille. Un lot deja promu ou ferme, ou un lot illisible,
     ne reveille personne. Une base injoignable propage l'erreur : l'appelant
     garde alors l'urgence d'avant, pour ne pas perdre le geste.
+
+    #10609 : un porteur de paquet (`integration/paquet*`) n'attend aucun geste
+    de son pilote a l'activation : ses membres sont les lots actifs, leurs
+    porteurs sont reveilles ; le pilote recoit le courrier en info.
     """
-    from ameesh import work_lifecycle
+    from ameesh import packet_composition, work_lifecycle
     noms = set()
     if not lots:
         return noms
@@ -954,6 +958,9 @@ def porteurs_actifs(lots) -> set[str]:
             if not item:
                 continue
             if work_lifecycle.phase(item) in LOTS_CLOS:
+                continue
+            if packet_composition.is_carrier(branch=str(item.get("branch") or ""),
+                                             title=str(item.get("title") or "")):
                 continue
             nom = str(item.get("assignee") or "").strip()
             if nom:
