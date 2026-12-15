@@ -460,6 +460,56 @@ class TrainAdmissionsTest(PgTestCase):
             self.enrollment(preparation).enroll(candidate, base, actor="next-cutoff")
         self.assertEqual(self.ops.queue(None)[0]["state"], "ejected")
 
+    def test_10575_removed_receipt_does_not_block_same_head_refreeze_enrollment(self):
+        """#10575 : un vrai regel sur la même tête crée un nouveau gel et réarme."""
+        base, _, head, item, candidate, preparation, old_entry = self.enrollment_fixture()
+        enrollment = self.enrollment(preparation)
+        first = enrollment.enroll(candidate, base, actor="fixture")
+        self.assertTrue(self.ops.queue_remove(item, note="taken out", actor="fixture"))
+        with self.assertRaisesRegex(train.TrainError, "allocation of this freeze was withdrawn"):
+            enrollment.enroll(candidate, base, actor="fixture")
+        refreeze = self.ops.add_milestone(item, "frozen", sha=head, actor="fixture",
+                                          verdict=None, note="regel sur la meme tete")
+        self.assertNotEqual(refreeze["id"], old_entry["frozen_id"])
+        renewed = dict(candidate, candidate=dict(candidate["candidate"], declared=refreeze))
+        result = enrollment.enroll(renewed, base, actor="fixture")
+        self.assertEqual(result["entry"]["frozen_id"], refreeze["id"])
+        self.assertEqual(result["entry"]["frozen_sha"], head)
+        self.assertGreater(result["entry"]["generation"], first["entry"]["generation"])
+
+    def test_10575_withdrawn_receipt_refusal_names_exact_refreeze_gesture(self):
+        """#10575 : le refus nomme le gel courant et le geste exact de regel.
+
+        Un `work move` vers qa/validated ne crée pas de nouveau gel (#5481) ;
+        le message doit donc porter la commande de gel et le dire explicitement.
+        """
+        base, _, head, item, candidate, preparation, old_entry = self.enrollment_fixture()
+        enrollment = self.enrollment(preparation)
+        enrollment.enroll(candidate, base, actor="fixture")
+        self.assertTrue(self.ops.queue_remove(item, note="taken out", actor="fixture"))
+        with self.assertRaises(train.TrainError) as caught:
+            enrollment.enroll(candidate, base, actor="fixture")
+        message = str(caught.exception)
+        self.assertIn("allocation of this freeze was withdrawn", message)
+        self.assertIn("#%d" % old_entry["frozen_id"], message)
+        self.assertIn("ameesh work milestone %d frozen --sha %s" % (item, head), message)
+        self.assertIn("does not create a new freeze", message)
+
+    def test_10575_existing_row_refusal_names_exact_refreeze_gesture(self):
+        """#10575 : le retrait manuel puis le regel sont nommés sans ambiguïté."""
+        base, _, head, item, candidate, preparation, _ = self.enrollment_fixture()
+        enrollment = self.enrollment(preparation)
+        enrollment.enroll(candidate, base, actor="fixture")
+        self.ops.queue_update(item, state="ejected", reason="stacked trial",
+                              note="ejected", actor="radar")
+        with self.assertRaises(train.TrainError) as caught:
+            enrollment.enroll(candidate, base, actor="fixture")
+        message = str(caught.exception)
+        self.assertIn("existing queue row blocks it", message)
+        self.assertIn("ameesh work queue remove %d" % item, message)
+        self.assertIn("ameesh work milestone %d frozen --sha %s" % (item, head), message)
+        self.assertIn("does not create a new freeze", message)
+
     def test_recorded_enrollment_survives_clone_loss_and_fresh_connection_then_reports_withdrawal(self):
         base, _, _, item, candidate, preparation, _ = self.enrollment_fixture()
         admitted = self.enrollment(preparation).enroll(candidate, base, actor="fixture")
