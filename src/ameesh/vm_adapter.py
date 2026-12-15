@@ -1325,12 +1325,12 @@ def tick_target(cfg, db, policy, host, provider, *, probe=run_probe,
             settings = ci_transition_settings(target)
             observation = host_release.ci_reservation_observe(
                 db, cfg, host, ci_read, now=queue.now(), ttl_s=settings['reservation_ttl_s'])
-        except Exception:
+        except Exception as error:  # noqa: BLE001 - fixed redacted motif only
+            reason = host_release.ci_reservation_reason(error)
             if not control or control.get('return_requested_ts') is None:
                 if not ci_draining_without_evidence(queue, host, control, slot):
-                    return ci_observe(policy, host, provider, queue,
-                                      'CI reservation evidence unavailable')
-                queue.return_intent(host, reason='CI reservation evidence unavailable')
+                    return ci_observe(policy, host, provider, queue, reason)
+                queue.return_intent(host, reason=reason)
                 control = queue.control(host)
             observation = {'waiting': None}
         if observation['waiting']:
