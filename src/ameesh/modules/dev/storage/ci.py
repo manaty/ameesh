@@ -699,6 +699,29 @@ class CiResults(DevDomain, interface.CiResults):
             "ON CONFLICT (repo, host, volume) DO UPDATE SET seen_at = now()",
             (repo, host, volume))
 
+    def ci_boot_evidence(self, host, repo):
+        """Latest consistent physical sample for the enrolled repository only.
+
+        Missing or conflicting identities are not continuity evidence.  Query
+        the physical dev relation, including after its schema cutover.
+        """
+        if not isinstance(repo, str) or not repo or not isinstance(host, str) or not host:
+            return None
+        rows = self.db.query("""
+            WITH samples AS (
+                SELECT boot_id, boot_time, sampled_at
+                FROM ci_disk_state
+                WHERE lower(repo)=lower(%s) AND host=%s AND sampled_at IS NOT NULL
+            )
+            SELECT min(boot_id) AS boot_id, min(boot_time) AS boot_time,
+                   extract(epoch FROM max(sampled_at))::float8 AS sampled_ts
+            FROM samples WHERE sampled_at=(SELECT max(sampled_at) FROM samples)
+            HAVING count(*) > 0 AND count(boot_id)=count(*)
+               AND count(boot_time)=count(*) AND count(DISTINCT boot_id)=1
+               AND count(DISTINCT boot_time)=1
+        """, (repo, host))
+        return rows[0] if rows else None
+
     def observe_disk(self, repo, *, host, volume, run_id, sampled_ts,
                      free_bytes, total_bytes, boot_id=None, boot_time=None) -> None:
         self.db.execute(
