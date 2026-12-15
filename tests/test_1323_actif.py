@@ -462,6 +462,28 @@ class ActifTest(unittest.TestCase):
             self.assertEqual(self.porteurs_actifs_reel([]), set())
         connect.assert_not_called()
 
+    def test_porteur_de_paquet_ne_reveille_pas_son_pilote(self):
+        """#10609 : un porteur de paquet fusionne n'attend aucun geste de son
+        pilote ; le porteur d'un membre reste reveille."""
+        lots = {
+            '921': {'state': 'delivered', 'legacy_state': 'merged',
+                    'assignee': 'pilote',
+                    'branch': 'integration/paquet-h-20261215-09',
+                    'title': 'Paquet horaire h-20261215-09 — composition automatique'},
+            '922': {'state': 'delivered', 'legacy_state': 'merged',
+                    'assignee': 'pilote', 'branch': '',
+                    'title': 'Paquet horaire h-20261215-10 — composition automatique'},
+            '923': {'state': 'delivered', 'legacy_state': 'merged',
+                    'assignee': 'docs01', 'branch': 'lot/923-x', 'title': 'x'},
+        }
+        con = mock.MagicMock()
+        with mock.patch.object(self.actif.db_mod, 'connect', return_value=con), \
+             mock.patch.object(self.actif.config, 'load', return_value=object()), \
+             mock.patch.object(self.actif.work, 'get_brief',
+                               side_effect=lambda conn, lot: lots.get(str(lot))):
+            self.assertEqual(self.porteurs_actifs_reel(['921', '922', '923']),
+                             {'docs01'})
+
     def test_porteurs_illisibles_gardent_l_urgence(self):
         """#10017 : une base de lots illisible ne doit pas eteindre le geste ;
         le repli est l'urgence d'avant, et l'ecart est dit."""
