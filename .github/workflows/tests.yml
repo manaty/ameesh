@@ -401,9 +401,12 @@ jobs:
     runs-on: ${{ inputs.psql-full && 'ubuntu-latest' || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.AMEESH_CI_PRIO == 'on' && (startsWith(github.ref, 'refs/heads/integration/') || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.base_ref, 'integration/') || startsWith(github.base_ref, 'release/') || startsWith(github.head_ref, 'integration/') || startsWith(github.head_ref, 'release/') || (github.event_name == 'pull_request' && contains(fromJSON(vars.AMEESH_CI_PRIO_PRS || '[]'), github.event.pull_request.number)) || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && '["self-hosted", "linux", "ameesh-ci-pool"]' || '["self-hosted", "linux", "ameesh-ci"]') || 'ubuntu-latest') }}
     timeout-minutes: 5
     # #1635 : dispatch-guard.py lit les PR ouvertes
+    # #10571 : `actions: read` pour relire les runs, jobs et artefacts des
+    # paquets terminés (recalibrage automatique des vitesses d'hôtes).
     permissions:
       contents: read
       pull-requests: read
+      actions: read
     env:
       # #833 : sur une poussée, le diff va du commit d'avant la poussée
       # (`github.event.before`; vide hors push) à la tête, pas seulement HEAD^1.
@@ -714,8 +717,12 @@ jobs:
           # #9847 : le routage par hôte d'une poussée sur main n'a lieu que
           # dans le pool prioritaire, seul endroit où `runs-on` lit l'étiquette.
           AMEESH_CI_PRIO: ${{ vars.AMEESH_CI_PRIO }}
+          # #10571 : jeton en lecture seule, pour relire les derniers paquets
+          # terminés (jobs et plan) et recalibrer les vitesses d'hôtes.
+          GH_TOKEN: ${{ github.token }}
         run: |
           python3 scripts/test-plan.py plan --out plan.json --map carte/carte.json.gz \
+            --hosts-calibration auto \
             --event "${{ github.event_name }}" \
             --base "$AMEESH_CI_BASE" --ref "$AMEESH_CI_REF" \
             --base-ref "$BASE_REF" --head-ref "$HEAD_REF" --mode "$AMEESH_CI_MODE" \
