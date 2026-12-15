@@ -271,6 +271,8 @@ class AutorisationTest(Base):
 
 
 class MarqueurTest(Base):
+    @unittest.skipUnless(os.path.isdir("/proc/self"),
+                         "procfs requis pour prouver le marqueur node")
     def test_release_pr_proof_merge_autorise(self):
         repo, _script = self.git_checkout(content=SCRIPT_JS,
                                           name="nexlink-node")
@@ -287,6 +289,47 @@ class MarqueurTest(Base):
         self.assertEqual(sortie.returncode, 3, sortie.stderr)
         self.assertEqual(self.appels(), [
             "pr merge 5059 --repo manaty/nexlink --merge"])
+
+    def test_sans_procfs_le_marqueur_node_est_refuse(self):
+        # #10567 : sans /proc (macOS), l'ancêtre node ne peut pas être prouvé ;
+        # la garde refuse en fermant, elle n'accorde pas le marqueur par
+        # défaut. Le shim est lancé avec `/proc` rendu illisible, comme sur
+        # macOS, pour que ce témoin tourne aussi sous Linux.
+        repo, _script = self.git_checkout(content=SCRIPT_JS,
+                                          name="nexlink-sans-procfs")
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node absent")
+        absent = self.racine / "proc-absent"
+        shim_sans_procfs = self.racine / "gh-sans-procfs"
+        shim_sans_procfs.write_text(
+            "#!%s\n"
+            "import os, runpy, sys\n"
+            "_join = os.path.join\n"
+            "def _sans_proc(*parts):\n"
+            "    chemin = _join(*parts)\n"
+            "    if chemin == '/proc' or chemin.startswith('/proc/'):\n"
+            "        return _join(%r, chemin[len('/proc/'):].lstrip('/'))\n"
+            "    return chemin\n"
+            "os.path.join = _sans_proc\n"
+            "shim = %r\n"
+            "sys.argv = [shim] + sys.argv[1:]\n"
+            "runpy.run_path(shim, run_name='__main__')\n"
+            % (sys.executable, str(absent), self.shim), encoding="utf-8")
+        shim_sans_procfs.chmod(0o755)
+        tour = dict(self.env)
+        tour["SHIM"] = str(shim_sans_procfs)
+        sortie = subprocess.run(
+            [node, "scripts/release-pr-proof.mjs", "merge", "--pr", "5059",
+             "--repo", "manaty/nexlink", "--apply"],
+            env=tour, cwd=repo, capture_output=True, text=True, timeout=60)
+        self.assertEqual(sortie.returncode, 1, sortie.stderr)
+        self.assertIn("refus de `gh pr merge`", sortie.stderr)
+        self.assertIn("release/11do", sortie.stderr)
+        self.assertIn("branche de production main", sortie.stderr)
+        self.assertEqual(self.appels(), [
+            "pr view 5059 --repo manaty/nexlink --json "
+            "headRefName,baseRefName,url,number"])
 
     def test_executable_arbitraire_argv0_node_refuse(self):
         # B de revue cx2 #53309 : argv[0] ne prouve pas node. Un python lancé

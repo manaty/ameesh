@@ -85,6 +85,7 @@ OFFLOAD_LOCAL_GRACE_S = 15.0
 CAUSES = (
     "card-missing",       # carte absente, illisible ou sans commit
     "card-stale",         # carte trop vieille ou sans ancêtre commun avec la tête
+    "foundation-changed",  # socle de test modifié : la suite complète est imposée (#10570)
     "selection-unsafe",   # le plan n'est pas sûr (fondation, bloc inconnu, retrait…)
     "plan-path-conflict",   # un parent du plan est un fichier au SHA (conflit D/F, #1820)
     "selection-full",     # le plan retombe sur la suite complète : refus (repli contrat #3800)
@@ -976,6 +977,13 @@ def selection(plan: dict, *, head: str, base: str = "", plan_path: str = "",
     modules = planned_modules(plan)
     mode = str(sel.get("mode") or "")
     if fallback is None:
+        foundation = [str(p) for p in (plan.get("foundation") or ()) if p]
+        if foundation:
+            #: #10570 : un changement de socle impose la suite complète quelle
+            #: que soit la carte ; la cause dite en premier est celle-là, pas
+            #: une carte périmée qui l'accompagne.
+            causes.append("foundation-changed")
+            why.append("socle de test modifié: %s" % foundation[0])
         if not card or not card.get("used"):
             problem = str((card or {}).get("problem") or "carte absente")
             causes.append("card-missing" if _missing(problem) else "card-stale")

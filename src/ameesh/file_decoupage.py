@@ -2029,6 +2029,54 @@ def exhausted_projects(db, projects) -> set | None:
     return out
 
 
+#: #10570 : nombre de lots d'intake nommés dans l'alerte `roadmap_exhausted`
+EXHAUSTED_INTAKE_LIMIT = 8
+
+
+def intake_reasons(db, lots: list, project: str, *, exclude=(),
+                   now: float | None = None,
+                   limit: int = EXHAUSTED_INTAKE_LIMIT) -> tuple[int, str]:
+    """#10570 : les lots en intake de `project` et ce qui les retient, pour que
+    le pilote d'une feuille de route épuisée voie pourquoi ils ne démarrent
+    pas (« #12 assigned to dev0; #15 waits on #3 »). Mêmes lectures que la
+    mesure (`planned_waits`, garde d'empreinte partagée) : jamais une copie.
+    `exclude` : le lot de découpage lui-même. Rend `(nombre, texte)` ; une
+    lecture en échec lève, l'appelant se tait."""
+    from . import projects as projects_mod
+    intake = sorted((lot for lot in lots
+                     if lot.get("state") == lifecycle.REQUESTED
+                     and not lifecycle.is_follow_up(lot)
+                     and int(lot["id"]) not in {int(i) for i in exclude}
+                     and projects_mod.lot_project(lot) == project),
+                    key=lambda lot: int(lot["id"]))
+    if not intake:
+        return 0, ""
+    waits = planned_waits.read(db, intake, now=now)
+    footprint = su.footprint_blockers(db, su.waiting_project_lots(intake), lots)
+    parts = []
+    for lot in intake[:limit]:
+        ident = int(lot["id"])
+        external = (lot.get("external_executor") or "").strip()
+        assignee = (lot.get("assignee") or "").strip()
+        if external:
+            parts.append("#%d reserved for external executor %s" % (ident, external))
+        elif ident in waits:
+            parts.append(su.waiting_text({ident: waits[ident]}))
+        elif assignee:
+            parts.append("#%d assigned to %s" % (ident, assignee))
+        elif ident in footprint:
+            parts.append(su.waiting_text({ident: {
+                "what": "footprint",
+                "lots": [int(b["id"]) for b in footprint[ident]]}}))
+        elif su.is_backlog_item(lot):
+            parts.append("#%d is an improvement basket item" % ident)
+        else:
+            parts.append("#%d has no blocker (startable)" % ident)
+    if len(intake) > limit:
+        parts.append("…")
+    return len(intake), "; ".join(parts)
+
+
 def exhausted_alerts(db, listing: list) -> list:
     """`roadmap_exhausted` : un lot de découpage ouvert dont la **dernière**
     note de feuille de route est `roadmap: épuisée <projet>` (#4623 : une
@@ -2037,6 +2085,7 @@ def exhausted_alerts(db, listing: list) -> list:
     qu'elle dure."""
     from . import projects as projects_mod
     out = []
+    lots = None
     projects = sorted({p for row in listing for p in projects_mod.agent_projects(row)})
     for project in projects:
         try:
@@ -2049,14 +2098,31 @@ def exhausted_alerts(db, listing: list) -> list:
         if not exhausted(notes, project):
             continue
         rows = [row for row in listing if project in projects_mod.agent_projects(row)]
+        #: #10570 : les lots en intake et leur blocage, lus seulement pour un
+        #: projet épuisé ; une lecture en échec rend l'action d'avant.
+        count, reasons = 0, ""
+        try:
+            if lots is None:
+                lots = [lot for lot in storage.of(db).operations.open_lots_activity(None)
+                        if not lifecycle.is_follow_up(lot)]
+            count, reasons = intake_reasons(db, lots, project,
+                                            exclude=(int(split["id"]),))
+        except Exception:  # noqa: BLE001 - le détail ne retient pas l'alerte
+            count, reasons = 0, ""
+        if count:
+            action = ("Action: %d lot(s) in intake are not started (%s): unblock "
+                      "or assign them, add a decision (ameesh decide), or close #%d"
+                      % (count, reasons, int(split["id"])))
+        else:
+            action = ("Action: add roadmap items or a decision (ameesh decide), "
+                      "or close #%d" % int(split["id"]))
         out.append(su._alert(
             "roadmap_exhausted", None, None, 1, None,
             "roadmap exhausted for %s: the pilot noted it on split lot #%d; idle "
             "execution agents are asleep until a startable lot, an assigned actionable "
             "lot, or pilot/orchestrator mail arrives, or the pilot notes `%s %s`; "
-            "burst hosts are released by the host drain (#3167 B). Action: add "
-            "roadmap items or a decision (ameesh decide), or close #%d" % (
-                project, int(split["id"]), REOPENED_PREFIX, project, int(split["id"])),
+            "burst hosts are released by the host drain (#3167 B). %s" % (
+                project, int(split["id"]), REOPENED_PREFIX, project, action),
             lot=int(split["id"]), project=project,
             responsible=_owner_of(rows)))
     return out

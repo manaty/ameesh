@@ -908,7 +908,8 @@ FALLBACK_MODULES = ("test_cluster", "test_l161f_plan")
 #: refus de sélection qui déclenchent le repli (une tête déplacée, un plan
 #: illisible ou une panne d'hôte n'en sont pas : ils ne se prouvent pas par des
 #: contrats)
-FALLBACK_CAUSES = ("selection-full", "selection-unsafe", "card-missing", "card-stale")
+FALLBACK_CAUSES = ("selection-full", "selection-unsafe", "card-missing", "card-stale",
+                   "foundation-changed")
 
 
 def _comparison(prepared: Prepared, base: str, head: str) -> str:
