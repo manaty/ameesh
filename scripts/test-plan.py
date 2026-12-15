@@ -1972,12 +1972,25 @@ def hosts_from_file(path: str | os.PathLike) -> tuple[str, str]:
 #: (réglage explicite, y compris `off`) ; à défaut, une mesure fraîche
 #: remplace les vitesses du fichier livré ; mesure absente, périmée ou
 #: incomplète : le fichier livré reste le repli.
+#: #10593 — la mesure d'un seul run alterne la surcharge entre ci-1 et ci-2
+#: (bruit de mesure et rétroaction de la charge sur la vitesse) : les deux
+#: mesures fraîches consécutives d'un même épisode de placement sont lissées
+#: par la moyenne arithmétique de leurs vitesses relatives. Un écart de plus
+#: de `CALIBRATION_EPISODE_MAX_DRIFT` sur un hôte, ou un hôte le plus rapide
+#: différent, signe un changement de matériel : la dernière mesure seule est
+#: gardée pour réagir immédiatement. Historique absent, périmé (plus de
+#: `CALIBRATION_MAX_AGE_H`), illisible ou d'un autre jeu d'hôtes : la dernière
+#: mesure seule, jamais une erreur (le bruit observé sur quatre paquets
+#: atteint 22 % sur un couple : le repli est alors la mesure seule, comme
+#: avant #10593, jamais pire).
 CALIBRATION_SCHEMA = "ameesh-ci-host-measure/1"
 CALIBRATION_WORKFLOW = "tests.yml"
 CALIBRATION_BRANCH_PREFIXES = ("integration/", "release/")
 CALIBRATION_MAX_AGE_H = 24
 CALIBRATION_MIN_SAMPLES = 2
 CALIBRATION_RUN_LIMIT = 3
+CALIBRATION_SMOOTHING_RUNS = 2
+CALIBRATION_EPISODE_MAX_DRIFT = 0.20
 
 
 class CalibrationError(Exception):
@@ -2124,6 +2137,95 @@ def measure_run(plan_doc: dict, jobs: list[dict], labels: list[str],
     }
 
 
+def _measure_speeds(measure: dict) -> dict[str, float] | None:
+    """#10593 — les vitesses relatives valides d'une mesure, ou None."""
+    hosts = measure.get("hosts") if isinstance(measure, dict) else None
+    if not isinstance(hosts, dict) or not hosts:
+        return None
+    speeds = {}
+    for label, entry in hosts.items():
+        speed = entry.get("speed") if isinstance(entry, dict) else None
+        if (isinstance(speed, bool) or not isinstance(speed, (int, float))
+                or not math.isfinite(speed) or not 0 < speed <= 10):
+            return None
+        speeds[label] = float(speed)
+    return speeds
+
+
+def combine_measurements(latest: dict, previous: dict | None,
+                         previous_error: str | None = None) -> dict:
+    """#10593 — lisse la dernière mesure avec la précédente du même épisode.
+
+    Rend une copie de `latest` dont les vitesses sont la moyenne arithmétique
+    des deux mesures fraîches consécutives du même épisode (mêmes hôtes et
+    mêmes rôles de vitesse), et dont `smoothing` trace les runs retenus ou
+    pourquoi le lissage est écarté. Un changement de matériel se voit à un
+    écart de plus de `CALIBRATION_EPISODE_MAX_DRIFT` sur un hôte ou à un hôte
+    le plus rapide différent : la dernière mesure seule est alors gardée pour
+    réagir sans délai. Sans mesure précédente fraîche et exploitable, la
+    dernière mesure est rendue telle quelle (`smoothing.applied` faux) ;
+    `previous_error` consigne le motif quand l'historique immédiat a échoué."""
+    if not isinstance(latest, dict):
+        raise CalibrationError("mesure illisible")
+    latest_speeds = _measure_speeds(latest)
+    if latest_speeds is None:
+        raise CalibrationError("mesure illisible")
+    result = dict(latest)
+
+    def alone(why: str, **extra) -> dict:
+        info = {"applied": False, "why": why}
+        info.update(extra)
+        result["smoothing"] = info
+        return result
+
+    if previous is None:
+        return alone(previous_error or "aucune mesure précédente fraîche")
+    prev_speeds = _measure_speeds(previous) if isinstance(previous, dict) else None
+    prev_run = previous.get("run") if isinstance(previous, dict) else None
+    if prev_speeds is None:
+        return alone("mesure précédente illisible", previous_run=prev_run)
+    labels = sorted(latest_speeds)
+    if sorted(prev_speeds) != labels:
+        return alone("jeu d'hôtes différent entre les mesures",
+                     previous_run=prev_run)
+    fastest_latest = {h for h in labels
+                      if latest_speeds[h] == max(latest_speeds.values())}
+    fastest_prev = {h for h in labels
+                    if prev_speeds[h] == max(prev_speeds.values())}
+    drifts = {h: abs(latest_speeds[h] - prev_speeds[h])
+              / max(latest_speeds[h], prev_speeds[h]) for h in labels}
+    worst_label = max(labels, key=lambda h: (drifts[h], h))
+    worst = drifts[worst_label]
+    if fastest_latest != fastest_prev:
+        return alone("hôte le plus rapide changé (changement de placement probable)",
+                     previous_run=prev_run, max_drift=round(worst, 3))
+    if worst > CALIBRATION_EPISODE_MAX_DRIFT:
+        return alone(f"changement de placement probable ({worst_label}: écart "
+                     f"{worst:.0%} > {CALIBRATION_EPISODE_MAX_DRIFT:.0%})",
+                     previous_run=prev_run, max_drift=round(worst, 3))
+    hosts = {}
+    prev_hosts = previous.get("hosts") if isinstance(previous.get("hosts"), dict) else {}
+    for h in labels:
+        entry = dict(latest["hosts"][h]) if isinstance(latest.get("hosts"), dict) \
+            and isinstance(latest["hosts"].get(h), dict) else {}
+        entry["speed"] = round((latest_speeds[h] + prev_speeds[h]) / 2, 3)
+        prev_entry = prev_hosts.get(h)
+        samples, prev_samples = entry.get("samples"), (
+            prev_entry.get("samples") if isinstance(prev_entry, dict) else None)
+        if (type(samples) is int and type(prev_samples) is int
+                and samples >= 0 and prev_samples >= 0):
+            entry["samples"] = samples + prev_samples
+        hosts[h] = entry
+    result["hosts"] = hosts
+    result["smoothing"] = {
+        "applied": True,
+        "runs": [latest.get("run"), prev_run],
+        "speeds": [latest_speeds, prev_speeds],
+        "max_drift": round(worst, 3),
+    }
+    return result
+
+
 class GitHubCiReader:
     """#10571 — lecture seule des runs, jobs et plans d'un dépôt (API Actions).
 
@@ -2250,13 +2352,17 @@ def measure_from_reader(reader, labels: list[str], now: datetime.datetime,
                         max_age_h: float = CALIBRATION_MAX_AGE_H,
                         limit: int = CALIBRATION_RUN_LIMIT,
                         current_run: int | None = None) -> dict:
-    """#10571 — la mesure fraîche du paquet routé le plus récent.
+    """#10571/#10593 — les mesures fraîches des paquets routés les plus récents.
 
     Ne lit que des runs terminés sur `integration/**` ou `release/**` (les
     paquets et releases normaux), les plus récents d'abord ; un run plus
     vieux que `max_age_h` arrête la recherche (mesures périmées). Les
     artefacts/jobs d'un run illisible ou incomplet sont consignés et le run
-    précédent est essayé, au plus `limit` runs."""
+    précédent est essayé, au plus `limit` runs. La première mesure
+    exploitable est la dernière ; seul le run immédiatement précédent est
+    essayé comme historique du même épisode : s'il est frais et lisible, il
+    la lisse (#10593), sinon la dernière mesure reste seule sans chercher de
+    run plus ancien."""
     candidates = []
     for run in reader.runs():
         if not isinstance(run, dict):
@@ -2278,20 +2384,35 @@ def measure_from_reader(reader, labels: list[str], now: datetime.datetime,
         age = (now - candidates[0][0]).total_seconds() / 3600.0
         raise CalibrationError(f"mesures périmées (dernier paquet il y a {age:.1f} h "
                                f"> {max_age_h:g} h)")
+    best: list[dict] = []
+    previous_error: str | None = None
     last_error = "aucune mesure exploitable"
     for completed, run_id, _run in candidates[:max(1, int(limit))]:
         age_h = (now - completed).total_seconds() / 3600.0
         if age_h > max_age_h:
             break
         try:
-            plan_doc = reader.plan(run_id)
-            jobs = reader.jobs(run_id)
-            return measure_run(plan_doc, jobs, labels, run_id, completed)
-        except CalibrationError as exc:
-            last_error = f"run {run_id}: {exc}"
+            measurement = measure_run(reader.plan(run_id), reader.jobs(run_id),
+                                      labels, run_id, completed)
         except Exception as exc:  # noqa: BLE001 - la calibration ne casse jamais le plan
-            last_error = f"run {run_id}: {type(exc).__name__}: {exc}"
-    raise CalibrationError(last_error)
+            detail = (str(exc) if isinstance(exc, CalibrationError)
+                      else f"{type(exc).__name__}: {exc}")
+            if best:
+                # Premier échec du seul historique considéré : pas de run plus
+                # ancien (un changement de placement intermédiaire resterait
+                # sinon masqué).
+                previous_error = (f"historique immédiat illisible ou incomplet "
+                                  f"(run {run_id}: {detail})")
+                break
+            last_error = f"run {run_id}: {detail}"
+            continue
+        best.append(measurement)
+        if len(best) >= CALIBRATION_SMOOTHING_RUNS:
+            break
+    if not best:
+        raise CalibrationError(last_error)
+    return combine_measurements(best[0], best[1] if len(best) > 1 else None,
+                                previous_error=previous_error)
 
 
 def apply_calibration(spec_json: str, calibration: dict,
@@ -2346,6 +2467,8 @@ def apply_calibration(spec_json: str, calibration: dict,
             "age_h": round(max(0.0, age_h), 2), "speeds": speeds}
     if isinstance(calibration.get("drivers"), dict):
         info["drivers"] = calibration["drivers"]
+    if isinstance(calibration.get("smoothing"), dict):
+        info["smoothing"] = calibration["smoothing"]
     return json.dumps(merged), info
 
 
@@ -3283,7 +3406,16 @@ def summary(plan: dict) -> str:
                         f"`{h}` {v.get('charge_per_s', 0):g}"
                         for h, v in sorted(per_host.items()) if isinstance(v, dict)))
             line = (f"* host calibration (#10571, run {calibration.get('run')}, "
-                    f"{calibration.get('age_h', 0):g} h): speeds {speeds}")
+                    f"{calibration.get('age_h', 0):g} h")
+            smoothing = calibration.get("smoothing")
+            if isinstance(smoothing, dict):
+                runs = smoothing.get("runs")
+                if (smoothing.get("applied") and isinstance(runs, list)
+                        and len(runs) >= 2):
+                    line += f", lissée avec run {runs[1]} (#10593)"
+                elif not smoothing.get("applied") and smoothing.get("why"):
+                    line += f", mesure seule ({smoothing['why']})"
+            line += f"): speeds {speeds}"
             if charges:
                 line += "; charge/s " + "; ".join(charges)
             lines.append(line)
