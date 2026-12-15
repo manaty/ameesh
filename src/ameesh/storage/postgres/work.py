@@ -2908,6 +2908,14 @@ class WorkItems(interface.WorkItems):
             from ...freeze_gate import _in_transaction
             if not _in_transaction(self.db):
                 self._sync_validation(item_id, SYSTEM_SENDER)
+                if kind == "frozen":
+                    # #10608 : un regel qui garde `validated` (même tête ou
+                    # désignation reconduite) ne doit pas masquer une porte
+                    # devenue refusée ; un refus définitif rend le lot à qa.
+                    try:
+                        self.reconcile_validated_quorum(item_id)
+                    except Exception:  # noqa: BLE001 - le jalon est déjà écrit
+                        pass
         return milestone
 
     def _validation_gate(self, item_id, marks=None, *, item=None):
@@ -3043,6 +3051,96 @@ class WorkItems(interface.WorkItems):
         L'état (`qa`) est vérifié par l'appelant, avec le même verrou."""
         return (WorkItems(tx).milestones(item_id, None) == marks
                 and _gate_item(WorkItems(tx).get(item_id)) == _gate_item(item))
+
+    def reconcile_validated_quorum(self, item_id, actor=None) -> dict:
+        """#10608 : un lot `validated` dont la porte est **certainement**
+        refusée redescend en `qa` (quorum réellement perdu).
+
+        Un regel identique (#5481) gardait `validated` même quand une
+        désignation ultérieure (contrôle du canon, exclusion, plancher)
+        remplaçait un siège dont l'avis devenait refusé (correcteur réécrit,
+        famille exclue) : la file et `pending-reviews` ignoraient alors le
+        siège dû (#4851), la porte refusait la fusion et la chaîne attendait.
+        La porte est relue hors verrou, comme `_sync_validation` ; seul un
+        refus définitif (`ok is False`, sans erreur de lecture) fait
+        redescendre le lot. Une porte ouverte, `None` ou une lecture en
+        erreur ne touche à rien : un quorum valide avec un siège en surplus
+        reste `validated`. La transition sous verrou vérifie que les jalons,
+        les champs lus par la porte et le plancher de production n'ont pas
+        bougé pendant la lecture (#5016) ; l'avis déjà rendu reste au journal,
+        la porte continue de l'accepter ou de l'écarter selon sa règle.
+        Rend `{lot, state, demoted, gate_ok, why}` ; ne lève pas sur une
+        lecture de porte impossible.
+        """
+        if in_transaction(self.db):
+            return {"lot": int(item_id), "state": "", "demoted": False,
+                    "gate_ok": None, "why": "in transaction"}
+        from ...work import SYSTEM_SENDER
+        actor = actor or SYSTEM_SENDER
+        item = self.get(int(item_id))
+        if (not item or item.get("state") != lifecycle.VALIDATED
+                or item.get("workflow_ref")):
+            return {"lot": int(item_id),
+                    "state": (item or {}).get("state") or "",
+                    "demoted": False, "gate_ok": None,
+                    "why": "not a validated unpinned lot"}
+        marks = self.milestones(int(item_id), None)
+        from ... import plan_git
+        if plan_git.latest_freeze(marks) is None:
+            return {"lot": int(item_id), "state": lifecycle.VALIDATED,
+                    "demoted": False, "gate_ok": None, "why": "no freeze"}
+        from ... import review_floor
+        try:
+            production_floor = review_floor.production_decision_floor(
+                self.db, int(item_id))
+            gate = self._validation_gate(int(item_id), marks, item=item)
+        except Exception as exc:  # noqa: BLE001 - une lecture ratée ne conclut pas
+            return {"lot": int(item_id), "state": lifecycle.VALIDATED,
+                    "demoted": False, "gate_ok": None,
+                    "why": "review gate unreadable: %s: %s"
+                           % (type(exc).__name__, str(exc)[:120])}
+        ok = gate.get("ok") if isinstance(gate, dict) else None
+        why = str((gate or {}).get("why") or "") if isinstance(gate, dict) else ""
+        if ok is True or not isinstance(gate, dict) or ok is not False \
+                or gate.get("error"):
+            # Porte ouverte, inconnue ou illisible : jamais de rétrogradation.
+            return {"lot": int(item_id), "state": lifecycle.VALIDATED,
+                    "demoted": False, "gate_ok": ok, "why": why}
+        note = ("validated → qa — review quorum changed (#4351/#10608): %s"
+                % (why[:400] or "review gate refused"))
+        updated = []
+        with self.db.transaction() as tx:
+            rows = tx.query(
+                "SELECT id FROM work_items WHERE id = %s FOR NO KEY UPDATE",
+                (int(item_id),))
+            if not rows:
+                return {"lot": int(item_id), "state": "", "demoted": False,
+                        "gate_ok": ok, "why": why}
+            current = WorkItems(tx).get(int(item_id))
+            if (not current or current.get("state") != lifecycle.VALIDATED
+                    or current.get("workflow_ref")):
+                return {"lot": int(item_id),
+                        "state": (current or {}).get("state") or "",
+                        "demoted": False, "gate_ok": ok, "why": why}
+            if (WorkItems(tx).milestones(int(item_id), None) != marks
+                    or _gate_item(current) != _gate_item(item)
+                    or review_floor.production_decision_floor(
+                        tx, int(item_id)) != production_floor):
+                # Un gel, un verdict, un siège ou une décision a bougé depuis
+                # la lecture : la prochaine passe relira ce nouvel état.
+                return {"lot": int(item_id), "state": lifecycle.VALIDATED,
+                        "demoted": False, "gate_ok": ok, "why": why}
+            updated = tx.query(
+                "UPDATE work_items SET state = 'qa', updated_at = now()"
+                " WHERE id = %s AND state = 'validated' AND " + _UNPINNED
+                + " RETURNING id", (int(item_id),))
+            if updated:
+                WorkItems(tx)._event(int(item_id), lifecycle.QA, note, actor)
+        if not updated:
+            return {"lot": int(item_id), "state": lifecycle.VALIDATED,
+                    "demoted": False, "gate_ok": ok, "why": why}
+        return {"lot": int(item_id), "state": lifecycle.QA,
+                "demoted": True, "gate_ok": ok, "why": why}
 
     def _lapse_waiver(self, item_id, milestone, actor) -> None:
         """#1979 : un gel d'une AUTRE tête lève la dispense de re-verdict
