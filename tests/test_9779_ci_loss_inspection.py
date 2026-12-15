@@ -286,6 +286,7 @@ class MissingReservationEvidenceTest(unittest.TestCase):
 
     def tick(self, result='return requested'):
         with mock.patch.object(self.vm, 'Queue', return_value=self.queue), \
+             mock.patch.object(self.vm, 'settle_obsolete'), \
              mock.patch.object(self.vm, 'ci_transition_settings',
                                return_value={'reservation_ttl_s': 900}), \
              mock.patch.object(self.vm.host_release, 'ci_reservation_observe',
