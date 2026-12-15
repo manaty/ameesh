@@ -554,7 +554,7 @@ class ExternalEvidenceTest(PgTestCase):
         barrier = threading.Barrier(2)
         results, errors = [], []
 
-        def read(cfg, path):
+        def read(cfg, path, **_kw):
             if "/events" in path:
                 return [self.label_event("gh-tpm")]
             return self.label_payload("ready")
@@ -563,18 +563,21 @@ class ExternalEvidenceTest(PgTestCase):
             connection = db_mod.connect(self.cfg)
             try:
                 barrier.wait(10)
-                with mock.patch("ameesh.github_cli.read_path", side_effect=read):
-                    results.extend(vd.sweep(self.cfg, connection, now=self.now + 10))
+                results.extend(vd.sweep(self.cfg, connection, now=self.now + 10))
             except Exception as exc:  # pragma: no cover - reported below
                 errors.append(exc)
             finally:
                 connection.close()
 
-        threads = [threading.Thread(target=run, daemon=True) for _ in range(2)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(20)
+        # Le patch est global au module : posé une seule fois dans le thread
+        # principal, il est retiré après le join borné des deux threads, au lieu
+        # de s'entrelacer dans chaque thread et de fuiter (test_l860).
+        with mock.patch("ameesh.github_cli.read_path", side_effect=read):
+            threads = [threading.Thread(target=run, daemon=True) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(20)
         self.assertFalse(any(t.is_alive() for t in threads))
         self.assertEqual(errors, [])
         self.assertEqual(sum(1 for result in results if result["status"] == "external"), 1)
