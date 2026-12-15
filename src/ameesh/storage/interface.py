@@ -7693,9 +7693,14 @@ class CiResults(Domain):
         #5633 : repousse `seen_at` (dernière apparition dans les jobs) ; la
         première apparition `first_seen_at` reste stable."""
 
+    def ci_boot_evidence(self, host: str, repo: str) -> dict | None:
+        """Optional CI boot evidence; unsupported stores remain conservative."""
+        return None
+
     @abc.abstractmethod
     def observe_disk(self, repo: str, *, host: str, volume: str, run_id: int | None,
-                     sampled_ts: float, free_bytes: int, total_bytes: int) -> None:
+                     sampled_ts: float, free_bytes: int, total_bytes: int,
+                     boot_id: str | None = None, boot_time: int | None = None) -> None:
         """#5630 : garde la mesure la plus récente de chaque volume de VM CI."""
 
     @abc.abstractmethod

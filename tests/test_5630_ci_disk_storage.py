@@ -14,6 +14,19 @@ class DiskStorageTest(PgTestCase):
         self.ci.observe_disk('acme/widget', host=host, volume='/', run_id=42,
                              sampled_ts=sample, free_bytes=free, total_bytes=100 * 1024**3)
 
+    def test_boot_evidence_follows_the_physical_sample(self):
+        boot = '01234567-89ab-cdef-0123-456789abcdef'
+        self.ci.observe_disk('acme/widget', host='ci-a', volume='/', run_id=42,
+                             sampled_ts=200, free_bytes=1, total_bytes=100,
+                             boot_id=boot, boot_time=100)
+        self.record(100, 2)
+        row, = self.db.query("SELECT boot_id, boot_time FROM ci_disk_state WHERE host='ci-a'")
+        self.assertEqual((row['boot_id'], row['boot_time']), (boot, 100))
+        self.record(300, 2)
+        row, = self.db.query("SELECT boot_id, boot_time FROM ci_disk_state WHERE host='ci-a'")
+        self.assertIsNone(row['boot_id'])
+        self.assertIsNone(row['boot_time'])
+
     def test_older_and_repeated_samples_do_not_erase_newer_low(self):
         self.record(200, 1024**3)
         self.record(100, 80 * 1024**3)

@@ -49,6 +49,26 @@ STUCK_AGE = 10 * 60
 POWER_FRESH = 1800
 
 
+def boot_evidence(data, completed_ts):
+    """Return only explicitly dated, valid kernel evidence from a snapshot.
+
+    The job completion time is not a substitute for the physical sample time:
+    publication may replay an older snapshot after an adapter gap.
+    """
+    if not isinstance(data, dict):
+        return None
+    boot = data.get('boot_id')
+    btime = data.get('btime')
+    sampled = data.get('sampled_ts')
+    if (type(completed_ts) not in (int, float) or not math.isfinite(completed_ts)
+            or not isinstance(boot, str)
+            or not re.fullmatch(r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}', boot)
+            or type(btime) is not int or btime <= 0
+            or not timestamp(sampled, completed_ts) or btime > sampled):
+        return None
+    return {'boot_id': boot, 'btime': btime, 'sampled_ts': sampled}
+
+
 def annotation(row, host):
     if row.get('title') != SCHEMA:
         return None
@@ -200,7 +220,11 @@ def collect(api, repo, branch, store, *, states=None, now=None, stuck=None, keep
                     document = json.loads(row['message'])
                     physical = document.get('sampled_ts', sampled)
                     if timestamp(physical, sampled):
-                        store.observe_disk(repo, run_id=int(run['id']), sampled_ts=physical, **data)
+                        evidence = boot_evidence(document, sampled)
+                        extra = ({'boot_id': evidence['boot_id'], 'boot_time': evidence['btime']}
+                                 if evidence else {})
+                        store.observe_disk(repo, run_id=int(run['id']), sampled_ts=physical,
+                                           **data, **extra)
         if (stuck is not None and now is not None and run.get('status') in PENDING
                 and stuck_run(jobs.get('jobs', ()), states, now)):
             stuck.append(int(run['id']))
