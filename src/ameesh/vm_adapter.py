@@ -1931,21 +1931,27 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state,
                                               after=after)
         if not reading:
             return 'fresh reading pending'
+        from . import release_cutoff, staging_wake
+        topology = release_cutoff.staging_topology_of(cfg)
         # #10564 : un retour ne rouvre pas les prises pendant une séquence
         # staging qui tient le verrou partagé ; sinon il lirait l'attestation
         # PRÉCÉDENTE (current_target) et repartirait sur l'ancien runtime
         # avant que celle de la séquence ne le reporte. Le tick suivant relit
         # current_target après l'attestation (et demande le réveil).
-        if staging_hold(tx):
+        # #10573 : seule une VM burst déclarée par la topologie peut être
+        # reportée par la séquence (staging_off_reason) ; un retour baseline
+        # n'est pas retenu. Topologie vide ou hôte hors séquence = doute,
+        # retenu comme avant.
+        refusal = staging_hold(tx)
+        if refusal and not (host in topology.hosts and host not in topology.burst):
             return 'staging in progress; wake wait'
         # #10501: a burst VM reported in the active staging attestation because
         # the idle drain stopped it during the sequence comes back on its old
         # runtime. It stays drained until the staging wake at the attested
         # commit has run and completed the shared attestation; no claim opens
         # on a lagging runtime.
-        from . import release_cutoff, staging_wake
         wake_target = staging_wake.current_target(
-            tx, host, topology=release_cutoff.staging_topology_of(cfg))
+            tx, host, topology=topology)
         if wake_target is not None:
             wake = staging_wake.ensure_request(
                 tx, cfg, host, wake_target,

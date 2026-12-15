@@ -621,14 +621,19 @@ mise à jour : la séquence publie donc une **preuve partielle** (`--partiel`)
 qui nomme le réveil non vérifié dans `reveilles` (et le reporté dans
 `reportes`). Après l’attestation, `actif.py` demande le réveil de rattrapage
 (`staging.wake`, cible le commit attesté) même pendant la fermeture de la
-séquence (`allow_busy`) ; l’adaptateur VM ne rouvre pas les prises d’un hôte
-qui atteint `ready` tant que la séquence tient le verrou (`staging_hold`),
-puis lit la preuve partielle comme cible et attend le réveil avant de rendre
-l’hôte. La preuve du réveil complète la partielle et la promeut en preuve
-complète quand plus aucun hôte n’est non attesté ni en réveil ; sinon elle
-reste partielle. Seule la revalidation de **fin** décide du caractère partiel :
-une panne passagère à la revalidation de départ suivie d’une preuve retrouvée
-à la fin donne une attestation complète. La demande de réveil est dédupliquée
+séquence (`allow_busy`) ; l’adaptateur VM ne rouvre pas les prises d’une VM
+`burst` qui atteint `ready` tant que la séquence tient le verrou
+(`staging_hold` ; #10573 : un retour baseline n’est pas retenu), puis lit la
+preuve partielle comme cible et attend le réveil avant de rendre l’hôte. La
+preuve du réveil complète la partielle et la promeut en preuve complète quand
+plus aucun hôte n’est non attesté ni en réveil ; sinon elle reste partielle.
+Seule la revalidation de **fin** décide du caractère partiel : une panne
+passagère à la revalidation de départ suivie d’une preuve retrouvée à la fin
+donne une attestation complète. Avant de déclarer une VM réveillée,
+`arrete_burst` est relu `STAGING_BURST_ESSAIS` fois (3 par défaut) à
+`STAGING_BURST_ECART_S` secondes d’écart (2 par défaut) : une panne passagère
+de lecture (base, canon, timeout) ne produit ni preuve partielle ni demande de
+réveil sur une VM éteinte (#10573). La demande de réveil est dédupliquée
 par hôte, commit **et preuve** (événement d’attestation courant) : une nouvelle
 preuve partielle du même commit réarme une demande, même si la précédente
 était `done` ou `failed` ; un wake `pending`/`running` du même commit couvre
