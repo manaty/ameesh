@@ -918,13 +918,18 @@ class PgPort:
                 # written, no second mail. The requests are selected per lot in
                 # storage, so an old one cannot fall out of a history window.
                 continue
+            payload = {"review_designation": {
+                "lot": lot, "freeze": freeze_id, "sha": sha,
+                "required": int(required), "state": state,
+                "reviewer": str(row.get("family") or "")}}
+            if row.get("capacity"):
+                # #10611 : l'avis d'attente de capacité (désignation
+                # impossible ou incomplète) ne demande aucun geste immédiat ;
+                # le pilote le lit au tour suivant, sans réveil.
+                payload["info"] = True
             mail.send(db, self.sender, recipient, str(row.get("body") or ""),
                       kind=str(row.get("kind") or "notify"),
-                      work_item_id=str(lot),
-                      payload={"review_designation": {
-                          "lot": lot, "freeze": freeze_id, "sha": sha,
-                          "required": int(required), "state": state,
-                          "reviewer": str(row.get("family") or "")}},
+                      work_item_id=str(lot), payload=payload,
                       after_commit=threads)
             # #2557 : la marque porte les courriels réellement déposés ; le
             # rejeu forcé les relit même si la boîte a été purgée.

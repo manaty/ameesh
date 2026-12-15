@@ -1475,7 +1475,14 @@ def quiet_modes(alert: dict, names, by_name: dict, *,
     #9760 : une alerte de capacité facturée ne réveille qu'un pilote ; les
     autres destinataires (l'autre pilote, l'auditeur) la lisent en copie
     `cc`, sans tour (`_capacity_wake`). Le détenteur d'une tenue d'hôte ne la
-    reçoit pas : `host_capacity_alerts` exclut les hôtes tenus en amont."""
+    reçoit pas : `host_capacity_alerts` exclut les hôtes tenus en amont.
+
+    #10611 : deux avis de suivi sans geste immédiat pour le pilote, lus au
+    tour suivant sans réveil — l'exécutant de staging en retard de venv
+    (`staging_executor_stale`, que la passe ou le tick suivant rafraîchit) et
+    les candidats prêts laissés dehors par un créneau
+    (`packet_ready_waiting`, que le créneau suivant reprend). Une urgence ou
+    une criticité garde son réveil."""
     # Les textes routés portent aussi une escalade de secours (#3036).
     escalated = {name for name, body in names.items()
                  if "Escalated from level " in body} if isinstance(names, dict) else set()
@@ -1505,6 +1512,17 @@ def quiet_modes(alert: dict, names, by_name: dict, *,
                                  "no red CI: no action due"} for name in vehicles}
     if alert.get("urgent"):
         return {}
+    if kind in ("staging_executor_stale", "packet_ready_waiting") \
+            and not alert.get("critical"):
+        # #10611 : avis de suivi sans geste immédiat — le pilote les lit au
+        # tour suivant, sans réveil (même mécanique que #10453).
+        return {name: {"payload": {"info": True},
+                       "reason": ("staging executor outdated: follow-up notice, "
+                                  "no immediate action due"
+                                  if kind == "staging_executor_stale" else
+                                  "ready packet candidates: follow-up notice, "
+                                  "no immediate action due")}
+                for name in names}
     if kind == "vm_adapter_drift" and not alert.get("critical"):
         # #9942 : le rattrapage de l'adaptateur VM est le geste root du bureau
         # (aucun staging ne le fait, le worker tourne hors des VM d'agents).
