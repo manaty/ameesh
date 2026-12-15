@@ -11,6 +11,7 @@ renvoie pas le même avis au pilote.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 
 from . import mail, registry, review_designation_activation as act
@@ -18,6 +19,11 @@ from . import storage, work_lifecycle as lifecycle
 
 CURSOR = "review-canon-refresh.cursor"
 PREFIX = "review-canon-refresh:"
+#: #10608 : clé de réconciliation du quorum d'un lot `validated` — la porte
+#: des avis est relue quand la désignation, les sièges ou le canon changent ;
+#: une porte ouverte est mémorisée par cette clé pour ne pas relire Git à
+#: chaque passe du contrôle du canon.
+QUORUM_PREFIX = PREFIX + "quorum:"
 #: #7941 : un échec transitoire de complétion ne fait alerter qu'après ce
 #: nombre de passes ; les passes antérieures ne laissent qu'une ligne d'essai.
 TRANSIENT_NOTICE_AFTER = 3
@@ -176,14 +182,84 @@ def _record(cfg, db, item, freeze, prefix, result, *, refs=(), recorded_policy="
     act._drain(db, threads)
 
 
+def _quorum_digest(db, lot, freeze, item, refs) -> str:
+    """#10608 : empreinte des faits dont dépend la porte d'un lot validé.
+
+    Le gel, la marque de désignation effective (son id, son type, l'état, le
+    compte requis et la référence de politique qu'elle a lue), la colonne des
+    sièges et la signature du canon relu. Une réécriture de désignation, une
+    exclusion, un plancher ou une publication du canon change la clé ; une
+    note quelconque non.
+    """
+    try:
+        effective = act._effective_mark(
+            db, int(lot), int(freeze["id"]),
+            since_ts=float((freeze or {}).get("at_ts") or 0.0))
+    except Exception:  # noqa: BLE001 - journal illisible : clé courante quand même
+        effective = None
+    mark = ""
+    if effective:
+        payload = effective[2] if len(effective) > 2 else {}
+        payload = payload if isinstance(payload, dict) else {}
+        mark = "|".join(str(value or "") for value in (
+            effective[0], effective[1], payload.get("state"),
+            payload.get("required"), payload.get("policy_ref")))
+    reviewers = sorted(str(name or "").strip()
+                       for name in (item.get("reviewers") or ())
+                       if str(name or "").strip())
+    raw = json.dumps({"refs": list(refs or ()),
+                      "freeze": [freeze.get("id"), str(freeze.get("sha") or "")],
+                      "mark": mark, "reviewers": reviewers},
+                     sort_keys=True, default=str)
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _reconcile_validated(cfg, db, lot, item, freeze, refs) -> dict:
+    """#10608 : relit la porte d'un lot `validated` et le rend à `qa` si perdue.
+
+    Appelé à chaque passage du contrôle du canon pour les lots validés (y
+    compris ceux déjà marqués `checked:`, pour rattraper les lots existants).
+    Une porte ouverte est mémorisée par l'empreinte de `_quorum_digest` ; une
+    porte définitivement refusée fait redescendre le lot sous verrou
+    (`reconcile_validated_quorum`), une porte illisible ou `None` n'est pas
+    mémorisée et sera relue. Ne touche jamais un quorum encore valide, même
+    avec un siège en surplus (#4851).
+    """
+    current = storage.of(db).work.get(int(lot)) or {}
+    if str(current.get("state") or "") != lifecycle.VALIDATED:
+        return {"lot": int(lot), "demoted": False}
+    digest = _quorum_digest(db, lot, freeze, current, refs)
+    prefix = "%s%d:%d:%s:" % (QUORUM_PREFIX, int(lot), int(freeze["id"]), digest)
+    if storage.of(db).work.events_noted(prefix + "checked:", 0.0, ids=[int(lot)]):
+        return {"lot": int(lot), "demoted": False, "checked": True}
+    result = storage.of(db).work.reconcile_validated_quorum(int(lot))
+    if result.get("demoted"):
+        return result
+    if result.get("gate_ok") is True:
+        try:
+            storage.of(db).work.note(
+                int(lot), lifecycle.VALIDATED,
+                "%s checked: review gate open (validated quorum kept)" % prefix,
+                act.SENDER)
+        except Exception:  # noqa: BLE001 - la porte reste ouverte au prochain contrôle
+            pass
+    return result
+
+
 def after_sync(cfg, db, *, limit=act.RETRY_LIMIT):
     """Fair bounded scan of frozen lots, including members already in a packet.
 
     A policy publication can raise the gate even when the former designation
     was final. Keep that designation and complete only its missing seats.
     Failed reads remain retryable; an explicit notice goes to the pilot.
+
+    #10608 : un lot `validated` est ensuite réconcilié avec sa vraie porte —
+    y compris quand son contrôle de politique est déjà marqué `checked:` —
+    pour qu'une désignation réécrite qui fait perdre le quorum (correcteur
+    exclu, famille exclue, siège remplacé) rende le lot à `qa` et son siège
+    dû visible. Un quorum encore ouvert reste `validated`.
     """
-    out = {"examined": 0, "refreshed": 0, "errors": []}
+    out = {"examined": 0, "refreshed": 0, "demoted": 0, "errors": []}
     cursor = act._read_cursor(cfg, CURSOR)
     try:
         def rows(after):
@@ -213,14 +289,28 @@ def after_sync(cfg, db, *, limit=act.RETRY_LIMIT):
                 refs = sources[project]
                 signature = hashlib.sha256("\n".join([project, *refs]).encode()).hexdigest()
                 prefix = "%s%d:%d:%s:" % (PREFIX, lot, freeze["id"], signature)
-                if storage.of(db).work.events_noted(prefix + "checked:", 0.0, ids=[lot]):
+                before_state = str(item.get("state") or "")
+                result_state = ""
+                if not storage.of(db).work.events_noted(prefix + "checked:", 0.0, ids=[lot]):
+                    recorded_policy = _recorded_policy(db, lot, freeze)
+                    result = act.designate(cfg, db, lot, freeze=freeze, refresh_policy=True)
+                    result_state = str((result or {}).get("state") or "")
+                    fresh = storage.of(db).work.get(lot) or item
+                    _record(cfg, db, fresh, freeze, prefix, result,
+                            refs=refs, recorded_policy=recorded_policy)
+                    if result_state != "stale":
+                        out["refreshed"] += 1
+                    if (before_state == lifecycle.VALIDATED
+                            and str(fresh.get("state") or "") == lifecycle.QA):
+                        out["demoted"] += 1
+                else:
+                    fresh = storage.of(db).work.get(lot) or item
+                if result_state in ("stale", "unavailable", "unfrozen"):
                     continue
-                recorded_policy = _recorded_policy(db, lot, freeze)
-                result = act.designate(cfg, db, lot, freeze=freeze, refresh_policy=True)
-                _record(cfg, db, item, freeze, prefix, result,
-                        refs=refs, recorded_policy=recorded_policy)
-                if str((result or {}).get("state") or "") != "stale":
-                    out["refreshed"] += 1
+                if str(fresh.get("state") or "") == lifecycle.VALIDATED:
+                    reconciled = _reconcile_validated(cfg, db, lot, fresh, freeze, refs)
+                    if reconciled.get("demoted"):
+                        out["demoted"] += 1
             except Exception as exc:  # one lot never prevents the next one
                 out["errors"].append("#%d: %s: %s" % (lot, type(exc).__name__, str(exc)[:160]))
                 if freeze:
