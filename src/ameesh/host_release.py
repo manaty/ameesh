@@ -2363,9 +2363,9 @@ def alerts(cfg, db, now, *, listing=None, orchestrators=()):
                 alert["wave"] = wave
                 alert["hosts"] = [host]
                 wave_alerts.append((wave, alert))
-        pending = _pending_adapter_requests(db, host) if gate_closed else []
+        pending = _pending_adapter_requests(db, host)
         live = [row for row in pending
-                if row.get("generation") == generation
+                if gate_closed and row.get("generation") == generation
                 and row.get("release_epoch") == epoch]
         live_keys = {(row.get("generation"), row.get("release_epoch"))
                      for row in live}
@@ -2423,9 +2423,20 @@ def alerts(cfg, db, now, *, listing=None, orchestrators=()):
             elif ((worker_seen is None or now - worker_seen > stall)
                     and (_age(oldest) or 0.0) > stall):
                 stalled, reason = oldest, "worker"
-        else:
+        elif gate_closed:
             stalled = next((row for row in obsolete
                             if (_age(row) or 0.0) > stall), None)
+            reason = "obsolete"
+        elif obsolete:
+            # #10592: an open gate supersedes every pending row and the worker
+            # settles it on its next tick (auditeur B1 on #5932). A row the
+            # worker has ticked past for longer than the bound is not settled
+            # by it (ci-3, generation 20, pending 7 h while serving).
+            seen = _adapter_worker_seen(db, host)
+            stalled = next((row for row in obsolete
+                            if (_age(row) or 0.0) > stall and seen is not None
+                            and seen - (resources.finite_float(row.get("updated_ts"))
+                                        or seen) > stall), None)
             reason = "obsolete"
         if stalled is not None:
             if reason == "poweroff" and poweroff_since is not None:

@@ -429,7 +429,7 @@ class AdapterWakeTest(PgTestCase):
         data.update(fields)
         return staging_wake.record(self.db, self.host, data, now=100.0)
 
-    def tick(self, *, busy=None):
+    def tick(self, *, busy=None, topo=None):
         patches = [
             mock.patch("ameesh.vm_adapter.storage.of",
                        return_value=self.store),
@@ -437,7 +437,8 @@ class AdapterWakeTest(PgTestCase):
                        return_value={"sampled_ts": 1,
                                      "ameesh_commit": OTHER}),
             mock.patch("ameesh.release_cutoff.staging_topology_of",
-                       return_value=topology(self.host)),
+                       return_value=(topology(self.host) if topo is None
+                                     else topo)),
         ]
         if busy is not None:
             patches.append(mock.patch("ameesh.staging_wake.release_busy",
@@ -523,6 +524,40 @@ class AdapterWakeTest(PgTestCase):
         staging_wake.update(self.db, self.host, wake, state="done", now=200.0,
                             outcome="attested")
         self.assertEqual(self.tick(), "ready")
+
+    def test_retour_baseline_non_retenu_pendant_sequence(self):
+        """#10573 : seule une VM burst peut être reportée par la séquence ;
+        un retour baseline n'est pas retenu par staging_hold et aboutit."""
+        from ameesh import staging_watch
+        self.seed_attestation(base_attestation(host=self.host, reported=False))
+        def snap(state):
+            return dict(run="staging-" + self.host[:12], sha=SHA, state=state,
+                        started=1.0, deadline=time.time() + 600.0, hosts={})
+        staging_watch.record(self.db, snap("running"), exclusive=True)
+        self.addCleanup(lambda: staging_watch.record(
+            self.db, snap("completed")))
+        self.assertEqual(self.tick(topo=topology(self.host, burst=False)),
+                         "probe admitted")
+        self.assertEqual(self.tick(topo=topology(self.host, burst=False)),
+                         "ready")
+        self.assertEqual(self.busy()["status"], "done")
+        self.assertIsNone(staging_wake.latest(self.db, self.host))
+
+    def test_topologie_inconnue_retient_le_retour(self):
+        """#10573 : topologie vide ou illisible reste un doute : le retour
+        attend la fin de la séquence comme avant."""
+        from ameesh import staging_watch
+        def snap(state):
+            return dict(run="staging-" + self.host[:12], sha=SHA, state=state,
+                        started=1.0, deadline=time.time() + 600.0, hosts={})
+        staging_watch.record(self.db, snap("running"), exclusive=True)
+        self.addCleanup(lambda: staging_watch.record(
+            self.db, snap("completed")))
+        self.assertEqual(self.tick(topo=canon.StagingTopology()),
+                         "probe admitted")
+        self.assertEqual(self.tick(topo=canon.StagingTopology()),
+                         "staging in progress; wake wait")
+        self.assertEqual(self.control(), ("returning", False))
 
     def test_ready_waits_for_sequence_then_reads_partial_and_requests_catch_up(self):
         """#10564 B1 (auditeur) : un retour qui atteint ready pendant la

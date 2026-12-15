@@ -135,9 +135,15 @@ ASSIGN_NOTES = interface.ASSIGN_NOTE_PREFIXES
 #: ainsi (`storage.interface.RETURNED_NOTE`)
 RETURN_NOTE = interface.RETURNED_NOTE
 #: §4 : états d'un lot que le geste `work return` rend à la file. Un lot en
-#: revue (`qa`), en attente d'un humain ou bloqué n'est pas de l'en-cours d'un
-#: agent : il ne se rend pas par ce geste.
+#: revue (`qa`) ou bloqué n'est pas de l'en-cours d'un agent : il ne se rend
+#: pas par ce geste (#10589 : `waiting_human` se rend, voir plus bas).
 RETURN_STATES = ACTIVE
+#: #10589 : un lot en `waiting_human` se rend aussi (geste de pilote, d'humain
+#: ou de l'assigné) : la décision ouverte est attachée au LOT, pas à
+#: l'assigné ; à la réponse, le lot revient à son état d'avant la demande, sans
+#: assigné (ou réservé à un exécutant externe). Hors de la prise automatique :
+#: `unassigned_lots` ne lit que `intake` et `build`.
+RETURN_WAITING_STATES = (lifecycle.WAITING_HUMAN,)
 #: acteur d'un geste dont l'auteur n'est pas connu : jamais un acteur vide.
 #: Défini dans l'interface : la projection d'activité (#9968) distingue le
 #: même auteur pour ne jamais conclure au repos sur une ligne inconnue.
@@ -3635,8 +3641,14 @@ def set_external_executor(db: Db, item_id: int, executor: str | None, *,
     else:
         name = check_external_executor(db, executor or "", cfg=cfg)
         if item.get("assignee"):
+            # #10589 : le refus nomme le geste qui le lève.
+            lift = _state_return_hint(item)
+            extra = (" (first bring it back to a returnable state: %s)" % lift
+                     if lift else "")
             raise WorkError("lot %s is assigned to %s: clear the assignment first "
-                            "(one executor per lot)" % (item_id, item["assignee"]))
+                            "(one executor per lot): ameesh work assign %s --clear "
+                            "(or ameesh work return %s), then reserve it%s"
+                            % (item_id, item["assignee"], item_id, item_id, extra))
         claim = (item.get("external_claim_session") or "").strip() or None
         if claim:
             raise WorkError("lot %s is claimed by session %s at %s: release it first "
@@ -4079,17 +4091,24 @@ def return_to_queue(db: Db, item_id: int, *, actor: str = "", cfg=None,
     libre le reprend avec sa branche (`unassigned_lots`).
 
     Seuls un lot `intake` ou `build` se rendent (`RETURN_STATES`) : un lot en
-    revue (`qa`), en attente d'un humain ou bloqué n'est pas de l'en-cours d'un
-    agent.
+    revue (`qa`) ou bloqué n'est pas de l'en-cours d'un agent ; le refus nomme
+    le geste qui le lève. #10589 : un lot en `waiting_human` se rend aussi
+    (`RETURN_WAITING_STATES`) — la décision ouverte reste attachée au lot, il
+    garde son état, et la réponse le ramène à son état d'avant la demande, sans
+    assigné ; le pilote peut alors le réserver à un exécutant externe. C'est
+    aussi le geste de `work assign <id> --clear`.
 
     Autorité : l'assigné lui-même, un humain, ou un pilote (`is_pilot`) — un
     agent ne rend pas le lot d'un autre."""
     item = get(db, item_id)
     if item is None:
         raise WorkError("lot %s not found" % item_id)
-    if item["state"] not in RETURN_STATES:
-        raise WorkError("lot %s is %s: only an intake or build lot returns to the team "
-                        "queue (§4)" % (item_id, item["state"]))
+    states = RETURN_STATES + RETURN_WAITING_STATES
+    if item["state"] not in states:
+        # #10589 : le refus nomme le geste qui le lève.
+        raise WorkError("lot %s is %s: only an intake, build or waiting_human lot returns "
+                        "to the team queue (§4)%s" % (
+                            item_id, item["state"], _return_lift_hint(item)))
     current = (item.get("assignee") or "").strip()
     if not current:
         raise WorkError("lot %s has no assignee: already in the team queue" % item_id)
@@ -4097,13 +4116,18 @@ def return_to_queue(db: Db, item_id: int, *, actor: str = "", cfg=None,
     if who != current and not who.startswith(HUMAN_PREFIX) and not is_pilot(cfg, db, who):
         raise WorkError("return refused: %s is neither the assignee (%s), a human, nor "
                         "an orchestrator/design agent" % (who or "nobody", current))
-    note = "%s by %s (§4: lots in build per agent, capped by the canon)" % (
-        RETURN_NOTE, who or UNKNOWN_ACTOR)
+    if item["state"] in RETURN_WAITING_STATES:
+        note = ("%s by %s (§4; #10589: the open decision stays attached to the lot, "
+                "which returns to its previous state unassigned on the answer)"
+                % (RETURN_NOTE, who or UNKNOWN_ACTOR))
+    else:
+        note = "%s by %s (§4: lots in build per agent, capped by the canon)" % (
+            RETURN_NOTE, who or UNKNOWN_ACTOR)
     if reason.strip():
         note += ": %s" % " ".join(str(reason).split())
     row = storage.of(db).work.unassign(item_id, current=current, note=note,
                                        actor=who or UNKNOWN_ACTOR,
-                                       states=RETURN_STATES)
+                                       states=states)
     if row is None:
         raise WorkError("lot %s changed in the meantime: retry" % item_id)
     # #5025 N3 : le lot retombe à la file d'équipe : l'ancien assigné est
@@ -4113,6 +4137,33 @@ def return_to_queue(db: Db, item_id: int, *, actor: str = "", cfg=None,
     if warning:
         row["reassignment_warning"] = warning
     return row
+
+
+def _state_return_hint(item: dict) -> str:
+    """#10589 : la commande qui remet le lot dans un état rendable."""
+    state = item.get("state")
+    if state in lifecycle.TO_VALIDATE:
+        return "ameesh work move %s build" % item["id"]
+    if state == lifecycle.BLOCKED:
+        if item.get("type") == lifecycle.FOLLOW_UP:
+            return "ameesh work wait %s --clear" % item["id"]
+        return "ameesh work move %s intake" % item["id"]
+    return ""
+
+
+def _return_lift_hint(item: dict) -> str:
+    """#10589 : le geste qui lève le refus d'un `work return`, selon l'état."""
+    lift = _state_return_hint(item)
+    if not lift:
+        return ""
+    state = item.get("state")
+    if state in lifecycle.TO_VALIDATE:
+        return ("; a lot in review goes back to build first (%s), then returns" % lift)
+    if state == lifecycle.BLOCKED:
+        if item.get("type") == lifecycle.FOLLOW_UP:
+            return "; clear its wait first (%s), then return it" % lift
+        return "; move it back to intake first (%s), then return it" % lift
+    return ""
 
 
 def count_builds(db: Db, assignee: str) -> int:
