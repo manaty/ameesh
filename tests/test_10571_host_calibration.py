@@ -440,6 +440,30 @@ class MeasureFromReaderTest(unittest.TestCase):
         self.assertIn("aucune mesure précédente", measure["smoothing"]["why"])
         self.assertEqual(measure["hosts"]["ameesh-ci-2"]["speed"], 1.0)
 
+    def test_valid_broken_valid_keeps_the_latest_measurement_alone(self):
+        records = [
+            _valid_run(51, "integration/paquet-c", NOW - datetime.timedelta(hours=1),
+                       {"ameesh-ci-1": 0.7, "ameesh-ci-2": 1.0}),
+            _valid_run(50, "integration/paquet-b", NOW - datetime.timedelta(hours=2),
+                       {"ameesh-ci-1": 0.8, "ameesh-ci-2": 1.0}),
+            _valid_run(49, "integration/paquet-a", NOW - datetime.timedelta(hours=3),
+                       {"ameesh-ci-1": 0.9, "ameesh-ci-2": 1.0}),
+        ]
+        reader = FakeReader([r[0] for r in records],
+                            {r[0]["id"]: r[1] for r in records},
+                            {r[0]["id"]: r[2] for r in records},
+                            broken={50})
+        measure = plan.measure_from_reader(
+            reader, ["ameesh-ci-1", "ameesh-ci-2"], NOW)
+        self.assertEqual(measure["run"], 51)
+        self.assertEqual(
+            {h: measure["hosts"][h]["speed"] for h in ("ameesh-ci-1", "ameesh-ci-2")},
+            {"ameesh-ci-1": 0.7, "ameesh-ci-2": 1.0})
+        self.assertFalse(measure["smoothing"]["applied"])
+        self.assertIn("historique immédiat", measure["smoothing"]["why"])
+        self.assertIn("illisible", measure["smoothing"]["why"])
+        self.assertIn("50", measure["smoothing"]["why"])
+
     def test_hardware_change_between_runs_is_not_smoothed(self):
         records = [
             _valid_run(45, "integration/paquet-a", NOW - datetime.timedelta(hours=1),

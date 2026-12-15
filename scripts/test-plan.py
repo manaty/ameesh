@@ -2152,7 +2152,8 @@ def _measure_speeds(measure: dict) -> dict[str, float] | None:
     return speeds
 
 
-def combine_measurements(latest: dict, previous: dict | None) -> dict:
+def combine_measurements(latest: dict, previous: dict | None,
+                         previous_error: str | None = None) -> dict:
     """#10593 — lisse la dernière mesure avec la précédente du même épisode.
 
     Rend une copie de `latest` dont les vitesses sont la moyenne arithmétique
@@ -2162,7 +2163,8 @@ def combine_measurements(latest: dict, previous: dict | None) -> dict:
     écart de plus de `CALIBRATION_EPISODE_MAX_DRIFT` sur un hôte ou à un hôte
     le plus rapide différent : la dernière mesure seule est alors gardée pour
     réagir sans délai. Sans mesure précédente fraîche et exploitable, la
-    dernière mesure est rendue telle quelle (`smoothing.applied` faux)."""
+    dernière mesure est rendue telle quelle (`smoothing.applied` faux) ;
+    `previous_error` consigne le motif quand l'historique immédiat a échoué."""
     if not isinstance(latest, dict):
         raise CalibrationError("mesure illisible")
     latest_speeds = _measure_speeds(latest)
@@ -2177,7 +2179,7 @@ def combine_measurements(latest: dict, previous: dict | None) -> dict:
         return result
 
     if previous is None:
-        return alone("aucune mesure précédente fraîche")
+        return alone(previous_error or "aucune mesure précédente fraîche")
     prev_speeds = _measure_speeds(previous) if isinstance(previous, dict) else None
     prev_run = previous.get("run") if isinstance(previous, dict) else None
     if prev_speeds is None:
@@ -2357,8 +2359,10 @@ def measure_from_reader(reader, labels: list[str], now: datetime.datetime,
     vieux que `max_age_h` arrête la recherche (mesures périmées). Les
     artefacts/jobs d'un run illisible ou incomplet sont consignés et le run
     précédent est essayé, au plus `limit` runs. La première mesure
-    exploitable est la dernière ; la suivante, si elle est fraîche et du même
-    épisode, la lisse (#10593), sinon elle reste seule."""
+    exploitable est la dernière ; seul le run immédiatement précédent est
+    essayé comme historique du même épisode : s'il est frais et lisible, il
+    la lisse (#10593), sinon la dernière mesure reste seule sans chercher de
+    run plus ancien."""
     candidates = []
     for run in reader.runs():
         if not isinstance(run, dict):
@@ -2381,24 +2385,34 @@ def measure_from_reader(reader, labels: list[str], now: datetime.datetime,
         raise CalibrationError(f"mesures périmées (dernier paquet il y a {age:.1f} h "
                                f"> {max_age_h:g} h)")
     best: list[dict] = []
+    previous_error: str | None = None
     last_error = "aucune mesure exploitable"
     for completed, run_id, _run in candidates[:max(1, int(limit))]:
         age_h = (now - completed).total_seconds() / 3600.0
         if age_h > max_age_h:
             break
         try:
-            plan_doc = reader.plan(run_id)
-            jobs = reader.jobs(run_id)
-            best.append(measure_run(plan_doc, jobs, labels, run_id, completed))
-            if len(best) >= CALIBRATION_SMOOTHING_RUNS:
-                break
-        except CalibrationError as exc:
-            last_error = f"run {run_id}: {exc}"
+            measurement = measure_run(reader.plan(run_id), reader.jobs(run_id),
+                                      labels, run_id, completed)
         except Exception as exc:  # noqa: BLE001 - la calibration ne casse jamais le plan
-            last_error = f"run {run_id}: {type(exc).__name__}: {exc}"
+            detail = (str(exc) if isinstance(exc, CalibrationError)
+                      else f"{type(exc).__name__}: {exc}")
+            if best:
+                # Premier échec du seul historique considéré : pas de run plus
+                # ancien (un changement de placement intermédiaire resterait
+                # sinon masqué).
+                previous_error = (f"historique immédiat illisible ou incomplet "
+                                  f"(run {run_id}: {detail})")
+                break
+            last_error = f"run {run_id}: {detail}"
+            continue
+        best.append(measurement)
+        if len(best) >= CALIBRATION_SMOOTHING_RUNS:
+            break
     if not best:
         raise CalibrationError(last_error)
-    return combine_measurements(best[0], best[1] if len(best) > 1 else None)
+    return combine_measurements(best[0], best[1] if len(best) > 1 else None,
+                                previous_error=previous_error)
 
 
 def apply_calibration(spec_json: str, calibration: dict,
