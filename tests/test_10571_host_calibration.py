@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""#10571 — recalibrage automatique des vitesses d'hôtes CI.
+"""#10571 — recalibrage automatique des vitesses d'hôtes CI ; #10593 lissage.
 
 Quand le placement des VM change (réveil, retour sur un autre CPU), les
 vitesses du fichier `tests/parts/hotes.json` deviennent fausses : les parts
@@ -7,9 +7,13 @@ de l'hôte lent deviennent le mur. Le plan lit les paquets déjà terminés
 (API Actions, lecture seule), calcule la charge par seconde de chaque hôte
 et de chaque pilote (`estimate_s` / durée de l'étape `part`), normalise sur
 l'hôte le plus rapide et remplace les vitesses du fichier livré par une
-mesure fraîche (24 h). Une mesure absente, périmée ou illisible laisse le
-fichier livré décider ; `AMEESH_CI_HOSTS` (y compris `off`) reste
-prioritaire et aucun réveil de VM ni run dédié n'est déclenché.
+mesure fraîche (24 h). Depuis #10593, deux mesures fraîches consécutives du
+même épisode de placement sont lissées par la moyenne de leurs vitesses
+relatives ; un changement de matériel (écart important ou hôte le plus
+rapide changé) ou un historique absent/périmé garde la dernière mesure
+seule. Une mesure absente, périmée ou illisible laisse le fichier livré
+décider ; `AMEESH_CI_HOSTS` (y compris `off`) reste prioritaire et aucun
+réveil de VM ni run dédié n'est déclenché.
 """
 from __future__ import annotations
 
@@ -223,6 +227,86 @@ class ApplyCalibrationTest(unittest.TestCase):
         self.assertFalse(info["applied"])
         self.assertIn("vide", info["why"])
 
+    def test_smoothing_info_reaches_the_plan_trace(self):
+        spec = json.dumps({h: {"runners": 8, "speed": 1.0} for h in HOSTS})
+        meas = _measure({h: 0.8 for h in HOSTS})
+        meas["smoothing"] = {"applied": True, "runs": [77, 76]}
+        merged, info = plan.apply_calibration(spec, meas, NOW)
+        self.assertTrue(info["applied"])
+        self.assertEqual(info["smoothing"], {"applied": True, "runs": [77, 76]})
+
+
+class SmoothingTest(unittest.TestCase):
+    def test_averages_two_fresh_measurements_of_the_same_episode(self):
+        latest = _measure({"ameesh-ci-1": 0.677, "ameesh-ci-2": 0.8,
+                           "ameesh-ci-3": 1.0},
+                          completed_at=NOW - datetime.timedelta(hours=1), run=105)
+        previous = _measure({"ameesh-ci-1": 0.741, "ameesh-ci-2": 0.71,
+                             "ameesh-ci-3": 1.0},
+                            completed_at=NOW - datetime.timedelta(hours=2), run=104)
+        smoothed = plan.combine_measurements(latest, previous)
+        self.assertEqual(smoothed["schema"], plan.CALIBRATION_SCHEMA)
+        self.assertEqual(smoothed["run"], 105)
+        self.assertEqual(smoothed["completed_at"], latest["completed_at"])
+        self.assertEqual(
+            {h: smoothed["hosts"][h]["speed"] for h in HOSTS},
+            {"ameesh-ci-1": 0.709, "ameesh-ci-2": 0.755, "ameesh-ci-3": 1.0})
+        for host in HOSTS:
+            self.assertEqual(smoothed["hosts"][host]["samples"], 8)
+        self.assertEqual(smoothed["drivers"], latest["drivers"])
+        self.assertTrue(smoothed["smoothing"]["applied"])
+        self.assertEqual(smoothed["smoothing"]["runs"], [105, 104])
+        self.assertEqual(
+            smoothed["smoothing"]["speeds"],
+            [{"ameesh-ci-1": 0.677, "ameesh-ci-2": 0.8, "ameesh-ci-3": 1.0},
+             {"ameesh-ci-1": 0.741, "ameesh-ci-2": 0.71, "ameesh-ci-3": 1.0}])
+        self.assertGreater(smoothed["smoothing"]["max_drift"], 0.0)
+        # Les deux mesures d'entrée ne sont pas modifiées.
+        self.assertEqual(latest["hosts"]["ameesh-ci-1"]["speed"], 0.677)
+        self.assertNotIn("smoothing", latest)
+
+    def test_missing_or_unusable_history_keeps_the_latest_measurement(self):
+        latest = _measure({h: 0.8 for h in HOSTS}, run=106)
+        alone = plan.combine_measurements(latest, None)
+        self.assertEqual({h: alone["hosts"][h]["speed"] for h in HOSTS},
+                         {h: 0.8 for h in HOSTS})
+        self.assertFalse(alone["smoothing"]["applied"])
+        self.assertIn("aucune mesure précédente", alone["smoothing"]["why"])
+        other_hosts = _measure({"ameesh-ci-1": 0.8, "ameesh-ci-2": 0.8}, run=105)
+        alone = plan.combine_measurements(latest, other_hosts)
+        self.assertFalse(alone["smoothing"]["applied"])
+        self.assertIn("hôtes", alone["smoothing"]["why"])
+        self.assertEqual(alone["hosts"]["ameesh-ci-3"]["speed"], 0.8)
+        broken = _measure({h: 0.8 for h in HOSTS}, run=105)
+        broken["hosts"]["ameesh-ci-1"]["speed"] = 0
+        alone = plan.combine_measurements(latest, broken)
+        self.assertFalse(alone["smoothing"]["applied"])
+        self.assertIn("illisible", alone["smoothing"]["why"])
+
+    def test_hardware_change_keeps_the_latest_measurement_alone(self):
+        previous = _measure({"ameesh-ci-1": 0.7, "ameesh-ci-2": 0.8,
+                             "ameesh-ci-3": 1.0}, run=104)
+        # Inversion de placement : ci-1 passe sur le CPU rapide, ci-3 sur le lent.
+        latest = _measure({"ameesh-ci-1": 1.0, "ameesh-ci-2": 0.8,
+                           "ameesh-ci-3": 0.7}, run=105)
+        alone = plan.combine_measurements(latest, previous)
+        self.assertFalse(alone["smoothing"]["applied"])
+        self.assertIn("rapide", alone["smoothing"]["why"])
+        self.assertEqual(
+            {h: alone["hosts"][h]["speed"] for h in HOSTS},
+            {"ameesh-ci-1": 1.0, "ameesh-ci-2": 0.8, "ameesh-ci-3": 0.7})
+        # Déplacement d'un seul hôte au-delà du seuil, sans changer le plus rapide.
+        previous = _measure({"ameesh-ci-1": 0.6, "ameesh-ci-2": 0.7,
+                             "ameesh-ci-3": 1.0}, run=104)
+        latest = _measure({"ameesh-ci-1": 0.6, "ameesh-ci-2": 0.9,
+                           "ameesh-ci-3": 1.0}, run=105)
+        alone = plan.combine_measurements(latest, previous)
+        self.assertFalse(alone["smoothing"]["applied"])
+        self.assertIn("placement", alone["smoothing"]["why"])
+        self.assertEqual(
+            {h: alone["hosts"][h]["speed"] for h in HOSTS},
+            {"ameesh-ci-1": 0.6, "ameesh-ci-2": 0.9, "ameesh-ci-3": 1.0})
+
 
 class FakeReader:
     def __init__(self, runs, plans=None, jobs=None, broken=()):
@@ -243,16 +327,21 @@ class FakeReader:
         return self._jobs[run_id]
 
 
-def _valid_run(run_id: int, branch: str, updated: datetime.datetime):
+def _valid_run(run_id: int, branch: str, updated: datetime.datetime,
+               speeds: dict[str, float] | None = None):
+    speeds = speeds or {"ameesh-ci-1": 0.5, "ameesh-ci-2": 1.0}
     entries, jobs = [], []
     start = updated - datetime.timedelta(hours=1, microseconds=updated.microsecond)
+    total = 2 * len(speeds)
     for driver in ("psql", "psycopg"):
-        for idx, (host, seconds) in enumerate(
-                (("ameesh-ci-1", 1000.0), ("ameesh-ci-1", 1000.0),
-                 ("ameesh-ci-2", 500.0), ("ameesh-ci-2", 500.0)), 1):
-            label = f"{driver} {idx}/4"
-            entries.append((driver, label, host, 1000.0))
-            jobs.append(_job(label, f"{host}-{idx}", start, seconds))
+        idx = 0
+        for host in sorted(speeds):
+            for attempt in (1, 2):
+                idx += 1
+                label = f"{driver} {idx}/{total}"
+                entries.append((driver, label, host, 1000.0))
+                jobs.append(_job(label, f"{host}-{attempt}", start,
+                                 1000.0 / speeds[host]))
     return ({"id": run_id, "head_branch": branch, "updated_at": _ts(updated)},
             _routed_plan(entries), jobs)
 
@@ -311,6 +400,86 @@ class MeasureFromReaderTest(unittest.TestCase):
         measure = plan.measure_from_reader(
             reader, ["ameesh-ci-1", "ameesh-ci-2"], NOW, limit=3)
         self.assertEqual(measure["run"], 29)
+
+    def test_two_consecutive_fresh_runs_are_smoothed(self):
+        records = [
+            _valid_run(41, "integration/paquet-a", NOW - datetime.timedelta(hours=1),
+                       {"ameesh-ci-1": 0.7, "ameesh-ci-2": 0.8, "ameesh-ci-3": 1.0}),
+            _valid_run(40, "integration/paquet-b", NOW - datetime.timedelta(hours=2),
+                       {"ameesh-ci-1": 0.8, "ameesh-ci-2": 0.7, "ameesh-ci-3": 1.0}),
+        ]
+        reader = FakeReader([r[0] for r in records],
+                            {r[0]["id"]: r[1] for r in records},
+                            {r[0]["id"]: r[2] for r in records})
+        measure = plan.measure_from_reader(
+            reader, sorted(HOSTS), NOW)
+        self.assertEqual(measure["run"], 41)
+        self.assertEqual({h: measure["hosts"][h]["speed"] for h in HOSTS},
+                         {"ameesh-ci-1": 0.75, "ameesh-ci-2": 0.75,
+                          "ameesh-ci-3": 1.0})
+        self.assertTrue(measure["smoothing"]["applied"])
+        self.assertEqual(measure["smoothing"]["runs"], [41, 40])
+
+    def test_single_fresh_run_or_stale_history_is_not_smoothed(self):
+        single = _valid_run(42, "integration/paquet-a", NOW - datetime.timedelta(hours=1))
+        reader = FakeReader([single[0]], {42: single[1]}, {42: single[2]})
+        measure = plan.measure_from_reader(reader, ["ameesh-ci-1", "ameesh-ci-2"], NOW)
+        self.assertEqual(measure["run"], 42)
+        self.assertFalse(measure["smoothing"]["applied"])
+        self.assertIn("aucune mesure précédente", measure["smoothing"]["why"])
+        records = [
+            _valid_run(43, "integration/paquet-a", NOW - datetime.timedelta(hours=1)),
+            _valid_run(42, "integration/paquet-b", NOW - datetime.timedelta(hours=25)),
+        ]
+        reader = FakeReader([r[0] for r in records],
+                            {r[0]["id"]: r[1] for r in records},
+                            {r[0]["id"]: r[2] for r in records})
+        measure = plan.measure_from_reader(reader, ["ameesh-ci-1", "ameesh-ci-2"], NOW)
+        self.assertEqual(measure["run"], 43)
+        self.assertFalse(measure["smoothing"]["applied"])
+        self.assertIn("aucune mesure précédente", measure["smoothing"]["why"])
+        self.assertEqual(measure["hosts"]["ameesh-ci-2"]["speed"], 1.0)
+
+    def test_valid_broken_valid_keeps_the_latest_measurement_alone(self):
+        records = [
+            _valid_run(51, "integration/paquet-c", NOW - datetime.timedelta(hours=1),
+                       {"ameesh-ci-1": 0.7, "ameesh-ci-2": 1.0}),
+            _valid_run(50, "integration/paquet-b", NOW - datetime.timedelta(hours=2),
+                       {"ameesh-ci-1": 0.8, "ameesh-ci-2": 1.0}),
+            _valid_run(49, "integration/paquet-a", NOW - datetime.timedelta(hours=3),
+                       {"ameesh-ci-1": 0.9, "ameesh-ci-2": 1.0}),
+        ]
+        reader = FakeReader([r[0] for r in records],
+                            {r[0]["id"]: r[1] for r in records},
+                            {r[0]["id"]: r[2] for r in records},
+                            broken={50})
+        measure = plan.measure_from_reader(
+            reader, ["ameesh-ci-1", "ameesh-ci-2"], NOW)
+        self.assertEqual(measure["run"], 51)
+        self.assertEqual(
+            {h: measure["hosts"][h]["speed"] for h in ("ameesh-ci-1", "ameesh-ci-2")},
+            {"ameesh-ci-1": 0.7, "ameesh-ci-2": 1.0})
+        self.assertFalse(measure["smoothing"]["applied"])
+        self.assertIn("historique immédiat", measure["smoothing"]["why"])
+        self.assertIn("illisible", measure["smoothing"]["why"])
+        self.assertIn("50", measure["smoothing"]["why"])
+
+    def test_hardware_change_between_runs_is_not_smoothed(self):
+        records = [
+            _valid_run(45, "integration/paquet-a", NOW - datetime.timedelta(hours=1),
+                       {"ameesh-ci-1": 1.0, "ameesh-ci-2": 0.8, "ameesh-ci-3": 0.7}),
+            _valid_run(44, "integration/paquet-b", NOW - datetime.timedelta(hours=2),
+                       {"ameesh-ci-1": 0.7, "ameesh-ci-2": 0.8, "ameesh-ci-3": 1.0}),
+        ]
+        reader = FakeReader([r[0] for r in records],
+                            {r[0]["id"]: r[1] for r in records},
+                            {r[0]["id"]: r[2] for r in records})
+        measure = plan.measure_from_reader(reader, sorted(HOSTS), NOW)
+        self.assertEqual(measure["run"], 45)
+        self.assertFalse(measure["smoothing"]["applied"])
+        self.assertEqual({h: measure["hosts"][h]["speed"] for h in HOSTS},
+                         {"ameesh-ci-1": 1.0, "ameesh-ci-2": 0.8,
+                          "ameesh-ci-3": 0.7})
 
 
 class GitHubCiReaderTest(unittest.TestCase):
@@ -544,6 +713,27 @@ class MakePlanCalibrationTest(unittest.TestCase):
                        hosts_measured=_measure({h: 1.0 for h in HOSTS}))
         self.assertTrue(p["routing"]["routed"])
         self.assertTrue(p["routing"]["calibration"]["applied"])
+
+    def test_smoothed_measurement_is_traced_and_used(self):
+        latest = _measure({"ameesh-ci-1": 0.677, "ameesh-ci-2": 0.8,
+                           "ameesh-ci-3": 1.0}, run=77)
+        previous = _measure({"ameesh-ci-1": 0.741, "ameesh-ci-2": 0.71,
+                             "ameesh-ci-3": 1.0}, run=76)
+        smoothed = plan.combine_measurements(latest, previous)
+        p = self._plan("push", ref="refs/heads/integration/paquet-h-20261215-01",
+                       hosts_file=plan.HOSTS_FILE, hosts_measured=smoothed)
+        cal = p["routing"]["calibration"]
+        self.assertTrue(cal["applied"])
+        self.assertEqual(cal["speeds"],
+                         {"ameesh-ci-1": 0.709, "ameesh-ci-2": 0.755,
+                          "ameesh-ci-3": 1.0})
+        self.assertTrue(cal["smoothing"]["applied"])
+        self.assertEqual(cal["smoothing"]["runs"], [77, 76])
+        for driver in ("psql", "psycopg"):
+            self.assertEqual({part["speed"] for part in p["parts"][driver]},
+                             {0.709, 0.755, 1.0})
+        text = plan.summary(p)
+        self.assertIn("lissée avec run 76 (#10593)", text)
 
 
 class WorkflowTest(unittest.TestCase):

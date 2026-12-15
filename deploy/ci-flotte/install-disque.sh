@@ -26,8 +26,31 @@ has_next_elapse() {
   done
   return 1
 }
+# #10596 : juste après enable --now, un minuteur déjà déclenché est
+# ActiveState=active SubState=running ; systemd ne calcule sa prochaine
+# échéance qu'à la fin du premier service déclenché. On borne l'attente
+# (service de mesure : 30 s) au lieu de conclure à tort « has no next elapse ».
+timer_running() {
+  local timer=$1
+  [ "$(systemctl show --property=ActiveState --value "$timer" 2>/dev/null || true)" = active ] || return 1
+  [ "$(systemctl show --property=SubState --value "$timer" 2>/dev/null || true)" = running ]
+}
+wait_next_elapse() {
+  local timer=$1 timeout=${2:-45} waited=0
+  until has_next_elapse "$timer"; do
+    timer_running "$timer" || return 1
+    [ "$waited" -lt "$timeout" ] || return 1
+    sleep 1
+    waited=$((waited + 1))
+  done
+}
 check() {
   local controle=${1:-full} ko=0 pair src dest snap
+  # #10596 : --install vient d'activer les minuteurs ; --check peut tomber
+  # pendant ce premier déclenchement. Attendre sa fin avant la structure.
+  if [ -z "$R" ]; then
+    wait_next_elapse "$MEASURE_TIMER" || true
+  fi
   for pair in "../../scripts/ci-disque.py:$TOOL" "$SERVICE:$UNITS/$SERVICE" "$TIMER:$UNITS/$TIMER" "$MEASURE_SERVICE:$UNITS/$MEASURE_SERVICE" "$MEASURE_TIMER:$UNITS/$MEASURE_TIMER"; do
     src=$HERE/${pair%%:*}; dest=$R${pair#*:}
     if ! cmp -s "$src" "$dest"; then echo "KO missing or differs: $dest"; ko=1

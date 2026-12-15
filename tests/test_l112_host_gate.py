@@ -890,16 +890,31 @@ class ExecuteurTest(PgTestCase):
         os.environ.update(L112_ETAPES="1", L112_DUREE="60")
         self.addCleanup(lambda: [os.environ.pop(k, None) for k in ("L112_ETAPES",
                                                                    "L112_DUREE")])
-        self.lance()
+        runner = self.lance()
         self.assertTrue(attendre(lambda: any("outil" in m for m in self.harnais())))
+        with runner.lock:
+            travailleurs = list(runner.workers.values())
+        self.assertEqual(len(travailleurs), 1)
+        travailleur = travailleurs[0]
         debut = time.monotonic()
         ecrit_etat(self.state_path, etat("draining", 2, drain_deadline_ts=time.time() + 1.0))
-        ack = attendre(lambda: (self.ack() or {}).get("drained") and self.ack())
-        self.assertTrue(ack)
-        # #3832 : le harnais dure 60 s (L112_DUREE) ; 30 s distingue encore un
-        # retrait au point sûr d'une échéance ignorée, sans rougir sous charge.
-        self.assertLess(time.monotonic() - debut, 30.0)
-        self.assertGreaterEqual(time.monotonic() - debut, 0.9)
+        # #10597 : l'acquittement `drained` n'arrive qu'après le ménage de fin
+        # de tour, mesuré à 30,26 s sous la charge d'une CI de paquet (psql
+        # 8/12 ; #8169 : 33 à 37 s). Le retrait à l'échéance se lit sur le
+        # worker, qui reçoit `host_yield` avant ce ménage : la borne de 30 s
+        # mesure le retrait, pas l'ordonnancement du ménage.
+        self.assertTrue(
+            attendre(lambda: travailleur.host_yield is not None, timeout=30.0),
+            "l'échéance du retrait doit arrêter le tour")
+        self.assertEqual(travailleur.host_yield, "échéance du retrait de l'hôte")
+        # #3832/#10597 : le harnais dure 60 s (L112_DUREE) ; 30 s distingue
+        # encore un retrait à l'échéance d'une échéance ignorée.
+        ecoule = time.monotonic() - debut
+        self.assertLess(ecoule, 30.0)
+        self.assertGreaterEqual(ecoule, 0.9)
+        ack = attendre(lambda: (self.ack() or {}).get("drained") and self.ack(),
+                       timeout=120.0)
+        self.assertTrue(ack, "le retrait doit finir par un acquittement drained")
         self.assertFalse(any("fini" in m for m in self.harnais()))
         row = registry.get(self.db, "enfant")
         self.assertEqual(row["pending_prompt"], "travail")
@@ -911,16 +926,27 @@ class ExecuteurTest(PgTestCase):
         os.environ.update(L112_ETAPES="1", L112_DUREE="60")
         self.addCleanup(lambda: [os.environ.pop(k, None) for k in ("L112_ETAPES",
                                                                    "L112_DUREE")])
-        self.lance()
+        runner = self.lance()
         self.assertTrue(attendre(lambda: any("outil" in m for m in self.harnais())))
+        with runner.lock:
+            travailleurs = list(runner.workers.values())
+        self.assertEqual(len(travailleurs), 1)
+        travailleur = travailleurs[0]
         debut = time.monotonic()
         ecrit_etat(self.state_path, etat("stopped", 2, reason="revoked"))
-        ack = attendre(lambda: (self.ack() or {}).get("drained") and self.ack())
-        self.assertTrue(ack)
-        self.assertEqual(ack["state"], "stopped")
-        # #3832 : même marge que l'échéance : le harnais dure 60 s, 30 s suffit
-        # à prouver l'arrêt et absorbe l'ordonnancement de --parallel.
+        # #10597 : même cause que test_echeance_depassee — `drained` attend le
+        # ménage de fin de tour (30,26 s en CI psql 8/12, 4-5 s en local). Le
+        # passage à `stopped` arrête le tour sur `host_yield`, avant le ménage.
+        self.assertTrue(
+            attendre(lambda: travailleur.host_yield is not None, timeout=30.0),
+            "l'hôte arrêté doit arrêter le tour")
+        self.assertEqual(travailleur.host_yield, "hôte arrêté")
+        # #3832/#10597 : le harnais dure 60 s ; 30 s prouve l'arrêt immédiat.
         self.assertLess(time.monotonic() - debut, 30.0)
+        ack = attendre(lambda: (self.ack() or {}).get("drained") and self.ack(),
+                       timeout=120.0)
+        self.assertTrue(ack, "l'arrêt doit finir par un acquittement drained")
+        self.assertEqual(ack["state"], "stopped")
         self.assertEqual(registry.get(self.db, "enfant")["pending_prompt"], "travail")
         n = len(self.harnais())
         time.sleep(1.0)
