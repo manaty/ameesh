@@ -28,6 +28,7 @@ GUARD = ROOT / "scripts" / "garde-confidentialite-clients.py"
 GUARD_REL = "scripts/garde-confidentialite-clients.py"
 PRINTS_REL = "tests/client_fingerprints.txt"
 FAKE = "fakeclient"
+FAKE2 = "otherclient"
 
 
 def _fingerprint(name: str) -> str:
@@ -52,7 +53,8 @@ class Repo:
         (root / "scripts").mkdir(parents=True, exist_ok=True)
         (root / "tests").mkdir(exist_ok=True)
         shutil.copy(GUARD, root / GUARD_REL)
-        self.write(PRINTS_REL, "fingerprint %s %d\n" % (_fingerprint(FAKE), len(FAKE)))
+        self.write(PRINTS_REL, "fingerprint %s %d\n" % (_fingerprint(FAKE), len(FAKE))
+                   + "fingerprint %s %d\n" % (_fingerprint(FAKE2), len(FAKE2)))
         self.write("pkg/base.txt", "base\n")
         self.commit("base")
         self.base = self.rev("HEAD")
@@ -209,6 +211,20 @@ class PrivacyPreflightTest(unittest.TestCase):
         self.assertEqual(status, "green")
         self.assertIsNone(found)
         self.assertEqual(reason, "")
+
+    def test_replacing_an_inherited_mention_on_the_same_line_is_attributed(self):
+        self.repo.write("legacy/old.txt", "# %s\n" % FAKE)
+        self.repo.commit("base with old mention")
+        base = self.repo.rev("HEAD")
+        bad = self.repo.branch("lot/1-replace", {
+            "legacy/old.txt": "# %s\n" % FAKE2}, base=base)
+        head = self.repo.compose([bad], base=base)
+        found, reason, status = self.verdict(
+            head, [member(1, bad)], base=base)
+        self.assertEqual(status, "faults")
+        self.assertEqual(found["work_item_id"], 1)
+        self.assertIn("legacy/old.txt:1", reason)
+        self.assertNotIn(FAKE2, reason)
 
     def test_an_inherited_line_shifted_by_a_lot_names_nobody(self):
         self.repo.write("legacy/old.txt", "# %s\n" % FAKE)

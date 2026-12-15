@@ -1140,7 +1140,12 @@ def _privacy_verdict(repo, plan, workflows, rows, *, check=None, log=None):
             unattributed = []
             for finding in findings:
                 key = (finding["kind"], finding["value"], finding["line"])
-                if key in inherited:
+                # Un finding de contenu (ligne > 0) n'est jamais classé
+                # hérité sur le seul triplet : le lot a pu remplacer la
+                # citation par une autre au même numéro de ligne. C'est
+                # `git blame` qui tranche la provenance de la ligne.
+                if finding["kind"] == "path" and finding["line"] == 0 \
+                        and key in inherited:
                     continue
                 if finding["kind"] == "commit":
                     owners = _commit_owners(finding["value"], commits)
