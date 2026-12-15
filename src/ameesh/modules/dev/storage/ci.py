@@ -702,14 +702,18 @@ class CiResults(DevDomain, interface.CiResults):
     def ci_boot_evidence(self, host, repo):
         """Latest consistent physical sample for the enrolled repository only.
 
-        Missing or conflicting identities are not continuity evidence.  Query
-        the physical dev relation, including after its schema cutover.
+        Missing or conflicting identities are not continuity evidence, nor is
+        an identity left behind by an older writer that advanced sampled_at
+        alone (#10613).  Query the physical dev relation, including after its
+        schema cutover.
         """
         if not isinstance(repo, str) or not repo or not isinstance(host, str) or not host:
             return None
         rows = self.db.query("""
             WITH samples AS (
-                SELECT boot_id, boot_time, sampled_at
+                SELECT CASE WHEN boot_sampled_at=sampled_at THEN boot_id END AS boot_id,
+                       CASE WHEN boot_sampled_at=sampled_at THEN boot_time END AS boot_time,
+                       sampled_at
                 FROM ci_disk_state
                 WHERE lower(repo)=lower(%s) AND host=%s AND sampled_at IS NOT NULL
             )
@@ -727,15 +731,17 @@ class CiResults(DevDomain, interface.CiResults):
         self.db.execute(
             """
             INSERT INTO ci_disk_state AS d
-                (repo, host, volume, run_id, sampled_at, free_bytes, total_bytes, boot_id, boot_time)
-            VALUES (%s, %s, %s, %s, to_timestamp(%s), %s, %s, %s, %s)
+                (repo, host, volume, run_id, sampled_at, free_bytes, total_bytes,
+                 boot_id, boot_time, boot_sampled_at)
+            VALUES (%s, %s, %s, %s, to_timestamp(%s), %s, %s, %s, %s, to_timestamp(%s))
             ON CONFLICT (repo, host, volume) DO UPDATE SET
                 run_id=excluded.run_id, sampled_at=excluded.sampled_at,
                 free_bytes=excluded.free_bytes, total_bytes=excluded.total_bytes,
                 boot_id=excluded.boot_id, boot_time=excluded.boot_time,
-                seen_at=now()
+                boot_sampled_at=excluded.boot_sampled_at, seen_at=now()
             WHERE d.sampled_at IS NULL OR excluded.sampled_at > d.sampled_at
-            """, (repo, host, volume, run_id, sampled_ts, free_bytes, total_bytes, boot_id, boot_time))
+            """, (repo, host, volume, run_id, sampled_ts, free_bytes, total_bytes, boot_id, boot_time,
+                  sampled_ts))
 
     def disks(self) -> list[dict]:
         return self.db.query(
