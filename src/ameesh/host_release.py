@@ -1072,6 +1072,21 @@ def ci_wake(host, runners, queues, waiting, *, now, released_ts=None,
     return {"state": "idle"}
 
 
+class CiReservationError(ValueError):
+    """#10634: fixed-motif refusal of CI reservation evidence.
+
+    The message is a constant status motif, safe to publish in the adapter
+    telemetry; it never carries an exception text, URL or secret.
+    """
+
+
+def ci_reservation_reason(exc):
+    """Redacted fixed motif for a reservation evidence refusal (#10634)."""
+    if isinstance(exc, CiReservationError):
+        return str(exc)
+    return 'CI reservation evidence unavailable'
+
+
 def active_ci_label_reservations(events, *, now, ttl_s):
     """Return recent, unreleased CI request markers, grouped by lot and token.
 
@@ -1080,10 +1095,11 @@ def active_ci_label_reservations(events, *, now, ttl_s):
     are used only for the configured expiry, never to correlate GitHub runs.
     """
     from . import ci
+    from .migrations import repo_key
     now = resources.finite_float(now)
     ttl_s = resources.finite_float(ttl_s)
     if now is None or ttl_s is None or ttl_s <= 0:
-        raise ValueError('invalid CI reservation window')
+        raise CiReservationError('CI reservation window invalid')
     latest = {}
     for event in events:
         match = ci.REQUEST_RE.match((event.get('note') or '').strip())
@@ -1093,8 +1109,9 @@ def active_ci_label_reservations(events, *, now, ttl_s):
         timestamp = resources.finite_float(event.get('created_ts'))
         if (type(event_id) is not int or event_id < 1 or type(item_id) is not int
                 or item_id < 1 or timestamp is None or timestamp > now):
-            raise ValueError('invalid CI reservation event')
+            raise CiReservationError('CI reservation event invalid')
         marker = match.groupdict()
+        marker['repo'] = repo_key(marker.get('repo') or '')
         marker.update(id=event_id, work_item_id=item_id, ts=timestamp)
         # A dispatch watermark refers to workflow_dispatch runs, not PR runs.
         marker['dispatch'] = (marker['state'] == 'applied' and
@@ -1121,12 +1138,20 @@ def ci_reservation_unmaterialized(marker, runs):
 
 
 def ci_reservation_snapshot(db, cfg, *, now, ttl_s):
-    """Read recent request markers and resolve their lots' repositories."""
+    """Read recent request markers and resolve their lots' repositories.
+
+    #10634: a legitimate package request carries its repository in the marker
+    before its mirror ticket (`issue_ref`) exists, so a worker configuration
+    without `github.projects` can still resolve it. The lot metadata remains
+    the fallback for older markers; a missing or conflicting repository is
+    refused with a fixed motif, never guessed.
+    """
     from . import work
+    from .migrations import repo_key
     ttl = resources.finite_float(ttl_s)
     instant = resources.finite_float(now)
     if instant is None or ttl is None or ttl <= 0:
-        raise ValueError('invalid CI reservation window')
+        raise CiReservationError('CI reservation window invalid')
     domain = storage.of(db).work
     events = domain.events_noted('ci-label ', instant - ttl)
     markers = active_ci_label_reservations(events, now=instant, ttl_s=ttl)
@@ -1134,8 +1159,23 @@ def ci_reservation_snapshot(db, cfg, *, now, ttl_s):
     for item_id in {marker['work_item_id'] for marker in markers}:
         item = domain.get(item_id)
         if not item:
-            raise ValueError('CI reservation lot missing')
-        repos[item_id] = work.lot_repository(item, cfg)
+            raise CiReservationError('CI reservation lot missing')
+        lot_repo = ''
+        try:
+            lot_repo = repo_key(work.lot_repository(item, cfg))
+        except work.WorkError:
+            lot_repo = ''
+        marked = {repo_key(marker.get('repo')) for marker in markers
+                  if marker['work_item_id'] == item_id and marker.get('repo')}
+        if len(marked) > 1:
+            raise CiReservationError('CI reservation repository ambiguous')
+        marker_repo = next(iter(marked), '')
+        if marker_repo and lot_repo and marker_repo != lot_repo:
+            raise CiReservationError('CI reservation repository ambiguous')
+        repo = marker_repo or lot_repo
+        if not repo:
+            raise CiReservationError('CI reservation repository unresolved')
+        repos[item_id] = repo
     return markers, repos
 
 
@@ -1143,7 +1183,7 @@ def ci_reservation_pr_runs(read, repo, marker, branch):
     """Read visible PR runs for a request using the existing CI correlation."""
     from . import ci
     if not branch:
-        raise ValueError('CI reservation branch missing')
+        raise CiReservationError('CI reservation branch missing')
     readable, _carried = ci._pr_request_runs(
         read, repo, int(marker['pr']), marker['sha'], branch)
     # A run whose title cannot be read has no provable base. It may suppress
@@ -1158,7 +1198,7 @@ def ci_reservation_dispatch_runs(read, repo, marker, branch):
     from . import ci
     workflows = [value.strip() for value in marker['workflows'].split(',')]
     if not branch or not workflows or any(not value for value in workflows):
-        raise ValueError('CI dispatch scope missing')
+        raise CiReservationError('CI dispatch scope missing')
     rows = ci._runs_of(read, repo, sha=marker['sha'], branch=branch,
                        event='workflow_dispatch', workflows=tuple(workflows))
     visible = {ci.workflow_of(row.get('path')) for row in rows
@@ -1176,7 +1216,7 @@ def ci_reservation_waiting(markers, repos, host_repos, runs_for):
     for marker in markers:
         repo = repos[marker['work_item_id']]
         if not repo:
-            raise ValueError('CI reservation repository unresolved')
+            raise CiReservationError('CI reservation repository unresolved')
         if repo not in host_repos:
             continue
         # A reserve has no watermark with which a run can be correlated.
@@ -1211,7 +1251,12 @@ def ci_reservation_observe(db, cfg, host, read, *, now, ttl_s):
             return ci_reservation_dispatch_runs(read, repo, marker, branches[marker['work_item_id']])
         return ci_reservation_pr_runs(read, repo, marker, branches[marker['work_item_id']])
 
-    waiting = ci_reservation_waiting(markers, repos, host_repos, runs_for)
+    try:
+        waiting = ci_reservation_waiting(markers, repos, host_repos, runs_for)
+    except CiReservationError:
+        raise
+    except Exception:  # noqa: BLE001 - GitHub/read doubt, redacted fixed motif
+        raise CiReservationError('CI reservation GitHub evidence unavailable') from None
     return {'markers': markers, 'repos': repos, 'branches': branches, 'host_repos': host_repos,
             'waiting': waiting}
 
@@ -1227,7 +1272,7 @@ def ci_reservation_validate(db, cfg, host, observation, *, now, ttl_s):
     if (markers != observation['markers'] or repos != observation['repos']
             or branches != observation['branches']
             or host_repos != observation['host_repos']):
-        raise ValueError('CI reservation evidence changed')
+        raise CiReservationError('CI reservation evidence changed')
     return observation['waiting']
 
 
