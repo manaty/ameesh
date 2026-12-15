@@ -3342,7 +3342,8 @@ def _attestation_valid(data, sha: str, topology=None) -> bool:
         return False
     # #10564 : une attestation partielle nomme les hotes non attestes ; elle
     # ne prouve jamais la sequence complete, meme si elle porte tous les hotes.
-    if data.get("partiel") or "non_attestes" in data:
+    if (data.get("partiel") or "non_attestes" in data
+            or data.get("reveilles")):
         return False
     stored_sha = data.get("sha")
     if not isinstance(stored_sha, str) or stored_sha[:len(sha)] != sha[:len(sha)]:
@@ -3368,6 +3369,73 @@ def _attestation_valid(data, sha: str, topology=None) -> bool:
     for host, detail in reportes.items():
         if not isinstance(detail, dict) or not str(detail.get("raison") or "").strip():
             return False
+    return True
+
+
+def partial_attestation_valid(data, sha: str, topology=None) -> bool:
+    """#10564 : forme d'une attestation *partielle* (jamais une preuve complète).
+
+    Une partielle nomme ses hôtes actifs prouvés, ses reportés et ses non
+    attestés (ko ou hors séquence) ; elle doit dire pourquoi elle est
+    partielle : au moins un non-attesté ou un reporté en réveil non vérifié
+    (`reveilles`, VM burst dont la preuve d'arrêt a été perdue pendant la
+    séquence). Elle n'est lue que par le rattrapage de réveil, jamais par
+    `read_attestation` / `_attestation_valid`.
+    """
+    if not isinstance(data, dict) or not data.get("partiel"):
+        return False
+    stored_sha = data.get("sha")
+    if not isinstance(stored_sha, str) or stored_sha[:len(sha)] != sha[:len(sha)]:
+        return False
+    topology = topology_for(None, topology)
+    if not topology.hosts:
+        return False
+    hosts = data.get("hotes")
+    reportes = data.get("reportes")
+    non_attestes = data.get("non_attestes")
+    if (not isinstance(hosts, dict) or not isinstance(reportes, dict)
+            or not isinstance(non_attestes, dict)):
+        return False
+    parts = (set(hosts), set(reportes), set(non_attestes))
+    if parts[0] & parts[1] or parts[0] & parts[2] or parts[1] & parts[2]:
+        return False
+    if parts[0] | parts[1] | parts[2] != set(topology.hosts):
+        return False
+    for host, detail in hosts.items():
+        if not isinstance(detail, dict):
+            return False
+        actif = str(detail.get("actif") or "").lower()
+        if not actif or not (sha.startswith(actif) or actif.startswith(sha)):
+            return False
+    for host, detail in reportes.items():
+        if not isinstance(detail, dict) or not str(detail.get("raison") or "").strip():
+            return False
+        if not topology.reports(host, detail):
+            return False
+    for host, detail in non_attestes.items():
+        if not isinstance(detail, dict):
+            return False
+        if str(detail.get("etat") or "") not in ("ko", "non-atteste"):
+            return False
+        if not str(detail.get("raison") or "").strip():
+            return False
+    reveilles = data.get("reveilles")
+    if reveilles is None:
+        reveilles = []
+    if not isinstance(reveilles, list) or any(
+            not isinstance(host, str) for host in reveilles):
+        return False
+    if len(set(reveilles)) != len(reveilles):
+        return False
+    from .host_release import STAGING_OFF_MARKER
+    for host in reveilles:
+        if host not in reportes or host not in getattr(topology, "burst", ()):
+            return False
+        if not str((reportes.get(host) or {}).get("raison") or "").strip().startswith(
+                STAGING_OFF_MARKER):
+            return False
+    if not non_attestes and not reveilles:
+        return False
     return True
 
 

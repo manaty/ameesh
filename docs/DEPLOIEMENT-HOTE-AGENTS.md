@@ -616,8 +616,17 @@ d’arrêt soldé est perdue au départ après le verrou ou avant l’attestatio
 raison préfixée `burst idle-drained` (« reveil constate avant ou pendant la
 sequence, hote non verifie ; mise a jour a son retour »), tracée
 `absent`/`reporte` au départ comme à la fin : elle n’est **jamais** tracée
-`verifier ko`, n’arrête plus la séquence et ne la rend pas partielle ; le
-staging suivant la prend à son réveil. Toute autre
+`verifier ko` et n’arrête plus la séquence, mais elle n’a été ni vérifiée ni
+mise à jour : la séquence publie donc une **preuve partielle** (`--partiel`)
+qui nomme le réveil non vérifié dans `reveilles` (et le reporté dans
+`reportes`). Après l’attestation, `actif.py` demande le réveil de rattrapage
+(`staging.wake`, cible le commit attesté) même pendant la fermeture de la
+séquence (`allow_busy`) ; l’adaptateur VM ne rouvre pas les prises d’un hôte
+qui atteint `ready` tant que la séquence tient le verrou (`staging_hold`),
+puis lit la preuve partielle comme cible et attend le réveil avant de rendre
+l’hôte. La preuve du réveil complète la partielle et la promeut en preuve
+complète quand plus aucun hôte n’est non attesté ni en réveil ; sinon elle
+reste partielle. Toute autre
 VM d’agents (classe `baseline`, hôte `lost`, prises ouvertes, requête
 pendante, canon ou base illisible) reste requise, et une absence déclarée à
 la main pour une VM d’agents est refusée : seule la preuve de l’adaptateur
@@ -769,7 +778,9 @@ concluante), et l’attestation partielle nomme les reportés et les non
 attestés (`non_attestes`, raison et état `ko`/`non-atteste`) ; le courrier
 porte l’en-tête « Staging partiel », les lignes `KO` / `NON ATTESTE` et sa clé
 d’émission propre (`:partiel`). Une preuve partielle n’est jamais lue comme
-une preuve complète (`release_cutoff` la rejette). Un échec, un
+une preuve complète (`release_cutoff` la rejette), sauf par le rattrapage de
+réveil (`staging_wake.current_target`, `partial_attestation_valid`) qui en
+tire la cible d’un reporté burst en réveil non vérifié. Un échec, un
 retour automatique, un journal d’une
 autre exécution ou une santé sans sonde de remise réelle (`--sans-sonde`,
 `SONDE_<HOTE>=jamais`, ou toutes les personas menées occupées ou en pause)

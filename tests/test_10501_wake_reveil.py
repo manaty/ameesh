@@ -64,6 +64,26 @@ def base_attestation(sha=SHA, *, host=HOST, reported=True, reason=REASON):
     }
 
 
+def partial_attestation(sha=SHA, *, host=HOST, reason=REASON,
+                        non_attestes=None, reveilles=None, hosts=None):
+    """Preuve partielle #10564 : `host` reporte en reveil non verifie."""
+    reveilles = [host] if reveilles is None else list(reveilles)
+    return {
+        "schema": "ameesh-staging-actif/1",
+        "cle": sha[:12] + "-0hotes-1reporte-partiel",
+        "date": "2026-12-14T10:00:00Z",
+        "sha": sha,
+        "sha_court": sha[:9],
+        "hotes": dict(hosts or {}),
+        "reportes": {h: {"raison": reason} for h in reveilles},
+        "non_concluants": {},
+        "sans_objet": {},
+        "partiel": True,
+        "non_attestes": dict(non_attestes or {}),
+        "reveilles": reveilles,
+    }
+
+
 def proof_rows(sha=SHA, host=HOST):
     return [
         {"ts": "2026-12-14T11:00:00Z", "hote": host, "etape": "installer",
@@ -167,6 +187,86 @@ class StagingWakeTest(PgTestCase):
         self.assertEqual(done["state"], "done")
         self.assertEqual(staging_wake.ensure_request(
             self.db, self.cfg, self.host, target, now=1041.0)["state"], "done")
+
+    def test_partial_target_allows_catch_up_then_promotes_to_complete(self):
+        """#10564 : un reveil non verifie est reporte dans une preuve partielle
+        lue par current_target ; la preuve du reveil la complete en preuve
+        complete valide."""
+        self.seed_attestation(partial_attestation(host=self.host))
+        target = staging_wake.current_target(
+            self.db, self.host, topology=topology(self.host))
+        self.assertIsNotNone(target)
+        self.assertTrue(target["attestation"].get("partiel"))
+        self.assertEqual(target["sha"], SHA)
+        proof = staging_wake.read_proof(
+            self.write_journal(proof_rows(host=self.host)), self.host, SHA)
+        with mock.patch.dict(os.environ, {"HOME": self.tmp}):
+            merged, event_id = staging_wake.complete_attestation(
+                self.db, target, self.host, proof,
+                topology=topology(self.host), now=1765700000.0)
+        self.assertIsInstance(event_id, int)
+        self.assertTrue(release_cutoff._attestation_valid(
+            merged, SHA, topology(self.host)))
+        self.assertNotIn("partiel", merged)
+        self.assertNotIn("reveilles", merged)
+        self.assertEqual(merged["hotes"][self.host]["actif"], SHA)
+        self.assertIsNone(staging_wake.current_target(
+            self.db, self.host, topology=topology(self.host)))
+        self.assertTrue(not release_cutoff._attestation_valid(
+            partial_attestation(host=self.host), SHA, topology(self.host)))
+
+    def test_partial_with_other_non_attested_stays_partial_after_wake(self):
+        """#10564 : un autre hote non atteste maintient la preuve partielle."""
+        hosts = (self.host, "autre", "ko")
+        topo = canon.StagingTopology(
+            hosts=hosts, agents=hosts,
+            burst=frozenset({self.host}))
+        base = partial_attestation(
+            host=self.host,
+            hosts={"autre": {"actif": SHA, "etapes": {"installer": "ok"}}},
+            non_attestes={"ko": {"raison": "sante ko", "etat": "ko"}})
+        self.seed_attestation(base)
+        target = staging_wake.current_target(
+            self.db, self.host, topology=topo)
+        self.assertIsNotNone(target)
+        proof = staging_wake.read_proof(
+            self.write_journal(proof_rows(host=self.host)), self.host, SHA)
+        merged = staging_wake.merge_attestation(
+            target, self.host, proof, topology=topo, now=1765700000.0)
+        self.assertTrue(merged.get("partiel"))
+        self.assertTrue(release_cutoff.partial_attestation_valid(
+            merged, SHA, topo))
+        self.assertFalse(release_cutoff._attestation_valid(merged, SHA, topo))
+        self.assertEqual(merged["reveilles"], [])
+        self.assertIn("ko", merged["non_attestes"])
+
+    def test_demander_reveils_allow_busy_creates_catch_up(self):
+        """#10564 : apres l'attestation partielle, actif.py cree la demande de
+        reveil meme pendant la sequence qui se ferme (allow_busy)."""
+        import importlib.util
+        from pathlib import Path
+        att = partial_attestation(host=self.host)
+        module_path = (Path(__file__).resolve().parents[1]
+                       / "deploy/mise-a-jour/actif.py")
+        spec = importlib.util.spec_from_file_location("actif_10564", module_path)
+        actif = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(actif)
+        with mock.patch.object(staging_wake, "release_busy",
+                               return_value="staging sequence active"):
+            busy = staging_wake.ensure_request(
+                self.db, self.cfg, self.host, {"sha": SHA, "raison": REASON},
+                now=1000.0)
+            self.assertEqual(busy["state"], "busy")
+            self.assertIsNone(staging_wake.latest(self.db, self.host))
+            resultats = actif.demander_reveils(
+                att, conn=self.db, cfg=self.cfg)
+        self.assertEqual([r["state"] for r in resultats], ["requested"])
+        wake = staging_wake.latest(self.db, self.host)
+        self.assertEqual(wake["state"], "pending")
+        self.assertEqual(wake["sha"], SHA)
+        self.assertEqual([r["host"] for r in staging_wake.pending_requests(self.db)],
+                         [self.host])
+        staging_wake.update(self.db, self.host, wake, state="done", now=1001.0)
 
     def test_read_proof_accepts_non_concluant_and_rejects_bad_trace(self):
         path = self.write_journal(proof_rows(host=self.host))
@@ -349,6 +449,40 @@ class AdapterWakeTest(PgTestCase):
         self.assertEqual(self.tick(), "probe admitted")
         self.assertEqual(self.tick(), "ready")
         self.assertIsNone(staging_wake.latest(self.db, self.host))
+
+    def test_ready_waits_for_sequence_then_reads_partial_and_requests_catch_up(self):
+        """#10564 B1 (auditeur) : un retour qui atteint ready pendant la
+        sequence attend (aucune prise rouverte, current_target ne lit pas
+        l'attestation precedente) ; la preuve partielle publiee le reporte,
+        le reveil de rattrapage est cree et consomme avant ready."""
+        from ameesh import staging_watch
+        def snap(state):
+            return dict(run="staging-" + self.host[:12], sha=SHA, state=state,
+                        started=1.0, deadline=time.time() + 600.0, hosts={})
+        staging_watch.record(self.db, snap("running"), exclusive=True)
+        self.assertEqual(self.tick(), "probe admitted")
+        self.assertEqual(self.tick(), "staging in progress; wake wait")
+        self.assertEqual(self.control(), ("returning", False))
+        self.assertIsNone(staging_wake.latest(self.db, self.host))
+        # La sequence publie sa preuve partielle puis ferme son journal.
+        att = partial_attestation(host=self.host)
+        self.seed_attestation(att)
+        target = staging_wake.current_target(
+            self.db, self.host, topology=topology(self.host))
+        self.assertIsNotNone(target)
+        made = staging_wake.ensure_request(
+            self.db, self.cfg, self.host, target, now=100.0, allow_busy=True)
+        self.assertEqual(made["state"], "requested")
+        staging_watch.record(self.db, snap("partial"))
+        self.assertEqual(self.tick(), "wake staging pending")
+        self.assertEqual(self.control(), ("returning", False))
+        wake = staging_wake.latest(self.db, self.host)
+        self.assertEqual(wake["state"], "pending")
+        self.assertEqual(wake["sha"], SHA)
+        staging_wake.update(self.db, self.host, wake, state="done", now=200.0,
+                            outcome="attested")
+        self.assertEqual(self.tick(), "ready")
+        self.assertEqual(self.busy()["status"], "done")
 
 
 class StagingReveilShellTest(unittest.TestCase):

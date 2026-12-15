@@ -1931,6 +1931,13 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state,
                                               after=after)
         if not reading:
             return 'fresh reading pending'
+        # #10564 : un retour ne rouvre pas les prises pendant une séquence
+        # staging qui tient le verrou partagé ; sinon il lirait l'attestation
+        # PRÉCÉDENTE (current_target) et repartirait sur l'ancien runtime
+        # avant que celle de la séquence ne le reporte. Le tick suivant relit
+        # current_target après l'attestation (et demande le réveil).
+        if staging_hold(tx):
+            return 'staging in progress; wake wait'
         # #10501: a burst VM reported in the active staging attestation because
         # the idle drain stopped it during the sequence comes back on its old
         # runtime. It stays drained until the staging wake at the attested

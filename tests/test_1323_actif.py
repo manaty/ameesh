@@ -940,6 +940,59 @@ class ActifTest(unittest.TestCase):
         self.assertTrue(evenement_partage.get('partiel'))
         self.assertIn('non_attestes', evenement_partage)
 
+    def test_10564_partiel_reveil_non_verifie_demande_le_rattrapage(self):
+        """#10564 B (cx2, auditeur) : une VM burst dont la preuve d'arret est
+        perdue reste REPORTEE dans une preuve PARTIELLE (jamais complete) et
+        une demande de reveil de rattrapage est creee apres l'attestation."""
+        arret_perdu = ('burst idle-drained : reveil constate avant ou pendant '
+                       'la sequence, hote non verifie ; mise a jour a son '
+                       'retour, jamais en dessous')
+        evenements = [e for e in journal_complet()
+                      if e['hote'] != 'ameesh-agents-2']
+        evenements.insert(-1, evenement(
+            'ameesh-agents-2', 'absent', verdict='reporte',
+            detail=arret_perdu))
+        self.ecrire(evenements)
+        actifs = []
+        for h in HOTES:
+            if h != 'ameesh-agents-2':
+                actifs += ['--hote', '%s=%s' % (h, SHA)]
+        with mock.patch.object(
+                self.actif, 'demander_reveils',
+                return_value=[{'state': 'requested'}]) as demandes:
+            code, sortie, erreur = self.lancer(
+                '--partiel', *actifs,
+                '--absent', 'ameesh-agents-2=' + arret_perdu,
+                '--reveille', 'ameesh-agents-2',
+                '--rapporteur', 'docs01')
+        self.assertEqual(code, 0, erreur)
+        demandes.assert_called_once()
+        attestation = json.loads(self.attestations()[0].read_text())
+        self.assertTrue(attestation.get('partiel'))
+        self.assertEqual(attestation['reveilles'], ['ameesh-agents-2'])
+        self.assertEqual(attestation['non_attestes'], {})
+        self.assertIn('ameesh-agents-2', attestation['reportes'])
+        self.assertNotIn('ameesh-agents-2', attestation['hotes'])
+        self.assertEqual(demandes.call_args[0][0]['reveilles'],
+                         ['ameesh-agents-2'])
+        corps = self.envois[0]['corps']
+        self.assertIn('Staging partiel', corps)
+        self.assertIn('ameesh-agents-2 : REPORTE', corps)
+        self.assertIn('reveil non verifies', corps)
+        self.assertEqual(self.envois[0]['charge']['reveilles'],
+                         ['ameesh-agents-2'])
+        evenement_partage = self.enregistre.call_args[0][0]
+        self.assertTrue(evenement_partage.get('partiel'))
+        self.assertEqual(evenement_partage['reveilles'],
+                         ['ameesh-agents-2'])
+        # Une preuve complete ne peut pas porter de reveil non verifie.
+        with self.assertRaises(self.actif.PreuveManquante):
+            self.actif.preuves(
+                evenements, SHA,
+                {h: SHA for h in HOTES if h != 'ameesh-agents-2'},
+                absents={'ameesh-agents-2': arret_perdu},
+                reveilles=['ameesh-agents-2'])
+
     def test_10564_partiel_refuse_un_hote_actif_non_prouve(self):
         """Une attestation partielle n'adoucit pas la preuve des actifs."""
         self.ecrire([e for e in journal_complet()

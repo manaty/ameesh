@@ -2125,11 +2125,14 @@ class StagingTest(unittest.TestCase):
         self.assertIn('--absent ameesh-agents-2=burst idle-drained', ligne)
         self.assertIn('--hote ameesh-agents-1=', ligne)
         self.assertIn('--hote ameesh-agents-3=', ligne)
+        self.assertNotIn('--partiel', ligne)
+        self.assertNotIn('--reveille', ligne)
 
     def test_burst_proof_lost_before_start_stays_reported(self):
         """#10564 : la preuve relue avant le debut, perdue apres le verrou,
         laisse la VM burst reportee (`burst idle-drained`) sans arreter la
-        sequence ni la tracer `ko` ; l'attestation complete la nomme."""
+        sequence ni la tracer `ko` ; la preuve est PARTIELLE et demande son
+        reveil de rattrapage (#10564 B1)."""
         (self.state / 'scenario').write_text('burst-1=ameesh-agents-2\n')
         p = self.run_vm()
         self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
@@ -2147,14 +2150,17 @@ class StagingTest(unittest.TestCase):
         self.assertIn('reveil', absents[-1]['detail'])
         ligne = self.actif_args()
         self.assertIn('--absent ameesh-agents-2=burst idle-drained', ligne)
-        self.assertNotIn('--partiel', ligne)
+        self.assertNotIn('--hote ameesh-agents-2=', ligne)
+        self.assertIn('--partiel', ligne)
+        self.assertIn('--reveille ameesh-agents-2', ligne)
         snapshots = [json.loads(l) for l in
                      (self.state / 'staging-snapshots.jsonl').read_text().splitlines()]
-        self.assertEqual(snapshots[-1]['state'], 'completed', snapshots[-1])
+        self.assertEqual(snapshots[-1]['state'], 'partial', snapshots[-1])
 
     def test_burst_proof_lost_before_attestation_keeps_it_reported(self):
-        """#10564 : un reveil pendant la sequence ne rend plus la sequence
-        partielle : la VM reste reportee dans l'attestation complete."""
+        """#10564 : un reveil pendant la sequence laisse la VM reportee
+        (`burst idle-drained`), jamais ko ; la preuve reste partielle et son
+        reveil de rattrapage est demande, jamais une complete non verifiee."""
         (self.state / 'scenario').write_text('burst-2=ameesh-agents-2\n')
         p = self.run_vm('--rapporteurs', 'docs01')
         self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
@@ -2171,58 +2177,13 @@ class StagingTest(unittest.TestCase):
         self.assertIn('a son retour', absents[-1]['detail'])
         ligne = self.actif_args()
         self.assertIn('--absent ameesh-agents-2=burst idle-drained', ligne)
-        self.assertNotIn('--partiel', ligne)
+        self.assertIn('--partiel', ligne)
+        self.assertIn('--reveille ameesh-agents-2', ligne)
+        self.assertNotIn('--hote ameesh-agents-2=', ligne)
         self.assertNotIn('aucune attestation', p.stderr)
         snapshots = [json.loads(l) for l in
                      (self.state / 'staging-snapshots.jsonl').read_text().splitlines()]
-        self.assertEqual(snapshots[-1]['state'], 'completed', snapshots[-1])
-
-    def test_10564_burst_reveil_en_sequence_est_reportee_et_attestee(self):
-        """#10564 : un hote burst reveille pendant la sequence garde son
-        report `burst idle-drained`, n'est jamais trace ko, et l'attestation
-        publiee le nomme dans `reportes` sans rendre la sequence partielle."""
-        (self.state / 'scenario').write_text('burst-2=ameesh-agents-2\n')
-        p = self.run_vm('--rapporteurs', 'docs01')
-        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
-        traces = self.traces()
-        self.assertFalse([t for t in traces
-                          if t['hote'] == 'ameesh-agents-2'
-                          and t['etape'] != 'absent'], traces)
-        absents = [t for t in traces
-                   if t['hote'] == 'ameesh-agents-2' and t['etape'] == 'absent']
-        self.assertTrue(absents, traces)
-        self.assertTrue(all(t['verdict'] == 'reporte' for t in absents), absents)
-        self.assertIn('burst idle-drained', absents[-1]['detail'])
-        self.assertIn('reveil', absents[-1]['detail'])
-        self.assertIn('a son retour', absents[-1]['detail'])
-        ligne = self.actif_args()
-        self.assertNotIn('--hote ameesh-agents-2=', ligne)
-        self.assertIn('--absent ameesh-agents-2=burst idle-drained', ligne)
-        self.assertNotIn('--partiel', ligne)
-        self.assertNotIn('aucune attestation', p.stderr)
-        snapshots = [json.loads(ligne) for ligne in
-                     (self.state / 'staging-snapshots.jsonl').read_text().splitlines()]
-        self.assertEqual(snapshots[-1]['state'], 'completed', snapshots[-1])
-
-    def test_10564_burst_reveil_avant_sequence_reste_reportee(self):
-        """#10564 : une preuve d'arret perdue avant le verrou ne passe plus
-        l'hote en ko ni n'arrete la sequence : il est reporte comme le poste."""
-        (self.state / 'scenario').write_text('burst-1=ameesh-agents-2\n')
-        p = self.run_vm()
-        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
-        self.assertFalse([a for a in self.actions() if a[0] == 'ameesh-agents-2'])
-        absents = [t for t in self.traces()
-                   if t['hote'] == 'ameesh-agents-2' and t['etape'] == 'absent']
-        self.assertTrue(absents, self.traces())
-        self.assertEqual(absents[-1]['verdict'], 'reporte')
-        self.assertIn('burst idle-drained', absents[-1]['detail'])
-        ligne = self.actif_args()
-        self.assertNotIn('--hote ameesh-agents-2=', ligne)
-        self.assertIn('--absent ameesh-agents-2=burst idle-drained', ligne)
-        self.assertNotIn('--partiel', ligne)
-        snapshots = [json.loads(l) for l in
-                     (self.state / 'staging-snapshots.jsonl').read_text().splitlines()]
-        self.assertEqual(snapshots[-1]['state'], 'completed', snapshots[-1])
+        self.assertEqual(snapshots[-1]['state'], 'partial', snapshots[-1])
 
     def test_10564_subset_partiel_publie_attestation_des_actifs(self):
         """#10564 : un `partial` publie l'attestation des seuls hotes actifs

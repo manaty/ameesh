@@ -626,8 +626,9 @@ arrete_burst() {  # nom : 0 et la raison sur stdout si l'arret est solde
 }
 # #9984 B (ameesh-cx2) : la detection precede le verrou et le debut exclusif.
 # Revalide chaque VM reportee : au depart comme a la fin, un reveil dans
-# l'intervalle laisse la VM reportee (raison `burst idle-drained`) et la
-# sequence complete se poursuit ; il n'est jamais trace `verifier ko` (#10564).
+# l'intervalle laisse la VM reportee (raison `burst idle-drained`), jamais
+# tracee `verifier ko` ; la preuve reste PARTIELLE et l'hote y reste reporte
+# sans avoir ete verifie ni mis a jour (#10564).
 DRAINED_PERDUES=()
 revalider_reportees() {
   local nom raison
@@ -1852,10 +1853,14 @@ lancer_battement
 # exclusif. Une fois la sequence publiee `running`, revalide la preuve : un
 # reveil dans l'intervalle est vu, et l'adaptateur refuse tout poweron tant
 # que la sequence tient le journal partage. #10564 : l'hote reveille reste
-# reporte (`burst idle-drained`) et n'arrete plus la sequence.
+# reporte (`burst idle-drained`), la sequence n'est jamais complete tant
+# qu'il n'a pas ete verifie, et une attestation partielle nomme ce reveil.
 revalider_reportees
+if [ "${#DRAINED_PERDUES[@]}" -gt 0 ]; then
+  SEQUENCE_COMPLETE=0
+fi
 for nom in ${DRAINED_PERDUES[@]+"${DRAINED_PERDUES[@]}"}; do
-  echo "  $nom : preuve d'arret solde perdue (reveil en cours) — reporte, mise a jour a son retour" >&2
+  echo "  $nom : preuve d'arret solde perdue (reveil en cours) — reporte, non verifie, preuve partielle" >&2
 done
 if [ -z "$REVEIL_HOTE" ]; then
 if [ "$POSTE_ABSENT" = 1 ]; then
@@ -2473,12 +2478,15 @@ if [ "${#NON_CONCLUANTS[@]}" -gt 0 ]; then
 fi
 # #9984 B (ameesh-cx2) : revalide la preuve d'arret avant d'attester. Un
 # reveil survenu pendant la sequence (ou un poweron deja engage) laisse
-# l'hote reporte (`burst idle-drained`), jamais ko ni absent non prouve :
-# la sequence complete reste attestable et le staging suivant le prendra a
-# son reveil (#10564).
+# l'hote reporte (`burst idle-drained`), jamais ko ni absent non prouve ;
+# mais l'hote n'a ete ni verifie ni mis a jour : la preuve reste PARTIELLE
+# et un reveil de rattrapage est demande apres l'attestation (#10564).
 revalider_reportees
+if [ "${#DRAINED_PERDUES[@]}" -gt 0 ]; then
+  SEQUENCE_COMPLETE=0
+fi
 for nom in ${DRAINED_PERDUES[@]+"${DRAINED_PERDUES[@]}"}; do
-  echo "  $nom : preuve d'arret solde perdue avant l'attestation (reveil en cours) — reporte, mise a jour a son retour, jamais en dessous" >&2
+  echo "  $nom : preuve d'arret solde perdue avant l'attestation (reveil en cours) — reporte, non verifie, preuve partielle, reveil de rattrapage demande" >&2
   trace "$nom" absent reporte "${DRAINED_RAISON[$nom]}"
 done
 echo "traces : $JOURNAL"
@@ -2525,6 +2533,11 @@ if [ "$SIGNAL_ACTIF" = 1 ]; then
     ARGS_ACTIF+=(--absent "$nom=${DRAINED_RAISON[$nom]}")
   done
   if [ "$SEQUENCE_COMPLETE" != 1 ]; then
+    # Une VM burst dont la preuve d'arret est perdue est reportee non
+    # verifiee : actif.py demande son reveil de rattrapage apres l'attestation.
+    for nom in ${DRAINED_PERDUES[@]+"${DRAINED_PERDUES[@]}"}; do
+      ARGS_ACTIF+=(--reveille "$nom")
+    done
     # Un hote canonique ni actif ni reporte est nomme non atteste dans la
     # preuve partielle (sous-ensemble --hotes, hote absent du tour).
     for nom in "${ORDRE[@]}"; do
