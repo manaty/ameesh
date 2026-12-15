@@ -56,15 +56,17 @@ def _available(tx,tranche_id):
 
 
 def _replay(tx, *, agent, account, usd, key, tranche, turn_id, path, snapshot):
-    rows = tx.query('select r.*, a.id as account_reservation_id from tranche_reservations r'
-                    ' join account_reservations a on a.spend_key = r.spend_key'
-                    ' where r.spend_key = %s', (key,))
+    # One statement: in READ COMMITTED, a concurrent admission committing
+    # between two reads would look like a key admitted outside this boundary.
+    rows = tx.query('select r.*, a.id as account_reservation_id from account_reservations a'
+                    ' left join tranche_reservations r on r.spend_key = a.spend_key'
+                    ' where a.spend_key = %s', (key,))
     if not rows:
-        # A spend key already admitted outside this boundary cannot be adopted.
-        if tx.query('select id from account_reservations where spend_key = %s',(key,)):
-            raise Refusal('replay-mismatch')
         return None
     row = rows[0]
+    if row['id'] is None:
+        # A spend key already admitted outside this boundary cannot be adopted.
+        raise Refusal('replay-mismatch')
     if (row['agent'],row['billing_account'],_money(row['reserved_usd']),row['tranche_id'],
             row['turn_id'],row['path']) != (agent,account,usd,tranche,turn_id,path):
         raise Refusal('replay-mismatch')
