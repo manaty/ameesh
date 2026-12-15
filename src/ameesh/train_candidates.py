@@ -287,6 +287,14 @@ class Enrollment:
         it is this freeze's allocation ejected for want of a lot CI, which
         `queue_add` requeues."""
         lot = subject["work_item_id"]
+        # #10575 : la promesse « freeze again » doit nommer le geste exact et
+        # distinguer un regel d'un déplacement d'état : `work move` vers
+        # qa/validated ne crée aucun jalon `frozen` (#5481).
+        frozen_sha = str(subject.get("frozen_sha") or "").strip()
+        gesture = ("`ameesh work milestone %s frozen --sha %s`" % (lot, frozen_sha)
+                   if frozen_sha else
+                   "`ameesh work milestone %s frozen --sha <head>`" % lot)
+        caveat = "moving the lot to qa or validated does not create a new freeze"
         try:
             current = next((row for row in self.preparation.ops.queue(None)
                             if row["work_item_id"] == lot), None)
@@ -295,10 +303,11 @@ class Enrollment:
         if current is not None:
             reason = str(current.get("reason") or "").strip()
             return ("an existing queue row blocks it (state %s, generation %s, freeze %s%s): "
-                    "`ameesh work queue remove %s`, then freeze again on the same head"
+                    "`ameesh work queue remove %s`, then freeze again on the same head with "
+                    "%s (%s)"
                     % (current.get("state") or "?", current.get("generation"),
                        str(current.get("frozen_sha") or "")[:12],
-                       ", reason: " + reason[:160] if reason else "", lot))
+                       ", reason: " + reason[:160] if reason else "", lot, gesture, caveat))
         try:
             # #7650 : les reçus de file sont une table du module `dev`.
             kinds = set(storage.of(self.preparation.history.db).work
@@ -307,8 +316,10 @@ class Enrollment:
         except Exception:  # noqa: BLE001 - unreadable receipts: the generic cause
             kinds = None
         if kinds:
-            return ("the train's allocation of this freeze was withdrawn (%s receipt): freeze "
-                    "again to enroll it" % "/".join(sorted(kinds)))
+            return ("the train's allocation of this freeze was withdrawn (#%s, %s receipt): "
+                    "freeze again to enroll it with %s (%s)"
+                    % (subject.get("frozen_id"), "/".join(sorted(kinds)),
+                       gesture, caveat))
         if kinds is not None and initial is not True:
             return ("queue-history-unknown (no receipt for this freeze and no qualified "
                     "initial absence)")

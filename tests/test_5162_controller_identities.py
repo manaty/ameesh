@@ -39,6 +39,21 @@ requires_psycopg = unittest.skipUnless(psycopg is not None, 'psycopg absent (par
 
 @requires_psycopg
 class PrivateInputTest(unittest.TestCase):
+    def test_docker_run_engine_failure_reports_stderr_and_is_inconclusive(self):
+        def run(command, **kwargs):
+            if command[1] == 'info':
+                return subprocess.CompletedProcess(command, 0)
+            raise subprocess.CalledProcessError(127, command, stderr='OCI entrypoint missing')
+
+        with mock.patch.object(Path, 'exists', return_value=False), \
+                mock.patch.object(shutil, 'which', return_value='/fixture/docker'), \
+                mock.patch.object(subprocess, 'run', side_effect=run):
+            try:
+                with self.assertRaisesRegex(unittest.SkipTest, 'OCI entrypoint missing'):
+                    RealIdentityTest.setUpClass()
+            finally:
+                RealIdentityTest.doClassCleanups()
+
     def test_unavailable_container_engine_is_inconclusive_before_cluster_creation(self):
         # A runner's docker shim can exist while its backing engine is absent
         # (exit 127). No SQL assertion has run in that case (#6372, h-16).
@@ -165,7 +180,8 @@ class RealIdentityTest(unittest.TestCase):
         if not local:
             # Finding the executable is insufficient: the runner's shim may
             # lack its engine, or the daemon may be unavailable. Classify that
-            # before creating clusters; failures after this probe still fail.
+            # before creating clusters; docker run can still encounter an
+            # engine or image failure after this probe.
             try:
                 engine = subprocess.run(['docker', 'info'], capture_output=True,
                                         timeout=10)
@@ -197,12 +213,20 @@ class RealIdentityTest(unittest.TestCase):
                 with socket.socket() as sock:
                     sock.bind(('127.0.0.1', 0))
                     port = sock.getsockname()[1]
-                result = subprocess.run(['docker', 'run', '-d', '--env-file', str(envfile),
+                try:
+                    result = subprocess.run(['docker', 'run', '-d', '--env-file', str(envfile),
                                          '-p', '127.0.0.1:' + str(port) + ':' + str(port),
                                          '-v', str(sockets) + ':/socket',
                                          'postgres:16', '-c', 'listen_addresses=0.0.0.0',
                                          '-c', 'port=' + str(port), '-c', 'unix_socket_directories=/var/run/postgresql,/socket'],
-                                        check=True, capture_output=True, text=True)
+                                            check=True, capture_output=True, text=True)
+                except subprocess.CalledProcessError as exc:
+                    detail = (exc.stderr or '').strip()
+                    if exc.returncode in (125, 126, 127):
+                        raise unittest.SkipTest('docker run unavailable (exit %d): %s'
+                                                % (exc.returncode, detail)) from None
+                    raise RuntimeError('docker run failed (exit %d): %s'
+                                       % (exc.returncode, detail)) from exc
                 container = result.stdout.strip()
                 cls.container_ids.append(container)
                 cls.addClassCleanup(subprocess.run, ['docker', 'rm', '-f', '-v', container], capture_output=True)

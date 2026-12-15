@@ -74,11 +74,18 @@ def probe_run(run, bases):
 def power(hosts, runners, observations, now, fresh_s=POWER_FRESH):
     """#10562 : état d'alimentation mesuré de chaque hôte, sans appel externe.
 
-    `awake` (un runner en ligne ; `since` = début de la marche observée, ou
-    None), `asleep` (tous ses runners hors ligne ET arrêt fournisseur
-    observé ; `since` = début de l'arrêt) ou `offline` (runners hors ligne,
-    arrêt non prouvé). Un hôte sans runner relevé, ou au relevé périmé ou non
-    daté par sa passe, est absent : inconnu, il garde toutes ses alertes.
+    `awake` (un runner en ligne ; `since` = heure du réveil, ou None), `asleep`
+    (tous ses runners hors ligne ET arrêt fournisseur observé ; `since` =
+    début de l'arrêt) ou `offline` (runners hors ligne, arrêt non prouvé). Un
+    hôte sans runner relevé, ou au relevé périmé ou non daté par sa passe, est
+    absent : inconnu, il garde toutes ses alertes.
+
+    #10578 : pour un hôte éveillé, `since` est l'heure du réveil réel :
+    `poweron_at` s'il est posé, sinon `wake_measured_for` seulement s'il
+    appartient à l'épisode courant (postérieur au dernier arrêt observé
+    `off_since`), sinon le début de la continuité d'observation `on_since`.
+    Une coupure du worker adaptateur ne rajeunit pas la grâce de réveil et
+    une mesure d'un épisode précédent ou `off_since` ne la rouvre jamais.
     """
     from .host_release import _host_runner
     seen = {o.get('host'): o for o in observations or ()}
@@ -92,9 +99,19 @@ def power(hosts, runners, observations, now, fresh_s=POWER_FRESH):
         obs = seen.get(host) or {}
         fresh = timestamp(obs.get('seen_ts'), now) and now - obs['seen_ts'] <= fresh_s
         if any(r.get('online') for r in rows):
+            off = obs.get('off_ts')
+            off = off if timestamp(off, now) else None
+            poweron = obs.get('poweron_ts')
+            measured = obs.get('wake_measured_ts')
             on = obs.get('on_ts')
-            out[host] = ('awake', on if fresh and obs.get('provider_state') == 'running'
-                         and timestamp(on, now) else None)
+            if timestamp(poweron, now):
+                wake = poweron
+            elif timestamp(measured, now) and (off is None or measured > off):
+                wake = measured
+            else:
+                wake = on if timestamp(on, now) else None
+            out[host] = ('awake', wake if fresh and obs.get('provider_state') == 'running'
+                         else None)
         elif (fresh and obs.get('provider_state') == 'stopped'
               and timestamp(obs.get('off_ts'), now)):
             out[host] = ('asleep', obs['off_ts'])

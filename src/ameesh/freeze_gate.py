@@ -1466,4 +1466,9 @@ def milestone(
         except Exception as exc:  # noqa: BLE001 - le gel est écrit ; l'empreinte se refait
             print("warning: footprint not refreshed from the frozen head: %s "
                   "(`ameesh work footprint %s --refresh`)" % (exc, item_id), file=sys.stderr)
+    if carry_repo and outcome is not None:
+        # #10579 : la CLI reporte après le gel ; sans `--repo`, elle lit le
+        # dépôt où le gel a résolu sa tête (le crochet de désignation a déjà
+        # réécrit `outcome`), pas seulement le clone radar.
+        outcome["carry_repo"] = carry_repo
     return row

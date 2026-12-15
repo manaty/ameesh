@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Real database coverage and observer ordering for release wake."""
+import os
 import subprocess
 import tempfile
 from types import SimpleNamespace
 from unittest import mock
 
-from ameesh import release_progress as progress
+from ameesh import release_progress as progress, role_run
 from tests.support import PgTestCase
 
 
@@ -33,7 +34,64 @@ class ReleaseProgressDbTest(PgTestCase):
                 self.assertTrue(progress.unpublished(self.db, project.name, 'main'))
                 progress.record_cutoff(self.db, project.name, 'release', 'main', base, None, None, 1234)
                 self.assertIsNone(progress.unpublished(self.db, project.name, 'main'))
-                self.assertIsNone(progress.observe(self.db, project))
+                self.assertTrue(progress.observe(self.db, project))
+                self.assertTrue(progress.unpublished(self.db, project.name, 'main'))
+
+    def test_missed_report_keeps_the_certified_published_head(self):
+        # #10569: a non-certifying cutoff records the observed target head but
+        # must keep the last certified head and landing instead of nulling them.
+        base = 'a' * 40
+        landed = 'b' * 40
+        missed_head = 'c' * 40
+        project = SimpleNamespace(name='keep10569', target='main', remote='origin',
+                                  repo='unused')
+        progress.record_cutoff(self.db, project.name, 'release', 'main', base, base,
+                               landed, 1000)
+        env = {role_run.ENV_ROLE: 'release-role', role_run.ENV_PASS: 'release'}
+        with mock.patch.dict(os.environ, env):
+            self.assertTrue(progress.record_report(None, self.db, project, {
+                'result': 'missed', 'cutoff_at': 2000,
+                'target_head': missed_head, 'base': base}))
+        row = self.db.query(
+            "SELECT cutoff_head,published_head,landing_sha FROM release_progress "
+            "WHERE project=%s AND target=%s", (project.name, 'main'))[0]
+        self.assertEqual(row['cutoff_head'], missed_head)
+        self.assertEqual(row['published_head'], base)
+        self.assertEqual(row['landing_sha'], landed)
+        next_landing = 'd' * 40
+        with mock.patch.dict(os.environ, env):
+            self.assertTrue(progress.record_report(None, self.db, project, {
+                'result': 'released', 'cutoff_at': 3000,
+                'target_head': missed_head, 'base': missed_head,
+                'landing_sha': next_landing}))
+        row = self.db.query(
+            "SELECT published_head,landing_sha FROM release_progress "
+            "WHERE project=%s AND target=%s", (project.name, 'main'))[0]
+        self.assertEqual(row['published_head'], missed_head)
+        self.assertEqual(row['landing_sha'], next_landing)
+
+    def test_every_non_certifying_result_keeps_the_certified_coverage(self):
+        base = 'a' * 40
+        landed = 'b' * 40
+        observed = 'c' * 40
+        project = SimpleNamespace(name='keepall10569', target='main', remote='origin',
+                                  repo='unused')
+        env = {role_run.ENV_ROLE: 'release-role', role_run.ENV_PASS: 'release'}
+        for result in ('missed', 'reconciled', 'refused', 'refused-no-green',
+                       'refused-push', 'kept-active', 'error'):
+            with self.subTest(result=result):
+                progress.record_cutoff(self.db, project.name, 'release', 'main',
+                                       base, base, landed, 1000)
+                with mock.patch.dict(os.environ, env):
+                    self.assertTrue(progress.record_report(None, self.db, project, {
+                        'result': result, 'cutoff_at': 2000,
+                        'target_head': observed, 'base': base}))
+                row = self.db.query(
+                    "SELECT cutoff_head,published_head,landing_sha FROM release_progress "
+                    "WHERE project=%s AND target=%s", (project.name, 'main'))[0]
+                self.assertEqual(row['cutoff_head'], observed)
+                self.assertEqual(row['published_head'], base)
+                self.assertEqual(row['landing_sha'], landed)
 
     def test_observation_started_before_cutoff_cannot_restore_stale_verdict(self):
         head = 'a' * 40
