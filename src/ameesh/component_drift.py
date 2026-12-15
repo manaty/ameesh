@@ -26,7 +26,11 @@ en tire les lots de pose, sans en ajouter une seconde mesure :
   mode), sinon au pilote du projet. Une échéance proche va au pilote : sa
   prolongation est une décision owner, jamais un geste de l'exécutant ;
 * la sonde clôt le lot sur ``a-jour`` confirmé, jamais sur un résultat non
-  concluant (§3). Une lecture instable ne fait aucun geste.
+  concluant (§3). Une lecture instable ne fait aucun geste ;
+* #10628 : un hôte burst réveillé dont le rattrapage de réveil
+  (``staging_wake``) n'est pas terminé n'ouvre aucun lot de retard : le
+  rattrapage pose déjà la release active. Un rattrapage en échec rend le
+  retard à la règle commune.
 
 **Mécanique seule.** ``assess`` est pur : il rend un plan par paire observée,
 sans écrire. ``reconcile`` applique les plans par un petit magasin de lots
@@ -252,16 +256,20 @@ def _target(pair: cr.Pair, pilot: str | None,
 
 
 def assess(report: cr.Report, bounds, *, open_lots: dict,
-           pilot: str | None = None, agents: dict | None = None) -> list[Plan]:
+           pilot: str | None = None, agents: dict | None = None,
+           waking=()) -> list[Plan]:
     """Un plan par paire ; aucun geste sur une lecture instable ou sans bornes.
 
     ``open_lots`` : ``{source: lot ouvert}``, lu par l'appelant. ``agents`` :
     ``{nom: mode}`` des agents du registre, pour reconnaître l'exécutant
     déclaré et son mode ``externe``. Aucun nom d'agent n'est connu ici.
+    ``waking`` (#10628) : hôtes dont le rattrapage de réveil est en cours ;
+    leur retard n'ouvre aucun lot (un lot déjà ouvert reste suivi).
     """
     if bounds is None or not report.stable:
         return []
     agents = dict(agents or {})
+    waking = frozenset(waking or ())
     plans = []
     for pair in report.pairs:
         source = source_for(pair.host, pair.component)
@@ -331,6 +339,12 @@ def assess(report: cr.Report, bounds, *, open_lots: dict,
                     ("lot ouvert ; release active mise à jour" if changed
                      else "lot ouvert, déjà suivi"),
                     title, body, lot=lot_id))
+                continue
+            if beyond and pair.host in waking:
+                plans.append(Plan(
+                    source, pair.host, pair.component, pair.placement,
+                    "none", "rattrapage de réveil en cours, aucun lot avant "
+                    "sa fin : " + why))
                 continue
             if beyond:
                 plans.append(Plan(
@@ -405,7 +419,8 @@ class WorkLotStore:
 
 def reconcile(store: WorkLotStore, report: cr.Report, bounds, *,
               pilot: str | None = None, agents: dict | None = None,
-              dry_run: bool = False, owned: set[str] | None = None) -> list[dict]:
+              dry_run: bool = False, owned: set[str] | None = None,
+              waking=()) -> list[dict]:
     """Évalue puis applique les plans ; une erreur ne retient pas les autres.
 
     Une lecture instable ou un bloc ``deployed`` absent rendent ``[]`` sans
@@ -436,7 +451,7 @@ def reconcile(store: WorkLotStore, report: cr.Report, bounds, *,
         if lot is not None:
             open_lots[source] = lot
     plans = assess(report, bounds, open_lots=open_lots, pilot=pilot,
-                   agents=agents)
+                   agents=agents, waking=waking)
     actions = []
     for plan in plans:
         if plan.action == "none":
@@ -497,6 +512,63 @@ def agents_of(db) -> dict:
     return out
 
 
+def waking_hosts(db, cfg, hosts) -> frozenset[str]:
+    """#10628 : les hôtes dont le rattrapage n'est pas terminé.
+
+    Un hôte rattrape :
+
+    * tant qu'un passage staging est en cours sur lui (``staging_watch.
+      active_run`` le nomme, ou ne nomme aucun hôte) : ce passage est
+      lui-même le rattrapage (note mesh-design du 15/12 20:43) ;
+    * tant que sa dernière demande ``staging.wake`` est ``pending`` ou
+      ``running`` ;
+    * tant qu'il reste reporté burst dans l'attestation active
+      (``current_target``) sans échec de rattrapage pour cette preuve (même
+      commit et même évènement d'attestation, comme ``ensure_request``) :
+      demande pas encore créée par l'adaptateur VM, ou nouvelle génération.
+
+    Une lecture impossible ne retient rien : le retard suit la règle commune.
+    """
+    from . import release_cutoff, staging_watch, staging_wake
+    hosts = sorted({str(host) for host in hosts or () if host})
+    if not hosts:
+        return frozenset()
+    out = set()
+    try:
+        run = staging_watch.active_run(db)
+    except Exception:  # noqa: BLE001 - une lecture impossible ne retient rien
+        run = {}
+    if isinstance(run, dict) and run.get("state") == "active":
+        named = run.get("hosts") or {}
+        out.update(host for host in hosts if not named or host in named)
+    try:
+        topology = release_cutoff.staging_topology_of(cfg)
+    except Exception:  # noqa: BLE001 - idem
+        return frozenset(out)
+    for host in hosts:
+        if host in out:
+            continue
+        try:
+            wake = staging_wake.latest(db, host) or {}
+            state = wake.get("state")
+            if state in ("pending", "running"):
+                out.add(host)
+                continue
+            target = staging_wake.current_target(db, host, topology=topology)
+        except Exception:  # noqa: BLE001 - idem, hôte par hôte
+            continue
+        if target is None:
+            continue
+        proof = staging_wake.target_event_id(target)
+        failed = (state == "failed"
+                  and str(wake.get("sha") or "").lower()
+                  == str(target.get("sha") or "").lower()
+                  and (proof is None or wake.get("proof_event") == proof))
+        if not failed:
+            out.add(host)
+    return frozenset(out)
+
+
 def reconcile_from_db(db, cfg, report: cr.Report, *, dry_run: bool = False,
                       app: str | None = None) -> dict:
     """Le point d'entrée de la CLI : bornes compilées, pilote, magasin."""
@@ -523,9 +595,16 @@ def reconcile_from_db(db, cfg, report: cr.Report, *, dry_run: bool = False,
     # partagée qui peut diverger de sa sonde locale.
     here = (getattr(cfg, "host", "") or "").strip()
     owned = owned_hosts(report, here)
+    # #10628 : un hôte burst réveillé n'ouvre aucun lot de retard avant la
+    # fin de son rattrapage de réveil (seuls les hôtes en retard sont lus).
+    waking = waking_hosts(db, cfg, {
+        pair.host for pair in report.pairs
+        if pair.state == dc.BEHIND and (owned is None or pair.host in owned)})
     actions = reconcile(store, report, bounds, pilot=pilot,
-                        agents=agents_of(db), dry_run=dry_run, owned=owned)
+                        agents=agents_of(db), dry_run=dry_run, owned=owned,
+                        waking=waking)
     return {"schema": SCHEMA, "bounds": bounds.to_dict(), "dry_run": dry_run,
             "reason": "", "pilot": pilot,
             "owned": sorted(owned) if owned is not None else None,
+            "waking": sorted(waking),
             "actions": actions}

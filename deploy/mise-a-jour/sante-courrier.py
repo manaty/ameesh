@@ -114,7 +114,12 @@ either, but it is not an inconclusive probe to repeat and report at every
 staging: the staged host is still installed, restarted and controlled, and the
 condition is recorded once. A negative (stuck mail, failed turn, KO) stays a
 KO; a probe actually delivered but not answered stays `non-concluant`; a
-named/forced/disabled probe (`--sonde`) keeps the operator's classification.
+named/forced/disabled probe (`--sonde`) keeps the operator's classification
+when no probe was actually sent. #10630: on a proven closed host, a probe
+actually sent but never handed over (no delivery, no failed turn) is the same
+expected `sans-objet` state, never a KO that would roll a staging back — the
+runner cannot open a turn while claims are closed (a `returning` burst host
+catching up, for instance). A real negative on an open host stays `ko`.
 
 With `--serveur` (the mesh server, which has no executant: `PERSONAS_VM` empty,
 like manaty-mesh-1), no local persona exists to receive the probe: it then
@@ -453,14 +458,24 @@ def sans_objet(ferme, menes, sans_vidange, resultat, hote: str,
     classee `sans-objet` au lieu d'etre non concluante a chaque staging et
     reportee sans fin. Une sonde tentee (remise partie, meme sans reponse, ou
     envoi refuse par une cible retiree) reste une vraie non-conclusion ; une
-    sonde nommee, forcee ou desactivee garde la classification demandee par
-    l'operateur.
+    sonde nommee, forcee ou desactivee sans envoi garde la classification
+    demandee par l'operateur. #10630 : sur un hote prouve ferme, une sonde
+    reellement envoyee mais jamais remise (aucun tour ouvert, pas d'echec de
+    tour) est l'etat attendu `sans-objet`, meme nommee ou forcee : les prises
+    fermees interdisent toute remise avant le retour.
     """
-    if sonde != "auto":
+    # #10630 : sonde envoyee sur un hote ferme, jamais remise : message cree,
+    # aucun delai, aucune remise, toujours concluante (aucun tour en echec).
+    tentee_vide = (ferme is not None and resultat is not None
+                   and resultat.get("delai_s") is None
+                   and resultat.get("remise_s") is None
+                   and resultat.get("message") is not None
+                   and resultat.get("concluant", True))
+    if sonde != "auto" and not tentee_vide:
         return None
     # Une sonde tentee (remise partie, meme sans reponse, ou envoi refuse par
     # une cible retiree) a touche la chaine : ce n'est plus un etat sans objet.
-    if resultat is not None:
+    if resultat is not None and not tentee_vide:
         return None
     if ferme is not None:
         mode = str(ferme.get("mode") or "?")
@@ -1187,9 +1202,21 @@ def main(argv: list[str] | None = None) -> int:
         if resultat is not None and resultat.get("remplacement"):
             remplacement = resultat["remplacement"]
             pourquoi = "remplacante %s : %s" % (remplacement["remplacante"], remplacement["raison"])
+        # #9946 : hote en drainage ou sans persona menee, sans remise possible :
+        # motif explicite et classement `sans-objet` (ni KO, ni report sans
+        # fin). Seul un etat attendu est ainsi classe ; le doute reste strict.
+        # La sonde croisee d'un serveur sans executant n'est jamais sans objet.
+        # #10630 : sur un hote ferme, une sonde envoyee mais jamais remise est
+        # cet etat attendu, pas un KO.
+        motif = None if croise else sans_objet(
+            ferme, [r for r in menables if driven(r, now)],
+            sans_vidange, resultat, args.hote, args.sonde)
+        bloquant = bool(souffrance or sans)
         verdict = "ok"
-        if souffrance or sans or (resultat is not None and resultat["delai_s"] is None
-                                  and resultat.get("concluant", True)):
+        if bloquant:
+            verdict = "ko"
+        elif (resultat is not None and resultat["delai_s"] is None
+              and resultat.get("concluant", True) and motif is None):
             verdict = "ko"
         elif resultat is not None and resultat["delai_s"] is None:
             verdict = "non-concluant"
@@ -1201,13 +1228,6 @@ def main(argv: list[str] | None = None) -> int:
             verdict = "non-concluant"
         elif resultat is None:
             verdict = "sans-sonde"
-        # #9946 : hote en drainage ou sans persona menee, sans remise possible :
-        # motif explicite et classement `sans-objet` (ni KO, ni report sans
-        # fin). Seul un etat attendu est ainsi classe ; le doute reste strict.
-        # La sonde croisee d'un serveur sans executant n'est jamais sans objet.
-        motif = None if croise else sans_objet(
-            ferme, [r for r in menables if driven(r, now)],
-            sans_vidange, resultat, args.hote, args.sonde)
         if motif is not None and verdict in ("non-concluant", "sans-sonde"):
             verdict = "sans-objet"
             pourquoi = motif["raison"]
