@@ -13,11 +13,16 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
+#: Marge du témoin réel : après TERM, le parent exécute son nettoyage (groupe
+#: de processus, temporaires) avant de rendre la main ; sous forte charge CI,
+#: 5 s ne laissaient aucune place à l'ordonnancement (#10587).
+DELAI_TEMOIN = 30
 SPEC = importlib.util.spec_from_file_location("ci_test_space_5742", ROOT / "scripts/ci-test-space.py")
 espace = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(espace)
@@ -123,6 +128,12 @@ spec = importlib.util.spec_from_file_location('space', sys.argv[1])
 space = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(space)
 space.verifier = lambda *args: None
+class SansReleve:
+    def __enter__(self):
+        return self
+    def __exit__(self, *_):
+        return False
+space.Consommation = SansReleve
 command = [sys.executable, '-c', "import signal; print('pret', flush=True); signal.pause()"]
 raise SystemExit(space.executer(command))
 """
@@ -131,15 +142,31 @@ raise SystemExit(space.executer(command))
                                   stderr=subprocess.PIPE, text=True) as proc:
                 try:
                     sortie = b""
-                    for _ in range(2):
-                        lisibles, _, _ = select.select([proc.stdout], [], [], 5)
-                        self.assertTrue(lisibles, "le témoin n'annonce pas son démarrage")
-                        sortie += os.read(proc.stdout.fileno(), 4096)
-                        if b"pret\n" in sortie:
+                    echeance = time.monotonic() + DELAI_TEMOIN
+                    while b"pret\n" not in sortie:
+                        reste = echeance - time.monotonic()
+                        if reste <= 0:
                             break
+                        lisibles, _, _ = select.select([proc.stdout], [], [], reste)
+                        if not lisibles:
+                            break
+                        morceau = os.read(proc.stdout.fileno(), 4096)
+                        if not morceau:
+                            break
+                        sortie += morceau
+                    self.assertIn(b"pret\n", sortie,
+                                  "le témoin n'annonce pas son démarrage : %r" % (sortie,))
                     proc.terminate()
-                    _, erreur = proc.communicate(timeout=5)
-                    self.assertIn(b"pret\n", sortie)
+                    try:
+                        _, erreur = proc.communicate(timeout=DELAI_TEMOIN)
+                    except subprocess.TimeoutExpired as delai:
+                        proc.kill()
+                        stdout_restant, stderr_restant = proc.communicate()
+                        self.fail("le parent n'a pas rendu la main en %d s ; "
+                                  "stdout=%r stderr=%r"
+                                  % (DELAI_TEMOIN,
+                                     (delai.output, sortie, stdout_restant),
+                                     (delai.stderr, stderr_restant)))
                     self.assertEqual(proc.returncode, 143, erreur)
                     self.assertEqual(list(Path(tmp).iterdir()), [])
                 finally:
