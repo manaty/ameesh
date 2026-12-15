@@ -34,7 +34,7 @@ K8S = os.path.join(REPO, "deploy", "k8s")
 #: (miroir de l'en-tête de role-superviseur.sql)
 SIGNATURES = {
     # #10606: boot identity and boot time remain internal CI evidence.
-    "ci_disk_state": {"boot_id", "boot_time"},
+    "ci_disk_state": {"boot_id", "boot_time", "boot_sampled_at"},
     # #9579: relay bearer digest and selection state are internal to the relay.
     "mediated_relay_grants": {"token_sha256", "executor_id", "agent", "lease_epoch",
                               "run_ref", "tier", "policy_ref", "responsible",
