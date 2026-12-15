@@ -363,9 +363,54 @@ def preuve_absence(hote: str, evenements: list[dict], sha: str,
     return detail
 
 
+def non_attestes_partiel(actifs: dict[str, str], absents: dict[str, str],
+                         declares: dict, *, partiel: bool) -> dict:
+    """Hotes non attestes d'une preuve partielle (#10564).
+
+    `declares` vient des options `--ko` (etat `ko`) et `--non-atteste` (etat
+    `non-atteste`). En mode partiel, tout hote canonique ni actif ni reporte
+    qui n'est pas declare est ajoute en `non-atteste` : la partition des
+    hotes reste explicite, et une attestation partielle sans aucun hote non
+    atteste est refusee (elle ne prouverait rien de plus qu'une complete).
+    """
+    declares = {nom: dict(detail) for nom, detail in (declares or {}).items()}
+    if not partiel:
+        if declares:
+            raise PreuveManquante(
+                "hote(s) non atteste(s) declares sans --partiel : %s"
+                % ", ".join(sorted(declares)))
+        return {}
+    inconnus = sorted(h for h in declares if h not in HOTES_CANON)
+    if inconnus:
+        raise PreuveManquante(
+            "hote(s) non atteste(s) inconnu(s) : %s" % ", ".join(inconnus))
+    conflits = sorted(set(declares) & (set(actifs) | set(absents)))
+    if conflits:
+        raise PreuveManquante(
+            "hote(s) a la fois non atteste(s) et actif(s)/absent(s) : %s"
+            % ", ".join(conflits))
+    for nom in HOTES_CANON:
+        if nom in actifs or nom in absents or nom in declares:
+            continue
+        declares[nom] = {"raison": "hors sequence partielle : non atteste",
+                         "etat": "non-atteste"}
+    if not declares:
+        raise PreuveManquante(
+            "attestation partielle sans hote non atteste : preuve complete attendue")
+    for nom, detail in declares.items():
+        raison = str((detail or {}).get("raison") or "").strip()
+        if not raison:
+            raise PreuveManquante("%s : hote non atteste sans raison" % nom)
+        detail["raison"] = raison
+        detail["etat"] = str(detail.get("etat") or "non-atteste")
+    return declares
+
+
 def preuves(evenements: list[dict], sha: str, actifs: dict[str, str],
             modes: dict[str, str] | None = None,
-            absents: dict[str, str] | None = None
+            absents: dict[str, str] | None = None,
+            *, partiel: bool = False,
+            non_attestes: dict | None = None
             ) -> tuple[dict, dict]:
     """(preuves, reportes) pour la sequence attestee, ou PreuveManquante.
 
@@ -375,15 +420,22 @@ def preuves(evenements: list[dict], sha: str, actifs: dict[str, str],
     `absents` (nom -> raison) declare les hotes reportes : les trois VM d'agents
     restent requises, sauf celle dont la raison porte la preuve d'arret solde
     (`burst idle-drained`, #9984), et chaque absence doit etre prouvee par la
-    trace.
+    trace. `partiel` (#10564) atteste seulement les hotes actifs declares et
+    accepte les hotes `non_attestes` (raison et etat `ko`/`non-atteste`) : la
+    preuve des actifs reste aussi stricte que pour une sequence complete.
     """
     modes = modes or {}
     absents = dict(absents or {})
+    non_attestes = dict(non_attestes or {})
     sha = sha.lower()
     inconnus = sorted(h for h in absents if h not in HOTES_CANON)
     if inconnus:
         raise PreuveManquante(
             "hote(s) absent(s) inconnu(s) : %s" % ", ".join(inconnus))
+    inconnus_actifs = sorted(h for h in actifs if h not in HOTES_CANON)
+    if inconnus_actifs:
+        raise PreuveManquante(
+            "hote(s) actif(s) inconnu(s) : %s" % ", ".join(inconnus_actifs))
     arretes = {h for h, raison in absents.items()
                if h in HOTES_AGENTS
                and str(raison or "").strip().startswith(MARQUEUR_BURST)}
@@ -399,12 +451,39 @@ def preuves(evenements: list[dict], sha: str, actifs: dict[str, str],
         raise PreuveManquante(
             "hote(s) a la fois actif(s) et absent(s) : %s"
             % ", ".join(contradictoires))
-    requis = [h for h in HOTES_CANON if h not in absents]
-    agents_manquants = [h for h in HOTES_AGENTS if h not in requis and h not in arretes]
-    if agents_manquants or sorted(actifs) != sorted(requis):
-        raise PreuveManquante(
-            "sequence partielle (%s) : les trois VM d'agents sont requises"
-            % ", ".join(sorted(actifs)))
+    if partiel:
+        inconnus_non = sorted(h for h in non_attestes if h not in HOTES_CANON)
+        if inconnus_non:
+            raise PreuveManquante(
+                "hote(s) non atteste(s) inconnu(s) : %s"
+                % ", ".join(inconnus_non))
+        conflits = sorted(set(non_attestes) & (set(actifs) | set(absents)))
+        if conflits:
+            raise PreuveManquante(
+                "hote(s) a la fois non atteste(s) et actif(s)/absent(s) : %s"
+                % ", ".join(conflits))
+        if not non_attestes:
+            raise PreuveManquante(
+                "attestation partielle sans hote non atteste : preuve complete attendue")
+        manquants = [h for h in HOTES_CANON
+                     if h not in actifs and h not in absents
+                     and h not in non_attestes]
+        if manquants:
+            raise PreuveManquante(
+                "hote(s) ni actif(s), ni reporte(s), ni non atteste(s) : %s"
+                % ", ".join(manquants))
+        requis = [h for h in HOTES_CANON if h in actifs]
+    else:
+        if non_attestes:
+            raise PreuveManquante(
+                "hote(s) non atteste(s) declares sans --partiel : %s"
+                % ", ".join(sorted(non_attestes)))
+        requis = [h for h in HOTES_CANON if h not in absents]
+        agents_manquants = [h for h in HOTES_AGENTS if h not in requis and h not in arretes]
+        if agents_manquants or sorted(actifs) != sorted(requis):
+            raise PreuveManquante(
+                "sequence partielle (%s) : les trois VM d'agents sont requises"
+                % ", ".join(sorted(actifs)))
     retours = [e for e in evenements if e.get("etape") == "retour"]
     inconnus = sorted({str(e.get("hote")) for e in retours
                        if e.get("hote") not in HOTES_CANON})
@@ -666,9 +745,14 @@ def verifier_remises(preuve: dict, sha: str) -> None:
         conn.close()
 
 
-def emission_cle(sha: str, nom: str) -> str:
-    """Cle d'emission stable : une par (commit, rapporteur)."""
-    return "%s:%s" % (sha[:12], nom)
+def emission_cle(sha: str, nom: str, *, partiel: bool = False) -> str:
+    """Cle d'emission stable : une par (commit, rapporteur, preuve).
+
+    #10564 : l'attestation partielle a sa propre cle, elle ne peut pas etre
+    prise pour la preuve complete ni empecher son courrier.
+    """
+    suffixe = ":partiel" if partiel else ""
+    return "%s:%s%s" % (sha[:12], nom, suffixe)
 
 
 def deja_emis(nom: str, cle: str) -> int | None:
@@ -751,6 +835,10 @@ def attestation_partagee(attestation: dict) -> dict:
         "lots_inactifs": attestation.get("lots_inactifs") or [],
         "rapporteurs": attestation.get("rapporteurs") or [],
     }
+    if attestation.get("partiel"):
+        partage["partiel"] = True
+    if "non_attestes" in attestation:
+        partage["non_attestes"] = attestation["non_attestes"]
     if "vm_adapter" in attestation:
         partage["vm_adapter"] = attestation["vm_adapter"]
     if attestation.get("controles_vm"):
@@ -856,11 +944,19 @@ def rapport_worker(sha):
 
 def corps_courrier(attestation: dict, chemin: Path, *, now=None) -> str:
     reportes = attestation.get("reportes") or {}
-    entete = "Staging actif : commit %s, installe ET actif sur %d hotes." % (
-        attestation["sha"][:9], len(attestation["hotes"]))
-    if reportes:
-        entete = "Staging actif : commit %s, installe ET actif sur %d hotes ; %d reporte(s)." % (
-            attestation["sha"][:9], len(attestation["hotes"]), len(reportes))
+    non_attestes = attestation.get("non_attestes") or {}
+    partiel = bool(attestation.get("partiel"))
+    if partiel:
+        entete = ("Staging partiel : commit %s, actif sur %d hotes ; "
+                  "%d reporte(s) ; %d non atteste(s)." % (
+                      attestation["sha"][:9], len(attestation["hotes"]),
+                      len(reportes), len(non_attestes)))
+    else:
+        entete = "Staging actif : commit %s, installe ET actif sur %d hotes." % (
+            attestation["sha"][:9], len(attestation["hotes"]))
+        if reportes:
+            entete = "Staging actif : commit %s, installe ET actif sur %d hotes ; %d reporte(s)." % (
+                attestation["sha"][:9], len(attestation["hotes"]), len(reportes))
     lignes = [entete, ""]
     if attestation.get("retour_automatique"):
         lignes[1:1] = ["Retour automatique %s (--sans-retour, #4616)."
@@ -888,6 +984,13 @@ def corps_courrier(attestation: dict, chemin: Path, *, now=None) -> str:
     for hote, detail in sorted(reportes.items()):
         lignes.append("- %s : REPORTE — %s ; mise a jour a son retour, jamais "
                       "en dessous" % (hote, (detail or {}).get("raison") or "absent"))
+    for hote, detail in sorted(non_attestes.items()):
+        if not isinstance(detail, dict):
+            detail = {"raison": str(detail)}
+        etat = str(detail.get("etat") or "non-atteste")
+        libelle = "KO" if etat == "ko" else "NON ATTESTE"
+        lignes.append("- %s : %s — %s" % (
+            hote, libelle, detail.get("raison") or "raison inconnue"))
     if HOTE_SERVEUR in reportes:
         # #10017 : le serveur sans acces root ne se rattrape pas tout seul ;
         # ce courrier est le seul du staging, il porte donc le geste.
@@ -991,6 +1094,13 @@ def analyseur() -> argparse.ArgumentParser:
     parser.add_argument("--mode", action="append", default=[], metavar="NOM=MODE",
                         help="mode de l'hote (%s ; defaut %s)"
                              % (", ".join(MODES), MODE_DEFAUT))
+    parser.add_argument("--partiel", action="store_true",
+                        help="attestation partielle des seuls hotes actifs (#10564)")
+    parser.add_argument("--non-atteste", action="append", default=[],
+                        metavar="NOM=RAISON",
+                        help="hote canonique hors sequence partielle, non atteste")
+    parser.add_argument("--ko", action="append", default=[], metavar="NOM=RAISON",
+                        help="hote canonique en echec dans une sequence partielle")
     parser.add_argument("--lot", action="append", default=[], help="lot concerne")
     parser.add_argument("--rapporteur", action="append", default=[],
                         help="agent a reveiller (repete)")
@@ -1028,19 +1138,38 @@ def main(argv: list[str] | None = None) -> int:
         if nom not in actifs:
             parser.error("--mode : hote inconnu « %s » (declarer --hote)" % nom)
         modes[nom] = valeur
+    declares_non_attestes = {}
+    for option, etat, valeur_attendue in (
+            (args.non_atteste, "non-atteste", "--non-atteste"),
+            (args.ko, "ko", "--ko")):
+        for entree in option:
+            nom, _, valeur = entree.partition("=")
+            if not nom or not valeur.strip():
+                parser.error("%s attend NOM=RAISON (recu : %s)"
+                             % (valeur_attendue, entree))
+            if nom in declares_non_attestes:
+                parser.error("%s : hote deja declare non atteste « %s »"
+                             % (valeur_attendue, nom))
+            declares_non_attestes[nom] = {"raison": valeur.strip(), "etat": etat}
     sha = args.sha.strip().lower()
     if not sha:
         parser.error("--sha vide")
     if not DEPUIS_RE.match(args.depuis):
         parser.error("--depuis attend un instant ISO UTC (AAAA-MM-JJTHH:MM:SSZ)")
     journal = Path(args.journal)
+    partiel = bool(args.partiel)
 
     try:
         if args.sans_sonde:
             raise PreuveManquante(
                 "sante sans sonde de remise reelle : activation non prouvee")
         evenements = lire_journal(journal, args.depuis)
-        preuve, reportes = preuves(evenements, sha, actifs, modes, absents)
+        non_attestes = non_attestes_partiel(actifs, absents,
+                                            declares_non_attestes,
+                                            partiel=partiel)
+        preuve, reportes = preuves(evenements, sha, actifs, modes, absents,
+                                   partiel=partiel,
+                                   non_attestes=non_attestes)
         controles = controles_vm(evenements, set(preuve))
         try:
             verifier_remises(preuve, sha)
@@ -1073,7 +1202,8 @@ def main(argv: list[str] | None = None) -> int:
     lots_actifs = [lot for lot in lots_demandes if lot not in lots_inactifs]
 
     etat_dir = Path(args.etat_dir)
-    chemin = etat_dir / ("actif-%s.json" % sha[:12])
+    chemin = etat_dir / ("actif-%s%s.json" % (
+        sha[:12], "-partiel" if partiel else ""))
     ancienne = {}
     if chemin.exists():
         try:
@@ -1084,8 +1214,10 @@ def main(argv: list[str] | None = None) -> int:
     emissions = dict(ancienne.get("emissions") or {})
     attestation = {
         "schema": SCHEMA,
-        "cle": "%s-%dhotes%s" % (sha[:12], len(preuve),
-                                 ("-%dreporte" % len(reportes)) if reportes else ""),
+        "cle": "%s-%dhotes%s%s" % (
+            sha[:12], len(preuve),
+            ("-%dreporte" % len(reportes)) if reportes else "",
+            "-partiel" if partiel else ""),
         "date": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "sha": sha,
         "sha_court": sha[:9],
@@ -1113,6 +1245,12 @@ def main(argv: list[str] | None = None) -> int:
         "emissions": emissions,
         "cloture": "aucune : verification apres deploiement par le rapporteur",
     }
+    if partiel:
+        #: #10564 : preuve partielle explicite : les hotes actifs sont prouves,
+        #: les autres sont nommes (reportes ou non attestes) ; elle n'est
+        #: jamais lue comme une preuve complete (release_cutoff la rejette).
+        attestation["partiel"] = True
+        attestation["non_attestes"] = non_attestes
     if controles is not None:
         #: #9623 : preuve que les copies root de l'adaptateur VM suivent (ou
         #: non) le commit deploye ; absente d'un ancien journal.
@@ -1135,7 +1273,7 @@ def main(argv: list[str] | None = None) -> int:
     for nom in attestation["rapporteurs"]:
         if nom in notifies:
             continue
-        cle = emission_cle(sha, nom)
+        cle = emission_cle(sha, nom, partiel=partiel)
         # une marque d'emission deja durable signifie qu'une tentative
         # anterieure n'a pas enregistre son resultat : elle est PRESERVEE
         # telle quelle, jamais reinitialisee (avis R1 B3).
@@ -1169,15 +1307,19 @@ def main(argv: list[str] | None = None) -> int:
             emissions.pop(nom, None)
             continue
         try:
+            charge = {"sha": sha, "hotes": sorted(preuve),
+                      "reportes": sorted(reportes),
+                      "lots": attestation["lots"], "emission": cle,
+                      # #10257 : l'alerte `vm_adapter_drift` du meme
+                      # commit lit cet etat et ne refait pas de courrier.
+                      "vm_adapter": (attestation.get("vm_adapter")
+                                     or {}).get("state")}
+            if partiel:
+                charge["partiel"] = True
+                charge["non_attestes"] = sorted(non_attestes)
             message = envoyer(nom, corps_courrier(attestation, chemin,
                                                   now=time.time()),
-                              {"sha": sha, "hotes": sorted(preuve),
-                               "reportes": sorted(reportes),
-                               "lots": attestation["lots"], "emission": cle,
-                               # #10257 : l'alerte `vm_adapter_drift` du meme
-                               # commit lit cet etat et ne refait pas de courrier.
-                               "vm_adapter": (attestation.get("vm_adapter")
-                                              or {}).get("state")},
+                              charge,
                               urgent=porteurs is None or nom in porteurs)
         except Exception as exc:  # noqa: BLE001 — le signal durable reste ecrit
             echecs.append(nom)

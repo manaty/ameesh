@@ -3340,6 +3340,10 @@ def _attestation_valid(data, sha: str, topology=None) -> bool:
     """The shape and the commit checks of an attestation (file or event)."""
     if not isinstance(data, dict):
         return False
+    # #10564 : une attestation partielle nomme les hotes non attestes ; elle
+    # ne prouve jamais la sequence complete, meme si elle porte tous les hotes.
+    if data.get("partiel") or "non_attestes" in data:
+        return False
     stored_sha = data.get("sha")
     if not isinstance(stored_sha, str) or stored_sha[:len(sha)] != sha[:len(sha)]:
         return False

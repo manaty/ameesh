@@ -522,6 +522,27 @@ class ReleaseFixture(ReleaseFixtureMixin, unittest.TestCase):
                 self.assertIsNone(release_cutoff.read_attestation(
                     sha, topology=canon_staging.topology()))
 
+    def test_partial_attestation_is_not_a_complete_proof(self):
+        """#10564 : une attestation marquee `partiel` ne prouve jamais la
+        sequence complete, meme si elle porte tous les hotes."""
+        sha = self.git(self.clone, "rev-parse", "origin/main")
+        complete = {"sha": sha, "partiel": True,
+                    "hotes": {hote: {"actif": sha} for hote in canon_staging.HOSTS}}
+        self.assertFalse(release_cutoff._attestation_valid(
+            complete, sha, canon_staging.topology()))
+        partial = {"sha": sha, "partiel": True,
+                   "hotes": {hote: {"actif": sha}
+                             for hote in canon_staging.VMS[:2]},
+                   "reportes": {canon_staging.WORKSTATION: {"raison": "poste absent"}},
+                   "non_attestes": {
+                       "ameesh-agents-3": {"raison": "ko", "etat": "ko"},
+                       canon_staging.SERVER: {"raison": "hors sequence",
+                                              "etat": "non-atteste"}}}
+        with mock.patch.object(release_cutoff, "stored_attestations",
+                               return_value=[partial]):
+            self.assertIsNone(release_cutoff.read_attestation(
+                sha, db=object(), topology=canon_staging.topology()))
+
     def test_tag_recent_is_reconciled_without_second_version(self):
         first = self.execute()
         release_cutoff.save_state(self.cfg, {"schema": release_cutoff.SCHEMA,

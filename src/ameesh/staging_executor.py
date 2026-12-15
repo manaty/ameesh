@@ -2661,10 +2661,18 @@ def tick(db, cfg, options) -> dict:
                 attested = storage.of(db).events.recent_type(
                     release_cutoff.STAGING_EVENT, 60, 20,
                     object="staging:" + sha)
-                if any(int(row.get("id") or 0) > int(attempt_id or 0)
-                       and (row.get("data") or {}).get("sha") == sha
-                       for row in attested):
-                    terminal = "completed"
+                tardives = [
+                    row for row in attested
+                    if int(row.get("id") or 0) > int(attempt_id or 0)
+                    and (row.get("data") or {}).get("sha") == sha]
+                if tardives:
+                    # #10564 : une preuve partielle ne devient jamais un
+                    # `completed` ; au mieux l'etat `partial`.
+                    terminal = (
+                        "completed"
+                        if any(not staging_watch._attestation_partielle(
+                            row.get("data") or {}) for row in tardives)
+                        else "partial")
             result = dict(attempt, state=terminal if code == 0 and terminal in ("completed", "partial") else "failed",
                           exit=code)
             # #6761: a stale reason from an earlier attempt must not speak for

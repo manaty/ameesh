@@ -891,6 +891,68 @@ class ActifTest(unittest.TestCase):
         self.assertIn('partielle', erreur)
         self.assertEqual(self.envois, [])
 
+    def test_10564_partiel_atteste_actifs_et_nomme_reportes_et_ko(self):
+        """#10564 : une sequence partielle publie l'attestation des hotes
+        actifs, nomme les reportes et les non attestes (ko) dans l'attestation
+        et le courrier, et ne pretend pas etre une preuve complete."""
+        evenements = []
+        for hote in ('ameesh-agents-1', 'ameesh-agents-2'):
+            evenements.append(evenement(hote, 'installer', detail='installe'))
+            evenements.append(evenement(hote, 'redemarrer'))
+            evenements.append(evenement(hote, 'controler'))
+            evenements.append(evenement(hote, 'sante', detail=detail_sonde(hote)))
+        evenements.append(evenement('ameesh-agents-3', 'sante', verdict='ko',
+                                    detail='sante en echec'))
+        evenements.append(evenement('pc-smichea', 'absent', verdict='reporte',
+                                    detail='poste absent, mise a jour a son retour'))
+        evenements.append(evenement(None, 'sequence'))
+        self.ecrire(evenements)
+        code, sortie, erreur = self.lancer(
+            '--partiel',
+            '--hote', 'ameesh-agents-1=%s' % SHA,
+            '--hote', 'ameesh-agents-2=%s' % SHA,
+            '--absent', 'pc-smichea=poste absent, mise a jour a son retour',
+            '--ko', 'ameesh-agents-3=sante en echec',
+            '--non-atteste', 'manaty-mesh-1=hors sequence partielle',
+            '--rapporteur', 'docs01')
+        self.assertEqual(code, 0, erreur)
+        fichiers = self.attestations()
+        self.assertEqual(len(fichiers), 1, fichiers)
+        attestation = json.loads(fichiers[0].read_text())
+        self.assertTrue(attestation.get('partiel'))
+        self.assertEqual(sorted(attestation['hotes']),
+                         ['ameesh-agents-1', 'ameesh-agents-2'])
+        self.assertIn('pc-smichea', attestation['reportes'])
+        self.assertEqual(attestation['non_attestes']['ameesh-agents-3'],
+                         {'raison': 'sante en echec', 'etat': 'ko'})
+        self.assertEqual(attestation['non_attestes']['manaty-mesh-1']['etat'],
+                         'non-atteste')
+        self.assertEqual(len(self.envois), 1)
+        corps = self.envois[0]['corps']
+        self.assertIn('Staging partiel', corps)
+        self.assertIn('ameesh-agents-3 : KO', corps)
+        self.assertIn('manaty-mesh-1 : NON ATTESTE', corps)
+        self.assertIn('pc-smichea : REPORTE', corps)
+        self.assertTrue(self.envois[0]['charge'].get('partiel'))
+        self.assertEqual(self.envois[0]['charge']['non_attestes'],
+                         ['ameesh-agents-3', 'manaty-mesh-1'])
+        evenement_partage = self.enregistre.call_args[0][0]
+        self.assertTrue(evenement_partage.get('partiel'))
+        self.assertIn('non_attestes', evenement_partage)
+
+    def test_10564_partiel_refuse_un_hote_actif_non_prouve(self):
+        """Une attestation partielle n'adoucit pas la preuve des actifs."""
+        self.ecrire([e for e in journal_complet()
+                     if e['hote'] != 'ameesh-agents-2'])
+        code, _, erreur = self.lancer(
+            '--partiel',
+            '--hote', 'ameesh-agents-1=%s' % SHA,
+            '--hote', 'ameesh-agents-2=%s' % SHA,
+            '--non-atteste', 'ameesh-agents-3=hors sequence partielle')
+        self.assertEqual(code, 3, erreur)
+        self.assertEqual(self.envois, [])
+        self.assertEqual(self.attestations(), [])
+
     def test_vm_burst_arretee_avec_preuve_est_reportee(self):
         """#9984 : une VM d'agents `burst` dont la trace porte l'arrêt soldé est
         reportée comme le poste éteint ; sans ce préfixe, la séquence partielle
@@ -1880,11 +1942,24 @@ class StagingSignalTest(unittest.TestCase):
         self.assertEqual(len(self.notifications()), 1)
         self.assertIn('mesh-design', self.calls()[-1])
 
-    def test_sous_ensemble_n_atteste_rien(self):
+    def test_sous_ensemble_atteste_partiellement(self):
+        """#10564 : un sous-ensemble publie une attestation partielle des
+        hotes actifs et nomme les hotes hors sequence."""
         p = self.run_staging('--hotes', 'ameesh-agents-1 ameesh-agents-2',
                              '--lots', '917', '--rapporteurs', 'docs01')
         self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
-        self.assertEqual(self.actifs(), [])
+        appels = self.actifs()
+        self.assertEqual(len(appels), 1, self.calls())
+        ligne = appels[0]
+        self.assertIn(' --partiel ', ligne)
+        self.assertIn('--hote ameesh-agents-1=', ligne)
+        self.assertIn('--hote ameesh-agents-2=', ligne)
+        self.assertIn('--non-atteste ameesh-agents-3=', ligne)
+        self.assertIn('--non-atteste manaty-mesh-1=', ligne)
+        self.assertIn('--non-atteste pc-smichea=', ligne)
+        self.assertNotIn('--hote pc-smichea=', ligne)
+        self.assertIn('--lot 917', ligne)
+        self.assertIn('--rapporteur docs01', ligne)
         self.assertIn('sequence partielle', p.stderr)
 
     def preuves_du_journal_reel(self):

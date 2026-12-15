@@ -500,11 +500,25 @@ def record(db, snapshot: dict, *, exclusive: bool = False,
         return st.events.record(EVENT, "staging-run:" + run, None, data)
 
 
-def _attested_ids(rows) -> dict[str, int]:
-    """Newest shared attestation id per commit (actif.py writes one per sha)."""
+def _attestation_partielle(data) -> bool:
+    """#10564 : une attestation partielle nomme ses hotes non attestes."""
+    return isinstance(data, dict) and (
+        bool(data.get("partiel")) or "non_attestes" in data)
+
+
+def _attested_ids(rows, *, completes_only: bool = False) -> dict[str, int]:
+    """Newest shared attestation id per commit (actif.py writes one per sha).
+
+    `completes_only` ignore les attestations partielles (#10564) : elles
+    soldent un run termine (`in_flight`) mais ne prouvent pas qu'un echec ou
+    qu'une demande en attente est couvert, un hote non atteste pouvant etre
+    precisement celui qui a echoue.
+    """
     out = {}
     for row in rows or ():
         data = row.get("data") or {}
+        if completes_only and _attestation_partielle(data):
+            continue
         sha = data.get("sha")
         if isinstance(sha, str) and len(sha) == 40:
             out[sha] = max(out.get(sha, 0), int(row.get("id") or 0))
@@ -737,7 +751,7 @@ def findings(rows: list[dict], *, now: float, attested=(),
     second one.
     """
     latest, ids = _latest_runs(rows)
-    proofs = _attested_ids(attested)
+    proofs = _attested_ids(attested, completes_only=True)
     # An attestation is recorded before the launcher's terminal snapshot.  A
     # notification failure can therefore leave an `unattested` snapshot after
     # a valid proof. Restrict this recovery to a proof newer than this run's
@@ -884,7 +898,7 @@ def request_findings(rows: list[dict], *, now: float, attested=(),
     host. #5558: a failed request whose run later runs repaired host by host
     (`_repaired`) is settled too.
     """
-    proofs = _attested_ids(attested)
+    proofs = _attested_ids(attested, completes_only=True)
     beating = _beating_runs(sequences, now)
     latest, ids = _latest_runs(sequences)
     by_key = {}
@@ -1637,7 +1651,9 @@ def vm_checks_findings(attested, rereads=()) -> list[dict]:
     for the next staging run and keeps the hosts still behind.
     """
     from . import vm_checks_reread
-    newest = max(attested, key=lambda row: int(row.get('id') or 0), default={})
+    completes = [row for row in attested or ()
+                 if not _attestation_partielle(row.get('data') or {})]
+    newest = max(completes, key=lambda row: int(row.get('id') or 0), default={})
     data = newest.get('data') or {}
     controles = data.get('controles_vm')
     if not isinstance(controles, dict) or controles.get('verdict') != 'retard':
