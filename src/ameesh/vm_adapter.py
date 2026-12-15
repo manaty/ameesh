@@ -1295,6 +1295,11 @@ def tick_target(cfg, db, policy, host, provider, *, probe=run_probe,
         return tick_host(cfg, db, policy, host, provider, probe=probe,
                          evidence=evidence)
     control = Queue(db).control(host)
+    if not control or control['mode'] not in ('draining', 'returning') or control['claims_open']:
+        # #10592: an open CI host never reaches `_tick_host`, which settles
+        # the rows a return superseded; without this a stop request stays
+        # pending while the VM serves (ci-3, generation 20, 01:26Z → 08:00Z).
+        settle_obsolete(db, host)
     if target.get('ci_transition'):
         queue = Queue(db)
         slot = queue.ci_transition_current()
@@ -1311,7 +1316,8 @@ def tick_target(cfg, db, policy, host, provider, *, probe=run_probe,
         except Exception:
             if not control or control.get('return_requested_ts') is None:
                 if not ci_draining_without_evidence(queue, host, control, slot):
-                    return 'CI reservation evidence unavailable'
+                    return ci_observe(policy, host, provider, queue,
+                                      'CI reservation evidence unavailable')
                 queue.return_intent(host, reason='CI reservation evidence unavailable')
                 control = queue.control(host)
             observation = {'waiting': None}
@@ -1320,7 +1326,8 @@ def tick_target(cfg, db, policy, host, provider, *, probe=run_probe,
                 queue.return_intent(host, reason='CI reservation waiting')
                 control = queue.control(host)
             else:
-                return 'CI reservation waiting'
+                return ci_observe(policy, host, provider, queue,
+                                  'CI reservation waiting')
     if control and control['mode'] in ('draining', 'returning'):
         if control['claims_open']:
             return 'returning'
@@ -1342,6 +1349,22 @@ def tick_target(cfg, db, policy, host, provider, *, probe=run_probe,
             return reconcile_fenced_ci_halt(cfg, db, policy, host, provider, ci_read)
         return result
     return ci_start(cfg, db, policy, host, provider)
+
+
+def ci_observe(policy, host, provider, queue, result):
+    """#10592: keep the provider reading continuous on an early CI return.
+
+    `observe` resets `on_since` after a gap longer than `observation_gap_s`.
+    A tick that stops on the reservation read used to skip the reading, so
+    hours of unavailable evidence made a running VM look powered on only at
+    the next `ci_start` (ci-1/2/3: `on_since` 07:06Z after a wake at 23:54Z).
+    A provider failure keeps the tick's own result."""
+    try:
+        queue.observe(host, provider.state(policy['targets'][host]),
+                      policy['observation_gap_s'], policy['min_on_s'])
+    except Exception:  # noqa: BLE001 - the reading is evidence, not the tick
+        pass
+    return result
 
 
 def ci_return_pending(db, host):
