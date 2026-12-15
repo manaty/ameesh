@@ -910,13 +910,16 @@ def demander_reveils(attestation: dict, *, conn=None, cfg=None) -> list[dict]:
         conn = db_mod.connect(cfg)
     try:
         resultats = []
+        evenement = attestation.get("evenement_id")
         for hote in reveilles:
             detail = reportes.get(hote) if isinstance(reportes, dict) else None
             raison = (str(detail.get("raison") or "")
                       if isinstance(detail, dict) else "")
+            cible = {"sha": sha, "raison": raison}
+            if isinstance(evenement, int) and not isinstance(evenement, bool):
+                cible["event_id"] = evenement
             resultats.append(staging_wake.ensure_request(
-                conn, cfg, hote, {"sha": sha, "raison": raison},
-                allow_busy=True))
+                conn, cfg, hote, cible, allow_busy=True))
         return resultats
     finally:
         if propre:

@@ -1853,12 +1853,10 @@ lancer_battement
 # exclusif. Une fois la sequence publiee `running`, revalide la preuve : un
 # reveil dans l'intervalle est vu, et l'adaptateur refuse tout poweron tant
 # que la sequence tient le journal partage. #10564 : l'hote reveille reste
-# reporte (`burst idle-drained`), la sequence n'est jamais complete tant
-# qu'il n'a pas ete verifie, et une attestation partielle nomme ce reveil.
+# reporte (`burst idle-drained`) ; seule la revalidation de FIN decide de la
+# preuve partielle (une panne passagere au depart puis preuve retrouvee en fin
+# doit donner une attestation complete, #10564 B1 auditeur).
 revalider_reportees
-if [ "${#DRAINED_PERDUES[@]}" -gt 0 ]; then
-  SEQUENCE_COMPLETE=0
-fi
 for nom in ${DRAINED_PERDUES[@]+"${DRAINED_PERDUES[@]}"}; do
   echo "  $nom : preuve d'arret solde perdue (reveil en cours) — reporte, non verifie, preuve partielle" >&2
 done

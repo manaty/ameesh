@@ -240,12 +240,63 @@ class StagingWakeTest(PgTestCase):
         self.assertEqual(merged["reveilles"], [])
         self.assertIn("ko", merged["non_attestes"])
 
+    def test_same_sha_new_partial_rearms_terminal_wake(self):
+        """#10564 B (ameesh-cx2) : un wake done/failed d'une preuve du meme
+        commit ne couvre pas une nouvelle partielle qui reporte encore l'hote ;
+        la nouvelle preuve rearre une demande dediee."""
+        premier = self.seed_attestation(partial_attestation(host=self.host))
+        target = staging_wake.current_target(
+            self.db, self.host, topology=topology(self.host))
+        self.assertEqual(target["event_id"], premier)
+        cree = staging_wake.ensure_request(
+            self.db, self.cfg, self.host, target, now=100.0)
+        self.assertEqual(cree["state"], "requested")
+        self.assertEqual(cree["wake"]["proof_event"], premier)
+        done = staging_wake.update(
+            self.db, self.host, cree["wake"], state="done", now=101.0,
+            outcome="descendant")
+        self.assertEqual(staging_wake.ensure_request(
+            self.db, self.cfg, self.host, target, now=102.0)["state"], "done")
+        seconde = self.seed_attestation(
+            dict(partial_attestation(host=self.host),
+                 date="2026-12-14T10:05:00Z"))
+        self.assertNotEqual(seconde, premier)
+        target2 = staging_wake.current_target(
+            self.db, self.host, topology=topology(self.host))
+        self.assertEqual(target2["event_id"], seconde)
+        rearme = staging_wake.ensure_request(
+            self.db, self.cfg, self.host, target2, now=103.0)
+        self.assertEqual(rearme["state"], "requested")
+        self.assertNotEqual(rearme["wake"]["request"], done["request"])
+        self.assertEqual(rearme["wake"]["proof_event"], seconde)
+        self.assertEqual(staging_wake.latest(self.db, self.host)["state"],
+                         "pending")
+        echec = staging_wake.update(
+            self.db, self.host, rearme["wake"], state="failed", now=104.0,
+            outcome="failed")
+        self.assertEqual(staging_wake.ensure_request(
+            self.db, self.cfg, self.host, target2, now=105.0)["state"], "failed")
+        troisieme = self.seed_attestation(
+            dict(partial_attestation(host=self.host),
+                 date="2026-12-14T10:10:00Z"))
+        target3 = staging_wake.current_target(
+            self.db, self.host, topology=topology(self.host))
+        self.assertEqual(target3["event_id"], troisieme)
+        encore = staging_wake.ensure_request(
+            self.db, self.cfg, self.host, target3, now=106.0)
+        self.assertEqual(encore["state"], "requested")
+        self.assertEqual(encore["wake"]["proof_event"], troisieme)
+        self.assertNotEqual(encore["wake"]["request"], echec["request"])
+        staging_wake.update(
+            self.db, self.host, encore["wake"], state="done", now=107.0)
+
     def test_demander_reveils_allow_busy_creates_catch_up(self):
         """#10564 : apres l'attestation partielle, actif.py cree la demande de
-        reveil meme pendant la sequence qui se ferme (allow_busy)."""
+        reveil meme pendant la sequence qui se ferme (allow_busy) et identifie
+        la preuve par son evenement partage."""
         import importlib.util
         from pathlib import Path
-        att = partial_attestation(host=self.host)
+        att = dict(partial_attestation(host=self.host), evenement_id=4242)
         module_path = (Path(__file__).resolve().parents[1]
                        / "deploy/mise-a-jour/actif.py")
         spec = importlib.util.spec_from_file_location("actif_10564", module_path)
@@ -266,6 +317,7 @@ class StagingWakeTest(PgTestCase):
         self.assertEqual(wake["sha"], SHA)
         self.assertEqual([r["host"] for r in staging_wake.pending_requests(self.db)],
                          [self.host])
+        self.assertEqual(wake["proof_event"], 4242)
         staging_wake.update(self.db, self.host, wake, state="done", now=1001.0)
 
     def test_read_proof_accepts_non_concluant_and_rejects_bad_trace(self):
@@ -425,8 +477,9 @@ class AdapterWakeTest(PgTestCase):
         self.assertEqual(staging_wake.latest(self.db, self.host)["state"], "done")
 
     def test_failed_wake_returns_to_draining_with_claims_closed(self):
-        self.seed_attestation(base_attestation(host=self.host))
-        self.wake_event("failed", reason="reveil staging en echec")
+        event_id = self.seed_attestation(base_attestation(host=self.host))
+        self.wake_event("failed", proof_event=event_id,
+                        reason="reveil staging en echec")
         self.assertEqual(self.tick(), "probe admitted")
         self.assertEqual(self.tick(), "wake staging failed")
         self.assertEqual(self.control(), ("draining", False))
@@ -449,6 +502,27 @@ class AdapterWakeTest(PgTestCase):
         self.assertEqual(self.tick(), "probe admitted")
         self.assertEqual(self.tick(), "ready")
         self.assertIsNone(staging_wake.latest(self.db, self.host))
+
+    def test_done_wake_of_old_proof_does_not_ready_new_partial(self):
+        """#10564 B (ameesh-cx2) : un wake done d'une preuve du meme commit
+        ne rend pas l'hote pret quand une nouvelle partielle le reporte
+        encore ; une demande dediee est creee, les prises restent fermees."""
+        premier = self.seed_attestation(partial_attestation(host=self.host))
+        self.wake_event("done", proof_event=premier, outcome="descendant")
+        seconde = self.seed_attestation(
+            dict(partial_attestation(host=self.host),
+                 date="2026-12-14T10:05:00Z"))
+        self.assertNotEqual(seconde, premier)
+        self.assertEqual(self.tick(), "probe admitted")
+        self.assertEqual(self.tick(), "wake requested")
+        self.assertEqual(self.control(), ("returning", False))
+        wake = staging_wake.latest(self.db, self.host)
+        self.assertEqual(wake["state"], "pending")
+        self.assertNotEqual(wake["request"], "wake1")
+        self.assertEqual(wake["proof_event"], seconde)
+        staging_wake.update(self.db, self.host, wake, state="done", now=200.0,
+                            outcome="attested")
+        self.assertEqual(self.tick(), "ready")
 
     def test_ready_waits_for_sequence_then_reads_partial_and_requests_catch_up(self):
         """#10564 B1 (auditeur) : un retour qui atteint ready pendant la
@@ -671,6 +745,33 @@ class ExecutorWakeTest(PgTestCase):
         self.assertTrue(release_cutoff._attestation_valid(
             release_cutoff.stored_attestations(self.db)[0], SHA,
             topology(self.host)))
+
+    def test_descendant_wake_takes_current_proof_generation(self):
+        """#10564 B (ameesh-cx2) : un wake pending d'une ancienne preuve qui
+        trouve un runtime descendant scelle la preuve courante (nouvel
+        evenement), pour ne pas rearmer en boucle la meme preuve."""
+        premier = self.seed_attestation(partial_attestation(host=self.host))
+        seconde = self.seed_attestation(
+            dict(partial_attestation(host=self.host),
+                 date="2026-12-14T10:05:00Z"))
+        self.assertNotEqual(seconde, premier)
+        self.pending_wake()
+        self.common(commit=OTHER)
+        self.patch("ameesh.staging_executor._git_ancestor", return_value=True)
+        with mock.patch.dict(os.environ, {"HOME": self.tmp}):
+            result = self.executor._wake_tick(
+                self.db, self.cfg, self.options, {}, self.lease,
+                self.execution, {})
+        self.assertEqual(result["state"], "wake_done", result)
+        self.assertEqual(result["outcome"], "descendant")
+        wake = staging_wake.latest(self.db, self.host)
+        self.assertEqual(wake["state"], "done")
+        self.assertEqual(wake["proof_event"], seconde)
+        target = staging_wake.current_target(
+            self.db, self.host, topology=topology(self.host))
+        self.assertEqual(target["event_id"], seconde)
+        self.assertEqual(staging_wake.ensure_request(
+            self.db, self.cfg, self.host, target, now=200.0)["state"], "done")
 
     def test_successful_reveil_run_reads_proof_and_completes(self):
         self.seed_attestation(base_attestation(host=self.host))

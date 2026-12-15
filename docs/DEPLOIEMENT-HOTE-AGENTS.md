@@ -626,7 +626,13 @@ qui atteint `ready` tant que la séquence tient le verrou (`staging_hold`),
 puis lit la preuve partielle comme cible et attend le réveil avant de rendre
 l’hôte. La preuve du réveil complète la partielle et la promeut en preuve
 complète quand plus aucun hôte n’est non attesté ni en réveil ; sinon elle
-reste partielle. Toute autre
+reste partielle. Seule la revalidation de **fin** décide du caractère partiel :
+une panne passagère à la revalidation de départ suivie d’une preuve retrouvée
+à la fin donne une attestation complète. La demande de réveil est dédupliquée
+par hôte, commit **et preuve** (événement d’attestation courant) : une nouvelle
+preuve partielle du même commit réarme une demande, même si la précédente
+était `done` ou `failed` ; un wake `pending`/`running` du même commit couvre
+la nouvelle preuve. Toute autre
 VM d’agents (classe `baseline`, hôte `lost`, prises ouvertes, requête
 pendante, canon ou base illisible) reste requise, et une absence déclarée à
 la main pour une VM d’agents est refusée : seule la preuve de l’adaptateur

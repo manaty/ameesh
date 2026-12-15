@@ -12,8 +12,11 @@ journal append-only d'etats `pending`, `running`, `done`, `failed`. Elle est
 creee par l'adaptateur VM au retour de l'hote, consommee par l'executeur de
 staging elu quand aucune release ni sequence n'est en cours, et la preuve du
 journal de `staging.sh --reveil` complete l'attestation partagee (l'hote
-quitte `reportes`). Un echec est terminal pour ce couple hote/commit : l'hote
-reste `draining`, alerte, jamais remis au service sur un runtime en retard.
+quitte `reportes`). Un echec est terminal pour cette preuve (hote/commit/
+evenement d'attestation) : l'hote reste `draining`, alerte, jamais remis au
+service sur un runtime en retard. Une nouvelle preuve partielle du meme commit
+(nouvel evenement) rearre une demande, meme si la precedente etait `done` ou
+`failed` (#10564 B ameesh-cx2).
 """
 from __future__ import annotations
 
@@ -79,6 +82,19 @@ def commit_id(value) -> str:
     return text if _HEX_COMMIT.fullmatch(text) else ""
 
 
+def _event_id(value) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def target_event_id(target) -> int | None:
+    """Evenement d'attestation qui identifie la preuve cible d'un wake."""
+    if not isinstance(target, dict):
+        return None
+    return _event_id(target.get("event_id"))
+
+
 def _same_commit(target: str, seen: str) -> bool:
     target, seen = str(target or "").lower(), str(seen or "").lower()
     if not _HEX_COMMIT.fullmatch(target) or not _HEX_COMMIT.fullmatch(seen):
@@ -131,6 +147,9 @@ def _payload(host: str, data: dict, *, now: float | None = None) -> dict:
     event = data.get("attestation_event")
     if isinstance(event, int) and not isinstance(event, bool):
         out["attestation_event"] = event
+    proof = _event_id(data.get("proof_event"))
+    if proof is not None:
+        out["proof_event"] = proof
     for key in ("run", "outcome", "execution"):
         text = str(data.get(key) or "").strip()
         if text:
@@ -303,6 +322,7 @@ def ensure_request(db, cfg, host: str, target: dict, *,
     sha = str(target.get("sha") or "").lower()
     if not _SHA.fullmatch(sha):
         raise ValueError("invalid staging wake target")
+    proof = target_event_id(target)
     wake = latest(db, host)
     if wake and str(wake.get("sha") or "").lower() == sha:
         state = wake.get("state")
@@ -310,12 +330,15 @@ def ensure_request(db, cfg, host: str, target: dict, *,
             wake = update(db, host, wake, state="failed", now=at,
                           reason="staging wake running stale (crash)")
             state = "failed"
-        if state == "done":
-            return {"state": "done", "wake": wake}
-        if state == "failed":
-            return {"state": "failed", "wake": wake}
         if state in ("pending", "running"):
             return {"state": "pending", "wake": wake}
+        if state in ("done", "failed"):
+            # #10564 B (ameesh-cx2) : la preuve identifie la generation. Un
+            # wake done/failed d'une preuve precedente du meme commit ne
+            # couvre pas une nouvelle partielle qui reporte encore l'hote.
+            same_proof = proof is None or wake.get("proof_event") == proof
+            if same_proof:
+                return {"state": state, "wake": wake}
     if not allow_busy:
         busy = release_busy(cfg, db)
         if busy:
@@ -331,6 +354,8 @@ def ensure_request(db, cfg, host: str, target: dict, *,
         "updated_ts": at,
         "raison": _public_reason(target.get("raison")),
     }
+    if proof is not None:
+        data["proof_event"] = proof
     payload = _payload(host, data, now=at)
     record(db, host, payload, now=at)
     return {"state": "requested", "wake": payload}

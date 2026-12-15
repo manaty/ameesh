@@ -957,6 +957,7 @@ class ActifTest(unittest.TestCase):
         for h in HOTES:
             if h != 'ameesh-agents-2':
                 actifs += ['--hote', '%s=%s' % (h, SHA)]
+        self.enregistre.return_value = 7301
         with mock.patch.object(
                 self.actif, 'demander_reveils',
                 return_value=[{'state': 'requested'}]) as demandes:
@@ -975,6 +976,7 @@ class ActifTest(unittest.TestCase):
         self.assertNotIn('ameesh-agents-2', attestation['hotes'])
         self.assertEqual(demandes.call_args[0][0]['reveilles'],
                          ['ameesh-agents-2'])
+        self.assertEqual(demandes.call_args[0][0]['evenement_id'], 7301)
         corps = self.envois[0]['corps']
         self.assertIn('Staging partiel', corps)
         self.assertIn('ameesh-agents-2 : REPORTE', corps)

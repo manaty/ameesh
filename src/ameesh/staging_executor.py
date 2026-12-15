@@ -2062,7 +2062,7 @@ def _wake_tick(db, cfg, options, env, lease, execution,
                 wake = staging_wake.update(
                     db, host, wake, state="running", now=now, run=run_id,
                     started=now, deadline=now + timeout, execution=lease.owner,
-                    outcome="")
+                    outcome="", proof_event=staging_wake.target_event_id(target))
                 done = _wake_complete(
                     db, cfg, host, target, wake, proof, run=run_id,
                     now=time.time())
@@ -2084,7 +2084,8 @@ def _wake_tick(db, cfg, options, env, lease, execution,
             done = staging_wake.update(
                 db, host, wake, state="done", now=now,
                 runtime_commit=runtime, outcome="descendant",
-                finished_ts=now)
+                finished_ts=now,
+                proof_event=staging_wake.target_event_id(target))
             return {"state": "wake_done", "host": host, "sha": sha,
                     "outcome": "descendant",
                     "wake_state": done.get("state")}
@@ -2092,7 +2093,8 @@ def _wake_tick(db, cfg, options, env, lease, execution,
         wake = staging_wake.update(
             db, host, wake, state="running", now=now, run=run_id,
             started=now, deadline=now + timeout, execution=lease.owner,
-            outcome="", reason="")
+            outcome="", reason="",
+            proof_event=staging_wake.target_event_id(target))
     except Exception:
         # The request itself may already have moved (failed stale); do not
         # launch a host operation on an untracked wake.
