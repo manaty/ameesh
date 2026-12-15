@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import os
 from unittest import mock
 
 from ameesh import (merge_queue, registry, review_canon_refresh as refresh,
@@ -188,6 +189,54 @@ class ValidatedQuorumLossTest(base._ActivationFixture, PgTestCase):
         self.assertEqual(result["errors"], [], result)
         self.assertEqual(work.get(self.db, self.lot)["state"], "validated")
         self.assertEqual(act.pending_reviews(self.db), [])
+
+    def test_signed_production_decision_invalidates_open_gate_cache(self):
+        # Lot léger validé par un seul avis (#2642) : la porte est ouverte et
+        # `after_sync` mémorise la clé `quorum:`. Une décision de production
+        # signée liée au lot impose ensuite deux familles sans changer le gel,
+        # la marque, les sièges ni les refs : la clé doit changer et la porte
+        # réelle refuser, sans quoi le cache `checked:` masquerait la revue.
+        self.repo.write("docs/guide.md", "base\n")
+        self.base = self.repo.commit("docs base")
+        self.repo.write("docs/guide.md", "lot\n")
+        self.frozen = self.repo.commit("docs lot")
+        self.db.execute(
+            "UPDATE work_items SET branch_target = %s WHERE id = %s",
+            (self.base, self.lot))
+        self.receipts()
+        text = base.MECHANICS.replace(
+            "  distinct_families: true",
+            "  distinct_families: true\n  light_reviews: 1")
+        self.canon = base._Canon(
+            os.path.join(self.tmp, "canon-light-prod"), mechanics=text)
+        self.cfg = dataclasses.replace(self.cfg, canon=self.canon.root,
+                                       canon_ref="HEAD")
+        self.db = self.connect()
+        self.addCleanup(self.db.close)
+        _, out = self.freeze()
+        self.assertEqual(out["state"], "designated", out)
+        self.assertEqual(out["required"], 1, out)
+        reviewer = out["reviewers"][0]["name"]
+        self.verdict(reviewer, self.frozen)
+        self.assertEqual(work.get(self.db, self.lot)["state"], "validated")
+        first = refresh.after_sync(self.cfg, self.db)
+        self.assertEqual(first["errors"], [], first)
+        self.assertEqual(first["demoted"], 0, first)
+        self.assertEqual(work.get(self.db, self.lot)["state"], "validated")
+        self.assertTrue(any(note.startswith(refresh.QUORUM_PREFIX)
+                            for note in self.notes()), self.notes())
+        with mock.patch("ameesh.review_floor.production_decision_floor",
+                        return_value="decision #7"):
+            second = refresh.after_sync(self.cfg, self.db)
+            self.assertEqual(second["errors"], [], second)
+            self.assertEqual(second["demoted"], 1, second)
+            self.assertEqual(work.get(self.db, self.lot)["state"], "qa")
+            gate = merge_queue.review_gate_for_item(
+                self.db, self.cfg, work.get(self.db, self.lot),
+                work.milestones(self.db, self.lot))
+        self.assertIsNotNone(gate)
+        self.assertFalse(gate.get("ok"), gate)
+        self.assertEqual(gate.get("required"), 2, gate)
 
     def test_inconclusive_or_unreadable_gate_never_demotes(self):
         head_a = self.frozen

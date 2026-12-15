@@ -182,18 +182,21 @@ def _record(cfg, db, item, freeze, prefix, result, *, refs=(), recorded_policy="
     act._drain(db, threads)
 
 
-def _quorum_digest(db, lot, freeze, item, refs) -> str:
+def _quorum_digest(cfg, db, lot, freeze, item, refs) -> str:
     """#10608 : empreinte des faits dont dépend la porte d'un lot validé.
 
-    Le gel, la marque de désignation effective (son id, son type, l'état, le
-    compte requis et la référence de politique qu'elle a lue), la colonne des
-    sièges et la signature du canon relu. Une réécriture de désignation, une
-    exclusion, un plancher ou une publication du canon change la clé ; une
-    note quelconque non.
+    Le gel, tous les jalons, les champs de la ligne lus par la porte, la
+    marque de désignation effective (son id, son type, l'état, le compte
+    requis et la référence de politique qu'elle a lue), le plancher d'avis et
+    les familles exclues du lot, la décision de production signée liée au lot
+    et la signature du canon relu. Une réécriture de désignation, une
+    exclusion, un plancher, une décision de prod ou une publication du canon
+    change la clé ; une note quelconque non.
     """
+    num = int(lot)
     try:
         effective = act._effective_mark(
-            db, int(lot), int(freeze["id"]),
+            db, num, int(freeze["id"]),
             since_ts=float((freeze or {}).get("at_ts") or 0.0))
     except Exception:  # noqa: BLE001 - journal illisible : clé courante quand même
         effective = None
@@ -204,12 +207,44 @@ def _quorum_digest(db, lot, freeze, item, refs) -> str:
         mark = "|".join(str(value or "") for value in (
             effective[0], effective[1], payload.get("state"),
             payload.get("required"), payload.get("policy_ref")))
+    from . import review_exclusion, review_floor
+    try:
+        production_floor = review_floor.production_decision_floor(db, num)
+    except Exception as exc:  # noqa: BLE001 - une lecture ratée ne se mémorise pas
+        production_floor = "unreadable:%s:%s" % (
+            type(exc).__name__, str(exc)[:120])
+    try:
+        floor = review_floor.of_lot(db, num, cfg=cfg)
+        floor_state = [floor.get("floor"), floor.get("human_floor")]
+    except Exception as exc:  # noqa: BLE001 - idem, clé distincte de l'absente
+        floor_state = "unreadable:%s:%s" % (type(exc).__name__, str(exc)[:120])
+    try:
+        exclusions = sorted(
+            str(value) for value in review_exclusion.families(db, num, cfg=cfg))
+    except Exception as exc:  # noqa: BLE001
+        exclusions = "unreadable:%s:%s" % (type(exc).__name__, str(exc)[:120])
+    try:
+        marks = storage.of(db).work.milestones(num, None)
+        mark_sig = sorted(
+            [str(m.get("id") or ""), str(m.get("kind") or ""),
+             str(m.get("sha") or ""), str(m.get("actor") or ""),
+             str(m.get("verdict") or ""), str(m.get("at_ts") or ""),
+             bool(m.get("annulled"))]
+            for m in (marks or ()))
+    except Exception as exc:  # noqa: BLE001
+        mark_sig = "unreadable:%s:%s" % (type(exc).__name__, str(exc)[:120])
     reviewers = sorted(str(name or "").strip()
                        for name in (item.get("reviewers") or ())
                        if str(name or "").strip())
+    gate_item = {key: item.get(key) for key in (
+        "id", "app", "type", "assignee", "package_id", "branch",
+        "branch_target", "pr_ref", "reviewer", "reviewers")}
     raw = json.dumps({"refs": list(refs or ()),
                       "freeze": [freeze.get("id"), str(freeze.get("sha") or "")],
-                      "mark": mark, "reviewers": reviewers},
+                      "marks": mark_sig, "mark": mark,
+                      "item": gate_item, "reviewers": reviewers,
+                      "production_floor": production_floor,
+                      "floor": floor_state, "exclusions": exclusions},
                      sort_keys=True, default=str)
     return hashlib.sha256(raw.encode()).hexdigest()
 
@@ -228,7 +263,7 @@ def _reconcile_validated(cfg, db, lot, item, freeze, refs) -> dict:
     current = storage.of(db).work.get(int(lot)) or {}
     if str(current.get("state") or "") != lifecycle.VALIDATED:
         return {"lot": int(lot), "demoted": False}
-    digest = _quorum_digest(db, lot, freeze, current, refs)
+    digest = _quorum_digest(cfg, db, lot, freeze, current, refs)
     prefix = "%s%d:%d:%s:" % (QUORUM_PREFIX, int(lot), int(freeze["id"]), digest)
     if storage.of(db).work.events_noted(prefix + "checked:", 0.0, ids=[int(lot)]):
         return {"lot": int(lot), "demoted": False, "checked": True}
