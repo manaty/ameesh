@@ -7695,7 +7695,8 @@ class CiResults(Domain):
 
     @abc.abstractmethod
     def observe_disk(self, repo: str, *, host: str, volume: str, run_id: int | None,
-                     sampled_ts: float, free_bytes: int, total_bytes: int) -> None:
+                     sampled_ts: float, free_bytes: int, total_bytes: int,
+                     boot_id: str | None = None, boot_time: int | None = None) -> None:
         """#5630 : garde la mesure la plus récente de chaque volume de VM CI."""
 
     @abc.abstractmethod

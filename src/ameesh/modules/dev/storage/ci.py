@@ -700,18 +700,19 @@ class CiResults(DevDomain, interface.CiResults):
             (repo, host, volume))
 
     def observe_disk(self, repo, *, host, volume, run_id, sampled_ts,
-                     free_bytes, total_bytes) -> None:
+                     free_bytes, total_bytes, boot_id=None, boot_time=None) -> None:
         self.db.execute(
             """
             INSERT INTO ci_disk_state AS d
-                (repo, host, volume, run_id, sampled_at, free_bytes, total_bytes)
-            VALUES (%s, %s, %s, %s, to_timestamp(%s), %s, %s)
+                (repo, host, volume, run_id, sampled_at, free_bytes, total_bytes, boot_id, boot_time)
+            VALUES (%s, %s, %s, %s, to_timestamp(%s), %s, %s, %s, %s)
             ON CONFLICT (repo, host, volume) DO UPDATE SET
                 run_id=excluded.run_id, sampled_at=excluded.sampled_at,
                 free_bytes=excluded.free_bytes, total_bytes=excluded.total_bytes,
+                boot_id=excluded.boot_id, boot_time=excluded.boot_time,
                 seen_at=now()
             WHERE d.sampled_at IS NULL OR excluded.sampled_at > d.sampled_at
-            """, (repo, host, volume, run_id, sampled_ts, free_bytes, total_bytes))
+            """, (repo, host, volume, run_id, sampled_ts, free_bytes, total_bytes, boot_id, boot_time))
 
     def disks(self) -> list[dict]:
         return self.db.query(

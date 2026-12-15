@@ -220,7 +220,11 @@ def collect(api, repo, branch, store, *, states=None, now=None, stuck=None, keep
                     document = json.loads(row['message'])
                     physical = document.get('sampled_ts', sampled)
                     if timestamp(physical, sampled):
-                        store.observe_disk(repo, run_id=int(run['id']), sampled_ts=physical, **data)
+                        evidence = boot_evidence(document, sampled)
+                        extra = ({'boot_id': evidence['boot_id'], 'boot_time': evidence['btime']}
+                                 if evidence else {})
+                        store.observe_disk(repo, run_id=int(run['id']), sampled_ts=physical,
+                                           **data, **extra)
         if (stuck is not None and now is not None and run.get('status') in PENDING
                 and stuck_run(jobs.get('jobs', ()), states, now)):
             stuck.append(int(run['id']))
