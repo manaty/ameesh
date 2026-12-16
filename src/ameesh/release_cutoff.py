@@ -1600,6 +1600,67 @@ class Packet:
     units: list[int]
     manifest: str
     excluded: list[tuple[int, str]]
+    note: str = ""
+
+
+def _test_only_corrections(repo: str, ancestor: str, head: str) -> bool:
+    """Are all commits between an ancestor receipt and the delivered head
+    plain commits touching only `tests/` (no merge, no composition trailer)?
+
+    Such corrections leave the receipted composition exact: the same units,
+    same composition commits and source heads, only test files adapted (§3).
+    Anything else cannot be attributed to the earlier receipt.
+    """
+    if not ancestor or not head or ancestor == head:
+        return False
+    if _git(repo, "merge-base", "--is-ancestor", ancestor, head).returncode != 0:
+        return False
+    commits = [line for line in _out(repo, "rev-list", "--reverse",
+                                     "%s..%s" % (ancestor, head)).splitlines()
+               if line.strip()]
+    if not commits:
+        return False
+    for sha in commits:
+        parents = _out(repo, "rev-list", "--parents", "-n", "1", sha).split()
+        if len(parents) != 2:
+            return False
+        message = _git(repo, "log", "-1", "--format=%B", sha)
+        if message.returncode != 0 or _TRAILER.search(message.stdout or ""):
+            return False
+        changed = [path for path in _out(repo, "diff-tree", "--no-commit-id",
+                                         "--name-only", "-r", "--no-renames",
+                                         sha).splitlines() if path.strip()]
+        if not changed or not all(path.startswith("tests/") for path in changed):
+            return False
+    return True
+
+
+def _ancestral_receipts(repo: str, head: str,
+                        receipts: list[dict]) -> list[tuple[int, int, dict]]:
+    """Ancestor receipts of `head`, nearest first."""
+    candidates: list[tuple[int, int, dict]] = []
+    for receipt in receipts:
+        ancestor = str(receipt.get("head_sha") or "")
+        if not ancestor or ancestor == head:
+            continue
+        if _git(repo, "merge-base", "--is-ancestor", ancestor, head).returncode != 0:
+            continue
+        count = _out(repo, "rev-list", "--count", "%s..%s" % (ancestor, head)).strip()
+        try:
+            distance = int(count)
+        except ValueError:
+            continue
+        candidates.append((distance, int(receipt.get("id") or 0), receipt))
+    return sorted(candidates, key=lambda row: (row[0], -row[1]))
+
+
+def _inherited_receipt(repo: str, head: str,
+                       ancestors: list[tuple[int, int, dict]]) -> dict | None:
+    """Nearest ancestor receipt whose composition still holds at `head`."""
+    for _distance, _ident, receipt in ancestors:
+        if _test_only_corrections(repo, str(receipt["head_sha"]), head):
+            return receipt
+    return None
 
 
 def packets_between(repo: str, since: str, target: str, *, db=None,
@@ -1638,7 +1699,6 @@ def packets_between(repo: str, since: str, target: str, *, db=None,
                 pr, branch = 0, match.group(1)
             else:
                 pr, branch = int(match.group(1)), match.group(2)
-            units = sorted({int(n) for n in _LOT_REF.findall(body)})
             from . import packet_snapshot
             # A merge's second parent is the carrier head actually delivered.
             parent = _git(repo, "rev-parse", "--verify", sha + "^2")
@@ -1646,21 +1706,51 @@ def packets_between(repo: str, since: str, target: str, *, db=None,
             receipt = packet_snapshot.lookup(db=db, checkout=repo, head=carrier_head,
                                              branch=branch, target=target_branch) \
                 if carrier_head else None
-            manifest = ("packet-snapshot:%d" % receipt["id"] if receipt else
-                        _manifest_for(repo, sha, branch))
-            parsed = parse_manifest(receipt["payload"]["manifest"] if receipt else
-                                    _manifest_text(repo, sha, manifest))
+            ancestors: list[tuple[int, int, dict]] = []
+            if receipt is None and carrier_head:
+                # #10700: a test-only correction pushed after the receipted
+                # head keeps the exact composition, with no new receipt at the
+                # corrected head. A receipt at the ancestor head proves it; an
+                # exact receipt or manifest is still required, never merge prose.
+                receipts = packet_snapshot.branch_receipts(
+                    db=db, checkout=repo, branch=branch, target=target_branch)
+                ancestors = _ancestral_receipts(repo, carrier_head, receipts)
+                receipt = _inherited_receipt(repo, carrier_head, ancestors)
+            note = ""
             if receipt:
                 # #7560: exact composition is authoritative. Merge prose can
                 # cite tooling lots (auto-merge #2813) that did not ship here.
+                parsed = parse_manifest(receipt["payload"]["manifest"])
                 units = sorted({unit["work_item_id"]
                                 for unit in receipt["payload"]["units"]})
+                manifest = "packet-snapshot:%d" % receipt["id"]
+            elif ancestors:
+                # #10700: an ancestor receipt exists but the head moved outside
+                # test-only corrections with no exact receipt. A manifest left
+                # in the tree may be stale; do not announce it as exact.
+                units = []
+                manifest = ""
+                parsed = {"included": [], "excluded": []}
+                note = ("exact composition missing at head %s "
+                        "(delta since receipt is not test-only)"
+                        % carrier_head[:12])
             else:
-                # Historical packets have no structured composition receipt.
-                units = sorted(set(units) | set(parsed["included"]))
+                # Historical packets have no structured composition receipt:
+                # their committed manifest is the only authority. Without one,
+                # signal the missing exact composition; never turn merge prose
+                # (auto-merge #2813) into delivered lots.
+                manifest = _manifest_for(repo, sha, branch)
+                parsed = parse_manifest(_manifest_text(repo, sha, manifest))
+                if parsed["included"]:
+                    units = sorted(parsed["included"])
+                else:
+                    units = []
+                    note = ("exact composition missing at head %s"
+                            % carrier_head[:12] if carrier_head else
+                            "exact composition missing (merge parent unreadable)")
             packets.append(Packet(pr=pr, branch=branch, package=branch.split("/", 1)[-1],
                                   units=units, manifest=manifest,
-                                  excluded=parsed["excluded"]))
+                                  excluded=parsed["excluded"], note=note))
             continue
         match = _PR_MERGE.match(subject)
         if not match:
@@ -1769,7 +1859,10 @@ def generate_notes(*, project: "ProjectRelease", repo: str, since: str, target: 
             lots = ", ".join("#%d" % lot for lot in packet.units) or "(units not named)"
             manifest = " — manifest `%s`" % packet.manifest if packet.manifest else ""
             label = " (PR #%d)" % packet.pr if packet.pr else ""
-            lines.append("- %s%s: %s%s" % (packet.package, label, lots, manifest))
+            note = getattr(packet, "note", "")
+            note = " — %s" % note if note else ""
+            lines.append("- %s%s: %s%s%s"
+                         % (packet.package, label, lots, manifest, note))
         lines.append("")
     if direct:
         lines += ["**Direct lot merges**"]
