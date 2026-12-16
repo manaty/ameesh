@@ -753,7 +753,12 @@ def failure_text(run: dict, lot: dict | None, failures: list[dict], *, first: bo
     note = packet_red.note_of(attribution)
     if note:
         lines += ["", note]
-    lines += ["", "The suite goes on, verdict at the end. A new push replaces this "
+    # #10649 : le premier rouge annoncé est le seul réveil de la tête ; la
+    # suite (verdicts compris) arrive pour information, sauf retour au vert.
+    goes_on = ("The suite goes on, verdict at the end." if unknown_base or not first else
+               "The suite goes on; the next verdicts of this head come for information, "
+               "without waking you, unless the head turns green: act on these failures now.")
+    lines += ["", goes_on + " A new push replaces this "
                   "run: the messages you have not read yet will be withdrawn. No need "
                   "to wait for the CI in your turn (gh pr checks --watch): ameesh tells you."]
     return "\n".join(lines)
@@ -803,7 +808,11 @@ def verdict_text(run: dict, lot: dict | None, status: str, failures: list[dict],
         first += "\n\n" + note
     if others:
         first += ("\n\nOther workflow(s) of this head are still running: %s — their "
-                  "verdicts will follow." % ", ".join(others))
+                  "verdicts will follow%s." % (
+                      ", ".join(others),
+                      # #10649 : un rouge annoncé ne réveille qu'une fois
+                      "" if status == "success" and not failures else
+                      ", for information unless the head turns green"))
     return first
 
 
@@ -889,6 +898,57 @@ def _same_lot(row: dict, pending: list[dict] | None) -> list[dict]:
     celui-là peut prendre le relais du réveil (#5044)."""
     return [r for r in pending or ()
             if r.get("work_item_id") == row.get("work_item_id")]
+
+
+def _head_rows(st, row: dict) -> list[dict]:
+    """#10649 : les exécutions suivies du lot sur la même tête, toutes branches
+    (la tête d'un paquet repasse sur sa base après la fusion), de la plus
+    récente à la plus ancienne."""
+    if not row.get("work_item_id"):
+        return []
+    return [r for r in st.ci.for_lot(int(row["work_item_id"]), 50)
+            if r.get("head_sha") == row.get("head_sha")]
+
+
+def _verdict_state(status: str) -> str:
+    return {"success": "green", "failure": "red"}.get(status, status or "")
+
+
+def _head_state(rows: list[dict], row: dict, status: str) -> str:
+    """#10649 : l'état de la tête au dernier verdict de sa branche : rouge si
+    l'exécution la plus récente d'un de ses workflows est rouge."""
+    seen: set = set()
+    states = []
+    for r in rows:
+        if r.get("branch") != row.get("branch") or r.get("status") == "running":
+            continue
+        key = r.get("workflow") or r.get("run_id")
+        if key in seen:
+            continue
+        seen.add(key)
+        if int(r.get("run_id") or 0) != int(row.get("run_id") or 0):
+            states.append(_verdict_state(r.get("status") or ""))
+    return "red" if "red" in states or status == "failure" else _verdict_state(status)
+
+
+def _announced(st, rows: list[dict], to: str) -> str:
+    """#10649 : l'état de la tête porté par le dernier avis qui a réveillé
+    `to` (alerte d'échec urgente ou verdict actif), '' si aucun ; une relance
+    efface les références de son exécution, son ancien avis ne compte plus."""
+    from . import mail
+    best = (0, "")
+    for r in rows:
+        for key in ("urgent_message_id", "verdict_message_id"):
+            ident = int(r.get(key) or 0)
+            if ident <= best[0]:
+                continue
+            message = st.mailbox.get(ident) or {}
+            if message.get("recipient") != to or mail.passive_reason(message):
+                continue
+            status = ((mail.message_payload(message) or {}).get("ci") or {}).get("status")
+            best = (ident, "red" if key == "urgent_message_id"
+                    else _verdict_state(str(status or "")))
+    return best[1]
 
 
 def recipient_of(lot: dict | None) -> str | None:
@@ -3458,6 +3518,10 @@ class Watcher:
         to = recipient_of(lot)
         if not held or not to:
             return []
+        # #10649 : une tête rouge déjà annoncée n'a rien de neuf à dire
+        rows = _head_rows(st, row)
+        if _head_state(rows, row, "cancelled") == "red" == _announced(st, rows, to):
+            return []
         text = ("%s: cancelled, and it was the last workflow of this head. Verdicts of "
                 "the others, in your mail: %s."
                 % (_head(row, lot), ", ".join("%s %s" % (r.get("workflow") or r["run_id"],
@@ -3571,10 +3635,24 @@ class Watcher:
         if not to:
             return [{"action": "verdict", "repo": repo, "run_id": row["run_id"],
                      "status": status, "to": None}]
+        # #10649 : un avis par tête — au premier rouge, ou au verdict final
+        # s'il change l'état annoncé (vert, ou retour au vert après relance).
+        # Les verdicts suivants d'un état déjà annoncé (rouge redit, vert de
+        # la base sur la tête d'un paquet déjà annoncé vert, deux verdicts
+        # conclus dans le même passage) passent pour information.
+        if not payload.get("info") and int(view.get("run_attempt") or 1) == 1:
+            rows = _head_rows(st, row)
+            state = (_verdict_state(status) if _same_lot(row, pending)
+                     else _head_state(rows, row, status))
+            if state and state == _announced(st, rows, to):
+                payload["info"] = True
+                payload["ci"]["announced"] = state
         mode = _mode_of(payload)
         if mode == "wake":
             reason = ("green CI: the holder's next gesture is due" if status == "success"
                       else "red CI: the holder fixes or decides")
+        elif payload["ci"].get("announced"):
+            reason = "%s head already announced: no new signal" % payload["ci"]["announced"]
         elif armed_requested:
             reason = "green packet CI armed or merged: no action due"
         elif payload.get("info") and _same_lot(row, pending):

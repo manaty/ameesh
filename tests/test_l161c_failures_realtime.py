@@ -813,9 +813,78 @@ class WatcherTest(PgTestCase):
         self.watcher.tick(self.db)
         premier = self.mails("dev-a")[0]
         self.assertTrue(mail.is_urgent(premier))
+        self.assertIn("unless the head turns green", premier["body"])
         self._termine(221, "failure")
         self.assertEqual(mail.passive_reason(self.mails("dev-a")[-1]), "info")
+        # #10649 : la tête reste rouge, déjà annoncée : le dernier verdict
+        # passe pour information
+        out = self._termine(222, "success")
+        self.assertEqual(mail.passive_reason(self.mails("dev-a")[-1]), "info")
+        self.assertEqual([(o.get("mode"), o.get("reason")) for o in out],
+                         [("info", "red head already announced: no new signal")])
+
+    def test_10649_rouge_avant_la_fin_seul_reveil_de_la_tete(self):
+        """Le rouge d'un workflow réveille ; le vert final d'une tête restée
+        rouge n'apporte rien de neuf (lot 10491 du 15/12 : deux tours)."""
+        self._deux_suites("f1" * 20)
+        self._termine(221, "failure")
         self._termine(222, "success")
+        rouge, final = self.mails("dev-a")
+        self.assertEqual(mail.passive_reason(rouge), "")
+        self.assertIn("for information unless the head turns green", rouge["body"])
+        self.assertEqual(mail.passive_reason(final), "info")
+
+    def test_10649_annule_apres_rouge_annonce_reste_muet(self):
+        self._deux_suites("f5" * 20)
+        self._termine(221, "failure")
+        self._termine(222, "cancelled")
+        (rouge,) = self.mails("dev-a")
+        self.assertEqual(mail.passive_reason(rouge), "")
+
+    def test_10649_deux_verts_du_meme_passage_un_seul_reveil(self):
+        self._deux_suites("f2" * 20)
+        self.api.done[221] = completed(".github/workflows/backend-suite.yml", "success")
+        self.api.done[222] = completed(".github/workflows/website-suite.yml", "success")
+        self.api.live = []
+        self.watcher.tick(self.db)
+        verdicts = self.mails("dev-a")
+        self.assertEqual(len(verdicts), 2)
+        self.assertEqual(sorted(mail.passive_reason(m) for m in verdicts), ["", "info"])
+
+    def test_10649_meme_tete_sur_la_base_apres_fusion_passive(self):
+        """La tête d'un paquet annoncée verte repasse sur sa base après la
+        fusion : son vert n'appelle aucun geste du porteur."""
+        sha = "f3" * 20
+        self.api.live = [run_view(225, sha, "lot/1-un")]
+        self.watcher.tick(self.db)
+        self._termine(225, "success")
+        (vert,) = self.mails("dev-a")
+        self.assertEqual(mail.passive_reason(vert), "")
+        self.api.live = [run_view(226, sha, "main", pr=None,
+                                  message="L1 (#1)\n\nameesh-work: %d\n" % self.lot["id"])]
+        self.watcher.tick(self.db)
+        self._termine(226, "success")
+        base = self.mails("dev-a")[-1]
+        self.assertEqual(len(self.mails("dev-a")), 2)
+        self.assertEqual(mail.passive_reason(base), "info")
+        # un rouge de la base sur cette tête est neuf : il réveille
+        self.api.live = [run_view(227, sha, "main", pr=None,
+                                  message="L1 (#1)\n\nameesh-work: %d\n" % self.lot["id"])]
+        self.watcher.tick(self.db)
+        self._termine(227, "failure")
+        self.assertEqual(mail.passive_reason(self.mails("dev-a")[-1]), "")
+
+    def test_10649_relance_verte_reveille_apres_le_rouge(self):
+        self.api.live = [run_view(228, "f4" * 20, "lot/1-un")]
+        self.watcher.tick(self.db)
+        self._termine(228, "failure")
+        self.assertEqual(mail.passive_reason(self.mails("dev-a")[-1]), "")
+        self.api.live = [run_view(228, "f4" * 20, "lot/1-un", attempt=2)]
+        self.watcher.tick(self.db)
+        self.api.live = []
+        self.api.done[228] = completed(".github/workflows/tests.yml", "success", attempt=2)
+        self.watcher.tick(self.db)
+        self.assertIn(": green.", self.mails("dev-a")[-1]["body"])
         self.assertEqual(mail.passive_reason(self.mails("dev-a")[-1]), "")
 
     def test_5044_echecs_suivants_passifs(self):
