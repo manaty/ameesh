@@ -1256,16 +1256,31 @@ def tick_host(cfg, db, policy, host, provider, *, probe=run_probe, evidence=None
 def wake_delay(observed, policy, target):
     """#10522: the measured wake delay, or the enrolled one without a valid measure.
 
-    A CI VM's wake runs from the power-on to its runners' return (#10475,
-    `wake_measured_for`). A CI value without that marker was measured before
-    #10475, up to the first rest: it would require a rest of `2 x delay` that
-    never comes, and a new measure needs a stop first. It is ignored, not
-    bounded: a real CI wake is not bounded by `health_deadline_s` (no probe).
-    Other targets still measure up to `healthy` and keep their value."""
+    A wake runs from the power-on to the host's return (CI runners online,
+    #10475; agent hosts running with a fresh reading after the power-on,
+    #10661), marked by `wake_measured_for`. A value without that marker was
+    measured up to `healthy` (after probes, reconciliation or staging waits):
+    it would require a rest of `2 x delay` that may exceed any calm window
+    (AG1 measured 10 876 s, 3 h, and kept its idle-drained pending 5 h 30),
+    and a new measure needs a stop first. It is ignored, not bounded: a real
+    wake is not bounded by `health_deadline_s` (no probe for CI)."""
     measured = observed['wake_delay_s']
-    if target.get('kind') == 'ci' and not observed.get('wake_measured'):
+    if not observed.get('wake_measured'):
         measured = None
     return measured or policy['wake_delay_s']
+
+
+def idle_drain_bound(cfg, policy, delay):
+    """#10661: how long an idle-drained request may stay pending before intent.
+
+    The worker legitimately waits for the rest hysteresis (`quiet_s`) and a
+    full stall bound to commit the stop intent; past that, the request is
+    obsolete with a named reason and the host returns instead of staying
+    drained and silent. A later busy already supersedes it directly.
+    """
+    quiet_s = max(float(cfg.idle_after_s), float(policy['min_on_s']), 2 * delay)
+    return max(float(cfg.host_release_drain_bound),
+               quiet_s + float(cfg.host_release_adapter_stall))
 
 
 def ci_draining_without_evidence(queue, host, control, slot):
@@ -1802,6 +1817,17 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state,
             # like the cycle's own check, never on that reset bound.
             prepared_ci = (result == STOP_PREPARED and target.get('kind') == 'ci'
                            and target.get('ci_transition'))
+            if (result not in PHASES
+                    and isinstance(request.get('created_ts'), (int, float))
+                    and now - request['created_ts'] > idle_drain_bound(cfg, policy, delay)):
+                # #10661: either processed or obsolete with a named reason
+                # within a bound; never left pending for hours under repeated
+                # hysteresis/staging refusals.
+                q.finish(request, 'obsolete',
+                         halt_superseded(request) or 'idle drain bound exceeded')
+                q.return_intent(host, reason='idle drain bound exceeded')
+                q.request(host, control['generation'], control['release_epoch'], 'busy')
+                return 'idle drain bound exceeded; return requested'
             try:
                 if prepared_ci:
                     fp = ci_stop_evidence(cfg, tx, host, control, now=now)
@@ -1831,12 +1857,22 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state,
                 # escapes this tick.
                 refusal = str(exc)
                 if refusal not in host_release.ADAPTER_CANON:
+                    # #10661: a staging refusal is a deliberate pause, not a
+                    # silent rollback; keep its cause on the pending row (the
+                    # durable phase markers are never overwritten).
+                    if refusal.startswith('host no longer idle: staging '):
+                        if request.get('result') not in PHASES:
+                            q.finish(request, 'pending', refusal)
+                        return refusal
                     raise
                 if request.get('result') != refusal:
                     q.finish(request, 'pending', refusal)
                 return refusal
             if request.get('result') in host_release.ADAPTER_CANON:
                 q.finish(request, 'pending', 'canon available')
+            if (isinstance(request.get('result'), str)
+                    and request['result'].startswith('host no longer idle: staging ')):
+                q.finish(request, 'pending', 'staging available')
             quiet = fp.get('idle_since')
             rest = fp.get('idle_after_s')
             if target.get('kind') != 'ci' and isinstance(rest, (int, float)):
@@ -1956,6 +1992,10 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state,
                             now=now)
         if not host_release._fresh_reading(cfg, tx, host, now=now, after=after):
             return 'fresh reading pending'
+        # #10661: like CI runners online (#10475), the agent wake ends when the
+        # host answers running with a fresh reading; health, reconciliation
+        # and staging waits that follow are not part of the wake delay.
+        q.wake_measured(host)
         if control['mode'] != 'returning' or control['return_probe'] != target['probe_agent']:
             # Running and reporting: admit the probe identity alone, claims
             # stay closed; the health turn runs on the next tick (#6017).

@@ -380,9 +380,42 @@ class Queue:
                AND mode IN ('draining','returning') AND NOT claims_open
             ON CONFLICT(host,generation,release_epoch,state) DO UPDATE
                SET host=excluded.host
-            RETURNING status
+            RETURNING status,extract(epoch FROM created_at)::float8 AS created_ts
         """, (state, host, generation, epoch))
-        return rows[0]['status'] if rows else 'obsolete'
+        if not rows:
+            return 'obsolete'
+        if state == 'busy':
+            # #10661: a newer busy of the same generation/epoch supersedes the
+            # stop request the worker has not reached yet. Left pending, the
+            # stop row would outlive the return (AG1: idle-drained stayed
+            # pending 5 h 30 under a later busy of the same generation/epoch).
+            self.supersede_stops(host, generation, epoch,
+                                 before_ts=rows[0]['created_ts'])
+        return rows[0]['status']
+
+    def supersede_stops(self, host, generation, epoch, *, before_ts=None):
+        """Settle pending stop requests a newer busy of this wave owns.
+
+        #10661: a stop that has not reached a halt phase becomes `obsolete`
+        with the named reason `newer busy supersedes stop`. A halt that may
+        already be running (#6079/#9921) keeps its pending marker while the
+        provider transitions; the return path converts it to
+        `HALT_SUPERSEDED` once the gate reopens."""
+        from ... import staging_watch
+        halt_markers = sorted(staging_watch.HALT_MAY_RUN)
+        clause = ''
+        params = [host, generation, epoch, halt_markers]
+        if before_ts is not None:
+            clause = ' AND v.created_at <= to_timestamp(%s)'
+            params.append(float(before_ts))
+        self.db.execute(
+            "UPDATE vm_adapter_requests v SET status='obsolete',"
+            "result='newer busy supersedes stop',"
+            "updated_at=clock_timestamp() "
+            "WHERE v.host=%s AND v.generation=%s AND v.release_epoch=%s"
+            " AND v.status='pending' AND v.state='idle-drained'"
+            " AND NOT (coalesce(v.result,'') = any(%s))" + clause,
+            tuple(params))
 
     def status(self, host, generation, epoch, state):
         rows = self.db.query('SELECT status FROM vm_adapter_requests WHERE host=%s '
@@ -467,6 +500,12 @@ class Queue:
 
     def complete(self, request, result):
         self.finish(request, 'done', result)
+        if request.get('state') == 'busy':
+            # #10661: the completed newer busy still supersedes the older stop
+            # row of this wave (rows written before this worker).
+            self.supersede_stops(request['host'], request['generation'],
+                                 request['release_epoch'],
+                                 before_ts=request.get('created_ts'))
         # Async completion must not depend on a scanner retry inside the
         # drain timeout (billing hysteresis can be longer than that timeout).
         HostLifecycle(self.db).finish_transition(
@@ -475,7 +514,8 @@ class Queue:
             detail={'adapter': 'scaleway', 'result': result})
 
     def pending(self, host):
-        return self.db.query("SELECT * FROM vm_adapter_requests WHERE host=%s "
+        return self.db.query("SELECT *,extract(epoch FROM created_at)::float8 "
+                             "AS created_ts FROM vm_adapter_requests WHERE host=%s "
                              "AND status='pending' ORDER BY "
                              "CASE state WHEN 'busy' THEN 0 WHEN 'draining' THEN 1 ELSE 2 END, "
                              "created_at LIMIT 1", (host,))
