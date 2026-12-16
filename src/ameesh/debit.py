@@ -3536,12 +3536,10 @@ def build(*, items: Iterable[Mapping[str, Any]],
 
 def _decoupage_project(lot: Mapping[str, Any]) -> str | None:
     """#3256 : le projet d'un lot de découpage, lu à sa `source`
-    (`file-decoupage:<projet>`, #4273), sinon None."""
-    from .file_decoupage import SOURCE_PREFIX
-    source = str(lot.get("source") or "")
-    if not source.startswith(SOURCE_PREFIX):
-        return None
-    return source[len(SOURCE_PREFIX):] or None
+    (`file-decoupage:<projet>`, #4273), sinon None. #10708 : seule la
+    sentinelle exacte, jamais un enfant `… #<parent>`."""
+    from .file_decoupage import sentinel_project
+    return sentinel_project(lot.get("source"))
 
 
 def _roadmap_verdicts(notes: Iterable[Mapping[str, Any]],
@@ -4496,6 +4494,7 @@ _ROADMAP_SQL = """
       JOIN work_items w ON w.id = e.work_item_id
      WHERE e.created_at > to_timestamp(%s)
        AND w.source LIKE 'file-decoupage:%%'
+       AND w.source ~ '^file-decoupage:[A-Za-z0-9][A-Za-z0-9_.-]*$'
        AND (ltrim(e.note) ~* '""" + _SENTINEL_SQL_RE + """'
             OR ltrim(e.note) LIKE 'sleep exempted:%%')
      ORDER BY e.created_at
@@ -4509,6 +4508,7 @@ _SPLIT_SOURCES_SQL = """
       FROM work_items
      WHERE id = ANY(string_to_array(%s, ',')::bigint[])
        AND source LIKE 'file-decoupage:%%'
+       AND source ~ '^file-decoupage:[A-Za-z0-9][A-Za-z0-9_.-]*$'
 """
 
 #: #7848 : le dernier mouvement utile de chaque lot de découpage ouvert —

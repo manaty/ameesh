@@ -118,8 +118,9 @@ the marker back: the diff wins over any estimate, and its unknown analysis is
 closed (not retried).
 
 **Lots that are not code** — a packet vehicle (`integration/**`), a question
-to the pilot (`source = decision`), a roadmap-cutting lot
-(`file-decoupage:…`) — never get the marker, are neither counted nor held
+to the pilot (`source = decision`), a roadmap-cutting sentinel lot
+(`file-decoupage:<project>`, exact; a split child `… #<parent>` is code) —
+never get the marker, are neither counted nor held
 by the in-flight cap, never occupy their footprint for the overlap guard
 (a vehicle has no delta of its own: its members are counted one by one,
 #7758), and are not refreshed at push. An improvement backlog

@@ -578,7 +578,7 @@ def _history_episodes(db, since: float, until: float) -> list[dict]:
     from . import backlog, storage
     st = storage.of(db)
     items = db.query(
-        "SELECT id, type, app, workstream, team, title, state, assignee,"
+        "SELECT id, type, app, workstream, team, title, state, assignee, source,"
         " external_executor, created_at, closed_at,"
         " extract(epoch from created_at)::float8 AS created_ts,"
         " extract(epoch from closed_at)::float8 AS closed_ts"

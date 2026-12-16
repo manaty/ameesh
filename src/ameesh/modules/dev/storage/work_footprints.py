@@ -285,7 +285,7 @@ _VEHICLE = ("(coalesce(btrim({o}.branch), '')"
 #: commune. Même règle que `ameesh.work_footprints.is_exempt`.
 _EXEMPT = ("(" + _VEHICLE + " OR {o}.type = 'follow-up'"
            " OR coalesce({o}.source, '') = 'decision'"
-           " OR starts_with(coalesce({o}.source, ''), 'file-decoupage:'))")
+           " OR coalesce({o}.source, '') ~ '^file-decoupage:[A-Za-z0-9][A-Za-z0-9_.-]*$')")
 
 
 def exempt_sql(alias: str) -> str:

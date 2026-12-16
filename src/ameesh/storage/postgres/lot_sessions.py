@@ -369,8 +369,9 @@ class LotSessions(interface.LotSessions):
         projects = {}
         for row in rows:
             source = row.pop("roadmap_source", None) or ""
-            if source.startswith(file_decoupage.SOURCE_PREFIX):
-                projects[row["id"]] = source[len(file_decoupage.SOURCE_PREFIX):]
+            project = file_decoupage.sentinel_project(source)
+            if project:
+                projects[row["id"]] = project
         if not projects:
             return rows
         notes = {item_id: file_decoupage.roadmap_notes(self.db, item_id)
