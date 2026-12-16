@@ -210,22 +210,23 @@ class AssessByDeltaTest(unittest.TestCase):
         self.assertEqual(verdict["need"], 1)
         self.assertIn("delta 1 (codex): 1 missing", verdict["why"])
 
-    def test_a_global_family_closes_the_only_delta(self):
-        # #7324 : la famille du gel est globale, elle ne couvre aucun delta.
-        # #10062 : le delta mêle deux familles d'auteurs (codex du gel,
-        # deepseek du commit) et la politique n'en laisse qu'une éligible :
-        # claude couvre seul, mais la famille du gel reste interdite et
-        # n'apparaît jamais parmi les familles recevables.
+    def test_a_carried_family_is_its_own_delta(self):
+        # #10671 : la famille reportée (#2924) ne se fond pas dans le commit
+        # deepseek ; elle forme son delta d'auteur codex, qui demande lui
+        # aussi deux avis hors de sa famille. Les trois familles sont à
+        # désigner et aucune n'est interdite pour tous les deltas.
         verdict = ff.assess(_inputs(
             authors=[{"name": "author", "family": "deepseek"},
                      {"name": "r1", "family": "codex"}],
             commit_families=self.families(("a", "deepseek")),
             global_families=("codex",)))
         self.assertEqual(verdict["state"], "ok", verdict)
-        self.assertEqual(verdict["forbidden"], ["codex", "deepseek"])
-        self.assertEqual(verdict["eligible"], ["claude"])
-        self.assertEqual(verdict["need"], 1)
-        self.assertEqual(verdict["deltas"][0]["families"], ["codex", "deepseek"])
+        self.assertEqual(verdict["forbidden"], [])
+        self.assertEqual(verdict["eligible"], ["claude", "codex", "deepseek"])
+        self.assertEqual(verdict["need"], 3)
+        self.assertEqual([row["families"] for row in verdict["deltas"]],
+                         [["deepseek"], ["codex"]])
+        self.assertTrue(verdict["deltas"][1].get("carried"))
 
     def test_a_manual_seat_of_another_delta_counts(self):
         verdict = ff.assess(_inputs(

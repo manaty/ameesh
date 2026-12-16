@@ -13,11 +13,14 @@ désignation (`review_designation.select`) et la porte de fusion
 (`merge_queue.review_gate`). Il ne lit ni base ni dépôt : les familles par
 commit viennent de `review_authors.reading` (`commit_families_out`), les
 familles « globales » sont celles qu'aucun commit de la tête ne porte : un
-auteur reporté d'un gel antérieur dont le contenu subsiste (#2924). Elles
-restent interdites pour **tous** les deltas. #10006 : le doute #7324 sur la
-famille du gel est porté par les seuls commits de repli, dans leur delta.
-#9758 : la famille **historique de la référence** ne s'attache pas au commit
-courant qui porte sa propre famille (avis cx2).
+auteur reporté d'un gel antérieur dont le contenu subsiste (#2924). #10671 :
+chacune forme son **propre delta d'auteur** — elle n'est plus fondue dans
+chaque commit, ce qui transformait la tête en delta mixte et laissait un seul
+avis passer pour deux (#10062) alors que deux familles restent dues par delta
+d'auteur. #10006 : le doute #7324 sur la famille du gel est porté par les
+seuls commits de repli, dans leur delta. #9758 : la famille **historique de
+la référence** ne s'attache pas au commit courant qui porte sa propre famille
+(avis cx2).
 
 #10062 : un delta qui mêle plusieurs familles d'auteurs ne peut pas recevoir
 deux avis de deux familles distinctes quand la politique n'en laisse qu'une
@@ -50,14 +53,18 @@ def _families(values: Iterable) -> frozenset:
 
 
 def delta_families(commits: Iterable, by_commit, global_families: Iterable = ()):
-    """Les familles d'auteur de chaque commit gelé, dans l'ordre de la tête.
+    """Les familles d'auteur de chaque delta gelé, dans l'ordre de la tête.
 
     `by_commit` est la lecture de `review_authors.reading` :
     `{sha: {famille, ...}}`. Une famille **globale** (un auteur de gel
-    antérieur dont le contenu survit sous une autre écriture, #2924) s'ajoute à
-    chaque delta : elle ne se lave pas par un découpage de la tête. #10006 : la
-    famille du gel d'un commit réattribué (#7324) est déjà portée par ses
-    commits de repli dans `by_commit`, donc par leur delta seul.
+    antérieur dont le contenu survit sous une autre écriture, #2924) ne se
+    fond pas dans les commits : elle forme son propre delta, à la suite des
+    deltas des commits. #10671 : chaque famille reportée garde ainsi son
+    besoin de `required` avis hors de sa famille, comme un delta d'auteur
+    distinct ; fondue dans chaque commit, elle créait un delta mixte que
+    #10062 réduisait à un seul avis. #10006 : la famille du gel d'un commit
+    réattribué (#7324) est déjà portée par ses commits de repli dans
+    `by_commit`, donc par leur delta seul.
 
     Rend `None` quand un commit de la tête n'a pas de lecture : l'appelant
     échoue fermé, il ne suppose jamais une famille (canon §2). Un commit sans
@@ -73,7 +80,11 @@ def delta_families(commits: Iterable, by_commit, global_families: Iterable = ())
         proven = (by_commit or {}).get(sha)
         if proven is None:
             return None
-        out.append(_families(proven) | glob)
+        out.append(_families(proven))
+    # #10671 : une famille reportée reste un auteur du contenu ; elle forme
+    # son delta à elle, sans rejoindre les commits qu'un autre a signés.
+    for family in sorted(glob):
+        out.append(frozenset({family}))
     return out
 
 

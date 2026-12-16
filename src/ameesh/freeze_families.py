@@ -37,11 +37,13 @@ La lecture est prudente :
   sont relus dans le parent, et leur provenance inconnue ne bloque pas
   l'enfant ;
 * une famille **globale** — un auteur reporté d'un gel antérieur dont le
-  contenu subsiste (#2924) — reste interdite pour tous les deltas : on ne lave
-  pas une provenance en découpant la tête. #10006 : la famille du gel d'un
-  commit réattribué (#7324) est portée par les commits de repli, donc par leur
-  delta seul. #9758 : la famille **historique de la référence** ne s'attache
-  pas au commit courant qui porte sa propre famille (avis cx2) ;
+  contenu subsiste (#2924) — forme son propre delta d'auteur (#10671) : elle
+  n'est plus fondue dans chaque commit ni interdite pour tous les deltas, et
+  garde son besoin de deux avis d'autres familles. On ne lave pas une
+  provenance en découpant la tête. #10006 : la famille du gel d'un commit
+  réattribué (#7324) est portée par les commits de repli, donc par leur delta
+  seul. #9758 : la famille **historique de la référence** ne s'attache pas au
+  commit courant qui porte sa propre famille (avis cx2) ;
 * une dispense `-none` (`waiver`) ou un gel reporté (#2487) ne passe pas ici :
   la désignation du gel garde son cours, comme avant.
 
@@ -208,10 +210,12 @@ def _assess_deltas(inputs, required: int, families, seats, rows, deltas,
                                   (getattr(inputs, "unknown_authors", ()) or ())),
         "assignee": str((getattr(inputs, "item", {}) or {}).get("assignee") or "").strip(),
         "deltas": [
-            {"sha": sha, "families": sorted(delta),
-             "missing": next((gap["missing"] for gap in reachable
-                              if gap["index"] == index), 0)}
-            for index, (sha, delta) in enumerate(zip(commits, deltas))],
+            dict({"sha": commits[index] if index < len(commits) else "",
+                  "families": sorted(delta),
+                  "missing": next((gap["missing"] for gap in reachable
+                                   if gap["index"] == index), 0)},
+                 **({"carried": True} if index >= len(commits) else {}))
+            for index, delta in enumerate(deltas)],
         "why": "",
     }
     if out["state"] == "short":
@@ -336,8 +340,11 @@ def message(inputs, verdict: Mapping | None = None) -> str:
         for delta in deltas:
             if not delta.get("missing"):
                 continue
+            label = (str(delta.get("sha") or "")[:12]
+                     or "carried (%s)" % (", ".join(delta.get("families") or ())
+                                          or "?"))
             lines.append("  - delta %s (%s): %d independent review(s) missing"
-                         % (str(delta.get("sha") or "")[:12],
+                         % (label,
                             ", ".join(delta.get("families") or ())
                             or "no author family",
                             int(delta.get("missing") or 0)))
