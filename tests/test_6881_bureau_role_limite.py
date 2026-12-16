@@ -204,11 +204,8 @@ class BureauRoleLimiteTest(PgTestCase):
         seed = b"\x42" * 32  # public fixture, never an enrolled real key
         registry.upsert(self.db, "fixture-owner", harness="other", host=self.cfg.host)
         authority.register_key(self.db, "fixture-owner", signing.public_from_seed(seed), role="owner")
-        sql = b"DROP TABLE obsolete_fixture;"
-        checksum = hashlib.sha256(sql).hexdigest()
         view = {"id": 123, "lot": 456, "project": "ameesh", "created_ts": 1700000000,
-                "question": "fixture grant for migration.sql (sha256 %s)" % checksum,
-                "state": "answered",
+                "question": "fixture grant", "state": "answered",
                 "options": [{"key": "a", "label": "fixture", "grant": {
                     "gesture": "root", "beneficiary": "bureau", "host": "server",
                     "expires": "2099-12-12"}}]}
@@ -242,7 +239,7 @@ class BureauRoleLimiteTest(PgTestCase):
             self.assertTrue(decisions.verify_proof(limited, read, public_only=True)[0])
             from ameesh import staging_migrations
             self.assertTrue(staging_migrations.decision_verifier(limited, "ameesh", public_only=True)(
-                identifier, 456, "a", "migration.sql", "migration.sql", checksum))
+                identifier, 456, "a"))
             self.refused("INSERT INTO decision_supersessions VALUES (1, 2, 'bureau', now(), '{}')",
                          "permission denied")
             self.refused("UPDATE decision_supersessions SET person = 'bureau'", "permission denied")
@@ -259,11 +256,12 @@ class BureauRoleLimiteTest(PgTestCase):
             # connection and automatic proof source selection.
             with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as directory:
                 repo = Path(directory)
+                sql = b"DROP TABLE obsolete_fixture;"
                 (repo / "migration.sql").write_bytes(sql)
                 (repo / ".ameesh").mkdir()
                 (repo / staging_migrations.POLICY_PATH).write_text(json.dumps({
                     "schema": "ameesh-staging-migrations/1", "declarations": {
-                        "migration.sql": {"checksum": checksum,
+                        "migration.sql": {"checksum": hashlib.sha256(sql).hexdigest(),
                                           "lot": 456, "decision": identifier,
                                           "approval_option": "a"}}}))
                 def git(*args):

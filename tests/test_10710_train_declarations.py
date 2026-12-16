@@ -6,11 +6,14 @@ staging declaration is keyed by migration path and bound to the SQL checksum:
 when the renumbering leaves the SQL bytes (and so its checksum) identical, the
 declaration key moves with the migration and its restore path follows. The
 plan and the final commit message carry the old -> new path correspondence.
-The staging gate accepts a declaration still keyed by the old path only when
-an authenticated train commit maps it to the new path and the checksum is
-equal; a different checksum is always refused. A signed owner decision is
-bound to the approved migration path and checksum, so a modified SQL cannot
-reuse it.
+The staging gate accepts a declaration keyed by the old path, or moved to the
+new path, only when an authenticated train commit maps it to the new path,
+the SQL bytes equal the carrier lot's frozen migration bytes and the
+declaration matches the carrier lot's frozen declaration (decision and
+approval_option may still follow #10702). A different checksum is always
+refused. Historical signed decisions keep their contract (carrier lot,
+project, option and proof), including those whose text cites neither the
+checksum nor the path (#258601, #250472).
 """
 from __future__ import annotations
 
@@ -21,6 +24,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from ameesh import staging_migrations as sm
 from ameesh import train_git, train_migrations
@@ -183,7 +187,67 @@ class RewriteDeclarationsTest(unittest.TestCase):
             tree, [new_sql],
             signed_decision=lambda *args: calls.append(args) or True)
         self.assertTrue(report["allowed"], report)
-        self.assertEqual(calls, [(42, 1, "a", new_sql, new_sql, _sha(sql))])
+        self.assertEqual(calls, [(42, 1, "a")])
+
+    def test_end_to_end_renumbering_accepts_decision_on_old_path_declaration(self):
+        from ameesh import decisions
+        sql = "DROP TABLE legacy;\n"
+        old_sql = MIG + "/0848_drop.sql"
+        new_sql = MIG + "/0847_drop.sql"
+        old_restore = "src/ameesh/rollback/0848_restore.sql"
+        new_restore = "src/ameesh/rollback/0847_restore.sql"
+        declaration = dict(_declaration(sql, 1, old_restore),
+                           decision=42, approval_option="a")
+        frozen, head = self.merge("lot/4", {
+            old_sql: sql,
+            old_restore: "-- restore feature\n",
+            POLICY: _policy({old_sql: declaration}),
+        })
+        out = train_migrations.rewrite(self.repo, self.base, head, self.layout, self.row)
+        sha = _train_commit(
+            self.repo, out["tree"], self.base, [_member(1, frozen)],
+            [(1, 848, 847)],
+            [(old_sql, new_sql, 1), (old_restore, new_restore, 1)])
+        # The owner decision was answered on 0848 before the train renumbered
+        # it; as with the real historical decisions (#258601, #250472) its
+        # signed text cites neither the checksum nor a path, and the
+        # declaration moved to 0847. The gate proves the correspondence from
+        # the frozen migration/declaration and keeps the historical decision
+        # contract.
+        view = {"state": "answered", "project": "p", "lot": 1,
+                "question": "Autoriser les migrations 0848_drop au staging puis en prod ?",
+                "options": [{"key": "a", "label": "oui : staging puis prod"},
+                            {"key": "b", "label": "staging seulement"},
+                            {"key": "c", "label": "non"}],
+                "answer": {"option": "a", "text": "a"}}
+        with mock.patch.object(decisions, "get", return_value=view), \
+             mock.patch.object(decisions, "require_current"), \
+             mock.patch.object(decisions, "verify_proof",
+                               return_value=(True, "verified")):
+            verifier = sm.decision_verifier(object(), "p")
+            report = sm.inventory(sm.GitTree(self.repo, sha), [new_sql],
+                                  signed_decision=verifier)
+        self.assertTrue(report["allowed"], report)
+        self.assertEqual(report["files"][0]["renumbered_from"], old_sql)
+        # A later commit modifying the SQL and re-binding the declaration
+        # checksum while reusing the same decision is refused against the
+        # carrier lot's frozen declaration.
+        changed = "DROP TABLE other;\n"
+        later_files = {
+            MIG + "/0846_base.sql": "-- 846 base\n",
+            "src/ameesh/rollback/0846_restore.sql": "-- 846 restore\n",
+            new_sql: changed,
+            new_restore: "-- restore feature\n",
+            POLICY: _policy({new_sql: dict(
+                _declaration(changed, 1, new_restore),
+                decision=42, approval_option="a")}),
+        }
+        later = _commit_tree(self.repo, _write_tree(self.repo, later_files),
+                             [sha], "changed SQL")
+        report = sm.inventory(sm.GitTree(self.repo, later), [new_sql],
+                              signed_decision=lambda *args: True)
+        self.assertFalse(report["allowed"])
+        self.assertIn("frozen declaration", report["files"][0]["reason"])
 
     def test_declaration_committed_on_the_target_is_moved(self):
         sql = "ALTER TABLE legacy DROP CONSTRAINT fk;\n"
@@ -274,12 +338,17 @@ class GateTraceTest(unittest.TestCase):
         old_sql = MIG + "/0848_feature.sql"
         new_sql = MIG + "/0847_feature.sql"
         restore = "src/ameesh/rollback/0847_restore.sql"
-        frozen = self.member(old_sql, sql)
+        old_restore = "src/ameesh/rollback/0848_restore.sql"
+        current = _policy({old_sql: _declaration(sql, 1, restore)})
+        frozen_policy = _policy({old_sql: _declaration(sql, 1, old_restore)})
+        frozen = self.member(old_sql, sql, {
+            POLICY: frozen_policy, old_restore: "-- restore feature\n"})
         files = dict(self.base_files)
         files.update({new_sql: sql, restore: "-- restore feature\n",
-                      POLICY: _policy({old_sql: _declaration(sql, 1, restore)})})
+                      POLICY: current})
         sha = self.train(files, [_member(1, frozen)], [(1, 848, 847)],
-                         [(old_sql, new_sql, 1)])
+                         [(old_sql, new_sql, 1),
+                          (old_restore, restore, 1)])
         report = self.inventory([new_sql], sha)
         self.assertTrue(report["allowed"], report)
         row = report["files"][0]
@@ -290,9 +359,9 @@ class GateTraceTest(unittest.TestCase):
         sql = "DROP TABLE legacy;\n"
         old_sql = MIG + "/0848_drop.sql"
         new_sql = MIG + "/0847_drop.sql"
-        frozen = self.member(old_sql, sql)
         declaration = {"checksum": _sha(sql), "lot": 1, "decision": 42,
                        "approval_option": "a"}
+        frozen = self.member(old_sql, sql, {POLICY: _policy({old_sql: declaration})})
         files = dict(self.base_files)
         files.update({new_sql: sql, POLICY: _policy({old_sql: declaration})})
         sha = self.train(files, [_member(1, frozen)], [(1, 848, 847)],
@@ -302,7 +371,7 @@ class GateTraceTest(unittest.TestCase):
             [new_sql], sha,
             lambda *args: calls.append(args) or True)
         self.assertTrue(report["allowed"], report)
-        self.assertEqual(calls, [(42, 1, "a", old_sql, new_sql, _sha(sql))])
+        self.assertEqual(calls, [(42, 1, "a")])
         self.assertEqual(report["files"][0]["renumbered_from"], old_sql)
         refused = self.inventory([new_sql], sha, lambda *args: False)
         self.assertFalse(refused["allowed"])
@@ -313,9 +382,9 @@ class GateTraceTest(unittest.TestCase):
         changed = "DROP TABLE legacy, other;\n"
         old_sql = MIG + "/0848_drop.sql"
         new_sql = MIG + "/0847_drop.sql"
-        frozen = self.member(old_sql, sql)
         declaration = {"checksum": _sha(sql), "lot": 1, "decision": 42,
                        "approval_option": "a"}
+        frozen = self.member(old_sql, sql, {POLICY: _policy({old_sql: declaration})})
         files = dict(self.base_files)
         files.update({new_sql: sql, POLICY: _policy({old_sql: declaration})})
         train = self.train(files, [_member(1, frozen)], [(1, 848, 847)],
@@ -327,12 +396,9 @@ class GateTraceTest(unittest.TestCase):
         later[POLICY] = _policy({old_sql: dict(declaration,
                                                checksum=_sha(changed))})
         checked = self.commit(later, [train], "changed SQL")
-        seen = []
-        report = self.inventory(
-            [new_sql], checked,
-            lambda *args: seen.append(args) or False)
+        report = self.inventory([new_sql], checked, lambda *args: True)
         self.assertFalse(report["allowed"])
-        self.assertEqual(seen, [(42, 1, "a", old_sql, new_sql, _sha(changed))])
+        self.assertIn("frozen declaration", report["files"][0]["reason"])
 
     def test_old_path_declaration_with_a_different_checksum_is_refused(self):
         sql = "ALTER TABLE legacy DROP CONSTRAINT fk;\n"
@@ -405,6 +471,43 @@ class GateTraceTest(unittest.TestCase):
                                    [(old_sql, new_sql, 1)])
         self.assertFalse(self.inventory([new_sql], wrong_numbers)["allowed"])
 
+    def test_several_migrations_of_one_lot_are_authenticated(self):
+        sql_a = "ALTER TABLE a DROP CONSTRAINT fk_a;\n"
+        sql_b = "ALTER TABLE b DROP CONSTRAINT fk_b;\n"
+        old_a, new_a = MIG + "/0848_a.sql", MIG + "/0847_a.sql"
+        old_b, new_b = MIG + "/0849_b.sql", MIG + "/0848_b.sql"
+        restore_a = "src/ameesh/rollback/0847_a_restore.sql"
+        restore_b = "src/ameesh/rollback/0848_b_restore.sql"
+        old_ra = "src/ameesh/rollback/0848_a_restore.sql"
+        old_rb = "src/ameesh/rollback/0849_b_restore.sql"
+        frozen_policy = _policy({
+            old_a: _declaration(sql_a, 1, old_ra),
+            old_b: _declaration(sql_b, 1, old_rb),
+        })
+        member_files = dict(self.base_files)
+        member_files.update({old_a: sql_a, old_b: sql_b,
+                             old_ra: "-- restore a\n", old_rb: "-- restore b\n",
+                             POLICY: frozen_policy})
+        frozen = self.commit(member_files, [self.base], "member multi")
+        files = dict(self.base_files)
+        files.update({
+            new_a: sql_a, new_b: sql_b,
+            restore_a: "-- restore a\n", restore_b: "-- restore b\n",
+            POLICY: _policy({
+                old_a: _declaration(sql_a, 1, restore_a),
+                old_b: _declaration(sql_b, 1, restore_b),
+            }),
+        })
+        sha = self.train(files, [_member(1, frozen)],
+                         [(1, 848, 847), (1, 849, 848)],
+                         [(old_a, new_a, 1), (old_b, new_b, 1),
+                          (old_ra, restore_a, 1), (old_rb, restore_b, 1)])
+        report = self.inventory([new_a, new_b], sha)
+        self.assertTrue(report["allowed"], report)
+        by_path = {row["path"]: row for row in report["files"]}
+        self.assertEqual(by_path[new_a]["renumbered_from"], old_a)
+        self.assertEqual(by_path[new_b]["renumbered_from"], old_b)
+
     def test_two_renumbered_members_are_traced_in_chain(self):
         sql_a = "ALTER TABLE a DROP CONSTRAINT fk_a;\n"
         sql_b = "ALTER TABLE b DROP CONSTRAINT fk_b;\n"
@@ -412,8 +515,14 @@ class GateTraceTest(unittest.TestCase):
         old_b, new_b = MIG + "/0849_b.sql", MIG + "/0848_b.sql"
         restore_a = "src/ameesh/rollback/0847_restore.sql"
         restore_b = "src/ameesh/rollback/0848_restore.sql"
-        frozen_a = self.member(old_a, sql_a)
-        frozen_b = self.member(old_b, sql_b)
+        old_ra = "src/ameesh/rollback/0848_restore.sql"
+        old_rb = "src/ameesh/rollback/0849_restore.sql"
+        frozen_a = self.member(old_a, sql_a, {
+            POLICY: _policy({old_a: _declaration(sql_a, 1, old_ra)}),
+            old_ra: "-- restore a\n"})
+        frozen_b = self.member(old_b, sql_b, {
+            POLICY: _policy({old_b: _declaration(sql_b, 2, old_rb)}),
+            old_rb: "-- restore b\n"})
         files = dict(self.base_files)
         files.update({
             new_a: sql_a, new_b: sql_b,
@@ -425,12 +534,56 @@ class GateTraceTest(unittest.TestCase):
         })
         sha = self.train(files, [_member(1, frozen_a), _member(2, frozen_b)],
                          [(1, 848, 847), (2, 849, 848)],
-                         [(old_a, new_a, 1), (old_b, new_b, 2)])
+                         [(old_a, new_a, 1), (old_b, new_b, 2),
+                          (old_ra, restore_a, 1), (old_rb, restore_b, 2)])
         report = self.inventory([new_a, new_b], sha)
         self.assertTrue(report["allowed"], report)
         by_path = {row["path"]: row for row in report["files"]}
         self.assertEqual(by_path[new_a]["renumbered_from"], old_a)
         self.assertEqual(by_path[new_b]["renumbered_from"], old_b)
+
+
+class DecisionCompatibilityTest(unittest.TestCase):
+    """Historical owner decisions remain valid without path/checksum text.
+
+    Real witnesses from the staging migrations in flight: #258601 (844/845)
+    and #250472 (Nexlink 847/828) carry no migration checksum in their signed
+    content; the legacy contract checks carrier lot, project, option and owner
+    proof only.
+    """
+
+    WITNESSES = (
+        (258601, "nexlink", 10667, "a",
+         "Nexlink A8 #10497 (ticket manaty/nexlink#5108, comptes gérés par "
+         "l'organisation et départ) : autoriser les migrations "
+         "844_managed_accounts et 845_managed_realtime_revocation au staging "
+         "puis en prod avec leur release ?",
+         [{"key": "a", "label": "oui : staging puis prod avec leur release"},
+          {"key": "b", "label": "staging seulement, prod redemandée"},
+          {"key": "c", "label": "non"}]),
+        (250472, "nexlink", 10137, "a",
+         "Nexlink, migration 828_page_host_server_reenrol_repair (lot #10137, "
+         "checksum 283be46f\u20261315, retour arrière "
+         "supabase/rollback/828_restore.sql) : classer 828 comme 827 ?",
+         [{"key": "a", "label": "classer 828 comme 827 (non additive, approuvée)"},
+          {"key": "b", "label": "abandonner 828"}]),
+    )
+
+    def test_real_historical_decisions_without_checksum_are_accepted(self):
+        from ameesh import decisions
+        for identifier, project, lot, option, question, options in self.WITNESSES:
+            view = {"state": "answered", "project": project, "lot": lot,
+                    "question": question, "options": options,
+                    "answer": {"option": option, "text": option}}
+            verifier = sm.decision_verifier(object(), project)
+            with mock.patch.object(decisions, "get", return_value=view), \
+                 mock.patch.object(decisions, "require_current") as current, \
+                 mock.patch.object(decisions, "verify_proof",
+                                   return_value=(True, "verified")) as proof:
+                self.assertTrue(verifier(identifier, lot, option))
+                current.assert_called_once_with(mock.ANY, view, public_only=False)
+                proof.assert_called_once_with(mock.ANY, view, public_only=False)
+                self.assertFalse(verifier(identifier, lot + 1, option))
 
 
 class ChainCompositionTest(_Land):

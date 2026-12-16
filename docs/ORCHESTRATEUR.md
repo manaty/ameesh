@@ -1177,12 +1177,15 @@ restée 4 h fusionnée sans être déployée, actualisées selon le
    `ameesh train`, en-tête `Integration train` et membres, lot déclaré par
    `ameesh-work:`/`ameesh-migration:`, même contenu de l'ancien fichier dans
    le parent membre et du nouveau dans l'arbre composé) ; toute autre ligne
-   est ignorée. La décision owner signée doit citer la migration (chemin,
-   nom de fichier ou numéro ; l'ancien chemin résolu par la trace convient) et
-   son checksum dans son contenu signé (question, libellé approuvé ou texte
-   de réponse, checksum complet ou préfixe d'au moins huit chiffres hexadécimaux
-   suivi d'une ellipse) : un SQL modifié ne peut pas réutiliser la même
-   décision. Après promotion
+   est ignorée. Pour une migration renumérotée, la porte exige en outre que
+   les octets SQL soient égaux à ceux de la migration gelée du lot porteur et
+   que la déclaration corresponde à la déclaration gelée du lot porteur (ou
+   de la cible/base si elle y a été déclarée d'abord), aux renommages
+   authentifiés près ; seuls `decision` et `approval_option` peuvent suivre
+   #10702. Le contrat historique des décisions owner est préservé (lot
+   porteur, projet, option signée et preuve) : leur texte signé n'a pas à
+   citer chemin ni checksum, les décisions existantes comme #258601 ou
+   #250472 restent valides. Après promotion
    confirmée, le premier numéro atterri est enregistré (`migration_landed`,
    la correspondance complète reste dans le plan et le journal) et toutes les
    réservations du lot sont libérées. Le train reste inactif : ce raccord ne

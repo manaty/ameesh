@@ -25,6 +25,19 @@ POLICY_PATH = ".ameesh/staging-migrations.json"
 TRACE_PREFIX = "ameesh-migration-path:"
 
 
+@dataclass(frozen=True)
+class Renumbering:
+    """One authenticated train file rename, from a member parent to the tree."""
+    old: str
+    new: str
+    lot: int
+    commit: str
+    frozen: str
+    base: str
+    parents: tuple[str, ...]
+    blob: str
+
+
 def trace_line(old: str, new: str, lot: int) -> str:
     """One deterministic final-commit trace line for the old -> new path."""
     return TRACE_PREFIX + " " + json.dumps(
@@ -823,66 +836,6 @@ def _valid_repo_path(path):
             and "\n" not in path and "\r" not in path)
 
 
-def _decision_cites_migration(view, declaration_path, current_path, checksum):
-    """#10710: the signed owner decision must cite this migration and checksum.
-
-    Only the signed decision document content is trusted: the question, the
-    label of the chosen option, and the answer text (all covered by the
-    owner's signature). A declaration whose SQL changes cannot reuse the same
-    decision, because the signed request still cites the old checksum/path.
-    """
-    answer = view.get("answer") if isinstance(view.get("answer"), dict) else {}
-    option = answer.get("option")
-    labels = [str(entry.get("label") or "") for entry in (view.get("options") or ())
-              if isinstance(entry, dict) and entry.get("key") == option]
-    text = "\n".join([str(view.get("question") or ""), *labels,
-                      str(answer.get("text") or "")])
-    wanted = checksum.casefold()
-    full = [m.group(1).casefold() for m in _CHECKSUM_FULL.finditer(text)]
-    if full:
-        if wanted not in full:
-            return False
-    else:
-        prefixes = [m.group(1).casefold() for m in _CHECKSUM_PREFIX.finditer(text)]
-        if not any(wanted.startswith(prefix) for prefix in prefixes):
-            return False
-    paths = [path for path in (declaration_path, current_path)
-             if _valid_repo_path(path)]
-    tokens = set()
-    numbers = set()
-    for path in paths:
-        tokens.add(path)
-        base = PurePosixPath(path).name
-        tokens.add(base)
-        if base.endswith(".sql"):
-            tokens.add(base[:-4])
-        match = re.match(r"^(\d+)([_-].*?)(?:\.sql)?$", base)
-        if match:
-            numbers.add(match.group(1))
-            numbers.add(str(int(match.group(1))))
-            normalized = str(int(match.group(1))) + match.group(2)
-            tokens.add(normalized)
-            tokens.add(normalized + ".sql")
-    lowered = text.casefold()
-    for token in tokens:
-        if re.search(r"(?<![0-9a-z_])" + re.escape(token.casefold())
-                     + r"(?![0-9a-z_])", lowered):
-            return True
-    # A bare migration number only binds together with the full checksum,
-    # outside any hex digest or word (sha256, dates, paths).
-    if full:
-        for number in numbers:
-            if re.search(r"(?<![0-9a-z_])" + re.escape(number)
-                         + r"(?![0-9a-z_])", lowered):
-                return True
-    return False
-
-
-_CHECKSUM_FULL = re.compile(r"(?<![0-9a-fA-F])([0-9a-fA-F]{64})(?![0-9a-fA-F])")
-_CHECKSUM_PREFIX = re.compile(
-    r"(?<![0-9a-fA-F])([0-9a-fA-F]{8,63})(?:\u2026|\.\.\.)")
-
-
 def _declaration_for(path, declarations, checksum, renumbered):
     """The declaration entry for `path` and the path it is keyed under.
 
@@ -906,7 +859,7 @@ def _declaration_for(path, declarations, checksum, renumbered):
 
 
 def check(path, data, policy, *, read_file, signed_decision, proves_new=None,
-          renumbered=None):
+          renumbered=None, bind_declaration=None):
     """The frozen policy entry itself is the reviewed migration declaration."""
     try:
         result = classify(data.decode("utf-8"), policy, proves_new=proves_new)
@@ -923,6 +876,9 @@ def check(path, data, policy, *, read_file, signed_decision, proves_new=None,
         path, declarations, checksum, renumbered)
     if not isinstance(declaration, dict) or declaration.get("checksum") != checksum:
         raise Refused(reason + "; missing declaration for this checksum")
+    if bind_declaration is not None:
+        declaration_path = bind_declaration(
+            path, declaration_path, declaration, data)
     if declaration_path != path:
         result = Classification(result.kind, result.reasons, result.creates_trigger,
                                 declaration_path)
@@ -939,8 +895,7 @@ def check(path, data, policy, *, read_file, signed_decision, proves_new=None,
     if result.kind in ("destructive", "unknown") or rejects_previous_writes:
         identifier, option = declaration.get("decision"), declaration.get("approval_option")
         if (type(identifier) is not int or identifier <= 0 or not isinstance(option, str) or not option
-                or not signed_decision(identifier, lot, option, declaration_path,
-                                       path, checksum)):
+                or not signed_decision(identifier, lot, option)):
             raise Refused(reason + "; signed owner agreement attached to carrier lot required")
         return result
     restore = declaration.get("restore")
@@ -958,7 +913,7 @@ class GitTree:
             raise Refused("a full frozen commit SHA is required")
         self.repo, self.sha = repo, sha
         self._grep_cache = {}
-        self._migration_paths = None
+        self._renumberings = None
         self.git("rev-parse", "--verify", sha + "^{commit}")
 
     def _blob_id(self, commit, path):
@@ -976,52 +931,56 @@ class GitTree:
             return None
         return parts[2].decode("ascii")
 
+    def _read_at(self, commit, path):
+        """Regular-file bytes at `commit:path`, or None when absent/non-regular."""
+        if self._blob_id(commit, path) is None:
+            return None
+        return self.git("show", commit + ":" + path)
+
     def _train_mapping(self, commit, parents, message):
-        """Authenticated old -> new paths of one train composition commit.
+        """Authenticated renames of one train composition commit.
 
         Only a deterministic train commit shape counts: train identity, the
         `Integration train` JSON header with its members, trailer lots, the
-        matching `ameesh-migration:` numbering, and the actual byte-identical
-        rename from a member parent to the composed tree. Any other message or
-        line grants nothing.
+        matching `ameesh-migration:` numbering (several migrations per lot are
+        allowed, #2481), and the actual byte-identical rename from a member
+        parent to the composed tree. Any other message or line grants nothing.
         """
         lines = message.splitlines()
         if (len(lines) < 3 or lines[0] != "Integration train"
                 or lines[1].strip()):
-            return {}
+            return []
         try:
             header = json.loads(lines[2])
         except ValueError:
-            return {}
+            return []
         if (not isinstance(header, dict)
                 or not {"source", "target", "base", "nonce", "members"} <= set(header)
                 or not isinstance(header.get("base"), str)
                 or not re.fullmatch(r"[0-9a-f]{40}", header["base"])
                 or not isinstance(header.get("members"), list)
                 or not parents or parents[0] != header["base"]):
-            return {}
+            return []
         members = {}
         for member in header["members"]:
             if (not isinstance(member, list) or len(member) != 6
                     or type(member[0]) is not int
                     or not isinstance(member[4], str)
                     or not re.fullmatch(r"[0-9a-f]{40}", member[4])):
-                return {}
+                return []
             members[member[0]] = member[4]
         migrations, works, traces = {}, set(), []
         for line in lines[3:]:
             if line.startswith("ameesh-migration: "):
                 match = re.fullmatch(r"ameesh-migration: (\d+) (\d+) (\d+)", line)
                 if not match:
-                    return {}
+                    return []
                 lot, reserved, landed = (int(group) for group in match.groups())
-                if lot in migrations and migrations[lot] != (reserved, landed):
-                    return {}
-                migrations[lot] = (reserved, landed)
+                migrations.setdefault(lot, set()).add((reserved, landed))
             elif line.startswith("ameesh-work: "):
                 match = re.fullmatch(r"ameesh-work: (\d+)", line)
                 if not match:
-                    return {}
+                    return []
                 works.add(int(match.group(1)))
             elif line.startswith(TRACE_PREFIX):
                 try:
@@ -1035,14 +994,13 @@ class GitTree:
                         or old == new or type(lot) is not int or lot <= 0):
                     continue
                 traces.append((old, new, lot))
-        mapping = {}
+        found = {}
         for old, new, lot in traces:
             if lot not in works or lot not in migrations or lot not in members:
                 continue
             frozen = members[lot]
             if frozen not in parents:
                 continue
-            reserved, landed = migrations[lot]
             old_path, new_path = PurePosixPath(old), PurePosixPath(new)
             if old_path.parent != new_path.parent:
                 continue
@@ -1050,36 +1008,40 @@ class GitTree:
             new_match = re.fullmatch(r"(\d+)([_-].*)", new_path.name)
             if (old_match is None or new_match is None
                     or old_match.group(2) != new_match.group(2)
-                    or len(old_match.group(1)) != len(new_match.group(1))
-                    or int(old_match.group(1)) != reserved
-                    or int(new_match.group(1)) != landed):
+                    or len(old_match.group(1)) != len(new_match.group(1))):
+                continue
+            pair = (int(old_match.group(1)), int(new_match.group(1)))
+            if pair not in migrations[lot]:
                 continue
             old_blob = self._blob_id(frozen, old)
             new_blob = self._blob_id(commit, new)
+            # In a chained composition the old path may be reoccupied by
+            # another member's rename (e.g. 0848_restore -> 0847_restore while
+            # 0849_restore -> 0848_restore): only the same old blob left behind
+            # would prove the rename did not happen.
             if (old_blob is None or new_blob is None or old_blob != new_blob
-                    or self._blob_id(commit, old) is not None
+                    or self._blob_id(commit, old) == old_blob
                     or self._blob_id(frozen, new) is not None):
                 continue
-            if old in mapping and mapping[old] != new:
-                mapping.pop(old, None)
-                continue
-            mapping[old] = new
-        return mapping
+            record = Renumbering(old, new, lot, commit, frozen,
+                                 header["base"], tuple(parents), old_blob)
+            found[(old, new, lot)] = record
+        return list(found.values())
 
-    def migration_paths(self):
-        """#10710: authenticated old -> new path trace from train commits.
+    def renumberings(self):
+        """#10710: authenticated train renames from the bounded history.
 
-        Each candidate commit in the bounded history is read on its own; only
-        a verified train composition commit contributes paths. A later landing
-        commit inherits the tree without repeating the lines.
+        Each candidate commit is read on its own; only a verified train
+        composition commit contributes renames. Conflicting authenticated
+        mappings for one old path are dropped rather than guessed.
         """
-        if self._migration_paths is not None:
-            return self._migration_paths
+        if self._renumberings is not None:
+            return self._renumberings
         raw = self.git(
             "log", "-n", "50",
             "--format=%H%x00%an%x00%ae%x00%cn%x00%ce%x00%P%x00%B%x1e",
             self.sha)
-        mapping = {}
+        found, conflicts = {}, set()
         for record in raw.split(b"\x1e"):
             record = record.strip(b"\n")
             if not record:
@@ -1095,14 +1057,23 @@ class GitTree:
                 continue
             parents = fields[5].decode("ascii", "replace").split()
             message = fields[6].decode("utf-8", "replace")
-            found = self._train_mapping(commit, parents, message)
-            for old, new in found.items():
-                if old in mapping and mapping[old] != new:
-                    mapping.pop(old, None)
-                elif old not in mapping:
-                    mapping[old] = new
-        self._migration_paths = mapping
-        return mapping
+            for item in self._train_mapping(commit, parents, message):
+                if item.old in conflicts:
+                    continue
+                prior = found.get(item.old)
+                if prior is not None and (prior.new != item.new
+                                           or prior.lot != item.lot
+                                           or prior.frozen != item.frozen):
+                    conflicts.add(item.old)
+                    found.pop(item.old, None)
+                    continue
+                found.setdefault(item.old, item)
+        self._renumberings = list(found.values())
+        return self._renumberings
+
+    def migration_paths(self):
+        """#10710: authenticated old -> new path map from train commits."""
+        return {item.old: item.new for item in self.renumberings()}
 
     def git(self, *args):
         try:
@@ -1158,10 +1129,101 @@ class GitTree:
             raise Refused("staging migration policy is not UTF-8") from exc
 
 
+def _declaration_renames(renumberings):
+    names = {}
+    for item in renumberings:
+        old_name = PurePosixPath(item.old).name
+        new_name = PurePosixPath(item.new).name
+        if old_name and new_name and old_name != new_name:
+            names[old_name] = new_name
+    return names
+
+
+def _substitute_declaration(value, pattern, names):
+    if pattern is None:
+        return value
+    if isinstance(value, str):
+        return pattern.sub(lambda match: names[match.group()], value)
+    if isinstance(value, list):
+        return [_substitute_declaration(item, pattern, names) for item in value]
+    if isinstance(value, dict):
+        return {key: _substitute_declaration(item, pattern, names)
+                for key, item in value.items()}
+    return value
+
+
+def _core_declaration(entry):
+    # #10702: only decision and approval_option may change mechanically.
+    return {key: value for key, value in entry.items()
+            if key not in ("decision", "approval_option")}
+
+
+def _bind_renumbered_declaration(tree, path, data, declaration,
+                                 declaration_path, renumberings):
+    """#10710: link a renumbered declaration to the carrier lot's frozen one.
+
+    Historical declarations outside renumbering keep the reviewed-policy
+    contract. When the train moved a file old -> new, the declaration now
+    under `path` (new key or old key resolved by the trace) must match the
+    declaration frozen in the carrier lot's parent/base policy and the SQL
+    bytes must equal the frozen migration bytes. Decision fields may still
+    follow the mechanical adaptation of #10702.
+    """
+    if not isinstance(declaration, dict):
+        return declaration_path
+    candidates = [item for item in renumberings if item.new == path]
+    if not candidates:
+        return declaration_path
+    identities = {(item.old, item.lot, item.frozen) for item in candidates}
+    if len(identities) != 1:
+        raise Refused("%s: ambiguous renumbering trace for this declaration" % path)
+    record = candidates[0]
+    same_train = [item for item in renumberings
+                  if item.commit == record.commit and item.lot == record.lot]
+    names = _declaration_renames(same_train)
+    pattern = None
+    if names:
+        pattern = re.compile("|".join(re.escape(name) for name in
+                                      sorted(names, key=len, reverse=True)))
+
+    def normalized(value):
+        return _substitute_declaration(value, pattern, names)
+
+    current_core = normalized(_core_declaration(declaration))
+    order = []
+    for commit in (record.frozen, record.base, *record.parents):
+        if commit and commit not in order:
+            order.append(commit)
+    frozen_entry = None
+    for commit in order:
+        policy_data = tree._read_at(commit, POLICY_PATH)
+        if policy_data is None:
+            continue
+        try:
+            policy = json.loads(policy_data.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            continue
+        if not isinstance(policy, dict) or not isinstance(policy.get("declarations"), dict):
+            continue
+        entry = policy["declarations"].get(record.old)
+        if isinstance(entry, dict):
+            frozen_entry = entry
+            break
+    if frozen_entry is None:
+        raise Refused("%s: renumbered declaration absent from the carrier lot's frozen policy" % path)
+    if normalized(_core_declaration(frozen_entry)) != current_core:
+        raise Refused("%s: renumbered declaration differs from the carrier lot's frozen declaration" % path)
+    frozen_bytes = tree._read_at(record.frozen, record.old)
+    if frozen_bytes is None or frozen_bytes != data:
+        raise Refused("%s: renumbered SQL differs from the carrier lot's frozen migration" % path)
+    if declaration_path != path:
+        return declaration_path
+    return record.old
+
+
 def decision_verifier(db, project, *, public_only=False):
     """Use full authority before migrations, or public consumed proofs for bureau."""
-    def verify(identifier, lot, option, declaration_path=None, current_path=None,
-               checksum=None):
+    def verify(identifier, lot, option):
         from . import decisions
         view = decisions.get(db, identifier)
         answer = (view or {}).get("answer") or {}
@@ -1171,13 +1233,6 @@ def decision_verifier(db, project, *, public_only=False):
                 or view.get("project") != project or answer.get("option") != option
                 or option not in {entry.get("key") for entry in (view.get("options") or [])
                                   if isinstance(entry, dict)}):
-            return False
-        if (not _valid_repo_path(declaration_path)
-                or not _valid_repo_path(current_path)
-                or not isinstance(checksum, str)
-                or not re.fullmatch(r"[0-9a-f]{64}", checksum)
-                or not _decision_cites_migration(
-                    view, declaration_path, current_path, checksum)):
             return False
         try:
             decisions.require_current(db, view, public_only=public_only)
@@ -1222,14 +1277,21 @@ def _history_prover(tree, path):
 
 def inventory(tree, paths, *, signed_decision):
     policy, rows, refused = tree.policy(), [], False
-    renumbered = tree.migration_paths()
+    renumberings = tree.renumberings()
+    renumbered = {item.old: item.new for item in renumberings}
+
+    def bind(path, declaration_path, declaration, data):
+        return _bind_renumbered_declaration(
+            tree, path, data, declaration, declaration_path, renumberings)
+
     for path in dict.fromkeys(paths):
         try:
             data = tree.read(path)
             classification = check(path, data, policy, read_file=tree.read,
                                    signed_decision=signed_decision,
                                    proves_new=_history_prover(tree, path),
-                                   renumbered=renumbered)
+                                   renumbered=renumbered,
+                                   bind_declaration=bind)
             row = dict(path=path, checksum=hashlib.sha256(data).hexdigest(),
                        classification=classification.kind,
                        reasons=list(classification.reasons), allowed=True)
@@ -1253,8 +1315,7 @@ def check_inventory(repo, sha, project, paths, *, cfg=None):
     connection = None
     public_only = False
 
-    def signed_decision(identifier, lot, option, declaration_path, current_path,
-                        checksum):
+    def signed_decision(identifier, lot, option):
         nonlocal connection, public_only
         # The usual ameesh proof reader is opened only for destructive SQL.
         # No staging credential, SQL execution, or credential CLI option.
@@ -1268,7 +1329,7 @@ def check_inventory(repo, sha, project, paths, *, cfg=None):
                 "SELECT to_regclass('ameesh_decision_proofs') IS NOT NULL AS present"
             )[0]["present"]
         return decision_verifier(connection, project, public_only=public_only)(
-            identifier, lot, option, declaration_path, current_path, checksum)
+            identifier, lot, option)
 
     try:
         return inventory(GitTree(repo, sha), paths, signed_decision=signed_decision)
