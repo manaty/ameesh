@@ -264,7 +264,8 @@ class RunsOnTest(unittest.TestCase):
         cls.jobs = runs_on_by_job(WORKFLOW.read_text(encoding="utf-8"))
         cls.linux = {j: e for j, e in cls.jobs.items()
                      if not j.startswith("platform-macos")
-                     and j not in ("python314", "arret-anticipe", "cpu-hello")}
+                     and j not in ("python314", "arret-anticipe", "attente",
+                                   "cpu-hello")}
         cls.expr = next(iter(cls.linux.values()))
 
     def route(self, ctx):
@@ -272,22 +273,24 @@ class RunsOnTest(unittest.TestCase):
 
     def test_same_expression_on_every_linux_job(self):
         self.assertEqual(set(self.linux), {"plan", "plan-hotes", "qualification", "psycopg",
-                                           "psql", "doc-readers", "bilan",
-                                           "version", "tests", "fs-class",
+                                           "psycopg-apres", "psql", "doc-readers",
+                                           "bilan", "version", "tests", "fs-class",
                                            "profil-nu", "preflight-n1"})
         # #1256 x #1468 : `bilan` (hors de la clôture du check requis,
         # continue-on-error) porte, après le pool prioritaire, le repli vers
         # l'hôte prêté quand un prêt est armé ; tous les autres jobs Linux
         # gardent l'expression unique du pool.
         others = {j: e for j, e in self.linux.items()
-                  if j not in ("bilan", "psql", "psycopg")}
+                  if j not in ("bilan", "psql", "psycopg", "psycopg-apres")}
         self.assertEqual(len(set(others.values())), 1, others)
         # #8549 : dans le pool prioritaire seulement, une part routée par le
         # plan ajoute l'étiquette de son hôte ; le reste de l'expression est
-        # l'expression unique.
-        for driver in ("psql", "psycopg"):
-            self.assertEqual(self.linux[driver], others["plan"].replace(
-                POOL_LITERAL, routed_pool(driver)), driver)
+        # l'expression unique. #10682 : `psycopg-apres` porte la même
+        # expression que `psycopg` (même plan, même pool, mêmes hôtes).
+        for job, driver in (("psql", "psql"), ("psycopg", "psycopg"),
+                            ("psycopg-apres", "psycopg")):
+            self.assertEqual(self.linux[job], others["plan"].replace(
+                POOL_LITERAL, routed_pool(driver)), job)
         self.assertEqual(self.linux["bilan"], others["plan"].replace(
             """'["self-hosted", "linux", "ameesh-ci"]'""",
             """vars.AMEESH_LENT_RUNS_ON || '["self-hosted", "linux", "ameesh-ci"]'"""),
@@ -302,6 +305,9 @@ class RunsOnTest(unittest.TestCase):
         # #10451: the early stop of a packet runs no repository code and must
         # not queue behind the parts it cancels in the saturated pool.
         self.assertEqual(self.jobs["arret-anticipe"], "ubuntu-latest")
+        # #10682: the conclusion gate is hosted too: it must not take one of
+        # the 24 runners whose slots it keeps free for the previous run.
+        self.assertEqual(self.jobs["attente"], "ubuntu-latest")
 
     def test_switch_off_keeps_previous_routing(self):
         for vars_ in ({}, {"AMEESH_CI_PRIO": "off"}, {"AMEESH_CI_PRIO": ""},

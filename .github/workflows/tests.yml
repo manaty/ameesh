@@ -796,6 +796,8 @@ jobs:
       code: ${{ steps.plan.outputs.code }}
       psycopg: ${{ steps.plan.outputs.psycopg }}
       psycopg_parts: ${{ steps.plan.outputs.psycopg_parts }}
+      psycopg_avant: ${{ steps.plan.outputs.psycopg_avant }}
+      psycopg_apres: ${{ steps.plan.outputs.psycopg_apres }}
       psql: ${{ steps.plan.outputs.psql }}
       psql_parts: ${{ steps.plan.outputs.psql_parts }}
       psycopg_hosts: ${{ steps.plan.outputs.psycopg_hosts }}
@@ -836,6 +838,7 @@ jobs:
           PSQL_FULL: ${{ inputs.psql-full }}
           AMEESH_CI_HOSTS: ${{ vars.AMEESH_CI_HOSTS }}
           AMEESH_CI_PRIO: ${{ vars.AMEESH_CI_PRIO }}
+          AMEESH_CI_PRIO_PRS: ${{ vars.AMEESH_CI_PRIO_PRS }}
           GH_TOKEN: ${{ github.token }}
           PLAN_BASE: ${{ needs.plan-hotes.outputs.plan_base || github.event.before || 'HEAD^1' }}
           PLAN_MODE: ${{ needs.plan-hotes.outputs.mode || 'auto' }}
@@ -856,6 +859,46 @@ jobs:
           path: plan.json
           retention-days: 3
 
+  # #10682 : porte de conclusion (réservation de 2 places du pool).
+  # Le plan diffère 5 parts psycopg (les plus légères estimées) pour un run
+  # complet du pool prioritaire (`psycopg_apres`) ; ce job hébergé attend la
+  # conclusion des runs complets plus anciens avant de libérer ces parts.
+  # Les 19 autres parts (12 psql + 7 psycopg) démarrent tout de suite, et avec
+  # `version` (PR), `profil nu` et `préflight N-1` (3 petits jobs au plus) au
+  # plus 22 jobs du run occupent le pool : deux places restent libres pour
+  # l'agrégat requis `tests` et le bilan du run précédent. Hébergé comme
+  # `arret-anticipe` (#10451) : il attend sans prendre un des 24 runners qu'il
+  # coordonne ; en panne ou au délai maximal (65 min de job, script borné à
+  # 60 min) il sort en 0 et ne rougit jamais le run (`continue-on-error`),
+  # les parts différées partent quand même (`if: always()`). Il ne juge aucun
+  # test, ne conclut aucun check et n'interrompt jamais un run en cours.
+  attente:
+    name: attente de conclusion (runs complets précédents)
+    needs: plan
+    if: ${{ needs.plan.result == 'success' && needs.plan.outputs.psycopg_apres != '[]' && needs.plan.outputs.psycopg_apres != '' && github.event.label.name != 'ci-macos' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    # Une porte en panne ne rougit jamais un run vert : elle est fail-open
+    # (script borné, sortie 0, parts différées `if: always()`).
+    continue-on-error: true
+    permissions:
+      contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      AMEESH_CI_PRIO_PRS: ${{ vars.AMEESH_CI_PRIO_PRS }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          persist-credentials: false
+      - name: attendre la conclusion des runs complets plus anciens (#10682)
+        env:
+          GITHUB_API_URL: ${{ github.api_url }}
+        run: >-
+          python3 scripts/ci-conclusion.py
+          --repo "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID"
+          --api "$GITHUB_API_URL" --summary "$GITHUB_STEP_SUMMARY"
+
   psycopg:
     name: psycopg ${{ matrix.part }}/${{ needs.plan.outputs.psycopg_parts }}
     needs: plan
@@ -868,11 +911,17 @@ jobs:
     # fichiers ») et reste tenu par le contrat test_899.
     # #9967 : filet transitoire pendant la validation du rééquilibrage ; expire: 2027-01-06.
     timeout-minutes: 60
+    # #10682 : la matrice psycopg est coupée en deux jobs sur un run complet
+    # du pool prioritaire : 7 parts immédiates ici (avec les 12 psql = 19
+    # places, + 3 petits jobs au plus = 22), les 5 parts les plus légères dans
+    # `psycopg-apres`, derrière la porte `attente`. Hors réservation,
+    # `psycopg_avant` porte toutes les parts et `psycopg_apres` est vide (job
+    # `psycopg-apres` sauté).
     strategy:
       fail-fast: false
       matrix:
-        part: ${{ fromJSON(needs.plan.outputs.psycopg) }}
-    services:
+        part: ${{ fromJSON(needs.plan.outputs.psycopg_avant) }}
+    services: &psycopg_services
       postgres:
         image: postgres:17
         env:
@@ -894,16 +943,16 @@ jobs:
           --tmpfs /var/lib/postgresql/data
           --health-cmd "pg_isready -U ameesh"
           --health-interval 2s --health-timeout 5s --health-retries 30
-    permissions:
+    permissions: &psycopg_permissions
       contents: read
       checks: write  # L161c : check run « tests (flux) »
-    env:
+    env: &psycopg_env
       AMEESH_DRIVER: psycopg
       FLUX_NOM: tests (flux) psycopg ${{ matrix.part }}/${{ needs.plan.outputs.psycopg_parts }}
       # #899 : le plafond du job, tenu à timeout-minutes (contrat test_899) ;
       # 45 depuis #2292 (4 parts coupées à 30 min sur h-1800/h-1900).
       AMEESH_PLAFOND_MIN: "60"
-    steps:
+    steps: &psycopg_steps
       - &debut
         name: début du job (mesure du plafond, #899)
         run: |
@@ -1156,6 +1205,30 @@ jobs:
         continue-on-error: true
         run: python3 scripts/ci-disque.py menage
 
+  # #10682 : les 5 parts psycopg différées par le plan (les plus légères
+  # estimées d'un run complet prioritaire). Elles attendent la porte `attente`
+  # (run complet plus ancien terminé), puis prennent les places libérées. Le
+  # `if:` garde `always()` : une porte en échec ou expirée ne saute jamais ces
+  # parts prévues par le plan — elles partent quand même (fail-open), et
+  # l'agrégat requis les exige comme les autres (part rouge ou annulée =
+  # rouge, jamais de vert muet). Même job que `psycopg` (ancre YAML) : mêmes
+  # services, permissions, env, étapes, limites et nom d'affichage
+  # `psycopg N/12`, la preuve du paquet reste les 12 + 12 jobs.
+  psycopg-apres:
+    name: psycopg ${{ matrix.part }}/${{ needs.plan.outputs.psycopg_parts }}
+    needs: [plan, attente]
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.psycopg != '[]' && needs.plan.outputs.psycopg_apres != '[]' && needs.plan.outputs.psycopg_apres != '' && github.event.label.name != 'ci-macos' }}
+    runs-on: ${{ inputs.psql-full && 'ubuntu-latest' || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.AMEESH_CI_PRIO == 'on' && (startsWith(github.ref, 'refs/heads/integration/') || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.base_ref, 'integration/') || startsWith(github.base_ref, 'release/') || startsWith(github.head_ref, 'integration/') || startsWith(github.head_ref, 'release/') || (github.event_name == 'pull_request' && contains(fromJSON(vars.AMEESH_CI_PRIO_PRS || '[]'), github.event.pull_request.number)) || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && (fromJSON(needs.plan.outputs.psycopg_hosts || '{}')[format('{0}', matrix.part)] && format('["self-hosted", "linux", "ameesh-ci-pool", "{0}"]', fromJSON(needs.plan.outputs.psycopg_hosts || '{}')[format('{0}', matrix.part)]) || '["self-hosted", "linux", "ameesh-ci-pool"]') || '["self-hosted", "linux", "ameesh-ci"]') || 'ubuntu-latest') }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(needs.plan.outputs.psycopg_apres) }}
+    services: *psycopg_services
+    permissions: *psycopg_permissions
+    env: *psycopg_env
+    steps: *psycopg_steps
+
   psql:
     name: psql ${{ matrix.part }}/${{ needs.plan.outputs.psql_parts }}
     needs: plan
@@ -1273,7 +1346,12 @@ jobs:
   # pas (canon §3 : un test dépendant de l'environnement est bloquant).
   fs-class:
     name: autre système de fichiers ${{ matrix.part }}/${{ needs.plan.outputs.psycopg_parts }}
-    needs: plan
+    # #10682 : sur release, les 12 parts « autre système de fichiers »
+    # attendent aussi la porte : sans cela, elles pourraient occuper les deux
+    # places réservées à la conclusion du run précédent (19 parts immédiates
+    # + 3 petits jobs maximum) et affamer main. Hors run prioritaire,
+    # `attente` est sautée et `always()` laisse `fs-class` tourner comme avant.
+    needs: [plan, attente]
     # #3749 : le nocturne psql lancé à la main n'a aucune part psycopg à rejouer
     if: >-
       always() && !cancelled() && needs.plan.result == 'success' &&
@@ -1505,7 +1583,7 @@ jobs:
     # #876 : « always() » seul recrée le job après l'annulation de l'exécution
     # (il reste queued des heures, puis la conclut en rouge) ; !cancelled() le saute.
     if: always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.reuse != 'true' && needs.plan.outputs.code == 'true' && github.event.label.name != 'ci-macos'
-    needs: [plan, psycopg, psql]
+    needs: [plan, psycopg, psycopg-apres, psql]
     # Union #1256 x #1468 : le pool prioritaire d'abord, puis l'hôte prêté
     # quand un prêt est armé, puis la flotte ordinaire. `bilan` est hors de la
     # clôture du check requis (tests/test_1256_ci_runners.py), seul job routé
@@ -1597,7 +1675,7 @@ jobs:
     # #3198 : hors demande de gel (étiquette `ci-macos`), il saute et change de
     # nom — jamais de `tests` vert sans tests.
     if: always() && github.event.label.name != 'ci-macos'
-    needs: [qualification, plan, version, psycopg, psql, platform-macos, doc-readers, fs-class, preflight-n1]
+    needs: [qualification, plan, version, psycopg, psycopg-apres, psql, platform-macos, doc-readers, fs-class, preflight-n1]
     runs-on: ${{ inputs.psql-full && 'ubuntu-latest' || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.AMEESH_CI_PRIO == 'on' && (startsWith(github.ref, 'refs/heads/integration/') || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.base_ref, 'integration/') || startsWith(github.base_ref, 'release/') || startsWith(github.head_ref, 'integration/') || startsWith(github.head_ref, 'release/') || (github.event_name == 'pull_request' && contains(fromJSON(vars.AMEESH_CI_PRIO_PRS || '[]'), github.event.pull_request.number)) || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && '["self-hosted", "linux", "ameesh-ci-pool"]' || '["self-hosted", "linux", "ameesh-ci"]') || 'ubuntu-latest') }}
     timeout-minutes: 5
     permissions:
@@ -1676,6 +1754,8 @@ jobs:
             --doc-readers "${{ needs.doc-readers.result }}" \
             --psycopg "${{ needs.psycopg.result }}" \
             --psycopg-parts '${{ needs.plan.outputs.psycopg }}' \
+            --psycopg-apres "${{ needs.psycopg-apres.result }}" \
+            --psycopg-apres-parts '${{ needs.plan.outputs.psycopg_apres }}' \
             --psql "${{ needs.psql.result }}" \
             --psql-parts '${{ needs.plan.outputs.psql }}' \
             --psql-full "${{ inputs.psql-full }}" \

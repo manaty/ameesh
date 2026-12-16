@@ -2835,7 +2835,7 @@ def make_plan(event: str, card: dict | None, now: datetime.datetime | None = Non
               priority: bool | None = None,
               hosts_measured: dict | None = None,
               calibration_fetcher=None, cpu_models: dict | None = None,
-              routed_plan: dict | None = None) -> dict:
+              routed_plan: dict | None = None, prio_prs: str | None = None) -> dict:
     """The plan of one run; `mode` says which CI this is (canon §3).
 
     `auto` (default): inferred from the event, as before — a pull request
@@ -3211,6 +3211,32 @@ def make_plan(event: str, card: dict | None, now: datetime.datetime | None = Non
         "selected": len(ran), "skipped": len(every) - len(ran),
         "impacted_estimate_s": round(sum(weighed[m] for m in chosen), 1),
         "total_estimate_s": round(sum(weighed.values()), 1)}
+    #: #10682 : réservation de places pour la conclusion du run précédent.
+    #: Le pool prioritaire de 24 runners est pris par la même expression
+    #: `runs-on` que les jobs : `AMEESH_CI_PRIO` vaut on et le run est une
+    #: poussée/appel sur integration/** ou release/**, une poussée main, ou une
+    #: PR dont la source/cible est sous ces branches ou marquée prioritaire.
+    #: Un run complet (12 psycopg + 12 psql) y laisse 2 places libres pour
+    #: `tests` et `bilan` du run précédent pendant le recouvrement.
+    pool_prio = bool(
+        prio and (
+            prio_main
+            or any(_branch(b).startswith(RELEASE_PREFIXES)
+                   for b in (ref, base_ref or "", head_ref or ""))
+            or (event == "pull_request"
+                and _pull_number(ref) in _parse_prio_prs(
+                    os.environ.get("AMEESH_CI_PRIO_PRS", "")
+                    if prio_prs is None else prio_prs))))
+    full_matrix = (len(plan["parts"].get("psycopg", [])) >= PARTS["psycopg"][1]
+                   and len(plan["parts"].get("psql", [])) >= PARTS["psql"][1])
+    plan["conclusion"] = {
+        "priority_pool": pool_prio,
+        "full_matrix": full_matrix,
+        "reserve": CONCLUSION_RESERVE if pool_prio and full_matrix else 0,
+        "why": ("priority pool full matrix: reserve %d psycopg part(s)"
+                % CONCLUSION_RESERVE if pool_prio and full_matrix else
+                "not a priority-pool full matrix: no deferred psycopg part"),
+    }
     return plan
 
 
@@ -3305,6 +3331,49 @@ def fallback_plan(event: str, error: str, base_ref: str | None = None,
     return plan
 
 
+def _parse_prio_prs(raw: str) -> frozenset[int]:
+    """PR marquées prioritaires (`vars.AMEESH_CI_PRIO_PRS`, JSON)."""
+    text = (raw or "").strip()
+    if not text:
+        return frozenset()
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return frozenset()
+    if not isinstance(value, list):
+        return frozenset()
+    out = set()
+    for item in value:
+        if isinstance(item, int) and not isinstance(item, bool):
+            out.add(item)
+        elif isinstance(item, str) and item.isdigit():
+            out.add(int(item))
+    return frozenset(out)
+
+
+def _pull_number(ref: str) -> int:
+    """Numéro de PR d'un `refs/pull/<n>/merge`, sinon 0."""
+    m = re.fullmatch(r"refs/pull/(\d+)/(?:merge|head)", ref or "")
+    return int(m.group(1)) if m else 0
+
+
+#: #10682 : parts psycopg différées en fin de run prioritaire complet, pour
+#: laisser 2 places du pool à la conclusion du run précédent. Après le plan,
+#: les jobs qui peuvent occuper le pool sans être des parts sont au plus
+#: trois petits jobs : `version` (PR seulement), `profil nu` et
+#: `préflight N-1` (2-3 min chacun). Avec 24 parts planifiées, il faut donc
+#: au plus 19 parts immédiates (12 psql + 7 psycopg) pour que 19 + 3 = 22
+#: jobs du run occupent le pool au plus : les 2 places restantes accueillent
+#: `tests` et `bilan` (11 à 15 s) du run précédent sans attendre qu'une part
+#: libère un runner. Les 5 parts psycopg les plus légères estimées sont
+#: différées derrière la porte hébergée `scripts/ci-conclusion.py`, qui
+#: attend la conclusion des runs complets plus anciens ; hors recouvrement,
+#: la porte passe en quelques secondes et les 24 parts tournent (aucune
+#: baisse permanente du parallélisme, aucune VM). `fs-class` (release) est
+#: aussi retenu par la porte.
+CONCLUSION_RESERVE = 5
+
+
 def outputs(plan: dict) -> dict[str, str]:
     """Job outputs (`$GITHUB_OUTPUT`) read by the parts through `fromJSON`."""
     out = {"version_only": str(plan["version_only"]).lower(),
@@ -3319,6 +3388,27 @@ def outputs(plan: dict) -> dict[str, str]:
         #: indexée par `format('{0}', matrix.part)` dans `runs-on`.
         out[f"{driver}_hosts"] = json.dumps(
             {str(p["part"]): p["host"] for p in ps if p.get("host")}, sort_keys=True)
+    #: #10682 : réservation de places pour la conclusion du run précédent.
+    #: Seuls les runs complets du pool prioritaire (paquet, release, poussée
+    #: main, PR marquée) diffèrent des parts : `plan["conclusion"]["reserve"]`
+    #: porte la décision ; les autres runs gardent `psycopg_avant` = toutes
+    #: leurs parts et `psycopg_apres` vide (aucun changement). Les parts
+    #: différées sont les plus légères estimées (à égalité, les numéros les
+    #: plus élevés) ; elles restent comptées dans `psycopg` et
+    #: `psycopg_parts`, donc la preuve du paquet reste 12 + 12 jobs.
+    psycopg = plan.get("parts", {}).get("psycopg", [])
+    reserve = int((plan.get("conclusion") or {}).get("reserve", 0))
+    if reserve and len(psycopg) > reserve:
+        lightest = sorted(psycopg, key=lambda p: (p.get("estimate_s", 0.0),
+                                                  -p["part"]))[:reserve]
+        deferred = {p["part"] for p in lightest}
+        out["psycopg_avant"] = json.dumps(
+            [p["part"] for p in psycopg if p["part"] not in deferred])
+        out["psycopg_apres"] = json.dumps(
+            [p["part"] for p in psycopg if p["part"] in deferred])
+    else:
+        out["psycopg_avant"] = out.get("psycopg", "[]")
+        out["psycopg_apres"] = "[]"
     out["routed_hosts"] = json.dumps(routed_hosts(plan))
     return out
 
@@ -3527,6 +3617,12 @@ def summary(plan: dict) -> str:
                                      if candidates else ""))
         lines.append("* **unmeasured blocks no test is guaranteed to load** (full suite): "
                      + _listing(files))
+    concl = plan.get("conclusion") or {}
+    if concl.get("reserve"):
+        lines.append(
+            "* conclusion gate (#10682): %d lightest psycopg part(s) deferred "
+            "behind `attente`; the immediate matrix keeps 2 pool slots free for "
+            "the previous run's `tests` and `bilan`" % concl["reserve"])
     return "\n".join(lines) + "\n"
 
 

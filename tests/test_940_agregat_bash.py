@@ -95,6 +95,9 @@ class WorkflowContractTest(unittest.TestCase):
         "needs.doc-readers.result": "--doc-readers",
         "needs.psycopg.result": "--psycopg",
         "needs.plan.outputs.psycopg": "--psycopg-parts",
+        # #10682 : les parts psycopg différées derrière la porte de conclusion.
+        "needs.psycopg-apres.result": "--psycopg-apres",
+        "needs.plan.outputs.psycopg_apres": "--psycopg-apres-parts",
         "needs.psql.result": "--psql",
         "needs.plan.outputs.psql": "--psql-parts",
         "inputs.psql-full": "--psql-full",
@@ -115,7 +118,8 @@ class WorkflowContractTest(unittest.TestCase):
     }
 
     #: les sorties de plan (JSON) sont citées en simple, le reste en double
-    SINGLE = {"needs.plan.outputs.psycopg", "needs.plan.outputs.psql"}
+    SINGLE = {"needs.plan.outputs.psycopg", "needs.plan.outputs.psycopg_apres",
+              "needs.plan.outputs.psql"}
 
     def test_chaque_resultat_est_passe_au_classifieur(self):
         script = job_script()
