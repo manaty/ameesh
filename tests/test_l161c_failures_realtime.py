@@ -2327,6 +2327,24 @@ class WatcherTest(PgTestCase):
     def test_10649_ligne_en_cours_sans_lot_annulee_reveille(self):
         self._ligne_en_cours_sans_lot_sur_deux_passages("b0" * 20, "cancelled")
 
+    def test_10649_ligne_sans_lot_disparue_meme_passage_un_seul_reveil(self):
+        """Relecture #10649 (B #258544) : X en cours sans lot disparaît (404)
+        dans le passage où le rattrapage découvre Y courte verte de la même
+        tête : l'avis d'annulation de X suffit, le filet n'en ajoute pas."""
+        watcher = ci.Watcher(self.cfg_ci, api=self.api, cancel=self.api.cancel,
+                             clock=lambda: self.NOW)
+        self.api.workflows = ["backend-suite.yml", "website-suite.yml"]
+        sha = "b1" * 20
+        storage.of(self.db).ci.open_run(
+            DEPOT, 1180, head_sha=sha, branch="lot/1-un", event="pull_request",
+            base="main", work_item_id=None, url=None, workflow="backend-suite.yml")
+        self.api.missing.add(1180)
+        self.api.terminated = [self.terminated(1181, sha, "lot/1-un", conclusion="success",
+                                               workflow="website-suite.yml")]
+        watcher.tick(self.db)
+        mails = self.mails("dev-a")
+        self.assertEqual(sorted(mail.passive_reason(m) for m in mails), ["", "info"])
+
     def test_10649_filet_verdict_retenu_sans_dernier(self):
         """Filet de fin de passage : un verdict passif en attente d'un
         workflow qui n'a rien rendu réveille une fois, sauf si un réveil est

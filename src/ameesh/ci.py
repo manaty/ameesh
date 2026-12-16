@@ -3674,9 +3674,12 @@ class Watcher:
             if run_id not in rows_of:
                 rows_of[run_id] = st.ci.run(repo, int(run_id))
             row = rows_of[run_id]
-            if not row or not row.get("work_item_id"):
+            if not row:
                 return None
-            return (record["to"], row["work_item_id"], row["head_sha"], row["branch"])
+            # relecture #10649 : sans le lot, qu'une ligne annulée sans lot en
+            # base (`_pending_lot`) ne porte pas : un réveil vers ce
+            # destinataire pour cette tête et cette branche suffit
+            return (record["to"], row["head_sha"], row["branch"])
 
         # un réveil déjà parti dans ce passage pour la tête (dernier verdict,
         # alerte urgente, avis d'annulation #5044) suffit
@@ -3692,6 +3695,8 @@ class Watcher:
                 continue
             seen.add(key)
             row = rows_of[record["run_id"]]
+            if not row.get("work_item_id"):
+                continue
             rows = _head_rows(st, row)
             mine = [r for r in rows if r.get("branch") == row.get("branch")]
             # relecture #10649 : une ligne de la tête encore en cours, même
