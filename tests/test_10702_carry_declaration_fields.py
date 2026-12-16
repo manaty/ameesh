@@ -1,17 +1,19 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""#10702 : un delta limité aux champs déclaratifs de la déclaration staging garde les avis.
+"""#10702 : un delta limité aux champs de décision owner de la déclaration staging garde les avis.
 
 Constat claude2 #259316 sur Nexlink #10690 : la tête gelée n'ajoutait que
 `rejects_previous_writes` et `previous_writes_justification` à l'entrée 856 de
 `.ameesh/staging-migrations.json`, sans toucher au SQL ni à son `checksum` ;
-le report refusait pourtant (« .ameesh/staging-migrations.json differs outside
-a test or a conflict »). Témoins : l'ajout de champs déclaratifs (decision,
-approval_option, refus d'écriture antérieure, lot, restore) d'une entrée
-existante de même chemin SQL et de même checksum reporte les avis favorables ;
-un changement de SQL ou de checksum reste dû, comme l'ajout ou le retrait
-d'une entrée, un changement de `schema`/`exceptions`, ou une retouche
-transitoire du checksum. La porte staging continue de vérifier les champs
-ajoutés."""
+le report refusait pourtant. Les relectures (#55891, #55892) ont montré que ces
+champs ne sont pas reportables : la porte fait confiance au booléen (true→false
+retire l'exigence de signature owner), au restore (fichier non relu choisi par
+déclaration) et au lot. Seuls `decision` et `approval_option` changent sans
+revue : la porte revérifie la décision owner signée. Témoins : l'ajout ou le
+changement de decision/approval_option d'une entrée existante de même chemin
+SQL et de même checksum reporte les avis favorables ; un changement de SQL, de
+checksum, de lot, de restore, de refus d'écriture antérieure ou de sa
+justification reste dû, comme l'ajout ou le retrait d'une entrée, un changement
+de `schema`/`exceptions`, ou une retouche transitoire du checksum ou du SQL."""
 from __future__ import annotations
 
 import copy
@@ -87,16 +89,42 @@ class DeclarationFieldsTest(unittest.TestCase):
             self.assertIn(needle, why)
         return why
 
-    def test_adding_trigger_declaration_fields_is_a_mechanical_adaptation(self):
+    def test_trigger_declaration_fields_are_not_a_mechanical_adaptation(self):
+        # Ajouter les champs de trigger modifie ce que la porte tient pour
+        # acquis : la relecture doit vérifier le corps de la fonction appelée.
         policy = copy.deepcopy(self.policy)
         policy["declarations"][SQL].update(
             rejects_previous_writes=False,
             previous_writes_justification="Le trigger ouvre le dossier ; il ne refuse rien.")
-        ok, why, adaptation = self.carriable(self.commit(policy))
-        self.assertTrue(ok and adaptation, why)
-        self.assertIn("test or mechanical adaptation (canon §2)", why)
-        self.assertIn("1 declarative declaration change(s)", why)
-        self.assertIn("1 commit(s) proved", why)
+        self.refused(self.commit(policy), "differs outside a test or a conflict",
+                     verdict_carry._DECLARATION_PROOF)
+
+    def test_true_to_false_trigger_declaration_is_refused(self):
+        # Témoin négatif des relectures : true→false retire l'exigence de
+        # décision owner signée sans toucher SQL ni checksum.
+        policy = copy.deepcopy(self.policy)
+        policy["declarations"][SQL].update(
+            rejects_previous_writes=True,
+            previous_writes_justification="Le trigger refuse les écritures antérieures.",
+            decision=259316, approval_option="a")
+        self.reviewed = self.commit(policy, "reviewed trigger declaration")
+        policy = copy.deepcopy(policy)
+        policy["declarations"][SQL].update(
+            rejects_previous_writes=False,
+            previous_writes_justification="Le trigger ne refuse plus rien.")
+        self.refused(self.commit(policy), "differs outside a test or a conflict",
+                     verdict_carry._DECLARATION_PROOF)
+
+    def test_restore_and_lot_changes_are_refused(self):
+        policy = copy.deepcopy(self.policy)
+        policy["declarations"][SQL]["restore"] = "supabase/rollback/856_other_restore.sql"
+        self.refused(self.commit(policy), "differs outside a test or a conflict",
+                     verdict_carry._DECLARATION_PROOF)
+        _git(self.root, "reset", "-q", "--hard", self.reviewed)
+        policy = copy.deepcopy(self.policy)
+        policy["declarations"][SQL]["lot"] = 10702
+        self.refused(self.commit(policy), "differs outside a test or a conflict",
+                     verdict_carry._DECLARATION_PROOF)
 
     def test_adding_decision_and_approval_option_is_an_adaptation(self):
         policy = copy.deepcopy(self.policy)
@@ -105,15 +133,15 @@ class DeclarationFieldsTest(unittest.TestCase):
         self.assertTrue(ok and adaptation, why)
         self.assertIn("1 declarative declaration change(s)", why)
 
-    def test_other_declarative_fields_and_two_commits_are_an_adaptation(self):
+    def test_decision_fields_in_two_commits_are_an_adaptation(self):
         policy = copy.deepcopy(self.policy)
-        policy["declarations"][SQL]["lot"] = 10702
-        first = self.commit(policy, "lot")
+        policy["declarations"][SQL]["decision"] = 259316
+        policy["declarations"][SQL]["approval_option"] = "a"
+        first = self.commit(policy, "decision")
         policy = copy.deepcopy(policy)
-        policy["declarations"][SQL]["restore"] = "supabase/rollback/856_new_restore.sql"
         policy["declarations"][SQL]["decision"] = 42
         policy["declarations"][SQL]["approval_option"] = "b"
-        second = self.commit(policy, "decision")
+        second = self.commit(policy, "decision updated")
         ok, why, adaptation = self.carriable(second)
         self.assertTrue(ok and adaptation, why)
         self.assertIn("2 commit(s) proved", why)
@@ -216,14 +244,33 @@ class DeclarationFieldsTest(unittest.TestCase):
         self.assertFalse(verdict_carry._declarative_change(before, b"{not json"))
         for changed in (
                 _policy(dict(_policy()["declarations"][SQL], checksum="0" * 64)),
+                _policy(dict(_policy()["declarations"][SQL], lot=10702)),
+                _policy(dict(_policy()["declarations"][SQL],
+                             restore="supabase/rollback/856_other_restore.sql")),
+                _policy(dict(_policy()["declarations"][SQL],
+                             rejects_previous_writes=False,
+                             previous_writes_justification="x")),
                 _policy(dict(_policy()["declarations"][SQL], extra=1)),
                 _policy(extra=1)):
             self.assertFalse(verdict_carry._declarative_change(
                 before, json.dumps(changed).encode()), changed)
-        # Retirer un champ déclaratif reste déclaratif (la porte staging
-        # refusera l'application s'il manque un champ requis).
+        # Retirer decision/approval_option reste déclaratif (la porte staging
+        # refusera l'application s'il manque une décision requise) ; retirer
+        # le restore, non.
+        with_decision = copy.deepcopy(_policy())
+        with_decision["declarations"][SQL].update(decision=42, approval_option="a")
         self.assertTrue(verdict_carry._declarative_change(
+            json.dumps(with_decision).encode(), before))
+        self.assertFalse(verdict_carry._declarative_change(
             before, json.dumps(_policy({"checksum": _sha(SQL_TEXT), "lot": 10690})).encode()))
+        # Changer seulement la justification d'un trigger relu reste dû.
+        reviewed_trigger = copy.deepcopy(_policy())
+        reviewed_trigger["declarations"][SQL].update(
+            rejects_previous_writes=False, previous_writes_justification="lu")
+        moved_trigger = copy.deepcopy(reviewed_trigger)
+        moved_trigger["declarations"][SQL]["previous_writes_justification"] = "autre"
+        self.assertFalse(verdict_carry._declarative_change(
+            json.dumps(reviewed_trigger).encode(), json.dumps(moved_trigger).encode()))
         # Un champ inconnu inchangé reste admis ; seul un champ déclaratif bouge.
         with_future = copy.deepcopy(_policy())
         with_future["declarations"][SQL]["future"] = {"kept": True}
@@ -302,9 +349,7 @@ class DeclarationCarryTest(PgTestCase):
     def test_ok_verdicts_follow_declarative_fields_and_open_the_gate(self):
         self.verdict("rev1", self.reviewed)
         self.verdict("rev2", self.reviewed)
-        frozen = self.frozen_with(
-            rejects_previous_writes=False,
-            previous_writes_justification="Le trigger ouvre le dossier ; il ne refuse rien.")
+        frozen = self.frozen_with(decision=259316, approval_option="a")
         self.freeze(frozen)
         result = self.carry()
         self.assertEqual(result["result"], "carried", result)

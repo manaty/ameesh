@@ -52,13 +52,15 @@ favorable se reporte ainsi** : une adaptation peut répondre au blocage, son
 auteur juge donc la nouvelle tête, redésigné normalement.
 
 **Déclaration de staging (#10702)** — un delta limité à
-`.ameesh/staging-migrations.json` qui ne modifie que des champs déclaratifs
-d'entrées existantes (lot, restore, décision/option d'accord owner, refus
-d'écriture antérieure et sa justification) sans changer leurs clés de chemin
-SQL, leur `checksum`, ni le reste du fichier (`schema`, `exceptions`) est une
-adaptation mécanique : seuls les avis favorables se reportent. La porte
-staging continue de vérifier ces champs au gel appliqué ; un changement de SQL
-ou de `checksum` reste dû, ainsi qu'une entrée ajoutée ou retirée.
+`.ameesh/staging-migrations.json` qui ne modifie que les champs de référence
+d'accord owner (`decision`, `approval_option`) d'entrées existantes, sans
+changer leurs clés de chemin SQL, leur `checksum`, les champs relus que la
+porte tient pour acquis (`lot`, `restore`, `rejects_previous_writes`,
+`previous_writes_justification`), ni le reste du fichier (`schema`,
+`exceptions`), est une adaptation mécanique : seuls les avis favorables se
+reportent. La porte staging revérifie la décision owner signée au gel appliqué ;
+un changement de SQL ou de `checksum` reste dû, comme une entrée ajoutée ou
+retirée, un changement de restore, de lot ou de déclaration de trigger.
 
 **Sorties générées (#7323)** — une liste fermée versionnée sur la cible
 (`.ameesh/generated-files.json`) nomme les sorties et leurs contrôles.
@@ -877,14 +879,15 @@ def renumbering_of(cfg, row: Mapping, repo: str) -> Renumbering | None:
 #: #10235 : la déclaration de staging (`staging_migrations.POLICY_PATH`) porte
 #: l'empreinte de chaque migration déclarée, qui change avec son numéro
 _DECLARATIONS = ".ameesh/staging-migrations.json"
-#: #10702 : champs déclaratifs d'une entrée de la déclaration ; la clé (chemin
-#: SQL) et le `checksum` restent ceux de la tête relue
-_DECLARATION_FIELDS = frozenset((
-    "lot", "restore", "rejects_previous_writes", "previous_writes_justification",
-    "decision", "approval_option"))
+#: #10702 : seuls la décision owner et son option peuvent changer dans une
+#: entrée de la déclaration ; le chemin SQL, le `checksum`, le lot, le restore
+#: et la déclaration de trigger (`rejects_previous_writes`, sa justification)
+#: restent ceux de la tête relue, la porte tenant ces valeurs pour acquises
+_DECLARATION_FIELDS = frozenset(("decision", "approval_option"))
 #: marque de la preuve #10702 dans le refus d'adaptation, pour ne pas rejouer
 #: indéfiniment un même refus après la première tentative qui l'a portée
-_DECLARATION_PROOF = "only declarative fields of existing entries with the same checksum"
+_DECLARATION_PROOF = ("only decision and approval_option of existing entries with the "
+                      "same checksum and SQL path")
 
 
 def _declarations(blob: bytes | None) -> dict | None:
@@ -900,10 +903,10 @@ def _declarations(blob: bytes | None) -> dict | None:
 
 
 def _declarative_change(before: bytes | None, after: bytes | None) -> bool:
-    """#10702 : `after` ne diffère de `before` que par des champs déclaratifs
-    d'entrées existantes, de mêmes chemins SQL et de même `checksum` ; le reste
-    du fichier (`schema`, `exceptions`, autres clés) est inchangé. Illisible ou
-    douteux : non."""
+    """#10702 : `after` ne diffère de `before` que par `decision`/`approval_option`
+    d'entrées existantes, de mêmes chemins SQL et de même `checksum` ; lot,
+    restore, champs de trigger et reste du fichier (`schema`, `exceptions`,
+    autres clés) sont inchangés. Illisible ou douteux : non."""
     old, new = _declarations(before), _declarations(after)
     if old is None or new is None:
         return False
