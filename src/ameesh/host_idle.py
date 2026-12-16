@@ -337,7 +337,12 @@ def project(reading, history, agents, lots, *, now, idle_after_s=1800,
             only_session = False
         if updated is not None and not only_session:
             since = max(since, updated)
-        if wake_holds(lot, now + idle_after_s):
+        # #10672: a wake belongs to the lot's holder and its host. A lot
+        # another agent owns and this host only carries as an agent's session
+        # must not keep it up: #10664's unanswered 09:04Z wake on rel-01's
+        # lot held AG1 (codex1's review session) busy after staging, with no
+        # turn, lease or run, and no draining request issued.
+        if not only_session and wake_holds(lot, now + idle_after_s):
             busy = True
     # Closed lots are absent from the reduced projection: their latest update
     # is carried separately, or a close would not reset the quiet interval.
