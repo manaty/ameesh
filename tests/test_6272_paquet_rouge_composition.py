@@ -11,7 +11,9 @@ reste rc 1 et garde son empreinte.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.util
+import io
 import pathlib
 import sys
 import tempfile
@@ -122,7 +124,14 @@ class FreezeChecksRedTest(unittest.TestCase):
             repo=str(ROOT), name="banc-6272", target="main", carrier=99,
             base=None, local=True, no_packet_record=True, keep_worktree=False,
             keep_failed_hours=24.0, force=False, tests_timeout=10,
-            pilot="mesh-design", sender="mesh-design", contracts_budget=10)
+            pilot="mesh-design", sender="mesh-design", contracts_budget=10,
+            contract_publication="legacy")
+        self.manifest = {}
+
+        def capture(worktree_arg, path, text, **kwargs):
+            self.manifest["text"] = text
+            return "d" * 40
+
         with mock.patch.object(auto, "validate_target"), \
                 mock.patch.object(auto, "validate_branch"), \
                 mock.patch.object(auto, "PackageLock") as lock, \
@@ -141,6 +150,15 @@ class FreezeChecksRedTest(unittest.TestCase):
                                   return_value=freeze), \
                 mock.patch.object(auto, "check_client_types",
                                   return_value=clients), \
+                mock.patch.object(auto, "ensure_reference"), \
+                mock.patch.object(auto, "check_local_tests",
+                                  return_value=([], [], [])), \
+                mock.patch.object(auto, "composition_table",
+                                  return_value="## Composition (1 unité, 1 lot)\n"), \
+                mock.patch.object(auto, "write_composition",
+                                  side_effect=capture), \
+                mock.patch.object(auto, "run_inclusion",
+                                  return_value=(0, "inclusion ok")), \
                 mock.patch.object(auto, "remove_worktree"):
             lock.return_value.acquire.return_value = True
             lock.return_value.describe.return_value = "banc"
@@ -157,11 +175,52 @@ class FreezeChecksRedTest(unittest.TestCase):
             self.compose(freeze=(2, "hors d'un arbre ameesh", 0.1))
         self.assertNotIsInstance(caught.exception, auto.CompositionRed)
 
+    def test_freeze_checks_non_concluant_poursuit_sans_retrait(self):
+        """#10687 : rc 3 (délai dépassé) est non concluant, pas rc 5 ; la
+        composition poursuit et le résultat est consigné au manifeste."""
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = self.compose(
+                freeze=(3, auto.FREEZE_CHECKS_PROTOCOL_MARKER + "\n"
+                           "NC  lint L63 (240.1 s)\n"
+                           "    did not finish in 240 s — non concluant "
+                           "(délai dépassé, canon §3)\n"
+                           "non concluant : lint L63 (délai dépassé, canon §3 "
+                           ": ne retient ni gel ni paquet)\n", 240.2))
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertIn("freeze-checks : non concluant", out.getvalue())
+        self.assertIn("scripts/freeze-checks.py` : non concluant en 240.2 s",
+                      self.manifest["text"])
+        self.assertNotIn("scripts/freeze-checks.py` : vert", self.manifest["text"])
+
+    def test_ancien_rc_3_sans_marque_reste_une_panne(self):
+        """#10687 B (cx2) : sans la marque de protocole, rc 3 n'est pas
+        reclassé non concluant ; le contrat préexistant reste rouge/panne."""
+        with self.assertRaises(auto.PaquetAutoError) as caught:
+            self.compose(freeze=(3, "NC  lint L63 (240.1 s)\n"
+                                    "non concluant : lint L63\n", 240.2))
+        self.assertNotIsInstance(caught.exception, auto.CompositionRed)
+
     def test_types_clients_perimes_levent_composition_red(self):
         with self.assertRaises(auto.CompositionRed) as caught:
             self.compose(freeze=(0, "ok", 0.1),
                          clients=(False, "types clients périmés"))
         self.assertIn("types clients rouges", str(caught.exception))
+
+    def test_pr_body_non_concluant_dit_le_delai(self):
+        """#10687 : le corps de la PR distingue le délai non concluant."""
+        composition = auto.Composition(
+            units=[auto.Unit(1, "a" * 40, "b" * 40)],
+            discarded=[], head="c" * 40)
+        body = auto.pr_body(
+            name="banc", target="main", base_sha="a" * 40, carrier=99,
+            composition=composition,
+            candidates=[auto.Candidate(1, "a" * 40, title="lot")],
+            tests=[], inclusion_rc=0, freeze_seconds=240.2,
+            freeze_status="inconclusive")
+        self.assertIn("Freeze-checks : non concluant (240.2 s, délai dépassé, "
+                      "canon §3 : ne retient ni gel ni paquet).", body)
+        self.assertNotIn("Freeze-checks : vert", body)
 
 
 class FakeShell:

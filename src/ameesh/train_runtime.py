@@ -10,8 +10,8 @@ from __future__ import annotations
 import time
 
 from . import land, merge_queue, radar, train_ci, train_diagnosis, work_lifecycle
-from .train import (MemberDeferred, SCHEMA, TrainError, digest, evidence, identity,
-                    ordered)
+from .train import (DispatchNotSent, MemberDeferred, SCHEMA, TrainError,
+                    TrainObjectMissing, digest, evidence, identity, ordered)
 
 
 class Runtime:
@@ -297,7 +297,13 @@ class Runtime:
             self.repository.materialize(plan)
 
     def start_ci(self, plan):
-        self._materialize(plan)
+        try:
+            self._materialize(plan)
+        except TrainObjectMissing:
+            raise
+        except TrainError as exc:
+            # #10691 : rien n'est dispatché tant que le clone n'a pas le plan.
+            raise DispatchNotSent("train CI not dispatched: %s" % exc) from exc
         self.ci_adapter.start(plan)
 
     def ci_owes_runs(self, plan):
