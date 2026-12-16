@@ -1607,7 +1607,8 @@ class WorkflowRoutingTest(unittest.TestCase):
             self.assertIn("plan.outputs.plan_sha256", body,
                           "%s downloads the plan artifact without checking its digest" % job)
             self.assertIn("sha256sum -c", body)
-        self.assertEqual(set(consumers), {"psycopg", "psql", "fs-class"})
+        self.assertEqual(set(consumers), {"psycopg", "psycopg-apres", "psql",
+                                          "fs-class"})
         # #3198 : le job macOS de tests.yml est le verdict court de la couche
         # plateforme (L63/L66), sans plan ni base : il ne consomme pas
         # l'artefact `plan`. La suite complète macOS vit dans macos.yml.
@@ -1625,9 +1626,9 @@ class WorkflowRoutingTest(unittest.TestCase):
             self.assertEqual(name, self.REQUIRED)
         closure = self.needs_closure(jobs, self.REQUIRED) | {self.REQUIRED}
         self.assertEqual(closure, {"qualification", "plan", "plan-hotes", "cpu-hello", "version",
-                                   "psycopg", "psql", "platform-macos",
-                                   "doc-readers", "fs-class", "preflight-n1",
-                                   "tests"})
+                                   "psycopg", "psycopg-apres", "attente", "psql",
+                                   "platform-macos", "doc-readers", "fs-class",
+                                   "preflight-n1", "tests"})
         for job in sorted(closure):
             self.assertNotIn("AMEESH_LENT_RUNS_ON", str(jobs[job].get("runs-on", "")),
                              "%s is part of the required path" % job)

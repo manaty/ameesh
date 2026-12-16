@@ -816,7 +816,7 @@ class WorkflowTest(unittest.TestCase):
         text = WORKFLOW.read_text(encoding="utf-8")
         self.assertIn("--hosts-calibration auto", text)
         self.assertIn("GH_TOKEN: ${{ github.token }}", text)
-        plan_job = text.split("\n  plan:\n", 1)[1].split("\n  psycopg:\n", 1)[0]
+        plan_job = text.split("\n  plan:\n", 1)[1].split("\n  attente:\n", 1)[0]
         self.assertIn("actions: read", plan_job)
         self.assertIn("--hosts-calibration auto", plan_job)
 
