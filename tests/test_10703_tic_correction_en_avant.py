@@ -64,6 +64,18 @@ class ForwardFixTest(Base):
         self.assertFalse(any(c[1:3] == ["work", "note"] for c in self.shell.calls))
         self.assertEqual(1, len(self.shell.mails))
 
+    def test_undelivered_mail_leaves_no_mark_and_retries(self):
+        """B cx2/dev3 : courrier non livré, aucune marque ; le tic suivant
+        réessaie."""
+        self.history({HEAD: [HEAD2], HEAD2: [BASE]}, {BASE})
+        row = frozen(NOW - ph.SNAPSHOT_GRACE - 600)
+        with mock.patch.object(self.ctx, "mail", return_value=False) as mail:
+            result = ph.publish(self.ctx, row)
+            self.assertIn("correction en avant", result)
+            self.assertFalse(any(c[1:3] == ["work", "note"] for c in self.shell.calls))
+            ph.publish(self.ctx, row)
+            self.assertEqual(2, mail.call_count)
+
     def test_merge_above_composition_still_fails(self):
         self.history({HEAD: [BASE, HEAD2]}, {BASE})
         with self.assertRaisesRegex(ph.HoraireError, "illisible"):

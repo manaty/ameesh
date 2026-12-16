@@ -636,10 +636,12 @@ class Context:
         self.must("work", "note", str(lot), "-", "--actor", self.actor,
                   input_text=text, what="note au porteur #%d" % lot)
 
-    def mail(self, to: str, lot: int, body: str, *, info: bool = False) -> None:
+    def mail(self, to: str, lot: int, body: str, *, info: bool = False) -> bool:
+        """Rend True si le courrier est parti (#10703 : un appelant qui marque
+        « prévenu » ne marque qu'après livraison)."""
         if self.dry_run:
             self.say("[essai] courrier à %s (#%d) : %s" % (to, lot, body.splitlines()[0]))
-            return
+            return True
         # #3845 : `ameesh role run` retire AGENT_MAIL_NAME ; l'expéditeur est
         # l'acteur (le rôle), nommé explicitement.
         cmd = ["agent-mail", "send", to, "-", "--lot", str(lot), "--from", self.actor]
@@ -649,6 +651,8 @@ class Context:
         if result.returncode != 0:
             # Un courrier perdu ne défait pas le geste : il est dit au journal.
             self.say("courrier à %s non envoyé : %s" % (to, auto._tail(result.text, 5)))
+            return False
+        return True
 
 
 # ---------------------------------------------------------------------------
@@ -2708,14 +2712,16 @@ def forward_fix_left(ctx: Context, item: dict, sha: str, exc: HoraireError) -> s
     if not base:
         raise exc
     carrier = int(item["id"])
-    if not any(note.startswith(MARK_FORWARD + sha) for note in marks(item)):
+    # B cx2/dev3 : la marque ne se pose qu'après livraison du courrier ; un
+    # courrier perdu est réessayé au tic suivant.
+    if (not any(note.startswith(MARK_FORWARD + sha) for note in marks(item))
+            and ctx.mail(ctx.pilot, carrier,
+                         "#%d : tête %s regelée à la main au-dessus de la composition %s "
+                         "(correction en avant, sans instantané) : le tic horaire ne "
+                         "recompose ni ne publie ; ci-full et fusion au pilote "
+                         "(`ameesh ci run %d --full --sha %s`)."
+                         % (carrier, sha[:12], base[:12], carrier, sha))):
         ctx.note(carrier, MARK_FORWARD + sha + " (composition lue sur %s)" % base[:12])
-        ctx.mail(ctx.pilot, carrier,
-                 "#%d : tête %s regelée à la main au-dessus de la composition %s "
-                 "(correction en avant, sans instantané) : le tic horaire ne "
-                 "recompose ni ne publie ; ci-full et fusion au pilote "
-                 "(`ameesh ci run %d --full --sha %s`)."
-                 % (carrier, sha[:12], base[:12], carrier, sha))
     return ("#%d : tête %s = correction en avant au-dessus de la composition %s, "
             "laissée au pilote (#10703)" % (carrier, sha[:12], base[:12]))
 
