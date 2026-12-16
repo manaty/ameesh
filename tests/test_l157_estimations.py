@@ -201,7 +201,7 @@ class VersionOnlyTest(unittest.TestCase):
         # et reste vert hors demande de gel (tests/test_3251_...).
         # #5729 : la qualification entre dans les needs de l'agrégat.
         self.assertIn('--version-only "${{ needs.plan.outputs.version_only }}"', text)
-        self.assertIn("needs: [qualification, plan, version, psycopg, psql, "
+        self.assertIn("needs: [qualification, plan, version, psycopg, psycopg-apres, psql, "
                       "platform-macos, doc-readers, fs-class, preflight-n1]", text)
 
 

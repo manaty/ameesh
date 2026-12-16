@@ -539,7 +539,7 @@ class WorkflowTest(unittest.TestCase):
         # #3251 : la garde de version vit dans scripts/ci-agregat.py, appelé
         # par l'étape « bilan des parts » ; le job `version` reste une
         # dépendance du check requis, comme toutes les parts lues par le bilan.
-        self.assertIn("needs: [qualification, plan, version, psycopg, psql, "
+        self.assertIn("needs: [qualification, plan, version, psycopg, psycopg-apres, psql, "
                       "platform-macos, doc-readers, fs-class, preflight-n1]", text)
         self.assertIn('--version "${{ needs.version.result }}"', text)
         # La version est lue avant les voies version seule et doc seule : le
