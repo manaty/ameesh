@@ -193,8 +193,8 @@ class VersionOnlyTest(unittest.TestCase):
         # reprend scripts/version-only.py) ; ses matrices sont vides pour une PR
         # de version seule, et le bilan l'accepte
         self.assertIn("python3 scripts/test-plan.py plan", text)
-        self.assertIn("if: needs.plan.outputs.psycopg != '[]'", text)
-        self.assertIn("if: needs.plan.outputs.psql != '[]'", text)
+        self.assertIn("if: always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.psycopg != '[]'", text)
+        self.assertIn("if: always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.psql != '[]'", text)
         self.assertIn("needs.plan.outputs.code == 'true'", text)
         # #3251 : la voie version seule est lue par scripts/ci-agregat.py,
         # appelé par l'étape « bilan des parts » ; il ne demande aucune part

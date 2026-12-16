@@ -174,6 +174,29 @@ class MeasureRunTest(unittest.TestCase):
         self.assertEqual(measure["drivers"]["psql"]["h1"]["charge_per_s"], 0.75)
 
 
+class CpuModelSpeedTest(unittest.TestCase):
+    def test_only_hosts_actually_routed_are_probed(self):
+        self.assertEqual(plan.routed_hosts({"parts": {"psql": [], "psycopg": []}}), [])
+        preliminary = _routed_plan([("psql", "psql 1/2", "ci-2", 1),
+                                    ("psql", "psql 2/2", "ci-3", 1),
+                                    ("psycopg", "psycopg 1/1", "ci-2", 1)])
+        self.assertEqual(plan.routed_hosts(preliminary), ["ci-2", "ci-3"])
+
+    def test_swap_and_unknown_keep_fallback(self):
+        fallback = {"ci-1": 0.8, "ci-2": 0.8, "ci-3": 1.0, "ci-4": 0.9}
+        models = {"ci-1": "AMD EPYC 7401P 24-Core Processor",
+                  "ci-2": "AMD EPYC 7402P 24-Core Processor",
+                  "ci-3": "AMD EPYC 7401P 24-Core Processor",
+                  "ci-4": "unknown"}
+        self.assertEqual(plan.cpu_model_speeds(models, fallback),
+                         {"ci-1": 0.75, "ci-2": 1.0, "ci-3": 0.75, "ci-4": 0.9})
+        self.assertEqual(fallback["ci-2"], 0.8)
+
+    def test_missing_model_and_unrouted_host(self):
+        self.assertEqual(plan.cpu_model_speeds({"other": "AMD EPYC 7402P"},
+                                                {"ci-1": 0.7}), {"ci-1": 0.7})
+
+
 class ApplyCalibrationTest(unittest.TestCase):
     def test_fresh_measurement_replaces_speeds_and_keeps_runners(self):
         spec = json.dumps({h: {"runners": 8, "speed": 1.0} for h in HOSTS})
@@ -608,6 +631,29 @@ class MakePlanCalibrationTest(unittest.TestCase):
     @staticmethod
     def _modules(p, driver):
         return sorted(m for part in p["parts"][driver] for m in part["modules"])
+
+    def test_cpu_hello_changes_weights_without_changing_routed_hosts(self):
+        ref = "refs/heads/integration/paquet-cpu"
+        preliminary = self._plan("push", ref=ref, hosts_file=plan.HOSTS_FILE)
+        final = self._plan("push", ref=ref, hosts_file=plan.HOSTS_FILE,
+                           routed_plan=preliminary,
+                           cpu_models={"ameesh-ci-2": "AMD EPYC 7402P",
+                                       "ameesh-ci-3": "AMD EPYC 7401P"})
+        self.assertEqual(plan.routed_hosts(final), plan.routed_hosts(preliminary))
+        for driver in ("psql", "psycopg"):
+            self.assertEqual(self._modules(final, driver), self._modules(preliminary, driver))
+            for part in final["parts"][driver]:
+                if part["host"] == "ameesh-ci-2":
+                    self.assertEqual(part["speed"], 1.0)
+                if part["host"] == "ameesh-ci-3":
+                    self.assertEqual(part["speed"], 0.75)
+
+    def test_empty_preliminary_plan_does_not_route(self):
+        ref = "refs/heads/integration/paquet-cpu"
+        preliminary = self._plan("push", ref=ref, hosts="off", hosts_file=plan.HOSTS_FILE)
+        final = self._plan("push", ref=ref, hosts_file=plan.HOSTS_FILE,
+                           routed_plan=preliminary, cpu_models={})
+        self.assertEqual(plan.routed_hosts(final), [])
 
     def test_fresh_measurement_replaces_file_speeds_and_keeps_both_drivers(self):
         ref = "refs/heads/integration/paquet-h-20261215-01"

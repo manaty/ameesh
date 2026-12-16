@@ -14,6 +14,7 @@ court L63/L66 resté dans `tests.yml`.
 from __future__ import annotations
 
 import os
+import re
 import unittest
 
 from ameesh import plan_git, train_contracts
@@ -51,6 +52,20 @@ class ContractTest(unittest.TestCase):
         # #8436 : 12 + 12 = 24 jobs, le pool des 24 runners.
         self.assertEqual({job for job in jobs if job.startswith("psql ")},
                          {"psql %d/12" % n for n in range(1, 13)})
+
+    def test_required_jobs_match_workflow_display_names(self):
+        contract, = train_contracts.ameesh()
+        with open(os.path.join(ROOT, contract.called), encoding="utf-8") as f:
+            workflow = f.read()
+        names = set(re.findall(r"^    name: (.+)$", workflow, re.MULTILINE))
+        for job in contract.jobs:
+            if re.fullmatch(r"(?:psycopg|psql) \d+/12", job):
+                driver = job.split()[0]
+                self.assertIn(f"{driver} ${{{{ matrix.part }}}}/${{{{ needs.plan.outputs.{driver}_parts }}}}", names)
+            elif job == "tests":
+                self.assertTrue(any("|| 'tests')" in name for name in names))
+            else:
+                self.assertIn(job, names)
 
     def test_the_aggregate_classifier_is_a_packet_proof_source(self):
         # #3251 : la sémantique de l'agrégat `tests` vit dans

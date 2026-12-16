@@ -385,8 +385,8 @@ jobs:
   # L157, L161a, L161f : nature of the change (version or documentation only,
   # lot PR only; merge commit against its target), the branch context
   # (release PRs keep the full suite) and the plan of the run, from the map
-  plan:
-    name: plan
+  plan-hotes:
+    name: plan-hotes
     # #3198 : l'étiquette `ci-macos` (suite complète macOS dans macos.yml) est
     # un évènement `labeled` comme un gel. Elle doit laisser ce workflow
     # entièrement silencieux : sans cette garde, la porte de gel refuserait
@@ -425,6 +425,7 @@ jobs:
       AMEESH_CI_REUSE: ${{ needs.qualification.outputs.reuse }}
       AMEESH_CI_REUSE_DETAIL: ${{ needs.qualification.outputs.detail }}
     outputs:
+      routed_hosts: ${{ steps.plan.outputs.routed_hosts }}
       client_types: ${{ steps.client_types.outcome }}
       version_only: ${{ steps.plan.outputs.version_only }}
       docs_only: ${{ steps.plan.outputs.docs_only }}
@@ -749,6 +750,107 @@ jobs:
         run: echo "sha256=$(sha256sum plan.json | awk '{print $1}')" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
+          name: plan-hotes
+          path: plan.json
+          retention-days: 3
+
+  cpu-hello:
+    needs: plan-hotes
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && github.event.label.name != 'ci-macos' && needs.plan-hotes.outputs.routed_hosts != '[]' && needs.plan-hotes.outputs.routed_hosts != '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        host: ${{ fromJSON(needs.plan-hotes.outputs.routed_hosts) }}
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format('["self-hosted", "linux", "ameesh-ci-pool", "{0}"]', matrix.host)) || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    steps:
+      - name: modèle CPU
+        env:
+          HOST_LABEL: ${{ matrix.host }}
+        run: |
+          mkdir -p cpu
+          awk -F: '/^model name[[:space:]]*:/ {sub(/^[[:space:]]+/, "", $2); print $2; exit}' /proc/cpuinfo > "cpu/$HOST_LABEL"
+          printf 'host=%s boot_id=%s model=%s\n' "$HOST_LABEL" "$(cat /proc/sys/kernel/random/boot_id)" "$(cat "cpu/$HOST_LABEL")"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cpu-${{ matrix.host }}
+          path: cpu/${{ matrix.host }}
+          retention-days: 3
+
+  plan:
+    name: plan
+    needs: [qualification, plan-hotes, cpu-hello]
+    if: ${{ always() && !cancelled() && needs.plan-hotes.result == 'success' && github.event.label.name != 'ci-macos' }}
+    runs-on: ${{ inputs.psql-full && 'ubuntu-latest' || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.AMEESH_CI_PRIO == 'on' && (startsWith(github.ref, 'refs/heads/integration/') || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.base_ref, 'integration/') || startsWith(github.base_ref, 'release/') || startsWith(github.head_ref, 'integration/') || startsWith(github.head_ref, 'release/') || (github.event_name == 'pull_request' && contains(fromJSON(vars.AMEESH_CI_PRIO_PRS || '[]'), github.event.pull_request.number)) || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && '["self-hosted", "linux", "ameesh-ci-pool"]' || '["self-hosted", "linux", "ameesh-ci"]') || 'ubuntu-latest') }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      client_types: ${{ needs.plan-hotes.outputs.client_types }}
+      version_only: ${{ steps.plan.outputs.version_only }}
+      docs_only: ${{ steps.plan.outputs.docs_only }}
+      reuse: ${{ steps.plan.outputs.reuse }}
+      doc_readers: ${{ steps.plan.outputs.doc_readers }}
+      code: ${{ steps.plan.outputs.code }}
+      psycopg: ${{ steps.plan.outputs.psycopg }}
+      psycopg_parts: ${{ steps.plan.outputs.psycopg_parts }}
+      psql: ${{ steps.plan.outputs.psql }}
+      psql_parts: ${{ steps.plan.outputs.psql_parts }}
+      psycopg_hosts: ${{ steps.plan.outputs.psycopg_hosts }}
+      psql_hosts: ${{ steps.plan.outputs.psql_hosts }}
+      release: ${{ needs.plan-hotes.outputs.release }}
+      plan_sha256: ${{ steps.digest.outputs.sha256 }}
+      mode: ${{ needs.plan-hotes.outputs.mode }}
+      sha: ${{ needs.plan-hotes.outputs.sha }}
+      base: ${{ needs.plan-hotes.outputs.base }}
+      plan_base: ${{ needs.plan-hotes.outputs.plan_base }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: carte/carte.json.gz
+          key: carte-${{ needs.plan-hotes.outputs.plan_base || github.event.before || github.sha }}
+          restore-keys: carte-
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: plan-hotes
+          path: preliminary
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: ${{ needs.cpu-hello.result != 'skipped' }}
+        continue-on-error: true
+        with:
+          pattern: cpu-*
+          path: cpu
+          merge-multiple: true
+      - id: plan
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+          PSQL_FULL: ${{ inputs.psql-full }}
+          AMEESH_CI_HOSTS: ${{ vars.AMEESH_CI_HOSTS }}
+          AMEESH_CI_PRIO: ${{ vars.AMEESH_CI_PRIO }}
+          GH_TOKEN: ${{ github.token }}
+          PLAN_BASE: ${{ needs.plan-hotes.outputs.plan_base || github.event.before || 'HEAD^1' }}
+          PLAN_MODE: ${{ needs.plan-hotes.outputs.mode || 'auto' }}
+          REUSE: ${{ needs.qualification.outputs.reuse }}
+          REUSE_DETAIL: ${{ needs.qualification.outputs.detail }}
+        run: |
+          python3 scripts/test-plan.py plan --out plan.json --map carte/carte.json.gz \
+            --hosts-calibration auto --routed-plan preliminary/plan.json --cpu-models cpu \
+            --event "${{ github.event_name }}" --base "$PLAN_BASE" --ref "$GITHUB_REF" \
+            --base-ref "$BASE_REF" --head-ref "$HEAD_REF" --mode "$PLAN_MODE" \
+            --psql-full "$PSQL_FULL" --reuse "$REUSE" --reuse-detail "$REUSE_DETAIL" \
+            --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY" --annotations
+      - id: digest
+        run: echo "sha256=$(sha256sum plan.json | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
           name: plan
           path: plan.json
           retention-days: 3
@@ -756,7 +858,7 @@ jobs:
   psycopg:
     name: psycopg ${{ matrix.part }}/${{ needs.plan.outputs.psycopg_parts }}
     needs: plan
-    if: needs.plan.outputs.psycopg != '[]' && github.event.label.name != 'ci-macos'
+    if: always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.psycopg != '[]' && github.event.label.name != 'ci-macos'
     runs-on: ${{ inputs.psql-full && 'ubuntu-latest' || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.AMEESH_CI_PRIO == 'on' && (startsWith(github.ref, 'refs/heads/integration/') || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.base_ref, 'integration/') || startsWith(github.base_ref, 'release/') || startsWith(github.head_ref, 'integration/') || startsWith(github.head_ref, 'release/') || (github.event_name == 'pull_request' && contains(fromJSON(vars.AMEESH_CI_PRIO_PRS || '[]'), github.event.pull_request.number)) || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && (fromJSON(needs.plan.outputs.psycopg_hosts || '{}')[format('{0}', matrix.part)] && format('["self-hosted", "linux", "ameesh-ci-pool", "{0}"]', fromJSON(needs.plan.outputs.psycopg_hosts || '{}')[format('{0}', matrix.part)]) || '["self-hosted", "linux", "ameesh-ci-pool"]') || '["self-hosted", "linux", "ameesh-ci"]') || 'ubuntu-latest') }}
     # #2292 : à 4 parts, 14,3-30,5 min sous saturation sur les cinq derniers
     # paquets, et les parts 4/4 de h-1800 puis 1/4 de h-1900 ont été coupées à
@@ -1056,7 +1158,7 @@ jobs:
   psql:
     name: psql ${{ matrix.part }}/${{ needs.plan.outputs.psql_parts }}
     needs: plan
-    if: needs.plan.outputs.psql != '[]' && github.event.label.name != 'ci-macos'
+    if: always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.psql != '[]' && github.event.label.name != 'ci-macos'
     runs-on: ${{ inputs.psql-full && 'ubuntu-latest' || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.AMEESH_CI_PRIO == 'on' && (startsWith(github.ref, 'refs/heads/integration/') || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.base_ref, 'integration/') || startsWith(github.base_ref, 'release/') || startsWith(github.head_ref, 'integration/') || startsWith(github.head_ref, 'release/') || (github.event_name == 'pull_request' && contains(fromJSON(vars.AMEESH_CI_PRIO_PRS || '[]'), github.event.pull_request.number)) || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && (fromJSON(needs.plan.outputs.psql_hosts || '{}')[format('{0}', matrix.part)] && format('["self-hosted", "linux", "ameesh-ci-pool", "{0}"]', fromJSON(needs.plan.outputs.psql_hosts || '{}')[format('{0}', matrix.part)]) || '["self-hosted", "linux", "ameesh-ci-pool"]') || '["self-hosted", "linux", "ameesh-ci"]') || 'ubuntu-latest') }}
     # #880 : sur une PR, la part psql est une seule part « pilote » ; mesurée
     # 21,7-26,1 min au repos et 30,4-31,0 min sous saturation (8/8 runners),
@@ -1173,6 +1275,7 @@ jobs:
     needs: plan
     # #3749 : le nocturne psql lancé à la main n'a aucune part psycopg à rejouer
     if: >-
+      always() && !cancelled() && needs.plan.result == 'success' &&
       needs.plan.outputs.code == 'true' &&
       needs.plan.outputs.psycopg != '[]' &&
       (github.event_name == 'workflow_dispatch' ||
@@ -1342,7 +1445,7 @@ jobs:
   platform-macos:
     name: plateforme macOS
     needs: plan
-    if: needs.plan.outputs.reuse != 'true' && needs.plan.outputs.code == 'true' && github.event.label.name != 'ci-macos'
+    if: always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.reuse != 'true' && needs.plan.outputs.code == 'true' && github.event.label.name != 'ci-macos'
     runs-on: macos-26-intel
     timeout-minutes: 20
     env:
@@ -1377,7 +1480,7 @@ jobs:
   doc-readers:
     name: lecteurs de la doc
     needs: plan
-    if: needs.plan.outputs.docs_only == 'true' && github.event.label.name != 'ci-macos'
+    if: always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.docs_only == 'true' && github.event.label.name != 'ci-macos'
     runs-on: ${{ inputs.psql-full && 'ubuntu-latest' || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.AMEESH_CI_PRIO == 'on' && (startsWith(github.ref, 'refs/heads/integration/') || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.base_ref, 'integration/') || startsWith(github.base_ref, 'release/') || startsWith(github.head_ref, 'integration/') || startsWith(github.head_ref, 'release/') || (github.event_name == 'pull_request' && contains(fromJSON(vars.AMEESH_CI_PRIO_PRS || '[]'), github.event.pull_request.number)) || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && '["self-hosted", "linux", "ameesh-ci-pool"]' || '["self-hosted", "linux", "ameesh-ci"]') || 'ubuntu-latest') }}
     timeout-minutes: 10
     env:
@@ -1615,7 +1718,7 @@ jobs:
     name: Python 3.14 smoke (optional)
     continue-on-error: true
     needs: plan
-    if: github.event.label.name != 'ci-macos' && needs.plan.outputs.reuse != 'true' && needs.plan.outputs.code == 'true'
+    if: always() && !cancelled() && needs.plan.result == 'success' && github.event.label.name != 'ci-macos' && needs.plan.outputs.reuse != 'true' && needs.plan.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -1658,7 +1761,7 @@ jobs:
   preflight-n1:
     name: préflight N-1 (vm.sh)
     needs: plan
-    if: github.event.label.name != 'ci-macos' && needs.plan.outputs.reuse != 'true' && needs.plan.outputs.code == 'true'
+    if: always() && !cancelled() && needs.plan.result == 'success' && github.event.label.name != 'ci-macos' && needs.plan.outputs.reuse != 'true' && needs.plan.outputs.code == 'true'
     runs-on: ${{ inputs.psql-full && 'ubuntu-latest' || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.AMEESH_CI_PRIO == 'on' && (startsWith(github.ref, 'refs/heads/integration/') || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.base_ref, 'integration/') || startsWith(github.base_ref, 'release/') || startsWith(github.head_ref, 'integration/') || startsWith(github.head_ref, 'release/') || (github.event_name == 'pull_request' && contains(fromJSON(vars.AMEESH_CI_PRIO_PRS || '[]'), github.event.pull_request.number)) || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && '["self-hosted", "linux", "ameesh-ci-pool"]' || '["self-hosted", "linux", "ameesh-ci"]') || 'ubuntu-latest') }}
     timeout-minutes: 10
     permissions:
@@ -1692,7 +1795,7 @@ jobs:
   profil-nu:
     name: profil nu (modules)
     needs: plan
-    if: github.event.label.name != 'ci-macos' && needs.plan.outputs.reuse != 'true' && needs.plan.outputs.code == 'true'
+    if: always() && !cancelled() && needs.plan.result == 'success' && github.event.label.name != 'ci-macos' && needs.plan.outputs.reuse != 'true' && needs.plan.outputs.code == 'true'
     runs-on: ${{ inputs.psql-full && 'ubuntu-latest' || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.AMEESH_CI_PRIO == 'on' && (startsWith(github.ref, 'refs/heads/integration/') || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.base_ref, 'integration/') || startsWith(github.base_ref, 'release/') || startsWith(github.head_ref, 'integration/') || startsWith(github.head_ref, 'release/') || (github.event_name == 'pull_request' && contains(fromJSON(vars.AMEESH_CI_PRIO_PRS || '[]'), github.event.pull_request.number)) || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && '["self-hosted", "linux", "ameesh-ci-pool"]' || '["self-hosted", "linux", "ameesh-ci"]') || 'ubuntu-latest') }}
     timeout-minutes: 10
     permissions:

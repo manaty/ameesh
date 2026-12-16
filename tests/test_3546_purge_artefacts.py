@@ -115,6 +115,10 @@ class DecisionTest(unittest.TestCase):
         self.assertEqual(purge.famille("flux-psql-12"), "flux-psql")
         self.assertEqual(purge.famille("leaks"), "leaks")
         self.assertEqual(purge.famille("plan-mesure"), "plan-mesure")
+        self.assertEqual(purge.famille("plan-hotes"), "plan-hotes")
+        self.assertEqual(purge.famille("cpu-ci-2"), "cpu")
+        self.assertEqual(purge.RETENTION_H["cpu"], 72)
+        self.assertEqual(purge.RETENTION_H["plan-hotes"], 72)
         self.assertIsNone(purge.famille("inconnu-3"))
 
     def test_mesure_d_un_run_termine_supprimee_meme_recente(self):

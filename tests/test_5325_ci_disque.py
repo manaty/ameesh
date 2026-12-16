@@ -357,7 +357,7 @@ class WorkflowTest(unittest.TestCase):
             self.assertIn("&disque_menage" if nom == "psycopg" else "*disque_menage", job, nom)
 
     def test_le_plan_mesure_sans_elaguer(self):
-        plan = _job(self.texte, "plan")
+        plan = _job(self.texte, "plan-hotes")
         self.assertIn("&disque_rapport", plan)
         self.assertNotIn("disque_menage", plan)
 

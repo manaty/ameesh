@@ -3594,7 +3594,7 @@ class WorkflowTest(unittest.TestCase):
     def test_dynamic_matrices(self):
         for driver in ("psycopg", "psql"):
             self.assertIn(f"part: ${{{{ fromJSON(needs.plan.outputs.{driver}) }}}}", self.text)
-            self.assertIn(f"if: needs.plan.outputs.{driver} != '[]'", self.text)
+            self.assertIn(f"if: always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.{driver} != '[]'", self.text)
         # L161f review (2): with code changed, an empty psycopg matrix is an
         # error. #3251 : le classifieur de l'agrégat porte la règle (psql sans
         # part = saut légitime, psycopg vide = négatif) ; l'étape lui passe les

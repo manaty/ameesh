@@ -60,7 +60,7 @@ class WorkflowFsClassTest(unittest.TestCase):
         condition = self.job.split("    if:", 1)[1].split("    runs-on:", 1)[0]
         self.assertNotIn("github.head_ref", condition)
         self.assertNotIn("github.base_ref", condition)
-        plan = _job(self.texte, "plan")
+        plan = _job(self.texte, "plan-hotes")
         self.assertIn("release: ${{ steps.release.outputs.release }}", plan)
         self.assertIn('case "$BASE_REF" in release/*) release=true ;; esac', plan)
         self.assertIn('case "$HEAD_REF" in release/*) release=true ;; esac', plan)
