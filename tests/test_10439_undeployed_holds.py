@@ -470,6 +470,7 @@ class ReconcileTest(unittest.TestCase):
                                return_value=lot(impact)), \
              mock.patch.object(uh, "_current_holds", return_value={}), \
              mock.patch.object(uh, "_footprint_lots", return_value={}), \
+             mock.patch.object(uh, "_deferrals", return_value={}), \
              mock.patch.object(uh, "_write", return_value=True) as write:
             outcome = uh.reconcile_from_db(
                 object(), object(), report_, dry_run=False, now=2000.0)
@@ -497,6 +498,7 @@ class ReconcileTest(unittest.TestCase):
              mock.patch.object(uh, "_current_holds",
                                return_value={10439: {"vm-adapter": 1000.0}}), \
              mock.patch.object(uh, "_footprint_lots", return_value={}), \
+             mock.patch.object(uh, "_deferrals", return_value={}), \
              mock.patch.object(uh, "_write", return_value=True) as write:
             outcome = uh.reconcile_from_db(
                 object(), object(), report_, dry_run=False, now=2000.0)
@@ -519,6 +521,7 @@ class ReconcileTest(unittest.TestCase):
                                return_value=lot(impact)), \
              mock.patch.object(uh, "_current_holds", return_value={}), \
              mock.patch.object(uh, "_footprint_lots", return_value={}), \
+             mock.patch.object(uh, "_deferrals", return_value={}), \
              mock.patch.object(uh, "_write") as write:
             outcome = uh.reconcile_from_db(
                 object(), object(), report_, dry_run=True, now=2000.0)

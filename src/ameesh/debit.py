@@ -372,6 +372,12 @@ def _version_gt(left: tuple[int, int, int], right: tuple[int, int, int] | None) 
     return right is not None and left > right
 
 
+def _probe_actor(name) -> bool:
+    """L'acteur mécanique de la sonde de déploiement (#10658) ?"""
+    from .undeployed_holds import ACTOR_PREFIX
+    return str(name or "").startswith(ACTOR_PREFIX)
+
+
 def _has_undeployed_hold(ident: int, holds, *, known, states,
                          milestones) -> bool:
     """#10439 : ce lot livré porte-t-il un hold de déploiement encore actif ?
@@ -2428,8 +2434,12 @@ def build(*, items: Iterable[Mapping[str, Any]],
             # #3498 : la déclaration externe est un geste de pilote ; un hold
             # ordinaire qui la porte ne soustrait pas son lot à `--check`.
             declared = planned_waits.external_hold(note, executors=human_routes)
+            # #10658 : la sonde de déploiement transcrit sur le lot de pose
+            # l'attente owner d'un différé décidé par un pilote ; son acteur
+            # mécanique n'est pas un pilote (sa levée ne lève que la sienne).
             if declared is not None and holds_authoritative \
-                    and hold.get("pilot") is False:
+                    and hold.get("pilot") is False \
+                    and not _probe_actor(hold.get("by")):
                 unreadable.append(
                     "lot %d: external wait declared by %s, not a pilot hold: "
                     "it stays an agent wait (#3498)"

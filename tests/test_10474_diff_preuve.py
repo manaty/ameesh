@@ -371,6 +371,7 @@ class UnprovenCountTest(unittest.TestCase):
                                side_effect=[proven, unproven]), \
              mock.patch.object(uh, "_current_holds", return_value={}), \
              mock.patch.object(uh, "_footprint_lots", return_value={}), \
+             mock.patch.object(uh, "_deferrals", return_value={}), \
              mock.patch.object(uh, "_write", return_value=True):
             outcome = uh.reconcile_from_db(
                 object(), object(), report([pair("a", "vm-adapter", dc.BEHIND)]),
