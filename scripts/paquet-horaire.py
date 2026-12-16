@@ -2656,11 +2656,68 @@ def snapshot_pending(ctx: Context, item: dict, sha: str, exc: HoraireError) -> s
     """
     frozen = frozen_ts(item)
     if not frozen or ctx.now - frozen >= SNAPSHOT_GRACE:
-        raise exc
+        return forward_fix_left(ctx, item, sha, exc)
     return ("#%d : tête gelée %s il y a %d min sans composition lisible "
             "(instantané attendu, délai %d min) : le tic suivant relit ; %s"
             % (int(item["id"]), sha[:12], int(ctx.now - frozen) // 60,
                SNAPSHOT_GRACE // 60, exc))
+
+
+#: #10703 : commits simples remontés au plus pour reconnaître une correction
+#: en avant poussée à la main au-dessus d'une composition lisible.
+FORWARD_FIX_DEPTH = 8
+MARK_FORWARD = MARK + "correction en avant au pilote "
+
+
+def forward_fix_base(ctx: Context, item: dict, sha: str) -> str:
+    """#10703 : la tête composée sous `sha` si `sha` n'est qu'une suite de
+    commits simples (un parent chacun : correction en avant poussée à la main)
+    au-dessus d'une tête dont la composition est lisible ; sinon "".
+
+    Une fusion (nouveau lot, résolution) arrête la remontée : seule une
+    retouche à la main, qui ne change pas les membres, est reconnue."""
+    name = auto.package_name(str(item.get("branch") or ""))
+    if not name:
+        return ""
+    from ameesh.packet_snapshot import SnapshotError
+    from ameesh.db import DbError
+    read = sha
+    for _ in range(FORWARD_FIX_DEPTH):
+        result = ctx.git("rev-list", "--parents", "-n", "1", read)
+        parents = result.stdout.split()[1:] if result.returncode == 0 else []
+        if len(parents) != 1:
+            return ""
+        read = parents[0]
+        try:
+            auto.composition_text(ctx.repo, read, name, target=ctx.target,
+                                  carrier=int(item["id"]), through_target_merge=True)
+        except (auto.InputError, SnapshotError, DbError):
+            continue
+        return read
+    return ""
+
+
+def forward_fix_left(ctx: Context, item: dict, sha: str, exc: HoraireError) -> str:
+    """#10703 (récidive de #10515) : une correction en avant poussée à la
+    main et regelée n'a jamais d'instantané de composition ; passé
+    `SNAPSHOT_GRACE`, le tic la laisse au pilote (qui a regelé et demande la
+    ci-full) au lieu de sortir en rc 1 à chaque passage. Ni recomposition
+    (elle perdrait la correction) ni ci-full demandée ici ; pilote prévenu
+    une fois par tête. Aucune composition lisible en amont : échec inchangé."""
+    base = forward_fix_base(ctx, item, sha)
+    if not base:
+        raise exc
+    carrier = int(item["id"])
+    if not any(note.startswith(MARK_FORWARD + sha) for note in marks(item)):
+        ctx.note(carrier, MARK_FORWARD + sha + " (composition lue sur %s)" % base[:12])
+        ctx.mail(ctx.pilot, carrier,
+                 "#%d : tête %s regelée à la main au-dessus de la composition %s "
+                 "(correction en avant, sans instantané) : le tic horaire ne "
+                 "recompose ni ne publie ; ci-full et fusion au pilote "
+                 "(`ameesh ci run %d --full --sha %s`)."
+                 % (carrier, sha[:12], base[:12], carrier, sha))
+    return ("#%d : tête %s = correction en avant au-dessus de la composition %s, "
+            "laissée au pilote (#10703)" % (carrier, sha[:12], base[:12]))
 
 
 def waived(item: dict) -> bool:
