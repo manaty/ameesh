@@ -212,6 +212,35 @@ class ScriptTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertNotIn("RED", out)
 
+    def test_delai_depasse_est_non_concluant(self):
+        """#10687 : un contrôle coupé par son délai n'est pas un rouge (§3)."""
+        self.assertEqual(script.INCONCLUSIVE_RC, freeze_checks.INCONCLUSIVE_RC)
+        old = script.TIMEOUT
+        script.TIMEOUT = 0.2
+        self.addCleanup(setattr, script, "TIMEOUT", old)
+        code, out = self.main(
+            self.tree(), (("vert", ["-c", "pass"]),
+                          ("lent", ["-c", "import time; time.sleep(2)"])))
+        self.assertEqual(code, script.INCONCLUSIVE_RC, out)
+        self.assertIn("ok  vert", out)
+        self.assertIn("NC  lent", out)
+        self.assertNotIn("RED", out)
+        self.assertIn("did not finish in 0.2 s", out)
+        self.assertIn("non concluant : lent (délai dépassé", out)
+
+    def test_un_rouge_reste_rouge_meme_avec_un_delai(self):
+        """#10687 : un vrai rouge par le contenu garde rc 1 et RED."""
+        old = script.TIMEOUT
+        script.TIMEOUT = 0.2
+        self.addCleanup(setattr, script, "TIMEOUT", old)
+        code, out = self.main(
+            self.tree(), (("lent", ["-c", "import time; time.sleep(2)"]),
+                          ("rouge", ["-c", "import sys; print('la faute'); sys.exit(1)"])))
+        self.assertEqual(code, 1, out)
+        self.assertIn("NC  lent", out)
+        self.assertIn("RED rouge", out)
+        self.assertIn("non concluant : lent (délai dépassé", out)
+
     def test_erreur_de_syntaxe_rougit_la_compilation(self):
         root = self.tree()
         pathlib.Path(root, "tests", "test_casse.py").write_text("def (:\n", encoding="utf-8")
@@ -360,11 +389,24 @@ class GuardTest(unittest.TestCase):
                                       "sys.exit(1 if os.path.exists('non-suivi.txt') else 0)\n")
         self.assertEqual(freeze_checks.run(self.repo.root, sha)["result"], "green")
 
-    def test_delai_depasse_refuse(self):
+    def test_delai_depasse_est_non_concluant(self):
+        """#10687 : un script coupé par son délai n'est pas un rouge ; §3."""
         sha = self.repo.commit(script="import time\ntime.sleep(120)\n")
-        with self.assertRaises(freeze_checks.Refused) as ctx:
-            freeze_checks.run(self.repo.root, sha, timeout=1)
-        self.assertEqual(ctx.exception.cause, "checks-incomplete")
+        result = freeze_checks.run(self.repo.root, sha, timeout=1)
+        self.assertEqual(result["result"], "inconclusive")
+        self.assertIn("did not finish in 1 s", result["why"])
+
+    def test_sortie_non_concluante_du_script(self):
+        """#10687 : le rc 3 du script est un non concluant, pas un rouge."""
+        sha = self.repo.commit(script=(
+            "import sys\n"
+            "print('NC lint L63 (240.1 s)')\n"
+            "print('non concluant : lint L63 (délai dépassé, canon §3 : ne "
+            "retient ni gel ni paquet)')\n"
+            "sys.exit(3)\n"))
+        result = freeze_checks.run(self.repo.root, sha)
+        self.assertEqual(result["result"], "inconclusive")
+        self.assertIn("NC lint L63", result["output"])
 
     def test_resolution_du_depot(self):
         sha = self.repo.commit()
@@ -501,6 +543,25 @@ class CliTest(PgTestCase):
         self.assertIn("compilation ok", proc.stdout)
         self.assertEqual([m["sha"] for m in self.frozen()], [sha])
 
+    def test_non_concluant_gele_et_le_journalise(self):
+        """#10687 : un délai dépassé au gel est non concluant et n'empêche
+        pas le gel ; le motif reste dans la note du jalon (canon §3)."""
+        sha = self.repo.commit(script=(
+            "import sys\n"
+            "print('NC lint L63 (240.1 s)')\n"
+            "print('    did not finish in 240 s — non concluant (délai dépassé, "
+            "canon §3)')\n"
+            "print('non concluant : lint L63 (délai dépassé, canon §3 : ne "
+            "retient ni gel ni paquet)')\n"
+            "sys.exit(3)\n"))
+        proc = self.freeze(sha, "--note", "regel")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("static checks: non-conclusive", proc.stdout)
+        frozen = self.frozen()
+        self.assertEqual([m["sha"] for m in frozen], [sha])
+        self.assertIn("regel — static checks non-conclusive: non concluant : "
+                      "lint L63", frozen[0]["note"])
+
     def test_sans_depot_qui_porte_le_sha_le_gel_passe_et_le_dit(self):
         proc = self.mesh("work", "milestone", str(self.lot), "frozen", "--sha", "a" * 40,
                          "--actor", "author",
@@ -560,17 +621,39 @@ class FreezeBudgetTest(unittest.TestCase):
         now[0] += 100.0
         self.assertEqual(self.before(deadline), 20.0)
 
-    def test_an_expired_freeze_budget_refuses_before_running(self):
+    def test_an_expired_freeze_budget_is_non_conclusive_without_running(self):
+        """#10687 : budget épuisé = délai non concluant (§3), sans refus."""
         deadline = Deadline(0.0)
         with mock.patch("ameesh.work.get", return_value={"id": 4073}), \
                 mock.patch.object(freeze_checks, "gate_paths", return_value=None), \
                 mock.patch.object(freeze_checks, "renamed_paths", return_value=[]), \
                 mock.patch.object(freeze_checks, "run") as run:
-            with self.assertRaises(freeze_checks.Refused) as caught:
-                freeze_checks.before_freeze(None, None, 4073, self.sha,
-                                            repo=self.repo.root, deadline=deadline)
-        self.assertEqual(caught.exception.cause, "checks-incomplete")
+            note = freeze_checks.before_freeze(
+                None, None, 4073, self.sha, repo=self.repo.root,
+                deadline=deadline, say=lambda *_: None)
+        self.assertIn("static checks non-conclusive: freeze budget exhausted",
+                      note)
         run.assert_not_called()
+
+    def test_un_resultat_non_concluant_ne_refuse_pas_le_gel(self):
+        """#10687 : un délai dépassé du script ne retient pas le gel."""
+        result = {
+            "result": "inconclusive", "seconds": 240.2,
+            "output": (
+                "NC  lint L63 (240.1 s)\n"
+                "    did not finish in 240 s — non concluant (délai dépassé, "
+                "canon §3)\n"
+                "non concluant : lint L63 (délai dépassé, canon §3 : ne "
+                "retient ni gel ni paquet)\n")}
+        with mock.patch("ameesh.work.get", return_value={"id": 4073}), \
+                mock.patch.object(freeze_checks, "gate_paths", return_value=None), \
+                mock.patch.object(freeze_checks, "renamed_paths", return_value=[]), \
+                mock.patch.object(freeze_checks, "run", return_value=result):
+            note = freeze_checks.before_freeze(
+                None, None, 4073, self.sha, repo=self.repo.root,
+                say=lambda *_: None)
+        self.assertIn("static checks non-conclusive: non concluant : lint L63",
+                      note)
 
 
 class FreezeDeadlineWiringTest(unittest.TestCase):

@@ -544,12 +544,20 @@ def _parallel_freeze_checks(repo: str, target: str, head: str,
                                            if env.get("PYTHONPATH") else []))
         try:
             from pathlib import Path
+            from .freeze_checks import INCONCLUSIVE_RC
             from .project_python import project_python
             checks = subprocess.run(
                 [project_python(Path(base)), os.path.join(base, "scripts", "freeze-checks.py")],
                 cwd=base, capture_output=True, text=True, timeout=timeout, env=env)
         except (OSError, subprocess.SubprocessError) as exc:
             return "inconclusive", "freeze checks could not run: %s" % exc
+        if checks.returncode == INCONCLUSIVE_RC:
+            # #10687 : contrôle coupé par son délai = non concluant (canon §3),
+            # la preuve manque sans être un rouge par le contenu.
+            tail = (checks.stdout or "") + (checks.stderr or "")
+            return "inconclusive", ("freeze-checks non concluant (rc %d): %s"
+                                    % (checks.returncode,
+                                       " ".join(tail.split())[-500:]))
         if checks.returncode != 0:
             tail = (checks.stdout or "") + (checks.stderr or "")
             return "red", ("freeze-checks rc %d: %s"

@@ -91,8 +91,15 @@ prévalidation ne les rend jamais dus et ils ne se voyaient qu'en CI de paquet
 leurs scanners aux fichiers du cœur du diff gelé, dans les deux sens ; sans
 diff (composition, lancement manuel), elle s'inactive en le disant.
 
+#10687 : un contrôle coupé par son délai ([`TIMEOUT`]) est **non concluant**
+(canon §3), jamais un rouge par le contenu : il est dit `NC`, ne compte pas
+dans les rouges, et seul un tel délai rend [`INCONCLUSIVE_RC`] (3) sans
+rouge. Un rouge par le contenu reste `RED` et rc 1 (h-20261216-14 : deux
+contrôles coupés à 240 s sous charge comptaient rouge rc 5 en composition).
+
 Usage : scripts/freeze-checks.py   (à la racine d'un arbre ameesh)
-Sortie : 0 tous verts, 1 au moins un rouge, 2 hors d'un arbre ameesh.
+Sortie : 0 tous verts, 1 au moins un rouge, 2 hors d'un arbre ameesh,
+3 au moins un contrôle non concluant (délai dépassé) sans rouge.
 """
 from __future__ import annotations
 
@@ -251,6 +258,10 @@ GATE_ENV = "AMEESH_FREEZE_GATE"
 PG_BASE = "PgTestCase"
 #: borne d'un contrôle (secondes) ; l'appelant borne l'ensemble
 TIMEOUT = 240
+#: #10687 : code de sortie quand seuls des contrôles ont dépassé [`TIMEOUT`]
+#: (non concluants, canon §3), sans aucun rouge par le contenu. Miroir de
+#: `ameesh.freeze_checks.INCONCLUSIVE_RC` et du composeur.
+INCONCLUSIVE_RC = 3
 #: lignes de sortie montrées pour un contrôle rouge
 TAIL = 40
 
@@ -397,7 +408,8 @@ def _run(check, root: str, env: dict) -> tuple:
     except subprocess.TimeoutExpired as exc:
         code = None
         output = (exc.output or b"").decode("utf-8", "replace") \
-            + "\ndid not finish in %d s" % TIMEOUT
+            + ("\ndid not finish in %g s — non concluant (délai dépassé, "
+               "canon §3)" % TIMEOUT)
     return name, code, time.monotonic() - start, output
 
 
@@ -479,11 +491,23 @@ def main(argv=None) -> int:
     with ThreadPoolExecutor(max_workers=max(1, len(jobs))) as pool:
         results = list(pool.map(lambda job: (job[0], _run(job[1], root, env)), jobs))
     red = 0
+    inconclusive = []
     for is_check, (name, code, seconds, output) in results:
         if is_check:
-            print("%-3s %s (%.1f s)" % ("ok" if code == 0 else "RED", name, seconds))
-            if code != 0:
+            # #10687 : `None` = contrôle coupé par son délai ; ce n'est pas
+            # un résultat négatif mais un non concluant (canon §3).
+            if code is None:
+                status = "NC"
+            elif code == 0:
+                status = "ok"
+            else:
+                status = "RED"
+            print("%-3s %s (%.1f s)" % (status, name, seconds))
+            if code is None:
+                inconclusive.append(name)
+            elif code != 0:
                 red += 1
+            if code != 0:
                 lines = output.rstrip().splitlines()[-TAIL:]
                 print("\n".join("    " + line for line in lines))
         else:
@@ -491,7 +515,12 @@ def main(argv=None) -> int:
             if code != 0:
                 lines = output.rstrip().splitlines()[-TAIL:]
                 print("\n".join("    " + line for line in lines))
-    return 1 if red else 0
+    if inconclusive:
+        print("non concluant : %s (délai dépassé, canon §3 : ne retient ni gel "
+              "ni paquet)" % ", ".join(inconclusive))
+    if red:
+        return 1
+    return INCONCLUSIVE_RC if inconclusive else 0
 
 
 if __name__ == "__main__":

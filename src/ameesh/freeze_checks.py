@@ -24,12 +24,16 @@ hexadécimaux doit se résoudre et est transmise en SHA complet.
 jalon.
 
 Contrat du script, pour tout projet : lancé par l'interpréteur d'ameesh, cwd =
-racine de l'arbre de S, environnement de l'appelant ; sortie 0 = vert, toute
-autre = rouge ; il ne dure pas plus de [`TIMEOUT`] secondes (au-delà, son
-groupe de processus est tué et le gel refusé), ni plus que le temps qui reste
-de l'échéance du gel entier quand `before_freeze` en reçoit une (#4073). Le
-script choisit ses contrôles : seulement ce que la suite exige déjà, statique
-et rapide — le gel n'est pas une CI.
+racine de l'arbre de S, environnement de l'appelant ; sortie 0 = vert, 1 =
+rouge par le contenu, 2 = hors d'un arbre ameesh, 3 = au moins un contrôle
+coupé par son délai sans rouge (non concluant, canon §3). Un rouge refuse le
+gel ; un délai dépassé est journalisé non concluant dans la note du jalon et
+ne retient ni le gel ni le paquet (#10687). Il ne dure pas plus de [`TIMEOUT`]
+secondes (au-delà, son groupe de processus est tué et le résultat est non
+concluant), ni plus que le temps qui reste de l'échéance du gel entier quand
+`before_freeze` en reçoit une (#4073). Le script choisit ses contrôles :
+seulement ce que la suite exige déjà, statique et rapide — le gel n'est pas
+une CI.
 
 #3687 : le script reçoit aussi, dans [`GATE_ENV`], les chemins du lot que la
 politique range avec la porte de fusion (JSON, liste de chemins dépôt) : la
@@ -83,6 +87,10 @@ from .deadline import Deadline
 SCRIPT = "scripts/freeze-checks.py"
 #: borne de l'exécution entière du script (secondes)
 TIMEOUT = 300
+#: #10687 : code de sortie du script quand seuls des contrôles ont été coupés
+#: par leur délai (non concluants, canon §3), sans aucun rouge par le contenu.
+#: Miroir de `INCONCLUSIVE_RC` de scripts/freeze-checks.py.
+INCONCLUSIVE_RC = 3
 #: délai de moisson après la mort du groupe, au-delà du délai du script
 REAP_TIMEOUT = 10
 #: lignes de la sortie du script rendues dans un refus
@@ -427,7 +435,9 @@ def run(repo: str, commit: str, *, timeout: float = TIMEOUT,
     [`RENAMES_ENV`] pour la garde de classe des fichiers déplacés (#7777) ;
     None ne transmet rien (garde inactive : lancement hors du gel).
     Rend `{"result": "none"}` sans script, `{"result": "green", "seconds",
-    "output"}` s'il sort à 0 ; lève [`Refused`] sinon."""
+    "output"}` s'il sort à 0, `{"result": "inconclusive", ...}` s'il est coupé
+    par son délai ou sort en [`INCONCLUSIVE_RC`] (non concluant, canon §3) ;
+    lève [`Refused`] sur un rouge ou une lecture impossible."""
     if not declared(repo, commit):
         return {"result": "none"}
     env = dict(os.environ)
@@ -462,14 +472,40 @@ def run(repo: str, commit: str, *, timeout: float = TIMEOUT,
             except subprocess.TimeoutExpired:
                 # un petit-fils échappé du groupe tient encore le tube
                 out = b""
-            raise Refused("checks-incomplete", "%s of %s did not finish in %d s:\n%s" % (
-                SCRIPT, commit[:12], timeout, _tail(out.decode("utf-8", "replace"))))
+            seconds = time.monotonic() - start
+            output = out.decode("utf-8", "replace")
+            return {
+                "result": "inconclusive",
+                "seconds": seconds,
+                "output": output,
+                "why": "%s of %s did not finish in %g s" % (
+                    SCRIPT, commit[:12], timeout),
+            }
         seconds = time.monotonic() - start
     output = out.decode("utf-8", "replace")
+    if proc.returncode == INCONCLUSIVE_RC:
+        return {"result": "inconclusive", "seconds": seconds, "output": output}
     if proc.returncode != 0:
         raise Refused("checks-red", "%s of %s exited %d:\n%s" % (
             SCRIPT, commit[:12], proc.returncode, _tail(output)))
     return {"result": "green", "seconds": seconds, "output": output}
+
+
+def _non_conclusive_note(note: str, reason: str) -> str:
+    """La note du jalon, complétée du motif d'un contrôle non concluant (#10687)."""
+    mark = "static checks non-conclusive: %s" % " ".join(reason.split())
+    return "%s — %s" % (note.strip(), mark) if note.strip() else mark
+
+
+def _inconclusive_reason(result: dict) -> str:
+    """Le motif lisible d'un résultat non concluant (délai dépassé, §3)."""
+    why = str(result.get("why") or "").strip()
+    if why:
+        return why
+    for line in str(result.get("output") or "").splitlines():
+        if line.startswith("non concluant :"):
+            return line.strip()
+    return "délai dépassé"
 
 
 def before_freeze(cfg, db, lot: int, sha: str, *, repo: str | None = None,
@@ -478,13 +514,15 @@ def before_freeze(cfg, db, lot: int, sha: str, *, repo: str | None = None,
                   warn=None) -> str:
     """Le garde du gel en CLI : passe les contrôles ou lève [`Refused`].
 
-    Rend la note du jalon, complétée de la raison quand `skip` passe outre.
+    Rend la note du jalon, complétée de la raison quand `skip` passe outre ou
+    quand un contrôle est non concluant (délai dépassé, canon §3 : ne retient
+    ni gel ni paquet, #10687).
     `say` reçoit le compte rendu, `warn` (stderr par défaut) ce qui n'a pas
     été contrôlé.
 
     Avec `deadline` (#4073), l'échéance du geste de gel entier, les contrôles
-    ne prennent que le temps qui reste : une échéance épuisée refuse le gel
-    (`checks-incomplete`) au lieu de dépasser le compositeur."""
+    ne prennent que le temps qui reste : une échéance épuisée est journalisée
+    non concluante (canon §3), sans refuser le gel."""
     if warn is None:
         def warn(text):
             print(text, file=sys.stderr)
@@ -503,8 +541,9 @@ def before_freeze(cfg, db, lot: int, sha: str, *, repo: str | None = None,
         warn("static checks not run: no --sha to check")
         return note
     if deadline is not None and deadline.expired():
-        raise Refused("checks-incomplete",
-                      "freeze budget exhausted before the static checks")
+        reason = "freeze budget exhausted before the static checks"
+        say("static checks: non-conclusive — %s (canon §3)" % reason)
+        return _non_conclusive_note(note, reason)
     from . import lot_class
     where, commit = resolve(sha, repo=repo, project_repo=lot_class.repository(cfg, item))
     if commit is None:
@@ -516,9 +555,10 @@ def before_freeze(cfg, db, lot: int, sha: str, *, repo: str | None = None,
     gate = gate_paths(cfg, item, where, commit, paths=paths)
     timeout = TIMEOUT if deadline is None else deadline.timeout(TIMEOUT)
     if timeout <= 0.0:
-        raise Refused("checks-incomplete",
-                      "freeze budget exhausted before the static checks of %s"
-                      % commit[:12])
+        reason = ("freeze budget exhausted before the static checks of %s"
+                  % commit[:12])
+        say("static checks: non-conclusive — %s (canon §3)" % reason)
+        return _non_conclusive_note(note, reason)
     renames = renamed_paths(cfg, item, where, commit)
     if renames is None:
         # #7777 : sans la liste des déplacements, le gel ne peut pas prouver
@@ -535,6 +575,15 @@ def before_freeze(cfg, db, lot: int, sha: str, *, repo: str | None = None,
                  renames=renames)
     if result["result"] == "none":
         say("static checks: none declared at %s (%s)" % (commit[:12], SCRIPT))
+    elif result["result"] == "inconclusive":
+        # #10687 : un délai dépassé est non concluant (§3), il ne retient ni
+        # le gel ni le paquet ; la trace reste dans la note du jalon.
+        reason = _inconclusive_reason(result)
+        say("static checks: non-conclusive at %s in %.0f s — %s (canon §3)"
+            % (commit[:12], result["seconds"], reason))
+        for line in str(result.get("output") or "").rstrip().splitlines():
+            say("  " + line)
+        return _non_conclusive_note(note, reason)
     else:
         say("static checks: green at %s in %.0f s" % (commit[:12], result["seconds"]))
         for line in result["output"].rstrip().splitlines():
