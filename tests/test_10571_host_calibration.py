@@ -655,6 +655,35 @@ class MakePlanCalibrationTest(unittest.TestCase):
                            routed_plan=preliminary, cpu_models={})
         self.assertEqual(plan.routed_hosts(final), [])
 
+    def test_final_plan_uses_measurements_only_for_matching_cpu_models(self):
+        ref = "refs/heads/integration/paquet-cpu"
+        models = {"ameesh-ci-1": "AMD EPYC 7401P", "ameesh-ci-2": "AMD EPYC 7402P",
+                  "ameesh-ci-3": "AMD EPYC 7401P"}
+        speeds = {"ameesh-ci-1": 0.624, "ameesh-ci-2": 1.0, "ameesh-ci-3": 0.655}
+        measurement = {**_measure(speeds), "cpu_models": models}
+        preliminary = self._plan("push", ref=ref, hosts_file=plan.HOSTS_FILE,
+                                 hosts_measured=measurement)
+        final = self._plan("push", ref=ref, hosts_file=plan.HOSTS_FILE,
+                           hosts_measured=measurement, routed_plan=preliminary, cpu_models=models)
+        self.assertEqual(final["routing"]["speeds"], speeds)
+        self.assertTrue(final["routing"]["calibration"]["applied"])
+        self.assertEqual(set(final["routing"]["speed_origins"].values()), {"calibration"})
+        for parts in final["parts"].values():
+            for part in parts:
+                self.assertEqual(part["speed"], speeds[part["host"]])
+        self.assertIn("host speeds used", plan.summary(final))
+        changed = {**models, "ameesh-ci-1": "AMD EPYC 7402P"}
+        final = self._plan("push", ref=ref, hosts_file=plan.HOSTS_FILE,
+                           hosts_measured=measurement, routed_plan=preliminary, cpu_models=changed)
+        self.assertFalse(final["routing"]["calibration"]["applied"])
+        self.assertEqual(final["routing"]["speeds"],
+                         {"ameesh-ci-1": 1.0, "ameesh-ci-2": 1.0, "ameesh-ci-3": 0.75})
+        self.assertEqual(set(final["routing"]["speed_origins"].values()), {"cpu_model"})
+        restarted = {**models, "ameesh-ci-1": models["ameesh-ci-1"] + "\nnew-boot"}
+        final = self._plan("push", ref=ref, hosts_file=plan.HOSTS_FILE,
+                           hosts_measured=measurement, routed_plan=preliminary, cpu_models=restarted)
+        self.assertFalse(final["routing"]["calibration"]["applied"])
+
     def test_fresh_measurement_replaces_file_speeds_and_keeps_both_drivers(self):
         ref = "refs/heads/integration/paquet-h-20261215-01"
         old = self._plan("push", ref=ref, hosts_file=plan.HOSTS_FILE)
