@@ -779,7 +779,8 @@ def verdict_text(run: dict, lot: dict | None, status: str, failures: list[dict],
     inherited = [f for f in failures if f.get("inherited")]
     others = sorted({workflow_of(r.get("workflow") or r.get("path")) or "?"
                      for r in pending or ()
-                     if int(r.get("run_id") or 0) != int(run.get("run_id") or 0)})
+                     if int(r.get("run_id") or 0) != int(run.get("run_id") or 0)
+                     and not r.get("concluding")})
     if status == "inconclusive" and not failures:
         first = "%s: inconclusive infrastructure — action archive download failed before tests; one targeted retry at most (see CI log)." % head
     elif status == "success" and not failures:
@@ -1728,9 +1729,17 @@ class Watcher:
 
         def still_running(row: dict) -> list[dict]:
             """Les autres workflows de la même tête encore en cours : ni ceux
-            que ce passage conclut, ni ceux qui ont disparu (#8073)."""
-            return [r for r in running
-                    if int(r["run_id"]) not in finishing
+            que ce passage a déjà conclus, ni ceux qui ont disparu (#8073).
+
+            #10649 : ceux que ce passage conclura après celui-ci (`running`
+            est trié par run_id) restent en attente, marqués `concluding` :
+            seul le dernier verdict du passage réveille, sur l'état agrégé de
+            la tête ; le texte ne les cite pas comme « encore en cours »
+            (#1110)."""
+            return [dict(r, concluding=True) if int(r["run_id"]) in finishing else r
+                    for r in running
+                    if (int(r["run_id"]) not in finishing
+                        or int(r["run_id"]) > int(row["run_id"]))
                     and int(r["run_id"]) not in disappeared
                     and int(r["run_id"]) != int(row["run_id"])
                     and r.get("head_sha") == row.get("head_sha")

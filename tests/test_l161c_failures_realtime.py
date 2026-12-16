@@ -885,6 +885,23 @@ class WatcherTest(PgTestCase):
         self.assertEqual([o.get("mode") for o in out if o.get("action") == "verdict"],
                          ["info", "info"])
 
+    def test_10649_vert_et_rouge_sans_urgent_du_meme_passage_un_seul_reveil(self):
+        """Relecture #10649 (B #258477) : A vert et B rouge, sans alerte
+        urgente préalable, concluent dans le même passage, A relevé d'abord :
+        seul le verdict de B, dernier du passage, réveille ; il ne cite pas A
+        ni B comme « encore en cours » (#1110)."""
+        self._deux_suites("f8" * 20)
+        self.api.done[221] = completed(".github/workflows/backend-suite.yml", "success")
+        self.api.done[222] = completed(".github/workflows/website-suite.yml", "failure")
+        self.api.live = []
+        self.watcher.tick(self.db)
+        vert, rouge = self.mails("dev-a")
+        self.assertIn(": green.", vert["body"])
+        self.assertNotIn("still running", vert["body"])
+        self.assertEqual(mail.passive_reason(vert), "info")
+        self.assertIn(": red", rouge["body"])
+        self.assertEqual(mail.passive_reason(rouge), "")
+
     def test_10649_rouge_avant_la_fin_seul_reveil_de_la_tete(self):
         """Le rouge d'un workflow réveille ; le vert final d'une tête restée
         rouge n'apporte rien de neuf (lot 10491 du 15/12 : deux tours)."""
