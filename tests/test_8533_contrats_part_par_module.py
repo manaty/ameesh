@@ -461,7 +461,7 @@ class OffloadedModuleBoundTest(unittest.TestCase):
 
     def test_the_guest_job_carries_the_module_share(self):
         script = self.call(["tests.test_a", "tests.test_b"], 880)
-        self.assertRegex(script, r" --parallel 2 --module-timeout 29[23] --echeance \$\(\(debut\+\d+\)\) --flow ")
+        self.assertRegex(script, r" --parallel 2 --module-timeout 29[23] --echeance \$\(\( debut\+\d+ < \d+ \? debut\+\d+ : \d+ \)\) --flow ")
 
     def test_a_single_module_keeps_the_whole_bound(self):
         self.assertNotIn("--module-timeout", self.call(["tests.test_a"], 880))

@@ -4621,11 +4621,14 @@ OFFLOAD_DRIVER = "psycopg"
 #: plan des contrats ajouté à l'instantané envoyé (jamais à l'arbre composé)
 OFFLOAD_PLAN_REL = ".ameesh-paquet-contrats.json"
 #: #10657 : la part déportée s'arrête d'elle-même (`run --echeance`) cette
-#: marge avant la borne du job, comptée depuis son départ sur le guest : sa
-#: fin `interrompu` et ses `restants` (#8291) laissent le temps de la grâce
-#: d'arrêt (20 s), du `cat` du flux et du transport, au lieu d'un job coupé
-#: dont le flux ne revenait jamais (40 contrats sur 43 « délai dépassé »,
-#: 0 test rendu, à chaque paquet du 15-16/12)
+#: marge avant la fin du job : sa fin `interrompu` et ses `restants` (#8291)
+#: laissent le temps de la grâce d'arrêt (20 s), du `cat` du flux et du
+#: retour avant l'annulation du client (`OFFLOAD_WALL_GRACE_S` avant sa
+#: borne), au lieu d'un job coupé dont le flux ne revenait jamais (40
+#: contrats sur 43 « délai dépassé », 0 test rendu, à chaque paquet du
+#: 15-16/12). La fin est la plus proche de deux instants : l'instant absolu
+#: du client (file et transfert déjà déduits, B/P1 mty-amh-impl-11) et le
+#: départ du script sur le guest plus la borne du job (horloge du guest)
 OFFLOAD_FLOW_MARGIN_S = 60
 #: sorts du client offload (`prevalidation.classify`) qui disent que le job n'a
 #: pas été joué jusqu'au bout par le guest : la série est rejouée en local
@@ -5332,6 +5335,20 @@ def merge_contract_runs(modules: list[str], children: list[TestRun],
                            children=children, executor=executor)
 
 
+def offload_flow_deadline(wait: int, *, now: float | None = None) -> str:
+    """#10657 : l'échéance de la part déportée, une expression du script du guest.
+
+    Le flux n'est rendu (`cat`) qu'à la fin de la part : elle doit finir
+    avant que le client n'annule le job. La fin du client est un instant
+    absolu (`now` + `wait`, file d'attente et transfert compris) ; la borne
+    du job (`--timeout`) court depuis le départ du script (`debut`). La part
+    s'arrête `OFFLOAD_FLOW_MARGIN_S` avant la plus proche des deux."""
+    now = time.time() if now is None else now
+    end = int(now) + int(wait) - OFFLOAD_FLOW_MARGIN_S
+    here = max(1, int(wait) - OFFLOAD_FLOW_MARGIN_S)
+    return "$(( debut+%d < %d ? debut+%d : %d ))" % (here, end, here, end)
+
+
 def offload_contract_flow(worktree: Path, modules: list[str], *, end: float,
                           host: str, parallel: int = 1) -> list[TestRun] | None:
     """#8437 : les contrats en un seul job du guest de `host`.
@@ -5374,12 +5391,8 @@ def offload_contract_flow(worktree: Path, modules: list[str], *, end: float,
     wait = int(end - time.monotonic())
     if wait <= 0:
         return [budget_spent("contrats", [module]) for module in modules]
-    # #10657 : le flux n'est rendu (`cat`) qu'à la fin de la part ; l'échéance
-    # relative au départ du script (`debut`, horloge du guest) la fait finir
-    # avant la borne du job, modules terminés compris
-    script = script.replace(" --flow ", " --parallel %d%s --echeance $((debut+%d)) --flow "
-                            % (max(1, parallel), bound,
-                               max(1, wait - OFFLOAD_FLOW_MARGIN_S)), 1)
+    script = script.replace(" --flow ", " --parallel %d%s --echeance %s --flow "
+                            % (max(1, parallel), bound, offload_flow_deadline(wait)), 1)
     print("contrats : %d module(s) déportés sur %s, borne %d s (#8437)"
           % (len(modules), host, wait), flush=True)
     proc, outcome = _offload_call(worktree, host, script, timeout=wait,

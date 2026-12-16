@@ -148,7 +148,7 @@ class ScriptDuGuestTest(unittest.TestCase):
 
     def test_la_part_rend_son_flux_avant_la_borne_du_job(self):
         script = self.script(wait=5, margin=3)
-        self.assertRegex(script, r"--echeance \$\(\(debut\+[12]\)\) --flow ")
+        self.assertRegex(script, r"--echeance \$\(\( debut\+\d+ < \d+ \? debut\+\d+ : \d+ \)\) --flow ")
         proc = self.play(script, cap=5)
         self.assertNotEqual(proc.returncode, 124, proc.stderr)
         runs = split(proc.stdout, returncode=proc.returncode)
@@ -342,3 +342,35 @@ class PartSerieSousEcheanceTest(unittest.TestCase):
         code, fin = self.jouer(termine, time.time() + 30.0)
         self.assertEqual(code, 0)
         self.assertEqual(fin["statut"], "succes")
+
+
+class FileEtTransfertTest(unittest.TestCase):
+    """B/P1 mty-amh-impl-11 : file d'attente et transfert avant le départ du
+    script sur le guest. L'échéance, évaluée par bash comme sur le guest, doit
+    laisser la grâce d'arrêt et le `cat` avant l'annulation du client."""
+
+    WAIT = 340
+    CLIENT = 1_800_000_000.0
+
+    def echeance(self, file_s):
+        expression = auto.offload_flow_deadline(self.WAIT, now=self.CLIENT)
+        debut = int(self.CLIENT) + file_s
+        proc = subprocess.run(["bash", "-c", "debut=%d; echo %s" % (debut, expression)],
+                              capture_output=True, text=True, check=True)
+        return int(proc.stdout)
+
+    def test_l_echeance_tient_avant_l_annulation_du_client(self):
+        annulation = int(self.CLIENT) + self.WAIT - auto.OFFLOAD_WALL_GRACE_S
+        grace = 20  # scripts/test-parts.py GRACE_ECHEANCE_S
+        for file_s in (0, 25, 45, 120):
+            with self.subTest(file_s=file_s):
+                echeance = self.echeance(file_s)
+                self.assertLessEqual(echeance + grace + 5, annulation)
+                # ni plus tard que la borne du job depuis le départ du script
+                self.assertLessEqual(echeance, int(self.CLIENT) + file_s + self.WAIT)
+
+    def test_sans_file_la_part_garde_son_temps(self):
+        self.assertEqual(self.echeance(0),
+                         int(self.CLIENT) + self.WAIT - auto.OFFLOAD_FLOW_MARGIN_S)
+        self.assertEqual(self.echeance(25), self.echeance(0))
+        self.assertEqual(self.echeance(45), self.echeance(0))
