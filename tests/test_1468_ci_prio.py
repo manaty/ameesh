@@ -343,6 +343,14 @@ class RunsOnTest(unittest.TestCase):
                     pr("release/1.12", fork=True, vars_=vars_),
                     pr("x", base="integration/p", fork=True, vars_=vars_)):
             self.assertEqual(self.route(ctx), HOSTED)
+            ctx["matrix"] = {"host": "ci-2"}
+            self.assertEqual(evaluate(self.jobs["cpu-hello"], ctx), HOSTED)
+            workflow = WORKFLOW.read_text(encoding="utf-8")
+            job = workflow.split("  cpu-hello:\n", 1)[1].split("\n  plan:\n", 1)[0]
+            condition = re.search(r"^    if: (.+)$", job, re.MULTILINE).group(1)
+            ctx["github"]["event"]["label"] = {"name": ""}
+            ctx["needs"] = {"plan-hotes": {"outputs": {"routed_hosts": '["ci-2"]'}}}
+            self.assertFalse(evaluate(condition, ctx))
 
     def test_no_other_destination(self):
         """Only the known destinations: no paid hosted fallback.

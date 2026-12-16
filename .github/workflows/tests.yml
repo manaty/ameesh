@@ -756,12 +756,12 @@ jobs:
 
   cpu-hello:
     needs: plan-hotes
-    if: ${{ github.event.label.name != 'ci-macos' && needs.plan-hotes.outputs.routed_hosts != '[]' && needs.plan-hotes.outputs.routed_hosts != '' }}
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && github.event.label.name != 'ci-macos' && needs.plan-hotes.outputs.routed_hosts != '[]' && needs.plan-hotes.outputs.routed_hosts != '' }}
     strategy:
       fail-fast: false
       matrix:
         host: ${{ fromJSON(needs.plan-hotes.outputs.routed_hosts) }}
-    runs-on: ${{ fromJSON(format('["self-hosted", "linux", "ameesh-ci-pool", "{0}"]', matrix.host)) }}
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format('["self-hosted", "linux", "ameesh-ci-pool", "{0}"]', matrix.host)) || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - name: modèle CPU
@@ -778,7 +778,7 @@ jobs:
           retention-days: 3
 
   plan:
-    name: plan-parts
+    name: plan
     needs: [qualification, plan-hotes, cpu-hello]
     if: ${{ always() && !cancelled() && needs.plan-hotes.result == 'success' && github.event.label.name != 'ci-macos' }}
     runs-on: ${{ inputs.psql-full && 'ubuntu-latest' || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.AMEESH_CI_PRIO == 'on' && (startsWith(github.ref, 'refs/heads/integration/') || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.base_ref, 'integration/') || startsWith(github.base_ref, 'release/') || startsWith(github.head_ref, 'integration/') || startsWith(github.head_ref, 'release/') || (github.event_name == 'pull_request' && contains(fromJSON(vars.AMEESH_CI_PRIO_PRS || '[]'), github.event.pull_request.number)) || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && '["self-hosted", "linux", "ameesh-ci-pool"]' || '["self-hosted", "linux", "ameesh-ci"]') || 'ubuntu-latest') }}
