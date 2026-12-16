@@ -10365,10 +10365,19 @@ class AgentWorker(threading.Thread):
                         % len(set(ids) - set(livres)))
                 if not self._compta_sonde(spec, turn_id, ids, db=tx):
                     raise db_mod.DbError("health probe ledger row not written")
+                # #10647 : l'accusé doit être daté APRÈS la remise (contrat
+                # vm_probe_receipt : a.created_at >= m.delivered_at). Le défaut
+                # `now()` vaudrait le début de la transaction, antérieur au
+                # `clock_timestamp()` de la remise ; on lit l'horloge de la
+                # base après la remise et on la passe en created_us.
+                horloge = tx.query(
+                    "SELECT (extract(epoch from clock_timestamp())"
+                    " * 1000000)::bigint AS us")[0]['us']
+                created_us = int(horloge)
                 for mid, sonde in sondes:
                     mail.send(tx, self.name, self.name, sonde["corps"],
                               host=host, payload={"ack": True, "executeur": True},
-                              thread=False,
+                              thread=False, created_us=created_us,
                               # Clé stable par sonde : le rejeu éventuel ne
                               # double jamais l'accusé.
                               idempotency_key="sonde-executeur-%s" % mid)

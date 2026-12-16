@@ -53,6 +53,12 @@ def staging_body(jeton=JETON, nom=PROBE):
 
 
 class SondeExecuteurTest(PgTestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        from tests.test_6298_vm_probe import install_for_native_test
+        install_for_native_test(cls)
+
     def setUp(self):
         super().setUp()
         self.db.execute('DELETE FROM host_lifecycle')
@@ -119,10 +125,7 @@ class SondeExecuteurTest(PgTestCase):
             "SELECT host, body, payload FROM agent_mailbox "
             "WHERE sender=%s AND recipient=%s AND payload @> "
             "'{\"ack\":true}'::jsonb"
-            # Remise et accusé sont validés dans la même transaction : l'ordre
-            # des lignes (id) porte l'antériorité, pas created_at (début de
-            # transaction) face à delivered_at (clock_timestamp()).
-            " AND id > %s"
+            " AND created_at >= (SELECT delivered_at FROM agent_mailbox WHERE id=%s)"
             " ORDER BY id DESC LIMIT 1", (PROBE, PROBE, probe))[0]
         self.assertIn(attendu, ack['body'])
         self.assertTrue(ack['payload']['executeur'])
@@ -177,6 +180,33 @@ class SondeExecuteurTest(PgTestCase):
         # ordinaire, sans en ouvrir un.
         non_lus = [int(row['id']) for row in mail.unread(self.db, PROBE)]
         self.assertNotIn(probe, non_lus)
+        self.assertEqual(runner.turns, 0)
+
+    def test_the_executor_ack_is_accepted_by_vm_probe_receipt(self):
+        # Contrat réel du retour VM (#6298) : l'accusé déposé par l'exécuteur
+        # doit être daté après la remise pour que vm_probe_receipt le voie.
+        self.returning()
+        self.db.execute(
+            "UPDATE host_lifecycle SET generation=1, release_epoch=1"
+            " WHERE host=%s", (HOST,))
+        self.db.execute(
+            "INSERT INTO vm_adapter_requests(host,generation,release_epoch,"
+            "state,status,result,updated_at) VALUES (%s,1,1,'busy','pending',"
+            "'probe admitted',clock_timestamp()-interval '1 second')", (HOST,))
+        probe = self.vm_probe()
+        runner, worker = self.worker()
+        spec = worker.pick()
+        self.assertEqual(spec['ids'], [probe])
+        self.assertTrue(worker.run_turn(spec))
+        turn_id = self.db.query(
+            "SELECT meta->'consigne'->>'turn' AS turn FROM agent_mailbox"
+            " WHERE id=%s", (probe,))[0]['turn']
+        recu = self.db.query(
+            "SELECT delivered, turn_id, acknowledged FROM vm_probe_receipt("
+            "%s,%s,1,1,%s,%s)", (HOST, PROBE, NONCE, probe))[0]
+        self.assertEqual(
+            (recu['delivered'], recu['turn_id'], recu['acknowledged']),
+            (True, turn_id, True))
         self.assertEqual(runner.turns, 0)
 
     def normal_host(self):
