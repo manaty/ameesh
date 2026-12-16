@@ -308,9 +308,35 @@ def hold_lock(tx) -> None:
     tx.query("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (EVENT,))
 
 
-def refusal_text(state) -> str | None:
-    """#9921: why a staging state forbids a halt, or None when it is idle."""
+def deferred_hosts(state) -> frozenset[str]:
+    """#10661: hosts the active sequence reports absent and deferred.
+
+    Such a host was excluded from the sequence (its burst stop request is
+    pending or settled) and will be updated on its return, never below. Only
+    an active, readable sequence names a deferral; unknown or absent state
+    never exempts a host.
+    """
+    if not isinstance(state, dict) or state.get("state") != "active":
+        return frozenset()
+    hosts = state.get("hosts")
+    if not isinstance(hosts, dict):
+        return frozenset()
+    return frozenset(
+        str(name) for name, step in hosts.items()
+        if isinstance(step, dict)
+        and str(step.get("stage") or "") == "absent"
+        and str(step.get("verdict") or "") == "reporte")
+
+
+def refusal_text(state, *, host=None) -> str | None:
+    """#9921: why a staging state forbids a halt, or None when it is idle.
+
+    #10661: with `host`, a host the active sequence reports absent and
+    deferred does not hold its stop; an unreadable state still refuses.
+    """
     if state.get("state") == "active":
+        if host is not None and host in deferred_hosts(state):
+            return None
         return "staging in progress (%s, %s)" % (
             state.get("run") or "run inconnu",
             str(state.get("sha") or "?")[:12])
@@ -377,7 +403,7 @@ def request_refusal_text(state) -> str | None:
     return None
 
 
-def hold_guard(db):
+def hold_guard(db, *, host=None):
     """#9921: re-read the staging log under the shared lock, before an effect.
 
     The halt path already read `active_run` as one input of its evidence; that
@@ -385,10 +411,11 @@ def hold_guard(db):
     transaction, this takes the start's lock and re-reads the log under it: a
     sequence that won the race is seen, and a start cannot slip between this
     read and the effect (the lock is held until commit). Returns the refusal
-    text, or None when no sequence is in flight.
+    text, or None when no sequence is in flight. #10661: a host the sequence
+    reports absent and deferred is not refused.
     """
     hold_lock(db)
-    return refusal_text(active_run(db))
+    return refusal_text(active_run(db), host=host)
 
 
 def _halting_hosts(tx) -> list[str]:
