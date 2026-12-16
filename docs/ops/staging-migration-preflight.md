@@ -50,6 +50,14 @@ No extra note is required. The restore path must be a regular nonempty file in
 the same frozen tree, with a name ending in `_restore.sql`. This checks its
 presence; migration review and rollback tests establish its correctness.
 
+Adding or changing only the declarative fields of an existing entry (`lot`,
+`restore`, `decision`, `approval_option`, `rejects_previous_writes`,
+`previous_writes_justification`) without changing its SQL path or `checksum` is
+a mechanical adaptation for verdict carry (#10702): acquired favorable reviews
+are carried without re-review. The gate still verifies the frozen entry before
+application (including the owner decision); any SQL or checksum change requires
+review.
+
 Every file creating a trigger (including constraint and replacement triggers)
 must also declare `rejects_previous_writes` as a JSON boolean and
 `previous_writes_justification` as a nonempty short explanation. Missing or
