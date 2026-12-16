@@ -958,6 +958,34 @@ def _announced(st, rows: list[dict], to: str) -> str:
     return best[1]
 
 
+def _late_link_lot(st, repo: str, run: dict, row: dict, lots: list[dict],
+                   bases=BASE_BRANCHES) -> dict | None:
+    """#2021 : le lot auquel `_late_link` rattacherait cette ligne restée sans
+    lot, ou None ; les mêmes gardes servent à `_pass_pending` (#10649) pour
+    n'attendre que les verdicts que le passage rendra vraiment."""
+    status = row.get("status") or "running"
+    if status not in ("running", "success", "failure"):
+        return None
+    if row.get("work_item_id") is not None or row.get("verdict_message_id"):
+        return None
+    head = run.get("head_sha") or ""
+    branch = run.get("head_branch") or ""
+    if not branch or branch.casefold() in _base_set(bases):
+        return None
+    if (run.get("status") or "") != "completed":
+        return None
+    if st.ci.head_replaced(repo, branch, head, int(run["id"])):
+        return None
+    lot_id = lot_of_run(run, lots, bases)
+    lot = next((l for l in lots if lot_id is not None and int(l["id"]) == int(lot_id)), None)
+    if lot is None or not recipient_of(lot):
+        return None
+    known_head = lot.get("branch_head") or ""
+    if known_head and head != known_head:
+        return None
+    return lot
+
+
 def recipient_of(lot: dict | None) -> str | None:
     from . import work
     to = (lot or {}).get("assignee") or ""
@@ -1766,6 +1794,12 @@ class Watcher:
                 raise
             except Exception as exc:  # keep processing other tracked runs
                 errors.append("run %s: %s" % (run_id, exc))
+        try:
+            out += self._settle_held(db, repo, out, bases)
+        except plan_github.GithubRateLimited:
+            raise
+        except Exception as exc:  # never fatal to the pass
+            errors.append("held verdicts: %s" % exc)
         if errors:
             raise CiError("; ".join(errors))
         # #845 : la garde passe après les échecs et les verdicts — un relevé de
@@ -2270,14 +2304,18 @@ class Watcher:
             known = st.ci.run(repo, other_id)
             # relecture #10649 : une ligne connue rend encore un verdict dans
             # ce passage si elle est relancée (attempt plus récent, #1573) ou
-            # terminale sans lot ni verdict, à rattacher (#2021)
+            # terminale, rouge ou verte, à rattacher (#2021, mêmes gardes que
+            # `_late_link`). Un pronostic manqué ne perd aucun réveil : le
+            # filet de fin de passage (`_settle_held`) le rend.
             if known is not None and not (
                     (known.get("status") != "superseded"
                      and int(other.get("run_attempt") or 1)
-                     > int(known.get("run_attempt") or 1))
-                    or (known.get("work_item_id") is None
-                        and not known.get("verdict_message_id")
-                        and known.get("status") != "running")):
+                     > int(known.get("run_attempt") or 1)
+                     and (branch.casefold() in _base_set(bases)
+                          or not st.ci.head_replaced(repo, branch, head, other_id)))
+                    or (known.get("status") in ("success", "failure")
+                        and _late_link_lot(st, repo, other, known, lots, bases)
+                        is not None)):
                 continue
             pending.append({"run_id": other_id, "head_sha": head, "branch": branch,
                             "workflow": workflow_of(other.get("path")),
@@ -2487,25 +2525,11 @@ class Watcher:
         st = storage.of(db)
         run_id = int(run["id"])
         status = row.get("status") or "running"
-        if status not in ("running", "success", "failure"):
-            return []
-        if row.get("work_item_id") is not None or row.get("verdict_message_id"):
+        lot = _late_link_lot(st, repo, run, row, lots, bases)
+        if lot is None:
             return []
         head = run.get("head_sha") or ""
         branch = run.get("head_branch") or ""
-        if not branch or branch.casefold() in _base_set(bases):
-            return []
-        if (run.get("status") or "") != "completed":
-            return []
-        if st.ci.head_replaced(repo, branch, head, run_id):
-            return []
-        lot_id = lot_of_run(run, lots, bases)
-        lot = next((l for l in lots if lot_id is not None and int(l["id"]) == int(lot_id)), None)
-        if lot is None or not recipient_of(lot):
-            return []
-        known_head = lot.get("branch_head") or ""
-        if known_head and head != known_head:
-            return []
         st.ci.open_run(repo, run_id, head_sha=head, branch=branch,
                        event=run.get("event") or "", base=base_of(run),
                        work_item_id=int(lot["id"]), url=run.get("html_url"),
@@ -3607,6 +3631,75 @@ class Watcher:
                  "reason": "last workflow cancelled: passive verdicts would not be read",
                  "message_id": message_id}]
 
+    def _settle_held(self, db, repo: str, records: list[dict],
+                     bases=BASE_BRANCHES) -> list[dict]:
+        """#10649 : le filet de fin de passage. Un verdict rendu passif en
+        attendant un autre workflow de la même tête (`held`) compte sur le
+        dernier pour réveiller ; si plus rien de cette tête n'est en cours en
+        base et que l'état de la tête diffère de celui déjà annoncé au
+        destinataire (le dernier n'a rien rendu : annulé, remplacé, refusé
+        par une garde), un avis réveille à sa place — aucun pronostic manqué
+        ne perd le réveil."""
+        from . import mail, work
+        st = storage.of(db)
+        rows_of: dict = {}
+
+        def key_of(record: dict):
+            run_id = record.get("run_id")
+            if run_id is None or not record.get("to"):
+                return None
+            if run_id not in rows_of:
+                rows_of[run_id] = st.ci.run(repo, int(run_id))
+            row = rows_of[run_id]
+            if not row or not row.get("work_item_id"):
+                return None
+            return (record["to"], row["work_item_id"], row["head_sha"], row["branch"])
+
+        # un réveil déjà parti dans ce passage pour la tête (dernier verdict,
+        # alerte urgente, avis d'annulation #5044) suffit
+        seen = {key_of(r) for r in records
+                if r.get("action") in ("verdict", "failures")
+                and (r.get("mode") == "wake" or r.get("urgent"))}
+        out: list[dict] = []
+        for record in records:
+            if not record.get("held"):
+                continue
+            key = key_of(record)
+            if key is None or key in seen:
+                continue
+            seen.add(key)
+            row = rows_of[record["run_id"]]
+            rows = _head_rows(st, row)
+            mine = [r for r in rows if r.get("branch") == row.get("branch")]
+            if any(r.get("status") == "running" for r in mine):
+                continue  # le dernier verdict viendra d'un prochain passage
+            if (row.get("branch") or "").casefold() not in _base_set(bases) \
+                    and st.ci.head_replaced(repo, row["branch"], row["head_sha"],
+                                            int(row["run_id"])):
+                continue
+            state = _head_state(rows, row, row.get("status") or "")
+            if not state or state == _announced(st, rows, record["to"]):
+                continue
+            held = [r for r in mine if r.get("verdict_message_id")
+                    and mail.passive_reason(st.mailbox.get(r["verdict_message_id"]) or {})]
+            lot = work.get(db, int(row["work_item_id"]))
+            text = ("%s: %s — the last workflow of this head rendered no verdict. "
+                    "Verdicts of this head, in your mail: %s."
+                    % (_head(row, lot), state, ", ".join(
+                        "%s %s" % (r.get("workflow") or r["run_id"], r.get("status"))
+                        for r in held) or "-"))
+            payload = {"ci": {"repo": repo, "run_id": row["run_id"],
+                              "head_sha": row["head_sha"], "branch": row["branch"],
+                              "kind": "held_last", "status": state,
+                              "workflow": row.get("workflow") or ""}}
+            message_id = _send(db, record["to"], text, text, lot=lot["id"],
+                               payload=payload, urgent=False)
+            out.append({"action": "verdict", "repo": repo, "run_id": row["run_id"],
+                        "status": state, "to": record["to"], "mode": "wake",
+                        "reason": "held verdicts: the awaited workflow rendered none",
+                        "message_id": message_id})
+        return out
+
     def _verdict(self, db, repo: str, row: dict, run: dict, status: str, *,
                  pending: list[dict] | None = None) -> list[dict]:
         """Le verdict d'une exécution conclue, à qui doit agir (#2021 : délivré
@@ -3643,6 +3736,9 @@ class Watcher:
         # urgente) : passif, le dernier verdict réveille.
         if _same_lot(row, pending) and (status == "success" or row.get("urgent_message_id")):
             payload["info"] = True
+        # #10649 : passif en attendant un autre workflow de la tête ; le filet
+        # de fin de passage réveille si ce dernier ne rend rien
+        held = bool(_same_lot(row, pending))
         # #7308 : un paquet armé poursuit sa fusion sans geste du pilote.
         # Sans publication prouvée, le verdict reste actionnable. Le veilleur
         # de paquets signale séparément une fusion qui reste bloquée.
@@ -3707,7 +3803,8 @@ class Watcher:
                    int(view.get("run_attempt") or 1)))
             out = [{"action": "verdict", "repo": repo, "run_id": row["run_id"],
                     "status": status, "to": pilot, "mode": mode, "reason": reason,
-                    "message_id": message_id, "copy_to": to}]
+                    "message_id": message_id, "copy_to": to,
+                    "held": held and mode != "wake"}]
             if to:
                 copy_payload = dict(payload, info=True)
                 copy_note = ("\n\nPacket merge: the pilot %s carries it; this copy "
@@ -3747,7 +3844,8 @@ class Watcher:
             pose=lambda st, mid: st.ci.set_message(repo, int(row["run_id"]),
                                                    "verdict", mid))
         return [{"action": "verdict", "repo": repo, "run_id": row["run_id"], "status": status,
-                 "to": to, "mode": mode, "reason": reason, "message_id": message_id}]
+                 "to": to, "mode": mode, "reason": reason, "message_id": message_id,
+                 "held": held and mode != "wake"}]
 
 
 def describe(record: dict) -> str:

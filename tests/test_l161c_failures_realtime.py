@@ -2237,6 +2237,57 @@ class WatcherTest(PgTestCase):
         self.assertEqual(mail.passive_reason(vert), "info")
         self.assertEqual(mail.passive_reason(rouge), "")
 
+    def _ligne_sans_lot_et_courte_verte(self, sha, statut):
+        """Relecture #10649 (B #258508) : une ligne connue sans lot que
+        `_late_link` ne rattachera pas (annulée, remplacée) n'est pas attendue :
+        la courte verte de la même tête reste active."""
+        watcher = ci.Watcher(self.cfg_ci, api=self.api, cancel=self.api.cancel,
+                             clock=lambda: self.NOW)
+        self.api.workflows = ["backend-suite.yml", "website-suite.yml"]
+        st = storage.of(self.db)
+        st.ci.open_run(DEPOT, 1140, head_sha=sha, branch="lot/1-un", event="pull_request",
+                       base="main", work_item_id=None, url=None,
+                       workflow="backend-suite.yml")
+        if statut == "superseded":
+            self.db.execute("UPDATE ci_runs SET status = 'superseded' WHERE run_id = 1140")
+        else:
+            st.ci.conclude(DEPOT, 1140, statut)
+        self.api.terminated = [
+            self.terminated(1141, sha, "lot/1-un", conclusion="success",
+                            workflow="website-suite.yml"),
+            self.terminated(1140, sha, "lot/1-un", conclusion="cancelled",
+                            workflow="backend-suite.yml")]
+        watcher.tick(self.db)
+        (vert,) = self.mails("dev-a")
+        self.assertIn(": green.", vert["body"])
+        self.assertEqual(mail.passive_reason(vert), "")
+
+    def test_10649_rattrapage_ligne_annulee_sans_lot_non_attendue(self):
+        self._ligne_sans_lot_et_courte_verte("ab" * 20, "cancelled")
+
+    def test_10649_rattrapage_ligne_remplacee_sans_lot_non_attendue(self):
+        self._ligne_sans_lot_et_courte_verte("ac" * 20, "superseded")
+
+    def test_10649_filet_verdict_retenu_sans_dernier(self):
+        """Filet de fin de passage : un verdict passif en attente d'un
+        workflow qui n'a rien rendu réveille une fois, sauf si un réveil est
+        déjà parti dans le passage pour cette tête."""
+        st = storage.of(self.db)
+        st.ci.open_run(DEPOT, 1150, head_sha="ad" * 20, branch="lot/1-un",
+                       event="pull_request", base="main", work_item_id=self.lot["id"],
+                       url=None, workflow="backend-suite.yml")
+        st.ci.conclude(DEPOT, 1150, "success")
+        held = {"action": "verdict", "run_id": 1150, "to": "dev-a", "mode": "info",
+                "held": True}
+        woke = dict(held, mode="wake", held=False)
+        self.assertEqual(self.watcher._settle_held(self.db, DEPOT, [held, woke]), [])
+        self.assertEqual(self.mails("dev-a"), [])
+        out = self.watcher._settle_held(self.db, DEPOT, [held])
+        self.assertEqual([(o["mode"], o["status"]) for o in out], [("wake", "green")])
+        (avis,) = self.mails("dev-a")
+        self.assertEqual(mail.passive_reason(avis), "")
+        self.assertIn("rendered no verdict", avis["body"])
+
     def test_rattrapage_borne_et_sans_verdict_perime(self):
         """#1110 P2-1 : le rattrapage est borné (une exécution trop ancienne
         est ignorée) et une tête déjà remplacée ne rend pas de verdict."""
