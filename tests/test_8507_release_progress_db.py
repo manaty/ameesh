@@ -107,6 +107,89 @@ class ReleaseProgressDbTest(PgTestCase):
             self.assertIsNone(progress.observe(self.db, project))
         self.assertIsNone(progress.unpublished(self.db, project.name, 'main'))
 
+    def test_fetch_failure_keeps_target_head_and_names_the_error(self):
+        with tempfile.TemporaryDirectory() as repo:
+            def git(*args):
+                return subprocess.check_output(['git', '-C', repo, *args], text=True).strip()
+            git('init', '-q')
+            git('config', 'user.email', 'test@example.invalid')
+            git('config', 'user.name', 'Test')
+            git('commit', '--allow-empty', '-qm', 'base')
+            head = git('rev-parse', 'HEAD')
+            project = SimpleNamespace(name='fail10646', target='main', remote='origin', repo=repo)
+            progress.record_cutoff(self.db, project.name, 'release', 'main', head, head, None, 1234)
+            with mock.patch('ameesh.release_cutoff.fetch'), \
+                 mock.patch('ameesh.release_cutoff.commit_of', return_value=head):
+                self.assertFalse(progress.observe(self.db, project))
+            self.assertFalse(progress.unpublished(self.db, project.name, 'main'))
+            with mock.patch('ameesh.release_cutoff.fetch',
+                            side_effect=RuntimeError('fetch failed')):
+                self.assertIsNone(progress.observe(self.db, project))
+            row = self.db.query(
+                "SELECT target_head,unpublished,observe_error,"
+                "(observe_error_at = observed_at) AS error_current "
+                "FROM release_progress WHERE project=%s AND target=%s",
+                (project.name, 'main'))[0]
+            self.assertEqual(row['target_head'], head)
+            self.assertIsNone(row['unpublished'])
+            self.assertEqual(row['observe_error'], 'RuntimeError: fetch failed')
+            self.assertTrue(row['error_current'])
+            cfg = SimpleNamespace(release={'role': 'release-role'})
+            rules = SimpleNamespace(next_cutoff=lambda now: 9999)
+            with mock.patch('ameesh.release_cutoff.projects',
+                            return_value={project.name: project}), \
+                 mock.patch('ameesh.release_cutoff.compiled_rules',
+                            return_value=(rules, None)):
+                _, unknown = progress.due_roles(cfg, self.db, now=100, horizon=20)
+            self.assertEqual(len(unknown), 1)
+            self.assertEqual(unknown[0][0], project.name)
+            self.assertIn('RuntimeError: fetch failed', unknown[0][1])
+            with mock.patch('ameesh.release_cutoff.fetch'), \
+                 mock.patch('ameesh.release_cutoff.commit_of', return_value=head):
+                self.assertFalse(progress.observe(self.db, project))
+            row = self.db.query(
+                "SELECT target_head,unpublished,observe_error,observe_error_at "
+                "FROM release_progress WHERE project=%s AND target=%s",
+                (project.name, 'main'))[0]
+            self.assertEqual(row['target_head'], head)
+            self.assertFalse(row['unpublished'])
+            self.assertIsNone(row['observe_error'])
+            self.assertIsNone(row['observe_error_at'])
+
+    def test_n1_successful_observation_does_not_reuse_the_old_error(self):
+        # #10646 B: an N-1 observe that succeeds updates target_head,
+        # unpublished and observed_at without naming the new columns. Its
+        # NULL verdict must not keep citing the previous fetch error.
+        head = 'a' * 40
+        project = SimpleNamespace(name='n110646', target='main', remote='origin',
+                                  repo='unused')
+        progress.record_cutoff(self.db, project.name, 'release', 'main', head, head,
+                               None, 1234)
+        with mock.patch('ameesh.release_cutoff.fetch'), \
+             mock.patch('ameesh.release_cutoff.commit_of', return_value=head):
+            self.assertFalse(progress.observe(self.db, project))
+        with mock.patch('ameesh.release_cutoff.fetch',
+                        side_effect=RuntimeError('old fetch failure')):
+            self.assertIsNone(progress.observe(self.db, project))
+        observed_at = self.db.query(
+            "SELECT clock_timestamp() AS ts")[0]['ts']
+        self.previous_update(
+            "release_progress",
+            {"target_head": head, "unpublished": None,
+             "observed_at": observed_at, "updated_at": observed_at},
+            where={"project": project.name, "target": 'main'},
+            added=("observe_error", "observe_error_at"))
+        cfg = SimpleNamespace(release={'role': 'release-role'})
+        rules = SimpleNamespace(next_cutoff=lambda now: 9999)
+        with mock.patch('ameesh.release_cutoff.projects',
+                        return_value={project.name: project}), \
+             mock.patch('ameesh.release_cutoff.compiled_rules',
+                        return_value=(rules, None)):
+            _, unknown = progress.due_roles(cfg, self.db, now=100, horizon=20)
+        self.assertEqual(unknown, [(
+            project.name, 'coverage comparison unreadable (shallow repository '
+                          'or Git failure; unpublished is NULL)')])
+
     def test_no_certified_published_head_is_named_in_the_reason(self):
         head = 'a' * 40
         project = SimpleNamespace(name='null9823', target='main', remote='origin',
