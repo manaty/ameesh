@@ -378,6 +378,13 @@ class Engine:
         l'alerte `train_stuck` le nomme sans attendre la cadence. `result` est
         None quand la preuve se lit dans cette même passe (#8541)."""
         self._held()
+        previous = state.get("ci_dispatch")
+        if isinstance(previous, dict):
+            # Rejeu : l'intention est durable avant l'effet. Une mort entre
+            # l'appel et la sauvegarde laisse `sending`, jamais rejoué ni pris
+            # pour un dispatch absent (B cx2 #259102, dev3 #259107).
+            state["ci_dispatch"] = dict(previous, state="sending", at=now)
+            state = self._save(state)
         try:
             self.ports.start_ci(state["plan"])
         except DispatchNotSent as exc:
@@ -415,13 +422,15 @@ class Engine:
         dispatch = state.get("ci_dispatch")
         return isinstance(dispatch, dict) and dispatch.get("state") == "unsent"
 
-    def _never_dispatched(self, state, now):
+    def _never_dispatched(self, state, ci, now):
         """#10691 : la preuve qu'aucun run de ce plan ne viendra plus.
 
-        Seul le dispatch noté `unsent` (aucun appel parti), sans feu, et
+        Seul le dispatch noté `unsent` (aucun appel parti), sans feu, aucun
+        run pour aucun workflow dû (`no_run`, pas seulement `absent`), et
         après un délai de grâce : un contrat `push` a pu lancer ses runs à la
         publication, que l'API liste avec retard."""
-        if not self._unsent(state) or state.get("fire"):
+        if not self._unsent(state) or state.get("fire") \
+                or ci.get("status") != "absent" or ci.get("no_run") is not True:
             return False
         since = state["ci_dispatch"].get("since")
         if isinstance(since, bool) or not isinstance(since, (int, float)):
@@ -517,7 +526,7 @@ class Engine:
                         state, "draining plan has no fire, no published train "
                         "reference and no CI run: no terminal outcome will ever "
                         "exist; plan invalidated without promotion")
-                if ci["status"] == "absent" and self._never_dispatched(state, now):
+                if self._never_dispatched(state, ci, now):
                     return self._drained_terminal(state, self._unsent_reason(state),
                                                   stage="dispatch")
                 if ci["status"] == "absent":
@@ -656,7 +665,9 @@ class Engine:
             elif state["phase"] == "ci-intent" and self._unsent(state):
                 # #10691 : rien n'est parti à la passe précédente ; la lecture
                 # des runs n'aurait rien à attendre (et, si elle échoue, le
-                # plan passerait en `draining`, jamais promu). On redispatche.
+                # plan passerait en `draining`, jamais promu). On redispatche,
+                # sous la même garde que tout autre effet du train.
+                self._current(state)
                 state, result = self._dispatch(state, now)
                 if result is not None:
                     return result
@@ -1187,8 +1198,7 @@ class Engine:
             return self._drained_terminal(
                 state, self._expired_reason(state, deadline)
                 + "; no publication and no CI run: no run can still be owed")
-        if ci["status"] == "absent" \
-                and self._never_dispatched(state, deadline if now is None else now):
+        if self._never_dispatched(state, ci, deadline if now is None else now):
             # #10691 : publié, mais aucun dispatch n'est parti.
             return self._drained_terminal(
                 state, self._expired_reason(state, deadline) + "; "

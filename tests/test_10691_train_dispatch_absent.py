@@ -13,6 +13,7 @@ publiée : « peut encore apparaître ») et sans alerte avant deux heures.
    promotion après un délai de grâce, et la passe suivante recompose.
 4. `train_stuck` nomme un paquet sans dispatch après 15 min.
 """
+import json
 import types
 import unittest
 from unittest import mock
@@ -91,6 +92,16 @@ class EngineDispatchTest(unittest.TestCase):
         state.update(kw)
         self.ports.document = state
         self.ports.ci_by_head = {state["plan"]["head"]: "absent"}
+        self.no_run = True
+        ports_ci = self.ports.ci
+
+        def ci(plan):
+            proof = ports_ci(plan)
+            if self.no_run and proof["status"] == "absent":
+                proof["no_run"] = True
+            return proof
+
+        self.ports.ci = ci
         return self.engine.step(now)
 
     def test_draining_unsent_without_run_ends_after_the_grace(self):
@@ -123,6 +134,60 @@ class EngineDispatchTest(unittest.TestCase):
         self.assertEqual(result["result"], "invalidated", result)
         self.assertIn("packet reservation expired", self.ports.document["error"])
         self.assertIn("never sent", self.ports.document["error"])
+
+    def test_one_absent_workflow_beside_a_run_keeps_the_target(self):
+        # dev3 #259107 (2) : `absent` dit qu'un workflow dû n'a pas de run,
+        # pas qu'aucun run n'existe ; un run dû peut encore courir (§11 bis).
+        self.draining(3600)
+        self.no_run = False
+        result = self.engine.step(3600 + 2 * train.DISPATCH_UNSENT_GRACE_S)
+        self.assertEqual(result["result"], "draining", result)
+        self.assertTrue(self.ports.held)
+
+    def test_retry_is_guarded_by_the_current_admission(self):
+        # dev3 #259107 (1) : un membre regelé entre l'échec et le rejeu.
+        start = mock.Mock(side_effect=[train.DispatchNotSent("gh down"), None])
+        self.make(start)
+        self.engine.step(3600)
+        self.ports.rows[0]["generation"] += 1
+        result = self.engine.step(3660)
+        self.assertEqual(result["result"], "refused", result)
+        self.assertEqual(start.call_count, 1)
+        self.assertNotIn("ci", [e[0] for e in self.ports.effects])
+
+    def test_a_death_after_a_retried_call_is_never_replayed(self):
+        # cx2 #259102, dev3 #259107 (3) : l'appel part, le processus meurt
+        # avant la sauvegarde ; la reprise ne le rejoue pas et ne conclut pas
+        # à un dispatch absent.
+        calls = []
+
+        def start(plan):
+            calls.append(plan["head"])
+            if len(calls) == 1:
+                raise train.DispatchNotSent("gh down")
+            raise OSError("killed after workflow run")
+
+        self.make(start)
+        self.engine.step(3600)
+        with self.assertRaises(OSError):
+            self.engine.step(3660)
+        self.assertEqual(self.ports.document["ci_dispatch"]["state"], "sending")
+        self.assertEqual(self.ports.document["phase"], "ci-intent")
+        self.engine.epoch = None
+        self.ports.held = False
+        result = self.engine.step(3720)
+        self.assertEqual(result["result"], "ci", result)
+        self.assertEqual(len(calls), 2)
+        head = self.ports.document["plan"]["head"]
+        self.ports.ci_by_head = {head: "absent"}
+        state = self.ports.document
+        state["phase"] = "draining"
+        self.ports.document = state
+        self.ports.ci = lambda plan: dict(head=plan["head"], tree=plan["tree"],
+                                          complete=False, status="absent", no_run=True)
+        result = self.engine.step(3600 + 2 * train.DISPATCH_UNSENT_GRACE_S)
+        self.assertEqual(result["result"], "draining", result)
+        self.assertEqual(len(calls), 2)
 
     def test_draining_without_the_record_keeps_waiting(self):
         self.draining(3600)
@@ -159,6 +224,32 @@ class AdapterTest(unittest.TestCase):
             with self.assertRaises(train.TrainError) as raised:
                 ci.start(self.plan)
         self.assertNotIsInstance(raised.exception, train.DispatchNotSent)
+
+    def runs_gh(self, runs_by_workflow):
+        def gh(args):
+            path = args[-1]
+            name = path.split("/workflows/", 1)[1].split("/", 1)[0] if "/workflows/" in path else ""
+            runs = runs_by_workflow.get(name, [])
+            return types.SimpleNamespace(returncode=0, stdout=json.dumps(
+                [dict(workflow_runs=runs)]), stderr="")
+        return gh
+
+    def two(self, gh):
+        return train_ci.GitHub("o/r", tuple(train_ci.Workflow(
+            ".github/workflows/%s" % name, ("suite",), "workflow_dispatch",
+            sources=((".github/workflows/%s" % name, "d" * 40),))
+            for name in ("a.yml", "b.yml")), gh=gh)
+
+    def test_no_run_only_when_no_due_workflow_ran(self):
+        with mock.patch.object(train_ci.GitHub, "verify"):
+            proof = self.two(self.runs_gh({})).read(self.plan)
+            self.assertEqual((proof["status"], proof.get("no_run")), ("absent", True))
+            running = dict(id=7, head_sha=self.plan["head"], path=".github/workflows/a.yml",
+                           event="workflow_dispatch", status="in_progress",
+                           head_branch=self.plan["branch"])
+            proof = self.two(self.runs_gh({"a.yml": [running]})).read(self.plan)
+            self.assertEqual(proof["status"], "absent")
+            self.assertNotIn("no_run", proof)
 
     def test_the_gh_cause_is_kept(self):
         gh = mock.Mock(return_value=types.SimpleNamespace(
