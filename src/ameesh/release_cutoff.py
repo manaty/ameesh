@@ -1817,6 +1817,26 @@ def release_provider(model):
     return provider
 
 
+def project_tag_prefix(project) -> str:
+    """The tag prefix of the project's release model (#10669).
+
+    The provider owns its tag convention (`release-` for Nexlink, none for
+    the core semver engine); the cutoff fetch and the coverage observer read
+    the same value, so no client convention is compiled in the core.
+    """
+    model = getattr(project, "model", "semver")
+    provider = release_provider(model)
+    if provider is None:
+        return ""
+    declare = getattr(provider, "tag_prefix", None)
+    if not callable(declare):
+        raise ReleaseError("release model %r does not declare its tag prefix" % model)
+    prefix = declare()
+    if not isinstance(prefix, str):
+        raise ReleaseError("release model %r tag prefix must be a string" % model)
+    return prefix
+
+
 def default_report(cfg) -> str:
     """#7795 : le destinataire par défaut d'un rapport de release.
 

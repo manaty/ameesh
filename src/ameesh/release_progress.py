@@ -17,6 +17,18 @@ def _sha(value):
     return isinstance(value, str) and bool(_SHA.fullmatch(value))
 
 
+def _fetch_target(project):
+    """Fetch the target with the project's release model tag convention.
+
+    #10669: the cutoff reconciles the tags its release model may move (the
+    module provider owns the prefix, e.g. `release-` for Nexlink); the
+    coverage observer must fetch the same way or a moved tag makes it fail.
+    """
+    from . import release_cutoff
+    release_cutoff.fetch(project.repo, project.remote, project.target,
+                         tag_prefix=release_cutoff.project_tag_prefix(project))
+
+
 def record_cutoff(db, project, role, target, head, base, landing, cutoff_at):
     """Replace coverage for a slot, invalidating any earlier observation.
 
@@ -67,7 +79,7 @@ def record_report(cfg, db, project, report):
         from . import release_cutoff
         db.execute('UPDATE release_progress SET unpublished=NULL,observed_at=clock_timestamp() '
                    'WHERE project=%s AND target=%s', (project.name, project.target))
-        release_cutoff.fetch(project.repo, project.remote, project.target)
+        _fetch_target(project)
         head = release_cutoff.commit_of(project.repo, '%s/%s' % (project.remote, project.target))
     base = report.get('base')
     # Refusals and reconciliations cannot certify that their base was published.
@@ -161,7 +173,7 @@ def observe(db, project):
     error = None
     head = None
     try:
-        release_cutoff.fetch(project.repo, project.remote, project.target)
+        _fetch_target(project)
         head = release_cutoff.commit_of(project.repo, '%s/%s' % (project.remote, project.target))
         if not _sha(head):
             error = 'invalid target head: %r' % (head,)
