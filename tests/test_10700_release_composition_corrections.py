@@ -192,6 +192,29 @@ class ReleaseCorrectionsTest(unittest.TestCase):
         self.assertEqual([10682, 10683, 10686], included)
         self.assertNotIn("#2813", text)
 
+    def test_a_stale_manifest_with_non_test_delta_after_receipt_is_not_exact(self):
+        # The manifest was committed before the receipt, then the carrier
+        # received a non-test change with no exact receipt: the manifest is
+        # stale, so notes must signal the missing composition instead.
+        self.git("checkout", "-q", "main")
+        Path(self.repo, "reviews").mkdir()
+        Path(self.repo, "reviews/integration-paquet-h-test.md").write_text(
+            self.receipt["payload"]["manifest"], encoding="utf-8")
+        self.git("add", "reviews/integration-paquet-h-test.md")
+        self.git("commit", "-q", "-m", "manifest")
+        self.git("checkout", "-q", self.branch)
+        merge = self.deliver([{"src/release_fix.py": "fix = True\n"}])
+        packets, direct = self.packets(merge, self.receipt)
+        packet = packets[0]
+        self.assertEqual([], packet.units)
+        self.assertEqual("", packet.manifest)
+        self.assertIn("exact composition missing", packet.note)
+        text, included = self.notes(merge, packets, direct)
+        self.assertEqual([], included)
+        self.assertIn("(units not named)", text)
+        self.assertNotIn("#2813", text)
+        self.assertNotIn("#10682", text)
+
 
 class BranchReceiptsTest(unittest.TestCase):
     def test_branch_receipts_validates_and_normalizes_the_branch_filter(self):
