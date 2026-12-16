@@ -3476,14 +3476,11 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                 done = review_provenance_exit.record(
                     cfg, db, args.id, args.provenance_exit, reason=args.reason,
                     actor=args.actor)
-                if done["changed"]:
-                    print("%s #%d: provenance exit recorded on head %s by %s — %s"
-                          % (v.noun, done["lot"], done["sha"][:12], done["actor"],
-                             done["reason"]))
-                else:
-                    print("%s #%d: provenance exit already recorded on head %s: "
-                          "nothing written" % (v.noun, done["lot"], done["sha"][:12]))
-                print("it applies to this exact head only, once every eligible "
+                print("%s #%d: provenance exit recorded on head %s by %s — %s"
+                      % (v.noun, done["lot"], done["sha"][:12], done["actor"],
+                         done["reason"]))
+                print("it covers one freeze of this exact head (the current one, "
+                      "else the next), never a refreeze, once every eligible "
                       "family has reviewed; a SQL or rights lot needs a signed "
                       "owner decision instead")
                 return 0

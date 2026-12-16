@@ -2503,8 +2503,19 @@ def prepare(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
     if global_families:
         from . import review_provenance_exit
         try:
+            # B cx2 : le gel lu (provisoire au gel, sinon le jalon) et les
+            # jalons de gel du lot lient l'autorisation à un seul gel.
+            freezes = [row for row in (work.milestones(db, int(lot)) or [])
+                       if row.get("kind") == "frozen"]
+            this = {"id": freeze.get("id"),
+                    "at_ts": freeze.get("at_ts") or time.time(),
+                    "sha": frozen_sha, "kind": "frozen"}
+            if not any(int(row.get("id") or 0) == int(this["id"] or 0)
+                       for row in freezes):
+                freezes.append(this)
             provenance_exit = review_provenance_exit.of_head(
-                db, int(lot), frozen_sha, cfg=cfg, repo=repo,
+                db, int(lot), frozen_sha, freeze=this, freezes=freezes,
+                cfg=cfg, repo=repo,
                 authors=(rd.names_of(authors) | rd.names_of(correctors)),
                 now=time.time())
         except Exception:  # noqa: BLE001 - preuve illisible : aucune sortie

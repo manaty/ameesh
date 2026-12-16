@@ -11,9 +11,13 @@ La décision pilote du 16/12 12:19 (#10671) nomme deux sorties :
     survit plus, la lecture des auteurs ne rend plus la famille reportée ;
 (b) une **décision tracée**, codée ici.
 
-La décision (b) vise une tête **exacte** (SHA de 40 caractères) : le gel la
-lit pour la tête qu'il va écrire, la porte pour la tête gelée. Une autre tête
-(nouveau commit, regel) n'en hérite jamais. Elle ne lève que l'impossibilité :
+La décision (b) vise une tête **exacte** (SHA de 40 caractères) et **un seul
+gel** de cette tête (B d'ameesh-cx2 sur f49f8418f) : celui qui est courant au
+moment de l'autorisation s'il porte cette tête, sinon le premier gel écrit
+après elle (le gel #10671 refusant une tête impossible, la décision se pose
+avant son gel). `bound_freeze` lit ce lien sur les jalons ; le gel la lit pour
+le gel qu'il va écrire, la porte pour le gel courant. Une autre tête, ou un
+regel de la même tête, n'en hérite jamais. Elle ne lève que l'impossibilité :
 le delta retrouve la borne #10062 (familles de la politique moins celles de
 ses auteurs), donc **toutes** les familles éligibles doivent avoir rendu leur
 avis ; aucune famille éligible ne laisse la porte fermée. Ce n'est jamais un
@@ -145,6 +149,43 @@ def _klass_of(cfg, db, lot: int, sha: str, repo=None) -> Optional[dict]:
     return dict(reading) if isinstance(reading, Mapping) else None
 
 
+# --- lien au gel ---------------------------------------------------------------
+
+def _freeze_rows(freezes) -> list:
+    rows = []
+    for mark in freezes or ():
+        mark = mark or {}
+        if mark.get("annulled") or (mark.get("kind") not in (None, "frozen")):
+            continue
+        try:
+            rows.append((float(mark.get("at_ts") or 0.0), int(mark.get("id") or 0),
+                         _sha(mark.get("sha"))))
+        except (TypeError, ValueError):
+            continue
+    return sorted(rows)
+
+
+def bound_freeze(freezes, auth_ts, sha) -> Optional[int]:
+    """Le seul gel qu'une autorisation posée à `auth_ts` couvre, ou None.
+
+    Le gel courant à cet instant s'il porte la tête `sha` ; sinon le premier
+    gel écrit après, s'il porte cette tête. Un regel ultérieur de la même tête
+    n'est jamais couvert (B cx2) : il demande une nouvelle décision."""
+    sha = _sha(sha)
+    try:
+        when = float(auth_ts)
+    except (TypeError, ValueError):
+        return None
+    rows = _freeze_rows(freezes)
+    before = [row for row in rows if row[0] <= when]
+    if before and before[-1][2] == sha:
+        return before[-1][1]
+    after = [row for row in rows if row[0] > when]
+    if after and after[0][2] == sha:
+        return after[0][1]
+    return None
+
+
 # --- lectures ----------------------------------------------------------------
 
 def _authentic(db, evidence, sha: str, actor: str) -> bool:
@@ -219,12 +260,14 @@ def validate_request(question, options, lot) -> Optional[dict]:
     return rule
 
 
-def decision(db, lot: int, sha: str, *, now: float) -> Optional[dict]:
+def decision(db, lot: int, sha: str, *, now: float, freeze_id=None,
+             freezes=()) -> Optional[dict]:
     """La décision signée qui accorde la sortie sur la tête `sha`, ou None.
 
     Toute décision du lot portant une déclaration est relue ; une déclaration
     illisible ou une preuve invalide est écartée, sans masquer une autre
-    décision valide."""
+    décision valide. Avec `freeze_id`, seule une décision liée à ce gel
+    (`bound_freeze`, instant de la demande) compte."""
     from . import decisions
     sha = _sha(sha)
     for row in storage.of(db).decisions.for_work_item(str(int(lot))):
@@ -238,6 +281,9 @@ def decision(db, lot: int, sha: str, *, now: float) -> Optional[dict]:
         if str(view.get("lot") or "") != str(int(lot)):
             continue
         if view.get("state") != "answered" or not view.get("needs_signature"):
+            continue
+        if freeze_id is not None and bound_freeze(
+                freezes, view.get("created_ts"), sha) != int(freeze_id):
             continue
         option = (view.get("answer") or {}).get("option")
         if option not in rule["grant"]:
@@ -255,9 +301,12 @@ def decision(db, lot: int, sha: str, *, now: float) -> Optional[dict]:
     return None
 
 
-def of_head(db, lot: int, sha: str, *, klass=None, cfg=None, repo=None,
-            authors: Iterable[str] = (), now: float) -> Optional[dict]:
-    """La sortie (b) sur la tête exacte `sha`, ou None quand rien n'est déclaré.
+def of_head(db, lot: int, sha: str, *, freeze, freezes, klass=None, cfg=None,
+            repo=None, authors: Iterable[str] = (), now: float) -> Optional[dict]:
+    """La sortie (b) sur le gel `freeze` (`{id}`) de la tête `sha`, ou None.
+
+    `freezes` sont les jalons de gel du lot (`{id, at_ts, sha}`, le gel lu
+    compris) : seule une autorisation liée à ce gel (`bound_freeze`) compte.
 
     Rend `{schema, sha, applies, kind, actor, reason, decision, why}` :
     `applies` dit si l'impossibilité est levée pour cette tête. Un geste
@@ -268,14 +317,21 @@ def of_head(db, lot: int, sha: str, *, klass=None, cfg=None, repo=None,
     décisions sont illisibles : l'appelant échoue fermé.
     """
     sha = _sha(sha)
+    try:
+        freeze_id = int((freeze or {}).get("id"))
+    except (TypeError, ValueError):
+        return None
     if not _SHA.fullmatch(sha) or db is None:
         return None
-    signed = decision(db, lot, sha, now=now)
+    signed = decision(db, lot, sha, now=now, freeze_id=freeze_id,
+                      freezes=freezes)
     if signed is not None:
         return {"schema": SCHEMA, "sha": sha, "applies": True, "kind": "decision",
                 "actor": signed["actor"], "reason": "", "decision": signed["decision"],
+                "freeze": freeze_id,
                 "why": "signed owner decision #%d" % signed["decision"]}
-    found = gestures(db, lot, sha)
+    found = [row for row in gestures(db, lot, sha)
+             if bound_freeze(freezes, row["at_ts"], sha) == freeze_id]
     if not found:
         return None
     excluded = {str(name or "").strip().lower() for name in authors or ()
@@ -301,6 +357,7 @@ def of_head(db, lot: int, sha: str, *, klass=None, cfg=None, repo=None,
                         % (last["actor"], DECLARATION, lot, sha))}
     return {"schema": SCHEMA, "sha": sha, "applies": True, "kind": "pilot",
             "actor": last["actor"], "reason": last["reason"], "decision": None,
+            "freeze": freeze_id,
             "why": "pilot decision by %s: %s" % (last["actor"], last["reason"])}
 
 
@@ -312,7 +369,8 @@ def record(cfg, db, lot: int, sha: str, *, reason: str,
 
     Même autorité que le plancher d'avis (humain, orchestrateur ou agent de
     conception déclaré). La tête doit être exacte (40 hex) et le motif
-    présent ; l'assigné du lot ne tranche pas sa propre provenance. Le geste
+    présent ; le geste couvre le gel courant de cette tête, sinon le prochain
+    gel (`bound_freeze`), jamais un regel ; l'assigné du lot ne tranche pas sa propre provenance. Le geste
     n'ouvre rien seul : la porte ne l'applique que sur cette tête, quand
     toutes les familles éligibles ont relu, et jamais à un lot SQL ou droits
     (décision signée due). Rend `{lot, sha, actor, reason, changed}`.
@@ -339,10 +397,6 @@ def record(cfg, db, lot: int, sha: str, *, reason: str,
     if str(item.get("assignee") or "").strip().lower() == who.strip().lower():
         raise work.WorkError("provenance exit refused: the lot's assignee does "
                              "not decide its own provenance")
-    if any(row["reason"] == why and row["actor"] == who
-           for row in gestures(db, lot, head)):
-        return {"lot": int(lot), "sha": head, "actor": who, "reason": why,
-                "changed": False}
     evidence = {"schema": EVIDENCE_SCHEMA, "sha": head, "actor": who, "reason": why}
     with db.transaction() as tx:
         tx.execute("SELECT id FROM work_items WHERE id = %s FOR NO KEY UPDATE",

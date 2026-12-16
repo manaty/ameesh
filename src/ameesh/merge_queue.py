@@ -1890,10 +1890,21 @@ def review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
                 distinct=bool(required >= 2 and distinct_families),
                 carried_families=global_families)
             for delta in delta_sets)
-        if impossible and db is not None and item is not None:
+        # B cx2 : l'autorisation vaut pour un seul gel ; le gel courant est
+        # le dernier jalon de gel de cette tête parmi les jalons lus.
+        freezes = [mark for mark in marks or ()
+                   if mark.get("kind") == "frozen" and not mark.get("annulled")]
+        current = [mark for mark in freezes
+                   if _same_sha(mark.get("sha"), frozen, repo)]
+        current_freeze = max(current, key=_mark_order) if current else None
+        freezes = [dict(mark, sha=frozen) if mark in current else mark
+                   for mark in freezes]
+        if (impossible and db is not None and item is not None
+                and current_freeze is not None):
             try:
                 provenance_exit = review_provenance_exit.of_head(
-                    db, int(item.get("id") or 0), frozen, klass=klass,
+                    db, int(item.get("id") or 0), frozen,
+                    freeze=current_freeze, freezes=freezes, klass=klass,
                     authors=set(recognized) | set(corrections or ()),
                     now=time.time() if now is None else float(now))
             except Exception as exc:  # noqa: BLE001 - preuve illisible : fermé

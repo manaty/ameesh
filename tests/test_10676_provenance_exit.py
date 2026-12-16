@@ -23,6 +23,7 @@ from ameesh import (decisions, freeze_families, merge_queue, review_deltas as rd
 
 from .support import PgTestCase
 from .test_9758_familles_delta import FAMILIES, _FamiliesFixture
+from ameesh import review_designation_activation as act
 
 CODEX = "a" * 40
 OTHER = "b" * 40
@@ -106,14 +107,19 @@ class PureRuleTest(unittest.TestCase):
 
 class SignedDecisionTest(unittest.TestCase):
 
+    FREEZES = [{"id": 1, "at_ts": 10.0, "sha": OTHER},
+               {"id": 2, "at_ts": 30.0, "sha": CODEX},
+               {"id": 3, "at_ts": 50.0, "sha": CODEX}]
+
     def view(self, **over):
         base = {"id": 260001, "lot": 7, "state": "answered", "needs_signature": True,
+                "created_ts": 20.0,
                 "question": "provenance-exit/1 lot=7 sha=%s grant=a" % CODEX,
                 "options": OPTIONS, "answer": {"option": "a", "by": "human:smichea"}}
         base.update(over)
         return base
 
-    def read(self, view, *, valid=True, current=True, sha=CODEX):
+    def read(self, view, *, valid=True, current=True, sha=CODEX, freeze_id=2):
         fake = types.SimpleNamespace(decisions=types.SimpleNamespace(
             for_work_item=lambda lot: [{"id": view["id"]}]))
         effect = None if current else decisions.DecisionError("replaced")
@@ -122,7 +128,8 @@ class SignedDecisionTest(unittest.TestCase):
                 mock.patch.object(decisions, "verify_proof",
                                   return_value=(valid, "")), \
                 mock.patch.object(decisions, "require_current", side_effect=effect):
-            return rpe.decision(object(), 7, sha, now=0.0)
+            return rpe.decision(object(), 7, sha, now=0.0, freeze_id=freeze_id,
+                                freezes=self.FREEZES)
 
     def test_signed_granted_answer_on_the_exact_head(self):
         self.assertEqual(self.read(self.view())["decision"], 260001)
@@ -133,6 +140,11 @@ class SignedDecisionTest(unittest.TestCase):
                              "other head": dict(sha=OTHER)}.items():
             with self.subTest(name):
                 self.assertIsNone(self.read(self.view(), **kwargs))
+        # B cx2 : la décision demandée à 20 couvre le gel 2 (premier gel de la
+        # tête après elle), jamais le regel 3 de la même tête.
+        self.assertIsNone(self.read(self.view(), freeze_id=3))
+        self.assertEqual(self.read(self.view(created_ts=55.0), freeze_id=3)
+                         ["decision"], 260001)
         for name, view in {"pending": self.view(state="pending"),
                            "no signature": self.view(needs_signature=False),
                            "other option": self.view(answer={"option": "b"}),
@@ -176,6 +188,21 @@ class GateCacheTest(unittest.TestCase):
             self.assertEqual(gate.call_count, 2, "un geste neuf relit la porte")
 
 
+class BoundFreezeTest(unittest.TestCase):
+
+    def test_current_freeze_then_next_freeze_never_a_refreeze(self):
+        freezes = [{"id": 1, "at_ts": 10.0, "sha": OTHER, "kind": "frozen"},
+                   {"id": 2, "at_ts": 30.0, "sha": CODEX, "kind": "frozen"},
+                   {"id": 3, "at_ts": 50.0, "sha": CODEX, "kind": "frozen"},
+                   {"id": 4, "at_ts": 60.0, "sha": CODEX, "annulled": True}]
+        self.assertEqual(rpe.bound_freeze(freezes, 5.0, CODEX), None)
+        self.assertEqual(rpe.bound_freeze(freezes, 20.0, CODEX), 2)
+        self.assertEqual(rpe.bound_freeze(freezes, 35.0, CODEX), 2)
+        self.assertEqual(rpe.bound_freeze(freezes, 55.0, CODEX), 3)
+        self.assertEqual(rpe.bound_freeze(freezes, 20.0, OTHER), 1)
+        self.assertEqual(rpe.bound_freeze(freezes, 35.0, OTHER), None)
+
+
 class ProvenanceExitGateTest(_FamiliesFixture, PgTestCase):
     """Le cas #10137 en base (gel codex1, contenu deepseek reporté)."""
 
@@ -189,7 +216,7 @@ class ProvenanceExitGateTest(_FamiliesFixture, PgTestCase):
         self.frozen = self.commit_as("codex1", "codex1: contenu repris",
                                      tree=tree, parent=self.base)
         self.receipts(actor="codex1", harness="codex", commits=[self.frozen])
-        self.freeze_raw(self.frozen, actor="codex1")
+        self.second = self.freeze_raw(self.frozen, actor="codex1")
 
     def verdict(self, actor, harness):
         mark = work.milestone(self.db, self.lot, "verdict", sha=self.frozen,
@@ -251,7 +278,6 @@ class ProvenanceExitGateTest(_FamiliesFixture, PgTestCase):
     def test_gesture_opens_the_gate_once_every_eligible_family_reviewed(self):
         done = self.record(self.frozen)
         self.assertTrue(done["changed"])
-        self.assertFalse(self.record(self.frozen)["changed"])
         self.verdict("r1", "claude")
         out = self.gate()
         # Jamais un plancher à un avis : le delta reporté deepseek garde ses
@@ -301,6 +327,23 @@ class ProvenanceExitGateTest(_FamiliesFixture, PgTestCase):
         self.assertFalse(out["provenance_exit"]["applies"])
         self.assertIn("does not decide its own provenance", out["why"])
 
+    def test_refreeze_of_the_same_head_needs_a_new_decision(self):
+        # B cx2 : le geste couvre le gel courant de la tête, pas un regel.
+        self.record(self.frozen)
+        self.verdict("r1", "claude")
+        self.verdict("r2", "codex")
+        self.assertTrue(self.gate()["ok"])
+        self.freeze_raw(self.frozen, actor="codex1")
+        self.verdict("r1", "claude")
+        self.verdict("r2", "codex")
+        out = self.gate()
+        self.assertFalse(out["ok"], out)
+        self.assertNotIn("provenance_exit", out)
+        self.assertIn(rdl.IMPOSSIBLE_PROVENANCE, out["why"])
+        self.record(self.frozen, reason="nouvelle décision sur le regel")
+        out = self.gate()
+        self.assertTrue(out["ok"], out)
+
     def test_record_refusals(self):
         with self.assertRaises(work.WorkError):
             self.record(self.frozen[:12])
@@ -318,10 +361,30 @@ class ProvenanceExitGateTest(_FamiliesFixture, PgTestCase):
         self.assertIn("exit: (a)", text)
         self.assertIn("--provenance-exit %s" % self.frozen, text)
         self.record(self.frozen)
-        inputs = self.reread(self.frozen)
+        # Le gel courant de la tête est couvert (lecture de sa désignation)…
+        inputs = act.prepare(self.cfg, self.db, self.lot, freeze=self.second,
+                             fetch=False)
         self.assertTrue(inputs.provenance_exit["applies"], inputs.provenance_exit)
         inputs = dataclasses.replace(inputs, policy=policy, manual_seats=[])
         self.assertEqual(freeze_families.assess(inputs)["state"], "ok")
+        # … un nouveau gel de la même tête ne l'est pas (B cx2).
+        inputs = self.reread(self.frozen)
+        self.assertIsNone(inputs.provenance_exit)
+        inputs = dataclasses.replace(inputs, policy=policy, manual_seats=[])
+        self.assertEqual(freeze_families.assess(inputs)["state"], "short")
+
+    def test_gesture_before_any_freeze_covers_the_next_freeze(self):
+        # Le cas réel : le gel #10671 refuse la tête, le pilote décide avant.
+        other = self.commit_as("codex1", "codex1: nouvelle tête",
+                               tree=self.repo.git("rev-parse",
+                                                  self.frozen + "^{tree}"),
+                               parent=self.frozen)
+        self.receipts(actor="codex1", harness="codex", commits=[other])
+        self.record(other)
+        inputs = self.reread(other)
+        self.assertIsNotNone(inputs.provenance_exit)
+        self.assertEqual(inputs.provenance_exit["freeze"],
+                         inputs.freeze["id"])
 
 
 if __name__ == "__main__":  # pragma: no cover
