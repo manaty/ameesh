@@ -1899,11 +1899,17 @@ def review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
         gaps = {row["index"]: row for row in missing}
         reviewer_families = [entry["family"] for entry in accepted]
         out["deltas"] = []
-        for index, sha in enumerate(delta_commits):
-            row = {"sha": sha, "families": sorted(delta_sets[index]),
+        for index, delta in enumerate(delta_sets):
+            row = {"sha": delta_commits[index] if index < len(delta_commits)
+                   else "",
+                   "families": sorted(delta),
                    "eligible": review_deltas.eligible_families(
-                       delta_sets[index], reviewer_families, distinct=distinct),
+                       delta, reviewer_families, distinct=distinct),
                    "covered": index not in gaps}
+            if index >= len(delta_commits):
+                # #10671 : famille reportée d'un gel antérieur (#2924), sans
+                # commit de la plage courante : elle forme son propre delta.
+                row["carried"] = True
             if index in gaps:
                 row["missing"] = gaps[index]["missing"]
             out["deltas"].append(row)
@@ -1995,8 +2001,11 @@ def review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
                     if family not in row["eligible"]]
 
         def _delta_refusal(row):
+            index = row["index"]
+            label = (delta_commits[index][:12] if index < len(delta_commits)
+                     else "carried (%s)" % (", ".join(row["families"]) or "?"))
             text = ("%s (author families: %s; %d missing, eligible families: %s"
-                    % (delta_commits[row["index"]][:12],
+                    % (label,
                        ", ".join(row["families"]) or "none",
                        row["missing"], ", ".join(row["eligible"]) or "none"))
             absent = _missing_families(row)
@@ -2059,7 +2068,8 @@ GATE_CACHE_MAX_ENTRIES = 2000
 #: sont identiques. C'est une empreinte du code réellement exécuté, pas le
 #: numéro de paquet (qui ne bouge qu'aux releases).
 _GATE_CODE_FILES = (
-    "merge_queue.py", "review_authors.py", "review_designation_activation.py",
+    "merge_queue.py", "review_deltas.py", "review_authors.py",
+    "review_designation_activation.py",
     "lot_class.py", "plan_git.py", "modules/dev/plan_git.py", "canon.py",
     "review_lot.py", "review.py", "provenance_scope.py", "packet_reviews.py",
     "review_exclusion.py",

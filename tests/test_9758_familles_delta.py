@@ -147,17 +147,21 @@ class IdenticalRewriteTest(_FamiliesFixture, PgTestCase):
                                      tree=tree, parent=self.base)
         self.receipts(actor="impl2", harness="claude", commits=[self.frozen])
 
-    def test_the_carried_codex_family_stays_forbidden(self):
+    def test_the_carried_codex_family_stays_global_and_its_reviewer_excluded(self):
         inputs = self.reread(self.frozen)
         self.assertIsInstance(inputs, act.Inputs, inputs)
-        # le contenu du correctif codex survit : sa famille reste globale, donc
-        # interdite à tous les deltas, et aucun relecteur codex n'est désigné.
+        # le contenu du correctif codex survit : sa famille reste globale
+        # (#2924) et forme son delta d'auteur propre (#10671). Le correcteur
+        # nommé reste exclu, un autre relecteur codex est désigné avec les
+        # familles des autres deltas : trois familles, pas claude seul.
         self.assertIn("codex", inputs.global_families)
         self.assertNotIn("codex", inputs.commit_families[self.frozen])
         out = self.designation(inputs)
+        self.assertEqual(out["state"], rd.DESIGNATED, out)
         self.assertNotIn("cx-reviewer", self.reviewer_names(out))
-        self.assertNotIn("codex",
-                         {row["family"] for row in out["reviewers"]})
+        self.assertEqual({row["family"] for row in out["reviewers"]},
+                         {"claude", "codex", "deepseek"})
+        self.assertEqual(len(out["reviewers"]), 3)
 
 
 class CorrectorInDeltaTest(_FamiliesFixture, PgTestCase):

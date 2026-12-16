@@ -11,7 +11,8 @@ Témoins du lot, sans base : la sélection seule et le plancher manuel.
     attend en nommant le delta ;
 (3) un siège manuel de la famille d'un auteur d'un autre delta couvre les
     deltas qu'elle n'a pas écrits ;
-(4) une famille globale (#7324) ne couvre aucun delta ;
+(4) une famille globale (#2924) forme son propre delta d'auteur (#10671) :
+    un seul relecteur ne couvre pas deux familles d'auteurs ;
 (5) le plancher manuel (`_manual_covers`) juge la même couverture.
 """
 from __future__ import annotations
@@ -109,19 +110,26 @@ class SelectByDeltaTest(unittest.TestCase):
                          ["claude-r"])
         self.assertEqual(out["missing"], 1)
 
-    def test_a_global_family_is_excluded_and_one_other_family_covers(self):
-        # Commit réattribué (#7324) : codex et deepseek ont tous deux écrit le
-        # seul delta (familles globales), seul claude reste recevable. #10062 :
-        # ce delta à deux familles d'auteurs n'a qu'une famille éligible ; un
-        # avis de claude le couvre, et les familles globales restent exclues.
+    def test_a_carried_family_delta_is_not_covered_by_one_reviewer(self):
+        # #10671 : le contenu reporté (#2924) est un delta d'auteur propre.
+        # codex et deepseek exigent chacun deux avis hors de leur famille :
+        # claude seul ne couvre pas, les trois familles sont désignées.
+        out = self.select(("claude-r",),
+                          deltas=[{"codex"}, {"deepseek"}],
+                          global_families={"codex", "deepseek"})
+        self.assertEqual(out["state"], rd.WAITING, out)
+        self.assertEqual(out["missing"], 1)
+        self.assertEqual([seat["name"] for seat in out["reviewers"]],
+                         ["claude-r"])
+        self.assertEqual(out["forbidden"], [])
         out = self.select(("claude-r", "codex-r", "deepseek-r"),
-                          deltas=[{"codex", "deepseek"}],
+                          deltas=[{"codex"}, {"deepseek"}],
                           global_families={"codex", "deepseek"})
         self.assertEqual(out["state"], rd.DESIGNATED, out)
         self.assertEqual(out["missing"], 0)
-        self.assertEqual([seat["name"] for seat in out["reviewers"]],
-                         ["claude-r"])
-        self.assertEqual(out["forbidden"], ["codex", "deepseek"])
+        self.assertEqual({seat["family"] for seat in out["reviewers"]},
+                         {"claude", "codex", "deepseek"})
+        self.assertEqual(out["forbidden"], [])
 
     def test_two_declared_eligible_families_take_two_seats(self):
         # #10062 : quatre familles déclarées ; le delta claude+codex laisse

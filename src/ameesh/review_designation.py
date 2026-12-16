@@ -1002,9 +1002,12 @@ def _by_delta_select(*, required: int, authors, candidates, families, already,
 
     Un siège manuel ou automatique de la famille d'un auteur d'un **autre**
     delta reste valable : il couvre les deltas que sa famille n'a pas écrits.
-    Seule une famille qui a écrit **tous** les deltas (ou une famille globale,
-    #2924) ne couvre rien. Les noms restent exclus partout : un auteur
-    ou un correcteur de la tête ne relit aucun de ses commits (#2888).
+    Seule une famille qui a écrit **tous** les deltas ne couvre rien. #10671 :
+    une famille globale (#2924) forme son propre delta (voir
+    `review_deltas.delta_families`) ; elle n'est plus interdite à tous les
+    deltas, seule la famille qui a écrit chaque delta l'est. Les noms restent
+    exclus partout : un auteur ou un correcteur de la tête ne relit aucun de
+    ses commits (#2888).
 
     `verdict_seats` (#10206) sont les sièges déjà couverts par un verdict `ok`
     sur la tête gelée, report compris. Ils se valident et se comptent comme
@@ -1018,12 +1021,19 @@ def _by_delta_select(*, required: int, authors, candidates, families, already,
         return None                      # pas de lecture : chemin historique
     glob = {str(value).strip().lower() for value in global_families or ()
             if str(value).strip()}
+    # #10671 : un appelant qui passe encore les familles globales à part
+    # (sans les avoir déjà fait figurer comme deltas par `delta_families`)
+    # les voit traitées de la même façon : un delta d'auteur propre, jamais
+    # fondu dans les commits des autres familles.
+    present_single = {next(iter(delta)) for delta in deltas if len(delta) == 1}
+    for family in sorted(glob):
+        if family not in present_single:
+            deltas.append(frozenset({family}))
     excluded = {str(value).strip().lower() for value in excluded_families or ()
                 if str(value).strip()}
     common = set(deltas[0])
     for delta in deltas[1:]:
         common &= set(delta)
-    common |= glob
     names, author_families = families_of(authors)
     registered_fixers = list(fixers or ())
     simulated_fixers = list(hypothetical or ())
@@ -1286,8 +1296,9 @@ def select(*, required: int, authors: Iterable = (), candidates: Iterable = (),
       élément porte les familles d'auteur d'un commit contigu (`review_deltas.
       delta_families`). Une famille n'est alors exclue que du delta qu'elle a
       écrit ; `required + 1` familles peuvent couvrir une tête à deux familles
-      d'auteurs. `global_families` (auteur reporté dont le contenu subsiste
-      #2924) reste exclue de tous les deltas ; #10006 : le doute #7324 sur la
+      d'auteurs. #10671 : `global_families` (auteur reporté dont le contenu
+      subsiste #2924) forme son propre delta d'auteur, à la suite des commits,
+      et n'est plus exclue de tous les deltas ; #10006 : le doute #7324 sur la
       famille du gel est porté par les commits de repli, donc par leur delta.
       #9758 : la famille historique de la référence ne s'attache pas
       au commit courant qui porte sa propre famille (avis cx2). Sans `deltas`
