@@ -214,15 +214,23 @@ class SurvivingRemovalTest(_SurvivingRemovalFixture):
             self.db, work.milestones(self.db, self.lot), self.head_b,
             repo=self.repo.root, klass=klass, item=self.lot_item(), required=2)
         self.assertFalse(out.get("error"), out)
-        # #10062 : ce delta mêle les familles de l'auteur (deepseek) et du
-        # correcteur (codex) ; la politique n'en laisse qu'une éligible
-        # (claude), donc son besoin est borné à un avis
-        # (review_deltas.needed_verdicts). La porte s'ouvre sur l'avis de
-        # dev1 ; l'avis du correcteur cx3 reste refusé (témoin #3220).
-        self.assertTrue(out["ok"], out["why"])
+        # #10671 : la famille reportée codex (cx3) reste ajoutée au delta du
+        # commit deepseek (provenance #2924) et forme son propre delta ; le
+        # delta mixte est impossible à couvrir par deux familles (seul claude
+        # reste éligible), la porte échoue fermé. L'avis du correcteur cx3
+        # reste refusé (témoin #3220).
+        self.assertFalse(out["ok"], out)
         self.assertEqual([entry["actor"] for entry in out["accepted"]],
                          ["dev1"], out)
         self.assertIn("cx3", {row["name"] for row in out["authors"]})
+        deltas = out["deltas"]
+        self.assertEqual([delta["families"] for delta in deltas],
+                         [["codex", "deepseek"], ["codex"]], out)
+        self.assertEqual([bool(delta.get("carried")) for delta in deltas],
+                         [False, True], out)
+        self.assertFalse(any(delta["covered"] for delta in deltas), out)
+        self.assertIn("deux familles impossibles : provenance #2924",
+                      out["why"])
 
 
 class SamePathReintroducedRemovalTest(_SurvivingRemovalFixture):
@@ -263,15 +271,23 @@ class SamePathReintroducedRemovalTest(_SurvivingRemovalFixture):
             self.db, work.milestones(self.db, self.lot), self.head_b,
             repo=self.repo.root, klass=klass, item=self.lot_item(), required=2)
         self.assertFalse(out.get("error"), out)
-        # #10062 : ce delta mêle les familles de l'auteur (deepseek) et du
-        # correcteur (codex) ; la politique n'en laisse qu'une éligible
-        # (claude), donc son besoin est borné à un avis
-        # (review_deltas.needed_verdicts). La porte s'ouvre sur l'avis de
-        # dev1 ; l'avis du correcteur cx3 reste refusé (témoin #3220).
-        self.assertTrue(out["ok"], out["why"])
+        # #10671 : la famille reportée codex (cx3) reste ajoutée au delta du
+        # commit deepseek (provenance #2924) et forme son propre delta ; le
+        # delta mixte est impossible à couvrir par deux familles (seul claude
+        # reste éligible), la porte échoue fermé. L'avis du correcteur cx3
+        # reste refusé (témoin #3220).
+        self.assertFalse(out["ok"], out)
         self.assertEqual([entry["actor"] for entry in out["accepted"]],
                          ["dev1"], out)
         self.assertIn("cx3", {row["name"] for row in out["authors"]})
+        deltas = out["deltas"]
+        self.assertEqual([delta["families"] for delta in deltas],
+                         [["codex", "deepseek"], ["codex"]], out)
+        self.assertEqual([bool(delta.get("carried")) for delta in deltas],
+                         [False, True], out)
+        self.assertFalse(any(delta["covered"] for delta in deltas), out)
+        self.assertIn("deux familles impossibles : provenance #2924",
+                      out["why"])
 
 
 class EditedThenDeletedTest(_SurvivingRemovalFixture):
@@ -362,15 +378,23 @@ class MixedCopyTest(_MixedCopyFixture):
             self.db, work.milestones(self.db, self.lot), self.head_b,
             repo=self.repo.root, klass=klass, item=self.lot_item(), required=2)
         self.assertFalse(out.get("error"), out)
-        # #10062 : ce delta mêle les familles de l'auteur (deepseek) et du
-        # correcteur (codex) ; la politique n'en laisse qu'une éligible
-        # (claude), donc son besoin est borné à un avis
-        # (review_deltas.needed_verdicts). La porte s'ouvre sur l'avis de
-        # dev1 ; l'avis du correcteur cx3 reste refusé (témoin #3220).
-        self.assertTrue(out["ok"], out["why"])
+        # #10671 : la famille reportée codex (cx3) reste ajoutée au delta du
+        # commit deepseek (provenance #2924) et forme son propre delta ; le
+        # delta mixte est impossible à couvrir par deux familles (seul claude
+        # reste éligible), la porte échoue fermé. L'avis du correcteur cx3
+        # reste refusé (témoin #3220).
+        self.assertFalse(out["ok"], out)
         self.assertEqual([entry["actor"] for entry in out["accepted"]],
                          ["dev1"], out)
         self.assertIn("cx3", {row["name"] for row in out["authors"]})
+        deltas = out["deltas"]
+        self.assertEqual([delta["families"] for delta in deltas],
+                         [["codex", "deepseek"], ["codex"]], out)
+        self.assertEqual([bool(delta.get("carried")) for delta in deltas],
+                         [False, True], out)
+        self.assertFalse(any(delta["covered"] for delta in deltas), out)
+        self.assertIn("deux familles impossibles : provenance #2924",
+                      out["why"])
 
 
 class _WholeFileDeletionFixture(_RewriteFixture):
@@ -494,15 +518,23 @@ class MovedRemovalTest(_SurvivingRemovalFixture):
             self.db, work.milestones(self.db, self.lot), self.head_b,
             repo=self.repo.root, klass=klass, item=self.lot_item(), required=2)
         self.assertFalse(out.get("error"), out)
-        # #10062 : ce delta mêle les familles de l'auteur (deepseek) et du
-        # correcteur (codex) ; la politique n'en laisse qu'une éligible
-        # (claude), donc son besoin est borné à un avis
-        # (review_deltas.needed_verdicts). La porte s'ouvre sur l'avis de
-        # dev1 ; l'avis du correcteur cx3 reste refusé (témoin #3220).
-        self.assertTrue(out["ok"], out["why"])
+        # #10671 : la famille reportée codex (cx3) reste ajoutée au delta du
+        # commit deepseek (provenance #2924) et forme son propre delta ; le
+        # delta mixte est impossible à couvrir par deux familles (seul claude
+        # reste éligible), la porte échoue fermé. L'avis du correcteur cx3
+        # reste refusé (témoin #3220).
+        self.assertFalse(out["ok"], out)
         self.assertEqual([entry["actor"] for entry in out["accepted"]],
                          ["dev1"], out)
         self.assertIn("cx3", {row["name"] for row in out["authors"]})
+        deltas = out["deltas"]
+        self.assertEqual([delta["families"] for delta in deltas],
+                         [["codex", "deepseek"], ["codex"]], out)
+        self.assertEqual([bool(delta.get("carried")) for delta in deltas],
+                         [False, True], out)
+        self.assertFalse(any(delta["covered"] for delta in deltas), out)
+        self.assertIn("deux familles impossibles : provenance #2924",
+                      out["why"])
 
 
 class _RegroupedRemovalFixture(_SurvivingRemovalFixture):
@@ -574,15 +606,23 @@ class RegroupedRemovalTest(_RegroupedRemovalFixture):
             self.db, work.milestones(self.db, self.lot), self.head_b,
             repo=self.repo.root, klass=klass, item=self.lot_item(), required=2)
         self.assertFalse(out.get("error"), out)
-        # #10062 : ce delta mêle les familles de l'auteur (deepseek) et du
-        # correcteur (codex) ; la politique n'en laisse qu'une éligible
-        # (claude), donc son besoin est borné à un avis
-        # (review_deltas.needed_verdicts). La porte s'ouvre sur l'avis de
-        # dev1 ; l'avis du correcteur cx3 reste refusé (témoin #3220).
-        self.assertTrue(out["ok"], out["why"])
+        # #10671 : la famille reportée codex (cx3) reste ajoutée au delta du
+        # commit deepseek (provenance #2924) et forme son propre delta ; le
+        # delta mixte est impossible à couvrir par deux familles (seul claude
+        # reste éligible), la porte échoue fermé. L'avis du correcteur cx3
+        # reste refusé (témoin #3220).
+        self.assertFalse(out["ok"], out)
         self.assertEqual([entry["actor"] for entry in out["accepted"]],
                          ["dev1"], out)
         self.assertIn("cx3", {row["name"] for row in out["authors"]})
+        deltas = out["deltas"]
+        self.assertEqual([delta["families"] for delta in deltas],
+                         [["codex", "deepseek"], ["codex"]], out)
+        self.assertEqual([bool(delta.get("carried")) for delta in deltas],
+                         [False, True], out)
+        self.assertFalse(any(delta["covered"] for delta in deltas), out)
+        self.assertIn("deux familles impossibles : provenance #2924",
+                      out["why"])
 
 
 class _RegroupedCopyFixture(_MixedCopyFixture):
@@ -859,15 +899,23 @@ class UnrelatedCommonLineTest(_UnrelatedCommonLineFixture):
             self.db, work.milestones(self.db, self.lot), self.head_b,
             repo=self.repo.root, klass=klass, item=self.lot_item(), required=2)
         self.assertFalse(out.get("error"), out)
-        # #10062 : ce delta mêle les familles de l'auteur (deepseek) et du
-        # correcteur (codex) ; la politique n'en laisse qu'une éligible
-        # (claude), donc son besoin est borné à un avis
-        # (review_deltas.needed_verdicts). La porte s'ouvre sur l'avis de
-        # dev1 ; l'avis du correcteur cx3 reste refusé (témoin #3220).
-        self.assertTrue(out["ok"], out["why"])
+        # #10671 : la famille reportée codex (cx3) reste ajoutée au delta du
+        # commit deepseek (provenance #2924) et forme son propre delta ; le
+        # delta mixte est impossible à couvrir par deux familles (seul claude
+        # reste éligible), la porte échoue fermé. L'avis du correcteur cx3
+        # reste refusé (témoin #3220).
+        self.assertFalse(out["ok"], out)
         self.assertEqual([entry["actor"] for entry in out["accepted"]],
                          ["dev1"], out)
         self.assertIn("cx3", {row["name"] for row in out["authors"]})
+        deltas = out["deltas"]
+        self.assertEqual([delta["families"] for delta in deltas],
+                         [["codex", "deepseek"], ["codex"]], out)
+        self.assertEqual([bool(delta.get("carried")) for delta in deltas],
+                         [False, True], out)
+        self.assertFalse(any(delta["covered"] for delta in deltas), out)
+        self.assertIn("deux familles impossibles : provenance #2924",
+                      out["why"])
 
 
 class CommonLineControlTest(_UnrelatedCommonLineFixture):

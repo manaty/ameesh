@@ -156,7 +156,9 @@ class CarriedFreezerFamilyStaysGlobalTest(_Fixture):
     L'acteur du gel claude est aussi l'auteur d'un gel antérieur dont le
     contenu survit à l'identique, sans commit à lui dans la plage courante.
     Sa famille reportée ne se lave pas en la rattachant aux seuls commits de
-    repli : #2924 la garde globale, donc interdite sur tous les deltas.
+    repli : #2924 la garde globale. #10671 : elle forme son propre delta
+    d'auteur, distinct des commits de la plage, et garde ses deux avis hors de
+    sa famille.
     """
 
     def setUp(self):
@@ -210,10 +212,30 @@ class CarriedFreezerFamilyStaysGlobalTest(_Fixture):
         self.verdict("deepseek-r", "deepseek")
         out = self.gate()
         self.assertIn("deltas", out, out)
-        families = self.families(out)
-        self.assertEqual(families[self.codex], ["claude", "codex"], out)
-        self.assertEqual(families[self.frozen], ["claude", "codex"], out)
-        rows = {row["sha"]: row for row in out["deltas"]}
+        self.assertFalse(out["ok"], out)
+        self.assertIn("deux familles impossibles : provenance #2924",
+                      out["why"])
+        rows = {row["sha"]: row for row in out["deltas"] if row["sha"]}
+        # #10671 : la famille reportée claude reste ajoutée à chaque delta de
+        # commit (son contenu y survit, provenance #2924) et forme en outre
+        # son propre delta. Les deltas de commit claude+codex ne laissent que
+        # deepseek éligible : deux avis y sont impossibles, la porte échoue
+        # fermé.
+        self.assertEqual(rows[self.codex]["families"], ["claude", "codex"],
+                         out)
+        self.assertEqual(rows[self.frozen]["families"], ["claude", "codex"],
+                         out)
         self.assertEqual(rows[self.codex]["eligible"], ["deepseek"], out)
+        self.assertEqual(rows[self.frozen]["eligible"], ["deepseek"], out)
+        self.assertEqual(rows[self.codex]["missing"], 1)
+        self.assertEqual(rows[self.codex].get("impossible_provenance"),
+                         "deux familles impossibles : provenance #2924")
+        carried = [row for row in out["deltas"] if row.get("carried")]
+        self.assertEqual([row["families"] for row in carried], [["claude"]],
+                         out)
+        self.assertEqual(carried[0]["eligible"], ["codex", "deepseek"], out)
+        self.assertTrue(carried[0]["covered"], out)
         self.assertEqual({row["actor"] for row in out["accepted"]},
-                         {"deepseek-r"}, out)
+                         {"codex-r", "deepseek-r"}, out)
+        rejected = {row["actor"]: row["reason"] for row in out["rejected"]}
+        self.assertEqual(rejected.get("claude-r"), "author-family")

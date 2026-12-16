@@ -342,7 +342,7 @@ def _mark_order(mark: dict) -> tuple:
 
 def _gate_completed_ts(on_freeze, eligible: dict, *, required: int,
                       waived: bool, distinct_families: bool, deltas=None,
-                      policy_families=None):
+                      policy_families=None, carried_families=None):
     """#2965 : début de la période ouverte courante, relu chronologiquement.
 
     La porte ne retient que le **dernier** verdict de chaque acteur ; relire
@@ -391,7 +391,8 @@ def _gate_completed_ts(on_freeze, eligible: dict, *, required: int,
             if deltas is not None:
                 complete = review_deltas.covered(
                     deltas, [family for _order, family in retained], required,
-                    distinct=distinct, policy_families=policy_families)
+                    distinct=distinct, policy_families=policy_families,
+                    carried_families=carried_families or ())
             elif required >= 2 and distinct_families:
                 families = []
                 for _order, family in retained:
@@ -1884,7 +1885,8 @@ def review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
          for entry in accepted},
         required=required, waived=False, distinct_families=distinct_families,
         deltas=delta_sets if per_delta else None,
-        policy_families=families)
+        policy_families=families,
+        carried_families=global_families if per_delta else ())
     # #7745 : la couverture par delta se juge sur tous les avis retenus ; on
     # garde donc toutes les familles contributives, pas seulement les
     # `required` premières, et la troncature historique ne vaut que sans
@@ -1895,17 +1897,27 @@ def review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
         distinct = bool(required >= 2 and distinct_families)
         missing = review_deltas.uncovered(
             delta_sets, [entry["family"] for entry in accepted], required,
-            distinct=distinct, policy_families=families)
+            distinct=distinct, policy_families=families,
+            carried_families=global_families)
         gaps = {row["index"]: row for row in missing}
         reviewer_families = [entry["family"] for entry in accepted]
         out["deltas"] = []
-        for index, sha in enumerate(delta_commits):
-            row = {"sha": sha, "families": sorted(delta_sets[index]),
+        for index, delta in enumerate(delta_sets):
+            row = {"sha": delta_commits[index] if index < len(delta_commits)
+                   else "",
+                   "families": sorted(delta),
                    "eligible": review_deltas.eligible_families(
-                       delta_sets[index], reviewer_families, distinct=distinct),
+                       delta, reviewer_families, distinct=distinct),
                    "covered": index not in gaps}
+            if index >= len(delta_commits):
+                # #10671 : famille reportée d'un gel antérieur (#2924), sans
+                # commit de la plage courante : elle forme son propre delta.
+                row["carried"] = True
             if index in gaps:
                 row["missing"] = gaps[index]["missing"]
+                if gaps[index].get("impossible_provenance"):
+                    row["impossible_provenance"] = gaps[index][
+                        "impossible_provenance"]
             out["deltas"].append(row)
         ok = not missing
         if ok and distinct:
@@ -1920,7 +1932,8 @@ def review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
                 kept.append(entry)
                 if review_deltas.covered(
                         delta_sets, [row["family"] for row in kept], required,
-                        distinct=distinct, policy_families=families):
+                        distinct=distinct, policy_families=families,
+                        carried_families=global_families):
                     break
             accepted = kept
     else:
@@ -1995,8 +2008,11 @@ def review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
                     if family not in row["eligible"]]
 
         def _delta_refusal(row):
+            index = row["index"]
+            label = (delta_commits[index][:12] if index < len(delta_commits)
+                     else "carried (%s)" % (", ".join(row["families"]) or "?"))
             text = ("%s (author families: %s; %d missing, eligible families: %s"
-                    % (delta_commits[row["index"]][:12],
+                    % (label,
                        ", ".join(row["families"]) or "none",
                        row["missing"], ", ".join(row["eligible"]) or "none"))
             absent = _missing_families(row)
@@ -2006,6 +2022,13 @@ def review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
 
         out["why"] += ("; delta(s) without the required independent review: %s"
                        % "; ".join(_delta_refusal(row) for row in missing))
+        provenance = []
+        for row in missing:
+            reason = str(row.get("impossible_provenance") or "").strip()
+            if reason and reason not in provenance:
+                provenance.append(reason)
+        if provenance:
+            out["why"] += "; " + "; ".join(provenance)
     # #3968 : le refus nomme les familles d'auteurs de la tête et chaque avis
     # écarté avec sa cause. Une famille « interdite » sans cette preuve se
     # lisait comme un défaut d'attribution (nexlink #3882 : la famille codex
@@ -2059,7 +2082,8 @@ GATE_CACHE_MAX_ENTRIES = 2000
 #: sont identiques. C'est une empreinte du code réellement exécuté, pas le
 #: numéro de paquet (qui ne bouge qu'aux releases).
 _GATE_CODE_FILES = (
-    "merge_queue.py", "review_authors.py", "review_designation_activation.py",
+    "merge_queue.py", "review_deltas.py", "review_authors.py",
+    "review_designation_activation.py",
     "lot_class.py", "plan_git.py", "modules/dev/plan_git.py", "canon.py",
     "review_lot.py", "review.py", "provenance_scope.py", "packet_reviews.py",
     "review_exclusion.py",
