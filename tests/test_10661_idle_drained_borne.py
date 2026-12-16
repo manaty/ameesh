@@ -276,16 +276,30 @@ class StagingOffPendingTest(unittest.TestCase):
                 self.assertIsNone(self.reason(status="pending",
                                               include_pending=True, **extra))
 
-    def test_cmd_staging_off_asks_for_pending_requests(self):
+    def test_cmd_staging_off_only_asks_for_pending_with_the_flag(self):
         marker = host_release.STAGING_OFF_MARKER + ": stop request pending"
-        with mock.patch("ameesh.host_cli.canon_mod.load_configured", return_value=[]), \
-                mock.patch("ameesh.host_release.staging_off_reason",
-                           return_value=marker) as predicate, \
-                contextlib.redirect_stdout(io.StringIO()) as out:
-            code = host_cli.cmd_staging_off(config.Config(), object(), NS(host="ag2"))
-        self.assertEqual(code, 0)
-        self.assertIn(marker, out.getvalue())
-        self.assertTrue(predicate.call_args.kwargs.get("include_pending"))
+        for flag, expected in ((None, False), (False, False), (True, True)):
+            args = NS(host="ag2")
+            if flag is not None:
+                args.include_pending = flag
+            with mock.patch("ameesh.host_cli.canon_mod.load_configured", return_value=[]), \
+                    mock.patch("ameesh.host_release.staging_off_reason",
+                               return_value=marker) as predicate, \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                code = host_cli.cmd_staging_off(config.Config(), object(), args)
+            with self.subTest(flag=flag):
+                self.assertEqual(code, 0)
+                self.assertIn(marker, out.getvalue())
+                self.assertIs(predicate.call_args.kwargs.get("include_pending"), expected)
+
+    def test_the_cli_parser_accepts_the_pending_flag_for_the_initial_report(self):
+        parser = host_cli._parser()
+        self.assertTrue(parser.parse_args(
+            ["host", "staging-off", "ag2", "--pending"]).include_pending)
+        self.assertTrue(parser.parse_args(
+            ["host", "staging-off", "--pending", "ag2"]).include_pending)
+        self.assertFalse(parser.parse_args(
+            ["host", "staging-off", "ag2"]).include_pending)
 
 
 def load_tests(loader, tests, pattern):

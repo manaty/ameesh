@@ -620,12 +620,25 @@ if [ -n "$REVEIL_HOTE" ]; then
 fi
 
 # --- VM d'agents burst arretees par l'adaptateur VM (#9984) ----------------
-# Un arret solde ou une requete d'arret pending (`ameesh host staging-off`,
-# prefixe exact) vaut un poste eteint : la VM est REPORTEE, sa mise a jour se
-# fera a son reveil, jamais en dessous. Aucune preuve (canon illisible, base
-# injoignable, requete obsolete ou absente, hote baseline) = l'hote reste
-# requis. Le dry-run ne lit pas la base et ne touche a rien.
-arrete_burst() {  # nom : 0 et la raison sur stdout si l'arret est solde
+# Un arret solde vaut un poste eteint : la VM est REPORTEE, sa mise a jour se
+# fera a son reveil, jamais en dessous. #10661 : pour le report initial, une
+# requete d'arret pending (`--pending`) vaut aussi report tant que la sequence
+# peut encore la solder ; la preuve finale exige un arret solde (sans
+# `--pending`). Aucune preuve (canon illisible, base injoignable, requete
+# obsolete ou absente, hote baseline) = l'hote reste requis. Le dry-run ne lit
+# pas la base et ne touche a rien.
+arrete_burst() {  # nom : report initial, 0 si arret solde ou requete pending
+  local nom=$1 sortie
+  [ "$A_BLANC" = 0 ] || return 1
+  [ -x "$VENV/bin/python" ] || return 1
+  sortie=$(PYTHONPATH="$DEPOT/src${PYTHONPATH:+:$PYTHONPATH}" \
+    timeout 20 "$VENV/bin/python" -m ameesh.host_cli host staging-off "$nom" --pending 2>/dev/null) || return 1
+  case "$sortie" in
+    "$MARQUEUR_BURST"*) printf '%s\n' "$sortie"; return 0 ;;
+  esac
+  return 1
+}
+arrete_burst_solde() {  # nom : preuve finale, 0 seulement si l'arret est solde
   local nom=$1 sortie
   [ "$A_BLANC" = 0 ] || return 1
   [ -x "$VENV/bin/python" ] || return 1
@@ -639,11 +652,18 @@ arrete_burst() {  # nom : 0 et la raison sur stdout si l'arret est solde
 # #10573 : relit la preuve avant de conclure a sa perte. Une panne passagere
 # d'arrete_burst (base ou canon illisible, timeout 20 s) n'est pas un reveil :
 # seule une absence persistante de preuve apres STAGING_BURST_ESSAIS lectures
-# (espacees de STAGING_BURST_ECART_S) declare l'hote perdu.
-arrete_burst_relu() {  # nom : 0 et la raison sur stdout si l'arret est solde
-  local nom=$1 raison essai
+# (espacees de STAGING_BURST_ECART_S) declare l'hote perdu. #10661 : `initial`
+# relit le report (pending admis), `final` exige l'arret solde : un pending qui
+# persiste jusqu'a l'attestation n'est pas une preuve d'arret.
+arrete_burst_relu() {  # nom preuve(initial|final) : 0 et la raison sur stdout
+  local nom=$1 preuve=${2:-initial} raison essai
   for ((essai = 1; essai <= STAGING_BURST_ESSAIS; essai++)); do
-    if raison=$(arrete_burst "$nom"); then
+    if [ "$preuve" = final ]; then
+      if raison=$(arrete_burst_solde "$nom"); then
+        printf '%s\n' "$raison"
+        return 0
+      fi
+    elif raison=$(arrete_burst "$nom"); then
       printf '%s\n' "$raison"
       return 0
     fi
@@ -654,21 +674,22 @@ arrete_burst_relu() {  # nom : 0 et la raison sur stdout si l'arret est solde
   return 1
 }
 # #9984 B (ameesh-cx2) : la detection precede le verrou et le debut exclusif.
-# Revalide chaque VM reportee : au depart comme a la fin, un reveil dans
-# l'intervalle laisse la VM reportee (raison `burst idle-drained`), jamais
-# tracee `verifier ko` ; la preuve reste PARTIELLE et l'hote y reste reporte
-# sans avoir ete verifie ni mis a jour (#10564). Chaque lecture est relue
-# avant de declarer la preuve perdue (#10573).
+# Revalide chaque VM reportee : un reveil dans l'intervalle laisse la VM
+# reportee (raison `burst idle-drained`), jamais tracee `verifier ko` ; la
+# preuve reste PARTIELLE et l'hote y reste reporte sans avoir ete verifie ni
+# mis a jour (#10564). Chaque lecture est relue avant de declarer la preuve
+# perdue (#10573). `initial` accepte le pending du report initial ; `final`
+# exige un arret solde (#10661).
 DRAINED_PERDUES=()
-revalider_reportees() {
-  local nom raison
+revalider_reportees() {  # preuve(initial|final)
+  local preuve=${1:-initial} nom raison
   DRAINED_PERDUES=()
   for nom in ${DRAINED_AGENTS[@]+"${DRAINED_AGENTS[@]}"}; do
-    if raison=$(arrete_burst_relu "$nom"); then
+    if raison=$(arrete_burst_relu "$nom" "$preuve"); then
       DRAINED_RAISON[$nom]=$raison
     else
       DRAINED_PERDUES+=("$nom")
-      DRAINED_RAISON[$nom]="$MARQUEUR_BURST : reveil constate avant ou pendant la sequence, hote non verifie ; mise a jour a son retour, jamais en dessous"
+      DRAINED_RAISON[$nom]="$MARQUEUR_BURST : arret non solde avant ou pendant la sequence (reveil ou requete pending), hote non verifie ; mise a jour a son retour, jamais en dessous"
     fi
   done
   return 0
@@ -1885,8 +1906,10 @@ lancer_battement
 # que la sequence tient le journal partage. #10564 : l'hote reveille reste
 # reporte (`burst idle-drained`) ; seule la revalidation de FIN decide de la
 # preuve partielle (une panne passagere au depart puis preuve retrouvee en fin
-# doit donner une attestation complete, #10564 B1 auditeur).
-revalider_reportees
+# doit donner une attestation complete, #10564 B1 auditeur). #10661 : ce
+# report initial admet encore le pending ; la revalidation finale, elle,
+# exige un arret solde.
+revalider_reportees initial
 for nom in ${DRAINED_PERDUES[@]+"${DRAINED_PERDUES[@]}"}; do
   echo "  $nom : preuve d'arret solde perdue (reveil en cours) — reporte, non verifie, preuve partielle" >&2
 done
@@ -2505,16 +2528,17 @@ if [ "${#NON_CONCLUANTS[@]}" -gt 0 ]; then
   echo "sonde non concluante (reportee au staging suivant) : ${NON_CONCLUANTS[*]}" >&2
 fi
 # #9984 B (ameesh-cx2) : revalide la preuve d'arret avant d'attester. Un
-# reveil survenu pendant la sequence (ou un poweron deja engage) laisse
-# l'hote reporte (`burst idle-drained`), jamais ko ni absent non prouve ;
-# mais l'hote n'a ete ni verifie ni mis a jour : la preuve reste PARTIELLE
-# et un reveil de rattrapage est demande apres l'attestation (#10564).
-revalider_reportees
+# reveil survenu pendant la sequence (ou un poweron deja engage, ou un pending
+# non solde #10661) laisse l'hote reporte (`burst idle-drained`), jamais ko ni
+# absent non prouve ; mais l'hote n'a ete ni verifie ni mis a jour : la preuve
+# reste PARTIELLE et un reveil de rattrapage est demande apres l'attestation
+# (#10564).
+revalider_reportees final
 if [ "${#DRAINED_PERDUES[@]}" -gt 0 ]; then
   SEQUENCE_COMPLETE=0
 fi
 for nom in ${DRAINED_PERDUES[@]+"${DRAINED_PERDUES[@]}"}; do
-  echo "  $nom : preuve d'arret solde perdue avant l'attestation (reveil en cours) — reporte, non verifie, preuve partielle, reveil de rattrapage demande" >&2
+  echo "  $nom : preuve d'arret solde non obtenue avant l'attestation (reveil en cours ou requete pending non soldee) — reporte, non verifie, preuve partielle, reveil de rattrapage demande" >&2
   trace "$nom" absent reporte "${DRAINED_RAISON[$nom]}"
 done
 echo "traces : $JOURNAL"

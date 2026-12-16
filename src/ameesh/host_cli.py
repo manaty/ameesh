@@ -16,11 +16,11 @@ d'agent) :
   ameesh host release-check <hôte> [--for 2h] [--json]
         garde d'entrée R1 de l'adaptateur VM (#7874) : lots ouverts des agents
         placés sur l'hôte ; 0 si aucun, 1 sinon (lecture seule).
-  ameesh host staging-off <hôte>
-        preuve d'arrêt soldé (ou de requête d'arrêt pending, #10661) d'une VM
-        d'agents `burst` pour le staging (#9984) : imprime la raison préfixée
-        `burst idle-drained` et rend 0, sinon un refus nommé et 1 (lecture
-        seule).
+  ameesh host staging-off <hôte> [--pending]
+        preuve d'arrêt soldé (ou, avec --pending, de requête d'arrêt pending
+        pour le report initial, #10661) d'une VM d'agents `burst` pour le
+        staging (#9984) : imprime la raison préfixée `burst idle-drained` et
+        rend 0, sinon un refus nommé et 1 (lecture seule).
 
 Habilité : le responsable de la fiche `Host` visée, ou un membre de rôle
 coordinateur (`coordinator`, `coordinateur`, `coordinatrice`) du canon qui
@@ -293,17 +293,19 @@ def cmd_staging_off(cfg: Config, db, args) -> int:
 
     Sortie : la raison (préfixe exact `burst idle-drained`) et code 0 quand
     l'hôte est éteint ; sinon un refus nommé et code 1. Lecture seule ; toute
-    preuve illisible refuse, jamais ne suppose l'arrêt. #10661 : la CLI de
-    staging accepte aussi une requête d'arrêt `pending` (l'hôte est reporté,
-    mis à jour à son retour) ; les alertes gardent le défaut `done` seul."""
+    preuve illisible refuse, jamais ne suppose l'arrêt. #10661 : `--pending`
+    n'accepte une requête d'arrêt `pending` que pour le report initial de la
+    séquence (l'hôte est reporté, mis à jour à son retour) ; la preuve finale
+    et les alertes gardent le défaut `done` seul."""
     from . import host_release
     canons = None
     try:
         canons = canon_mod.load_configured(cfg)
     except Exception:  # noqa: BLE001 - canon illisible : le prédicat refuse
         canons = None
-    reason = host_release.staging_off_reason(cfg, db, args.host, canons=canons,
-                                             include_pending=True)
+    reason = host_release.staging_off_reason(
+        cfg, db, args.host, canons=canons,
+        include_pending=bool(getattr(args, "include_pending", False)))
     if reason is None:
         print("hôte %s requis : aucun arrêt soldé de l'adaptateur VM" % args.host,
               file=sys.stderr)
@@ -584,6 +586,9 @@ def _parser() -> argparse.ArgumentParser:
     so = sub.add_parser("staging-off",
                         help="preuve d'arrêt soldé d'un hôte burst (lecture seule)")
     so.add_argument("host")
+    so.add_argument("--pending", dest="include_pending", action="store_true",
+                    help="accepter aussi une requête d'arrêt pending (report initial de staging ; "
+                         "la preuve finale exige un arrêt soldé)")
     dev = top.add_parser("device", help="l'appareil (VM) et mon poste (L93)")
     dsub = dev.add_subparsers(dest="device_command", required=True)
     for name in ("enroll", "challenge"):
