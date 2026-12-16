@@ -813,9 +813,157 @@ class WatcherTest(PgTestCase):
         self.watcher.tick(self.db)
         premier = self.mails("dev-a")[0]
         self.assertTrue(mail.is_urgent(premier))
+        self.assertIn("unless the head turns green", premier["body"])
         self._termine(221, "failure")
         self.assertEqual(mail.passive_reason(self.mails("dev-a")[-1]), "info")
+        # #10649 : la tête reste rouge, déjà annoncée : le dernier verdict
+        # passe pour information
+        out = self._termine(222, "success")
+        self.assertEqual(mail.passive_reason(self.mails("dev-a")[-1]), "info")
+        self.assertEqual([(o.get("mode"), o.get("reason")) for o in out],
+                         [("info", "red head already announced: no new signal")])
+
+    def test_10649_deux_workflows_rouges_en_cours_un_seul_urgent(self):
+        """Relecture #10649 (B) : deux workflows de la même tête échouent en
+        cours d'exécution ; seule la première alerte réveille le porteur."""
+        sha = "f6" * 20
+        st = storage.of(self.db)
+        for run_id, workflow in ((102, "backend-suite.yml"), (103, "website-suite.yml")):
+            st.ci.open_run(DEPOT, run_id, head_sha="1" * 40, branch="main", event="push",
+                           base="main", work_item_id=None, url=None, workflow=workflow)
+            st.ci.conclude(DEPOT, run_id, "success")
+        self._deux_suites(sha)
+        self.api.checks[sha] = [check_run([ev_test("tests.test_a.T.test_1", execution=221)])]
+        self.watcher.tick(self.db)
+        self.api.checks[sha] = [check_run([ev_test("tests.test_a.T.test_1", execution=221),
+                                           ev_test("tests.test_w.T.test_9", execution=222)])]
+        out = self.watcher.tick(self.db)
+        premier, second = self.mails("dev-a")
+        self.assertTrue(mail.is_urgent(premier))
+        self.assertFalse(mail.is_urgent(second))
+        self.assertEqual(mail.passive_reason(second), "info")
+        self.assertIn("tests.test_w.T.test_9", second["body"])
+        self.assertEqual([(o.get("urgent"), o.get("reason")) for o in out],
+                         [(False, "red head already announced: no new signal")])
+        # troisième relevé : un nouvel échec de ce même workflow, qui n'a
+        # pas d'urgent propre, ne réveille pas davantage (relecture, 2e B)
+        self.api.checks[sha] = [check_run([ev_test("tests.test_a.T.test_1", execution=221),
+                                           ev_test("tests.test_w.T.test_9", execution=222),
+                                           ev_test("tests.test_w.T.test_8", execution=222)])]
+        out = self.watcher.tick(self.db)
+        troisieme = self.mails("dev-a")[-1]
+        self.assertEqual(len(self.mails("dev-a")), 3)
+        self.assertFalse(mail.is_urgent(troisieme))
+        self.assertEqual(mail.passive_reason(troisieme), "info")
+        self.assertIn("tests.test_w.T.test_8", troisieme["body"])
+        self.assertEqual([o.get("reason") for o in out],
+                         ["red head already announced: no new signal"])
+
+    def test_10649_vert_et_rouge_annonce_du_meme_passage_aucun_reveil(self):
+        """Relecture #10649 (B) : A vert et B rouge, déjà annoncé par une
+        alerte urgente, concluent dans le même passage, A relevé d'abord
+        (run_id plus petit) : le vert de A ne réveille pas une tête rouge."""
+        sha = "f7" * 20
+        st = storage.of(self.db)
+        st.ci.open_run(DEPOT, 104, head_sha="1" * 40, branch="main", event="push",
+                       base="main", work_item_id=None, url=None,
+                       workflow="website-suite.yml")
+        st.ci.conclude(DEPOT, 104, "success")
+        self._deux_suites(sha)
+        self.api.checks[sha] = [check_run([ev_test("tests.test_w.T.test_9", execution=222)])]
+        self.watcher.tick(self.db)
+        (alerte,) = self.mails("dev-a")
+        self.assertTrue(mail.is_urgent(alerte))
+        self.api.done[221] = completed(".github/workflows/backend-suite.yml", "success")
+        self.api.done[222] = completed(".github/workflows/website-suite.yml", "failure")
+        self.api.live = []
+        out = self.watcher.tick(self.db)
+        _alerte, vert, rouge = self.mails("dev-a")
+        self.assertIn(": green.", vert["body"])
+        self.assertEqual(mail.passive_reason(vert), "info")
+        self.assertEqual(mail.passive_reason(rouge), "info")
+        self.assertEqual([o.get("mode") for o in out if o.get("action") == "verdict"],
+                         ["info", "info"])
+
+    def test_10649_vert_et_rouge_sans_urgent_du_meme_passage_un_seul_reveil(self):
+        """Relecture #10649 (B #258477) : A vert et B rouge, sans alerte
+        urgente préalable, concluent dans le même passage, A relevé d'abord :
+        seul le verdict de B, dernier du passage, réveille ; il ne cite pas A
+        ni B comme « encore en cours » (#1110)."""
+        self._deux_suites("f8" * 20)
+        self.api.done[221] = completed(".github/workflows/backend-suite.yml", "success")
+        self.api.done[222] = completed(".github/workflows/website-suite.yml", "failure")
+        self.api.live = []
+        self.watcher.tick(self.db)
+        vert, rouge = self.mails("dev-a")
+        self.assertIn(": green.", vert["body"])
+        self.assertNotIn("still running", vert["body"])
+        self.assertEqual(mail.passive_reason(vert), "info")
+        self.assertIn(": red", rouge["body"])
+        self.assertEqual(mail.passive_reason(rouge), "")
+
+    def test_10649_rouge_avant_la_fin_seul_reveil_de_la_tete(self):
+        """Le rouge d'un workflow réveille ; le vert final d'une tête restée
+        rouge n'apporte rien de neuf (lot 10491 du 15/12 : deux tours)."""
+        self._deux_suites("f1" * 20)
+        self._termine(221, "failure")
         self._termine(222, "success")
+        rouge, final = self.mails("dev-a")
+        self.assertEqual(mail.passive_reason(rouge), "")
+        self.assertIn("for information unless the head turns green", rouge["body"])
+        self.assertEqual(mail.passive_reason(final), "info")
+
+    def test_10649_annule_apres_rouge_annonce_reste_muet(self):
+        self._deux_suites("f5" * 20)
+        self._termine(221, "failure")
+        self._termine(222, "cancelled")
+        (rouge,) = self.mails("dev-a")
+        self.assertEqual(mail.passive_reason(rouge), "")
+
+    def test_10649_deux_verts_du_meme_passage_un_seul_reveil(self):
+        self._deux_suites("f2" * 20)
+        self.api.done[221] = completed(".github/workflows/backend-suite.yml", "success")
+        self.api.done[222] = completed(".github/workflows/website-suite.yml", "success")
+        self.api.live = []
+        self.watcher.tick(self.db)
+        verdicts = self.mails("dev-a")
+        self.assertEqual(len(verdicts), 2)
+        self.assertEqual(sorted(mail.passive_reason(m) for m in verdicts), ["", "info"])
+
+    def test_10649_meme_tete_sur_la_base_apres_fusion_passive(self):
+        """La tête d'un paquet annoncée verte repasse sur sa base après la
+        fusion : son vert n'appelle aucun geste du porteur."""
+        sha = "f3" * 20
+        self.api.live = [run_view(225, sha, "lot/1-un")]
+        self.watcher.tick(self.db)
+        self._termine(225, "success")
+        (vert,) = self.mails("dev-a")
+        self.assertEqual(mail.passive_reason(vert), "")
+        self.api.live = [run_view(226, sha, "main", pr=None,
+                                  message="L1 (#1)\n\nameesh-work: %d\n" % self.lot["id"])]
+        self.watcher.tick(self.db)
+        self._termine(226, "success")
+        base = self.mails("dev-a")[-1]
+        self.assertEqual(len(self.mails("dev-a")), 2)
+        self.assertEqual(mail.passive_reason(base), "info")
+        # un rouge de la base sur cette tête est neuf : il réveille
+        self.api.live = [run_view(227, sha, "main", pr=None,
+                                  message="L1 (#1)\n\nameesh-work: %d\n" % self.lot["id"])]
+        self.watcher.tick(self.db)
+        self._termine(227, "failure")
+        self.assertEqual(mail.passive_reason(self.mails("dev-a")[-1]), "")
+
+    def test_10649_relance_verte_reveille_apres_le_rouge(self):
+        self.api.live = [run_view(228, "f4" * 20, "lot/1-un")]
+        self.watcher.tick(self.db)
+        self._termine(228, "failure")
+        self.assertEqual(mail.passive_reason(self.mails("dev-a")[-1]), "")
+        self.api.live = [run_view(228, "f4" * 20, "lot/1-un", attempt=2)]
+        self.watcher.tick(self.db)
+        self.api.live = []
+        self.api.done[228] = completed(".github/workflows/tests.yml", "success", attempt=2)
+        self.watcher.tick(self.db)
+        self.assertIn(": green.", self.mails("dev-a")[-1]["body"])
         self.assertEqual(mail.passive_reason(self.mails("dev-a")[-1]), "")
 
     def test_5044_echecs_suivants_passifs(self):
@@ -1988,6 +2136,234 @@ class WatcherTest(PgTestCase):
         # le passage suivant ne double rien
         self.assertEqual(watcher.tick(self.db), [])
         self.assertEqual(len(self.mails("dev-a")), 2)
+
+    def test_10649_rattrapage_deux_courtes_un_seul_reveil(self):
+        """Relecture #10649 (B #258486) : deux exécutions courtes de la même
+        tête, jamais vues en cours, terminées entre deux passages (liste de
+        l'API : la plus récente, verte, d'abord) : seul le rouge réveille."""
+        watcher = ci.Watcher(self.cfg_ci, api=self.api, cancel=self.api.cancel,
+                             clock=lambda: self.NOW)
+        self.api.workflows = ["backend-suite.yml", "website-suite.yml"]
+        sha = "a7" * 20
+        self.api.terminated = [
+            self.terminated(1112, sha, "lot/1-un", conclusion="success",
+                            workflow="website-suite.yml"),
+            self.terminated(1111, sha, "lot/1-un", conclusion="failure",
+                            workflow="backend-suite.yml")]
+        watcher.tick(self.db)
+        vert, rouge = self.mails("dev-a")
+        self.assertIn(": green.", vert["body"])
+        self.assertNotIn("still running", vert["body"])
+        self.assertEqual(mail.passive_reason(vert), "info")
+        self.assertEqual(mail.passive_reason(rouge), "")
+
+    def test_10649_rattrapage_courte_verte_et_suivie_rouge_un_seul_reveil(self):
+        """Relecture #10649 (B #258486) : une exécution suivie conclut rouge,
+        sans alerte préalable, dans le passage où le rattrapage découvre une
+        courte verte de la même tête : seul le rouge réveille."""
+        watcher = ci.Watcher(self.cfg_ci, api=self.api, cancel=self.api.cancel,
+                             clock=lambda: self.NOW)
+        self.api.workflows = ["backend-suite.yml", "website-suite.yml"]
+        sha = "a8" * 20
+        self.api.live = [run_view(1110, sha, "lot/1-un", workflow="backend-suite.yml")]
+        watcher.tick(self.db)
+        self.api.live = []
+        self.api.done[1110] = completed(".github/workflows/backend-suite.yml", "failure")
+        self.api.terminated = [
+            self.terminated(1111, sha, "lot/1-un", conclusion="success",
+                            workflow="website-suite.yml"),
+            self.terminated(1110, sha, "lot/1-un", conclusion="failure",
+                            workflow="backend-suite.yml")]
+        watcher.tick(self.db)
+        mails = self.mails("dev-a")
+        self.assertEqual(len(mails), 2)
+        vert = next(m for m in mails if ": green." in m["body"])
+        rouge = next(m for m in mails if ": red" in m["body"])
+        self.assertNotIn("still running", vert["body"])
+        self.assertEqual(mail.passive_reason(vert), "info")
+        self.assertEqual(mail.passive_reason(rouge), "")
+
+    def test_10649_rattrapage_rattachement_tardif_un_seul_reveil(self):
+        """Relecture #10649 (B #55615, #55617) : une ligne connue terminale
+        rouge sans lot (rattachée tardivement, #2021) et une courte verte de
+        la même tête : seul le rouge réveille."""
+        watcher = ci.Watcher(self.cfg_ci, api=self.api, cancel=self.api.cancel,
+                             clock=lambda: self.NOW)
+        self.api.workflows = ["backend-suite.yml", "website-suite.yml"]
+        sha = "a9" * 20
+        st = storage.of(self.db)
+        st.ci.open_run(DEPOT, 1110, head_sha=sha, branch="lot/1-un", event="pull_request",
+                       base="main", work_item_id=None, url=None,
+                       workflow="backend-suite.yml")
+        st.ci.conclude(DEPOT, 1110, "failure")
+        self.api.terminated = [
+            self.terminated(1111, sha, "lot/1-un", conclusion="success",
+                            workflow="website-suite.yml"),
+            self.terminated(1110, sha, "lot/1-un", conclusion="failure",
+                            workflow="backend-suite.yml")]
+        watcher.tick(self.db)
+        mails = self.mails("dev-a")
+        self.assertEqual(len(mails), 2)
+        vert = next(m for m in mails if ": green." in m["body"])
+        rouge = next(m for m in mails if ": red" in m["body"])
+        self.assertEqual(mail.passive_reason(vert), "info")
+        self.assertEqual(mail.passive_reason(rouge), "")
+
+    def test_10649_rattrapage_relance_un_seul_reveil(self):
+        """Relecture #10649 (B #55617) : une ligne connue terminale relancée
+        (attempt 2, finie entre deux passages, #1573) et une courte verte de
+        la même tête : seule la relance réveille."""
+        watcher = ci.Watcher(self.cfg_ci, api=self.api, cancel=self.api.cancel,
+                             clock=lambda: self.NOW)
+        self.api.workflows = ["backend-suite.yml", "website-suite.yml"]
+        sha = "aa" * 20
+        st = storage.of(self.db)
+        st.ci.open_run(DEPOT, 1120, head_sha=sha, branch="lot/1-un", event="pull_request",
+                       base="main", work_item_id=self.lot["id"], url=None,
+                       workflow="backend-suite.yml")
+        st.ci.conclude(DEPOT, 1120, "cancelled")
+        self.api.terminated = [
+            self.terminated(1121, sha, "lot/1-un", conclusion="success",
+                            workflow="website-suite.yml"),
+            self.terminated(1120, sha, "lot/1-un", conclusion="failure",
+                            workflow="backend-suite.yml", attempt=2)]
+        self.api.done[1120] = completed(".github/workflows/backend-suite.yml", "failure",
+                                        attempt=2)
+        watcher.tick(self.db)
+        mails = self.mails("dev-a")
+        self.assertEqual(len(mails), 2)
+        vert = next(m for m in mails if ": green." in m["body"])
+        rouge = next(m for m in mails if ": red" in m["body"])
+        self.assertEqual(mail.passive_reason(vert), "info")
+        self.assertEqual(mail.passive_reason(rouge), "")
+
+    def _ligne_sans_lot_et_courte_verte(self, sha, statut):
+        """Relecture #10649 (B #258508) : une ligne connue sans lot que
+        `_late_link` ne rattachera pas (annulée, remplacée) n'est pas attendue :
+        la courte verte de la même tête reste active."""
+        watcher = ci.Watcher(self.cfg_ci, api=self.api, cancel=self.api.cancel,
+                             clock=lambda: self.NOW)
+        self.api.workflows = ["backend-suite.yml", "website-suite.yml"]
+        st = storage.of(self.db)
+        st.ci.open_run(DEPOT, 1140, head_sha=sha, branch="lot/1-un", event="pull_request",
+                       base="main", work_item_id=None, url=None,
+                       workflow="backend-suite.yml")
+        if statut == "superseded":
+            self.db.execute("UPDATE ci_runs SET status = 'superseded' WHERE run_id = 1140")
+        else:
+            st.ci.conclude(DEPOT, 1140, statut)
+        self.api.terminated = [
+            self.terminated(1141, sha, "lot/1-un", conclusion="success",
+                            workflow="website-suite.yml"),
+            self.terminated(1140, sha, "lot/1-un", conclusion="cancelled",
+                            workflow="backend-suite.yml")]
+        watcher.tick(self.db)
+        (vert,) = self.mails("dev-a")
+        self.assertIn(": green.", vert["body"])
+        self.assertEqual(mail.passive_reason(vert), "")
+
+    def test_10649_rattrapage_ligne_annulee_sans_lot_non_attendue(self):
+        self._ligne_sans_lot_et_courte_verte("ab" * 20, "cancelled")
+
+    def test_10649_rattrapage_ligne_remplacee_sans_lot_non_attendue(self):
+        self._ligne_sans_lot_et_courte_verte("ac" * 20, "superseded")
+
+    def test_10649_rattrapage_ligne_en_cours_sans_lot_attendue(self):
+        """Relecture #10649 (B #258533) : une ligne suivie encore en cours
+        sans lot en base (vue avant la pose du lot), rattachée et conclue
+        rouge dans le passage où le rattrapage découvre une courte verte de
+        la même tête : seul le rouge réveille."""
+        watcher = ci.Watcher(self.cfg_ci, api=self.api, cancel=self.api.cancel,
+                             clock=lambda: self.NOW)
+        self.api.workflows = ["backend-suite.yml", "website-suite.yml"]
+        sha = "ae" * 20
+        st = storage.of(self.db)
+        st.ci.open_run(DEPOT, 1160, head_sha=sha, branch="lot/1-un", event="pull_request",
+                       base="main", work_item_id=None, url=None,
+                       workflow="backend-suite.yml")
+        self.api.done[1160] = completed(".github/workflows/backend-suite.yml", "failure")
+        self.api.terminated = [
+            self.terminated(1161, sha, "lot/1-un", conclusion="success",
+                            workflow="website-suite.yml"),
+            self.terminated(1160, sha, "lot/1-un", conclusion="failure",
+                            workflow="backend-suite.yml")]
+        watcher.tick(self.db)
+        mails = self.mails("dev-a")
+        self.assertEqual(len(mails), 2)
+        vert = next(m for m in mails if ": green." in m["body"])
+        rouge = next(m for m in mails if ": red" in m["body"])
+        self.assertEqual(mail.passive_reason(vert), "info")
+        self.assertEqual(mail.passive_reason(rouge), "")
+
+    def _ligne_en_cours_sans_lot_sur_deux_passages(self, sha, fin):
+        """Relecture #10649 (B #258538) : X en cours sans lot en base, Y
+        courte verte de la même tête découverte au premier passage ; X
+        conclut au second. Un seul réveil, jamais avant la fin de X."""
+        watcher = ci.Watcher(self.cfg_ci, api=self.api, cancel=self.api.cancel,
+                             clock=lambda: self.NOW)
+        self.api.workflows = ["backend-suite.yml", "website-suite.yml"]
+        st = storage.of(self.db)
+        st.ci.open_run(DEPOT, 1170, head_sha=sha, branch="lot/1-un", event="pull_request",
+                       base="main", work_item_id=None, url=None,
+                       workflow="backend-suite.yml")
+        self.api.terminated = [self.terminated(1171, sha, "lot/1-un", conclusion="success",
+                                               workflow="website-suite.yml")]
+        watcher.tick(self.db)
+        (vert,) = self.mails("dev-a")
+        self.assertEqual(mail.passive_reason(vert), "info")
+        self.api.done[1170] = completed(".github/workflows/backend-suite.yml", fin)
+        self.api.terminated = [self.terminated(1170, sha, "lot/1-un", conclusion=fin,
+                                               workflow="backend-suite.yml")]
+        watcher.tick(self.db)
+        mails = self.mails("dev-a")
+        self.assertEqual(len(mails), 2)
+        self.assertEqual([mail.passive_reason(m) for m in mails], ["info", ""])
+        self.assertEqual(watcher.tick(self.db), [])
+        self.assertEqual(len(self.mails("dev-a")), 2)
+
+    def test_10649_ligne_en_cours_sans_lot_verte_un_seul_reveil(self):
+        self._ligne_en_cours_sans_lot_sur_deux_passages("af" * 20, "success")
+
+    def test_10649_ligne_en_cours_sans_lot_annulee_reveille(self):
+        self._ligne_en_cours_sans_lot_sur_deux_passages("b0" * 20, "cancelled")
+
+    def test_10649_ligne_sans_lot_disparue_meme_passage_un_seul_reveil(self):
+        """Relecture #10649 (B #258544) : X en cours sans lot disparaît (404)
+        dans le passage où le rattrapage découvre Y courte verte de la même
+        tête : l'avis d'annulation de X suffit, le filet n'en ajoute pas."""
+        watcher = ci.Watcher(self.cfg_ci, api=self.api, cancel=self.api.cancel,
+                             clock=lambda: self.NOW)
+        self.api.workflows = ["backend-suite.yml", "website-suite.yml"]
+        sha = "b1" * 20
+        storage.of(self.db).ci.open_run(
+            DEPOT, 1180, head_sha=sha, branch="lot/1-un", event="pull_request",
+            base="main", work_item_id=None, url=None, workflow="backend-suite.yml")
+        self.api.missing.add(1180)
+        self.api.terminated = [self.terminated(1181, sha, "lot/1-un", conclusion="success",
+                                               workflow="website-suite.yml")]
+        watcher.tick(self.db)
+        mails = self.mails("dev-a")
+        self.assertEqual(sorted(mail.passive_reason(m) for m in mails), ["", "info"])
+
+    def test_10649_filet_verdict_retenu_sans_dernier(self):
+        """Filet de fin de passage : un verdict passif en attente d'un
+        workflow qui n'a rien rendu réveille une fois, sauf si un réveil est
+        déjà parti dans le passage pour cette tête."""
+        st = storage.of(self.db)
+        st.ci.open_run(DEPOT, 1150, head_sha="ad" * 20, branch="lot/1-un",
+                       event="pull_request", base="main", work_item_id=self.lot["id"],
+                       url=None, workflow="backend-suite.yml")
+        st.ci.conclude(DEPOT, 1150, "success")
+        held = {"action": "verdict", "run_id": 1150, "to": "dev-a", "mode": "info",
+                "held": True}
+        woke = dict(held, mode="wake", held=False)
+        self.assertEqual(self.watcher._settle_held(self.db, DEPOT, [held, woke]), [])
+        self.assertEqual(self.mails("dev-a"), [])
+        out = self.watcher._settle_held(self.db, DEPOT, [held])
+        self.assertEqual([(o["mode"], o["status"]) for o in out], [("wake", "green")])
+        (avis,) = self.mails("dev-a")
+        self.assertEqual(mail.passive_reason(avis), "")
+        self.assertIn("rendered no verdict", avis["body"])
 
     def test_rattrapage_borne_et_sans_verdict_perime(self):
         """#1110 P2-1 : le rattrapage est borné (une exécution trop ancienne
