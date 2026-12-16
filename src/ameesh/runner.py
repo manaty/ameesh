@@ -10271,6 +10271,37 @@ class AgentWorker(threading.Thread):
             return False
         return etat.get("status") in (None, "", "idle", "queued")
 
+    def _compta_sonde(self, spec: dict, turn_id: str, ids: list[int]) -> bool:
+        """#10647 : trace au grand livre un tour de sonde soldé sans modèle.
+
+        L'accusé d'exécuteur de #10086 ne lance aucun harnais : aucun appel
+        fournisseur, donc un coût nul. La ligne `turn_costs` le dit
+        explicitement (0 $, 0 jeton) et relie le tour à ses messages servis
+        (`inputs`, pour `cost turns --message`) et à sa ressource
+        (`turn_id`). Sans elle, un accusé de sonde existait sans tour au
+        registre et le rapprochement `turn_resources` / `turn_costs`
+        signalait un trou. `spend_key` rend l'écriture idempotente.
+        """
+        harness = (self.turn_harness() or self._ledger_harness()
+                   or (self.agent or {}).get("harness") or "other")
+        try:
+            storage.of(self.db).turn_costs.insert(
+                agent=self.name, harness=harness, turn="sonde-executeur",
+                model=None, session=None, usd=0.0,
+                input_tokens=0, cached_input_tokens=0, output_tokens=0,
+                cum_usd=None, cum_input_tokens=None,
+                cum_cached_input_tokens=None, cum_output_tokens=None,
+                spend_key="sonde-executeur:%s" % turn_id,
+                turn_id=turn_id,
+                inputs=[str(mid) for mid in ids],
+                started_at=time.time(),
+                attribution=spec.get("attribution"))
+            return True
+        except db_mod.DbError as exc:
+            log("[%s] health probe ledger row not written (%s)"
+                % (self.name, exc))
+            return False
+
     def _solder_sonde(self, spec: dict, jeton: str, ids: list[int]) -> bool:
         """#10086 : solde une sonde de santé sans tour de modèle.
 
@@ -10329,6 +10360,13 @@ class AgentWorker(threading.Thread):
                 % (self.name, len(manquants)))
             return False
         self._courrier_lance = True  # remis : aucun `close_mail` ne le libère
+        # #10647 : un accusé de sonde est un tour sans modèle, donc à coût nul
+        # mais inscrit au grand livre — jamais un accusé sans tour enregistré.
+        if not self._compta_sonde(spec, turn_id, ids):
+            self._close_turn_resource(turn_id, None)
+            log("[%s] health probe acknowledgement not deposited: ledger trace "
+                "missing" % self.name)
+            return False
         host = (getattr(self.runner, "host", None)
                 or (self.agent or {}).get("host")
                 or getattr(getattr(self, "cfg", None), "host", None))

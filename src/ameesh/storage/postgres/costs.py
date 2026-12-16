@@ -85,8 +85,11 @@ class TurnCosts(interface.TurnCosts):
             "          FROM turn_costs"
             "         WHERE agent = ANY(%s::text[]) AND void_reason IS NULL"
             # Un appel fournisseur relayé (`provider-response`) n'est pas un
-            # tour : un exécuteur médié garde son issue (#10256).
-            "           AND coalesce(turn, '') <> 'provider-response') ranked"
+            # tour : un exécuteur médié garde son issue (#10256). Un accusé
+            # de sonde d'exécuteur (`sonde-executeur`, #10647) est un tour à
+            # coût nul sans modèle : il ne prouve rien d'une série 0/0.
+            "           AND coalesce(turn, '') NOT IN"
+            "               ('provider-response', 'sonde-executeur')) ranked"
             " WHERE seq <= %s"
             " ORDER BY agent, seq", (names, limit))
         if not rows:
@@ -123,6 +126,9 @@ class TurnCosts(interface.TurnCosts):
         rows = self.db.query(
             "select harness, session, extract(epoch from recorded_at)::float8 as recorded_ts"
             " from turn_costs where agent = %s and recorded_at <= to_timestamp(%s)"
+            # #10647 : la ligne d'un accusé de sonde n'est pas un tour de
+            # harnais : elle ne prouve pas le harnais qui tournait au gel.
+            " and coalesce(turn, '') <> 'sonde-executeur'"
             " order by recorded_at desc, id desc limit 1", (agent, float(ts)))
         return rows[0] if rows else None
 
@@ -130,6 +136,8 @@ class TurnCosts(interface.TurnCosts):
         rows = self.db.query(
             "select harness, session, extract(epoch from recorded_at)::float8 as recorded_ts"
             " from turn_costs where agent = %s and recorded_at >= to_timestamp(%s)"
+            # #10647 : un accusé de sonde n'est pas un tour de harnais.
+            " and coalesce(turn, '') <> 'sonde-executeur'"
             " order by recorded_at asc, id asc limit 1", (agent, float(ts)))
         return rows[0] if rows else None
 
@@ -250,7 +258,11 @@ class TurnCosts(interface.TurnCosts):
     def count_since(self, agent, since_ts) -> int:
         rows = self.db.query(
             "select count(*) as n from turn_costs where agent = %s"
-            " and recorded_at >= to_timestamp(%s)", (agent, float(since_ts)))
+            " and recorded_at >= to_timestamp(%s)"
+            # #10647 : un accusé de sonde d'exécuteur n'est pas un tour de
+            # modèle et n'écrit pas de `turn.context` ; il ne compte pas
+            # comme un tour surveillé manquant.
+            " and coalesce(turn, '') <> 'sonde-executeur'", (agent, float(since_ts)))
         return int(rows[0]["n"]) if rows else 0
 
     def session_rows(self, agent, session) -> list:

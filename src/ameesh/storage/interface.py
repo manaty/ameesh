@@ -1048,10 +1048,13 @@ class TurnCosts(Domain):
         la liste et par `count` ; liste vide sans agent ou sans tour. Les
         appels fournisseur relayés (`turn = 'provider-response'`) ne sont pas
         des tours et sont ignorés : un exécuteur médié garde son issue
-        (#10256). `outcome_status` est la fin durable du tour dans la
-        conversation (`turn_end` : `completed`, `failed`, `interrupted`), ou
-        None sans preuve. Sert à la désignation : seuls des tours dont les
-        trois compteurs sont **lus** à zéro **et** dont la fin prouve qu'ils
+        (#10256). Les accusés de sonde soldés sans modèle
+        (`turn = 'sonde-executeur'`, #10647) ne sont pas des tours de modèle
+        et sont ignorés de même. `outcome_status` est la fin durable du tour
+        dans la conversation (`turn_end` : `completed`, `failed`,
+        `interrupted`), ou None sans preuve. Sert à la désignation : seuls
+        des tours dont les trois compteurs sont **lus** à zéro **et** dont la
+        fin prouve qu'ils
         n'ont rien produit (`failed`/`interrupted`) forment une série non
         productive ; un tour `completed` à 0/0 a répondu (#10256), un compteur
         illisible, une fin inconnue ou aucun tour ne prouvent rien et
@@ -1063,7 +1066,8 @@ class TurnCosts(Domain):
         """#1777 : la dernière ligne écrite de `agent` à `ts` (epoch) ou avant :
         `harness`, `session`, `recorded_ts` (epoch) ; ou None. Lecture seule,
         pour relire le harnais qui tournait avant un instant donné (le gel d'un
-        lot)."""
+        lot). Les accusés de sonde sans modèle (`sonde-executeur`, #10647) ne
+        prouvent pas un tour de harnais et sont ignorés."""
 
     @abc.abstractmethod
     def session_total(self, agent: str, session: str) -> dict | None:
@@ -1091,7 +1095,9 @@ class TurnCosts(Domain):
 
     @abc.abstractmethod
     def count_since(self, agent: str, since_ts: float) -> int:
-        """#5250 : les lignes du grand livre de l'agent depuis cet instant."""
+        """#5250 : les lignes du grand livre de l'agent depuis cet instant.
+        Les accusés de sonde sans modèle (`sonde-executeur`, #10647), qui ne
+        produisent pas de `turn.context`, n'y comptent pas."""
 
     @abc.abstractmethod
     def session_rows(self, agent: str, session: str) -> list[dict]:
@@ -1113,7 +1119,8 @@ class TurnCosts(Domain):
         """#1777 : la première ligne écrite de `agent` à `ts` (epoch) ou après :
         `harness`, `session`, `recorded_ts` (epoch) ; ou None. `cost.record`
         écrit la ligne d'un tour à sa fin : le tour qui a posé un gel est le
-        premier écrit APRÈS l'instant du gel. Lecture seule."""
+        premier écrit APRÈS l'instant du gel. Lecture seule. Les accusés de
+        sonde sans modèle (`sonde-executeur`, #10647) sont ignorés."""
 
     @abc.abstractmethod
     def work_item_of_turn(self, turn_id: str) -> int | None:

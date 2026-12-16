@@ -21,7 +21,7 @@ import unittest
 from unittest import mock
 
 from tests.support import FAKEBIN, PgTestCase
-from ameesh import mail, registry
+from ameesh import mail, registry, storage
 from ameesh.runner import AgentWorker, Runner
 
 HOST = 'sondes'
@@ -136,6 +136,27 @@ class SondeExecuteurTest(PgTestCase):
         self.assertIsNone(etat['last_error'])
         self.assertGreaterEqual(float(etat['last_turn_ts']), float(ligne['ts']))
         self.assertEqual(self.turns(), [])
+        # #10647 : l'accusé de sonde est un tour inscrit au grand livre, à
+        # coût nul explicite (aucun modèle appelé), relié à sa ressource et
+        # à ses messages servis.
+        ledger = self.db.query(
+            "SELECT harness, turn, model, session, usd::float8 AS usd,"
+            " input_tokens, cached_input_tokens, output_tokens,"
+            " inputs @> %s::jsonb AS linked, spend_key"
+            " FROM turn_costs WHERE turn_id=%s",
+            (json.dumps([str(probe)]), turn_id))
+        self.assertEqual(len(ledger), 1)
+        trace = ledger[0]
+        self.assertEqual((trace['harness'], trace['turn']),
+                         ('claude', 'sonde-executeur'))
+        self.assertIsNone(trace['model'])
+        self.assertIsNone(trace['session'])
+        self.assertEqual(float(trace['usd']), 0.0)
+        self.assertEqual((int(trace['input_tokens']),
+                          int(trace['cached_input_tokens']),
+                          int(trace['output_tokens'])), (0, 0, 0))
+        self.assertTrue(trace['linked'])
+        self.assertTrue(trace['spend_key'])
         return ack
 
     def test_the_vm_return_probe_is_acknowledged_without_a_harness_turn(self):
@@ -189,6 +210,31 @@ class SondeExecuteurTest(PgTestCase):
         self.facts(probe, spec, JETON)
         self.assertEqual(runner.turns, 0)
 
+    def test_the_probe_ledger_trace_is_idempotent_and_not_a_model_turn(self):
+        self.normal_host()
+        probe = self.staging_probe()
+        runner, worker = self.worker()
+        spec = worker.pick()
+        self.assertTrue(worker.run_turn(spec))
+        self.facts(probe, spec, JETON)
+        turn_id = self.db.query(
+            "SELECT meta->'consigne'->>'turn' AS turn FROM agent_mailbox"
+            " WHERE id=%s", (probe,))[0]['turn']
+        # Rejouer l'écriture du même tour (même clé) ne duplique pas la ligne.
+        self.assertTrue(worker._compta_sonde(spec, turn_id, spec['ids']))
+        lignes = self.db.query(
+            "SELECT count(*) AS n FROM turn_costs WHERE turn_id=%s",
+            (turn_id,))[0]
+        self.assertEqual(int(lignes['n']), 1)
+        # La ligne d'accusé (0/0, sans modèle) n'est pas un tour de modèle :
+        # elle ne fausse ni la surveillance des tours, ni la série 0/0, ni le
+        # harnais relu autour d'un gel.
+        book = storage.of(self.db).turn_costs
+        self.assertEqual(book.count_since(PROBE, 0.0), 0)
+        self.assertEqual(book.last_turns([PROBE], count=2), [])
+        self.assertIsNone(book.last_before(PROBE, 9e9))
+        self.assertIsNone(book.first_after(PROBE, 0.0))
+
     def test_a_blocked_target_keeps_the_model_turn(self):
         self.normal_host()
         self.staging_probe()
@@ -218,6 +264,22 @@ class SondeExecuteurTest(PgTestCase):
             "payload @> '{\"executeur\":true}'::jsonb", (PROBE,))[0]
         self.assertEqual(int(ack['n']), 0)
         self.assertEqual(runner.turns, 1)
+        # #10647 : quand la sonde mêlée à du courrier passe par le modèle,
+        # c'est bien le tour du harnais qui est compté (jamais un accusé
+        # d'exécuteur à 0 $).
+        turn_id = self.db.query(
+            "SELECT meta->'consigne'->>'turn' AS turn FROM agent_mailbox"
+            " WHERE id=%s", (probe,))[0]['turn']
+        ledgers = self.db.query(
+            "SELECT turn, inputs FROM turn_costs WHERE turn_id=%s",
+            (turn_id,))
+        self.assertEqual(len(ledgers), 1)
+        self.assertNotEqual(ledgers[0]['turn'], 'sonde-executeur')
+        inputs = ledgers[0]['inputs']
+        if isinstance(inputs, str):
+            inputs = json.loads(inputs)
+        self.assertEqual(sorted(str(i) for i in inputs),
+                         sorted(str(i) for i in (probe, ordinary)))
 
 
 class ExecutorProbeReadTest(unittest.TestCase):
