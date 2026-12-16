@@ -269,7 +269,12 @@ def _reconcile_validated(cfg, db, lot, item, freeze, refs) -> dict:
         return {"lot": int(lot), "demoted": False}
     digest = _quorum_digest(cfg, db, lot, freeze, current, refs)
     prefix = "%s%d:%d:%s:" % (QUORUM_PREFIX, int(lot), int(freeze["id"]), digest)
-    if storage.of(db).work.events_noted(prefix + "checked:", 0.0, ids=[int(lot)]):
+    # #10645 : la note s'écrit `prefix + "checked: …"` (sans espace) ; la forme
+    # avec espace, écrite de 5427fa84e à ce correctif, reste lue pour les lots
+    # déjà notés.
+    noted = storage.of(db).work.events_noted
+    if (noted(prefix + "checked:", 0.0, ids=[int(lot)])
+            or noted(prefix + " checked:", 0.0, ids=[int(lot)])):
         return {"lot": int(lot), "demoted": False, "checked": True}
     result = storage.of(db).work.reconcile_validated_quorum(int(lot))
     if result.get("demoted"):
@@ -278,7 +283,7 @@ def _reconcile_validated(cfg, db, lot, item, freeze, refs) -> dict:
         try:
             storage.of(db).work.note(
                 int(lot), lifecycle.VALIDATED,
-                "%s checked: review gate open (validated quorum kept)" % prefix,
+                "%schecked: review gate open (validated quorum kept)" % prefix,
                 act.SENDER)
         except Exception:  # noqa: BLE001 - la porte reste ouverte au prochain contrôle
             pass
