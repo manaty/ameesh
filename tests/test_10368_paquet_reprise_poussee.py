@@ -145,6 +145,21 @@ class ResumePushedTest(PushedBase):
                             for mark in ph.marks(item)))
         self.assertEqual(len(ph.attempts(item)), 1, "aucune tentative consommée")
 
+    def test_gel_de_la_tete_poussee_ne_porte_pas_d_acteur_non_lie(self):
+        # #10686 : le tic tourne sous `ameesh role run` (AMEESH_ROLE et époque,
+        # sans identité liée) ; `--actor mesh-design` faisait refuser le gel
+        # par la garde #2928 (« milestone refused: mesh-design is not a human
+        # and this session has no bound agent identity »). Le gel automatique
+        # repose le même geste anonyme que `paquet-auto.freeze_carrier`.
+        self.dead()
+        ph.tick(self.ctx)
+        self.assertEqual(len(self.shell.freezes), 1)
+        frozen = self.shell.freezes[0]
+        self.assertNotIn("--actor", frozen)
+        self.assertEqual(frozen[frozen.index("--sha") + 1], HEAD2)
+        self.assertEqual(frozen[frozen.index("--repo") + 1], str(self.ctx.repo))
+        self.assertEqual(self.ci_sha(), HEAD2)
+
     def test_tete_deja_gelee_publiee_sans_reposer_le_gel(self):
         item = self.dead(frozen=HEAD2)
         out = ph.tick(self.ctx)
