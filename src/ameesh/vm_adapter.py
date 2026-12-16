@@ -1795,8 +1795,22 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state,
             if state != 'running':
                 return 'provider transition'
             quiet_s = max(cfg.idle_after_s, policy['min_on_s'], 2 * delay)
+            # #10643: a committed CI intent already proved the rest and the
+            # power-on hysteresis. `on_since` restarts after any worker gap
+            # (#10606: a version change, 92 s on ci-2), not only after a
+            # reboot: the intent is revalidated on runner activity since it,
+            # like the cycle's own check, never on that reset bound.
+            prepared_ci = (result == STOP_PREPARED and target.get('kind') == 'ci'
+                           and target.get('ci_transition'))
             try:
-                if target.get('kind') == 'ci':
+                if prepared_ci:
+                    fp = ci_stop_evidence(cfg, tx, host, control, now=now)
+                    since = q.result_since(request, STOP_PREPARED)
+                    if since is None:
+                        raise Refused('CI stop intent timestamp unavailable')
+                    if fp.get('idle_since') is not None and fp['idle_since'] > since:
+                        raise Refused('CI runner busy after stop intent')
+                elif target.get('kind') == 'ci':
                     fp = ci_stop_evidence(cfg, tx, host, control, now=now,
                                           quiet_s=quiet_s,
                                           on_ts=observed['on_ts'])
@@ -1829,7 +1843,8 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state,
                 # #8029: an exhausted roadmap shortens the host's rest; the
                 # enrollment's own minimum and wake-delay margin still hold.
                 quiet_s = max(min(cfg.idle_after_s, rest), policy['min_on_s'], 2 * delay)
-            if (quiet is None or now - quiet < quiet_s
+            if not prepared_ci and (
+                    quiet is None or now - quiet < quiet_s
                     or observed['on_ts'] is None or now - observed['on_ts'] < policy['min_on_s']):
                 if result == STOP_PREPARED and target.get('kind') != 'ci':
                     # #10390: a rest reset after the intent (`idle_since`
