@@ -82,6 +82,25 @@ class IdleDrainedBoundTest(halt.HaltTest):
         self.assertEqual(self.tick_with(evidence), refusal)
         self.assertEqual(self.stop()['result'], vm.STOP_PREPARED)
 
+    def test_a_prepared_stop_expires_after_repeated_staging_refusals(self):
+        # B de revue #10661 : STOP_PREPARED n'a pas encore d'effet cloud (« poweroff
+        # intent » seul) ; la borne doit aussi l'expirer, pas seulement les
+        # requêtes sans marqueur, sinon des refus staging répétés le laissent
+        # pending pour toujours. Les marqueurs de halt déjà lancé restent, eux,
+        # couverts par leurs échéances propres (HALT_MAY_RUN).
+        self.q.finish(self.stop(), 'pending', vm.STOP_PREPARED)
+        refusal = 'host no longer idle: staging in progress (run-1, aaaaaaaaaaaa)'
+        evidence = mock.Mock(side_effect=vm.Refused(refusal))
+        self.assertEqual(self.tick_with(evidence), refusal)
+        self.assertEqual(self.stop()['result'], vm.STOP_PREPARED)
+        self.db.execute("UPDATE vm_adapter_requests SET created_at="
+                        "clock_timestamp()-interval '6 hours'")
+        self.assertEqual(self.tick_with(evidence), 'idle drain bound exceeded; return requested')
+        row = self.stop()
+        self.assertEqual(row['status'], 'obsolete')
+        self.assertEqual(row['result'], 'idle drain bound exceeded')
+        self.assertIsNotNone(self.q.control('burst')['return_requested_ts'])
+
     def test_an_unmarked_inflated_agent_wake_delay_no_longer_blocks_the_stop(self):
         # #10475/#10522 applied to agent targets: the old value was measured up
         # to `healthy`; without `wake_measured_for` it falls back to the

@@ -1817,12 +1817,16 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state,
             # like the cycle's own check, never on that reset bound.
             prepared_ci = (result == STOP_PREPARED and target.get('kind') == 'ci'
                            and target.get('ci_transition'))
-            if (result not in PHASES
+            from . import staging_watch
+            if (result not in staging_watch.HALT_MAY_RUN
                     and isinstance(request.get('created_ts'), (int, float))
                     and now - request['created_ts'] > idle_drain_bound(cfg, policy, delay)):
                 # #10661: either processed or obsolete with a named reason
                 # within a bound; never left pending for hours under repeated
-                # hysteresis/staging refusals.
+                # hysteresis/staging refusals. `STOP_PREPARED` has no cloud
+                # effect yet (halt intent/sent, archive and poweroff sent are
+                # in HALT_MAY_RUN and keep their own deadlines); a prepared
+                # intent stuck by staging refusals expires here and returns.
                 q.finish(request, 'obsolete',
                          halt_superseded(request) or 'idle drain bound exceeded')
                 q.return_intent(host, reason='idle drain bound exceeded')
