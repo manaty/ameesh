@@ -44,7 +44,7 @@ import time
 import warnings
 from urllib.parse import quote
 
-from . import merge_queue, plan_git, storage, work
+from . import merge_queue, plan_git, staging_union, storage, work
 from .canon import FETCH_TIMEOUT, GitError
 
 #: the merge lease shared with the train and the direct fire (the target
@@ -329,14 +329,23 @@ def merge(replayer, base: str, row: dict, rows: list[dict], *, generated=()) -> 
             shutil.copytree(replayer._store(sha), replayer._rr_cache(), dirs_exist_ok=True)
     proc = run(path, "-c", "rerere.enabled=false", "-c", "rerere.autoUpdate=false",
                "merge", "--no-ff", "--no-commit", "--quiet", row["frozen_sha"])
-    state, files, regenerated = "clean", [], []
+    state, files, regenerated, unioned = "clean", [], [], []
     try:
         if proc.returncode != 0:
             files = resolutions.unmerged(path)
+        try:
+            # #10651: a keyed file, merged key by key (checked even when git
+            # merged it cleanly), refused before rerere can hide a divergence
+            unioned = staging_union.resolve_index(path, files)
+        except staging_union.UnionRefused as exc:
+            run(path, "merge", "--abort")
+            return {"state": "conflict", "files": [staging_union.PATH],
+                    "error": str(exc)[:300]}
+        if proc.returncode != 0:
             resolutions.exclude_generated(path, files, paths)
             resolutions._check(run(path, "-c", "rerere.enabled=true", "-c",
                                    "rerere.autoUpdate=false", "rerere"), "rerere")
-            others = [f for f in files if f not in paths]
+            others = [f for f in files if f not in paths and f not in unioned]
             remaining = [f for f in resolutions.rerere_remaining(path) if f not in paths] \
                 if others else []
             left = sorted(set(remaining) | set(resolutions.with_markers(path, others)))
@@ -363,8 +372,8 @@ def merge(replayer, base: str, row: dict, rows: list[dict], *, generated=()) -> 
     finally:
         replayer._empty_cache()
     sha = resolutions._check(run(path, "rev-parse", "HEAD"), "rev-parse")
-    return {"state": state, "files": [f for f in files if f not in paths], "sha": sha,
-            "regenerated": regenerated}
+    return {"state": state, "files": [f for f in files if f not in paths and f not in unioned],
+            "sha": sha, "regenerated": regenerated, "unioned": unioned}
 
 
 def changed(path: str, base: str, sha: str) -> list | None:

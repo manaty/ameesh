@@ -3080,13 +3080,15 @@ def _queue_landing(cfg, db, row: dict, fire: dict, freeze: dict, status: dict, *
         raise merge_queue.QueueError("cannot read the queue landing's parents")
     if parents.split() != [tips[target], frozen]:
         return False
-    merged = resolutions._run(where, "merge-tree", "--write-tree", tips[target], frozen)
-    if merged.returncode not in (0, 1):
+    # #10651: the landing merges `.ameesh/staging-migrations.json` key by key
+    from . import staging_union
+    merged = staging_union.merge_tree(where, tips[target], frozen)
+    if merged["conflicts"] is None:
         raise merge_queue.QueueError("cannot prove the queue landing's clean merge tree")
     tree = plan_git._out(where, "show", "-s", "--format=%T", head)
     if tree is None:
         raise merge_queue.QueueError("cannot read the queue landing's tree")
-    return merged.returncode == 0 and resolutions._text(merged).strip() == tree
+    return not merged["conflicts"] and merged["tree"] == tree
 
 
 def _act(cfg, db, row: dict, marks: list, *, gh, dry_run: bool, repo: str | None,
