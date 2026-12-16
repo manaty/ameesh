@@ -1339,7 +1339,7 @@ def _name_status(repo: str, old: str, new: str) -> dict | None:
 
 
 def _unproven_commits(db, repo: str, frozen: str, published: str,
-                      reviewers=()) -> tuple[list, list]:
+                      reviewers=(), *, target: str = "") -> tuple[list, list]:
     """#9943 : les commits de contenu `frozen..published` sans reçu de provenance.
 
     Un regel les fait entrer dans la plage gelée ; la porte sensible refuse
@@ -1354,10 +1354,14 @@ def _unproven_commits(db, repo: str, frozen: str, published: str,
     lot retombe en `qa`. Le regel s'abstient, comme pour un commit sans reçu :
     aucune validation acquise n'est échangée contre une relecture.
 
+    #10648 : `target`, la pointe de la cible, écarte les commits qu'un
+    réalignement fait entrer depuis la cible : relus sous leur propre lot, la
+    porte ne les compte pas non plus (`review_authors._not_in_target`).
+
     Rend `(sans_reçu, écrits_par_un_relecteur)`, listes de SHA."""
     from . import review_provenance
-    shas = plan_git._out(repo, "rev-list", "--no-merges",
-                         "%s..%s" % (frozen, published)) or ""
+    shas = plan_git._out(repo, "rev-list", "--no-merges", published, "--not",
+                         frozen, *([target] if target else ())) or ""
     wanted = {str(name or "").strip().lower() for name in reviewers or ()}
     wanted.discard("")
     missing, by_reviewer = [], []
@@ -2339,7 +2343,8 @@ def _keep_reviewers(tx, lot: int, row: dict, freeze: dict, plan: list, out: dict
 def auto_refreeze(cfg, db, lot: int, *, repo: str | None = None, clone=None,
                   dry_run: bool = False, fetched: dict | None = None) -> dict:
     """#9943 : regeler un lot validé sur sa tête publiée quand seul un test a
-    bougé depuis le gel et que le report couvrirait tous les avis.
+    bougé depuis le gel et que le report couvrirait tous les avis ; #10648 :
+    de même quand la tête publiée n'est qu'un réalignement du gel sur la cible.
 
     Le constat #9909/#9914 du 06/12 a perdu ~3 h 40 : le pilote adapte un test
     sur une branche validée, la CI tourne sur la nouvelle tête, mais le gel
@@ -2349,6 +2354,16 @@ def auto_refreeze(cfg, db, lot: int, *, repo: str | None = None, clone=None,
     `gel → tête publiée` ne touche que des tests adaptables (`_tests_only_delta`).
     Aucun contenu du lot ne change, aucun avis n'est dû.
 
+    #10648 — réalignement (rebase ou fusion de la cible) : le cas nexlink
+    #10493 du 15/12 a perdu ~1 h et une nouvelle demande d'avis sur un contenu
+    identique, la tête publiée ayant fusionné `develop` sans regel. Hors du
+    delta « tests seuls » en avance rapide, le regel se pose quand **chaque**
+    avis se reporterait du gel par la preuve de réalignement (`realigned` :
+    même atterrissage, même delta de lot ou même arbre), jamais par une
+    adaptation (`adaptations` du plan) : l'arbre d'atterrissage est celui que
+    les relecteurs ont jugé. Les commits venus de la cible n'ont pas à porter
+    de reçu ; ceux du lot, réécrits par un rebase, si (#2928).
+
     Le gel et le report sont écrits sous le bail `fire:<lot>` : le gel passe
     par la porte ordinaire (`work.milestone`, `defer` implicite par le hook
     `carried`), puis `carry` recopie les verdicts et applique le quorum. Une
@@ -2356,14 +2371,14 @@ def auto_refreeze(cfg, db, lot: int, *, repo: str | None = None, clone=None,
     finalement, la désignation réelle est rejouée comme après un gel différé
     (#5481) : un échec ne laisse jamais un gel sans siège.
 
-    Lecture seule en `dry_run`. Rend `{result, frozen, published, target,
-    carried, detail}` ; `result` : `idle`, `not-applicable`, `would-refreeze`,
+    Lecture seule en `dry_run`. Rend `{result, kind, frozen, published, target,
+    carried, detail}` (`kind` : `tests` ou `realignment`) ; `result` : `idle`, `not-applicable`, `would-refreeze`,
     `refrozen`, `moved`, `busy`, `no-repository`, `refused` (un refus mécanique
     de la porte, durable à empreinte égale, #9949), `error`. Ne lève jamais.
     """
     lot = int(lot)
-    out: dict = {"lot": lot, "result": "idle", "frozen": "", "published": "",
-                 "target": "", "carried": [], "detail": ""}
+    out: dict = {"lot": lot, "result": "idle", "kind": "", "frozen": "",
+                 "published": "", "target": "", "carried": [], "detail": ""}
     try:
         return _auto_refreeze(cfg, db, lot, out, repo=repo, clone=clone,
                               dry_run=dry_run,
@@ -2442,39 +2457,20 @@ def _auto_refreeze(cfg, db, lot: int, out: dict, *, repo, clone, dry_run: bool,
                    % (declared[:12], where))
         return out
     out["frozen"] = frozen
-    if not plan_git._is_ancestor(where, frozen, tip):
-        out.update(result="not-applicable",
-                   detail="the published head is not a fast-forward of the freeze")
-        return out
-    tests, why = _tests_only_delta(where, frozen, tip)
-    if not tests:
-        out.update(result="not-applicable", detail=why)
-        return out
-    # #9949 : un commit de test poussé par un relecteur désigné ferait de lui
-    # un auteur de la nouvelle tête ; la porte refuserait la tête (auteur =
-    # relecteur) et la validation serait perdue. Le regel s'abstient. Tous les
-    # noms désignés du journal sont lus (`None`) : la porte les reconnaît de
-    # même sur les gels antérieurs (#2638/#2924).
-    from . import review_authors
-    reviewers = review_authors.designated_reviewers(db, row, None, "")
-    unproven, by_reviewer = _unproven_commits(db, where, frozen, tip, reviewers)
-    if unproven:
-        out.update(result="not-applicable", detail=(
-            "%d test commit(s) have no provenance receipt (%s): a freeze would "
-            "leave the lot in qa (canon §2, #2928)"
-            % (len(unproven), ", ".join(sha[:12] for sha in unproven[:5]))))
-        return out
-    if by_reviewer:
-        out.update(result="not-applicable", detail=(
-            "%d test commit(s) were written by a designated reviewer (%s): a "
-            "freeze would make the reviewer an author of the head and the "
-            "gate would refuse it (#9949)"
-            % (len(by_reviewer), ", ".join(sha[:12] for sha in by_reviewer[:5]))))
-        return out
+    if plan_git._is_ancestor(where, frozen, tip):
+        tests, why = _tests_only_delta(where, frozen, tip)
+    else:
+        tests, why = False, "the published head is not a fast-forward of the freeze"
+    # #10648 : hors du delta « tests seuls », seul un réalignement prouvé du
+    # gel sur la cible (plan sans adaptation) est regelé ; la preuve est
+    # celle du report, lue ci-dessous.
+    kind = "tests" if tests else "realignment"
     plan = would_carry(cfg, db, lot, tip, repo=repo, clone=clone, fetched=fetched)
     if plan.get("result") != "would-carry":
         out["detail"] = plan.get("detail") or (
             "verdicts would not be carried (%s)" % plan.get("result"))
+        if not tests:
+            out.update(result="not-applicable", detail="%s; %s" % (why, out["detail"]))
         return out
     if not _same(plan.get("frozen"), tip):
         out["detail"] = "the carry plan does not name the published head"
@@ -2492,9 +2488,41 @@ def _auto_refreeze(cfg, db, lot: int, out: dict, *, repo, clone, dry_run: bool,
     if any(not _same(entry.get("from"), frozen) for entry in carried):
         out["detail"] = "a carried verdict does not come from the frozen head"
         return out
+    if not tests and plan.get("adaptations"):
+        out.update(result="not-applicable", detail=(
+            "%s, and the carry proves an adaptation, not a realignment: %s"
+            % (why, "; ".join(str(how) for how in plan["adaptations"].values()))))
+        return out
+    # #9949 : un commit poussé par un relecteur désigné ferait de lui un
+    # auteur de la nouvelle tête ; la porte refuserait la tête (auteur =
+    # relecteur) et la validation serait perdue. Le regel s'abstient. Tous les
+    # noms désignés du journal sont lus (`None`) : la porte les reconnaît de
+    # même sur les gels antérieurs (#2638/#2924). #10648 : les commits de la
+    # cible (`plan["tip"]`) ne sont pas ceux du lot.
+    from . import review_authors
+    reviewers = review_authors.designated_reviewers(db, row, None, "")
+    unproven, by_reviewer = _unproven_commits(db, where, frozen, tip, reviewers,
+                                              target=_norm(plan.get("tip")))
+    if unproven:
+        out.update(result="not-applicable", detail=(
+            "%d %s commit(s) have no provenance receipt (%s): a freeze would "
+            "leave the lot in qa (canon §2, #2928)"
+            % (len(unproven), "test" if tests else "lot",
+               ", ".join(sha[:12] for sha in unproven[:5]))))
+        return out
+    if by_reviewer:
+        out.update(result="not-applicable", detail=(
+            "%d %s commit(s) were written by a designated reviewer (%s): a "
+            "freeze would make the reviewer an author of the head and the "
+            "gate would refuse it (#9949)"
+            % (len(by_reviewer), "test" if tests else "lot",
+               ", ".join(sha[:12] for sha in by_reviewer[:5]))))
+        return out
+    out["kind"] = kind
     out["carried"] = [dict(entry) for entry in carried]
-    out["detail"] = "published delta is tests only (%s): %s" % (
-        why, plan.get("detail") or "")
+    motive = ("published delta is tests only (%s)" % why if tests else
+              "published head is a realignment of the freeze on %s" % out["target"])
+    out["detail"] = "%s: %s" % (motive, plan.get("detail") or "")
     if dry_run:
         out["result"] = "would-refreeze"
         return out
@@ -2533,10 +2561,16 @@ def _auto_refreeze(cfg, db, lot: int, out: dict, *, repo, clone, dry_run: bool,
             planned = dict(plan)
             planned["provisional"] = True
             hook = activation.hook(cfg, outcome, carried=planned)
-        note = ("%s freeze %s → %s on %s: the delta since the freeze touches "
-                "only tests (%s, canon §2); verdicts carried, no re-review due "
-                "(#9943)" % (AUTO_REGEL, frozen[:12], tip[:12],
-                             out["target"], why))
+        if tests:
+            note = ("%s freeze %s → %s on %s: the delta since the freeze touches "
+                    "only tests (%s, canon §2); verdicts carried, no re-review due "
+                    "(#9943)" % (AUTO_REGEL, frozen[:12], tip[:12],
+                                 out["target"], why))
+        else:
+            note = ("%s freeze %s → %s on %s: the published head realigns the "
+                    "freeze on the target, same landing (canon §2, §11 bis); "
+                    "verdicts carried, no re-review due (#10648)"
+                    % (AUTO_REGEL, frozen[:12], tip[:12], out["target"]))
         milestone = work.milestone(
             db, lot, "frozen", sha=tip, actor=work.SYSTEM_SENDER, note=note,
             repo=where, on_frozen=hook, outcome=outcome)
@@ -2558,8 +2592,11 @@ def _auto_refreeze(cfg, db, lot: int, out: dict, *, repo, clone, dry_run: bool,
                 carried_result.get("detail") or "")
         storage.of(db).work.note(
             lot, state,
-            "%s %s → %s on %s: published delta tests only (%s); %s (#9943)"
-            % (AUTO_REGEL, frozen[:12], tip[:12], out["target"], why, detail),
+            "%s %s → %s on %s: %s; %s (%s)"
+            % (AUTO_REGEL, frozen[:12], tip[:12], out["target"],
+               "published delta tests only (%s)" % why if tests else
+               "published head realigned on the target", detail,
+               "#9943" if tests else "#10648"),
             work.SYSTEM_SENDER, once=True)
         out.update(result="refrozen", state=state,
                    freeze=dict(milestone or {}), detail=detail)
@@ -2597,9 +2634,11 @@ def describe(result: dict) -> str:
     """Une ligne lisible du résultat de `carry` (CLI, journal de l'exécuteur)."""
     kind = result.get("result")
     if kind in ("refrozen", "would-refreeze"):
-        return "re-frozen on the published head %s (test-only delta, verdicts " \
+        return "re-frozen on the published head %s (%s, verdicts " \
                "carried, no re-review due): %s" % (
                    _norm(result.get("published"))[:12],
+                   "realignment on the target" if result.get("kind") == "realignment"
+                   else "test-only delta",
                    result.get("detail") or "")
     if kind == "refused":
         return "re-freeze refused on the published head %s (memoized until the " \
