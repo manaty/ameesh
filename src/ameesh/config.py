@@ -465,6 +465,11 @@ class Config:
     #: a withdrawal that has not reached `idle-drained` after this delay is
     #: reported (the runner's own drain bound is 30 min, plus margin).
     host_release_drain_bound: float = 2100.0
+    #: #10642: rest a CI VM must show before its halt (the worker's
+    #: `min_on_s`, which the scanner cannot read). A CI drain is reported
+    #: overdue only after this rest plus `host_release_adapter_stall`,
+    #: counted from its last busy runner scan.
+    host_release_ci_rest: float = 3600.0
     #: a failed transition is retried after this delay (seconds)
     host_release_retry: float = 300.0
     #: #5932: a queued adapter request that keeps a durable poweroff intent
@@ -1380,6 +1385,8 @@ def load(env: dict | None = None, *, register_credentials: bool = True) -> Confi
             pick("AMEESH_HOST_RELEASE_INTERVAL"), cfg.host_release_interval),
         host_release_drain_bound=_as_bounded_positive(
             pick("AMEESH_HOST_RELEASE_DRAIN_BOUND"), cfg.host_release_drain_bound),
+        host_release_ci_rest=_as_bounded_positive(
+            pick("AMEESH_HOST_RELEASE_CI_REST"), cfg.host_release_ci_rest),
         host_release_retry=_as_bounded_positive(
             pick("AMEESH_HOST_RELEASE_RETRY"), cfg.host_release_retry),
         host_release_adapter_stall=_as_bounded_positive(
@@ -1577,6 +1584,8 @@ def load(env: dict | None = None, *, register_credentials: bool = True) -> Confi
         raise SystemExit("invalid AMEESH_LIFECYCLE_HOOK_TIMEOUT: 10..3600 seconds expected")
     if not 60 <= cfg.host_release_drain_bound <= 86400:
         raise SystemExit("invalid AMEESH_HOST_RELEASE_DRAIN_BOUND: 60..86400 seconds expected")
+    if not 60 <= cfg.host_release_ci_rest <= 86400:
+        raise SystemExit("invalid AMEESH_HOST_RELEASE_CI_REST: 60..86400 seconds expected")
     if cfg.host_release_settle > cfg.host_release_drain_bound:
         raise SystemExit("invalid AMEESH_HOST_RELEASE_SETTLE: beyond the drain bound")
     if not 60 <= cfg.host_release_adapter_stall <= 86400:
