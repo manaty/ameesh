@@ -845,6 +845,19 @@ class WatcherTest(PgTestCase):
         self.assertIn("tests.test_w.T.test_9", second["body"])
         self.assertEqual([(o.get("urgent"), o.get("reason")) for o in out],
                          [(False, "red head already announced: no new signal")])
+        # troisième relevé : un nouvel échec de ce même workflow, qui n'a
+        # pas d'urgent propre, ne réveille pas davantage (relecture, 2e B)
+        self.api.checks[sha] = [check_run([ev_test("tests.test_a.T.test_1", execution=221),
+                                           ev_test("tests.test_w.T.test_9", execution=222),
+                                           ev_test("tests.test_w.T.test_8", execution=222)])]
+        out = self.watcher.tick(self.db)
+        troisieme = self.mails("dev-a")[-1]
+        self.assertEqual(len(self.mails("dev-a")), 3)
+        self.assertFalse(mail.is_urgent(troisieme))
+        self.assertEqual(mail.passive_reason(troisieme), "info")
+        self.assertIn("tests.test_w.T.test_8", troisieme["body"])
+        self.assertEqual([o.get("reason") for o in out],
+                         ["red head already announced: no new signal"])
 
     def test_10649_rouge_avant_la_fin_seul_reveil_de_la_tete(self):
         """Le rouge d'un workflow réveille ; le vert final d'une tête restée

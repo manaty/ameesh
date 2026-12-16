@@ -3243,9 +3243,10 @@ class Watcher:
         first = not row.get("urgent_message_id") and not any(
             f.get("message_id") for f in recorded.values())
         # #10649 (relecture) : un autre workflow de la même tête a déjà
-        # annoncé le rouge au porteur : ce premier rouge-ci l'informe sans
+        # annoncé le rouge au porteur : les rouges de celui-ci (le premier
+        # comme les suivants, qui n'ont pas d'urgent propre) l'informent sans
         # le réveiller une seconde fois
-        announced = (first and not unknown_base
+        announced = (not unknown_base and not row.get("urgent_message_id")
                      and _announced(st, _head_rows(st, row), to) == "red")
         urgent = first and not unknown_base and not announced
         # #3801 : d'où vient probablement chaque échec dans le paquet
