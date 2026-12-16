@@ -40,10 +40,24 @@ aucune pose, aucune levée. Le passage est branché sur
 `ameesh staging-components --reconcile`, déjà appelé toutes les dix minutes
 par la minuterie des VM d'agents. Aucun nom d'hôte ni de client dans le
 moteur (§7) : les hôtes requis viennent du rapport V3.
+
+**Pose root différée par le pilote (#10658).** Un pilote (humain,
+orchestrateur ou conception, `planned_waits.lift_authority`) peut différer la
+pose d'un composant par une note datée et motivée sur le lot livré :
+`unhold: pose différée — <composant> jusqu'au AAAA-MM-JJ : <motif>`. Comme
+toute levée de pilote, elle lève la retenue du lot livré ; le passage ne la
+repose plus tant que la décision vaut, quelle que soit la release active, et
+reporte l'attente sur le lot de pose V4 hôte × composant (ouvert au besoin,
+assigné au pilote) en `hold: attente owner`, que le débit range dans les
+attentes externes. La retenue revient sur le lot livré, même au-delà de la
+borne, quand la décision échoit (au plus `DEFERRAL_MAX_DAYS` jours) ou quand
+la version posée régresse par rapport à celle relevée à la décision.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
+import datetime
+import re
 import time
 
 from . import component_drift
@@ -67,6 +81,19 @@ ATTESTATION_LIMIT = 200
 #: Fenêtre de recherche des notes mécaniques encore actives (nettoyage d'un
 #: hold dont le lot a changé d'état hors du passage normal).
 HOLD_WINDOW_DAYS = 30
+#: #10658 : une pose différée vaut au plus ce nombre de jours après la
+#: décision, quelle que soit la date écrite : le différé attend un geste
+#: owner groupé, jamais un oubli.
+DEFERRAL_MAX_DAYS = 30
+#: #10658 : la décision du pilote, sur le lot livré. Le préfixe `unhold:` en
+#: fait une levée ordinaire de pilote (le journal et le débit la lisent déjà).
+_DEFERRAL = re.compile(
+    r"^unhold:\s*pose\s+diff[ée]r[ée]e\s*[—–-]\s*(?P<component>[\w.-]+)"
+    r"\s*\(?\s*jusqu'au\s+(?P<until>\d{4}-\d{2}-\d{2})\s*\)?"
+    r"\s*:\s*(?P<reason>\S.*)$", re.I | re.S)
+#: La version posée relevée à la décision, dans l'attente du lot de pose.
+_OBSERVED = re.compile(r"\[observé (?P<observed>[^\]]+)\]")
+_VERSION = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
 
 
 class HoldError(ValueError):
@@ -119,6 +146,110 @@ class Plan:
                 "version": self.version, "hosts": list(self.hosts),
                 "footprint_lots": list(self.footprint_lots),
                 "fingerprints": list(self.fingerprints)}
+
+
+@dataclass(frozen=True)
+class Deferral:
+    """#10658 : la décision d'un pilote de différer la pose d'un composant."""
+    lot: int
+    component: str
+    until: str
+    until_ts: float
+    by: str
+    at: float
+    reason: str
+
+    @property
+    def day(self) -> str:
+        return datetime.datetime.fromtimestamp(
+            self.at, datetime.timezone.utc).date().isoformat()
+
+
+def parse_deferral(text) -> dict | None:
+    """``{component, until, reason}`` d'une note de pose différée, ou None."""
+    match = _DEFERRAL.match(str(text or "").strip())
+    if not match:
+        return None
+    try:
+        datetime.date.fromisoformat(match.group("until"))
+    except ValueError:
+        return None
+    return {"component": match.group("component"),
+            "until": match.group("until"),
+            "reason": match.group("reason").strip()}
+
+
+def deferrals_of(events, *, allowed) -> dict[int, dict[str, Deferral]]:
+    """Les décisions de pose différée, par lot et par composant.
+
+    Seule la note d'un pilote (`allowed`) décide ; la plus récente d'un
+    composant remplace les précédentes ; un changement d'état du lot les
+    finit. L'échéance est la fin du jour écrit, bornée à
+    ``DEFERRAL_MAX_DAYS`` après la décision.
+    """
+    ordered: dict[int, list[dict]] = {}
+    for event in events or ():
+        ordered.setdefault(int(event["work_item_id"]), []).append(event)
+    out: dict[int, dict[str, Deferral]] = {}
+    for ident, lot_events in ordered.items():
+        found: dict[str, Deferral] = {}
+        previous = None
+        for event in sorted(lot_events, key=lambda e: (
+                float(e.get("created_ts") or 0.0), int(e.get("id") or 0))):
+            state = event.get("state")
+            if previous is not None and state != previous:
+                found = {}
+            previous = state
+            parsed = parse_deferral(event.get("note"))
+            who = str(event.get("actor") or "")
+            if parsed is None or not who or not allowed(who):
+                continue
+            at = float(event.get("created_ts") or 0.0)
+            end = planned_waits.hold_end(parsed["until"]) or at
+            found[parsed["component"]] = Deferral(
+                ident, parsed["component"], parsed["until"],
+                min(float(end), at + DEFERRAL_MAX_DAYS * 86400.0), who, at,
+                parsed["reason"])
+        if found:
+            out[ident] = found
+    return out
+
+
+def _not_older(baseline: str, observed: str) -> bool:
+    """La version observée n'est-elle pas antérieure à celle de la décision ?
+
+    Deux versions `X.Y.Z` se comparent ; deux empreintes égales aussi. Une
+    autre version, non comparable, n'est pas prouvée postérieure : elle
+    compte comme une régression (le doute repose la retenue).
+    """
+    if baseline == observed:
+        return True
+    old, new = _VERSION.match(baseline), _VERSION.match(observed)
+    if old and new:
+        return (tuple(int(part) for part in new.groups())
+                >= tuple(int(part) for part in old.groups()))
+    return False
+
+
+def _deferral_breach(deferral: Deferral, pairs, baselines, now: float) -> str:
+    """Pourquoi la décision ne vaut plus, ou "" si elle vaut encore."""
+    if now >= deferral.until_ts:
+        return "décision échue (jusqu'au %s)" % deferral.until
+    for pair in sorted(pairs, key=lambda p: p.host):
+        baseline = baselines.get(pair.host)
+        if baseline and pair.observed and not _not_older(baseline,
+                                                         pair.observed):
+            return "version posée régressée sur %s (%s → %s)" % (
+                pair.host, baseline, pair.observed)
+    return ""
+
+
+def install_note(deferral: Deferral, host: str, observed: str | None) -> str:
+    """L'attente owner portée par le lot de pose d'un différé."""
+    return ("hold: attente owner (jusqu'au %s) : pose root de %s sur %s, "
+            "différée par %s le %s sur #%d [observé %s]" % (
+                deferral.until, deferral.component, host, deferral.by,
+                deferral.day, deferral.lot, observed or "?"))
 
 
 def actor(component: str) -> str:
@@ -185,12 +316,16 @@ def _components(lot: Lot, registry: dc.Registry) -> dict[str, dc.Component]:
 
 def assess(lots, *, report: cr.Report, bounds, registry: dc.Registry,
            current, now: float | None = None,
-           footprint_lots=None) -> tuple[Plan, ...]:
+           footprint_lots=None, deferrals=None,
+           install_holds=None) -> tuple[Plan, ...]:
     """Les gestes de hold, sans écrire. Fonction pure, témoin-testable.
 
     ``lots`` : les ``Lot`` candidats ; ``current`` : ``{lot: {composant:
     since}}`` des retenues mécaniques encore actives ; ``footprint_lots`` :
     ``{(hôte, composant): lot}`` des lots de pose V4 ouverts.
+    ``deferrals`` : ``{lot: {composant: Deferral}}`` des poses différées par
+    un pilote ; ``install_holds`` : ``{lot de pose: note}`` des attentes owner
+    mécaniques encore actives (#10658).
 
     #10488 : le rapport et le registre en vigueur doivent décrire le même
     monde. Si ``report.registry_digest`` diffère du registre donné (registre
@@ -204,6 +339,8 @@ def assess(lots, *, report: cr.Report, bounds, registry: dc.Registry,
         return ()
     current = current or {}
     footprint_lots = dict(footprint_lots or ())
+    deferrals = deferrals or {}
+    install_holds = install_holds or {}
     known = set(registry.names())
     registry_changed = bool(getattr(report, "registry_digest", "")
                             and report.registry_digest != registry.digest)
@@ -249,6 +386,13 @@ def assess(lots, *, report: cr.Report, bounds, registry: dc.Registry,
                                                     for pair in pairs))),
                         version=_release_label(report.release),
                         hosts=tuple(sorted(pair.host for pair in pairs))))
+                continue
+            deferral = (deferrals.get(int(lot.id)) or {}).get(name)
+            if deferral is not None:
+                plans.extend(_deferral_plans(
+                    lot, component, deferral, pairs, held=name in held,
+                    report=report, footprint_lots=footprint_lots,
+                    install_holds=install_holds, now=now))
                 continue
             age = max(0.0, now - float(lot.activated_at or now))
             conclusive = [pair for pair in pairs
@@ -342,6 +486,75 @@ def assess(lots, *, report: cr.Report, bounds, registry: dc.Registry,
     return tuple(plans)
 
 
+def _deferral_plans(lot: Lot, component, deferral: Deferral, pairs, *,
+                    held: bool, report: cr.Report, footprint_lots,
+                    install_holds, now: float) -> list[Plan]:
+    """#10658 : les gestes d'un composant dont la pose est différée.
+
+    Tant que la décision vaut, le lot livré ne retient pas ce composant (une
+    retenue reposée avant la décision est levée) et chaque hôte en attente a
+    son lot de pose en attente owner (`defer`). Échue ou régressée, la
+    décision ne protège plus : la retenue revient sur le lot livré, même
+    au-delà de la borne, et l'attente owner des lots de pose est levée.
+    """
+    name = component.name
+    label = _release_label(report.release)
+    pending = [pair for pair in pairs if pair.state != dc.UP_TO_DATE]
+    installs = {pair.host: footprint_lots.get((pair.host, name))
+                for pair in pending}
+    baselines = {}
+    for host, ident in installs.items():
+        match = _OBSERVED.search(install_holds.get(ident) or "") if ident else None
+        if match and match.group("observed") != "?":
+            baselines[host] = match.group("observed")
+    breach = _deferral_breach(deferral, pending, baselines, now)
+    hosts = tuple(sorted(pair.host for pair in pending))
+    plans: list[Plan] = []
+    if breach:
+        if not held:
+            plans.append(Plan(
+                int(lot.id), name, component.placement, "pose",
+                "pose différée sans effet : %s" % breach,
+                note="hold: attente déploiement — %s (%s, exécutant %s), %s : "
+                     "pose différée par %s sans effet (%s) ; levée par la "
+                     "sonde ou le pilote" % (
+                         name, component.placement or "?",
+                         component.executor or "?", label, deferral.by, breach),
+                version=label, hosts=hosts))
+        for host in sorted(installs):
+            ident = installs[host]
+            if ident is None or ident not in install_holds:
+                continue
+            plans.append(Plan(
+                int(ident), name, component.placement, "release",
+                "attente owner levée : %s" % breach,
+                note="unhold: différé sans effet — %s sur %s : %s ; la "
+                     "retenue revient sur #%d" % (name, host, breach,
+                                                  int(lot.id)),
+                version=label, hosts=(host,), footprint_lots=(int(ident),)))
+        return plans
+    if held:
+        plans.append(Plan(
+            int(lot.id), name, component.placement, "lift",
+            "pose différée par le pilote jusqu'au %s" % deferral.until,
+            note="unhold: différé du pilote — %s : décision de %s du %s "
+                 "(jusqu'au %s) ; l'attente owner est portée par le lot de "
+                 "pose" % (name, deferral.by, deferral.day, deferral.until),
+            version=label, hosts=hosts))
+    for pair in sorted(pending, key=lambda p: p.host):
+        ident = installs.get(pair.host)
+        if ident is not None and ident in install_holds:
+            continue
+        plans.append(Plan(
+            int(lot.id), name, component.placement, "defer",
+            "pose différée : attente owner sur le lot de pose",
+            note=install_note(deferral, pair.host, pair.observed),
+            version=label, hosts=(pair.host,),
+            footprint_lots=(int(ident),) if ident is not None else (),
+            fingerprints=(component_drift.source_for(pair.host, name),)))
+    return plans
+
+
 # --------------------------------------------------------------------------
 # lecture et écriture en base
 # --------------------------------------------------------------------------
@@ -424,6 +637,62 @@ def _current_holds(db, cfg, lots) -> dict[int, dict[str, float]]:
                 since = 0.0
             out.setdefault(int(ident), {})[name] = since
     return out
+
+
+def _deferrals(db, cfg, lots) -> dict[int, dict[str, Deferral]]:
+    """#10658 : les poses différées par un pilote sur les lots candidats."""
+    ids = sorted({int(lot) for lot in lots})
+    if not ids:
+        return {}
+    events = list(storage.of(db).progress.lot_hold_events(
+        ids, planned_waits.HOLD_NOTE_PATTERNS) or ())
+    actors = sorted({str(event.get("actor") or "") for event in events
+                     if parse_deferral(event.get("note"))})
+    if not actors:
+        return {}
+    allowed = planned_waits.lift_authority(db, cfg, names=actors)
+    return deferrals_of(events, allowed=allowed)
+
+
+def _install_holds(db, cfg, lots) -> dict[int, str]:
+    """#10658 : les attentes owner mécaniques actives des lots de pose."""
+    ids = sorted({int(lot) for lot in lots})
+    if not ids:
+        return {}
+    events = storage.of(db).progress.lot_hold_events(
+        ids, planned_waits.HOLD_NOTE_PATTERNS)
+    holds = planned_waits.active_holds(db, events, cfg=cfg)
+    out: dict[int, str] = {}
+    for ident, by_actor in (holds or {}).items():
+        for actor_name, hold in (by_actor or {}).items():
+            if component_of(actor_name) is not None:
+                out[int(ident)] = str(hold.get("note") or "")
+    return out
+
+
+def _install_lot(db, cfg, plan: Plan, deferral_by: str,
+                 release) -> int | None:
+    """Le lot de pose V4 hôte × composant, ouvert au besoin (#10658)."""
+    if plan.footprint_lots:
+        return int(plan.footprint_lots[0])
+    host = plan.hosts[0]
+    source = component_drift.source_for(host, plan.component)
+    store = component_drift.WorkLotStore(
+        db, app=str(getattr(cfg, "project", "") or ""))
+    existing = store.open(source)
+    if existing is not None:
+        return int(existing["id"])
+    pair = cr.Pair(host=host, component=plan.component, required=True,
+                   state=dc.BEHIND, placement=plan.placement)
+    row = store.create(component_drift.Plan(
+        source, host, plan.component, plan.placement, "create",
+        "pose différée par %s" % deferral_by,
+        title=component_drift._title(pair, release, due=False),
+        body=component_drift._body(pair, release, due=False),
+        # Un humain pilote ne reçoit pas le lot : l'attente owner le décrit.
+        assignee=(deferral_by if deferral_by and not deferral_by.startswith(
+            work.HUMAN_PREFIX) else None)))
+    return int(row["id"]) if row else None
 
 
 def _footprint_lots(db, components, hosts) -> dict[tuple[str, str], int]:
@@ -752,16 +1021,18 @@ def _needs_write(db, lot: int, text: str, who: str, cfg=None) -> bool:
     return False
 
 
-def _write(db, lot: int, text: str, who: str, *, cfg=None) -> bool:
+def _write(db, lot: int, text: str, who: str, *, cfg=None,
+           states=lifecycle.DELIVERED) -> bool:
     """Écrit une note mécanique sous le verrou du lot, sans passer par les
     gardes de `work.note` (acteur synthétique sans identité liée).
 
     Une transition concurrente est vue sous le verrou : le hold n'est écrit
-    que sur un lot encore livré, jamais sur un lot rouvert ou fermé.
+    que sur un lot encore livré, jamais sur un lot rouvert ou fermé
+    (#10658 : `states` élargit aux états ouverts d'un lot de pose).
     """
     if storage.is_remote(db):
         row = work.get(db, lot)
-        if row is None or row.get("state") not in lifecycle.DELIVERED:
+        if row is None or row.get("state") not in states:
             return False
         if not _needs_write(db, lot, text, who, cfg=cfg):
             return False
@@ -769,7 +1040,7 @@ def _write(db, lot: int, text: str, who: str, *, cfg=None) -> bool:
         return True
     with db.transaction() as tx:
         row = storage.of(tx).work.lock(lot)
-        if row is None or row.get("state") not in lifecycle.DELIVERED:
+        if row is None or row.get("state") not in states:
             return False
         if not _needs_write(tx, lot, text, who, cfg=cfg):
             return False
@@ -835,17 +1106,36 @@ def reconcile_from_db(db, cfg, report: cr.Report, *, dry_run: bool = False,
     hosts = {pair.host for pair in report.pairs
              if pair.component in components and component_drift._liable(pair)}
     footprints = _footprint_lots(db, components, hosts)
+    deferrals = _deferrals(db, cfg, [lot.id for lot in lots])
+    installs = (_install_holds(db, cfg, footprints.values())
+                if deferrals else {})
     plans = assess(lots, report=report, bounds=bounds, registry=registry,
-                   current=current, now=now, footprint_lots=footprints)
+                   current=current, now=now, footprint_lots=footprints,
+                   deferrals=deferrals, install_holds=installs)
     actions = []
     for plan in plans:
-        if plan.action not in ("pose", "lift") or not plan.note:
+        if plan.action not in ("pose", "lift", "defer", "release") \
+                or not plan.note:
             continue
         written = False
-        if not dry_run:
+        target = plan.lot
+        if not dry_run and plan.action == "defer":
+            # #10658 : l'attente owner va sur le lot de pose, jamais sur le
+            # lot livré ; le lot de pose s'ouvre au besoin.
+            deferral = deferrals[plan.lot][plan.component]
+            target = _install_lot(db, cfg, plan, deferral.by, report.release)
+            if target is not None:
+                written = _write(db, target, plan.note, actor(plan.component),
+                                 cfg=cfg,
+                                 states=component_drift.OCCUPIED_STATES)
+        elif not dry_run and plan.action == "release":
+            written = _write(db, plan.lot, plan.note, actor(plan.component),
+                             cfg=cfg, states=component_drift.OCCUPIED_STATES)
+        elif not dry_run:
             written = _write(db, plan.lot, plan.note, actor(plan.component),
                              cfg=cfg)
-        actions.append(dict(plan.to_dict(), written=written))
+        actions.append(dict(plan.to_dict(), written=written,
+                            target=target))
     return {"schema": SCHEMA, "bounds": bounds.to_dict(), "dry_run": dry_run,
             "reason": "", "lots": len(lots),
             # #10474 : un diff que ni l'empreinte ni git ne prouvent garde le
@@ -856,4 +1146,6 @@ def reconcile_from_db(db, cfg, report: cr.Report, *, dry_run: bool = False,
                                if not lot.diff_complete),
             "holds": {str(ident): sorted(names)
                       for ident, names in sorted(current.items())},
+            "deferrals": {str(ident): sorted(by_component)
+                          for ident, by_component in sorted(deferrals.items())},
             "actions": actions}

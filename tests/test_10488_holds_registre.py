@@ -357,6 +357,7 @@ class ReevaluationTest(unittest.TestCase):
              mock.patch.object(uh, "_current_holds",
                                return_value={10488: {"helper": 1000.0}}), \
              mock.patch.object(uh, "_footprint_lots", return_value={}), \
+             mock.patch.object(uh, "_deferrals", return_value={}), \
              mock.patch.object(uh, "_write", return_value=True) as write:
             outcome = uh.reconcile_from_db(
                 object(), object(), report_, dry_run=False, now=NOW)
