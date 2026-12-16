@@ -1380,6 +1380,62 @@ def _unproven_commits(db, repo: str, frozen: str, published: str,
     return missing, by_reviewer
 
 
+def _merge_commits_in_delta(repo: str, frozen: str, published: str, *,
+                            target: str = "") -> list[tuple[str, str]] | None:
+    """#10652 : `(sha, auteur Git)` des fusions de `published` hors du gel et
+    de la cible, ou None si la lecture échoue.
+
+    Même plage que `_unproven_commits` (`published --not frozen [target]`),
+    mais les fusions (`--merges`) que `--no-merges` écarte : la fusion de la
+    cible dans la branche, cas principal du réalignement (#10648). La porte de
+    fusion lit l'auteur Git de ces fusions (`merge_queue._merge_authors`) et
+    l'ajoute aux auteurs de la tête."""
+    shas = _lines_of(repo, "rev-list", "--merges", published, "--not",
+                     frozen, *([target] if target else ()))
+    if shas is None:
+        return None
+    merges = []
+    for sha in shas:
+        name = plan_git._out(repo, "show", "-s", "--format=%an", sha)
+        if name is None:
+            return None
+        merges.append((sha, name.strip()))
+    return merges
+
+
+def _merge_author_conflicts(db, merges, reviewers=(), *, author_family: str = "",
+                            families=None) -> tuple[list, list]:
+    """#10652 : parmi les fusions `merges`, celles dont l'auteur Git ferait
+    refuser un avis reporté par le regel.
+
+    La porte ajoute l'auteur Git de chaque fusion aux auteurs de la tête
+    (`merge_queue._complete_authors` -> `_merge_authors`) : un relecteur
+    désigné qui a écrit la fusion perd son indépendance (#9949), et la famille
+    d'un agent qui a écrit une fusion ne peut plus être celle d'un relecteur
+    (canon §2). Un auteur inconnu du registre ou humain n'a pas de famille :
+    la porte ne l'ajoute pas aux auteurs, il est sans risque.
+
+    Rend `(fusions_par_relecteur, fusions_autre_famille)` : listes de
+    `(sha, auteur)` et `(sha, auteur, famille)`."""
+    wanted = {str(name or "").strip().lower() for name in reviewers or ()}
+    wanted.discard("")
+    author_family = str(author_family or "").strip().lower()
+    by_reviewer: list = []
+    by_family: list = []
+    for sha, name in merges or ():
+        key = str(name or "").strip().lower()
+        if not key:
+            continue
+        if key in wanted:
+            by_reviewer.append((sha, name))
+            continue
+        family = merge_queue.actor_family(db, name, families=families)
+        family = str(family or "").strip().lower()
+        if family and family != author_family:
+            by_family.append((sha, name, family))
+    return by_reviewer, by_family
+
+
 def _tests_only_delta(repo: str, frozen: str, published: str) -> tuple:
     """#9943 : le delta `frozen..published` ne touche-t-il que des tests ?
 
@@ -2362,7 +2418,10 @@ def auto_refreeze(cfg, db, lot: int, *, repo: str | None = None, clone=None,
     même atterrissage, même delta de lot ou même arbre), jamais par une
     adaptation (`adaptations` du plan) : l'arbre d'atterrissage est celui que
     les relecteurs ont jugé. Les commits venus de la cible n'ont pas à porter
-    de reçu ; ceux du lot, réécrits par un rebase, si (#2928).
+    de reçu ; ceux du lot, réécrits par un rebase, si (#2928). #10652 : la
+    porte lit aussi l'auteur Git des fusions du delta ; une fusion écrite par
+    un relecteur désigné ou par un agent d'une autre famille que l'auteur du
+    lot ferait refuser un avis reporté, le regel s'abstient.
 
     Le gel et le report sont écrits sous le bail `fire:<lot>` : le gel passe
     par la porte ordinaire (`work.milestone`, `defer` implicite par le hook
@@ -2518,6 +2577,43 @@ def _auto_refreeze(cfg, db, lot: int, out: dict, *, repo, clone, dry_run: bool,
             % (len(by_reviewer), "test" if tests else "lot",
                ", ".join(sha[:12] for sha in by_reviewer[:5]))))
         return out
+    # #10652 : la porte lit aussi l'auteur Git des fusions du delta (la fusion
+    # de la cible dans la branche, cas principal du réalignement) ; un
+    # relecteur désigné ou un agent d'une autre famille que l'auteur du lot y
+    # ferait refuser un avis reporté (#9949). Les fusions de la cible sont hors
+    # plage (`plan["tip"]`), comme les commits de contenu.
+    merges = _merge_commits_in_delta(where, frozen, tip,
+                                     target=_norm(plan.get("tip")))
+    if merges is None:
+        out.update(result="error",
+                   detail="the merge commits of the published delta cannot be read")
+        return out
+    if merges:
+        from . import review_lot
+        families = review_lot.compiled_families(db)
+        reference = review_authors.reference_author(db, row, freeze, families)
+        author_family = str((reference or {}).get("family") or "")
+        merge_reviewers, merge_families = _merge_author_conflicts(
+            db, merges, reviewers, author_family=author_family, families=families)
+        if merge_reviewers:
+            out.update(result="not-applicable", detail=(
+                "%d merge commit(s) were written by a designated reviewer (%s): "
+                "a freeze would make the reviewer an author of the head and the "
+                "gate would refuse it (#9949, #10652)"
+                % (len(merge_reviewers),
+                   ", ".join("%s (%s)" % (sha[:12], name)
+                             for sha, name in merge_reviewers[:5]))))
+            return out
+        if merge_families:
+            out.update(result="not-applicable", detail=(
+                "%d merge commit(s) were written by an agent of another family "
+                "than the lot author (%s): a freeze would make that family an "
+                "author of the head and the gate would refuse a carried verdict "
+                "(#9949, #10652)"
+                % (len(merge_families),
+                   ", ".join("%s (%s, %s)" % (sha[:12], name, family)
+                             for sha, name, family in merge_families[:5]))))
+            return out
     out["kind"] = kind
     out["carried"] = [dict(entry) for entry in carried]
     motive = ("published delta is tests only (%s)" % why if tests else
