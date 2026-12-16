@@ -37,7 +37,7 @@ def record_cutoff(db, project, role, target, head, base, landing, cutoff_at):
         "published_head=COALESCE(EXCLUDED.published_head,release_progress.published_head), "
         "landing_sha=CASE WHEN EXCLUDED.published_head IS NULL "
         "THEN release_progress.landing_sha ELSE EXCLUDED.landing_sha END,"
-        "cutoff_at=EXCLUDED.cutoff_at,unpublished=NULL, "
+        "cutoff_at=EXCLUDED.cutoff_at,unpublished=NULL,observe_error=NULL, "
         "observed_at=NULL,coverage_changed_at=clock_timestamp(),updated_at=clock_timestamp() WHERE release_progress.cutoff_at IS NULL "
         "OR release_progress.cutoff_at <= EXCLUDED.cutoff_at",
         (project, role, target, head, base, landing, cutoff_at))
@@ -90,15 +90,16 @@ def _coverage_reason(db, project, target):
     """Why `unpublished()` returned None, for the alert detail.
 
     The NULL fact has distinct causes (never observed, invalidated by a
-    cutoff, target or published head unreadable, Git comparison impossible).
-    The row does not store the cause; name the best-supported one from what
-    it holds. Best effort: an unreadable row is itself a reason, never an
-    exception.
+    cutoff, target observation failure, target or published head unreadable,
+    Git comparison impossible). A failed observation records its Git error in
+    `observe_error`; the other causes are named from what the row holds. Best
+    effort: an unreadable row is itself a reason, never an exception.
     """
     try:
         rows = db.query(
-            "SELECT observed_at,target_head,published_head FROM release_progress "
-            "WHERE project=%s AND target=%s", (project, target))
+            "SELECT observed_at,target_head,published_head,observe_error "
+            "FROM release_progress WHERE project=%s AND target=%s",
+            (project, target))
     except Exception as exc:
         return 'coverage row unreadable: %s: %s' % (type(exc).__name__, exc)
     if not rows:
@@ -107,6 +108,9 @@ def _coverage_reason(db, project, target):
     if row.get('observed_at') is None:
         return ('coverage invalidated by a cutoff and not re-observed '
                 '(unpublished is NULL)')
+    if row.get('observe_error'):
+        return ('target observation failed: %s (unpublished is NULL)'
+                % row['observe_error'])
     if not _sha(row.get('target_head')):
         return 'target head unreadable (unpublished is NULL)'
     if not _sha(row.get('published_head')):
@@ -139,6 +143,8 @@ def observe(db, project):
     The database timestamp is taken before the fetch, so an older observation
     cannot overwrite a newer one. A cutoff locks the same row and invalidates
     the observation; if it wins first, this observer compares with its base.
+    A failed fetch or commit read keeps the previous target head and records
+    the error for the coverage alert, with `unpublished` left unknown.
     """
     from . import release_cutoff
     started = db.query('SELECT extract(epoch FROM clock_timestamp()) AS ts')[0]['ts']
@@ -150,15 +156,21 @@ def observe(db, project):
                'WHERE release_progress.observed_at IS NULL OR '
                'release_progress.observed_at <= EXCLUDED.observed_at',
                (project.name, project.target, started))
+    error = None
+    head = None
     try:
         release_cutoff.fetch(project.repo, project.remote, project.target)
         head = release_cutoff.commit_of(project.repo, '%s/%s' % (project.remote, project.target))
-    except Exception:
-        head = None
+        if not _sha(head):
+            error = 'invalid target head: %r' % (head,)
+            head = None
+    except Exception as exc:
+        error = '%s: %s' % (type(exc).__name__, exc)
     with db.transaction() as tx:
         tx.execute('INSERT INTO release_progress(project,target) VALUES (%s,%s) '
                    'ON CONFLICT(project,target) DO NOTHING', (project.name, project.target))
-        rows = tx.query('SELECT published_head,landing_sha,extract(epoch FROM observed_at) AS observed_ts, '
+        rows = tx.query('SELECT target_head,published_head,landing_sha,'
+                        'extract(epoch FROM observed_at) AS observed_ts, '
                         'extract(epoch FROM coverage_changed_at) AS coverage_ts '
                         'FROM release_progress WHERE project=%s AND target=%s FOR UPDATE',
                         (project.name, project.target))
@@ -167,9 +179,22 @@ def observe(db, project):
             return None
         if row.get('observed_ts') is not None and float(row['observed_ts']) > float(started):
             return False
+        if error is not None:
+            # Keep the last observed target head: a transient Git failure makes
+            # coverage unknown, not the target head. Record the error so the
+            # alert names it instead of a bare "target head unreadable".
+            previous = row.get('target_head')
+            tx.execute('UPDATE release_progress SET target_head=%s,unpublished=NULL, '
+                       'observe_error=%s,observed_at=to_timestamp(%s),'
+                       'updated_at=clock_timestamp() '
+                       'WHERE project=%s AND target=%s',
+                       (previous if _sha(previous) else None, error, started,
+                        project.name, project.target))
+            return None
         pending = git_ahead(project.repo, head, row.get('published_head'), row.get('landing_sha'))
         tx.execute('UPDATE release_progress SET target_head=%s,unpublished=%s, '
-                   'observed_at=to_timestamp(%s),updated_at=clock_timestamp() '
+                   'observe_error=NULL,observed_at=to_timestamp(%s),'
+                   'updated_at=clock_timestamp() '
                    'WHERE project=%s AND target=%s',
                    (head if _sha(head) else None, pending, started, project.name, project.target))
         return pending
