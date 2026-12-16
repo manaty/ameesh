@@ -986,6 +986,17 @@ def _late_link_lot(st, repo: str, run: dict, row: dict, lots: list[dict],
     return lot
 
 
+def _pending_lot(row: dict, lots: list[dict], bases=BASE_BRANCHES) -> dict:
+    """Relecture #10649 : une ligne en attente encore sans lot en base (vue
+    avant la pose de la branche du lot) porte celui que le passage lui
+    rattachera par sa branche (#1321, #2021) : sans quoi `_same_lot` la
+    croirait d'un autre lot et le verdict de la tête réveillerait trop tôt."""
+    if row.get("work_item_id") is not None:
+        return row
+    lot = lot_of_run({"head_branch": row.get("branch") or ""}, lots, bases)
+    return dict(row, work_item_id=lot) if lot is not None else row
+
+
 def recipient_of(lot: dict | None) -> str | None:
     from . import work
     to = (lot or {}).get("assignee") or ""
@@ -1764,7 +1775,8 @@ class Watcher:
             seul le dernier verdict du passage réveille, sur l'état agrégé de
             la tête ; le texte ne les cite pas comme « encore en cours »
             (#1110)."""
-            return [dict(r, concluding=True) if int(r["run_id"]) in finishing else r
+            return [_pending_lot(dict(r, concluding=True) if int(r["run_id"]) in finishing
+                                 else r, lots, bases)
                     for r in running
                     if (int(r["run_id"]) not in finishing
                         or int(r["run_id"]) > int(row["run_id"]))
@@ -2291,7 +2303,8 @@ class Watcher:
         tardif). Celles de ce passage sont marquées `concluding` :
         le verdict ne les cite pas comme « encore en cours » (#1110), mais
         seul le dernier verdict de la tête réveille, sur son état agrégé."""
-        pending = [dict(r, concluding=True) if int(r["run_id"]) in settled else r
+        pending = [_pending_lot(dict(r, concluding=True) if int(r["run_id"]) in settled
+                                else r, lots, bases)
                    for r in st.ci.running(repo)
                    if r.get("head_sha") == head and r.get("branch") == branch
                    and int(r["run_id"]) != int(run_id)]

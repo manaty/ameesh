@@ -2268,6 +2268,33 @@ class WatcherTest(PgTestCase):
     def test_10649_rattrapage_ligne_remplacee_sans_lot_non_attendue(self):
         self._ligne_sans_lot_et_courte_verte("ac" * 20, "superseded")
 
+    def test_10649_rattrapage_ligne_en_cours_sans_lot_attendue(self):
+        """Relecture #10649 (B #258533) : une ligne suivie encore en cours
+        sans lot en base (vue avant la pose du lot), rattachée et conclue
+        rouge dans le passage où le rattrapage découvre une courte verte de
+        la même tête : seul le rouge réveille."""
+        watcher = ci.Watcher(self.cfg_ci, api=self.api, cancel=self.api.cancel,
+                             clock=lambda: self.NOW)
+        self.api.workflows = ["backend-suite.yml", "website-suite.yml"]
+        sha = "ae" * 20
+        st = storage.of(self.db)
+        st.ci.open_run(DEPOT, 1160, head_sha=sha, branch="lot/1-un", event="pull_request",
+                       base="main", work_item_id=None, url=None,
+                       workflow="backend-suite.yml")
+        self.api.done[1160] = completed(".github/workflows/backend-suite.yml", "failure")
+        self.api.terminated = [
+            self.terminated(1161, sha, "lot/1-un", conclusion="success",
+                            workflow="website-suite.yml"),
+            self.terminated(1160, sha, "lot/1-un", conclusion="failure",
+                            workflow="backend-suite.yml")]
+        watcher.tick(self.db)
+        mails = self.mails("dev-a")
+        self.assertEqual(len(mails), 2)
+        vert = next(m for m in mails if ": green." in m["body"])
+        rouge = next(m for m in mails if ": red" in m["body"])
+        self.assertEqual(mail.passive_reason(vert), "info")
+        self.assertEqual(mail.passive_reason(rouge), "")
+
     def test_10649_filet_verdict_retenu_sans_dernier(self):
         """Filet de fin de passage : un verdict passif en attente d'un
         workflow qui n'a rien rendu réveille une fois, sauf si un réveil est
