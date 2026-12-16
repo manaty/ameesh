@@ -226,6 +226,16 @@ def branches(project):
     return result
 
 
+def tag_prefix():
+    """The tag convention this release model reconciles (#10669).
+
+    #8503: the prefix belongs to the module, not the core. The cutoff fetch
+    and the core coverage observer read it here so they reconcile the same
+    tags.
+    """
+    return TAG_PREFIX
+
+
 def fetch(project, target=None):
     """Fetch a ref, reconciling the `release-*` tags this model may move.
 
@@ -233,7 +243,7 @@ def fetch(project, target=None):
     receives it as a parameter and names no client.
     """
     rc.fetch(project.repo, project.remote, target or project.target,
-             tag_prefix=TAG_PREFIX)
+             tag_prefix=tag_prefix())
 
 
 def release_tags(project):

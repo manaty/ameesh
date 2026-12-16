@@ -98,7 +98,7 @@ class ReleaseProgressDbTest(PgTestCase):
         project = SimpleNamespace(name='race8507', target='main', remote='origin', repo='unused')
         progress.record_cutoff(self.db, project.name, 'release', 'main', head, head, None, 1000)
 
-        def cutoff_during_fetch(*_):
+        def cutoff_during_fetch(*_, **__):
             progress.record_cutoff(self.db, project.name, 'release', 'main', head, None, None, 2000)
 
         with mock.patch('ameesh.release_cutoff.fetch', side_effect=cutoff_during_fetch), \
