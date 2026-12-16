@@ -1199,6 +1199,38 @@ class HostReleaseTest(PgTestCase):
         self.assertEqual([alert["type"] for alert in alerts], ["host_release_overdue"])
         self.assertIn("undrain vm", alerts[0]["detail"])
 
+    def test_overdue_ci_drain_waits_for_the_ci_rest(self):
+        # #10642: a CI VM halts only after its rest (>= 3600 s), counted from
+        # its last busy scan; the native 2100 s bound rang on every drain.
+        self.api.host_lifecycle.drain("vm", actor="vm-adapter", automatic=True)
+        self.db.execute("UPDATE host_lifecycle SET requested_at=now()-interval '50 minutes' "
+                        "WHERE host='vm'")
+        now = time.time()
+        ci = {"state": "ok", "runners": 1, "online": True, "busy": [],
+              "last_busy_ts": now - 3000}
+        with mock.patch.object(host_release, "ci_runner_activity",
+                               return_value=ci):
+            self.assertEqual(host_release.alerts(self.cfg, self.db, now), [])
+        # A job picked during the drain restarts the rest.
+        ci = dict(ci, last_busy_ts=now - 600)
+        self.db.execute("UPDATE host_lifecycle SET requested_at=now()-interval '2 hours' "
+                        "WHERE host='vm'")
+        with mock.patch.object(host_release, "ci_runner_activity",
+                               return_value=ci):
+            self.assertEqual(host_release.alerts(self.cfg, self.db, now), [])
+        ci = dict(ci, last_busy_ts=now - 4600)
+        with mock.patch.object(host_release, "ci_runner_activity",
+                               return_value=ci):
+            alerts = host_release.alerts(self.cfg, self.db, now)
+        self.assertEqual([alert["type"] for alert in alerts], ["host_release_overdue"])
+        self.assertIn("(bound 4500s)", alerts[0]["detail"])
+        # Unreadable runners: doubt keeps the native bound.
+        with mock.patch.object(host_release, "ci_runner_activity",
+                               return_value={"state": "unknown", "reason": "stale"}):
+            alerts = host_release.alerts(self.cfg, self.db, now)
+        self.assertIn("(bound %ds)" % self.cfg.host_release_drain_bound,
+                      alerts[0]["detail"])
+
     def test_overdue_manual_window_names_requester_not_undrain(self):
         # #5866: a manual drain inside its --for is an operator window.
         self.add_agent()
