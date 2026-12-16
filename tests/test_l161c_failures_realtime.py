@@ -859,6 +859,32 @@ class WatcherTest(PgTestCase):
         self.assertEqual([o.get("reason") for o in out],
                          ["red head already announced: no new signal"])
 
+    def test_10649_vert_et_rouge_annonce_du_meme_passage_aucun_reveil(self):
+        """Relecture #10649 (B) : A vert et B rouge, déjà annoncé par une
+        alerte urgente, concluent dans le même passage, A relevé d'abord
+        (run_id plus petit) : le vert de A ne réveille pas une tête rouge."""
+        sha = "f7" * 20
+        st = storage.of(self.db)
+        st.ci.open_run(DEPOT, 104, head_sha="1" * 40, branch="main", event="push",
+                       base="main", work_item_id=None, url=None,
+                       workflow="website-suite.yml")
+        st.ci.conclude(DEPOT, 104, "success")
+        self._deux_suites(sha)
+        self.api.checks[sha] = [check_run([ev_test("tests.test_w.T.test_9", execution=222)])]
+        self.watcher.tick(self.db)
+        (alerte,) = self.mails("dev-a")
+        self.assertTrue(mail.is_urgent(alerte))
+        self.api.done[221] = completed(".github/workflows/backend-suite.yml", "success")
+        self.api.done[222] = completed(".github/workflows/website-suite.yml", "failure")
+        self.api.live = []
+        out = self.watcher.tick(self.db)
+        _alerte, vert, rouge = self.mails("dev-a")
+        self.assertIn(": green.", vert["body"])
+        self.assertEqual(mail.passive_reason(vert), "info")
+        self.assertEqual(mail.passive_reason(rouge), "info")
+        self.assertEqual([o.get("mode") for o in out if o.get("action") == "verdict"],
+                         ["info", "info"])
+
     def test_10649_rouge_avant_la_fin_seul_reveil_de_la_tete(self):
         """Le rouge d'un workflow réveille ; le vert final d'une tête restée
         rouge n'apporte rien de neuf (lot 10491 du 15/12 : deux tours)."""

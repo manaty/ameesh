@@ -916,18 +916,24 @@ def _verdict_state(status: str) -> str:
 
 def _head_state(rows: list[dict], row: dict, status: str) -> str:
     """#10649 : l'état de la tête au dernier verdict de sa branche : rouge si
-    l'exécution la plus récente d'un de ses workflows est rouge."""
+    l'exécution la plus récente d'un de ses workflows est rouge. Une exécution
+    encore en cours (ou conclue dans le même passage, pas encore relevée)
+    qui a déjà porté une alerte d'échec urgente compte rouge : elle ne
+    reviendra pas au vert sans relance (relecture #10649)."""
     seen: set = set()
     states = []
     for r in rows:
-        if r.get("branch") != row.get("branch") or r.get("status") == "running":
+        if r.get("branch") != row.get("branch"):
+            continue
+        running = r.get("status") == "running"
+        if running and not r.get("urgent_message_id"):
             continue
         key = r.get("workflow") or r.get("run_id")
         if key in seen:
             continue
         seen.add(key)
         if int(r.get("run_id") or 0) != int(row.get("run_id") or 0):
-            states.append(_verdict_state(r.get("status") or ""))
+            states.append("red" if running else _verdict_state(r.get("status") or ""))
     return "red" if "red" in states or status == "failure" else _verdict_state(status)
 
 
