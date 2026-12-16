@@ -2137,6 +2137,52 @@ class WatcherTest(PgTestCase):
         self.assertEqual(watcher.tick(self.db), [])
         self.assertEqual(len(self.mails("dev-a")), 2)
 
+    def test_10649_rattrapage_deux_courtes_un_seul_reveil(self):
+        """Relecture #10649 (B #258486) : deux exécutions courtes de la même
+        tête, jamais vues en cours, terminées entre deux passages (liste de
+        l'API : la plus récente, verte, d'abord) : seul le rouge réveille."""
+        watcher = ci.Watcher(self.cfg_ci, api=self.api, cancel=self.api.cancel,
+                             clock=lambda: self.NOW)
+        self.api.workflows = ["backend-suite.yml", "website-suite.yml"]
+        sha = "a7" * 20
+        self.api.terminated = [
+            self.terminated(1112, sha, "lot/1-un", conclusion="success",
+                            workflow="website-suite.yml"),
+            self.terminated(1111, sha, "lot/1-un", conclusion="failure",
+                            workflow="backend-suite.yml")]
+        watcher.tick(self.db)
+        vert, rouge = self.mails("dev-a")
+        self.assertIn(": green.", vert["body"])
+        self.assertNotIn("still running", vert["body"])
+        self.assertEqual(mail.passive_reason(vert), "info")
+        self.assertEqual(mail.passive_reason(rouge), "")
+
+    def test_10649_rattrapage_courte_verte_et_suivie_rouge_un_seul_reveil(self):
+        """Relecture #10649 (B #258486) : une exécution suivie conclut rouge,
+        sans alerte préalable, dans le passage où le rattrapage découvre une
+        courte verte de la même tête : seul le rouge réveille."""
+        watcher = ci.Watcher(self.cfg_ci, api=self.api, cancel=self.api.cancel,
+                             clock=lambda: self.NOW)
+        self.api.workflows = ["backend-suite.yml", "website-suite.yml"]
+        sha = "a8" * 20
+        self.api.live = [run_view(1110, sha, "lot/1-un", workflow="backend-suite.yml")]
+        watcher.tick(self.db)
+        self.api.live = []
+        self.api.done[1110] = completed(".github/workflows/backend-suite.yml", "failure")
+        self.api.terminated = [
+            self.terminated(1111, sha, "lot/1-un", conclusion="success",
+                            workflow="website-suite.yml"),
+            self.terminated(1110, sha, "lot/1-un", conclusion="failure",
+                            workflow="backend-suite.yml")]
+        watcher.tick(self.db)
+        mails = self.mails("dev-a")
+        self.assertEqual(len(mails), 2)
+        vert = next(m for m in mails if ": green." in m["body"])
+        rouge = next(m for m in mails if ": red" in m["body"])
+        self.assertNotIn("still running", vert["body"])
+        self.assertEqual(mail.passive_reason(vert), "info")
+        self.assertEqual(mail.passive_reason(rouge), "")
+
     def test_rattrapage_borne_et_sans_verdict_perime(self):
         """#1110 P2-1 : le rattrapage est borné (une exécution trop ancienne
         est ignorée) et une tête déjà remplacée ne rend pas de verdict."""

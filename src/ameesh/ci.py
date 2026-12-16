@@ -2187,13 +2187,20 @@ class Watcher:
         settled = {int(r["id"]) for r in runs}
         now = float(self.clock())
         out: list[dict] = []
+        eligible = []
         for run in runs:
             if workflow_of(run.get("path")) not in followed:
                 continue
-            run_id = int(run["id"])
             updated = updated_ts(run)
             if updated is None or not 0 <= now - updated <= CATCHUP_WINDOW:
                 continue
+            eligible.append(run)
+        # #10649 : les exécutions du rattrapage pas encore traitées, pour
+        # que seul le dernier verdict d'une tête dans ce passage réveille
+        batch = {int(r["id"]): r for r in eligible}
+        for run in eligible:
+            run_id = int(run["id"])
+            batch.pop(run_id, None)
             head = run.get("head_sha") or ""
             branch = run.get("head_branch") or ""
             known = st.ci.run(repo, run_id)
@@ -2214,7 +2221,8 @@ class Watcher:
                     # une exécution déjà conclue — la rouvrir renverrait son
                     # verdict à chaque passe. #2021 : une ligne restée sans lot
                     # est rattachée tardivement et son verdict délivré une fois.
-                    out += self._late_link(db, repo, run, known, lots, settled, bases)
+                    out += self._late_link(db, repo, run, known, lots, settled, bases,
+                                           batch=batch)
                     continue
             else:
                 if branch.casefold() not in _base_set(bases) \
@@ -2233,11 +2241,37 @@ class Watcher:
                 continue
             out += self._failures(db, repo, row, bases,
                                   terminal=conclusion_status(run), run=run)
-            pending = [r for r in st.ci.running(repo) if r.get("head_sha") == head
-                       and r.get("branch") == branch
-                       and int(r["run_id"]) not in settled]
+            pending = self._pass_pending(st, repo, run_id, head, branch, settled,
+                                         batch, lots, bases)
             out += self._conclude(db, repo, row, run=run, pending=pending)
         return out
+
+    def _pass_pending(self, st, repo: str, run_id: int, head: str, branch: str,
+                      settled: set, batch: dict, lots: list[dict],
+                      bases=BASE_BRANCHES) -> list[dict]:
+        """Les autres exécutions de la même tête qui rendront encore un verdict
+        après celle-ci : les lignes suivies encore `running` (#10649 : y
+        compris celles que ce passage conclura ensuite, dans le rattrapage ou
+        le relevé normal) et les exécutions du rattrapage pas encore traitées
+        ni connues en base. Celles de ce passage sont marquées `concluding` :
+        le verdict ne les cite pas comme « encore en cours » (#1110), mais
+        seul le dernier verdict de la tête réveille, sur son état agrégé."""
+        pending = [dict(r, concluding=True) if int(r["run_id"]) in settled else r
+                   for r in st.ci.running(repo)
+                   if r.get("head_sha") == head and r.get("branch") == branch
+                   and int(r["run_id"]) != int(run_id)]
+        tracked = {int(r["run_id"]) for r in pending}
+        for other_id, other in batch.items():
+            if other_id in tracked or other_id == int(run_id) \
+                    or (other.get("head_sha") or "") != head \
+                    or (other.get("head_branch") or "") != branch \
+                    or st.ci.run(repo, other_id) is not None:
+                continue
+            pending.append({"run_id": other_id, "head_sha": head, "branch": branch,
+                            "workflow": workflow_of(other.get("path")),
+                            "work_item_id": lot_of_run(other, lots, bases),
+                            "concluding": True})
+        return pending
 
     def _refresh_bases(self, db, repo: str, followed: set, bases=BASE_BRANCHES) -> None:
         """#2935 : relève l'état terminal de la tête de chaque base, même plus
@@ -2426,7 +2460,8 @@ class Watcher:
                               duration_s=ev.get("duree_s"), failed_at=ev.get("ts"))
 
     def _late_link(self, db, repo: str, run: dict, row: dict, lots: list[dict],
-                   settled: set, bases=BASE_BRANCHES) -> list[dict]:
+                   settled: set, bases=BASE_BRANCHES, *,
+                   batch: dict | None = None) -> list[dict]:
         """#2021 : rattache une ligne restée sans lot et, si elle est déjà
         terminale, délivre son verdict une seule fois.
 
@@ -2469,9 +2504,8 @@ class Watcher:
         row = st.ci.run(repo, run_id) or row
         if status == "running" or row.get("verdict_message_id"):
             return []  # le relevé normal la conclura et enverra le verdict
-        pending = [r for r in st.ci.running(repo) if r.get("head_sha") == head
-                   and r.get("branch") == branch
-                   and int(r["run_id"]) not in settled]
+        pending = self._pass_pending(st, repo, run_id, head, branch, settled,
+                                     batch or {}, lots, bases)
         return self._verdict(db, repo, row, run, status, pending=pending)
 
     # -- #845 : la garde de la CI ---------------------------------------------
