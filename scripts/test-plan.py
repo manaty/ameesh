@@ -2472,6 +2472,30 @@ def apply_calibration(spec_json: str, calibration: dict,
     return json.dumps(merged), info
 
 
+def cpu_model_speeds(models: dict[str, str], fallback: dict[str, float]) -> dict[str, float]:
+    """Use known CPU performance for responding hosts; preserve other speeds.
+
+    The relative throughput comes from the measured 7401P/7402P placement
+    comparison. Unknown and missing models retain the caller's fallback.
+    """
+    result = dict(fallback)
+    speeds = {"7401P": 0.75, "7402P": 1.0}
+    for host in result:
+        model = models.get(host, "")
+        if not isinstance(model, str):
+            continue
+        match = re.search(r"\bEPYC\s+(7401P|7402P)\b", model, re.IGNORECASE)
+        if match:
+            result[host] = speeds[match.group(1).upper()]
+    return result
+
+
+def routed_hosts(plan: dict) -> list[str]:
+    """Return only hosts actually assigned a part by the preliminary plan."""
+    return sorted({part["host"] for parts_ in plan.get("parts", {}).values()
+                   for part in parts_ if part.get("host")})
+
+
 def deal_slots(slots: list[tuple[str, float]],
                counts: dict[str, int]) -> dict[str, list[tuple[str, float]]]:
     """#8549 — les places, des plus rapides aux plus lentes, données tour à
@@ -2805,7 +2829,8 @@ def make_plan(event: str, card: dict | None, now: datetime.datetime | None = Non
               hosts: str = "", hosts_file: str | os.PathLike | None = None,
               priority: bool | None = None,
               hosts_measured: dict | None = None,
-              calibration_fetcher=None) -> dict:
+              calibration_fetcher=None, cpu_models: dict | None = None,
+              routed_plan: dict | None = None) -> dict:
     """The plan of one run; `mode` says which CI this is (canon §3).
 
     `auto` (default): inferred from the event, as before — a pull request
@@ -3122,6 +3147,24 @@ def make_plan(event: str, card: dict | None, now: datetime.datetime | None = Non
         elif source == "variable" and calibration_fetcher is not None:
             calibration_info = {"applied": False,
                                 "why": "réglage explicite AMEESH_CI_HOSTS prioritaire"}
+        if eligible and routed_plan is not None:
+            # Keep the exact host capacity selected before the hello jobs.
+            # Re-sorting every configured slot could otherwise introduce an
+            # unprobed host after the CPU speeds change.
+            selected = collections.Counter(
+                p["host"] for ps in routed_plan.get("parts", {}).values()
+                for p in ps if p.get("host"))
+            if sum(selected.values()) == sum(counts.values()):
+                fallback = {h: speed for h, speed in slots}
+                speeds = (cpu_model_speeds(cpu_models or {}, fallback)
+                          if source == "file" else fallback)
+                slots = sorted(((h, speeds[h]) for h, count in selected.items()
+                                if h in speeds for _ in range(count)),
+                               key=lambda s: (-s[1], s[0]))
+                if len(slots) != sum(counts.values()):
+                    eligible = False
+            else:
+                eligible = False
         if eligible:
             dealt = deal_slots(slots, counts)
     if slots or routing_why:
@@ -3251,6 +3294,7 @@ def outputs(plan: dict) -> dict[str, str]:
         #: indexée par `format('{0}', matrix.part)` dans `runs-on`.
         out[f"{driver}_hosts"] = json.dumps(
             {str(p["part"]): p["host"] for p in ps if p.get("host")}, sort_keys=True)
+    out["routed_hosts"] = json.dumps(routed_hosts(plan))
     return out
 
 
@@ -3611,6 +3655,8 @@ def main(argv: list[str] | None = None) -> int:
                         "the fresh measurement of the last completed package runs "
                         "(GitHub API, GH_TOKEN/GITHUB_TOKEN); off: committed file "
                         "only (default)")
+    p.add_argument("--routed-plan", help="preliminary plan fixing the routed hosts")
+    p.add_argument("--cpu-models", help="directory of host-named CPU model files")
     p.add_argument("--github-output", help="appends the job outputs to this file")
     p.add_argument("--summary", help="appends the Markdown summary to this file")
     p.add_argument("--annotations", action="store_true",
@@ -3669,6 +3715,16 @@ def main(argv: list[str] | None = None) -> int:
                 return measure_from_reader(
                     GitHubCiReader(repo, token, api), sorted(base_spec), now,
                     current_run=int(current) if current.isdigit() else None)
+        preliminary = None
+        models = {}
+        if args.routed_plan:
+            preliminary = json.loads(pathlib.Path(args.routed_plan).read_text(encoding="utf-8"))
+            if args.cpu_models:
+                for host in routed_hosts(preliminary):
+                    try:
+                        models[host] = (pathlib.Path(args.cpu_models) / host).read_text(encoding="utf-8")
+                    except OSError:
+                        pass
         try:
             plan = make_plan(args.event, card, base=args.base, ref=args.ref,
                              base_ref=args.base_ref, head_ref=args.head_ref,
@@ -3676,7 +3732,8 @@ def main(argv: list[str] | None = None) -> int:
                              reuse=reuse, reuse_detail=args.reuse_detail,
                              project=args.project, hosts=args.hosts,
                              hosts_file=args.hosts_file,
-                             calibration_fetcher=calibration_fetcher)
+                             calibration_fetcher=calibration_fetcher,
+                             cpu_models=models, routed_plan=preliminary)
         except PlanRefused as exc:
             #: #10243 : refus explicite, jamais le repli sur la suite complète :
             #: la part au-delà du plafond y resterait, et la matrice serait

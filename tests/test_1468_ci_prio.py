@@ -264,14 +264,14 @@ class RunsOnTest(unittest.TestCase):
         cls.jobs = runs_on_by_job(WORKFLOW.read_text(encoding="utf-8"))
         cls.linux = {j: e for j, e in cls.jobs.items()
                      if not j.startswith("platform-macos")
-                     and j not in ("python314", "arret-anticipe")}
+                     and j not in ("python314", "arret-anticipe", "cpu-hello")}
         cls.expr = next(iter(cls.linux.values()))
 
     def route(self, ctx):
         return evaluate(self.expr, ctx)
 
     def test_same_expression_on_every_linux_job(self):
-        self.assertEqual(set(self.linux), {"plan", "qualification", "psycopg",
+        self.assertEqual(set(self.linux), {"plan", "plan-hotes", "qualification", "psycopg",
                                            "psql", "doc-readers", "bilan",
                                            "version", "tests", "fs-class",
                                            "profil-nu", "preflight-n1"})

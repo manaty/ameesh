@@ -103,8 +103,8 @@ class WorkflowStepsTest(unittest.TestCase):
 
     def plan_steps(self) -> str:
         text = workflow()
-        plan = text.index("\n  plan:\n")
-        return text[plan:text.index("\n  psycopg:\n")]
+        plan = text.index("\n  plan-hotes:\n")
+        return text[plan:text.index("\n  cpu-hello:\n")]
 
     def test_ref_step_runs_first_and_pr_step_before_the_plan(self):
         plan = self.plan_steps()

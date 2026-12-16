@@ -1624,13 +1624,25 @@ class WorkflowRoutingTest(unittest.TestCase):
         else:
             self.assertEqual(name, self.REQUIRED)
         closure = self.needs_closure(jobs, self.REQUIRED) | {self.REQUIRED}
-        self.assertEqual(closure, {"qualification", "plan", "version",
+        self.assertEqual(closure, {"qualification", "plan", "plan-hotes", "cpu-hello", "version",
                                    "psycopg", "psql", "platform-macos",
                                    "doc-readers", "fs-class", "preflight-n1",
                                    "tests"})
         for job in sorted(closure):
             self.assertNotIn("AMEESH_LENT_RUNS_ON", str(jobs[job].get("runs-on", "")),
                              "%s is part of the required path" % job)
+
+    def test_cpu_hello_skip_does_not_skip_the_test_jobs(self):
+        jobs = self.workflows()["tests.yml"]["jobs"]
+        hello = jobs["cpu-hello"]
+        self.assertIn("routed_hosts != '[]'", hello["if"])
+        self.assertIn("fromJSON(needs.plan-hotes.outputs.routed_hosts)",
+                      str(hello["strategy"]["matrix"]))
+        self.assertIn("always()", jobs["plan"]["if"])
+        for job in ("psycopg", "psql", "fs-class", "platform-macos",
+                    "doc-readers", "python314", "preflight-n1", "profil-nu"):
+            self.assertIn("always()", jobs[job]["if"], job)
+            self.assertIn("needs.plan.result == 'success'", jobs[job]["if"], job)
 
     def test_the_plan_documents_the_routing_rule(self):
         with open(PLAN, encoding="utf-8") as fh:
