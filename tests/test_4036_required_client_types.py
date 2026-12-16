@@ -12,7 +12,7 @@ class RequiredClientTypesTest(unittest.TestCase):
     def test_freshness_is_required_before_test_parts(self):
         workflow = (Path(__file__).resolve().parents[1]
                     / ".github/workflows/tests.yml").read_text()
-        plan = workflow.split("\n  plan:\n", 1)[1].split("\n  psycopg:\n", 1)[0]
+        plan = workflow.split("\n  plan-hotes:\n", 1)[1].split("\n  cpu-hello:\n", 1)[0]
         steps = plan.split("\n      - ")
         [check] = [step for step in steps if "id: client_types\n" in step]
         self.assertIn("run: node ui/scripts/gen-api.mjs --check\n", check)
@@ -26,6 +26,10 @@ class RequiredClientTypesTest(unittest.TestCase):
         self.assertNotIn("continue-on-error:", install)
         self.assertIn("node-version: \"22\"", plan)
         self.assertIn("client_types: ${{ steps.client_types.outcome }}", plan)
+        plan_parts = workflow.split("\n  plan:\n", 1)[1].split("\n  psycopg:\n", 1)[0]
+        self.assertIn("needs: [qualification, plan-hotes, cpu-hello]", plan_parts)
+        self.assertIn("client_types: ${{ needs.plan-hotes.outputs.client_types }}", plan_parts)
+        self.assertIn("needs.plan-hotes.result == 'success'", plan_parts)
         required = workflow.split("\n  tests:\n", 1)[1].split("\n  python314:\n", 1)[0]
         self.assertIn("needs: [qualification, plan,", required)
         self.assertIn("--plan \"${{ needs.plan.result }}\"", required)

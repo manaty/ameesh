@@ -264,14 +264,14 @@ class RunsOnTest(unittest.TestCase):
         cls.jobs = runs_on_by_job(WORKFLOW.read_text(encoding="utf-8"))
         cls.linux = {j: e for j, e in cls.jobs.items()
                      if not j.startswith("platform-macos")
-                     and j not in ("python314", "arret-anticipe")}
+                     and j not in ("python314", "arret-anticipe", "cpu-hello")}
         cls.expr = next(iter(cls.linux.values()))
 
     def route(self, ctx):
         return evaluate(self.expr, ctx)
 
     def test_same_expression_on_every_linux_job(self):
-        self.assertEqual(set(self.linux), {"plan", "qualification", "psycopg",
+        self.assertEqual(set(self.linux), {"plan", "plan-hotes", "qualification", "psycopg",
                                            "psql", "doc-readers", "bilan",
                                            "version", "tests", "fs-class",
                                            "profil-nu", "preflight-n1"})
@@ -343,6 +343,14 @@ class RunsOnTest(unittest.TestCase):
                     pr("release/1.12", fork=True, vars_=vars_),
                     pr("x", base="integration/p", fork=True, vars_=vars_)):
             self.assertEqual(self.route(ctx), HOSTED)
+            ctx["matrix"] = {"host": "ci-2"}
+            self.assertEqual(evaluate(self.jobs["cpu-hello"], ctx), HOSTED)
+            workflow = WORKFLOW.read_text(encoding="utf-8")
+            job = workflow.split("  cpu-hello:\n", 1)[1].split("\n  plan:\n", 1)[0]
+            condition = re.search(r"^    if: (.+)$", job, re.MULTILINE).group(1)
+            ctx["github"]["event"]["label"] = {"name": ""}
+            ctx["needs"] = {"plan-hotes": {"outputs": {"routed_hosts": '["ci-2"]'}}}
+            self.assertFalse(evaluate(condition, ctx))
 
     def test_no_other_destination(self):
         """Only the known destinations: no paid hosted fallback.

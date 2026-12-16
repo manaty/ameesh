@@ -57,6 +57,8 @@ RETENTION_H: dict[str, int | None] = {
     "mesure": None,          # carte.yml, mesure-<pilote>-<part>
     "plan-mesure": 3 * 24,   # carte.yml
     "carte": 3 * 24,         # carte.yml (#2520)
+    "plan-hotes": 3 * 24,    # tests.yml
+    "cpu": 3 * 24,           # tests.yml, cpu-<hôte>
     "plan": 3 * 24,          # tests.yml
     "flux-psycopg": 24,      # tests.yml
     "flux-psql": 24,         # tests.yml
@@ -78,6 +80,8 @@ CARTE_A_REJOUER = ("failure", "cancelled", "timed_out")
 def famille(nom: str) -> str | None:
     """Famille d'un nom d'artefact : `mesure-psycopg-3` → `mesure`,
     `flux-psql-12` → `flux-psql`, `leaks` → `leaks` ; None si inconnue."""
+    if nom.startswith("cpu-"):
+        return "cpu"
     if nom.startswith("mesure-"):
         return "mesure"
     base = re.sub(r"-\d+$", "", nom)

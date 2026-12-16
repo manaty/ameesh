@@ -93,10 +93,10 @@ class WorkflowTest(unittest.TestCase):
 
     def test_parts_sautees_pour_la_doc(self):
         # L161f : les matrices du plan sont vides pour une PR de documentation
-        self.assertIn("if: needs.plan.outputs.psycopg != '[]'", self.text)
-        self.assertIn("if: needs.plan.outputs.psql != '[]'", self.text)
+        self.assertIn("if: always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.psycopg != '[]'", self.text)
+        self.assertIn("if: always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.psql != '[]'", self.text)
         self.assertIn("needs.plan.outputs.code == 'true'", self.text)
-        self.assertIn("if: needs.plan.outputs.docs_only == 'true'", self.text)
+        self.assertIn("if: always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.docs_only == 'true'", self.text)
         self.assertIn("python -m unittest -v ${{ needs.plan.outputs.doc_readers }}", self.text)
         # #3251 : la garde des lecteurs vit dans le classifieur de l'agrégat
         # (scripts/ci-agregat.py) ; l'étape lui passe les deux sorties.

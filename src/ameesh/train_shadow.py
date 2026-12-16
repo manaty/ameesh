@@ -912,17 +912,18 @@ def _sync_proof(clone, commit, parents, sha):
         proof["reason"] = ("mechanical sync carries %d ameesh-work trailers"
                            % len(proof["lots"]))
         return proof
-    clean = resolutions._run(clone, "merge-tree", "--write-tree", parents[0], sha)
-    if clean.returncode == 1:
+    # #10651: the main sync merges `.ameesh/staging-migrations.json` key by key
+    from . import staging_union
+    clean = staging_union.merge_tree(clone, parents[0], sha)
+    if clean["conflicts"]:
         proof["reason"] = "main merge is not clean"
         return proof
-    if clean.returncode != 0:
+    if clean["conflicts"] is None:
         raise train.TrainError("cannot compute the clean main merge")
-    expected = resolutions._text(clean).splitlines()
     actual = resolutions._run(clone, "rev-parse", commit + "^{tree}")
     if actual.returncode:
         raise train.TrainError("cannot read the packet main sync tree")
-    if not expected or expected[0].strip() != resolutions._text(actual).strip():
+    if not clean["tree"] or clean["tree"] != resolutions._text(actual).strip():
         proof["reason"] = "tree differs from the clean main merge"
         return proof
     proof["pure"] = True

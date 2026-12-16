@@ -334,7 +334,8 @@ class CiMacosCoexistenceTest(unittest.TestCase):
                     },
                 },
             },
-            "needs": {"plan": {"result": plan_result, "outputs": outputs}},
+            "needs": {"plan": {"result": plan_result, "outputs": outputs},
+                      "plan-hotes": {"result": plan_result, "outputs": {"routed_hosts": "[]"}}},
             "vars": {},
         }
 
