@@ -2267,6 +2267,9 @@ def work_detail(cfg: Config, db, lot_id: int, repo: str | None = None,
             item["milestones"], repo=repo,
             target=target or item.get("branch_target") or plan_git.DEFAULT_TARGET,
             waived=merge_queue.is_waived(item))
+        # #10675 : `reviewed` reste la tête relue de la création (#2988) ; les
+        # avis du gel courant se lisent à part, sans en déduire le quorum.
+        item["freeze_reviews"] = plan_git.freeze_reviews(item["milestones"])
         from .modules import registry as module_registry
         item["module_milestones"] = module_registry.milestones(db, lot_id)
         item["delays"] = work.timeline(db, lot_id)
@@ -3145,7 +3148,11 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                 from . import intake_neighbors
                 reviewed = intake_neighbors.format_reviewed_line(item.get("reviewed"))
                 if reviewed:
-                    print("reviewed : %s" % reviewed)
+                    print("reviewed : %s — at creation (#2988), not the current freeze"
+                          % reviewed)
+                current = intake_neighbors.format_freeze_reviews(item.get("freeze_reviews"))
+                if current:
+                    print("freeze reviews: %s" % current)
                 if item.get("reviewer") == work.REVIEWER_NONE:
                     print("reviewer : — (verdict not required, #1979)")
                 else:

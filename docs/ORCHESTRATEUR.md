@@ -37,6 +37,12 @@ lot**.
   référence courte (« RT-9c : cercle… ») la rend utilisable.
 * Un lot qui appartient à un autre agent n'est jamais réassigné par un
   message : ameesh avertit et donne la commande `work assign`.
+* Avant de relancer des relecteurs (#10675) : `reviewed` de `ameesh work
+  show` est la tête relue **à la création** (#2988), `null` n'y dit rien du
+  gel courant. Les avis du gel courant se lisent sur la ligne `freeze
+  reviews` (`freeze_reviews` en JSON : dernier avis par relecteur au SHA du
+  dernier gel, reports `carried` compris). Lecture seule : le quorum
+  (classe, familles, plancher) reste celui de `merge_queue.review_gate`.
 * Un message à un agent sans aucun lot ouvert déclenche un avertissement
   (sortie d'erreur et fil). Il signale un oubli : rattacher le travail.
 * L'attribution passe par la garde habituelle : un agent non réveillable est

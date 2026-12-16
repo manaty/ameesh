@@ -1304,6 +1304,46 @@ def freeze_candidate(rows: list[dict], repo: str | None = None,
     return out
 
 
+#: #10675 : le préfixe de note d'un avis reporté par `verdict_carry` (#2442),
+#: recopié ici pour ne pas importer le report dans une lecture.
+_CARRIED_NOTE = "verdict carried:"
+#: #10675 : le contrôle canonique du quorum, nommé par `work show`.
+REVIEW_GATE = "merge_queue.review_gate"
+
+
+def freeze_reviews(rows: list[dict]) -> dict:
+    """#10675 : les avis rendus sur la tête du **gel courant**, en lecture.
+
+    `work show` expose `reviewed` (#2988), la tête relue écrite à la
+    **création** du lot : `None` n'y dit rien du gel courant (Nexlink #10137,
+    relecteurs relancés alors que trois avis `ok` nommaient la tête gelée).
+    Ici, le dernier avis de chaque relecteur au SHA du dernier gel déclaré
+    (préfixe admis, report `verdict carried` compris et marqué `carried`), et
+    le nombre d'avis non annulés posés sur d'autres têtes. Rien n'en est
+    déduit : `authorizes` est toujours faux, le quorum (familles, classe,
+    plancher) reste celui de `REVIEW_GATE`."""
+    marks = [r for r in (rows or []) if not r.get("annulled")]
+    freeze = latest_freeze(marks)
+    f_sha = commit_id((freeze or {}).get("sha"))
+    verdicts = [r for r in marks if r.get("kind") == "verdict"]
+    latest: dict = {}
+    other = 0
+    for v in verdicts:
+        if not (f_sha and same_commit(commit_id(v.get("sha")), f_sha)):
+            other += 1
+            continue
+        actor = (v.get("actor") or "").strip()
+        seen = latest.get(actor)
+        if seen is None or (v.get("at_ts") or 0, int(v.get("id") or 0)) > \
+                (seen.get("at_ts") or 0, int(seen.get("id") or 0)):
+            latest[actor] = v
+    current = [dict(_freeze_mark(v), carried=str(v.get("note") or "").startswith(
+        _CARRIED_NOTE)) for v in sorted(
+            latest.values(), key=lambda r: (r.get("at_ts") or 0, int(r.get("id") or 0)))]
+    return {"sha": f_sha, "freeze": _freeze_mark(freeze), "verdicts": current,
+            "other_heads": other, "authorizes": False, "quorum": REVIEW_GATE}
+
+
 def _content_refs(row: dict, target: str | None, *, declared_repo: str | None,
                   default: str | None, candidates: list[str],
                   project: str = "") -> list[tuple[str, bool, bool]]:
