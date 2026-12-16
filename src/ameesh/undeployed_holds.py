@@ -93,6 +93,11 @@ _DEFERRAL = re.compile(
     r"\s*:\s*(?P<reason>\S.*)$", re.I | re.S)
 #: La version posée relevée à la décision, dans l'attente du lot de pose.
 _OBSERVED = re.compile(r"\[observé (?P<observed>[^\]]+)\]")
+#: La levée mécanique de l'attente owner d'un différé rompu (régression ou
+#: échéance) : elle rend la décision caduque jusqu'à une décision plus
+#: récente du pilote (B de docs-01 : la référence levée ne doit pas faire
+#: oublier la régression au passage suivant).
+_RELEASED = re.compile(r"^unhold:\s*différé sans effet\b", re.I)
 _VERSION = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
 
 
@@ -322,7 +327,7 @@ def _components(lot: Lot, registry: dc.Registry) -> dict[str, dc.Component]:
 def assess(lots, *, report: cr.Report, bounds, registry: dc.Registry,
            current, now: float | None = None,
            footprint_lots=None, deferrals=None,
-           install_holds=None) -> tuple[Plan, ...]:
+           install_holds=None, install_released=None) -> tuple[Plan, ...]:
     """Les gestes de hold, sans écrire. Fonction pure, témoin-testable.
 
     ``lots`` : les ``Lot`` candidats ; ``current`` : ``{lot: {composant:
@@ -330,7 +335,8 @@ def assess(lots, *, report: cr.Report, bounds, registry: dc.Registry,
     ``{(hôte, composant): lot}`` des lots de pose V4 ouverts.
     ``deferrals`` : ``{lot: {composant: Deferral}}`` des poses différées par
     un pilote ; ``install_holds`` : ``{lot de pose: note}`` des attentes owner
-    mécaniques encore actives (#10658).
+    mécaniques encore actives (#10658) ; ``install_released`` : ``{lot de
+    pose: horodatage}`` de la dernière levée « différé sans effet ».
 
     #10488 : le rapport et le registre en vigueur doivent décrire le même
     monde. Si ``report.registry_digest`` diffère du registre donné (registre
@@ -346,6 +352,7 @@ def assess(lots, *, report: cr.Report, bounds, registry: dc.Registry,
     footprint_lots = dict(footprint_lots or ())
     deferrals = deferrals or {}
     install_holds = install_holds or {}
+    install_released = install_released or {}
     known = set(registry.names())
     registry_changed = bool(getattr(report, "registry_digest", "")
                             and report.registry_digest != registry.digest)
@@ -402,7 +409,8 @@ def assess(lots, *, report: cr.Report, bounds, registry: dc.Registry,
                 deferred, breach = _deferral_plans(
                     lot, component, deferral, pairs, held=name in held,
                     report=report, footprint_lots=footprint_lots,
-                    install_holds=install_holds, now=now)
+                    install_holds=install_holds,
+                    install_released=install_released, now=now)
                 plans.extend(deferred)
                 if not breach:
                     continue
@@ -503,7 +511,8 @@ def assess(lots, *, report: cr.Report, bounds, registry: dc.Registry,
 
 def _deferral_plans(lot: Lot, component, deferral: Deferral, pairs, *,
                     held: bool, report: cr.Report, footprint_lots,
-                    install_holds, now: float) -> tuple[list[Plan], str]:
+                    install_holds, now: float,
+                    install_released=None) -> tuple[list[Plan], str]:
     """#10658 : les gestes d'un composant dont la pose est différée, et
     pourquoi la décision ne vaut plus ("" si elle vaut encore).
 
@@ -520,6 +529,13 @@ def _deferral_plans(lot: Lot, component, deferral: Deferral, pairs, *,
     pending = [pair for pair in pairs if pair.state != dc.UP_TO_DATE]
     installs = {pair.host: footprint_lots.get((pair.host, name))
                 for pair in pending}
+    for host, ident in sorted(installs.items()):
+        # Une décision déjà rompue reste rompue : sans cela, la référence
+        # levée était oubliée et le différé reprenait au passage suivant.
+        released = (install_released or {}).get(ident) if ident else None
+        if released is not None and float(released) >= deferral.at:
+            return [], ("décision rompue sur %s, à renouveler par le pilote"
+                        % host)
     baselines = {}
     for host, ident in installs.items():
         match = _OBSERVED.search(install_holds.get(ident) or "") if ident else None
@@ -675,6 +691,24 @@ def _install_holds(db, cfg, lots) -> dict[int, str]:
         for actor_name, hold in (by_actor or {}).items():
             if component_of(actor_name) is not None:
                 out[int(ident)] = str(hold.get("note") or "")
+    return out
+
+
+def _install_released(db, lots) -> dict[int, float]:
+    """#10658 : la dernière levée « différé sans effet » de chaque lot de
+    pose, écrite par l'acteur mécanique de la sonde."""
+    ids = sorted({int(lot) for lot in lots})
+    if not ids:
+        return {}
+    out: dict[int, float] = {}
+    for event in storage.of(db).progress.lot_hold_events(
+            ids, planned_waits.HOLD_NOTE_PATTERNS) or ():
+        if component_of(event.get("actor")) is None \
+                or not _RELEASED.match(str(event.get("note") or "").strip()):
+            continue
+        ident = int(event["work_item_id"])
+        out[ident] = max(out.get(ident, 0.0),
+                         float(event.get("created_ts") or 0.0))
     return out
 
 
@@ -1121,9 +1155,12 @@ def reconcile_from_db(db, cfg, report: cr.Report, *, dry_run: bool = False,
     deferrals = _deferrals(db, cfg, [lot.id for lot in lots])
     installs = (_install_holds(db, cfg, footprints.values())
                 if deferrals else {})
+    released = (_install_released(db, footprints.values())
+                if deferrals else {})
     plans = assess(lots, report=report, bounds=bounds, registry=registry,
                    current=current, now=now, footprint_lots=footprints,
-                   deferrals=deferrals, install_holds=installs)
+                   deferrals=deferrals, install_holds=installs,
+                   install_released=released)
     actions = []
     for plan in plans:
         if plan.action not in ("pose", "lift", "defer", "release") \

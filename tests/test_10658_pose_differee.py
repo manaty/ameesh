@@ -41,13 +41,14 @@ def observed(pair_, value):
 
 
 def assess(pairs, *, now, deferrals, current=None, installs=None,
-           footprints=None, rel=None):
+           footprints=None, rel=None, released=None):
     impact = touched("deploy/root/x.py")
     return uh.assess([lot(impact, activated_at=DECIDED - 3600.0)],
                      report=report(pairs, rel=rel, now=now), bounds=BOUNDS,
                      registry=REGISTRY, current=current or {}, now=now,
                      footprint_lots=footprints or {},
-                     deferrals={10439: deferrals}, install_holds=installs)
+                     deferrals={10439: deferrals}, install_holds=installs,
+                     install_released=released)
 
 
 class DeferralAssessTest(unittest.TestCase):
@@ -140,6 +141,39 @@ class DeferralAssessTest(unittest.TestCase):
                        installs={77: note})
         (pose,) = [p for p in plans if p.action == "pose"]
         self.assertIn("régressée", pose.note)
+
+    def test_regression_is_not_forgotten_on_the_next_pass(self):
+        # B de docs-01 : au passage suivant l'attente owner est levée ; la
+        # décision rompue ne doit ni lever la retenue reposée ni recréer une
+        # attente qui prendrait la version régressée pour référence.
+        seen = [observed(pair("bg", "vm-adapter", dc.BEHIND, age_s=DAY),
+                         "v2.31.0")]
+        plans = assess(seen, now=DECIDED + DAY + 600.0,
+                       deferrals={"vm-adapter": deferral()},
+                       current={10439: {"vm-adapter": DECIDED + DAY}},
+                       footprints={("bg", "vm-adapter"): 77}, installs={},
+                       released={77: DECIDED + DAY})
+        self.assertEqual((), plans)
+        # Sans retenue sur le lot livré, la pose ordinaire revient, annotée.
+        plans = assess(seen, now=DECIDED + DAY + 600.0,
+                       deferrals={"vm-adapter": deferral()},
+                       footprints={("bg", "vm-adapter"): 77}, installs={},
+                       released={77: DECIDED + DAY})
+        (pose,) = plans
+        self.assertEqual(("pose", 10439), (pose.action, pose.lot))
+        self.assertIn("décision rompue sur bg", pose.note)
+
+    def test_a_newer_decision_renews_a_broken_one(self):
+        renewed = deferral(at=DECIDED + 2 * DAY)
+        plans = assess([observed(pair("bg", "vm-adapter", dc.BEHIND),
+                                 "v2.31.0")],
+                       now=DECIDED + 2 * DAY + 60.0,
+                       deferrals={"vm-adapter": renewed},
+                       footprints={("bg", "vm-adapter"): 77}, installs={},
+                       released={77: DECIDED + DAY})
+        (defer,) = plans
+        self.assertEqual("defer", defer.action)
+        self.assertIn("[observé v2.31.0]", defer.note)
 
     def test_up_to_date_probe_still_lifts_issue_1(self):
         plans = assess([pair("bg", "vm-adapter", dc.UP_TO_DATE)],
@@ -237,6 +271,7 @@ class DeferralReconcileTest(unittest.TestCase):
              mock.patch.object(uh, "_deferrals", return_value={
                  10439: {"vm-adapter": deferral()}}), \
              mock.patch.object(uh, "_install_holds", return_value={}), \
+             mock.patch.object(uh, "_install_released", return_value={}), \
              mock.patch.object(uh, "_install_lot",
                                return_value=88) as install, \
              mock.patch.object(uh, "_write", return_value=True) as write:
