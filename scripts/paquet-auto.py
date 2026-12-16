@@ -398,6 +398,16 @@ COMPOSITION_RED_RC = 5
 #: autre code sont des pannes et restent rc 1 côté composeur (§16).
 FREEZE_CHECKS_RED_RE = re.compile(
     r"freeze refused \(checks-red\): \S+ of [0-9a-f]+ exited 1:")
+#: #10687 : code de sortie de `scripts/freeze-checks.py` quand seuls des
+#: contrôles ont dépassé leur délai (non concluants, canon §3), sans aucun
+#: rouge par le contenu ; miroir de `ameesh.freeze_checks.INCONCLUSIVE_RC`.
+#: Un tel résultat ne retient ni gel ni paquet : la composition poursuit.
+FREEZE_CHECKS_INCONCLUSIVE_RC = 3
+#: #10687 : marque explicite et versionnée du protocole de sortie que le
+#: script imprime en tête ; le rc 3 n'est non concluant qu'avec cette ligne
+#: exacte. Sans elle, un code non nul — 3 compris — reste rouge par le
+#: contenu (script antérieur). Miroir de `ameesh.freeze_checks.PROTOCOL_MARKER`.
+FREEZE_CHECKS_PROTOCOL_MARKER = "freeze-checks-protocol: 2"
 #: #6891 : la cible a avancé entre la composition et ses tests locaux. Rien
 #: n'est poussé ; le clone est déjà à jour (le `fetch` de `fresh_base`) et
 #: `paquet-horaire.py` relance aussitôt la composition sur la nouvelle tête,
@@ -5938,6 +5948,17 @@ def run_freeze_checks(worktree: Path, *, timeout: int) -> tuple[int, str, float]
     return proc.returncode, _output(proc), time.monotonic() - start
 
 
+def freeze_checks_inconclusive(rc: int, output: str) -> bool:
+    """#10687 : rc 3 n'est non concluant qu'avec la marque de protocole.
+
+    Sans la ligne exacte [`FREEZE_CHECKS_PROTOCOL_MARKER`], un code non nul —
+    3 compris — reste rouge par le contenu (contrat préexistant, script
+    antérieur qui sortait 3 pour un échec).
+    """
+    return (rc == FREEZE_CHECKS_INCONCLUSIVE_RC
+            and FREEZE_CHECKS_PROTOCOL_MARKER in str(output or "").splitlines())
+
+
 def _client_guard_run(tree: Path, base: str, *, timeout: int) -> tuple[int, str]:
     """#10210 : joue la garde #9934 sur `tree`, bornée à `base`.
 
@@ -8231,7 +8252,8 @@ def build_manifest(*, name: str, target: str, base_sha: str, carrier: int,
                    tests: list[TestRun] | None, freeze_seconds: float,
                    ready_count: int = 0, waiting: int = 0,
                    errors: int = 0, client_types: str = "",
-                   waiting_entries: list[dict] | None = None) -> str:
+                   waiting_entries: list[dict] | None = None,
+                   freeze_status: str = "green") -> str:
     """Le manifeste §12, lisible par `paquet-inclusion.py` (#1644/#2409).
 
     #4304/#7740 : `tests=None` — le manifeste est écrit avant les séries
@@ -8356,7 +8378,11 @@ def build_manifest(*, name: str, target: str, base_sha: str, carrier: int,
     lines += [
         "## Contrôles locaux",
         "",
-        "- `scripts/freeze-checks.py` : vert en %.1f s." % freeze_seconds,
+        "- `scripts/freeze-checks.py` : %s." % (
+            ("non concluant en %.1f s (délai dépassé, canon §3 : ne retient ni "
+             "gel ni paquet)" % freeze_seconds)
+            if freeze_status == "inconclusive"
+            else "vert en %.1f s" % freeze_seconds),
     ]
     if client_types:
         # #6676 : un non-concluant faute de modules se voit au manifeste ; les
@@ -9338,7 +9364,8 @@ def pr_body(*, name: str, target: str, base_sha: str, carrier: int,
             composition: Composition, candidates: list[Candidate],
             tests: list[TestRun] | None, inclusion_rc: int,
             freeze_seconds: float, composition_text: str = "", head: str = "",
-            root: Path | str | None = None) -> str:
+            root: Path | str | None = None,
+            freeze_status: str = "green") -> str:
     """Le corps de la PR ; `tests=None` seulement quand aucune série n'a été
     consignée (#7740 : la poussée vient après elles).
 
@@ -9384,9 +9411,14 @@ def pr_body(*, name: str, target: str, base_sha: str, carrier: int,
         lines += ["  " + line for line in _inconclusive_lines(tests)]
         lines += ["  " + line for line in _unattributed_lines(tests)]
         lines += _direct_lines(composition, tests)
+    freeze_line = (
+        "- Freeze-checks : non concluant (%.1f s, délai dépassé, canon §3 : "
+        "ne retient ni gel ni paquet)." % freeze_seconds
+        if freeze_status == "inconclusive"
+        else "- Freeze-checks : vert (%.1f s)." % freeze_seconds)
     footer = [
         "- Contrôle d'inclusion : %s." % ("vert" if inclusion_rc == 0 else "à lire"),
-        "- Freeze-checks : vert (%.1f s)." % freeze_seconds,
+        freeze_line,
         "- Enregistrement ameesh : porteur #%d, cible `%s`, tête `%s`."
         % (carrier, target, head),
         "",
@@ -10148,6 +10180,7 @@ def compose_packet(args: argparse.Namespace) -> int:
             return 0
         runs: list[TestRun] = []
         freeze_seconds = 0.0
+        freeze_status = "green"
         recomp = 0
         guard_recomp = 0
         # #4304/#7740 : la tête est poussée, gelée et sa ci-full demandée après
@@ -10199,6 +10232,7 @@ def compose_packet(args: argparse.Namespace) -> int:
                            candidates=candidates, tests=tests,
                            inclusion_rc=inclusion_rc,
                            freeze_seconds=freeze_seconds,
+                           freeze_status=freeze_status,
                            composition_text=manifest_text, head=head,
                            root=worktree)
 
@@ -10377,15 +10411,27 @@ def compose_packet(args: argparse.Namespace) -> int:
                     continue
             freeze_rc, freeze_output, freeze_seconds = run_freeze_checks(
                 worktree, timeout=FREEZE_TIMEOUT)
-            if freeze_rc != 0:
+            freeze_status = "green"
+            if freeze_checks_inconclusive(freeze_rc, freeze_output):
+                # #10687 : seuls des contrôles coupés par leur délai (240 s) :
+                # non concluant (canon §3), ni rouge par le contenu ni panne.
+                # La composition poursuit, le résultat est consigné au
+                # manifeste, à la PR et au journal ; aucun retrait d'unité.
+                freeze_status = "inconclusive"
+                print("freeze-checks : non concluant (%.1f s, délai dépassé, "
+                      "canon §3 : ne retient ni gel ni paquet) :\n%s"
+                      % (freeze_seconds, _tail(freeze_output)), flush=True)
+            elif freeze_rc != 0:
                 # #6272 : rc 1 = au moins un contrôle rouge (le contenu de la
-                # composition) ; rc 2 = hors d'un arbre ameesh, qui reste une
-                # panne du composeur et ouvre seul l'empreinte §16.
+                # composition) ; rc 2 = hors d'un arbre ameesh, rc 3 sans la
+                # marque de protocole #10687 = script antérieur : panne du
+                # composeur, qui ouvre seule l'empreinte §16.
                 error = CompositionRed if freeze_rc == 1 else PaquetAutoError
                 raise error(
                     "freeze-checks rouge sur la tête composée :\n%s"
                     % _tail(freeze_output))
-            print("freeze-checks : vert (%.1f s)" % freeze_seconds, flush=True)
+            else:
+                print("freeze-checks : vert (%.1f s)" % freeze_seconds, flush=True)
             client_outcome: dict = {}
             client_ok, client_note = check_client_types(
                 worktree, base_sha, repo=repo, units=composition.units,
@@ -10407,6 +10453,7 @@ def compose_packet(args: argparse.Namespace) -> int:
                 name=args.name, target=args.target, base_sha=base_sha,
                 carrier=args.carrier, composition=composition, table=table,
                 tests=None, freeze_seconds=freeze_seconds,
+                freeze_status=freeze_status,
                 ready_count=ready_count,
                 waiting=len(payload.get("waiting") or []),
                 errors=len(errors), client_types=client_note,
