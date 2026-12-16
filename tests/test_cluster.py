@@ -579,8 +579,8 @@ HORS_CONTRAT = {
     # #8507 : état interne de couverture des releases, non exposé au superviseur.
     "release_progress": {"project", "role", "target", "target_head", "cutoff_head",
                          "published_head", "landing_sha", "unpublished", "observed_at",
-                         "observe_error", "cutoff_at", "coverage_changed_at",
-                         "updated_at"},
+                         "observe_error", "observe_error_at", "cutoff_at",
+                         "coverage_changed_at", "updated_at"},
     # #7761 : curseurs et corrélations internes, fermés au superviseur.
     "pre_act_audit_cursors": {"project", "repo", "workflow", "activated_at", "scanned_through"},
     "pre_act_audit_runs": {"repo", "run_id", "attempt", "workflow", "pregeste_id", "reason"},
