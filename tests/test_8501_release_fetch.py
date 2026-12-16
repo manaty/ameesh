@@ -78,6 +78,129 @@ class ReleaseFetchTest(unittest.TestCase):
         self.assertEqual(calls[0][:4], ("fetch", "--tags", "--prune", "origin"))
         self.assertFalse(any("refs/tags/" in str(arg) for arg in calls[0]))
 
+    def test_concurrent_fetch_lock_race_is_retried_when_target_recovered(self):
+        # #10679: two fetches of the same clone. The concurrent one updates the
+        # target ref first; ours fails its ref update with `cannot lock ref`,
+        # then retries and succeeds instead of failing the cutoff.
+        race = ("error: cannot lock ref 'refs/remotes/origin/main': "
+                "is at %s but expected %s "
+                "! %s..%s main -> origin/main (unable to update local ref)"
+                % (self.new, self.old, self.old[:7], self.new[:7]))
+        real_git = rc._git
+        state = {"injected": False, "fetches": 0}
+
+        def spy(repo, *args, **kwargs):
+            if args and args[0] == "fetch":
+                state["fetches"] += 1
+                if not state["injected"]:
+                    state["injected"] = True
+                    subprocess.run(
+                        ["git", "-C", repo, "fetch", "--quiet", "origin",
+                         "+refs/tags/release-11ck:refs/tags/release-11ck",
+                         "+refs/heads/main:refs/remotes/origin/main"],
+                        check=True, capture_output=True, text=True)
+                    return subprocess.CompletedProcess(args, 1, "", race)
+            return real_git(repo, *args, **kwargs)
+
+        with mock.patch.object(rc, "_git", side_effect=spy):
+            rc.fetch(self.clone, "origin", "main")
+        self.assertTrue(state["injected"])
+        self.assertEqual(state["fetches"], 2)
+        self.assertEqual(
+            rc.commit_of(self.clone, "refs/remotes/origin/main"), self.new)
+
+    def test_lock_race_does_not_accept_a_stale_recovered_ref(self):
+        # #10679 B: Y < X < Z. Our fetch got Z while the concurrent fetch only
+        # wrote X; accepting X would cut a release on a stale head. The retry
+        # fetches Z.
+        self.git(self.author, "commit", "--allow-empty", "-m", "third")
+        newer = self.git(self.author, "rev-parse", "HEAD")
+        self.git(self.author, "push", "origin", "main")
+        self.git(self.clone, "fetch", "--quiet", "origin",
+                 "+refs/tags/release-11ck:refs/tags/release-11ck",
+                 "+refs/heads/main:refs/remotes/origin/main")
+        self.git(self.clone, "update-ref", "refs/remotes/origin/main", self.new)
+        race = ("error: cannot lock ref 'refs/remotes/origin/main': "
+                "is at %s but expected %s "
+                "! %s..%s main -> origin/main (unable to update local ref)"
+                % (self.new, self.old, self.old[:7], newer[:7]))
+        real_git = rc._git
+        state = {"injected": False, "fetches": 0}
+
+        def spy(repo, *args, **kwargs):
+            if args and args[0] == "fetch":
+                state["fetches"] += 1
+                if not state["injected"]:
+                    state["injected"] = True
+                    return subprocess.CompletedProcess(args, 1, "", race)
+            return real_git(repo, *args, **kwargs)
+
+        with mock.patch.object(rc, "_git", side_effect=spy):
+            rc.fetch(self.clone, "origin", "main")
+        self.assertTrue(state["injected"])
+        self.assertEqual(state["fetches"], 2)
+        self.assertEqual(
+            rc.commit_of(self.clone, "refs/remotes/origin/main"), newer)
+
+    def test_lock_race_with_residual_lock_is_transient_not_a_conflict(self):
+        # Bring the recovered commit and ref in, then simulate the residual lock.
+        self.git(self.clone, "fetch", "--quiet", "origin", "main")
+        lock = os.path.join(self.clone, ".git", "refs", "remotes", "origin",
+                            "main.lock")
+        os.makedirs(os.path.dirname(lock), exist_ok=True)
+        with open(lock, "w", encoding="utf-8") as stream:
+            stream.write("")
+        race = ("error: cannot lock ref 'refs/remotes/origin/main': "
+                "is at %s but expected %s" % (self.new, self.old))
+        real_git = rc._git
+        state = {"injected": False}
+
+        def spy(repo, *args, **kwargs):
+            if args and args[0] == "fetch" and not state["injected"]:
+                state["injected"] = True
+                return subprocess.CompletedProcess(args, 1, "", race)
+            return real_git(repo, *args, **kwargs)
+
+        with mock.patch.object(rc, "_git", side_effect=spy):
+            with self.assertRaises(rc.TransientReleaseError) as caught:
+                rc.fetch(self.clone, "origin", "main")
+        self.assertNotIn("reference conflict", str(caught.exception))
+        self.assertIn("cannot lock ref", str(caught.exception))
+
+    def test_lock_race_when_ref_not_recovered_is_transient_not_a_conflict(self):
+        # The other fetch did not leave the target ref at the recovered value.
+        race = ("error: cannot lock ref 'refs/remotes/origin/main': "
+                "is at %s but expected %s" % (self.new, self.old))
+        real_git = rc._git
+        state = {"injected": False}
+
+        def spy(repo, *args, **kwargs):
+            if args and args[0] == "fetch" and not state["injected"]:
+                state["injected"] = True
+                return subprocess.CompletedProcess(args, 1, "", race)
+            return real_git(repo, *args, **kwargs)
+
+        with mock.patch.object(rc, "_git", side_effect=spy):
+            with self.assertRaises(rc.TransientReleaseError) as caught:
+                rc.fetch(self.clone, "origin", "main")
+        self.assertNotIn("reference conflict", str(caught.exception))
+
+    def test_non_fast_forward_fetch_conflict_stays_permanent(self):
+        real_git = rc._git
+
+        def spy(repo, *args, **kwargs):
+            if args and args[0] == "fetch":
+                return subprocess.CompletedProcess(
+                    args, 1, "",
+                    "error: main -> origin/main (non-fast-forward)")
+            return real_git(repo, *args, **kwargs)
+
+        with mock.patch.object(rc, "_git", side_effect=spy):
+            with self.assertRaises(rc.ReleaseError) as caught:
+                rc.fetch(self.clone, "origin", "main")
+        self.assertNotIsInstance(caught.exception, rc.TransientReleaseError)
+        self.assertIn("reference conflict", str(caught.exception))
+
     def test_other_tag_conflict_is_permanent_and_keeps_git_detail(self):
         self.git(self.author, "tag", "-f", "other")
         self.git(self.author, "push", "origin", "+refs/tags/other")
