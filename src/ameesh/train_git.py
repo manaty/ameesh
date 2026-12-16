@@ -149,15 +149,15 @@ class Repository:
         proc = resolutions._run(
             self.clone.path, "-c", "rerere.enabled=false", "-c", "rerere.autoUpdate=false",
             "merge", "--no-ff", "--no-commit", "--quiet", sha)
+        files = resolutions.unmerged(self.clone.path) if proc.returncode else []
+        try:
+            # #10651: the keyed staging file is merged key by key
+            unioned = staging_union.resolve_index(self.clone.path, files)
+        except staging_union.UnionRefused as exc:
+            resolutions._run(self.clone.path, "merge", "--abort")
+            raise TrainError("main sync conflict main=%s base=%s: %s"
+                             % (sha, base, exc)) from exc
         if proc.returncode:
-            files = resolutions.unmerged(self.clone.path)
-            try:
-                # #10651: the keyed staging file is merged key by key
-                unioned = staging_union.resolve_index(self.clone.path, files)
-            except staging_union.UnionRefused as exc:
-                resolutions._run(self.clone.path, "merge", "--abort")
-                raise TrainError("main sync conflict main=%s base=%s: %s"
-                                 % (sha, base, exc)) from exc
             resolutions.exclude_generated(self.clone.path, files, paths)
             others = [name for name in files if name not in paths and name not in unioned]
             if not files or others:

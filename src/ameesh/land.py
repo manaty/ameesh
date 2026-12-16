@@ -333,13 +333,15 @@ def merge(replayer, base: str, row: dict, rows: list[dict], *, generated=()) -> 
     try:
         if proc.returncode != 0:
             files = resolutions.unmerged(path)
-            try:
-                # #10651: a keyed file, merged key by key, never left to rerere
-                unioned = staging_union.resolve_index(path, files)
-            except staging_union.UnionRefused as exc:
-                run(path, "merge", "--abort")
-                return {"state": "conflict", "files": [staging_union.PATH],
-                        "error": str(exc)[:300]}
+        try:
+            # #10651: a keyed file, merged key by key (checked even when git
+            # merged it cleanly), refused before rerere can hide a divergence
+            unioned = staging_union.resolve_index(path, files)
+        except staging_union.UnionRefused as exc:
+            run(path, "merge", "--abort")
+            return {"state": "conflict", "files": [staging_union.PATH],
+                    "error": str(exc)[:300]}
+        if proc.returncode != 0:
             resolutions.exclude_generated(path, files, paths)
             resolutions._check(run(path, "-c", "rerere.enabled=true", "-c",
                                    "rerere.autoUpdate=false", "rerere"), "rerere")

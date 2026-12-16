@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import tempfile
 
 from .staging_migrations import POLICY_PATH, Refused, load_policy
 
@@ -84,27 +85,140 @@ def merge(base: bytes | None, ours: bytes | None, theirs: bytes | None) -> bytes
     return text.encode("utf-8")
 
 
-def _git(cwd: str, *args: str, stdin: bytes | None = None):
-    return subprocess.run(["git", "-C", cwd, *args], input=stdin,
-                          capture_output=True, timeout=120, check=False)
+def verify(base: bytes | None, ours: bytes | None, theirs: bytes | None,
+           merged: bytes | None) -> None:
+    """A merge git found clean: when both sides changed the file, git's line
+    merge must mean what the key union means. A divergent key on distinct
+    lines, or a malformed result, is refused like a conflict would be."""
+    if ours == theirs or ours == base or theirs == base:
+        return
+    union = merge(base, ours, theirs)
+    try:
+        same = merged is not None and json.loads(merged) == json.loads(union)
+    except ValueError:
+        same = False
+    if not same:
+        raise UnionRefused("%s union refused: git's clean line merge differs from "
+                           "the key union" % PATH)
+
+
+class Git:
+    """git in `repo`, with an optional environment and leading `-c` options
+    (the radar's scratch object store, `attr.tree`)."""
+
+    def __init__(self, repo: str, *, env: dict | None = None, config=()):
+        self.repo, self.env, self.config = repo, env, list(config)
+
+    def __call__(self, *args: str, stdin: bytes | None = None, env: dict | None = None):
+        full = dict(self.env if self.env is not None else os.environ)
+        full.update(env or {})
+        return subprocess.run(["git", "-C", self.repo, *self.config, *args], input=stdin,
+                              capture_output=True, timeout=300, env=full, check=False)
+
+    def blob(self, rev: str) -> bytes | None:
+        proc = self("cat-file", "blob", rev)
+        return proc.stdout if proc.returncode == 0 else None
+
+    def bases(self, a: str, b: str) -> list[str]:
+        proc = self("merge-base", "--all", a, b)
+        return proc.stdout.decode().split() if proc.returncode == 0 else []
+
+
+def _verify_commits(git: Git, a: str, b: str, merged: bytes | None) -> None:
+    ours, theirs = git.blob("%s:%s" % (a, PATH)), git.blob("%s:%s" % (b, PATH))
+    if ours == theirs:
+        return
+    bases = git.bases(a, b)
+    if len(bases) > 1:
+        # merge-tree merged a virtual base we cannot read: no silent choice
+        raise UnionRefused("%s union refused: several merge bases, both sides "
+                           "changed the file" % PATH)
+    base = git.blob("%s:%s" % (bases[0], PATH)) if bases else None
+    verify(base, ours, theirs, merged)
+
+
+def merge_tree(repo: str, a: str, b: str, *, env: dict | None = None,
+               config=()) -> dict:
+    """`git merge-tree --write-tree` of `b` into `a`, this file merged key by
+    key: `{tree, conflicts, refused, written}`. `tree` is the merged tree
+    (None while a conflict remains), `written` the tree git wrote, markers
+    included, the union applied when it holds; `conflicts` the paths still
+    conflicted (`None`: git could not merge), `refused` the named refusal of
+    the union, if any. Every
+    gate that recomputes a merge tree uses this, so the train's commit, the
+    packet's and the CI composition's trees are the same."""
+    git = Git(repo, env=env, config=config)
+    proc = git("merge-tree", "--write-tree", "-z", "--no-messages", a, b)
+    if proc.returncode not in (0, 1):
+        return {"tree": None, "conflicts": None, "refused": None,
+                "error": proc.stderr.decode("utf-8", "replace").strip()[-300:]
+                or "git merge-tree rc=%d" % proc.returncode}
+    out = [p for p in proc.stdout.decode("utf-8", "replace").split("\0") if p]
+    tree = out[0] if out else ""
+    stages: dict[str, dict[int, tuple[str, str]]] = {}
+    for entry in out[1:] if proc.returncode == 1 else ():
+        info, _, path = entry.partition("\t")
+        parts = info.split()
+        if len(parts) != 3 or not path:
+            return {"tree": None, "conflicts": None, "refused": None,
+                    "error": "unreadable merge-tree entry: %s" % entry[:200]}
+        stages.setdefault(path, {})[int(parts[2])] = (parts[0], parts[1])
+    conflicts, refused = sorted(stages), None
+    try:
+        if PATH not in stages:
+            _verify_commits(git, a, b, git.blob("%s:%s" % (tree, PATH)))
+        else:
+            one = stages[PATH]
+            union = merge(*(git.blob(one[n][1]) if n in one else None for n in (1, 2, 3)))
+            tree = _replace(git, tree, one[2][0], union)
+            conflicts.remove(PATH)
+    except UnionRefused as exc:
+        refused = str(exc)
+        conflicts = sorted(set(conflicts) | {PATH})
+    return {"tree": None if conflicts else tree, "conflicts": conflicts,
+            "refused": refused, "written": tree}
+
+
+def _replace(git: Git, tree: str, mode: str, content: bytes) -> str:
+    """`tree` with `PATH` set to `content`, through a private index."""
+    blob = git("hash-object", "-w", "--stdin", stdin=content)
+    if blob.returncode:
+        raise UnionRefused("%s union refused: cannot write the union" % PATH)
+    with tempfile.TemporaryDirectory(prefix="ameesh-union-") as scratch:
+        env = {"GIT_INDEX_FILE": os.path.join(scratch, "index")}
+        steps = (("read-tree", tree),
+                 ("update-index", "--add", "--cacheinfo",
+                  "%s,%s,%s" % (mode, blob.stdout.decode().strip(), PATH)),
+                 ("write-tree",))
+        for step in steps:
+            proc = git(*step, env=env)
+            if proc.returncode:
+                raise UnionRefused("%s union refused: cannot write the union tree (%s)"
+                                   % (PATH, proc.stderr.decode("utf-8", "replace")
+                                      .strip()[:200]))
+    return proc.stdout.decode().strip()
 
 
 def _stage(cwd: str, n: int) -> bytes | None:
-    proc = _git(cwd, "show", ":%d:%s" % (n, PATH))
-    return proc.stdout if proc.returncode == 0 else None
+    return Git(cwd).blob(":%d:%s" % (n, PATH))
 
 
 def resolve_index(cwd: str, files) -> list[str]:
-    """In a worktree left by a conflicted `git merge`: when `PATH` is among
-    the unmerged `files`, writes and stages its union. Returns the paths it
-    resolved (`[]` or `[PATH]`). Raises `UnionRefused` (the file is left
-    as git rendered it)."""
+    """In a worktree where `git merge` (into HEAD, from MERGE_HEAD) stopped:
+    when `PATH` is among the unmerged `files`, writes and stages its union;
+    when git merged it cleanly while both sides changed it, checks that the
+    line merge means the key union. Returns the paths it resolved (`[]` or
+    `[PATH]`). Raises `UnionRefused`; the caller aborts the merge before any
+    rerere, so a recorded resolution never hides a divergent key."""
+    git = Git(cwd)
     if PATH not in files:
+        if git("rev-parse", "-q", "--verify", "MERGE_HEAD").returncode == 0:
+            _verify_commits(git, "HEAD", "MERGE_HEAD", git.blob(":0:%s" % PATH))
         return []
     merged = merge(_stage(cwd, 1), _stage(cwd, 2), _stage(cwd, 3))
     with open(os.path.join(cwd, PATH), "wb") as fh:
         fh.write(merged)
-    proc = _git(cwd, "add", "--", PATH)
+    proc = git("add", "--", PATH)
     if proc.returncode:
         raise UnionRefused("%s union refused: cannot stage the union (%s)" % (
             PATH, proc.stderr.decode("utf-8", "replace").strip()[:200]))

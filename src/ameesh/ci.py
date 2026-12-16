@@ -4169,25 +4169,26 @@ def _merge_tree(repo: str, base: str, tip: str) -> str:
     Aucun working tree ni index n'est touché : `merge-tree --write-tree` écrit
     l'arbre dans le magasin d'objets. Un conflit n'est pas résolu par la
     commande — c'est le pilote qui le résout sur la branche."""
-    proc = _git(repo, "merge-tree", "--write-tree", "--name-only", base, tip,
-                timeout=300)
-    if proc.returncode == 1:
-        #: `--name-only` liste les chemins en conflit juste après l'arbre,
-        #: avant une ligne vide et les messages d'auto-fusion.
-        paths = []
-        for line in (proc.stdout or "").splitlines()[1:]:
-            if not line.strip():
-                break
-            paths.append(line.strip())
-        raise GelError("the composition of %s into %s conflicts on %s: resolve it on "
-                       "the branch (only a clean merge is composed here)"
-                       % (tip[:12], base[:12],
-                          ", ".join(paths) if paths else "unlisted paths"))
-    if proc.returncode != 0:
-        detail = " ".join((proc.stderr or proc.stdout or "").split())[-300:]
+    # #10651: `.ameesh/staging-migrations.json` merged key by key, as the
+    # train does, so the composition and its verifier see the train's tree
+    from . import staging_union
+    import subprocess
+    try:
+        merged = staging_union.merge_tree(repo, base, tip,
+                                          env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
+    except subprocess.TimeoutExpired as exc:
+        raise GelError("git merge-tree timed out (300s)") from exc
+    except OSError as exc:
+        raise GelError("git merge-tree: %s" % exc) from exc
+    if merged["conflicts"] is None:
         raise GelError("git merge-tree %s %s: %s" % (base[:12], tip[:12],
-                                                     detail or "failed"))
-    tree = (proc.stdout or "").splitlines()[0].strip() if (proc.stdout or "").splitlines() else ""
+                                                     merged.get("error") or "failed"))
+    if merged["conflicts"]:
+        raise GelError("the composition of %s into %s conflicts on %s: resolve it on "
+                       "the branch (only a clean merge is composed here)%s"
+                       % (tip[:12], base[:12], ", ".join(merged["conflicts"]),
+                          " (%s)" % merged["refused"] if merged["refused"] else ""))
+    tree = merged["tree"] or ""
     if not re.fullmatch(r"[0-9a-f]{40,64}", tree):
         raise GelError("git merge-tree %s %s rendered no tree" % (base[:12], tip[:12]))
     return tree

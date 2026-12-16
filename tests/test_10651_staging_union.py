@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from ameesh import land, radar, staging_union
+from ameesh import ci, land, packet_candidates, radar, resolutions, staging_union
 
 SCHEMA = "ameesh-staging-migrations/1"
 
@@ -109,7 +109,7 @@ class _Replayer:
         return []
 
 
-class GitMergeTest(unittest.TestCase):
+class _RepoCase(unittest.TestCase):
     """Two lots that each append a declaration at the end of the file."""
 
     def setUp(self):
@@ -141,6 +141,9 @@ class GitMergeTest(unittest.TestCase):
 
     def _row(self, sha, lot=2):
         return {"work_item_id": lot, "frozen_sha": sha, "title": "t", "branch": "lot/%d" % lot}
+
+
+class GitMergeTest(_RepoCase):
 
     def test_git_alone_conflicts_on_the_appended_entries(self):
         """The witness: without the union, git leaves an end-of-file conflict."""
@@ -182,6 +185,73 @@ class GitMergeTest(unittest.TestCase):
         self.assertEqual(_git(self.repo, "diff", "--name-only", "--diff-filter=U"), "")
         with open(os.path.join(self.repo, staging_union.PATH), "rb") as fh:
             self.assertEqual(list(json.loads(fh.read())["declarations"]), [K0, K1, K2])
+
+
+    def test_replay_keeps_a_refusal_away_from_rerere(self):
+        replayer = resolutions.Replayer(self.repo, os.path.join(self.tmp, "clone"),
+                                        follow_forge=False)
+        replayer.ensure()
+        out = replayer.replay(self.one, self.bad, "0" * 40)
+        self.assertEqual((out["state"], out["remaining"]), ("stale", [staging_union.PATH]))
+        self.assertIn(K1, out["error"])
+
+class CleanDivergenceTest(_RepoCase):
+    """The reviewers' case (#10651 B): both sides change one declaration on
+    lines far enough apart for git to merge them cleanly."""
+
+    def setUp(self):
+        super().setUp()
+        self.checksum = self._commit({K0: _entry(1, "f" * 64)}, "checksum", parent=self.base)
+        restore = dict(_entry(1), restore="src/ameesh/migrations/rollback/other.sql")
+        self.restore = self._commit({K0: restore}, "restore", parent=self.base)
+
+    def _clean_git_merge(self):
+        _git(self.repo, "checkout", "-q", "--detach", self.checksum)
+        return subprocess.run(["git", "-C", self.repo, "merge", "--no-commit", self.restore],
+                              capture_output=True, check=False).returncode
+
+    def test_git_alone_merges_it_cleanly(self):
+        self.assertEqual(self._clean_git_merge(), 0)
+        _git(self.repo, "merge", "--abort")
+
+    def test_land_merge_refuses_it_by_name(self):
+        merged = land.merge(_Replayer(self.repo), self.checksum, self._row(self.restore), [])
+        self.assertEqual(merged["state"], "conflict")
+        self.assertIn(K0, merged["error"])
+
+    def test_resolve_index_refuses_it(self):
+        self.assertEqual(self._clean_git_merge(), 0)
+        with self.assertRaises(staging_union.UnionRefused):
+            staging_union.resolve_index(self.repo, [])
+        _git(self.repo, "merge", "--abort")
+
+    def test_merge_tree_gates_refuse_it(self):
+        merged = staging_union.merge_tree(self.repo, self.checksum, self.restore)
+        self.assertEqual(merged["conflicts"], [staging_union.PATH])
+        self.assertIn(K0, merged["refused"])
+        self.assertEqual(packet_candidates.merge_tree(
+            self.repo, self.checksum, self.restore)["state"], "conflict")
+        with self.assertRaises(ci.GelError):
+            ci._merge_tree(self.repo, self.checksum, self.restore)
+
+
+class SameTreeTest(_RepoCase):
+    """Every gate that recomputes a merge tree finds the train's tree."""
+
+    def test_gates_see_the_landing_tree(self):
+        landed = land.merge(_Replayer(self.repo), self.one, self._row(self.two), [])
+        tree = _git(self.repo, "rev-parse", landed["sha"] + "^{tree}")
+        self.assertEqual(staging_union.merge_tree(self.repo, self.one, self.two)["tree"], tree)
+        candidate = packet_candidates.merge_tree(self.repo, self.one, self.two)
+        self.assertEqual((candidate["state"], candidate["tree"]), ("clean", tree))
+        self.assertEqual(ci._merge_tree(self.repo, self.one, self.two), tree)
+        self.assertEqual(packet_candidates.mechanical_union(
+            self.repo, self.one, self.two, landed["sha"]), "")
+
+    def test_a_divergent_key_is_never_a_mechanical_line_union(self):
+        merged = packet_candidates.merge_tree(self.repo, self.one, self.bad)
+        self.assertEqual(merged["files"], [staging_union.PATH])
+        self.assertIn(K1, merged["detail"])
 
 
 if __name__ == "__main__":

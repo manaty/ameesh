@@ -130,7 +130,7 @@ import subprocess
 import time
 
 from . import (lot_class, merge_queue, migrations, packet_guard, plan_git,
-               resolutions, storage, work, work_dependencies)
+               resolutions, staging_union, storage, work, work_dependencies)
 from .canon import FETCH_TIMEOUT
 
 SCHEMA = "ameesh-packet-candidates/1"
@@ -170,29 +170,19 @@ def merge_tree(repo: str, base: str, tip: str) -> dict:
     ou paquet suivant). Un code de sortie autre que 0/1 est une erreur : on ne
     conclut pas.
     """
-    proc = subprocess.run(
-        ["git", "-C", repo, "merge-tree", "--write-tree", "--name-only", base, tip],
-        capture_output=True,
-    )
-    text = proc.stdout.decode("utf-8", "replace")
-    err = proc.stderr.decode("utf-8", "replace").strip()
-    lines = text.splitlines()
-    tree = lines[0].strip() if lines else ""
-    files: list[str] = []
-    if proc.returncode == 1:
-        # arbre écrit, puis un nom de fichier par ligne, puis un blanc et les
-        # messages de conflit. On ne garde que la liste des fichiers.
-        for line in lines[1:]:
-            if not line.strip():
-                break
-            files.append(line)
-        return {"state": "conflict", "files": files, "tree": tree, "detail": ""}
-    if proc.returncode != 0:
-        return {"state": "error", "files": [],
-                "detail": (err or "git merge-tree rc=%d" % proc.returncode)[:300]}
+    # #10651: `.ameesh/staging-migrations.json` merged key by key, as the
+    # train does: no exclusion for two appended declarations, a named one
+    # for a divergent key, and the train's tree as the expected tree
+    merged = staging_union.merge_tree(repo, base, tip)
+    tree = merged.get("written") or ""
+    if merged["conflicts"] is None:
+        return {"state": "error", "files": [], "detail": (merged.get("error") or "")[:300]}
+    if merged["conflicts"]:
+        return {"state": "conflict", "files": merged["conflicts"], "tree": tree,
+                "detail": merged["refused"] or ""}
     if not _SHA.fullmatch(tree):
         return {"state": "error", "files": [],
-                "detail": "git merge-tree rendered no tree: %s" % (err or text[:300])}
+                "detail": "git merge-tree rendered no tree"}
     return {"state": "clean", "files": [], "tree": tree, "detail": ""}
 
 
@@ -766,6 +756,9 @@ def mechanical_union(repo: str, ours: str, theirs: str, remise: str) -> str:
     if len(bases) != 1:
         return "%d merge bases between the parents" % len(bases)
     for path in plain["files"]:
+        if path == staging_union.PATH:
+            # #10651: a line union of this keyed file could keep a key twice
+            return plain["detail"] or "%s: the key union is refused" % path
         blobs = []
         for commit in (ours, bases[0], theirs):
             blob = _text(_git_out(repo, "rev-parse", "--verify", "-q",

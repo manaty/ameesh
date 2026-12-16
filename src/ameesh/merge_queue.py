@@ -4140,15 +4140,16 @@ def _stack(replayer, target_head: str, lots: list[dict], rows: list[dict], *,
             state, files, unioned = "clean", [], []
             if merge.returncode != 0:
                 files = resolutions.unmerged(path)
-                try:
-                    # #10651: merged key by key, like the landing does
-                    unioned = staging_union.resolve_index(path, files)
-                except staging_union.UnionRefused as exc:
-                    run(path, "merge", "--abort")
-                    run(path, "reset", "-q", "--hard", base)
-                    out[lot] = {"state": "conflict", "files": [staging_union.PATH],
-                                "error": str(exc)[:300]}
-                    continue
+            try:
+                # #10651: merged key by key, like the landing does
+                unioned = staging_union.resolve_index(path, files)
+            except staging_union.UnionRefused as exc:
+                run(path, "merge", "--abort")
+                run(path, "reset", "-q", "--hard", base)
+                out[lot] = {"state": "conflict", "files": [staging_union.PATH],
+                            "error": str(exc)[:300]}
+                continue
+            if merge.returncode != 0:
                 resolutions.exclude_generated(path, files, paths)
                 resolutions._check(run(path, "-c", "rerere.enabled=true", "-c",
                                        "rerere.autoUpdate=false", "rerere"), "rerere")

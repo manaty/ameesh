@@ -691,35 +691,19 @@ def trial_merge(repo: str, objects: str, scratch: str, a: str, b: str, *,
     #10651 : `.ameesh/staging-migrations.json` en conflit est fusionné clé
     par clé (`staging_union`), comme le train et `work resolve` le font ; il
     ne reste en conflit que si cette union est refusée."""
-    proc = _scratch_git(repo, objects, scratch, "-c",
-                        "attr.tree=%s" % (attributes_tree or a),
-                        "merge-tree", "--write-tree", "-z", "--no-messages", a, b)
-    if proc.returncode not in (0, 1):
-        return None
-    if proc.returncode == 0:
-        return []
-    stages: dict[str, dict[int, str]] = {}
-    for entry in _lines(proc)[1:]:
-        info, _, path = entry.partition("\t")
-        parts = info.split()
-        if len(parts) != 3 or not path:
-            return None
-        stages.setdefault(path, {})[int(parts[2])] = parts[1]
-    files = sorted(stages)
-    if staging_union.PATH in stages:
-        def blob(oid):
-            if oid is None:
-                return None
-            got = _scratch_git(repo, objects, scratch, "cat-file", "blob", oid)
-            return got.stdout if got.returncode == 0 else None
-        one = stages[staging_union.PATH]
-        try:
-            staging_union.merge(*(blob(one.get(n)) for n in (1, 2, 3)))
-        except staging_union.UnionRefused:
-            pass
-        else:
-            files.remove(staging_union.PATH)
-    return files
+    env = _git_env()
+    env.update(GIT_OBJECT_DIRECTORY=scratch, GIT_ALTERNATE_OBJECT_DIRECTORIES=objects)
+    try:
+        merged = staging_union.merge_tree(
+            repo, a, b, env=env,
+            config=("--no-pager", "--no-replace-objects", "-c", "core.fsmonitor=false",
+                    "-c", "core.hooksPath=%s" % os.devnull,
+                    "-c", "attr.tree=%s" % (attributes_tree or a)))
+    except subprocess.TimeoutExpired as exc:
+        raise GitError("git merge-tree: timed out") from exc
+    except OSError as exc:
+        raise GitError("git merge-tree: %s" % (exc.strerror or exc)) from exc
+    return merged["conflicts"]
 
 
 def _changed(repo: str, base: str, tip: str) -> tuple[list[str], list[str]]:
