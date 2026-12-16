@@ -21,6 +21,7 @@ import unittest
 from unittest import mock
 
 from tests.support import FAKEBIN, PgTestCase
+from ameesh import db as db_mod
 from ameesh import mail, registry, storage
 from ameesh.runner import AgentWorker, Runner
 
@@ -234,6 +235,67 @@ class SondeExecuteurTest(PgTestCase):
         self.assertEqual(book.last_turns([PROBE], count=2), [])
         self.assertIsNone(book.last_before(PROBE, 9e9))
         self.assertIsNone(book.first_after(PROBE, 0.0))
+
+    def _pending_probe(self, probe):
+        row = self.db.query(
+            "SELECT delivered_at IS NULL AS pending, status,"
+            " coalesce((meta->>'deja_consigne')::boolean, false) AS deja,"
+            " meta->'consigne' IS NOT NULL AS reserved"
+            " FROM agent_mailbox WHERE id=%s", (probe,))[0]
+        ack = self.db.query(
+            "SELECT count(*) AS n FROM agent_mailbox WHERE sender=%s"
+            " AND recipient=%s AND payload @> '{\"executeur\":true}'::jsonb",
+            (PROBE, PROBE))[0]
+        return row, int(ack['n'])
+
+    def test_a_ledger_failure_leaves_the_probe_for_a_later_turn(self):
+        self.normal_host()
+        probe = self.staging_probe()
+        runner, worker = self.worker()
+        spec = worker.pick()
+        # Panne transitoire du registre au moment d'écrire la ligne de coût :
+        # la transaction annule aussi la remise, la sonde n'est pas perdue.
+        with mock.patch(
+                'ameesh.storage.postgres.costs.TurnCosts.insert',
+                side_effect=db_mod.DbError('registre indisponible')):
+            self.assertFalse(worker.run_turn(spec))
+        row, ack = self._pending_probe(probe)
+        self.assertTrue(row['pending'])
+        self.assertEqual(row['status'], 'pending')
+        self.assertFalse(row['reserved'])
+        self.assertEqual(ack, 0)
+        rows = self.db.query(
+            "SELECT count(*) AS n FROM turn_resources WHERE agent=%s"
+            " AND ended_at IS NOT NULL", (PROBE,))[0]
+        self.assertEqual(int(rows['n']), 1)
+        self.assertEqual(runner.turns, 0)
+        # Le tour suivant reprend la sonde et la solde normalement.
+        spec2 = worker.pick()
+        self.assertEqual(spec2['ids'], [probe])
+        self.assertTrue(spec2.get('executor_ack'))
+        self.assertTrue(worker.run_turn(spec2))
+        self.facts(probe, spec2, JETON)
+        self.assertEqual(runner.turns, 0)
+
+    def test_an_acknowledgement_failure_requeues_the_probe(self):
+        self.normal_host()
+        probe = self.staging_probe()
+        runner, worker = self.worker()
+        spec = worker.pick()
+        # La trace et la remise sont validées, l'accusé échoue : la sonde
+        # revient en attente pour rejouer l'accusé sans le doubler.
+        with mock.patch.object(mail, 'send', side_effect=db_mod.DbError('panne')):
+            self.assertFalse(worker.run_turn(spec))
+        row, ack = self._pending_probe(probe)
+        self.assertTrue(row['pending'])
+        self.assertEqual(row['status'], 'pending')
+        self.assertTrue(row['deja'])
+        self.assertEqual(ack, 0)
+        spec2 = worker.pick()
+        self.assertEqual(spec2['ids'], [probe])
+        self.assertTrue(worker.run_turn(spec2))
+        self.facts(probe, spec2, JETON)
+        self.assertEqual(runner.turns, 0)
 
     def test_a_blocked_target_keeps_the_model_turn(self):
         self.normal_host()

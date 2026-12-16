@@ -10271,7 +10271,8 @@ class AgentWorker(threading.Thread):
             return False
         return etat.get("status") in (None, "", "idle", "queued")
 
-    def _compta_sonde(self, spec: dict, turn_id: str, ids: list[int]) -> bool:
+    def _compta_sonde(self, spec: dict, turn_id: str, ids: list[int], *,
+                      db=None) -> bool:
         """#10647 : trace au grand livre un tour de sonde soldé sans modèle.
 
         L'accusé d'exécuteur de #10086 ne lance aucun harnais : aucun appel
@@ -10280,12 +10281,14 @@ class AgentWorker(threading.Thread):
         (`inputs`, pour `cost turns --message`) et à sa ressource
         (`turn_id`). Sans elle, un accusé de sonde existait sans tour au
         registre et le rapprochement `turn_resources` / `turn_costs`
-        signalait un trou. `spend_key` rend l'écriture idempotente.
+        signalait un trou. `spend_key` rend l'écriture idempotente. `db` :
+        transaction ou connexion porteuse (la remise et cette ligne sont
+        validées ensemble dans `_solder_sonde`).
         """
         harness = (self.turn_harness() or self._ledger_harness()
                    or (self.agent or {}).get("harness") or "other")
         try:
-            storage.of(self.db).turn_costs.insert(
+            storage.of(self.db if db is None else db).turn_costs.insert(
                 agent=self.name, harness=harness, turn="sonde-executeur",
                 model=None, session=None, usd=0.0,
                 input_tokens=0, cached_input_tokens=0, output_tokens=0,
@@ -10311,7 +10314,9 @@ class AgentWorker(threading.Thread):
         coût nul. Les faits restent ceux que `vm_probe_receipt` (#6298) et
         `sante-courrier.py` (#1155) vérifient : message remis, accusé de la
         persona sur son hôte, ressource terminée, `last_turn_ts` à jour et
-        aucun `last_error`.
+        aucun `last_error`. #10647 : la remise et la ligne à coût nul sont
+        validées dans la même transaction ; un échec d'accusé remet la sonde
+        en attente, jamais une sonde livrée sans tour ni accusé.
         """
         rows = {}
         for row in spec.get("rows") or ():
@@ -10341,32 +10346,32 @@ class AgentWorker(threading.Thread):
             except db_mod.DbError:
                 pass
             return False
+        # #10647 : remise et ligne du grand livre dans la MÊME transaction.
+        # Une panne du registre entre les deux annule les deux : la sonde
+        # reste non remise (réservation rendue ou expirée) et sera rejouée,
+        # jamais livrée sans accusé ni tour enregistré. Sans panne, la remise
+        # précède l'accusé (les vérificateurs de sonde lisent l'accusé après
+        # la remise).
         try:
-            livres = mail.deliver(self.db, self.name, self.runner.runner_id,
-                                  self.epoch, jeton, ids)
-        except db_mod.DbError as exc:
-            livres = []
-            log("[%s] health probe delivery not settled (%s)"
-                % (self.name, exc))
-        if sorted(livres) != sorted(ids):
-            manquants = sorted(set(ids) - set(livres))
-            if manquants:
-                try:
-                    mail.release(self.db, self.name, jeton, manquants)
-                except db_mod.DbError:
-                    pass
+            with self.db.transaction() as tx:
+                livres = mail.deliver(tx, self.name, self.runner.runner_id,
+                                      self.epoch, jeton, ids)
+                if sorted(livres) != sorted(ids):
+                    raise db_mod.DbError(
+                        "health probe not delivered: %d missing"
+                        % len(set(ids) - set(livres)))
+                if not self._compta_sonde(spec, turn_id, ids, db=tx):
+                    raise db_mod.DbError("health probe ledger row not written")
+        except (db_mod.DbError, ValueError) as exc:
+            try:
+                mail.release(self.db, self.name, jeton, ids)
+            except db_mod.DbError:
+                pass
             self._close_turn_resource(turn_id, None)
-            log("[%s] health probe not acknowledged: %d message(s) not delivered"
-                % (self.name, len(manquants)))
+            log("[%s] health probe not settled, message(s) left for a later "
+                "turn (%s)" % (self.name, exc))
             return False
         self._courrier_lance = True  # remis : aucun `close_mail` ne le libère
-        # #10647 : un accusé de sonde est un tour sans modèle, donc à coût nul
-        # mais inscrit au grand livre — jamais un accusé sans tour enregistré.
-        if not self._compta_sonde(spec, turn_id, ids):
-            self._close_turn_resource(turn_id, None)
-            log("[%s] health probe acknowledgement not deposited: ledger trace "
-                "missing" % self.name)
-            return False
         host = (getattr(self.runner, "host", None)
                 or (self.agent or {}).get("host")
                 or getattr(getattr(self, "cfg", None), "host", None))
@@ -10375,8 +10380,20 @@ class AgentWorker(threading.Thread):
                 mail.send(self.db, self.name, self.name, sonde["corps"],
                           host=host, payload={"ack": True, "executeur": True},
                           thread=False,
-                          idempotency_key="sonde-executeur-%s-%s" % (turn_id, mid))
-            except (db_mod.DbError, ValueError) as exc:
+                          # Clé stable par sonde : une remise en attente après
+                          # échec d'envoi rejoue sans doubler l'accusé.
+                          idempotency_key="sonde-executeur-%s" % mid)
+            except db_mod.DbError as exc:
+                # Remise et trace sont validées : remettre la sonde en
+                # attente pour rejouer l'accusé (un tour suivant déposera sa
+                # propre trace à coût nul).
+                self._close_turn_resource(turn_id, None)
+                self._requeue_interrupted(
+                    spec, jeton, ids,
+                    cause="health probe acknowledgement not deposited (%s)"
+                          % exc)
+                return False
+            except ValueError as exc:
                 self._close_turn_resource(turn_id, None)
                 log("[%s] health probe acknowledgement not deposited (%s)"
                     % (self.name, exc))
