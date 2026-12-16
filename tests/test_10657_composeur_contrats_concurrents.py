@@ -43,7 +43,7 @@ from concurrent.futures import Future
 from unittest import mock
 
 from tests.test_4304_paquet_poussee_precoce import Flux, green, paquet_auto as auto
-from ameesh import prevalidation
+from tests.test_8291_nocturne_parts import POPEN, REPO, parts
 
 NAMES = {"test_a": "tests.test_a", "test_b": "tests.test_b", "test_c": "tests.test_c"}
 
@@ -269,11 +269,6 @@ class TemoinDeContentionTest(unittest.TestCase):
         self.assertIn("au départ : créneaux heavy 2/2 occupés", run.motive())
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
-from tests.test_8291_nocturne_parts import POPEN, REPO, parts  # noqa: E402
 
 
 class PartSerieSousEcheanceTest(unittest.TestCase):
@@ -374,3 +369,6 @@ class FileEtTransfertTest(unittest.TestCase):
                          int(self.CLIENT) + self.WAIT - auto.OFFLOAD_FLOW_MARGIN_S)
         self.assertEqual(self.echeance(25), self.echeance(0))
         self.assertEqual(self.echeance(45), self.echeance(0))
+
+if __name__ == "__main__":
+    unittest.main()
