@@ -2183,6 +2183,60 @@ class WatcherTest(PgTestCase):
         self.assertEqual(mail.passive_reason(vert), "info")
         self.assertEqual(mail.passive_reason(rouge), "")
 
+    def test_10649_rattrapage_rattachement_tardif_un_seul_reveil(self):
+        """Relecture #10649 (B #55615, #55617) : une ligne connue terminale
+        rouge sans lot (rattachée tardivement, #2021) et une courte verte de
+        la même tête : seul le rouge réveille."""
+        watcher = ci.Watcher(self.cfg_ci, api=self.api, cancel=self.api.cancel,
+                             clock=lambda: self.NOW)
+        self.api.workflows = ["backend-suite.yml", "website-suite.yml"]
+        sha = "a9" * 20
+        st = storage.of(self.db)
+        st.ci.open_run(DEPOT, 1110, head_sha=sha, branch="lot/1-un", event="pull_request",
+                       base="main", work_item_id=None, url=None,
+                       workflow="backend-suite.yml")
+        st.ci.conclude(DEPOT, 1110, "failure")
+        self.api.terminated = [
+            self.terminated(1111, sha, "lot/1-un", conclusion="success",
+                            workflow="website-suite.yml"),
+            self.terminated(1110, sha, "lot/1-un", conclusion="failure",
+                            workflow="backend-suite.yml")]
+        watcher.tick(self.db)
+        mails = self.mails("dev-a")
+        self.assertEqual(len(mails), 2)
+        vert = next(m for m in mails if ": green." in m["body"])
+        rouge = next(m for m in mails if ": red" in m["body"])
+        self.assertEqual(mail.passive_reason(vert), "info")
+        self.assertEqual(mail.passive_reason(rouge), "")
+
+    def test_10649_rattrapage_relance_un_seul_reveil(self):
+        """Relecture #10649 (B #55617) : une ligne connue terminale relancée
+        (attempt 2, finie entre deux passages, #1573) et une courte verte de
+        la même tête : seule la relance réveille."""
+        watcher = ci.Watcher(self.cfg_ci, api=self.api, cancel=self.api.cancel,
+                             clock=lambda: self.NOW)
+        self.api.workflows = ["backend-suite.yml", "website-suite.yml"]
+        sha = "aa" * 20
+        st = storage.of(self.db)
+        st.ci.open_run(DEPOT, 1120, head_sha=sha, branch="lot/1-un", event="pull_request",
+                       base="main", work_item_id=self.lot["id"], url=None,
+                       workflow="backend-suite.yml")
+        st.ci.conclude(DEPOT, 1120, "cancelled")
+        self.api.terminated = [
+            self.terminated(1121, sha, "lot/1-un", conclusion="success",
+                            workflow="website-suite.yml"),
+            self.terminated(1120, sha, "lot/1-un", conclusion="failure",
+                            workflow="backend-suite.yml", attempt=2)]
+        self.api.done[1120] = completed(".github/workflows/backend-suite.yml", "failure",
+                                        attempt=2)
+        watcher.tick(self.db)
+        mails = self.mails("dev-a")
+        self.assertEqual(len(mails), 2)
+        vert = next(m for m in mails if ": green." in m["body"])
+        rouge = next(m for m in mails if ": red" in m["body"])
+        self.assertEqual(mail.passive_reason(vert), "info")
+        self.assertEqual(mail.passive_reason(rouge), "")
+
     def test_rattrapage_borne_et_sans_verdict_perime(self):
         """#1110 P2-1 : le rattrapage est borné (une exécution trop ancienne
         est ignorée) et une tête déjà remplacée ne rend pas de verdict."""

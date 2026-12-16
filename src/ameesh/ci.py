@@ -2253,7 +2253,8 @@ class Watcher:
         après celle-ci : les lignes suivies encore `running` (#10649 : y
         compris celles que ce passage conclura ensuite, dans le rattrapage ou
         le relevé normal) et les exécutions du rattrapage pas encore traitées
-        ni connues en base. Celles de ce passage sont marquées `concluding` :
+        ou dont la ligne connue rendra encore un verdict (relance, rattachement
+        tardif). Celles de ce passage sont marquées `concluding` :
         le verdict ne les cite pas comme « encore en cours » (#1110), mais
         seul le dernier verdict de la tête réveille, sur son état agrégé."""
         pending = [dict(r, concluding=True) if int(r["run_id"]) in settled else r
@@ -2264,8 +2265,19 @@ class Watcher:
         for other_id, other in batch.items():
             if other_id in tracked or other_id == int(run_id) \
                     or (other.get("head_sha") or "") != head \
-                    or (other.get("head_branch") or "") != branch \
-                    or st.ci.run(repo, other_id) is not None:
+                    or (other.get("head_branch") or "") != branch:
+                continue
+            known = st.ci.run(repo, other_id)
+            # relecture #10649 : une ligne connue rend encore un verdict dans
+            # ce passage si elle est relancée (attempt plus récent, #1573) ou
+            # terminale sans lot ni verdict, à rattacher (#2021)
+            if known is not None and not (
+                    (known.get("status") != "superseded"
+                     and int(other.get("run_attempt") or 1)
+                     > int(known.get("run_attempt") or 1))
+                    or (known.get("work_item_id") is None
+                        and not known.get("verdict_message_id")
+                        and known.get("status") != "running")):
                 continue
             pending.append({"run_id": other_id, "head_sha": head, "branch": branch,
                             "workflow": workflow_of(other.get("path")),
