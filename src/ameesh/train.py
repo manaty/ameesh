@@ -27,6 +27,10 @@ TERMINAL = ("landed", "empty", "paused", "invalidated")
 #: `publishing` and `promoting` are excluded: a push or a merge may have left
 #: the process, so only the pilot may conclude those (fail closed).
 EXPIRABLE = ("ci-intent", "ci", "ready", "draining")
+#: #10691: a dispatch recorded `unsent` (no `workflow run` call left) proves
+#: that no dispatched run will come; this grace covers the runs a push
+#: contract started at publication, which the API may list late.
+DISPATCH_UNSENT_GRACE_S = 15 * 60.0
 
 
 class TrainError(RuntimeError):
@@ -76,6 +80,17 @@ class TrainObjectMissing(TrainError):
     def __init__(self, plan_id, sha, why):
         super().__init__(why)
         self.incident = dict(kind="train-object-missing", plan=plan_id, sha=sha)
+
+
+class DispatchNotSent(TrainError):
+    """#10691 : le dispatch de la CI du paquet a échoué avant tout appel
+    `workflow run` (lecture du contrat audité, de la liste due, clone) : aucun
+    run n'est parti. Contrairement à un dispatch incertain (réponse perdue,
+    jamais rejoué), il se rejoue sans risque à la passe suivante.
+
+    Le paquet 1633 de nexlink (16/12) : la lecture `gh api` a échoué au
+    dispatch, le plan a glissé en `draining` sans run, et y restait sans
+    issue ni alerte avant deux heures."""
 
 
 class MemberDeferred(TrainError):
@@ -353,6 +368,66 @@ class Engine:
             return None
         return owed if isinstance(owed, bool) else None
 
+    def _dispatch(self, state, now):
+        """Dispatch the CI of a durable `ci-intent` plan: (state, result).
+
+        An uncertain dispatch is never repeated: a restart in ci-intent
+        reconciles runs on the same exact head. #10691 : un refus d'avant tout
+        appel (`DispatchNotSent`) est noté `ci_dispatch` (`unsent`) et rejoué à
+        la passe suivante ; un échec incertain est noté `uncertain`, pour que
+        l'alerte `train_stuck` le nomme sans attendre la cadence. `result` est
+        None quand la preuve se lit dans cette même passe (#8541)."""
+        self._held()
+        try:
+            self.ports.start_ci(state["plan"])
+        except DispatchNotSent as exc:
+            state = self._dispatch_failed(state, "unsent", exc, now)
+            return state, {"result": "ci-unsent", "error": str(exc), "recheck": True}
+        except TrainError as exc:
+            state = self._dispatch_failed(state, "uncertain", exc, now)
+            return state, self._waiting({"result": "ci-uncertain", "error": str(exc)}, state)
+        state.pop("ci_dispatch", None)
+        state["phase"] = "ci"
+        state = self._save(state)
+        owed = self._owes_runs(state)
+        if owed is not False:
+            result = {"result": "ci", "plan": state["plan"]}
+            if owed is None:
+                result["recheck"] = True
+            return state, result
+        # #8541 : aucun run dispatché (doc seule prouvé, #8175), donc
+        # aucun événement `ci-terminal` ne viendra : la preuve se lit
+        # dans cette passe, sans tenir la cible plus longtemps.
+        return state, None
+
+    def _dispatch_failed(self, state, kind, exc, now):
+        previous = state.get("ci_dispatch")
+        previous = previous if isinstance(previous, dict) else {}
+        state["ci_dispatch"] = dict(state=kind, since=previous.get("since", now), at=now,
+                                    attempts=int(previous.get("attempts", 0)) + 1,
+                                    error=str(exc)[:500])
+        state = self._save(state)
+        self.ports.notify("train CI dispatch %s: %s" % (kind, exc), state)
+        return state
+
+    @staticmethod
+    def _unsent(state):
+        dispatch = state.get("ci_dispatch")
+        return isinstance(dispatch, dict) and dispatch.get("state") == "unsent"
+
+    def _never_dispatched(self, state, now):
+        """#10691 : la preuve qu'aucun run de ce plan ne viendra plus.
+
+        Seul le dispatch noté `unsent` (aucun appel parti), sans feu, et
+        après un délai de grâce : un contrat `push` a pu lancer ses runs à la
+        publication, que l'API liste avec retard."""
+        if not self._unsent(state) or state.get("fire"):
+            return False
+        since = state["ci_dispatch"].get("since")
+        if isinstance(since, bool) or not isinstance(since, (int, float)):
+            return False
+        return now - since >= DISPATCH_UNSENT_GRACE_S
+
     def _waiting(self, result, state):
         """#8541 (B cx2 #237798) : une attente sans run dû prouvé n'a aucun
         `ci-terminal` garanti pour la réveiller ; le service repasse vite."""
@@ -414,7 +489,7 @@ class Engine:
                 # `publishing`/`promoting` restent au pilote (effet incertain).
                 deadline = self._expired_reservation(state, now)
                 if deadline is not None:
-                    return self._expired_step(state, deadline)
+                    return self._expired_step(state, deadline, now)
             if state is not None and state["phase"] in (
                     "publishing", "ci-intent", "ci", "ready", "draining") \
                     and self._members_delivered(state):
@@ -442,6 +517,9 @@ class Engine:
                         state, "draining plan has no fire, no published train "
                         "reference and no CI run: no terminal outcome will ever "
                         "exist; plan invalidated without promotion")
+                if ci["status"] == "absent" and self._never_dispatched(state, now):
+                    return self._drained_terminal(state, self._unsent_reason(state),
+                                                  stage="dispatch")
                 if ci["status"] == "absent":
                     # Une publication existe : la CI a pu partir et peut
                     # encore apparaître. L'alerte de durée (option du
@@ -572,25 +650,16 @@ class Engine:
                     return {"result": "publication-uncertain", "error": str(exc)}
                 state["phase"] = "ci-intent"
                 state = self._save(state)
-                self._held()
-                # An uncertain dispatch is never repeated. A restart in
-                # ci-intent reconciles runs on the same exact head below.
-                try:
-                    self.ports.start_ci(state["plan"])
-                except TrainError as exc:
-                    self.ports.notify(str(exc), state)
-                    return self._waiting({"result": "ci-uncertain", "error": str(exc)}, state)
-                state["phase"] = "ci"
-                state = self._save(state)
-                owed = self._owes_runs(state)
-                if owed is not False:
-                    result = {"result": "ci", "plan": state["plan"]}
-                    if owed is None:
-                        result["recheck"] = True
+                state, result = self._dispatch(state, now)
+                if result is not None:
                     return result
-                # #8541 : aucun run dispatché (doc seule prouvé, #8175), donc
-                # aucun événement `ci-terminal` ne viendra : la preuve se lit
-                # dans cette passe, sans tenir la cible plus longtemps.
+            elif state["phase"] == "ci-intent" and self._unsent(state):
+                # #10691 : rien n'est parti à la passe précédente ; la lecture
+                # des runs n'aurait rien à attendre (et, si elle échoue, le
+                # plan passerait en `draining`, jamais promu). On redispatche.
+                state, result = self._dispatch(state, now)
+                if result is not None:
+                    return result
             if state["phase"] in ("ci", "ci-intent"):
                 self._current(state)
                 ci = self._ci(state)
@@ -1088,7 +1157,7 @@ class Engine:
         except (KeyError, TypeError):
             return []
 
-    def _expired_step(self, state, deadline):
+    def _expired_step(self, state, deadline, now=None):
         """#7967 : termine un plan expiré seulement sur une issue établie.
 
         La réservation morte interdit toute promotion, et son échéance ne
@@ -1118,6 +1187,12 @@ class Engine:
             return self._drained_terminal(
                 state, self._expired_reason(state, deadline)
                 + "; no publication and no CI run: no run can still be owed")
+        if ci["status"] == "absent" \
+                and self._never_dispatched(state, deadline if now is None else now):
+            # #10691 : publié, mais aucun dispatch n'est parti.
+            return self._drained_terminal(
+                state, self._expired_reason(state, deadline) + "; "
+                + self._unsent_reason(state), stage="dispatch")
         if ci["status"] in ("pending", "absent"):
             return {"result": "draining", "plan": state["plan"]}
         return self._drained_terminal(
@@ -1138,6 +1213,13 @@ class Engine:
                 or not math.isfinite(deadline) or deadline > now:
             return None
         return deadline
+
+    @staticmethod
+    def _unsent_reason(state):
+        dispatch = state["ci_dispatch"]
+        return ("CI dispatch never sent (%s attempt(s), last error: %s) and no run for "
+                "this head: no run can still be owed; plan invalidated without "
+                "promotion (#10691)" % (dispatch.get("attempts"), dispatch.get("error")))
 
     def _expired_reason(self, state, deadline):
         """#7967 : la raison nommée de l'invalidation, pour le diagnostic."""

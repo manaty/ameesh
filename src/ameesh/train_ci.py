@@ -20,7 +20,8 @@ import tempfile
 from urllib.parse import quote
 
 from . import land, resolutions
-from .train import PublicationRefused, SuiteRefused, TrainError, digest, identity
+from .train import (DispatchNotSent, PublicationRefused, SuiteRefused, TrainError,
+                    digest, identity)
 
 
 def _slurp_unsupported(proc) -> bool:
@@ -1399,7 +1400,10 @@ class GitHub:
             if not proc.returncode:
                 return _json_pages(proc)
         if proc.returncode:
-            raise TrainError("cannot read exact train CI evidence")
+            # #10691 : la cause de gh (jeton, quota, réseau) reste lisible.
+            why = " ".join((proc.stderr or proc.stdout or "").split())[:300]
+            raise TrainError("cannot read exact train CI evidence%s"
+                             % (": gh exit %s, %s" % (proc.returncode, why) if why else ""))
         return land._json(proc, "train CI API", list)
 
     def verify(self, plan):
@@ -1442,8 +1446,14 @@ class GitHub:
         are absent and the train waits. It never repeats an uncertain call.
         The pilot can reconcile absent runs before a bounded recovery.
         """
-        self.verify(plan)
-        for workflow in self._due(plan):
+        try:
+            self.verify(plan)
+            due = self._due(plan)
+        except TrainError as exc:
+            # #10691 : aucun `workflow run` n'est encore parti ; l'Engine
+            # rejoue ce dispatch au lieu d'attendre des runs absents.
+            raise DispatchNotSent("train CI not dispatched: %s" % exc) from exc
+        for workflow in due:
             if workflow.event != "workflow_dispatch":
                 continue
             proc = self.gh(["workflow", "run", workflow.path, "--repo", self.slug,
