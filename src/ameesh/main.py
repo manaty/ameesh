@@ -101,6 +101,9 @@
         [--by 2h] [--needs-signature] [--from-mail <id>]
         an agent asks the owner for a decision ({work} in waiting_human,
         the only way in — L233);
+  ameesh decide batch --key FILE [--grant ID --message AGENT#SEQ | --accord AGENT#SEQ …]
+        #10681: the human's avatar executes explicit grouped choices from its
+        authenticated conversation journal, one signed answer per decision;
   ameesh decisions [--all] [--for human:ID] [--json]
         decisions waiting for a human, across all projects: agent requests
         (L124, oldest first), gated actions; apart, decisions written in prose
