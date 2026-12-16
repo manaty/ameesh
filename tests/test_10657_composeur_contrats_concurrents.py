@@ -27,6 +27,7 @@ Témoins :
 """
 from __future__ import annotations
 
+import argparse
 import contextlib
 import io
 import json
@@ -270,3 +271,74 @@ class TemoinDeContentionTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+from tests.test_8291_nocturne_parts import POPEN, REPO, parts  # noqa: E402
+
+
+class PartSerieSousEcheanceTest(unittest.TestCase):
+    """B/P1 mty-amh-impl-11 : une part série (une unité, `--parallel 1`) ne
+    lisait pas `--echeance` ; coupée par le job, elle perdait son flux."""
+
+    MODULE = "test_940_agregat_bash"
+
+    def jouer(self, popen, echeance):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        chemin = pathlib.Path(tmp.name) / "plan.json"
+        chemin.write_text(json.dumps({"parts": {"psycopg": [
+            {"part": 1, "of": 1, "label": "contrats", "modules": [self.MODULE]}]},
+            "classes": {}}), encoding="utf-8")
+        flux = pathlib.Path(tmp.name) / "flux.jsonl"
+        args = argparse.Namespace(
+            plan=str(chemin), measure=None, driver="psycopg", part=1, parts=1,
+            label=None, parallel=1, flow=str(flux), output_durations=None,
+            echeance=echeance, module_timeout=None)
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("AMEESH_TEST_DSN", "AGENT_MESH_TEST_DSN", parts.PARALLEL_ENV)}
+        lances = []
+
+        def lancer(commande, **kw):
+            lances.append(commande)
+            return popen(commande, **kw)
+        self.addCleanup(os.chdir, os.getcwd())
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(parts.subprocess, "Popen", side_effect=lancer), \
+                contextlib.redirect_stdout(io.StringIO()):
+            code = parts.run(args)
+        evenements = [json.loads(line) for line in
+                      flux.read_text(encoding="utf-8").splitlines()]
+        fins = [e for e in evenements if e["type"] == "fin"]
+        self.assertEqual(len(fins), 1, evenements)
+        self.assertEqual(len(lances), 1, "un seul processus enfant : la part reste série")
+        return code, fins[0]
+
+    def test_la_part_serie_s_arrete_a_son_echeance_avec_ses_restants(self):
+        def bloquant(*_a, **kw):
+            return POPEN([sys.executable, "-c", "import time; time.sleep(60)"],
+                         cwd=kw.get("cwd"))
+        debut = time.monotonic()
+        code, fin = self.jouer(bloquant, time.time() + 1.0)
+        # hermeticity: allow — borne haute anti-blocage, pas une mesure de performance
+        self.assertLess(time.monotonic() - debut, 30)
+        self.assertEqual(code, 1)
+        self.assertEqual((fin["statut"], fin["raison"], fin["restants"]),
+                         ("interrompu", "echeance", [self.MODULE]))
+
+    def test_la_part_serie_terminee_finit_en_succes(self):
+        def termine(commande, **kw):
+            script = (
+                "import json, sys\n"
+                "cmd = sys.argv[1:]\n"
+                "plan = json.load(open(cmd[cmd.index('--plan') + 1], encoding='utf-8'))\n"
+                "flux = cmd[cmd.index('--flow') + 1]\n"
+                "with open(flux, 'a', encoding='utf-8') as fh:\n"
+                "    for e in plan['parts']['psycopg']:\n"
+                "        for t in e.get('tests', []):\n"
+                "            fh.write(json.dumps({'type': 'test', 'module': t.split('.')[1],\n"
+                "                                 'test': t, 'statut': 'succes'}) + '\\n')\n")
+            return POPEN([sys.executable, "-c", script, *commande[2:]], cwd=kw.get("cwd"))
+        os.chdir(REPO)
+        code, fin = self.jouer(termine, time.time() + 30.0)
+        self.assertEqual(code, 0)
+        self.assertEqual(fin["statut"], "succes")
