@@ -2295,6 +2295,38 @@ class WatcherTest(PgTestCase):
         self.assertEqual(mail.passive_reason(vert), "info")
         self.assertEqual(mail.passive_reason(rouge), "")
 
+    def _ligne_en_cours_sans_lot_sur_deux_passages(self, sha, fin):
+        """Relecture #10649 (B #258538) : X en cours sans lot en base, Y
+        courte verte de la même tête découverte au premier passage ; X
+        conclut au second. Un seul réveil, jamais avant la fin de X."""
+        watcher = ci.Watcher(self.cfg_ci, api=self.api, cancel=self.api.cancel,
+                             clock=lambda: self.NOW)
+        self.api.workflows = ["backend-suite.yml", "website-suite.yml"]
+        st = storage.of(self.db)
+        st.ci.open_run(DEPOT, 1170, head_sha=sha, branch="lot/1-un", event="pull_request",
+                       base="main", work_item_id=None, url=None,
+                       workflow="backend-suite.yml")
+        self.api.terminated = [self.terminated(1171, sha, "lot/1-un", conclusion="success",
+                                               workflow="website-suite.yml")]
+        watcher.tick(self.db)
+        (vert,) = self.mails("dev-a")
+        self.assertEqual(mail.passive_reason(vert), "info")
+        self.api.done[1170] = completed(".github/workflows/backend-suite.yml", fin)
+        self.api.terminated = [self.terminated(1170, sha, "lot/1-un", conclusion=fin,
+                                               workflow="backend-suite.yml")]
+        watcher.tick(self.db)
+        mails = self.mails("dev-a")
+        self.assertEqual(len(mails), 2)
+        self.assertEqual([mail.passive_reason(m) for m in mails], ["info", ""])
+        self.assertEqual(watcher.tick(self.db), [])
+        self.assertEqual(len(self.mails("dev-a")), 2)
+
+    def test_10649_ligne_en_cours_sans_lot_verte_un_seul_reveil(self):
+        self._ligne_en_cours_sans_lot_sur_deux_passages("af" * 20, "success")
+
+    def test_10649_ligne_en_cours_sans_lot_annulee_reveille(self):
+        self._ligne_en_cours_sans_lot_sur_deux_passages("b0" * 20, "cancelled")
+
     def test_10649_filet_verdict_retenu_sans_dernier(self):
         """Filet de fin de passage : un verdict passif en attente d'un
         workflow qui n'a rien rendu réveille une fois, sauf si un réveil est

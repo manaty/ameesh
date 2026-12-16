@@ -1793,7 +1793,8 @@ class Watcher:
                         self.log("CI %s: run %s disappeared from GitHub; cancelled" % (repo, run_id))
                         # #8073 : une annulation du dernier workflow d'une tête
                         # réveille comme une annulation ordinaire.
-                        out += self._cancelled_last(db, repo, row, still_running(row))
+                        out += self._cancelled_last(db, repo, row, still_running(row),
+                                                    lots=lots, bases=bases)
                     continue
                 run = finishing.get(run_id)
                 out += self._failures(db, repo, row, bases,
@@ -1801,7 +1802,8 @@ class Watcher:
                                       run=run or live.get(run_id))
                 if run is None:
                     continue
-                out += self._conclude(db, repo, row, run=run, pending=still_running(row))
+                out += self._conclude(db, repo, row, run=run, pending=still_running(row),
+                                      lots=lots, bases=bases)
             except plan_github.GithubRateLimited:
                 raise
             except Exception as exc:  # keep processing other tracked runs
@@ -3559,7 +3561,8 @@ class Watcher:
                               excerpt="", replay="", duration_s=None, failed_at=None)
 
     def _conclude(self, db, repo: str, row: dict, *, run: dict | None = None,
-                  pending: list[dict] | None = None) -> list[dict]:
+                  pending: list[dict] | None = None,
+                  lots: list[dict] | None = None, bases=BASE_BRANCHES) -> list[dict]:
         """Une exécution qui n'est plus en cours : son verdict. `run` : son
         dernier état GitHub, déjà relevé ; `pending` : les autres workflows de
         la même tête encore en cours, que le verdict nomme."""
@@ -3603,18 +3606,25 @@ class Watcher:
         if not st.ci.conclude(repo, int(row["run_id"]), status):
             return []
         if status == "cancelled":
-            return self._cancelled_last(db, repo, row, pending) or [
+            return self._cancelled_last(db, repo, row, pending,
+                                        lots=lots, bases=bases) or [
                 {"action": "verdict", "repo": repo, "run_id": row["run_id"],
                  "status": status, "to": None}]
         return self._verdict(db, repo, row, run, status, pending=pending)
 
     def _cancelled_last(self, db, repo: str, row: dict,
-                        pending: list[dict] | None) -> list[dict]:
+                        pending: list[dict] | None, *,
+                        lots: list[dict] | None = None,
+                        bases=BASE_BRANCHES) -> list[dict]:
         """#5044 : le dernier workflow d'une tête est annulé, il ne rend aucun
         verdict ; ceux des autres, passifs, attendaient ce dernier pour
         réveiller. Un avis prend sa place, sinon l'agent au repos ne les lit
         jamais. Une tête remplacée n'en a pas besoin : la nouvelle réveillera."""
         from . import mail, work
+        # relecture #10649 : une ligne sans lot que des verdicts passifs
+        # attendaient (`_pending_lot`) prend le lot de sa branche
+        if lots is not None:
+            row = _pending_lot(row, lots, bases)
         if not row.get("work_item_id") or _same_lot(row, pending) \
                 or storage.of(db).ci.head_replaced(repo, row["branch"], row["head_sha"],
                                                    int(row["run_id"])):
@@ -3684,7 +3694,11 @@ class Watcher:
             row = rows_of[record["run_id"]]
             rows = _head_rows(st, row)
             mine = [r for r in rows if r.get("branch") == row.get("branch")]
-            if any(r.get("status") == "running" for r in mine):
+            # relecture #10649 : une ligne de la tête encore en cours, même
+            # sans lot en base (`_pending_lot`), rendra le dernier verdict
+            if any(r.get("head_sha") == row.get("head_sha")
+                   and r.get("branch") == row.get("branch")
+                   for r in st.ci.running(repo)):
                 continue  # le dernier verdict viendra d'un prochain passage
             if (row.get("branch") or "").casefold() not in _base_set(bases) \
                     and st.ci.head_replaced(repo, row["branch"], row["head_sha"],
@@ -3705,8 +3719,13 @@ class Watcher:
                               "head_sha": row["head_sha"], "branch": row["branch"],
                               "kind": "held_last", "status": state,
                               "workflow": row.get("workflow") or ""}}
-            message_id = _send(db, record["to"], text, text, lot=lot["id"],
-                               payload=payload, urgent=False)
+            # posé comme verdict de la ligne : `_announced` le compte, un
+            # verdict ultérieur du même état ne réveille pas une seconde fois
+            message_id = _send_posed(
+                db, record["to"], text, text, lot=lot["id"], payload=payload,
+                urgent=False,
+                pose=lambda st, mid: st.ci.set_message(repo, int(row["run_id"]),
+                                                       "verdict", mid))
             out.append({"action": "verdict", "repo": repo, "run_id": row["run_id"],
                         "status": state, "to": record["to"], "mode": "wake",
                         "reason": "held verdicts: the awaited workflow rendered none",
