@@ -588,8 +588,9 @@ def fetch(repo: str, remote: str, target: str, *, tag_prefix: str = "") -> None:
     keeps its usual refusal of a moved tag.
 
     #10679: a concurrent fetch losing the ref update race (`cannot lock ref`)
-    is transient; when the target ref already holds the recovered
-    fast-forward value, the fetch continues instead of failing a cutoff.
+    is retried once when the target ref already holds the recovered
+    fast-forward value, and stays transient otherwise; a stale recovered
+    ref is never accepted without a successful retry.
     """
     if not isinstance(tag_prefix, str):
         raise ReleaseError("release fetch: tag prefix must be a string")
@@ -607,24 +608,37 @@ def fetch(repo: str, remote: str, target: str, *, tag_prefix: str = "") -> None:
 
     before = cutoff_tags() if prefix else {}
     forced = ["+refs/tags/%s*:refs/tags/%s*" % (prefix, prefix)] if prefix else []
-    proc = _git(repo, "fetch", "--tags", "--prune", remote, *forced,
-                "+refs/heads/%s:refs/remotes/%s/%s" % (target, remote, target),
-                timeout=300.0)
-    after = cutoff_tags() if prefix else {}
-    for ref, old in before.items():
-        new = after.get(ref)
-        if new and old != new:
-            print("tag fetch: %s moved %s -> %s" % (ref, old, new), file=sys.stderr)
-    if proc.returncode:
+    failure = None
+    for attempt in (0, 1):
+        proc = _git(repo, "fetch", "--tags", "--prune", remote, *forced,
+                    "+refs/heads/%s:refs/remotes/%s/%s" % (target, remote, target),
+                    timeout=300.0)
+        if not proc.returncode:
+            failure = None
+            break
         output = " ".join((proc.stderr or proc.stdout or "").split())
         detail = output[-1000:]
         message = "git fetch %s: %s" % (remote, detail or "failed")
         lowered = output.lower()
         if any(marker in lowered for marker in _FETCH_CONFLICT_MARKERS):
+            failure = (True, message)
+            break
+        if ("cannot lock ref" in lowered and attempt == 0
+                and _fetch_lock_race_recovered(repo, remote, target, output)):
+            # Retry: only a successful fetch proves the ref is fresh, never
+            # the older X a concurrent fetch may have written (Y < X < Z).
+            continue
+        failure = (False, message)
+        break
+    after = cutoff_tags() if prefix else {}
+    for ref, old in before.items():
+        new = after.get(ref)
+        if new and old != new:
+            print("tag fetch: %s moved %s -> %s" % (ref, old, new), file=sys.stderr)
+    if failure is not None:
+        permanent, message = failure
+        if permanent:
             raise ReleaseError("release fetch reference conflict: " + message)
-        if "cannot lock ref" in lowered and _fetch_lock_race_recovered(
-                repo, remote, target, output):
-            return
         raise TransientReleaseError(message)
 
 
