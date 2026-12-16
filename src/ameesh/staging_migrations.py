@@ -18,6 +18,50 @@ import sys
 from . import migrations
 
 POLICY_PATH = ".ameesh/staging-migrations.json"
+#: #10710: final train commit trace of a migration path renumbered by the
+#: train. Each line is `ameesh-migration-path: {json}` with `from`, `to` and
+#: the carrier `lot`; the staging gate reads it to resolve an old-path
+#: declaration whose key moved with the migration.
+TRACE_PREFIX = "ameesh-migration-path:"
+
+
+def trace_line(old: str, new: str, lot: int) -> str:
+    """One deterministic final-commit trace line for the old -> new path."""
+    return TRACE_PREFIX + " " + json.dumps(
+        {"from": old, "to": new, "lot": int(lot)}, sort_keys=True,
+        separators=(",", ":"))
+
+
+def parse_migration_trace(text: str) -> dict[str, str]:
+    """`{old path: new path}` read from the commit message trace lines.
+
+    A malformed or conflicting line is ignored (it can never grant an
+    acceptance); only non-empty repository-relative distinct paths count.
+    """
+    mapping: dict[str, str] = {}
+    if not isinstance(text, str):
+        return mapping
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith(TRACE_PREFIX):
+            continue
+        payload = stripped[len(TRACE_PREFIX):].strip()
+        try:
+            value = json.loads(payload)
+        except ValueError:
+            continue
+        if not isinstance(value, dict):
+            continue
+        old, new = value.get("from"), value.get("to")
+        if (not isinstance(old, str) or not isinstance(new, str)
+                or not old or not new or old == new
+                or "\n" in old or "\r" in old or "\n" in new or "\r" in new):
+            continue
+        if old in mapping and mapping[old] != new:
+            mapping.pop(old, None)
+            continue
+        mapping[old] = new
+    return mapping
 
 # A domain's implicit cast may reject a constant on an N-1 insert. Restrict
 # both the column type and explicit casts to known built-ins.
@@ -78,6 +122,9 @@ class Classification:
     #: trigger on a table created by the same migration, or one declared
     #: compatible with previous code, does not set it (#7655).
     creates_trigger: bool = False
+    #: #10710: old path of the declaration actually matched through the train
+    #: path trace, or None when the declaration is keyed by `path` directly.
+    declaration_path: str | None = None
 
 
 def load_policy(text=None):
@@ -769,7 +816,30 @@ def classify(sql, policy=None, *, proves_new=None):
     return Classification(kind, tuple(dict.fromkeys(reasons)), unsafe_trigger)
 
 
-def check(path, data, policy, *, read_file, signed_decision, proves_new=None):
+def _declaration_for(path, declarations, checksum, renumbered):
+    """The declaration entry for `path` and the path it is keyed under.
+
+    A direct entry keyed by `path` is authoritative. Otherwise the train path
+    trace resolves old paths that were renumbered into `path`; an entry under
+    such an old path is accepted only when its checksum is the current file's
+    checksum (the caller still verifies it). Never grants anything by itself.
+    """
+    if path in declarations:
+        return declarations[path], path
+    if renumbered:
+        old_paths = sorted(old for old, new in renumbered.items() if new == path)
+        for old in old_paths:
+            entry = declarations.get(old)
+            if isinstance(entry, dict) and entry.get("checksum") == checksum:
+                return entry, old
+        for old in old_paths:
+            if old in declarations:
+                return declarations[old], old
+    return {}, path
+
+
+def check(path, data, policy, *, read_file, signed_decision, proves_new=None,
+          renumbered=None):
     """The frozen policy entry itself is the reviewed migration declaration."""
     try:
         result = classify(data.decode("utf-8"), policy, proves_new=proves_new)
@@ -779,9 +849,16 @@ def check(path, data, policy, *, read_file, signed_decision, proves_new=None):
         return result
     reason = "%s: %s (%s)" % (path, result.kind, "; ".join(result.reasons))
     checksum = hashlib.sha256(data).hexdigest()
-    declaration = policy.get("declarations", {}).get(path, {})
+    declarations = policy.get("declarations", {})
+    if not isinstance(declarations, dict):
+        declarations = {}
+    declaration, declaration_path = _declaration_for(
+        path, declarations, checksum, renumbered)
     if not isinstance(declaration, dict) or declaration.get("checksum") != checksum:
         raise Refused(reason + "; missing declaration for this checksum")
+    if declaration_path != path:
+        result = Classification(result.kind, result.reasons, result.creates_trigger,
+                                declaration_path)
     lot = declaration.get("lot")
     if type(lot) is not int or lot <= 0:
         raise Refused(reason + "; carrier lot required")
@@ -813,7 +890,26 @@ class GitTree:
             raise Refused("a full frozen commit SHA is required")
         self.repo, self.sha = repo, sha
         self._grep_cache = {}
+        self._migration_paths = None
         self.git("rev-parse", "--verify", sha + "^{commit}")
+
+    def migration_paths(self):
+        """#10710: old -> new path trace of the train commit(s) in history.
+
+        The checked commit's own message is read first (the final train commit
+        carries the lines). A later landing commit inherits the tree without
+        repeating them: its first-parent history is read up to 50 commits.
+        """
+        if self._migration_paths is not None:
+            return self._migration_paths
+        message = self.git("show", "-s", "--format=%B", self.sha).decode("utf-8", "replace")
+        mapping = parse_migration_trace(message)
+        if not mapping:
+            log = self.git("log", "--first-parent", "-n", "50", "--format=%B",
+                           self.sha).decode("utf-8", "replace")
+            mapping = parse_migration_trace(log)
+        self._migration_paths = mapping
+        return mapping
 
     def git(self, *args):
         try:
@@ -925,15 +1021,20 @@ def _history_prover(tree, path):
 
 def inventory(tree, paths, *, signed_decision):
     policy, rows, refused = tree.policy(), [], False
+    renumbered = tree.migration_paths()
     for path in dict.fromkeys(paths):
         try:
             data = tree.read(path)
             classification = check(path, data, policy, read_file=tree.read,
                                    signed_decision=signed_decision,
-                                   proves_new=_history_prover(tree, path))
-            rows.append(dict(path=path, checksum=hashlib.sha256(data).hexdigest(),
-                             classification=classification.kind,
-                             reasons=list(classification.reasons), allowed=True))
+                                   proves_new=_history_prover(tree, path),
+                                   renumbered=renumbered)
+            row = dict(path=path, checksum=hashlib.sha256(data).hexdigest(),
+                       classification=classification.kind,
+                       reasons=list(classification.reasons), allowed=True)
+            if classification.declaration_path:
+                row["renumbered_from"] = classification.declaration_path
+            rows.append(row)
         except Refused as exc:
             refused = True
             rows.append(dict(path=path, allowed=False, reason=str(exc)))

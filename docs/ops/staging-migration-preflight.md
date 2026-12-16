@@ -45,6 +45,16 @@ For a relaxation, add this entry before applying:
 }
 ```
 
+When the train renumbers an added migration (#10710), it moves the
+declaration key to the new path (and any renamed restore path) only when the
+SQL checksum is unchanged and matches the declared checksum; a changed
+checksum leaves the declaration under the old path and the gate refuses it.
+The final train commit carries one `ameesh-migration-path: {"from":…,"to":…,"lot":N}`
+line per renamed file. If a declaration is still keyed by the old path, the
+gate resolves it through that trace, accepts it only at the same checksum,
+and records `renumbered_from` in the report row. A direct declaration keyed by
+the current path always takes precedence.
+
 The frozen entry itself is the declaration reviewed with the migration's lot.
 No extra note is required. The restore path must be a regular nonempty file in
 the same frozen tree, with a name ending in `_restore.sql`. This checks its

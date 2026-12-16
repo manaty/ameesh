@@ -13,12 +13,14 @@ travels in the immutable train plan and in the final commit message.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 import tempfile
 from dataclasses import dataclass
 
-from . import migrations, plan_git, resolutions
+from . import migrations, plan_git, resolutions, staging_migrations
 from .train import MemberDeferred, TrainError
 
 #: a numbered migration file, any width (Nexlink 3, ameesh 4)
@@ -168,6 +170,89 @@ def _rename(row: dict, name: str, reason: str) -> MemberDeferred:
     return MemberDeferred(row, "migration %s: %s" % (name, reason))
 
 
+def _optional_read(path: str, ref: str, name: str) -> bytes | None:
+    mode = _mode(path, ref, name)
+    if not mode:
+        return None
+    if mode not in REGULAR:
+        raise TrainError("staging artifact %s is not a regular file" % name)
+    return _read(path, ref, name)
+
+
+def _substitute_names(value, names: dict[str, str], pattern):
+    """Rewrite renumbered basenames in a declaration entry (its restore path)."""
+    if pattern is None:
+        return value
+    if isinstance(value, str):
+        return pattern.sub(lambda match: names[match.group()], value)
+    if isinstance(value, list):
+        return [_substitute_names(item, names, pattern) for item in value]
+    if isinstance(value, dict):
+        return {key: _substitute_names(item, names, pattern)
+                for key, item in value.items()}
+    return value
+
+
+#: sentinel: the staging policy is unreadable (not a schema-v1-like object)
+_UNREADABLE_POLICY = object()
+
+
+def _rewrite_staging_policy(text: bytes, renames: dict[str, str],
+                            names: dict[str, str], old_bytes: dict[str, bytes],
+                            new_bytes: dict[str, bytes], row: dict):
+    """#10710: move the staging declaration key with its unchanged migration.
+
+    A declaration is keyed by migration path and carries the SQL checksum. When
+    the renumbering leaves the migration bytes (and so its checksum) identical
+    and the declaration is bound to that exact checksum, its key, restore path
+    and other string path references follow the path correspondence. A changed
+    checksum is never silently re-bound: the declaration stays untouched under
+    its old key, so the staging gate keeps refusing it. Returns None when the
+    file is not a readable policy or no declaration moves.
+    """
+    try:
+        data = json.loads(text.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return _UNREADABLE_POLICY
+    if not isinstance(data, dict) or not isinstance(data.get("declarations"), dict):
+        return _UNREADABLE_POLICY
+    declarations = data["declarations"]
+    pattern = None
+    if names:
+        pattern = re.compile("|".join(re.escape(name) for name in
+                                     sorted(names, key=len, reverse=True)))
+    moves: dict[str, tuple[str, dict]] = {}
+    for old_path, new_path in sorted(renames.items()):
+        if old_path not in old_bytes or old_path not in new_bytes:
+            continue
+        entry = declarations.get(old_path)
+        if not isinstance(entry, dict):
+            continue
+        old_sum = hashlib.sha256(old_bytes[old_path]).hexdigest()
+        new_sum = hashlib.sha256(new_bytes[old_path]).hexdigest()
+        if old_sum != new_sum or entry.get("checksum") != old_sum:
+            continue
+        moves[old_path] = (new_path, _substitute_names(entry, names, pattern))
+    if not moves:
+        return None
+    staying = set(declarations) - set(moves)
+    destinations = set()
+    for old_path, (new_path, _entry) in sorted(moves.items()):
+        if new_path in destinations:
+            raise _rename(row, old_path, "two declarations would share %s" % new_path)
+        destinations.add(new_path)
+        if new_path in staying:
+            raise _rename(row, old_path,
+                          "staging declaration destination %s already exists" % new_path)
+    updated = {key: value for key, value in declarations.items() if key not in moves}
+    for _old_path, (new_path, entry) in sorted(moves.items(),
+                                               key=lambda item: item[1][0]):
+        updated[new_path] = entry
+    data = dict(data)
+    data["declarations"] = {key: updated[key] for key in sorted(updated)}
+    return (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
 def rewrite(path: str, base: str, head: str, target: Layout, row: dict, *,
             expected: dict | list | None = None, allocator=None) -> dict | None:
     """Renumber the migrations one clean merge adds, and return the new tree.
@@ -291,8 +376,9 @@ def rewrite(path: str, base: str, head: str, target: Layout, row: dict, *,
     name_pattern = re.compile("|".join(re.escape(name) for name in
                                      sorted(names, key=len, reverse=True)))
     rewritten: dict[str, bytes] = {}
+    policy_path = staging_migrations.POLICY_PATH
     for status, name in changes:
-        if status not in ("A", "M"):
+        if status not in ("A", "M") or name == policy_path:
             continue
         data = _read(path, head, name)
         try:
@@ -306,6 +392,32 @@ def rewrite(path: str, base: str, head: str, target: Layout, row: dict, *,
             changed = _comment_numbers(changed, source_old[name], new_for_old[source_old[name]])
         if changed != text:
             rewritten[name] = changed.encode("utf-8")
+    old_bytes = {old_name: _read(path, head, old_name) for old_name in renames}
+    new_bytes = {old_name: rewritten.get(old_name, data)
+                 for old_name, data in old_bytes.items()}
+    policy_data = _optional_read(path, head, policy_path)
+    if policy_data is not None:
+        policy_text = _rewrite_staging_policy(
+            policy_data, renames, names, old_bytes, new_bytes, row)
+        if policy_text is _UNREADABLE_POLICY and any(
+                status in ("A", "M") and name == policy_path
+                for status, name in changes):
+            # Unreadable policy: keep the previous textual path substitution;
+            # the staging gate will still refuse a malformed policy.
+            try:
+                policy_source = policy_data.decode("utf-8")
+            except UnicodeDecodeError:
+                policy_source = None
+            policy_text = None
+            if policy_source is not None:
+                changed = name_pattern.sub(lambda match: names[match.group()],
+                                           policy_source)
+                if changed != policy_source:
+                    policy_text = changed.encode("utf-8")
+        elif policy_text is _UNREADABLE_POLICY:
+            policy_text = None
+        if policy_text is not None and policy_text != policy_data:
+            rewritten[policy_path] = policy_text
     resolutions._check(_run(path, "checkout", "-q", "-f", "--detach", head),
                        "checkout migration composition")
     for name, content in rewritten.items():

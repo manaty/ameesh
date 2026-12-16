@@ -1162,8 +1162,17 @@ restée 4 h fusionnée sans être déployée, actualisées selon le
    fige l'arbre et le delta, la renumérotation doit donc précéder la
    qualification. Les réservations L122 sont déplacées (ou ajoutées) avant
    la publication (journal « before: … »), le plan porte une correspondance
-   (`reserved`/`landed`) par numéro et le commit final une ligne
-   `ameesh-migration: <lot> <ancien> <nouveau>` par numéro. Après promotion
+   (`reserved`/`landed`) par numéro et une entrée `files` par fichier renommé
+   (`from`/`to`), et le commit final une ligne
+   `ameesh-migration: <lot> <ancien> <nouveau>` par numéro ainsi qu'une ligne
+   `ameesh-migration-path: {"from":…,"to":…,"lot":N}` par fichier renommé
+   (#10710). La renumérotation déplace aussi la clé de déclaration
+   `.ameesh/staging-migrations.json` de l'ancien chemin vers le nouveau
+   (chemins `restore` compris) seulement quand le checksum SQL déclaré est
+   inchangé ; un checksum différent laisse la déclaration sur l'ancien chemin
+   et la porte staging la refuse. La porte staging reconnaît une déclaration
+   restée sous l'ancien chemin grâce à cette trace, au même checksum
+   uniquement, et l'inscrit (`renumbered_from`) dans son rapport. Après promotion
    confirmée, le premier numéro atterri est enregistré (`migration_landed`,
    la correspondance complète reste dans le plan et le journal) et toutes les
    réservations du lot sont libérées. Le train reste inactif : ce raccord ne

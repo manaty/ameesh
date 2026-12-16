@@ -11,8 +11,8 @@ import os
 import subprocess
 import time
 
-from . import (land, merge_queue, plan_git, radar, resolutions, staging_union,
-               train_ci, train_migrations, train_transports)
+from . import (land, merge_queue, plan_git, radar, resolutions, staging_migrations,
+               staging_union, train_ci, train_migrations, train_transports)
 from .canon import FETCH_TIMEOUT, GitError
 from .train import MemberDeferred, TrainError, TrainObjectMissing, digest, identity
 
@@ -283,6 +283,11 @@ class Repository:
         message += "".join("ameesh-migration: %d %d %d\n" % (
             entry["work_item_id"], entry["reserved"], entry["landed"])
             for entry in recorded_migrations)
+        message += "".join(
+            staging_migrations.trace_line(moved["from"], moved["to"],
+                                          entry["work_item_id"]) + "\n"
+            for entry in recorded_migrations
+            for moved in entry.get("files", ()))
         message += "".join("ameesh-work: %d\n" % r["work_item_id"] for r in rows)
         parents = list(dict.fromkeys([base] + ([sync["sha"]] if sync is not None else [])
                                      + [r["frozen_sha"] for r in rows]
