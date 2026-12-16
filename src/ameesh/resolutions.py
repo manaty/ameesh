@@ -72,7 +72,7 @@ import time
 import warnings
 from contextlib import contextmanager
 
-from . import migrations, plan_git, review_provenance, storage, work
+from . import migrations, plan_git, review_provenance, staging_union, storage, work
 from .platform.process import git_process_in
 from .canon import (FETCH_TIMEOUT, GIT_TIMEOUT, NO_LAZY_FETCH, GitError, _git,
                     _git_env)
@@ -1181,9 +1181,17 @@ def open_resolution(db, lot: int, other: int, *, repo: str | None = None) -> dic
                      *_attr_args(ctx.get("target_head")),
                      "merge", "--no-ff", "--no-commit", "--quiet", ctx["other_tip"])
         files = unmerged(path)
+        refused = None
+        try:
+            # #10651: the keyed staging file is merged key by key; only a
+            # divergent key (named) is left to the agent
+            unioned = staging_union.resolve_index(path, files)
+        except staging_union.UnionRefused as exc:
+            unioned, refused = [], str(exc)
+        files = [f for f in files if f not in unioned]
         if merge.returncode == 0 or not files:
             _remove_worktree(repo, path)
-            if merge.returncode != 0:
+            if merge.returncode != 0 and not unioned:
                 raise ResolveError("git merge %s into %s failed: %s"
                                    % (ctx["other"]["branch"], ctx["lot"]["branch"],
                                       _err(merge)))
@@ -1199,6 +1207,10 @@ def open_resolution(db, lot: int, other: int, *, repo: str | None = None) -> dic
                 "target_head": ctx.get("target_head"),
                 "lot_tip": ctx["lot_tip"], "other_tip": ctx["other_tip"], "files": files,
                 "replayed": replayed, "primed": primed}
+        if unioned:
+            meta["unioned"] = unioned
+        if refused:
+            meta["union_refused"] = refused
         with open(_meta_path(path), "w", encoding="utf-8") as fh:
             json.dump(meta, fh, indent=1)
     except BaseException:
@@ -2213,10 +2225,16 @@ class Replayer:
             if not files:
                 return {"state": "error", "files": [], "remaining": [],
                         "error": _err(merge)[:300]}
+            try:
+                # #10651: the keyed staging file is merged key by key
+                unioned = staging_union.resolve_index(self.path, files)
+            except staging_union.UnionRefused:
+                unioned = []
             exclude_generated(self.path, files, generated)
             _check(_run(self.path, "-c", "rerere.enabled=true", "-c", "rerere.autoUpdate=false",
                         "rerere"), "rerere")
-            remaining = [f for f in rerere_remaining(self.path) if f not in generated]
+            remaining = [f for f in rerere_remaining(self.path)
+                         if f not in generated and f not in unioned]
             if export is not None:
                 export(self.path, sorted(set(files) - set(remaining) - set(generated)))
             return {"state": "stale" if remaining else "prepared", "files": files,

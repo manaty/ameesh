@@ -78,7 +78,7 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 
-from . import plan_git
+from . import plan_git, staging_union
 from .canon import GIT_TIMEOUT, NO_LAZY_FETCH, GitError, _git, _git_env
 
 SCHEMA = "ameesh-radar/1"
@@ -686,15 +686,40 @@ def trial_merge(repo: str, objects: str, scratch: str, a: str, b: str, *,
     listes centrales) sont lus dans l'arbre de la cible, et non dans ce que
     la copie locale a d'extrait. Pour une paire de lots, `attributes_tree`
     nomme cette cible même si aucun des lots n'en porte les attributs (#1610).
-    Par défaut, `a` est la cible de la fusion."""
+    Par défaut, `a` est la cible de la fusion.
+
+    #10651 : `.ameesh/staging-migrations.json` en conflit est fusionné clé
+    par clé (`staging_union`), comme le train et `work resolve` le font ; il
+    ne reste en conflit que si cette union est refusée."""
     proc = _scratch_git(repo, objects, scratch, "-c",
                         "attr.tree=%s" % (attributes_tree or a),
-                        "merge-tree", "--write-tree", "-z",
-                        "--name-only", "--no-messages", a, b)
+                        "merge-tree", "--write-tree", "-z", "--no-messages", a, b)
     if proc.returncode not in (0, 1):
         return None
-    out = _lines(proc)[1:]
-    return sorted(set(out)) if proc.returncode == 1 else []
+    if proc.returncode == 0:
+        return []
+    stages: dict[str, dict[int, str]] = {}
+    for entry in _lines(proc)[1:]:
+        info, _, path = entry.partition("\t")
+        parts = info.split()
+        if len(parts) != 3 or not path:
+            return None
+        stages.setdefault(path, {})[int(parts[2])] = parts[1]
+    files = sorted(stages)
+    if staging_union.PATH in stages:
+        def blob(oid):
+            if oid is None:
+                return None
+            got = _scratch_git(repo, objects, scratch, "cat-file", "blob", oid)
+            return got.stdout if got.returncode == 0 else None
+        one = stages[staging_union.PATH]
+        try:
+            staging_union.merge(*(blob(one.get(n)) for n in (1, 2, 3)))
+        except staging_union.UnionRefused:
+            pass
+        else:
+            files.remove(staging_union.PATH)
+    return files
 
 
 def _changed(repo: str, base: str, tip: str) -> tuple[list[str], list[str]]:

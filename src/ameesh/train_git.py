@@ -11,8 +11,8 @@ import os
 import subprocess
 import time
 
-from . import (land, merge_queue, plan_git, radar, resolutions, train_ci,
-               train_migrations, train_transports)
+from . import (land, merge_queue, plan_git, radar, resolutions, staging_union,
+               train_ci, train_migrations, train_transports)
 from .canon import FETCH_TIMEOUT, GitError
 from .train import MemberDeferred, TrainError, TrainObjectMissing, digest, identity
 
@@ -151,8 +151,15 @@ class Repository:
             "merge", "--no-ff", "--no-commit", "--quiet", sha)
         if proc.returncode:
             files = resolutions.unmerged(self.clone.path)
+            try:
+                # #10651: the keyed staging file is merged key by key
+                unioned = staging_union.resolve_index(self.clone.path, files)
+            except staging_union.UnionRefused as exc:
+                resolutions._run(self.clone.path, "merge", "--abort")
+                raise TrainError("main sync conflict main=%s base=%s: %s"
+                                 % (sha, base, exc)) from exc
             resolutions.exclude_generated(self.clone.path, files, paths)
-            others = [name for name in files if name not in paths]
+            others = [name for name in files if name not in paths and name not in unioned]
             if not files or others:
                 resolutions._run(self.clone.path, "merge", "--abort")
                 raise TrainError("main sync conflict main=%s base=%s files=%s" % (

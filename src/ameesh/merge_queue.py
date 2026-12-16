@@ -47,7 +47,7 @@ import time
 from collections.abc import Mapping
 from types import SimpleNamespace
 
-from . import packet_guard, plan_git, storage, work
+from . import packet_guard, plan_git, staging_union, storage, work
 from .canon import FETCH_TIMEOUT, GitError
 
 STATES = ("queued", "landing", "landed", "ejected")
@@ -4137,13 +4137,22 @@ def _stack(replayer, target_head: str, lots: list[dict], rows: list[dict], *,
                                     dirs_exist_ok=True)
             merge = run(path, "-c", "rerere.enabled=false", "-c", "rerere.autoUpdate=false",
                         "merge", "--no-ff", "--no-commit", "--quiet", one["tip"])
-            state, files = "clean", []
+            state, files, unioned = "clean", [], []
             if merge.returncode != 0:
                 files = resolutions.unmerged(path)
+                try:
+                    # #10651: merged key by key, like the landing does
+                    unioned = staging_union.resolve_index(path, files)
+                except staging_union.UnionRefused as exc:
+                    run(path, "merge", "--abort")
+                    run(path, "reset", "-q", "--hard", base)
+                    out[lot] = {"state": "conflict", "files": [staging_union.PATH],
+                                "error": str(exc)[:300]}
+                    continue
                 resolutions.exclude_generated(path, files, paths)
                 resolutions._check(run(path, "-c", "rerere.enabled=true", "-c",
                                        "rerere.autoUpdate=false", "rerere"), "rerere")
-                others = [f for f in files if f not in paths]
+                others = [f for f in files if f not in paths and f not in unioned]
                 remaining = [f for f in resolutions.rerere_remaining(path) if f not in paths] \
                     if others else []
                 left = sorted(set(remaining) | set(resolutions.with_markers(path, others)))
@@ -4166,7 +4175,8 @@ def _stack(replayer, target_head: str, lots: list[dict], rows: list[dict], *,
                     continue
             resolutions._check(run(path, "-c", "rerere.enabled=false", "commit", "--quiet",
                                    "--no-verify", "-m", "queue: #%d" % lot), "commit")
-            out[lot] = {"state": state, "files": [f for f in files if f not in paths]}
+            out[lot] = {"state": state,
+                        "files": [f for f in files if f not in paths and f not in unioned]}
             stacked.append(lot)
     finally:
         run(path, "reset", "-q", "--hard")

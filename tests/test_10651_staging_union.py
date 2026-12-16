@@ -1,0 +1,183 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""#10651: `.ameesh/staging-migrations.json` merged key by key in the train,
+the landing, the radar and `work resolve`, instead of an end-of-file conflict."""
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+from ameesh import land, radar, staging_union
+
+SCHEMA = "ameesh-staging-migrations/1"
+
+
+def _text(declarations, **extra):
+    return (json.dumps(dict(schema=SCHEMA, declarations=declarations, **extra),
+                       indent=2, ensure_ascii=False) + "\n").encode()
+
+
+def _entry(lot, checksum="a" * 64):
+    return {"checksum": checksum, "lot": lot,
+            "restore": "src/ameesh/migrations/rollback/%d_restore.sql" % lot}
+
+
+K1 = "src/ameesh/migrations/0700_one.sql"
+K2 = "src/ameesh/migrations/0701_two.sql"
+K0 = "src/ameesh/migrations/0600_old.sql"
+
+
+class MergeTest(unittest.TestCase):
+    def test_one_addition_per_side_is_a_sorted_union(self):
+        base = _text({K0: _entry(1)})
+        out = staging_union.merge(base, _text({K0: _entry(1), K2: _entry(2)}),
+                                  _text({K0: _entry(1), K1: _entry(3)}))
+        data = json.loads(out)
+        self.assertEqual(list(data["declarations"]), [K0, K1, K2])
+        self.assertEqual(data["schema"], SCHEMA)
+        self.assertTrue(out.endswith(b"}\n"))
+
+    def test_same_key_identical_content_is_kept(self):
+        base = _text({})
+        side = _text({K1: _entry(3)})
+        self.assertEqual(json.loads(staging_union.merge(base, side, side))["declarations"],
+                         {K1: _entry(3)})
+
+    def test_same_key_divergent_content_is_a_named_refusal(self):
+        with self.assertRaises(staging_union.UnionRefused) as caught:
+            staging_union.merge(_text({}), _text({K1: _entry(3)}),
+                                _text({K1: _entry(3, "b" * 64)}))
+        self.assertIn(K1, str(caught.exception))
+
+    def test_malformed_side_is_refused(self):
+        for bad in (b"{not json", _text({}).replace(SCHEMA.encode(), b"other/2"),
+                    b'{"schema": "%s", "declarations": []}' % SCHEMA.encode()):
+            with self.assertRaises(staging_union.UnionRefused):
+                staging_union.merge(_text({}), _text({K1: _entry(3)}), bad)
+
+    def test_one_sided_removal_and_change_win(self):
+        base = _text({K0: _entry(1), K1: _entry(3)})
+        ours = _text({K1: _entry(3, "c" * 64)})           # K0 removed, K1 changed
+        theirs = _text({K0: _entry(1), K1: _entry(3), K2: _entry(2)})
+        self.assertEqual(json.loads(staging_union.merge(base, ours, theirs))["declarations"],
+                         {K1: _entry(3, "c" * 64), K2: _entry(2)})
+
+    def test_removal_against_change_is_refused(self):
+        base = _text({K1: _entry(3)})
+        with self.assertRaises(staging_union.UnionRefused):
+            staging_union.merge(base, _text({}), _text({K1: _entry(3, "d" * 64)}))
+
+    def test_deleted_file_is_refused(self):
+        with self.assertRaises(staging_union.UnionRefused):
+            staging_union.merge(_text({}), None, _text({K1: _entry(3)}))
+
+    def test_other_keys_merge_three_ways_as_whole_values(self):
+        rule = {"additive": [{"pattern": "x", "reason": "#1: r"}]}
+        out = staging_union.merge(_text({}), _text({K1: _entry(3)}, exceptions=rule),
+                                  _text({K2: _entry(2)}))
+        self.assertEqual(json.loads(out)["exceptions"], rule)
+        other = {"additive": [{"pattern": "y", "reason": "#2: r"}]}
+        with self.assertRaises(staging_union.UnionRefused):
+            staging_union.merge(_text({}), _text({}, exceptions=rule),
+                                _text({}, exceptions=other))
+
+    def test_order_does_not_depend_on_the_side(self):
+        base = _text({K0: _entry(1)})
+        a, b = _text({K0: _entry(1), K2: _entry(2)}), _text({K0: _entry(1), K1: _entry(3)})
+        self.assertEqual(staging_union.merge(base, a, b), staging_union.merge(base, b, a))
+
+
+def _git(cwd, *args, check=True):
+    proc = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True,
+                          check=False, env=dict(os.environ, GIT_AUTHOR_NAME="t",
+                                                GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
+                                                GIT_COMMITTER_EMAIL="t@t"))
+    if check and proc.returncode:
+        raise AssertionError(proc.stderr)
+    return proc.stdout.strip()
+
+
+class _Replayer:
+    """What `land.merge` needs from a replayer when no resolution is recorded."""
+    def __init__(self, path):
+        self.path = path
+
+    def _empty_cache(self):
+        pass
+
+    def trained(self):
+        return []
+
+
+class GitMergeTest(unittest.TestCase):
+    """Two lots that each append a declaration at the end of the file."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="ameesh-10651-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.repo = os.path.join(self.tmp, "repo")
+        os.makedirs(os.path.join(self.repo, ".ameesh"))
+        _git(self.repo, "init", "-q", "-b", "main")
+        self.base = self._commit({K0: _entry(1)}, "base")
+        self.one = self._commit({K0: _entry(1), K1: _entry(3)}, "lot one", parent=self.base)
+        self.two = self._commit({K0: _entry(1), K2: _entry(2)}, "lot two", parent=self.base)
+        self.bad = self._commit({K0: _entry(1), K1: _entry(3, "e" * 64)}, "divergent",
+                                parent=self.base)
+
+    def _commit(self, declarations, message, parent=None):
+        if parent:
+            _git(self.repo, "checkout", "-q", "--detach", parent)
+        with open(os.path.join(self.repo, staging_union.PATH), "wb") as fh:
+            fh.write(_text(declarations))
+        _git(self.repo, "add", "-A")
+        _git(self.repo, "commit", "-q", "-m", message)
+        return _git(self.repo, "rev-parse", "HEAD")
+
+    def _row(self, sha, lot=2):
+        return {"work_item_id": lot, "frozen_sha": sha, "title": "t", "branch": "lot/%d" % lot}
+
+    def test_git_alone_conflicts_on_the_appended_entries(self):
+        """The witness: without the union, git leaves an end-of-file conflict."""
+        _git(self.repo, "checkout", "-q", "--detach", self.one)
+        proc = subprocess.run(["git", "-C", self.repo, "merge", "--no-commit", self.two],
+                              capture_output=True, check=False)
+        self.assertNotEqual(proc.returncode, 0)
+        _git(self.repo, "merge", "--abort")
+
+    def test_land_merge_unions_two_declarations(self):
+        merged = land.merge(_Replayer(self.repo), self.one, self._row(self.two), [])
+        self.assertEqual(merged["state"], "clean")
+        self.assertEqual(merged["files"], [])
+        self.assertEqual(merged["unioned"], [staging_union.PATH])
+        data = json.loads(_git(self.repo, "show", "%s:%s" % (merged["sha"], staging_union.PATH)))
+        self.assertEqual(list(data["declarations"]), [K0, K1, K2])
+
+    def test_land_merge_refuses_a_divergent_key_by_name(self):
+        merged = land.merge(_Replayer(self.repo), self.one, self._row(self.bad), [])
+        self.assertEqual(merged["state"], "conflict")
+        self.assertEqual(merged["files"], [staging_union.PATH])
+        self.assertIn(K1, merged["error"])
+        self.assertEqual(_git(self.repo, "status", "--porcelain", "--untracked-files=no"), "")
+
+    def test_radar_trial_merge_sees_no_conflict(self):
+        scratch = os.path.join(self.tmp, "scratch")
+        os.makedirs(scratch)
+        objects = os.path.join(self.repo, ".git", "objects")
+        self.assertEqual(radar.trial_merge(self.repo, objects, scratch, self.one, self.two), [])
+        self.assertEqual(radar.trial_merge(self.repo, objects, scratch, self.one, self.bad),
+                         [staging_union.PATH])
+
+    def test_resolve_index_stages_the_union_in_a_conflicted_worktree(self):
+        """What `work resolve` and the main sync do after their `git merge`."""
+        _git(self.repo, "checkout", "-q", "--detach", self.one)
+        _git(self.repo, "merge", "--no-commit", self.two, check=False)
+        files = _git(self.repo, "diff", "--name-only", "--diff-filter=U").split()
+        self.assertEqual(staging_union.resolve_index(self.repo, files), [staging_union.PATH])
+        self.assertEqual(_git(self.repo, "diff", "--name-only", "--diff-filter=U"), "")
+        with open(os.path.join(self.repo, staging_union.PATH), "rb") as fh:
+            self.assertEqual(list(json.loads(fh.read())["declarations"]), [K0, K1, K2])
+
+
+if __name__ == "__main__":
+    unittest.main()
