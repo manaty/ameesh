@@ -162,6 +162,30 @@ class HostIdleTest(unittest.TestCase):
         self.assertEqual(self.project(lots=[dict(session, id=43, assignee='worker')],
                                       session_lots={42})['state'], 'busy')
 
+    def test_10672_wake_of_a_session_lot_owned_elsewhere_does_not_hold_host(self):
+        """A wake on a lot held only as another agent's session is not this
+        host's work.
+
+        #10672: AG1 (burst) stayed `busy` after staging from 09:03Z without
+        turn, lease or run: its agent codex1 kept #10664 as its session, a
+        lot assigned to mty-nxl-rel-01 on AG3 whose unanswered wake (due
+        09:04Z) stayed armed. `wake_holds` was applied to that session-only
+        lot and kept AG1 from draining. Its wake belongs to the lot's owner
+        and host, never to the reviewer's host.
+        """
+        session = dict(id=10664, state='validated', assignee='other',
+                       updated_ts=NOW - 100, wake_ts=NOW - 3600)
+        for wake in (NOW - 3600, NOW + 60, NOW + 1799):
+            with self.subTest(wake=wake):
+                out = self.project(lots=[dict(session, wake_ts=wake)],
+                                   session_lots={10664})
+                self.assertEqual(out['state'], 'idle')
+                self.assertEqual(out['idle_since'], 7600)
+        # An own assigned lot (not session-only) keeps the same wake rule.
+        own = dict(id=43, state='blocked', assignee='worker',
+                   updated_ts=NOW - 100, wake_ts=NOW - 3600)
+        self.assertEqual(self.project(lots=[own])['state'], 'busy')
+
     def test_9968_a_third_party_note_on_a_waiting_lot_is_not_host_activity(self):
         """A pilot's or a mechanism's note on a waiting lot does not count.
 
