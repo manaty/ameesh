@@ -169,7 +169,7 @@ class OffloadedContractsTest(unittest.TestCase):
                 host="ameesh-agents-3", tooling=TOOLING)
         self.assertEqual(local.call_args.args[1], ["tests.test_5947_preflight_cli_n_moins_1"])
         self.assertEqual(call.call_args.args[1], "ameesh-agents-3")
-        self.assertIn("--parallel 2 --flow", call.call_args.args[2])
+        self.assertRegex(call.call_args.args[2], r"--parallel 2 --echeance \$\(\( debut\+\d+ < \d+ \? debut\+\d+ : \d+ \)\) --flow")
         self.assertEqual(run.returncode, 0)
         self.assertEqual(run.executor, "ameesh-agents-3")
         self.assertEqual(run.offload_refused, "")

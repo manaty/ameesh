@@ -41,7 +41,9 @@ La mesure (`--measure`) reste série : ses couvertures ne se fusionnent pas.
 arrête ses processus et finit d'elle-même, non concluante (`fin` `interrompu`,
 `raison` `echeance`, ses `restants`), au lieu d'être annulée par le plafond du
 job : la nocturne psql finissait « cancelled » (7/16 le 25/11, 10/16 le
-26/11). L'exécution série ne la lit pas.
+26/11). #10657 : une part série (une unité, `--parallel 1`) avec `--plan` et
+`--echeance` est jouée par un seul processus enfant supervisé, pour la même
+fin ; sans plan, l'exécution série ne la lit pas.
 
 #6803 — **une base par processus** : un schéma ne cloisonne ni les verrous
 consultatifs (`pg_try_advisory_xact_lock(hashtextextended('vm-adapter:burst',
@@ -1502,12 +1504,19 @@ def run_parallel(args) -> int | None:
     unites, pesees = _affiner_unites(unites, pesees, _poids_par_test(args.driver))
     charge = sum(pesees.values())
     processus = min(parallel_count(charge, max(1, args.parallel)), max(1, len(pesees)))
+    if args.parallel <= 1:
+        # #10657 : supervisée pour sa seule échéance, la part reste série
+        processus = 1
     if plafond is not None and processus > plafond:
         print(f"#3945 : {processus} processus ramenés à {plafond} ({host_cpus()} vCPU, "
               f"{runners_hote} runners par hôte)", file=sys.stderr, flush=True)
         processus = plafond
     shards = [s for s in split(pesees, processus) if s]
-    if len(shards) <= 1:  # une seule unité : rien à paralléliser
+    # une seule unité : rien à paralléliser. #10657 : sauf sous `--echeance`,
+    # que seul ce chemin tient ; un processus enfant la joue alors, et la part
+    # rend sa fin `interrompu` et ses restants avant le plafond du job (B/P1
+    # mty-amh-impl-11 : en série, le job coupé perdait le flux)
+    if not shards or (len(shards) <= 1 and getattr(args, "echeance", None) is None):
         return None
     base_tmp = os.environ.get("RUNNER_TEMP") or None
     tmp = tempfile.mkdtemp(prefix="ameesh-parts-", dir=base_tmp)
@@ -1672,7 +1681,9 @@ def run_parallel(args) -> int | None:
 
 def run(args) -> int:
     signal.signal(signal.SIGINT, signal.default_int_handler)
-    if getattr(args, "parallel", 1) > 1 and not os.environ.get(PARALLEL_ENV):
+    # #10657 : `--echeance` passe aussi par la part supervisée, même en série
+    if (getattr(args, "parallel", 1) > 1 or getattr(args, "echeance", None) is not None) \
+            and not os.environ.get(PARALLEL_ENV):
         resultat = run_parallel(args)
         if resultat is not None:
             return resultat
@@ -1844,8 +1855,10 @@ def main(argv: list[str] | None = None) -> int:
                            help="borne chaque test sous mesure (secondes, défaut %(default)s) ; "
                            "0 la désactive (#3604)")
             p.add_argument("--echeance", type=float, default=None,
-                           help="#8291 : instant (epoch) où la part parallèle s'arrête "
-                           "d'elle-même, non concluante, avant le plafond du job")
+                           help="#8291 : instant (epoch) où la part s'arrête "
+                           "d'elle-même, non concluante, avant le plafond du job ; "
+                           "#10657 : une part série avec --plan est alors jouée "
+                           "par un processus enfant supervisé")
             p.add_argument("--module-timeout", type=float, default=None,
                            help="#8533 : part de chaque module (secondes, depuis son "
                            "premier test) ; au-delà, ses tests sont sautés, non "

@@ -53,6 +53,8 @@ class RefusedOffloadReplayBoundTest(unittest.TestCase):
         clock = mock.Mock()
         now = [0.0]
         clock.monotonic.side_effect = lambda: now[0]
+        # #10657 : l'échéance du déport lit aussi l'horloge murale
+        clock.time.side_effect = lambda: 1_800_000_000.0 + now[0]
 
         def refuse(*args, **kwargs):
             now[0] += wait
@@ -94,6 +96,8 @@ class RefusedOffloadReplayBoundTest(unittest.TestCase):
         clock = mock.Mock()
         now = [0.0]
         clock.monotonic.side_effect = lambda: now[0]
+        # #10657 : l'échéance du déport lit aussi l'horloge murale
+        clock.time.side_effect = lambda: 1_800_000_000.0 + now[0]
         calls = []
 
         def snapshot(*args, **kwargs):
@@ -125,6 +129,8 @@ class RefusedOffloadReplayBoundTest(unittest.TestCase):
         clock = mock.Mock()
         now = [210.0]
         clock.monotonic.side_effect = lambda: now[0]
+        # #10657 : l'échéance du déport lit aussi l'horloge murale
+        clock.time.side_effect = lambda: 1_800_000_000.0 + now[0]
         calls = []
 
         def fake_run_tests(worktree, label, modules, *, timeout, heavy, wall,
