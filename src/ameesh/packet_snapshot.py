@@ -159,6 +159,36 @@ def lookup(*, checkout: str = '', repository: str = '', head: str,
             owned.close()
 
 
+def branch_receipts(*, checkout: str = '', repository: str = '', branch: str,
+                    target: str | None = None, package_id: int | None = None,
+                    db=None) -> list[dict]:
+    """Every valid exact-head receipt of one carrier branch (all heads).
+
+    A caller resolving corrections after the receipted head filters these
+    rows by ancestry itself; invalidity stays explicit and is never skipped.
+    """
+    repository = repository or repository_name(checkout)
+    if not repository:
+        return []
+    owned = None
+    if db is None:
+        from . import config, db as database
+        try:
+            owned = database.connect(config.load(register_credentials=False), writer=False)
+        except database.Unavailable as exc:
+            raise SnapshotError('packet snapshot database unavailable') from exc
+        db = owned
+    try:
+        rows = storage.of(db).work.packet_snapshots(
+            repository=repository_key(repository),
+            target=target_name(target) if target else None,
+            package_id=package_id, branch=branch)
+        return [validate(row) for row in rows]
+    finally:
+        if owned is not None:
+            owned.close()
+
+
 def text(*, fallback, **kwargs) -> str | None:
     """Prefer the receipt; call the historical Git reader only on absence."""
     receipt = lookup(**kwargs)
