@@ -1960,9 +1960,10 @@ def _delta_reading(commit_families, global_families=()):
     """#7745 : les familles d'auteur par delta, ou None sans lecture.
 
     La même règle que le gel (`freeze_families.assess`) et la porte
-    (`merge_queue.review_gate`) : `review_deltas.delta_families` ajoute les
-    familles globales à chaque delta et rend None si un commit de la plage
-    n'a pas de lecture. Ce None garde le chemin historique, plus strict.
+    (`merge_queue.review_gate`) : `review_deltas.delta_families` rend un delta
+    par commit (famille globale reportée ajoutée) et un delta propre par
+    famille reportée (#10671), et rend None si un commit de la plage n'a pas de
+    lecture. Ce None garde le chemin historique, plus strict.
     """
     if not commit_families:
         return None
@@ -2030,15 +2031,13 @@ def _manual_seats(manual: Sequence[str], listing: Sequence[Mapping],
     _names, corrector_families = rd.families_of(correctors)
     deltas = _delta_reading(commit_families, global_families)
     if deltas is not None:
-        # #7745 : seule une famille qui a écrit **tous** les deltas (ou une
-        # famille globale, #2924) ne couvre aucun avis. La famille d'un
-        # auteur d'un autre delta reste recevable pour celui-ci.
+        # #7745/#10671 : seule une famille qui a écrit **tous** les deltas ne
+        # couvre aucun avis. Une famille globale (contenu reporté, #2924)
+        # reste ajoutée à tous les deltas de commit et forme son propre delta ;
+        # la famille d'un auteur d'un autre delta reste recevable pour celui-ci.
         forbidden_families = set(deltas[0]) if deltas else set()
         for delta in deltas[1:]:
             forbidden_families &= set(delta)
-        forbidden_families |= {str(value).strip().lower()
-                               for value in global_families or ()
-                               if str(value).strip()}
     else:
         forbidden_families = forbidden_families | corrector_families
     forbidden_names = forbidden_names | rd.names_of(correctors)
@@ -2104,7 +2103,8 @@ def _manual_covers(inputs: Inputs) -> bool:
         from . import review_deltas
         return review_deltas.covered(
             deltas, [seat["family"] for seat in inputs.manual_seats], required,
-            policy_families=inputs.policy.families)
+            policy_families=inputs.policy.families,
+            carried_families=getattr(inputs, "global_families", ()) or ())
     return len(inputs.manual_seats) >= required
 
 

@@ -6,8 +6,10 @@ Témoins du lot :
   trois familles : les avis claude+deepseek couvrent le delta codex,
   claude+codex couvrent le delta deepseek ;
 - une tête où un delta n'a qu'un avis d'une autre famille reste refusée ;
-- une famille globale (commit réattribué, #7324 ; contenu d'un gel antérieur
-  réécrit, #2924) reste interdite pour **tous** les deltas.
+- une famille globale (contenu d'un gel antérieur réécrit, #2924) reste
+  ajoutée à chaque delta de commit et forme aussi son propre delta d'auteur
+  (#10671) ; si elle laisse un delta de commit impossible à couvrir, la porte
+  échoue fermé avec la raison explicite `IMPOSSIBLE_PROVENANCE`.
 """
 from __future__ import annotations
 
@@ -29,14 +31,18 @@ class DeltaFamiliesTest(unittest.TestCase):
             {CODEX: {"codex"}, DEEPSEEK: {"deepseek"}})
         self.assertEqual(deltas, [{"codex"}, {"deepseek"}])
 
-    def test_a_global_family_is_added_to_every_delta(self):
-        # #7324 : le commit réattribué sous une autre identité garde la
-        # famille de l'acteur réel ; elle ne se lave pas par le découpage.
+    def test_a_global_family_is_its_own_delta(self):
+        # #10671 : la famille reportée (#2924) reste ajoutée à chaque delta de
+        # commit (son contenu y survit) et forme en plus son propre delta
+        # d'auteur, qui garde son besoin de deux avis hors de sa famille.
         deltas = rdl.delta_families(
             [CODEX, DEEPSEEK],
             {CODEX: {"codex"}, DEEPSEEK: {"deepseek"}},
             global_families={"claude"})
-        self.assertEqual(deltas, [{"claude", "codex"}, {"claude", "deepseek"}])
+        self.assertEqual(deltas,
+                         [frozenset({"claude", "codex"}),
+                          frozenset({"claude", "deepseek"}),
+                          frozenset({"claude"})])
 
     def test_a_commit_without_a_reading_is_unknown(self):
         self.assertIsNone(rdl.delta_families([CODEX], {}))
@@ -69,10 +75,41 @@ class CoverageTest(unittest.TestCase):
         self.assertEqual(missing[0]["eligible"], ["codex"])
         self.assertEqual(missing[0]["missing"], 1)
 
-    def test_a_global_family_closes_no_delta_but_one_other_family_covers_each(self):
-        # #10062 : la famille globale reste interdite pour tous les deltas ;
-        # chaque delta à deux familles d'auteurs n'a plus qu'une famille
-        # éligible, et un avis suffit à le couvrir.
+    def test_a_carried_family_delta_keeps_two_reviews(self):
+        # #10671 : la famille reportée deepseek reste ajoutée au delta du
+        # commit codex (provenance #2924) et forme son propre delta. Le delta
+        # de commit codex+deepseek n'a plus que claude éligible : impossible
+        # de couvrir deux avis, la porte échoue fermé avec la raison explicite
+        # même avec les trois familles. Le delta reporté deepseek, lui, exigé
+        # deux avis hors de deepseek.
+        deltas = rdl.delta_families(
+            [CODEX], {CODEX: {"codex"}}, {"deepseek"})
+        self.assertEqual(deltas, [frozenset({"codex", "deepseek"}),
+                                  frozenset({"deepseek"})])
+        for reviewers in ({"claude"}, {"claude", "codex"},
+                          {"claude", "deepseek"},
+                          {"claude", "codex", "deepseek"}):
+            self.assertFalse(
+                rdl.covered(deltas, reviewers, 2,
+                            policy_families=FAMILIES,
+                            carried_families={"deepseek"}),
+                (reviewers, deltas))
+        missing = rdl.uncovered(
+            deltas, {"claude"}, 2, policy_families=FAMILIES,
+            carried_families={"deepseek"})
+        self.assertEqual([row["index"] for row in missing], [0, 1])
+        self.assertEqual([row["missing"] for row in missing], [1, 1])
+        all_families = rdl.uncovered(
+            deltas, {"claude", "codex", "deepseek"}, 2,
+            policy_families=FAMILIES, carried_families={"deepseek"})
+        self.assertEqual([row["index"] for row in all_families], [0])
+        self.assertEqual(all_families[0]["missing"], 1)
+        self.assertEqual(all_families[0]["impossible_provenance"],
+                         rdl.IMPOSSIBLE_PROVENANCE)
+
+    def test_a_mixed_delta_without_provenance_keeps_the_10062_reduction(self):
+        # #10062 : un delta mixte d'un même commit, sans famille reportée,
+        # reste borné à un avis quand la politique n'en laisse qu'une éligible.
         deltas = [{"claude", "codex"}, {"claude", "deepseek"}]
         self.assertEqual(rdl.eligible_families(deltas[0], FAMILIES), ["deepseek"])
         self.assertEqual(rdl.eligible_families(deltas[1], FAMILIES), ["codex"])
@@ -208,7 +245,7 @@ class MinimalSeatsTest(unittest.TestCase):
         self.assertIsNone(rdl.minimal_seats([{"claude"}], ["claude", "codex"], 2))
 
     def test_a_global_family_is_never_a_seat_but_the_remaining_families_cover(self):
-        # #10062 : la famille globale (claude) ne peut relire aucun delta ;
+        # #10062 : sur des deltas mixtes claude+codex et claude+deepseek,
         # codex et deepseek suffisent, un avis par delta.
         deltas = [{"claude", "codex"}, {"claude", "deepseek"}]
         seats = rdl.minimal_seats(deltas, FAMILIES, 2,
