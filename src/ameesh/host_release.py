@@ -2598,7 +2598,23 @@ def alerts(cfg, db, now, *, listing=None, orchestrators=()):
                 or control.get("release_state") == "idle-drained":
             continue
         requested = resources.finite_float(control.get("requested_ts"))
-        if requested is None or now - requested <= cfg.host_release_drain_bound:
+        if requested is None:
+            continue
+        bound = float(cfg.host_release_drain_bound)
+        since = requested
+        if now - requested > bound:
+            # #10642: a CI VM halts only after its measured rest (>= 3600 s,
+            # `min_on_s`, private to the worker), counted from the last busy
+            # scan: a job picked during the drain restarts it. Doubt
+            # (unreadable runners) keeps the native bound.
+            activity = ci_runner_activity(db, host, now=now)
+            if activity.get("state") == "ok":
+                bound = max(bound, float(cfg.host_release_ci_rest)
+                            + float(cfg.host_release_adapter_stall))
+                busy = resources.finite_float(activity.get("last_busy_ts"))
+                if busy is not None and busy > since:
+                    since = busy
+        if now - since <= bound:
             continue
         agents = sorted(row.get("name") for row in listing
                         if row.get("host") == host)
@@ -2619,7 +2635,7 @@ def alerts(cfg, db, now, *, listing=None, orchestrators=()):
         detail = ("Host %s has been draining for %ds (bound %ds) without reaching "
                   "idle-drained: release state %s, hook %s, claims %s; declared runs "
                   "come from A's host measure (%s). %s Turn/lease holders: %s. %s" % (
-                      host, int(now - requested), int(cfg.host_release_drain_bound),
+                      host, int(now - requested), int(bound),
                       control.get("release_state"), control.get("hook_state") or "none",
                       "open" if control.get("claims_open") else "closed",
                       "unknown unless the host declares runs_interface",
@@ -2627,7 +2643,7 @@ def alerts(cfg, db, now, *, listing=None, orchestrators=()):
                       ", ".join(leases) or "none", action))
         out.append(_alert("host_release_overdue", None, requested,
                           max(0.0, now - requested),
-                          float(cfg.host_release_drain_bound), detail,
+                          bound, detail,
                           host=host, state=control.get("release_state"),
                           generation=control.get("generation"),
                           orchestrators=list(orchestrators)))
