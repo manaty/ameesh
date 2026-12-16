@@ -287,6 +287,10 @@ class Inputs:
     #: `commit_families`. #9758 : la famille historique de la référence ne s'y
     #: attache pas quand son commit courant porte sa propre famille (avis cx2).
     global_families: set = field(default_factory=set)
+    #: #10676 : la sortie de provenance (`review_provenance_exit.of_head`) sur
+    #: la tête exacte de ce gel, ou None. Seule une sortie `applies` lève
+    #: l'impossibilité #10671 au gel et à la désignation.
+    provenance_exit: Optional[dict] = None
     #: #3948 : marques de charge illisibles, lues avec les entrées. La note
     #: est écrite dans la transaction du gel (hors de la lecture préalable),
     #: pour ne pas séparer un diagnostic de son gel.
@@ -1956,6 +1960,12 @@ def _effective_waiver(db, item: Mapping) -> bool:
             not review_floor.production_decision_floor(db, int(item["id"])))
 
 
+def exit_applies(inputs) -> bool:
+    """#10676 : une sortie tracée lève-t-elle l'impossibilité #10671 sur ce gel ?"""
+    reading = getattr(inputs, "provenance_exit", None)
+    return bool(isinstance(reading, Mapping) and reading.get("applies"))
+
+
 def _delta_reading(commit_families, global_families=()):
     """#7745 : les familles d'auteur par delta, ou None sans lecture.
 
@@ -2104,7 +2114,8 @@ def _manual_covers(inputs: Inputs) -> bool:
         return review_deltas.covered(
             deltas, [seat["family"] for seat in inputs.manual_seats], required,
             policy_families=inputs.policy.families,
-            carried_families=getattr(inputs, "global_families", ()) or ())
+            carried_families=(() if exit_applies(inputs)
+                              else getattr(inputs, "global_families", ()) or ()))
     return len(inputs.manual_seats) >= required
 
 
@@ -2486,6 +2497,18 @@ def prepare(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
         global_families_out=global_families,
         admitted_heads=parent_heads,
         milestone_proof=milestone_proof, doubts_out=doubts)
+    # #10676 : la sortie tracée n'est lue que si une famille reportée existe ;
+    # un journal ou des décisions illisibles ne la supposent jamais (attente).
+    provenance_exit = None
+    if global_families:
+        from . import review_provenance_exit
+        try:
+            provenance_exit = review_provenance_exit.of_head(
+                db, int(lot), frozen_sha, cfg=cfg, repo=repo,
+                authors=(rd.names_of(authors) | rd.names_of(correctors)),
+                now=time.time())
+        except Exception:  # noqa: BLE001 - preuve illisible : aucune sortie
+            provenance_exit = None
     return Inputs(item=item, freeze=freeze, repo=repo, base=start, paths=paths,
                   commits=commits, policy=policy, authors=authors,
                   unknown_authors=unknown, correctors=correctors,
@@ -2507,6 +2530,7 @@ def prepare(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
                   advances=_advances(db), author_commits=author_commits,
                   commit_families=commit_families,
                   global_families=global_families,
+                  provenance_exit=provenance_exit,
                   unreadable=tuple(unreadable),
                   runner_liveness=runner_liveness,
                   basis=_prepared_basis(item, target, latest), doubts=doubts)
@@ -3849,7 +3873,8 @@ def _wake_sleeping_reviewers(tx, item: Mapping, freeze: Mapping,
             deltas=_input_deltas(inputs),
             global_families=getattr(inputs, "global_families", ()),
             excluded_families=excluded_families,
-            unproductive=getattr(inputs, "unproductive", ()))
+            unproductive=getattr(inputs, "unproductive", ()),
+            provenance_exit=exit_applies(inputs))
         # La même sélection sur le vivier réveillé : elle nomme les sièges que
         # le sommeil retient, sans en réveiller plus que nécessaire. Le vivier
         # de base est celui du gel (retraits compris) ; on n'y remplace que
@@ -3897,7 +3922,8 @@ def _wake_sleeping_reviewers(tx, item: Mapping, freeze: Mapping,
             automatic=list(current.get("reviewers") or ()),
             deltas=_input_deltas(inputs),
             global_families=getattr(inputs, "global_families", ()),
-            excluded_families=excluded_families)
+            excluded_families=excluded_families,
+            provenance_exit=exit_applies(inputs))
     except Exception:  # noqa: BLE001 - pas de prévision : comportement d'avant
         return inputs
     if current.get("state") != rd.WAITING:
@@ -4028,7 +4054,8 @@ def _selection(inputs: Inputs, port, *, force: bool = False,
         global_families=getattr(inputs, "global_families", ()),
         production_floor=inputs.policy.production_floor,
         excluded_families=getattr(inputs, "excluded_families", ()),
-        unproductive=getattr(inputs, "unproductive", ()))
+        unproductive=getattr(inputs, "unproductive", ()),
+        provenance_exit=exit_applies(inputs))
 
 
 def carried_plan(cfg, db, lot: int, sha: str, *,

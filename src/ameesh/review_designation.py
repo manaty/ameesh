@@ -990,7 +990,8 @@ def _fixer_provenance_text(rows: Iterable) -> str:
 def _by_delta_select(*, required: int, authors, candidates, families, already,
                      fixers, hypothetical=(), deltas, global_families=(),
                      advances=None, automatic=(), verdict_seats=(), preferred=(),
-                     excluded_families=(), unproductive=()):
+                     excluded_families=(), unproductive=(),
+                     provenance_exit=False):
     """#7745 : la sélection quand la provenance se lit par delta d'auteur.
 
     Même sortie que `select`, mais l'indépendance se juge par delta : la
@@ -1007,7 +1008,10 @@ def _by_delta_select(*, required: int, authors, candidates, families, already,
     forme en plus son propre delta (voir `review_deltas.delta_families`) ; si
     cette provenance laisse moins de `required` familles éligibles sur un delta
     de commit, la désignation attend (jamais `missing 0`) avec la raison
-    explicite `IMPOSSIBLE_PROVENANCE`. Les noms restent exclus partout : un
+    explicite `IMPOSSIBLE_PROVENANCE`. #10676 : `provenance_exit` (décision
+    tracée sur cette tête, `review_provenance_exit`) lève cette impossibilité :
+    le delta retrouve la borne #10062 et toutes ses familles éligibles sont
+    désignées. Les noms restent exclus partout : un
     auteur ou un correcteur de la tête ne relit aucun de ses commits (#2888).
 
     `verdict_seats` (#10206) sont les sièges déjà couverts par un verdict `ok`
@@ -1022,14 +1026,10 @@ def _by_delta_select(*, required: int, authors, candidates, families, already,
         return None                      # pas de lecture : chemin historique
     glob = {str(value).strip().lower() for value in global_families or ()
             if str(value).strip()}
-    # #10671 : un appelant qui passe encore les familles globales à part
-    # (sans les avoir déjà fait figurer comme deltas par `delta_families`)
-    # les voit traitées de la même façon : un delta d'auteur propre, jamais
-    # fondu dans les commits des autres familles.
-    present_single = {next(iter(delta)) for delta in deltas if len(delta) == 1}
-    for family in sorted(glob):
-        if family not in present_single:
-            deltas.append(frozenset({family}))
+    # #10671/#10676 (N2) : un appelant qui passe encore les familles globales
+    # à part (sans `delta_families`) les voit traitées de la même façon : unies
+    # à chaque delta de commit (contrat #2924) et formant leur propre delta.
+    deltas = review_deltas.with_carried(deltas, glob)
     excluded = {str(value).strip().lower() for value in excluded_families or ()
                 if str(value).strip()}
     common = set(deltas[0])
@@ -1129,7 +1129,7 @@ def _by_delta_select(*, required: int, authors, candidates, families, already,
             best[family] = candidate
     ordered = sorted(best.values(), key=order)
     available = [str(candidate.family or "").strip().lower() for candidate in ordered]
-    carried = tuple(sorted(glob))
+    carried = () if provenance_exit else tuple(sorted(glob))
     target = review_deltas.minimal_seats(
         deltas, available, required, already=seat_families,
         policy_families=families, carried_families=carried)
@@ -1211,7 +1211,9 @@ def _by_delta_select(*, required: int, authors, candidates, families, already,
         if reason and reason not in provenance:
             provenance.append(reason)
     if provenance:
+        from . import review_provenance_exit
         why += "; " + "; ".join(provenance)
+        why += "; " + review_provenance_exit.exits("<lot>", "")
     if fixer_names or hypothetical_names:
         why += (" (corrector(s) excluded: %s)"
                 % (", ".join(sorted(fixer_names | hypothetical_names))))
@@ -1235,7 +1237,7 @@ def select(*, required: int, authors: Iterable = (), candidates: Iterable = (),
            verdict_seats: Iterable = (),
            preferred: Iterable = (), deltas=None, global_families=(),
            excluded_families: Iterable = (),
-           unproductive: Iterable = ()) -> dict:
+           unproductive: Iterable = (), provenance_exit: bool = False) -> dict:
     """Chooses `required` (1 or 2) independent reviewers, by plan pace then load.
 
     - each reviewer's family differs from that of **every** author, and for two
@@ -1348,7 +1350,7 @@ def select(*, required: int, authors: Iterable = (), candidates: Iterable = (),
             global_families=global_families, advances=advances,
             automatic=automatic, verdict_seats=verdict_seats,
             preferred=preferred, excluded_families=excluded_families,
-            unproductive=unproductive)
+            unproductive=unproductive, provenance_exit=provenance_exit)
         if selected is not None:
             return selected
     registered_fixers = list(fixers or ())
@@ -2039,7 +2041,7 @@ def apply(lot_item: Mapping, *, policy, paths: Iterable[str], port: Port,
           answered: Iterable = (), verdict_seats: Iterable = (), doubts: Iterable = (),
           deltas=None, global_families=(), production_floor=False,
           excluded_families: Iterable = (),
-          unproductive: Iterable = ()) -> dict:
+          unproductive: Iterable = (), provenance_exit: bool = False) -> dict:
     """Designates the reviewers of the lot's latest freeze, or says why it waits.
 
     `policy` carries the already parsed rules (`Rule` or `{rules: [...]}`
@@ -2222,7 +2224,8 @@ def apply(lot_item: Mapping, *, policy, paths: Iterable[str], port: Port,
                            verdict_seats=verdict_seats, preferred=preferred,
                            deltas=deltas, global_families=global_families,
                            excluded_families=excluded_families,
-                           unproductive=unproductive)
+                           unproductive=unproductive,
+                           provenance_exit=provenance_exit)
     # #4679 B/P2 : un reçu de correctif introuvable **sans rattachement de lot**
     # ne prouve rien sur cette tête. Il n'entre ni dans `fixers` ni dans la
     # porte ; le gel le dit, pour que l'objet absent ne disparaisse pas en

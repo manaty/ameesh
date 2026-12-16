@@ -42,7 +42,9 @@ La lecture est prudente :
   forme aussi son propre delta d'auteur (#10671), qui garde son besoin de deux
   avis d'autres familles. Quand elle laisse un delta de commit impossible à
   couvrir par deux familles, le gel échoue fermé avec la raison explicite
-  `IMPOSSIBLE_PROVENANCE`. On ne lave pas une provenance en découpant la tête.
+  `IMPOSSIBLE_PROVENANCE` et nomme ses deux sorties ; une décision tracée sur
+  la tête exacte (#10676, `review_provenance_exit`) lève l'impossibilité.
+  On ne lave pas une provenance en découpant la tête.
   #10006 : la famille du gel d'un commit réattribué (#7324) est portée par les
   commits de repli, donc par leur delta seul. #9758 : la famille **historique
   de la référence** ne s'attache pas au commit courant qui porte sa propre
@@ -185,6 +187,12 @@ def _assess_deltas(inputs, required: int, families, seats, rows, deltas,
     """
     commits = list(getattr(inputs, "commit_families", {}) or {})
     carried = tuple(getattr(inputs, "global_families", ()) or ())
+    # #10676 : une décision tracée sur cette tête exacte (`review_provenance_
+    # exit`) lève l'impossibilité : le delta retrouve la borne #10062, toutes
+    # ses familles éligibles restant dues à la porte.
+    exit_reading = getattr(inputs, "provenance_exit", None)
+    if isinstance(exit_reading, Mapping) and exit_reading.get("applies"):
+        carried = ()
     excluded = {_lower(value) for value in excluded or () if _lower(value)}
     seat_families = sorted({seat["family"] for seat in seats})
     available = [family for family in families
@@ -239,6 +247,8 @@ def _assess_deltas(inputs, required: int, families, seats, rows, deltas,
                    for index, delta in enumerate(deltas)],
         "why": "",
     }
+    if isinstance(exit_reading, Mapping):
+        out["provenance_exit"] = dict(exit_reading)
     if out["state"] == "short":
         out["why"] = _delta_why(required, deltas, reachable, eligible, forbidden)
     return out
@@ -402,6 +412,15 @@ def message(inputs, verdict: Mapping | None = None) -> str:
     if not authors:
         lines.append("  - no proven author commit consumes a family: the policy "
                      "itself declares fewer families than reviews")
+    if any(delta.get("impossible_provenance") for delta in deltas):
+        # #10676 : le refus nomme les deux sorties (a) et (b), sur cette tête.
+        from . import review_provenance_exit
+        item = getattr(inputs, "item", {}) or {}
+        head = str((getattr(inputs, "freeze", {}) or {}).get("sha") or "")
+        lines.append(review_provenance_exit.exits(item.get("id") or "<lot>", head))
+        refused = verdict.get("provenance_exit") or {}
+        if refused and not refused.get("applies"):
+            lines.append(str(refused.get("why") or ""))
     if forbidden and deltas:
         lines.append("families forbidden for every delta: %s"
                      % ", ".join(sorted(forbidden)))

@@ -96,6 +96,28 @@ def delta_families(commits: Iterable, by_commit, global_families: Iterable = ())
     return out
 
 
+def with_carried(deltas: Iterable, global_families: Iterable = ()) -> list:
+    """#10676 (N2 #10671) : les deltas avec la provenance reportée appliquée.
+
+    Idempotent : des deltas déjà rendus par `delta_families` (chaque delta de
+    commit contient les familles reportées, suivi d'un delta propre par
+    famille reportée, dans l'ordre) sont rendus tels quels. Sinon, chaque
+    delta reçu est un delta de commit : la famille reportée y est unie
+    (contrat #2924, son contenu y survit) et forme son propre delta à la
+    suite, exactement comme `delta_families`.
+    """
+    out = [_families(delta) for delta in deltas or ()]
+    glob = sorted(_families(global_families))
+    if not glob:
+        return out
+    tail = [frozenset({family}) for family in glob]
+    head = out[:-len(tail)] if len(out) > len(tail) else []
+    if out[-len(tail):] == tail and head and all(set(glob) <= delta for delta in head):
+        return out
+    carried = frozenset(glob)
+    return [delta | carried for delta in out] + tail
+
+
 def eligible_families(delta, reviewer_families: Iterable, *, distinct: bool = DISTINCT):
     """Les familles de relecteurs qui peuvent relire ce delta.
 

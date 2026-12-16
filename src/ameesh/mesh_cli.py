@@ -3462,6 +3462,31 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                       "go alone, not with AGENT, --remove, --no-verdict or --floor",
                       file=sys.stderr)
                 return 2
+            if args.provenance_exit:
+                # #10676 : la sortie (b) quand la provenance #2924 rend deux
+                # familles impossibles : geste du pilote sur une tête exacte,
+                # journalisé avec sa preuve (acteur, tête, motif).
+                if (args.agent or args.remove or args.no_verdict
+                        or args.floor is not None or args.exclude_family
+                        or args.clear_exclusions):
+                    print("ameesh work reviewer: --provenance-exit goes alone "
+                          "(with --reason)", file=sys.stderr)
+                    return 2
+                from . import review_provenance_exit
+                done = review_provenance_exit.record(
+                    cfg, db, args.id, args.provenance_exit, reason=args.reason,
+                    actor=args.actor)
+                if done["changed"]:
+                    print("%s #%d: provenance exit recorded on head %s by %s — %s"
+                          % (v.noun, done["lot"], done["sha"][:12], done["actor"],
+                             done["reason"]))
+                else:
+                    print("%s #%d: provenance exit already recorded on head %s: "
+                          "nothing written" % (v.noun, done["lot"], done["sha"][:12]))
+                print("it applies to this exact head only, once every eligible "
+                      "family has reviewed; a SQL or rights lot needs a signed "
+                      "owner decision instead")
+                return 0
             if args.exclude_family and args.clear_exclusions:
                 print("ameesh work reviewer: --exclude-family and --clear-exclusions "
                       "are mutually exclusive", file=sys.stderr)
@@ -5348,6 +5373,15 @@ def build_parser(vocabulary=None, only: str | None = None) -> argparse.ArgumentP
                              action="store_true",
                              help="#9939: withdraw every model-family exclusion of the "
                                   "lot (journaled); goes alone")
+    pw_reviewer.add_argument("--provenance-exit", dest="provenance_exit",
+                             default="", metavar="SHA",
+                             help="#10676: the pilot's traced decision when a carried "
+                                  "family (#2924) makes two families impossible on a "
+                                  "delta: valid for this exact head only, applied once "
+                                  "every eligible family has reviewed; a SQL or rights "
+                                  "lot needs a signed owner decision instead "
+                                  "(same authority as --floor; goes alone, --reason "
+                                  "required)")
     pw_reviewer.add_argument("--reason", default="",
                              help="#3183/#9939: why the floor or the family exclusion "
                                   "(journaled with it)")
