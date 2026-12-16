@@ -131,10 +131,13 @@ class _RepoCase(unittest.TestCase):
                                 parent=self.base)
 
     def _commit(self, declarations, message, parent=None):
+        return self._commit_raw(_text(declarations), message, parent)
+
+    def _commit_raw(self, content, message, parent=None):
         if parent:
             _git(self.repo, "checkout", "-q", "--detach", parent)
         with open(os.path.join(self.repo, staging_union.PATH), "wb") as fh:
-            fh.write(_text(declarations))
+            fh.write(content)
         _git(self.repo, "add", "-A")
         _git(self.repo, "commit", "-q", "-m", message)
         return _git(self.repo, "rev-parse", "HEAD")
@@ -233,6 +236,51 @@ class CleanDivergenceTest(_RepoCase):
             self.repo, self.checksum, self.restore)["state"], "conflict")
         with self.assertRaises(ci.GelError):
             ci._merge_tree(self.repo, self.checksum, self.restore)
+
+
+class OneSidedMalformedTest(_RepoCase):
+    """The second review's case (#10651 B): only the lot changes the file, to
+    a malformed one; git merges it cleanly, the gates must still refuse it."""
+
+    def setUp(self):
+        super().setUp()
+        _git(self.repo, "checkout", "-q", "--detach", self.base)
+        _git(self.repo, "commit", "-q", "--allow-empty", "-m", "target moves")
+        self.target = _git(self.repo, "rev-parse", "HEAD")
+        self.malformed = self._commit_raw(_text({K0: _entry(1)})[:-3] + b"\n",
+                                          "malformed", parent=self.base)
+
+    def test_git_alone_merges_it_cleanly(self):
+        _git(self.repo, "checkout", "-q", "--detach", self.target)
+        self.assertEqual(subprocess.run(
+            ["git", "-C", self.repo, "merge", "--no-commit", self.malformed],
+            capture_output=True, check=False).returncode, 0)
+        with self.assertRaises(staging_union.UnionRefused):
+            staging_union.resolve_index(self.repo, [])
+        _git(self.repo, "merge", "--abort")
+
+    def test_merge_gates_refuse_it(self):
+        merged = land.merge(_Replayer(self.repo), self.target, self._row(self.malformed), [])
+        self.assertEqual(merged["state"], "conflict")
+        self.assertIn("malformed", merged["error"])
+        tree = staging_union.merge_tree(self.repo, self.target, self.malformed)
+        self.assertEqual(tree["conflicts"], [staging_union.PATH])
+        self.assertIn("malformed", tree["refused"])
+        self.assertEqual(packet_candidates.merge_tree(
+            self.repo, self.target, self.malformed)["state"], "conflict")
+        with self.assertRaises(ci.GelError):
+            ci._merge_tree(self.repo, self.target, self.malformed)
+
+    def test_a_malformed_target_does_not_block_an_unrelated_lot(self):
+        """Nothing the lot brings: the result equals the target, no refusal."""
+        other = self._commit_raw(b"{oops\n", "broken target", parent=self.base)
+        with open(os.path.join(self.repo, "README"), "w") as fh:
+            fh.write("x\n")
+        _git(self.repo, "checkout", "-q", "--detach", self.base)
+        _git(self.repo, "add", "README")
+        _git(self.repo, "commit", "-q", "-m", "unrelated")
+        unrelated = _git(self.repo, "rev-parse", "HEAD")
+        self.assertIsNone(staging_union.merge_tree(self.repo, other, unrelated)["refused"])
 
 
 class SameTreeTest(_RepoCase):

@@ -87,9 +87,14 @@ def merge(base: bytes | None, ours: bytes | None, theirs: bytes | None) -> bytes
 
 def verify(base: bytes | None, ours: bytes | None, theirs: bytes | None,
            merged: bytes | None) -> None:
-    """A merge git found clean: when both sides changed the file, git's line
-    merge must mean what the key union means. A divergent key on distinct
-    lines, or a malformed result, is refused like a conflict would be."""
+    """A merge git found clean: a result that changes the target's file must
+    load as schema v1, even when only one side changed it (a lot bringing a
+    malformed file); when both sides changed it, git's line merge must mean
+    what the key union means. A divergent key on distinct lines, or a
+    malformed result, is refused like a conflict would be. A result equal to
+    the target brings nothing: an already malformed target is not the lot's."""
+    if merged is not None and merged != ours:
+        _load(merged, "merged")
     if ours == theirs or ours == base or theirs == base:
         return
     union = merge(base, ours, theirs)
@@ -127,6 +132,7 @@ class Git:
 def _verify_commits(git: Git, a: str, b: str, merged: bytes | None) -> None:
     ours, theirs = git.blob("%s:%s" % (a, PATH)), git.blob("%s:%s" % (b, PATH))
     if ours == theirs:
+        verify(ours, ours, theirs, merged)   # only checks the result
         return
     bases = git.bases(a, b)
     if len(bases) > 1:
