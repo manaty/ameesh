@@ -319,13 +319,36 @@ def _classify_qualified(*, event, ref, plan, version, version_only, docs_only,
                           "landing": landings}}
 
 
+def _combine_psycopg(principal, deferred, deferred_parts) -> str:
+    """#10682 : résultat de la famille psycopg quand sa matrice est coupée.
+
+    `principal` est le résultat du job `psycopg` (parts immédiates),
+    `deferred` celui de `psycopg-apres`, `deferred_parts` la liste des parts
+    différées décidée par le plan. Sans parts différées (liste vide ou
+    absente), le résultat est celui d'avant. Avec des parts différées, les
+    deux jobs doivent être verts : un job différé sauté, annulé ou en échec
+    rougit la famille (jamais de vert sur une part planifiée manquante).
+    """
+    parts = _json_list(str(deferred_parts or "").strip() or "[]")
+    if not parts:
+        return principal
+    first = _state(principal)
+    if first != "success":
+        return principal
+    second = _state(deferred)
+    if second == "success":
+        return principal
+    return deferred if deferred else "skipped"
+
+
 def classify(*, event, plan, version, version_only, docs_only, doc_readers,
              psycopg, psycopg_parts, psql, psql_parts,
              platform_macos=None, fs_class=None, preflight_n1=None,
              psycopg_jobs=None, psql_jobs=None, psql_full=False,
              ref="", qualified=False, qualified_packet="",
              qualified_head="", qualified_tree="", qualified_run="",
-             qualified_landing="") -> dict:
+             qualified_landing="", psycopg_apres="",
+             psycopg_apres_parts="") -> dict:
     """Classe l'agrégat sans réseau : `{state, red, missing, consigned, parts}`.
 
     `state` vaut `green` quand la preuve Linux est acquise (chaque famille
@@ -489,7 +512,11 @@ def classify(*, event, plan, version, version_only, docs_only, doc_readers,
     psycopg_expected = len(_json_list(psycopg_parts) or [])
     psql_expected = len(_json_list(psql_parts) or [])
     psycopg_off = _flag(psql_full) and _json_list(psycopg_parts) == []
-    add("psycopg", psycopg, str(psycopg_parts or "").strip(),
+    #: #10682 : les parts psycopg différées derrière la porte de conclusion
+    #: (`psycopg_apres`, psycopg-apres) font partie de la famille psycopg.
+    psycopg_result = _combine_psycopg(psycopg, psycopg_apres,
+                                      psycopg_apres_parts)
+    add("psycopg", psycopg_result, str(psycopg_parts or "").strip(),
         skipped_ok=psycopg_off, required=not psycopg_off,
         jobs=psycopg_jobs, expected=psycopg_expected)
     add("psql", psql, str(psql_parts or "").strip(),
@@ -709,6 +736,12 @@ def _parse(argv=None) -> argparse.Namespace:
     parser.add_argument("--doc-readers", default="")
     parser.add_argument("--psycopg", default="")
     parser.add_argument("--psycopg-parts", default="")
+    parser.add_argument("--psycopg-apres", default="",
+                        help="#10682 : résultat du job psycopg-apres "
+                             "(parts psycopg différées derrière la porte)")
+    parser.add_argument("--psycopg-apres-parts", default="",
+                        help="#10682 : liste des parts psycopg différées "
+                             "(sortie psycopg_apres du plan)")
     parser.add_argument("--psql", default="")
     parser.add_argument("--psql-parts", default="")
     parser.add_argument("--psql-full", default="false",
@@ -748,6 +781,8 @@ def main(argv=None, gh=None, jobs=None) -> int:
             version_only=args.version_only, docs_only=args.docs_only,
             doc_readers=args.doc_readers,
             psycopg=args.psycopg, psycopg_parts=args.psycopg_parts,
+            psycopg_apres=args.psycopg_apres,
+            psycopg_apres_parts=args.psycopg_apres_parts,
             psql=args.psql, psql_parts=args.psql_parts,
             platform_macos=args.platform_macos, fs_class=args.fs_class,
             preflight_n1=args.preflight_n1, psycopg_jobs=psycopg_jobs, psql_jobs=psql_jobs,
