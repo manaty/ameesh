@@ -370,6 +370,7 @@ class UnprovenCountTest(unittest.TestCase):
              mock.patch.object(uh, "_lot_inputs",
                                side_effect=[proven, unproven]), \
              mock.patch.object(uh, "_current_holds", return_value={}), \
+             mock.patch.object(uh, "_deferrals", return_value={}), \
              mock.patch.object(uh, "_footprint_lots", return_value={}), \
              mock.patch.object(uh, "_write", return_value=True):
             outcome = uh.reconcile_from_db(

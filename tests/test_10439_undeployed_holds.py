@@ -245,7 +245,8 @@ class AssessTest(unittest.TestCase):
 class DebitDeliveredHoldTest(unittest.TestCase):
     NOTE = ("hold: attente déploiement — vm-adapter (root, exécutant bureau), "
             "v2.30.0 abcd : non posé sur tous les hôtes requis (a, b) ; "
-            "levée par la sonde, la borne de pose ou le lot de pose")
+            "levée par la sonde, la borne de pose, le lot de pose ou un "
+            "différé du pilote")
 
     def test_delivered_lot_with_undeployed_hold_is_read_once(self):
         report_ = hold_report(state="delivered", note=self.NOTE,
@@ -441,6 +442,12 @@ class LotInputsTest(unittest.TestCase):
 
 class ReconcileTest(unittest.TestCase):
     """Le passage branché : bornes compilées, plans purs, écriture mécanique."""
+
+    def setUp(self):
+        # #10658 : aucun différé de pilote dans ces témoins.
+        patcher = mock.patch.object(uh, "_deferrals", return_value={})
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def document(self, bounds):
         return types.SimpleNamespace(deployed=bounds)

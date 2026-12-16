@@ -354,6 +354,7 @@ class ReevaluationTest(unittest.TestCase):
                                return_value={10488: {"activated_at": 1000.0}}), \
              mock.patch.object(uh, "_lot_inputs",
                                return_value=lot(impact)), \
+             mock.patch.object(uh, "_deferrals", return_value={}), \
              mock.patch.object(uh, "_current_holds",
                                return_value={10488: {"helper": 1000.0}}), \
              mock.patch.object(uh, "_footprint_lots", return_value={}), \
