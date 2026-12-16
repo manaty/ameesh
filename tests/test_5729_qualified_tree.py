@@ -481,10 +481,10 @@ class WorkflowTest(unittest.TestCase):
 
     def test_plan_depend_de_la_qualification_et_lit_la_preuve(self):
         job = self.jobs["plan"]
-        self.assertEqual(job["needs"], "qualification")
+        self.assertEqual(job["needs"], ["qualification", "plan-hotes", "cpu-hello"])
         self.assertIn("!cancelled()", job["if"])
         self.assertIn("needs.qualification.outputs.reuse",
-                      job["env"]["AMEESH_CI_REUSE"])
+                      next(step for step in job["steps"] if step.get("id") == "plan")["env"]["REUSE"])
         step = next(step for step in job["steps"]
                     if step.get("id") == "plan")
         self.assertIn("--reuse", step["run"])

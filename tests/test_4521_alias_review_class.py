@@ -416,7 +416,7 @@ class BranchementCITest(unittest.TestCase):
         return text[start:end]
 
     def test_la_garde_tourne_dans_le_job_plan_requis(self):
-        plan = self.job_block("plan")
+        plan = self.job_block("plan-hotes")
         # le canon est privé : la CI lit la politique épinglée du dépôt
         self.assertIn(
             "run: python3 scripts/garde-alias-classe.py --root . --project ameesh "
