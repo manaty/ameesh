@@ -15,6 +15,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -475,15 +476,40 @@ class RunTest(OffloadBase):
         self.assertEqual(entry["argv"], ["true"])
 
     def test_hooks_and_setup_are_supervised_by_the_job_deadline(self):
+        # #10678 : la borne part du début du hook, pas du lancement du client.
+        # Sur un runner chargé, les étapes d'avant le hook (envoi de
+        # l'instantané, git, démarrage du shell) peuvent dépasser 20 s sans
+        # que l'échéance du job soit en cause. Le hook marque son début et sa
+        # fin : l'échéance (2 s) le tue bien avant sa fin (sleep 30), la marge
+        # couvrant la supervision et le ménage.
+        deadline_s, hook_sleep_s, margin_s = 2, 30, 15
         after = os.path.join(self.tmp, "after.log")
-        self.write_profile("slowdb", {"before": "sleep 30",
-                                      "after": "echo torn-down >> %s" % after})
-        self.write_profile("slowdeps", {"lockfiles": [], "setup": "sleep 30"})
+        started, finished = {}, {}
         for profile in ("slowdb", "slowdeps"):
-            began = time.time()
-            res = self.offload("run", "--profile", profile, "--timeout", "2", "--", "true")
+            started[profile] = os.path.join(self.tmp, profile + ".started")
+            finished[profile] = os.path.join(self.tmp, profile + ".finished")
+            hook = "touch %s; sleep %d; touch %s" % (
+                shlex.quote(started[profile]), hook_sleep_s,
+                shlex.quote(finished[profile]))
+            if profile == "slowdb":
+                self.write_profile(profile, {
+                    "before": hook,
+                    "after": "echo torn-down >> %s" % shlex.quote(after)})
+            else:
+                self.write_profile(profile, {"lockfiles": [], "setup": hook})
+        for profile in ("slowdb", "slowdeps"):
+            res = self.offload("run", "--profile", profile, "--timeout", str(deadline_s),
+                               "--", "true")
+            ended = time.time()
             self.assertEqual(res.returncode, 124, res.stderr)
-            self.assertLess(time.time() - began, 20, profile)
+            self.assertTrue(os.path.exists(started[profile]),
+                            "%s: hook never ran" % profile)
+            self.assertFalse(os.path.exists(finished[profile]),
+                             "%s: hook ran its full %d s sleep past the %d s deadline"
+                             % (profile, hook_sleep_s, deadline_s))
+            supervised = ended - os.stat(started[profile]).st_mtime
+            self.assertLess(supervised, deadline_s + margin_s,
+                            "%s: hook supervised for %.2f s" % (profile, supervised))
         with open(after) as fh:
             self.assertEqual(fh.read(), "torn-down\n")  # teardown even after the stop
         # the half-built cache is not kept as ready
