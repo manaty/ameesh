@@ -154,6 +154,21 @@ class AssessDeferralTest(unittest.TestCase):
                           forward=lambda base, seen: True)
         self.assertEqual([], list(plans))
 
+    def test_tag_baseline_regression_is_detected(self):
+        # B de docs-01 : un composant root à empreinte publie son tag.
+        defer = by_action(plans_for(held=False, deferrals=deferral(),
+                                    pairs=[behind("v2.32.4")]))["defer"][0]
+        self.assertEqual("v2.32.4", uh.baseline_of(defer.note))
+        held = {("bg", "vm-adapter"): {"lot": 777, "baseline": "v2.32.4"}}
+        plans = by_action(plans_for(
+            held=False, deferrals=deferral(), pose_holds=held,
+            pairs=[behind("v2.31.0")], forward=lambda base, seen: True))
+        self.assertEqual(1, len(plans["pose"]))
+        plans = plans_for(held=False, deferrals=deferral(), pose_holds=held,
+                          pairs=[behind("v2.33.0")],
+                          forward=lambda base, seen: False)
+        self.assertEqual([], list(plans))
+
     def test_shared_pose_lot_stays_held_while_another_decision_covers(self):
         impact = touched("deploy/root/x.py")
         decisions = dict(deferral(ident=1, until=NOW - 1.0))
@@ -170,6 +185,31 @@ class AssessDeferralTest(unittest.TestCase):
         self.assertEqual(1, len(plans["pose"]))
         self.assertIn("pose différée", plans["pose"][0].note)
         self.assertNotIn("defer", plans)
+
+
+class DebitDeferralTest(unittest.TestCase):
+    """B de docs-01 : l'attente owner du lot de pose est une attente externe
+    du débit, avec son échéance lisible."""
+
+    def note(self):
+        return by_action(plans_for(held=False, deferrals=deferral()))[
+            "defer"][0].note
+
+    def test_probe_owner_wait_is_external_with_a_readable_due(self):
+        from tests.test_10410_debit_hold_livre import LOT, hold_report
+        result = hold_report(state="intake", merged=False, milestones=[],
+                             note=self.note(), pilot=False,
+                             actor=uh.actor("vm-adapter"))
+        self.assertEqual([LOT], [row["lot"]
+                                 for row in result["external_waits"]])
+        self.assertEqual([], [line for line in result.get("unreadable", ())
+                              if "lot %d" % LOT in line])
+
+    def test_same_note_by_an_ordinary_agent_stays_an_agent_wait(self):
+        from tests.test_10410_debit_hold_livre import hold_report
+        result = hold_report(state="intake", merged=False, milestones=[],
+                             note=self.note(), pilot=False, actor="deepseek3")
+        self.assertEqual([], result["external_waits"])
 
 
 class ReconcileDeferralTest(unittest.TestCase):

@@ -213,7 +213,11 @@ _DEFER = re.compile(
     r"\s*:\s*(?P<reason>\S.*)$", re.I | re.S)
 #: La version posée constatée à la pose de la retenue du lot de pose : la
 #: référence d'une régression.
-_BASELINE = re.compile(r"\[posé\s+(?P<sha>[0-9a-f]{7,40}|\?)\]", re.I)
+#: B de docs-01 : un composant root à empreinte publie son tag (`v2.32.4`),
+#: pas un sha ; les deux sont des références.
+_BASELINE = re.compile(
+    r"\[posé\s+(?P<sha>[0-9a-f]{7,40}|v?\d+\.\d+\.\d+|\?)\]", re.I)
+_VERSION = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
 
 
 @dataclass(frozen=True)
@@ -279,7 +283,7 @@ def deferrals_from_events(events, allowed) -> dict[int, dict[str, Deferral]]:
 
 def _stamp(seconds: float) -> str:
     return _dt.datetime.fromtimestamp(
-        float(seconds), _dt.timezone.utc).strftime("%Y-%m-%d %H:%MZ")
+        float(seconds), _dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
 
 def baseline_of(note) -> str | None:
@@ -300,6 +304,10 @@ def _regressed(pair, baseline, forward) -> bool:
         return False
     if observed.startswith(baseline) or baseline.startswith(observed):
         return False
+    old, new = _VERSION.match(baseline), _VERSION.match(observed)
+    if old and new:
+        return (tuple(int(part) for part in new.groups())
+                < tuple(int(part) for part in old.groups()))
     try:
         return not bool(forward(baseline, observed))
     except Exception:  # noqa: BLE001 - une preuve illisible ne couvre rien
@@ -898,6 +906,10 @@ def _lot_inputs(db, ident: int, candidate: dict, registry, path_map, *,
     """
     item = work.get(db, int(ident))
     if item is None:
+        return None
+    if str(item.get("source") or "").startswith(component_drift.PREFIX):
+        # #10658 : un lot de pose porte l'attente owner d'un différé sous
+        # l'acteur mécanique ; ce n'est pas un lot livré à retenir.
         return None
     state = str(item.get("state") or "")
     merge_sha = ""
