@@ -770,6 +770,7 @@ jobs:
         run: |
           mkdir -p cpu
           awk -F: '/^model name[[:space:]]*:/ {sub(/^[[:space:]]+/, "", $2); print $2; exit}' /proc/cpuinfo > "cpu/$HOST_LABEL"
+          cat /proc/sys/kernel/random/boot_id >> "cpu/$HOST_LABEL"
           printf 'host=%s boot_id=%s model=%s\n' "$HOST_LABEL" "$(cat /proc/sys/kernel/random/boot_id)" "$(cat "cpu/$HOST_LABEL")"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

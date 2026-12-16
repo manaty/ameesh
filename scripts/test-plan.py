@@ -2134,6 +2134,7 @@ def measure_run(plan_doc: dict, jobs: list[dict], labels: list[str],
         .isoformat(timespec="seconds").replace("+00:00", "Z"),
         "hosts": hosts,
         "drivers": drivers,
+        "cpu_models": routing.get("cpu_models", {}),
     }
 
 
@@ -2188,6 +2189,8 @@ def combine_measurements(latest: dict, previous: dict | None,
     if sorted(prev_speeds) != labels:
         return alone("jeu d'hôtes différent entre les mesures",
                      previous_run=prev_run)
+    if latest.get("cpu_models") != previous.get("cpu_models"):
+        return alone("modèles CPU différents entre les mesures", previous_run=prev_run)
     fastest_latest = {h for h in labels
                       if latest_speeds[h] == max(latest_speeds.values())}
     fastest_prev = {h for h in labels
@@ -2469,6 +2472,8 @@ def apply_calibration(spec_json: str, calibration: dict,
         info["drivers"] = calibration["drivers"]
     if isinstance(calibration.get("smoothing"), dict):
         info["smoothing"] = calibration["smoothing"]
+    if isinstance(calibration.get("cpu_models"), dict):
+        info["cpu_models"] = calibration["cpu_models"]
     return json.dumps(merged), info
 
 
@@ -3107,6 +3112,7 @@ def make_plan(event: str, card: dict | None, now: datetime.datetime | None = Non
     #: puisque l'étiquette d'hôte n'est lue que dans ce pool.
     prio_main = prio and event == "push" and _branch(ref) == "main"
     calibration_info = None
+    configured_speeds = {h: speed for h, speed in slots}
     if (slots and prio and not lot and chosen_set is None
             and not psql_full and pending):
         counts = {d: n for d, (_, n, _) in pending.items()}
@@ -3156,8 +3162,23 @@ def make_plan(event: str, card: dict | None, now: datetime.datetime | None = Non
                 for p in ps if p.get("host"))
             if sum(selected.values()) == sum(counts.values()):
                 fallback = {h: speed for h, speed in slots}
-                speeds = (cpu_model_speeds(cpu_models or {}, fallback)
-                          if source == "file" else fallback)
+                current_models = {h: (cpu_models or {}).get(h, "").strip()
+                                  for h in selected if isinstance((cpu_models or {}).get(h), str)}
+                measured_models = (calibration_info or {}).get("cpu_models", {})
+                compatible = (bool(calibration_info and calibration_info.get("applied"))
+                              and all(current_models.get(h) and
+                                      current_models[h] == measured_models.get(h)
+                                      for h in selected))
+                speeds = (cpu_model_speeds(cpu_models or {}, configured_speeds)
+                          if source == "file" and not compatible else fallback)
+                if calibration_info and calibration_info.get("applied") and not compatible:
+                    calibration_info = {**calibration_info, "applied": False,
+                                        "why": "modèles CPU absents ou placement changé"}
+                speed_origins = {h: ("calibration" if compatible else
+                                     "cpu_model" if source == "file" and
+                                     cpu_model_speeds({h: (cpu_models or {}).get(h, "")},
+                                                      {h: -1})[h] != -1 else source)
+                                 for h in selected}
                 slots = sorted(((h, speeds[h]) for h, count in selected.items()
                                 if h in speeds for _ in range(count)),
                                key=lambda s: (-s[1], s[0]))
@@ -3169,6 +3190,10 @@ def make_plan(event: str, card: dict | None, now: datetime.datetime | None = Non
             dealt = deal_slots(slots, counts)
     if slots or routing_why:
         routing = {"routed": bool(dealt), "why": routing_why, "source": source}
+        if dealt and routed_plan is not None:
+            routing["cpu_models"] = current_models
+            routing["speeds"] = {h: speeds[h] for h in selected}
+            routing["speed_origins"] = speed_origins
         if calibration_info is not None:
             routing["calibration"] = calibration_info
         plan["routing"] = routing
@@ -3436,6 +3461,10 @@ def summary(plan: dict) -> str:
     elif routing and routing.get("why"):
         lines.append(f"* host routing (#8549): {routing['why']}")
     calibration = (routing or {}).get("calibration")
+    if routing and routing.get("speeds"):
+        lines.append("* host speeds used: " + ", ".join(
+            f"`{h}` {v:g} ({routing['speed_origins'][h]})"
+            for h, v in sorted(routing["speeds"].items())))
     if isinstance(calibration, dict):
         if calibration.get("applied"):
             speeds = ", ".join(f"`{h}` {v:g}" for h, v in
@@ -3465,7 +3494,7 @@ def summary(plan: dict) -> str:
             lines.append(line)
         elif calibration.get("why"):
             lines.append("* host calibration (#10571): not applied "
-                         f"({calibration['why']}); file or configured speeds kept")
+                         f"({calibration['why']}); fallback speeds used")
     lines.append(f"* selection sure: {'yes' if plan['sure'] else 'no'}; impacted-only safe: "
                  f"{'yes' if plan['phase2_safe'] else 'no'}"
                  + (f" ({plan['phase2_why']})" if plan.get("phase2_why") else ""))
