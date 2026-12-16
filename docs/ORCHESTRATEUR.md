@@ -1172,7 +1172,17 @@ restée 4 h fusionnée sans être déployée, actualisées selon le
    inchangé ; un checksum différent laisse la déclaration sur l'ancien chemin
    et la porte staging la refuse. La porte staging reconnaît une déclaration
    restée sous l'ancien chemin grâce à cette trace, au même checksum
-   uniquement, et l'inscrit (`renumbered_from`) dans son rapport. Après promotion
+   uniquement, et l'inscrit (`renumbered_from`) dans son rapport. Elle
+   n'authentifie la trace que dans un commit de train conforme (identité
+   `ameesh train`, en-tête `Integration train` et membres, lot déclaré par
+   `ameesh-work:`/`ameesh-migration:`, même contenu de l'ancien fichier dans
+   le parent membre et du nouveau dans l'arbre composé) ; toute autre ligne
+   est ignorée. La décision owner signée doit citer la migration (chemin,
+   nom de fichier ou numéro ; l'ancien chemin résolu par la trace convient) et
+   son checksum dans son contenu signé (question, libellé approuvé ou texte
+   de réponse, checksum complet ou préfixe d'au moins huit chiffres hexadécimaux
+   suivi d'une ellipse) : un SQL modifié ne peut pas réutiliser la même
+   décision. Après promotion
    confirmée, le premier numéro atterri est enregistré (`migration_landed`,
    la correspondance complète reste dans le plan et le journal) et toutes les
    réservations du lot sont libérées. Le train reste inactif : ce raccord ne

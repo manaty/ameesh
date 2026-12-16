@@ -55,6 +55,24 @@ gate resolves it through that trace, accepts it only at the same checksum,
 and records `renumbered_from` in the report row. A direct declaration keyed by
 the current path always takes precedence.
 
+The gate only trusts an authenticated train composition commit: its author
+and committer are `ameesh train <train@ameesh.invalid>`, its message carries
+the `Integration train` JSON header with `base` and `members`, the lot is
+declared in `ameesh-work:` and `ameesh-migration:` trailers, the old and new
+names match that numbering, and the old file blob in the member parent is
+byte-identical to the new blob in the composed tree. A trace line in any
+other commit message, or with a mismatched lot, numbering or content, grants
+nothing.
+
+A signed owner decision is bound to the migration it approved: besides the
+carrier lot, project, answer and option, the signed decision content (the
+question, the chosen option label or the answer text) must cite the migration
+path (or its basename or migration number) and its SQL checksum (full SHA-256,
+or at least eight hex digits followed by an abbreviation ellipsis). The old
+path resolved through the authenticated trace is accepted for the citation.
+A declaration whose SQL checksum changes can therefore never reuse the same
+owner decision.
+
 The frozen entry itself is the declaration reviewed with the migration's lot.
 No extra note is required. The restore path must be a regular nonempty file in
 the same frozen tree, with a name ending in `_restore.sql`. This checks its
@@ -99,7 +117,9 @@ channel only when it encounters a destructive or doubtful file. The decision mus
 answered on that carrier lot and project, with the specified agreement option.
 The existing `verify_proof` and `require_current` checks re-verify the owner
 signature and reject superseded authority. The owner answer needs no special
-text format. The reviewed policy entry binds the file digest to this decision.
+text format, but the signed decision content must cite the migration and its
+checksum (#10710, see below). The reviewed policy entry binds the file digest
+to this decision.
 
 The release handoff's Git delta is only advisory: it can include files already
 applied in staging. Its `migration_safety` report and handoff message warn about

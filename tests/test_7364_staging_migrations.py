@@ -366,7 +366,8 @@ class ClassificationTests(unittest.TestCase):
                         check()
                     calls = []
                     self.assertEqual(check(lambda *args:calls.append(args) or True).kind, 'relaxation')
-                    self.assertEqual(calls, [(42,17,'approve')])
+                    self.assertEqual(calls, [(42, 17, 'approve', 'trigger.sql',
+                                              'trigger.sql', hashlib.sha256(data).hexdigest())])
 
     def test_worst_instruction_in_all_static_branches(self):
         sql = """DO $$ BEGIN IF to_regnamespace('graph') IS NULL THEN
@@ -553,7 +554,8 @@ class GitInventoryTests(unittest.TestCase):
         calls = []
         self.assertTrue(self.run_inventory(['sql/trigger.sql'],
             lambda *args:calls.append(args) or True)['allowed'])
-        self.assertEqual(calls, [(42,17,'approve')])
+        self.assertEqual(calls, [(42, 17, 'approve', 'sql/trigger.sql',
+                                  'sql/trigger.sql', hashlib.sha256(sql.encode()).hexdigest())])
 
     def test_restore_must_be_regular_nonempty_and_in_frozen_tree(self):
         sql='ALTER TABLE x DROP CONSTRAINT fk;'
@@ -574,7 +576,8 @@ class GitInventoryTests(unittest.TestCase):
         self.assertFalse(self.run_inventory(['sql/1.sql'])['allowed'])
         calls=[]
         self.assertTrue(self.run_inventory(['sql/1.sql'],lambda *args:calls.append(args) or True)['allowed'])
-        self.assertEqual(calls,[(42,17,'approve')])
+        self.assertEqual(calls, [(42, 17, 'approve', 'sql/1.sql', 'sql/1.sql',
+                                  hashlib.sha256(sql.encode()).hexdigest())])
 
     def test_doubt_requires_signed_owner_agreement_not_a_restore_declaration(self):
         for data in (b"DO $$ BEGIN EXECUTE 'DROP TABLE ' || 'x'; END $$;",
@@ -597,7 +600,8 @@ class GitInventoryTests(unittest.TestCase):
                 report = self.run_inventory([path], lambda *args:calls.append(args) or True)
                 self.assertTrue(report['allowed'])
                 self.assertEqual(report['files'][0]['classification'], 'unknown')
-                self.assertEqual(calls, [(42,17,'approve')])
+                self.assertEqual(calls, [(42, 17, 'approve', path, path,
+                                          hashlib.sha256(data).hexdigest())])
                 entry['checksum'] = '0' * 64
                 self.policy({path:entry})
                 self.assertFalse(self.run_inventory([path], lambda *args:True)['allowed'])
@@ -632,25 +636,35 @@ class GitInventoryTests(unittest.TestCase):
 class DecisionTests(unittest.TestCase):
     def test_only_current_signed_agreement_on_carrier_lot_and_project_passes(self):
         from ameesh import decisions
-        view={'state':'answered','project':'project','lot':17,'options':[{'key':'approve'},{'key':'reject'}],
-              'answer':{'option':'approve'}}
+        checksum = hashlib.sha256(b'DROP TABLE x;').hexdigest()
+        view={'state':'answered','project':'project','lot':17,
+              'question':'Approuver la migration migrations/0001_drop.sql (sha256 %s)' % checksum,
+              'options':[{'key':'approve','label':'approuver 0001_drop'},{'key':'reject','label':'refuser'}],
+              'answer':{'option':'approve','text':'a'}}
         verify=sm.decision_verifier(object(),'project')
         with mock.patch.object(decisions,'get',return_value=view), \
              mock.patch.object(decisions,'require_current') as current, \
              mock.patch.object(decisions,'verify_proof',return_value=(True,'verified')) as proof:
-            self.assertTrue(verify(42,17,'approve'))
+            self.assertTrue(verify(42,17,'approve','migrations/0001_drop.sql','migrations/0001_drop.sql',checksum))
             current.assert_called_once_with(mock.ANY, view, public_only=False)
             proof.assert_called_once_with(mock.ANY, view, public_only=False)
-            self.assertFalse(verify(42,18,'approve'))
-            self.assertFalse(verify(42,17,'reject'))
+            self.assertFalse(verify(42,18,'approve','migrations/0001_drop.sql','migrations/0001_drop.sql',checksum))
+            self.assertFalse(verify(42,17,'reject','migrations/0001_drop.sql','migrations/0001_drop.sql',checksum))
             view['project']='another'
-            self.assertFalse(verify(42,17,'approve'))
+            self.assertFalse(verify(42,17,'approve','migrations/0001_drop.sql','migrations/0001_drop.sql',checksum))
             view['project']='project'
+            # #10710: the signed decision must cite this path/checksum; a
+            # changed checksum or another path cannot reuse the same decision.
+            self.assertFalse(verify(42,17,'approve','migrations/0001_drop.sql','migrations/0001_drop.sql','0'*64))
+            self.assertFalse(verify(42,17,'approve','migrations/0002_other.sql','migrations/0002_other.sql',checksum))
+            view['question']='Approuver la migration migrations/0001_drop.sql'
+            self.assertFalse(verify(42,17,'approve','migrations/0001_drop.sql','migrations/0001_drop.sql',checksum))
+            view['question']='Approuver la migration migrations/0001_drop.sql (sha256 %s)' % checksum
             proof.return_value=(False,'unsigned')
-            self.assertFalse(verify(42,17,'approve'))
+            self.assertFalse(verify(42,17,'approve','migrations/0001_drop.sql','migrations/0001_drop.sql',checksum))
             proof.return_value=(True,'verified')
             current.side_effect=decisions.DecisionError('superseded')
-            self.assertFalse(verify(42,17,'approve'))
+            self.assertFalse(verify(42,17,'approve','migrations/0001_drop.sql','migrations/0001_drop.sql',checksum))
 
 
 if __name__ == '__main__':

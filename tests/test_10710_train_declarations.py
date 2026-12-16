@@ -7,8 +7,10 @@ when the renumbering leaves the SQL bytes (and so its checksum) identical, the
 declaration key moves with the migration and its restore path follows. The
 plan and the final commit message carry the old -> new path correspondence.
 The staging gate accepts a declaration still keyed by the old path only when
-the plan trace maps it to the new path and the checksum is equal; a different
-checksum is always refused.
+an authenticated train commit maps it to the new path and the checksum is
+equal; a different checksum is always refused. A signed owner decision is
+bound to the approved migration path and checksum, so a modified SQL cannot
+reuse it.
 """
 from __future__ import annotations
 
@@ -16,6 +18,7 @@ import hashlib
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 import unittest
 
@@ -27,6 +30,14 @@ from .test_l160e2_land import _Land
 
 TRACE_PREFIX = "ameesh-migration-path:"
 POLICY = ".ameesh/staging-migrations.json"
+TRAIN_ENV = {
+    "GIT_AUTHOR_NAME": "ameesh train",
+    "GIT_AUTHOR_EMAIL": "train@ameesh.invalid",
+    "GIT_COMMITTER_NAME": "ameesh train",
+    "GIT_COMMITTER_EMAIL": "train@ameesh.invalid",
+    "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z",
+    "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z",
+}
 
 
 def _sha(text: str) -> str:
@@ -45,6 +56,59 @@ def _policy(declarations: dict) -> str:
 
 def _declaration(sql: str, lot: int, restore: str, **extra) -> dict:
     return dict(checksum=_sha(sql), lot=lot, restore=restore, **extra)
+
+
+def _write_tree(repo, files):
+    handle, index = tempfile.mkstemp(prefix="ameesh-10710-index-",
+                                     dir=os.environ.get("TMPDIR"))
+    os.close(handle)
+    os.unlink(index)
+    env = dict(os.environ, GIT_INDEX_FILE=index)
+    try:
+        for path, text in sorted(files.items()):
+            blob = subprocess.run(
+                ["git", "-C", repo, "hash-object", "-w", "--stdin"],
+                input=text.encode("utf-8"), capture_output=True, check=True).stdout
+            subprocess.run(
+                ["git", "-C", repo, "update-index", "--add", "--cacheinfo",
+                 "100644,%s,%s" % (blob.decode().strip(), path)],
+                env=env, capture_output=True, check=True)
+        return subprocess.run(["git", "-C", repo, "write-tree"], env=env,
+                              capture_output=True, check=True).stdout.decode().strip()
+    finally:
+        if os.path.exists(index):
+            os.unlink(index)
+
+
+def _commit_tree(repo, tree, parents, message, *, env=None):
+    args = ["git", "-C", repo, "commit-tree", tree]
+    for parent in parents:
+        args += ["-p", parent]
+    return subprocess.run(
+        args, input=message, text=True, capture_output=True, check=True,
+        env=dict(os.environ, **(env or {}))).stdout.strip()
+
+
+def _member(lot, frozen_sha):
+    return [lot, 1, "main", 1, frozen_sha, "github.com/o/r"]
+
+
+def _train_message(base, members, migrations, traces):
+    header = {"source": "github.com/o/r", "target": "main", "base": base,
+              "nonce": "n", "members": members}
+    lines = ["Integration train", "", json.dumps(header, sort_keys=True), ""]
+    lines += ["ameesh-migration: %d %d %d" % (lot, reserved, landed)
+              for lot, reserved, landed in migrations]
+    lines += [sm.trace_line(old, new, lot) for old, new, lot in traces]
+    lines += ["ameesh-work: %d" % member[0] for member in members]
+    return "\n".join(lines) + "\n"
+
+
+def _train_commit(repo, tree, base, members, migrations, traces):
+    parents = list(dict.fromkeys([base] + [member[4] for member in members]))
+    return _commit_tree(repo, tree, parents,
+                        _train_message(base, members, migrations, traces),
+                        env=TRAIN_ENV)
 
 
 class RewriteDeclarationsTest(unittest.TestCase):
@@ -80,13 +144,13 @@ class RewriteDeclarationsTest(unittest.TestCase):
         return frozen, _git(self.repo, "rev-parse", "HEAD")
 
     def commit_tree(self, tree, parent, message="fixture"):
-        return _git(self.repo, "commit-tree", tree, "-p", parent, "-m", message)
+        return _commit_tree(self.repo, tree, [parent], message)
 
     def policy_at(self, tree):
         return json.loads(_git(self.repo, "show", tree + ":" + POLICY))
 
     def test_renumber_moves_declaration_and_gate_passes(self):
-        sql = "ALTER TABLE legacy DROP CONSTRAINT fk;\n"
+        sql = "DROP TABLE legacy;\n"
         old_sql = MIG + "/0848_feature.sql"
         new_sql = MIG + "/0847_feature.sql"
         old_restore = "src/ameesh/rollback/0848_restore.sql"
@@ -113,13 +177,13 @@ class RewriteDeclarationsTest(unittest.TestCase):
         self.assertEqual((moved["lot"], moved["decision"], moved["approval_option"]),
                          (1, 42, "a"))
         self.assertEqual(_git(self.repo, "show", out["tree"] + ":" + new_sql), sql.rstrip("\n"))
-        tree = sm.GitTree(self.repo, self.commit_tree(
-            out["tree"], head, "Integration train\n\n" + _trace_line(old_sql, new_sql)))
+        tree = sm.GitTree(self.repo, self.commit_tree(out["tree"], head))
         calls = []
-        report = sm.inventory(tree, [new_sql],
-                              signed_decision=lambda *args: calls.append(args) or False)
+        report = sm.inventory(
+            tree, [new_sql],
+            signed_decision=lambda *args: calls.append(args) or True)
         self.assertTrue(report["allowed"], report)
-        self.assertEqual(calls, [])
+        self.assertEqual(calls, [(42, 1, "a", new_sql, new_sql, _sha(sql))])
 
     def test_declaration_committed_on_the_target_is_moved(self):
         sql = "ALTER TABLE legacy DROP CONSTRAINT fk;\n"
@@ -150,7 +214,8 @@ class RewriteDeclarationsTest(unittest.TestCase):
         new_sql = MIG + "/0847_feature.sql"
         old_restore = "src/ameesh/rollback/0848_restore.sql"
         new_restore = "src/ameesh/rollback/0847_restore.sql"
-        declaration = _declaration(sql, 1, old_restore)
+        declaration = dict(_declaration(sql, 1, old_restore,
+                                        decision=42, approval_option="a"))
         _, head = self.merge("lot/3", {
             old_sql: sql,
             old_restore: "-- restore feature\n",
@@ -165,8 +230,7 @@ class RewriteDeclarationsTest(unittest.TestCase):
         new_text = _git(self.repo, "show", out["tree"] + ":" + new_sql)
         self.assertIn("-- 847 feature", new_text)
         self.assertNotEqual(_sha(new_text), _sha(sql))
-        trace = "Integration train\n\n" + _trace_line(old_sql, new_sql)
-        tree = sm.GitTree(self.repo, self.commit_tree(out["tree"], head, trace))
+        tree = sm.GitTree(self.repo, self.commit_tree(out["tree"], head))
         report = sm.inventory(tree, [new_sql], signed_decision=lambda *args: False)
         self.assertFalse(report["allowed"])
         self.assertIn("missing declaration for this checksum",
@@ -175,7 +239,7 @@ class RewriteDeclarationsTest(unittest.TestCase):
 
 
 class GateTraceTest(unittest.TestCase):
-    """The gate resolves an old-path declaration through the plan trace."""
+    """The gate resolves an old-path declaration through an authenticated trace."""
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR"))
@@ -184,14 +248,22 @@ class GateTraceTest(unittest.TestCase):
         _git(self.repo, "init", "-q")
         _git(self.repo, "config", "user.name", "test")
         _git(self.repo, "config", "user.email", "test@localhost")
+        self.base_files = {"README.md": "base\n"}
+        self.base = self.commit(self.base_files, [], "base")
 
-    def put(self, path, text):
-        _write(self.repo, path, text)
+    def commit(self, files, parents, message="fixture", env=None):
+        return _commit_tree(self.repo, _write_tree(self.repo, files), parents,
+                            message, env=env)
 
-    def commit(self, message="fixture"):
-        _git(self.repo, "add", ".")
-        _git(self.repo, "commit", "--allow-empty", "-qm", message)
-        return _git(self.repo, "rev-parse", "HEAD")
+    def member(self, old_sql, sql, extra=None):
+        files = dict(self.base_files)
+        files[old_sql] = sql
+        files.update(extra or {})
+        return self.commit(files, [self.base], "member")
+
+    def train(self, files, members, migrations, traces):
+        return _train_commit(self.repo, _write_tree(self.repo, files), self.base,
+                             members, migrations, traces)
 
     def inventory(self, paths, sha, verifier=lambda *args: False):
         return sm.inventory(sm.GitTree(self.repo, sha), paths,
@@ -202,26 +274,79 @@ class GateTraceTest(unittest.TestCase):
         old_sql = MIG + "/0848_feature.sql"
         new_sql = MIG + "/0847_feature.sql"
         restore = "src/ameesh/rollback/0847_restore.sql"
-        self.put(new_sql, sql)
-        self.put(restore, "-- restore feature\n")
-        self.put(POLICY, _policy({old_sql: _declaration(sql, 1, restore)}))
-        sha = self.commit("Integration train\n\n" + _trace_line(old_sql, new_sql))
+        frozen = self.member(old_sql, sql)
+        files = dict(self.base_files)
+        files.update({new_sql: sql, restore: "-- restore feature\n",
+                      POLICY: _policy({old_sql: _declaration(sql, 1, restore)})})
+        sha = self.train(files, [_member(1, frozen)], [(1, 848, 847)],
+                         [(old_sql, new_sql, 1)])
         report = self.inventory([new_sql], sha)
         self.assertTrue(report["allowed"], report)
         row = report["files"][0]
         self.assertEqual(row["classification"], "relaxation")
         self.assertEqual(row["renumbered_from"], old_sql)
 
+    def test_old_path_destructive_declaration_binds_the_signed_decision(self):
+        sql = "DROP TABLE legacy;\n"
+        old_sql = MIG + "/0848_drop.sql"
+        new_sql = MIG + "/0847_drop.sql"
+        frozen = self.member(old_sql, sql)
+        declaration = {"checksum": _sha(sql), "lot": 1, "decision": 42,
+                       "approval_option": "a"}
+        files = dict(self.base_files)
+        files.update({new_sql: sql, POLICY: _policy({old_sql: declaration})})
+        sha = self.train(files, [_member(1, frozen)], [(1, 848, 847)],
+                         [(old_sql, new_sql, 1)])
+        calls = []
+        report = self.inventory(
+            [new_sql], sha,
+            lambda *args: calls.append(args) or True)
+        self.assertTrue(report["allowed"], report)
+        self.assertEqual(calls, [(42, 1, "a", old_sql, new_sql, _sha(sql))])
+        self.assertEqual(report["files"][0]["renumbered_from"], old_sql)
+        refused = self.inventory([new_sql], sha, lambda *args: False)
+        self.assertFalse(refused["allowed"])
+        self.assertIn("signed owner agreement", refused["files"][0]["reason"])
+
+    def test_changed_checksum_cannot_reuse_the_same_signed_decision(self):
+        sql = "DROP TABLE legacy;\n"
+        changed = "DROP TABLE legacy, other;\n"
+        old_sql = MIG + "/0848_drop.sql"
+        new_sql = MIG + "/0847_drop.sql"
+        frozen = self.member(old_sql, sql)
+        declaration = {"checksum": _sha(sql), "lot": 1, "decision": 42,
+                       "approval_option": "a"}
+        files = dict(self.base_files)
+        files.update({new_sql: sql, POLICY: _policy({old_sql: declaration})})
+        train = self.train(files, [_member(1, frozen)], [(1, 848, 847)],
+                           [(old_sql, new_sql, 1)])
+        # A later commit modifies the SQL and re-binds the old-path declaration
+        # to the new checksum while reusing the same owner decision.
+        later = dict(files)
+        later[new_sql] = changed
+        later[POLICY] = _policy({old_sql: dict(declaration,
+                                               checksum=_sha(changed))})
+        checked = self.commit(later, [train], "changed SQL")
+        seen = []
+        report = self.inventory(
+            [new_sql], checked,
+            lambda *args: seen.append(args) or False)
+        self.assertFalse(report["allowed"])
+        self.assertEqual(seen, [(42, 1, "a", old_sql, new_sql, _sha(changed))])
+
     def test_old_path_declaration_with_a_different_checksum_is_refused(self):
         sql = "ALTER TABLE legacy DROP CONSTRAINT fk;\n"
         old_sql = MIG + "/0848_feature.sql"
         new_sql = MIG + "/0847_feature.sql"
         restore = "src/ameesh/rollback/0847_restore.sql"
-        self.put(new_sql, sql)
-        self.put(restore, "-- restore feature\n")
-        self.put(POLICY, _policy({old_sql: dict(
-            _declaration(sql, 1, restore), checksum=_sha(sql + "-- changed\n"))}))
-        sha = self.commit("Integration train\n\n" + _trace_line(old_sql, new_sql))
+        frozen = self.member(old_sql, sql)
+        files = dict(self.base_files)
+        files.update({new_sql: sql, restore: "-- restore feature\n",
+                      POLICY: _policy({old_sql: dict(
+                          _declaration(sql, 1, restore),
+                          checksum=_sha(sql + "-- changed\n"))})})
+        sha = self.train(files, [_member(1, frozen)], [(1, 848, 847)],
+                         [(old_sql, new_sql, 1)])
         report = self.inventory([new_sql], sha)
         self.assertFalse(report["allowed"])
         self.assertIn("missing declaration for this checksum",
@@ -232,17 +357,53 @@ class GateTraceTest(unittest.TestCase):
         old_sql = MIG + "/0848_feature.sql"
         new_sql = MIG + "/0847_feature.sql"
         restore = "src/ameesh/rollback/0847_restore.sql"
-        self.put(new_sql, sql)
-        self.put(restore, "-- restore feature\n")
-        self.put(POLICY, _policy({
-            old_sql: _declaration(sql, 1, restore),
-            new_sql: dict(_declaration(sql, 1, restore), checksum="0" * 64),
-        }))
-        sha = self.commit("Integration train\n\n" + _trace_line(old_sql, new_sql))
+        frozen = self.member(old_sql, sql)
+        files = dict(self.base_files)
+        files.update({new_sql: sql, restore: "-- restore feature\n",
+                      POLICY: _policy({
+                          old_sql: _declaration(sql, 1, restore),
+                          new_sql: dict(_declaration(sql, 1, restore),
+                                        checksum="0" * 64),
+                      })})
+        sha = self.train(files, [_member(1, frozen)], [(1, 848, 847)],
+                         [(old_sql, new_sql, 1)])
         report = self.inventory([new_sql], sha)
         self.assertFalse(report["allowed"])
         self.assertIn("missing declaration for this checksum",
                       report["files"][0]["reason"])
+
+    def test_unauthenticated_and_forged_trace_lines_are_ignored(self):
+        sql = "ALTER TABLE legacy DROP CONSTRAINT fk;\n"
+        old_sql = MIG + "/0848_feature.sql"
+        new_sql = MIG + "/0847_feature.sql"
+        restore = "src/ameesh/rollback/0847_restore.sql"
+        frozen = self.member(old_sql, sql)
+        files = dict(self.base_files)
+        files.update({new_sql: sql, restore: "-- restore feature\n",
+                      POLICY: _policy({old_sql: _declaration(sql, 1, restore)})})
+        # A plain, non-train commit carrying a trace line grants nothing.
+        plain = _commit_tree(
+            self.repo, _write_tree(self.repo, files), [self.base, frozen],
+            "Integration train\n\n" + _trace_line(old_sql, new_sql))
+        self.assertFalse(self.inventory([new_sql], plain)["allowed"])
+        # A train-shaped commit whose old-path blob differs from the new blob
+        # cannot authenticate the correspondence.
+        old_different = dict(self.base_files)
+        old_different[old_sql] = sql + "-- old bytes\n"
+        frozen_diff = self.commit(old_different, [self.base], "member other")
+        sha = self.train(files, [_member(1, frozen_diff)], [(1, 848, 847)],
+                         [(old_sql, new_sql, 1)])
+        self.assertFalse(self.inventory([new_sql], sha)["allowed"])
+        # A trace line whose lot is not declared by the train commit grants
+        # nothing.
+        wrong_lot = self.train(files, [_member(1, frozen)], [(1, 848, 847)],
+                               [(old_sql, new_sql, 2)])
+        self.assertFalse(self.inventory([new_sql], wrong_lot)["allowed"])
+        # A trace line incoherent with `ameesh-migration:` numbering grants
+        # nothing.
+        wrong_numbers = self.train(files, [_member(1, frozen)], [(1, 849, 848)],
+                                   [(old_sql, new_sql, 1)])
+        self.assertFalse(self.inventory([new_sql], wrong_numbers)["allowed"])
 
     def test_two_renumbered_members_are_traced_in_chain(self):
         sql_a = "ALTER TABLE a DROP CONSTRAINT fk_a;\n"
@@ -251,17 +412,20 @@ class GateTraceTest(unittest.TestCase):
         old_b, new_b = MIG + "/0849_b.sql", MIG + "/0848_b.sql"
         restore_a = "src/ameesh/rollback/0847_restore.sql"
         restore_b = "src/ameesh/rollback/0848_restore.sql"
-        self.put(new_a, sql_a)
-        self.put(new_b, sql_b)
-        self.put(restore_a, "-- restore a\n")
-        self.put(restore_b, "-- restore b\n")
-        self.put(POLICY, _policy({
-            old_a: _declaration(sql_a, 1, restore_a),
-            old_b: _declaration(sql_b, 2, restore_b),
-        }))
-        sha = self.commit("Integration train\n\n" +
-                          _trace_line(old_a, new_a, 1) + "\n" +
-                          _trace_line(old_b, new_b, 2))
+        frozen_a = self.member(old_a, sql_a)
+        frozen_b = self.member(old_b, sql_b)
+        files = dict(self.base_files)
+        files.update({
+            new_a: sql_a, new_b: sql_b,
+            restore_a: "-- restore a\n", restore_b: "-- restore b\n",
+            POLICY: _policy({
+                old_a: _declaration(sql_a, 1, restore_a),
+                old_b: _declaration(sql_b, 2, restore_b),
+            }),
+        })
+        sha = self.train(files, [_member(1, frozen_a), _member(2, frozen_b)],
+                         [(1, 848, 847), (2, 849, 848)],
+                         [(old_a, new_a, 1), (old_b, new_b, 2)])
         report = self.inventory([new_a, new_b], sha)
         self.assertTrue(report["allowed"], report)
         by_path = {row["path"]: row for row in report["files"]}
