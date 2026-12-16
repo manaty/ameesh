@@ -35,6 +35,17 @@ migration 0515; ``decide validation-history`` requires the owner's key.
         24 h old); `grant:ID` reserves the decision-sign grant of the canon
         (#7684, never for a decision on the owner key or the provenance);
         the proof says `signed_by: avatar` and cites the accord;
+  ameesh decide batch --key FILE [--as NAME]
+        (--grant ID --message AGENT#SEQ | --accord AGENT#SEQ [--accord …])
+        #10681: the avatar executes the human's explicit grouped choices from
+        the conversation journal, one signed decision at a time. With
+        `--grant` the authenticated message `go batch <id>=<option> …` (in
+        the avatar's own journal) states the ordered choices and an existing
+        decision-sign mandate covers each unit signature (never created
+        here). Without a grant, each `--accord AGENT#SEQ` is an individual
+        `go <id> <option>` entry of that journal, in the same order. Each
+        answer keeps its unit proof/receipt; the first refusal stops the
+        batch; the signed accord binds the ordered list and exact option;
   ameesh decide reclassify <id> key-provenance
         #7631: the request concerns the owner key or a provenance attestation
         (only form a covers it); never the other way round;
@@ -89,6 +100,7 @@ import argparse
 import dataclasses
 from datetime import datetime
 import getpass
+import hashlib
 import json
 import os
 import re
@@ -1343,6 +1355,23 @@ def avatar_answerer(cfg: Config, db, accord: dict) -> tuple[Answerer, dict]:
     return Answerer(human, "cli"), {"by": SIGNED_BY_AVATAR, "agent": name, "accord": accord}
 
 
+def batch_avatar(cfg: Config, db) -> tuple[str, str]:
+    """#10681 : (humain, avatar) pour `decide batch`. Mêmes gardes de session
+    que `avatar_answerer` : une session d'agent liée, dont l'agent est
+    déclaré avatar d'un humain (section `avatar` de sa fiche) ; une session
+    humaine ou un autre agent est refusé."""
+    if agent_session_reason(cfg, db) is None:
+        raise DecisionError("decide batch is for the human's avatar: answer your own "
+                            "decisions with `ameesh decide <id> <option>`")
+    name = session_agent(cfg, db)
+    human = avatar_human(cfg, name) if name else None
+    if not name or not human:
+        raise DecisionError("refused: agent %s is not declared as a human's avatar "
+                            "(section `avatar` of its card); only an avatar executes a "
+                            "batch of explicit choices" % (name or "?"))
+    return human, name
+
+
 def reclassify_key_provenance(cfg: Config, db, decision_id: int, *, actor: str) -> dict:
     """#7631 : un humain ou un avatar déclaré reclasse une demande en attente
     « clé owner / provenance » ; jamais l'inverse (seul le demandeur, à la
@@ -2142,6 +2171,320 @@ def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel:
             "warning": warning, "replayed": False}
 
 
+# --------------------------------------------------------------------------
+# #10681 : choix groupés explicites depuis la conversation, par décision
+# --------------------------------------------------------------------------
+
+BATCH_SCHEMA = "ameesh-decision-batch/1"
+MAX_BATCH = 20
+_BATCH_GO_RE = re.compile(r"^\s*go\s+batch(?!\w)(?P<rest>.*)$", re.IGNORECASE | re.DOTALL)
+_BATCH_PAIR_RE = re.compile(r"^#?(\d+)=([A-Za-z0-9][A-Za-z0-9_-]{0,15})$")
+
+
+def parse_batch_choices(text: str) -> list[tuple[int, str]]:
+    """Les choix groupés explicites d'un message humain du journal.
+
+    Grammaire fermée : `go batch` puis, séparées par des espaces, virgules ou
+    points-virgules, uniquement des paires `DECISION=OPTION` (identifiant
+    numérique, clé d'option). Aucun autre mot, aucune question, aucune
+    décision répétée ; l'ordre est conservé. DecisionError sinon.
+    """
+    if not isinstance(text, str) or not text.strip():
+        raise DecisionError("empty grouped choices message")
+    if "?" in text:
+        raise DecisionError("a question cannot authorize a decision batch: "
+                            "write the explicit choices \"go batch <id>=<option> …\"")
+    match = _BATCH_GO_RE.match(text)
+    if not match:
+        raise DecisionError("the grouped choices message must start with \"go batch\", "
+                            "followed only by DECISION=OPTION pairs in order")
+    raw = match.group("rest").strip()
+    if not raw:
+        raise DecisionError("go batch: at least one DECISION=OPTION pair is expected")
+    choices: list[tuple[int, str]] = []
+    seen: set[int] = set()
+    for token in (part for part in re.split(r"[\s,;]+", raw) if part):
+        pair = _BATCH_PAIR_RE.fullmatch(token)
+        if not pair:
+            raise DecisionError("go batch: expected only DECISION=OPTION pairs, not %r "
+                                "(option labels and other words are refused)"
+                                % token[:80])
+        decision_id = int(pair.group(1))
+        if decision_id <= 0:
+            raise DecisionError("go batch: decision id must be positive, not #%s" % token)
+        if decision_id in seen:
+            raise DecisionError("go batch: decision #%d appears twice; a batch answers "
+                                "each decision once" % decision_id)
+        if len(choices) >= MAX_BATCH:
+            raise DecisionError("go batch: at most %d decisions per batch" % MAX_BATCH)
+        seen.add(decision_id)
+        choices.append((decision_id, pair.group(2)))
+    return choices
+
+
+def _batch_journal_entry(db, ref: dict, human: str, agent: str, now: float, *,
+                         role: str) -> dict:
+    """Une entrée de conversation authentifiée de l'avatar, de son humain."""
+    from . import receipts
+    if not isinstance(ref, dict) or not ref.get("agent") or not isinstance(
+            ref.get("seq"), int) or isinstance(ref.get("seq"), bool) or ref["seq"] <= 0:
+        raise DecisionError("%s: a conversation reference AGENT#SEQ is required" % role)
+    if ref["agent"] != agent:
+        raise DecisionError("%s %s#%d: given in the session of %s, not of avatar %s"
+                            % (role, ref["agent"], ref["seq"], ref["agent"], agent))
+    seq = int(ref["seq"])
+    entry = storage.of(db).conversations.entry(agent, seq)
+    if entry is None:
+        raise DecisionError("%s %s#%d: no trusted journal entry"
+                            % (role, agent, seq))
+    if entry.get("kind") != "human_message" or entry.get("author") != human:
+        raise DecisionError("%s %s#%d: not a message from %s (%s by %s)"
+                            % (role, agent, seq, human, entry.get("kind"),
+                               entry.get("author")))
+    policy = receipts.Policy()
+    ts = float(entry.get("ts") or 0)
+    if ts > now + policy.clock_skew:
+        raise DecisionError("%s %s#%d: written after the signature"
+                            % (role, agent, seq))
+    if ts < now - policy.max_ttl:
+        raise DecisionError("%s %s#%d: older than %d s before the signature "
+                            "(a lasting go is a standing approval)"
+                            % (role, agent, seq, policy.max_ttl))
+    return entry
+
+
+def _batch_lot_matches(entry: dict, view: dict, where: str) -> None:
+    lot = view.get("lot")
+    if (lot not in (None, "") and entry.get("lot") not in (None, "")
+            and str(entry["lot"]) != str(lot)):
+        raise DecisionError("%s: written for lot %s, not %s (#%s)"
+                            % (where, entry["lot"], lot, view.get("id")))
+
+
+def _batch_decision_option(db, decision_id: int, raw_option: str, human: str,
+                           now: float) -> tuple[dict, str]:
+    view = get(db, int(decision_id), now)
+    if view is None:
+        raise DecisionError("decision #%s not found (ameesh decisions)" % decision_id)
+    key = match_option(view, raw_option)
+    if not key or key.lower() != str(raw_option).lower():
+        raise DecisionError("decision #%d: %r is not an exact option key (options: %s)"
+                            % (decision_id, str(raw_option)[:80],
+                               ", ".join(str(o.get("key") or "")
+                                         for o in view.get("options") or ()) or "none"))
+    if (view.get("owner") and view["owner"] != human
+            and not validations.can_answer(db, int(decision_id), human)):
+        raise DecisionError("decision #%d is addressed to %s: %s does not answer it"
+                            % (view["id"], view["owner"], human))
+    return view, key
+
+
+def _batch_choice_from_go(db, entry: dict, human: str, now: float) -> tuple[dict, str]:
+    """Le couple (demande, option) qu'un accord individuel nomme."""
+    from . import receipts
+    where = "accord %s#%d" % (entry.get("agent"), entry.get("seq"))
+    text = str(entry.get("text") or "")
+    if "?" in text:
+        raise DecisionError("%s: a question cannot be an accord" % where)
+    match = receipts._GO_RE.match(text)
+    if not match:
+        raise DecisionError("%s: not an explicit go (write \"go <decision_id> <option>\")"
+                            % where)
+    words = receipts._go_words(match.group("rest"))
+    if not words or not words[0].isdigit():
+        raise DecisionError("%s: the go must name the decision id first "
+                            "(\"go <decision_id> <option>\")" % where)
+    view = get(db, int(words[0]), now)
+    if view is None:
+        raise DecisionError("%s: decision #%s not found (ameesh decisions)"
+                            % (where, words[0]))
+    if (view.get("owner") and view["owner"] != human
+            and not validations.can_answer(db, int(view["id"]), human)):
+        raise DecisionError("decision #%d is addressed to %s: %s does not answer it"
+                            % (view["id"], view["owner"], human))
+    key = receipts.decision_go_choice(view, text)
+    if not key:
+        raise DecisionError("%s: the go must name decision #%d and exactly one of its "
+                            "options (%s)" % (where, int(view["id"]),
+                                              ", ".join(str(o.get("key") or "")
+                                                        for o in view.get("options") or ())
+                                              or "none"))
+    return view, key
+
+
+def _batch_grant(db, grant_id: int, human: str, now: float) -> dict:
+    """Le mandat decision-sign EXISTANT cité ; jamais créé ni implicite."""
+    from . import receipts
+    row = receipts.get_standing(db, int(grant_id))
+    if row is None:
+        raise DecisionError("refused: no grant #%d exists; decide batch never creates "
+                            "a mandate (have the owner register a decision-sign grant)"
+                            % int(grant_id))
+    if row.get("revoked_ts"):
+        raise DecisionError("refused: grant #%d is revoked" % int(grant_id))
+    if float(row.get("until_ts") or 0) <= now:
+        raise DecisionError("refused: grant #%d is expired" % int(grant_id))
+    if row.get("approver") != human:
+        raise DecisionError("refused: grant #%d belongs to %s, not %s"
+                            % (int(grant_id), row.get("approver"), human))
+    if (row.get("connector") != "journal"
+            or OP_DECISION_SIGN not in list(row.get("operations") or ())):
+        raise DecisionError("refused: grant #%d is not a decision-sign mandate on the "
+                            "journal connector" % int(grant_id))
+    return row
+
+
+def _batch_digest(ordered: list[dict]) -> str:
+    payload = json.dumps(ordered, sort_keys=True, separators=(",", ":"),
+                         ensure_ascii=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def batch(cfg: Config, db, *, human: str, agent: str, key_path: str | None,
+          grant: int | None = None, message: dict | None = None,
+          accords=(),
+          approver: str | None = None, now: float | None = None) -> dict:
+    """Exécute les choix groupés explicites de l'humain, reçus par décision.
+
+    L'avatar (`agent`, déjà vérifié déclaré pour `human` par `batch_avatar`)
+    signe avec la clé owner (`key_path`) et un accord lié à la conversation :
+
+    * mode mandat (`grant` + `message`) : le message humain authentifié du
+      journal de l'avatar porte `go batch <id>=<option> …` (ordre et options
+      exacts) ; chaque réponse unitaire consomme une réservation du grant
+      `decision-sign` existant (jamais créé ici) ;
+    * mode accords individuels (`accords`) : chaque `--accord AGENT#SEQ`, dans
+      l'ordre, vise une entrée `go <id> <option>` du journal de l'avatar ; un
+      accord ne couvre qu'un geste (`accord_claims`).
+
+    Chaque décision est répondue par `answer()` (preuve et reçu unitaires,
+    même contrôle de session/gravité) ; le premier refus arrête la suite. Le
+    signer signé porte `accord.batch` (position, nombre, empreinte de la liste
+    ordonnée) : la preuve unitaire est liée à la liste et aux options exactes.
+    `--accord`/`--grant` ne modifient ni les demandes ni les droits existants.
+    """
+    from . import receipts
+    now = time.time() if now is None else float(now)
+    if not key_path:
+        raise DecisionError("an avatar signs with the owner key (--key), on an accord "
+                            "or an existing decision-sign grant")
+    grant_id = None if grant in (None, "") else int(grant)
+    if grant_id is not None:
+        if int(grant_id) <= 0:
+            raise DecisionError("--grant: positive grant id expected")
+        if accords:
+            raise DecisionError("--grant and --accord are exclusive: cite the mandate "
+                                "or individual accord entries, not both")
+        if not isinstance(message, dict):
+            raise DecisionError("--grant requires --message AGENT#SEQ: the human's "
+                                "explicit grouped choices message in the avatar's "
+                                "conversation journal")
+        _batch_grant(db, grant_id, human, now)
+        entry = _batch_journal_entry(db, message, human, agent, now,
+                                     role="grouped choices message")
+        raw_choices = parse_batch_choices(str(entry.get("text") or ""))
+        items: list[dict] = []
+        seen: set[int] = set()
+        for index, (decision_id, raw_option) in enumerate(raw_choices):
+            view, key = _batch_decision_option(db, decision_id, raw_option, human, now)
+            if int(view["id"]) in seen:
+                raise DecisionError("decision #%d appears twice in the batch" % view["id"])
+            seen.add(int(view["id"]))
+            _batch_lot_matches(entry, view, "grouped choices message %s#%d"
+                               % (agent, int(message["seq"])))
+            if decision_operation(view) == OP_DECISION_SIGN_KEY:
+                raise DecisionError("refused: decision #%d concerns the owner key or a "
+                                    "provenance attestation; a standing approval never "
+                                    "covers it (cite the human's go)" % view["id"])
+            items.append({"view": view, "option": key, "index": index})
+        mode = "grant"
+        authorization = {"grant": grant_id,
+                         "message": {"agent": agent, "seq": int(message["seq"])}}
+    else:
+        if message is not None:
+            raise DecisionError("--message accompanies --grant only; without a grant, "
+                                "cite each individual go with --accord AGENT#SEQ")
+        accord_list = list(accords or ())
+        if not accord_list:
+            raise DecisionError("give either --grant ID --message AGENT#SEQ or at least "
+                                "one --accord AGENT#SEQ")
+        if len(accord_list) > MAX_BATCH:
+            raise DecisionError("at most %d decisions per batch" % MAX_BATCH)
+        items = []
+        seen_ids: set[int] = set()
+        seen_claims: set[tuple[str, int]] = set()
+        for index, accord in enumerate(accord_list):
+            if not isinstance(accord, dict) or "grant" in accord:
+                raise DecisionError("--accord expects AGENT#SEQ (an individual go); a "
+                                    "grant goes through --grant with --message")
+            ref = {"agent": accord.get("agent"), "seq": accord.get("seq")}
+            claim_key = (str(ref["agent"]), int(ref["seq"] or 0))
+            if claim_key in seen_claims:
+                raise DecisionError("accord %s#%d is cited twice in the batch"
+                                    % claim_key)
+            seen_claims.add(claim_key)
+            entry = _batch_journal_entry(db, ref, human, agent, now,
+                                         role="accord")
+            view, key = _batch_choice_from_go(db, entry, human, now)
+            if int(view["id"]) in seen_ids:
+                raise DecisionError("decision #%d appears twice in the batch" % view["id"])
+            seen_ids.add(int(view["id"]))
+            _batch_lot_matches(entry, view, "accord %s#%d"
+                               % (ref["agent"], int(ref["seq"])))
+            items.append({"view": view, "option": key, "index": index,
+                          "accord": {"agent": agent, "seq": int(ref["seq"])}})
+        mode = "accords"
+        authorization = {"accords": [{"agent": agent, "seq": int(a["seq"])}
+                                     for a in accord_list]}
+    ordered = [{"decision": int(item["view"]["id"]), "option": item["option"]}
+               for item in items]
+    digest = _batch_digest(ordered)
+    count = len(ordered)
+    results: list[dict] = []
+    stopped = None
+    for item in items:
+        view, key, index = item["view"], item["option"], int(item["index"])
+        if mode == "grant":
+            accord = {
+                "grant": grant_id,
+                "batch": {
+                    "message": {"agent": agent, "seq": int(message["seq"])},
+                    "position": index, "count": count, "digest": digest,
+                },
+            }
+        else:
+            accord = {
+                "agent": agent, "seq": int(item["accord"]["seq"]),
+                "batch": {"position": index, "count": count, "digest": digest},
+            }
+        signer = {"by": SIGNED_BY_AVATAR, "agent": agent, "accord": accord}
+        try:
+            outcome = answer(cfg, db, int(view["id"]), key, human=human,
+                             channel="cli", key_path=key_path, approver=approver,
+                             signer=signer)
+        except DecisionError as exc:
+            stopped = {"position": index, "decision": int(view["id"]),
+                       "option": key, "error": str(exc)}
+            break
+        answered = outcome.get("decision") or {}
+        proof = ((answered.get("answer") or {}).get("proof") or {})
+        results.append({
+            "position": index, "decision": int(view["id"]), "option": key,
+            "state": answered.get("state"), "replayed": bool(outcome.get("replayed")),
+            "approval_id": proof.get("approval_id"),
+            "digest": proof.get("digest"),
+            "signer": (answered.get("answer") or {}).get("signer"),
+            "lot": outcome.get("lot"), "message_id": outcome.get("message_id"),
+            "warning": outcome.get("warning"),
+        })
+    return {
+        "schema": BATCH_SCHEMA, "agent": agent, "human": human, "mode": mode,
+        "authorization": authorization, "ordered": ordered,
+        "list_digest": digest, "results": results, "answered": len(results),
+        "stopped": stopped, "ok": stopped is None,
+    }
+
+
 def withdraw(cfg: Config, db, decision_id: int, *, requester: str, why: str | None = None,
              now: float | None = None) -> dict:
     """Le demandeur retire sa demande ; le lot revient à son état d'avant."""
@@ -2369,6 +2712,8 @@ USAGE = ("usage: ameesh decide ask (--lot <id|ref> | --new-lot \"title\") --ques
          "[--by 2h] [--needs-signature] [--from-mail <id>] [--json]\n"
          "        ameesh decide <id> <option | \"free text\"> "
          "[--key FILE [--as NAME] [--accord AGENT#SEQ|grant:ID] | --signed] [--json]\n"
+         "        ameesh decide batch --key FILE [--as NAME] "
+         "(--grant ID --message AGENT#SEQ | --accord AGENT#SEQ [--accord …]) [--json]\n"
          "        ameesh decide reclassify <id> key-provenance\n"
          "        ameesh decide withdraw <id> [--why \"…\"] [--json]\n"
          "        ameesh decide repair-forward <id> [--json]\n"
@@ -2577,6 +2922,108 @@ def cmd_answer(cfg: Config, argv: list[str]) -> int:
     return 0
 
 
+def _grant_id(text) -> int:
+    value = str(text or "").strip()
+    if value.startswith("grant:"):
+        value = value[len("grant:"):]
+    value = value.lstrip("#")
+    if not value.isdigit() or int(value) <= 0:
+        raise DecisionError("--grant: a positive grant id expected, not %r" % text)
+    return int(value)
+
+
+def cmd_batch(cfg: Config, argv: list[str]) -> int:
+    parser = _parser("ameesh decide batch")
+    parser.add_argument("--key", default=None,
+                        help="owner private key: signs each answer (ameesh approve); "
+                             "never printed or copied")
+    parser.add_argument("--as", dest="as_name", default=None,
+                        help="name of the owner key in the registry (default: your name)")
+    parser.add_argument("--grant", default=None, metavar="ID",
+                        help="#10681: existing decision-sign grant covering the batch "
+                             "(never created here); requires --message")
+    parser.add_argument("--message", default=None, metavar="AGENT#SEQ",
+                        help="the human's authenticated grouped choices message "
+                             "(`go batch <id>=<option> …`) in the avatar's own journal")
+    parser.add_argument("--accord", action="append", default=[],
+                        metavar="AGENT#SEQ|grant:ID",
+                        help="individual go of the human in the avatar's journal, one "
+                             "per decision in order (`--accord A#12 --accord A#13`), "
+                             "or `grant:ID` with --message")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    if args.as_name and not args.key:
+        print("--as only makes sense with --key", file=sys.stderr)
+        return 2
+    grant = None
+    individual: list[dict] = []
+    for text in args.accord:
+        parsed = parse_accord(text)
+        if "grant" in parsed:
+            if grant is not None or individual:
+                raise DecisionError("--accord: give either one grant or individual "
+                                    "accords, not both")
+            grant = int(parsed["grant"])
+        else:
+            if grant is not None:
+                raise DecisionError("--accord: give either one grant or individual "
+                                    "accords, not both")
+            individual.append(parsed)
+    if args.grant is not None:
+        if grant is not None or individual:
+            raise DecisionError("--grant and --accord are exclusive: cite the existing "
+                                "mandate or individual accord entries, not both")
+        grant = _grant_id(args.grant)
+    message = None
+    if args.message is not None:
+        parsed = parse_accord(args.message)
+        if "grant" in parsed:
+            raise DecisionError("--message expects a conversation reference AGENT#SEQ, "
+                                "not a grant")
+        message = parsed
+    if grant is not None:
+        if message is None:
+            raise DecisionError("--grant requires --message AGENT#SEQ: the human's "
+                                "explicit grouped choices message in the avatar's own "
+                                "conversation journal")
+    else:
+        if not individual:
+            raise DecisionError("give either --grant ID --message AGENT#SEQ or at least "
+                                "one --accord AGENT#SEQ")
+        if message is not None:
+            raise DecisionError("--message accompanies --grant only; without a grant, "
+                                "cite each individual go with --accord AGENT#SEQ")
+    db = _open(cfg)
+    try:
+        human, agent = batch_avatar(cfg, db)
+        result = batch(cfg, db, human=human, agent=agent, key_path=args.key,
+                       grant=grant, message=message, accords=individual,
+                       approver=args.as_name)
+    finally:
+        db.close()
+    if args.json:
+        _dump(result)
+        return 0 if result.get("ok") else 1
+    auth = ("grant #%d" % grant if grant is not None
+            else "individual accords (%d)" % len(individual))
+    print("decision batch: %d choice(s), avatar %s for %s, %s" % (
+        len(result["ordered"]), agent, human, auth))
+    for row in result.get("results") or ():
+        print("  decision #%d: option %s%s — approval #%s, signed by avatar" % (
+            row["decision"], row["option"],
+            " (identical answer replayed)" if row.get("replayed") else "",
+            row.get("approval_id") or "?"))
+    if result.get("stopped"):
+        stop = result["stopped"]
+        print("stopped at position %d: decision #%d option %s: %s" % (
+            stop["position"], stop["decision"], stop["option"], stop["error"]),
+            file=sys.stderr)
+        return 1
+    print("ordered list and exact options bound in each proof: %s"
+          % str(result["list_digest"])[:16])
+    return 0
+
+
 def cmd_withdraw(cfg: Config, argv: list[str]) -> int:
     parser = _parser("ameesh decide withdraw")
     parser.add_argument("id")
@@ -2731,6 +3178,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_export(cfg, rest)
         if command == "show":
             return cmd_show(cfg, rest)
+        if command == "batch":
+            return cmd_batch(cfg, rest)
         if command == "reclassify":
             return cmd_reclassify(cfg, rest)
         if _decision_id(command) is not None:

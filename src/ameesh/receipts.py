@@ -1416,6 +1416,39 @@ def accord_go(gesture: dict) -> str:
     return line if named else ""
 
 
+def decision_go_choice(view: dict, text: str) -> str | None:
+    """L'option unique qu'un « go » de décision nomme pour CETTE demande.
+
+    Même grammaire fermée que `check_accord_entry` (`_gesture_match`) : la
+    décision est nommée, une seule option est désignée, et c'est celle que le
+    geste signé porte. None sinon (texte absent, question, option ambiguë ou
+    mot hors références). Sert au lot #10681 pour lier les choix à leur
+    message avant de signer chaque réponse.
+    """
+    if not isinstance(text, str) or "?" in text:
+        return None
+    match = _GO_RE.match(text)
+    if not match:
+        return None
+    words = _go_words(match.group("rest"))
+    options = view.get("options") or []
+    gesture_options = [{"key": str(o.get("key") or ""),
+                        "label": str(o.get("label") or "")} for o in options]
+    matched: set[str] = set()
+    for option in options:
+        key = str(option.get("key") or "")
+        gesture = {"kind": "decision",
+                   "decision_id": str(view.get("id") or ""),
+                   "option": key,
+                   "option_label": str(option.get("label") or ""),
+                   "options": gesture_options,
+                   "lot": view.get("lot")}
+        named, _expected = _gesture_match(gesture, words)
+        if named:
+            matched.add(key)
+    return next(iter(matched)) if len(matched) == 1 else None
+
+
 def check_accord_entry(db: Db, accord: dict, approver: str, iat: int,
                        policy: Policy, *, gesture: dict, kind: str = "",
                        ref: str = "") -> tuple[str, str]:
