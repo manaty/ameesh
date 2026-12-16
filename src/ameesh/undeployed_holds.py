@@ -245,10 +245,15 @@ def _deferral_breach(deferral: Deferral, pairs, baselines, now: float) -> str:
 
 
 def install_note(deferral: Deferral, host: str, observed: str | None) -> str:
-    """L'attente owner portée par le lot de pose d'un différé."""
+    """L'attente owner portée par le lot de pose d'un différé.
+
+    L'échéance est l'instant exact où la décision cesse, en UTC avec l'heure :
+    le débit (`parse_wake_due`) ne lit pas une date seule (B de docs-01)."""
+    until = datetime.datetime.fromtimestamp(
+        deferral.until_ts, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     return ("hold: attente owner (jusqu'au %s) : pose root de %s sur %s, "
             "différée par %s le %s sur #%d [observé %s]" % (
-                deferral.until, deferral.component, host, deferral.by,
+                until, deferral.component, host, deferral.by,
                 deferral.day, deferral.lot, observed or "?"))
 
 
@@ -957,6 +962,10 @@ def _lot_inputs(db, ident: int, candidate: dict, registry, path_map, *,
     """
     item = work.get(db, int(ident))
     if item is None:
+        return None
+    if str(item.get("source") or "").startswith(component_drift.PREFIX):
+        # #10658 : un lot de pose porte l'attente owner d'un différé sous
+        # l'acteur mécanique ; ce n'est pas un lot livré à retenir.
         return None
     state = str(item.get("state") or "")
     merge_sha = ""

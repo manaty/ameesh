@@ -156,8 +156,31 @@ class DeferralParseTest(unittest.TestCase):
         note = uh.install_note(deferral(), "bg", None)
         declared = planned_waits.external_hold(note)
         self.assertEqual("owner", declared["executor"])
-        self.assertEqual("2027-01-15", declared["due"])
+        self.assertEqual("2027-01-15 00:27 UTC", declared["due"])  # borne de 30 j
+        self.assertIsNotNone(debit.parse_wake_due("(due %s)" % declared["due"]))
         self.assertIsNone(debit._UNDEPLOYED.search(note))
+
+
+class DeferralDebitTest(unittest.TestCase):
+    """B de docs-01 : l'attente owner du lot de pose, lue par le débit avec
+    ses retenues reconstruites, est une attente externe à échéance lisible."""
+
+    def test_probe_owner_wait_is_external_with_a_readable_due(self):
+        from tests.test_10410_debit_hold_livre import LOT, hold_report
+        result = hold_report(state="intake", merged=False, milestones=[],
+                             note=uh.install_note(deferral(), "bg", None),
+                             pilot=False, actor=uh.actor("vm-adapter"))
+        self.assertEqual([LOT], [row["lot"]
+                                 for row in result["external_waits"]])
+        self.assertEqual([], [line for line in result.get("unreadable", ())
+                              if "lot %d" % LOT in line])
+
+    def test_same_note_by_an_ordinary_agent_stays_an_agent_wait(self):
+        from tests.test_10410_debit_hold_livre import hold_report
+        result = hold_report(state="intake", merged=False, milestones=[],
+                             note=uh.install_note(deferral(), "bg", None),
+                             pilot=False, actor="deepseek3")
+        self.assertEqual([], result["external_waits"])
 
 
 class DeferralReconcileTest(unittest.TestCase):
