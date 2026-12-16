@@ -2271,8 +2271,9 @@ def release_lots(db: Db, agent: str, *, reason: str, actor: str = "",
                  states: Sequence[str] = (), item_ids: Sequence[int] = (),
                  require_closed_host_s: float | None = None) -> list[dict]:
     """#753 : à l'arrêt d'un agent, ses lots ouverts retournent à la file
-    d'équipe — assigné effacé (assignee = NULL), journal au lot avec la raison,
-    délégation en cours annulée —, et ses lots promus (un déploiement porte
+    d'équipe — assigné effacé (assignee = NULL), journal au lot avec la raison
+    (précédée de `RETURN_NOTE` s'il manque, #10683), délégation en cours
+    annulée —, et ses lots promus (un déploiement porte
     toujours sa mesure post-déploiement à refaire) vont à `measure_actor`
     (l'auditeur), avec `measure_reason`. Rend les lots rendus ; idempotent (un
     lot repris ou fermé entre-temps n'est pas touché). `dry_run` : ce qui

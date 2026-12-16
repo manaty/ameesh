@@ -198,7 +198,8 @@ UNCHECKED = object()
 #: titulaire ; le doute ne permet jamais de conclure au repos.
 UNKNOWN_ACTOR = "inconnu"
 #: §4 (owner 14/10/2026) : début de la note de journal d'un lot RENDU à la file
-#: d'équipe (`work.return_to_queue`, balayage `ameesh work wip`). Un lot
+#: d'équipe (`work.return_to_queue`, balayage `ameesh work wip`, restitution
+#: d'un agent arrêté ou d'un hôte fermé par `work.release_lots`). Un lot
 #: `build` sans assigné n'est prenable QUE s'il a été rendu ainsi : un lot en
 #: cours (prérequis, travail confié par courrier) garde son état sans passer à
 #: la file (le pilote lit ce marqueur dans le journal, `requeued_sql`).
@@ -3414,7 +3415,8 @@ class WorkItems(Domain):
                       item_ids: Sequence[int] = (),
                       require_closed_host_s: float | None = None) -> list[dict]:
         """#753 : à l'arrêt d'un agent, ses lots ouverts retournent à la file
-        d'équipe (assigné effacé, journal au lot avec la raison), et ses lots
+        d'équipe (assigné effacé, journal au lot avec la raison, précédée du
+        marqueur ``RETURNED_NOTE`` s'il n'y est pas), et ses lots
         promus dont la mesure reste à refaire allaient à ``measure_actor``
         (l'auditeur, ``measure_reason`` au journal), en une transaction. Rend
         les lots touchés. Idempotent : un lot dont l'assigné a changé

@@ -118,6 +118,11 @@ def _unassigned(db) -> list[dict]:
             item = dict(item)
             item.setdefault("lot_team", row.get("lot_team"))
             item.setdefault("created_ts", row.get("created_ts"))
+            # #10683 : la lecture d'activité porte `returned_to_queue` (le
+            # fragment `requeued_sql`) ; sans elle, un `build` rendu mais
+            # écarté de `unassigned_lots` (prérequis, empreinte) était dit
+            # `not_queued` au lieu de son vrai motif.
+            item.setdefault("returned_to_queue", row.get("returned_to_queue"))
         out.append({"item": item, "kind": "lot"})
     for item in st.work.backlog(open_only=True, limit=200, ready_only=True) or ():
         ident = int(item["id"])
