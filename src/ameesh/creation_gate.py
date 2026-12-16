@@ -202,10 +202,13 @@ def project_hold(db, project: str, *, cfg=None, now: float | None = None) -> dic
     Une autorité illisible lève `CreationRefused` : dans le doute, on ne
     crée pas (le contraire laisserait passer un lot sous un hold).
     """
-    from .file_decoupage import source_of
+    from .file_decoupage import is_sentinel_lot, source_of
 
     try:
         rows = storage.of(db).work.by_source(source_of(project))
+        # #10708 : un enfant qui aurait hérité de la source exacte n'est pas
+        # la sentinelle : le hold du pilote se lit sur la vraie sentinelle.
+        rows = [row for row in rows if is_sentinel_lot(db, row)]
     except Exception as exc:  # noqa: BLE001 - la porte ne devine pas
         raise CreationRefused(
             "creation gate: the split lot of %s cannot be read (%s)"

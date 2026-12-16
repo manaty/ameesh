@@ -102,16 +102,20 @@ def overlaps(left: str, right: str) -> bool:
 
 def is_exempt(row: dict) -> bool:
     """#4818 : un lot qui n'est pas du code — véhicule de paquet
-    (`integration/**`), question au pilote (`decision`), lot de découpage
-    (`file-decoupage:`) — n'entre ni dans le plafond de lots en vol ni dans
-    le marqueur d'empreinte inconnue. Un lot de la file d'amélioration est du
-    code : il suit la règle commune. Même règle que le SQL de la garde
+    (`integration/**`), question au pilote (`decision`), sentinelle exacte du
+    découpage (`file-decoupage:<projet>`, #10708) — n'entre ni dans le plafond
+    de lots en vol ni dans le marqueur d'empreinte inconnue. Un enfant du
+    découpage (`… #<parent>`) et un lot de la file d'amélioration sont du
+    code : ils suivent la règle commune. Même règle que le SQL de la garde
     (`_EXEMPT`)."""
     from . import packet_guard
+    from .file_decoupage import is_sentinel_source
     source = str(row.get("source") or "")
+    # #10708 : seule la sentinelle exacte du découpage est exemptée ; un
+    # enfant `file-decoupage:<projet> #<parent>` est du code comme un autre.
     return (row.get("type") == "follow-up"
             or packet_guard.is_packet_branch(row.get("branch") or "")
-            or source == "decision" or source.startswith("file-decoupage:"))
+            or source == "decision" or is_sentinel_source(source))
 
 
 def is_shared(path: str, shared: Iterable[str]) -> bool:

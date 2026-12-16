@@ -79,6 +79,20 @@ file. Ce module est ce geste, déterministe (§7 du canon), joué par la passe
 la durée de 30 min porte sur la condition du projet, suivie dans l'état du
 notifieur (`state["queue_fill"]`) : un agent sans lot prend des tours de
 courrier toutes les quelques minutes, son dernier tour ne dit pas son repos.
+
+* **#10708, sentinelle et enfants** : seul le lot de découpage porte
+  exactement la source `file-decoupage:<projet>` ; un travail issu du
+  découpage porte une source enfant distincte,
+  `file-decoupage:<projet> #<lot-parent>` (la convention historique), qui
+  garde sa filiation sans être pris pour la sentinelle. La sentinelle reste
+  un geste du pilote (#4756), jamais pris au repos ; les enfants suivent la
+  file commune. `diagnose_split_children` signale les lots existants
+  confondus avec la sentinelle et `recover_split_children` les re-source sur
+  place, sans toucher au journal ni aux holds. La création par `work.add`
+  d'un enfant avec la source exacte d'une sentinelle réelle dérive la source
+  enfant de la sentinelle ; une création de sentinelle elle-même (titre du
+  découpage ou marque de `_create`) garde toujours sa source exacte, y compris
+  après la fermeture de la précédente.
 """
 from __future__ import annotations
 
@@ -95,6 +109,19 @@ from .roles import AUDITOR_ROLES
 
 #: identité du lot de découpage d'un projet (un seul ouvert)
 SOURCE_PREFIX = "file-decoupage:"
+#: #10708 : la sentinelle porte exactement `file-decoupage:<projet>` ; un
+#: enfant du découpage porte `file-decoupage:<projet> #<lot-parent>`.
+_PROJECT_TOKEN = r"[A-Za-z0-9][A-Za-z0-9_.-]*"
+SENTINEL_SOURCE_RE = re.compile(
+    r"^" + re.escape(SOURCE_PREFIX) + r"(" + _PROJECT_TOKEN + r")$")
+CHILD_SOURCE_RE = re.compile(
+    r"^" + re.escape(SOURCE_PREFIX) + r"(" + _PROJECT_TOKEN + r")\s+#(\d+)$")
+#: motif Postgres équivalent à `SENTINEL_SOURCE_RE` (debit, empreintes)
+SENTINEL_SOURCE_SQL = r"^file-decoupage:[A-Za-z0-9][A-Za-z0-9_.-]*$"
+#: marque de création d'une vraie sentinelle (`_create`)
+SENTINEL_CREATION_MARK = "created (#3256 A:"
+#: préfixe de la note de reprise d'un enfant (#10708)
+RECOVERY_NOTE_PREFIX = "split child source recovered:"
 #: l'acteur des gestes du découpage (sommeil, repli) ; les deux
 #: déclencheurs du repli signent du même acteur, pour que la clé
 #: d'idempotence désigne bien le même courrier (#8388).
@@ -206,11 +233,262 @@ def source_of(project: str) -> str:
     return SOURCE_PREFIX + project
 
 
+def sentinel_project(source) -> str | None:
+    """Le projet si `source` est exactement la sentinelle
+    `file-decoupage:<projet>`, sinon None (#10708 : un enfant ou une vieille
+    source suffixée ` #<parent>` n'en est pas une)."""
+    match = SENTINEL_SOURCE_RE.match(str(source or ""))
+    return match.group(1) if match else None
+
+
+def is_sentinel_source(source) -> bool:
+    return sentinel_project(source) is not None
+
+
+def child_source_of(project: str, parent_id: int) -> str:
+    """Source enfant distincte et fidèle : `file-decoupage:<projet> #<parent>`."""
+    return "%s%s #%d" % (SOURCE_PREFIX, project, int(parent_id))
+
+
+def child_filiation(source) -> tuple[str, int] | None:
+    """`(projet, lot-parent)` d'une source enfant, ou None."""
+    match = CHILD_SOURCE_RE.match(str(source or ""))
+    if not match:
+        return None
+    return match.group(1), int(match.group(2))
+
+
+def is_child_lot(item: dict | None) -> bool:
+    return child_filiation((item or {}).get("source")) is not None
+
+
 def is_split_lot(item: dict | None) -> bool:
     """#4756 : un lot de découpage (`file-decoupage:<projet>`) est un geste du
     pilote : hors file d'équipe (#540) à son attribution, jamais pris par un
-    exécutant au repos (L165)."""
-    return str((item or {}).get("source") or "").startswith(SOURCE_PREFIX)
+    exécutant au repos (L165). #10708 : seule la sentinelle exacte, jamais un
+    enfant `file-decoupage:<projet> #<parent>` ni une autre source préfixée."""
+    return is_sentinel_source((item or {}).get("source"))
+
+
+def _split_title_prefix(project: str) -> str:
+    return "Découper la feuille de route de %s" % project
+
+
+def _title_is_split(project: str, title) -> bool:
+    text = str(title or "")
+    prefix = _split_title_prefix(project)
+    return text == prefix or text.startswith(prefix + " ")
+
+
+def is_sentinel_lot(db, item: dict | None) -> bool:
+    """#10708 : le lot est-il la vraie sentinelle du projet, et pas un enfant
+    qui aurait hérité de sa source exacte ? La sentinelle se reconnaît à sa
+    source exacte et à son titre (`title_of`) ou à sa marque de création ;
+    un enfant garde un autre titre et une note de création ordinaire."""
+    row = item or {}
+    project = sentinel_project(row.get("source"))
+    if not project:
+        return False
+    if _title_is_split(project, row.get("title")):
+        return True
+    note = row.get("creation_note")
+    if note is None and db is not None and row.get("id") is not None:
+        try:
+            rows = db.query(
+                "SELECT note FROM work_item_events WHERE work_item_id = %s"
+                " ORDER BY id LIMIT 1", (int(row["id"]),))
+            note = str(rows[0].get("note") or "") if rows else ""
+        except Exception:  # noqa: BLE001 - sans note, le titre décide
+            note = ""
+    return SENTINEL_CREATION_MARK in str(note or "")
+
+
+def _sentinel_like_row(row: dict, creation_note: str = "") -> bool:
+    project = sentinel_project((row or {}).get("source"))
+    if not project:
+        return False
+    if _title_is_split(project, (row or {}).get("title")):
+        return True
+    return SENTINEL_CREATION_MARK in str(
+        creation_note or (row or {}).get("creation_note") or "")
+
+
+def _sentinel_parent(child: dict, sentinels: list) -> dict | None:
+    """Le parent sentinelle le plus probable d'un enfant confondu (#10708) :
+    une référence `#N` citée qui désigne une sentinelle du projet d'abord,
+    sinon la dernière sentinelle existant à sa création, sinon la plus
+    proche ; None sans sentinelle."""
+    if not sentinels:
+        return None
+    ident = int(child["id"])
+    by_id = {int(row["id"]): row for row in sentinels if int(row["id"]) != ident}
+    if not by_id:
+        return None
+    text = " ".join(str(child.get(key) or "")
+                    for key in ("title", "body", "creation_note"))
+    cited = sorted({int(number) for number in re.findall(r"#(\d+)", text)} & set(by_id))
+    if cited:
+        return by_id[cited[-1]]
+    created = float(child.get("created_ts") or 0.0)
+    if created:
+        before = [row for row in by_id.values()
+                  if float(row.get("created_ts") or 0.0) <= created]
+        if before:
+            return max(before, key=lambda row: (
+                float(row.get("created_ts") or 0.0), int(row["id"])))
+    earlier = [row for row in by_id.values() if int(row["id"]) < ident]
+    if earlier:
+        return max(earlier, key=lambda row: int(row["id"]))
+    return min(by_id.values(), key=lambda row: abs(int(row["id"]) - ident))
+
+
+def diagnose_split_children(db, *, project: str | None = None) -> list[dict]:
+    """#10708 : les lots qui portent encore la source exacte d'une sentinelle
+    sans en être la sentinelle (enfants confondus), avec leur parent probable
+    et la source enfant proposée. Lecture seule."""
+    rows = db.query(
+        "SELECT id, title, body, state, source, app, assignee,"
+        " extract(epoch FROM created_at)::float8 AS created_ts"
+        " FROM work_items WHERE source LIKE %s ORDER BY id",
+        (SOURCE_PREFIX + "%",))
+    candidates = []
+    for row in rows or ():
+        proj = sentinel_project(row.get("source"))
+        if not proj or (project and proj != project):
+            continue
+        candidates.append(dict(row, project=proj))
+    if not candidates:
+        return []
+    ids = [int(row["id"]) for row in candidates]
+    marks = ", ".join(["%s"] * len(ids))
+    creation = {}
+    for row in db.query(
+            "SELECT DISTINCT ON (work_item_id) work_item_id, note"
+            " FROM work_item_events WHERE work_item_id IN (" + marks + ")"
+            " ORDER BY work_item_id, id", tuple(ids)) or ():
+        creation[int(row["work_item_id"])] = str(row.get("note") or "")
+    by_project: dict[str, list] = {}
+    for row in candidates:
+        ident = int(row["id"])
+        row["creation_note"] = creation.get(ident, "")
+        by_project.setdefault(row["project"], []).append(row)
+    out = []
+    for proj in sorted(by_project):
+        lots = by_project[proj]
+        sentinels = [row for row in lots if _sentinel_like_row(row)]
+        sentinel_ids = {int(row["id"]) for row in sentinels}
+        for row in sorted(lots, key=lambda item: int(item["id"])):
+            ident = int(row["id"])
+            if ident in sentinel_ids:
+                continue
+            parent = _sentinel_parent(row, sentinels)
+            parent_id = int(parent["id"]) if parent else None
+            old_source = str(row.get("source") or "")
+            out.append({
+                "id": ident,
+                "project": proj,
+                "title": row.get("title") or "",
+                "state": row.get("state") or "",
+                "source": old_source,
+                "parent": parent_id,
+                "parent_title": (parent or {}).get("title") or "",
+                "proposed_source": (child_source_of(proj, parent_id)
+                                    if parent_id is not None else None),
+                "recoverable": parent_id is not None,
+            })
+    return out
+
+
+def recover_split_children(db, *, project: str | None = None, dry_run: bool = True,
+                           actor: str = DECOUPAGE_ACTOR) -> list[dict]:
+    """#10708 : re-source sur place les enfants confondus avec la sentinelle
+    (`file-decoupage:<projet> #<parent>`). Seule la colonne `source` change et
+    une note de reprise est ajoutée au journal ; les autres événements, les
+    holds, les liens et la filiation sont conservés. `dry_run` par défaut."""
+    entries = diagnose_split_children(db, project=project)
+    out = []
+    for entry in entries:
+        result = dict(entry)
+        if not entry.get("recoverable") or not entry.get("proposed_source"):
+            result.update(recovered=False,
+                          reason="no parent sentinel of the project")
+            out.append(result)
+            continue
+        if dry_run:
+            result.update(recovered=False, dry_run=True)
+            out.append(result)
+            continue
+        with db.transaction() as tx:
+            rows = tx.query(
+                "SELECT id, state, source FROM work_items WHERE id = %s FOR UPDATE",
+                (int(entry["id"]),))
+            if not rows:
+                result.update(recovered=False, reason="lot no longer exists")
+            elif str(rows[0].get("source") or "") != str(entry["source"]):
+                result.update(recovered=False,
+                              reason="source changed since diagnosis")
+            else:
+                new_source = str(entry["proposed_source"])
+                tx.execute("UPDATE work_items SET source = %s WHERE id = %s",
+                           (new_source, int(entry["id"])))
+                note = ("%s %s -> %s (parent #%d, filiation and holds preserved)"
+                        % (RECOVERY_NOTE_PREFIX, entry["source"], new_source,
+                           int(entry["parent"])))
+                storage.of(tx).work.note(
+                    int(entry["id"]), rows[0].get("state") or "",
+                    note, actor)
+                result.update(recovered=True, new_source=new_source)
+        out.append(result)
+    return out
+
+
+def is_sentinel_creation(project: str, *, title="", note="") -> bool:
+    """#10708 : la création se déclare-t-elle elle-même comme la sentinelle ?
+    Même reconnaissance que `is_sentinel_lot` : titre du découpage (`title_of`)
+    ou marque de création de `_create`."""
+    text = str(title or "")
+    if _title_is_split(project, text):
+        return True
+    if text.startswith("Découper la feuille de route"):
+        return True
+    return SENTINEL_CREATION_MARK in str(note or "")
+
+
+def normalize_creation_source(db, source: str, *, title="", note="") -> str:
+    """#10708 : à la création par `work.add`, distinguer explicitement la
+    sentinelle de ses enfants.
+
+    * Une création de sentinelle (titre du découpage ou marque de création de
+      `_create`) garde toujours sa source exacte, même après la fermeture de
+      la précédente : le cycle sentinelle fermée puis nouvelle sentinelle ne
+      produit jamais un enfant prenable ni une sentinelle indiscernable.
+    * Un enfant (titre ordinaire, sans marque de sentinelle) qui porte la
+      source exacte d'une sentinelle réelle existante reçoit la source enfant
+      `file-decoupage:<projet> #<parent>` : il garde sa filiation sans être
+      confondu avec la sentinelle.
+    * Sans sentinelle réelle portant exactement cette source, la source est
+      rendue telle quelle (fixture, sentinelle manuelle, enfant orphelin) :
+      un enfant confondu n'est jamais pris pour un parent."""
+    project = sentinel_project(source)
+    if not project:
+        return source
+    if is_sentinel_creation(project, title=title, note=note):
+        return source
+    try:
+        rows = list(storage.of(db).work.by_source(source))
+    except Exception:  # noqa: BLE001 - lecture impossible : ne renomme pas
+        return source
+    # `by_source` compare sans la casse ; le parent doit porter exactement la
+    # source sentinelle demandée, casse comprise.
+    rows = [row for row in rows if str(row.get("source") or "") == source]
+    sentinels = [row for row in rows if is_sentinel_lot(db, row)]
+    if not sentinels:
+        return source
+    try:
+        parent_id = max(int(row["id"]) for row in sentinels)
+    except (KeyError, TypeError, ValueError):
+        return source
+    return child_source_of(project, parent_id)
 
 
 def title_of(project: str, count: int) -> str:
@@ -586,7 +864,24 @@ def _losses(db, now: float) -> list:
 
 
 def _open_split(db, project: str):
-    return work.open_with_source(db, source_of(project))
+    """Le lot de découpage ouvert du projet, jamais un enfant qui aurait
+    hérité de la source exacte (#10708) ; un enfant plus ancien ne bloque pas
+    le prochain découpage."""
+    source = source_of(project)
+    item = work.open_with_source(db, source)
+    if item is None or is_sentinel_lot(db, item):
+        return item
+    found = None
+    for state in work.OPEN_STATES:
+        for candidate in storage.of(db).work.items(
+                state=state, assignee=None, limit=1000) or ():
+            if (candidate.get("source") or "") != source:
+                continue
+            if not is_sentinel_lot(db, candidate):
+                continue
+            if found is None or int(candidate["id"]) < int(found["id"]):
+                found = candidate
+    return found
 
 
 def _create(cfg, db, project: str, item: Measure, since_ts: float, now: float, *,
