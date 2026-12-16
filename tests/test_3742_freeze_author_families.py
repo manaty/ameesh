@@ -211,22 +211,27 @@ class AssessByDeltaTest(unittest.TestCase):
         self.assertIn("delta 1 (codex): 1 missing", verdict["why"])
 
     def test_a_carried_family_is_its_own_delta(self):
-        # #10671 : la famille reportée (#2924) ne se fond pas dans le commit
-        # deepseek ; elle forme son delta d'auteur codex, qui demande lui
-        # aussi deux avis hors de sa famille. Les trois familles sont à
-        # désigner et aucune n'est interdite pour tous les deltas.
+        # #10671 : la famille reportée (#2924) reste ajoutée au delta du
+        # commit deepseek (elle y survit) et forme aussi son propre delta
+        # codex. Le delta mixte codex+deepseek ne laisse que claude éligible :
+        # impossible de couvrir deux avis, le gel refuse avec la raison
+        # explicite au lieu de réduire le besoin à un avis (#10062).
         verdict = ff.assess(_inputs(
             authors=[{"name": "author", "family": "deepseek"},
                      {"name": "r1", "family": "codex"}],
             commit_families=self.families(("a", "deepseek")),
             global_families=("codex",)))
-        self.assertEqual(verdict["state"], "ok", verdict)
-        self.assertEqual(verdict["forbidden"], [])
-        self.assertEqual(verdict["eligible"], ["claude", "codex", "deepseek"])
-        self.assertEqual(verdict["need"], 3)
+        self.assertEqual(verdict["state"], "short", verdict)
+        self.assertEqual(verdict["forbidden"], ["codex"])
+        self.assertEqual(verdict["eligible"], ["claude", "deepseek"])
+        self.assertEqual(verdict["need"], 1)
         self.assertEqual([row["families"] for row in verdict["deltas"]],
-                         [["deepseek"], ["codex"]])
+                         [["codex", "deepseek"], ["codex"]])
         self.assertTrue(verdict["deltas"][1].get("carried"))
+        self.assertFalse(verdict["deltas"][0].get("carried"))
+        self.assertEqual(verdict["deltas"][0]["missing"], 1)
+        self.assertIn("deux familles impossibles : provenance #2924",
+                      verdict["why"])
 
     def test_a_manual_seat_of_another_delta_counts(self):
         verdict = ff.assess(_inputs(

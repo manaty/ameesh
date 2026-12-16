@@ -1003,11 +1003,12 @@ def _by_delta_select(*, required: int, authors, candidates, families, already,
     Un siège manuel ou automatique de la famille d'un auteur d'un **autre**
     delta reste valable : il couvre les deltas que sa famille n'a pas écrits.
     Seule une famille qui a écrit **tous** les deltas ne couvre rien. #10671 :
-    une famille globale (#2924) forme son propre delta (voir
-    `review_deltas.delta_families`) ; elle n'est plus interdite à tous les
-    deltas, seule la famille qui a écrit chaque delta l'est. Les noms restent
-    exclus partout : un auteur ou un correcteur de la tête ne relit aucun de
-    ses commits (#2888).
+    une famille globale (#2924) reste ajoutée à tous les deltas de commit et
+    forme en plus son propre delta (voir `review_deltas.delta_families`) ; si
+    cette provenance laisse moins de `required` familles éligibles sur un delta
+    de commit, la désignation attend (jamais `missing 0`) avec la raison
+    explicite `IMPOSSIBLE_PROVENANCE`. Les noms restent exclus partout : un
+    auteur ou un correcteur de la tête ne relit aucun de ses commits (#2888).
 
     `verdict_seats` (#10206) sont les sièges déjà couverts par un verdict `ok`
     sur la tête gelée, report compris. Ils se valident et se comptent comme
@@ -1128,9 +1129,10 @@ def _by_delta_select(*, required: int, authors, candidates, families, already,
             best[family] = candidate
     ordered = sorted(best.values(), key=order)
     available = [str(candidate.family or "").strip().lower() for candidate in ordered]
+    carried = tuple(sorted(glob))
     target = review_deltas.minimal_seats(
         deltas, available, required, already=seat_families,
-        policy_families=families)
+        policy_families=families, carried_families=carried)
     if target is None:
         # #3596/#2447 : la couverture complète est hors de portée, mais les
         # familles présentes sont pourvues tout de suite (au plus les sièges
@@ -1146,7 +1148,8 @@ def _by_delta_select(*, required: int, authors, candidates, families, already,
     families_now = list(seat_families) + [
         str(candidate.family or "").strip().lower() for candidate in chosen]
     if target is not None and review_deltas.covered(
-            deltas, families_now, required, policy_families=families):
+            deltas, families_now, required, policy_families=families,
+            carried_families=carried):
         why = ("designated %d reviewer(s) covering %d author delta(s)"
                % (len(chosen), len(deltas)))
         if seats:
@@ -1176,7 +1179,8 @@ def _by_delta_select(*, required: int, authors, candidates, families, already,
     # un delta peut n'avoir qu'un avis alors que d'autres familles restent
     # libres pour les autres deltas.
     gaps = review_deltas.uncovered(deltas, families_now + available, required,
-                                   policy_families=families)
+                                   policy_families=families,
+                                   carried_families=carried)
     # #8209 : une famille déjà assise (siège, avis gardé ou désignée à
     # l'instant) n'est plus « éligible » : un second avis de la même famille
     # ne compte pas. La sortie nommait sinon la famille qu'elle venait de
@@ -1201,6 +1205,13 @@ def _by_delta_select(*, required: int, authors, candidates, families, already,
         # sommeil humain, arrêt) : c'est elle qu'il faut attendre ou libérer.
         why += (" (families without an available reviewer: %s)"
                 % ", ".join(unavailable))
+    provenance = []
+    for row in gaps:
+        reason = str(row.get("impossible_provenance") or "").strip()
+        if reason and reason not in provenance:
+            provenance.append(reason)
+    if provenance:
+        why += "; " + "; ".join(provenance)
     if fixer_names or hypothetical_names:
         why += (" (corrector(s) excluded: %s)"
                 % (", ".join(sorted(fixer_names | hypothetical_names))))
@@ -1297,8 +1308,10 @@ def select(*, required: int, authors: Iterable = (), candidates: Iterable = (),
       delta_families`). Une famille n'est alors exclue que du delta qu'elle a
       écrit ; `required + 1` familles peuvent couvrir une tête à deux familles
       d'auteurs. #10671 : `global_families` (auteur reporté dont le contenu
-      subsiste #2924) forme son propre delta d'auteur, à la suite des commits,
-      et n'est plus exclue de tous les deltas ; #10006 : le doute #7324 sur la
+      subsiste #2924) reste exclue de tous les deltas de commit et forme en
+      plus son propre delta d'auteur, à la suite des commits ; si elle rend un
+      delta de commit impossible à couvrir, la désignation attend avec la
+      raison explicite `IMPOSSIBLE_PROVENANCE` ; #10006 : le doute #7324 sur la
       famille du gel est porté par les commits de repli, donc par leur delta.
       #9758 : la famille historique de la référence ne s'attache pas
       au commit courant qui porte sa propre famille (avis cx2). Sans `deltas`

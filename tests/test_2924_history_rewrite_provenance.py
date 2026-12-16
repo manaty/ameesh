@@ -176,10 +176,11 @@ class IdenticalRewriteTest(_RewriteFixture):
             self.db, work.milestones(self.db, self.lot), self.head_b,
             repo=self.repo.root, klass=klass, item=self.lot_item(), required=2)
         self.assertFalse(out.get("error"), out)
-        # #10671 : deepseek (impl) et la famille reportée codex (cx3) forment
-        # chacune leur delta d'auteur ; un seul avis claude (dev1) ne couvre
-        # ni l'un ni l'autre (il en faut deux par delta). Le verdict du
-        # correcteur reste refusé.
+        # #10671 : la famille reportée codex (cx3) reste ajoutée au delta du
+        # commit deepseek (provenance #2924) et forme son propre delta ; le
+        # delta mixte est impossible à couvrir par deux familles (seul claude
+        # reste éligible), la porte échoue fermé. Un seul avis claude (dev1) ne
+        # couvre rien. Le verdict du correcteur reste refusé.
         self.assertFalse(out["ok"], out)
         self.assertEqual([entry["actor"] for entry in out["accepted"]],
                          ["dev1"], out)
@@ -189,10 +190,12 @@ class IdenticalRewriteTest(_RewriteFixture):
         self.assertIn("cx3", {row["name"] for row in out["authors"]})
         deltas = out["deltas"]
         self.assertEqual([delta["families"] for delta in deltas],
-                         [["deepseek"], ["codex"]], out)
+                         [["codex", "deepseek"], ["codex"]], out)
         self.assertEqual([bool(delta.get("carried")) for delta in deltas],
                          [False, True], out)
         self.assertFalse(any(delta["covered"] for delta in deltas), out)
+        self.assertIn("deux familles impossibles : provenance #2924",
+                      out["why"])
         self.assertTrue(all(delta.get("missing") == 1 for delta in deltas), out)
         self.assertEqual(deltas[1]["sha"], "", out)
 
@@ -402,10 +405,11 @@ class MovedCorrectionTest(_RewriteFixture):
             self.db, work.milestones(self.db, self.lot), self.head_b,
             repo=self.repo.root, klass=klass, item=self.lot_item(), required=2)
         self.assertFalse(out.get("error"), out)
-        # #10671 : deepseek (impl) et la famille reportée codex (cx3) forment
-        # deux deltas d'auteur distincts ; un seul avis claude (dev1) ne les
-        # couvre pas (deux avis par delta). Le verdict du correcteur reste
-        # écarté, la lecture de survie ne le lave pas.
+        # #10671 : la famille reportée codex (cx3) reste ajoutée au delta du
+        # commit deepseek (provenance #2924) et forme son propre delta ; le
+        # delta mixte est impossible à couvrir par deux familles (seul claude
+        # reste éligible), la porte échoue fermé. Le verdict du correcteur
+        # reste écarté, la lecture de survie ne le lave pas.
         self.assertFalse(out["ok"], out)
         self.assertEqual([entry["actor"] for entry in out["accepted"]],
                          ["dev1"], out)
@@ -414,10 +418,12 @@ class MovedCorrectionTest(_RewriteFixture):
         self.assertIn("cx3", {row["name"] for row in out["authors"]})
         deltas = out["deltas"]
         self.assertEqual([delta["families"] for delta in deltas],
-                         [["deepseek"], ["codex"]], out)
+                         [["codex", "deepseek"], ["codex"]], out)
         self.assertEqual([bool(delta.get("carried")) for delta in deltas],
                          [False, True], out)
         self.assertFalse(any(delta["covered"] for delta in deltas), out)
+        self.assertIn("deux familles impossibles : provenance #2924",
+                      out["why"])
         self.assertTrue(all(delta.get("missing") == 1 for delta in deltas), out)
 
 

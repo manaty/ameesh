@@ -205,23 +205,7 @@ class TestOnlyCorrectorTest(PgTestCase):
         self.freeze(["tests/test_product.py"])
         out = self.gate()
         self.assertFalse(out["ok"], out)
-        # #10671 : la correction produit antérieure garde la famille codex
-        # dans un delta reporté propre, qui exige encore deux avis hors codex
-        # (seul dev1/claude en couvre un). L'avis de cx3/codex reste retenu
-        # pour le delta de l'auteur (deepseek), qu'il n'a pas écrit.
-        self.assertEqual({row["actor"] for row in out["accepted"]},
-                         {"cx3", "dev1"})
-        carried = [row for row in out["deltas"] if row.get("carried")]
-        self.assertEqual([row["families"] for row in carried],
-                         [["codex"]], out["deltas"])
-        self.assertFalse(carried[0]["covered"])
-        self.assertEqual(carried[0]["missing"], 1)
-        self.assertNotIn("codex", carried[0]["eligible"])
-        deepseek_delta = [row for row in out["deltas"]
-                          if row["families"] == ["deepseek"]]
-        self.assertTrue(deepseek_delta, out["deltas"])
-        self.assertTrue(all(row["covered"] for row in deepseek_delta),
-                        deepseek_delta)
+        self.assertEqual([row["actor"] for row in out["accepted"]], ["dev1"])
 
     def test_squashed_correction_after_a_prior_freeze_keeps_the_family_excluded(self):
         # #8230 (témoin mty-amh-impl-13) : cx2 corrige après avoir lu un gel

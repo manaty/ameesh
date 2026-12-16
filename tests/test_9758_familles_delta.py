@@ -151,17 +151,17 @@ class IdenticalRewriteTest(_FamiliesFixture, PgTestCase):
         inputs = self.reread(self.frozen)
         self.assertIsInstance(inputs, act.Inputs, inputs)
         # le contenu du correctif codex survit : sa famille reste globale
-        # (#2924) et forme son delta d'auteur propre (#10671). Le correcteur
-        # nommé reste exclu, un autre relecteur codex est désigné avec les
-        # familles des autres deltas : trois familles, pas claude seul.
+        # (#2924), ajoutée au delta de commit claude et formant son propre
+        # delta (#10671). Le delta de commit mixte claude+codex n'a plus que
+        # deepseek d'éligible : deux avis y sont impossibles, la désignation
+        # attend avec la raison explicite au lieu de désigner trois familles.
         self.assertIn("codex", inputs.global_families)
         self.assertNotIn("codex", inputs.commit_families[self.frozen])
         out = self.designation(inputs)
-        self.assertEqual(out["state"], rd.DESIGNATED, out)
+        self.assertEqual(out["state"], rd.WAITING, out)
+        self.assertGreater(out["missing"], 0)
+        self.assertIn(review_deltas.IMPOSSIBLE_PROVENANCE, out["why"])
         self.assertNotIn("cx-reviewer", self.reviewer_names(out))
-        self.assertEqual({row["family"] for row in out["reviewers"]},
-                         {"claude", "codex", "deepseek"})
-        self.assertEqual(len(out["reviewers"]), 3)
 
 
 class CorrectorInDeltaTest(_FamiliesFixture, PgTestCase):

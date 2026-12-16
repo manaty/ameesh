@@ -5,12 +5,15 @@ Constat nexlink #10137 : gel #55683 (commit codex1, contenu deepseek reporté
 d'un gel antérieur), verdict claude2 `ok` sur ce gel, puis le lot passe
 `qa → validated` sans le second avis. La famille reportée deepseek était
 fondue dans chaque delta de commit ; le delta devenait « mixte » et #10062
-ramenait son besoin à un avis. Chaque famille reportée (#2924) forme
-désormais son propre delta d'auteur : le delta codex demande claude+deepseek,
-le delta deepseek demande claude+codex. Un seul avis courant ne couvre rien ;
-la désignation ne dit plus « missing 0 » avec un seul relecteur ; la porte
-nomme le delta reporté découvert. Les verdicts du gel antérieur ne comptent
-pas pour la nouvelle tête.
+ramenait son besoin à un avis. Décision pilote : la famille reportée (#2924)
+reste ajoutée à tous les deltas de commit (son contenu y survit ; la laver
+ouvrirait la relecture d'une même famille) et forme en plus son propre delta
+d'auteur. Quand cette provenance laisse moins de deux familles éligibles sur
+un delta de commit, la porte échoue fermé avec la raison explicite
+`IMPOSSIBLE_PROVENANCE` au lieu de réduire le besoin ; le pilote tranche.
+Un seul avis courant ne couvre rien, la désignation ne dit plus « missing 0 »
+et le gel/la désignation nomment le delta reporté. Les verdicts du gel
+antérieur ne comptent pas pour la nouvelle tête.
 """
 from __future__ import annotations
 
@@ -33,17 +36,31 @@ class CarriedDeltaUnitTest(unittest.TestCase):
     def test_carried_family_is_own_delta_and_one_verdict_does_not_cover(self):
         deltas = rdl.delta_families([CODEX], {CODEX: {"codex"}},
                                     {"deepseek"})
-        self.assertEqual(deltas, [frozenset({"codex"}),
+        self.assertEqual(deltas, [frozenset({"codex", "deepseek"}),
                                   frozenset({"deepseek"})])
-        self.assertFalse(rdl.covered(deltas, {"claude"}, 2))
-        missing = rdl.uncovered(deltas, {"claude"}, 2)
+        carried = {"deepseek"}
+        self.assertFalse(rdl.covered(deltas, {"claude"}, 2,
+                                     policy_families=FAMILIES,
+                                     carried_families=carried))
+        missing = rdl.uncovered(deltas, {"claude"}, 2,
+                                policy_families=FAMILIES,
+                                carried_families=carried)
         self.assertEqual([row["missing"] for row in missing], [1, 1])
-        # claude+codex couvre le delta deepseek, pas le delta codex ;
-        # claude+deepseek couvre codex, pas le delta deepseek.
-        self.assertFalse(rdl.covered(deltas, {"claude", "codex"}, 2))
-        self.assertFalse(rdl.covered(deltas, {"claude", "deepseek"}, 2))
-        self.assertTrue(rdl.covered(deltas,
-                                    {"claude", "codex", "deepseek"}, 2))
+        # Le delta de commit mêle codex et la famille reportée deepseek :
+        # seule claude reste éligible, deux avis y sont impossibles. La porte
+        # échoue fermé avec la raison explicite, même avec les trois familles.
+        self.assertFalse(rdl.covered(
+            deltas, {"claude", "codex", "deepseek"}, 2,
+            policy_families=FAMILIES, carried_families=carried))
+        missing = rdl.uncovered(
+            deltas, {"claude", "codex", "deepseek"}, 2,
+            policy_families=FAMILIES, carried_families=carried)
+        self.assertEqual([row["index"] for row in missing], [0])
+        self.assertEqual(missing[0]["impossible_provenance"],
+                         rdl.IMPOSSIBLE_PROVENANCE)
+        self.assertEqual(
+            rdl.needed_verdicts({"codex", "deepseek"}, FAMILIES, 2,
+                                carried_families=carried), 2)
 
     def test_one_available_family_waits_for_the_carried_delta(self):
         deltas = rdl.delta_families([CODEX], {CODEX: {"codex"}},
@@ -56,11 +73,11 @@ class CarriedDeltaUnitTest(unittest.TestCase):
         self.assertEqual(out["missing"], 1)
         self.assertEqual([row["family"] for row in out["reviewers"]],
                          ["claude"])
-        self.assertEqual(out["forbidden"], [])
-        self.assertIn("2 independent review(s) missing by author delta",
-                      out["why"])
+        self.assertEqual(out["forbidden"], ["deepseek"])
+        self.assertIn("missing by author delta", out["why"])
+        self.assertIn(rdl.IMPOSSIBLE_PROVENANCE, out["why"])
 
-    def test_three_families_cover_both_author_deltas(self):
+    def test_three_families_leave_the_provenance_delta_closed(self):
         deltas = rdl.delta_families([CODEX], {CODEX: {"codex"}},
                                     {"deepseek"})
         out = rd.select(
@@ -69,9 +86,9 @@ class CarriedDeltaUnitTest(unittest.TestCase):
                         rd.Candidate("codex-r", "codex", True, 0),
                         rd.Candidate("deepseek-r", "deepseek", True, 0)],
             deltas=deltas, global_families={"deepseek"})
-        self.assertEqual(out["state"], rd.DESIGNATED, out)
-        self.assertEqual({row["family"] for row in out["reviewers"]},
-                         {"claude", "codex", "deepseek"})
+        self.assertEqual(out["state"], rd.WAITING, out)
+        self.assertGreater(out["missing"], 0)
+        self.assertIn(rdl.IMPOSSIBLE_PROVENANCE, out["why"])
 
     def test_mixed_current_commit_keeps_the_10062_reduction(self):
         # Une tête à un seul commit écrit par claude et codex garde #10062 :
@@ -135,29 +152,52 @@ class CarriedFamilyQuorumGateTest(_FamiliesFixture, PgTestCase):
         out = self.gate()
         self.assertFalse(out["ok"], out)
         rows = {row["sha"]: row for row in out["deltas"] if row["sha"]}
-        self.assertEqual(rows[self.frozen]["families"], ["codex"])
+        # #10671 : la famille reportée deepseek reste ajoutée au delta du
+        # commit codex (son contenu y survit) et forme son propre delta.
+        self.assertEqual(rows[self.frozen]["families"],
+                         ["codex", "deepseek"], out)
         self.assertFalse(rows[self.frozen]["covered"])
+        self.assertEqual(rows[self.frozen]["missing"], 1)
+        self.assertEqual(rows[self.frozen].get("impossible_provenance"),
+                         rdl.IMPOSSIBLE_PROVENANCE, out)
         carried = [row for row in out["deltas"] if row.get("carried")]
         self.assertEqual([row["families"] for row in carried], [["deepseek"]])
         self.assertFalse(carried[0]["covered"])
         self.assertIn("carried (deepseek)", out["why"])
-        # claude+codex laisse encore le delta codex sans deepseek.
+        self.assertIn(rdl.IMPOSSIBLE_PROVENANCE, out["why"])
+        # claude+codex couvre le delta reporté deepseek, pas le delta de
+        # commit mixte dont seul claude reste éligible.
         self.verdict("r2", "codex")
-        self.assertFalse(self.gate()["ok"])
-        # Les trois familles couvrent les deux deltas d'auteur.
+        out = self.gate()
+        self.assertFalse(out["ok"], out)
+        carried = [row for row in out["deltas"] if row.get("carried")]
+        self.assertTrue(carried[0]["covered"], out)
+        self.assertIn(rdl.IMPOSSIBLE_PROVENANCE, out["why"])
+        # Même avec un avis deepseek en plus, la famille reportée deepseek est
+        # elle-même auteur des deux deltas : elle est écartée, et le delta de
+        # commit mêle codex et deepseek : deux avis indépendants y sont
+        # impossibles, la porte échoue fermé et nomme la provenance #2924.
         self.verdict("ds-reviewer", "deepseek")
         out = self.gate()
-        self.assertTrue(out["ok"], out)
+        self.assertFalse(out["ok"], out)
+        rows = {row["sha"]: row for row in out["deltas"] if row["sha"]}
+        self.assertFalse(rows[self.frozen]["covered"])
+        self.assertEqual(rows[self.frozen]["missing"], 1)
+        self.assertEqual(rows[self.frozen].get("impossible_provenance"),
+                         rdl.IMPOSSIBLE_PROVENANCE, out)
+        self.assertIn(rdl.IMPOSSIBLE_PROVENANCE, out["why"])
         self.assertEqual({row["actor"] for row in out["accepted"]},
-                         {"r1", "r2", "ds-reviewer"})
+                         {"r1", "r2"})
+        rejected = {row["actor"]: row["reason"] for row in out["rejected"]}
+        self.assertEqual(rejected.get("ds-reviewer"), "author-family")
 
     def test_designation_does_not_report_zero_missing_with_one_reviewer(self):
         import dataclasses
         inputs = self.reread(self.frozen)
         out = self.designation(inputs)
-        self.assertEqual(out["state"], rd.DESIGNATED, out)
-        self.assertEqual({row["family"] for row in out["reviewers"]},
-                         {"claude", "codex", "deepseek"})
+        self.assertEqual(out["state"], rd.WAITING, out)
+        self.assertGreater(out["missing"], 0)
+        self.assertIn(rdl.IMPOSSIBLE_PROVENANCE, out["why"])
         claude_only = dataclasses.replace(
             inputs,
             candidates=[c for c in inputs.candidates
@@ -168,8 +208,8 @@ class CarriedFamilyQuorumGateTest(_FamiliesFixture, PgTestCase):
         self.assertGreater(out["missing"], 0)
         self.assertEqual({row["family"] for row in out["reviewers"]},
                          {"claude"})
-        self.assertIn("2 independent review(s) missing by author delta",
-                      out["why"])
+        self.assertIn("missing by author delta", out["why"])
+        self.assertIn(rdl.IMPOSSIBLE_PROVENANCE, out["why"])
 
     def test_old_freeze_verdicts_alone_never_open_the_gate(self):
         # Aucun verdict sur la nouvelle tête : le verdict ok du gel antérieur

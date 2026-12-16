@@ -37,13 +37,16 @@ La lecture est prudente :
   sont relus dans le parent, et leur provenance inconnue ne bloque pas
   l'enfant ;
 * une famille **globale** — un auteur reporté d'un gel antérieur dont le
-  contenu subsiste (#2924) — forme son propre delta d'auteur (#10671) : elle
-  n'est plus fondue dans chaque commit ni interdite pour tous les deltas, et
-  garde son besoin de deux avis d'autres familles. On ne lave pas une
-  provenance en découpant la tête. #10006 : la famille du gel d'un commit
-  réattribué (#7324) est portée par les commits de repli, donc par leur delta
-  seul. #9758 : la famille **historique de la référence** ne s'attache pas au
-  commit courant qui porte sa propre famille (avis cx2) ;
+  contenu subsiste (#2924) — reste ajoutée à tous les deltas de commit (son
+  contenu y survit, la laver ouvrirait la relecture de la même famille) et
+  forme aussi son propre delta d'auteur (#10671), qui garde son besoin de deux
+  avis d'autres familles. Quand elle laisse un delta de commit impossible à
+  couvrir par deux familles, le gel échoue fermé avec la raison explicite
+  `IMPOSSIBLE_PROVENANCE`. On ne lave pas une provenance en découpant la tête.
+  #10006 : la famille du gel d'un commit réattribué (#7324) est portée par les
+  commits de repli, donc par leur delta seul. #9758 : la famille **historique
+  de la référence** ne s'attache pas au commit courant qui porte sa propre
+  famille (avis cx2) ;
 * une dispense `-none` (`waiver`) ou un gel reporté (#2487) ne passe pas ici :
   la désignation du gel garde son cours, comme avant.
 
@@ -162,6 +165,13 @@ def _delta_why(required: int, deltas, gaps, eligible, forbidden) -> str:
             % (gap["index"] + 1,
                ", ".join(gap["families"]) or "no author family",
                gap["missing"]) for gap in gaps))
+        reasons = []
+        for gap in gaps:
+            reason = str(gap.get("impossible_provenance") or "").strip()
+            if reason and reason not in reasons:
+                reasons.append(reason)
+        if reasons:
+            text += "; " + "; ".join(reasons)
     return text
 
 
@@ -174,13 +184,15 @@ def _assess_deltas(inputs, required: int, families, seats, rows, deltas,
     ou None quand aucun sous-ensemble de la politique ne couvre la tête.
     """
     commits = list(getattr(inputs, "commit_families", {}) or {})
+    carried = tuple(getattr(inputs, "global_families", ()) or ())
     excluded = {_lower(value) for value in excluded or () if _lower(value)}
     seat_families = sorted({seat["family"] for seat in seats})
     available = [family for family in families
                  if family not in seat_families and family not in excluded]
     target = rdl.minimal_seats(deltas, available, required,
                                already=seat_families, distinct=bool(distinct),
-                               policy_families=families)
+                               policy_families=families,
+                               carried_families=carried)
     author_families = sorted({family for delta in deltas for family in delta})
     common: set = set(deltas[0]) if deltas else set()
     for delta in deltas[1:]:
@@ -188,9 +200,23 @@ def _assess_deltas(inputs, required: int, families, seats, rows, deltas,
     forbidden = sorted(common)
     eligible = sorted({family for family in available if family not in common})
     gaps = rdl.uncovered(deltas, seat_families, required,
-                         distinct=bool(distinct), policy_families=families)
+                         distinct=bool(distinct), policy_families=families,
+                         carried_families=carried)
     reachable = rdl.uncovered(deltas, list(available) + seat_families, required,
-                              distinct=bool(distinct), policy_families=families)
+                              distinct=bool(distinct), policy_families=families,
+                              carried_families=carried)
+    def _delta_row(index, delta):
+        row = {"sha": commits[index] if index < len(commits) else "",
+               "families": sorted(delta),
+               "missing": next((gap["missing"] for gap in reachable
+                                if gap["index"] == index), 0)}
+        if index >= len(commits):
+            row["carried"] = True
+        gap = next((gap for gap in reachable if gap["index"] == index), None)
+        if gap and gap.get("impossible_provenance"):
+            row["impossible_provenance"] = gap["impossible_provenance"]
+        return row
+
     out = {
         "state": "ok" if target is not None else "short",
         "cause": CAUSE,
@@ -209,13 +235,8 @@ def _assess_deltas(inputs, required: int, families, seats, rows, deltas,
         "unknown_authors": sorted(str(value) for value in
                                   (getattr(inputs, "unknown_authors", ()) or ())),
         "assignee": str((getattr(inputs, "item", {}) or {}).get("assignee") or "").strip(),
-        "deltas": [
-            dict({"sha": commits[index] if index < len(commits) else "",
-                  "families": sorted(delta),
-                  "missing": next((gap["missing"] for gap in reachable
-                                   if gap["index"] == index), 0)},
-                 **({"carried": True} if index >= len(commits) else {}))
-            for index, delta in enumerate(deltas)],
+        "deltas": [_delta_row(index, delta)
+                   for index, delta in enumerate(deltas)],
         "why": "",
     }
     if out["state"] == "short":

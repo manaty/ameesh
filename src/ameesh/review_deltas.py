@@ -14,20 +14,24 @@ désignation (`review_designation.select`) et la porte de fusion
 commit viennent de `review_authors.reading` (`commit_families_out`), les
 familles « globales » sont celles qu'aucun commit de la tête ne porte : un
 auteur reporté d'un gel antérieur dont le contenu subsiste (#2924). #10671 :
-chacune forme son **propre delta d'auteur** — elle n'est plus fondue dans
-chaque commit, ce qui transformait la tête en delta mixte et laissait un seul
-avis passer pour deux (#10062) alors que deux familles restent dues par delta
-d'auteur. #10006 : le doute #7324 sur la famille du gel est porté par les
-seuls commits de repli, dans leur delta. #9758 : la famille **historique de
-la référence** ne s'attache pas au commit courant qui porte sa propre famille
-(avis cx2).
+chaque famille reportée reste ajoutée à **tous** les deltas de commit (son
+contenu survit dans ces commits ; l'en retirer laverait sa provenance, contrat
+#2924 maintenu) et forme **aussi** son propre delta d'auteur, qui garde son
+besoin de `required` avis hors de sa famille. #10006 : le doute #7324 sur la
+famille du gel est porté par les seuls commits de repli, dans leur delta.
+#9758 : la famille **historique de la référence** ne s'attache pas au commit
+courant qui porte sa propre famille (avis cx2).
 
 #10062 : un delta qui mêle plusieurs familles d'auteurs ne peut pas recevoir
 deux avis de deux familles distinctes quand la politique n'en laisse qu'une
 éligible. Son besoin est borné par les familles **déclarées par la politique**
 moins celles de ses auteurs, sans jamais descendre sous un avis
 (`needed_verdicts`) ; un delta à une seule famille d'auteur garde le besoin de
-la politique. La même fonction nourrit la porte de fusion, le train, la
+la politique. #10671 : quand c'est la famille reportée (#2924), ajoutée au
+delta de commit, qui laisse moins de `required` familles éligibles, la porte
+échoue **fermé** avec la raison explicite `IMPOSSIBLE_PROVENANCE` au lieu de
+réduire le besoin à un avis : le pilote tranche (réécriture réelle ou
+décision). La même fonction nourrit la porte de fusion, le train, la
 désignation et le gel, qui ne divergent plus sur ce cas (#6625).
 
 Aucun nombre n'est en dur : `required` est le compte lu dans la politique
@@ -41,6 +45,11 @@ from typing import Iterable
 #: une famille de relecture au plus par delta quand les familles doivent être
 #: distinctes ; `select` ne désigne de toute façon qu'un agent par famille.
 DISTINCT = True
+
+#: #10671 : raison explicite quand une famille reportée (#2924), ajoutée aux
+#: deltas de commit, y laisse moins de `required` familles distinctes
+#: éligibles. La porte échoue fermé au lieu de réduire le besoin (#10062).
+IMPOSSIBLE_PROVENANCE = "deux familles impossibles : provenance #2924"
 
 
 def _family(value) -> str:
@@ -57,14 +66,13 @@ def delta_families(commits: Iterable, by_commit, global_families: Iterable = ())
 
     `by_commit` est la lecture de `review_authors.reading` :
     `{sha: {famille, ...}}`. Une famille **globale** (un auteur de gel
-    antérieur dont le contenu survit sous une autre écriture, #2924) ne se
-    fond pas dans les commits : elle forme son propre delta, à la suite des
-    deltas des commits. #10671 : chaque famille reportée garde ainsi son
-    besoin de `required` avis hors de sa famille, comme un delta d'auteur
-    distinct ; fondue dans chaque commit, elle créait un delta mixte que
-    #10062 réduisait à un seul avis. #10006 : la famille du gel d'un commit
-    réattribué (#7324) est déjà portée par ses commits de repli dans
-    `by_commit`, donc par leur delta seul.
+    antérieur dont le contenu survit sous une autre écriture, #2924) reste
+    ajoutée à chaque delta de commit : son contenu survit dans ces commits et
+    on ne lave pas sa provenance en découpant la tête. #10671 : elle forme
+    **aussi** son propre delta d'auteur, à la suite des deltas des commits, et
+    garde ainsi son besoin de `required` avis hors de sa famille. #10006 : la
+    famille du gel d'un commit réattribué (#7324) est déjà portée par ses
+    commits de repli dans `by_commit`, donc par leur delta seul.
 
     Rend `None` quand un commit de la tête n'a pas de lecture : l'appelant
     échoue fermé, il ne suppose jamais une famille (canon §2). Un commit sans
@@ -80,9 +88,9 @@ def delta_families(commits: Iterable, by_commit, global_families: Iterable = ())
         proven = (by_commit or {}).get(sha)
         if proven is None:
             return None
-        out.append(_families(proven))
-    # #10671 : une famille reportée reste un auteur du contenu ; elle forme
-    # son delta à elle, sans rejoindre les commits qu'un autre a signés.
+        out.append(_families(proven) | glob)
+    # #10671 : la famille reportée demeure exclue de tous les deltas de commit
+    # (elle est unie ci-dessus) et forme en plus son propre delta d'auteur.
     for family in sorted(glob):
         out.append(frozenset({family}))
     return out
@@ -103,8 +111,33 @@ def eligible_families(delta, reviewer_families: Iterable, *, distinct: bool = DI
     return families
 
 
+def provenance_impossible(delta: Iterable, policy_families: Iterable,
+                          required: int, *, distinct: bool = DISTINCT,
+                          carried_families: Iterable = ()) -> bool:
+    """#10671 : la provenance reportée rend-elle ce delta impossible à couvrir ?
+
+    Un delta mixte qui porte une famille reportée (#2924) a été un sujet par
+    cette famille ajoutée ; si la politique laisse moins de `required` familles
+    distinctes éligibles, aucune combinaison d'avis ne peut le couvrir. La
+    porte échoue fermé et nomme `IMPOSSIBLE_PROVENANCE` ; le pilote tranche.
+    Un delta mixte sans famille reportée garde la réduction #10062.
+    """
+    required = max(int(required or 0), 0)
+    if required < 2 or not distinct:
+        return False
+    delta_f = _families(delta)
+    carried = _families(carried_families)
+    if len(delta_f) <= 1 or not (delta_f & carried):
+        return False
+    declared = _families(policy_families)
+    if not declared:
+        return False
+    return len(declared - delta_f) < required
+
+
 def needed_verdicts(delta: Iterable, policy_families: Iterable, required: int,
-                    *, distinct: bool = DISTINCT) -> int:
+                    *, distinct: bool = DISTINCT,
+                    carried_families: Iterable = ()) -> int:
     """#10062 : le besoin d'avis d'un delta, borné par les familles de la politique.
 
     Un delta qui mêle **plusieurs familles d'auteurs** ne peut pas recevoir
@@ -121,20 +154,27 @@ def needed_verdicts(delta: Iterable, policy_families: Iterable, required: int,
     par défaut. Un delta à **une seule** famille d'auteur garde aussi ce
     besoin : lui retirer un avis cacherait une famille en pause, absente ou
     non pourvue, alors que la couverture est possible en désignant les autres.
+    #10671 : un delta mixte rendu impossible par une famille reportée
+    (`provenance_impossible`) garde `required` — jamais de réduction à un avis.
     """
     required = max(int(required or 0), 0)
     if required == 0:
         return 0
     declared = _families(policy_families)
-    if not distinct or not declared or len(set(delta or ())) <= 1:
+    delta_f = _families(delta)
+    if not distinct or not declared or len(delta_f) <= 1:
         return required
-    eligible = declared - _families(delta)
+    if provenance_impossible(delta_f, declared, required, distinct=distinct,
+                             carried_families=carried_families):
+        return required
+    eligible = declared - delta_f
     return min(required, max(len(eligible), 1))
 
 
 def uncovered(deltas: Iterable, reviewer_families: Iterable, required: int,
               *, distinct: bool = DISTINCT,
-              policy_families: Iterable | None = None) -> list[dict]:
+              policy_families: Iterable | None = None,
+              carried_families: Iterable = ()) -> list[dict]:
     """Les deltas que les avis retenus ne couvrent pas encore.
 
     Chaque entrée est `{index, families, eligible, missing}` : `index` est le
@@ -147,8 +187,10 @@ def uncovered(deltas: Iterable, reviewer_families: Iterable, required: int,
     #10062 : le besoin d'un delta à plusieurs familles d'auteurs est borné par
     les familles déclarées de la politique moins celles de ses auteurs
     (`needed_verdicts`) ; les deux avis ne peuvent pas être exigés quand la
-    politique n'en laisse qu'une éligible. Sans `policy_families`, le besoin
-    de la politique s'applique.
+    politique n'en laisse qu'une éligible. #10671 : si la famille reportée
+    (#2924) rend le delta impossible à couvrir, `needed_verdicts` garde
+    `required` et l'entrée porte `impossible_provenance` (raison explicite).
+    Sans `policy_families`, le besoin de la politique s'applique.
     """
     required = max(int(required or 0), 0)
     if required == 0:
@@ -157,24 +199,33 @@ def uncovered(deltas: Iterable, reviewer_families: Iterable, required: int,
     for index, delta in enumerate(deltas or ()):
         got = eligible_families(delta, reviewer_families, distinct=distinct)
         need = needed_verdicts(delta, policy_families, required,
-                               distinct=distinct)
+                               distinct=distinct,
+                               carried_families=carried_families)
         if len(got) < need:
-            out.append({"index": index, "families": sorted(delta),
-                        "eligible": got, "missing": need - len(got)})
+            row = {"index": index, "families": sorted(delta),
+                   "eligible": got, "missing": need - len(got)}
+            if provenance_impossible(delta, policy_families, required,
+                                     distinct=distinct,
+                                     carried_families=carried_families):
+                row["impossible_provenance"] = IMPOSSIBLE_PROVENANCE
+            out.append(row)
     return out
 
 
 def covered(deltas: Iterable, reviewer_families: Iterable, required: int,
             *, distinct: bool = DISTINCT,
-            policy_families: Iterable | None = None) -> bool:
+            policy_families: Iterable | None = None,
+            carried_families: Iterable = ()) -> bool:
     """Tous les deltas ont-ils leurs `required` avis de familles recevables ?"""
     return not uncovered(deltas, reviewer_families, required, distinct=distinct,
-                         policy_families=policy_families)
+                         policy_families=policy_families,
+                         carried_families=carried_families)
 
 
 def minimal_seats(deltas: Iterable, available: Iterable, required: int, *,
                   already: Iterable = (), distinct: bool = DISTINCT,
-                  policy_families: Iterable | None = None):
+                  policy_families: Iterable | None = None,
+                  carried_families: Iterable = ()):
     """Le plus petit ensemble de familles à ajouter pour couvrir tous les deltas.
 
     `already` sont les familles des sièges déjà pourvus (manuels ou d'un gel
@@ -184,6 +235,9 @@ def minimal_seats(deltas: Iterable, available: Iterable, required: int, *,
 
     `policy_families` est l'univers déclaré par la politique : il borne le
     besoin d'un delta mixte (#10062). Absent, aucune réduction n'est faite.
+    `carried_families` (#10671) : une famille reportée qui rend un delta de
+    commit impossible à couvrir garde le besoin `required` et rend la cible
+    impossible (`None`).
 
     Le balayage est borné : les familles d'une politique compilée sont peu
     nombreuses (trois dans le canon ameesh) et `required` vaut 1 ou 2. L'ordre
@@ -205,14 +259,16 @@ def minimal_seats(deltas: Iterable, available: Iterable, required: int, *,
     # Un delta vide (un humain, une adaptation de tests seule) n'exclut aucune
     # famille : les sièges déjà pourvus peuvent suffire.
     if covered(deltas, seats, required, distinct=distinct,
-               policy_families=policy_families):
+               policy_families=policy_families,
+               carried_families=carried_families):
         return []
     if distinct:
         target: tuple = ()
         for size in range(1, len(pool) + 1):
             for combo in combinations(pool, size):
                 if covered(deltas, seats + list(combo), required, distinct=distinct,
-                           policy_families=policy_families):
+                           policy_families=policy_families,
+                           carried_families=carried_families):
                     target = combo
                     break
             if target:
@@ -224,6 +280,7 @@ def minimal_seats(deltas: Iterable, available: Iterable, required: int, *,
     for size in range(1, len(pool) + 1):
         for combo in combinations(pool + pool, size):
             if covered(deltas, seats + list(combo), required, distinct=False,
-                       policy_families=policy_families):
+                       policy_families=policy_families,
+                       carried_families=carried_families):
                 return list(combo)
     return None

@@ -212,20 +212,30 @@ class CarriedFreezerFamilyStaysGlobalTest(_Fixture):
         self.verdict("deepseek-r", "deepseek")
         out = self.gate()
         self.assertIn("deltas", out, out)
+        self.assertFalse(out["ok"], out)
+        self.assertIn("deux familles impossibles : provenance #2924",
+                      out["why"])
         rows = {row["sha"]: row for row in out["deltas"] if row["sha"]}
-        # #10006 : le commit de repli sans reçu (self.frozen) garde le doute
-        # claude du gel en plus de son acteur codex ; le delta codex reçu reste
-        # codex seul. #10671 : la famille reportée claude forme en outre son
-        # propre delta, distinct de ceux des commits.
-        self.assertEqual(rows[self.codex]["families"], ["codex"], out)
+        # #10671 : la famille reportée claude reste ajoutée à chaque delta de
+        # commit (son contenu y survit, provenance #2924) et forme en outre
+        # son propre delta. Les deltas de commit claude+codex ne laissent que
+        # deepseek éligible : deux avis y sont impossibles, la porte échoue
+        # fermé.
+        self.assertEqual(rows[self.codex]["families"], ["claude", "codex"],
+                         out)
         self.assertEqual(rows[self.frozen]["families"], ["claude", "codex"],
                          out)
-        self.assertEqual(rows[self.codex]["eligible"], ["claude", "deepseek"],
-                         out)
+        self.assertEqual(rows[self.codex]["eligible"], ["deepseek"], out)
         self.assertEqual(rows[self.frozen]["eligible"], ["deepseek"], out)
+        self.assertEqual(rows[self.codex]["missing"], 1)
+        self.assertEqual(rows[self.codex].get("impossible_provenance"),
+                         "deux familles impossibles : provenance #2924")
         carried = [row for row in out["deltas"] if row.get("carried")]
         self.assertEqual([row["families"] for row in carried], [["claude"]],
                          out)
         self.assertEqual(carried[0]["eligible"], ["codex", "deepseek"], out)
+        self.assertTrue(carried[0]["covered"], out)
         self.assertEqual({row["actor"] for row in out["accepted"]},
-                         {"claude-r", "codex-r", "deepseek-r"}, out)
+                         {"codex-r", "deepseek-r"}, out)
+        rejected = {row["actor"]: row["reason"] for row in out["rejected"]}
+        self.assertEqual(rejected.get("claude-r"), "author-family")
