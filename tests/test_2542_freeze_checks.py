@@ -217,26 +217,26 @@ class ScriptTest(unittest.TestCase):
         self.assertEqual(script.INCONCLUSIVE_RC, freeze_checks.INCONCLUSIVE_RC)
         self.assertEqual(script.PROTOCOL_MARKER, freeze_checks.PROTOCOL_MARKER)
         old = script.TIMEOUT
-        script.TIMEOUT = 0.2
+        script.TIMEOUT = 5
         self.addCleanup(setattr, script, "TIMEOUT", old)
         code, out = self.main(
             self.tree(), (("vert", ["-c", "pass"]),
-                          ("lent", ["-c", "import time; time.sleep(2)"])))
+                          ("lent", ["-c", "import time; time.sleep(120)"])))
         self.assertEqual(code, script.INCONCLUSIVE_RC, out)
         self.assertIn(script.PROTOCOL_MARKER, out.splitlines())
         self.assertIn("ok  vert", out)
         self.assertIn("NC  lent", out)
         self.assertNotIn("RED", out)
-        self.assertIn("did not finish in 0.2 s", out)
+        self.assertIn("did not finish in 5 s", out)
         self.assertIn("non concluant : lent (délai dépassé", out)
 
     def test_un_rouge_reste_rouge_meme_avec_un_delai(self):
         """#10687 : un vrai rouge par le contenu garde rc 1 et RED."""
         old = script.TIMEOUT
-        script.TIMEOUT = 0.2
+        script.TIMEOUT = 5
         self.addCleanup(setattr, script, "TIMEOUT", old)
         code, out = self.main(
-            self.tree(), (("lent", ["-c", "import time; time.sleep(2)"]),
+            self.tree(), (("lent", ["-c", "import time; time.sleep(120)"]),
                           ("rouge", ["-c", "import sys; print('la faute'); sys.exit(1)"])))
         self.assertEqual(code, 1, out)
         self.assertIn("NC  lent", out)
