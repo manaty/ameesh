@@ -938,6 +938,13 @@ def ask(cfg: Config, db, *, requester: str, question: str, options=(), lot: str 
                 signature_required = True
         except review_exception.ExceptionError as exc:
             raise DecisionError(str(exc)) from exc
+        # #10676 : la sortie de provenance d'un lot SQL ou droits ne vaut que signée
+        from . import review_provenance_exit
+        try:
+            if review_provenance_exit.validate_request(question, opts, item["id"]):
+                signature_required = True
+        except review_provenance_exit.ExitError as exc:
+            raise DecisionError(str(exc)) from exc
         try:
             route = validations.routing(cfg, project, domain, owner or OWNER_ANY)
         except (ValueError, KeyError) as exc:

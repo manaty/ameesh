@@ -1874,6 +1874,48 @@ def review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
             and (len(remaining_families) == 1 if distinct_families
                  else len(accepted) == 1)):
         _reduce(next(iter(remaining_families)))
+    # #10676 : quand la famille reportée (#2924) rend un delta impossible à
+    # couvrir (#10671), seule une décision tracée sur cette tête exacte lève
+    # l'impossibilité (`review_provenance_exit`) : le delta retrouve alors la
+    # borne #10062, donc l'avis de **toutes** ses familles éligibles. Sans
+    # décision, la porte reste fermée et nomme les deux sorties ; une lecture
+    # impossible ne suppose jamais la décision.
+    carried_need = global_families if per_delta else ()
+    provenance_exit = None
+    if per_delta and global_families:
+        from . import review_deltas, review_provenance_exit
+        impossible = any(
+            review_deltas.provenance_impossible(
+                delta, families or (), required,
+                distinct=bool(required >= 2 and distinct_families),
+                carried_families=global_families)
+            for delta in delta_sets)
+        # B cx2 : l'autorisation vaut pour un seul gel ; le gel courant est
+        # le dernier jalon de gel de cette tête parmi les jalons lus.
+        freezes = [mark for mark in marks or ()
+                   if mark.get("kind") == "frozen" and not mark.get("annulled")]
+        current = [mark for mark in freezes
+                   if _same_sha(mark.get("sha"), frozen, repo)]
+        current_freeze = max(current, key=_mark_order) if current else None
+        freezes = [dict(mark, sha=frozen) if mark in current else mark
+                   for mark in freezes]
+        if current_freeze is not None:
+            out["provenance_exit_freeze"] = int(current_freeze.get("id") or 0)
+        if (impossible and db is not None and item is not None
+                and current_freeze is not None):
+            try:
+                provenance_exit = review_provenance_exit.of_head(
+                    db, int(item.get("id") or 0), frozen,
+                    freeze=current_freeze, freezes=freezes, klass=klass,
+                    authors=set(recognized) | set(corrections or ()),
+                    now=time.time() if now is None else float(now))
+            except Exception as exc:  # noqa: BLE001 - preuve illisible : fermé
+                provenance_exit = {"applies": False,
+                                   "why": "provenance exit unreadable: %s" % exc}
+            if provenance_exit is not None:
+                out["provenance_exit"] = provenance_exit
+                if provenance_exit.get("applies"):
+                    carried_need = ()
     # #2965 : la période ouverte courante se lit sur **tous** les avis
     # retenus, pas seulement sur les `required` premiers choisis pour la
     # famille : un avis d'une troisième famille peut être celui qui a rouvert
@@ -1886,7 +1928,7 @@ def review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
         required=required, waived=False, distinct_families=distinct_families,
         deltas=delta_sets if per_delta else None,
         policy_families=families,
-        carried_families=global_families if per_delta else ())
+        carried_families=carried_need)
     # #7745 : la couverture par delta se juge sur tous les avis retenus ; on
     # garde donc toutes les familles contributives, pas seulement les
     # `required` premières, et la troncature historique ne vaut que sans
@@ -1898,7 +1940,7 @@ def review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
         missing = review_deltas.uncovered(
             delta_sets, [entry["family"] for entry in accepted], required,
             distinct=distinct, policy_families=families,
-            carried_families=global_families)
+            carried_families=carried_need)
         gaps = {row["index"]: row for row in missing}
         reviewer_families = [entry["family"] for entry in accepted]
         out["deltas"] = []
@@ -1933,7 +1975,7 @@ def review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
                 if review_deltas.covered(
                         delta_sets, [row["family"] for row in kept], required,
                         distinct=distinct, policy_families=families,
-                        carried_families=global_families):
+                        carried_families=carried_need):
                     break
             accepted = kept
     else:
@@ -2028,7 +2070,20 @@ def review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
             if reason and reason not in provenance:
                 provenance.append(reason)
         if provenance:
+            from . import review_provenance_exit
             out["why"] += "; " + "; ".join(provenance)
+            current_id = (out.get("provenance_exit_freeze")
+                          or review_provenance_exit.NEXT)
+            out["why"] += "; " + review_provenance_exit.exits(
+                (item or {}).get("id") or "<lot>", frozen, target=current_id)
+    reading = out.get("provenance_exit") or {}
+    if reading and per_delta and missing:
+        if reading.get("applies"):
+            out["why"] += ("; provenance exit applied on this head (%s): every "
+                           "eligible family of the delta must still review"
+                           % (reading.get("why") or "traced decision"))
+        else:
+            out["why"] += "; " + str(reading.get("why") or "provenance exit not applied")
     # #3968 : le refus nomme les familles d'auteurs de la tête et chaque avis
     # écarté avec sa cause. Une famille « interdite » sans cette preuve se
     # lisait comme un défaut d'attribution (nexlink #3882 : la famille codex
@@ -2083,7 +2138,7 @@ GATE_CACHE_MAX_ENTRIES = 2000
 #: numéro de paquet (qui ne bouge qu'aux releases).
 _GATE_CODE_FILES = (
     "merge_queue.py", "review_deltas.py", "review_authors.py",
-    "review_designation_activation.py",
+    "review_designation_activation.py", "review_provenance_exit.py",
     "lot_class.py", "plan_git.py", "modules/dev/plan_git.py", "canon.py",
     "review_lot.py", "review.py", "provenance_scope.py", "packet_reviews.py",
     "review_exclusion.py",
@@ -2285,6 +2340,20 @@ def review_gate_for_item(db, cfg, item: dict, marks, *, klass=None,
                 db, lot, cfg=cfg)))
         except Exception as exc:  # noqa: BLE001 - pas de cache sur une lecture ratée
             exclusion_sig = ("unreadable", "%s: %s" % (type(exc).__name__, exc))
+        # #10676 : un geste de sortie de provenance sur cette tête, ou une
+        # décision du lot répondue, change le verdict sans nouveau jalon.
+        from . import review_provenance_exit
+        try:
+            exits = tuple(str(row.get("id") or "") for row in
+                          review_provenance_exit.gestures(db, lot, frozen or ""))
+            answered = tuple(sorted(
+                "%s:%s" % (row.get("id"), row.get("closed_ts"))
+                for row in storage.of(db).decisions.for_work_item(str(int(lot)))))
+            exclusion_sig = exclusion_sig + (("provenance-exit",) + exits
+                                             + ("decisions",) + answered,)
+        except Exception as exc:  # noqa: BLE001 - pas de cache sur une lecture ratée
+            exclusion_sig = exclusion_sig + (
+                ("provenance-exit", "unreadable", type(exc).__name__),)
     signature = _gate_cache_signature(cfg, item, marks, repo, frozen, target,
                                       base, base_sha, klass,
                                       exclusions=exclusion_sig) \

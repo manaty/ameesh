@@ -6777,6 +6777,13 @@ def note(db: Db, item_id: int, text: str, *, actor: str = "", once: bool = False
                         "family exclusion; use ameesh work reviewer %s "
                         "--exclude-family FAMILY [--reason R] (or "
                         "--clear-exclusions)" % (review_exclusion.PREFIX, item_id))
+    from . import review_provenance_exit
+    if review_provenance_exit.is_note(text):
+        # #10676 : la sortie de provenance est lue par le gel, la désignation
+        # et la porte ; seule la commande du pilote l'écrit, avec sa preuve.
+        raise WorkError("note refused: `%s` is reserved to the pilot's provenance "
+                        "exit; use ameesh work reviewer %s --provenance-exit SHA "
+                        "--reason R" % (review_provenance_exit.PREFIX, item_id))
     if text.startswith(_module_registry.release_reserved_prefixes()):
         # #6020 : l'attestation de staging remis et le passage du pilote sont
         # lus avec l'auteur du journal ; seule `ameesh release attest` les
