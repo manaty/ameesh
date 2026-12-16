@@ -91,16 +91,17 @@ class SloNoActionTest(unittest.TestCase):
 class CiVerdictPilotTest(unittest.TestCase):
     """#7443 : le vert d'un paquet réveille le pilote, pas le composeur."""
 
-    def _watch(self, publication=None):
+    def _watch(self, publication=None, head_rows=(), mailbox=None):
         watcher = ci.Watcher(None)
         watcher.log = lambda *_a, **_k: None
         lot = {"id": 42, "branch": "integration/paquet-h-test",
                "assignee": "composer", "app": "ameesh"}
         row = dict(work_item_id=42, run_id=7, head_sha=SHA,
                    branch="integration/paquet-h-test")
-        st = SimpleNamespace(ci=mock.Mock())
+        st = SimpleNamespace(ci=mock.Mock(), mailbox=mock.Mock())
         st.ci.failures.return_value = []
-        st.ci.for_lot.return_value = []
+        st.ci.for_lot.return_value = list(head_rows)
+        st.mailbox.get.side_effect = (mailbox or {}).get
         published = publication or {"armed": False, "requested": False}
         with mock.patch.object(ci.storage, "of", return_value=st), \
                 mock.patch.object(work, "get", return_value=lot), \
@@ -126,6 +127,24 @@ class CiVerdictPilotTest(unittest.TestCase):
                          [("pilot", "wake"), ("composer", "info")])
         self.assertEqual(out[0]["reason"], "green packet CI: the pilot carries the merge")
         self.assertEqual(out[1]["reason"], "copy: the pilot carries the packet merge")
+
+    def test_10649_second_green_of_the_head_does_not_wake_the_pilot_again(self):
+        """Relecture #10649 (B) : deux verts d'une tête de paquet conclus dans
+        le même passage ; le second ne réveille plus le pilote."""
+        first = dict(work_item_id=42, run_id=6, head_sha=SHA, status="success",
+                     branch="integration/paquet-h-test", workflow="other.yml",
+                     verdict_message_id=5)
+        woke = {"recipient": "pilot", "payload": {"ci": {"status": "success"}}}
+        wake, copy, out = self._watch(head_rows=[first], mailbox={5: woke})
+        self.assertEqual(wake.call_args.args[1], "pilot")
+        self.assertIs(wake.call_args.kwargs["payload"]["info"], True)
+        self.assertEqual(out[0]["mode"], "info")
+        self.assertEqual(out[0]["reason"], "green head already announced: no new signal")
+        # le premier vert n'a réveillé que le porteur : le pilote est réveillé
+        woke_holder = dict(woke, recipient="composer")
+        wake, _copy, out = self._watch(head_rows=[first], mailbox={5: woke_holder})
+        self.assertNotIn("info", wake.call_args.kwargs["payload"])
+        self.assertEqual(out[0]["mode"], "wake")
 
     def test_armed_green_packet_wakes_nobody(self):
         wake, _copy, out = self._watch({"armed": True, "requested": True})

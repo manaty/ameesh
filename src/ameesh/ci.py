@@ -3242,7 +3242,12 @@ class Watcher:
         # premier message de l'exécution (un passif sans base compte aussi)
         first = not row.get("urgent_message_id") and not any(
             f.get("message_id") for f in recorded.values())
-        urgent = first and not unknown_base
+        # #10649 (relecture) : un autre workflow de la même tête a déjà
+        # annoncé le rouge au porteur : ce premier rouge-ci l'informe sans
+        # le réveiller une seconde fois
+        announced = (first and not unknown_base
+                     and _announced(st, _head_rows(st, row), to) == "red")
+        urgent = first and not unknown_base and not announced
         # #3801 : d'où vient probablement chaque échec dans le paquet
         attribution = self._attribution(db, lot, row, own)
         text = failure_text(row, lot, own, first=first, unknown_base=unknown_base,
@@ -3258,6 +3263,9 @@ class Watcher:
         elif row.get("urgent_message_id"):
             # #5044 : la première alerte a réveillé, le verdict reprendra la liste
             payload["info"] = True
+        elif announced:
+            payload["info"] = True
+            payload["ci"]["announced"] = "red"
         def pose(st, message_id: int) -> None:
             if urgent:
                 st.ci.set_message(repo, int(row["run_id"]), "urgent", message_id)
@@ -3276,6 +3284,8 @@ class Watcher:
             reason = "first CI failure on the head"
         elif payload.get("ci_passif"):
             reason = "failure possibly inherited: no base reference"
+        elif announced:
+            reason = "red head already announced: no new signal"
         elif payload.get("info"):
             reason = "failure already announced: the verdict lists them"
         else:
@@ -3590,14 +3600,33 @@ class Watcher:
                 pilot = self._merge_pilot(db, repo, lot)
         if pilot == to:
             pilot = None
+
+        def _announce_once(payload: dict, recipient: str) -> None:
+            """#10649 : un avis par tête et par destinataire — au premier
+            rouge, ou au verdict final s'il change l'état annoncé (vert, ou
+            retour au vert après relance). Les verdicts suivants d'un état
+            déjà annoncé (rouge redit, vert de la base sur la tête d'un paquet
+            déjà annoncé vert, deux verdicts conclus dans le même passage)
+            passent pour information. Le pilote d'un paquet aussi."""
+            if payload.get("info") or int(view.get("run_attempt") or 1) != 1:
+                return
+            rows = _head_rows(st, row)
+            state = (_verdict_state(status) if _same_lot(row, pending)
+                     else _head_state(rows, row, status))
+            if state and state == _announced(st, rows, recipient):
+                payload["info"] = True
+                payload["ci"] = dict(payload["ci"], announced=state)
         # #7443 : le vert d'un paquet revient au pilote ; le porteur reçoit la
         # copie passive. Un porteur humain ne lit pas la boîte : le pilote part
         # seul, et le relevé ne prétend pas lui avoir remis le verdict.
         if pilot:
             pilot_payload = dict(payload)
+            _announce_once(pilot_payload, pilot)
             mode = _mode_of(pilot_payload)
-            reason = ("green packet CI: the pilot carries the merge"
-                      if mode == "wake" else
+            reason = ("green packet CI: the pilot carries the merge" if mode == "wake" else
+                      "%s head already announced: no new signal"
+                      % pilot_payload["ci"]["announced"]
+                      if pilot_payload["ci"].get("announced") else
                       "green packet CI armed or merged: no action due")
             note = ("\n\nPacket merge: you carry it"
                     + (("; the lot holder %s receives this verdict for "
@@ -3635,18 +3664,7 @@ class Watcher:
         if not to:
             return [{"action": "verdict", "repo": repo, "run_id": row["run_id"],
                      "status": status, "to": None}]
-        # #10649 : un avis par tête — au premier rouge, ou au verdict final
-        # s'il change l'état annoncé (vert, ou retour au vert après relance).
-        # Les verdicts suivants d'un état déjà annoncé (rouge redit, vert de
-        # la base sur la tête d'un paquet déjà annoncé vert, deux verdicts
-        # conclus dans le même passage) passent pour information.
-        if not payload.get("info") and int(view.get("run_attempt") or 1) == 1:
-            rows = _head_rows(st, row)
-            state = (_verdict_state(status) if _same_lot(row, pending)
-                     else _head_state(rows, row, status))
-            if state and state == _announced(st, rows, to):
-                payload["info"] = True
-                payload["ci"]["announced"] = state
+        _announce_once(payload, to)
         mode = _mode_of(payload)
         if mode == "wake":
             reason = ("green CI: the holder's next gesture is due" if status == "success"

@@ -823,6 +823,29 @@ class WatcherTest(PgTestCase):
         self.assertEqual([(o.get("mode"), o.get("reason")) for o in out],
                          [("info", "red head already announced: no new signal")])
 
+    def test_10649_deux_workflows_rouges_en_cours_un_seul_urgent(self):
+        """Relecture #10649 (B) : deux workflows de la même tête échouent en
+        cours d'exécution ; seule la première alerte réveille le porteur."""
+        sha = "f6" * 20
+        st = storage.of(self.db)
+        for run_id, workflow in ((102, "backend-suite.yml"), (103, "website-suite.yml")):
+            st.ci.open_run(DEPOT, run_id, head_sha="1" * 40, branch="main", event="push",
+                           base="main", work_item_id=None, url=None, workflow=workflow)
+            st.ci.conclude(DEPOT, run_id, "success")
+        self._deux_suites(sha)
+        self.api.checks[sha] = [check_run([ev_test("tests.test_a.T.test_1", execution=221)])]
+        self.watcher.tick(self.db)
+        self.api.checks[sha] = [check_run([ev_test("tests.test_a.T.test_1", execution=221),
+                                           ev_test("tests.test_w.T.test_9", execution=222)])]
+        out = self.watcher.tick(self.db)
+        premier, second = self.mails("dev-a")
+        self.assertTrue(mail.is_urgent(premier))
+        self.assertFalse(mail.is_urgent(second))
+        self.assertEqual(mail.passive_reason(second), "info")
+        self.assertIn("tests.test_w.T.test_9", second["body"])
+        self.assertEqual([(o.get("urgent"), o.get("reason")) for o in out],
+                         [(False, "red head already announced: no new signal")])
+
     def test_10649_rouge_avant_la_fin_seul_reveil_de_la_tete(self):
         """Le rouge d'un workflow réveille ; le vert final d'une tête restée
         rouge n'apporte rien de neuf (lot 10491 du 15/12 : deux tours)."""
