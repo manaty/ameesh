@@ -392,13 +392,20 @@ def assess(lots, *, report: cr.Report, bounds, registry: dc.Registry,
                         version=_release_label(report.release),
                         hosts=tuple(sorted(pair.host for pair in pairs))))
                 continue
-            deferral = (deferrals.get(int(lot.id)) or {}).get(name)
+            # #10658 : seul un composant root se diffère (B de docs-01) ;
+            # échue ou régressée, la décision rend la main aux issues 3/4 et
+            # à la pose ordinaire, bornées par `root_age_seconds`.
+            deferral = ((deferrals.get(int(lot.id)) or {}).get(name)
+                        if component.placement == "root" else None)
+            breach = ""
             if deferral is not None:
-                plans.extend(_deferral_plans(
+                deferred, breach = _deferral_plans(
                     lot, component, deferral, pairs, held=name in held,
                     report=report, footprint_lots=footprint_lots,
-                    install_holds=install_holds, now=now))
-                continue
+                    install_holds=install_holds, now=now)
+                plans.extend(deferred)
+                if not breach:
+                    continue
             age = max(0.0, now - float(lot.activated_at or now))
             conclusive = [pair for pair in pairs
                           if pair.state == dc.INCONCLUSIVE]
@@ -456,10 +463,13 @@ def assess(lots, *, report: cr.Report, bounds, registry: dc.Registry,
                 note = ("hold: attente déploiement — %s (%s, exécutant %s), "
                         "%s : non posé sur tous les hôtes requis (%s) ; "
                         "levée par la sonde, la borne de pose ou le lot de "
-                        "pose" % (name, component.placement or "?",
-                                  component.executor or "?",
-                                  _release_label(report.release),
-                                  _hosts_text(sorted(pair.host for pair in pairs))))
+                        "pose%s" % (name, component.placement or "?",
+                                    component.executor or "?",
+                                    _release_label(report.release),
+                                    _hosts_text(sorted(pair.host
+                                                       for pair in pairs)),
+                                    " ; pose différée par %s sans effet (%s)"
+                                    % (deferral.by, breach) if breach else ""))
                 plans.append(Plan(
                     int(lot.id), name, component.placement, "pose",
                     "composant hors staging non posé sur tous les hôtes requis",
@@ -493,14 +503,17 @@ def assess(lots, *, report: cr.Report, bounds, registry: dc.Registry,
 
 def _deferral_plans(lot: Lot, component, deferral: Deferral, pairs, *,
                     held: bool, report: cr.Report, footprint_lots,
-                    install_holds, now: float) -> list[Plan]:
-    """#10658 : les gestes d'un composant dont la pose est différée.
+                    install_holds, now: float) -> tuple[list[Plan], str]:
+    """#10658 : les gestes d'un composant dont la pose est différée, et
+    pourquoi la décision ne vaut plus ("" si elle vaut encore).
 
     Tant que la décision vaut, le lot livré ne retient pas ce composant (une
     retenue reposée avant la décision est levée) et chaque hôte en attente a
     son lot de pose en attente owner (`defer`). Échue ou régressée, la
-    décision ne protège plus : la retenue revient sur le lot livré, même
-    au-delà de la borne, et l'attente owner des lots de pose est levée.
+    décision ne protège plus : l'attente owner des lots de pose est levée et
+    l'appelant reprend le traitement ordinaire — la retenue revient sur le
+    lot livré jusqu'à la borne globale, au-delà le lot de pose reprend le
+    suivi (#10439/#10488, B de docs-01).
     """
     name = component.name
     label = _release_label(report.release)
@@ -516,16 +529,6 @@ def _deferral_plans(lot: Lot, component, deferral: Deferral, pairs, *,
     hosts = tuple(sorted(pair.host for pair in pending))
     plans: list[Plan] = []
     if breach:
-        if not held:
-            plans.append(Plan(
-                int(lot.id), name, component.placement, "pose",
-                "pose différée sans effet : %s" % breach,
-                note="hold: attente déploiement — %s (%s, exécutant %s), %s : "
-                     "pose différée par %s sans effet (%s) ; levée par la "
-                     "sonde ou le pilote" % (
-                         name, component.placement or "?",
-                         component.executor or "?", label, deferral.by, breach),
-                version=label, hosts=hosts))
         for host in sorted(installs):
             ident = installs[host]
             if ident is None or ident not in install_holds:
@@ -537,7 +540,7 @@ def _deferral_plans(lot: Lot, component, deferral: Deferral, pairs, *,
                      "retenue revient sur #%d" % (name, host, breach,
                                                   int(lot.id)),
                 version=label, hosts=(host,), footprint_lots=(int(ident),)))
-        return plans
+        return plans, breach
     if held:
         plans.append(Plan(
             int(lot.id), name, component.placement, "lift",
@@ -557,7 +560,7 @@ def _deferral_plans(lot: Lot, component, deferral: Deferral, pairs, *,
             version=label, hosts=(pair.host,),
             footprint_lots=(int(ident),) if ident is not None else (),
             fingerprints=(component_drift.source_for(pair.host, name),)))
-    return plans
+    return plans, ""
 
 
 # --------------------------------------------------------------------------

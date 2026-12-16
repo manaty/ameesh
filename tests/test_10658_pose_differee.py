@@ -84,9 +84,9 @@ class DeferralAssessTest(unittest.TestCase):
                        installs={77: note})
         self.assertEqual((), plans)
 
-    def test_expired_decision_reposes_even_beyond_the_bound(self):
+    def test_expired_decision_reposes_within_the_bound(self):
         now = DECIDED + 40 * DAY
-        plans = assess([pair("bg", "vm-adapter", dc.BEHIND, age_s=40 * DAY)],
+        plans = assess([pair("bg", "vm-adapter", dc.BEHIND)],
                        now=now, deferrals={"vm-adapter": deferral()},
                        footprints={("bg", "vm-adapter"): 77},
                        installs={77: uh.install_note(deferral(), "bg", None)})
@@ -96,6 +96,40 @@ class DeferralAssessTest(unittest.TestCase):
         (release_,) = [p for p in plans if p.action == "release"]
         self.assertEqual(77, release_.lot)
         self.assertTrue(release_.note.startswith("unhold:"))
+
+    def test_expired_decision_beyond_the_bound_gives_back_to_the_bound(self):
+        # B de docs-01 : échue, la décision n'intercepte plus le composant ;
+        # au-delà de `root_age_seconds`, la retenue est levée (issue 4) et
+        # n'est jamais reposée.
+        now = DECIDED + 40 * DAY
+        pairs = [pair("bg", "vm-adapter", dc.BEHIND, age_s=40 * DAY)]
+        for current in ({}, {10439: {"vm-adapter": now - 60.0}}):
+            plans = assess(pairs, now=now, current=current,
+                           deferrals={"vm-adapter": deferral()},
+                           footprints={("bg", "vm-adapter"): 77},
+                           installs={77: uh.install_note(deferral(), "bg",
+                                                         None)})
+            self.assertEqual([], [p for p in plans if p.action == "pose"])
+            lifts = [p for p in plans if p.action == "lift"]
+            self.assertEqual(1 if current else 0, len(lifts))
+            if lifts:
+                self.assertIn("issue 4", lifts[0].reason)
+                self.assertIn("#77", lifts[0].note)
+
+    def test_poste_component_is_not_deferred(self):
+        # B de docs-01 : le différé ne vaut que pour un composant root.
+        impact = touched("src/x.py")
+        plans = uh.assess(
+            [lot(impact, activated_at=DECIDED - 3600.0)],
+            report=report([pair("pc", "runtime-poste", dc.BEHIND,
+                                placement="poste")], now=DECIDED + 60.0),
+            bounds=BOUNDS, registry=REGISTRY, current={}, now=DECIDED + 60.0,
+            footprint_lots={},
+            deferrals={10439: {"runtime-poste": deferral(
+                component="runtime-poste")}}, install_holds={})
+        self.assertEqual([], [p for p in plans if p.action == "defer"])
+        (pose,) = [p for p in plans if p.action == "pose"]
+        self.assertEqual("runtime-poste", pose.component)
 
     def test_regressed_version_reposes(self):
         note = uh.install_note(deferral(), "bg", "v2.32.4")
