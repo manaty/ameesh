@@ -162,7 +162,12 @@ contrats, qui a son propre budget (`--contracts-budget`) ; avant, les contrats
 en consommaient l'essentiel (1010 s sur h-20261204-14) et les dernières unités
 ne partaient plus. Chaque série directe réserve en plus un plancher
 (`UNIT_SERIES_FLOOR_S`) à chaque unité encore à partir : elles démarrent
-toutes, même si les premières consomment tout leur temps mural.
+toutes, même si les premières consomment tout leur temps mural. #10657 : des
+contrats **déportés** ne prennent rien à cet hôte ; ils jouent pendant les
+séries (leurs modules exclus du guest sur une seule voie) au lieu de les
+précéder, et leur part s'arrête à son échéance pour rendre son flux, modules
+terminés crédités. Chaque série directe relève un témoin de contention
+(créneaux `heavy`, charge) dit avec le motif d'une coupure.
 
 #10223 : une recomposition (unité retirée, gel changé) ou un redémarrage sur
 une cible avancée ne rejoue plus les séries dont la **portée de test** n'a pas
@@ -1105,6 +1110,10 @@ class TestRun:
     #: #7950 : la série a été lancée puis coupée par sa part du délai global
     #: (secondes), réservée aux modules pas encore partis.
     share_cut: int | None = None
+    #: #10657 : témoin de contention relevé au départ de la série directe
+    #: (créneaux `heavy` occupés, charge par cœur, contrats en vol) ; dit
+    #: avec le motif d'une série coupée.
+    contention: str = ""
 
     @property
     def green(self) -> bool:
@@ -1269,7 +1278,9 @@ class TestRun:
             return "non lancé : %s" % self.not_started
         if self.deadline_cut is not None:
             return ("coupé par le délai global de la série après %d s "
-                    "(série lancée, code non rendu)" % self.deadline_cut)
+                    "(série lancée, code non rendu)%s" % (
+                        self.deadline_cut,
+                        " ; au départ : " + self.contention if self.contention else ""))
         if self.share_cut is not None:
             return ("coupé par sa part (%d s) du délai global, réservée aux "
                     "modules suivants" % self.share_cut)
@@ -4609,6 +4620,16 @@ OFFLOAD_WALL_GRACE_S = 15
 OFFLOAD_DRIVER = "psycopg"
 #: plan des contrats ajouté à l'instantané envoyé (jamais à l'arbre composé)
 OFFLOAD_PLAN_REL = ".ameesh-paquet-contrats.json"
+#: #10657 : la part déportée s'arrête d'elle-même (`run --echeance`) cette
+#: marge avant la fin du job : sa fin `interrompu` et ses `restants` (#8291)
+#: laissent le temps de la grâce d'arrêt (20 s), du `cat` du flux et du
+#: retour avant l'annulation du client (`OFFLOAD_WALL_GRACE_S` avant sa
+#: borne), au lieu d'un job coupé dont le flux ne revenait jamais (40
+#: contrats sur 43 « délai dépassé », 0 test rendu, à chaque paquet du
+#: 15-16/12). La fin est la plus proche de deux instants : l'instant absolu
+#: du client (file et transfert déjà déduits, B/P1 mty-amh-impl-11) et le
+#: départ du script sur le guest plus la borne du job (horloge du guest)
+OFFLOAD_FLOW_MARGIN_S = 60
 #: sorts du client offload (`prevalidation.classify`) qui disent que le job n'a
 #: pas été joué jusqu'au bout par le guest : la série est rejouée en local
 OFFLOAD_FALLBACK = ("no-vm", "gate-preempted")
@@ -5225,8 +5246,13 @@ def contract_module_cap(budget: float) -> int:
 def run_contract_modules(worktree: Path, modules: list[str], *,
                          end: float, parallel: int,
                          tooling: Tooling | None = None,
-                         host: str | None = None) -> TestRun:
-    """One isolated heavy process per module under a shared wall deadline."""
+                         host: str | None = None,
+                         local_parallel: int | None = None) -> TestRun:
+    """One isolated heavy process per module under a shared wall deadline.
+
+    #10657 : `local_parallel` borne les voies des modules joués ici à côté
+    d'un déport (exclus du guest), quand les séries directes tournent en même
+    temps et réclament les mêmes créneaux `heavy`."""
     if not modules:
         return ContractTestRun("contrats", [], None, "aucun contrat sélectionné", 0.0)
     tooling = tooling or _TOOLING
@@ -5236,7 +5262,8 @@ def run_contract_modules(worktree: Path, modules: list[str], *,
     host = offload_host(tooling) if host is None else host
     if host:
         return run_offloaded_contracts(worktree, modules, end=end, parallel=parallel,
-                                       host=host, tooling=tooling)
+                                       host=host, tooling=tooling,
+                                       local_parallel=local_parallel)
     return _local_contract_modules(worktree, modules, end=end, parallel=parallel)
 
 
@@ -5308,6 +5335,20 @@ def merge_contract_runs(modules: list[str], children: list[TestRun],
                            children=children, executor=executor)
 
 
+def offload_flow_deadline(wait: int, *, now: float | None = None) -> str:
+    """#10657 : l'échéance de la part déportée, une expression du script du guest.
+
+    Le flux n'est rendu (`cat`) qu'à la fin de la part : elle doit finir
+    avant que le client n'annule le job. La fin du client est un instant
+    absolu (`now` + `wait`, file d'attente et transfert compris) ; la borne
+    du job (`--timeout`) court depuis le départ du script (`debut`). La part
+    s'arrête `OFFLOAD_FLOW_MARGIN_S` avant la plus proche des deux."""
+    now = time.time() if now is None else now
+    end = int(now) + int(wait) - OFFLOAD_FLOW_MARGIN_S
+    here = max(1, int(wait) - OFFLOAD_FLOW_MARGIN_S)
+    return "$(( debut+%d < %d ? debut+%d : %d ))" % (here, end, here, end)
+
+
 def offload_contract_flow(worktree: Path, modules: list[str], *, end: float,
                           host: str, parallel: int = 1) -> list[TestRun] | None:
     """#8437 : les contrats en un seul job du guest de `host`.
@@ -5345,13 +5386,13 @@ def offload_contract_flow(worktree: Path, modules: list[str], *, end: float,
     bound = ""
     if len(modules) > 1:
         bound = " --module-timeout %d" % contract_module_cap(remaining)
-    script = script.replace(" --flow ", " --parallel %d%s --flow "
-                            % (max(1, parallel), bound), 1)
     # #10330 : le plan et l'instantané partagent la borne ; le job déporté ne
     # reçoit que le temps qui reste, il ne peut pas la dépasser.
     wait = int(end - time.monotonic())
     if wait <= 0:
         return [budget_spent("contrats", [module]) for module in modules]
+    script = script.replace(" --flow ", " --parallel %d%s --echeance %s --flow "
+                            % (max(1, parallel), bound, offload_flow_deadline(wait)), 1)
     print("contrats : %d module(s) déportés sur %s, borne %d s (#8437)"
           % (len(modules), host, wait), flush=True)
     proc, outcome = _offload_call(worktree, host, script, timeout=wait,
@@ -5397,6 +5438,24 @@ def split_flow(events: str, names: dict, *, host: str, seconds: float,
         return None
 
     tagged = [(module_of(line), line) for line in lines]
+    # #10657 : une part arrêtée à son échéance (#8291) nomme ses `restants` ;
+    # un module absent de cette liste a rendu chacun de ses tests, sa fin
+    # n'est pas l'interruption commune. Sans liste, rien n'est crédité.
+    left: set[str] | None = None
+    for line in lines:
+        if not line.lstrip().startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "fin" \
+                and event.get("statut") == "interrompu":
+            restants = event.get("restants")
+            if not isinstance(restants, list):
+                left = None
+                break
+            left = (left or set()) | {str(item) for item in restants}
     runs = []
     for name, module in names.items():
         mine = "\n".join(line for owner, line in tagged if owner in (None, name))
@@ -5405,9 +5464,13 @@ def split_flow(events: str, names: dict, *, host: str, seconds: float,
         played["played"] = tuple(names.get(item, item) for item in played["played"])
         parsed.update(played)
         red = [test for test in parsed["failed"] if test not in parsed["environment"]]
-        parsed["fins"] = ["echec" if parsed["failed"] and fin == "echec" else
-                          ("succes" if fin == "echec" else fin)
-                          for fin in parsed.get("fins") or ()]
+        done = left is not None and name not in left
+
+        def own_fin(fin: str) -> str:
+            if fin == "echec" or (fin == "interrompu" and done):
+                return "echec" if parsed["failed"] else "succes"
+            return fin
+        parsed["fins"] = [own_fin(fin) for fin in parsed.get("fins") or ()]
         rc = returncode
         if rc is not None:
             rc = 1 if red else (0 if parsed["fins"] else rc)
@@ -5422,7 +5485,8 @@ def split_flow(events: str, names: dict, *, host: str, seconds: float,
 
 def run_offloaded_contracts(worktree: Path, modules: list[str], *, end: float,
                             parallel: int, host: str,
-                            tooling: Tooling | None = None) -> ContractTestRun:
+                            tooling: Tooling | None = None,
+                            local_parallel: int | None = None) -> ContractTestRun:
     """#8437 : contrats déportés, modules exclus du guest (#4071) joués ici.
 
     Les deux moitiés partent ensemble sous la même borne ; un job refusé
@@ -5437,7 +5501,7 @@ def run_offloaded_contracts(worktree: Path, modules: list[str], *, end: float,
     remote = [module for module in modules if module not in local]
     with ThreadPoolExecutor(max_workers=1) as pool:
         here = pool.submit(_local_contract_modules, worktree, local, end=end,
-                           parallel=parallel) if local else None
+                           parallel=local_parallel or parallel) if local else None
         flow = offload_contract_flow(worktree, remote, end=end, host=host,
                                      parallel=parallel) if remote else None
         children: list[TestRun] = []
@@ -5453,7 +5517,7 @@ def run_offloaded_contracts(worktree: Path, modules: list[str], *, end: float,
             # une passe non concluante dans la borne, jamais une passe qui la
             # prolonge (#6182).
             children.extend(_local_contract_modules(
-                worktree, remote, end=end, parallel=parallel,
+                worktree, remote, end=end, parallel=local_parallel or parallel,
                 cap_budget=budget).children)
         if here is not None:
             children.extend(here.result().children)
@@ -5664,7 +5728,8 @@ def save_contract_attestation(path: Path, report: dict):
 def prepublication_contracts(worktree: Path, *, base: str,
                              budget: int | None, guard=None, expected_head: str = "",
                              parallel: int = DEFAULT_PARALLEL, carrier: int = 0,
-                             project: str = "", target: str | None = None) -> ContractPass:
+                             project: str = "", target: str | None = None,
+                             local_parallel: int | None = None) -> ContractPass:
     """Plan + slot wait + isolated execution share one canon budget (#6182).
 
     A timeout/absent prerequisite records an inconclusive pass, never a green
@@ -5733,7 +5798,7 @@ def prepublication_contracts(worktree: Path, *, base: str,
                                budget=max(0.0, end - start))
         else:
             run = run_contract_modules(worktree, modules, end=end, parallel=parallel,
-                                       host=executor)
+                                       host=executor, local_parallel=local_parallel)
             if isinstance(run, ContractTestRun):
                 with _OFFLOAD_LOCK:
                     run.offload_choice = _OFFLOAD.get("why") or ""
@@ -7155,6 +7220,40 @@ def direct_series_wall(timeout: int, deadline: float | None, pending: int,
     return max(1, min(timeout, usable - floor * (pending - 1)))
 
 
+def contention_witness(*, contracts_in_flight: bool = False,
+                       runner=subprocess.run) -> str:
+    """#10657 : l'état de l'hôte au départ d'une série directe, en une ligne.
+
+    Les créneaux `ameesh heavy` occupés et la charge par cœur disent si la
+    série a attendu son créneau ou partagé ses cœurs ; un relevé illisible
+    est dit tel, jamais tu. `contracts_in_flight` : la passe de contrats
+    déportée tourne en même temps."""
+    parts = []
+    wrapper = shutil.which("ameesh")
+    slots = "créneaux heavy illisibles"
+    if wrapper:
+        try:
+            proc = runner([wrapper, "heavy", "--status", "--json"],
+                          capture_output=True, text=True, timeout=10)
+            status = json.loads(proc.stdout or "{}")
+            rows = status.get("slots") or []
+            slots = "créneaux heavy %d/%d occupés" % (
+                sum(1 for row in rows if row.get("busy")),
+                int(status.get("limit") or len(rows)))
+        except (OSError, ValueError, AttributeError, TypeError,
+                subprocess.SubprocessError):
+            pass
+    parts.append(slots)
+    try:
+        parts.append("charge %.2f par cœur"
+                     % (os.getloadavg()[0] / max(1, os.cpu_count() or 1)))
+    except OSError:
+        parts.append("charge illisible")
+    if contracts_in_flight:
+        parts.append("contrats déportés en vol")
+    return ", ".join(parts)
+
+
 def budget_spent(label: str, modules: list[str], *,
                  budget: float | None = None) -> TestRun:
     """#4463/#7950 : une série qui ne part plus, l'échéance totale passée (§3).
@@ -7294,6 +7393,7 @@ def check_local_tests(worktree: Path, composition: Composition, *,
                       parallel: int = DEFAULT_PARALLEL,
                       deadline: float | None = None,
                       contract_report: ContractPass | None = None,
+                      contract_pending=None,
                       legacy_contracts: bool = False,
                       unit_tree=None, owned_on_base=None,
                       series_cache: SeriesCache | None = None,
@@ -7384,6 +7484,10 @@ def check_local_tests(worktree: Path, composition: Composition, *,
     série n'est alors ni relancée ni comptée dans le plancher de borne. Un
     cache absent, une portée illisible ou un vert incomplet font rejouer la
     série, jamais l'inverse.
+
+    #10657 : `contract_pending` (un `Future` de `ContractPass`) est la passe
+    de contrats déportée lancée avec les séries ; elle est attendue après
+    elles et lue comme `contract_report`.
     """
     contract_run = None
     if contract_report is not None:
@@ -7554,9 +7658,15 @@ def check_local_tests(worktree: Path, composition: Composition, *,
                     "plancher %d s)" % (walled["wall"], pending,
                                         UNIT_SERIES_FLOOR_S))
                    if walled else ""))
+            # #10657 : témoin de contention, dit avec le motif d'une coupure
+            witness = contention_witness(
+                contracts_in_flight=contract_pending is not None
+                and not contract_pending.done())
+            log("tests %s : au départ, %s (#10657)" % (label, witness))
             run = run_tests(tree or worktree, label, modules, timeout=limit,
                             **slots, **walled)
             run.direct = list(modules)
+            run.contention = witness
             return run
         limit, here = next_share()
         if limit is None:
@@ -7622,13 +7732,14 @@ def check_local_tests(worktree: Path, composition: Composition, *,
             for index, (unit, _proper, _added, modules, tree, _prefix, error,
                         cached, _scope)
             in enumerate(planned)]
-    if contract_run is None:
+    if contract_run is None and contract_pending is None:
         jobs.append(contract_job)
     # #4887 : la part de chaque série est calculée au départ, pas à la
     # composition : une série qui finit tôt rend sa part aux suivantes. Une
     # réserve reste pour le rejeu d'un rouge de voisin (base, préfixes), sans
     # quoi la part des séries le coupe et le vrai rouge n'est pas attribué.
-    remaining = {"left": 1 if contract_run is None else 0}
+    remaining = {"left": 1 if contract_run is None and contract_pending is None
+                 else 0}
     remaining_lock = threading.Lock()
     reserve = 0
     if deadline is not None:
@@ -7652,6 +7763,10 @@ def check_local_tests(worktree: Path, composition: Composition, *,
     finally:
         for path in prefixes:
             remove_worktree(worktree, path)
+    if contract_pending is not None:
+        contract_report = contract_pending.result()
+        verify_contract_scope(worktree, contract_report)
+        contract_run = contract_report.run
     contract = results.pop() if contract_run is None else contract_run
     pending: list[tuple[Unit, TestRun, list[dict], set[str], set[str],
                         set[str]]] = []
@@ -9888,6 +10003,9 @@ def compose_packet(args: argparse.Namespace) -> int:
         empty = False
         tmp = tempfile.TemporaryDirectory(prefix="paquet-auto-",
                                           dir=str(temporary_parent()))
+        # #10657 : la passe de contrats déportée, jouée pendant les séries
+        contracts_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="paquet-contrats")
     except BaseException:
         if claim is not None:
             claim.stop()
@@ -10057,9 +10175,17 @@ def compose_packet(args: argparse.Namespace) -> int:
         budget = int(getattr(args, "tests_budget", 0) or 0)
         series_spent = 0.0
 
-        def tests_guard() -> None:
+        # #10657 : la passe de contrats déportée relit la garde depuis son fil,
+        # pendant que les séries la relisent depuis les leurs
+        guard_lock = threading.Lock()
+
+        def contracts_guard() -> None:
             if guard is not None:
-                guard()
+                with guard_lock:
+                    guard()
+
+        def tests_guard() -> None:
+            contracts_guard()
             if pushed:
                 watch_carrier(worktree, branch)
 
@@ -10318,24 +10444,44 @@ def compose_packet(args: argparse.Namespace) -> int:
                 # `freeze_changes` juste avant la poussée reste en place.
                 ensure_reference(repo, args.target, base_sha)
             contract_report = None
+            contract_pending = None
             if publication_policy(args) != "legacy":
-                contract_report = prepublication_contracts(
-                    worktree, base=base_sha, budget=contract_budget(args), guard=guard, expected_head=head,
-                    parallel=getattr(args, "tests_parallel", DEFAULT_PARALLEL), carrier=args.carrier,
-                    project=getattr(args, "pause_project", "") or "", target=args.target)
-                contract_run = contract_report.run
-                print("contrats avant publication : %s (%.1f s)%s" % (
-                    "NON CONCLUANT" if contract_run.inconclusive else
-                    ("vert" if contract_run.green else "ROUGE"), contract_run.seconds,
-                    (" — " + contract_run.log_path) if contract_run.log_path else ""), flush=True)
-                if not args.local:
-                    record_contract_result(worktree, args.carrier, contract_report,
-                                           base=base_sha, target=args.target)
-            # #9820 : l'échéance des séries part maintenant, contrats passés.
-            # En politique `legacy`, les contrats sont joués par
-            # `check_local_tests` : ils partagent alors la borne, comme avant.
-            # Le budget restant est cumulatif : une recomposition ne redonne
-            # pas le budget déjà consommé par les séries précédentes.
+                def contract_pass(local_parallel: int | None = None) -> ContractPass:
+                    report = prepublication_contracts(
+                        worktree, base=base_sha, budget=contract_budget(args),
+                        guard=contracts_guard if guard is not None else None,
+                        expected_head=head,
+                        parallel=getattr(args, "tests_parallel", DEFAULT_PARALLEL),
+                        carrier=args.carrier,
+                        project=getattr(args, "pause_project", "") or "",
+                        target=args.target, local_parallel=local_parallel)
+                    run = report.run
+                    print("contrats avant publication : %s (%.1f s)%s" % (
+                        "NON CONCLUANT" if run.inconclusive else
+                        ("vert" if run.green else "ROUGE"), run.seconds,
+                        (" — " + run.log_path) if run.log_path else ""), flush=True)
+                    if not args.local:
+                        record_contract_result(worktree, args.carrier, report,
+                                               base=base_sha, target=args.target)
+                    return report
+                # #10657 : des contrats déportés ne prennent ni créneau ni cœur
+                # de cet hôte ; ils jouent pendant les séries directes au lieu
+                # de les précéder (#10383 : 360 + 540 s bout à bout) ; leurs
+                # modules exclus du guest, joués ici, n'y prennent qu'une
+                # voie. Joués ici en entier, ils restent avant les séries
+                # (#9820).
+                if offload_host():
+                    contract_pending = contracts_executor.submit(contract_pass, 1)
+                    print("contrats déportés joués en même temps que les séries "
+                          "directes (#10657)", flush=True)
+                else:
+                    contract_report = contract_pass()
+            # #9820 : l'échéance des séries part maintenant, contrats passés
+            # (ou lancés en déport, #10657). En politique `legacy`, les
+            # contrats sont joués par `check_local_tests` : ils partagent
+            # alors la borne, comme avant. Le budget restant est cumulatif :
+            # une recomposition ne redonne pas le budget déjà consommé par les
+            # séries précédentes.
             series_started = time.monotonic()
             remaining_budget = (max(0.0, budget - series_spent)
                                 if budget > 0 else None)
@@ -10347,8 +10493,11 @@ def compose_packet(args: argparse.Namespace) -> int:
                     base_sha=base_sha, guard=tests_guard,
                     parallel=getattr(args, "tests_parallel", DEFAULT_PARALLEL),
                     deadline=deadline, contract_report=contract_report,
+                    contract_pending=contract_pending,
                     legacy_contracts=publication_policy(args) == "legacy",
                     series_cache=series_cache)
+                if contract_pending is not None:
+                    contract_report = contract_pending.result()
             except CarrierSettled as settled:
                 rc = interrupted_by_carrier(args, worktree, branch, head,
                                             settled.state)
@@ -10572,6 +10721,9 @@ def compose_packet(args: argparse.Namespace) -> int:
         return 0
     finally:
         try:
+            # #10657 : une passe de contrats encore en vol lit le worktree
+            # composé ; elle finit (dans sa borne) avant qu'il ne soit retiré
+            contracts_executor.shutdown(wait=True, cancel_futures=True)
             if reader is not None:
                 remove_worktree(repo, reader)
             if success and not keep_worktree:
