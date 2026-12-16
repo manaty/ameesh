@@ -145,9 +145,37 @@ printf 'venv-python %s\n' "$*" >> "$state/calls.log"
 if [ "${1:-}" = "-" ]; then exit 0; fi   # notification
 # #9984 : arret solde d'une VM burst, sur scenario explicite seulement.
 if [ "${1:-}" = -m ] && [ "${2:-}" = ameesh.host_cli ]; then
-  # #10099 : la forme reelle du parseur, `host staging-off <hote>`.
+  # #10099 : la forme reelle du parseur, `host staging-off <hote> [--pending]`.
   if [ "${3:-}" = host ] && [ "${4:-}" = staging-off ]; then
+    pending=0
+    for arg in "$@"; do
+      [ "$arg" = --pending ] && pending=1
+    done
     set -- "$1" "$2" staging-off "$5"
+    # #10661 : report initial pending (avec --pending) puis, apres N lectures,
+    # arret solde (preuve finale sans --pending).
+    plimite=$(sed -n "s/^burst-pending-\([0-9][0-9]*\)=$4\$/\1/p" "$state/scenario" 2>/dev/null | head -1)
+    if [ -n "$plimite" ]; then
+      compte=$(cat "$state/burst-$4.count" 2>/dev/null || echo 0)
+      compte=$((compte + 1))
+      printf '%s\n' "$compte" > "$state/burst-$4.count"
+      if [ "$compte" -le "$plimite" ]; then
+        if [ "$pending" = 1 ]; then
+          echo "burst idle-drained: stop request pending (generation 1, release epoch 1), claims closed"
+          exit 0
+        fi
+        exit 1
+      fi
+      echo "burst idle-drained: stop request done (generation 1, release epoch 1), claims closed"
+      exit 0
+    fi
+    if grep -qx "burst-pending=$4" "$state/scenario" 2>/dev/null; then
+      if [ "$pending" = 1 ]; then
+        echo "burst idle-drained: stop request pending (generation 1, release epoch 1), claims closed"
+        exit 0
+      fi
+      exit 1
+    fi
     # #10564 B1 (auditeur) : panne passagere sur une seule lecture (N), les
     # autres lectures soldent l'arret (perte au depart puis preuve retrouvee).
     panne=$(sed -n "s/^burst-panne=\([0-9][0-9]*\)=$4\$/\1/p" "$state/scenario" 2>/dev/null | head -1)
@@ -2143,6 +2171,59 @@ class StagingTest(unittest.TestCase):
         self.assertIn('--hote ameesh-agents-3=', ligne)
         self.assertNotIn('--partiel', ligne)
         self.assertNotIn('--reveille', ligne)
+
+    def test_burst_pending_report_then_settled_is_complete(self):
+        """#10661 : le report initial admet une requete pending (VM non
+        deployee, reportee) ; la preuve finale relue sans --pending quand le
+        stop est solde donne une attestation complete, sans reveil."""
+        (self.state / 'scenario').write_text('burst-pending-2=ameesh-agents-2\n')
+        p = self.run_vm()
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        self.assertFalse([a for a in self.actions() if a[0] == 'ameesh-agents-2'])
+        self.assertIn(('ameesh-agents-1', 'installer'), self.actions())
+        absents = [t for t in self.traces()
+                   if t['hote'] == 'ameesh-agents-2' and t['etape'] == 'absent']
+        self.assertTrue(absents, self.traces())
+        self.assertEqual(absents[-1]['verdict'], 'reporte')
+        self.assertIn('stop request pending', absents[-1]['detail'])
+        appels = [l for l in (self.state / 'calls.log').read_text().splitlines()
+                  if 'staging-off' in l and 'ameesh-agents-2' in l]
+        self.assertTrue(any('--pending' in l for l in appels), appels)
+        self.assertTrue(any('--pending' not in l for l in appels), appels)
+        ligne = self.actif_args()
+        self.assertIn(
+            '--absent ameesh-agents-2=burst idle-drained: stop request done',
+            ligne)
+        self.assertNotIn('--partiel', ligne)
+        self.assertNotIn('--reveille', ligne)
+        snapshots = [json.loads(l) for l in
+                     (self.state / 'staging-snapshots.jsonl').read_text().splitlines()]
+        self.assertEqual(snapshots[-1]['state'], 'completed', snapshots[-1])
+
+    def test_burst_pending_persisting_to_the_final_proof_is_partial_and_reveille(self):
+        """#10661 B (impl-11) : un pending qui persiste jusqu'a la preuve
+        finale n'est pas un arret : la VM non mise a jour reste reportee dans
+        une preuve PARTIELLE, avec reveil de rattrapage, jamais une complete
+        qui la traite comme arretee."""
+        (self.state / 'scenario').write_text('burst-pending=ameesh-agents-2\n')
+        p = self.run_vm()
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        self.assertFalse([a for a in self.actions() if a[0] == 'ameesh-agents-2'])
+        self.assertIn(('ameesh-agents-1', 'installer'), self.actions())
+        absents = [t for t in self.traces()
+                   if t['hote'] == 'ameesh-agents-2' and t['etape'] == 'absent']
+        self.assertTrue(absents, self.traces())
+        self.assertEqual(absents[-1]['verdict'], 'reporte')
+        self.assertIn('burst idle-drained', absents[-1]['detail'])
+        self.assertIn('arret non solde', absents[-1]['detail'])
+        ligne = self.actif_args()
+        self.assertIn('--absent ameesh-agents-2=burst idle-drained', ligne)
+        self.assertNotIn('--hote ameesh-agents-2=', ligne)
+        self.assertIn('--partiel', ligne)
+        self.assertIn('--reveille ameesh-agents-2', ligne)
+        snapshots = [json.loads(l) for l in
+                     (self.state / 'staging-snapshots.jsonl').read_text().splitlines()]
+        self.assertEqual(snapshots[-1]['state'], 'partial', snapshots[-1])
 
     def test_burst_proof_lost_before_start_stays_reported(self):
         """#10564 : la preuve relue avant le debut, perdue apres le verrou,

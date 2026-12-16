@@ -29,8 +29,13 @@ class WakeDelayTest(unittest.TestCase):
         self.assertEqual(vm.wake_delay({'wake_delay_s': 3000, 'wake_measured': True},
                                        policy(health_deadline_s=1800), CI), 3000)
 
-    def test_another_target_keeps_its_measure(self):
+    def test_an_agent_measure_since_10661_stands_and_an_old_one_is_ignored(self):
+        # #10661: agent hosts now measure at the fresh reading, like CI
+        # runners; an unmarked value (measured up to `healthy`, staging waits
+        # included) is ignored, a marked one is kept.
         self.assertEqual(vm.wake_delay({'wake_delay_s': 1200, 'wake_measured': False},
+                                       policy(), {}), 900)
+        self.assertEqual(vm.wake_delay({'wake_delay_s': 1200, 'wake_measured': True},
                                        policy(), {}), 1200)
 
     def test_no_measure_keeps_the_enrolled_delay(self):
