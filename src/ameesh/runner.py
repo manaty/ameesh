@@ -10346,12 +10346,15 @@ class AgentWorker(threading.Thread):
             except db_mod.DbError:
                 pass
             return False
-        # #10647 : remise et ligne du grand livre dans la MÊME transaction.
-        # Une panne du registre entre les deux annule les deux : la sonde
-        # reste non remise (réservation rendue ou expirée) et sera rejouée,
-        # jamais livrée sans accusé ni tour enregistré. Sans panne, la remise
-        # précède l'accusé (les vérificateurs de sonde lisent l'accusé après
-        # la remise).
+        # #10647 : remise, ligne du grand livre et accusé dans la MÊME
+        # transaction. Une panne (registre ou accusé) ou un arrêt avant le
+        # commit annule tout : la sonde reste non remise (réservation rendue
+        # ou expirée) et sera rejouée, jamais livrée sans accusé ni tour
+        # enregistré. Sans panne, la remise précède l'accusé (les
+        # vérificateurs de sonde lisent l'accusé après la remise).
+        host = (getattr(self.runner, "host", None)
+                or (self.agent or {}).get("host")
+                or getattr(getattr(self, "cfg", None), "host", None))
         try:
             with self.db.transaction() as tx:
                 livres = mail.deliver(tx, self.name, self.runner.runner_id,
@@ -10362,6 +10365,13 @@ class AgentWorker(threading.Thread):
                         % len(set(ids) - set(livres)))
                 if not self._compta_sonde(spec, turn_id, ids, db=tx):
                     raise db_mod.DbError("health probe ledger row not written")
+                for mid, sonde in sondes:
+                    mail.send(tx, self.name, self.name, sonde["corps"],
+                              host=host, payload={"ack": True, "executeur": True},
+                              thread=False,
+                              # Clé stable par sonde : le rejeu éventuel ne
+                              # double jamais l'accusé.
+                              idempotency_key="sonde-executeur-%s" % mid)
         except (db_mod.DbError, ValueError) as exc:
             try:
                 mail.release(self.db, self.name, jeton, ids)
@@ -10372,32 +10382,6 @@ class AgentWorker(threading.Thread):
                 "turn (%s)" % (self.name, exc))
             return False
         self._courrier_lance = True  # remis : aucun `close_mail` ne le libère
-        host = (getattr(self.runner, "host", None)
-                or (self.agent or {}).get("host")
-                or getattr(getattr(self, "cfg", None), "host", None))
-        for mid, sonde in sondes:
-            try:
-                mail.send(self.db, self.name, self.name, sonde["corps"],
-                          host=host, payload={"ack": True, "executeur": True},
-                          thread=False,
-                          # Clé stable par sonde : une remise en attente après
-                          # échec d'envoi rejoue sans doubler l'accusé.
-                          idempotency_key="sonde-executeur-%s" % mid)
-            except db_mod.DbError as exc:
-                # Remise et trace sont validées : remettre la sonde en
-                # attente pour rejouer l'accusé (un tour suivant déposera sa
-                # propre trace à coût nul).
-                self._close_turn_resource(turn_id, None)
-                self._requeue_interrupted(
-                    spec, jeton, ids,
-                    cause="health probe acknowledgement not deposited (%s)"
-                          % exc)
-                return False
-            except ValueError as exc:
-                self._close_turn_resource(turn_id, None)
-                log("[%s] health probe acknowledgement not deposited (%s)"
-                    % (self.name, exc))
-                return False
         self._close_turn_resource(turn_id, None)
         try:
             closed = registry.end_turn(

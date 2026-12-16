@@ -119,7 +119,10 @@ class SondeExecuteurTest(PgTestCase):
             "SELECT host, body, payload FROM agent_mailbox "
             "WHERE sender=%s AND recipient=%s AND payload @> "
             "'{\"ack\":true}'::jsonb"
-            " AND created_at >= (SELECT delivered_at FROM agent_mailbox WHERE id=%s)"
+            # Remise et accusé sont validés dans la même transaction : l'ordre
+            # des lignes (id) porte l'antériorité, pas created_at (début de
+            # transaction) face à delivered_at (clock_timestamp()).
+            " AND id > %s"
             " ORDER BY id DESC LIMIT 1", (PROBE, PROBE, probe))[0]
         self.assertIn(attendu, ack['body'])
         self.assertTrue(ack['payload']['executeur'])
@@ -282,15 +285,47 @@ class SondeExecuteurTest(PgTestCase):
         probe = self.staging_probe()
         runner, worker = self.worker()
         spec = worker.pick()
-        # La trace et la remise sont validées, l'accusé échoue : la sonde
-        # revient en attente pour rejouer l'accusé sans le doubler.
+        # L'accusé est déposé dans la même transaction que la remise et la
+        # trace : une panne du dépôt annule tout, la sonde reste en attente
+        # intacte et le tour suivant la solde normalement.
         with mock.patch.object(mail, 'send', side_effect=db_mod.DbError('panne')):
             self.assertFalse(worker.run_turn(spec))
         row, ack = self._pending_probe(probe)
         self.assertTrue(row['pending'])
         self.assertEqual(row['status'], 'pending')
-        self.assertTrue(row['deja'])
+        self.assertFalse(row['deja'])
+        self.assertFalse(row['reserved'])
         self.assertEqual(ack, 0)
+        ledger = self.db.query(
+            "SELECT count(*) AS n FROM turn_costs WHERE agent=%s"
+            " AND turn=%s", (PROBE, 'sonde-executeur'))[0]
+        self.assertEqual(int(ledger['n']), 0)
+        spec2 = worker.pick()
+        self.assertEqual(spec2['ids'], [probe])
+        self.assertTrue(worker.run_turn(spec2))
+        self.facts(probe, spec2, JETON)
+        self.assertEqual(runner.turns, 0)
+
+    def test_a_refused_acknowledgement_keeps_the_probe_pending(self):
+        self.normal_host()
+        probe = self.staging_probe()
+        runner, worker = self.worker()
+        spec = worker.pick()
+        # Un refus de dépôt (ValueError) après la remise : même transaction,
+        # même annulation, aucune sonde livrée sans accusé ni trace.
+        with mock.patch.object(mail, 'send',
+                               side_effect=ValueError('idempotency key reused')):
+            self.assertFalse(worker.run_turn(spec))
+        row, ack = self._pending_probe(probe)
+        self.assertTrue(row['pending'])
+        self.assertEqual(row['status'], 'pending')
+        self.assertFalse(row['deja'])
+        self.assertFalse(row['reserved'])
+        self.assertEqual(ack, 0)
+        ledger = self.db.query(
+            "SELECT count(*) AS n FROM turn_costs WHERE agent=%s"
+            " AND turn=%s", (PROBE, 'sonde-executeur'))[0]
+        self.assertEqual(int(ledger['n']), 0)
         spec2 = worker.pick()
         self.assertEqual(spec2['ids'], [probe])
         self.assertTrue(worker.run_turn(spec2))
