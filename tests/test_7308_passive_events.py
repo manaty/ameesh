@@ -67,6 +67,7 @@ class VerdictTest(unittest.TestCase):
         row = dict(work_item_id=1, run_id=2, head_sha=HEAD, branch=branch)
         st = SimpleNamespace(ci=mock.Mock())
         st.ci.failures.return_value = []
+        st.ci.for_lot.return_value = []
         watcher = ci.Watcher(None)
         with mock.patch.object(ci.storage, "of", return_value=st), \
                 mock.patch.object(work, "get", return_value=lot), \

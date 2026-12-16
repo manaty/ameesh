@@ -100,6 +100,7 @@ class CiVerdictPilotTest(unittest.TestCase):
                    branch="integration/paquet-h-test")
         st = SimpleNamespace(ci=mock.Mock())
         st.ci.failures.return_value = []
+        st.ci.for_lot.return_value = []
         published = publication or {"armed": False, "requested": False}
         with mock.patch.object(ci.storage, "of", return_value=st), \
                 mock.patch.object(work, "get", return_value=lot), \
@@ -142,6 +143,7 @@ class CiVerdictPilotTest(unittest.TestCase):
                    branch="integration/paquet-h-test")
         st = SimpleNamespace(ci=mock.Mock())
         st.ci.failures.return_value = []
+        st.ci.for_lot.return_value = []
         with mock.patch.object(ci.storage, "of", return_value=st), \
                 mock.patch.object(work, "get", return_value=lot), \
                 mock.patch.object(ci, "recipient_of", return_value="composer"), \
@@ -171,6 +173,7 @@ class CiVerdictPilotTest(unittest.TestCase):
                    branch="integration/paquet-h-test")
         st = SimpleNamespace(ci=mock.Mock())
         st.ci.failures.return_value = []
+        st.ci.for_lot.return_value = []
         with mock.patch.object(ci.storage, "of", return_value=st), \
                 mock.patch.object(work, "get", return_value=lot), \
                 mock.patch.object(ci, "recipient_of", return_value="composer"), \
@@ -199,6 +202,7 @@ class CiVerdictPilotTest(unittest.TestCase):
         row = dict(work_item_id=43, run_id=8, head_sha=SHA, branch="lot/43-x")
         st = SimpleNamespace(ci=mock.Mock())
         st.ci.failures.return_value = []
+        st.ci.for_lot.return_value = []
         with mock.patch.object(ci.storage, "of", return_value=st), \
                 mock.patch.object(work, "get", return_value=lot), \
                 mock.patch.object(ci, "recipient_of", return_value="dev-a"), \
