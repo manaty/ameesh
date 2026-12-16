@@ -20,7 +20,8 @@ import tempfile
 from urllib.parse import quote
 
 from . import land, resolutions
-from .train import PublicationRefused, SuiteRefused, TrainError, digest, identity
+from .train import (DispatchNotSent, PublicationRefused, SuiteRefused, TrainError,
+                    digest, identity)
 
 
 def _slurp_unsupported(proc) -> bool:
@@ -1399,7 +1400,10 @@ class GitHub:
             if not proc.returncode:
                 return _json_pages(proc)
         if proc.returncode:
-            raise TrainError("cannot read exact train CI evidence")
+            # #10691 : la cause de gh (jeton, quota, réseau) reste lisible.
+            why = " ".join((proc.stderr or proc.stdout or "").split())[:300]
+            raise TrainError("cannot read exact train CI evidence%s"
+                             % (": gh exit %s, %s" % (proc.returncode, why) if why else ""))
         return land._json(proc, "train CI API", list)
 
     def verify(self, plan):
@@ -1442,8 +1446,14 @@ class GitHub:
         are absent and the train waits. It never repeats an uncertain call.
         The pilot can reconcile absent runs before a bounded recovery.
         """
-        self.verify(plan)
-        for workflow in self._due(plan):
+        try:
+            self.verify(plan)
+            due = self._due(plan)
+        except TrainError as exc:
+            # #10691 : aucun `workflow run` n'est encore parti ; l'Engine
+            # rejoue ce dispatch au lieu d'attendre des runs absents.
+            raise DispatchNotSent("train CI not dispatched: %s" % exc) from exc
+        for workflow in due:
             if workflow.event != "workflow_dispatch":
                 continue
             proc = self.gh(["workflow", "run", workflow.path, "--repo", self.slug,
@@ -1504,6 +1514,8 @@ class GitHub:
     def read(self, plan):
         self.verify(plan)
         evidence, pending, red, absent = [], False, False, False
+        #: #10691 : un run, quel qu'il soit, existe pour un workflow dû.
+        ran = False
         due = self._due(plan)
         # #8175 : une liste due vide n'est acceptée que si le contrat a prouvé
         # le diff doc seule dans `resolve` ; la preuve est portée à part pour
@@ -1522,6 +1534,7 @@ class GitHub:
                 if not runs:
                     absent = True
                     continue
+                ran = True
                 # A newer attempt invalidates the old run's evidence. A cancelled
                 # run supplies no outcome and never asks for an automatic rerun.
                 # #7971: several runs of the same due workflow (a manual backup
@@ -1611,4 +1624,8 @@ class GitHub:
                      status=status, workflows=evidence)
         if doc_only:
             proof["doc_only"] = True
+        if absent and not ran:
+            # #10691 : aucun workflow dû n'a de run pour cette tête ; `absent`
+            # seul dit seulement qu'il en manque un.
+            proof["no_run"] = True
         return proof
