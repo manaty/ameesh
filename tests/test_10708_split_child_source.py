@@ -95,6 +95,85 @@ class CreationAndTakeTest(_Lots):
         self.assertEqual(sentinel["source"], "file-decoupage:nexlink")
         self.assertTrue(fd.is_split_lot(sentinel))
 
+    def test_closed_sentinel_then_new_manual_sentinel_stays_protected(self):
+        # B de cx2 : une nouvelle sentinelle manuelle créée après fermeture de
+        # la précédente reste une sentinelle exacte, protégée et détectée ;
+        # elle ne devient pas un enfant prenable.
+        title = ("Découper la feuille de route de nexlink : des lots "
+                 "démarrables pour 1 agent(s)")
+        old = self.lot(title, app="nexlink",
+                       source="file-decoupage:nexlink", priority=1)
+        work.close(self.db, int(old["id"]), abandoned=True)
+        new = self.lot(title, app="nexlink",
+                       source="file-decoupage:nexlink", priority=1)
+        self.assertEqual(new["source"], "file-decoupage:nexlink")
+        self.assertTrue(fd.is_split_lot(new))
+        self.assertTrue(fd.is_sentinel_lot(self.db, new))
+        opened = fd._open_split(self.db, "nexlink")
+        self.assertIsNotNone(opened)
+        self.assertEqual(int(opened["id"]), int(new["id"]))
+        self.assertEqual(fd.diagnose_split_children(self.db), [])
+
+        child = self.lot(
+            "B1a White-label org : provisionner un serveur de page",
+            app="nexlink", source="file-decoupage:nexlink", priority=2)
+        self.assertEqual(child["source"],
+                         "file-decoupage:nexlink #%d" % int(new["id"]))
+
+        rows = take_refusals.explain(self.cfg, self.db, now=self.now)
+        by_id = {int(row["id"]): row for row in rows}
+        self.assertEqual(by_id[int(new["id"])]["reason"], "split")
+        self.assertNotEqual(by_id[int(child["id"])]["reason"], "split")
+        pris = [int(p["item"]["id"]) for p in self.take()
+                if p.get("kind") == "lot"]
+        self.assertIn(int(child["id"]), pris)
+        self.assertNotIn(int(new["id"]), pris)
+        self.assertIsNone(work.get(self.db, int(new["id"]))["assignee"])
+
+
+class NormalizeCreationSourceTest(PgTestCase):
+    def setUp(self):
+        super().setUp()
+        self.now = time.time()
+
+    def sentinel(self):
+        return work.add(
+            self.db,
+            title="Découper la feuille de route de nexlink : des lots démarrables pour 1 agent(s)",
+            app="nexlink", source="file-decoupage:nexlink", actor="pilote")
+
+    def test_no_real_sentinel_never_takes_a_confused_child_as_parent(self):
+        orphan = work.add(
+            self.db, title="B1a serveur de page régional", app="nexlink",
+            actor="pilote")
+        self.db.execute(
+            "UPDATE work_items SET source = %s WHERE id = %s",
+            ("file-decoupage:nexlink", int(orphan["id"])))
+        orphan = work.get(self.db, int(orphan["id"]))
+        self.assertFalse(fd.is_sentinel_lot(self.db, orphan))
+        self.assertEqual(
+            fd.normalize_creation_source(
+                self.db, "file-decoupage:nexlink",
+                title="B1b entités", note=""),
+            "file-decoupage:nexlink")
+        other = work.add(
+            self.db, title="B1c suite", app="nexlink",
+            source="file-decoupage:nexlink", actor="pilote")
+        self.assertEqual(other["source"], "file-decoupage:nexlink")
+
+    def test_case_mismatch_does_not_attach_to_another_source(self):
+        sentinel = self.sentinel()
+        self.assertEqual(
+            fd.normalize_creation_source(
+                self.db, "file-decoupage:Nexlink",
+                title="B1a serveur de page", note=""),
+            "file-decoupage:Nexlink")
+        self.assertEqual(
+            fd.normalize_creation_source(
+                self.db, "file-decoupage:nexlink",
+                title="B1a serveur de page", note=""),
+            "file-decoupage:nexlink #%d" % int(sentinel["id"]))
+
 
 class DiagnosisAndRecoveryTest(PgTestCase):
     def setUp(self):

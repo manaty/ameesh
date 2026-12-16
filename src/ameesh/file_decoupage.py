@@ -89,8 +89,10 @@ courrier toutes les quelques minutes, son dernier tour ne dit pas son repos.
   file commune. `diagnose_split_children` signale les lots existants
   confondus avec la sentinelle et `recover_split_children` les re-source sur
   place, sans toucher au journal ni aux holds. La création par `work.add`
-  d'un lot avec la source exacte d'une sentinelle déjà présente dérive la
-  source enfant de la sentinelle.
+  d'un enfant avec la source exacte d'une sentinelle réelle dérive la source
+  enfant de la sentinelle ; une création de sentinelle elle-même (titre du
+  découpage ou marque de `_create`) garde toujours sa source exacte, y compris
+  après la fermeture de la précédente.
 """
 from __future__ import annotations
 
@@ -440,25 +442,50 @@ def recover_split_children(db, *, project: str | None = None, dry_run: bool = Tr
     return out
 
 
-def normalize_creation_source(db, source: str) -> str:
-    """#10708 : à la création par `work.add`, une source exacte de sentinelle
-    qui existe déjà ne crée pas un second lot sentinelle : elle devient la
-    source enfant du lot sentinelle existant (`… #<parent>`). Sans sentinelle
-    existante, la source est rendue telle quelle (création d'une sentinelle
-    manuelle ou fixture)."""
+def is_sentinel_creation(project: str, *, title="", note="") -> bool:
+    """#10708 : la création se déclare-t-elle elle-même comme la sentinelle ?
+    Même reconnaissance que `is_sentinel_lot` : titre du découpage (`title_of`)
+    ou marque de création de `_create`."""
+    text = str(title or "")
+    if _title_is_split(project, text):
+        return True
+    if text.startswith("Découper la feuille de route"):
+        return True
+    return SENTINEL_CREATION_MARK in str(note or "")
+
+
+def normalize_creation_source(db, source: str, *, title="", note="") -> str:
+    """#10708 : à la création par `work.add`, distinguer explicitement la
+    sentinelle de ses enfants.
+
+    * Une création de sentinelle (titre du découpage ou marque de création de
+      `_create`) garde toujours sa source exacte, même après la fermeture de
+      la précédente : le cycle sentinelle fermée puis nouvelle sentinelle ne
+      produit jamais un enfant prenable ni une sentinelle indiscernable.
+    * Un enfant (titre ordinaire, sans marque de sentinelle) qui porte la
+      source exacte d'une sentinelle réelle existante reçoit la source enfant
+      `file-decoupage:<projet> #<parent>` : il garde sa filiation sans être
+      confondu avec la sentinelle.
+    * Sans sentinelle réelle portant exactement cette source, la source est
+      rendue telle quelle (fixture, sentinelle manuelle, enfant orphelin) :
+      un enfant confondu n'est jamais pris pour un parent."""
     project = sentinel_project(source)
     if not project:
+        return source
+    if is_sentinel_creation(project, title=title, note=note):
         return source
     try:
         rows = list(storage.of(db).work.by_source(source))
     except Exception:  # noqa: BLE001 - lecture impossible : ne renomme pas
         return source
-    if not rows:
-        return source
+    # `by_source` compare sans la casse ; le parent doit porter exactement la
+    # source sentinelle demandée, casse comprise.
+    rows = [row for row in rows if str(row.get("source") or "") == source]
     sentinels = [row for row in rows if is_sentinel_lot(db, row)]
-    parent = sentinels[-1] if sentinels else rows[-1]
+    if not sentinels:
+        return source
     try:
-        parent_id = int(parent["id"])
+        parent_id = max(int(row["id"]) for row in sentinels)
     except (KeyError, TypeError, ValueError):
         return source
     return child_source_of(project, parent_id)
