@@ -185,6 +185,26 @@ def format_reviewed_line(value: Optional[str]) -> Optional[str]:
     return value
 
 
+def format_freeze_reviews(view: Optional[dict]) -> Optional[str]:
+    """#10675 : la ligne des avis du gel courant de `work show`, ou None.
+
+    Une lecture : jamais « quorum atteint », le contrôle canonique est nommé."""
+    if not view:
+        return None
+    other = int(view.get("other_heads") or 0)
+    older = " ; %d on other heads" % other if other else ""
+    if not view.get("sha"):
+        return "— (no freeze)%s" % older if other else None
+    verdicts = [
+        "%s %s%s" % (v.get("actor") or "?", v.get("verdict") or "ok",
+                     " (carried)" if v.get("carried") else "")
+        for v in view.get("verdicts") or ()]
+    return "%d at %s%s%s — read-only, quorum: %s" % (
+        len(verdicts), view["sha"][:12],
+        " (%s)" % ", ".join(verdicts) if verdicts else "", older,
+        view.get("quorum") or "merge_queue.review_gate")
+
+
 # --------------------------------------------------------------------------
 # dépôt local et tête relue
 # --------------------------------------------------------------------------
