@@ -896,19 +896,20 @@ def stalled_role_wakes(queue, targets, controls, *, now):
     return stalled
 
 
-def staging_refusal(tx):
+def staging_refusal(tx, host=None):
     """#9921: a read-only staging verdict, to pause a prepared stop's aging.
 
     Deliberately no lock: this only decides whether to keep the durable stop
     intent fresh while a sequence holds the mesh. The authoritative check
     remains `staging_hold`, taken under the start's lock just before the
-    effect.
+    effect. #10661: a host the active sequence reports absent and deferred
+    does not hold its stop.
     """
     from . import staging_watch
-    return staging_watch.refusal_text(staging_watch.active_run(tx))
+    return staging_watch.refusal_text(staging_watch.active_run(tx), host=host)
 
 
-def staging_hold(tx):
+def staging_hold(tx, host=None):
     """#9921: serialize a halt effect with the exclusive staging start.
 
     The start takes the same transaction-scoped advisory lock for its
@@ -916,10 +917,11 @@ def staging_hold(tx):
     closes the window between `stop_evidence` and the effect: the lock is
     held until this transaction commits, so either the start commits a
     `running` snapshot first (seen here) or it waits until the intent or the
-    halt command is committed. Returns the refusal text, or None.
+    halt command is committed. Returns the refusal text, or None. #10661: a
+    host the sequence reports absent and deferred is not refused.
     """
     from . import staging_watch
-    return staging_watch.hold_guard(tx)
+    return staging_watch.hold_guard(tx, host=host)
 
 
 def stop_evidence(cfg, db, host, control, *, now, quiet_s=None, on_ts=None):
@@ -1782,7 +1784,7 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state,
                 # #9921: a staging sequence is a deliberate wait, not a halt
                 # deadline overrun. Keep the intent fresh and defer the
                 # effect; the guarded check below re-reads under the lock.
-                paused = staging_refusal(tx)
+                paused = staging_refusal(tx, host=host)
                 if paused:
                     q.touch(request)
                     return paused
@@ -1878,6 +1880,16 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state,
                     and request['result'].startswith('host no longer idle: staging ')):
                 q.finish(request, 'pending', 'staging available')
             quiet = fp.get('idle_since')
+            if (target.get('kind') != 'ci'
+                    and isinstance(quiet, (int, float))
+                    and not isinstance(quiet, bool)
+                    and isinstance(request.get('created_ts'), (int, float))
+                    and not isinstance(request.get('created_ts'), bool)):
+                # #10661: the end of a staging sequence (not agent work) or a
+                # status/probe resets the host's rest without new work; it
+                # must not re-arm the hysteresis of a host already requested
+                # idle-drained. A real busy supersedes the request first.
+                quiet = min(quiet, request['created_ts'])
             rest = fp.get('idle_after_s')
             if target.get('kind') != 'ci' and isinstance(rest, (int, float)):
                 # #8029: an exhausted roadmap shortens the host's rest; the
@@ -1895,7 +1907,7 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state,
                     q.touch(request)
                 return 'on hysteresis'
             if result not in (STOP_PREPARED, HALT_INTENT):
-                refusal = staging_hold(tx)
+                refusal = staging_hold(tx, host=host)
                 if refusal:
                     return refusal
                 q.stop_intent(request)
@@ -1936,7 +1948,7 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state,
                 if not probe(target['standby_enter_argv'], policy['standby_timeout_s']):
                     return 'standby enter refused'
             if result == STOP_PREPARED:
-                refusal = staging_hold(tx)
+                refusal = staging_hold(tx, host=host)
                 if refusal:
                     return refusal
                 q.finish(request, 'pending', HALT_INTENT)
@@ -1944,7 +1956,7 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state,
             # The halt intent was committed by an earlier tick and the idle,
             # election and quiesce proofs hold again now. The command cannot
             # attest its own end: only the provider state proves the halt.
-            refusal = staging_hold(tx)
+            refusal = staging_hold(tx, host=host)
             if refusal:
                 return refusal
             probe(target['halt_argv'], policy['io_timeout_s'])

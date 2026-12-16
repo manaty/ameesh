@@ -251,7 +251,8 @@ def _canon_read(cfg):
 STAGING_OFF_OBSERVATION_FRESH_S = 900.0
 
 
-def staging_off_reason(cfg, db, host, *, canons=None) -> str | None:
+def staging_off_reason(cfg, db, host, *, canons=None,
+                       include_pending: bool = False) -> str | None:
     """#9984: why a burst host is off for staging, or None (still required).
 
     A burst host drained and actually stopped by the VM adapter emits no
@@ -264,9 +265,14 @@ def staging_off_reason(cfg, db, host, *, canons=None) -> str | None:
     host required. #10374: a draining request that opens a new release
     epoch on a host already stopped keeps the settled stop of an earlier
     epoch of the same generation as proof, only while the fresh provider
-    observation reads `stopped` continuously since that stop. The returned
-    reason starts with the exact
-    `STAGING_OFF_MARKER` prefix, the only value consumers trust."""
+    observation reads `stopped` continuously since that stop. #10661: the
+    staging CLI also accepts a `pending` stop request of the current
+    generation/epoch (`include_pending=True`): the sequence defers the host
+    ("updated on its return, never below") instead of keeping it required
+    while the adapter is about to stop it. Alerts and reports keep the default
+    (`done` only) so a pending request stays doubtful evidence there. The
+    returned reason starts with the exact `STAGING_OFF_MARKER` prefix, the
+    only value consumers trust."""
     try:
         if canons is None:
             canons, unknown = _canon_read(cfg)
@@ -296,8 +302,12 @@ def staging_off_reason(cfg, db, host, *, canons=None) -> str | None:
         # (#51971), and clears it once the host answers.
         if queue.powering(host):
             return None
-        if queue.status(host, generation, epoch, "idle-drained") == "done":
+        status = queue.status(host, generation, epoch, "idle-drained")
+        if status == "done":
             return ("%s: stop request done (generation %s, release epoch %s), "
+                    "claims closed" % (STAGING_OFF_MARKER, generation, epoch))
+        if include_pending and status == "pending":
+            return ("%s: stop request pending (generation %s, release epoch %s), "
                     "claims closed" % (STAGING_OFF_MARKER, generation, epoch))
         # #10374: a draining request of a new epoch on a host already stopped
         # opens that epoch without a stop of its own; the settled stop of an
@@ -641,7 +651,8 @@ def release_blocker(control, listing, reading, *, footprint, cfg, now,
 
     `staging` (#9921) is `staging_watch.active_run`: a running sequence holds
     the mesh, so no halt (nor halt intent) until it ends; an unreadable
-    sequence is doubt and forbids the halt too.
+    sequence is doubt and forbids the halt too. #10661: a host the sequence
+    itself reports absent and deferred is exempt from that hold.
     """
     if listing is None:
         return "agent activity unreadable"
@@ -698,9 +709,14 @@ def release_blocker(control, listing, reading, *, footprint, cfg, now,
     if staging:
         state = staging.get("state")
         if state == "active":
-            return "staging in progress (%s, %s)" % (
-                staging.get("run") or "run inconnu",
-                str(staging.get("sha") or "?")[:12])
+            # #10661: a host the sequence reports absent and deferred (its
+            # stop request is pending or settled) may still be stopped: the
+            # sequence updates it on its return, never below.
+            from . import staging_watch
+            if control.get("host") not in staging_watch.deferred_hosts(staging):
+                return "staging in progress (%s, %s)" % (
+                    staging.get("run") or "run inconnu",
+                    str(staging.get("sha") or "?")[:12])
         if state == "unknown":
             return "staging state unreadable: %s" % (
                 staging.get("reason") or "no measurement")

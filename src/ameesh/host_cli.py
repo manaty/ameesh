@@ -17,9 +17,10 @@ d'agent) :
         garde d'entrée R1 de l'adaptateur VM (#7874) : lots ouverts des agents
         placés sur l'hôte ; 0 si aucun, 1 sinon (lecture seule).
   ameesh host staging-off <hôte>
-        preuve d'arrêt soldé d'une VM d'agents `burst` pour le staging
-        (#9984) : imprime la raison préfixée `burst idle-drained` et rend 0,
-        sinon un refus nommé et 1 (lecture seule).
+        preuve d'arrêt soldé (ou de requête d'arrêt pending, #10661) d'une VM
+        d'agents `burst` pour le staging (#9984) : imprime la raison préfixée
+        `burst idle-drained` et rend 0, sinon un refus nommé et 1 (lecture
+        seule).
 
 Habilité : le responsable de la fiche `Host` visée, ou un membre de rôle
 coordinateur (`coordinator`, `coordinateur`, `coordinatrice`) du canon qui
@@ -292,14 +293,17 @@ def cmd_staging_off(cfg: Config, db, args) -> int:
 
     Sortie : la raison (préfixe exact `burst idle-drained`) et code 0 quand
     l'hôte est éteint ; sinon un refus nommé et code 1. Lecture seule ; toute
-    preuve illisible refuse, jamais ne suppose l'arrêt."""
+    preuve illisible refuse, jamais ne suppose l'arrêt. #10661 : la CLI de
+    staging accepte aussi une requête d'arrêt `pending` (l'hôte est reporté,
+    mis à jour à son retour) ; les alertes gardent le défaut `done` seul."""
     from . import host_release
     canons = None
     try:
         canons = canon_mod.load_configured(cfg)
     except Exception:  # noqa: BLE001 - canon illisible : le prédicat refuse
         canons = None
-    reason = host_release.staging_off_reason(cfg, db, args.host, canons=canons)
+    reason = host_release.staging_off_reason(cfg, db, args.host, canons=canons,
+                                             include_pending=True)
     if reason is None:
         print("hôte %s requis : aucun arrêt soldé de l'adaptateur VM" % args.host,
               file=sys.stderr)

@@ -620,11 +620,11 @@ if [ -n "$REVEIL_HOTE" ]; then
 fi
 
 # --- VM d'agents burst arretees par l'adaptateur VM (#9984) ----------------
-# Un arret solde (`ameesh host staging-off`, prefixe exact) vaut un poste
-# eteint : la VM est REPORTEE, sa mise a jour se fera a son reveil, jamais en
-# dessous. Aucune preuve (canon illisible, base injoignable, requete non
-# soldee, hote baseline) = l'hote reste requis. Le dry-run ne lit pas la base
-# et ne touche a rien.
+# Un arret solde ou une requete d'arret pending (`ameesh host staging-off`,
+# prefixe exact) vaut un poste eteint : la VM est REPORTEE, sa mise a jour se
+# fera a son reveil, jamais en dessous. Aucune preuve (canon illisible, base
+# injoignable, requete obsolete ou absente, hote baseline) = l'hote reste
+# requis. Le dry-run ne lit pas la base et ne touche a rien.
 arrete_burst() {  # nom : 0 et la raison sur stdout si l'arret est solde
   local nom=$1 sortie
   [ "$A_BLANC" = 0 ] || return 1

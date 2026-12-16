@@ -309,8 +309,9 @@ collecter() {  # nom role [adresses…] → rapport ; 1 si injoignable ou incomp
 }
 
 # --- preuve -----------------------------------------------------------------
-#: #9984 : seul ce prefixe exact prouve qu'un hote burst a ete arrete par
-#: l'adaptateur VM (arret solde) ; toute autre sortie, tout echec = requis.
+#: #9984 : seul ce prefixe exact prouve qu'un hote burst a ete arrete ou
+#: attend son arret par l'adaptateur VM (requete pending, reporte) ; toute
+#: autre sortie, tout echec = requis.
 MARQUEUR_BURST="burst idle-drained"
 arrete_burst() {  # nom : 0 si l'adaptateur VM a solde l'arret de cet hote
   local nom=$1 sortie
