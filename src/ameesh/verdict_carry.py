@@ -51,6 +51,17 @@ tests seuls n'en profite pas : ses tests sont son contenu. **Seul un avis
 favorable se reporte ainsi** : une adaptation peut répondre au blocage, son
 auteur juge donc la nouvelle tête, redésigné normalement.
 
+**Déclaration de staging (#10702)** — un delta limité à
+`.ameesh/staging-migrations.json` qui ne modifie que les champs de référence
+d'accord owner (`decision`, `approval_option`) d'entrées existantes, sans
+changer leurs clés de chemin SQL, leur `checksum`, les champs relus que la
+porte tient pour acquis (`lot`, `restore`, `rejects_previous_writes`,
+`previous_writes_justification`), ni le reste du fichier (`schema`,
+`exceptions`), est une adaptation mécanique : seuls les avis favorables se
+reportent. La porte staging revérifie la décision owner signée au gel appliqué ;
+un changement de SQL ou de `checksum` reste dû, comme une entrée ajoutée ou
+retirée, un changement de restore, de lot ou de déclaration de trigger.
+
 **Sorties générées (#7323)** — une liste fermée versionnée sur la cible
 (`.ameesh/generated-files.json`) nomme les sorties et leurs contrôles.
 Un delta linéaire limité à ces sorties conserve les avis favorables si chaque
@@ -868,6 +879,15 @@ def renumbering_of(cfg, row: Mapping, repo: str) -> Renumbering | None:
 #: #10235 : la déclaration de staging (`staging_migrations.POLICY_PATH`) porte
 #: l'empreinte de chaque migration déclarée, qui change avec son numéro
 _DECLARATIONS = ".ameesh/staging-migrations.json"
+#: #10702 : seuls la décision owner et son option peuvent changer dans une
+#: entrée de la déclaration ; le chemin SQL, le `checksum`, le lot, le restore
+#: et la déclaration de trigger (`rejects_previous_writes`, sa justification)
+#: restent ceux de la tête relue, la porte tenant ces valeurs pour acquises
+_DECLARATION_FIELDS = frozenset(("decision", "approval_option"))
+#: marque de la preuve #10702 dans le refus d'adaptation, pour ne pas rejouer
+#: indéfiniment un même refus après la première tentative qui l'a portée
+_DECLARATION_PROOF = ("only decision and approval_option of existing entries with the "
+                      "same checksum and SQL path")
 
 
 def _declarations(blob: bytes | None) -> dict | None:
@@ -880,6 +900,35 @@ def _declarations(blob: bytes | None) -> dict | None:
     if not isinstance(policy, dict) or not isinstance(policy.get("declarations"), dict):
         return None
     return policy
+
+
+def _declarative_change(before: bytes | None, after: bytes | None) -> bool:
+    """#10702 : `after` ne diffère de `before` que par `decision`/`approval_option`
+    d'entrées existantes, de mêmes chemins SQL et de même `checksum` ; lot,
+    restore, champs de trigger et reste du fichier (`schema`, `exceptions`,
+    autres clés) sont inchangés. Illisible ou douteux : non."""
+    old, new = _declarations(before), _declarations(after)
+    if old is None or new is None:
+        return False
+    if ({key: value for key, value in old.items() if key != "declarations"}
+            != {key: value for key, value in new.items() if key != "declarations"}):
+        return False
+    declared, updated = old["declarations"], new["declarations"]
+    if set(declared) != set(updated):
+        return False
+    for path, entry in declared.items():
+        other = updated[path]
+        if not isinstance(entry, dict) or not isinstance(other, dict):
+            return False
+        checksum = entry.get("checksum")
+        if not isinstance(checksum, str) or other.get("checksum") != checksum:
+            return False
+        fixed = {key: value for key, value in entry.items()
+                 if key != "checksum" and key not in _DECLARATION_FIELDS}
+        if fixed != {key: value for key, value in other.items()
+                     if key != "checksum" and key not in _DECLARATION_FIELDS}:
+            return False
+    return True
 
 
 def _redeclared(policy: Mapping, renamed: Mapping, checksum) -> dict | None:
@@ -1093,11 +1142,13 @@ def _merge_adaptation(repo: str, left: str, right: str, *, head: str | None = No
                       tree: str | None = None, renumber: Renumbering | None = None) -> dict:
     """La fusion `left` + `right` comparée à son résultat attendu : l'arbre `tree`
     (une fusion de l'historique), ou la fusion propre de `head` dans `left`.
-    Rend `{ok, why, tests, hunks, renumbered}` : seuls des fichiers de test
-    modifiés ou ajoutés, des conflits résolus mécaniquement et une renumérotation
-    de migration réservée (`_renumbered`, #7000) peuvent différer."""
+    Rend `{ok, why, tests, hunks, declarations, renumbered}` : seuls des
+    fichiers de test modifiés ou ajoutés, des conflits résolus mécaniquement,
+    des champs déclaratifs de la déclaration de staging (#10702) et une
+    renumérotation de migration réservée (`_renumbered`, #7000) peuvent différer."""
     from . import radar
-    refused = {"ok": False, "tests": 0, "hunks": 0, "renumbered": {}}
+    refused = {"ok": False, "tests": 0, "hunks": 0, "declarations": 0,
+               "renumbered": {}}
     objects = plan_git._out(repo, "rev-parse", "--path-format=absolute",
                             "--git-path", "objects")
     if not objects:
@@ -1162,15 +1213,26 @@ def _merge_adaptation(repo: str, left: str, right: str, *, head: str | None = No
                 if counts.get(new, 0) != 1:
                     return dict(refused, why="migration number %d names %d files once landed"
                                 % (new, counts.get(new, 0)))
-        tests = hunks = 0
+        tests = hunks = declarations = 0
         for path, status in sorted(changes.items()):
             if path in renamed["paths"]:
                 continue
             if status in ("M", "A") and _adaptable_test(path):
                 tests += 1
                 continue
+            if status == "M" and path == _DECLARATIONS and path not in conflicts:
+                before, after = regular(base, path), regular(tree, path)
+                if (before is None or after is None or before[0] != after[0]
+                        or not _declarative_change(before[1], after[1])):
+                    return dict(refused, why="%s differs outside a test or a conflict; %s "
+                                "may change" % (path, _DECLARATION_PROOF))
+                declarations += 1
+                continue
             if status != "M" or path not in conflicts:
-                return dict(refused, why="%s differs outside a test or a conflict" % path)
+                why = "%s differs outside a test or a conflict" % path
+                if path == _DECLARATIONS:
+                    why += "; %s may change" % _DECLARATION_PROOF
+                return dict(refused, why=why)
             before, after = blob(base, path), blob(tree, path)
             found = (composed_hunks(before, after)
                      if before is not None and after is not None else None)
@@ -1179,7 +1241,7 @@ def _merge_adaptation(repo: str, left: str, right: str, *, head: str | None = No
                             "sides' changes and nothing else" % path)
             hunks += found
         return {"ok": True, "why": "", "tests": tests, "hunks": hunks,
-                "renumbered": renamed["mapping"]}
+                "declarations": declarations, "renumbered": renamed["mapping"]}
     except radar.GitError as exc:
         return dict(refused, why=str(exc)[:200])
     finally:
@@ -1191,7 +1253,8 @@ def _adapted_history(repo: str, reviewed: str, frozen: str, tip: str, *,
                      ) -> tuple:
     """Chaque commit que `frozen` apporte, hors tête relue et cible, est une
     adaptation : fusion dont l'arbre est celle de ses parents à une adaptation
-    près, commit limité à des fichiers de test modifiés ou ajoutés, commit de la
+    près, commit limité à des fichiers de test modifiés ou ajoutés ou à des
+    champs déclaratifs de la déclaration de staging (#10702), commit de la
     renumérotation `mapping` (`_renumber_commit`, #7000), ou reprise
     propre d'un commit relu. Tout autre contenu est refusé, même retiré ensuite :
     il resterait dans l'historique (R1 cx1). Rend `(oui, raison)`."""
@@ -1222,6 +1285,8 @@ def _adapted_history(repo: str, reviewed: str, frozen: str, tip: str, *,
         if fields and all(status in ("M", "A") and _adaptable_test(path)
                           for path, status in fields.items()):
             continue
+        if _declarative_commit(repo, parents[0], commit, fields):
+            continue
         if mapping and _renumber_commit(repo, parents[0], commit, fields, renumber, mapping):
             continue
         if sources is None:
@@ -1238,6 +1303,24 @@ def _adapted_history(repo: str, reviewed: str, frozen: str, tip: str, *,
             return False, ("commit %s is neither a test adaptation nor the clean replay of "
                            "a reviewed commit" % commit[:12])
     return True, "%d commit(s) proved" % len(new)
+
+
+def _declarative_commit(repo: str, parent: str, commit: str, fields: Mapping) -> bool:
+    """#10702 : ce commit de l'historique n'est-il qu'une adaptation de tests
+    et/ou de champs déclaratifs de la déclaration de staging (mêmes clés SQL et
+    mêmes `checksum` qu'au parent) ? Pas à pas : un `checksum` retouché puis
+    rétabli dans un commit intermédiaire reste refusé."""
+    if fields.get(_DECLARATIONS) != "M":
+        return False
+    if any(path != _DECLARATIONS and not (status in ("M", "A") and _adaptable_test(path))
+           for path, status in fields.items()):
+        return False
+    def run(*args):
+        return plan_git._git(repo, *args)
+    before = _regular(run, parent, _DECLARATIONS)
+    after = _regular(run, commit, _DECLARATIONS)
+    return (before is not None and after is not None and before[0] == after[0]
+            and _declarative_change(before[1], after[1]))
 
 
 def _renumber_commit(repo: str, parent: str, commit: str, fields: Mapping,
@@ -1476,7 +1559,8 @@ def adapted(repo: str, reviewed: str, frozen: str, tip: str, *,
     merge = _merge_adaptation(repo, tip, reviewed, head=frozen, renumber=renumber)
     if not merge["ok"]:
         return False, merge["why"]
-    if not merge["tests"] and not merge["hunks"] and not merge["renumbered"]:
+    if (not merge["tests"] and not merge["hunks"] and not merge["renumbered"]
+            and not merge["declarations"]):
         return False, "no test adaptation and no mechanical conflict"
     if merge["tests"]:
         base = plan_git._out(repo, "merge-base", reviewed, tip)
@@ -1495,9 +1579,11 @@ def adapted(repo: str, reviewed: str, frozen: str, tip: str, *,
                       "changed, %d conflict hunk(s) keeping both sides; %s"
                       % (_mapping_text(merge["renumbered"]), merge["tests"], merge["hunks"],
                          why))
+    declared = (", %d declarative declaration change(s)" % merge["declarations"]
+                if merge["declarations"] else "")
     return True, ("test or mechanical adaptation (canon §2): %d test file(s) changed, "
-                  "%d conflict hunk(s) keeping both sides, no other line; %s"
-                  % (merge["tests"], merge["hunks"], why))
+                  "%d conflict hunk(s) keeping both sides%s, no other line; %s"
+                  % (merge["tests"], merge["hunks"], declared, why))
 
 
 # #7323: the declaration is read from the integrated target, never the caller's
@@ -1686,10 +1772,15 @@ def _decided(notes, reviewed: str, frozen: str) -> bool:
     for note in notes or ():
         # Old refusals of generated files never ran this new proof. Revisit
         # those once on the same freeze, preserving acquired verdicts.
-        if (str(note).startswith(NOT_CARRIED)
-                and "differs outside a test or a conflict" in note
-                and "generated check #7323:" not in note):
-            continue
+        text = str(note)
+        if text.startswith(NOT_CARRIED) and "differs outside a test or a conflict" in text:
+            if "generated check #7323:" not in text:
+                continue
+            # #10702 : les refus de déclaration antérieurs à cette preuve sont
+            # rejoués une fois ; un refus qui la porte nomme la preuve.
+            if (_DECLARATIONS + " differs outside a test or a conflict") in text \
+                    and _DECLARATION_PROOF not in text:
+                continue
         for left, right in _ARROW_RE.findall(note):
             if _same(left, reviewed) and _same(right, frozen):
                 return True
