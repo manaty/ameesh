@@ -3541,7 +3541,8 @@ class WorkItems(interface.WorkItems):
                       states=(), item_ids=(),
                       require_closed_host_s=None) -> list[dict]:
         """#753 : à l'arrêt d'un agent, ses lots ouverts retournent à la file
-        d'équipe — assigné effacé, journal au lot (raison), délégation en cours
+        d'équipe — assigné effacé, journal au lot (raison précédée du marqueur
+        `interface.RETURNED_NOTE` s'il manque, #10683), délégation en cours
         annulée —, et ses lots promus (un déploiement porte toujours sa mesure
         post-déploiement à refaire) vont à `measure_actor` (l'auditeur), journal
         au lot (`measure_reason`). Le tout dans une transaction ; le lot est
@@ -3684,7 +3685,16 @@ class WorkItems(interface.WorkItems):
             if not updated:
                 continue
             self._cancel_delegation(row["id"], actor)
-            self._event(int(row["id"]), updated[0]["state"], reason, actor)
+            # #10683 : toute restitution à la file porte le marqueur canonique
+            # `interface.RETURNED_NOTE`, celui que lit `requeued_sql` — la
+            # raison du balayage (#753, #10392) le portait sans le préfixe, et
+            # un `build` rendu restait alors imprenable (`not_queued`).
+            note = str(reason or "")
+            if not note.startswith(interface.RETURNED_NOTE):
+                who = str(actor or "").strip()
+                head = interface.RETURNED_NOTE + (" by %s" % who if who else "")
+                note = "%s: %s" % (head, note) if note else head
+            self._event(int(row["id"]), updated[0]["state"], note, actor)
             out.append(updated[0])
         # 2. lots promus : acteur de la mesure post-deploiement (l'auditeur).
         #    `work_item_measures` mesure la duree et le diff de livraison, pas
