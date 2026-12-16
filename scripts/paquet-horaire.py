@@ -2370,8 +2370,13 @@ def publish_pushed(ctx: Context, item: dict, head: str, base: str,
                 "#7740) ; reprise du tic sur la tête déjà poussée %s, "
                 "composition consignée sur %s : gel puis publication sans "
                 "recomposer (#10368)" % (name, head[:12], base[:12]))
+        # #10686 : pas d'`--actor` ici. Le tic tourne sous `ameesh role run`
+        # (AMEESH_ROLE + époque, sans identité liée) ; la garde #2928 refuse
+        # un nom d'agent non lié (`milestone refused: … no bound agent
+        # identity`). Le gel automatique de `paquet-auto` est déjà anonyme,
+        # comme ce chemin de reprise qui repose exactement ce gel.
         ctx.must("work", "milestone", str(carrier), "frozen", "--sha", head,
-                 "--repo", str(ctx.repo), "--actor", ctx.actor, "--note", note,
+                 "--repo", str(ctx.repo), "--note", note,
                  what="gel de la tête poussée #%d" % carrier)
         item = show(ctx, carrier)
     if not any(mark.startswith(MARK_PUSHED + head) for mark in marks(item)):
