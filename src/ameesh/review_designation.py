@@ -1213,7 +1213,7 @@ def _by_delta_select(*, required: int, authors, candidates, families, already,
     if provenance:
         from . import review_provenance_exit
         why += "; " + "; ".join(provenance)
-        why += "; " + review_provenance_exit.exits("<lot>", "")
+        why += "; " + review_provenance_exit.exits()
     if fixer_names or hypothetical_names:
         why += (" (corrector(s) excluded: %s)"
                 % (", ".join(sorted(fixer_names | hypothetical_names))))

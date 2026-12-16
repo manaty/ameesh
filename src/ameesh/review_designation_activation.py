@@ -1960,6 +1960,34 @@ def _effective_waiver(db, item: Mapping) -> bool:
             not review_floor.production_decision_floor(db, int(item["id"])))
 
 
+def _provenance_exit(cfg, db, lot: int, freeze: Mapping, frozen_sha: str,
+                     repo, authors, correctors, global_families):
+    """#10676 : la sortie de provenance sur le gel lu, ou None.
+
+    Le gel lu est provisoire au gel (identifiant au-delà des jalons), sinon le
+    jalon ; avec les jalons de gel du lot, il lie l'autorisation à un seul gel
+    (B cx2). Une lecture illisible ne donne aucune sortie."""
+    if not global_families:
+        return None
+    from . import review_provenance_exit
+    try:
+        freezes = [row for row in (work.milestones(db, int(lot)) or [])
+                   if row.get("kind") == "frozen"]
+        this = {"id": freeze.get("id"),
+                "at_ts": freeze.get("at_ts") or time.time(),
+                "sha": frozen_sha, "kind": "frozen"}
+        if not any(int(row.get("id") or 0) == int(this["id"] or 0)
+                   for row in freezes):
+            freezes.append(this)
+        return review_provenance_exit.of_head(
+            db, int(lot), frozen_sha, freeze=this, freezes=freezes,
+            cfg=cfg, repo=repo,
+            authors=(rd.names_of(authors) | rd.names_of(correctors)),
+            now=time.time())
+    except Exception:  # noqa: BLE001 - preuve illisible : aucune sortie
+        return None
+
+
 def exit_applies(inputs) -> bool:
     """#10676 : une sortie tracée lève-t-elle l'impossibilité #10671 sur ce gel ?"""
     reading = getattr(inputs, "provenance_exit", None)
@@ -2499,27 +2527,9 @@ def prepare(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
         milestone_proof=milestone_proof, doubts_out=doubts)
     # #10676 : la sortie tracée n'est lue que si une famille reportée existe ;
     # un journal ou des décisions illisibles ne la supposent jamais (attente).
-    provenance_exit = None
-    if global_families:
-        from . import review_provenance_exit
-        try:
-            # B cx2 : le gel lu (provisoire au gel, sinon le jalon) et les
-            # jalons de gel du lot lient l'autorisation à un seul gel.
-            freezes = [row for row in (work.milestones(db, int(lot)) or [])
-                       if row.get("kind") == "frozen"]
-            this = {"id": freeze.get("id"),
-                    "at_ts": freeze.get("at_ts") or time.time(),
-                    "sha": frozen_sha, "kind": "frozen"}
-            if not any(int(row.get("id") or 0) == int(this["id"] or 0)
-                       for row in freezes):
-                freezes.append(this)
-            provenance_exit = review_provenance_exit.of_head(
-                db, int(lot), frozen_sha, freeze=this, freezes=freezes,
-                cfg=cfg, repo=repo,
-                authors=(rd.names_of(authors) | rd.names_of(correctors)),
-                now=time.time())
-        except Exception:  # noqa: BLE001 - preuve illisible : aucune sortie
-            provenance_exit = None
+    provenance_exit = _provenance_exit(cfg, db, int(lot), freeze, frozen_sha,
+                                       repo, authors, correctors,
+                                       global_families)
     return Inputs(item=item, freeze=freeze, repo=repo, base=start, paths=paths,
                   commits=commits, policy=policy, authors=authors,
                   unknown_authors=unknown, correctors=correctors,
@@ -4516,6 +4526,15 @@ def _fresh_prepared(cfg, tx, item: Mapping, freeze: Mapping,
                 "is left to the recovery path")
         if excluded != prepared_exclusions:
             inputs = dataclasses.replace(inputs, excluded_families=excluded)
+        # #10676 (N dev3) : la sortie de provenance est relue sous le verrou ;
+        # une décision remplacée ou un geste posé pendant la lecture préalable
+        # change la sélection du gel.
+        fresh_exit = _provenance_exit(
+            cfg, tx, lot, freeze, str(freeze.get("sha") or "").strip(),
+            inputs.repo, inputs.authors, inputs.correctors,
+            getattr(inputs, "global_families", ()))
+        if exit_applies(inputs) != bool((fresh_exit or {}).get("applies")):
+            inputs = dataclasses.replace(inputs, provenance_exit=fresh_exit)
     manual = _manual(tx, item)
     waiver = _effective_waiver(tx, item)
     # #4582 : un verdict a pu être rendu pendant la lecture préalable ; sous le

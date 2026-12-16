@@ -417,7 +417,8 @@ def message(inputs, verdict: Mapping | None = None) -> str:
         from . import review_provenance_exit
         item = getattr(inputs, "item", {}) or {}
         head = str((getattr(inputs, "freeze", {}) or {}).get("sha") or "")
-        lines.append(review_provenance_exit.exits(item.get("id") or "<lot>", head))
+        lines.append(review_provenance_exit.exits(item.get("id") or "<lot>", head,
+                                                  target=review_provenance_exit.NEXT))
         refused = verdict.get("provenance_exit") or {}
         if refused and not refused.get("applies"):
             lines.append(str(refused.get("why") or ""))

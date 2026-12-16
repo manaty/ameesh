@@ -3475,12 +3475,15 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                 from . import review_provenance_exit
                 done = review_provenance_exit.record(
                     cfg, db, args.id, args.provenance_exit, reason=args.reason,
-                    actor=args.actor)
-                print("%s #%d: provenance exit recorded on head %s by %s — %s"
-                      % (v.noun, done["lot"], done["sha"][:12], done["actor"],
-                         done["reason"]))
-                print("it covers one freeze of this exact head (the current one, "
-                      "else the next), never a refreeze, once every eligible "
+                    target=args.exit_freeze, actor=args.actor)
+                covered = ("freeze #%d" % done["freeze"]
+                           if done["target"] == review_provenance_exit.CURRENT
+                           else "the next freeze (after #%d)"
+                           % int(done["after_freeze"] or 0))
+                print("%s #%d: provenance exit recorded on head %s for %s by %s — %s"
+                      % (v.noun, done["lot"], done["sha"][:12], covered,
+                         done["actor"], done["reason"]))
+                print("it covers that one freeze only, once every eligible "
                       "family has reviewed; a SQL or rights lot needs a signed "
                       "owner decision instead")
                 return 0
@@ -5378,7 +5381,13 @@ def build_parser(vocabulary=None, only: str | None = None) -> argparse.ArgumentP
                                   "every eligible family has reviewed; a SQL or rights "
                                   "lot needs a signed owner decision instead "
                                   "(same authority as --floor; goes alone, --reason "
-                                  "required)")
+                                  "and --exit-freeze required)")
+    pw_reviewer.add_argument("--exit-freeze", dest="exit_freeze", default="",
+                             choices=("", "next", "current"),
+                             help="#10676: the one freeze the provenance exit "
+                                  "covers: next (the next freeze written, the "
+                                  "normal path since the freeze refuses the head) "
+                                  "or current (the lot's current freeze of SHA)")
     pw_reviewer.add_argument("--reason", default="",
                              help="#3183/#9939: why the floor or the family exclusion "
                                   "(journaled with it)")

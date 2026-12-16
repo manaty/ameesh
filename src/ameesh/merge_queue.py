@@ -1899,6 +1899,8 @@ def review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
         current_freeze = max(current, key=_mark_order) if current else None
         freezes = [dict(mark, sha=frozen) if mark in current else mark
                    for mark in freezes]
+        if current_freeze is not None:
+            out["provenance_exit_freeze"] = int(current_freeze.get("id") or 0)
         if (impossible and db is not None and item is not None
                 and current_freeze is not None):
             try:
@@ -2070,8 +2072,10 @@ def review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
         if provenance:
             from . import review_provenance_exit
             out["why"] += "; " + "; ".join(provenance)
+            current_id = (out.get("provenance_exit_freeze")
+                          or review_provenance_exit.NEXT)
             out["why"] += "; " + review_provenance_exit.exits(
-                (item or {}).get("id") or "<lot>", frozen)
+                (item or {}).get("id") or "<lot>", frozen, target=current_id)
     reading = out.get("provenance_exit") or {}
     if reading and per_delta and missing:
         if reading.get("applies"):

@@ -47,13 +47,18 @@ class PureRuleTest(unittest.TestCase):
         self.assertEqual(rpe.parse(text), CODEX)
         self.assertTrue(rpe.is_note(text))
         self.assertIsNone(rpe.parse("provenance-exit: abc — x"))
-        question = "Trancher ?\nprovenance-exit/1 lot=7 sha=%s grant=a\n" % CODEX
+        question = ("Trancher ?\nprovenance-exit/1 lot=7 sha=%s freeze=next grant=a\n"
+                    % CODEX)
         self.assertEqual(rpe.validate_request(question, OPTIONS, 7)["sha"], CODEX)
         with self.assertRaises(rpe.ExitError):
             rpe.validate_request(question, OPTIONS, 8)
         with self.assertRaises(rpe.ExitError):
             rpe.parse_declaration(question.replace("grant=a", "grant=z"), OPTIONS)
         self.assertIsNone(rpe.validate_request("prose", OPTIONS, 7))
+        self.assertEqual(rpe.validate_request(
+            question.replace("freeze=next", "freeze=12"), OPTIONS, 7)["freeze"], 12)
+        with self.assertRaises(rpe.ExitError):
+            rpe.validate_request(question.replace(" freeze=next", ""), OPTIONS, 7)
 
     def test_signature_required_for_sql_rights_and_doubt(self):
         def klass(*paths, **over):
@@ -114,7 +119,8 @@ class SignedDecisionTest(unittest.TestCase):
     def view(self, **over):
         base = {"id": 260001, "lot": 7, "state": "answered", "needs_signature": True,
                 "created_ts": 20.0,
-                "question": "provenance-exit/1 lot=7 sha=%s grant=a" % CODEX,
+                "question": "provenance-exit/1 lot=7 sha=%s freeze=next grant=a"
+                            % CODEX,
                 "options": OPTIONS, "answer": {"option": "a", "by": "human:smichea"}}
         base.update(over)
         return base
@@ -140,11 +146,17 @@ class SignedDecisionTest(unittest.TestCase):
                              "other head": dict(sha=OTHER)}.items():
             with self.subTest(name):
                 self.assertIsNone(self.read(self.view(), **kwargs))
-        # B cx2 : la décision demandée à 20 couvre le gel 2 (premier gel de la
-        # tête après elle), jamais le regel 3 de la même tête.
+        # B cx2 : `freeze=next` demandée à 20 couvre le gel 2 (premier gel
+        # après elle), jamais le regel 3 de la même tête ; demandée à 40,
+        # après le gel 2, elle couvre le regel 3 : l'autorisation à l'avance.
         self.assertIsNone(self.read(self.view(), freeze_id=3))
-        self.assertEqual(self.read(self.view(created_ts=55.0), freeze_id=3)
+        self.assertEqual(self.read(self.view(created_ts=40.0), freeze_id=3)
                          ["decision"], 260001)
+        self.assertIsNone(self.read(self.view(created_ts=40.0), freeze_id=2))
+        exact = self.view(question="provenance-exit/1 lot=7 sha=%s freeze=2 "
+                                   "grant=a" % CODEX)
+        self.assertEqual(self.read(exact, freeze_id=2)["decision"], 260001)
+        self.assertIsNone(self.read(exact, freeze_id=3))
         for name, view in {"pending": self.view(state="pending"),
                            "no signature": self.view(needs_signature=False),
                            "other option": self.view(answer={"option": "b"}),
@@ -188,19 +200,31 @@ class GateCacheTest(unittest.TestCase):
             self.assertEqual(gate.call_count, 2, "un geste neuf relit la porte")
 
 
-class BoundFreezeTest(unittest.TestCase):
+class CoveredFreezeTest(unittest.TestCase):
 
-    def test_current_freeze_then_next_freeze_never_a_refreeze(self):
-        freezes = [{"id": 1, "at_ts": 10.0, "sha": OTHER, "kind": "frozen"},
-                   {"id": 2, "at_ts": 30.0, "sha": CODEX, "kind": "frozen"},
-                   {"id": 3, "at_ts": 50.0, "sha": CODEX, "kind": "frozen"},
-                   {"id": 4, "at_ts": 60.0, "sha": CODEX, "annulled": True}]
-        self.assertEqual(rpe.bound_freeze(freezes, 5.0, CODEX), None)
-        self.assertEqual(rpe.bound_freeze(freezes, 20.0, CODEX), 2)
-        self.assertEqual(rpe.bound_freeze(freezes, 35.0, CODEX), 2)
-        self.assertEqual(rpe.bound_freeze(freezes, 55.0, CODEX), 3)
-        self.assertEqual(rpe.bound_freeze(freezes, 20.0, OTHER), 1)
-        self.assertEqual(rpe.bound_freeze(freezes, 35.0, OTHER), None)
+    FREEZES = [{"id": 1, "at_ts": 10.0, "sha": OTHER, "kind": "frozen"},
+               {"id": 2, "at_ts": 30.0, "sha": CODEX, "kind": "frozen"},
+               {"id": 3, "at_ts": 50.0, "sha": CODEX, "kind": "frozen"},
+               {"id": 4, "at_ts": 60.0, "sha": CODEX, "annulled": True}]
+
+    def test_current_is_that_freeze_only(self):
+        current = {"target": "current", "freeze": 2}
+        self.assertEqual(rpe.covered_freeze(current, self.FREEZES, CODEX), 2)
+        self.assertIsNone(rpe.covered_freeze(current, self.FREEZES, OTHER))
+        self.assertIsNone(rpe.covered_freeze({"target": "current", "freeze": 4},
+                                             self.FREEZES, CODEX))
+
+    def test_next_is_the_first_freeze_after_its_bound(self):
+        self.assertEqual(rpe.covered_freeze(
+            {"target": "next", "after_freeze": 1}, self.FREEZES, CODEX), 2)
+        # Autorisation à l'avance d'un regel de la même tête (B cx2, e5675ce7c).
+        self.assertEqual(rpe.covered_freeze(
+            {"target": "next", "after_freeze": 2}, self.FREEZES, CODEX), 3)
+        self.assertIsNone(rpe.covered_freeze(
+            {"target": "next", "after_freeze": 0}, self.FREEZES, CODEX))
+        self.assertIsNone(rpe.covered_freeze(
+            {"target": "next", "after_freeze": 3}, self.FREEZES, CODEX))
+        self.assertIsNone(rpe.covered_freeze({}, self.FREEZES, CODEX))
 
 
 class ProvenanceExitGateTest(_FamiliesFixture, PgTestCase):
@@ -242,9 +266,22 @@ class ProvenanceExitGateTest(_FamiliesFixture, PgTestCase):
             repo=self.repo.root, klass=self.klass(*paths),
             item=work.get(self.db, self.lot), families=FAMILIES)
 
-    def record(self, sha, reason="contenu deepseek reporté, réécriture impossible"):
+    def record(self, sha, reason="contenu deepseek reporté, réécriture impossible",
+               target="current"):
         return rpe.record(self.cfg, self.db, self.lot, sha, reason=reason,
-                          actor="human:smichea")
+                          target=target, actor="human:smichea")
+
+    def real_freeze(self, sha):
+        """Le parcours réel du gel : crochet de désignation et refus #3742."""
+        threads: list = []
+        outcome: dict = {}
+        row = work.milestone(self.db, self.lot, "frozen", sha=sha, actor="codex1",
+                             repo=self.repo.root,
+                             on_frozen=act.hook(self.cfg, outcome),
+                             after_commit=threads)
+        for job in threads:
+            job(self.db.cfg, self.db)
+        return row, outcome
 
     def test_gate_closed_without_gesture_names_both_exits(self):
         self.verdict("r1", "claude")
@@ -257,7 +294,9 @@ class ProvenanceExitGateTest(_FamiliesFixture, PgTestCase):
         self.assertNotIn("provenance_exit", out)
 
     def test_gesture_on_another_head_has_no_effect(self):
-        self.record(self.first_head)
+        with self.assertRaises(work.WorkError):
+            self.record(self.first_head)
+        self.record(self.first_head, target="next")
         self.verdict("r1", "claude")
         self.verdict("r2", "codex")
         out = self.gate()
@@ -316,7 +355,8 @@ class ProvenanceExitGateTest(_FamiliesFixture, PgTestCase):
         self.verdict("r2", "codex")
         self.assertNotIn("provenance_exit", self.gate())
         evidence = {"schema": rpe.EVIDENCE_SCHEMA, "sha": self.frozen,
-                    "actor": "codex1", "reason": "mon propre contenu"}
+                    "actor": "codex1", "reason": "mon propre contenu",
+                    "target": "current", "freeze": int(self.second["id"])}
         self.db.execute(
             "INSERT INTO work_item_events (work_item_id, state, note, actor,"
             " evidence) VALUES (%s, 'qa', %s, 'codex1', %s::jsonb)",
@@ -326,6 +366,38 @@ class ProvenanceExitGateTest(_FamiliesFixture, PgTestCase):
         self.assertFalse(out["ok"], out)
         self.assertFalse(out["provenance_exit"]["applies"])
         self.assertIn("does not decide its own provenance", out["why"])
+
+    def test_real_refreeze_is_refused_then_authorised_in_advance(self):
+        # B cx2 (e5675ce7c) : le parcours réel du gel, sans contournement.
+        # Sans autorisation, le regel de la tête est refusé (#10671)…
+        before = len([m for m in work.milestones(self.db, self.lot)
+                      if m.get("kind") == "frozen"])
+        with self.assertRaises(work.WorkError) as caught:
+            self.real_freeze(self.frozen)
+        self.assertIn(rdl.IMPOSSIBLE_PROVENANCE, str(caught.exception))
+        self.assertIn("--exit-freeze next", str(caught.exception))
+        # … un geste sur le gel courant n'autorise pas le regel…
+        self.record(self.frozen)
+        with self.assertRaises(work.WorkError):
+            self.real_freeze(self.frozen)
+        self.assertEqual(before, len([m for m in work.milestones(self.db, self.lot)
+                                      if m.get("kind") == "frozen"]))
+        # … le geste destiné au prochain gel l'autorise, pour ce gel seul.
+        self.record(self.frozen, reason="regel autorisé", target="next")
+        row, _outcome = self.real_freeze(self.frozen)
+        self.verdict("r1", "claude")
+        self.verdict("r2", "codex")
+        out = self.gate()
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["provenance_exit"]["freeze"], int(row["id"]))
+        with self.assertRaises(work.WorkError):
+            self.real_freeze(self.frozen)
+
+    def test_real_freeze_honours_a_signed_decision_for_the_next_freeze(self):
+        signed = {"decision": 260002, "option": "a", "actor": "human:smichea"}
+        with mock.patch.object(rpe, "decision", return_value=signed):
+            row, _outcome = self.real_freeze(self.frozen)
+        self.assertEqual(row["sha"], self.frozen)
 
     def test_refreeze_of_the_same_head_needs_a_new_decision(self):
         # B cx2 : le geste couvre le gel courant de la tête, pas un regel.
@@ -346,6 +418,8 @@ class ProvenanceExitGateTest(_FamiliesFixture, PgTestCase):
 
     def test_record_refusals(self):
         with self.assertRaises(work.WorkError):
+            self.record(self.frozen, target="")
+        with self.assertRaises(work.WorkError):
             self.record(self.frozen[:12])
         with self.assertRaises(work.WorkError):
             self.record(self.frozen, reason="  ")
@@ -359,7 +433,7 @@ class ProvenanceExitGateTest(_FamiliesFixture, PgTestCase):
         self.assertEqual(verdict["state"], "short", verdict)
         text = freeze_families.message(inputs, verdict)
         self.assertIn("exit: (a)", text)
-        self.assertIn("--provenance-exit %s" % self.frozen, text)
+        self.assertIn("--provenance-exit %s --exit-freeze next" % self.frozen, text)
         self.record(self.frozen)
         # Le gel courant de la tête est couvert (lecture de sa désignation)…
         inputs = act.prepare(self.cfg, self.db, self.lot, freeze=self.second,
@@ -372,6 +446,10 @@ class ProvenanceExitGateTest(_FamiliesFixture, PgTestCase):
         self.assertIsNone(inputs.provenance_exit)
         inputs = dataclasses.replace(inputs, policy=policy, manual_seats=[])
         self.assertEqual(freeze_families.assess(inputs)["state"], "short")
+        # … sauf autorisation destinée au prochain gel.
+        self.record(self.frozen, target="next")
+        inputs = self.reread(self.frozen)
+        self.assertTrue(inputs.provenance_exit["applies"], inputs.provenance_exit)
 
     def test_gesture_before_any_freeze_covers_the_next_freeze(self):
         # Le cas réel : le gel #10671 refuse la tête, le pilote décide avant.
@@ -380,7 +458,7 @@ class ProvenanceExitGateTest(_FamiliesFixture, PgTestCase):
                                                   self.frozen + "^{tree}"),
                                parent=self.frozen)
         self.receipts(actor="codex1", harness="codex", commits=[other])
-        self.record(other)
+        self.record(other, target="next")
         inputs = self.reread(other)
         self.assertIsNotNone(inputs.provenance_exit)
         self.assertEqual(inputs.provenance_exit["freeze"],
