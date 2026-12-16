@@ -190,6 +190,50 @@ class ValidatedQuorumLossTest(base._ActivationFixture, PgTestCase):
         self.assertEqual(work.get(self.db, self.lot)["state"], "validated")
         self.assertEqual(act.pending_reviews(self.db), [])
 
+    def test_open_gate_note_is_written_once_and_read_back(self):
+        # #10645 : la note `quorum:` écrite à la première passe doit être
+        # relue à la suivante ; sinon chaque passe réécrit la note et relit la
+        # porte (1 226 notes sur 20 lots en 8 h, 15/12).
+        head_a = self.frozen
+        self.freeze()
+        self.verdict("r1", head_a)
+        self.verdict("r2", head_a)
+        self.assertEqual(work.get(self.db, self.lot)["state"], "validated")
+        first = refresh.after_sync(self.cfg, self.db)
+        self.assertEqual(first["errors"], [], first)
+        self.assertEqual(len(self.notes(refresh.QUORUM_PREFIX)), 1,
+                         self.notes(refresh.QUORUM_PREFIX))
+        ops = storage.of(self.db).work
+        with mock.patch.object(type(ops), "reconcile_validated_quorum",
+                               autospec=True) as reread:
+            second = refresh.after_sync(self.cfg, self.db)
+        self.assertEqual(second["errors"], [], second)
+        reread.assert_not_called()
+        self.assertEqual(len(self.notes(refresh.QUORUM_PREFIX)), 1,
+                         self.notes(refresh.QUORUM_PREFIX))
+
+    def test_legacy_spaced_quorum_note_is_still_recognised(self):
+        # Lots notés avant #10645 : « <préfixe> checked: … » (avec espace).
+        head_a = self.frozen
+        self.freeze()
+        self.verdict("r1", head_a)
+        self.verdict("r2", head_a)
+        refresh.after_sync(self.cfg, self.db)
+        self.db.execute(
+            "UPDATE work_item_events SET note = regexp_replace("
+            "note, ':checked: ', ': checked: ')"
+            " WHERE work_item_id = %s AND note LIKE %s",
+            (self.lot, refresh.QUORUM_PREFIX + "%"))
+        legacy = self.notes(refresh.QUORUM_PREFIX)
+        self.assertEqual(len(legacy), 1, legacy)
+        self.assertIn(": checked: ", legacy[0])
+        ops = storage.of(self.db).work
+        with mock.patch.object(type(ops), "reconcile_validated_quorum",
+                               autospec=True) as reread:
+            refresh.after_sync(self.cfg, self.db)
+        reread.assert_not_called()
+        self.assertEqual(len(self.notes(refresh.QUORUM_PREFIX)), 1)
+
     def test_signed_production_decision_invalidates_open_gate_cache(self):
         # Lot léger validé par un seul avis (#2642) : la porte est ouverte et
         # `after_sync` mémorise la clé `quorum:`. Une décision de production
