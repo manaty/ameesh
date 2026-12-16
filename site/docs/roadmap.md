@@ -783,7 +783,7 @@ a compatibility window on roadmap links (2.2). See
 - **v2.38.0** (2026-12-16): +2 internal lots.
 - **v2.38.1** (2026-12-16): +2 internal lots.
 - **v2.38.2** (2026-12-16): +3 internal lots.
-- **v2.38.3** (2026-12-16): +1 internal lots.
+- **v2.38.3** (2026-12-16): +2 internal lots.
 - **v2.38.4** (2026-12-16): +2 internal lots.
 - **v2.38.5** (2026-12-17): +1 internal lots.
 <!-- generated releases: end -->
