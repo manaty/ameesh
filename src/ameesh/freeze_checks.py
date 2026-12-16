@@ -25,10 +25,13 @@ jalon.
 
 Contrat du script, pour tout projet : lancé par l'interpréteur d'ameesh, cwd =
 racine de l'arbre de S, environnement de l'appelant ; sortie 0 = vert, 1 =
-rouge par le contenu, 2 = hors d'un arbre ameesh, 3 = au moins un contrôle
-coupé par son délai sans rouge (non concluant, canon §3). Un rouge refuse le
-gel ; un délai dépassé est journalisé non concluant dans la note du jalon et
-ne retient ni le gel ni le paquet (#10687). Il ne dure pas plus de [`TIMEOUT`]
+rouge par le contenu, 2 = hors d'un arbre ameesh. #10687 : le protocole 2
+(marque [`PROTOCOL_MARKER`] imprimée par le script) ajoute 3 = au moins un
+contrôle coupé par son délai sans rouge (non concluant, canon §3). Sans cette
+marque explicite et versionnée, un code non nul — 3 compris — reste rouge par
+le contenu : un script antérieur qui sortait 3 pour un échec refuse toujours
+le gel. Un rouge refuse le gel ; un délai dépassé est journalisé non concluant
+dans la note du jalon et ne retient ni le gel ni le paquet (#10687). Il ne dure pas plus de [`TIMEOUT`]
 secondes (au-delà, son groupe de processus est tué et le résultat est non
 concluant), ni plus que le temps qui reste de l'échéance du gel entier quand
 `before_freeze` en reçoit une (#4073). Le script choisit ses contrôles :
@@ -91,6 +94,12 @@ TIMEOUT = 300
 #: par leur délai (non concluants, canon §3), sans aucun rouge par le contenu.
 #: Miroir de `INCONCLUSIVE_RC` de scripts/freeze-checks.py.
 INCONCLUSIVE_RC = 3
+#: #10687 : marque explicite et versionnée du protocole de sortie, imprimée
+#: en tête par le script. Le rc 3 n'est reclassé non concluant que si cette
+#: ligne exacte est présente : un script antérieur (ou d'un autre projet) qui
+#: sort 3 pour un échec reste rouge par le contenu, contrat préexistant.
+#: Miroir de `PROTOCOL_MARKER` de scripts/freeze-checks.py.
+PROTOCOL_MARKER = "freeze-checks-protocol: 2"
 #: délai de moisson après la mort du groupe, au-delà du délai du script
 REAP_TIMEOUT = 10
 #: lignes de la sortie du script rendues dans un refus
@@ -421,6 +430,13 @@ def gate_paths(cfg, item: dict, repo: str, commit: str, *,
                   if any(rx.match(path) for rule in rules for rx in rule.regexes))
 
 
+def protocol_recognized(output: str) -> bool:
+    """#10687 : la sortie porte-t-elle la marque du protocole qui donne au
+    rc [`INCONCLUSIVE_RC`] le sens non concluant ? Sans elle, un code non nul
+    reste rouge par le contenu (contrat préexistant, script antérieur)."""
+    return PROTOCOL_MARKER in str(output or "").splitlines()
+
+
 def run(repo: str, commit: str, *, timeout: float = TIMEOUT,
         gate: list[str] | None = None,
         paths: list[str] | None = None,
@@ -436,8 +452,9 @@ def run(repo: str, commit: str, *, timeout: float = TIMEOUT,
     None ne transmet rien (garde inactive : lancement hors du gel).
     Rend `{"result": "none"}` sans script, `{"result": "green", "seconds",
     "output"}` s'il sort à 0, `{"result": "inconclusive", ...}` s'il est coupé
-    par son délai ou sort en [`INCONCLUSIVE_RC`] (non concluant, canon §3) ;
-    lève [`Refused`] sur un rouge ou une lecture impossible."""
+    par son délai ou sort en [`INCONCLUSIVE_RC`] avec [`PROTOCOL_MARKER`]
+    (non concluant, canon §3) ; lève [`Refused`] sur un rouge (y compris rc 3
+    sans la marque) ou une lecture impossible."""
     if not declared(repo, commit):
         return {"result": "none"}
     env = dict(os.environ)
@@ -483,7 +500,7 @@ def run(repo: str, commit: str, *, timeout: float = TIMEOUT,
             }
         seconds = time.monotonic() - start
     output = out.decode("utf-8", "replace")
-    if proc.returncode == INCONCLUSIVE_RC:
+    if proc.returncode == INCONCLUSIVE_RC and protocol_recognized(output):
         return {"result": "inconclusive", "seconds": seconds, "output": output}
     if proc.returncode != 0:
         raise Refused("checks-red", "%s of %s exited %d:\n%s" % (
@@ -522,7 +539,8 @@ def before_freeze(cfg, db, lot: int, sha: str, *, repo: str | None = None,
 
     Avec `deadline` (#4073), l'échéance du geste de gel entier, les contrôles
     ne prennent que le temps qui reste : une échéance épuisée est journalisée
-    non concluante (canon §3), sans refuser le gel."""
+    non concluante (canon §3), sans refuser le gel ; la qualification
+    déterministe `migration-gap` (#10334) passe quand même avant ce retour."""
     if warn is None:
         def warn(text):
             print(text, file=sys.stderr)
@@ -540,10 +558,6 @@ def before_freeze(cfg, db, lot: int, sha: str, *, repo: str | None = None,
     if not sha:
         warn("static checks not run: no --sha to check")
         return note
-    if deadline is not None and deadline.expired():
-        reason = "freeze budget exhausted before the static checks"
-        say("static checks: non-conclusive — %s (canon §3)" % reason)
-        return _non_conclusive_note(note, reason)
     from . import lot_class
     where, commit = resolve(sha, repo=repo, project_repo=lot_class.repository(cfg, item))
     if commit is None:
@@ -552,6 +566,18 @@ def before_freeze(cfg, db, lot: int, sha: str, *, repo: str | None = None,
              % sha[:12])
         return note
     paths = changed_paths(cfg, item, where, commit)
+    # #10334 : la qualification migration-gap du train, avant la relecture et
+    # la CI du paquet ; le remède est dans le détail. Déterministe et sans
+    # script : un budget de gel épuisé ne la saute pas (B claude #10687).
+    gap = migration_gap(cfg, item, where, commit, db=db, lot=lot, paths=paths)
+    if gap:
+        raise Refused("migration-gap", gap)
+    # #10687 : un budget épuisé ne saute que le script (et ses entrées) ; les
+    # gardes déterministes ci-dessus ont déjà qualifié le diff.
+    if deadline is not None and deadline.expired():
+        reason = "freeze budget exhausted before the static checks"
+        say("static checks: non-conclusive — %s (canon §3)" % reason)
+        return _non_conclusive_note(note, reason)
     gate = gate_paths(cfg, item, where, commit, paths=paths)
     timeout = TIMEOUT if deadline is None else deadline.timeout(TIMEOUT)
     if timeout <= 0.0:
@@ -566,11 +592,6 @@ def before_freeze(cfg, db, lot: int, sha: str, *, repo: str | None = None,
         raise Refused("checks-incomplete",
                       "renames of the frozen diff %s..%s could not be read"
                       % (str(item.get("branch_target") or "target"), commit[:12]))
-    # #10334 : la qualification migration-gap du train, avant la relecture et
-    # la CI du paquet ; le remède est dans le détail.
-    gap = migration_gap(cfg, item, where, commit, db=db, lot=lot, paths=paths)
-    if gap:
-        raise Refused("migration-gap", gap)
     result = run(where, commit, gate=gate, timeout=timeout, paths=paths,
                  renames=renames)
     if result["result"] == "none":

@@ -125,6 +125,22 @@ class GelMigrationGapTest(unittest.TestCase):
         self.assertIn("missing 830", str(caught.exception))
         self.assertIn("--no-static-checks", str(caught.exception))
 
+    def test_an_exhausted_freeze_budget_still_refuses_a_migration_gap(self) -> None:
+        """#10687 B (claude) : un budget de gel épuisé ne saute plus
+        `migration-gap`, garde déterministe sans script ; il ne saute que le
+        script et ses entrées."""
+        from ameesh.deadline import Deadline
+        sha = self.lot({MIG + "/832_initial.sql": "-- 832\n"})
+        with mock.patch("ameesh.work.get", return_value=dict(ITEM)), \
+                mock.patch.object(freeze_checks, "run") as run:
+            with self.assertRaises(freeze_checks.Refused) as caught:
+                freeze_checks.before_freeze(
+                    None, None, ITEM["id"], sha, repo=self.repo,
+                    deadline=Deadline(0.0), say=lambda *_: None)
+        self.assertEqual(caught.exception.cause, "migration-gap")
+        self.assertIn("missing 830", str(caught.exception))
+        run.assert_not_called()
+
     def test_contiguous_number_is_admitted(self) -> None:
         sha = self.lot({MIG + "/830_contiguous.sql": "-- 830\n"})
         self.assertIsNone(self.gap(sha))

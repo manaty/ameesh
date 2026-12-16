@@ -570,12 +570,16 @@ class ProjectPythonTest(unittest.TestCase):
             state, _why = packet_automerge._parallel_freeze_checks(repo, "a" * 40, "b" * 40)
             self.assertEqual(state, "ok")
             self.assertEqual(run.call_args.args[0][0], "/project/python")
+        from ameesh import freeze_checks
+
         def result_for(argv, **_kwargs):
             if "merge" in argv:
                 return SimpleNamespace(returncode=0, stdout="", stderr="")
-            return SimpleNamespace(returncode=3,
-                                   stdout="NC  lint L63 (240.1 s)\n",
-                                   stderr="")
+            return SimpleNamespace(
+                returncode=3,
+                stdout=freeze_checks.PROTOCOL_MARKER
+                + "\nNC  lint L63 (240.1 s)\n",
+                stderr="")
 
         with tempfile.TemporaryDirectory() as repo, \
                 mock.patch.object(project_python, "project_python", return_value="/project/python"), \
@@ -587,3 +591,21 @@ class ProjectPythonTest(unittest.TestCase):
         # #10687 : le rc 3 du script de gel est non concluant, jamais rouge.
         self.assertEqual(state, "inconclusive")
         self.assertIn("non concluant", why)
+
+        def legacy_for(argv, **_kwargs):
+            if "merge" in argv:
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            return SimpleNamespace(returncode=3,
+                                   stdout="NC  lint L63 (240.1 s)\n",
+                                   stderr="")
+
+        with tempfile.TemporaryDirectory() as repo, \
+                mock.patch.object(project_python, "project_python", return_value="/project/python"), \
+                mock.patch.object(packet_automerge, "_git", return_value="ok"), \
+                mock.patch.object(packet_automerge.subprocess, "run",
+                                  side_effect=legacy_for):
+            state, why = packet_automerge._parallel_freeze_checks(
+                repo, "a" * 40, "b" * 40)
+        # #10687 B (cx2) : sans la marque de protocole, rc 3 reste rouge.
+        self.assertEqual(state, "red")
+        self.assertIn("freeze-checks rc 3", why)

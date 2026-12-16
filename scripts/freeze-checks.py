@@ -96,10 +96,15 @@ diff (composition, lancement manuel), elle s'inactive en le disant.
 dans les rouges, et seul un tel délai rend [`INCONCLUSIVE_RC`] (3) sans
 rouge. Un rouge par le contenu reste `RED` et rc 1 (h-20261216-14 : deux
 contrôles coupés à 240 s sous charge comptaient rouge rc 5 en composition).
+Le protocole est explicite et versionné : [`PROTOCOL_MARKER`] est imprimée en
+tête de sortie ; le garde du gel ne lit le rc 3 comme non concluant que si
+cette ligne est présente (un script antérieur qui sortait 3 pour un échec
+reste rouge).
 
 Usage : scripts/freeze-checks.py   (à la racine d'un arbre ameesh)
 Sortie : 0 tous verts, 1 au moins un rouge, 2 hors d'un arbre ameesh,
-3 au moins un contrôle non concluant (délai dépassé) sans rouge.
+3 au moins un contrôle non concluant (délai dépassé) sans rouge
+(protocole 2 seulement, marque [`PROTOCOL_MARKER`] en tête).
 """
 from __future__ import annotations
 
@@ -262,6 +267,11 @@ TIMEOUT = 240
 #: (non concluants, canon §3), sans aucun rouge par le contenu. Miroir de
 #: `ameesh.freeze_checks.INCONCLUSIVE_RC` et du composeur.
 INCONCLUSIVE_RC = 3
+#: #10687 : marque explicite et versionnée du protocole de sortie, imprimée en
+#: tête. Le garde du gel et le composeur ne lisent le rc 3 comme non concluant
+#: que si cette ligne exacte est présente. Miroir de
+#: `ameesh.freeze_checks.PROTOCOL_MARKER` et du composeur.
+PROTOCOL_MARKER = "freeze-checks-protocol: 2"
 #: lignes de sortie montrées pour un contrôle rouge
 TAIL = 40
 
@@ -478,6 +488,7 @@ def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == [SANS_BASE]:
         return run_without_database(root, argv[1:])
+    print(PROTOCOL_MARKER)
     env = dict(os.environ, PYTHONPATH=os.path.join(root, "src"), AMEESH_REQUIRE_DB="0")
     env.pop(GATE_ENV, None)
     gate, why = gate_checks(root, os.environ)

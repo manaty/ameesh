@@ -403,6 +403,11 @@ FREEZE_CHECKS_RED_RE = re.compile(
 #: rouge par le contenu ; miroir de `ameesh.freeze_checks.INCONCLUSIVE_RC`.
 #: Un tel résultat ne retient ni gel ni paquet : la composition poursuit.
 FREEZE_CHECKS_INCONCLUSIVE_RC = 3
+#: #10687 : marque explicite et versionnée du protocole de sortie que le
+#: script imprime en tête ; le rc 3 n'est non concluant qu'avec cette ligne
+#: exacte. Sans elle, un code non nul — 3 compris — reste rouge par le
+#: contenu (script antérieur). Miroir de `ameesh.freeze_checks.PROTOCOL_MARKER`.
+FREEZE_CHECKS_PROTOCOL_MARKER = "freeze-checks-protocol: 2"
 #: #6891 : la cible a avancé entre la composition et ses tests locaux. Rien
 #: n'est poussé ; le clone est déjà à jour (le `fetch` de `fresh_base`) et
 #: `paquet-horaire.py` relance aussitôt la composition sur la nouvelle tête,
@@ -5943,6 +5948,17 @@ def run_freeze_checks(worktree: Path, *, timeout: int) -> tuple[int, str, float]
     return proc.returncode, _output(proc), time.monotonic() - start
 
 
+def freeze_checks_inconclusive(rc: int, output: str) -> bool:
+    """#10687 : rc 3 n'est non concluant qu'avec la marque de protocole.
+
+    Sans la ligne exacte [`FREEZE_CHECKS_PROTOCOL_MARKER`], un code non nul —
+    3 compris — reste rouge par le contenu (contrat préexistant, script
+    antérieur qui sortait 3 pour un échec).
+    """
+    return (rc == FREEZE_CHECKS_INCONCLUSIVE_RC
+            and FREEZE_CHECKS_PROTOCOL_MARKER in str(output or "").splitlines())
+
+
 def _client_guard_run(tree: Path, base: str, *, timeout: int) -> tuple[int, str]:
     """#10210 : joue la garde #9934 sur `tree`, bornée à `base`.
 
@@ -10396,7 +10412,7 @@ def compose_packet(args: argparse.Namespace) -> int:
             freeze_rc, freeze_output, freeze_seconds = run_freeze_checks(
                 worktree, timeout=FREEZE_TIMEOUT)
             freeze_status = "green"
-            if freeze_rc == FREEZE_CHECKS_INCONCLUSIVE_RC:
+            if freeze_checks_inconclusive(freeze_rc, freeze_output):
                 # #10687 : seuls des contrôles coupés par leur délai (240 s) :
                 # non concluant (canon §3), ni rouge par le contenu ni panne.
                 # La composition poursuit, le résultat est consigné au
@@ -10407,8 +10423,9 @@ def compose_packet(args: argparse.Namespace) -> int:
                       % (freeze_seconds, _tail(freeze_output)), flush=True)
             elif freeze_rc != 0:
                 # #6272 : rc 1 = au moins un contrôle rouge (le contenu de la
-                # composition) ; rc 2 = hors d'un arbre ameesh, qui reste une
-                # panne du composeur et ouvre seul l'empreinte §16.
+                # composition) ; rc 2 = hors d'un arbre ameesh, rc 3 sans la
+                # marque de protocole #10687 = script antérieur : panne du
+                # composeur, qui ouvre seule l'empreinte §16.
                 error = CompositionRed if freeze_rc == 1 else PaquetAutoError
                 raise error(
                     "freeze-checks rouge sur la tête composée :\n%s"

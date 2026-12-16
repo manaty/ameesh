@@ -215,6 +215,7 @@ class ScriptTest(unittest.TestCase):
     def test_delai_depasse_est_non_concluant(self):
         """#10687 : un contrôle coupé par son délai n'est pas un rouge (§3)."""
         self.assertEqual(script.INCONCLUSIVE_RC, freeze_checks.INCONCLUSIVE_RC)
+        self.assertEqual(script.PROTOCOL_MARKER, freeze_checks.PROTOCOL_MARKER)
         old = script.TIMEOUT
         script.TIMEOUT = 0.2
         self.addCleanup(setattr, script, "TIMEOUT", old)
@@ -222,6 +223,7 @@ class ScriptTest(unittest.TestCase):
             self.tree(), (("vert", ["-c", "pass"]),
                           ("lent", ["-c", "import time; time.sleep(2)"])))
         self.assertEqual(code, script.INCONCLUSIVE_RC, out)
+        self.assertIn(script.PROTOCOL_MARKER, out.splitlines())
         self.assertIn("ok  vert", out)
         self.assertIn("NC  lent", out)
         self.assertNotIn("RED", out)
@@ -397,16 +399,31 @@ class GuardTest(unittest.TestCase):
         self.assertIn("did not finish in 1 s", result["why"])
 
     def test_sortie_non_concluante_du_script(self):
-        """#10687 : le rc 3 du script est un non concluant, pas un rouge."""
+        """#10687 : le rc 3 du script, avec la marque de protocole, est non
+        concluant ; sans la marque, il reste rouge par le contenu."""
         sha = self.repo.commit(script=(
             "import sys\n"
+            "print(%r)\n"
             "print('NC lint L63 (240.1 s)')\n"
             "print('non concluant : lint L63 (délai dépassé, canon §3 : ne "
             "retient ni gel ni paquet)')\n"
-            "sys.exit(3)\n"))
+            "sys.exit(3)\n" % freeze_checks.PROTOCOL_MARKER))
         result = freeze_checks.run(self.repo.root, sha)
         self.assertEqual(result["result"], "inconclusive")
         self.assertIn("NC lint L63", result["output"])
+
+    def test_ancien_script_rc_3_reste_rouge(self):
+        """#10687 B (cx2) : un script antérieur qui sort 3 pour un échec, sans
+        la marque de protocole, est un rouge par le contenu (contrat
+        préexistant : tout code non nul = rouge)."""
+        sha = self.repo.commit(script=(
+            "import sys\n"
+            "print('non concluant : ancien script (sans marque)')\n"
+            "sys.exit(3)\n"))
+        with self.assertRaises(freeze_checks.Refused) as ctx:
+            freeze_checks.run(self.repo.root, sha)
+        self.assertEqual(ctx.exception.cause, "checks-red")
+        self.assertIn("exited 3", str(ctx.exception))
 
     def test_resolution_du_depot(self):
         sha = self.repo.commit()
@@ -548,12 +565,13 @@ class CliTest(PgTestCase):
         pas le gel ; le motif reste dans la note du jalon (canon §3)."""
         sha = self.repo.commit(script=(
             "import sys\n"
+            "print(%r)\n"
             "print('NC lint L63 (240.1 s)')\n"
             "print('    did not finish in 240 s — non concluant (délai dépassé, "
             "canon §3)')\n"
             "print('non concluant : lint L63 (délai dépassé, canon §3 : ne "
             "retient ni gel ni paquet)')\n"
-            "sys.exit(3)\n"))
+            "sys.exit(3)\n" % freeze_checks.PROTOCOL_MARKER))
         proc = self.freeze(sha, "--note", "regel")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("static checks: non-conclusive", proc.stdout)
@@ -561,6 +579,14 @@ class CliTest(PgTestCase):
         self.assertEqual([m["sha"] for m in frozen], [sha])
         self.assertIn("regel — static checks non-conclusive: non concluant : "
                       "lint L63", frozen[0]["note"])
+
+    def test_ancien_rc_3_refuse_le_gel(self):
+        """#10687 B (cx2) : sans la marque de protocole, rc 3 est un rouge."""
+        proc = self.freeze(self.repo.commit(
+            script="import sys\nprint('echec ancien')\nsys.exit(3)\n"))
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertIn("freeze refused (checks-red)", proc.stderr)
+        self.assertEqual(self.frozen(), [])
 
     def test_sans_depot_qui_porte_le_sha_le_gel_passe_et_le_dit(self):
         proc = self.mesh("work", "milestone", str(self.lot), "frozen", "--sha", "a" * 40,

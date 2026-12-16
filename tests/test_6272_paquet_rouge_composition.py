@@ -181,7 +181,8 @@ class FreezeChecksRedTest(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             code = self.compose(
-                freeze=(3, "NC  lint L63 (240.1 s)\n"
+                freeze=(3, auto.FREEZE_CHECKS_PROTOCOL_MARKER + "\n"
+                           "NC  lint L63 (240.1 s)\n"
                            "    did not finish in 240 s — non concluant "
                            "(délai dépassé, canon §3)\n"
                            "non concluant : lint L63 (délai dépassé, canon §3 "
@@ -191,6 +192,14 @@ class FreezeChecksRedTest(unittest.TestCase):
         self.assertIn("scripts/freeze-checks.py` : non concluant en 240.2 s",
                       self.manifest["text"])
         self.assertNotIn("scripts/freeze-checks.py` : vert", self.manifest["text"])
+
+    def test_ancien_rc_3_sans_marque_reste_une_panne(self):
+        """#10687 B (cx2) : sans la marque de protocole, rc 3 n'est pas
+        reclassé non concluant ; le contrat préexistant reste rouge/panne."""
+        with self.assertRaises(auto.PaquetAutoError) as caught:
+            self.compose(freeze=(3, "NC  lint L63 (240.1 s)\n"
+                                    "non concluant : lint L63\n", 240.2))
+        self.assertNotIsInstance(caught.exception, auto.CompositionRed)
 
     def test_types_clients_perimes_levent_composition_red(self):
         with self.assertRaises(auto.CompositionRed) as caught:
