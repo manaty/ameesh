@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from ameesh import land, radar, staging_union
 
@@ -90,9 +91,7 @@ class MergeTest(unittest.TestCase):
 
 def _git(cwd, *args, check=True):
     proc = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True,
-                          check=False, env=dict(os.environ, GIT_AUTHOR_NAME="t",
-                                                GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
-                                                GIT_COMMITTER_EMAIL="t@t"))
+                          check=False)
     if check and proc.returncode:
         raise AssertionError(proc.stderr)
     return proc.stdout.strip()
@@ -115,6 +114,12 @@ class GitMergeTest(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="ameesh-10651-")
+        # a guest has no git identity: `land.merge` commits, `git merge` checks it
+        patcher = mock.patch.dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+                                  GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t",
+                                  GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.repo = os.path.join(self.tmp, "repo")
         os.makedirs(os.path.join(self.repo, ".ameesh"))
