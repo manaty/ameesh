@@ -9,6 +9,7 @@ only its fencing epoch survives between calls, never a closed connection.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import os
 import re
 import math
@@ -366,7 +367,10 @@ class Passage:
         # #2400: composition moves the L122 reservation before publication and
         # records the landed number after a confirmed promotion. The allocator
         # is bound to this passage's scoped connection and dies with it.
-        migrations = train_migrations.Allocator(db, cfg=self.cfg, actor="ameesh train")
+        from . import train_canon
+        migrations = train_migrations.Allocator(
+            db, cfg=self.cfg, actor="ameesh train",
+            pilot=train_canon.pilot_of(self.cfg, self.project.name))
         repository = train_git.Repository(self.project, clone, transports=transports,
                                           migrations=migrations)
         ledger = (self.reservation_ledger(db) if self.reservation is not None else
@@ -518,12 +522,30 @@ class Passage:
         for row, number, holder in blocked:
             body = ("Train %s (%s) : réservation de migration bloquante. "
                     "Le lot prêt #%s (gel %s) est reporté : migration %s réservée par le lot #%s. "
-                    "Examiner la réservation et débloquer la composition."
                     % (self.project.name, self.project.target, row["lot"],
                        row["frozen_sha"], number, holder))
+            why = re.search(r"; not preempted: (.*)$", row.get("reason") or "")
+            named = re.search(r"named slot (\S+) of lot #%s targets branch (\S+)" % holder,
+                              row.get("reason") or "")
+            if named:
+                # #10724 : a named slot (#10582) is never taken over; its owner
+                # releases it, the train lands the number, then it reserves again.
+                body += ("Créneau nommé %s, jamais repris par le train : `ameesh work migration "
+                         "%s --slot %s --release`, puis, après l'atterrissage de %s, "
+                         "`ameesh work migration %s --slot %s --target-branch %s "
+                         "--target-sha <tête de %s>`."
+                         % (named.group(1), holder, named.group(1), number, holder,
+                            named.group(1), named.group(2), named.group(2)))
+            else:
+                body += "Examiner la réservation et débloquer la composition."
+                if why:
+                    body += " Pas de transfert : %s." % why.group(1)
+            # the refusal may change between passages: a key names one body
+            digest = hashlib.sha256(body.encode("utf-8")).hexdigest()[:12]
             mail.send(db, "ameesh", recipient, body,
-                      idempotency_key="train-migration-blocked:%s:%s:%s:%s:%s:%s" % (
-                          self.project.name, row["lot"], row["frozen_sha"], number, holder, recipient))
+                      idempotency_key="train-migration-blocked:%s:%s:%s:%s:%s:%s:%s" % (
+                          self.project.name, row["lot"], row["frozen_sha"], number, holder,
+                          recipient, digest))
 
     def _notify_incident(self, db, result):
         """#8480 : un commit du plan absent du clone après fetch est un

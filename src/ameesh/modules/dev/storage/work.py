@@ -20,7 +20,7 @@ from ....db import (DbError, in_transaction, is_unique_violation,
                     prerequisite_query)
 from ....slo import VEHICLE_EXIT_MARK
 from ....storage import interface
-from .schema import DevDomain, ModuleDb, relation
+from .schema import DevDomain, ModuleDb, _raw, relation
 
 from .work_footprints import (cap_reached_sql as footprint_cap_sql,
                               cap_rows_sql as footprint_cap_rows_sql,
@@ -722,6 +722,132 @@ class DevWork(DevDomain):
                 " AND migration_repo = %s"
                 f" AND state NOT IN ('{lifecycle.DELIVERY_RECORDED}', '{lifecycle.PROMOTED}', '{lifecycle.CLOSED}')", (int(number), repo))
         return rows[0] if rows else None
+    #: #10724 : un détenteur dans l'un de ces états n'est pas prêt ; un lot
+    #: `validated` (ou au-delà) garde toujours son numéro.
+    PREEMPTIBLE = (lifecycle.REQUESTED, lifecycle.IN_PROGRESS, lifecycle.QA,
+                   lifecycle.BLOCKED, lifecycle.WAITING_HUMAN)
+
+    def transfer_migration(self, item_id, repo, number, *, note, actor, issue_ref,
+                           on_transfer=None) -> dict:
+        """#10724 : le numéro legacy `number` du dépôt `repo`, tenu par un autre
+        lot, passe au lot `item_id` dans une seule transaction, sous le verrou
+        du dépôt : le détenteur, son état et sa priorité sont relus sous ce
+        verrou et sous celui des deux lignes. Le transfert n'a lieu que si
+        `item_id` est `validated`, le détenteur dans `PREEMPTIBLE` et de
+        priorité égale ou moindre (`coalesce(priority, 2)`), et que le numéro
+        n'est tenu que par son créneau `default` ou `legacy-<n>` sans SHA : un
+        créneau nommé (#10582) n'est jamais repris. La libération est
+        journalisée sur le détenteur, la réservation sur `item_id` ;
+        `on_transfer(tx, holder, member)` est appelé dans la transaction (la
+        notification durable) et son échec annule tout. Rend
+        `{"row", "holder"}`, ou `{"refused", "holder"}` sans rien écrire."""
+        repo_key = "github.com/" + repo
+        with self.db.transaction() as tx:
+            before = tx.query("SELECT migration_repo FROM work_items WHERE id = %s",
+                              (int(item_id),))
+            if not before:
+                return {"refused": "lot #%s not found" % item_id, "holder": None}
+            previous = before[0]["migration_repo"]
+            self._core()._lock_migration_repos(tx, {r for r in (previous, repo) if r})
+            found = tx.query(
+                "SELECT w.id FROM work_items w"
+                f" WHERE w.state NOT IN {self._core()._CLOSED} AND w.id <> %s"
+                "   AND ((w.migration = %s AND w.migration_repo = %s)"
+                "        OR EXISTS (SELECT 1 FROM work_migration_reservations r"
+                "                    WHERE r.work_item_id = w.id"
+                "                      AND r.status = 'reserved' AND r.number = %s"
+                "                      AND (r.target_repo = %s OR r.target_repo = %s)))"
+                " ORDER BY w.id", (int(item_id), int(number), repo, int(number), repo,
+                                   repo_key))
+            if len(found) != 1:
+                return {"refused": "%d holders of migration %s" % (len(found), number),
+                        "holder": None}
+            holder_id = int(found[0]["id"])
+            rows = tx.query(
+                "SELECT id, title, state, coalesce(priority, 2) AS priority, assignee, app,"
+                "       migration, migration_repo, coalesce(issue_ref, '') AS issue_ref"
+                "  FROM work_items WHERE id IN (%s, %s) ORDER BY id FOR NO KEY UPDATE",
+                (int(item_id), holder_id))
+            by_id = {int(row["id"]): row for row in rows}
+            member, holder = by_id.get(int(item_id)), by_id.get(holder_id)
+            if member is None or holder is None:
+                return {"refused": "lot vanished meanwhile", "holder": holder}
+
+            def refused(why):
+                return {"refused": why, "holder": holder}
+
+            if member["migration_repo"] != previous:
+                return refused("lot #%s migration repository changed meanwhile" % item_id)
+            if holder["migration_repo"] not in (None, repo):
+                return refused("holder #%s reserves in %s" % (holder_id, holder["migration_repo"]))
+            if member["state"] != lifecycle.VALIDATED:
+                return refused("lot #%s is %s, not validated" % (item_id, member["state"]))
+            if (member["issue_ref"] or "") != (issue_ref or ""):
+                return refused("lot #%s issue reference changed meanwhile" % item_id)
+            if holder["state"] not in self.PREEMPTIBLE:
+                return refused("holder #%s is %s" % (holder_id, holder["state"]))
+            if int(holder["priority"]) < int(member["priority"]):
+                return refused("holder #%s has priority P%s, lot #%s P%s" % (
+                    holder_id, holder["priority"], item_id, member["priority"]))
+            holder_slots = tx.query(
+                "SELECT slot, number, target_repo, target_sha, target_branch"
+                "  FROM work_migration_reservations"
+                " WHERE work_item_id = %s AND status = 'reserved'"
+                " ORDER BY number, slot", (holder_id,))
+            for slot in holder_slots:
+                if int(slot["number"]) != int(number):
+                    continue
+                if slot["target_repo"] not in (repo, repo_key):
+                    return refused("holder #%s holds %s in %s too" % (
+                        holder_id, number, slot["target_repo"]))
+                if slot["slot"] != "default" and not (
+                        slot["slot"] == "legacy-%d" % int(number)
+                        and slot.get("target_sha") is None):
+                    return refused("named slot %s of lot #%s targets branch %s" % (
+                        slot["slot"], holder_id, slot.get("target_branch") or "unknown"))
+            member_slots = tx.query(
+                "SELECT slot FROM work_migration_reservations"
+                " WHERE work_item_id = %s AND status = 'reserved'", (int(item_id),))
+            scalar = member["migration"]
+            if (scalar is None and member_slots) or (
+                    scalar is not None and member["migration_repo"] != repo):
+                return refused("lot #%s reservations are not in %s alone" % (item_id, repo))
+            released = self._release_migration_rows(
+                tx, holder_id, slots=holder_slots, scalar=holder["migration"],
+                number=int(number),
+                note=("migration %s ceded to ready lot #%s (P%s) under the repository lock: "
+                      "lot #%s (P%s, %s) is renumbered at its own composition (#10724)" % (
+                          number, item_id, member["priority"], holder_id,
+                          holder["priority"], holder["state"])).replace("%", "%%"),
+                actor=actor, state=holder["state"], repo=repo)
+            if released is None:
+                return refused("holder #%s no longer holds %s" % (holder_id, number))
+            if scalar is None:
+                tx.execute(
+                    "UPDATE work_items SET migration = %s, migration_repo = %s,"
+                    "       updated_at = now() WHERE id = %s",
+                    (int(number), repo, int(item_id)))
+            else:
+                tx.execute(
+                    "INSERT INTO work_migration_reservations"
+                    " (work_item_id, slot, number, project, target_repo,"
+                    "  target_branch, status)"
+                    " VALUES (%s, %s, %s, %s, %s, NULL, 'reserved')"
+                    " ON CONFLICT (work_item_id, slot) DO UPDATE SET"
+                    "   number = excluded.number, project = excluded.project,"
+                    "   target_repo = excluded.target_repo,"
+                    "   target_branch = excluded.target_branch,"
+                    "   status = 'reserved', updated_at = now()",
+                    (int(item_id), "legacy-%d" % int(number), int(number),
+                     member["app"] or "", repo_key))
+            self._event(tx, int(item_id), member["state"],
+                        "%s; ceded by lot #%s (P%s, %s), #10724" % (
+                            note, holder_id, holder["priority"], holder["state"]), actor)
+            row = self._migration_row(tx, item_id)
+            if on_transfer is not None:
+                on_transfer(_raw(tx), dict(holder), dict(member))
+            return {"row": row, "holder": holder}
+
     def landed_slot(self, item_id) -> dict | None:
         """#4100 : le créneau `default` atterri du lot (`number`, `repo` sous la
         forme `owner/repo`), ou None."""

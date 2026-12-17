@@ -1771,7 +1771,8 @@ def reserve_migration(db: Db, item_id: int, number: int | None = None, *,
                       skip_branches: tuple[str, ...] = (),
                       skip_worktree: bool = False,
                       target: str | None = None,
-                      repository: str | None = None) -> dict:
+                      repository: str | None = None,
+                      preempt=None) -> dict:
     """L122, #443, #2481, #2620 : réserve au lot le numéro de sa migration,
     avant d'écrire le fichier, dans le dépôt du lot (`lot_repository`) : le
     dossier et la numérotation sont les siens, jamais ceux d'ameesh pour un
@@ -1806,6 +1807,11 @@ def reserve_migration(db: Db, item_id: int, number: int | None = None, *,
     dont le ticket miroir vit dans Nexlink). Sans lui, le dépôt reste celui de
     l'issue (`lot_repository`). Le clone passé par `--repo` doit être celui de
     ce dépôt.
+    `preempt` (#10724, le train) : un `number` exact tenu par un autre lot
+    lui est transféré si ce détenteur n'est pas prêt et pas plus prioritaire
+    (`storage…transfer_migration`, une transaction sous le verrou du dépôt) ;
+    `preempt(tx, holder, member, after_commit)` y dépose la notification.
+    Sinon le refus nomme le détenteur et la raison (`not preempted: …`).
     Rend le lot, avec `migration_file` et la liste `migrations`. Une correction
     concurrente de `issue_ref` pendant le scan du dépôt est refusée (#1830 :
     `issue reference changed meanwhile, retry`), jamais écrite en silence."""
@@ -1935,9 +1941,26 @@ def reserve_migration(db: Db, item_id: int, number: int | None = None, *,
                                       for index in indexes):
             raise
         holder = storage.of(db).work.migration_holder(number, slug)
-        raise WorkError("migration %s of %s already reserved by lot #%s (%s)" % (
+        refusal = ""
+        if preempt is not None and not in_transaction(db):
+            threads = []
+            try:
+                moved = storage.of(db).work.transfer_migration(
+                    item_id, slug, number, note=note, actor=actor,
+                    issue_ref=item.get("issue_ref"),
+                    on_transfer=lambda tx, held, member: preempt(tx, held, member, threads))
+            except Exception as transfer_exc:
+                moved = {"refused": "transfer failed: %s" % transfer_exc}
+            if moved.get("row") is not None:
+                # the external thread only after the commit, on the root connection
+                for record in threads:
+                    record(getattr(db, "cfg", None), db)
+                return _with_file(moved["row"], cfg, checkout=checkout)
+            holder = moved.get("holder") or holder
+            refusal = "; not preempted: %s" % moved.get("refused")
+        raise WorkError("migration %s of %s already reserved by lot #%s (%s)%s" % (
             layout.label(number), slug, holder["id"] if holder else "?",
-            holder["title"] if holder else "concurrent reservation")) from exc
+            holder["title"] if holder else "concurrent reservation", refusal)) from exc
     if row is None:
         # #1830 : le CAS a échoué ; si le lot est encore ouvert et que sa
         # référence d'issue a bougé pendant le scan du dépôt, le dire — sinon

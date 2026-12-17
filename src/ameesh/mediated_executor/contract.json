@@ -5496,6 +5496,7 @@
     "release_agent",
     "release_external",
     "reserve_migration",
+    "transfer_migration",
     "resolutions",
     "resolve_delegation",
     "returned_delegations",
