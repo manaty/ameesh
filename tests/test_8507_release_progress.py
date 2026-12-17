@@ -63,6 +63,25 @@ class ReleaseProgressTests(unittest.TestCase):
             self.assertIsNone(release_progress.git_ahead(repo, 'f' * 40, base))
             self.assertIsNone(release_progress.git_ahead(repo, base, None))
 
+    def test_git_ahead_records_rev_list_stderr_and_ignores_invalid_arguments(self):
+        with tempfile.TemporaryDirectory() as repo:
+            def git(*args):
+                return subprocess.check_output(['git', '-C', repo, *args], text=True).strip()
+            git('init', '-q')
+            git('config', 'user.email', 'test@example.invalid')
+            git('config', 'user.name', 'Test')
+            git('commit', '--allow-empty', '-qm', 'base')
+            base = git('rev-parse', 'HEAD')
+            detail = {}
+            self.assertIsNone(release_progress.git_ahead(
+                repo, 'f' * 40, base, detail=detail))
+            self.assertIn('git rev-list', detail['error'])
+            self.assertIn('bad object', detail['error'])
+            detail = {}
+            self.assertIsNone(release_progress.git_ahead(
+                repo, base, None, detail=detail))
+            self.assertEqual(detail, {})
+
     def test_canonical_calendar_and_unknown_coverage_wake_elected_role(self):
         cfg = SimpleNamespace(release={'role': 'release-role'})
         projects = {'p': SimpleNamespace(target='main')}
@@ -106,6 +125,25 @@ class ReleaseProgressTests(unittest.TestCase):
                 self.assertEqual(
                     release_progress.due_roles(cfg, FakeDb(), now=100, horizon=20)[1],
                     [('p', 'coverage read failed: RuntimeError: db down')])
+
+    def test_observation_in_flight_is_not_an_unreadable_coverage(self):
+        cfg = SimpleNamespace(release={'role': 'release-role'})
+        projects = {'p': SimpleNamespace(target='main')}
+        rules = SimpleNamespace(next_cutoff=lambda now: 110)
+        row = {'unpublished': None, 'observed_at': 100, 'observed_ts': 100,
+               'observe_started_ts': 100, 'target_head': 'a' * 40,
+               'published_head': 'b' * 40}
+        with mock.patch('ameesh.release_cutoff.projects', return_value=projects), \
+             mock.patch('ameesh.release_cutoff.compiled_rules', return_value=(rules, None)):
+            self.assertEqual(
+                release_progress.due_roles(cfg, FakeDb([row]), now=100, horizon=20),
+                ({'release-role'}, []))
+            stale_now = 100 + release_progress.OBSERVATION_GRACE_S + 1
+            self.assertEqual(
+                release_progress.due_roles(cfg, FakeDb([row]), now=stale_now, horizon=20)[1],
+                [('p', 'observation in progress for more than %d s '
+                       '(unpublished is NULL)'
+                  % int(release_progress.OBSERVATION_GRACE_S))])
 
     def test_release_progress_alert_carries_the_exception(self):
         cfg = SimpleNamespace(idle_after_s=60, host_release_interval=30,
