@@ -227,6 +227,52 @@ class NotificationTest(_Base):
                          [("resolved", "decision_pending", "sans_envoi")])
         self.assertEqual(len(self.sender.sent), 1)
 
+    def test_answering_one_of_two_urgent_decisions_does_not_push_again(self):
+        first = self.ask(self.lot("A"), "Urgente 1 ?", urgent=True, now=self.now)
+        second = self.ask(self.lot("B"), "Urgente 2 ?", urgent=True, now=self.now)
+        self.assertEqual(len(self.decision_records(self.notifier.run_pass(self.db))), 1)
+        self.assertEqual(len(self.sender.sent), 1)
+        # Répondre un membre du groupe réduit l'ensemble : la livraison
+        # acquise est conservée, aucune poussée du groupe restant.
+        decisions.answer(self.cfg, self.db, first["id"], "a", human=ALICE,
+                         channel="cli", now=self.now)
+        self.assertEqual(self.decision_records(self.notifier.run_pass(self.db)), [])
+        self.assertEqual(len(self.sender.sent), 1)
+        entries = [entry for entry in self.notifier.state["active"].values()
+                   if entry["alert"].get("type") == "decision_pending"]
+        self.assertEqual([entry["alert"]["decisions"] for entry in entries],
+                         [[second["id"]]])
+        decisions.answer(self.cfg, self.db, second["id"], "a", human=ALICE,
+                         channel="cli", now=self.now)
+        records = self.decision_records(self.notifier.run_pass(self.db))
+        self.assertEqual([(r["event"], r["type"], r["delivery"]) for r in records],
+                         [("resolved", "decision_pending", "sans_envoi")])
+        self.assertEqual(len(self.sender.sent), 1)
+
+    def test_ownerless_groups_keep_each_requesters_route(self):
+        registry.upsert(self.db, "dev1", harness="claude", host="other-host")
+        self.db.execute("UPDATE agent_registry SET responsible = NULL")
+        first_lot = self.lot("A")
+        second_lot = work.add(self.db, title="B", assignee="dev1")
+        first = self.ask(first_lot, "Première ?", now=self.now)
+        second = decisions.ask(self.cfg, self.db, requester="dev1",
+                               lot=str(second_lot["id"]), question="Deuxième ?",
+                               urgent=True, now=self.now)
+        self.assertEqual((first["owner"], second["owner"]), (None, None))
+        alerts = self.alerts()
+        self.assertEqual(len(alerts), 2)
+        self.assertEqual({alert["agent"] for alert in alerts}, {"orch", "dev1"})
+        self.assertTrue(all(alert["grouped"] for alert in alerts))
+        self.assertEqual(len({exploitation.alert_key(alert) for alert in alerts}), 2)
+        router = notify.Router(self.cfg, self.db,
+                               notify.parse_config({"default": ["desktop"]}))
+        hosts = {self.cfg.host: "human:alice", "other-host": "human:bob"}
+        with mock.patch.object(notify.Router, "host_responsible",
+                               lambda _router, host: hosts.get(host)):
+            resolved = {alert["agent"]: router.resolve(alert) for alert in alerts}
+        self.assertEqual(resolved, {"orch": ("human:alice", "hote"),
+                                    "dev1": ("human:bob", "hote")})
+
     def test_single_overdue_reminder_keeps_legacy_detail(self):
         view = self.ask(self.lot("A"), "Seule ?", due_ts=self.now + 60,
                         now=self.now)
@@ -273,11 +319,19 @@ class NotificationTest(_Base):
         (_channel, message), = self.sender.sent
         self.assertIn("decision unanswered by its deadline", message.title)
         self.assertIn("REMINDER: 2 decisions", message.body)
-        # Répondre les deux retire l'alerte groupée sans message : la
-        # demande en attente non urgente n'est pas poussée pour autant.
-        for decision in (first, second):
-            decisions.answer(self.cfg, self.db, decision["id"], "ok", human=ALICE,
-                             channel="cli", now=self.now)
+        # Répondre UN membre du groupe réduit l'ensemble : la livraison
+        # acquise est conservée, aucune nouvelle relance.
+        decisions.answer(self.cfg, self.db, first["id"], "ok", human=ALICE,
+                         channel="cli", now=self.now)
+        self.assertEqual(self.decision_records(self.notifier.run_pass(self.db)), [])
+        self.assertEqual(len(self.sender.sent), 1)
+        entries = [entry for entry in self.notifier.state["active"].values()
+                   if entry["alert"].get("type") == "decision_overdue"]
+        self.assertEqual([entry["alert"]["decisions"] for entry in entries],
+                         [[second["id"]]])
+        # Répondre le dernier retire l'alerte groupée sans message.
+        decisions.answer(self.cfg, self.db, second["id"], "ok", human=ALICE,
+                         channel="cli", now=self.now)
         records = self.decision_records(self.notifier.run_pass(self.db))
         self.assertEqual([(r["event"], r["type"], r["delivery"]) for r in records],
                          [("resolved", "decision_overdue", "sans_envoi")])

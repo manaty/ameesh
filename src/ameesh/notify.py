@@ -3689,6 +3689,7 @@ class Notifier:
                   if self._deliverable(a) and not _presence_deferred(a)}
         active = self.state["active"]
         self._reconcile_orphan_groups(active, wanted, router)
+        self._reconcile_decision_groups(active, wanted)
         # Persisted deliveries from an older routing policy must not retry or
         # resolve to an assignee's human after a project's owner is selected.
         for entry in list(active.values()) + list(self.state["resolved"].values()):
@@ -4166,6 +4167,49 @@ class Notifier:
                         target["channels"][channel] = dict(state)
             target["alert"] = {k: wanted[key].get(k) for k in _KEPT
                                if wanted[key].get(k) is not None}
+
+    def _reconcile_decision_groups(self, active: dict, wanted: dict) -> None:
+        """#10726, B de relecture : une décision répondue quitte le groupe.
+
+        La clé d'un groupe urgent ou échu porte ses numéros : quand un membre
+        disparaît (réponse, retrait), l'ensemble rétrécit. Adopter l'entrée
+        active pour le groupe réduit garde la livraison acquise — la réponse
+        reste silencieuse (L124) au lieu de repousser le groupe restant. Un
+        nouveau membre, lui, élargit l'ensemble : la clé neuve n'est pas
+        adoptée et la poussée part, avec le groupe complet pour contexte.
+        """
+        for new_key, alert in list(wanted.items()):
+            if new_key in active:
+                continue
+            if not (alert.get("type") in ("decision_pending", "decision_overdue")
+                    and alert.get("grouped")):
+                continue
+            new_ids = {int(i) for i in alert.get("decisions") or ()}
+            if not new_ids:
+                continue
+            for old_key in list(active):
+                entry = active[old_key]
+                old = entry.get("alert") or {}
+                if (old.get("type") != alert.get("type")
+                        or old.get("responsible") != alert.get("responsible")
+                        or not old.get("grouped")):
+                    continue
+                if (alert.get("responsible") is None
+                        and old.get("agent") != alert.get("agent")):
+                    continue
+                old_ids = {int(i) for i in old.get("decisions") or ()}
+                if not new_ids <= old_ids:
+                    continue
+                active.pop(old_key)
+                entry["key"] = new_key
+                if entry.get("status") == "acknowledged":
+                    # le groupe a déjà été accusé : pas de nouvelle poussée
+                    # pour un membre qui le quitte.
+                    entry.update(status="notifiee", channels={})
+                entry["alert"] = {k: alert.get(k) for k in _KEPT
+                                  if alert.get(k) is not None}
+                active[new_key] = entry
+                break
 
     # -- issues GitHub des lots (L126) ------------------------------------------
     def _github_issues(self, db, now: float) -> None:
