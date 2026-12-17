@@ -170,6 +170,87 @@ class PacketMergeReleaseTest(ReleaseFixtureMixin, unittest.TestCase):
         self.assertEqual(later["tag"], "v1.11.8")
         self.assertEqual(self.remote_head(), first["release_sha"])
 
+    def test_an_unattested_tag_after_the_window_reconciles_staging(self):
+        # #10743: the tag was pushed, its staging never proved it (busy window
+        # expired, crash). The old packet is reconciled and staged, never
+        # consumed as already-released.
+        first = self.run_tick(_paris(10, 6))
+        self.assertEqual(first["result"], "released", first)
+        sha = first["release_sha"]
+        os.unlink(release_cutoff.attestation_path(sha))
+        os.unlink(release_cutoff.state_path(self.cfg))
+        later = self.run_tick(_paris(12))
+        self.assertEqual(later["result"], "reconciled", later)
+        self.assertEqual(later["release_sha"], sha)
+        self.assertEqual(later["tag"], "v1.11.8")
+        self.assertEqual(later["staging"]["exit"], 0, later)
+        self.assertTrue(os.path.exists(release_cutoff.attestation_path(sha)))
+        self.assertEqual(self.git(self.clone, "rev-parse", "v1.11.8^{commit}"), sha)
+        slot = release_cutoff.load_state(self.cfg)["projects"]["ameesh"]
+        self.assertEqual(slot["last_cutoff"], _paris(10))
+        self.assertEqual(slot["last_result"], "reconciled")
+
+    def test_an_unattested_tag_after_the_window_waits_for_queued_staging(self):
+        first = self.run_tick(_paris(10, 6))
+        self.assertEqual(first["result"], "released", first)
+        sha = first["release_sha"]
+        os.unlink(release_cutoff.attestation_path(sha))
+        os.unlink(release_cutoff.state_path(self.cfg))
+        queued = {"exit": 75, "queued": True, "request": "req-1",
+                  "request_state": "running", "request_host": "ameesh-agents-1",
+                  "duration_s": 0.0, "log": "", "summary": [], "attestation": None}
+        with mock.patch.object(release_cutoff, "maybe_staging",
+                               return_value=queued):
+            later = self.run_tick(_paris(12))
+        self.assertEqual(later["result"], "reconciled", later)
+        self.assertTrue(later["staging_pending"])
+        self.assertEqual(later["release_sha"], sha)
+        self.assertEqual(self.git(self.clone, "rev-parse", "v1.11.8^{commit}"), sha)
+        slot = release_cutoff.load_state(self.cfg)["projects"].get("ameesh", {})
+        self.assertNotIn("last_cutoff", slot)
+
+    def test_an_unattested_tag_behind_a_live_holder_is_not_consumed(self):
+        first = self.run_tick(_paris(10, 6))
+        self.assertEqual(first["result"], "released", first)
+        sha = first["release_sha"]
+        os.unlink(release_cutoff.attestation_path(sha))
+        os.unlink(release_cutoff.state_path(self.cfg))
+        busy = release_cutoff.ReleaseBusy(
+            "staging execution busy; request not replaced")
+        with mock.patch.object(release_cutoff, "maybe_staging", side_effect=busy):
+            with self.assertRaises(release_cutoff.ReleaseBusy):
+                self.run_tick(_paris(12))
+        slot = release_cutoff.load_state(self.cfg)["projects"].get("ameesh", {})
+        self.assertNotIn("last_cutoff", slot)
+        self.assertNotEqual(slot.get("last_result"), "already-released")
+        self.assertEqual(self.git(self.clone, "rev-parse", "v1.11.8^{commit}"), sha)
+
+    def test_an_unattested_tag_after_the_window_never_downgrades_a_newer_tag(self):
+        first = self.run_tick(_paris(10, 6))
+        self.assertEqual(first["result"], "released", first)
+        sha = first["release_sha"]
+        os.unlink(release_cutoff.attestation_path(sha))
+        os.unlink(release_cutoff.state_path(self.cfg))
+        stamp = datetime.fromtimestamp(_paris(10, 30),
+                                       ZoneInfo("Europe/Paris")).isoformat()
+        with mock.patch.dict(os.environ, {"GIT_COMMITTER_DATE": stamp}):
+            self.git(self.seed, "fetch", "-q", "origin")
+            self.git(self.seed, "checkout", "-q", "main")
+            self.git(self.seed, "reset", "-q", "--hard", "origin/main")
+            self.write("newer.txt", "x\n")
+            self.commit("newer content")
+            new_sha = self.git(self.seed, "rev-parse", "HEAD")
+            self.git(self.seed, "tag", "-a", "v1.11.9", "-m", "ameesh 1.11.9")
+            self.git(self.seed, "push", "-q", "origin", "main", "--tags")
+        later = self.run_tick(_paris(12))
+        self.assertEqual(later["result"], "reconciled", later)
+        self.assertEqual(later["version"], "1.11.9")
+        self.assertEqual(later["tag"], "v1.11.9")
+        self.assertEqual(later["release_sha"], new_sha)
+        self.assertEqual(self.git(self.clone, "rev-parse", "v1.11.8^{commit}"), sha)
+        self.assertEqual(self.git(self.clone, "rev-parse", "v1.11.9^{commit}"), new_sha)
+        self.assertTrue(os.path.exists(release_cutoff.attestation_path(new_sha)))
+
     def test_a_red_head_is_not_released_and_its_merge_is_not_consumed(self):
         red = {"green": False, "negative": ["tests (unit)"]}
         report = self.run_tick(_paris(10, 6), reading=red, green=self.base_sha)
