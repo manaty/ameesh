@@ -459,8 +459,11 @@ def publish_venv_attestation() -> str | None:
     A non-dumpable process hides `/proc/<pid>/exe` from its peers, while the
     update's `controler` must compare it with the interpreter of the current
     venv. The process publishes what only it can still read: its pid, its start
-    in clock ticks (a recycled pid has another one) and the device and inode of
-    its executable. No secret, mode 0600.
+    in clock ticks (a recycled pid has another one), the device and inode of
+    its executable and its resolved path. The path lets the reader distinguish
+    a system interpreter replaced after startup (#10741, ``(deleted)``) from a
+    contradicting executable; it stays advisory when absent (older records).
+    No secret, mode 0600.
 
     Accepted limit: a process of the same user can forge this file. `controler`
     proves the health of a host, this is not a security boundary.
@@ -487,9 +490,18 @@ def publish_venv_attestation() -> str | None:
     path = os.path.join(folder, "%d.json" % pid)
     temporary = "%s.%d.tmp" % (path, pid)
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        exe_path = os.readlink(os.path.join(PROC, "self", "exe"))
+    except OSError:
+        exe_path = ""
+    if exe_path.endswith(" (deleted)"):
+        exe_path = ""
     with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-        json.dump({"pid": pid, "start_ticks": ticks,
-                   "exe_dev": exe.st_dev, "exe_ino": exe.st_ino}, stream)
+        payload = {"pid": pid, "start_ticks": ticks,
+                   "exe_dev": exe.st_dev, "exe_ino": exe.st_ino}
+        if exe_path:
+            payload["exe_path"] = exe_path
+        json.dump(payload, stream)
     os.replace(temporary, path)
     return path
 
