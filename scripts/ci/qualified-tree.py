@@ -28,6 +28,12 @@ ne touche que la ligne de version de `pyproject.toml`, `docs/versions/*.md`
 et une ligne de release de la roadmap (`roadmap_release.valid_patch`), comme
 `cutoff_commit` du job `plan` et `packet_automerge._cutoff_commit`.
 
+#10721 — si le paquet a lui aussi changé `site/docs/roadmap.md`, ce seul
+fichier est toléré quand `roadmap_release.insert` de la ligne générée de la
+coupure reproduit exactement base -> ancienne `main` et tête -> commit poussé
+(fichiers ordinaires 100644, marqueurs uniques) ; tout autre fichier changé
+des deux côtés garde `landing_touched_by_packet`.
+
 Toute lecture incomplète, ambiguë, en échec, ou tout autre événement rend
 `reuse=false` : la suite complète reste due (fermé par défaut). La décision
 est un module pur, testable hors Actions (`tests/test_5729_qualified_tree.py`).
@@ -62,6 +68,7 @@ MAX_LANDINGS = 5
 #: #10414 : les chemins qu'un atterrissage de coupure peut toucher
 PYPROJECT = "pyproject.toml"
 NOTES_DIR = "docs/versions"
+ROADMAP = "site/docs/roadmap.md"
 VERSION_LINE = re.compile(r'^version\s*=\s*"[^"\s]+"\s*$')
 
 
@@ -333,12 +340,7 @@ def _git(*args: str) -> str:
 
 def _roadmap_patch_valid(patch: str) -> bool:
     """La ligne de release de la roadmap (`ameesh.roadmap_release`)."""
-    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..",
-                       "src")
-    if src not in sys.path:
-        sys.path.insert(0, src)
-    from ameesh.roadmap_release import valid_patch
-    return bool(valid_patch(patch))
+    return bool(_roadmap_module().valid_patch(patch))
 
 
 def _version_patch(patch: str) -> bool:
@@ -367,7 +369,7 @@ def _landing_delta(git, old: str, new: str, *, require_release: bool) -> None:
             _require(_version_patch(git("diff", "-U0", old, new, "--", name)),
                      "landing_not_version")
             continue
-        if name == "site/docs/roadmap.md":
+        if name == ROADMAP:
             _require(_roadmap_patch_valid(git("diff", "-U0", old, new, "--",
                                               name)), "landing_not_roadmap")
             continue
@@ -377,7 +379,7 @@ def _landing_delta(git, old: str, new: str, *, require_release: bool) -> None:
         _require("ameesh-release:" in message, "landing_not_release")
 
 
-def landing_between(git, sha: str, head: str) -> list:
+def landing_between(git, sha: str, head: str, *, blob=None) -> list:
     """#10414 : les atterrissages de coupure qui séparent `head` de `sha`.
 
     `sha` (le commit poussé) doit avoir exactement deux parents, l'ancienne
@@ -388,7 +390,8 @@ def landing_between(git, sha: str, head: str) -> list:
     `packet_automerge._cutoff_commit` (#10416) ; et le diff `head -> sha`
     lui-même ne touche que ces mêmes lignes (une résolution de conflit ne
     glisse rien d'autre). Toute autre forme lève `ProofError` : la suite
-    complète reste due.
+    complète reste due. `blob` (#10721) : `oid -> bytes`, lecteur brut ;
+    absent, une roadmap changée par le paquet garde la suite complète.
     """
     _require(SHA.fullmatch(head or ""), "landing_unreadable")
     parents = git("rev-list", "--parents", "-n", "1", sha).split()
@@ -425,11 +428,97 @@ def landing_between(git, sha: str, head: str) -> list:
                      old_main).splitlines())
     _require(pushed == landed, "landing_not_reproduced")
     for name in sorted(pushed):
-        _require(_entry(git, base, name) == _entry(git, head, name),
-                 "landing_touched_by_packet")
+        if _entry(git, base, name) != _entry(git, head, name):
+            # #10721 : seule la roadmap peut avoir été changée des deux
+            # côtés, et seulement si la ligne générée de la coupure s'y
+            # insère à l'identique (octet pour octet) des deux côtés.
+            _require(name == ROADMAP and blob is not None,
+                     "landing_touched_by_packet")
+            _roadmap_reproduced(git, blob, base=base, head=head,
+                                old_main=old_main, sha=sha)
+            continue
         _require(_entry(git, sha, name) == _entry(git, old_main, name),
                  "landing_not_reproduced")
     return commits
+
+
+def _regular_blob(git, blob, commit: str, name: str) -> str:
+    """Le texte UTF-8 de `name`, fichier ordinaire 100644, sinon refus."""
+    entry = _entry(git, commit, name).split()
+    _require(len(entry) == 3 and entry[0] == "100644" and entry[1] == "blob"
+             and SHA.fullmatch(entry[2]), "roadmap_not_regular")
+    raw = blob(entry[2])
+    _require(isinstance(raw, bytes), "roadmap_unreadable")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ProofError("roadmap_unreadable") from exc
+
+
+def _generated(page: str) -> list:
+    """Les lignes du bloc généré, marqueurs uniques et ordonnés, sinon refus."""
+    module = _roadmap_module()
+    begin, end = module.BEGIN, module.END
+    _require(page.count(begin) == 1 and page.count(end) == 1,
+             "roadmap_markers")
+    start, stop = page.index(begin) + len(begin), page.index(end)
+    _require(start < stop, "roadmap_markers")
+    return [line for line in page[start:stop].splitlines() if line]
+
+
+def _roadmap_reproduced(git, blob, *, base: str, head: str, old_main: str,
+                        sha: str) -> None:
+    """#10721 : la roadmap changée par le paquet ET par la coupure.
+
+    Preuve stricte, limitée à `site/docs/roadmap.md` : les quatre entrées
+    (base, tête, ancienne `main`, commit poussé) sont des fichiers ordinaires
+    100644 ; l'ancienne `main` n'ajoute au bloc généré de la base qu'une
+    ligne L, à sa fin ; chaque page a des marqueurs uniques et ordonnés ;
+    `roadmap_release.insert(base, L)` rend exactement l'ancienne `main` et
+    `insert(tête, L)` rend exactement le commit poussé (et ajoute L). Ce que
+    le paquet a changé dans la page (même une ligne du bloc) a été testé :
+    le contenu poussé est le contenu testé plus la seule ligne générée.
+    Tout écart lève `ProofError` : la suite complète reste due.
+    """
+    insert = _roadmap_module().insert
+    pages = {}
+    for label, commit in (("base", base), ("head", head),
+                          ("main", old_main), ("sha", sha)):
+        pages[label] = _regular_blob(git, blob, commit, ROADMAP)
+    base_lines = _generated(pages["base"])
+    main_lines = _generated(pages["main"])
+    _generated(pages["head"])
+    _generated(pages["sha"])
+    _require(len(main_lines) == len(base_lines) + 1
+             and main_lines[:-1] == base_lines, "roadmap_not_one_line")
+    line = main_lines[-1]
+    try:
+        landed = insert(pages["base"], line)
+        pushed = insert(pages["head"], line)
+    except ValueError as exc:
+        raise ProofError("roadmap_not_insertable") from exc
+    _require(landed.encode("utf-8") == pages["main"].encode("utf-8"),
+             "roadmap_landing_not_insert")
+    _require(pushed != pages["head"], "roadmap_not_one_line")
+    _require(pushed.encode("utf-8") == pages["sha"].encode("utf-8"),
+             "landing_not_reproduced")
+
+
+def _roadmap_module():
+    """`ameesh.roadmap_release`, lu depuis `src/` du checkout."""
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..",
+                       "src")
+    if src not in sys.path:
+        sys.path.insert(0, src)
+    from ameesh import roadmap_release
+    return roadmap_release
+
+
+def _blob(oid: str) -> bytes:
+    """Le contenu brut d'un objet blob du checkout (jamais retaillé)."""
+    _require(SHA.fullmatch(oid or ""), "roadmap_unreadable")
+    return subprocess.run(["git", "cat-file", "blob", oid], check=True,
+                          capture_output=True).stdout
 
 
 def _entry(git, commit: str, name: str) -> str:
@@ -462,7 +551,8 @@ def decide(env=None, *, get=None, git=None) -> dict:
     result = qualify(event=event, ref=ref, repo=repo, sha=sha, tree=tree,
                      get=get,
                      server=env.get("GITHUB_SERVER_URL") or "https://github.com",
-                     landing=lambda head: landing_between(git, sha, head))
+                     landing=lambda head: landing_between(git, sha, head,
+                                                         blob=_blob))
     result["detail"] = _detail(result)
     return result
 
