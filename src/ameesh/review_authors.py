@@ -2882,10 +2882,11 @@ def _structural_declaration_rows(repo: str, head: str, sha: str, path: str,
     est imposée par le format de toute entrée du lot : une réécriture complète
     la reproduit à l'identique, et elle faisait survivre la famille reportée
     (Nexlink #10137). Elle n'est ignorée que si **chaque** entrée que le
-    commit a ajoutée ou modifiée et qui la porte est réécrite dans la tête
-    (même chemin SQL et même `checksum` introuvables) : le fichier visé a
-    changé, son SQL et son rollback se jugent sur leur propre contenu. Une
-    entrée intacte dans la tête garde la règle normale. Une lecture
+    commit a ajoutée ou modifiée et qui la porte est réécrite dans la tête :
+    son `checksum` n'y est plus sous aucun chemin, et le SQL déclaré, lu à
+    `sha`, n'y est plus sous aucun chemin (un renommage n'est pas une
+    réécriture, B cx2). Le fichier visé a changé, son SQL et son rollback se
+    jugent sur leur propre contenu. Une entrée intacte garde la règle normale. Une lecture
     impossible ou ambiguë n'ignore rien (le doute conserve l'auteur)."""
     if path != _STAGING_DECLARATIONS:
         return {}
@@ -2908,6 +2909,19 @@ def _structural_declaration_rows(repo: str, head: str, sha: str, path: str,
         before = {}
     touched = {target: entry for target, entry in after.items()
                if before.get(target) != entry}
+    checksums = {entry.get("checksum") for entry in now.values()}
+
+    def rewritten(target: str, entry: Mapping) -> bool:
+        # #10717 B (cx2) : un renommage n'est pas une réécriture. Le même
+        # `checksum` sous n'importe quel chemin de la tête, ou le blob du SQL
+        # déclaré (tel qu'il était à `sha`) retrouvé n'importe où dans la
+        # tête, garde l'entrée ; un SQL illisible à `sha` (déclaration posée
+        # avant son SQL) est un doute.
+        checksum = entry.get("checksum")
+        if not isinstance(checksum, str) or not checksum or checksum in checksums:
+            return False
+        return _post_blob_in_head(repo, head, sha, target, cache) is False
+
     ignored = {}
     for line, name in keys.items():
         try:
@@ -2919,10 +2933,8 @@ def _structural_declaration_rows(repo: str, head: str, sha: str, path: str,
                     and type(entry[name]) is type(value)]
         if not carriers:
             continue                    # entrée introuvable : doute
-        if any(isinstance(now.get(target), dict)
-               and now[target].get("checksum") == entry.get("checksum")
-               for target, entry in carriers):
-            continue                    # entrée intacte : règle normale
+        if any(not rewritten(target, entry) for target, entry in carriers):
+            continue                    # entrée intacte ou doute : règle normale
         ignored[line] = name
     return ignored
 

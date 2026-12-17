@@ -156,6 +156,44 @@ class StructuralDeclarationSurvivalTest(TestCase):
         head = self.rewrite()
         self.assertTrue(self.survives(head, decision))
 
+    def test_a_renamed_declaration_in_a_separate_commit_keeps_its_author(self):
+        # B cx2 : le SQL et son entrée sont posés par un commit, la décision
+        # par un autre (codex), qui touche aussi un autre fichier. La tête
+        # renomme la migration sans changer son contenu (même checksum) et
+        # réécrit l'autre fichier : un renommage n'est pas une réécriture, la
+        # ligne de décision de codex survit.
+        old = "supabase/migrations/831_page_host_server_reenrol_repair.sql"
+        new = "supabase/migrations/847_page_host_server_reenrol_repair.sql"
+        declared = {"checksum": "4f" * 32, "lot": 10137,
+                    "restore": "supabase/rollback/847_restore.sql"}
+        self.repo.write(old, CODEX_SQL)
+        self.repo.write(DECLARATIONS, _policy({old: dict(declared)}))
+        self.base = self.repo.commit("rel-01: SQL et entrée", agent="rel01")
+        self.repo.write(DECLARATIONS, _policy({old: _entry("4f" * 32)}))
+        self.repo.write("src/page_host.ts",
+                        "export const decidedByCodex = true;\n")
+        decision = self.repo.commit("codex1: décision", agent="codex1")
+        self.repo.git("mv", old, new)
+        self.repo.write(DECLARATIONS, _policy({new: _entry("4f" * 32)}))
+        self.repo.write("src/page_host.ts", "export const rewritten = true;\n")
+        head = self.repo.commit("claude2: renommage", agent="claude2")
+        self.assertTrue(self.survives(head, decision))
+        self.assertNotIn(("structural-ignored", head, decision), self.cache)
+
+    def test_a_renamed_sql_with_a_new_checksum_is_not_a_rewrite(self):
+        # Le blob du SQL déclaré, retrouvé sous un autre chemin de la tête,
+        # garde l'entrée même si son checksum a changé.
+        codex = _write_codex(self.repo)
+        self.repo.git("mv",
+                      "supabase/migrations/847_page_host_server_reenrol_repair.sql",
+                      "supabase/migrations/848_page_host_server_reenrol_repair.sql")
+        self.repo.write(DECLARATIONS, _policy({
+            "supabase/migrations/848_page_host_server_reenrol_repair.sql":
+                _entry("ab" * 32)}))
+        head = self.repo.commit("claude2: renumérotation", agent="claude2")
+        self.assertTrue(self.survives(head, codex))
+        self.assertNotIn(("structural-ignored", head, codex), self.cache)
+
     def test_free_text_and_checksum_are_never_structural(self):
         for line in ('"checksum": "%s",' % ("ea" * 32),
                      '"previous_writes_justification": "x",',
