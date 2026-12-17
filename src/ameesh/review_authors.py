@@ -113,6 +113,7 @@ import codecs
 import contextlib
 import contextvars
 import difflib
+import hashlib
 import os
 import re
 import tempfile
@@ -3014,6 +3015,156 @@ def _renamed_target(repo: str, head: str, sha: str, path: str, cache: dict):
     return renames.get(path, "")
 
 
+#: #10736 : la ligne `checksum` d'une entrée de déclaration staging.
+_CHECKSUM_LINE = re.compile(r'^\s*"checksum"\s*:\s*"([0-9a-f]{64})"\s*,?\s*$')
+
+
+def _renumbering(renames: Mapping) -> Optional[tuple]:
+    """#10736 : le numéro `(ancien, nouveau)` que changent **tous** les
+    renommages numérotés (`830_x.sql` → `831_x.sql`), `()` si aucun ne
+    change de numéro (`src/foo.py` → `src/bar.py`), None si deux numéros
+    différents. Un renommage sans numéro peut côtoyer la renumérotation
+    (B dev5) : ses lignes suivent la même règle (`_renumbered_line`)."""
+    pairs = set()
+    for old, new in renames.items():
+        before = re.split(r"(\d+)", old)
+        after = re.split(r"(\d+)", new)
+        changed = ([(a, b) for a, b in zip(before, after) if a != b]
+                   if len(before) == len(after) else None)
+        if (changed is not None and len(changed) == 1
+                and changed[0][0].isdigit() and changed[0][1].isdigit()):
+            pairs.add(changed[0])
+    if not pairs:
+        return ()
+    return pairs.pop() if len(pairs) == 1 else None
+
+
+def _blob_sha256(repo: str, rev: str, path: str) -> Optional[str]:
+    """Le sha256 des octets de `rev:path` (le checksum staging), None si
+    illisible."""
+    try:
+        proc = _read_git(repo, "show", "%s:%s" % (rev, path))
+    except (canon.GitError, canon.GitDeadline, plan_git.MergeProbeError):
+        return None
+    if proc.returncode:
+        return None
+    return hashlib.sha256(proc.stdout).hexdigest()
+
+
+def _renumbered_checksums(repo: str, sha: str, renames: Mapping,
+                          cache: dict) -> set:
+    """#10736 B (cx2, dev5) : les paires `(ancien, nouveau)` de checksum
+    staging **prouvées** : l'entrée de l'ancien chemin au parent porte le
+    sha256 de l'ancien fichier, celle du nouveau chemin au commit le sha256
+    du fichier renuméroté. Toute autre valeur reste un contenu."""
+    parent = str(sha) + "^"
+    before = _declaration_entries(repo, parent, cache) or {}
+    after = _declaration_entries(repo, sha, cache) or {}
+    proven = set()
+    for old, new in renames.items():
+        was, now = before.get(old), after.get(new)
+        if not isinstance(was, dict) or not isinstance(now, dict):
+            continue
+        if (was.get("checksum") == _blob_sha256(repo, parent, old)
+                and now.get("checksum") == _blob_sha256(repo, sha, new)):
+            proven.add((was.get("checksum"), now.get("checksum")))
+    return proven
+
+
+def _renumbered_line(path: str, before: str, after: str, number,
+                     checksums=frozenset()) -> bool:
+    """#10736 : `before` → `after` ne change-t-il que le numéro ?
+
+    Les occurrences de l'ancien numéro devenues le nouveau, rien d'autre
+    (y compris dans un littéral : `83000000-…` → `83100000-…`, ou un
+    commentaire) ; ou le `checksum` de la déclaration staging, si la paire est
+    prouvée par recalcul (`_renumbered_checksums`). Toute autre ligne est un
+    contenu (B cx2/dev5 : un commentaire réécrit en est un)."""
+    if number and before.replace(number[0], number[1]) == after:
+        return True
+    if path != _STAGING_DECLARATIONS:
+        return False
+    was, now = _CHECKSUM_LINE.match(before), _CHECKSUM_LINE.match(after)
+    return bool(was and now and (was.group(1), now.group(1)) in checksums)
+
+
+def _rename_only_sources(repo: str, sha: str, cache: dict) -> dict:
+    """#10736 : les chemins renommés par un commit de **pur renommage ou
+    renumérotation** (`{ancien: nouveau}`), `{}` pour tout autre commit.
+
+    Pur renommage : le diff du commit lu avec `-M` ne porte que des `R` (au
+    moins un) et des `M`. Sans numéro changé par les renommages, aucune ligne
+    ne change. Sinon tous les renommages changent le même numéro (`830` →
+    `831`), chaque hunk remplace ligne pour ligne, et chaque ligne remplacée
+    ne change que ce numéro, ou le checksum prouvé (`_renumbered_line`).
+    Aucun fichier ajouté ou supprimé, aucun retrait ni ajout pur, aucune
+    substitution métier (B cx2/dev5). Le retrait de l'ancien chemin est alors
+    le renommage lui-même : il ne prouve aucun contenu d'auteur. Une lecture
+    impossible ou un doute rend `{}` (la règle #3220 s'applique)."""
+    key = ("rename-only", sha)
+    if key not in cache:
+        cache[key] = {}
+        parent = str(sha) + "^"
+        status = _read_out(repo, "diff", "--name-status", "-z", "-M",
+                           parent, sha)
+        text = _read_out(repo, "diff", "-M", "--no-color", "--unified=0",
+                         parent, sha)
+        if status is None or text is None:
+            return cache[key]
+        renames = {}
+        fields = str(status).split("\0")
+        at = 0
+        while at < len(fields):
+            code = fields[at]
+            if not code:
+                at += 1
+            elif code[0] == "R" and at + 2 < len(fields):
+                renames[fields[at + 1]] = fields[at + 2]
+                at += 3
+            elif code == "M" and at + 1 < len(fields):
+                at += 2
+            else:
+                return cache[key]       # A, D, C, T ou lecture tronquée
+        number = _renumbering(renames) if renames else None
+        if number is None:
+            return cache[key]
+        checksums = (_renumbered_checksums(repo, sha, renames, cache)
+                     if number else set())
+        path, removed, added, hunk = "", [], [], False
+
+        def replaced() -> bool:
+            return bool(number) and len(removed) == len(added) and all(
+                _renumbered_line(path, before, after, number, checksums)
+                for before, after in zip(removed, added))
+
+        for line in str(text).splitlines():
+            if line.startswith("diff --git ") or line.startswith("@@"):
+                if hunk and not replaced():
+                    return cache[key]   # retrait, ajout ou contenu métier
+                removed, added = [], []
+                hunk = line.startswith("@@")
+                if not hunk:
+                    path = ""
+                continue
+            if not hunk:
+                if line.startswith("Binary files ") \
+                        or line.startswith("GIT binary patch"):
+                    return cache[key]
+                if line.startswith("+++ b/"):
+                    path = _git_unquote(line[len("+++ b/"):])
+                continue
+            if line.startswith("-"):
+                removed.append(line[1:])
+            elif line.startswith("+"):
+                added.append(line[1:])
+            elif line.startswith("\\"):
+                continue                # « No newline at end of file »
+        if hunk and not replaced():
+            return cache[key]
+        cache[key] = renames
+    return cache[key]
+
+
 def _tree_blobs(repo: str, rev: str, cache: dict):
     """`{blob: {chemins}}` de l'arbre de `rev`, None si la lecture échoue.
 
@@ -3757,7 +3908,13 @@ def _commit_survives(repo: str, head: str, sha: str, cache: dict,
     puis aux lignes copiées, cherchées à leur seul chemin (un chemin absent
     reste un doute, sauf le cas #3220 B2 ci-dessus) : une copie retirée ne
     garde pas son correcteur (B1). Un diff sans ligne significative conserve
-    l'auteur."""
+    l'auteur.
+
+    #10736 : un commit de pur renommage ou de pure renumérotation
+    (`_rename_only_sources`) ne survit que par ses lignes remplacées ; le
+    contenu inchangé qu'il déplace n'est pas le sien, et le retrait de ses
+    anciens chemins n'est que le renommage (pas de doute B8). Tout autre
+    commit garde la règle #3220."""
     if not _local_reads(repo, [head, sha, sha + "^", base], cache):
         return True
     parsed = _commit_lines(repo, sha)
@@ -3766,8 +3923,42 @@ def _commit_survives(repo: str, head: str, sha: str, cache: dict,
     adds, removes, binary = parsed
     if binary:
         return True
+    # #10736 : lu sans renommages, un pur renommage « ajoute » tout le contenu
+    # inchangé au nouveau chemin et le « retire » de l'ancien ; ce contenu
+    # était dans le parent, il n'est pas l'écrit du commit. Seules les lignes
+    # remplacées (`830` → `831`) le sont.
+    renamed = ({} if not (set(adds) - set(removes) and set(removes) - set(adds))
+               else _rename_only_sources(repo, sha, cache))
+    for old, new in renamed.items():
+        kept = {row.strip() for row in removes.get(old, ())}
+        carried = {row.strip() for row in adds.get(new, ())}
+        adds[new] = [row for row in adds.get(new, ()) if row.strip() not in kept]
+        removes[old] = [row for row in removes.get(old, ())
+                        if row.strip() not in carried]
     added = [(path, row) for path, rows in adds.items() for row in rows
              if _meaningful_line(row)]
+    if renamed and not added:
+        # #10736 B (dev5) : un renommage sans ligne remplacée significative
+        # n'a écrit que ses nouveaux chemins et leur contenu ; il survit tant
+        # qu'une ligne significative de ce contenu est encore au nouveau
+        # chemin dans la tête (lecture impossible : doute), sinon non. Ce
+        # n'est pas le diff vide du repli final, qui garde l'auteur.
+        for new in renamed.values():
+            absent = _path_absent(repo, head, new, cache)
+            if absent is None:
+                return True
+            if absent:
+                continue
+            now = _head_lines(repo, head, new, cache)
+            text = _read_out(repo, "show", "%s:%s" % (sha, new))
+            if now is None or text is None:
+                return True
+            if any(_meaningful_line(row) and row.strip() in now
+                   for row in str(text).splitlines()):
+                return True
+        cache[("rename-only-ignored", head, sha)] = {
+            "renames": dict(sorted(renamed.items()))}
+        return False
     # #10717 : les lignes structurelles d'une entrée de déclaration staging
     # réécrite ne prouvent aucun contenu d'auteur ; elles sont tracées
     # (`structural_declaration_trace`).
@@ -3936,6 +4127,16 @@ def _commit_survives(repo: str, head: str, sha: str, cache: dict,
                     absent_after = _path_absent(repo, sha, path, cache)
                     if absent_head is None or absent_after is None:
                         return True
+                    if absent_head and path in _rename_only_sources(
+                            repo, sha, cache):
+                        # #10736 : un pur renommage retire l'ancien chemin
+                        # pour le poser au nouveau ; ce retrait ne porte
+                        # aucun contenu d'auteur et ses additions, qui le
+                        # portaient, ont toutes disparu (tracé).
+                        cache[("rename-only-ignored", head, sha)] = {
+                            "renames": dict(sorted(_rename_only_sources(
+                                repo, sha, cache).items()))}
+                        continue
                     if absent_head and not absent_after:
                         # #3220 B5 (revue cx2) : le fichier corrigé a pu être
                         # déplacé ; le retrait subsiste alors au nouveau
@@ -5159,7 +5360,9 @@ def _carried_from_previous(db, item: Mapping, milestone: Optional[Mapping],
 
     def trace_structural(commit: str) -> None:
         """#10717 : la lecture nomme les lignes structurelles de déclaration
-        staging qu'elle n'a pas comptées pour la survie de `commit`."""
+        staging qu'elle n'a pas comptées pour la survie de `commit` ; #10736 :
+        et le pur renommage dont elle a ignoré les retraits, s'il ne survit
+        plus."""
         ignored = file_cache.get(("structural-ignored", head_sha, commit))
         if ignored and exclusions_out is not None:
             exclusions_out.append({
@@ -5168,6 +5371,16 @@ def _carried_from_previous(db, item: Mapping, milestone: Optional[Mapping],
                           "(#10717) : %s [%s]" % (ignored["path"],
                                                   ", ".join(ignored["keys"])),
                 "path": ignored["path"], "keys": list(ignored["keys"])})
+        renamed = file_cache.get(("rename-only-ignored", head_sha, commit))
+        if (renamed and exclusions_out is not None
+                and survival.get(commit) is False):
+            exclusions_out.append({
+                "commit": commit, "head": head_sha,
+                "reason": "pur renommage, retraits des anciens chemins "
+                          "ignorés pour la survie (#10736) : %s" % ", ".join(
+                              "%s → %s" % pair
+                              for pair in renamed["renames"].items()),
+                "renames": dict(renamed["renames"])})
 
     def obsolete_missing(commit: str, *, stored: bool, freeze_head: str,
                          freeze_actor: str) -> bool:

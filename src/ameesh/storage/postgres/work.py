@@ -564,6 +564,13 @@ def _retry_deadlock(writer):
     return wrapped
 
 
+def _lock_migration_repos(tx, repositories):
+    """The repository locks of L122 writers, in canonical order (#10724)."""
+    for repo in sorted(repositories):
+        tx.execute("SELECT pg_advisory_xact_lock(hashtextextended("
+                   "current_schema() || ':migration-repo:' || %s, 0))", ('github.com/' + repo,))
+
+
 def _lock_migration_writer(tx, item_id, proposed=None):
     """Take repository locks before the lot and recheck its observed scope."""
     before = tx.query('SELECT migration_repo FROM work_items WHERE id = %s', (int(item_id),))
@@ -573,9 +580,7 @@ def _lock_migration_writer(tx, item_id, proposed=None):
     repositories = {repo for repo in (previous, proposed) if repo}
     # A legacy reservation may move between repositories. Lock both old and
     # new in canonical order, including release's OLD repository.
-    for repo in sorted(repositories):
-        tx.execute("SELECT pg_advisory_xact_lock(hashtextextended("
-                   "current_schema() || ':migration-repo:' || %s, 0))", ('github.com/' + repo,))
+    _lock_migration_repos(tx, repositories)
     after = tx.query('SELECT migration_repo FROM work_items WHERE id = %s FOR NO KEY UPDATE',
                      (int(item_id),))
     if not after:
@@ -3308,6 +3313,13 @@ class WorkItems(interface.WorkItems):
                 `work_migration_reservations`, et le scalaire reste la réservation
                 principale. `release` libère tout, ou seulement `release_number`."""
         return self._dev.reserve_migration(item_id, repo, number, floor, note=note, actor=actor, issue_ref=issue_ref, release=release, release_number=release_number)
+
+    def transfer_migration(self, item_id, repo, number, *, note, actor, issue_ref,
+                           on_transfer=None, context=""):
+        """#10724 : voir `DevWork.transfer_migration`."""
+        return self._dev.transfer_migration(item_id, repo, number, note=note, actor=actor,
+                                            issue_ref=issue_ref, on_transfer=on_transfer,
+                                            context=context)
 
     def migration_holder(self, number, repo):
         """Le lot OUVERT qui tient ce numéro (#956 : un lot terminal ne le
