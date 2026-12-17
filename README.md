@@ -417,7 +417,15 @@ ameesh attach <agent> [--wait] [--ttl S] [--max 2h]  # bounded native session (L
 
 `attach` is for native harness features such as login, settings and debugging.
 The runner finishes its turn (`--wait`), puts the resident to sleep, then
-hands over the lease. A second attach is refused. Closing the native session
+hands over the lease. With `--wait`, a transient admission reason — a `lost`
+host republishing its readings, a `returning` host, a stale canon sync — is
+also waited for up to `--max`, printing what it waits for on stderr
+(`waiting: ...`) without writing into the TUI. A definitive reason
+(`draining`, a live release fence, a retired or expired-ephemeral agent, a
+missing responsible, a refused placement...) refuses immediately and names the
+`agent observe` admission reason; an unknown reason keeps the historical
+generic refusal. Refusal at `--max` cites the reason and expected recovery.
+A second attach is refused. Closing the native session
 returns the lease; pending inputs wake the resident on the same session.
 A harness that declares no interactive session is refused before the lease is
 taken — DeepSeek/dsh is headless-only (`dsh --profile agent` requires a task),

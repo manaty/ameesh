@@ -9,7 +9,7 @@ dur ni l'overage. Compteur journalisé ; l'auditeur le revoit dans 7 jours.
 Aucune dépense nouvelle : le quota du forfait est seulement consommé plus
 tôt. »
 
-Trois pièces, toutes déterministes :
+Quatre pièces, toutes déterministes :
 
 * **la marque** (`PACE_ONLY_MARK`) : `accounts.choose` l'ajoute à la raison
   de pause quand TOUS les comptes du harnais de l'agent sont retenus par leur
@@ -25,10 +25,19 @@ Trois pièces, toutes déterministes :
   compte choisi sans le rythme (`accounts.choose(paced=False)`, les règles
   absolues de L226b tiennent), QUE les demandes de relecture des lots où il
   est désigné ; chaque tour est journalisé (`JOURNAL_ACTION`) : le compteur
-  que l'auditeur revoit au plus tard le `REVIEW_BY`.
+  que l'auditeur revoit au plus tard le `REVIEW_BY` ;
+* **les refus** (#10749) : une pénurie évaluée puis refusée pour un autre
+  motif que l'allure (plafond dur, crédits fournisseur épuisés, blocage
+  d'authentification, arrêt, hôte fermé...) ou parce qu'elle n'atteint pas
+  `MIN_LOTS` est journalisée sous `REFUSED_ACTION`, une fois par
+  `(famille, motif)` et par fenêtre (`REFUSED_WINDOW_S`). Le compteur dit
+  ainsi combien de fois la règle a été évaluée et pourquoi elle n'a pas joué,
+  pour la prochaine revue de la décision (`NEXT_REVIEW_BY`).
 """
 from __future__ import annotations
 
+import json
+import os
 import time
 from typing import Iterable, Mapping, Optional
 
@@ -44,11 +53,19 @@ MIN_LOTS = 3
 JOURNAL_ACTION = "review_pace_relief"
 #: revue de l'auditeur : 7 jours après la décision (10/12)
 REVIEW_BY = "2026-12-17"
+#: la revue suivante de la décision (#10749), au plus tard le 17/01/2027
+NEXT_REVIEW_BY = "2027-01-17"
+#: l'action du journal d'activité qui compte chaque pénurie évaluée et refusée
+REFUSED_ACTION = "review_pace_relief_refused"
+#: une note de refus au plus par `(famille, motif)` et par fenêtre de 6 h
+REFUSED_WINDOW_S = 6 * 3600.0
 #: la pénurie est relue au plus toutes les `CACHE_S` secondes par processus :
 #: elle lit le journal des lots à valider, pas à chaque sondage de l'exécuteur
 CACHE_S = 120.0
 
 _cache: dict = {}
+#: repli mémoire du dédoublonnage des refus quand `state_dir` est absent/illisible
+_refused_seen: dict = {}
 
 
 def is_pace_only(text: str) -> bool:
@@ -108,15 +125,116 @@ def _awaited(designation: Mapping, listing, *, project: str, families, now: floa
     return out
 
 
-def compute(items, milestones, events, listing, *, families, now: float,
-            pilots: Optional[Mapping] = None, closed_hosts: Iterable[str] = ()) -> dict:
-    """`{famille: [lots]}` des familles en pénurie (calcul pur).
+def _shortage_families(designation: Mapping, listing, *, project: str, families,
+                       now: float, pilot: str, closed_hosts, by_name: Mapping,
+                       family_of: Mapping) -> set:
+    """Les familles dont ce lot attend un avis sans relecteur disponible, quel
+    que soit le motif de la retenue (allure, plafond dur, crédits épuisés,
+    authentification, arrêt, hôte fermé...).
 
-    `items` : lots ouverts (seuls ceux à valider comptent) ; `milestones` et
-    `events` : leurs jalons et journal. Une famille dont un relecteur est
-    disponible n'est jamais en pénurie (il sera désigné) ; une famille dont
-    un relecteur est retenu par autre chose que l'allure non plus : le doute
-    garde le rythme."""
+    Sert seulement au compteur des refus (#10749) : la pénurie qui ouvre le
+    tour d'exception reste celle, stricte, de `_awaited`."""
+    if not designation.get("freeze"):
+        return set()
+    try:
+        shortfall = int(designation.get("shortfall") or 0)
+    except (TypeError, ValueError):
+        shortfall = 0
+    if shortfall <= 0:
+        return set()
+    from . import review_family_paused
+    out = set()
+    for pause in review_family_paused.blocked(
+            designation, listing, project=project, families=families, now=now,
+            pilot=pilot, closed_hosts=closed_hosts, credits=True):
+        out.add(pause["family"])
+    seated = set()
+    for pending in designation.get("pending") or ():
+        name = str((pending.get("name") if isinstance(pending, Mapping)
+                    else pending) or "").strip()
+        if not name:
+            continue
+        family = family_of.get(name)
+        if family:
+            seated.add(family)
+            row = by_name.get(name)
+            if row is not None and not rd.is_available(row, closed_hosts=closed_hosts):
+                out.add(family)
+    authors = {str(value).strip().lower()
+               for value in designation.get("author_families") or () if str(value).strip()}
+    acquired = {str(value).strip().lower()
+                for value in designation.get("acquired_families") or () if str(value).strip()}
+    excluded = authors | acquired | seated
+    wanted = {str(value).strip().lower() for value in families or () if str(value).strip()}
+    grouped: dict = {}
+    for candidate in rd.candidates_from_registry(
+            listing, project=project, families=families, closed_hosts=closed_hosts):
+        name = str(candidate.name or "").strip()
+        family = str(candidate.family or "").strip().lower()
+        if (not name or not family or name == pilot or family in excluded
+                or family not in wanted):
+            continue
+        grouped.setdefault(family, []).append(candidate)
+    for family, rows in grouped.items():
+        if not any(candidate.available for candidate in rows):
+            out.add(family)
+    return out
+
+
+def hold_reason(row: Mapping, *, closed_hosts: Iterable[str] = ()) -> str:
+    """Le motif court d'une ligne indisponible, `pace_only` si seule l'allure
+    la retient ; '' si la ligne est disponible."""
+    row = dict(row or {})
+    closed = {str(host).strip() for host in closed_hosts or () if str(host).strip()}
+    if str(row.get("host") or "").strip() in closed:
+        return "host_closed"
+    if row.get("operator_paused"):
+        return "operator_paused"
+    if row.get("review_hold"):
+        return "review_hold"
+    if pace_only_row(row):
+        return "pace_only"
+    status = str(row.get("status") or "").strip().lower()
+    if status in ("dead", "stopped", "paused", "external"):
+        return status
+    text = str(row.get("status_text") or "").strip()
+    lowered = text.lower()
+    from . import provider_credits
+    if provider_credits.is_held(text):
+        return provider_credits.REASON
+    if lowered.startswith(rd.AUTH_BLOCKED_PREFIX):
+        return "auth_blocked"
+    if lowered.startswith(budget.PAUSE_PREFIX.strip().lower()):
+        if rd.is_short_window_pause(text):
+            return "short_window"
+        if any(marker in lowered for marker in (
+                "overage cap", "account cap", "organization cap",
+                "in overage", "hard cap")):
+            return "hard_cap"
+        if "summary margin" in lowered:
+            return "summary_margin"
+        return "budget_pause"
+    if lowered.startswith("accounts :"):
+        return "accounts_blocked"
+    if lowered.startswith("paused"):
+        return "operator_paused"
+    if lowered.startswith("hôte non prêt") or lowered.startswith("host "):
+        return "host_not_ready"
+    if not rd.is_available(row, closed_hosts=closed):
+        return "unavailable"
+    return ""
+
+
+def compute_report(items, milestones, events, listing, *, families, now: float,
+                   pilots: Optional[Mapping] = None,
+                   closed_hosts: Iterable[str] = ()) -> dict:
+    """`{"starved": {famille: [lots]}, "refused": {famille: {reason, lots}}}`.
+
+    `starved` est la pénurie qui ouvre le tour d'exception (inchangée) ;
+    `refused` nomme les pénuries évaluées puis refusées et leur motif :
+    `below_min_lots` quand seule l'allure retient mais trop peu de lots,
+    sinon le ou les motifs non-allure des relecteurs retenus. Une famille dont
+    un relecteur est disponible n'est jamais comptée."""
     from . import debit, work_lifecycle as lifecycle
     closed = {str(h).strip() for h in closed_hosts or () if str(h).strip()}
     by_name = {str(row.get("name") or "").strip(): row for row in listing}
@@ -132,6 +250,7 @@ def compute(items, milestones, events, listing, *, families, now: float,
         event.setdefault("at_ts", event.get("created_ts"))
         ev.setdefault(int(row["work_item_id"]), []).append(event)
     lots: dict = {}
+    shortages: dict = {}
     for item in items:
         if item.get("state") and item["state"] not in lifecycle.TO_VALIDATE:
             continue
@@ -141,12 +260,17 @@ def compute(items, milestones, events, listing, *, families, now: float,
         if not designation.get("freeze"):
             continue
         project = item.get("app") or ""
+        pilot = (pilots or {}).get(project) or ""
         for family in _awaited(designation, listing, project=project,
-                               families=families, now=now,
-                               pilot=(pilots or {}).get(project) or "",
+                               families=families, now=now, pilot=pilot,
                                closed_hosts=closed, by_name=by_name,
                                family_of=family_of):
             lots.setdefault(family, []).append(ident)
+        for family in _shortage_families(
+                designation, listing, project=project, families=families,
+                now=now, pilot=pilot, closed_hosts=closed,
+                by_name=by_name, family_of=family_of):
+            shortages.setdefault(family, []).append(ident)
     out = {}
     for family, held in lots.items():
         rows = [row for name, row in by_name.items()
@@ -162,7 +286,143 @@ def compute(items, milestones, events, listing, *, families, now: float,
             continue
         if len(set(held)) >= MIN_LOTS:
             out[family] = sorted(set(held))
-    return out
+    refused = {}
+    for family in sorted(set(shortages) | set(lots)):
+        if family in out:
+            continue
+        held = sorted(set(shortages.get(family) or ()) | set(lots.get(family) or ()))
+        if not held:
+            continue
+        open_rows = [row for name, row in by_name.items()
+                     if family_of.get(name) == family and _reviewer(row)
+                     and str(row.get("host") or "").strip() not in closed]
+        if any(rd.is_available(row, closed_hosts=closed) for row in open_rows):
+            continue
+        all_rows = [row for name, row in by_name.items()
+                    if family_of.get(name) == family and _reviewer(row)]
+        if not all_rows:
+            continue
+        if not open_rows:
+            reason = "host_closed"
+        else:
+            reasons = sorted({
+                hold_reason(row, closed_hosts=closed) for row in open_rows
+                if not pace_only_row(row)} - {""})
+            if reasons:
+                reason = "+".join(reasons)
+            elif len(held) < MIN_LOTS:
+                reason = "below_min_lots"
+            else:
+                continue
+        refused[family] = {"reason": reason, "lots": held}
+    return {"starved": out, "refused": refused}
+
+
+def compute(items, milestones, events, listing, *, families, now: float,
+            pilots: Optional[Mapping] = None, closed_hosts: Iterable[str] = ()) -> dict:
+    """`{famille: [lots]}` des familles en pénurie (calcul pur).
+
+    `items` : lots ouverts (seuls ceux à valider comptent) ; `milestones` et
+    `events` : leurs jalons et journal. Une famille dont un relecteur est
+    disponible n'est jamais en pénurie (il sera désigné) ; une famille dont
+    un relecteur est retenu par autre chose que l'allure non plus : le doute
+    garde le rythme. Les refus évalués sont dans `compute_report`."""
+    return compute_report(items, milestones, events, listing, families=families,
+                          now=now, pilots=pilots,
+                          closed_hosts=closed_hosts)["starved"]
+
+
+def refusal_window(now: float) -> float:
+    """Le début de la fenêtre de dédoublonnage du compteur des refus."""
+    return int(float(now) // REFUSED_WINDOW_S) * REFUSED_WINDOW_S
+
+
+def _claim_window(cfg, key: str, window: float) -> bool:
+    """Réserve `(famille, motif)` pour cette fenêtre ; faux si déjà réservé.
+
+    L'état vit sous `cfg.state_dir` (verrou de fichier) pour que plusieurs
+    processus du même hôte n'écrivent qu'une note par fenêtre ; sans état
+    local, un repli mémoire suffit à la même garantie dans le processus."""
+    state_dir = str(getattr(cfg, "state_dir", "") or "")
+    if state_dir:
+        path = os.path.join(state_dir, "review-pace-relief-refused.json")
+        try:
+            os.makedirs(state_dir, exist_ok=True)
+            import fcntl
+            with open(path + ".lock", "a+", encoding="utf-8") as lock_fh:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+                try:
+                    with open(path, encoding="utf-8") as fh:
+                        state = json.load(fh)
+                    if not isinstance(state, dict):
+                        state = {}
+                except (OSError, ValueError):
+                    state = {}
+                if state.get(key) == window:
+                    return False
+                horizon = 7 * 86400.0
+                state = {name: value for name, value in state.items()
+                         if isinstance(value, (int, float))
+                         and window - float(value) < horizon}
+                state[key] = window
+                tmp = path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump(state, fh, sort_keys=True)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp, path)
+                return True
+        except Exception:  # noqa: BLE001 - repli mémoire, le fil reste écrit
+            pass
+    seen = _refused_seen.setdefault(state_dir, {})
+    if seen.get(key) == window:
+        return False
+    seen[key] = window
+    return True
+
+
+def refusal_meta(*, family: str, reason: str, lots, window_start: float) -> dict:
+    """La ligne du compteur des refus (famille, motif, nombre de lots)."""
+    ordered = sorted({int(lot) for lot in lots})
+    return {"action": REFUSED_ACTION, "decision": DECISION,
+            "family": family, "reason": reason, "motif": reason,
+            "lots": ordered, "count": len(ordered),
+            "window_start": int(window_start), "window_s": int(REFUSED_WINDOW_S),
+            "review_by": NEXT_REVIEW_BY}
+
+
+def record_refusals(cfg, db, refused: Mapping, *, now: float) -> list:
+    """Journalise les pénuries évaluées puis refusées, une fois par
+    `(famille, motif)` et par fenêtre. Ne lève jamais : le rythme tient."""
+    from . import fil
+    written: list = []
+    window = refusal_window(now)
+    for family in sorted(refused or ()):
+        entry = dict((refused or {}).get(family) or {})
+        reason = str(entry.get("reason") or "").strip()
+        lots = sorted({int(lot) for lot in entry.get("lots") or ()})
+        if not reason or not lots:
+            continue
+        if not _claim_window(cfg, "%s|%s" % (family, reason), window):
+            continue
+        meta = refusal_meta(family=family, reason=reason, lots=lots,
+                            window_start=window)
+        text = ("Review pace relief refused (owner decision %s a): family %s "
+                "short of reviewers on %d lot(s) %s; reason: %s; the pace "
+                "rhythm holds. Counter deduplicated per (family, reason) and "
+                "%d h window from %s; next review by %s."
+                % (DECISION, family, len(lots),
+                   ", ".join("#%d" % lot for lot in lots), reason,
+                   int(REFUSED_WINDOW_S // 3600),
+                   time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(window)),
+                   NEXT_REVIEW_BY))
+        try:
+            fil.record(cfg, db, sender="ameesh", recipients=[], text=text,
+                       meta=meta)
+            written.append(family)
+        except Exception:  # noqa: BLE001 - un compteur ne casse pas le rythme
+            pass
+    return written
 
 
 def starved(cfg, db, *, now: Optional[float] = None, fresh: bool = False) -> dict:
@@ -172,13 +432,15 @@ def starved(cfg, db, *, now: Optional[float] = None, fresh: bool = False) -> dic
     un tour d'exception, l'exécuteur relit avec `fresh=True` — une pénurie
     terminée depuis moins de `CACHE_S` ne prolonge pas la dérogation d'allure
     (#10231). Une lecture impossible ne prouve aucune pénurie : `{}` (le
-    rythme tient)."""
+    rythme tient). Les pénuries évaluées puis refusées sont journalisées
+    (`REFUSED_ACTION`) au moment de la lecture, sans changer le résultat."""
     from . import mechanics, review_family_paused, storage
     now = time.time() if now is None else float(now)
     key = id(db)
     hit = _cache.get(key)
     if not fresh and hit is not None and now - hit[0] < CACHE_S:
         return hit[1]
+    refused: dict = {}
     try:
         families = mechanics.configured(cfg).families
         st = storage.of(db)
@@ -192,13 +454,21 @@ def starved(cfg, db, *, now: Optional[float] = None, fresh: bool = False) -> dic
         else:
             pilots, closed = review_family_paused.exclusions(
                 cfg, db, [row.get("app") or "" for row in items], listing)
-            result = compute(items, st.progress.lot_milestones(ids),
-                             st.progress.lot_events(ids), listing,
-                             families=families, now=now, pilots=pilots,
-                             closed_hosts=closed)
+            report = compute_report(items, st.progress.lot_milestones(ids),
+                                    st.progress.lot_events(ids), listing,
+                                    families=families, now=now, pilots=pilots,
+                                    closed_hosts=closed)
+            result = report["starved"]
+            refused = report["refused"]
     except Exception:  # noqa: BLE001 - doute : aucune exception au rythme
         result = {}
+        refused = {}
     _cache[key] = (now, result)
+    if refused:
+        try:
+            record_refusals(cfg, db, refused, now=now)
+        except Exception:  # noqa: BLE001 - un compteur ne casse pas le rythme
+            pass
     return result
 
 

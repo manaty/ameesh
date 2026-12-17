@@ -132,8 +132,12 @@ class AvatarAttachTest(PgTestCase):
     def setUp(self):
         super().setUp()
         self.register('avatar7630', 'claude', cwd=self.tmp)
-        self.db.execute("UPDATE agent_registry SET canon_ref = 'home:agents/avatar.md', responsible = 'human:alice', placement_ok = true, placement_profile = ameesh_placement_profile(host, harness, provider, model, credential_mode) WHERE name = 'avatar7630'")
-        self.db.execute("INSERT INTO canon_state (host, status) VALUES (%s, 'ok') ON CONFLICT (host, canon) DO UPDATE SET status = 'ok'", (self.cfg.host,))
+        sha = 'a' * 40
+        self.db.execute("UPDATE agent_registry SET canon_ref = %s, responsible = 'human:alice', placement_ok = true, placement_profile = ameesh_placement_profile(host, harness, provider, model, credential_mode) WHERE name = 'avatar7630'", ('home:agents/avatar.md@' + sha,))
+        # #10747: attach now follows the admission reasons of `agent observe`
+        # (fresh canon, pinned commit); give the governed test agent a complete
+        # canon state as `canon sync` writes it.
+        self.db.execute("INSERT INTO canon_state (host, status, last_good_commit) VALUES (%s, 'ok', %s) ON CONFLICT (host, canon) DO UPDATE SET status = 'ok', last_good_commit = excluded.last_good_commit", (self.cfg.host, sha))
         self.card = avatar(dict(tools=['Read']))
         self.env_patch = mock.patch.dict(os.environ, {'AMEESH_BIN_DIR': os.path.join(os.path.dirname(__file__), 'fakebin'),
                                                 'AMEESH_TEST_LOG': self.turns_log,
