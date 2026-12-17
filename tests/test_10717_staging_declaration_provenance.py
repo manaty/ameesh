@@ -179,6 +179,40 @@ class StructuralDeclarationSurvivalTest(TestCase):
         head = self.rewrite()
         self.assertFalse(self.survives(head, decision))
 
+    def test_a_removal_in_an_intact_entry_still_survives(self):
+        # B cx2 : le commit ajoute la décision de l'entrée A (réécrite par la
+        # tête) et retire celle de l'entrée B (intacte). Seul l'ajout de A
+        # est exclu ; le retrait de B reste effectif et garde l'auteur.
+        other = "supabase/migrations/846_other.sql"
+        a_path = "supabase/migrations/847_page_host_server_reenrol_repair.sql"
+        a_entry = {"checksum": "4f" * 32, "lot": 10137,
+                   "restore": "supabase/rollback/847_restore.sql"}
+
+        def policy(a, b):
+            return json.dumps({"schema": "ameesh-staging-migrations/1",
+                               "declarations": {other: b, a_path: a}},
+                              indent=2) + "\n"
+
+        self.repo.write(DECLARATIONS, policy(
+            a_entry, dict(decision=777001, **OTHER[other])))
+        self.repo.write(a_path, CODEX_SQL)
+        self.base = self.repo.commit("base déclarée")
+        self.repo.write(DECLARATIONS, policy(
+            dict(decision=250472, **a_entry), dict(OTHER[other])))
+        mixed = self.repo.commit("rel-01: décision A, retrait B", agent="rel01")
+        self.repo.git("rm", "-q", a_path)
+        self.repo.write("supabase/migrations/847_page_host_server_key_journal.sql",
+                        CLAUDE_SQL)
+        self.repo.write(DECLARATIONS, policy(
+            dict(decision=250472, **dict(a_entry, checksum="ea" * 32)),
+            dict(OTHER[other])))
+        head = self.repo.commit("claude2: réécriture de A", agent="claude2")
+        added, removed, _binary = review_authors._commit_lines(
+            self.repo.root, mixed)
+        self.assertEqual(added, {DECLARATIONS: ['      "decision": 250472,']})
+        self.assertEqual(removed, {DECLARATIONS: ['      "decision": 777001,']})
+        self.assertTrue(self.survives(head, mixed))
+
     def test_a_structural_only_commit_on_an_intact_entry_survives(self):
         self._declared_base()
         decision = self._decide()

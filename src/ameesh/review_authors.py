@@ -2874,9 +2874,15 @@ def _declaration_entries(repo: str, rev: str, cache: dict):
 
 
 def _structural_declaration_rows(repo: str, head: str, sha: str, path: str,
-                                 rows: Sequence[str], cache: dict) -> dict:
+                                 rows: Sequence[str], cache: dict, *,
+                                 removed: bool = False) -> dict:
     """#10717 : les lignes ajoutées par `sha` à la déclaration de staging qui
     ne comptent pas comme contenu d'auteur, `{ligne dépouillée: clé}`.
+
+    `removed=True` lit les lignes **retirées** : chacune est rattachée aux
+    entrées du parent que le commit a modifiées ou retirées, et n'est ignorée
+    que si chacune de ces entrées est réécrite dans la tête (son SQL lu au
+    parent) ; un retrait dans une entrée intacte reste une preuve (B cx2).
 
     Une telle ligne (`"lot": 10137,`, `"decision": 250472,`, `"restore": …`)
     est imposée par le format de toute entrée du lot : une réécriture complète
@@ -2907,8 +2913,10 @@ def _structural_declaration_rows(repo: str, head: str, sha: str, path: str,
         if _path_absent(repo, str(sha) + "^", path, cache) is not True:
             return {}                   # parent illisible : doute
         before = {}
-    touched = {target: entry for target, entry in after.items()
-               if before.get(target) != entry}
+    side, other, rev = ((before, after, str(sha) + "^") if removed
+                        else (after, before, sha))
+    touched = {target: entry for target, entry in side.items()
+               if other.get(target) != entry}
     checksums = {entry.get("checksum") for entry in now.values()}
 
     def rewritten(target: str, entry: Mapping) -> bool:
@@ -2920,7 +2928,7 @@ def _structural_declaration_rows(repo: str, head: str, sha: str, path: str,
         checksum = entry.get("checksum")
         if not isinstance(checksum, str) or not checksum or checksum in checksums:
             return False
-        return _post_blob_in_head(repo, head, sha, target, cache) is False
+        return _post_blob_in_head(repo, head, rev, target, cache) is False
 
     ignored = {}
     for line, name in keys.items():
@@ -3776,14 +3784,17 @@ def _commit_survives(repo: str, head: str, sha: str, cache: dict,
     # #10717 B (cx2, dev3) : un commit dont les seules additions
     # significatives sont des lignes structurelles exclues n'a écrit aucun
     # contenu d'auteur ; ce n'est pas le diff vide ou illisible du repli
-    # final, qui garde l'auteur. Ses retraits structurels dans la même
-    # déclaration (`"decision": 1` → `2`) suivent la même exclusion ; un
-    # autre retrait garde la lecture normale.
+    # final, qui garde l'auteur. Ses retraits structurels (`"decision": 1` →
+    # `2`) suivent la même exclusion entrée par entrée : un retrait dans une
+    # entrée intacte, ou tout autre retrait, garde la lecture normale.
     only_structural = bool(structural) and not added
     if only_structural:
+        gone = _structural_declaration_rows(
+            repo, head, sha, _STAGING_DECLARATIONS,
+            removes.get(_STAGING_DECLARATIONS) or (), cache, removed=True)
         removes = {path: [row for row in rows
                           if path != _STAGING_DECLARATIONS
-                          or not _STRUCTURAL_DECLARATION_LINE.match(row.strip())]
+                          or row.strip() not in gone]
                    for path, rows in removes.items()}
     copied: list = []
     removed_from: dict = {}
