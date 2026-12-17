@@ -11,6 +11,11 @@ import re
 import subprocess
 
 _SHA = re.compile(r"^[0-9a-f]{40}$")
+#: #10722: an observation performs a network fetch (300 s timeout, retried
+#: once on a ref lock race) and a commit read; until this grace ends, the
+#: NULL verdict left by an observation in flight means "observing", not an
+#: unreadable coverage. Beyond it, the alert names the stuck observation.
+OBSERVATION_GRACE_S = 900.0
 
 
 def _sha(value):
@@ -27,6 +32,28 @@ def _fetch_target(project):
     from . import release_cutoff
     release_cutoff.fetch(project.repo, project.remote, project.target,
                          tag_prefix=release_cutoff.project_tag_prefix(project))
+
+
+def _start_observation(db, project, target):
+    """Mark an observation in flight before contacting Git.
+
+    The NULL verdict left here must not read as an unreadable comparison
+    while the observer runs (#10722). `observe_started_at` carries the same
+    database instant as `observed_at`, so a reader tells this in-flight state
+    from leftovers of an older observation.
+    """
+    started = db.query('SELECT extract(epoch FROM clock_timestamp()) AS ts')[0]['ts']
+    db.execute(
+        'INSERT INTO release_progress(project,target,observed_at,observe_started_at) '
+        'VALUES (%s,%s,to_timestamp(%s),to_timestamp(%s)) '
+        'ON CONFLICT(project,target) DO UPDATE SET unpublished=NULL,'
+        'observe_error=NULL,observe_error_at=NULL,'
+        'observed_at=EXCLUDED.observed_at,'
+        'observe_started_at=EXCLUDED.observe_started_at '
+        'WHERE release_progress.observed_at IS NULL OR '
+        'release_progress.observed_at <= EXCLUDED.observed_at',
+        (project, target, started, started))
+    return started
 
 
 def record_cutoff(db, project, role, target, head, base, landing, cutoff_at):
@@ -50,7 +77,7 @@ def record_cutoff(db, project, role, target, head, base, landing, cutoff_at):
         "landing_sha=CASE WHEN EXCLUDED.published_head IS NULL "
         "THEN release_progress.landing_sha ELSE EXCLUDED.landing_sha END,"
         "cutoff_at=EXCLUDED.cutoff_at,unpublished=NULL,observe_error=NULL,"
-        "observe_error_at=NULL, "
+        "observe_error_at=NULL,observe_started_at=NULL, "
         "observed_at=NULL,coverage_changed_at=clock_timestamp(),updated_at=clock_timestamp() WHERE release_progress.cutoff_at IS NULL "
         "OR release_progress.cutoff_at <= EXCLUDED.cutoff_at",
         (project, role, target, head, base, landing, cutoff_at))
@@ -77,8 +104,7 @@ def record_report(cfg, db, project, report):
         return False
     if not _sha(head):
         from . import release_cutoff
-        db.execute('UPDATE release_progress SET unpublished=NULL,observed_at=clock_timestamp() '
-                   'WHERE project=%s AND target=%s', (project.name, project.target))
+        _start_observation(db, project.name, project.target)
         _fetch_target(project)
         head = release_cutoff.commit_of(project.repo, '%s/%s' % (project.remote, project.target))
     base = report.get('base')
@@ -99,19 +125,23 @@ def unpublished(db, project, target):
     return value if isinstance(value, bool) else None
 
 
-def _coverage_reason(db, project, target):
+def _coverage_reason(db, project, target, *, now=None):
     """Why `unpublished()` returned None, for the alert detail.
 
     The NULL fact has distinct causes (never observed, invalidated by a
-    cutoff, target observation failure, target or published head unreadable,
-    Git comparison impossible). A failed observation records its Git error in
-    `observe_error`; the other causes are named from what the row holds. Best
-    effort: an unreadable row is itself a reason, never an exception.
+    cutoff, observation in flight, target observation failure, target or
+    published head unreadable, Git comparison impossible). A failed
+    observation records its Git error in `observe_error`; an observation in
+    flight for less than `OBSERVATION_GRACE_S` returns None so callers do not
+    alert on it (#10722). The other causes are named from what the row holds.
+    Best effort: an unreadable row is itself a reason, never an exception.
     """
     try:
         rows = db.query(
             "SELECT observed_at,target_head,published_head,observe_error,"
-            "observe_error_at FROM release_progress WHERE project=%s AND target=%s",
+            "observe_error_at,extract(epoch FROM observed_at) AS observed_ts,"
+            "extract(epoch FROM observe_started_at) AS observe_started_ts "
+            "FROM release_progress WHERE project=%s AND target=%s",
             (project, target))
     except Exception as exc:
         return 'coverage row unreadable: %s: %s' % (type(exc).__name__, exc)
@@ -121,6 +151,14 @@ def _coverage_reason(db, project, target):
     if row.get('observed_at') is None:
         return ('coverage invalidated by a cutoff and not re-observed '
                 '(unpublished is NULL)')
+    observed_ts = row.get('observed_ts')
+    started_ts = row.get('observe_started_ts')
+    if (started_ts is not None and observed_ts is not None
+            and float(started_ts) == float(observed_ts)):
+        if now is None or float(now) - float(started_ts) < OBSERVATION_GRACE_S:
+            return None
+        return ('observation in progress for more than %d s '
+                '(unpublished is NULL)' % int(OBSERVATION_GRACE_S))
     error = row.get('observe_error')
     error_at = row.get('observe_error_at')
     if error and (error_at is None or error_at == row.get('observed_at')):
@@ -133,8 +171,15 @@ def _coverage_reason(db, project, target):
             'unpublished is NULL)')
 
 
-def git_ahead(repo, head, base, landing=None):
-    """Whether head contains commits outside certified coverage; None if unreadable."""
+def git_ahead(repo, head, base, landing=None, *, detail=None):
+    """Whether head contains commits outside certified coverage; None if unreadable.
+
+    When `detail` is a dict, a failed Git command records its reason under
+    `detail['error']`, including rev-list's stderr (#10722: a SHA absent from
+    the clone names its Git error instead of a generic comparison failure).
+    Invalid revision arguments stay silent so callers keep naming the missing
+    head themselves.
+    """
     if not _sha(head) or not _sha(base) or (landing is not None and not _sha(landing)):
         return None
     args = ['git', '-C', repo, 'rev-list', '--max-count=1', head, '^' + base]
@@ -143,12 +188,28 @@ def git_ahead(repo, head, base, landing=None):
     try:
         shallow = subprocess.run(['git', '-C', repo, 'rev-parse', '--is-shallow-repository'],
                                  capture_output=True, text=True, timeout=20, check=False)
-        if shallow.returncode or shallow.stdout.strip() != 'false':
+        if shallow.returncode:
+            if detail is not None:
+                output = ' '.join((shallow.stderr or shallow.stdout or '').split())
+                detail['error'] = ('git rev-parse --is-shallow-repository: %s'
+                                   % (output[-300:] or 'failed'))
+            return None
+        if shallow.stdout.strip() != 'false':
+            if detail is not None:
+                detail['error'] = 'shallow repository'
             return None
         result = subprocess.run(args, capture_output=True, text=True, timeout=20, check=False)
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        if detail is not None:
+            detail['error'] = ('git coverage command failed: %s: %s'
+                               % (type(exc).__name__, exc))
         return None
-    return bool(result.stdout.strip()) if result.returncode == 0 else None
+    if result.returncode != 0:
+        if detail is not None:
+            output = ' '.join((result.stderr or result.stdout or '').split())
+            detail['error'] = 'git rev-list: %s' % (output[-300:] or 'failed')
+        return None
+    return bool(result.stdout.strip())
 
 
 def observe(db, project):
@@ -161,15 +222,11 @@ def observe(db, project):
     the error for the coverage alert, with `unpublished` left unknown.
     """
     from . import release_cutoff
-    started = db.query('SELECT extract(epoch FROM clock_timestamp()) AS ts')[0]['ts']
     # Invalidate before contacting Git: a failed or interrupted fetch must not
-    # leave a stale "nothing to publish" verdict behind.
-    db.execute('INSERT INTO release_progress(project,target,observed_at) '
-               'VALUES (%s,%s,to_timestamp(%s)) ON CONFLICT(project,target) '
-               'DO UPDATE SET unpublished=NULL,observed_at=EXCLUDED.observed_at '
-               'WHERE release_progress.observed_at IS NULL OR '
-               'release_progress.observed_at <= EXCLUDED.observed_at',
-               (project.name, project.target, started))
+    # leave a stale "nothing to publish" verdict behind. The row also carries
+    # the in-flight marker so readers do not mistake it for an unreadable
+    # comparison while the fetch runs (#10722).
+    started = _start_observation(db, project.name, project.target)
     error = None
     head = None
     try:
@@ -200,14 +257,27 @@ def observe(db, project):
             previous = row.get('target_head')
             tx.execute('UPDATE release_progress SET target_head=%s,unpublished=NULL, '
                        'observe_error=%s,observe_error_at=to_timestamp(%s),'
+                       'observe_started_at=NULL,'
                        'observed_at=to_timestamp(%s),updated_at=clock_timestamp() '
                        'WHERE project=%s AND target=%s',
                        (previous if _sha(previous) else None, error, started,
                         started, project.name, project.target))
             return None
-        pending = git_ahead(project.repo, head, row.get('published_head'), row.get('landing_sha'))
+        detail = {}
+        pending = git_ahead(project.repo, head, row.get('published_head'),
+                            row.get('landing_sha'), detail=detail)
+        compare_error = detail.get('error') if pending is None else None
+        if compare_error:
+            tx.execute('UPDATE release_progress SET target_head=%s,unpublished=NULL, '
+                       'observe_error=%s,observe_error_at=to_timestamp(%s),'
+                       'observe_started_at=NULL,'
+                       'observed_at=to_timestamp(%s),updated_at=clock_timestamp() '
+                       'WHERE project=%s AND target=%s',
+                       (head if _sha(head) else None, compare_error, started,
+                        started, project.name, project.target))
+            return None
         tx.execute('UPDATE release_progress SET target_head=%s,unpublished=%s, '
-                   'observe_error=NULL,observe_error_at=NULL,'
+                   'observe_error=NULL,observe_error_at=NULL,observe_started_at=NULL,'
                    'observed_at=to_timestamp(%s),updated_at=clock_timestamp() '
                    'WHERE project=%s AND target=%s',
                    (head if _sha(head) else None, pending, started, project.name, project.target))
@@ -219,7 +289,9 @@ def due_roles(cfg, db, *, now, horizon):
 
     A missing or unreadable coverage fact wakes the role at the cutoff too.
     `unknown` holds `(project, reason)` pairs: the alert carries the reason,
-    so the cause is readable without the elected host's journal.
+    so the cause is readable without the elected host's journal. An
+    observation in flight is not an unreadable coverage and stays out of
+    `unknown` until its grace expires (#10722).
     """
     from . import release_cutoff
     block = getattr(cfg, 'release', None) or {}
@@ -253,8 +325,9 @@ def due_roles(cfg, db, *, now, horizon):
         else:
             reason = None
         if pending is None:
-            unknown.append((name, reason or _coverage_reason(
-                db, name, project.target)))
+            reason = reason or _coverage_reason(db, name, project.target, now=now)
+            if reason is not None:
+                unknown.append((name, reason))
         if pending is not False and imminent:
             due.add(role)
     return due, unknown
@@ -266,6 +339,5 @@ def refresh_matching(cfg, db, slug, target):
     for project in release_cutoff.projects(cfg).values():
         if project.target != target or (project.github or '').lower() != slug.lower():
             continue
-        db.execute('UPDATE release_progress SET unpublished=NULL,observed_at=clock_timestamp() '
-                   'WHERE project=%s AND target=%s', (project.name, project.target))
+        _start_observation(db, project.name, project.target)
         observe(db, project)
