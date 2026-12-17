@@ -13,7 +13,8 @@ Témoins : (1) réécriture complète d'un lot déclaré : le commit reporté ne
 survit plus, et la lecture trace les clés ignorées ; (2) une ligne de
 justification identique survit toujours ; (3) un SQL ou un rollback
 identique survit toujours ; (4) une entrée intacte dans la tête garde la
-règle normale ; (5) la lecture des auteurs ne reporte plus la famille et
+règle normale, un renommage n'est pas une réécriture ; un commit qui ne
+porte que des lignes structurelles d'une entrée réécrite ne survit plus ; (5) la lecture des auteurs ne reporte plus la famille et
 nomme l'exclusion.
 """
 from __future__ import annotations
@@ -103,6 +104,9 @@ class StructuralDeclarationSurvivalTest(TestCase):
 
     def rewrite(self, **kwargs):
         self.repo.git("reset", "-q", "--hard", self.base)
+        old = "supabase/migrations/847_page_host_server_reenrol_repair.sql"
+        if os.path.exists(os.path.join(self.repo.root, old)):
+            self.repo.git("rm", "-q", old)      # réécriture : l'ancien SQL part
         return _write_rewrite(self.repo, **kwargs)
 
     def test_a_full_rewrite_of_a_declared_lot_drops_the_carried_commit(self):
@@ -139,22 +143,49 @@ class StructuralDeclarationSurvivalTest(TestCase):
         self.assertTrue(self.survives(head, codex))
         self.assertNotIn(("structural-ignored", head, codex), self.cache)
 
-    def test_a_structural_only_commit_keeps_its_author(self):
-        # Un commit qui ne pose que la décision n'a plus de ligne propre :
-        # le doute conserve son auteur, comme tout diff sans contenu.
+    def _declared_base(self, **extra):
+        entry = {"checksum": "4f" * 32, "lot": 10137,
+                 "restore": "supabase/rollback/847_restore.sql"}
+        entry.update(extra)
         self.repo.write(DECLARATIONS, _policy({
             "supabase/migrations/847_page_host_server_reenrol_repair.sql":
-                {"checksum": "4f" * 32, "lot": 10137,
-                 "restore": "supabase/rollback/847_restore.sql"}}))
+                entry}))
         self.repo.write("supabase/migrations/847_page_host_server_reenrol_repair.sql",
                         CODEX_SQL)
         self.base = self.repo.commit("base déclarée")
+
+    def _decide(self, decision=250472):
         self.repo.write(DECLARATIONS, _policy({
             "supabase/migrations/847_page_host_server_reenrol_repair.sql":
-                _entry("4f" * 32)}))
-        decision = self.repo.commit("rel-01: décision", agent="rel01")
+                _entry("4f" * 32, decision=decision)}))
+        return self.repo.commit("rel-01: décision", agent="rel01")
+
+    def test_a_structural_only_commit_does_not_survive_a_rewrite(self):
+        # B cx2/dev3 : un commit qui ne pose que la décision n'a écrit aucun
+        # contenu d'auteur ; l'exclusion prouvée n'est pas le diff vide du
+        # repli final. Entrée réécrite : la famille ne survit plus.
+        self._declared_base()
+        decision = self._decide()
         head = self.rewrite()
+        self.assertFalse(self.survives(head, decision))
+        self.assertEqual(
+            self.cache[("structural-ignored", head, decision)]["keys"],
+            ["approval_option", "decision"])
+
+    def test_a_changed_decision_does_not_survive_a_rewrite(self):
+        # `"decision": 1` → `250472` : le retrait structurel suit l'exclusion.
+        self._declared_base(decision=1, approval_option="a")
+        decision = self._decide()
+        head = self.rewrite()
+        self.assertFalse(self.survives(head, decision))
+
+    def test_a_structural_only_commit_on_an_intact_entry_survives(self):
+        self._declared_base()
+        decision = self._decide()
+        self.repo.write("src/page_host.ts", "export const kept = true;\n")
+        head = self.repo.commit("claude2: suite", agent="claude2")
         self.assertTrue(self.survives(head, decision))
+        self.assertNotIn(("structural-ignored", head, decision), self.cache)
 
     def test_a_renamed_declaration_in_a_separate_commit_keeps_its_author(self):
         # B cx2 : le SQL et son entrée sont posés par un commit, la décision

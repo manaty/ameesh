@@ -3773,6 +3773,18 @@ def _commit_survives(repo: str, head: str, sha: str, cache: dict,
         added = [(path, row) for path, row in added
                  if path != _STAGING_DECLARATIONS
                  or row.strip() not in structural]
+    # #10717 B (cx2, dev3) : un commit dont les seules additions
+    # significatives sont des lignes structurelles exclues n'a écrit aucun
+    # contenu d'auteur ; ce n'est pas le diff vide ou illisible du repli
+    # final, qui garde l'auteur. Ses retraits structurels dans la même
+    # déclaration (`"decision": 1` → `2`) suivent la même exclusion ; un
+    # autre retrait garde la lecture normale.
+    only_structural = bool(structural) and not added
+    if only_structural:
+        removes = {path: [row for row in rows
+                          if path != _STAGING_DECLARATIONS
+                          or not _STRUCTURAL_DECLARATION_LINE.match(row.strip())]
+                   for path, rows in removes.items()}
     copied: list = []
     removed_from: dict = {}
     if added:
@@ -4072,6 +4084,8 @@ def _commit_survives(repo: str, head: str, sha: str, cache: dict,
         # #3220 : les additions propres du commit ont toutes disparu, et aucun
         # retrait ni copie ne subsiste.
         return False
+    if only_structural and not removed:
+        return False                # #10717 : exclusion prouvée, rien d'autre
     # Un commit sans addition significative (purs retraits, ou diff trivial) :
     # il survit tant que ses retraits ne sont pas tous annulés dans la tête.
     return not removed
