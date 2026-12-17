@@ -209,3 +209,121 @@ class ReleaseProgressDbTest(PgTestCase):
             _, unknown = progress.due_roles(cfg, self.db, now=100, horizon=20)
         self.assertEqual(unknown, [(
             project.name, 'no certified published head (unpublished is NULL)')])
+
+    def test_observation_in_progress_is_not_reported_unreadable(self):
+        # #10722: a read between the invalidation and the final observation
+        # UPDATE sees a NULL verdict; it is an observation in progress, not an
+        # unreadable coverage comparison.
+        head = 'a' * 40
+        project = SimpleNamespace(name='observing10722', target='main',
+                                  remote='origin', repo='unused')
+        progress.record_cutoff(self.db, project.name, 'release', 'main', head,
+                               head, None, 1000)
+        # First a completed observation, so target_head and published_head are
+        # both readable as in the field; only the observation is in flight.
+        with mock.patch('ameesh.release_cutoff.fetch'), \
+             mock.patch('ameesh.release_cutoff.commit_of', return_value=head), \
+             mock.patch.object(progress, 'git_ahead', return_value=False):
+            self.assertFalse(progress.observe(self.db, project))
+        cfg = SimpleNamespace(release={'role': 'release-role'})
+        rules = SimpleNamespace(next_cutoff=lambda now: now + 10000)
+        seen = {}
+
+        def during_fetch(*_, **__):
+            now = self.db.query(
+                'SELECT extract(epoch FROM clock_timestamp()) AS ts')[0]['ts']
+            with mock.patch('ameesh.release_cutoff.projects',
+                            return_value={project.name: project}), \
+                 mock.patch('ameesh.release_cutoff.compiled_rules',
+                            return_value=(rules, None)):
+                seen['due'], seen['unknown'] = progress.due_roles(
+                    cfg, self.db, now=now, horizon=20)
+
+        with mock.patch('ameesh.release_cutoff.fetch', side_effect=during_fetch), \
+             mock.patch('ameesh.release_cutoff.commit_of', return_value=head), \
+             mock.patch.object(progress, 'git_ahead', return_value=False):
+            self.assertFalse(progress.observe(self.db, project))
+        self.assertEqual(seen['unknown'], [])
+        self.assertEqual(seen['due'], set())
+
+    def test_record_report_missing_head_marks_observation_in_flight(self):
+        head = 'a' * 40
+        project = SimpleNamespace(name='report10722', target='main',
+                                  remote='origin', repo='unused')
+        progress.record_cutoff(self.db, project.name, 'release', 'main', head,
+                               head, None, 1000)
+        env = {role_run.ENV_ROLE: 'release-role', role_run.ENV_PASS: 'release'}
+        cfg = SimpleNamespace(release={'role': 'release-role'})
+        rules = SimpleNamespace(next_cutoff=lambda now: 9999)
+        seen = {}
+
+        def during_fetch(*_, **__):
+            now = self.db.query(
+                'SELECT extract(epoch FROM clock_timestamp()) AS ts')[0]['ts']
+            row = self.db.query(
+                'SELECT observe_started_at IS NOT NULL AS observing '
+                'FROM release_progress WHERE project=%s AND target=%s',
+                (project.name, 'main'))[0]
+            seen['observing'] = row['observing']
+            with mock.patch('ameesh.release_cutoff.projects',
+                            return_value={project.name: project}), \
+                 mock.patch('ameesh.release_cutoff.compiled_rules',
+                            return_value=(rules, None)):
+                seen['unknown'] = progress.due_roles(
+                    cfg, self.db, now=now, horizon=20)[1]
+
+        with mock.patch.dict(os.environ, env), \
+             mock.patch('ameesh.release_progress._fetch_target',
+                        side_effect=during_fetch), \
+             mock.patch('ameesh.release_cutoff.commit_of', return_value=head):
+            self.assertTrue(progress.record_report(None, self.db, project, {
+                'result': 'released', 'cutoff_at': 2000, 'base': head}))
+        self.assertTrue(seen['observing'])
+        self.assertEqual(seen['unknown'], [])
+        row = self.db.query(
+            'SELECT observe_started_at FROM release_progress '
+            'WHERE project=%s AND target=%s', (project.name, 'main'))[0]
+        self.assertIsNone(row['observe_started_at'])
+
+    def test_git_comparison_failure_records_rev_list_stderr(self):
+        with tempfile.TemporaryDirectory() as repo:
+            def git(*args):
+                return subprocess.check_output(
+                    ['git', '-C', repo, *args], text=True).strip()
+            git('init', '-q')
+            git('config', 'user.email', 'test@example.invalid')
+            git('config', 'user.name', 'Test')
+            git('commit', '--allow-empty', '-qm', 'base')
+            base = git('rev-parse', 'HEAD')
+            missing = 'f' * 40
+            project = SimpleNamespace(name='compare10722', target='main',
+                                      remote='origin', repo=repo)
+            progress.record_cutoff(self.db, project.name, 'release', 'main',
+                                   base, base, None, 1000)
+            with mock.patch('ameesh.release_cutoff.fetch'), \
+                 mock.patch('ameesh.release_cutoff.commit_of',
+                            return_value=missing):
+                self.assertIsNone(progress.observe(self.db, project))
+            row = self.db.query(
+                'SELECT target_head,unpublished,observe_error,'
+                '(observe_error_at = observed_at) AS error_current,'
+                'observe_started_at '
+                'FROM release_progress WHERE project=%s AND target=%s',
+                (project.name, 'main'))[0]
+            self.assertEqual(row['target_head'], missing)
+            self.assertIsNone(row['unpublished'])
+            self.assertEqual(row['observe_error'],
+                             'git rev-list: fatal: bad object ' + missing)
+            self.assertTrue(row['error_current'])
+            self.assertIsNone(row['observe_started_at'])
+            cfg = SimpleNamespace(release={'role': 'release-role'})
+            rules = SimpleNamespace(next_cutoff=lambda now: 9999)
+            with mock.patch('ameesh.release_cutoff.projects',
+                            return_value={project.name: project}), \
+                 mock.patch('ameesh.release_cutoff.compiled_rules',
+                            return_value=(rules, None)):
+                _, unknown = progress.due_roles(
+                    cfg, self.db, now=100, horizon=20)
+            self.assertEqual(len(unknown), 1)
+            self.assertIn('git rev-list: fatal: bad object ' + missing,
+                          unknown[0][1])
