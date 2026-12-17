@@ -208,7 +208,8 @@ class DemandeTest(_Base):
         self.assertEqual(queue["requests"][0]["options"],
                          [{"key": "a", "label": "oui"}, {"key": "b", "label": "non"}])
         texte = self.mesh("decisions", env=self.mesh_env()).stdout
-        for attendu in ("requests from agents (oldest first)",
+        for attendu in ("requests from agents (most blocking first)",
+                        "impact: 1 open lot(s), 0 milestone(s) blocked",
                         "Fusionner la branche avant la démo ?", "a) oui   ← recommended",
                         "recommendation: a — la démo en dépend", "[URGENT]",
                         "answer: ameesh decide 1"):
@@ -816,16 +817,18 @@ class VisibiliteTest(_Base):
         self.ask(question="Autre question ?")
         alertes = [a for a in exploitation.alerts(self.cfg, self.db, now=now + 60)
                    if a["type"].startswith("decision_")]
-        self.assertEqual([(a["type"], a["decision"], a["agent"], a["responsible"], a["urgent"])
-                          for a in alertes],
-                         [("decision_pending", 1, "orch", ALICE, True),
-                          ("decision_pending", 2, "orch", ALICE, False)])
-        self.assertNotEqual(exploitation.alert_key(alertes[0]),
-                            exploitation.alert_key(alertes[1]))
+        self.assertEqual(
+            [(a["type"], a["agent"], a["responsible"], a["urgent"], a["grouped"],
+              a["decisions"], a["urgent_decisions"]) for a in alertes],
+            [("decision_pending", "orch", ALICE, True, True, [1, 2], [1])])
+        self.assertNotIn("decision", alertes[0])
+        self.assertIn("2 pending decision(s) for human:alice", alertes[0]["detail"])
         self.assertIn("answer: ameesh decide 1", alertes[0]["detail"])
+        self.assertIn("answer: ameesh decide 2", alertes[0]["detail"])
         later = [a for a in exploitation.alerts(self.cfg, self.db, now=now + 3700)
                  if a["type"] == "decision_overdue"]
-        self.assertEqual([a["decision"] for a in later], [view["id"]])
+        self.assertEqual([(a["decision"], a["grouped"]) for a in later],
+                         [(view["id"], True)])
         self.assertTrue(later[0]["detail"].startswith("REMINDER: no answer"))
         for kind in ("decision_pending", "decision_overdue"):
             self.assertIn(kind, notify.DEFAULT_TYPES)
