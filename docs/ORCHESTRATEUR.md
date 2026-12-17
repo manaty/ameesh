@@ -1179,7 +1179,11 @@ restée 4 h fusionnée sans être déployée, actualisées selon le
    le parent membre et du nouveau dans l'arbre composé) ; toute autre ligne
    est ignorée. Les traces sont lues sur tout l'historique accessible de la
    tête gelée, pas sur une fenêtre récente fixe : la liaison reste vérifiée
-   quel que soit le nombre de commits ajoutés après la composition. Pour une
+   quel que soit le nombre de commits ajoutés après la composition. Les
+   correspondances sont conservées par destination et provenance même si un
+   train plus ancien a réutilisé le même chemin source pour une autre
+   destination ; une correspondance ambiguë pour la destination contrôlée est
+   refusée, jamais traitée comme absence de renumérotation. Pour une
    migration renumérotée, la porte exige en outre que
    les octets SQL soient égaux à ceux de la migration gelée du lot porteur et
    que la déclaration corresponde à la déclaration gelée du lot porteur (ou

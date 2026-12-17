@@ -625,6 +625,67 @@ class GateTraceTest(unittest.TestCase):
         self.assertEqual(by_path[new_a]["renumbered_from"], old_a)
         self.assertEqual(by_path[new_b]["renumbered_from"], old_b)
 
+    def _two_trains_reusing_old_path(self, same_destination):
+        sql = "DROP TABLE legacy;\n"
+        changed = "DROP TABLE legacy, other;\n"
+        sql2 = sql if same_destination else "DROP TABLE other;\n"
+        old_sql = MIG + "/0700_drop.sql"
+        new_sql = MIG + "/0699_drop.sql"
+        other_new = MIG + "/0698_drop.sql"
+        declaration = {"checksum": _sha(sql), "lot": 1, "decision": 42,
+                       "approval_option": "a"}
+        declaration2 = {"checksum": _sha(sql2), "lot": 1, "decision": 42,
+                        "approval_option": "a"}
+        frozen1 = self.commit(dict(self.base_files, **{
+            old_sql: sql,
+            POLICY: _policy({old_sql: declaration}),
+        }), [self.base], "member 1")
+        tree1 = _write_tree(self.repo, dict(self.base_files, **{
+            new_sql: sql,
+            POLICY: _policy({new_sql: declaration}),
+        }))
+        train1 = _train_commit(
+            self.repo, tree1, self.base, [_member(1, frozen1)],
+            [(1, 700, 699)], [(old_sql, new_sql, 1)])
+        frozen2 = self.commit(dict(self.base_files, **{old_sql: sql2}),
+                              [self.base], "member 2")
+        destination = new_sql if same_destination else other_new
+        files2 = dict(self.base_files)
+        files2.update({
+            new_sql: sql2 if same_destination else sql,
+            destination: sql2,
+            POLICY: _policy({new_sql: declaration2 if same_destination
+                             else declaration}),
+        })
+        tree2 = _write_tree(self.repo, files2)
+        train2 = _train_commit(
+            self.repo, tree2, train1, [_member(2, frozen2)],
+            [(2, 700, 699 if same_destination else 698)],
+            [(old_sql, destination, 2)])
+        return train2, new_sql, changed
+
+    def test_reused_old_path_in_older_train_keeps_current_proof(self):
+        train2, new_sql, changed = self._two_trains_reusing_old_path(False)
+        later_files = dict(self.base_files)
+        later_files.update({
+            new_sql: changed,
+            POLICY: _policy({new_sql: {
+                "checksum": _sha(changed), "lot": 1, "decision": 42,
+                "approval_option": "a"}}),
+        })
+        checked = _commit_tree(self.repo, _write_tree(self.repo, later_files),
+                               [train2], "changed SQL after path reuse")
+        report = self.inventory([new_sql], checked, lambda *args: True)
+        self.assertFalse(report["allowed"])
+        self.assertIn("frozen declaration", report["files"][0]["reason"])
+
+    def test_ambiguous_reused_old_path_to_same_destination_is_refused(self):
+        train2, new_sql, _changed = self._two_trains_reusing_old_path(True)
+        report = self.inventory([new_sql], train2, lambda *args: True)
+        self.assertFalse(report["allowed"])
+        self.assertIn("ambiguous renumbering trace",
+                      report["files"][0]["reason"])
+
 
 class DecisionCompatibilityTest(unittest.TestCase):
     """Historical owner decisions remain valid without path/checksum text.

@@ -65,7 +65,10 @@ byte-identical to the new blob in the composed tree. A trace line in any
 other commit message, or with a mismatched lot, numbering or content, grants
 nothing. Trace lines are read across the whole reachable history of the frozen
 head, not a fixed recent window: the binding stays enforced however many
-commits were added after the train composition.
+commits were added after the train composition. Records are kept by
+destination and provenance even when an older train reused the same source
+path with another destination; an ambiguous correspondence for the checked
+destination is refused, never treated as no renumbering.
 
 For a renumbered migration, the gate proves the correspondence: the SQL bytes
 at the new path must equal the migration bytes frozen in the carrier lot's

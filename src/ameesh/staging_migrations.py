@@ -847,7 +847,9 @@ def _declaration_for(path, declarations, checksum, renumbered):
     if path in declarations:
         return declarations[path], path
     if renumbered:
-        old_paths = sorted(old for old, new in renumbered.items() if new == path)
+        pairs = (renumbered.items() if isinstance(renumbered, dict)
+                 else renumbered)
+        old_paths = sorted({old for old, new in pairs if new == path})
         for old in old_paths:
             entry = declarations.get(old)
             if isinstance(entry, dict) and entry.get("checksum") == checksum:
@@ -1029,11 +1031,13 @@ class GitTree:
         return list(found.values())
 
     def renumberings(self):
-        """#10710: authenticated train renames from the bounded history.
+        """#10710: every authenticated train rename in the reachable history.
 
         Each candidate commit is read on its own; only a verified train
-        composition commit contributes renames. Conflicting authenticated
-        mappings for one old path are dropped rather than guessed.
+        composition commit contributes renames. Records are kept by
+        destination and provenance: a path reused by an older train with
+        another destination must not erase the current migration's proof.
+        Ambiguity is refused by the caller, never treated as no renumbering.
         """
         if self._renumberings is not None:
             return self._renumberings
@@ -1044,7 +1048,7 @@ class GitTree:
             "log", "--grep=^Integration train",
             "--format=%H%x00%an%x00%ae%x00%cn%x00%ce%x00%P%x00%B%x1e",
             self.sha)
-        found, conflicts = {}, set()
+        found = {}
         for record in raw.split(b"\x1e"):
             record = record.strip(b"\n")
             if not record:
@@ -1061,22 +1065,20 @@ class GitTree:
             parents = fields[5].decode("ascii", "replace").split()
             message = fields[6].decode("utf-8", "replace")
             for item in self._train_mapping(commit, parents, message):
-                if item.old in conflicts:
-                    continue
-                prior = found.get(item.old)
-                if prior is not None and (prior.new != item.new
-                                           or prior.lot != item.lot
-                                           or prior.frozen != item.frozen):
-                    conflicts.add(item.old)
-                    found.pop(item.old, None)
-                    continue
-                found.setdefault(item.old, item)
+                found[(item.old, item.new, item.lot, item.commit,
+                       item.frozen)] = item
         self._renumberings = list(found.values())
         return self._renumberings
 
     def migration_paths(self):
-        """#10710: authenticated old -> new path map from train commits."""
-        return {item.old: item.new for item in self.renumberings()}
+        """#10710: authenticated old -> new path map; ambiguous olds refused."""
+        mapping = {}
+        for item in self.renumberings():
+            prior = mapping.get(item.old)
+            if prior is not None and prior != item.new:
+                raise Refused("ambiguous train renumbering for %s" % item.old)
+            mapping[item.old] = item.new
+        return mapping
 
     def git(self, *args):
         try:
@@ -1285,7 +1287,7 @@ def _history_prover(tree, path):
 def inventory(tree, paths, *, signed_decision):
     policy, rows, refused = tree.policy(), [], False
     renumberings = tree.renumberings()
-    renumbered = {item.old: item.new for item in renumberings}
+    renumbered = [(item.old, item.new) for item in renumberings]
 
     def bind(path, declaration_path, declaration, data):
         return _bind_renumbered_declaration(
