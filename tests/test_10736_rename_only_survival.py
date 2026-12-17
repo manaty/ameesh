@@ -15,6 +15,7 @@ ajouté) → règle #3220 inchangée, l'auteur survit.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -69,6 +70,11 @@ def _policy(number: int, checksum: str, name="page_host_server_reenrol_repair"):
                       indent=2) + "\n"
 
 
+def _sum(text: str) -> str:
+    """Le checksum staging d'un SQL (sha256 de ses octets)."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def _migration(number: int, name="page_host_server_reenrol_repair") -> str:
     return "supabase/migrations/%d_%s.sql" % (number, name)
 
@@ -100,7 +106,7 @@ class RenameOnlySurvivalTest(TestCase):
         self.repo = _Repo(os.path.join(self.tmp, "depot"))
         self.repo.write(_migration(830), _sql(830))
         self.repo.write(_restore(830), _rollback(830))
-        self.repo.write(DECLARATIONS, _policy(830, "40" * 32))
+        self.repo.write(DECLARATIONS, _policy(830, _sum(_sql(830))))
         self.repo.write("src/page_host.ts", "export const base = true;\n")
         self.base = self.repo.commit("rel-01: migration 830", agent="rel01")
         self.cache: dict = {}
@@ -115,7 +121,7 @@ class RenameOnlySurvivalTest(TestCase):
         self.repo.git("mv", _restore(830), _restore(831))
         self.repo.write(_migration(831), _sql(831))
         self.repo.write(_restore(831), _rollback(831))
-        self.repo.write(DECLARATIONS, _policy(831, "0f" * 32))
+        self.repo.write(DECLARATIONS, _policy(831, _sum(_sql(831))))
         if extra:
             extra()
         return self.repo.commit("rel-01: renumber 830 to 831", agent="rel01")
@@ -217,25 +223,83 @@ class RenameOnlySurvivalTest(TestCase):
         self.assertTrue(self.survives(kept, renamed))
 
     def test_renumbered_lines_of_the_real_case(self):
-        # Mesuré sur Nexlink 77e3438 : littéral, checksum et commentaire.
+        # Mesuré sur Nexlink 77e3438 : littéral et checksum prouvé.
         number = ("830", "831")
         ok = review_authors._renumbered_line
+        proven = {("40" * 32, "0f" * 32)}
         self.assertTrue(ok("x.sql", "SELECT ('83000000-0001-4000'||n)::uuid $$;",
                            "SELECT ('83100000-0001-4000'||n)::uuid $$;", number))
+        self.assertTrue(ok("x.sql", "-- 830 : trace du réenrôlement",
+                           "-- 831 : trace du réenrôlement", number))
         self.assertTrue(ok(DECLARATIONS, '      "checksum": "%s",' % ("40" * 32),
-                           '      "checksum": "%s",' % ("0f" * 32), number))
-        self.assertTrue(ok("x.sql",
-                           "-- release suivante. Numéro 830 (828 est pris par #10291).",
-                           "-- release suivante. Numéro 831 (828 = #10291, 830 = #10313).",
-                           number))
+                           '      "checksum": "%s",' % ("0f" * 32), number,
+                           proven))
+        # B cx2/dev5 : checksum non prouvé, commentaire réécrit.
+        self.assertFalse(ok(DECLARATIONS, '      "checksum": "%s",' % ("40" * 32),
+                            '      "checksum": "%s",' % ("ab" * 32), number,
+                            proven))
+        self.assertFalse(ok("x.sql", "-- 830 autorise acces",
+                            "-- 831 interdit acces", number))
+        self.assertFalse(ok("x.sql",
+                            "-- release suivante. Numéro 830 (828 est pris par #10291).",
+                            "-- release suivante. Numéro 831 (828 = #10291, 830 = #10313).",
+                            number))
         self.assertFalse(ok("x.sql", "SELECT alpha_from_original;",
                             "SELECT delta_changed;", number))
         self.assertFalse(ok("x.sql", "SELECT 830, alpha;", "SELECT 831, delta;",
                             number))
-        self.assertFalse(ok("x.sql", "-- commentaire sans numéro",
-                            "-- commentaire 831 réécrit", number))
-        self.assertFalse(ok("x.sql", '"checksum": "%s",' % ("40" * 32),
-                            '"checksum": "%s",' % ("0f" * 32), number))
+
+    def test_a_rewritten_comment_keeps_the_3220_rule(self):
+        # B cx2/dev5 : « -- 830 autorise acces » → « -- 831 interdit acces ».
+        def reword():
+            self.repo.write(_migration(831), _sql(831).replace(
+                "-- 831 — #10137 : réenrôlement", "-- 831 — #10137 : refus du réenrôlement"))
+            self.repo.write(DECLARATIONS, _policy(831, _sum(_sql(831).replace(
+                "-- 831 — #10137 : réenrôlement", "-- 831 — #10137 : refus du réenrôlement"))))
+        mixed = self.renumber(extra=reword)
+        self.assertEqual(
+            review_authors._rename_only_sources(self.repo.root, mixed, {}), {})
+        head = self.rewrite()
+        self.assertTrue(self.survives(head, mixed))
+
+    def test_an_unproven_checksum_keeps_the_3220_rule(self):
+        # B cx2/dev5 : un checksum qui n'est pas celui du fichier renuméroté.
+        def forge():
+            self.repo.write(DECLARATIONS, _policy(831, "ab" * 32))
+        mixed = self.renumber(extra=forge)
+        self.assertEqual(
+            review_authors._rename_only_sources(self.repo.root, mixed, {}), {})
+        head = self.rewrite()
+        self.assertTrue(self.survives(head, mixed))
+
+    def test_a_rename_without_number_is_recognised(self):
+        # B dev5 : `git mv src/foo.py src/bar.py` seul ; la tête n'a plus ni
+        # le chemin ni le contenu : il ne survit pas.
+        self.repo.write("src/foo.py", "def page_host_reenrol_helper():\n"
+                                      "    return 'page host reenrol helper'\n")
+        self.base = self.repo.commit("base: foo", agent="rel01")
+        self.repo.git("mv", "src/foo.py", "src/bar.py")
+        renamed = self.repo.commit("rel-01: rename", agent="rel01")
+        self.assertEqual(
+            review_authors._rename_only_sources(self.repo.root, renamed, {}),
+            {"src/foo.py": "src/bar.py"})
+        self.repo.git("reset", "-q", "--hard", self.base)
+        self.repo.git("rm", "-q", "src/foo.py")
+        self.repo.write("src/page_host.ts", "export const other = true;\n")
+        head = self.repo.commit("claude2: retrait", agent="claude2")
+        self.assertFalse(self.survives(head, renamed))
+
+    def test_a_reused_new_path_with_other_content_does_not_survive(self):
+        # B dev5 : `git mv` seul ; la tête porte le nouveau chemin avec un
+        # contenu entièrement différent : aucune ligne ne survit.
+        self.repo.git("mv", _restore(830), _restore(831))
+        renamed = self.repo.commit("rel-01: rename rollback", agent="rel01")
+        self.repo.git("reset", "-q", "--hard", self.base)
+        self.repo.git("rm", "-q", _restore(830))
+        self.repo.write(_restore(831),
+                        "DROP TABLE IF EXISTS public.page_host_server_key_journal;\n")
+        head = self.repo.commit("claude2: autre rollback", agent="claude2")
+        self.assertFalse(self.survives(head, renamed))
 
 
 class RenameOnlyReadingTest(_RewriteFixture):
@@ -245,7 +309,7 @@ class RenameOnlyReadingTest(_RewriteFixture):
     def _build_head_a(self):
         self.repo.write(_migration(830), _sql(830))
         self.repo.write(_restore(830), _rollback(830))
-        self.repo.write(DECLARATIONS, _policy(830, "40" * 32))
+        self.repo.write(DECLARATIONS, _policy(830, _sum(_sql(830))))
         self.base = self.repo.commit("base: migration 830")
         self.repo.write("src/page_host.ts", "export const lot = true;\n")
         self.author = self.repo.commit("impl: lot", agent="impl")
@@ -254,7 +318,7 @@ class RenameOnlyReadingTest(_RewriteFixture):
         self.repo.git("mv", _restore(830), _restore(831))
         self.repo.write(_migration(831), _sql(831))
         self.repo.write(_restore(831), _rollback(831))
-        self.repo.write(DECLARATIONS, _policy(831, "0f" * 32))
+        self.repo.write(DECLARATIONS, _policy(831, _sum(_sql(831))))
         self.fix = self.repo.commit("rel-01: renumber", agent="rel01")
         self.receipt("rel01", "codex", [self.fix])
         self.head_a = self.fix

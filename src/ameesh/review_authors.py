@@ -113,6 +113,7 @@ import codecs
 import contextlib
 import contextvars
 import difflib
+import hashlib
 import os
 import re
 import tempfile
@@ -3014,45 +3015,79 @@ def _renamed_target(repo: str, head: str, sha: str, path: str, cache: dict):
     return renames.get(path, "")
 
 
-#: #10736 : une ligne de commentaire (SQL, shell, C) dans un pur renommage.
-_COMMENT_LINE = re.compile(r"^\s*(?:--|#|//|/\*|\*)")
 #: #10736 : la ligne `checksum` d'une entrée de déclaration staging.
-_CHECKSUM_LINE = re.compile(r'^\s*"checksum"\s*:\s*"[0-9a-f]+"\s*,?\s*$')
+_CHECKSUM_LINE = re.compile(r'^\s*"checksum"\s*:\s*"([0-9a-f]{64})"\s*,?\s*$')
 
 
 def _renumbering(renames: Mapping) -> Optional[tuple]:
     """#10736 : le numéro `(ancien, nouveau)` que changent **tous** les
-    renommages (`830_x.sql` → `831_x.sql`), None sans numéro unique."""
+    renommages (`830_x.sql` → `831_x.sql`), `()` si aucun ne change de
+    numéro (`src/foo.py` → `src/bar.py`), None sinon (numéros différents,
+    ou certains renommages seulement)."""
     pairs = set()
+    plain = 0
     for old, new in renames.items():
         before = re.split(r"(\d+)", old)
         after = re.split(r"(\d+)", new)
-        if len(before) != len(after):
-            return None
-        changed = [(a, b) for a, b in zip(before, after) if a != b]
-        if len(changed) != 1 or not changed[0][0].isdigit() \
-                or not changed[0][1].isdigit():
-            return None
-        pairs.add(changed[0])
-    return pairs.pop() if len(pairs) == 1 else None
+        changed = ([(a, b) for a, b in zip(before, after) if a != b]
+                   if len(before) == len(after) else None)
+        if (changed is not None and len(changed) == 1
+                and changed[0][0].isdigit() and changed[0][1].isdigit()):
+            pairs.add(changed[0])
+        else:
+            plain += 1
+    if not pairs:
+        return ()
+    return pairs.pop() if len(pairs) == 1 and not plain else None
 
 
-def _renumbered_line(path: str, before: str, after: str, number) -> bool:
+def _blob_sha256(repo: str, rev: str, path: str) -> Optional[str]:
+    """Le sha256 des octets de `rev:path` (le checksum staging), None si
+    illisible."""
+    try:
+        proc = _read_git(repo, "show", "%s:%s" % (rev, path))
+    except (canon.GitError, canon.GitDeadline, plan_git.MergeProbeError):
+        return None
+    if proc.returncode:
+        return None
+    return hashlib.sha256(proc.stdout).hexdigest()
+
+
+def _renumbered_checksums(repo: str, sha: str, renames: Mapping,
+                          cache: dict) -> set:
+    """#10736 B (cx2, dev5) : les paires `(ancien, nouveau)` de checksum
+    staging **prouvées** : l'entrée de l'ancien chemin au parent porte le
+    sha256 de l'ancien fichier, celle du nouveau chemin au commit le sha256
+    du fichier renuméroté. Toute autre valeur reste un contenu."""
+    parent = str(sha) + "^"
+    before = _declaration_entries(repo, parent, cache) or {}
+    after = _declaration_entries(repo, sha, cache) or {}
+    proven = set()
+    for old, new in renames.items():
+        was, now = before.get(old), after.get(new)
+        if not isinstance(was, dict) or not isinstance(now, dict):
+            continue
+        if (was.get("checksum") == _blob_sha256(repo, parent, old)
+                and now.get("checksum") == _blob_sha256(repo, sha, new)):
+            proven.add((was.get("checksum"), now.get("checksum")))
+    return proven
+
+
+def _renumbered_line(path: str, before: str, after: str, number,
+                     checksums=frozenset()) -> bool:
     """#10736 : `before` → `after` ne change-t-il que le numéro ?
 
-    Une occurrence de l'ancien numéro devenue le nouveau (y compris dans un
-    littéral : `83000000-…` → `83100000-…`) ; le `checksum` rafraîchi de la
-    déclaration staging ; un commentaire qui citait l'ancien numéro et cite le
-    nouveau (mesuré sur le cas réel : « Numéro 830 (828 est pris…) » →
-    « Numéro 831 (828 = …, 830 = …) »). Toute autre ligne est un contenu."""
-    old, new = number
-    if before.replace(old, new) == after:
+    Les occurrences de l'ancien numéro devenues le nouveau, rien d'autre
+    (y compris dans un littéral : `83000000-…` → `83100000-…`, ou un
+    commentaire) ; ou le `checksum` de la déclaration staging, si la paire est
+    prouvée par recalcul (`_renumbered_checksums`). Toute autre ligne est un
+    contenu (B cx2/dev5 : un commentaire réécrit en est un)."""
+    if number and before.replace(number[0], number[1]) == after:
         return True
-    if (path == _STAGING_DECLARATIONS and _CHECKSUM_LINE.match(before)
-            and _CHECKSUM_LINE.match(after)):
-        return True
-    return bool(_COMMENT_LINE.match(before) and _COMMENT_LINE.match(after)
-                and old in before and new in after)
+    if path != _STAGING_DECLARATIONS:
+        return False
+    was, now = _CHECKSUM_LINE.match(before), _CHECKSUM_LINE.match(after)
+    return bool(was and now and (was.group(1), now.group(1)) in checksums)
 
 
 def _rename_only_sources(repo: str, sha: str, cache: dict) -> dict:
@@ -3060,12 +3095,13 @@ def _rename_only_sources(repo: str, sha: str, cache: dict) -> dict:
     renumérotation** (`{ancien: nouveau}`), `{}` pour tout autre commit.
 
     Pur renommage : le diff du commit lu avec `-M` ne porte que des `R` (au
-    moins un) et des `M` ; tous les renommages changent le même numéro
-    (`830` → `831`) ; chaque hunk remplace ligne pour ligne, et chaque ligne
-    remplacée ne change que ce numéro (`_renumbered_line`). Aucun fichier
-    ajouté ou supprimé, aucun retrait ni ajout pur, aucune substitution
-    métier (B cx2/dev5). Le retrait de l'ancien chemin est alors le
-    renommage lui-même : il ne prouve aucun contenu d'auteur. Une lecture
+    moins un) et des `M`. Sans numéro changé par les renommages, aucune ligne
+    ne change. Sinon tous les renommages changent le même numéro (`830` →
+    `831`), chaque hunk remplace ligne pour ligne, et chaque ligne remplacée
+    ne change que ce numéro, ou le checksum prouvé (`_renumbered_line`).
+    Aucun fichier ajouté ou supprimé, aucun retrait ni ajout pur, aucune
+    substitution métier (B cx2/dev5). Le retrait de l'ancien chemin est alors
+    le renommage lui-même : il ne prouve aucun contenu d'auteur. Une lecture
     impossible ou un doute rend `{}` (la règle #3220 s'applique)."""
     key = ("rename-only", sha)
     if key not in cache:
@@ -3094,11 +3130,13 @@ def _rename_only_sources(repo: str, sha: str, cache: dict) -> dict:
         number = _renumbering(renames) if renames else None
         if number is None:
             return cache[key]
+        checksums = (_renumbered_checksums(repo, sha, renames, cache)
+                     if number else set())
         path, removed, added, hunk = "", [], [], False
 
         def replaced() -> bool:
-            return len(removed) == len(added) and all(
-                _renumbered_line(path, before, after, number)
+            return bool(number) and len(removed) == len(added) and all(
+                _renumbered_line(path, before, after, number, checksums)
                 for before, after in zip(removed, added))
 
         for line in str(text).splitlines():
@@ -3903,11 +3941,22 @@ def _commit_survives(repo: str, head: str, sha: str, cache: dict,
              if _meaningful_line(row)]
     if renamed and not added:
         # #10736 B (dev5) : un renommage sans ligne remplacée significative
-        # n'a écrit que ses nouveaux chemins ; il survit tant que l'un d'eux
-        # est dans la tête (lecture impossible : doute), sinon non. Ce n'est
-        # pas le diff vide du repli final, qui garde l'auteur.
+        # n'a écrit que ses nouveaux chemins et leur contenu ; il survit tant
+        # qu'une ligne significative de ce contenu est encore au nouveau
+        # chemin dans la tête (lecture impossible : doute), sinon non. Ce
+        # n'est pas le diff vide du repli final, qui garde l'auteur.
         for new in renamed.values():
-            if _path_absent(repo, head, new, cache) is not True:
+            absent = _path_absent(repo, head, new, cache)
+            if absent is None:
+                return True
+            if absent:
+                continue
+            now = _head_lines(repo, head, new, cache)
+            text = _read_out(repo, "show", "%s:%s" % (sha, new))
+            if now is None or text is None:
+                return True
+            if any(_meaningful_line(row) and row.strip() in now
+                   for row in str(text).splitlines()):
                 return True
         cache[("rename-only-ignored", head, sha)] = {
             "renames": dict(sorted(renamed.items()))}
