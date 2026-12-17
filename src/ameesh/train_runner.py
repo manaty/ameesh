@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import math
 import threading
 import time
@@ -419,6 +420,7 @@ class Passage:
         result = refused if refused is not None else self._step(runtime, now)
         self._notify_paused(db, runtime, result)
         self._notify_incident(db, result)
+        self._notify_migration_blocked(db, runtime)
         return result
 
     def scheduled_step(self, db, now):
@@ -436,6 +438,7 @@ class Passage:
         result = refused if refused is not None else self._step(runtime, now)
         self._notify_paused(db, runtime, result)
         self._notify_incident(db, result)
+        self._notify_migration_blocked(db, runtime)
         deadline = now + IDLE_RECHECK_S
         if isinstance(result, dict) and result.get("result") in ("landed", "invalidated",
                                                                  "abandoned"):
@@ -491,6 +494,36 @@ class Passage:
                    ", ".join(runs) or "aucun run disponible", plan_id))
         mail.send(db, "ameesh", recipient, body,
                   idempotency_key="train-paused:%s:%s" % (plan_id, recipient))
+
+    def _notify_migration_blocked(self, db, runtime):
+        """Alert the project pilot when a ready member hits an L122 reservation."""
+        state = runtime.load() or {}
+        if not isinstance(state, dict):
+            return
+        blocked = []
+        for row in state.get("enrollment_deferred") or ():
+            if row.get("stage") != "composition":
+                continue
+            reason = row.get("reason") or ""
+            match = re.match(r"^migration \d+ -> \d+: migration (\d+) of .+ already reserved by lot #(\d+) \(", reason)
+            if match and row.get("lot") and row.get("frozen_sha"):
+                blocked.append((row, match.group(1), match.group(2)))
+        if not blocked:
+            return
+        from . import mail, train_canon
+        recipient = train_canon.pilot_of(self.cfg, self.project.name)(db)
+        if not recipient:
+            self.notify("migration reservation blocking train: no project pilot recipient", state)
+            return
+        for row, number, holder in blocked:
+            body = ("Train %s (%s) : réservation de migration bloquante. "
+                    "Le lot prêt #%s (gel %s) est reporté : migration %s réservée par le lot #%s. "
+                    "Examiner la réservation et débloquer la composition."
+                    % (self.project.name, self.project.target, row["lot"],
+                       row["frozen_sha"], number, holder))
+            mail.send(db, "ameesh", recipient, body,
+                      idempotency_key="train-migration-blocked:%s:%s:%s:%s:%s:%s" % (
+                          self.project.name, row["lot"], row["frozen_sha"], number, holder, recipient))
 
     def _notify_incident(self, db, result):
         """#8480 : un commit du plan absent du clone après fetch est un
