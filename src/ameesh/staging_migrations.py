@@ -1015,13 +1015,13 @@ class GitTree:
                 continue
             old_blob = self._blob_id(frozen, old)
             new_blob = self._blob_id(commit, new)
-            # In a chained composition the old path may be reoccupied by
-            # another member's rename (e.g. 0848_restore -> 0847_restore while
-            # 0849_restore -> 0848_restore): only the same old blob left behind
-            # would prove the rename did not happen.
+            # In a chained composition the old path or the new path may be
+            # another rename's counterpart in the same train (e.g.
+            # 0848_restore -> 0847_restore and 0849_restore -> 0848_restore):
+            # the bytes moved if the old blob equals the new blob and is no
+            # longer left at the old path.
             if (old_blob is None or new_blob is None or old_blob != new_blob
-                    or self._blob_id(commit, old) == old_blob
-                    or self._blob_id(frozen, new) is not None):
+                    or self._blob_id(commit, old) == old_blob):
                 continue
             record = Renumbering(old, new, lot, commit, frozen,
                                  header["base"], tuple(parents), old_blob)
@@ -1037,8 +1037,11 @@ class GitTree:
         """
         if self._renumberings is not None:
             return self._renumberings
+        # The train commit that renumbered a migration can be arbitrarily far
+        # behind the frozen head (later releases and slots add commits): read
+        # the whole reachable history, prefiltered on the train subject line.
         raw = self.git(
-            "log", "-n", "50",
+            "log", "--grep=^Integration train",
             "--format=%H%x00%an%x00%ae%x00%cn%x00%ce%x00%P%x00%B%x1e",
             self.sha)
         found, conflicts = {}, set()
@@ -1189,7 +1192,11 @@ def _bind_renumbered_declaration(tree, path, data, declaration,
     def normalized(value):
         return _substitute_declaration(value, pattern, names)
 
-    current_core = normalized(_core_declaration(declaration))
+    # The train already renamed the current declaration's paths: normalize the
+    # frozen entry only, once (a current path may be another old name in a
+    # chained restore renumbering, e.g. 0701_restore -> 0700_restore while
+    # 0700_restore -> 0699_restore).
+    current_core = _core_declaration(declaration)
     order = []
     for commit in (record.frozen, record.base, *record.parents):
         if commit and commit not in order:

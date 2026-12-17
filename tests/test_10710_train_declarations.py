@@ -301,6 +301,89 @@ class RewriteDeclarationsTest(unittest.TestCase):
                       report["files"][0]["reason"])
         self.assertNotIn("renumbered_from", report["files"][0])
 
+    def test_two_migrations_one_lot_with_same_suffix_chained_restores(self):
+        # ameesh convention rollback/NNNN_restore.sql: two migrations of one
+        # lot renumber 0848_restore -> 0847_restore and 0849_restore ->
+        # 0848_restore; the second current restore (0848_restore) is also the
+        # old name of the first and must not be substituted twice.
+        sql_a = "ALTER TABLE a DROP CONSTRAINT fk_a;\n"
+        sql_b = "ALTER TABLE b DROP CONSTRAINT fk_b;\n"
+        old_a, new_a = MIG + "/0848_a.sql", MIG + "/0847_a.sql"
+        old_b, new_b = MIG + "/0849_b.sql", MIG + "/0848_b.sql"
+        old_ra = "src/ameesh/rollback/0848_restore.sql"
+        new_ra = "src/ameesh/rollback/0847_restore.sql"
+        old_rb = "src/ameesh/rollback/0849_restore.sql"
+        new_rb = "src/ameesh/rollback/0848_restore.sql"
+        declarations = {
+            old_a: _declaration(sql_a, 9, old_ra),
+            old_b: _declaration(sql_b, 9, old_rb),
+        }
+        frozen, head = self.merge("lot/9", {
+            old_a: sql_a, old_b: sql_b,
+            old_ra: "-- restore a\n", old_rb: "-- restore b\n",
+            POLICY: _policy(declarations),
+        })
+        row = dict(self.row, work_item_id=9)
+        out = train_migrations.rewrite(self.repo, self.base, head, self.layout, row)
+        self.assertEqual([(entry["reserved"], entry["landed"])
+                          for entry in out["migrations"]], [(848, 847), (849, 848)])
+        data = self.policy_at(out["tree"])
+        self.assertEqual(sorted(data["declarations"]), [new_a, new_b])
+        self.assertEqual(data["declarations"][new_a]["restore"], new_ra)
+        self.assertEqual(data["declarations"][new_b]["restore"], new_rb)
+        traces = [(moved["from"], moved["to"], 9)
+                  for entry in out["migrations"] for moved in entry["files"]]
+        migrations = [(9, entry["reserved"], entry["landed"])
+                      for entry in out["migrations"]]
+        sha = _train_commit(self.repo, out["tree"], self.base,
+                            [_member(9, frozen)], migrations, traces)
+        report = sm.inventory(sm.GitTree(self.repo, sha), [new_a, new_b],
+                              signed_decision=lambda *args: True)
+        self.assertTrue(report["allowed"], report)
+        by_path = {row["path"]: row for row in report["files"]}
+        self.assertEqual(by_path[new_a]["renumbered_from"], old_a)
+        self.assertEqual(by_path[new_b]["renumbered_from"], old_b)
+
+    def test_train_proof_survives_more_than_fifty_later_commits(self):
+        sql = "DROP TABLE legacy;\n"
+        changed = "DROP TABLE legacy, other;\n"
+        old_sql = MIG + "/0848_drop.sql"
+        new_sql = MIG + "/0847_drop.sql"
+        declaration = {"checksum": _sha(sql), "lot": 1, "decision": 42,
+                       "approval_option": "a"}
+        frozen, head = self.merge("lot/10", {
+            old_sql: sql,
+            POLICY: _policy({old_sql: declaration}),
+        })
+        out = train_migrations.rewrite(self.repo, self.base, head, self.layout, self.row)
+        traces = [(moved["from"], moved["to"], 1)
+                  for entry in out["migrations"] for moved in entry["files"]]
+        migrations = [(1, entry["reserved"], entry["landed"])
+                      for entry in out["migrations"]]
+        train = _train_commit(self.repo, out["tree"], self.base,
+                              [_member(1, frozen)], migrations, traces)
+        parent = train
+        for index in range(55):
+            parent = self.commit_tree(out["tree"], parent, "noise %d" % index)
+        # A later commit changes the SQL and re-binds the direct declaration to
+        # the new checksum while reusing the same owner decision. The train
+        # proof is more than 50 commits behind and must still bind the
+        # declaration to the carrier lot's frozen one.
+        later_files = {
+            MIG + "/0846_base.sql": "-- 846 base\n",
+            "src/ameesh/rollback/0846_restore.sql": "-- 846 restore\n",
+            new_sql: changed,
+            POLICY: _policy({new_sql: {
+                "checksum": _sha(changed), "lot": 1, "decision": 42,
+                "approval_option": "a"}}),
+        }
+        checked = _commit_tree(self.repo, _write_tree(self.repo, later_files),
+                               [parent], "changed SQL after 55 commits")
+        report = sm.inventory(sm.GitTree(self.repo, checked), [new_sql],
+                              signed_decision=lambda *args: True)
+        self.assertFalse(report["allowed"])
+        self.assertIn("frozen declaration", report["files"][0]["reason"])
+
 
 class GateTraceTest(unittest.TestCase):
     """The gate resolves an old-path declaration through an authenticated trace."""

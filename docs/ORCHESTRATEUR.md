@@ -1177,7 +1177,10 @@ restée 4 h fusionnée sans être déployée, actualisées selon le
    `ameesh train`, en-tête `Integration train` et membres, lot déclaré par
    `ameesh-work:`/`ameesh-migration:`, même contenu de l'ancien fichier dans
    le parent membre et du nouveau dans l'arbre composé) ; toute autre ligne
-   est ignorée. Pour une migration renumérotée, la porte exige en outre que
+   est ignorée. Les traces sont lues sur tout l'historique accessible de la
+   tête gelée, pas sur une fenêtre récente fixe : la liaison reste vérifiée
+   quel que soit le nombre de commits ajoutés après la composition. Pour une
+   migration renumérotée, la porte exige en outre que
    les octets SQL soient égaux à ceux de la migration gelée du lot porteur et
    que la déclaration corresponde à la déclaration gelée du lot porteur (ou
    de la cible/base si elle y a été déclarée d'abord), aux renommages
