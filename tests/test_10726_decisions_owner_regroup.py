@@ -6,10 +6,12 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import unittest
 from unittest import mock
 
-from ameesh import decisions, owner_presence, registry, storage, work, work_dependencies
+from ameesh import (decisions, exploitation, notify, owner_presence, registry, storage,
+                    work, work_dependencies)
 
 from .support import PgTestCase
 
@@ -33,9 +35,9 @@ class _Base(PgTestCase):
     def lot(self, title):
         return work.add(self.db, title=title, assignee="orch")
 
-    def ask(self, lot, question):
+    def ask(self, lot, question, **kw):
         return decisions.ask(self.cfg, self.db, requester="orch", lot=str(lot["id"]),
-                             question=question)
+                             question=question, **kw)
 
     def mesh_env(self, **extra):
         extra.setdefault("USER", "alice")
@@ -120,6 +122,166 @@ class PresenceTest(_Base):
             self.assertIn("décision #%d" % (100 + index), text)
         self.assertIn("bloque 10 lot(s)", text)
         self.assertLess(text.index("décision #100"), text.index("décision #109"))
+
+    def test_presence_relay_sends_one_grouped_message_with_all_decisions(self):
+        registry.upsert(self.db, "bureau", harness="claude", host=self.cfg.host,
+                        cwd=self.tmp, mode="execute")
+        blocker, dependent = self.lot("bloque"), self.lot("dépend")
+        work_dependencies.add(self.db, dependent["id"], blocker["id"], actor="orch")
+        first = self.ask(dependent, "Un lot ?")
+        second = self.ask(blocker, "Deux lots ?")
+        where = owner_presence.Station(human=ALICE, account="alice@pc-alice")
+        with mock.patch.object(owner_presence, "recipients", return_value=["bureau"]):
+            sent = owner_presence.relay(self.cfg, self.db, where, source="note",
+                                        text="retour en séance", now=1_800_000_000.0)
+            self.assertEqual(sent, ["bureau"])
+            rows = self.db.query(
+                "SELECT body, payload FROM agent_mailbox WHERE recipient = 'bureau'")
+            self.assertEqual(len(rows), 1)
+            row = rows[0]
+            self.assertEqual(row["payload"]["owner_presence"]["decisions"],
+                             [second["id"], first["id"]])
+            self.assertIn("Décisions dues (2)", row["body"])
+            self.assertLess(row["body"].index("décision #%d" % second["id"]),
+                            row["body"].index("décision #%d" % first["id"]))
+            # même fenêtre : un seul envoi groupé
+            self.assertEqual(owner_presence.relay(
+                self.cfg, self.db, where, source="note", text="toujours là",
+                now=1_800_000_060.0), [])
+
+
+class NotificationTest(_Base):
+    """Parcours réel de notification (#10726) : les non-urgentes attendent la
+    présence, l'urgence et l'échéance poussent une fois, groupées."""
+
+    def setUp(self):
+        super().setUp()
+        self.now = time.time()
+        self.sender = notify.DrySender()
+        self.notifier = notify.Notifier(
+            self.cfg, notify.parse_config({"default": ["desktop"]}),
+            sender=self.sender, log=lambda text: None, clock=lambda: self.now)
+
+    def alerts(self, kinds=("decision_pending", "decision_overdue")):
+        return [a for a in exploitation.alerts(self.cfg, self.db, now=self.now)
+                if a["type"] in kinds]
+
+    @staticmethod
+    def decision_records(records):
+        return [r for r in records
+                if r["type"] in ("decision_pending", "decision_overdue")]
+
+    def test_non_urgent_requests_are_grouped_and_wait_for_presence(self):
+        blocking = self.lot("bloque")
+        waiting_lot = self.lot("dépend")
+        work_dependencies.add(self.db, waiting_lot["id"], blocking["id"], actor="orch")
+        first = self.ask(blocking, "Bloquant ?", now=self.now)
+        second = self.ask(waiting_lot, "Dépendant ?", now=self.now)
+        alerts = self.alerts()
+        self.assertEqual(len(alerts), 1)
+        alert = alerts[0]
+        self.assertEqual((alert["type"], alert["grouped"], alert["urgent"],
+                          alert["decisions"]),
+                         ("decision_pending", True, False,
+                          [first["id"], second["id"]]))
+        self.assertNotIn("decision", alert)
+        self.assertIn("2 pending decision(s) for human:alice", alert["detail"])
+        # Aucune poussée unitaire : tout attend la présence de l'owner.
+        self.assertEqual(self.decision_records(self.notifier.run_pass(self.db)), [])
+        self.assertEqual(self.sender.sent, [])
+        # Une demande urgente réveille une seule fois, avec tout le groupe.
+        third = self.ask(self.lot("C"), "Urgente ?", urgent=True, now=self.now)
+        records = self.decision_records(self.notifier.run_pass(self.db))
+        self.assertEqual([(r["type"], r["human"], r["delivery"]) for r in records],
+                         [("decision_pending", ALICE, "envoyee")])
+        self.assertEqual(len(self.sender.sent), 1)
+        (_channel, message), = self.sender.sent
+        self.assertTrue(message.urgent)
+        self.assertIn("3 pending decision(s) for human:alice", message.body)
+        for decision in (first, second, third):
+            self.assertIn("decision #%d" % decision["id"], message.body)
+        self.assertNotIn("decision #%d" % third["id"], message.title)
+
+    def test_urgent_group_refreshes_without_repushing_and_resolves_quietly(self):
+        first = self.ask(self.lot("A"), "Non urgente ?", now=self.now)
+        urgent = self.ask(self.lot("B"), "Urgente ?", urgent=True, now=self.now)
+        self.assertEqual(len(self.decision_records(self.notifier.run_pass(self.db))), 1)
+        self.assertEqual(len(self.sender.sent), 1)
+        # Une décision non urgente ajoutée ne rappelle pas : le détail de
+        # l'alerte groupée en place la montre.
+        third = self.ask(self.lot("C"), "Encore une ?", now=self.now)
+        self.assertEqual(self.decision_records(self.notifier.run_pass(self.db)), [])
+        self.assertEqual(len(self.sender.sent), 1)
+        entries = [entry for entry in self.notifier.state["active"].values()
+                   if entry["alert"].get("type") == "decision_pending"]
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["alert"]["decisions"],
+                         [first["id"], urgent["id"], third["id"]])
+        self.assertIn("decision #%d" % third["id"], entries[0]["alert"]["detail"])
+        # Répondre l'urgence laisse les non-urgentes attendre la présence :
+        # résolution silencieuse, aucune nouvelle poussée.
+        decisions.answer(self.cfg, self.db, urgent["id"], "a", human=ALICE,
+                         channel="cli", now=self.now)
+        records = self.decision_records(self.notifier.run_pass(self.db))
+        self.assertEqual([(r["event"], r["type"], r["delivery"]) for r in records],
+                         [("resolved", "decision_pending", "sans_envoi")])
+        self.assertEqual(len(self.sender.sent), 1)
+
+    def test_single_overdue_reminder_keeps_legacy_detail(self):
+        view = self.ask(self.lot("A"), "Seule ?", due_ts=self.now + 60,
+                        now=self.now)
+        self.now += 61
+        overdue = self.alerts(("decision_overdue",))
+        self.assertEqual(len(overdue), 1)
+        alert = overdue[0]
+        self.assertEqual((alert["decision"], alert["agent"], alert["grouped"]),
+                         (view["id"], "orch", True))
+        self.assertTrue(alert["detail"].startswith("REMINDER: no answer"))
+        records = self.decision_records(self.notifier.run_pass(self.db))
+        self.assertEqual([(r["type"], r["delivery"]) for r in records],
+                         [("decision_overdue", "envoyee")])
+        (_channel, message), = self.sender.sent
+        self.assertIn("decision #%d" % view["id"], message.body)
+        decisions.answer(self.cfg, self.db, view["id"], "ok", human=ALICE,
+                         channel="cli", now=self.now)
+        records = self.decision_records(self.notifier.run_pass(self.db))
+        self.assertEqual([(r["event"], r["type"], r["delivery"]) for r in records],
+                         [("resolved", "decision_overdue", "sans_envoi")])
+        self.assertEqual(len(self.sender.sent), 1)
+
+    def test_two_overdue_requests_make_one_grouped_reminder(self):
+        first = self.ask(self.lot("A"), "Première ?", due_ts=self.now + 60,
+                         now=self.now)
+        second = self.ask(self.lot("B"), "Deuxième ?", due_ts=self.now + 60,
+                          now=self.now)
+        self.now += 61
+        overdue = self.alerts(("decision_overdue",))
+        self.assertEqual(len(overdue), 1)
+        alert = overdue[0]
+        self.assertEqual((alert["type"], alert["grouped"], alert["urgent"],
+                          alert["decisions"]),
+                         ("decision_overdue", True, False,
+                          [first["id"], second["id"]]))
+        self.assertIn("REMINDER: 2 decisions have no answer at the deadline",
+                      alert["detail"])
+        for decision in (first, second):
+            self.assertIn("decision #%d" % decision["id"], alert["detail"])
+        records = self.decision_records(self.notifier.run_pass(self.db))
+        self.assertEqual([(r["type"], r["delivery"]) for r in records],
+                         [("decision_overdue", "envoyee")])
+        self.assertEqual(len(self.sender.sent), 1)
+        (_channel, message), = self.sender.sent
+        self.assertIn("decision unanswered by its deadline", message.title)
+        self.assertIn("REMINDER: 2 decisions", message.body)
+        # Répondre les deux retire l'alerte groupée sans message : la
+        # demande en attente non urgente n'est pas poussée pour autant.
+        for decision in (first, second):
+            decisions.answer(self.cfg, self.db, decision["id"], "ok", human=ALICE,
+                             channel="cli", now=self.now)
+        records = self.decision_records(self.notifier.run_pass(self.db))
+        self.assertEqual([(r["event"], r["type"], r["delivery"]) for r in records],
+                         [("resolved", "decision_overdue", "sans_envoi")])
+        self.assertEqual(len(self.sender.sent), 1)
 
 
 if __name__ == "__main__":
