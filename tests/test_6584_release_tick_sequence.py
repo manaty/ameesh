@@ -126,7 +126,7 @@ class ReportTest(unittest.TestCase):
     def cfg(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        return config.Config(state_dir=folder.name)
+        return config.Config(state_dir=folder.name, host="ameesh-agents-1")
 
     def report(self, *, exception, cfg, cutoff_tag=None, holders=(), now=110.0,
                side_effect=None):
