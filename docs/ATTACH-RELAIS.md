@@ -198,6 +198,13 @@ ameesh attach avatar-alice --host ameesh-agents-1 \
 - **Attente de tour** : `REQ` porte `wait` (option `--wait`) ; sans elle un
   tour en cours est refusé (`turn_running`), avec elle l'hôte attend la fin
   du tour, bornée par `--max`. Un tour en cours n'est jamais interrompu.
+  Avec `--wait`, l'hôte attend aussi une cause **transitoire** d'admission
+  (hôte `lost` qui revient, hôte `returning`, canon périmé) jusqu'à `--max` ;
+  l'attente est écrite sur stderr (`waiting: ...`), jamais dans la TUI, et le
+  refus d'échéance cite la raison et la récupération attendue. Un refus
+  définitif (`draining`, fence de release, agent retiré, éphémère échu,
+  responsable manquant, placement refusé...) reste immédiat (voir
+  `docs/EXPLOITATION.md`, « `ameesh attach --wait` »).
 - **Journal** : l'hôte imprime la dernière page du journal (A1) dans le PTY
   avant le harnais ; les échanges de la session sont écrits par les hooks A0
   (`UserPromptSubmit`/`Stop`) sous `AMEESH_ATTACH=1`, avec l'humain **vérifié

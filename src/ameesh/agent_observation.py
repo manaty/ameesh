@@ -714,6 +714,206 @@ def observe(db, name: str, *, cfg, account_profile: str | None = None,
                       sees=sees)
 
 
+#: admission reasons that never explain an `attach_claim` refusal: L46 lets a
+#: human interactive session attach an `externe` agent too, so that reason is
+#: only the scheduler's own rule and is ignored when another reason is present.
+_ATTACH_IGNORED_REASONS = ("mode_externe",)
+
+
+def _host_claim_facts(tx, host: str | None) -> tuple[dict | None, dict | None]:
+    """(host_lifecycle row, live release fence) for the attach classification.
+
+    Read in the same snapshot as the admission row. The lifecycle mode and the
+    release fence are the only facts needed to tell a transient closure from a
+    deliberate one: `lost` (readings resume, then reconciliation after
+    `MIN_STALENESS_S`) and `returning` with closed claims are recoveries;
+    `draining`, an active drain window restored through a loss, and a live
+    release fence are deliberate closures.
+    """
+    if not host:
+        return None, None
+    lifecycle = tx.query(
+        "SELECT host, mode, claims_open, generation, release_generation,"
+        " release_state, automatic,"
+        " extract(epoch FROM return_at)::float8 AS return_ts,"
+        " extract(epoch FROM updated_at)::float8 AS updated_ts,"
+        " extract(epoch FROM requested_at)::float8 AS requested_ts"
+        " FROM host_lifecycle WHERE host = %s", (host,))
+    fence = tx.query(
+        "SELECT operation,"
+        " extract(epoch FROM created_at)::float8 AS created_ts"
+        " FROM host_release_fences WHERE host = %s", (host,))
+    return (lifecycle[0] if lifecycle else None), (fence[0] if fence else None)
+
+
+def claim_admission(db, name: str, *, cfg) -> dict:
+    """#10747: admission snapshot used by `ameesh attach` refusal and waiting.
+
+    Reuses the exact read and closed reason list of `observe()` (`_ONE_SQL`,
+    `_canon_block`, `_admission`) so attach cites the reasons `ameesh agent
+    observe` shows instead of a generic message. It also carries the host
+    lifecycle and release fence facts needed to classify `host_claims_closed`
+    (transient recovery vs deliberate closure). One repeatable-read, read-only
+    transaction; no claim, lease or write.
+    """
+    with db.transaction(isolation="REPEATABLE READ", read_only=True) as tx:
+        rows = tx.query(_ONE_SQL, (name, "agent_observation"))
+        if not rows:
+            raise Unknown("unknown agent: %s" % name)
+        row = rows[0]
+        observed_ts = float(row["observed_ts"])
+        responsible_required = (bool(getattr(cfg, "responsible_required", False))
+                                if _same_host(cfg, row) else None)
+        canon = _canon_block(row, observed_ts=observed_ts)
+        fresh = bool(canon["fresh"]) if canon is not None else False
+        ref_matches = bool(canon["ref_matches"]) if canon is not None else False
+        admission = _admission(row, responsible_required=responsible_required,
+                               fresh=fresh, ref_matches=ref_matches)
+        lifecycle, fence = _host_claim_facts(tx, row.get("host"))
+    return {
+        "agent": row["name"],
+        "host": row.get("host") or None,
+        "observed_ts": observed_ts,
+        "admitted": admission["admitted"],
+        "claim_predicate": admission["claim_predicate"],
+        "reasons": list(admission["reasons"]),
+        "responsible_required": responsible_required,
+        "retired": bool(row["retired"]),
+        "ephemeral_expired": bool(row["ephemeral_expired"]),
+        "ephemeral_expires_ts": _float(row.get("ephemeral_expires_ts")),
+        "canon": canon,
+        "placement": _placement_block(row),
+        "host_lifecycle": lifecycle,
+        "release_fence": fence,
+    }
+
+
+def _host_claims_closed_part(snapshot: dict) -> tuple[bool, str] | None:
+    """(transient, text) of `host_claims_closed`, or None when unknown."""
+    host = snapshot.get("host") or "?"
+    fence = snapshot.get("release_fence")
+    if fence:
+        return False, "host %s under a release fence (%s)" % (
+            host, fence.get("operation") or "?")
+    life = snapshot.get("host_lifecycle")
+    if not life:
+        return None
+    mode = str(life.get("mode") or "")
+    if mode == "draining":
+        return False, "host %s draining (claims closed)" % host
+    if mode == "lost":
+        observed_ts = snapshot.get("observed_ts")
+        restore = (life.get("release_generation") == life.get("generation")
+                   and life.get("release_state") == "draining"
+                   and not life.get("automatic")
+                   and (life.get("return_ts") is None
+                        or (observed_ts is not None
+                            and float(life["return_ts"]) > float(observed_ts))))
+        if restore:
+            return False, ("host %s draining (drain window restored through "
+                           "loss; claims closed)" % host)
+        from .host_lifecycle import MIN_STALENESS_S
+        age = ""
+        updated = life.get("updated_ts")
+        if updated is not None and observed_ts is not None:
+            seconds = max(0.0, float(observed_ts) - float(updated))
+            age = ", lost %d s ago" % int(round(seconds))
+        return True, ("host %s recovering (lost → available after %d s of "
+                      "readings%s)" % (host, int(MIN_STALENESS_S), age))
+    if mode == "returning" and not life.get("claims_open"):
+        return True, ("host %s returning (claims reopen after the busy hook "
+                      "and a fresh reading)" % host)
+    return None
+
+
+def _claim_reason_part(code: str, snapshot: dict) -> tuple[bool, str] | None:
+    """(transient, human text) of one admission reason, or None if unknown."""
+    host = snapshot.get("host") or "?"
+    canon = snapshot.get("canon") or {}
+    placement = snapshot.get("placement") or {}
+    if code == "retired":
+        return False, "agent is retired"
+    if code == "ephemeral_expired":
+        return False, "ephemeral agent expired"
+    if code == "host_claims_closed":
+        return _host_claims_closed_part(snapshot)
+    if code == "handoff_fenced":
+        return False, "agent is fenced by an active host handoff"
+    if code == "responsible_missing":
+        return False, "no responsible human is resolved"
+    if code == "responsible_policy_unavailable":
+        return False, "responsible policy is not readable from this host"
+    if code == "canon_state_missing":
+        return False, "no canon state recorded for host %s" % host
+    if code == "canon_state_not_ok":
+        state = canon.get("state") or "unknown"
+        diagnostic = canon.get("diagnostic")
+        detail = " (%s)" % diagnostic if diagnostic else ""
+        return False, "canon state for host %s is %s%s" % (host, state, detail)
+    if code == "canon_stale":
+        max_age = canon.get("max_age_s") or float(CANON_MAX_AGE_S)
+        age = canon.get("age_s")
+        if not str(canon.get("last_good_commit") or "").strip():
+            text = "canon state has no last good commit (waiting for canon sync)"
+        elif age is None:
+            text = "canon sync freshness unknown (freshness window %d s)" % int(max_age)
+        elif float(age) > float(max_age):
+            text = ("canon sync stale (last sync %d s ago > %d s)"
+                    % (int(age), int(max_age)))
+        else:
+            text = "canon sync not fresh (freshness window %d s)" % int(max_age)
+        return True, text
+    if code == "canon_ref_mismatch":
+        return False, ("canon ref commit %s does not match last good commit %s"
+                       % (canon.get("ref_commit") or "?",
+                          canon.get("last_good_commit") or "?"))
+    if code == "placement_missing":
+        return False, "placement not evaluated on host %s" % host
+    if code == "placement_refused":
+        diagnostic = placement.get("diagnostic")
+        return False, ("placement refused%s"
+                       % (": %s" % diagnostic if diagnostic else ""))
+    if code == "placement_profile_diverged":
+        return False, "placement profile diverged from the evaluated profile"
+    if code == "module_missing":
+        diagnostic = placement.get("diagnostic")
+        return False, ("required module missing on host %s%s"
+                       % (host, ": %s" % diagnostic if diagnostic else ""))
+    return None
+
+
+def describe_claim_admission(snapshot: dict) -> dict:
+    """Attach classification of a `claim_admission()` snapshot (#10747).
+
+    `known` is False when a reason is unmapped or cannot be explained from the
+    snapshot: the caller must keep the historical generic refusal and never
+    wait. `transient` is True only when every known reason resolves by itself
+    (lost/returning host recovery, stale canon sync); any definitive reason
+    makes the refusal immediate. `waiting` is the stderr clause; `refusal`
+    cites the stable reason codes and their explanation.
+    """
+    reasons = [code for code in (snapshot.get("reasons") or ())
+               if code not in _ATTACH_IGNORED_REASONS]
+    if not reasons:
+        return {"known": False, "transient": False, "reasons": [],
+                "waiting": "", "refusal": ""}
+    parts = []
+    for code in reasons:
+        part = _claim_reason_part(code, snapshot)
+        if part is None:
+            return {"known": False, "transient": False, "reasons": reasons,
+                    "waiting": "", "refusal": ""}
+        parts.append((code, bool(part[0]), part[1]))
+    transient = all(item[1] for item in parts)
+    return {
+        "known": True,
+        "transient": transient,
+        "reasons": [item[0] for item in parts],
+        "waiting": ("; ".join(item[2] for item in parts) if transient else ""),
+        "refusal": "; ".join("%s: %s" % (item[0], item[2]) for item in parts),
+    }
+
+
 def batch_names(values) -> list[str]:
     """#10247: the requested names, in order, duplicates dropped.
 
