@@ -1102,7 +1102,16 @@ class WorkItems(interface.WorkItems):
         aller-retour et sans charger l'historique : par assigné, le plus récent
         instant d'activité de l'hôte et la projection minimale des lots non
         terminaux (voir `interface.WorkItems.activity`). `open` vaut None quand
-        `limit` lots ont été lus : la liste serait tronquée.
+        `limit` lots NON TERMINAUX ont été lus : la liste serait tronquée.
+
+        #10755 : la borne ne compte que les lots non terminaux (même filtre
+        que `jsonb_agg`). Un historique fermé, même au-delà de `limit`, ne rend
+        jamais `open` inconnu : il ne nourrit que `latest_updated_ts`, maximum
+        global. La lecture de repli `interface.WorkItems.activity` borne au
+        contraire `items` sur tous les états : un historique fermé qui atteint
+        `limit` y rend `open` None — lecture réellement tronquée, volontairement
+        inconnue, que la projection PostgreSQL complète distingue du décompte
+        des lots restant ouverts.
 
         #9968 : `activity_ts` garde la dernière mise à jour qualifiante du
         lot — état `intake`/`build`, ligne de journal dont l'auteur est le
@@ -1122,9 +1131,12 @@ class WorkItems(interface.WorkItems):
         limit = int(limit)
         active = tuple(sorted(lifecycle.ACTIVE))
         done = tuple(sorted(lifecycle.COMPLETED))
+        done_in = ", ".join(["%s"] * len(done))
+        active_in = ", ".join(["%s"] * len(active))
         rows = self.db.query(
             "SELECT assignee, max(activity_ts) AS latest_updated_ts,"
-            " CASE WHEN count(*) < %d THEN coalesce(jsonb_agg("
+            " CASE WHEN count(*) FILTER (WHERE state NOT IN (%s)) < %d"
+            " THEN coalesce(jsonb_agg("
             "   jsonb_build_object("
             "     'id', id, 'state', state, 'assignee', assignee,"
             # `items` ne projette pas planned_start : la réduction doit porter
@@ -1157,10 +1169,8 @@ class WorkItems(interface.WorkItems):
             "    WHERE w.assignee = ANY(%%s::text[])"
             " ) a"
             " GROUP BY assignee"
-            % (limit, ", ".join(["%s"] * len(done)),
-               ", ".join(["%s"] * len(active)),
-               ", ".join(["%s"] * len(active))),
-            (*done, *active, interface.UNKNOWN_ACTOR, *active, names))
+            % (done_in, limit, done_in, active_in, active_in),
+            (*done, *done, *active, interface.UNKNOWN_ACTOR, *active, names))
         found = {row["assignee"]: row for row in rows}
         out = {}
         for name in names:
