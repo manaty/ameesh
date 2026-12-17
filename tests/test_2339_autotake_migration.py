@@ -26,6 +26,7 @@ class LogTest(unittest.TestCase):
         state.power_hold.is_set.return_value = False
         state.draining.is_set.return_value = False
         state.restart_for_stale = False
+        state.restart_for_runtime = False
         state.host_gate = None
         state.take_interval = 1
         state._take_next = 0
