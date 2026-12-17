@@ -3315,10 +3315,11 @@ class WorkItems(interface.WorkItems):
         return self._dev.reserve_migration(item_id, repo, number, floor, note=note, actor=actor, issue_ref=issue_ref, release=release, release_number=release_number)
 
     def transfer_migration(self, item_id, repo, number, *, note, actor, issue_ref,
-                           on_transfer=None):
+                           on_transfer=None, context=""):
         """#10724 : voir `DevWork.transfer_migration`."""
         return self._dev.transfer_migration(item_id, repo, number, note=note, actor=actor,
-                                            issue_ref=issue_ref, on_transfer=on_transfer)
+                                            issue_ref=issue_ref, on_transfer=on_transfer,
+                                            context=context)
 
     def migration_holder(self, number, repo):
         """Le lot OUVERT qui tient ce numéro (#956 : un lot terminal ne le

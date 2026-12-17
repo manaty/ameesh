@@ -3101,7 +3101,7 @@ class WorkItems(Domain):
     @abc.abstractmethod
     def transfer_migration(self, item_id: int, repo: str, number: int, *, note: str,
                            actor: str, issue_ref: str | None,
-                           on_transfer=None) -> dict:
+                           on_transfer=None, context: str = "") -> dict:
         """#10724 : transfère au lot validé `item_id` le numéro legacy `number`
         de `repo` tenu par un lot non prêt de priorité égale ou moindre, sous
         le verrou du dépôt et dans une transaction (journal des deux lots,

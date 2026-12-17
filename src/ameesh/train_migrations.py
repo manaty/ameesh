@@ -550,7 +550,9 @@ class Allocator:
                 actor=self.actor, skip_branches=(row.get("branch") or "",),
                 skip_worktree=True, target=row.get("target"),
                 preempt=lambda tx, holder, member, after: self._notify_transfer(
-                    tx, holder, member, after, target.label(number), pilot))
+                    tx, holder, member, after, target.label(number), pilot,
+                    row.get("frozen_sha") or ""),
+                preempt_context="frozen %s" % (row.get("frozen_sha") or "unknown"))
         except work.WorkError as exc:
             raise MemberDeferred(row, "migration %s -> %s: %s" % (
                 target.label(old), target.label(number), exc)) from exc
@@ -560,7 +562,7 @@ class Allocator:
 
     @staticmethod
     def _notify_transfer(tx, holder: dict, member: dict, after: list, label: str,
-                         pilot: str) -> None:
+                         pilot: str, frozen: str = "") -> None:
         """#10724 : the durable notice of a transfer, written in its transaction.
 
         The holder's assignee and the project pilot are told; without either
@@ -572,10 +574,11 @@ class Allocator:
         if not recipients:
             raise TrainError("no recipient for the transfer notice of lot #%s" % holder["id"])
         body = ("Train : la migration %s réservée par le lot #%s (P%s, %s, non prêt) est cédée "
-                "au lot prêt #%s (P%s), sous le verrou du dépôt. Le lot #%s sera renuméroté "
-                "à sa propre composition par le train ; aucun geste n'est requis (#10724)."
+                "au lot prêt #%s (P%s, gel %s), sous le verrou du dépôt. Le lot #%s sera "
+                "renuméroté à sa propre composition par le train ; aucun geste n'est requis "
+                "(#10724)."
                 % (label, holder["id"], holder["priority"], holder["state"], member["id"],
-                   member["priority"], holder["id"]))
+                   member["priority"], frozen or "inconnu", holder["id"]))
         for recipient in recipients:
             mail.send(tx, "ameesh", recipient, body, work_item_id=str(holder["id"]),
                       after_commit=after,

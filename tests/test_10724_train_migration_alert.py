@@ -70,9 +70,13 @@ class RefusalAlertTest(_Blocked):
     def test_named_slot_alert_gives_the_reservation_commands(self):
         body = self.passage(
             "migration 850 -> 847: migration 847 of manaty/nexlink already reserved by lot "
-            "#10137 (title); not preempted: named slot hub of lot #10137 targets branch develop")
-        self.assertIn("ameesh work migration 10137 --slot hub --release", body)
-        self.assertIn("--slot hub --target-branch develop --target-sha", body)
+            "#10137 (title); not preempted: named slot hub of lot #10137 targets branch develop "
+            "at " + "a" * 40)
+        self.assertIn("`ameesh work migration 10137 --slot hub --release --target-branch develop "
+                      "--target-sha %s`" % ("a" * 40), body)
+        self.assertIn("`git fetch origin develop && ameesh work migration 10137 --slot hub "
+                      "--target-branch develop --target-sha \"$(git rev-parse origin/develop)\"`",
+                      body)
 
     def test_refusal_reason_is_in_the_alert(self):
         body = self.passage(
@@ -111,12 +115,14 @@ class TransferTest(PgTestCase):
 
     def notify(self, tx, holder, member, after):
         self.notices.append((int(holder["id"]), int(member["id"])))
-        train_migrations.Allocator._notify_transfer(tx, holder, member, after, "847", "pilot")
+        train_migrations.Allocator._notify_transfer(tx, holder, member, after, "847", "pilot",
+                                                    "f" * 40)
 
     def take(self, db=None, lot=None):
         return work.reserve_migration(db or self.db, (lot or self.member)["id"], 847,
                                       repo=self.repo, actor="ameesh train",
-                                      target="develop", preempt=self.notify)
+                                      target="develop", preempt=self.notify,
+                                      preempt_context="frozen " + "f" * 40)
 
     def events(self, lot):
         return [row["note"] for row in self.db.query(
@@ -131,11 +137,14 @@ class TransferTest(PgTestCase):
         self.assertEqual(int(holder["id"]), self.member["id"])
         self.assertIn("ceded to ready lot #%s" % self.member["id"], self.events(self.holder)[-1])
         self.assertIn("ceded by lot #%s" % self.holder["id"], self.events(self.member)[-1])
+        for lot in (self.holder, self.member):
+            self.assertIn("frozen " + "f" * 40, self.events(lot)[-1])
         self.assertEqual(self.notices, [(self.holder["id"], self.member["id"])])
         mails = self.db.query("SELECT recipient, body FROM agent_mailbox"
                               " WHERE work_item_id = %s ORDER BY id", (str(self.holder["id"]),))
         self.assertEqual([row["recipient"] for row in mails], ["dev-holder", "pilot"])
-        self.assertIn("cédée au lot prêt #%s" % self.member["id"], mails[0]["body"])
+        self.assertIn("cédée au lot prêt #%s (P2, gel %s)" % (self.member["id"], "f" * 40),
+                      mails[0]["body"])
 
     def assertRefused(self, why):
         with self.assertRaisesRegex(work.WorkError,
@@ -156,6 +165,22 @@ class TransferTest(PgTestCase):
                         (self.holder["id"],))
         self.assertRefused("priority P1")
 
+    def test_frozen_and_reviewed_holder_keeps_its_number(self):
+        # a quorum not yet synchronised to `validated`: the lot is still qa
+        self.db.execute("UPDATE work_items SET state = 'qa' WHERE id = %s", (self.holder["id"],))
+        for kind, verdict in (("frozen", None), ("verdict", "ok")):
+            self.db.execute("INSERT INTO work_item_milestones (work_item_id, kind, sha, actor,"
+                            " verdict) VALUES (%s, %s, %s, 'dev', %s)",
+                            (self.holder["id"], kind, "b" * 40, verdict))
+        self.assertRefused("frozen at bbbbbbbbbbbb with an ok review")
+
+    def test_frozen_holder_without_review_cedes(self):
+        self.db.execute("UPDATE work_items SET state = 'qa' WHERE id = %s", (self.holder["id"],))
+        self.db.execute("INSERT INTO work_item_milestones (work_item_id, kind, sha, actor)"
+                        " VALUES (%s, 'frozen', %s, 'dev')", (self.holder["id"], "b" * 40))
+        self.take()
+        self.assertEqual(self.numbers(self.holder), [])
+
     def test_unready_member_takes_nothing(self):
         self.db.execute("UPDATE work_items SET state = 'qa' WHERE id = %s",
                         (self.member["id"],))
@@ -171,10 +196,15 @@ class TransferTest(PgTestCase):
         self.assertEqual([row["number"] for row in slots], [847])
         work.reserve_migration(self.db, self.member["id"], 850, repo=self.repo)
         with self.assertRaisesRegex(work.WorkError, "not preempted: named slot hub of lot #%s "
-                                    "targets branch develop" % self.holder["id"]):
+                                    "targets branch develop at %s" % (self.holder["id"], tip)):
             self.take()
         self.assertEqual(self.numbers(self.holder), [847])
         self.assertEqual(self.notices, [])
+        # the alert's release command (branch and stored SHA) is accepted
+        reservations.update(self.db, self.holder["id"], ["hub"], repo=self.repo,
+                            target_branch="develop", target_sha=tip, actor="dev",
+                            action="release")
+        self.assertEqual(self.numbers(self.holder), [])
 
     def test_failed_notice_rolls_the_transfer_back(self):
         def fail(tx, holder, member, after):

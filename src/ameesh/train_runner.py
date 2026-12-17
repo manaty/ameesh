@@ -525,17 +525,19 @@ class Passage:
                     % (self.project.name, self.project.target, row["lot"],
                        row["frozen_sha"], number, holder))
             why = re.search(r"; not preempted: (.*)$", row.get("reason") or "")
-            named = re.search(r"named slot (\S+) of lot #%s targets branch (\S+)" % holder,
-                              row.get("reason") or "")
+            named = re.search(r"named slot (\S+) of lot #%s targets branch (\S+) at ([0-9a-f]{40})"
+                              % holder, row.get("reason") or "")
             if named:
                 # #10724 : a named slot (#10582) is never taken over; its owner
                 # releases it, the train lands the number, then it reserves again.
-                body += ("Créneau nommé %s, jamais repris par le train : `ameesh work migration "
-                         "%s --slot %s --release`, puis, après l'atterrissage de %s, "
-                         "`ameesh work migration %s --slot %s --target-branch %s "
-                         "--target-sha <tête de %s>`."
-                         % (named.group(1), holder, named.group(1), number, holder,
-                            named.group(1), named.group(2), named.group(2)))
+                slot, branch, sha = named.groups()
+                body += ("Créneau nommé %s, jamais repris par le train. Dans un clone du "
+                         "dépôt : `ameesh work migration %s --slot %s --release "
+                         "--target-branch %s --target-sha %s`, puis, après l'atterrissage de %s : "
+                         "`git fetch origin %s && ameesh work migration %s --slot %s "
+                         "--target-branch %s --target-sha \"$(git rev-parse origin/%s)\"`."
+                         % (slot, holder, slot, branch, sha, number, branch, holder, slot,
+                            branch, branch))
             else:
                 body += "Examiner la réservation et débloquer la composition."
                 if why:

@@ -728,16 +728,19 @@ class DevWork(DevDomain):
                    lifecycle.BLOCKED, lifecycle.WAITING_HUMAN)
 
     def transfer_migration(self, item_id, repo, number, *, note, actor, issue_ref,
-                           on_transfer=None) -> dict:
+                           on_transfer=None, context="") -> dict:
         """#10724 : le numéro legacy `number` du dépôt `repo`, tenu par un autre
         lot, passe au lot `item_id` dans une seule transaction, sous le verrou
         du dépôt : le détenteur, son état et sa priorité sont relus sous ce
         verrou et sous celui des deux lignes. Le transfert n'a lieu que si
-        `item_id` est `validated`, le détenteur dans `PREEMPTIBLE` et de
-        priorité égale ou moindre (`coalesce(priority, 2)`), et que le numéro
+        `item_id` est `validated`, le détenteur dans `PREEMPTIBLE`, sans avis
+        `ok` sur son dernier gel (un quorum pas encore synchronisé en
+        `validated`), de priorité égale ou moindre (`coalesce(priority, 2)`),
+        et que le numéro
         n'est tenu que par son créneau `default` ou `legacy-<n>` sans SHA : un
         créneau nommé (#10582) n'est jamais repris. La libération est
-        journalisée sur le détenteur, la réservation sur `item_id` ;
+        journalisée sur le détenteur, la réservation sur `item_id`, l'une et
+        l'autre avec `context` (le gel du lot prêt) ;
         `on_transfer(tx, holder, member)` est appelé dans la transaction (la
         notification durable) et son échec annule tout. Rend
         `{"row", "holder"}`, ou `{"refused", "holder"}` sans rien écrire."""
@@ -786,6 +789,20 @@ class DevWork(DevDomain):
                 return refused("lot #%s issue reference changed meanwhile" % item_id)
             if holder["state"] not in self.PREEMPTIBLE:
                 return refused("holder #%s is %s" % (holder_id, holder["state"]))
+            # the milestone writers take the same repository lock, then the
+            # lot row: no verdict lands between this read and the transfer
+            reviewed = tx.query(
+                "SELECT f.sha FROM work_item_milestones f"
+                " WHERE f.work_item_id = %s AND f.kind = 'frozen'"
+                "   AND f.id = (SELECT max(id) FROM work_item_milestones"
+                "                WHERE work_item_id = %s AND kind = 'frozen')"
+                "   AND EXISTS (SELECT 1 FROM work_item_milestones v"
+                "                WHERE v.work_item_id = f.work_item_id AND v.kind = 'verdict'"
+                "                  AND v.verdict = 'ok' AND v.sha = f.sha AND v.id > f.id)",
+                (holder_id, holder_id))
+            if reviewed:
+                return refused("holder #%s is frozen at %s with an ok review" % (
+                    holder_id, str(reviewed[0]["sha"])[:12]))
             if int(holder["priority"]) < int(member["priority"]):
                 return refused("holder #%s has priority P%s, lot #%s P%s" % (
                     holder_id, holder["priority"], item_id, member["priority"]))
@@ -803,8 +820,9 @@ class DevWork(DevDomain):
                 if slot["slot"] != "default" and not (
                         slot["slot"] == "legacy-%d" % int(number)
                         and slot.get("target_sha") is None):
-                    return refused("named slot %s of lot #%s targets branch %s" % (
-                        slot["slot"], holder_id, slot.get("target_branch") or "unknown"))
+                    return refused("named slot %s of lot #%s targets branch %s at %s" % (
+                        slot["slot"], holder_id, slot.get("target_branch") or "unknown",
+                        slot.get("target_sha") or "unknown"))
             member_slots = tx.query(
                 "SELECT slot FROM work_migration_reservations"
                 " WHERE work_item_id = %s AND status = 'reserved'", (int(item_id),))
@@ -815,9 +833,10 @@ class DevWork(DevDomain):
             released = self._release_migration_rows(
                 tx, holder_id, slots=holder_slots, scalar=holder["migration"],
                 number=int(number),
-                note=("migration %s ceded to ready lot #%s (P%s) under the repository lock: "
+                note=("migration %s ceded to ready lot #%s (P%s%s) under the repository lock: "
                       "lot #%s (P%s, %s) is renumbered at its own composition (#10724)" % (
-                          number, item_id, member["priority"], holder_id,
+                          number, item_id, member["priority"],
+                          ", " + context if context else "", holder_id,
                           holder["priority"], holder["state"])).replace("%", "%%"),
                 actor=actor, state=holder["state"], repo=repo)
             if released is None:
@@ -841,8 +860,9 @@ class DevWork(DevDomain):
                     (int(item_id), "legacy-%d" % int(number), int(number),
                      member["app"] or "", repo_key))
             self._event(tx, int(item_id), member["state"],
-                        "%s; ceded by lot #%s (P%s, %s), #10724" % (
-                            note, holder_id, holder["priority"], holder["state"]), actor)
+                        "%s; ceded by lot #%s (P%s, %s)%s, #10724" % (
+                            note, holder_id, holder["priority"], holder["state"],
+                            "; " + context if context else ""), actor)
             row = self._migration_row(tx, item_id)
             if on_transfer is not None:
                 on_transfer(_raw(tx), dict(holder), dict(member))
