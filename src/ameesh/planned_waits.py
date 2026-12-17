@@ -624,8 +624,35 @@ def explicit_holds(events, *, allowed=None) -> dict[int, dict]:
     return out
 
 
-def hold_series_since(events, lot: int, by, *, allowed=None) -> float | None:
-    """#9888 : le premier hold de la série courante de `by`, ou None.
+def _latest_freeze_at(milestones, lot: int) -> float | None:
+    """#10725 : l'instant du dernier gel déclaré du lot, ou None.
+
+    Les jalons d'un autre lot sont ignorés quand `work_item_id` est porté ;
+    un jalon illisible ne date rien.
+    """
+    latest = None
+    for mark in milestones or ():
+        if str(mark.get("kind") or "") != "frozen":
+            continue
+        value = mark.get("work_item_id")
+        if value is not None:
+            try:
+                if int(value) != lot:
+                    continue
+            except (TypeError, ValueError):
+                continue
+        try:
+            at = float(mark.get("at_ts"))
+        except (TypeError, ValueError):
+            continue
+        if latest is None or at > latest:
+            latest = at
+    return latest
+
+
+def hold_series_since(events, lot: int, by, *, allowed=None,
+                      milestones=()) -> float | None:
+    """#9888/#10725 : le début de la série courante de `by`, ou None.
 
     Un hold posé par l'assigné sur son propre travail ne doit pas remettre à
     zéro le compteur de son attente : reposer le hold, ou alterner
@@ -635,10 +662,16 @@ def hold_series_since(events, lot: int, by, *, allowed=None) -> float | None:
     (pilote : `allowed`) la finit. Les notes ordinaires d'un tiers ne la
     coupent pas : elles ne lèvent pas la retenue de `by` (#3219).
 
+    #10725 : un nouveau gel du lot (`milestones`, jalon `frozen`, même quand
+    l'état ne change pas) coupe la série ; l'âge repart du dernier gel, pas
+    du premier hold (#10649).
+
     `events` : le journal du lot (ou le flux ciblé `lot_hold_events`) ; les
-    lignes d'un autre lot sont ignorées quand `work_item_id` est porté. Sans
+    lignes d'un autre lot sont ignorées quand `work_item_id` est porté.
+    `milestones` : les jalons de gel (`work_item_milestones`, `at_ts`) ; ceux
+    d'un autre lot sont ignorés de même quand `work_item_id` est porté. Sans
     `allowed` (lecture brute), un acteur `human:` est tenu pour pilote. Rend
-    l'horodatage du premier hold de la série, jamais une date devinée.
+    l'horodatage du début de la série courante, jamais une date devinée.
     """
     if not by:
         return None
@@ -688,6 +721,11 @@ def hold_series_since(events, lot: int, by, *, allowed=None) -> float | None:
                 pilot = False
             if pilot:
                 start = None
+    if start is None:
+        return None
+    freeze = _latest_freeze_at(milestones, ident)
+    if freeze is not None and freeze > start:
+        return freeze
     return start
 
 

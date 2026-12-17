@@ -2458,8 +2458,11 @@ def build(*, items: Iterable[Mapping[str, Any]],
                              and not hold.get("pilot"))
             # #9888 : l'âge d'un hold de l'assigné part du premier hold de sa
             # série ; reposer le hold ne remet pas le seuil à zéro.
+            # #10725 : un nouveau gel coupe la série, l'âge repart du dernier
+            # gel.
             series_since = (planned_waits.hold_series_since(
-                lot_events, ident, by, allowed=closure_allowed)
+                lot_events, ident, by, allowed=closure_allowed,
+                milestones=lot_milestones)
                 if self_hold else None)
             since_ts = series_since if series_since is not None else hold.get("since")
             age = _age(now, since_ts)
