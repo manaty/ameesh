@@ -3014,6 +3014,59 @@ def _renamed_target(repo: str, head: str, sha: str, path: str, cache: dict):
     return renames.get(path, "")
 
 
+def _rename_only_sources(repo: str, sha: str, cache: dict) -> dict:
+    """#10736 : les chemins renommés par un commit de **pur renommage ou
+    renumérotation** (`{ancien: nouveau}`), `{}` pour tout autre commit.
+
+    Pur renommage : le diff du commit lu avec `-M` ne porte que des `R` (au
+    moins un) et des `M`, et chaque hunk remplace ligne pour ligne (autant de
+    lignes retirées qu'ajoutées : `830` → `831`, nouveau checksum). Aucun
+    fichier ajouté ou supprimé, aucun retrait ni ajout pur. Le retrait de
+    l'ancien chemin est alors le renommage lui-même : il ne prouve aucun
+    contenu d'auteur, que portent ses lignes ajoutées. Une lecture impossible
+    ou un doute rend `{}` (la règle #3220 s'applique, l'auteur est gardé)."""
+    key = ("rename-only", sha)
+    if key not in cache:
+        cache[key] = {}
+        parent = str(sha) + "^"
+        status = _read_out(repo, "diff", "--name-status", "-z", "-M",
+                           parent, sha)
+        text = _read_out(repo, "diff", "-M", "--no-color", "--unified=0",
+                         parent, sha)
+        if status is None or text is None:
+            return cache[key]
+        renames = {}
+        fields = str(status).split("\0")
+        at = 0
+        while at < len(fields):
+            code = fields[at]
+            if not code:
+                at += 1
+            elif code[0] == "R" and at + 2 < len(fields):
+                renames[fields[at + 1]] = fields[at + 2]
+                at += 3
+            elif code == "M" and at + 1 < len(fields):
+                at += 2
+            else:
+                return cache[key]       # A, D, C, T ou lecture tronquée
+        if not renames:
+            return cache[key]
+        for line in str(text).splitlines():
+            if line.startswith("Binary files ") or line.startswith("GIT binary patch"):
+                return cache[key]
+            if not line.startswith("@@"):
+                continue
+            match = re.match(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@", line)
+            if not match:
+                return cache[key]
+            removed = 1 if match.group(1) is None else int(match.group(1))
+            added = 1 if match.group(2) is None else int(match.group(2))
+            if removed != added or not removed:
+                return cache[key]       # retrait ou ajout pur : contenu
+        cache[key] = renames
+    return cache[key]
+
+
 def _tree_blobs(repo: str, rev: str, cache: dict):
     """`{blob: {chemins}}` de l'arbre de `rev`, None si la lecture échoue.
 
@@ -3757,7 +3810,13 @@ def _commit_survives(repo: str, head: str, sha: str, cache: dict,
     puis aux lignes copiées, cherchées à leur seul chemin (un chemin absent
     reste un doute, sauf le cas #3220 B2 ci-dessus) : une copie retirée ne
     garde pas son correcteur (B1). Un diff sans ligne significative conserve
-    l'auteur."""
+    l'auteur.
+
+    #10736 : un commit de pur renommage ou de pure renumérotation
+    (`_rename_only_sources`) ne survit que par ses lignes remplacées ; le
+    contenu inchangé qu'il déplace n'est pas le sien, et le retrait de ses
+    anciens chemins n'est que le renommage (pas de doute B8). Tout autre
+    commit garde la règle #3220."""
     if not _local_reads(repo, [head, sha, sha + "^", base], cache):
         return True
     parsed = _commit_lines(repo, sha)
@@ -3766,6 +3825,18 @@ def _commit_survives(repo: str, head: str, sha: str, cache: dict,
     adds, removes, binary = parsed
     if binary:
         return True
+    # #10736 : lu sans renommages, un pur renommage « ajoute » tout le contenu
+    # inchangé au nouveau chemin et le « retire » de l'ancien ; ce contenu
+    # était dans le parent, il n'est pas l'écrit du commit. Seules les lignes
+    # remplacées (`830` → `831`) le sont.
+    renamed = ({} if not (set(adds) - set(removes) and set(removes) - set(adds))
+               else _rename_only_sources(repo, sha, cache))
+    for old, new in renamed.items():
+        kept = {row.strip() for row in removes.get(old, ())}
+        carried = {row.strip() for row in adds.get(new, ())}
+        adds[new] = [row for row in adds.get(new, ()) if row.strip() not in kept]
+        removes[old] = [row for row in removes.get(old, ())
+                        if row.strip() not in carried]
     added = [(path, row) for path, rows in adds.items() for row in rows
              if _meaningful_line(row)]
     # #10717 : les lignes structurelles d'une entrée de déclaration staging
@@ -3936,6 +4007,16 @@ def _commit_survives(repo: str, head: str, sha: str, cache: dict,
                     absent_after = _path_absent(repo, sha, path, cache)
                     if absent_head is None or absent_after is None:
                         return True
+                    if absent_head and path in _rename_only_sources(
+                            repo, sha, cache):
+                        # #10736 : un pur renommage retire l'ancien chemin
+                        # pour le poser au nouveau ; ce retrait ne porte
+                        # aucun contenu d'auteur et ses additions, qui le
+                        # portaient, ont toutes disparu (tracé).
+                        cache[("rename-only-ignored", head, sha)] = {
+                            "renames": dict(sorted(_rename_only_sources(
+                                repo, sha, cache).items()))}
+                        continue
                     if absent_head and not absent_after:
                         # #3220 B5 (revue cx2) : le fichier corrigé a pu être
                         # déplacé ; le retrait subsiste alors au nouveau
@@ -5159,7 +5240,9 @@ def _carried_from_previous(db, item: Mapping, milestone: Optional[Mapping],
 
     def trace_structural(commit: str) -> None:
         """#10717 : la lecture nomme les lignes structurelles de déclaration
-        staging qu'elle n'a pas comptées pour la survie de `commit`."""
+        staging qu'elle n'a pas comptées pour la survie de `commit` ; #10736 :
+        et le pur renommage dont elle a ignoré les retraits, s'il ne survit
+        plus."""
         ignored = file_cache.get(("structural-ignored", head_sha, commit))
         if ignored and exclusions_out is not None:
             exclusions_out.append({
@@ -5168,6 +5251,16 @@ def _carried_from_previous(db, item: Mapping, milestone: Optional[Mapping],
                           "(#10717) : %s [%s]" % (ignored["path"],
                                                   ", ".join(ignored["keys"])),
                 "path": ignored["path"], "keys": list(ignored["keys"])})
+        renamed = file_cache.get(("rename-only-ignored", head_sha, commit))
+        if (renamed and exclusions_out is not None
+                and survival.get(commit) is False):
+            exclusions_out.append({
+                "commit": commit, "head": head_sha,
+                "reason": "pur renommage, retraits des anciens chemins "
+                          "ignorés pour la survie (#10736) : %s" % ", ".join(
+                              "%s → %s" % pair
+                              for pair in renamed["renames"].items()),
+                "renames": dict(renamed["renames"])})
 
     def obsolete_missing(commit: str, *, stored: bool, freeze_head: str,
                          freeze_actor: str) -> bool:
