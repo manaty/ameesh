@@ -163,6 +163,27 @@ class PersistenceTest(unittest.TestCase):
         self.assertIn("Le retour automatique en build n'a pas eu lieu", body)
         self.assertIn('lot en blocked', body)
 
+    def test_removal_notice_on_a_replaced_freeze_keeps_the_lot_in_review(self):
+        # #10751 : le retrait de l'ancienne source et sa mémoire restent ; le
+        # courrier ne demande aucun geste au pilote, la nouvelle tête est en revue.
+        removal = paquet_auto.Removal(1, tests=['tests.test_bug'], attributed=True)
+        why = '%s : rouge sur %s, lot regelé sur %s' % (memory.STALE_WHY, X[:12], Y[:12])
+        logs = []
+        with mock.patch.object(paquet_auto, 'remember_unit_red', return_value=True) as remember, \
+                mock.patch.object(paquet_auto, 'return_unit_red_to_build',
+                                  return_value=(False, why)), \
+                mock.patch.object(paquet_auto, 'lot_author', return_value='author'), \
+                mock.patch.object(paquet_auto, 'send_mail') as mail:
+            paquet_auto.notify_removals(pathlib.Path('.'), 'h-28', [removal],
+                sender='pilot', sources={1:X}, target='main', base=X, log=logs.append)
+        remember.assert_called_once()
+        body = mail.call_args.args[2]
+        self.assertIn('il reste en revue sur son nouveau gel', body)
+        self.assertIn(Y[:12], body)
+        self.assertNotIn('le pilote doit déplacer ton lot', body)
+        self.assertNotIn("Ton lot est en build", body)
+        self.assertTrue(any('laissé en revue (#10751)' in line for line in logs), logs)
+
     def test_uncertain_fallback_never_returns_the_lot_to_build(self):
         # #9944 (verdict bloqué sur faee8d36c) : le repli du rouge propre,
         # construit sans attribution #3801 sûre, retire l'unité pour
@@ -321,6 +342,92 @@ class ReturnToBuildTest(PgTestCase):
         with mock.patch.object(work, 'move',
                                side_effect=work.WorkError('transition refusée')):
             self.assertEqual(self._return(lot), (False, 'transition refusée'))
+        self.assertEqual(work.get(self.db, lot)['state'], 'validated')
+
+    def _freeze(self, lot: int, sha: str, db=None) -> None:
+        (db or self.db).execute(
+            "INSERT INTO work_item_milestones (work_item_id, kind, sha, actor)"
+            " VALUES (%s, 'frozen', %s, 'auteur')", (lot, sha))
+
+    def test_red_on_the_current_freeze_returns_to_build(self):
+        # #10751 : source = gel courant, le retour de #9944 est inchangé.
+        from ameesh import work
+        lot = self._lot('validated')
+        self._freeze(lot, X)
+        self.assertEqual(self._return(lot), (True, ''))
+        item = work.get(self.db, lot)
+        self.assertEqual((item['state'], int(item['loops'])), ('build', 0))
+
+    def test_late_red_on_a_replaced_freeze_leaves_the_new_head_in_review(self):
+        # #10748 : auto-regel X → Y, puis le rouge de X arrive. Y reste validé,
+        # le cas est consigné sans boucle, et le motif le dit au composeur.
+        from ameesh import work
+        lot = self._lot('validated')
+        self._freeze(lot, X)
+        self._freeze(lot, Y)
+        before = len(work.events(self.db, lot))
+        ok, why = self._return(lot)
+        self.assertFalse(ok)
+        self.assertTrue(why.startswith(memory.STALE_WHY), why)
+        self.assertIn(X[:12], why)
+        self.assertIn(Y[:12], why)
+        item = work.get(self.db, lot)
+        self.assertEqual((item['state'], int(item['loops'])), ('validated', 0))
+        events = work.events(self.db, lot)
+        self.assertEqual(len(events), before + 1)
+        self.assertTrue(events[0]['note'].startswith(memory.STALE_PREFIX))
+        self.assertIn(X, events[0]['note'])
+        self.assertIn(Y, events[0]['note'])
+        self.assertEqual(events[0]['state'], 'validated')
+        # Un second rouge tardif de la même source n'écrit pas deux fois.
+        self.assertFalse(self._return(lot)[0])
+        self.assertEqual(len(work.events(self.db, lot)), before + 1)
+
+    def test_regel_committed_while_waiting_for_the_lock_wins(self):
+        # #10751 : un gel Y qui tient la ligne pendant le retour (même verrou
+        # que `add_milestone`) est lu après son commit : pas de retour en build.
+        import threading
+        import time as clock
+        from ameesh import db as D, work
+        lot = self._lot('validated')
+        self._freeze(lot, X)
+        holder = D.connect(self.cfg)
+        result, errors = [], []
+
+        def run():
+            db = D.connect(self.cfg)
+            try:
+                result.append(memory.return_to_build(
+                    db, lot, tests=['tests.test_bug'], source=X, target='main'))
+            except Exception as exc:  # noqa: BLE001 - le témoin juge l'échec
+                errors.append(exc)
+            finally:
+                db.close()
+
+        try:
+            with holder.transaction() as tx:
+                tx.query("SELECT id FROM work_items WHERE id = %s FOR NO KEY UPDATE", (lot,))
+                self._freeze(lot, Y, db=tx)
+                thread = threading.Thread(target=run, daemon=True)
+                thread.start()
+                deadline = clock.monotonic() + 10
+                while clock.monotonic() < deadline:
+                    waiting = self.db.query(
+                        "SELECT count(*) AS n FROM pg_stat_activity"
+                        " WHERE wait_event_type = 'Lock' AND datname = current_database()")
+                    if waiting[0]['n']:
+                        break
+                    clock.sleep(0.02)
+                else:
+                    self.fail('le retour n’a pas attendu le verrou du gel')
+                self.assertEqual(result, [])
+        finally:
+            holder.close()
+        thread.join(timeout=10)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(result), 1)
+        self.assertFalse(result[0][0])
+        self.assertTrue(result[0][1].startswith(memory.STALE_WHY))
         self.assertEqual(work.get(self.db, lot)['state'], 'validated')
 
     def test_composer_wrapper_passes_the_cause_to_the_library(self):
