@@ -62,6 +62,9 @@ class LiveStagingLockTest(unittest.TestCase):
             "unreadable expiry": holder(expires_at="not-a-date"),
             "blocked": holder(blocked_reason="manifest"),
             "another host": holder(host=AG2),
+            "inactive orphan lease": holder(active=False, sha="",
+                                             state="held",
+                                             expires_at=iso(NOW + 30.0)),
         }
         for name, found in cases.items():
             with self.subTest(name=name):
@@ -101,6 +104,11 @@ class ReportTest(unittest.TestCase):
             release._report_error(cfg, object(), project, exception, now=now)
         return send
 
+    def assert_called_once_info(self, send):
+        send.assert_called_once()
+        self.assertIs(send.call_args.kwargs.get("urgent"), False)
+        self.assertIs(send.call_args.kwargs.get("info"), True)
+
     def assert_transient(self, send, *, tag_present=True):
         send.assert_called_once()
         body = send.call_args.args[3]
@@ -124,13 +132,53 @@ class ReportTest(unittest.TestCase):
     def test_tagged_live_local_lease_is_transient_information(self):
         self.assert_transient(self.report(holders=[holder()]))
 
-    def test_held_lease_of_a_finished_sequence_is_transient_information(self):
+    def test_inactive_orphan_lease_is_urgent(self):
         found = holder(active=False, sha="", state="held",
                        execution="previous-execution",
                        expires_at=iso(NOW + 30.0))
         send = self.report(holders=[found])
-        self.assert_transient(send)
-        self.assertIn("activité non prouvée", send.call_args.args[3])
+        send.assert_called_once()
+        body = send.call_args.args[3]
+        self.assertIn("déjà taguée", body)
+        self.assertIn("activité non prouvée", body)
+        self.assertIn("Aucun second tag", body)
+        self.assertIs(send.call_args.kwargs.get("urgent"), True)
+        self.assertNotIn("transitoire", body)
+
+    def test_same_tag_active_sequence_alarms_after_lease_plus_margin(self):
+        cfg = self.cfg()
+        first = self.report(
+            cfg=cfg, now=NOW,
+            holders=[holder(sha=SHA, state="running",
+                            expires_at=iso(NOW + 30.0))])
+        self.assert_called_once_info(first)
+        self.assertIn("Coupure 1.46.0 faite", first.call_args.args[3])
+        # Stored grace = 1030 + 60 = 1090: still information at 1090, urgent
+        # at 1091 even though the active sequence renewed its lease.
+        renewed = holder(sha=SHA, state="running", expires_at=iso(NOW + 120.0))
+        boundary = self.report(cfg=cfg, holders=[renewed], now=NOW + 90.0)
+        boundary.assert_not_called()
+        urgent = self.report(cfg=cfg, holders=[renewed], now=NOW + 91.0)
+        urgent.assert_called_once()
+        self.assertIn("déjà taguée", urgent.call_args.args[3])
+        self.assertIn("Aucun second tag", urgent.call_args.args[3])
+        self.assertIs(urgent.call_args.kwargs.get("urgent"), True)
+        again = self.report(cfg=cfg, holders=[renewed], now=NOW + 92.0)
+        again.assert_not_called()
+
+    def test_same_tag_active_sequence_with_expired_lease_is_urgent(self):
+        send = self.report(
+            holders=[holder(sha=SHA, state="running",
+                            expires_at=iso(NOW - 1.0))])
+        send.assert_called_once()
+        self.assertIn("déjà taguée", send.call_args.args[3])
+        self.assertIs(send.call_args.kwargs.get("urgent"), True)
+
+    def test_same_tag_legacy_information_without_lease_stays_passive(self):
+        send = self.report(holders=[holder(sha=SHA, state="running",
+                                            expires_at="")])
+        self.assert_called_once_info(send)
+        self.assertIn("Coupure 1.46.0 faite", send.call_args.args[3])
 
     def test_untagged_live_local_lease_is_transient_information(self):
         self.assert_transient(self.report(cutoff_tag=None, holders=[holder()]),
