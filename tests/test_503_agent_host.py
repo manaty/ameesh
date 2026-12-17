@@ -823,6 +823,39 @@ class AgentHostTest(unittest.TestCase):
         self.assertIn('contrôles verts', p.stdout)
 
     @unittest.skipUnless(platform.is_linux(), "preuve du venv vivant via /proc : Linux")
+    def test_controler_vert_et_signale_un_interpreteur_systeme_remplace(self):
+        """#10741 : unattended-upgrade remplace python3.12 sous un runner vivant.
+
+        Le MainPID exécute toujours le bon venv (argv[0] dans venv-courant),
+        mais /proc/PID/exe est l'ancien inode marqué « (deleted) ». Le
+        préflight reste vert et signale à part l'interpréteur remplacé ; il ne
+        le classe plus en mauvais venv."""
+        chemin = self.venv_current / 'bin/python'
+        chemin.unlink()
+        shutil.copyfile(os.path.realpath(sys.executable), chemin)
+        chemin.chmod(0o755)
+        enfant = subprocess.Popen(
+            [str(chemin), '-c',
+             "import time; print('ready', flush=True); time.sleep(60)"],
+            stdout=subprocess.PIPE, text=True)
+        self.addCleanup(self._arreter, enfant)
+        self.assertEqual(enfant.stdout.readline().strip(), 'ready')
+        time.sleep(0.2)
+        neuf = chemin.with_name('python.nouveau')
+        shutil.copyfile(os.path.realpath(sys.executable), neuf)
+        neuf.chmod(0o755)
+        os.replace(neuf, chemin)
+        # hermeticity: allow — l'objet du lot est l'état /proc/PID/exe du processus enfant
+        self.assertIn('(deleted)', os.readlink('/proc/%d/exe' % enfant.pid))
+        (self.state / 'mainpid').write_text(str(enfant.pid) + '\n')
+        p = self.run_vm('controler')
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn('MainPID vivant sur le venv courant', p.stdout)
+        self.assertIn('interpréteur remplacé, redémarrage au repos dû',
+                      p.stdout + p.stderr)
+        self.assertIn('contrôles verts', p.stdout)
+
+    @unittest.skipUnless(platform.is_linux(), "preuve du venv vivant via /proc : Linux")
     def test_controler_accepts_a_paused_agent_without_a_lease(self):
         """#7717 : le contrôle d'un agent en pause porte sur le venv vivant, pas
         sur un bail qu'aucun tour ne peut reprendre (même règle que redemarrer)."""

@@ -14,9 +14,11 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 from ameesh import platform
@@ -128,6 +130,37 @@ class ControlerVenvTest(unittest.TestCase):
                       fait.stderr)
         self.assertIn("dev8", fait.stdout)  # l'autre exécuteur reste sain
         self.assertNotIn("contrôles verts", fait.stdout)
+
+    def test_controler_vert_et_signale_un_interpreteur_systeme_remplace(self):
+        """#10741 : exe « (deleted) » après mise à jour système, venv juste."""
+        chemin = self.live / "bin/python"
+        chemin.unlink()
+        shutil.copyfile(os.path.realpath(sys.executable), chemin)
+        chemin.chmod(0o755)
+        enfants = []
+        for _ in range(2):
+            enfant = subprocess.Popen(
+                [str(chemin), "-c",
+                 "import time; print('ready', flush=True); time.sleep(60)"],
+                stdout=subprocess.PIPE, text=True)
+            self.addCleanup(self.arreter, enfant)
+            self.assertEqual(enfant.stdout.readline().strip(), "ready")
+            enfants.append(enfant)
+        time.sleep(0.2)
+        neuf = chemin.with_name("python.nouveau")
+        shutil.copyfile(os.path.realpath(sys.executable), neuf)
+        neuf.chmod(0o755)
+        os.replace(neuf, chemin)
+        # hermeticity: allow — l'objet du lot est l'état /proc/PID/exe du processus enfant
+        self.assertIn("(deleted)", os.readlink("/proc/%d/exe" % enfants[0].pid))
+        (self.state / "units").write_text(
+            "ameesh-runner-agent@dev9.service loaded active running runner\n",
+            encoding="utf-8")
+        fait = self.lancer({"dev9": enfants[0].pid}, notify=enfants[1].pid)
+        self.assertEqual(fait.returncode, 0, fait.stdout + fait.stderr)
+        self.assertIn("contrôles verts", fait.stdout)
+        self.assertIn("interpréteur remplacé, redémarrage au repos dû",
+                      fait.stdout + fait.stderr)
 
     def test_non_dumpable_demande_preuve_root_sans_accepter_cmdline_seule(self):
         enfant = subprocess.Popen(
