@@ -9173,11 +9173,15 @@ def notify_removals(repo: Path, name: str, removals: list[Removal], *,
             log("auteur de #%d inconnu : courrier non envoyé" % removal.lot)
             continue
         label = "Garde #9934" if removal.proof == "client-guard" else "Tests"
-        body = (
-            "#%d retiré du paquet %s : %s. %s : %s. Le paquet est recomposé "
-            "sans ton lot ; corrige puis regèle, il reviendra à une coupure "
-            "suivante."
-            % (removal.lot, name, why, label, tests))
+        if stale:
+            # #10752 : le gel a déjà été remplacé ; ne pas demander de
+            # correction ni de regel, le lot reste en revue sur sa nouvelle tête.
+            next_step = "Le paquet est recomposé sans ton lot."
+        else:
+            next_step = ("Le paquet est recomposé sans ton lot ; corrige puis "
+                         "regèle, il reviendra à une coupure suivante.")
+        body = ("#%d retiré du paquet %s : %s. %s : %s. %s"
+                % (removal.lot, name, why, label, tests, next_step))
         if sources is not None:
             body += (' Source : %s. Mémoire sur le lot : cette source est exclue '
                      'pendant au plus %s depuis le premier retrait ; '

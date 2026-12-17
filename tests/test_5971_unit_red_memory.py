@@ -149,6 +149,9 @@ class PersistenceTest(unittest.TestCase):
         self.assertNotIn('une heure', mail.call_args.args[2])
         # #9944 : le courrier dit que le lot est repassé en build.
         self.assertIn("Ton lot est en build", mail.call_args.args[2])
+        # #10752 : hors cas périmé, la consigne de correction et de regel reste.
+        self.assertIn('corrige puis regèle', mail.call_args.args[2])
+        self.assertIn('il reviendra à une coupure suivante', mail.call_args.args[2])
 
     def test_removal_notice_says_when_the_automatic_return_failed(self):
         removal = paquet_auto.Removal(1, tests=['tests.test_bug'], attributed=True)
@@ -182,6 +185,9 @@ class PersistenceTest(unittest.TestCase):
         self.assertIn(Y[:12], body)
         self.assertNotIn('le pilote doit déplacer ton lot', body)
         self.assertNotIn("Ton lot est en build", body)
+        # #10752 : le préambule ne demande ni correction ni regel superflu.
+        self.assertNotIn('corrige puis regèle', body)
+        self.assertNotIn('il reviendra à une coupure suivante', body)
         self.assertTrue(any('laissé en revue (#10751)' in line for line in logs), logs)
 
     def test_uncertain_fallback_never_returns_the_lot_to_build(self):
