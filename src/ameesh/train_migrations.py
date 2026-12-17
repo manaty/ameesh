@@ -13,6 +13,7 @@ travels in the immutable train plan and in the final commit message.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -510,8 +511,19 @@ class Allocator:
     express.
     """
 
-    def __init__(self, db, cfg=None, *, actor: str = "ameesh train"):
+    def __init__(self, db, cfg=None, *, actor: str = "ameesh train", pilot=None):
         self.db, self.cfg, self.actor = db, cfg, actor
+        # #10724 : the project pilot reader, read once and before any transfer
+        # transaction (the registry is never read under the repository lock).
+        self._pilot_reader, self._pilot = pilot, None
+
+    def pilot(self) -> str:
+        if self._pilot is None:
+            self._pilot = ""
+            if self._pilot_reader is not None:
+                with contextlib.suppress(Exception):
+                    self._pilot = self._pilot_reader(self.db) or ""
+        return self._pilot
 
     def reserve(self, row: dict, path: str, old: int, number: int,
                 target: Layout, *, base: str | None = None) -> None:
@@ -531,17 +543,47 @@ class Allocator:
 
         if self._named(row, path, old, number, target, base):
             return
+        pilot = self.pilot()
         try:
             work.reserve_migration(
                 self.db, row["work_item_id"], number, repo=path, cfg=self.cfg,
                 actor=self.actor, skip_branches=(row.get("branch") or "",),
-                skip_worktree=True, target=row.get("target"))
+                skip_worktree=True, target=row.get("target"),
+                preempt=lambda tx, holder, member, after: self._notify_transfer(
+                    tx, holder, member, after, target.label(number), pilot,
+                    row.get("frozen_sha") or ""),
+                preempt_context="frozen %s" % (row.get("frozen_sha") or "unknown"))
         except work.WorkError as exc:
             raise MemberDeferred(row, "migration %s -> %s: %s" % (
                 target.label(old), target.label(number), exc)) from exc
         except Exception as exc:
             raise TrainError("cannot reserve migration %s -> %s for lot #%s: %s" % (
                 target.label(old), target.label(number), row["work_item_id"], exc)) from exc
+
+    @staticmethod
+    def _notify_transfer(tx, holder: dict, member: dict, after: list, label: str,
+                         pilot: str, frozen: str = "") -> None:
+        """#10724 : the durable notice of a transfer, written in its transaction.
+
+        The holder's assignee and the project pilot are told; without either
+        recipient the transfer is refused (rolled back), never silent."""
+        from . import mail
+
+        recipients = list(dict.fromkeys(name for name in (holder.get("assignee"), pilot)
+                                        if name))
+        if not recipients:
+            raise TrainError("no recipient for the transfer notice of lot #%s" % holder["id"])
+        body = ("Train : la migration %s réservée par le lot #%s (P%s, %s, non prêt) est cédée "
+                "au lot prêt #%s (P%s, gel %s), sous le verrou du dépôt. Le lot #%s sera "
+                "renuméroté à sa propre composition par le train ; aucun geste n'est requis "
+                "(#10724)."
+                % (label, holder["id"], holder["priority"], holder["state"], member["id"],
+                   member["priority"], frozen or "inconnu", holder["id"]))
+        for recipient in recipients:
+            mail.send(tx, "ameesh", recipient, body, work_item_id=str(holder["id"]),
+                      after_commit=after,
+                      idempotency_key="train-migration-transfer:%s:%s:%s:%s" % (
+                          label, holder["id"], member["id"], recipient))
 
     def _named(self, row: dict, path: str, old: int, number: int,
                target: Layout, base: str | None) -> bool:
