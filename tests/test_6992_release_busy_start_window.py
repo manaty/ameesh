@@ -14,7 +14,9 @@ Witnesses: an N-1 pending request inside its start deadline, or a running one
 on the lease holder's host within the executor's start window, is the
 cutoff's staging (information, not urgent); another commit, another host, an
 expired window, or a blocked request still alarms; a live sequence keeps its
-previous reading.
+previous reading. #10733: a live same-host lease holding the door for another
+commit is transient information, never its own staging and never urgent until
+the lease plus margin is outlived or the holder dies.
 """
 from __future__ import annotations
 
@@ -286,7 +288,7 @@ class ReportTest(unittest.TestCase):
     def cfg(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        return config.Config(state_dir=folder.name)
+        return config.Config(state_dir=folder.name, host=AG1)
 
     def report(self, *, exception, cfg, cutoff_tag=None, holders=(), now=110.0):
         project = release_cutoff.ProjectRelease(
@@ -331,7 +333,7 @@ class ReportTest(unittest.TestCase):
         self.assertIn("Rien à corriger", body)
         self.assertIs(send.call_args.kwargs.get("urgent"), False)
 
-    def test_a_pending_handoff_of_another_commit_is_an_urgent_alarm(self):
+    def test_a_pending_handoff_of_another_commit_is_transient_information(self):
         found = holders(pending(sha=OTHER, deadline=NOW + 290.0),
                         lease())
         send = self.report(
@@ -340,10 +342,14 @@ class ReportTest(unittest.TestCase):
                 "staging execution busy; request not replaced"),
             cutoff_tag=tag(), holders=found)
         send.assert_called_once()
-        self.assertIn("déjà taguée", send.call_args.args[3])
-        self.assertIs(send.call_args.kwargs.get("urgent"), True)
+        body = send.call_args.args[3]
+        self.assertIn("déjà taguée", body)
+        self.assertIn("transitoire", body)
+        self.assertNotIn("Staging en attente", body)
+        self.assertIs(send.call_args.kwargs.get("urgent"), False)
+        self.assertIs(send.call_args.kwargs.get("info"), True)
 
-    def test_another_commit_in_the_window_is_still_an_urgent_alarm(self):
+    def test_another_commit_in_the_window_is_transient_information(self):
         found = holders(request(sha=OTHER, started=NOW - 10.0), lease())
         send = self.report(
             cfg=self.cfg(),
@@ -351,8 +357,12 @@ class ReportTest(unittest.TestCase):
                 "staging execution busy; request not replaced"),
             cutoff_tag=tag(), holders=found)
         send.assert_called_once()
-        self.assertIn("déjà taguée", send.call_args.args[3])
-        self.assertIs(send.call_args.kwargs.get("urgent"), True)
+        body = send.call_args.args[3]
+        self.assertIn("déjà taguée", body)
+        self.assertIn("transitoire", body)
+        self.assertNotIn("Staging en cours", body)
+        self.assertIs(send.call_args.kwargs.get("urgent"), False)
+        self.assertIs(send.call_args.kwargs.get("info"), True)
 
     def test_a_blocked_request_in_the_window_is_still_an_urgent_alarm(self):
         found = holders(request(started=NOW - 10.0,

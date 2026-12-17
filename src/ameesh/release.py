@@ -360,6 +360,95 @@ def _alarm_key(text: str, holders: list[dict], tag: dict | None) -> str:
                       ensure_ascii=False, sort_keys=True)
 
 
+#: #10733: one execution-lease TTL (`staging_executor.ExecutionLease` uses
+#: `role_run.ALERTS_LEASE_TTL_S`, renewed every ~20 s). A staging lock still
+#: alive after its first lease plus this margin stops being a simple retry.
+STAGING_BUSY_MARGIN_S = 60.0
+
+
+def _lease_expiry(holder: dict) -> float | None:
+    """The holder's lease expiry as an epoch, or None when unreadable."""
+    value = str(holder.get("expires_at") or "").strip()
+    if not value:
+        return None
+    if value.endswith("Z"):
+        value = value[:-1] + "+00:00"
+    try:
+        moment = _dt.datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=_dt.timezone.utc)
+    return moment.timestamp()
+
+
+def _live_staging_lock(holders: list[dict], now: float, host: str) -> float | None:
+    """#10733: the live local staging lease holding the door, else None.
+
+    A busy staging is transient while every holder proves an active sequence
+    (`active` true) holding a lease of this host still running
+    (`expires_at > now`) and none is blocked. An inactive orphan lease, an
+    expired or unreadable lease, another host, or a blocked request is not
+    that proof: the caller keeps the urgent alarm. The returned instant is
+    the latest lease deadline, used to bound the retry grace.
+    """
+    local = str(host or "").strip().lower()
+    if not local or not holders:
+        return None
+    deadline = None
+    for holder in holders:
+        if holder.get("active") is not True:
+            return None
+        if str(holder.get("blocked_reason") or ""):
+            return None
+        holder_host = str(holder.get("host") or "").strip().lower()
+        if holder_host != local:
+            return None
+        expires = _lease_expiry(holder)
+        if expires is None or expires <= now:
+            return None
+        deadline = expires if deadline is None else max(deadline, expires)
+    return deadline
+
+
+def _stale_lease(holders: list[dict], now: float) -> bool:
+    """Whether a holder carries an explicit lease already expired/unreadable."""
+    for holder in holders:
+        if not str(holder.get("expires_at") or "").strip():
+            continue
+        expires = _lease_expiry(holder)
+        if expires is None or expires <= now:
+            return True
+    return False
+
+
+def _dead_holder(holders: list[dict]) -> bool:
+    """#10733: an orphan lease or inactive request is a dead holder.
+
+    A dead holder is never hidden behind another active sequence of the same
+    tag: the legacy passive information only applies while every named holder
+    proves activity."""
+    return any(holder.get("active") is not True for holder in holders)
+
+
+def _transient_until(slot: dict, alarm_key: str, cutoff_at, lease_until: float,
+                     now: float) -> tuple[float, bool]:
+    """#10733: the persistent deadline of this transient staging lock."""
+    if (slot.get("staging_transient_key") == alarm_key
+            and slot.get("staging_transient_cutoff") == cutoff_at):
+        candidate = slot.get("staging_transient_until")
+        if isinstance(candidate, (int, float)) and not isinstance(candidate, bool):
+            return float(candidate), False
+    until = lease_until + STAGING_BUSY_MARGIN_S
+    slot["staging_transient_cutoff"] = cutoff_at
+    slot["staging_transient_key"] = alarm_key
+    slot["staging_transient_until"] = until
+    slot["staging_transient_at"] = now
+    slot.pop("staging_transient_info_key", None)
+    slot.pop("staging_transient_info_cutoff", None)
+    return until, True
+
+
 #: #8182: after a GitHub quota reset, let the recharge settle before retrying.
 QUOTA_RESUME_MARGIN_S = 60.0
 
@@ -535,6 +624,9 @@ def _report_error(cfg, db, project, exc, now: float) -> bool:
     never the lease expiry renewed at every tick.
     #8182: a GitHub quota rejection is not a failed cutoff: the reset is
     stored and one non-urgent notice replaces the per-tick urgent event.
+    #10733: a tagged cutoff whose staging is held by a live lease of this
+    host is a transient retry, informed once without urgency; only a lock
+    outliving its lease plus a margin, or a dead/blocked holder, alarms.
     Returns True when the failure was a quota wait (not a failure).
     """
     from . import release_cutoff
@@ -587,7 +679,24 @@ def _report_error(cfg, db, project, exc, now: float) -> bool:
                 # The running tick on this host owns the cutoff and reports
                 # it; a lock contention is not a release failure.
                 return False
-            if tag and busy and same:
+            lock_until = None
+            grace_until = None
+            if (busy and "staging" in text.lower()
+                    and "target lease" not in text.lower()):
+                lock_until = _live_staging_lock(
+                    holders, now, getattr(cfg, "host", ""))
+            if lock_until is not None:
+                grace_until, grace_changed = _transient_until(
+                    slot, alarm_key, cutoff_at, lock_until, now)
+                if grace_changed:
+                    release_cutoff.save_state(cfg, state)
+            if (tag and busy and same
+                    and ((lock_until is not None and now <= grace_until)
+                         or (lock_until is None
+                             and not _dead_holder(holders)
+                             and not _stale_lease(holders, now)
+                             and not any(str(holder.get("blocked_reason") or "")
+                                         for holder in holders)))):
                 if (slot.get("staging_info_key") == alarm_key
                         and slot.get("staging_info_cutoff") == cutoff_at):
                     return False
@@ -617,6 +726,55 @@ def _report_error(cfg, db, project, exc, now: float) -> bool:
                     if cutoff_at is not None:
                         report["report_path"] = release_cutoff.write_report(
                             cfg, project, dict(report, version=tag["version"]))
+                    release_cutoff.send_report(cfg, db, project, body, report,
+                                               urgent=False, info=True)
+                return False
+            if busy and lock_until is not None and now <= grace_until:
+                if (slot.get("staging_transient_info_key") == alarm_key
+                        and slot.get("staging_transient_info_cutoff") == cutoff_at):
+                    return False
+                slot["staging_transient_info_key"] = alarm_key
+                slot["staging_transient_info_cutoff"] = cutoff_at
+                slot["staging_transient_info_at"] = now
+                release_cutoff.save_state(cfg, state)
+                if db is not None:
+                    held = release_cutoff.staging_holders_text(holders)
+                    if tag:
+                        body = (
+                            "Release %s : coupure %s déjà taguée (%s sur %s) — "
+                            "erreur transitoire : staging tenu par une séquence "
+                            "vivante (%s).\n\nRien à corriger : le prochain tick "
+                            "relance le staging de cette coupure à la fin du "
+                            "détenteur. Alerte seulement si le verrou dure "
+                            "au-delà du bail plus %ds ou si le détenteur est "
+                            "mort."
+                            % (tag["version"], _label, tag["tag"],
+                               tag["commit"][:12], held,
+                               int(STAGING_BUSY_MARGIN_S)))
+                    else:
+                        body = (
+                            "Release %s NON faite (erreur transitoire) : %s\n\n"
+                            "Staging tenu par une séquence vivante (%s) ; le "
+                            "prochain tick réessaiera seul. Alerte seulement si "
+                            "le verrou dure au-delà du bail plus %ds ou si le "
+                            "détenteur est mort. Aucun tag, aucun déploiement."
+                            % (project.name, text, held,
+                               int(STAGING_BUSY_MARGIN_S)))
+                    report = {
+                        "schema": release_cutoff.SCHEMA,
+                        "result": "staging-info",
+                        "project": project.name, "cutoff_at": cutoff_at,
+                        "label": _label, "completed_at": now,
+                        "message": text, "staging_holders": holders,
+                        "transient": True}
+                    if tag:
+                        report.update(tag=tag["tag"], version=tag["version"],
+                                      release_sha=tag["commit"])
+                    if cutoff_at is not None:
+                        report["report_path"] = release_cutoff.write_report(
+                            cfg, project, dict(
+                                report,
+                                version=tag["version"] if tag else "transient"))
                     release_cutoff.send_report(cfg, db, project, body, report,
                                                urgent=False, info=True)
                 return False
