@@ -963,6 +963,15 @@ def add(
             return existing
     from .agent_names import resolve as resolve_agent_name
     assignee = resolve_agent_name(assignee, db=db, operation="work.add")
+    # #10708 : la création d'une sentinelle de découpage (titre du découpage
+    # ou marque `_create`) garde sa source exacte ; la création d'un enfant qui
+    # porte la source exacte d'une sentinelle réelle reçoit la source enfant
+    # distincte (`file-decoupage:<projet> #<parent>`), qui garde sa filiation
+    # sans la confondre avec la sentinelle.
+    if str(source or "").startswith("file-decoupage:"):
+        from . import file_decoupage
+        source = file_decoupage.normalize_creation_source(
+            db, source, title=title, note=note)
     if footprint is None and type != "follow-up" and not _is_vehicle_branch(branch):
         # #4818 : l'analyse d'impact (lecture seule, bornée) remplace la
         # seule lecture des chemins cités ; elle est journalisée à la création

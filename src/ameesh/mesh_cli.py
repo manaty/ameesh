@@ -2484,6 +2484,31 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
             for neighbor in found["neighbors"]:
                 print(intake_neighbors.format_neighbor(neighbor))
             return 0
+        if args.work_command == "split-children":
+            # #10708 : diagnostic et reprise des enfants confondus avec la
+            # sentinelle exacte d'un lot de découpage.
+            from . import file_decoupage
+            rows = file_decoupage.recover_split_children(
+                db, project=getattr(args, "project", None) or None,
+                dry_run=not getattr(args, "recover", False),
+                actor=(getattr(args, "actor", "") or file_decoupage.DECOUPAGE_ACTOR))
+            if getattr(args, "json", False):
+                print(json.dumps(rows, ensure_ascii=False, indent=2, default=str))
+            elif not rows:
+                print("no split child with the sentinel source")
+            else:
+                for row in rows:
+                    status = ("recovered" if row.get("recovered")
+                              else "would recover" if row.get("dry_run")
+                              else row.get("reason") or "not recovered")
+                    target = row.get("proposed_source") or "(no parent sentinel)"
+                    print("#%d [%s] %s: %s -> %s (parent #%s) — %s" % (
+                        int(row["id"]), row.get("state") or "?",
+                        row.get("project") or "?",
+                        row.get("source") or "?", target,
+                        row.get("parent") if row.get("parent") is not None else "?",
+                        status))
+            return 0
         if args.work_command == "add":
             # L37 (0030, règle 2) : attribution gardée — un assigné non
             # réveillable est refusé AVANT la création (WorkError, code 1).
@@ -5176,6 +5201,19 @@ def build_parser(vocabulary=None, only: str | None = None) -> argparse.ArgumentP
     pw_add.add_argument("--composition-owner", default=None, metavar="OWNER",
                         help=argparse.SUPPRESS)
     pw_add.set_defaults(func=cmd_work)
+    pw_split_children = work_sub.add_parser(
+        "split-children",
+        help=("#10708: diagnose lots carrying the exact split sentinel source "
+              "without being the sentinel (with parent and proposed child source); "
+              "--recover re-sources them in place, keeping filiation and holds"))
+    pw_split_children.add_argument("--project", default=None,
+                                   help="one project (default: every project)")
+    pw_split_children.add_argument("--recover", action="store_true",
+                                   help=("#10708: apply the recovery (source column "
+                                         "and one journal note; holds untouched)"))
+    pw_split_children.add_argument("--actor", default=None)
+    pw_split_children.add_argument("--json", action="store_true")
+    pw_split_children.set_defaults(func=cmd_work)
     pw_fp = work_sub.add_parser(
         "fingerprint", help=("#3885: one %s per server-failure fingerprint (canon §16), "
                             "idempotent: an open %s is noted, a closed one opens a "
