@@ -21020,6 +21020,24 @@ def _attach_session_summary(terminal: _HarnessTerminal,
         print("attach: background log: %s" % terminal.path, flush=True)
 
 
+def attach_claim_verdict(cfg: Config, db: db_mod.Db, name: str) -> dict:
+    """#10747 : explication du refus `attach_claim`, depuis `agent observe`.
+
+    Réutilise `agent_observation.claim_admission` et
+    `describe_claim_admission` (mêmes raisons que `ameesh agent observe`) pour
+    le wait et le refus. Fail safe : une lecture impossible ou une raison
+    inconnue rend `known=False`, et l'appelant garde le refus générique
+    historique, sans attente.
+    """
+    from . import agent_observation
+    try:
+        snapshot = agent_observation.claim_admission(db, name, cfg=cfg)
+        return agent_observation.describe_claim_admission(snapshot)
+    except (agent_observation.Unknown, db_mod.DbError):
+        return {"known": False, "transient": False, "reasons": [],
+                "waiting": "", "refusal": ""}
+
+
 def run_attach(cfg: Config, db: db_mod.Db, name: str, *, wait: bool = False,
                ttl: float | None = None, max_seconds: float | None = None,
                owner: str | None = None, human: str = "", attach_id: str = "",
@@ -21198,13 +21216,49 @@ def _run_attach(cfg: Config, db: db_mod.Db, name: str, *, wait: bool,
     # son verrou le temps du post-tour (`_backup_session`, `_sync_memory`).
     handoff_end = None
     session_guard = None
+    last_waiting = None
+    _WAIT = object()
+
+    def admission_action(verdict: dict):
+        """#10747 : None = continuer, `_WAIT` = attente écoulée, int = sortie.
+
+        Une raison transitoire (`lost` qui republie ses relevés, `returning`,
+        canon périmé) s'attend avec `--wait` jusqu'à `--max` ; un refus
+        définitif ou inconnu est immédiat. L'attente est écrite sur stderr,
+        jamais dans la TUI, et le verrou de session est rendu pendant l'attente
+        pour que le runner puisse reprendre la main dès que la porte rouvre.
+        """
+        nonlocal session_guard, last_waiting
+        if not verdict["known"] or not verdict["reasons"]:
+            return None
+        if verdict["transient"]:
+            if not wait:
+                return refuse(
+                    "not_claimable",
+                    "agent %s not claimable: %s (rerun with --wait to wait)"
+                    % (name, verdict["refusal"]))
+            if time.monotonic() >= wait_end:
+                return refuse(
+                    "wait_timeout",
+                    "agent %s not claimable after %s: %s; attach refused"
+                    % (name, attach_mod.duration_text(max_seconds),
+                       verdict["refusal"]), 3)
+            if verdict["waiting"] != last_waiting:
+                print("waiting: %s" % verdict["waiting"],
+                      file=sys.stderr, flush=True)
+                last_waiting = verdict["waiting"]
+            if session_guard is not None:
+                session_guard.close()
+                session_guard = None
+            time.sleep(2.0)
+            return _WAIT
+        return refuse("not_claimable",
+                      "agent %s not claimable: %s"
+                      % (name, verdict["refusal"]))
+
     while True:
         if stop_event.is_set():
             return refuse("detached", "attach: stopped before the session started", 3)
-        if remote and time.monotonic() >= wait_end:
-            return refuse("wait_timeout",
-                          "a turn is still in progress for %s after %ds; attach "
-                          "refused" % (name, int(max_seconds)), 3)
         current = registry.get(db, name) or {}
         if ((current.get("lease_owner") or "").startswith("attach:")
                 and float(current.get("lease_expires_ts") or 0) > time.time()):
@@ -21216,6 +21270,10 @@ def _run_attach(cfg: Config, db: db_mod.Db, name: str, *, wait: bool,
                 return refuse("turn_in_progress",
                               "a turn is in progress for %s (rerun with --wait to wait)"
                               % name, 3)
+            if remote and time.monotonic() >= wait_end:
+                return refuse("wait_timeout",
+                              "a turn is still in progress for %s after %ds; attach "
+                              "refused" % (name, int(max_seconds)), 3)
             print("turn in progress for %s: waiting…" % name, file=sys.stderr, flush=True)
             time.sleep(2.0)
             continue
@@ -21243,6 +21301,20 @@ def _run_attach(cfg: Config, db: db_mod.Db, name: str, *, wait: bool,
             cfg, db, agent.get("harness") or "", row=agent)
         if not ok:
             return refuse("account_unavailable", "")
+        from . import host_holds
+        # #254 : un hôte en pause refuse tout nouveau bail, interactif
+        # compris ; un bail vivant du même propriétaire se reprend pourtant
+        # (`attach_claim`), et le hold garde sa priorité de refus.
+        hold = host_holds.live(db).get(agent.get("host") or "")
+        # #10747 : reprendre les raisons d'admission d'`agent observe`. Le
+        # canon périmé n'est pas filtré par `attach_claim` : sans cette porte
+        # l'attache prendrait le bail avant que le canon ne rafraîchisse.
+        verdict = attach_claim_verdict(cfg, db, name) if not hold else None
+        action = admission_action(verdict) if verdict is not None else None
+        if action is _WAIT:
+            continue
+        if action is not None:
+            return action
         lease = registry.attach_claim(db, name, lease_owner, ttl)
         if lease:
             # #7676 : vérifié APRÈS la prise du bail, sous le verrou de la
@@ -21259,8 +21331,7 @@ def _run_attach(cfg: Config, db: db_mod.Db, name: str, *, wait: bool,
                     pass
                 return refuse("conversation_move", refusal, 3)
             break
-        from . import host_holds
-        hold = host_holds.live(db).get(agent.get("host") or "")
+        hold = hold or host_holds.live(db).get(agent.get("host") or "")
         if hold:
             # #254 : un hôte en pause ne prend aucun bail, interactif compris
             return refuse("host_hold",
@@ -21270,6 +21341,16 @@ def _run_attach(cfg: Config, db: db_mod.Db, name: str, *, wait: bool,
                               time.strftime("%Y-%m-%d %H:%M",
                                             time.localtime(float(hold["until_ts"]))),
                               hold["reason"], hold["host"]))
+        # Une course entre la lecture d'admission et la revendication (hôte
+        # drainé, hôte en pause, canon retiré...) est expliquée par une
+        # nouvelle lecture ; fail safe : inconnue = refus générique immédiat.
+        if not (verdict["known"] and verdict["reasons"]):
+            verdict = attach_claim_verdict(cfg, db, name)
+            action = admission_action(verdict)
+            if action is _WAIT:
+                continue
+            if action is not None:
+                return action
         return refuse("not_claimable",
                       "agent %s not claimable (owner unresolved, ephemeral expired, "
                       "or status)" % name)
@@ -21780,7 +21861,9 @@ def attach_main(argv: list[str] | None = None) -> int:
                     "the attach relay (D3, #7121).")
     parser.add_argument("agent")
     parser.add_argument("--wait", action="store_true",
-                        help="wait for a turn in progress to end before taking the lease")
+                        help="wait for a turn in progress, a lost/returning host to "
+                             "recover or a stale canon sync before taking the lease "
+                             "(bounded by --max)")
     parser.add_argument("--ttl", type=float, default=None, help="lease duration in seconds")
     parser.add_argument("--max", type=attach_mod.duration, default=attach_mod.DEFAULT_MAX,
                         help="maximum interactive duration (default: 2h; e.g. 30m, 4h)")

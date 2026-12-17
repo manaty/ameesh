@@ -322,7 +322,11 @@ test (three messages → three notifications) caught the bug.
   (`attach:<utilisateur>@<hôte>`), even on a live lease **with no turn in
   progress** — the old runner is fenced by the epoch at its next
   renewal, which suspends automatic claiming. A turn in progress
-  is never interrupted (`--wait` to wait). The harness is launched
+  is never interrupted (`--wait` to wait); with `--wait`, a transient
+  admission reason (a `lost`/`returning` host, a stale canon sync) is also
+  waited for up to `--max`, with what is awaited printed on stderr
+  (`waiting: ...`), while a definitive reason refuses at once naming the
+  `agent observe` admission reason. The harness is launched
   interactively on the **same session** (without `-p`/`exec`/`--json`), the lease is
   renewed as long as the session lives, the harness is killed if the lease is lost, and
   the lease is returned on exit.
