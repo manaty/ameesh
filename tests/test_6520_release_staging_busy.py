@@ -169,8 +169,10 @@ class ReportErrorTest(unittest.TestCase):
         found = holders(
             {"request": "req-old", "state": "completed", "sha": SHA,
              "run": "old"},
+            # Expired before `now=110.0`: a dead orphan lease; a live one is
+            # the transient case of #10733.
             {"owner": "staging-execution:ameesh-agents-1:orphan",
-             "expires_at": "2026-11-09T10:40:00Z"})
+             "expires_at": "1970-01-01T00:01:00Z"})
         self.assertEqual(len(found), 1)
         self.assertIs(found[0]["active"], False)
         self.assertEqual(found[0]["sha"], "")
