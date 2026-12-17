@@ -2842,6 +2842,91 @@ def _meaningful_line(text: str) -> bool:
     return value.lower() not in _TRIVIAL_LINES
 
 
+#: #10717 : la déclaration de staging (`staging_migrations.POLICY_PATH`)
+_STAGING_DECLARATIONS = ".ameesh/staging-migrations.json"
+#: #10717 : lignes d'une entrée de déclaration qui ne portent qu'une clé
+#: structurelle et un identifiant, imposées par le format : `lot` (entier),
+#: `decision`/`approval_option` (identifiants) et `restore` (chemin). Le texte
+#: libre (`previous_writes_justification`…) et `checksum` n'en sont pas.
+_STRUCTURAL_DECLARATION_LINE = re.compile(
+    r'^"(?:(lot)"\s*:\s*\d+'
+    r'|(decision)"\s*:\s*(?:\d+|"[A-Za-z0-9_.-]+")'
+    r'|(approval_option)"\s*:\s*(?:\d+|"[A-Za-z0-9_.-]+")'
+    r'|(restore)"\s*:\s*"[A-Za-z0-9_./-]+")\s*,?$')
+
+
+def _declaration_entries(repo: str, rev: str, cache: dict):
+    """Les entrées `{chemin SQL: entrée}` de la déclaration de staging à
+    `rev`, None si elle est absente ou illisible (#10717)."""
+    key = ("staging-declarations", rev)
+    if key not in cache:
+        text = _read_out(repo, "show", "%s:%s" % (rev, _STAGING_DECLARATIONS))
+        try:
+            policy = json.loads(text) if text is not None else None
+        except ValueError:
+            policy = None
+        declared = (policy.get("declarations")
+                    if isinstance(policy, dict) else None)
+        cache[key] = (declared if isinstance(declared, dict)
+                      and all(isinstance(entry, dict)
+                              for entry in declared.values()) else None)
+    return cache[key]
+
+
+def _structural_declaration_rows(repo: str, head: str, sha: str, path: str,
+                                 rows: Sequence[str], cache: dict) -> dict:
+    """#10717 : les lignes ajoutées par `sha` à la déclaration de staging qui
+    ne comptent pas comme contenu d'auteur, `{ligne dépouillée: clé}`.
+
+    Une telle ligne (`"lot": 10137,`, `"decision": 250472,`, `"restore": …`)
+    est imposée par le format de toute entrée du lot : une réécriture complète
+    la reproduit à l'identique, et elle faisait survivre la famille reportée
+    (Nexlink #10137). Elle n'est ignorée que si **chaque** entrée que le
+    commit a ajoutée ou modifiée et qui la porte est réécrite dans la tête
+    (même chemin SQL et même `checksum` introuvables) : le fichier visé a
+    changé, son SQL et son rollback se jugent sur leur propre contenu. Une
+    entrée intacte dans la tête garde la règle normale. Une lecture
+    impossible ou ambiguë n'ignore rien (le doute conserve l'auteur)."""
+    if path != _STAGING_DECLARATIONS:
+        return {}
+    keys = {}
+    for row in rows:
+        match = _STRUCTURAL_DECLARATION_LINE.match(str(row).strip())
+        if match:
+            keys[str(row).strip()] = next(group for group in match.groups()
+                                          if group)
+    if not keys:
+        return {}
+    after = _declaration_entries(repo, sha, cache)
+    before = _declaration_entries(repo, str(sha) + "^", cache)
+    now = _declaration_entries(repo, head, cache)
+    if after is None or now is None:
+        return {}
+    if before is None:
+        if _path_absent(repo, str(sha) + "^", path, cache) is not True:
+            return {}                   # parent illisible : doute
+        before = {}
+    touched = {target: entry for target, entry in after.items()
+               if before.get(target) != entry}
+    ignored = {}
+    for line, name in keys.items():
+        try:
+            value = json.loads("{%s}" % line.rstrip(","))[name]
+        except (ValueError, KeyError):
+            continue                    # ligne illisible : doute
+        carriers = [(target, entry) for target, entry in touched.items()
+                    if name in entry and entry[name] == value
+                    and type(entry[name]) is type(value)]
+        if not carriers:
+            continue                    # entrée introuvable : doute
+        if any(isinstance(now.get(target), dict)
+               and now[target].get("checksum") == entry.get("checksum")
+               for target, entry in carriers):
+            continue                    # entrée intacte : règle normale
+        ignored[line] = name
+    return ignored
+
+
 def _head_lines(repo: str, head: str, path: str, cache: dict):
     """Les lignes (dépouillées) de `path` dans la tête, ou None si absentes."""
     if path not in cache:
@@ -3663,6 +3748,19 @@ def _commit_survives(repo: str, head: str, sha: str, cache: dict,
         return True
     added = [(path, row) for path, rows in adds.items() for row in rows
              if _meaningful_line(row)]
+    # #10717 : les lignes structurelles d'une entrée de déclaration staging
+    # réécrite ne prouvent aucun contenu d'auteur ; elles sont tracées
+    # (`structural_declaration_trace`).
+    structural = _structural_declaration_rows(
+        repo, head, sha, _STAGING_DECLARATIONS,
+        [row for path, row in added if path == _STAGING_DECLARATIONS], cache)
+    if structural:
+        cache[("structural-ignored", head, sha)] = {
+            "path": _STAGING_DECLARATIONS,
+            "keys": sorted(set(structural.values()))}
+        added = [(path, row) for path, row in added
+                 if path != _STAGING_DECLARATIONS
+                 or row.strip() not in structural]
     copied: list = []
     removed_from: dict = {}
     if added:
@@ -5022,6 +5120,18 @@ def _carried_from_previous(db, item: Mapping, milestone: Optional[Mapping],
                 actor=reference_name, provider=provider)
         return patch in reference_patches
 
+    def trace_structural(commit: str) -> None:
+        """#10717 : la lecture nomme les lignes structurelles de déclaration
+        staging qu'elle n'a pas comptées pour la survie de `commit`."""
+        ignored = file_cache.get(("structural-ignored", head_sha, commit))
+        if ignored and exclusions_out is not None:
+            exclusions_out.append({
+                "commit": commit, "head": head_sha,
+                "reason": "lignes structurelles ignorées pour la survie "
+                          "(#10717) : %s [%s]" % (ignored["path"],
+                                                  ", ".join(ignored["keys"])),
+                "path": ignored["path"], "keys": list(ignored["keys"])})
+
     def obsolete_missing(commit: str, *, stored: bool, freeze_head: str,
                          freeze_actor: str) -> bool:
         nonlocal received_patches
@@ -5031,6 +5141,7 @@ def _carried_from_previous(db, item: Mapping, milestone: Optional[Mapping],
             if commit not in survival:
                 survival[commit] = _commit_survives(
                     repo, head_sha, commit, file_cache, base)
+                trace_structural(commit)
             if not survival[commit]:
                 return True             # ce contenu n'est plus dans la tête
         pair = _authored_patch(db, repo, commit, patch_cache)
@@ -5098,6 +5209,7 @@ def _carried_from_previous(db, item: Mapping, milestone: Optional[Mapping],
             if commit not in survival:
                 survival[commit] = _commit_survives(
                     repo, head_sha, commit, file_cache, base)
+                trace_structural(commit)
             values.append(survival[commit])
         return all(values) if every else any(values)
 
