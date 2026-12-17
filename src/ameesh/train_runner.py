@@ -500,33 +500,60 @@ class Passage:
                   idempotency_key="train-paused:%s:%s" % (plan_id, recipient))
 
     def _notify_migration_blocked(self, db, runtime):
-        """Alert the project pilot when a ready member hits an L122 reservation."""
+        """Alert the project pilot when ready members hit an L122 reservation.
+
+        #10728 : la passe du train est déjà jouée ; une alerte qui échoue
+        (courrier, état illisible) est signalée, jamais remontée de la passe.
+        """
+        try:
+            self._send_migration_blocked(db, runtime)
+        except Exception as exc:  # noqa: BLE001 - une alerte ne casse pas la passe
+            self._say_once("migration-alert-failed",
+                           "migration reservation alert failed: %s" % exc, None)
+
+    def _send_migration_blocked(self, db, runtime):
+        """#10728 : un courrier par (numéro, détenteur), listant ses lots
+        reportés ; sa clé dérive du corps (même vague rejouée : dédoublonnée ;
+        vague, refus ou cible changés : nouveau courrier, jamais une clé
+        réutilisée). Sans pilote, le signal ne se répète que si la vague change."""
+        from . import train_migrations
+
         state = runtime.load() or {}
         if not isinstance(state, dict):
             return
-        blocked = []
+        groups = {}
         for row in state.get("enrollment_deferred") or ():
-            if row.get("stage") != "composition":
+            if not isinstance(row, dict) or row.get("stage") != "composition":
                 continue
-            reason = row.get("reason") or ""
-            match = re.match(r"^migration \d+ -> \d+: migration (\d+) of .+ already reserved by lot #(\d+) \(", reason)
-            if match and row.get("lot") and row.get("frozen_sha"):
-                blocked.append((row, match.group(1), match.group(2)))
-        if not blocked:
+            held = train_migrations.reservation_holder(row.get("reason"))
+            if held and row.get("lot") and row.get("frozen_sha"):
+                groups.setdefault(held, []).append(row)
+        if not groups:
+            self._said.pop("migration-blocked", None)
             return
         from . import mail, train_canon
         recipient = train_canon.pilot_of(self.cfg, self.project.name)(db)
         if not recipient:
-            self.notify("migration reservation blocking train: no project pilot recipient", state)
+            self._say_once("migration-blocked",
+                           "migration reservation blocking train: no project pilot recipient",
+                           state, signature=sorted(
+                               (held, sorted((str(row["lot"]), str(row["frozen_sha"]))
+                                             for row in rows))
+                               for held, rows in groups.items()))
             return
-        for row, number, holder in blocked:
+        for (number, holder), rows in sorted(groups.items()):
+            rows = sorted(rows, key=lambda row: (str(row["lot"]), str(row["frozen_sha"])))
             body = ("Train %s (%s) : réservation de migration bloquante. "
-                    "Le lot prêt #%s (gel %s) est reporté : migration %s réservée par le lot #%s. "
-                    % (self.project.name, self.project.target, row["lot"],
-                       row["frozen_sha"], number, holder))
-            why = re.search(r"; not preempted: (.*)$", row.get("reason") or "")
-            named = re.search(r"named slot (\S+) of lot #%s targets branch (\S+) at ([0-9a-f]{40})"
-                              % holder, row.get("reason") or "")
+                    "Migration %s réservée par le lot #%s%s ; lots prêts reportés : %s. "
+                    % (self.project.name, self.project.target, number, holder,
+                       " (détenteur illisible : réservation concurrente)" if holder == "?"
+                       else "",
+                       ", ".join("#%s (gel %s)" % (row["lot"], row["frozen_sha"])
+                                 for row in rows)))
+            reasons = [row.get("reason") or "" for row in rows]
+            named = next(filter(None, (
+                re.search(r"named slot (\S+) of lot #%s targets branch (\S+) at ([0-9a-f]{40})"
+                          % re.escape(holder), reason) for reason in reasons)), None)
             if named:
                 # #10724 : a named slot (#10582) is never taken over; its owner
                 # releases it, the train lands the number, then it reserves again.
@@ -540,14 +567,31 @@ class Passage:
                             branch, branch))
             else:
                 body += "Examiner la réservation et débloquer la composition."
-                if why:
-                    body += " Pas de transfert : %s." % why.group(1)
+                whys = list(dict.fromkeys(
+                    why.group(1) for why in (re.search(r"; not preempted: (.*)$", reason)
+                                             for reason in reasons) if why))
+                if whys:
+                    body += " Pas de transfert : %s." % " ; ".join(whys)
             # the refusal may change between passages: a key names one body
-            digest = hashlib.sha256(body.encode("utf-8")).hexdigest()[:12]
+            digest = hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
             mail.send(db, "ameesh", recipient, body,
-                      idempotency_key="train-migration-blocked:%s:%s:%s:%s:%s:%s:%s" % (
-                          self.project.name, row["lot"], row["frozen_sha"], number, holder,
-                          recipient, digest))
+                      idempotency_key="train-migration-blocked:%s:%s:%s" % (
+                          self.project.name, number, digest))
+
+    @property
+    def _said(self) -> dict:
+        said = self.__dict__.get("_said_signals")
+        if said is None:
+            said = self.__dict__["_said_signals"] = {}
+        return said
+
+    def _say_once(self, topic, reason, state, *, signature=None):
+        """#10728 : `notify` une fois par sujet tant que sa signature ne change pas."""
+        signature = reason if signature is None else signature
+        if self._said.get(topic) == signature:
+            return
+        self._said[topic] = signature
+        self.notify(reason, state)
 
     def _notify_incident(self, db, result):
         """#8480 : un commit du plan absent du clone après fetch est un

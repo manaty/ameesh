@@ -493,6 +493,25 @@ def guard_transport(path: str, base: str, head: str, target: Layout, row: dict) 
                       "a qualified transport cannot carry an unrenumbered migration")
 
 
+#: raison du report d'un membre dont `Allocator.reserve` est refusé
+_DEFERRED = "migration %s -> %s: %s"
+
+
+def reservation_holder(reason) -> tuple[str, str] | None:
+    """#10728 : (numéro, détenteur) d'un report pour numéro déjà réservé.
+
+    Lit la raison écrite par `Allocator.reserve` autour du refus
+    `work.MIGRATION_HELD`, ancrée au début : un report par dépendance
+    (« depends on deferred #… ») ne compte pas. Détenteur « ? » : réservation
+    concurrente au détenteur illisible. None pour toute autre raison.
+    """
+    from . import work
+
+    match = re.match(r"migration \S+ -> \S+: " + work.MIGRATION_HELD_RE.pattern,
+                     reason or "")
+    return (match.group(1), match.group(3)) if match else None
+
+
 class Allocator:
     """L122 side of the composition: add the new slots, release all at landing.
 
@@ -554,7 +573,7 @@ class Allocator:
                     row.get("frozen_sha") or ""),
                 preempt_context="frozen %s" % (row.get("frozen_sha") or "unknown"))
         except work.WorkError as exc:
-            raise MemberDeferred(row, "migration %s -> %s: %s" % (
+            raise MemberDeferred(row, _DEFERRED % (
                 target.label(old), target.label(number), exc)) from exc
         except Exception as exc:
             raise TrainError("cannot reserve migration %s -> %s for lot #%s: %s" % (

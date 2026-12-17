@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from ameesh import migration_reservations as reservations
-from ameesh import storage, train_migrations, train_runner, work
+from ameesh import storage, train, train_migrations, train_runner, work
 
 from .support import PgTestCase
 from .test_l122_numeros_de_migration import NEXLINK, _depot
@@ -83,6 +83,110 @@ class RefusalAlertTest(_Blocked):
             "migration 850 -> 847: migration 847 of manaty/nexlink already reserved by lot "
             "#10137 (title); not preempted: holder #10137 is validated")
         self.assertIn("Pas de transfert : holder #10137 is validated.", body)
+
+
+_ROW = {"work_item_id": 1, "generation": 1, "target": "develop", "frozen_id": 1,
+        "frozen_sha": "abc", "source": "queue"}
+
+
+def _reason(number, holder, refusal=""):
+    """#10728 : the reason `Allocator.reserve` really writes for a held number."""
+    error = work.WorkError(work.MIGRATION_HELD % (
+        "%04d" % number, "manaty/nexlink", holder, "title", refusal))
+    allocator = train_migrations.Allocator(None)
+    with mock.patch.object(allocator, "_named", return_value=False), \
+         mock.patch("ameesh.work.reserve_migration", side_effect=error):
+        try:
+            allocator.reserve(_ROW, "/x", 850, number, train_migrations.Layout("db", 4))
+        except train.MemberDeferred as exc:
+            return str(exc)
+    raise AssertionError("not deferred")
+
+
+def _passage():
+    passage = object.__new__(train_runner.Passage)
+    passage.cfg = object()
+    passage.project = SimpleNamespace(name="nexlink", target="develop")
+    passage.notify = mock.Mock()
+    return passage
+
+
+def _runtime(rows):
+    runtime = mock.Mock()
+    runtime.load.return_value = {"enrollment_deferred": rows}
+    return runtime
+
+
+def _row(lot, reason, sha=None):
+    return {"lot": lot, "frozen_sha": sha or "s%s" % lot, "stage": "composition",
+            "reason": reason}
+
+
+class GroupedAlertTest(unittest.TestCase):
+    """#10728 : robust, grouped alert read from the allocator's own reason."""
+
+    def test_reason_parsed_from_allocator(self):
+        self.assertEqual(train_migrations.reservation_holder(_reason(847, 10137)),
+                         ("0847", "10137"))
+        self.assertEqual(train_migrations.reservation_holder(
+            _reason(847, 10137, "; not preempted: holder #10137 is validated")),
+                         ("0847", "10137"))
+        self.assertEqual(train_migrations.reservation_holder(_reason(847, "?")),
+                         ("0847", "?"))
+        self.assertIsNone(train_migrations.reservation_holder(
+            "depends on deferred #1: " + _reason(847, 10137)))
+        self.assertIsNone(train_migrations.reservation_holder(None))
+
+    def test_one_mail_per_number_and_holder(self):
+        passage = _passage()
+        rows = [_row(lot, _reason(847, 10137, "; not preempted: why %s" % (lot % 2)))
+                for lot in (1, 2, 3)]
+        rows.append(_row(4, _reason(848, "?")))
+        with mock.patch("ameesh.train_canon.pilot_of", return_value=lambda db: "pilot"), \
+             mock.patch("ameesh.mail.send") as send:
+            passage._notify_migration_blocked(None, _runtime(rows))
+        self.assertEqual(send.call_count, 2)
+        first, second = (call.args[3] for call in send.call_args_list)
+        for text in ("#1 (gel s1)", "#2 (gel s2)", "#3 (gel s3)", "lot #10137",
+                     "Pas de transfert : why 1 ; why 0."):
+            self.assertIn(text, first)
+        self.assertIn("#4 (gel s4)", second)
+        self.assertIn("lot #?", second)
+        keys = [call.kwargs["idempotency_key"] for call in send.call_args_list]
+        self.assertEqual(len(set(keys)), 2)
+
+    def test_target_change_is_a_new_key(self):
+        rows = [_row(1, _reason(847, 10137))]
+        passage = _passage()
+        with mock.patch("ameesh.train_canon.pilot_of", return_value=lambda db: "pilot"), \
+             mock.patch("ameesh.mail.send") as send:
+            passage._notify_migration_blocked(None, _runtime(rows))
+            passage.project = SimpleNamespace(name="nexlink", target="main")
+            passage._notify_migration_blocked(None, _runtime(rows))
+        keys = [call.kwargs["idempotency_key"] for call in send.call_args_list]
+        self.assertNotEqual(keys[0], keys[1])
+
+    def test_send_failure_never_escapes_and_is_said_once(self):
+        passage = _passage()
+        runtime = _runtime([_row(1, _reason(847, 10137))])
+        with mock.patch("ameesh.train_canon.pilot_of", return_value=lambda db: "pilot"), \
+             mock.patch("ameesh.mail.send", side_effect=ValueError("key reused")):
+            passage._notify_migration_blocked(None, runtime)
+            passage._notify_migration_blocked(None, runtime)
+        passage.notify.assert_called_once()
+        self.assertIn("key reused", passage.notify.call_args.args[0])
+
+    def test_no_pilot_said_once_per_wave(self):
+        passage = _passage()
+        rows = [_row(1, _reason(847, 10137))]
+        with mock.patch("ameesh.train_canon.pilot_of", return_value=lambda db: None), \
+             mock.patch("ameesh.mail.send") as send:
+            passage._notify_migration_blocked(None, _runtime(rows))
+            passage._notify_migration_blocked(None, _runtime(rows))
+            rows.append(_row(2, _reason(847, 10137)))
+            passage._notify_migration_blocked(None, _runtime(rows))
+        send.assert_not_called()
+        self.assertEqual(passage.notify.call_count, 2)
 
 
 class TransferTest(PgTestCase):
