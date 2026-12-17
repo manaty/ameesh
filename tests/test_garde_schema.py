@@ -524,6 +524,7 @@ class EntryPointRefusalTest(unittest.TestCase):
         worker.runner.stop.is_set.return_value = False
         worker.runner.draining.is_set.return_value = False
         worker.runner.restart_for_stale = False
+        worker.runner.restart_for_runtime = False
         worker.runner.gate_holds.return_value = False
         # #5856: no host withdrawal is pending. An unset MagicMock field
         # is not None and would leave the worker before reaching run_turn.
