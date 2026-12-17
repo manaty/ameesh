@@ -18,6 +18,63 @@ import sys
 from . import migrations
 
 POLICY_PATH = ".ameesh/staging-migrations.json"
+#: #10710: final train commit trace of a migration path renumbered by the
+#: train. Each line is `ameesh-migration-path: {json}` with `from`, `to` and
+#: the carrier `lot`; the staging gate reads it to resolve an old-path
+#: declaration whose key moved with the migration.
+TRACE_PREFIX = "ameesh-migration-path:"
+
+
+@dataclass(frozen=True)
+class Renumbering:
+    """One authenticated train file rename, from a member parent to the tree."""
+    old: str
+    new: str
+    lot: int
+    commit: str
+    frozen: str
+    base: str
+    parents: tuple[str, ...]
+    blob: str
+
+
+def trace_line(old: str, new: str, lot: int) -> str:
+    """One deterministic final-commit trace line for the old -> new path."""
+    return TRACE_PREFIX + " " + json.dumps(
+        {"from": old, "to": new, "lot": int(lot)}, sort_keys=True,
+        separators=(",", ":"))
+
+
+def parse_migration_trace(text: str) -> dict[str, str]:
+    """`{old path: new path}` read from the commit message trace lines.
+
+    A malformed or conflicting line is ignored (it can never grant an
+    acceptance); only non-empty repository-relative distinct paths count.
+    """
+    mapping: dict[str, str] = {}
+    if not isinstance(text, str):
+        return mapping
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith(TRACE_PREFIX):
+            continue
+        payload = stripped[len(TRACE_PREFIX):].strip()
+        try:
+            value = json.loads(payload)
+        except ValueError:
+            continue
+        if not isinstance(value, dict):
+            continue
+        old, new = value.get("from"), value.get("to")
+        if (not isinstance(old, str) or not isinstance(new, str)
+                or not old or not new or old == new
+                or "\n" in old or "\r" in old or "\n" in new or "\r" in new):
+            continue
+        if old in mapping and mapping[old] != new:
+            mapping.pop(old, None)
+            continue
+        mapping[old] = new
+    return mapping
 
 # A domain's implicit cast may reject a constant on an N-1 insert. Restrict
 # both the column type and explicit casts to known built-ins.
@@ -78,6 +135,9 @@ class Classification:
     #: trigger on a table created by the same migration, or one declared
     #: compatible with previous code, does not set it (#7655).
     creates_trigger: bool = False
+    #: #10710: old path of the declaration actually matched through the train
+    #: path trace, or None when the declaration is keyed by `path` directly.
+    declaration_path: str | None = None
 
 
 def load_policy(text=None):
@@ -769,7 +829,39 @@ def classify(sql, policy=None, *, proves_new=None):
     return Classification(kind, tuple(dict.fromkeys(reasons)), unsafe_trigger)
 
 
-def check(path, data, policy, *, read_file, signed_decision, proves_new=None):
+def _valid_repo_path(path):
+    return (isinstance(path, str) and bool(path)
+            and not PurePosixPath(path).is_absolute()
+            and not any(part in ("..", ".", "") for part in path.split("/"))
+            and "\n" not in path and "\r" not in path)
+
+
+def _declaration_for(path, declarations, checksum, renumbered):
+    """The declaration entry for `path` and the path it is keyed under.
+
+    A direct entry keyed by `path` is authoritative. Otherwise the train path
+    trace resolves old paths that were renumbered into `path`; an entry under
+    such an old path is accepted only when its checksum is the current file's
+    checksum (the caller still verifies it). Never grants anything by itself.
+    """
+    if path in declarations:
+        return declarations[path], path
+    if renumbered:
+        pairs = (renumbered.items() if isinstance(renumbered, dict)
+                 else renumbered)
+        old_paths = sorted({old for old, new in pairs if new == path})
+        for old in old_paths:
+            entry = declarations.get(old)
+            if isinstance(entry, dict) and entry.get("checksum") == checksum:
+                return entry, old
+        for old in old_paths:
+            if old in declarations:
+                return declarations[old], old
+    return {}, path
+
+
+def check(path, data, policy, *, read_file, signed_decision, proves_new=None,
+          renumbered=None, bind_declaration=None):
     """The frozen policy entry itself is the reviewed migration declaration."""
     try:
         result = classify(data.decode("utf-8"), policy, proves_new=proves_new)
@@ -779,9 +871,19 @@ def check(path, data, policy, *, read_file, signed_decision, proves_new=None):
         return result
     reason = "%s: %s (%s)" % (path, result.kind, "; ".join(result.reasons))
     checksum = hashlib.sha256(data).hexdigest()
-    declaration = policy.get("declarations", {}).get(path, {})
+    declarations = policy.get("declarations", {})
+    if not isinstance(declarations, dict):
+        declarations = {}
+    declaration, declaration_path = _declaration_for(
+        path, declarations, checksum, renumbered)
     if not isinstance(declaration, dict) or declaration.get("checksum") != checksum:
         raise Refused(reason + "; missing declaration for this checksum")
+    if bind_declaration is not None:
+        declaration_path = bind_declaration(
+            path, declaration_path, declaration, data)
+    if declaration_path != path:
+        result = Classification(result.kind, result.reasons, result.creates_trigger,
+                                declaration_path)
     lot = declaration.get("lot")
     if type(lot) is not int or lot <= 0:
         raise Refused(reason + "; carrier lot required")
@@ -813,7 +915,170 @@ class GitTree:
             raise Refused("a full frozen commit SHA is required")
         self.repo, self.sha = repo, sha
         self._grep_cache = {}
+        self._renumberings = None
         self.git("rev-parse", "--verify", sha + "^{commit}")
+
+    def _blob_id(self, commit, path):
+        """Regular-file blob OID at `commit:path`, or None."""
+        if not _valid_repo_path(path) or not re.fullmatch(r"[0-9a-f]{40}", str(commit)):
+            return None
+        entries = [entry for entry in
+                   self.git("ls-tree", "-z", commit, "--", path).split(b"\0") if entry]
+        if len(entries) != 1 or b"\t" not in entries[0]:
+            return None
+        meta, name = entries[0].split(b"\t", 1)
+        parts = meta.split(b" ")
+        if (name != path.encode("utf-8") or len(parts) != 3
+                or parts[0] not in (b"100644", b"100755") or parts[1] != b"blob"):
+            return None
+        return parts[2].decode("ascii")
+
+    def _read_at(self, commit, path):
+        """Regular-file bytes at `commit:path`, or None when absent/non-regular."""
+        if self._blob_id(commit, path) is None:
+            return None
+        return self.git("show", commit + ":" + path)
+
+    def _train_mapping(self, commit, parents, message):
+        """Authenticated renames of one train composition commit.
+
+        Only a deterministic train commit shape counts: train identity, the
+        `Integration train` JSON header with its members, trailer lots, the
+        matching `ameesh-migration:` numbering (several migrations per lot are
+        allowed, #2481), and the actual byte-identical rename from a member
+        parent to the composed tree. Any other message or line grants nothing.
+        """
+        lines = message.splitlines()
+        if (len(lines) < 3 or lines[0] != "Integration train"
+                or lines[1].strip()):
+            return []
+        try:
+            header = json.loads(lines[2])
+        except ValueError:
+            return []
+        if (not isinstance(header, dict)
+                or not {"source", "target", "base", "nonce", "members"} <= set(header)
+                or not isinstance(header.get("base"), str)
+                or not re.fullmatch(r"[0-9a-f]{40}", header["base"])
+                or not isinstance(header.get("members"), list)
+                or not parents or parents[0] != header["base"]):
+            return []
+        members = {}
+        for member in header["members"]:
+            if (not isinstance(member, list) or len(member) != 6
+                    or type(member[0]) is not int
+                    or not isinstance(member[4], str)
+                    or not re.fullmatch(r"[0-9a-f]{40}", member[4])):
+                return []
+            members[member[0]] = member[4]
+        migrations, works, traces = {}, set(), []
+        for line in lines[3:]:
+            if line.startswith("ameesh-migration: "):
+                match = re.fullmatch(r"ameesh-migration: (\d+) (\d+) (\d+)", line)
+                if not match:
+                    return []
+                lot, reserved, landed = (int(group) for group in match.groups())
+                migrations.setdefault(lot, set()).add((reserved, landed))
+            elif line.startswith("ameesh-work: "):
+                match = re.fullmatch(r"ameesh-work: (\d+)", line)
+                if not match:
+                    return []
+                works.add(int(match.group(1)))
+            elif line.startswith(TRACE_PREFIX):
+                try:
+                    entry = json.loads(line[len(TRACE_PREFIX):].strip())
+                except ValueError:
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                old, new, lot = entry.get("from"), entry.get("to"), entry.get("lot")
+                if (not _valid_repo_path(old) or not _valid_repo_path(new)
+                        or old == new or type(lot) is not int or lot <= 0):
+                    continue
+                traces.append((old, new, lot))
+        found = {}
+        for old, new, lot in traces:
+            if lot not in works or lot not in migrations or lot not in members:
+                continue
+            frozen = members[lot]
+            if frozen not in parents:
+                continue
+            old_path, new_path = PurePosixPath(old), PurePosixPath(new)
+            if old_path.parent != new_path.parent:
+                continue
+            old_match = re.fullmatch(r"(\d+)([_-].*)", old_path.name)
+            new_match = re.fullmatch(r"(\d+)([_-].*)", new_path.name)
+            if (old_match is None or new_match is None
+                    or old_match.group(2) != new_match.group(2)
+                    or len(old_match.group(1)) != len(new_match.group(1))):
+                continue
+            pair = (int(old_match.group(1)), int(new_match.group(1)))
+            if pair not in migrations[lot]:
+                continue
+            old_blob = self._blob_id(frozen, old)
+            new_blob = self._blob_id(commit, new)
+            # In a chained composition the old path or the new path may be
+            # another rename's counterpart in the same train (e.g.
+            # 0848_restore -> 0847_restore and 0849_restore -> 0848_restore):
+            # the bytes moved if the old blob equals the new blob and is no
+            # longer left at the old path.
+            if (old_blob is None or new_blob is None or old_blob != new_blob
+                    or self._blob_id(commit, old) == old_blob):
+                continue
+            record = Renumbering(old, new, lot, commit, frozen,
+                                 header["base"], tuple(parents), old_blob)
+            found[(old, new, lot)] = record
+        return list(found.values())
+
+    def renumberings(self):
+        """#10710: every authenticated train rename in the reachable history.
+
+        Each candidate commit is read on its own; only a verified train
+        composition commit contributes renames. Records are kept by
+        destination and provenance: a path reused by an older train with
+        another destination must not erase the current migration's proof.
+        Ambiguity is refused by the caller, never treated as no renumbering.
+        """
+        if self._renumberings is not None:
+            return self._renumberings
+        # The train commit that renumbered a migration can be arbitrarily far
+        # behind the frozen head (later releases and slots add commits): read
+        # the whole reachable history, prefiltered on the train subject line.
+        raw = self.git(
+            "log", "--grep=^Integration train",
+            "--format=%H%x00%an%x00%ae%x00%cn%x00%ce%x00%P%x00%B%x1e",
+            self.sha)
+        found = {}
+        for record in raw.split(b"\x1e"):
+            record = record.strip(b"\n")
+            if not record:
+                continue
+            fields = record.split(b"\x00", 6)
+            if len(fields) != 7:
+                continue
+            commit, author, author_mail, committer, committer_mail = (
+                field.decode("utf-8", "replace") for field in fields[:5])
+            if (author != "ameesh train" or author_mail != "train@ameesh.invalid"
+                    or committer != "ameesh train"
+                    or committer_mail != "train@ameesh.invalid"):
+                continue
+            parents = fields[5].decode("ascii", "replace").split()
+            message = fields[6].decode("utf-8", "replace")
+            for item in self._train_mapping(commit, parents, message):
+                found[(item.old, item.new, item.lot, item.commit,
+                       item.frozen)] = item
+        self._renumberings = list(found.values())
+        return self._renumberings
+
+    def migration_paths(self):
+        """#10710: authenticated old -> new path map; ambiguous olds refused."""
+        mapping = {}
+        for item in self.renumberings():
+            prior = mapping.get(item.old)
+            if prior is not None and prior != item.new:
+                raise Refused("ambiguous train renumbering for %s" % item.old)
+            mapping[item.old] = item.new
+        return mapping
 
     def git(self, *args):
         try:
@@ -867,6 +1132,102 @@ class GitTree:
             return load_policy(None if data is None else data.decode("utf-8"))
         except UnicodeError as exc:
             raise Refused("staging migration policy is not UTF-8") from exc
+
+
+def _declaration_renames(renumberings):
+    names = {}
+    for item in renumberings:
+        old_name = PurePosixPath(item.old).name
+        new_name = PurePosixPath(item.new).name
+        if old_name and new_name and old_name != new_name:
+            names[old_name] = new_name
+    return names
+
+
+def _substitute_declaration(value, pattern, names):
+    if pattern is None:
+        return value
+    if isinstance(value, str):
+        return pattern.sub(lambda match: names[match.group()], value)
+    if isinstance(value, list):
+        return [_substitute_declaration(item, pattern, names) for item in value]
+    if isinstance(value, dict):
+        return {key: _substitute_declaration(item, pattern, names)
+                for key, item in value.items()}
+    return value
+
+
+def _core_declaration(entry):
+    # #10702: only decision and approval_option may change mechanically.
+    return {key: value for key, value in entry.items()
+            if key not in ("decision", "approval_option")}
+
+
+def _bind_renumbered_declaration(tree, path, data, declaration,
+                                 declaration_path, renumberings):
+    """#10710: link a renumbered declaration to the carrier lot's frozen one.
+
+    Historical declarations outside renumbering keep the reviewed-policy
+    contract. When the train moved a file old -> new, the declaration now
+    under `path` (new key or old key resolved by the trace) must match the
+    declaration frozen in the carrier lot's parent/base policy and the SQL
+    bytes must equal the frozen migration bytes. Decision fields may still
+    follow the mechanical adaptation of #10702.
+    """
+    if not isinstance(declaration, dict):
+        return declaration_path
+    candidates = [item for item in renumberings if item.new == path]
+    if not candidates:
+        return declaration_path
+    identities = {(item.old, item.lot, item.frozen) for item in candidates}
+    if len(identities) != 1:
+        raise Refused("%s: ambiguous renumbering trace for this declaration" % path)
+    record = candidates[0]
+    same_train = [item for item in renumberings
+                  if item.commit == record.commit and item.lot == record.lot]
+    names = _declaration_renames(same_train)
+    pattern = None
+    if names:
+        pattern = re.compile("|".join(re.escape(name) for name in
+                                      sorted(names, key=len, reverse=True)))
+
+    def normalized(value):
+        return _substitute_declaration(value, pattern, names)
+
+    # The train already renamed the current declaration's paths: normalize the
+    # frozen entry only, once (a current path may be another old name in a
+    # chained restore renumbering, e.g. 0701_restore -> 0700_restore while
+    # 0700_restore -> 0699_restore).
+    current_core = _core_declaration(declaration)
+    order = []
+    for commit in (record.frozen, record.base, *record.parents):
+        if commit and commit not in order:
+            order.append(commit)
+    frozen_entry = None
+    for commit in order:
+        policy_data = tree._read_at(commit, POLICY_PATH)
+        if policy_data is None:
+            continue
+        try:
+            policy = json.loads(policy_data.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            continue
+        if not isinstance(policy, dict) or not isinstance(policy.get("declarations"), dict):
+            continue
+        entry = policy["declarations"].get(record.old)
+        if isinstance(entry, dict):
+            frozen_entry = entry
+            break
+    if frozen_entry is None:
+        raise Refused("%s: renumbered declaration absent from the carrier lot's frozen policy" % path)
+    if normalized(_core_declaration(frozen_entry)) != current_core:
+        raise Refused("%s: renumbered declaration differs from the carrier lot's frozen declaration" % path)
+    frozen_bytes = tree._read_at(record.frozen, record.old)
+    if frozen_bytes is None or frozen_bytes != data:
+        raise Refused("%s: renumbered SQL differs from the carrier lot's frozen migration" % path)
+    if declaration_path != path:
+        return declaration_path
+    return record.old
 
 
 def decision_verifier(db, project, *, public_only=False):
@@ -925,15 +1286,27 @@ def _history_prover(tree, path):
 
 def inventory(tree, paths, *, signed_decision):
     policy, rows, refused = tree.policy(), [], False
+    renumberings = tree.renumberings()
+    renumbered = [(item.old, item.new) for item in renumberings]
+
+    def bind(path, declaration_path, declaration, data):
+        return _bind_renumbered_declaration(
+            tree, path, data, declaration, declaration_path, renumberings)
+
     for path in dict.fromkeys(paths):
         try:
             data = tree.read(path)
             classification = check(path, data, policy, read_file=tree.read,
                                    signed_decision=signed_decision,
-                                   proves_new=_history_prover(tree, path))
-            rows.append(dict(path=path, checksum=hashlib.sha256(data).hexdigest(),
-                             classification=classification.kind,
-                             reasons=list(classification.reasons), allowed=True))
+                                   proves_new=_history_prover(tree, path),
+                                   renumbered=renumbered,
+                                   bind_declaration=bind)
+            row = dict(path=path, checksum=hashlib.sha256(data).hexdigest(),
+                       classification=classification.kind,
+                       reasons=list(classification.reasons), allowed=True)
+            if classification.declaration_path:
+                row["renumbered_from"] = classification.declaration_path
+            rows.append(row)
         except Refused as exc:
             refused = True
             rows.append(dict(path=path, allowed=False, reason=str(exc)))

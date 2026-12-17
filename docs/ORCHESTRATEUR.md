@@ -1162,8 +1162,37 @@ restée 4 h fusionnée sans être déployée, actualisées selon le
    fige l'arbre et le delta, la renumérotation doit donc précéder la
    qualification. Les réservations L122 sont déplacées (ou ajoutées) avant
    la publication (journal « before: … »), le plan porte une correspondance
-   (`reserved`/`landed`) par numéro et le commit final une ligne
-   `ameesh-migration: <lot> <ancien> <nouveau>` par numéro. Après promotion
+   (`reserved`/`landed`) par numéro et une entrée `files` par fichier renommé
+   (`from`/`to`), et le commit final une ligne
+   `ameesh-migration: <lot> <ancien> <nouveau>` par numéro ainsi qu'une ligne
+   `ameesh-migration-path: {"from":…,"to":…,"lot":N}` par fichier renommé
+   (#10710). La renumérotation déplace aussi la clé de déclaration
+   `.ameesh/staging-migrations.json` de l'ancien chemin vers le nouveau
+   (chemins `restore` compris) seulement quand le checksum SQL déclaré est
+   inchangé ; un checksum différent laisse la déclaration sur l'ancien chemin
+   et la porte staging la refuse. La porte staging reconnaît une déclaration
+   restée sous l'ancien chemin grâce à cette trace, au même checksum
+   uniquement, et l'inscrit (`renumbered_from`) dans son rapport. Elle
+   n'authentifie la trace que dans un commit de train conforme (identité
+   `ameesh train`, en-tête `Integration train` et membres, lot déclaré par
+   `ameesh-work:`/`ameesh-migration:`, même contenu de l'ancien fichier dans
+   le parent membre et du nouveau dans l'arbre composé) ; toute autre ligne
+   est ignorée. Les traces sont lues sur tout l'historique accessible de la
+   tête gelée, pas sur une fenêtre récente fixe : la liaison reste vérifiée
+   quel que soit le nombre de commits ajoutés après la composition. Les
+   correspondances sont conservées par destination et provenance même si un
+   train plus ancien a réutilisé le même chemin source pour une autre
+   destination ; une correspondance ambiguë pour la destination contrôlée est
+   refusée, jamais traitée comme absence de renumérotation. Pour une
+   migration renumérotée, la porte exige en outre que
+   les octets SQL soient égaux à ceux de la migration gelée du lot porteur et
+   que la déclaration corresponde à la déclaration gelée du lot porteur (ou
+   de la cible/base si elle y a été déclarée d'abord), aux renommages
+   authentifiés près ; seuls `decision` et `approval_option` peuvent suivre
+   #10702. Le contrat historique des décisions owner est préservé (lot
+   porteur, projet, option signée et preuve) : leur texte signé n'a pas à
+   citer chemin ni checksum, les décisions existantes comme #258601 ou
+   #250472 restent valides. Après promotion
    confirmée, le premier numéro atterri est enregistré (`migration_landed`,
    la correspondance complète reste dans le plan et le journal) et toutes les
    réservations du lot sont libérées. Le train reste inactif : ce raccord ne
