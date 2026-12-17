@@ -62,6 +62,7 @@ def _fake_runner(state_dir: str, **kwargs):
         host="atelier-test",
         runner_id="runner-test",
         restart_for_stale=False,
+        _stale_woken=False,
         restart_for_runtime=False,
         _runtime_woken=False,
         _runtime_lock_fd=None,
@@ -259,6 +260,30 @@ class RedemarrageAuReposTest(unittest.TestCase):
         self.assertEqual(evenements, ["demande", "redemarrage"])
         self.assertIsNone(runtime_restart.acquerir_verrou(self.state))
 
+    def test_releve_negatif_entre_deux_positifs_ne_confirme_pas(self):
+        """Un relevé non supprimé remet le compteur à zéro : [chemin, "", chemin]
+        ne confirme pas le remplacement sur le troisième appel."""
+        fake = _fake_runner(self.state)
+        self.addCleanup(self._nettoyer, fake)
+        with mock.patch.object(
+                runtime_restart, "interpreteur_remplace",
+                side_effect=["/usr/bin/python3.12", "", "/usr/bin/python3.12",
+                             "/usr/bin/python3.12"]):
+            self.assertFalse(
+                runner_mod.Runner._surveiller_interpreteur_remplace(fake))
+            self.assertFalse(
+                runner_mod.Runner._surveiller_interpreteur_remplace(fake))
+            self.assertFalse(
+                runner_mod.Runner._surveiller_interpreteur_remplace(fake))
+            self.assertFalse(fake.restart_for_runtime)
+            self.assertFalse(
+                runner_mod.Runner._surveiller_interpreteur_remplace(fake))
+            self.assertTrue(fake.restart_for_runtime)
+            self.assertIsNone(fake._runtime_lock_fd)
+            self.assertTrue(
+                runner_mod.Runner._surveiller_interpreteur_remplace(fake))
+            self.assertIsNotNone(fake._runtime_lock_fd)
+
     def test_tour_en_cours_attend_le_repos_et_bloque_le_second_runner(self):
         fake = _fake_runner(self.state)
         self.addCleanup(self._nettoyer, fake)
@@ -357,6 +382,66 @@ class RedemarrageAuReposTest(unittest.TestCase):
         self.assertIn("interpreter replaced",
                       set_status.call_args.kwargs["status_text"])
         self.assertFalse(worker.fast_failure)
+
+    def test_stale_ne_contourne_pas_le_redemarrage_interpreteur(self):
+        """#10748 (revue cx2) : code périmé constaté avec un interpréteur
+        remplacé ne déclenche pas la sortie stale sans repos complet ni verrou."""
+        fake = _fake_runner(self.state, restart_for_stale=True)
+        self.addCleanup(self._nettoyer, fake)
+        worker = _FakeWorker(alive=True)
+        fake.workers = {"agent": worker}
+        with mock.patch.object(runtime_restart, "interpreteur_remplace",
+                               return_value="/usr/bin/python3.12"):
+            # remplacement observé une fois : la confirmation est en cours,
+            # le chemin stale ne doit pas partir avant elle.
+            self.assertFalse(
+                runner_mod.Runner._surveiller_interpreteur_remplace(fake))
+            self.assertFalse(
+                runner_mod.Runner._stale_restart_ready(fake))
+            # confirmé : le chemin strict attend le tour et le repos.
+            self.assertFalse(
+                runner_mod.Runner._surveiller_interpreteur_remplace(fake))
+            self.assertTrue(fake.restart_for_runtime)
+            self.assertFalse(
+                runner_mod.Runner._stale_restart_ready(fake))
+            self.assertIsNone(fake._runtime_lock_fd)
+            worker._alive = False
+            while fake._runtime_lock_fd is None:
+                self.assertFalse(
+                    runner_mod.Runner._stale_restart_ready(fake))
+                if runner_mod.Runner._surveiller_interpreteur_remplace(fake):
+                    break
+            self.assertIsNotNone(fake._runtime_lock_fd)
+            self.assertFalse(
+                runner_mod.Runner._stale_restart_ready(fake))
+            trace = (Path(self.state) / runtime_restart.TRACE_NAME).read_text()
+            self.assertIn('"redemarrage"', trace)
+            self.assertNotIn('"annule"', trace)
+
+    def test_stale_seul_reste_sans_verrou_hote(self):
+        fake = _fake_runner(self.state, restart_for_stale=True)
+        self.addCleanup(self._nettoyer, fake)
+        with mock.patch.object(runtime_restart, "interpreteur_remplace",
+                               return_value=""):
+            self.assertFalse(
+                runner_mod.Runner._surveiller_interpreteur_remplace(fake))
+        self.assertFalse(fake.restart_for_runtime)
+        self.assertTrue(runner_mod.Runner._stale_restart_ready(fake))
+
+    def test_stale_pose_avant_la_confirmation_interpreteur(self):
+        fake = _fake_runner(self.state, restart_for_stale=True)
+        self.addCleanup(self._nettoyer, fake)
+        with mock.patch.object(runtime_restart, "interpreteur_remplace",
+                               return_value="/usr/bin/python3.12"):
+            self.assertFalse(
+                runner_mod.Runner._surveiller_interpreteur_remplace(fake))
+            self.assertFalse(
+                runner_mod.Runner._stale_restart_ready(fake))
+            self.assertFalse(
+                runner_mod.Runner._surveiller_interpreteur_remplace(fake))
+            self.assertTrue(fake.restart_for_runtime)
+            self.assertFalse(
+                runner_mod.Runner._stale_restart_ready(fake))
 
     def test_arret_pendant_le_remplacement_rend_le_verrou(self):
         fake = _fake_runner(self.state)

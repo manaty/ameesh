@@ -17252,8 +17252,22 @@ class Runner:
         réclame plus : ici on réveille les workers au repos pour qu'ils
         sortent entre deux tours (même geste que le drainage, sans interrompre
         un tour en cours), puis on ne rend vrai que lorsque plus rien n'écrit —
-        même critère que le drainage, sans sa borne."""
+        même critère que le drainage, sans sa borne.
+
+        #10748 : si un interpréteur remplacé est constaté ou en cours de
+        confirmation, ce chemin ne doit pas contourner le repos complet (aucun
+        enfant) ni le verrou d'hôte : le redémarrage passe alors par
+        `_surveiller_interpreteur_remplace` seul."""
         if not getattr(self, "restart_for_stale", False):
+            return False
+        if getattr(self, "restart_for_runtime", False):
+            return False
+        releve = getattr(self, "_runtime_detecte", None)
+        if releve is not None and getattr(releve, "nombre", 0):
+            return False
+        if runtime_restart.interpreteur_remplace():
+            # constaté entre deux passes : la passe suivante le confirme et
+            # bascule sur le chemin strict (deux relevés, repos, verrou).
             return False
         with self.lock:
             workers = list(self.workers.items())
@@ -17300,8 +17314,6 @@ class Runner:
         verrou d'hôte est pris (un runner à la fois par hôte), hérité par
         l'`exec` et rendu par la nouvelle image (`confirmer_reprise`). Rend vrai
         quand la boucle principale doit sortir en `EXIT_RESTART`."""
-        if getattr(self, "restart_for_stale", False):
-            return False
         cfg = getattr(self, "cfg", None)
         state_dir = getattr(cfg, "state_dir", "")
         hote = getattr(self, "host", "")
@@ -17309,7 +17321,10 @@ class Runner:
         if not getattr(self, "restart_for_runtime", False):
             remplace = runtime_restart.interpreteur_remplace()
             releve = getattr(self, "_runtime_detecte", None)
-            if not (remplace and releve is not None and releve.observer(True)):
+            if releve is None:
+                return False
+            confirme = releve.observer(bool(remplace))
+            if not (remplace and confirme):
                 return False
             self.restart_for_runtime = True
             self._runtime_removed_exe = remplace
