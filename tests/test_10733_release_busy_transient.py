@@ -174,6 +174,28 @@ class ReportTest(unittest.TestCase):
         self.assertIn("déjà taguée", send.call_args.args[3])
         self.assertIs(send.call_args.kwargs.get("urgent"), True)
 
+    def test_same_tag_sequence_with_inactive_orphan_lease_is_urgent(self):
+        # B mty-amh-impl-11 (5bd5062): un détenteur mort (bail orphelin
+        # active=False) n'est jamais masqué par une séquence active sur le SHA
+        # du tag, quel que soit l'ordre des détenteurs.
+        sequence = holder(kind="sequence", active=True, sha=SHA,
+                          state="running", execution="exec-seq",
+                          expires_at="")
+        orphan = holder(kind="elected", active=False, sha="", state="held",
+                        execution="previous-execution",
+                        expires_at=iso(NOW + 30.0))
+        for name, holders in {"sequence first": [sequence, orphan],
+                              "orphan first": [orphan, sequence]}.items():
+            with self.subTest(name):
+                send = self.report(cfg=self.cfg(), holders=holders)
+                send.assert_called_once()
+                body = send.call_args.args[3]
+                self.assertIn("déjà taguée", body)
+                self.assertIn("activité non prouvée", body)
+                self.assertIn("Aucun second tag", body)
+                self.assertNotIn("transitoire", body)
+                self.assertIs(send.call_args.kwargs.get("urgent"), True)
+
     def test_same_tag_legacy_information_without_lease_stays_passive(self):
         send = self.report(holders=[holder(sha=SHA, state="running",
                                             expires_at="")])

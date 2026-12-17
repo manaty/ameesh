@@ -422,6 +422,15 @@ def _stale_lease(holders: list[dict], now: float) -> bool:
     return False
 
 
+def _dead_holder(holders: list[dict]) -> bool:
+    """#10733: an orphan lease or inactive request is a dead holder.
+
+    A dead holder is never hidden behind another active sequence of the same
+    tag: the legacy passive information only applies while every named holder
+    proves activity."""
+    return any(holder.get("active") is not True for holder in holders)
+
+
 def _transient_until(slot: dict, alarm_key: str, cutoff_at, lease_until: float,
                      now: float) -> tuple[float, bool]:
     """#10733: the persistent deadline of this transient staging lock."""
@@ -684,6 +693,7 @@ def _report_error(cfg, db, project, exc, now: float) -> bool:
             if (tag and busy and same
                     and ((lock_until is not None and now <= grace_until)
                          or (lock_until is None
+                             and not _dead_holder(holders)
                              and not _stale_lease(holders, now)
                              and not any(str(holder.get("blocked_reason") or "")
                                          for holder in holders)))):
