@@ -223,7 +223,10 @@ class RenameOnlySurvivalTest(TestCase):
         self.assertTrue(self.survives(kept, renamed))
 
     def test_renumbered_lines_of_the_real_case(self):
-        # Mesuré sur Nexlink 77e3438 : littéral et checksum prouvé.
+        # Mesuré sur Nexlink 77e3438 : littéral et checksum prouvé. Sa ligne
+        # 28 réécrit un commentaire (texte d'auteur ajouté) : elle n'est pas
+        # une renumérotation, et 77e3438 garde la règle #3220 (arbitrage
+        # mesh-design #259856 ; 7bfae706 sort par provenance-exit/1).
         number = ("830", "831")
         ok = review_authors._renumbered_line
         proven = {("40" * 32, "0f" * 32)}
@@ -285,6 +288,46 @@ class RenameOnlySurvivalTest(TestCase):
             {"src/foo.py": "src/bar.py"})
         self.repo.git("reset", "-q", "--hard", self.base)
         self.repo.git("rm", "-q", "src/foo.py")
+        self.repo.write("src/page_host.ts", "export const other = true;\n")
+        head = self.repo.commit("claude2: retrait", agent="claude2")
+        self.assertFalse(self.survives(head, renamed))
+
+    def test_the_real_77e3438_comment_keeps_the_3220_rule(self):
+        # Reproduction fidèle de 77e3438 : renumérotation complète (noms,
+        # numéros, checksum prouvé) plus sa ligne 28, qui ajoute du texte
+        # d'auteur. Hors périmètre (mesh-design #259856) : règle #3220.
+        real_before = ("-- release suivante. Numéro 830 (828 est pris par "
+                       "#10291). Rollback :\n")
+        real_after = ("-- release suivante. Numéro 831 (828 = #10291, "
+                      "829 = #10295, 830 = #10313). Rollback :\n")
+        self.repo.write(_migration(830), _sql(830) + real_before)
+        self.repo.write(DECLARATIONS, _policy(830, _sum(_sql(830) + real_before)))
+        self.base = self.repo.commit("rel-01: migration 830", agent="rel01")
+
+        def real_line():
+            self.repo.write(_migration(831), _sql(831) + real_after)
+            self.repo.write(DECLARATIONS,
+                            _policy(831, _sum(_sql(831) + real_after)))
+        real = self.renumber(extra=real_line)
+        self.assertEqual(
+            review_authors._rename_only_sources(self.repo.root, real, {}), {})
+        head = self.rewrite()
+        self.assertTrue(self.survives(head, real))
+
+    def test_a_numbered_and_a_plain_rename_together_are_recognised(self):
+        # B dev5 : 830_x.sql → 831_x.sql et src/foo.py → src/bar.py dans le
+        # même commit, sans ligne changée ; tout a disparu de la tête.
+        self.repo.write("src/foo.py", "def page_host_reenrol_helper():\n"
+                                      "    return 'page host reenrol helper'\n")
+        self.base = self.repo.commit("base: foo", agent="rel01")
+        self.repo.git("mv", _restore(830), _restore(831))
+        self.repo.git("mv", "src/foo.py", "src/bar.py")
+        renamed = self.repo.commit("rel-01: renames", agent="rel01")
+        self.assertEqual(
+            review_authors._rename_only_sources(self.repo.root, renamed, {}),
+            {_restore(830): _restore(831), "src/foo.py": "src/bar.py"})
+        self.repo.git("reset", "-q", "--hard", self.base)
+        self.repo.git("rm", "-q", _restore(830), "src/foo.py")
         self.repo.write("src/page_host.ts", "export const other = true;\n")
         head = self.repo.commit("claude2: retrait", agent="claude2")
         self.assertFalse(self.survives(head, renamed))

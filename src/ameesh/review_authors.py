@@ -3021,11 +3021,11 @@ _CHECKSUM_LINE = re.compile(r'^\s*"checksum"\s*:\s*"([0-9a-f]{64})"\s*,?\s*$')
 
 def _renumbering(renames: Mapping) -> Optional[tuple]:
     """#10736 : le numéro `(ancien, nouveau)` que changent **tous** les
-    renommages (`830_x.sql` → `831_x.sql`), `()` si aucun ne change de
-    numéro (`src/foo.py` → `src/bar.py`), None sinon (numéros différents,
-    ou certains renommages seulement)."""
+    renommages numérotés (`830_x.sql` → `831_x.sql`), `()` si aucun ne
+    change de numéro (`src/foo.py` → `src/bar.py`), None si deux numéros
+    différents. Un renommage sans numéro peut côtoyer la renumérotation
+    (B dev5) : ses lignes suivent la même règle (`_renumbered_line`)."""
     pairs = set()
-    plain = 0
     for old, new in renames.items():
         before = re.split(r"(\d+)", old)
         after = re.split(r"(\d+)", new)
@@ -3034,11 +3034,9 @@ def _renumbering(renames: Mapping) -> Optional[tuple]:
         if (changed is not None and len(changed) == 1
                 and changed[0][0].isdigit() and changed[0][1].isdigit()):
             pairs.add(changed[0])
-        else:
-            plain += 1
     if not pairs:
         return ()
-    return pairs.pop() if len(pairs) == 1 and not plain else None
+    return pairs.pop() if len(pairs) == 1 else None
 
 
 def _blob_sha256(repo: str, rev: str, path: str) -> Optional[str]:
