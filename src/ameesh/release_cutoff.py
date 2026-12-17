@@ -4569,6 +4569,12 @@ def _packet_gate(cfg, db, project: ProjectRelease, rules, *, now: float, force: 
     if latest and is_ancestor(project.repo, merge["sha"], latest["commit"]):
         if latest["at"] >= at - TAG_MARGIN_S and now - latest["at"] <= project.window_s:
             return slot
+        # #10743 : the tag exists, but a staging that never proved it (busy
+        # window expired, crash, ...) must be reconciled, never consumed as
+        # already-released. Returning the slot sends the tag through the
+        # normal reconciliation path, which runs or waits for staging.
+        if not _staging_attested(project, latest["commit"], db=db):
+            return slot
         state_slot["last_cutoff"] = at
         state_slot["last_result"] = "already-released"
         state_slot["last_label"] = label
@@ -5262,20 +5268,40 @@ def _staging_busy_text(project: ProjectRelease, db, text: str) -> str:
     return text
 
 
+def _staging_attestation_complete(attestation: dict | None, topology) -> bool:
+    """Whether a durable attestation covers the whole staging sequence.
+
+    Un poste reporte ne prouve pas le staging complet : relancer le met a jour
+    au commit actif a son retour, jamais en dessous (#3848). Lancee ailleurs
+    que sur le poste, la sequence le reporterait encore : relancer referait
+    migrations, controles et sondes des VM deja au commit, pour rien. Un
+    serveur sans acces root reporte ne justifie pas de relancer : il n'a
+    aucun runner, la prochaine release le reprendra s'il redevient joignable.
+    """
+    poste = topology.workstation
+    return bool(attestation and (poste is None
+                                 or poste not in (attestation.get("reportes") or {})
+                                 or staging_local_host() != poste))
+
+
+def _staging_attested(project: ProjectRelease, release_sha: str, db=None) -> bool:
+    """#10743: whether staging already holds a durable proof of `release_sha`.
+
+    An unreadable proof is never a proof: the caller keeps the cutoff open and
+    reconciles through the normal staging path."""
+    try:
+        topology = getattr(project, "staging_topology", None) or topology_for(db)
+        attestation = read_attestation(release_sha, db, topology)
+    except Exception:  # noqa: BLE001 - doubt keeps the slot open
+        return False
+    return _staging_attestation_complete(attestation, topology)
+
+
 def maybe_staging(project: ProjectRelease, release_sha: str, included: list[int],
                   state_dir: str, db=None) -> dict:
     topology = getattr(project, "staging_topology", None) or topology_for(db)
     attestation = read_attestation(release_sha, db, topology)
-    # Un poste reporte ne prouve pas le staging complet : relancer le met a jour
-    # au commit actif a son retour, jamais en dessous (#3848). Lancee ailleurs
-    # que sur le poste, la sequence le reporterait encore : relancer referait
-    # migrations, controles et sondes des VM deja au commit, pour rien. Un
-    # serveur sans acces root reporte ne justifie pas de relancer : il n'a
-    # aucun runner, la prochaine release le reprendra s'il redevient joignable.
-    poste = topology.workstation
-    if attestation and (poste is None
-                        or poste not in (attestation.get("reportes") or {})
-                        or staging_local_host() != poste):
+    if _staging_attestation_complete(attestation, topology):
         return {"exit": 0, "duration_s": 0.0, "log": "", "summary": [],
                 "attestation": attestation, "skipped": "already attested"}
     return run_staging(project, release_sha, included, state_dir=state_dir, db=db)
