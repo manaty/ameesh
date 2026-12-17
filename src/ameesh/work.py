@@ -1692,6 +1692,15 @@ _PR_REF_RE = re.compile(r"^(?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(?P<number>
 #: #3885 : le dépôt d'une réservation de migration, quand il diffère de l'issue
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
+#: #10728 : refus d'un numéro de migration déjà réservé (suivi du motif d'un
+#: transfert refusé, « ; not preempted: … »). Le train lit le numéro et le
+#: détenteur dans la raison de report d'un membre
+#: (`train_migrations.reservation_holder`) : un seul format, ici, et son motif.
+#: Détenteur « ? » : réservation concurrente dont le détenteur est illisible.
+MIGRATION_HELD = "migration %s of %s already reserved by lot #%s (%s)%s"
+MIGRATION_HELD_RE = re.compile(
+    r"migration (\S+) of (\S+) already reserved by lot #(\d+|\?) \(")
+
 
 def lot_repository(item: dict, cfg=None) -> str:
     """#443 : le dépôt `owner/repo` d'un lot, celui de son issue, sinon celui
@@ -1959,7 +1968,7 @@ def reserve_migration(db: Db, item_id: int, number: int | None = None, *,
                 return _with_file(moved["row"], cfg, checkout=checkout)
             holder = moved.get("holder") or holder
             refusal = "; not preempted: %s" % moved.get("refused")
-        raise WorkError("migration %s of %s already reserved by lot #%s (%s)%s" % (
+        raise WorkError(MIGRATION_HELD % (
             layout.label(number), slug, holder["id"] if holder else "?",
             holder["title"] if holder else "concurrent reservation", refusal)) from exc
     if row is None:

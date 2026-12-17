@@ -23,6 +23,15 @@ si elle vise bien ce processus (PID et heure de démarrage). Absente ou périmé
 code 3, preuve privilégiée requise ; contredite : rouge.
 Limite acceptée : un processus du même utilisateur peut falsifier ce fichier ;
 controler prouve la santé d'un hôte, ce n'est pas une frontière de sécurité.
+
+#10741 : une mise à jour du paquet système python (unattended-upgrade) remplace
+le binaire derrière le lien du venv après le démarrage : `/proc/PID/exe` garde
+l'ancien inode, marqué « (deleted) », et samefile échouait alors que le
+processus exécute bien le venv installé. Le chemin de l'interpréteur (argv[0]
+dans le venv courant) reste la preuve ; un exécutable supprimé dont le chemin
+est exactement celui de l'interpréteur est signalé « interpréteur remplacé,
+redémarrage au repos dû » sans faire échouer le contrôle. Un autre venv ou un
+autre exécutable reste refusé.
 """
 from __future__ import annotations
 
@@ -32,6 +41,7 @@ from pathlib import Path
 import re
 import stat
 import sys
+import time
 
 
 def venv_installe(venv: Path) -> Path:
@@ -63,7 +73,48 @@ def attestation(pid: str) -> dict | None:
     return lu if isinstance(lu, dict) else None
 
 
-def verifier_attestation(pid: str, proc: Path, interpreteur: Path) -> None:
+def interpreteur_remplace(proc: Path, interpreteur: Path) -> bool:
+    """Le binaire de l'interpréteur a été remplacé après le démarrage (#10741).
+
+    Linux garde l'ancien inode dans `/proc/PID/exe`, marqué « (deleted) »,
+    quand le fichier a été désinstallé ou remplacé (mise à jour du paquet
+    python). Le venv lancé reste le bon : on n'accepte que si le chemin
+    supprimé est exactement celui de l'interpréteur de l'`argv[0]`, déjà
+    prouvé dans le venv courant. Un processus d'un autre venv ou d'un autre
+    binaire garde un chemin différent et reste refusé.
+    """
+    try:
+        lien = os.readlink(proc / "exe")
+        actuel = str(interpreteur.resolve(strict=True))
+    except OSError:
+        return False
+    suffixe = " (deleted)"
+    if not lien.endswith(suffixe):
+        return False
+    return os.path.realpath(lien[:-len(suffixe)]) == actuel
+
+
+def secondes_demarrage(proc: Path, debut: str) -> float | None:
+    """Epoch de démarrage du processus (best effort), pour dater un remplacement."""
+    try:
+        ticks = int(debut)
+        hz = os.sysconf("SC_CLK_TCK")
+        if ticks < 0 or hz <= 0:
+            return None
+        boot = getattr(time, "CLOCK_BOOTTIME", None)
+        if boot is not None:
+            return time.time() - time.clock_gettime(boot) + ticks / float(hz)
+        btime = None
+        for ligne in Path("/proc/stat").read_text().splitlines():
+            if ligne.startswith("btime "):
+                btime = int(ligne.split()[1])
+                break
+        return None if btime is None else btime + ticks / float(hz)
+    except (OSError, ValueError):
+        return None
+
+
+def verifier_attestation(pid: str, proc: Path, interpreteur: Path) -> str:
     """Remplace `samefile` quand le noyau refuse `/proc/PID/exe` (#5100)."""
     lu = attestation(pid)
     # Après le dernier « ) » du comm, le 20e champ est le 22e de stat(5).
@@ -71,11 +122,27 @@ def verifier_attestation(pid: str, proc: Path, interpreteur: Path) -> None:
     if not lu or lu.get("pid") != int(pid) or lu.get("start_ticks") != debut:
         raise PermissionError("attestation absente ou périmée")
     reel = interpreteur.stat()
-    if (lu.get("exe_dev"), lu.get("exe_ino")) != (reel.st_dev, reel.st_ino):
-        raise ValueError("l'exécutable attesté ne correspond pas à son interpréteur")
+    if (lu.get("exe_dev"), lu.get("exe_ino")) == (reel.st_dev, reel.st_ino):
+        return "ok"
+    chemin = lu.get("exe_path")
+    if not isinstance(chemin, str) or not chemin:
+        # Attestation d'un format antérieur : impossible de la relier à un
+        # remplacement sans la preuve privilégiée (qui lit /proc/PID/exe).
+        raise PermissionError(
+            "attestation sans chemin d'exécutable ; preuve privilégiée requise")
+    try:
+        actuel = str(interpreteur.resolve(strict=True))
+    except OSError:
+        actuel = ""
+    demarrage = secondes_demarrage(proc, debut)
+    if (actuel and os.path.realpath(chemin) == actuel
+            and demarrage is not None
+            and reel.st_ctime > demarrage + 0.05):
+        return "interpreteur-remplace"
+    raise ValueError("l'exécutable attesté ne correspond pas à son interpréteur")
 
 
-def verifier(pid: str, venv: Path) -> None:
+def verifier(pid: str, venv: Path) -> str:
     if not pid.isascii() or not pid.isdecimal() or int(pid) <= 0:
         raise ValueError("MainPID absent ou invalide")
     cible = venv_installe(venv)
@@ -94,10 +161,12 @@ def verifier(pid: str, venv: Path) -> None:
     try:
         meme = (proc / "exe").samefile(interpreteur)
     except PermissionError:
-        verifier_attestation(pid, proc, interpreteur)
-        return
+        return verifier_attestation(pid, proc, interpreteur)
     if not meme:
+        if interpreteur_remplace(proc, interpreteur):
+            return "interpreteur-remplace"
         raise ValueError("l'exécutable vivant ne correspond pas à son interpréteur")
+    return "ok"
 
 
 def main(argv: list[str]) -> int:
@@ -106,7 +175,7 @@ def main(argv: list[str]) -> int:
         return 2
     pid, venv, libelle = argv
     try:
-        verifier(pid, Path(venv))
+        etat = verifier(pid, Path(venv))
     except PermissionError:
         # #5094 : demander une preuve privilégiée, sans accepter le processus
         # sur sa seule cmdline et sans désactiver son durcissement #5029.
@@ -120,6 +189,10 @@ def main(argv: list[str]) -> int:
               file=sys.stderr)
         return 1
     print("%s : MainPID vivant sur le venv courant" % libelle)
+    if etat == "interpreteur-remplace":
+        print("%s : interpréteur remplacé, redémarrage au repos dû "
+              "(le binaire système de l'interpréteur a changé après le "
+              "démarrage du processus ; le venv courant reste prouvé)" % libelle)
     return 0
 
 
