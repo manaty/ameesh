@@ -789,6 +789,7 @@ a compatibility window on roadmap links (2.2). See
 - **v2.39.0** (2026-12-17): Commands split-children; +1 internal lots.
 - **v2.39.1** (2026-12-17): +2 internal lots.
 - **v2.40.0** (2026-12-17): Migrations 0669; +1 internal lots.
+- **v2.40.1** (2026-12-17): +3 internal lots.
 <!-- generated releases: end -->
 
 ## In progress
