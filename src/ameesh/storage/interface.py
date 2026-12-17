@@ -3544,11 +3544,20 @@ class WorkItems(Domain):
         terminaux — même prédicat que ``work_lifecycle.COMPLETED`` sur
         ``state`` — réduits aux seuls champs utiles : ``id``, ``state``,
         ``assignee``, ``planned_start``, ``wake_ts``, ``updated_ts``,
-        ``activity_ts``), ou None quand ``limit`` lots ont été lus : une liste
-        peut alors être tronquée, et une lecture partielle ne prouve jamais
-        qu'un hôte est au repos. ``planned_start`` vaut None, comme ``items``
-        ne projette pas cette colonne : l'appelant lit la même valeur qu'avant
-        la réduction.
+        ``activity_ts``), ou None quand la lecture est tronquée : une liste
+        peut alors l'être, et une lecture partielle ne prouve jamais qu'un
+        hôte est au repos. La borne porte sur les lots non terminaux pour la
+        projection complète PostgreSQL (#10755) : un historique fermé, même
+        au-delà de ``limit``, ne rend jamais ``open`` inconnu et ne nourrit que
+        ``latest_updated_ts``. Le repli par défaut lit ``items`` avec la même
+        borne sur TOUS les lots, fermés compris : un historique fermé assez
+        long y consomme la borne et rend ``open`` None alors que moins de
+        ``limit`` lots restent ouverts — lecture réellement tronquée,
+        volontairement inconnue, jamais vide. L'appelant ne confond pas les
+        deux : None signifie « lecture partielle », ``[]`` « aucun lot non
+        terminal ». ``planned_start`` vaut None, comme ``items`` ne projette
+        pas cette colonne : l'appelant lit la même valeur qu'avant la
+        réduction.
 
         #9968 : ``activity_ts`` est le dernier instant de mise à jour du lot
         qui est du travail de l'hôte (``lot_activity_ts``), None quand il n'y

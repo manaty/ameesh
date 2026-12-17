@@ -5,6 +5,11 @@ L'équivalence est prouvée contre la lecture par agent de l'interface (qui
 appelle `items`) sur une base migrée : mêmes lots non terminaux, même dernière
 activité (lots fermés compris, #9968 : une mise à jour d'un lot en attente ne
 compte que si son auteur est le titulaire), même troncature à `limit`.
+
+#10755 : la projection PostgreSQL complète borne la troncature sur les lots
+NON TERMINAUX — un long historique fermé ne masque plus l'unique lot ouvert
+ni son réveil. Le repli `items`, lui, reste réellement tronqué sur tous les
+états : son `open` None est conservé et documenté comme inconnu.
 """
 from __future__ import annotations
 
@@ -170,6 +175,90 @@ class WorkActivityEquivalenceTest(support.PgTestCase):
         out = self.store.activity(['a1'])
         self.assertEqual(out['a1']['latest_updated_ts'], 9000.0)
         self.assertEqual(out['a1']['open'][0]['activity_ts'], 9000.0)
+
+    def test_10755_closed_history_does_not_hide_the_single_open_lot(self):
+        """R3 : 1 022 lots clos et un seul lot ouvert, avec son réveil.
+
+        AG2 (17/12) : mesh-design cumulait 1 022 lots clos abandonnés et un
+        seul lot `build` porteur d'un réveil. `count(*) < limit` comptait les
+        clos AVANT le filtre d'état : `open` valait None, la carte de l'hôte
+        restait `unknown` (« agent/lot activity unreadable ») et le réveil
+        n'était jamais lu.
+        """
+        self.fill(
+            "INSERT INTO work_items"
+            " (id, title, type, state, assignee, updated_at, close_reason)"
+            " SELECT g, 'lot ' || g, 'evolution', 'closed', 'a1',"
+            "        to_timestamp(g), 'abandoned'"
+            " FROM generate_series(1, 1022) g")
+        self.lot(1023, 'a1', 'build', 1.0, wake=1234.0)
+
+        out = self.store.activity(['a1'])
+        self.assertEqual(out['a1']['latest_updated_ts'], 1022.0)
+        self.assertEqual(out['a1']['open'], [{
+            'id': 1023, 'state': 'build', 'assignee': 'a1',
+            'planned_start': None, 'wake_ts': 1234.0,
+            'updated_ts': 1.0, 'activity_ts': 1.0}])
+        # Le repli reste réellement tronqué sur tous les états : ses 2 lignes
+        # sont des clos, le lot ouvert n'y figure pas et `open` reste inconnu.
+        # La projection complète, elle, connaît le décompte exact.
+        fallback = interface.WorkItems.activity(self.store, ['a1'], limit=2)
+        self.assertEqual(fallback['a1']['latest_updated_ts'], 1022.0)
+        self.assertIsNone(fallback['a1']['open'])
+
+    def test_10755_limit_counts_non_terminal_lots_and_keeps_wakes(self):
+        self.fill(
+            "INSERT INTO work_items"
+            " (id, title, type, state, assignee, updated_at, close_reason)"
+            " SELECT g, 'lot ' || g, 'evolution', 'closed', 'a1',"
+            "        to_timestamp(g), 'abandoned'"
+            " FROM generate_series(1, 10) g")
+        self.lot(20, 'a1', 'build', 20.0, wake=2020.0)
+        self.lot(21, 'a1', 'qa', 21.0)
+        self.lot(22, 'a1', 'blocked', 22.0, wake=3030.0)
+
+        # 3 lots non terminaux pour limit=3 : la lecture est tronquée, même
+        # avec de l'historique fermé en plus, et le maximum global reste lu.
+        bounded = self.store.activity(['a1'], limit=3)
+        self.assertIsNone(bounded['a1']['open'])
+        self.assertEqual(bounded['a1']['latest_updated_ts'], 22.0)
+        # À limit=4, les 3 non terminaux sont rendus complets : réveils
+        # conservés, closes absents.
+        complete = self.store.activity(['a1'], limit=4)
+        self.assertEqual(
+            [(lot['id'], lot['wake_ts']) for lot in complete['a1']['open']],
+            [(22, 3030.0), (21, None), (20, 2020.0)])
+        self.assertEqual(complete['a1']['latest_updated_ts'], 22.0)
+
+    def test_10755_history_only_keeps_recent_activity_and_empty_open(self):
+        self.fill(
+            "INSERT INTO work_items"
+            " (id, title, type, state, assignee, updated_at, close_reason)"
+            " SELECT g, 'lot ' || g, 'evolution', 'closed', 'a1',"
+            "        to_timestamp(g), 'abandoned'"
+            " FROM generate_series(1, 1000) g")
+        self.lot(1001, 'a1', 'closed', 9000.0, close_reason='abandoned')
+
+        out = self.store.activity(['a1'])
+        self.assertEqual(out['a1']['latest_updated_ts'], 9000.0)
+        self.assertEqual(out['a1']['open'], [])
+        # Le repli sur 2 lignes est tronqué (il lit des clos) : `open` reste
+        # None et ne doit jamais devenir un « aucun ouvert ».
+        fallback = interface.WorkItems.activity(self.store, ['a1'], limit=2)
+        self.assertEqual(fallback['a1']['latest_updated_ts'], 9000.0)
+        self.assertIsNone(fallback['a1']['open'])
+
+    def test_10755_default_limit_bounds_thousand_non_terminal_lots(self):
+        self.lot(1, 'a1', 'closed', 5000.0, close_reason='abandoned')
+        self.fill(
+            "INSERT INTO work_items"
+            " (id, title, type, state, assignee, updated_at)"
+            " SELECT g, 'lot ' || g, 'evolution', 'build', 'a1',"
+            "        to_timestamp(g)"
+            " FROM generate_series(1000, 1999) g")
+        out = self.store.activity(['a1'])
+        self.assertIsNone(out['a1']['open'])
+        self.assertEqual(out['a1']['latest_updated_ts'], 5000.0)
 
 
 if __name__ == "__main__":  # pragma: no cover
