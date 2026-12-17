@@ -17,6 +17,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import time
 import unittest
@@ -54,6 +55,19 @@ sys.exit(0)
 '''
 
 AMEESH = '#!/bin/sh\nexit 0\n'
+
+
+def env_enfant():
+    """Copie hors préfixe d'un Python partagé/relogeable (CI, uv) : libpython
+    via LD_LIBRARY_PATH, stdlib via PYTHONHOME."""
+    env = dict(os.environ)
+    if sysconfig.get_config_var("Py_ENABLE_SHARED"):
+        libdir = sysconfig.get_config_var("LIBDIR")
+        if libdir:
+            env["LD_LIBRARY_PATH"] = os.pathsep.join(
+                p for p in (libdir, env.get("LD_LIBRARY_PATH")) if p)
+    env.setdefault("PYTHONHOME", sys.base_prefix)
+    return env
 
 
 @unittest.skipUnless(platform.is_linux(), "preuve du venv vivant via /proc : Linux")
@@ -142,7 +156,7 @@ class ControlerVenvTest(unittest.TestCase):
             enfant = subprocess.Popen(
                 [str(chemin), "-c",
                  "import time; print('ready', flush=True); time.sleep(60)"],
-                stdout=subprocess.PIPE, text=True)
+                stdout=subprocess.PIPE, text=True, env=env_enfant())
             self.addCleanup(self.arreter, enfant)
             self.assertEqual(enfant.stdout.readline().strip(), "ready")
             enfants.append(enfant)

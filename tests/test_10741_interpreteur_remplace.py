@@ -27,10 +27,22 @@ from tests import support  # noqa: F401 — environnement isolé du poste
 ROOT = Path(__file__).resolve().parents[1]
 HELPER = ROOT / "deploy/mise-a-jour/venv-processus.py"
 REAL_PYTHON = os.path.realpath(sys.executable)
-# Python partagé (setup-python de la CI : libpython via RUNPATH $ORIGIN/../lib) :
-# la copie hors de son préfixe ne trouve plus libpython sans ce chemin.
 LIBDIR = (sysconfig.get_config_var("LIBDIR")
           if sysconfig.get_config_var("Py_ENABLE_SHARED") else None)
+
+
+def env_enfant(env=None):
+    """Environnement d'une copie hors préfixe de l'interpréteur.
+
+    Python partagé/relogeable (setup-python, uv) : la copie ne trouve plus ni
+    libpython (LD_LIBRARY_PATH) ni la stdlib (PYTHONHOME) dans son préfixe.
+    """
+    env = dict(os.environ if env is None else env)
+    if LIBDIR:
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(
+            p for p in (LIBDIR, env.get("LD_LIBRARY_PATH")) if p)
+    env.setdefault("PYTHONHOME", sys.base_prefix)
+    return env
 
 
 @unittest.skipUnless(sys.platform.startswith("linux") and os.path.isfile(REAL_PYTHON),
@@ -58,10 +70,7 @@ class InterpreteurRemplaceTest(unittest.TestCase):
                   executable=None):
         if code is None:
             code = "import time; print('ready', flush=True); time.sleep(60)"
-        if LIBDIR:
-            env = dict(os.environ if env is None else env)
-            env["LD_LIBRARY_PATH"] = os.pathsep.join(
-                p for p in (LIBDIR, env.get("LD_LIBRARY_PATH")) if p)
+        env = env_enfant(env)
         enfant = subprocess.Popen(
             [str(venv / "bin/python"), "-c", code], executable=executable,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
