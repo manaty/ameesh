@@ -184,6 +184,59 @@ class RenameOnlySurvivalTest(TestCase):
             review_authors._rename_only_sources(self.repo.root, deletion, {}),
             {})
 
+    def test_a_rename_with_a_business_substitution_keeps_the_3220_rule(self):
+        # B cx2/dev5 : une ligne remplacée 1:1 qui change autre chose que le
+        # numéro est un contenu métier ; le commit n'est pas un pur renommage.
+        def substitute():
+            text = _sql(831).replace(
+                "  previous_fingerprint text NOT NULL\n",
+                "  replaced_fingerprint text NOT NULL\n")
+            self.repo.write(_migration(831), text)
+        mixed = self.renumber(extra=substitute)
+        self.assertEqual(
+            review_authors._rename_only_sources(self.repo.root, mixed, {}), {})
+        head = self.rewrite()
+        self.assertTrue(self.survives(head, mixed))
+        self.assertNotIn(("rename-only-ignored", head, mixed), self.cache)
+
+    def test_a_rename_without_any_line_change_survives_by_its_path_only(self):
+        # B dev5 : `git mv` seul. Tête réécrite sans le chemin renommé : il ne
+        # survit pas ; tête qui porte le nouveau chemin : il survit.
+        self.repo.git("mv", _restore(830), _restore(831))
+        renamed = self.repo.commit("rel-01: rename rollback", agent="rel01")
+        self.assertEqual(
+            review_authors._rename_only_sources(self.repo.root, renamed, {}),
+            {_restore(830): _restore(831)})
+        head = self.rewrite()
+        self.assertFalse(self.survives(head, renamed))
+        self.assertIn(("rename-only-ignored", head, renamed), self.cache)
+        self.repo.git("reset", "-q", "--hard", self.base)
+        self.repo.git("mv", _restore(830), _restore(831))
+        self.repo.write("src/page_host.ts", "export const other = true;\n")
+        kept = self.repo.commit("claude2: même renommage", agent="claude2")
+        self.assertTrue(self.survives(kept, renamed))
+
+    def test_renumbered_lines_of_the_real_case(self):
+        # Mesuré sur Nexlink 77e3438 : littéral, checksum et commentaire.
+        number = ("830", "831")
+        ok = review_authors._renumbered_line
+        self.assertTrue(ok("x.sql", "SELECT ('83000000-0001-4000'||n)::uuid $$;",
+                           "SELECT ('83100000-0001-4000'||n)::uuid $$;", number))
+        self.assertTrue(ok(DECLARATIONS, '      "checksum": "%s",' % ("40" * 32),
+                           '      "checksum": "%s",' % ("0f" * 32), number))
+        self.assertTrue(ok("x.sql",
+                           "-- release suivante. Numéro 830 (828 est pris par #10291).",
+                           "-- release suivante. Numéro 831 (828 = #10291, 830 = #10313).",
+                           number))
+        self.assertFalse(ok("x.sql", "SELECT alpha_from_original;",
+                            "SELECT delta_changed;", number))
+        self.assertFalse(ok("x.sql", "SELECT 830, alpha;", "SELECT 831, delta;",
+                            number))
+        self.assertFalse(ok("x.sql", "-- commentaire sans numéro",
+                            "-- commentaire 831 réécrit", number))
+        self.assertFalse(ok("x.sql", '"checksum": "%s",' % ("40" * 32),
+                            '"checksum": "%s",' % ("0f" * 32), number))
+
 
 class RenameOnlyReadingTest(_RewriteFixture):
     """La lecture des auteurs ne reporte plus la famille d'une pure
