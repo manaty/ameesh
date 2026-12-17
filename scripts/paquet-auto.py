@@ -9038,6 +9038,13 @@ def unit_red_bound_label() -> str:
     return ('%d h' % hours) if hours == int(hours) else ('%g h' % hours)
 
 
+def unit_red_stale_why() -> str:
+    """#10751 : le motif d'un rouge tardif sur un gel remplacé, lu à sa source."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+    from ameesh import packet_unit_red
+    return packet_unit_red.STALE_WHY
+
+
 def remember_unit_red(repo: Path, lot: int, source: str, target: str,
                       tests: list[str], sender: str | None, *, base=None) -> bool:
     """#5971 : note durable par base avant recomposition ; False si déjà signalé.
@@ -9134,7 +9141,7 @@ def notify_removals(repo: Path, name: str, removals: list[Removal], *,
             why = ("les tests ciblés de ton unité ont rougi sur son préfixe "
                    "composé ; le module propre de ton unité est rouge "
                    "(retrait de repli, sans attribution #3801 sûre)")
-        moved = False
+        moved = stale = False
         move_why = ''
         if sources is not None and removal.attributed:
             moved, move_why = return_unit_red_to_build(
@@ -9143,6 +9150,11 @@ def notify_removals(repo: Path, name: str, removals: list[Removal], *,
                 name=name, reason=why)
             if moved:
                 log("lot #%d en build (#9944 : retour automatique)" % removal.lot)
+            elif move_why.startswith(unit_red_stale_why()):
+                # #10751 : rouge tardif sur un gel remplacé ; la nouvelle tête
+                # reste en revue, la note est sur le lot.
+                stale = True
+                log("lot #%d laissé en revue (#10751) : %s" % (removal.lot, move_why))
             else:
                 log("lot #%d non repassé en build (#9944) : %s"
                     % (removal.lot, move_why))
@@ -9174,6 +9186,10 @@ def notify_removals(repo: Path, name: str, removals: list[Removal], *,
             if moved:
                 body += (" Ton lot est en build (retour automatique, sans "
                          "boucle d'auteur).")
+            elif stale:
+                body += (" Ton lot a été regelé depuis (%s) : il reste en revue "
+                         "sur son nouveau gel, sans boucle d'auteur, et revient "
+                         "au paquet après ses propres contrôles." % move_why)
             else:
                 body += (" Le retour automatique en build n'a pas eu lieu (%s) : "
                          "le pilote doit déplacer ton lot." % move_why)

@@ -82,6 +82,7 @@ from . import migrations
 from . import turn_context
 from . import events as events_mod, turn_stages
 from . import venv_guard
+from . import runtime_restart
 from . import workspaces
 from .config import CHANNEL_BUDGET, CHANNEL_LEASE, CHANNEL_MAIL, NAME_RE, Config
 from . import accounts as accounts_mod, session_backup as session_backup_mod
@@ -9222,6 +9223,8 @@ class AgentWorker(threading.Thread):
             return "runner stopping or draining"
         if getattr(self.runner, "restart_for_stale", False):
             return "outdated runner"
+        if getattr(self.runner, "restart_for_runtime", False):
+            return "interpreter replaced"
         if self.host_yield is not None or self.runner.gate_holds():
             return "host gate closed"
         if getattr(self, "_admission_reportee", False):
@@ -10519,6 +10522,14 @@ class AgentWorker(threading.Thread):
                 registry.set_status(self.db, self.name, "queued",
                                     status_text="outdated runner: instruction put back "
                                                 "in the queue")
+            return False
+        if getattr(self.runner, "restart_for_runtime", False):
+            # #10748 : interpréteur remplacé — rien ne part pendant le
+            # redémarrage au repos ; une consigne déjà prise repart en attente.
+            if registry.restore_prompt(self.db, self.name, self.runner.runner_id, self.epoch):
+                registry.set_status(self.db, self.name, "queued",
+                                    status_text="runner restarting: interpreter replaced; "
+                                                "instruction put back in the queue")
             return False
         if self.runner.gate_holds():
             # L159f : l'hôte se retire entre le choix du tour et son lancement —
@@ -14109,6 +14120,12 @@ class AgentWorker(threading.Thread):
                     # la boucle principale se remplace ensuite.
                     log("[%s] outdated runner: no new turn, lease released" % self.name)
                     break
+                if getattr(self.runner, "restart_for_runtime", False):
+                    # #10748 : interpréteur remplacé — le tour d'avant est fini,
+                    # aucun autre ne part ; le bail est rendu par le `finally`.
+                    log("[%s] interpreter replaced: no new turn, lease released"
+                        % self.name)
+                    break
                 if self.host_yield is not None or self.runner.gate_holds():
                     # L159f : porte d'hôte fermée — le bail est rendu (finally)
                     self._leave_for_host()
@@ -14733,6 +14750,16 @@ class Runner:
         self.restart_for_stale = False
         #: les workers au repos ont été réveillés une fois pour sortir (L790)
         self._stale_woken = False
+        #: #10748 : l'interpréteur système a été remplacé sous ce processus
+        #: (« (deleted) ») — redémarrage au repos, un runner à la fois par
+        #: hôte (verrou `state_dir/interpreteur-remplace.lock`), avec trace.
+        self.restart_for_runtime = False
+        self._runtime_woken = False
+        self._runtime_lock_fd: int | None = None
+        self._runtime_removed_exe = ""
+        self._runtime_detecte = runtime_restart.Releve()
+        self._runtime_quiet = runtime_restart.Releve()
+        self._runtime_wait_logged = False
         #: L109 : exécuteur médié — pas de base, le serveur du mesh par
         #: `/api/exec/v1` (`storage.remote`). Synchronisation du canon, relevé
         #: des soldes, échéance des délégations et déplacement entre hôtes
@@ -15386,6 +15413,7 @@ class Runner:
             return False
         return (self.stop.is_set() or self.draining.is_set()
                 or bool(getattr(self, "restart_for_stale", False))
+                or bool(getattr(self, "restart_for_runtime", False))
                 or bool(getattr(self, "sigterm_requested", False)))
 
     def election_claim_allowed(self, agent: dict) -> tuple[bool, str, dict | None]:
@@ -16219,6 +16247,8 @@ class Runner:
             return  # drainage : aucun nouvel agent, aucun nouveau tour
         if getattr(self, "restart_for_stale", False):
             return  # L790 : code périmé — plus de réclamation, on redémarre
+        if getattr(self, "restart_for_runtime", False):
+            return  # #10748 : interpréteur remplacé — plus de réclamation
         if not self._gate_settled.is_set():
             return  # L159f : hôte prêteur ou non, su au premier `canon sync`
         if not getattr(self, "mediated", False):
@@ -17222,8 +17252,22 @@ class Runner:
         réclame plus : ici on réveille les workers au repos pour qu'ils
         sortent entre deux tours (même geste que le drainage, sans interrompre
         un tour en cours), puis on ne rend vrai que lorsque plus rien n'écrit —
-        même critère que le drainage, sans sa borne."""
+        même critère que le drainage, sans sa borne.
+
+        #10748 : si un interpréteur remplacé est constaté ou en cours de
+        confirmation, ce chemin ne doit pas contourner le repos complet (aucun
+        enfant) ni le verrou d'hôte : le redémarrage passe alors par
+        `_surveiller_interpreteur_remplace` seul."""
         if not getattr(self, "restart_for_stale", False):
+            return False
+        if getattr(self, "restart_for_runtime", False):
+            return False
+        releve = getattr(self, "_runtime_detecte", None)
+        if releve is not None and getattr(releve, "nombre", 0):
+            return False
+        if runtime_restart.interpreteur_remplace():
+            # constaté entre deux passes : la passe suivante le confirme et
+            # bascule sur le chemin strict (deux relevés, repos, verrou).
             return False
         with self.lock:
             workers = list(self.workers.items())
@@ -17235,6 +17279,102 @@ class Runner:
                 worker.wake.set()
         vivants = [name for name, worker in workers if worker.is_alive()]
         return not vivants and not self.background.running_count()
+
+    def _runtime_restart_ready(self) -> bool:
+        """#10748 : le redémarrage pour interpréteur remplacé attend le repos.
+
+        Même geste que L790 (réveiller les workers au repos pour qu'ils sortent
+        entre deux tours, sans interrompre un tour en cours), plus strict sur
+        les enfants : aucun worker vivant, aucun travail de fond, aucun harnais
+        suivi, aucun enfant direct vivant — et deux relevés au repos espacés.
+        """
+        if not getattr(self, "restart_for_runtime", False):
+            return False
+        with self.lock:
+            workers = list(self.workers.items())
+        if not getattr(self, "_runtime_woken", False):
+            self._runtime_woken = True
+            for _nom, worker in workers:
+                worker.wake.set()
+        vivants = [name for name, worker in workers if worker.is_alive()]
+        quiet = (not vivants and not self.background.running_count()
+                 and not getattr(self, "harness_pids", None)
+                 and runtime_restart.enfants_actifs() == [])
+        releve = getattr(self, "_runtime_quiet", None)
+        if releve is None:
+            return False
+        return bool(releve.observer(quiet))
+
+    def _surveiller_interpreteur_remplace(self) -> bool:
+        """#10748 : détecte un interpréteur remplacé et planifie le redémarrage.
+
+        Deux relevés de `/proc/self/exe` « (deleted) » avec le même chemin que
+        l'interpréteur lancé posent `restart_for_runtime` (plus de nouvelle
+        réclamation ni de nouveau tour, comme L790). Au repos confirmé, le
+        verrou d'hôte est pris (un runner à la fois par hôte), hérité par
+        l'`exec` et rendu par la nouvelle image (`confirmer_reprise`). Rend vrai
+        quand la boucle principale doit sortir en `EXIT_RESTART`."""
+        cfg = getattr(self, "cfg", None)
+        state_dir = getattr(cfg, "state_dir", "")
+        hote = getattr(self, "host", "")
+        runner_id = getattr(self, "runner_id", "")
+        if not getattr(self, "restart_for_runtime", False):
+            remplace = runtime_restart.interpreteur_remplace()
+            releve = getattr(self, "_runtime_detecte", None)
+            if releve is None:
+                return False
+            confirme = releve.observer(bool(remplace))
+            if not (remplace and confirme):
+                return False
+            self.restart_for_runtime = True
+            self._runtime_removed_exe = remplace
+            runtime_restart.tracer(state_dir, "demande", host=hote,
+                                   runner_id=runner_id, ancien_exe=remplace)
+            log_async("interpreter replaced (%s deleted): restarting at rest once "
+                      "no turn or child remains" % remplace)
+            wake = getattr(self, "wake_all", None)
+            if wake is not None:
+                wake.set()
+        if not self._runtime_restart_ready():
+            return False
+        if getattr(self, "_runtime_lock_fd", None) is None:
+            try:
+                fd = runtime_restart.acquerir_verrou(state_dir)
+            except OSError as exc:
+                log_async("interpreter replaced: host lock unavailable (%s); "
+                          "will retry" % exc)
+                return False
+            if fd is None:
+                if not getattr(self, "_runtime_wait_logged", False):
+                    self._runtime_wait_logged = True
+                    runtime_restart.tracer(state_dir, "attente-verrou", host=hote,
+                                           runner_id=runner_id)
+                    log_async("interpreter replaced: another runner is restarting "
+                              "on this host; waiting for the host lock")
+                return False
+            self._runtime_lock_fd = fd
+            runtime_restart.heriter_verrou(fd)
+            runtime_restart.tracer(state_dir, "redemarrage", host=hote,
+                                   runner_id=runner_id,
+                                   ancien_exe=getattr(self, "_runtime_removed_exe", ""))
+            log_async("interpreter replaced — restarting at rest with the "
+                      "installed interpreter")
+        return True
+
+    def abandonner_redemarrage_interpreteur(self, raison: str) -> None:
+        """#10748 : rend le verrou d'hôte si le remplacement n'a pas eu lieu."""
+        fd = getattr(self, "_runtime_lock_fd", None)
+        if fd is None and runtime_restart.LOCK_ENV not in os.environ:
+            return
+        self._runtime_lock_fd = None
+        if fd is not None:
+            runtime_restart.liberer_verrou(fd)
+        runtime_restart.desarmer_heritage()
+        cfg = getattr(self, "cfg", None)
+        state_dir = getattr(cfg, "state_dir", "")
+        runtime_restart.tracer(state_dir, "annule", host=getattr(self, "host", ""),
+                               runner_id=getattr(self, "runner_id", ""),
+                               raison=raison)
 
     def _drained(self) -> bool:
         """Drainage en cours : vrai quand l'exécuteur peut s'arrêter — plus
@@ -20295,6 +20435,12 @@ class Runner:
                     break
                 if self.draining.is_set() and self._drained():
                     break  # `shutdown` rend les baux et arrête ce qui resterait
+                if not self.draining.is_set() and self._surveiller_interpreteur_remplace():
+                    # #10748 : interpréteur système remplacé — on se remplace
+                    # entre deux tours, au repos complet et sous verrou d'hôte.
+                    log_async("interpreter replaced: restarting at rest")
+                    code = EXIT_RESTART
+                    break
                 if self._stale_restart_ready():
                     # L790 : paquet changé sous ce processus — on se remplace
                     # entre deux tours (plus aucun tour ni fond en cours).
@@ -22039,6 +22185,18 @@ class _CaptureArret:
         self.lu = self.ecrit = self.ancien = -1
 
 
+def _annuler_remplacement(runner, raison: str, message: str) -> int:
+    """#10748 : diagnostic, puis rend le verrou d'hôte d'un remplacement annulé."""
+    _message_remplacement(message)
+    abandon = getattr(runner, "abandonner_redemarrage_interpreteur", None)
+    if abandon is not None:
+        try:
+            abandon(raison)
+        except Exception:
+            pass
+    return 0
+
+
 def _replace_image_or_stop(runner) -> int:
     """L790/L2009/#2032 : remplacement d'image entre deux tours, ou sortie propre.
 
@@ -22056,9 +22214,9 @@ def _replace_image_or_stop(runner) -> int:
     tourné — la course de quelques µs ne perd plus l'arrêt. Rend le code de
     sortie quand l'`exec` échoue (le service relance)."""
     if runner is not None and runner.stop_on_signal():
-        _message_remplacement("agent-runner: image replacement cancelled: "
-                              "stop already requested")
-        return 0
+        return _annuler_remplacement(
+            runner, "arret-demande",
+            "agent-runner: image replacement cancelled: stop already requested")
     capture = _CaptureArret()
     capture.armer()
     anciens = {}
@@ -22069,14 +22227,22 @@ def _replace_image_or_stop(runner) -> int:
             pass
     try:
         if runner is not None and runner.stop_on_signal():
-            _message_remplacement("agent-runner: image replacement cancelled: "
-                                  "stop requested during the replacement")
-            return 0
+            return _annuler_remplacement(
+                runner, "arret-pendant-remplacement",
+                "agent-runner: image replacement cancelled: "
+                "stop requested during the replacement")
         if capture.arret_vu():
-            _message_remplacement("agent-runner: image replacement cancelled: "
-                                  "stop delivered during the replacement")
-            return 0
-        _restart_with_installed_code()
+            return _annuler_remplacement(
+                runner, "arret-livre-pendant-remplacement",
+                "agent-runner: image replacement cancelled: "
+                "stop delivered during the replacement")
+        if not _restart_with_installed_code():
+            abandon = getattr(runner, "abandonner_redemarrage_interpreteur", None)
+            if abandon is not None:
+                try:
+                    abandon("echec-execution")
+                except Exception:
+                    pass
     finally:
         # Atteint seulement si l'`exec` n'a pas remplacé l'image (échec) ou si
         # un arrêt a été rattrapé : on rend le tube d'éveil et les dispositions
@@ -22282,6 +22448,16 @@ def main(argv: list[str] | None = None) -> int:
     if overrides:
         cfg = dataclasses.replace(cfg, **overrides)
 
+    # #10748 : l'image neuve d'un redémarrage pour interpréteur remplacé rend
+    # le verrou d'hôte hérité de l'`exec` après avoir constaté l'interpréteur sain.
+    etat_reprise = runtime_restart.confirmer_reprise(
+        cfg.state_dir, host=cfg.host, runner_id=cfg.runner)
+    if etat_reprise == "reprise-saine":
+        log("interpreter replaced: restart confirmed, interpreter healthy")
+    elif etat_reprise == "reprise-encore-remplacee":
+        log("interpreter replaced: restarted image still on a replaced "
+            "interpreter; another restart will follow at rest")
+
     from .host_gate import gate_choice
     try:
         gate_choice(cfg, runner_id=cfg.runner)
@@ -22437,11 +22613,15 @@ def _restart_with_installed_code() -> bool:
     le puits (`_message_remplacement`)."""
     argv = _restart_argv()
     if not argv:
-        _message_remplacement("agent-runner: outdated code — invocation mode not "
-                              "replayable (python < 3.10): the service must restart it")
+        _message_remplacement("agent-runner: invocation mode not replayable "
+                              "(python < 3.10): the service must restart it")
         return False
-    _message_remplacement("agent-runner: outdated code — restarting with the "
-                          "installed package")
+    if runtime_restart.LOCK_ENV in os.environ:
+        _message_remplacement("agent-runner: interpreter replaced — restarting at "
+                              "rest with the installed interpreter")
+    else:
+        _message_remplacement("agent-runner: outdated code — restarting with the "
+                              "installed package")
     try:
         os.execv(argv[0], argv)
     except OSError as exc:
