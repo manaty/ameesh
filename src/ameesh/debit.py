@@ -115,6 +115,7 @@ import sys
 import time
 from typing import Any, Iterable, Mapping
 
+from . import packet_deferral
 from . import work_lifecycle
 from .roles import AUDITOR_ROLES
 
@@ -226,6 +227,13 @@ GESTURES = {
     "canon_merge": "lot du canon relu, hors paquet : le pilote fusionne la PR "
                    "du canon à la tête gelée {sha} (`gh pr merge "
                    "--match-head-commit <tête gelée>`, canon §2)",
+    #: #10723 : un report déterministe (réservation de migration ou note
+    #: `Hors paquet` motivée) n'est pas une attente de paquet : le geste est
+    #: porté par le lot bloquant, pas par le pilote du lot reporté.
+    "blocked_by": "bloqué par #{blocker} : l'attente de ce lot est portée par "
+                  "le lot bloquant #{blocker} (sa fusion ou le paquet qui le "
+                  "porte) — ne pas relancer le pilote pour le ranger dans un "
+                  "paquet",
     "qa_merge_no_slot": "lot relu, en attente du paquet : rappeler au pilote de "
                         "le ranger dans le paquet suivant, dès la fusion du "
                         "paquet en cours (canon §11 bis)",
@@ -683,6 +691,29 @@ _CLOSED_STATES = ("promoted", "delivered", "closed")
 #: `qa_merge` doit revenir au pilote, comme pour un porteur en retenue (#7445).
 _TRAIN_CARRYING = ("composing", "publishing", "ci-intent", "ci", "ready",
                    "promoting")
+
+
+def _train_documents(db) -> list[tuple[dict, dict]]:
+    """#10723 : les trains d'intégration et leur document, ou une erreur.
+
+    Même lecture que `exploitation._train_documents` : chaque ligne de
+    `integration_trains` est rendue avec son document JSON décodé, pour que
+    le calcul du débit lise les `enrollment_deferred` du train (réservation
+    de migration) sans deviner un état absent.
+    """
+    from . import storage
+
+    out: list[tuple[dict, dict]] = []
+    for row in storage.of(db).work.train_states() or ():
+        document = row.get("document")
+        if isinstance(document, str):
+            try:
+                document = json.loads(document)
+            except ValueError:
+                continue
+        if isinstance(document, Mapping):
+            out.append((dict(row), dict(document)))
+    return out
 
 
 def _train_packet_members(states, queue_rows) -> list[dict]:
@@ -1723,6 +1754,7 @@ def build(*, items: Iterable[Mapping[str, Any]],
           decision_history: Iterable[Mapping[str, Any]] = (),
           packets: Iterable[Mapping[str, Any]] = (),
           train_packets: Iterable[Mapping[str, Any]] = (),
+          train_documents: Iterable[Any] = (),
           dependencies: Mapping[int, Iterable[Mapping[str, Any]]] | None = None,
           roadmap_exhausted: Mapping[str, Mapping[str, Any]] | None = None,
           families: Iterable[str] = (),
@@ -2588,6 +2620,53 @@ def build(*, items: Iterable[Mapping[str, Any]],
             wakes_out.append(entry)
             wake_by_lot[ident] = entry
 
+    # #10723 : un lot relu reporté de façon déterministe (migration déjà
+    # réservée par un autre lot dans le train, ou note de pilote `Hors
+    # paquet` motivée qui nomme le lot bloquant) n'attend pas un paquet : il
+    # est « bloqué par #N », hors qa_merge. Le geste est porté par le lot
+    # bloquant, qui reste la destination de l'attente.
+    deferrals = packet_deferral.train_blockers(train_documents or ())
+    known_lots = set(by_id) | set(milestones_by_lot)
+
+    def note_pilots_for(app: str) -> list[str]:
+        if not review_pilots:
+            return []
+        chosen = str((review_pilots or {}).get(app) or "").strip()
+        if chosen:
+            return [chosen]
+        values = [str(name).strip() for name in (review_pilots or {}).values()
+                  if str(name or "").strip()]
+        return sorted(set(values))
+
+    blocked_lots: dict[int, dict] = {}
+    for row in qa:
+        ident = int(row["lot"])
+        app = str(row.get("app") or "")
+        found = deferrals.get((app, ident))
+        source = "train"
+        if found is None:
+            item = by_id.get(ident) or {}
+            found = packet_deferral.pilot_note_blocker(
+                events_by_lot.get(ident, ()), own_lot=ident,
+                assignee=item.get("assignee") or row.get("assignee"),
+                known_lots=known_lots, pilots=note_pilots_for(app),
+                milestones_by_lot=milestones_by_lot)
+            source = "note"
+        if found is None:
+            continue
+        blocker = int(found.get("blocker") or 0)
+        if blocker <= 0 or blocker == ident:
+            continue
+        blocked_lots[ident] = {
+            "blocker": blocker, "source": source,
+            "reason": str(found.get("reason") or ""),
+            "checked_ts": found.get("checked_ts"),
+        }
+        row["blocked_by"] = blocker
+        row["blocker"] = blocker
+        row["blocked_reason"] = str(found.get("reason") or "")
+        row["blocked_source"] = source
+
     # Une cible qui est la branche d'un lot encore ouvert est une dépendance :
     # le lot ne peut pas entrer seul dans un paquet, il suit le lot parent
     # (dont le hold, s'il y en a un, porte déjà l'attente) (#3437). #6214 :
@@ -2596,6 +2675,9 @@ def build(*, items: Iterable[Mapping[str, Any]],
     dependents_by_lot: dict[int, list[int]] = {}
     for row in qa:
         ident = int(row["lot"])
+        blocked = blocked_lots.get(ident)
+        if blocked is not None:
+            dependents_by_lot.setdefault(int(blocked["blocker"]), []).append(ident)
         parent = _target_lot(ident, by_id[ident], open_branches)
         if parent is not None:
             row["depends_on"] = parent
@@ -2770,6 +2852,22 @@ def build(*, items: Iterable[Mapping[str, Any]],
                      human=_human_wait(state), cause=cause or None,
                      missing=int(row.get("missing_reviews") or 0))
         else:
+            blocked = blocked_lots.get(int(row["lot"]))
+            if blocked is not None:
+                blocker = int(blocked["blocker"])
+                since = max(
+                    row["frozen_ts"], row.get("verdict_ok_ts") or 0.0,
+                    _left_state(events_by_lot.get(int(row["lot"]), []),
+                                lifecycle.WAITING_HUMAN) or 0.0)
+                add_wait("blocked_by", row, since,
+                         "bloqué par #%d" % blocker,
+                         GESTURES["blocked_by"].format(blocker=blocker),
+                         level=2, human=_human_wait(state),
+                         blocked_by=blocker, blocker=blocker,
+                         blocked_reason=blocked.get("reason"),
+                         blocked_source=blocked.get("source"),
+                         **dependents_of(row["lot"]))
+                continue
             if row.get("depends_on") or row.get("blocking_dependencies"):
                 continue                # l'attente est celle du prérequis
             # #7435 : un lot déjà membre d'un porteur non terminé à sa tête
@@ -4673,10 +4771,15 @@ def _read(db, *, cfg, now, hours, wait_s, ci_hours, ci_slow_s, canons,
     #: lecture en échec laisse les lignes `qa_merge` revenir (aucune adhésion
     #: devinée) et se dit dans `unreadable`.
     train_packets: list[dict] = []
+    train_documents: list[tuple[dict, dict]] = []
     try:
         work = storage.of(db).work
-        train_packets = _train_packet_members(work.train_states(), work.queue())
+        train_documents = _train_documents(db)
+        states = [dict(row, document=document)
+                  for row, document in train_documents]
+        train_packets = _train_packet_members(states, work.queue())
     except Exception as exc:  # noqa: BLE001 - lecture nommée, jamais devinée
+        train_documents = []
         unreadable.append("integration trains unreadable: %s"
                           % " ".join(str(exc).split())[:200])
     packet_ids = {int(row["work_item_id"]) for row in packets}
@@ -4916,6 +5019,7 @@ def _read(db, *, cfg, now, hours, wait_s, ci_hours, ci_slow_s, canons,
                    decisions=open_decisions,
                    decision_history=closed_decisions,
                    packets=packets, train_packets=train_packets,
+                   train_documents=train_documents,
                    dependencies=dependencies,
                    roadmap_exhausted=roadmap_exhausted,
                    families=families, decision_coverages=decision_coverages,
