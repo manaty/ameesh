@@ -796,6 +796,7 @@ a compatibility window on roadmap links (2.2). See
 - **v2.40.5** (2026-12-17): +2 internal lots.
 - **v2.40.6** (2026-12-17): +2 internal lots.
 - **v2.40.7** (2026-12-17): +1 internal lots.
+- **v2.40.8** (2026-12-17): +2 internal lots.
 <!-- generated releases: end -->
 
 ## In progress
