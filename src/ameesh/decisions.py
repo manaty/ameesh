@@ -550,6 +550,91 @@ def pending(db, now: float | None = None, *, human: str | None = None) -> list[d
     return rows
 
 
+def impacts(db, rows) -> dict[int, dict]:
+    """#10726 : pour chaque demande en attente, le nombre de lots ouverts et
+    de jalons du plan qu'elle bloque.
+
+    Un lot bloqué est le lot porteur de la demande (s'il est encore ouvert)
+    et tout lot ouvert qui en dépend, directement ou par une chaîne de
+    prérequis explicites encore bloquants (`work_item_dependencies`) ; les
+    suivis personnels ne comptent pas. Un jalon bloqué est un jalon du plan
+    (`work_packages` de kind `milestone`, présent) dont au moins un lot
+    bloqué relève, par ses paquets parents. Lecture groupée, une seule fois
+    pour toute la file ; si la base ne porte pas ces tables, l'impact est
+    vide plutôt que de casser la file."""
+    out: dict[int, dict] = {}
+    if not rows:
+        return out
+    try:
+        st = storage.of(db)
+        open_items = [item for item in st.operations.open_lots_activity(None)
+                      if not work_lifecycle.is_follow_up(item)]
+        open_ids = {int(item["id"]) for item in open_items}
+        edges = st.work_dependencies.for_items(sorted(open_ids))
+        dependents: dict[int, set] = {}
+        for edge in edges:
+            blocker, item = int(edge["blocker_id"]), int(edge["work_item_id"])
+            if edge.get("blocking") and blocker in open_ids and item in open_ids:
+                dependents.setdefault(blocker, set()).add(item)
+        packages = {str(p["id"]): p for p in st.packages.all(include_absent=True)}
+        by_id = {int(item["id"]): item for item in open_items}
+    except Exception:  # noqa: BLE001 - registre/dépendances/plan illisibles : âge seul
+        return out
+
+    def milestones(lots: set) -> set:
+        found = set()
+        for lot in lots:
+            package_id = (by_id.get(lot) or {}).get("package_id")
+            seen = set()
+            while package_id and package_id not in seen:
+                seen.add(package_id)
+                package = packages.get(str(package_id))
+                if not package or package.get("present") is False:
+                    break
+                if package.get("kind") == "milestone":
+                    found.add(str(package_id))
+                package_id = package.get("parent")
+        return found
+
+    closures: dict[int, set] = {}
+    for view in rows:
+        lot = view.get("lot")
+        try:
+            start = int(lot)
+        except (TypeError, ValueError):
+            start = None
+        if start in closures:
+            blocked = closures[start]
+        elif start is not None and start in open_ids:
+            blocked = closures[start] = {start}
+            stack = [start]
+            while stack:
+                for nxt in dependents.get(stack.pop(), ()):
+                    if nxt not in blocked:
+                        blocked.add(nxt)
+                        stack.append(nxt)
+        else:
+            blocked = set()
+        found = milestones(blocked)
+        out[int(view["id"])] = {"lots": len(blocked), "milestones": len(found)}
+    return out
+
+
+def ranked(db, now: float | None = None, *, human: str | None = None) -> list[dict]:
+    """#10726 : la file des demandes en attente, les plus bloquantes d'abord :
+    lots ouverts bloqués, puis jalons bloqués, puis ancienneté (la plus
+    ancienne d'abord) et numéro. Chaque vue porte `impact` `{lots, milestones}`."""
+    now = time.time() if now is None else float(now)
+    rows = pending(db, now, human=human)
+    counts = impacts(db, rows)
+    for view in rows:
+        view["impact"] = counts.get(int(view["id"]), {"lots": 0, "milestones": 0})
+    return sorted(rows, key=lambda v: (
+        -int((v.get("impact") or {}).get("lots") or 0),
+        -int((v.get("impact") or {}).get("milestones") or 0),
+        float(v.get("created_ts") or 0.0), int(v["id"])))
+
+
 def history(db, now: float | None = None, *, human: str | None = None,
             limit: int = HISTORY_LIMIT) -> list[dict]:
     """Les demandes closes (répondues, retirées ou closes sans réponse), les
@@ -2648,6 +2733,10 @@ def format_view(view: dict, now: float | None = None) -> list[str]:
         view.get("lot"), fil.excerpt(view.get("lot_title") or "", 60), view.get("requester"),
         _owner_label(view.get("owner")), "  [%s]" % "] [".join(flags) if flags else "")
     lines = [head]
+    impact = view.get("impact")
+    if view.get("state") == "pending" and isinstance(impact, dict):
+        lines.append("      impact: %d open lot(s), %d milestone(s) blocked"
+                     % (int(impact.get("lots") or 0), int(impact.get("milestones") or 0)))
     if view.get("supersedes") is not None:
         lines.append("      supersedes decision #%d%s" % (
             view["supersedes"], "" if supersession_approved(view) else
@@ -2702,11 +2791,11 @@ def format_view(view: dict, now: float | None = None) -> list[str]:
 
 def queue(db, *, human: str | None = None, include_closed: bool = False,
           now: float | None = None) -> dict:
-    """Les demandes pour `ameesh decisions` : `pending` (les plus anciennes
-    d'abord) et, avec `include_closed`, `closed` (les plus récentes d'abord :
-    réponses, retraits et demandes closes sans réponse)."""
+    """Les demandes pour `ameesh decisions` : `pending` (les plus bloquantes
+    d'abord, #10726) et, avec `include_closed`, `closed` (les plus récentes
+    d'abord : réponses, retraits et demandes closes sans réponse)."""
     now = time.time() if now is None else float(now)
-    return {"pending": pending(db, now, human=human),
+    return {"pending": ranked(db, now, human=human),
             "closed": history(db, now, human=human) if include_closed else []}
 
 
@@ -2840,6 +2929,8 @@ def cmd_ask(cfg: Config, argv: list[str]) -> int:
     print("The answer will be delivered to you by mail (it wakes you up): do not wait in "
           "a loop, end your turn. Withdraw the request: ameesh decide withdraw %d"
           % view["id"])
+    print("Requests are grouped for the owner's next presence session: one filed outside "
+          "their presence waits until then — split your work around that wait.")
     return 0
 
 

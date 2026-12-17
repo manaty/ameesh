@@ -208,7 +208,8 @@ class DemandeTest(_Base):
         self.assertEqual(queue["requests"][0]["options"],
                          [{"key": "a", "label": "oui"}, {"key": "b", "label": "non"}])
         texte = self.mesh("decisions", env=self.mesh_env()).stdout
-        for attendu in ("requests from agents (oldest first)",
+        for attendu in ("requests from agents (most blocking first)",
+                        "impact: 1 open lot(s), 0 milestone(s) blocked",
                         "Fusionner la branche avant la démo ?", "a) oui   ← recommended",
                         "recommendation: a — la démo en dépend", "[URGENT]",
                         "answer: ameesh decide 1"):

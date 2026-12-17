@@ -32,6 +32,8 @@ from dataclasses import dataclass
 WINDOW_S = 1800
 #: au-delà, la liste des gestes est coupée (le reste : `ameesh decisions`)
 MAX_LINES = 8
+#: les décisions, elles, partent toutes groupées et triées par impact (#10726)
+MAX_DECISIONS = 40
 
 ACCORD_CUES = re.compile(
     r"accord\s+(?:conversationnel|utilisateur|oral|verbal)"
@@ -90,7 +92,8 @@ def is_accord(text: str) -> bool:
 def _decisions(db, human: str, now: float) -> list[dict]:
     from . import decisions
     try:
-        return decisions.pending(db, now, human=human)
+        # #10726 : triées par lots puis jalons bloqués, ancienneté en départage
+        return decisions.ranked(db, now, human=human)
     except Exception:  # noqa: BLE001
         return []
 
@@ -129,8 +132,15 @@ def _decision_line(view: dict) -> str:
     flags = "".join((" [signature]" if view.get("needs_signature") else "",
                      " [urgent]" if view.get("urgent") else "",
                      " [échue]" if view.get("overdue") else ""))
+    impact = view.get("impact") or {}
+    blocked = []
+    if int(impact.get("lots") or 0):
+        blocked.append("%d lot(s)" % int(impact["lots"]))
+    if int(impact.get("milestones") or 0):
+        blocked.append("%d jalon(s)" % int(impact["milestones"]))
+    weight = " — bloque %s" % ", ".join(blocked) if blocked else ""
     question = " ".join(str(view.get("question") or "").split())[:120]
-    return "- décision #%d%s%s : %s" % (int(view["id"]), lot, flags, question)
+    return "- décision #%d%s%s%s : %s" % (int(view["id"]), lot, flags, weight, question)
 
 
 def body(where: Station, *, source: str, lot: int | None, accord: bool,
@@ -154,10 +164,10 @@ def body(where: Station, *, source: str, lot: int | None, accord: bool,
     if not (decisions or logins or sessions):
         lines.append("Aucun geste de %s en attente relevé." % where.human)
     if decisions:
-        lines.append("Décisions dues (%d) :" % len(decisions))
-        lines.extend(_decision_line(v) for v in decisions[:MAX_LINES])
-        if len(decisions) > MAX_LINES:
-            lines.append("- … (ameesh decisions)")
+        lines.append("Décisions dues (%d), les plus bloquantes d'abord :" % len(decisions))
+        lines.extend(_decision_line(v) for v in decisions[:MAX_DECISIONS])
+        if len(decisions) > MAX_DECISIONS:
+            lines.append("- … %d de plus (ameesh decisions)" % (len(decisions) - MAX_DECISIONS))
     if logins:
         lines.append("Logins en échec (%d) : %s" % (len(logins), ", ".join(logins[:MAX_LINES])))
     if sessions:
@@ -222,7 +232,8 @@ def relay(cfg, db, where: Station | None, *, source: str, text: str,
         lot = int(lot) if str(lot or "").strip().isdigit() else None
         item = work.get(db, lot) if lot else None
         gestures = pending_gestures(cfg, db, where.human, now=now)
-        pending_ids = {int(v["id"]) for v in gestures["decisions"]}
+        ordered_ids = [int(v["id"]) for v in gestures["decisions"]]
+        pending_ids = set(ordered_ids)
         accord = is_accord(text)
         accord_ids = ([int(n) for n in _CITED.findall(text or "") if int(n) in pending_ids]
                       if accord else [])
@@ -232,7 +243,7 @@ def relay(cfg, db, where: Station | None, *, source: str, text: str,
         payload = {"urgent": True, "owner_presence": {
             "human": where.human, "account": where.account, "source": source,
             "lot": lot, "accord": accord_ids if accord else None,
-            "decisions": sorted(pending_ids)}}
+            "decisions": ordered_ids}}
         targets = recipients(cfg, db, where.human, item)
     except Exception:  # noqa: BLE001
         return []

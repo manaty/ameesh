@@ -1128,7 +1128,7 @@ def cmd_decisions(cfg: Config, args: argparse.Namespace) -> int:
     for gap in gaps:
         print("warning: %s" % gap["detail"])
     if queue["requests"]:
-        print("\nrequests from agents (oldest first):")
+        print("\nrequests from agents (most blocking first):")
         for view in queue["requests"]:
             for line in decisions_mod.format_view(view, now):
                 print("  " + line)
