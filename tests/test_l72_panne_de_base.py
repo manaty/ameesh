@@ -20,7 +20,7 @@ from unittest import mock
 from ameesh import account_turn, accounts, db as db_mod, registry
 from ameesh.runner import AgentWorker, Reprise, Runner
 
-from .support import PgTestCase
+from .support import PgTestCase, scaled
 
 #: #8207 : la panne est simulée par `PanneDb` ; le texte reprenait mot pour mot
 #: un incident réel (10.0.0.1, 2026-10-10) et se lisait dans les journaux de
@@ -165,19 +165,32 @@ class PanneDeBaseTest(PgTestCase):
     def test_consigne_consommee_puis_panne_est_remise_en_attente(self):
         worker = self._worker(prompt="fais le lot")
         appels = []
+        fini = threading.Event()
 
         def tour(spec):
             appels.append(spec)
             if len(appels) == 1:
                 raise db_mod.Unavailable(TIMEOUT)  # panne avant le lancement
             worker.stopping.set()
+            fini.set()
             return True
 
-        with mock.patch.object(worker, "run_turn", side_effect=tour):
+        def repos(pas):
+            # Une passe sans tour : la consigne n'a pas été remise. Verdict
+            # immédiat au lieu d'attendre la borne.
+            worker.stopping.set()
+            fini.set()
+            return False
+
+        # #10767 : le verdict tient à un événement (second tour ou repos), pas
+        # à une horloge. Les deux passes de choix (≈ 40 processus psql) prenaient
+        # 5 s en local et 16 s en CI, contre une borne fixe de 30 s (#3832) :
+        # rouge sous --parallel. La borne n'est plus qu'un garde-fou, échelonnée.
+        with mock.patch.object(worker, "run_turn", side_effect=tour), \
+                mock.patch.object(worker, "_idle_sleep", side_effect=repos):
             self._lance(worker)
-            # 30 s : sous charge, la base met 2 à 4 s à revenir ; la borne à 10 s
-            # était au ras en local et rougissait sous --parallel (#3832).
-            worker.join(timeout=30)
+            self.assertTrue(fini.wait(scaled(60)), "ni second tour ni repos")
+            worker.join(timeout=scaled(10))
         self.assertFalse(worker.is_alive())
         self.assertEqual(len(appels), 2, "la consigne remise doit être reprise")
         self.assertEqual(appels[1]["prompt"], "fais le lot")
