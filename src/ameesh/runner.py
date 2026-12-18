@@ -8834,17 +8834,22 @@ class AgentWorker(threading.Thread):
         sienne. L'échéance déclarée de la demande ne la ferme pas. Rend le
         motif du report, ou "" (réveil délivré). Relu au plus toutes les
         `FROZEN_WAKE_RECHECK_S` ; illisible ou exécuteur médié : délivré,
-        comme avant. Un réveil armé par une retenue levée suit #6134."""
-        if getattr(self.runner, "mediated", False):
+        comme avant. Un réveil armé par une retenue levée suit #6134.
+
+        #10759 : le plafond et le chemin médié sont ceux de
+        `planned_waits.FROZEN_WAKE_MAX_DEFER_S` / `mediated_mode`, partagés
+        avec la projection, `release_check` et le rappel central."""
+        from . import decisions as decisions_mod, planned_waits
+        if (getattr(self.runner, "mediated", False)
+                or planned_waits.mediated_mode(self.db, self.cfg)):
             return ""
-        if now - float(wake_ts) >= self.FROZEN_WAKE_MAX_DEFER_S:
+        if now - float(wake_ts) >= planned_waits.FROZEN_WAKE_MAX_DEFER_S:
             return ""
         frozen = self.__dict__.setdefault("_frozen_wakes", {})
         key = (int(lot), round(float(wake_ts), 3))
         cached = frozen.get(key)
         if cached and time.monotonic() < cached[0]:
             return cached[1]
-        from . import decisions as decisions_mod, planned_waits
         try:
             gate = planned_waits.lot_human_gate(
                 self.db, int(lot), decisions_mod.pending(self.db, now),
