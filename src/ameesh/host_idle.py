@@ -10,7 +10,7 @@ from ameesh import work_lifecycle as lifecycle
 import datetime
 import time
 
-from . import resources, storage
+from . import planned_waits, resources, storage
 from .host_lifecycle import staleness_s
 from .storage import interface
 
@@ -272,14 +272,26 @@ def project(reading, history, agents, lots, *, now, idle_after_s=1800,
                  and _hold_blocks(lot, (holds or {}).get(int(lot['id'])), now)}
     # #10759: a wake frozen on an open human gate (#8285) is not work the
     # runner will pick up; its host may rest while the gate guarantees the
-    # resume (human answer, hold lifted) or the 24 h backstop delivers it.
+    # resume (human answer, hold lifted) and the 24 h backstop stays outside
+    # the horizon (`frozen_beyond`). A backstop falling inside the horizon
+    # keeps #9961 exactly as an ordinary near wake.
     frozen = set()
     for ident in frozen_lots or ():
         try:
             frozen.add(int(ident))
         except (TypeError, ValueError):
             continue
-    frozen_keys = {str(ident) for ident in frozen}
+    exempt_frozen = set()
+    for lot in lots:
+        try:
+            ident = int(lot.get('id'))
+        except (TypeError, ValueError):
+            continue
+        wake = resources.finite_float(lot.get('wake_ts'))
+        if (ident in frozen and wake is not None and wake <= now
+                and planned_waits.frozen_beyond(lot, now + idle_after_s)):
+            exempt_frozen.add(ident)
+    frozen_keys = {str(ident) for ident in exempt_frozen}
     future_wakes = {str(lot['id']) for lot in lots
                     if lot.get('id') is not None
                     and (resources.finite_float(lot.get('wake_ts')) or 0) > now}
@@ -307,13 +319,24 @@ def project(reading, history, agents, lots, *, now, idle_after_s=1800,
                      and str(agent.get('session_work_item')) not in future_wakes
                      and str(agent.get('session_work_item')) not in frozen_keys)
         leases += bool(lot_lease)
-        held_actions = sum(lot.get('assignee') == agent.get('name')
-                           and lot.get('state') in lifecycle.ACTIVE
-                           and str(lot.get('planned_start') or '')[:10] <= today
-                           and (lot.get('id') in held_lots
-                                or lot.get('id') in frozen)
-                           and (resources.finite_float(lot.get('wake_ts')) or 0) <= now
-                           for lot in lots)
+        held_actions = 0
+        for lot in lots:
+            if lot.get('assignee') != agent.get('name'):
+                continue
+            try:
+                ident = int(lot.get('id'))
+            except (TypeError, ValueError):
+                ident = None
+            # #10759: only a proven contribution to `actionable_lots`
+            # (`ac` lateral of operations.listing) is subtracted; a
+            # follow-up, future or non-active held/frozen lot contributes
+            # zero and must not mask another due lot or a due review.
+            if ident in held_lots or ident in exempt_frozen:
+                counted = planned_waits.actionable_contribution(
+                    lot, now=now, today=today)
+            else:
+                counted = False
+            held_actions += bool(counted)
         actionable = max(0, int(agent.get('actionable_lots') or 0) - held_actions)
         # L125: passive mail (`ack`, `cc`, `broadcast`, `radar`, `ci_passif`,
         # `info`) never opens a turn on its own, so it is not a work condition
@@ -366,8 +389,9 @@ def project(reading, history, agents, lots, *, now, idle_after_s=1800,
                 ident = None
             wake = resources.finite_float(lot.get('wake_ts'))
             # #10759: only a due wake (wake <= now) positively frozen on an
-            # open human gate releases the host; a future wake keeps #9961.
-            if ident not in frozen or wake is None or wake > now:
+            # open human gate whose backstop stays beyond the horizon releases
+            # the host; a future or near-backstop wake keeps #9961.
+            if ident not in exempt_frozen or wake is None or wake > now:
                 busy = True
     # Closed lots are absent from the reduced projection: their latest update
     # is carried separately, or a close would not reset the quiet interval.

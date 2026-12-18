@@ -932,9 +932,11 @@ def return_targets(control, listing, controls, *, known_hosts, holds,
             continue
         name = row.get("name")
         if due is None or name not in due:
-            # #10759: frozen wakes are subtracted from the aggregate fallback,
-            # as `host_idle.project` does; when the per-lot map is present it
-            # already excludes the held/decision lots.
+            # #10759: only frozen wakes proven to contribute to
+            # `actionable_lots` are subtracted from the aggregate fallback
+            # (`host_release.release_check` counts them, not every gated lot:
+            # a follow-up or non-actionable QA lot contributes zero and must
+            # not mask another due lot or a due review).
             count = int(row.get("actionable_lots") or 0) - int((frozen_actions or {}).get(name, 0))
             lots_work = count > 0
         elif due[name] is None:
@@ -1440,7 +1442,7 @@ def drain_wake_until(now, duration, idle_after_s):
 
 
 def release_check(host, listing, lots, *, controls, holds, due=None, wake_until=None,
-                  frozen=None):
+                  frozen=None, now=None):
     """#7874: the R1 entry guard of deploy/vm-adapter, read before a drain.
 
     `blockers` are the open lots assigned to an agent placed on `host` (its
@@ -1460,7 +1462,12 @@ def release_check(host, listing, lots, *, controls, holds, due=None, wake_until=
     # set from `planned_waits.frozen_wakes`) no longer holds the drain or
     # counts as a blocker; the lot is reported as waiting with its gate. Every
     # other past or near wake keeps the #9961 rule, as does an unreadable gate
-    # (the caller then passes no frozen id).
+    # (the caller then passes no frozen id). The shared 24 h ceiling
+    # (`planned_waits.frozen_beyond`) is checked against `wake_until`: a
+    # backstop falling inside the drain window keeps the ordinary wake hold.
+    # Only a frozen wake that actually contributes to `actionable_lots`
+    # (`planned_waits.actionable_contribution`) is subtracted from the
+    # aggregate fallback of `return_targets`.
     `return_targets` names the placed agents whose pending work would wake the
     host right away, read as if `host` were already draining (the branch that
     decided the R1 return of 19/11). Read only; the adapter is unchanged."""
@@ -1477,6 +1484,8 @@ def release_check(host, listing, lots, *, controls, holds, due=None, wake_until=
         if hasattr(frozen, "get"):
             return frozen.get(key) or None
         return True if key in frozen else None
+    from . import planned_waits
+    now = time.time() if now is None else float(now)
     blockers, waiting = [], []
     frozen_actions = {}
     for lot in lots or ():
@@ -1487,9 +1496,14 @@ def release_check(host, listing, lots, *, controls, holds, due=None, wake_until=
         owed = None if due is None else due.get(lot.get("assignee"))
         woken = wake_until is not None and host_idle.wake_holds(lot, wake_until)
         gate = frozen_gate(ident) if woken else None
+        if gate is not None and not planned_waits.frozen_beyond(lot, wake_until):
+            # The 24 h backstop falls inside the drain window: the deferred
+            # wake would deliver before the host could rest (#9961 holds).
+            gate = None
         if gate is not None:
             woken = False
-            frozen_actions[lot.get("assignee")] = frozen_actions.get(lot.get("assignee"), 0) + 1
+            if planned_waits.actionable_contribution(lot, now=now):
+                frozen_actions[lot.get("assignee")] = frozen_actions.get(lot.get("assignee"), 0) + 1
         holds_drain = (owed is None or woken or _author_busy(row)
                        or (ident is not None and int(ident) in owed))
         entry = {"id": ident, "state": lot.get("state"),

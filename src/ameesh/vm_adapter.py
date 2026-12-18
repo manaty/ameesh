@@ -834,7 +834,7 @@ def _scheduled_wake_holds(lot, *, now, horizon, frozen, past_without_frozen=Fals
         return past_without_frozen
     gate = _frozen_wake_gate(frozen, lot)
     if gate is not None:
-        return wake + planned_waits.FROZEN_WAKE_MAX_DEFER_S <= now + horizon
+        return not planned_waits.frozen_beyond(lot, now + horizon)
     return True
 
 

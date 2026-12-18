@@ -150,6 +150,31 @@ class FrozenGateRuleTest(unittest.TestCase):
         self.assertEqual(planned_waits.WAKE_CLAIM_LIVE_S,
                          AgentWorker.WAKE_CLAIM_TTL)
 
+    def test_shared_backstop_rule_and_actionable_contribution(self):
+        due = NOW - 60
+        self.assertEqual(planned_waits.frozen_until(lot(due)),
+                         due + planned_waits.FROZEN_WAKE_MAX_DEFER_S)
+        self.assertIsNone(planned_waits.frozen_until(lot(None)))
+        self.assertFalse(planned_waits.frozen_beyond(
+            lot(due), due + planned_waits.FROZEN_WAKE_MAX_DEFER_S))
+        self.assertTrue(planned_waits.frozen_beyond(
+            lot(due), due + planned_waits.FROZEN_WAKE_MAX_DEFER_S - 1))
+        self.assertIsNone(planned_waits.frozen_until(lot("illisible")))
+        # Same reading as the `ac` lateral of operations.listing, conservative
+        # on anything it cannot prove contributes.
+        self.assertTrue(planned_waits.actionable_contribution(lot(due), now=NOW))
+        self.assertTrue(planned_waits.actionable_contribution(lot(None), now=NOW))
+        self.assertFalse(planned_waits.actionable_contribution(
+            lot(NOW + 60), now=NOW))
+        self.assertFalse(planned_waits.actionable_contribution(
+            lot(due, type="follow-up"), now=NOW))
+        self.assertFalse(planned_waits.actionable_contribution(
+            lot(due, state="qa"), now=NOW))
+        self.assertFalse(planned_waits.actionable_contribution(
+            lot(due, planned_start="2999-01-01"), now=NOW))
+        self.assertFalse(planned_waits.actionable_contribution(
+            lot("illisible"), now=NOW))
+
 
 class ProjectionTest(unittest.TestCase):
     """`host_idle.project` et la lecture `snapshot` (période calme)."""
@@ -198,6 +223,36 @@ class ProjectionTest(unittest.TestCase):
         self.assertEqual(self.project([frozen_lot], agents=[row], holds=hold)["state"],
                          "busy")
 
+    def test_frozen_wake_backstop_inside_horizon_keeps_9961(self):
+        for remaining, expected in ((60, "busy"), (1800, "busy"),
+                                    (1801, "idle"), (3600, "idle"),
+                                    (20000, "idle")):
+            with self.subTest(remaining=remaining):
+                frozen_lot = lot(
+                    NOW - planned_waits.FROZEN_WAKE_MAX_DEFER_S + remaining)
+                out = self.project([frozen_lot],
+                                   agents=[agent(actionable_lots=1)],
+                                   frozen_lots={5465})
+                self.assertEqual(out["state"], expected, out)
+
+    def test_non_contributing_frozen_lot_keeps_other_work_visible(self):
+        # A frozen follow-up, a QA lot or a future-planned lot does not
+        # contribute to actionable_lots (operations.listing `ac`); it must not
+        # subtract the 1 that corresponds to another due lot or a due review.
+        cases = (lot(NOW - 3600, ident=5465, type="follow-up"),
+                 lot(NOW - 3600, ident=5465, state="qa"),
+                 lot(NOW - 3600, ident=5465, planned_start="2999-01-01"))
+        for frozen_lot in cases:
+            with self.subTest(lot=frozen_lot):
+                out = self.project([frozen_lot],
+                                   agents=[agent(actionable_lots=1)],
+                                   frozen_lots={5465})
+                self.assertEqual(out["state"], "busy", out)
+                out = self.project([frozen_lot],
+                                   agents=[agent(actionable_lots=0)],
+                                   frozen_lots={5465})
+                self.assertEqual(out["state"], "idle", out)
+
     def test_10672_session_only_lot_still_never_holds(self):
         session = lot(NOW - 3600, ident=10664, state="validated", assignee="other")
         out = self.project([session], session_lots={10664})
@@ -214,7 +269,7 @@ class ReleaseCheckTest(unittest.TestCase):
         return host_release.release_check(
             AG2, listing, lots, controls={}, holds={}, due=due,
             wake_until=host_release.drain_wake_until(NOW, 7200, IDLE),
-            frozen=frozen)
+            frozen=frozen, now=NOW)
 
     def test_frozen_wake_is_waiting_not_a_blocker(self):
         out = self.check([lot(NOW - 3600)], frozen={5465: GATE_OWNER})
@@ -240,6 +295,36 @@ class ReleaseCheckTest(unittest.TestCase):
         out = self.check([lot(NOW - 3600, ident=5466)],
                          frozen={5465: GATE_OWNER})
         self.assertFalse(out["ok"])
+
+    def test_frozen_wake_backstop_inside_the_window_still_holds(self):
+        for remaining in (60, 3600):
+            with self.subTest(remaining=remaining):
+                wake = NOW - planned_waits.FROZEN_WAKE_MAX_DEFER_S + remaining
+                out = self.check([lot(wake)], frozen={5465: GATE_OWNER})
+                self.assertFalse(out["ok"], out)
+                self.assertEqual([b["id"] for b in out["blockers"]], [5465])
+                self.assertNotIn("frozen_gate", out["blockers"][0])
+        wake = NOW - planned_waits.FROZEN_WAKE_MAX_DEFER_S + 20000
+        out = self.check([lot(wake)], frozen={5465: GATE_OWNER})
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["waiting"][0]["frozen_gate"], GATE_OWNER)
+
+    def test_non_contributing_frozen_lot_keeps_fallback_return_target(self):
+        # Fallback `return_targets` (no per-agent due entry) subtracts only
+        # proven contributions: a frozen follow-up or QA lot contributes zero
+        # to actionable_lots=1 (another due lot or a due review) and must not
+        # hide the agent that still has to be woken.
+        for frozen_lot in (lot(NOW - 3600, type="follow-up"),
+                           lot(NOW - 3600, state="qa")):
+            with self.subTest(lot=frozen_lot):
+                out = self.check([frozen_lot], frozen={5465: GATE_OWNER},
+                                 due={})
+                self.assertFalse(out["ok"], out)
+                self.assertEqual(out["return_targets"], ["cx1"])
+        # A contributing frozen lot is still subtracted from the fallback.
+        out = self.check([lot(NOW - 3600)], frozen={5465: GATE_OWNER}, due={})
+        self.assertFalse(out["ok"], out)
+        self.assertEqual(out["return_targets"], [])
 
     def test_doubt_and_real_work_still_hold_the_drain(self):
         # no due map: every open lot holds, even a frozen wake (doubt)
@@ -529,17 +614,19 @@ class FrozenWakesDbTest(PgTestCase):
         self._age_activity()
         self.assertEqual(set(self._frozen([self._open_lot(a)])), {a})
         # bail de livraison vivant : le réveil est revendiqué, l'hôte reste tenu
+        # (horodatage sur `self.now`, horloge de lecture de `_frozen`, pas
+        # `now()` de la base : l'écart de durée rendait le test instable)
         self.db.execute(
-            "UPDATE work_items SET wake_claim_at = clock_timestamp()"
-            " WHERE id = %s", (a,))
+            "UPDATE work_items SET wake_claim_at = to_timestamp(%s)"
+            " WHERE id = %s", (self.now, a))
         self.assertEqual(self._frozen([self._open_lot(a)]), {})
         self.assertEqual(self._snapshot()["state"], "busy")
         self.assertFalse(self._check()["ok"])
         # bail expiré : livraison abandonnée, le gel et le repos reprennent
         self.db.execute(
-            "UPDATE work_items SET wake_claim_at = now()"
-            " - make_interval(secs => %s) WHERE id = %s",
-            (planned_waits.WAKE_CLAIM_LIVE_S + 5, a))
+            "UPDATE work_items SET wake_claim_at = to_timestamp(%s)"
+            " WHERE id = %s",
+            (self.now - planned_waits.WAKE_CLAIM_LIVE_S - 5, a))
         self._age_activity()
         self.assertEqual(set(self._frozen([self._open_lot(a)])), {a})
         self.assertEqual(self._snapshot()["state"], "idle")

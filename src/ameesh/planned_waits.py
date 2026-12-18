@@ -1314,6 +1314,54 @@ def _wake_claimed(lot, *, now):
     return float(now) - ts <= WAKE_CLAIM_LIVE_S
 
 
+def frozen_until(lot):
+    """#10759 : plafond du report #8285 du réveil de `lot` (`wake_ts` + 24 h),
+    ou None si l'échéance n'est pas lisible."""
+    wake = _finite_ts((lot or {}).get("wake_ts"))
+    return None if wake is None else wake + FROZEN_WAKE_MAX_DEFER_S
+
+
+def frozen_beyond(lot, horizon):
+    """#10759 : le report gelé du réveil de `lot` survit-il à `horizon` ?
+
+    Règle unique pour la projection (`now + idle_after_s`), `release_check`
+    (`wake_until`) et le rappel central (`now + horizon`) : le plafond 24 h ne
+    doit pas tomber dans l'horizon considéré, sinon le réveil (son plafond)
+    retient ou rallume encore l'hôte (#9961). Un plafond illisible n'est
+    jamais exempté."""
+    until = frozen_until(lot)
+    return until is not None and until > float(horizon)
+
+
+def actionable_contribution(lot, *, now, today=None):
+    """#10759 : ce lot compte-t-il pour 1 dans `actionable_lots` (#1677) ?
+
+    Même lecture que le latéral `ac` d'`operations.listing` : un lot actif
+    (`intake`/`build`), non suivi (`follow-up`, #8194), déjà commencé (date
+    planifiée absente ou non future) et sans réveil futur. Conservateur : tout
+    cas incertain (état hors actif, `qa` qui peut devoir un gel/correctif ou
+    être compté par `review_due`, date planifiée future dont l'exception P1
+    planificateur n'est pas lisible ici, échéance illisible) rend False — on
+    ne soustrait jamais une contribution non prouvée, et le `review_due`
+    (relecture due) reste donc dans le compteur. Une échéance absente ne
+    diffère pas le lot (`wake_defers` SQL), elle contribue."""
+    if not lot or lot.get("state") not in lifecycle.ACTIVE:
+        return False
+    if lifecycle.is_follow_up(lot):
+        return False
+    if today is None:
+        today = datetime.date.fromtimestamp(float(now)).isoformat()
+    planned = lot.get("planned_start")
+    if planned not in (None, "") and str(planned)[:10] > today:
+        return False
+    raw = lot.get("wake_ts")
+    if raw is not None:
+        wake = None if isinstance(raw, bool) else _finite_ts(raw)
+        if wake is None or wake > float(now):
+            return False
+    return True
+
+
 def wake_frozen_gate(lot, holds, requests, *, now, executors=(), mediated=False):
     """#10759 : la porte humaine qui diffère le réveil échu de `lot`, ou None.
 
