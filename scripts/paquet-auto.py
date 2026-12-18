@@ -1124,6 +1124,9 @@ class TestRun:
     #: (créneaux `heavy` occupés, charge par cœur, contrats en vol) ; dit
     #: avec le motif d'une série coupée.
     contention: str = ""
+    #: #10786 : contrat non lancé, sa durée mesurée dépasse à elle seule la
+    #: capacité de la passe (borne × voies) ; la CI complète du paquet le joue.
+    over_capacity: bool = False
 
     @property
     def green(self) -> bool:
@@ -1311,6 +1314,8 @@ class TestRun:
             return "instable"
         if self.base_red:
             return "rouge-base"
+        if self.over_capacity:
+            return "hors-capacite"
         if self.not_started:
             return "non-lance"
         if self.deadline_cut is not None:
@@ -4648,6 +4653,10 @@ OFFLOAD_WALL_GRACE_S = 15
 OFFLOAD_DRIVER = "psycopg"
 #: plan des contrats ajouté à l'instantané envoyé (jamais à l'arbre composé)
 OFFLOAD_PLAN_REL = ".ameesh-paquet-contrats.json"
+#: #10786 : processus de la part déportée (`PARALLEL_MAX` de
+#: `scripts/test-parts.py`, plancher `--parallel` du composeur) ; la capacité
+#: d'une passe déportée est sa borne fois ces voies
+OFFLOAD_GUEST_LANES = 4
 #: #10657 : la part déportée s'arrête d'elle-même (`run --echeance`) cette
 #: marge avant la fin du job : sa fin `interrompu` et ses `restants` (#8291)
 #: laissent le temps de la grâce d'arrêt (20 s), du `cat` du flux et du
@@ -5018,15 +5027,48 @@ class ContractTestRun(TestRun):
         return bool(self.children) and all(child.finished for child in self.children)
 
 
-def contract_order(worktree: Path, modules: list[str]) -> list[str]:
-    """Longest measured modules first, historical invariants before fallback."""
+def contract_durations(worktree: Path) -> dict:
+    """Measured module durations of the tree's test driver (`durees.json`)."""
     try:
         data = json.loads((worktree / "tests/parts/durees.json").read_text())
         table = data.get(test_driver(worktree), {}) if isinstance(data, dict) else {}
-        if not isinstance(table, dict):
-            table = {}
     except (OSError, ValueError):
-        table = {}
+        return {}
+    return table if isinstance(table, dict) else {}
+
+
+def contract_over_capacity(worktree: Path, modules: list[str], *, budget: float,
+                           lanes: int) -> dict[str, float]:
+    """#10786 : les contrats dont la durée mesurée dépasse, à elle seule, la
+    capacité de la passe (`budget` × `lanes`) : jamais finis dans la borne.
+
+    Témoin du 18/12 (43 modules de #10785, part déportée de 360 s, 4 voies) :
+    `test_503_agent_host` (3331 s mesurées) occupait 480 s des voies et
+    restait coupé ; sans lui, 11 modules non terminés au lieu de 22. Le
+    module n'est pas joué deux fois : la CI complète du paquet le porte."""
+    capacity = max(0.0, budget) * max(1, lanes)
+    table = contract_durations(worktree)
+    over = {}
+    for module in modules:
+        duration = table.get(module.removeprefix("tests."), 0)
+        if isinstance(duration, (int, float)) and not isinstance(duration, bool) \
+                and duration > capacity:
+            over[module] = float(duration)
+    return over
+
+
+def over_capacity_run(module: str, duration: float, *, budget: float,
+                      lanes: int) -> TestRun:
+    reason = ("durée mesurée %d s au-delà de la capacité de la passe (%d s × %d "
+              "voie(s)) : jamais terminé dans la borne, joué par la CI complète "
+              "du paquet (#10786)" % (duration, budget, max(1, lanes)))
+    return TestRun("contrats " + module, [module], None, reason, 0.0,
+                   timed_out=True, not_started=reason, over_capacity=True)
+
+
+def contract_order(worktree: Path, modules: list[str]) -> list[str]:
+    """Longest measured modules first, historical invariants before fallback."""
+    table = contract_durations(worktree)
     try:
         names = [line.split("#", 1)[0].strip()
                  for line in (worktree / CONTRACT_ALWAYS).read_text().splitlines()]
@@ -5352,11 +5394,27 @@ def run_contract_modules(worktree: Path, modules: list[str], *,
         return run_declared_contracts(worktree, modules, end=end, tooling=tooling)
     # #8437 : `host` décidé par l'appelant (scellé dans l'attestation), sinon ici
     host = offload_host(tooling) if host is None else host
-    if host:
-        return run_offloaded_contracts(worktree, modules, end=end, parallel=parallel,
-                                       host=host, tooling=tooling,
-                                       local_parallel=local_parallel)
-    return _local_contract_modules(worktree, modules, end=end, parallel=parallel)
+    # #10786 : un contrat plus long que la passe entière n'y tient jamais ;
+    # lancé, il prenait les voies des modules légers.
+    budget = max(0.0, end - time.monotonic())
+    lanes = max(parallel, OFFLOAD_GUEST_LANES) if host else max(1, parallel)
+    over = contract_over_capacity(worktree, modules, budget=budget, lanes=lanes)
+    played = [module for module in modules if module not in over]
+    if not played:
+        run = ContractTestRun("contrats", [], None, "aucun contrat joué", 0.0)
+    elif host:
+        run = run_offloaded_contracts(worktree, played, end=end, parallel=parallel,
+                                      host=host, tooling=tooling,
+                                      local_parallel=local_parallel)
+    else:
+        run = _local_contract_modules(worktree, played, end=end, parallel=parallel)
+    if not over:
+        return run
+    out = merge_contract_runs(modules, run.children + [
+        over_capacity_run(module, over[module], budget=budget, lanes=lanes)
+        for module in modules if module in over], run.executor)
+    out.offload_refused = run.offload_refused
+    return out
 
 
 def _local_contract_modules(worktree: Path, modules: list[str], *,
