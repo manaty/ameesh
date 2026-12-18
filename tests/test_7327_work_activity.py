@@ -198,6 +198,7 @@ class WorkActivityEquivalenceTest(support.PgTestCase):
         self.assertEqual(out['a1']['open'], [{
             'id': 1023, 'state': 'build', 'assignee': 'a1',
             'planned_start': None, 'wake_ts': 1234.0,
+            'wake_claim_ts': None, 'external_claim_session': None,
             'updated_ts': 1.0, 'activity_ts': 1.0}])
         # Le repli reste réellement tronqué sur tous les états : ses 2 lignes
         # sont des clos, le lot ouvert n'y figure pas et `open` reste inconnu.

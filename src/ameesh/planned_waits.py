@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import math
 import os
 import re
 import threading
@@ -1237,6 +1238,178 @@ def lot_human_gate(db, lot: int, requests, *, cfg=None) -> dict | None:
         holds = active_holds(db, events, cfg=cfg, agents=agents)
     return human_gate(int(lot), holds.get(int(lot)) or {}, requests,
                       executors=routes)
+
+
+#: #10759 : au-delà de ce délai après son échéance, un réveil reporté par
+#: une porte humaine (#8285) n'est plus différé : l'exécuteur le délivre
+#: (filet d'un tour par jour) et l'hôte redevient tenu par #9961.
+FROZEN_WAKE_MAX_DEFER_S = 24 * 3600.0
+
+#: #10759 : durée de vie du bail de livraison d'un réveil (`wake_claim_at`),
+#: miroir de `runner.AgentWorker.WAKE_CLAIM_TTL` (120 s, renouvelé par
+#: l'exécuteur tant qu'il tient le claim). Un claim vivant est une
+#: revendication en cours : le réveil n'est pas « différé », #9961 tient.
+WAKE_CLAIM_LIVE_S = 120.0
+
+_MEDIATED_UNSET = object()
+
+
+def _finite_ts(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def mediated_mode(db, cfg=None) -> bool:
+    """Chemin médié (#10759) : jamais de report #8285 gelé, la retenue #9961
+    reste. Couvre le lecteur lui-même (`driver` médié) et la configuration
+    (`host_mediated`, `backend: mediated`, DSN http(s))."""
+    cfg = getattr(db, "cfg", None) if cfg is None else cfg
+    if getattr(db, "driver", None) == "mediated":
+        return True
+    if cfg is None:
+        return False
+    if bool(getattr(cfg, "host_mediated", False)):
+        return True
+    if str(getattr(cfg, "backend", "") or "") == "mediated":
+        return True
+    return str(getattr(cfg, "dsn", "") or "").startswith(("http://", "https://"))
+
+
+def mediated_executor_hosts(db):
+    """Les hôtes à exécuteur enrôlé médié, ou None si la lecture échoue.
+
+    #10759 : sur ces hôtes, l'exécuteur ne diffère pas les réveils #8285 ;
+    # aucun repos n'est autorisé par un gel, et une lecture incertaine garde
+    # la retenue #9961."""
+    try:
+        rows = storage.of(db).hosts.enrolled_hosts()
+        return {str(row["host"]) for row in rows or () if row.get("host")}
+    except Exception:  # noqa: BLE001 - doute : traité comme médié
+        return None
+
+
+def _wake_claimed(lot, *, now):
+    """#10759 : le lot porte-t-il une revendication qui interdit le gel ?
+
+    Deux revendications gardent la retenue #9961 : un bail de livraison de
+    réveil **vivant** (`wake_claim_ts` dans `WAKE_CLAIM_LIVE_S` — l'exécuteur
+    a réclamé l'échéance et prépare ou tient le tour ; un claim expiré est une
+    livraison abandonnée, pas un détenteur) et une prise externe
+    (`external_claim_session` — un geste hôte réservé est en cours). Une
+    valeur illisible est un doute : revendication retenue."""
+    claim = lot.get("external_claim_session")
+    if claim is not None and claim != "":
+        return True
+    raw = lot.get("wake_claim_ts")
+    if raw is None:
+        return False
+    if isinstance(raw, bool):
+        return True
+    ts = _finite_ts(raw)
+    if ts is None:
+        return True
+    return float(now) - ts <= WAKE_CLAIM_LIVE_S
+
+
+def wake_frozen_gate(lot, holds, requests, *, now, executors=(), mediated=False):
+    """#10759 : la porte humaine qui diffère le réveil échu de `lot`, ou None.
+
+    Même règle que `runner._wake_frozen_on_human` : seul un réveil **échu**
+    (`wake_ts <= now`) d'un lot ouvert, encore dans `FROZEN_WAKE_MAX_DEFER_S`
+    après son échéance, sur un chemin non médié, est différé. Un réveil futur
+    reste régi par #9961, et un réveil revendiqué (bail de livraison vivant ou
+    prise externe, `_wake_claimed`) aussi. `holds` sont les retenues actives
+    du lot par auteur (`active_holds`), `requests` les demandes en attente
+    (`decisions.pending`), `executors` les routes humaines runtime."""
+    if mediated or lot.get("state") in lifecycle.COMPLETED:
+        return None
+    ident = lot.get("id")
+    if ident is None or isinstance(ident, bool):
+        return None
+    wake = _finite_ts(lot.get("wake_ts"))
+    if wake is None or wake > float(now):
+        return None
+    if float(now) - wake >= FROZEN_WAKE_MAX_DEFER_S:
+        return None
+    if _wake_claimed(lot, now=now):
+        return None
+    return human_gate(int(ident), holds or {}, requests or (),
+                      executors=executors)
+
+
+def frozen_wake_gates(lots, active, requests, *, now, executors=(),
+                      mediated=False):
+    """#10759 : `{lot: porte}` des réveils échus différés par une porte
+    humaine (#8285), pour une lecture déjà faite des retenues et demandes.
+
+    Fonction pure : `active` est `{lot: {auteur: retenue}}` (`active_holds`).
+    Un chemin médié ne gèle rien."""
+    out: dict[int, dict] = {}
+    if mediated:
+        return out
+    for lot in lots or ():
+        ident = lot.get("id")
+        if ident is None or isinstance(ident, bool):
+            continue
+        gate = wake_frozen_gate(lot, (active or {}).get(int(ident)) or {},
+                                requests, now=now, executors=executors)
+        if gate:
+            out[int(ident)] = gate
+    return out
+
+
+def frozen_wakes(db, lots, *, host=None, cfg=None, now=None, agents=None,
+                 requests=None, active=None, executors=None,
+                 enrolled=_MEDIATED_UNSET):
+    """#10759 : les lots ouverts dont le réveil échu est différé (#8285).
+
+    Lecture groupée et sûre : rend `{lot: porte}`. Rien n'est lu s'il n'y a
+    aucun réveil échu ouvert dans `lots`. Un hôte médié (config, `driver` ou
+    exécuteur enrôlé), un chemin médié ou une lecture incertaine rendent `{}` :
+    le doute garde la retenue #9961 (l'hôte reste retenu, la vidange refusée).
+    Les arguments `requests`, `active`, `executors`, `enrolled` permettent à
+    l'appelant qui les a déjà lus de partager la même lecture."""
+    now = time.time() if now is None else float(now)
+    candidates = {}
+    for lot in lots or ():
+        ident = lot.get("id")
+        if ident is None or isinstance(ident, bool) or lot.get("state") in lifecycle.COMPLETED:
+            continue
+        wake = _finite_ts(lot.get("wake_ts"))
+        if wake is None or wake > now or now - wake >= FROZEN_WAKE_MAX_DEFER_S:
+            continue
+        candidates[int(ident)] = lot
+    if not candidates:
+        return {}
+    cfg = getattr(db, "cfg", None) if cfg is None else cfg
+    if mediated_mode(db, cfg):
+        return {}
+    if host is not None:
+        if enrolled is _MEDIATED_UNSET:
+            enrolled = mediated_executor_hosts(db)
+        if enrolled is None or host in enrolled:
+            return {}
+    try:
+        from . import canon as canon_mod
+        if requests is None:
+            from . import decisions as decisions_mod
+            requests = decisions_mod.pending(db, now)
+        with canon_mod.configured_cache():
+            agent_rows = (list(agents) if agents is not None
+                          else _human_agent_rows(db))
+            if active is None:
+                events = storage.of(db).progress.lot_hold_events(
+                    sorted(candidates), HOLD_NOTE_PATTERNS)
+                active = active_holds(db, events, cfg=cfg, agents=agent_rows)
+            if executors is None:
+                executors = _runtime_human_routes(db, cfg, agents=agent_rows)
+            return frozen_wake_gates(candidates.values(), active, requests,
+                                     now=now, executors=executors)
+    except Exception:  # noqa: BLE001 - lecture incertaine : garder #9961
+        return {}
 
 
 def packet_carriers(rows):

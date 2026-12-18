@@ -3543,8 +3543,10 @@ class WorkItems(Domain):
         d'activité de l'hôte en epoch, ou None) et ``open`` (les lots non
         terminaux — même prédicat que ``work_lifecycle.COMPLETED`` sur
         ``state`` — réduits aux seuls champs utiles : ``id``, ``state``,
-        ``assignee``, ``planned_start``, ``wake_ts``, ``updated_ts``,
-        ``activity_ts``), ou None quand la lecture est tronquée : une liste
+        ``assignee``, ``planned_start``, ``wake_ts``, ``wake_claim_ts``,
+        ``external_claim_session`` (#10759 : revendications du réveil),
+        ``updated_ts``, ``activity_ts``), ou None quand la lecture est
+        tronquée : une liste
         peut alors l'être, et une lecture partielle ne prouve jamais qu'un
         hôte est au repos. La borne porte sur les lots non terminaux pour la
         projection complète PostgreSQL (#10755) : un historique fermé, même
@@ -3600,6 +3602,7 @@ class WorkItems(Domain):
                 "open": (None if len(rows) >= limit else [
                     dict({key: row.get(key) for key in
                           ("id", "state", "assignee", "planned_start", "wake_ts",
+                           "wake_claim_ts", "external_claim_session",
                            "updated_ts")},
                          activity_ts=activity_ts(row))
                     for row in rows

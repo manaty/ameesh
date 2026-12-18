@@ -239,7 +239,11 @@ def item_columns(db, ref: str | None = None, migrations: str | None = None) -> s
                     "extract(epoch from %sexternal_claimed_at)::float8"
                     " AS external_claimed_ts" % ((col,) * 9))
         unique_ref = "%sunique_ref AS unique_ref" % col
-        wake = "extract(epoch from %swake_at)::float8 as wake_ts" % col
+        # #10759 : le bail de livraison d'un réveil (vivant ou expiré) est
+        # projeté avec l'échéance, sans requête par lot.
+        wake = ("extract(epoch from %swake_at)::float8 as wake_ts, "
+                "extract(epoch from %swake_claim_at)::float8 as wake_claim_ts"
+                % ((col,) * 2))
         lifecycle_columns = ("%slegacy_state AS legacy_state, "
                              "%sworkflow_stage AS workflow_stage" % (col, col))
     else:
@@ -262,7 +266,9 @@ def item_columns(db, ref: str | None = None, migrations: str | None = None) -> s
                     "::timestamptz)::float8 AS external_claimed_ts")
         unique_ref = "to_jsonb(work_items)->>'unique_ref' AS unique_ref"
         wake = ("extract(epoch from (to_jsonb(work_items)->>'wake_at')::timestamptz)::float8"
-                " as wake_ts")
+                " as wake_ts, "
+                "extract(epoch from (to_jsonb(work_items)->>'wake_claim_at')"
+                "::timestamptz)::float8 as wake_claim_ts")
         lifecycle_columns = ("to_jsonb(work_items)->>'legacy_state' AS legacy_state, "
                              "to_jsonb(work_items)->>'workflow_stage' AS workflow_stage")
     if ref:
@@ -1133,6 +1139,9 @@ class WorkItems(interface.WorkItems):
         done = tuple(sorted(lifecycle.COMPLETED))
         done_in = ", ".join(["%s"] * len(done))
         active_in = ", ".join(["%s"] * len(active))
+        external_claim = ("w.external_claim_session"
+                          if has_current_item_columns(self.db)
+                          else "to_jsonb(w)->>'external_claim_session'")
         rows = self.db.query(
             "SELECT assignee, max(activity_ts) AS latest_updated_ts,"
             " CASE WHEN count(*) FILTER (WHERE state NOT IN (%s)) < %d"
@@ -1143,11 +1152,17 @@ class WorkItems(interface.WorkItems):
             # la même valeur (None), sinon held_actions changerait de résultat.
             "     'planned_start', NULL,"
             "     'wake_ts', extract(epoch from wake_at)::float8,"
+            # #10759 : la revendication du réveil et la prise externe gardent
+            # #9961 ; projetées avec la réduction, sans lecture par lot.
+            "     'wake_claim_ts', wake_claim_ts,"
+            "     'external_claim_session', external_claim_session,"
             "     'updated_ts', updated_ts, 'activity_ts', activity_ts)"
             "   ORDER BY updated_at DESC, id DESC) FILTER (WHERE state NOT IN (%s)), '[]'::jsonb)"
             " END AS open"
             " FROM ("
             "   SELECT w.id, w.assignee, w.state, w.updated_at, w.wake_at,"
+            "          extract(epoch from w.wake_claim_at)::float8 AS wake_claim_ts,"
+            "          %s AS external_claim_session,"
             "          extract(epoch from w.updated_at)::float8 AS updated_ts,"
             "          CASE WHEN w.state IN (%s)"
             "               THEN extract(epoch from w.updated_at)::float8"
@@ -1169,7 +1184,7 @@ class WorkItems(interface.WorkItems):
             "    WHERE w.assignee = ANY(%%s::text[])"
             " ) a"
             " GROUP BY assignee"
-            % (done_in, limit, done_in, active_in, active_in),
+            % (done_in, limit, done_in, external_claim, active_in, active_in),
             (*done, *done, *active, interface.UNKNOWN_ACTOR, *active, names))
         found = {row["assignee"]: row for row in rows}
         out = {}
