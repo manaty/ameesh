@@ -25,6 +25,7 @@ from ameesh import review_designation_pg as pg
 
 from .support import PgTestCase
 from .test_10398_repair_proof import WITNESS, ToyRepo, plan
+from .test_2447_review_designation_activation import _ActivationFixture
 from .test_6661_risk_trace import BASE, FAMILIES, SHA_A, inputs, policy
 
 TIP = "e" * 40
@@ -70,6 +71,83 @@ class MarkTest(PgTestCase):
         lot, mark = self.designate("")
         self.assertNotIn("target_tip", mark)
         self.assertEqual(rpf.recorded_base(self.db, lot, mark["freeze"]["id"]), BASE)
+
+
+class FrozenTipTest(_ActivationFixture, PgTestCase):
+    """Avis cx2 et dev3 sur 81fcb831152c : la pointe est figée par la première
+    marque du gel et réutilisée par la redésignation, la continuation d'un
+    regel et le reseat, même quand la cible a avancé entre-temps."""
+
+    def mark_of(self, note):
+        return json.loads(note.partition(": ")[2])
+
+    def advance_target(self):
+        """La cible avance (un autre lot fusionné) sans toucher la tête du lot."""
+        current = self.repo.git("rev-parse", "--abbrev-ref", "HEAD")
+        self.repo.git("checkout", "-q", "-b", "cible", self.base)
+        self.repo.write("src/ameesh/autre.py", "autre\n")
+        advanced = self.repo.commit("autre lot")
+        self.repo.git("checkout", "-q", current)
+        self.db.execute("UPDATE work_items SET branch_target = %s WHERE id = %s",
+                        (advanced, self.lot))
+        return advanced
+
+    def freeze_id(self):
+        return int(self.mark_of(self.marks()[-1])["freeze"]["id"])
+
+    def test_premiere_marque_porte_la_pointe_du_gel(self):
+        _, out = self.freeze()
+        self.assertEqual(out["state"], "designated", out)
+        self.assertEqual(self.mark_of(self.marks()[-1])["target_tip"], self.base)
+        self.assertEqual(rpf.recorded_base(self.db, self.lot, self.freeze_id()),
+                         self.base)
+
+    def test_redesignation_apres_avancement_garde_la_pointe(self):
+        self.freeze()
+        freeze_id = self.freeze_id()
+        before = len(self.marks())
+        advanced = self.advance_target()
+        activation.designate(self.cfg, self.db, self.lot, force=True)
+        marks = self.marks()
+        self.assertGreater(len(marks), before, "la redésignation écrit sa marque")
+        latest = self.mark_of(marks[-1])
+        self.assertEqual(latest["freeze"]["id"], freeze_id)
+        self.assertEqual(latest["target_tip"], self.base)
+        self.assertNotEqual(latest["target_tip"], advanced)
+        self.assertEqual(rpf.recorded_base(self.db, self.lot, freeze_id), self.base)
+
+    def test_reseat_garde_la_pointe(self):
+        self.freeze()
+        freeze_id = self.freeze_id()
+        advanced = self.advance_target()
+        # le commit direct de `_reseat` (hors `_TracedPort`) passe au port la
+        # pointe relue à ce passage : le port garde celle figée au gel
+        freeze = {"id": freeze_id, "sha": self.frozen}
+        pg.PgPort(self.db).commit(
+            self.lot, freeze=dict(freeze, target_tip=advanced), required=1,
+            state=rd.DESIGNATED, reviewers=[{"name": "r1", "family": "claude"}],
+            missing=0, why="covered",
+            authors=(), policy_ref="canon@x", force=True)
+        self.assertEqual(self.mark_of(self.marks()[-1])["target_tip"], self.base)
+
+    def test_continuation_d_un_regel_porte_la_pointe(self):
+        self.freeze()
+        self.repo.write("src/ameesh/mail.py", "head2\n")
+        self.frozen = self.repo.commit("head2")
+        self.receipts()
+        second = work.milestone(self.db, self.lot, "frozen", sha=self.frozen,
+                                actor="author", on_frozen=lambda *a: {},
+                                after_commit=[])
+        out = activation.designate(self.cfg, self.db, self.lot,
+                                   freeze={"id": int(second["id"]),
+                                           "sha": str(second["sha"])})
+        self.assertTrue(out.get("continued"), out)
+        continued = [note for note in self.notes()
+                     if note.startswith(pg.continued_mark_prefix(self.lot))]
+        self.assertEqual(pg.continued_mark_of(continued[-1])["target_tip"], self.base)
+        # la preuve A8 lit la continuation seule de ce gel
+        self.assertEqual(rpf.recorded_base(self.db, self.lot, int(second["id"])),
+                         self.base)
 
 
 class ProofTest(PgTestCase):

@@ -4353,7 +4353,10 @@ def _continued_in_transaction(tx, item: Mapping, inputs: "Inputs",
         canon_lowering=int((getattr(inputs.policy, "canon_lowering", None)
                             or {}).get("floor") or 0),
         canon_lowering_lowered=canon_lowering.lowered_of(
-            getattr(inputs.policy, "canon_lowering", None)))
+            getattr(inputs.policy, "canon_lowering", None)),
+        # #10413 (R4) : la pointe figée au gel, sinon celle de ce passage
+        target_tip=(pg.frozen_target_tip(tx, lot, freeze_id)
+                    or getattr(inputs, "target_tip", "")))
     state = str((item or {}).get("state") or "")
     if base:
         storage.of(tx).work.record_designation_mark(
@@ -6891,8 +6894,11 @@ def reseat(cfg, db, lot: int, *, freeze: Mapping, kept: Sequence[Mapping],
             else:
                 out = _selection(inputs, port, kept=port.kept)
             if out.get("state") == "manual" and (port.kept or gate_open):
+                # #10413 (R4) : ce commit direct ne passe pas par
+                # `_TracedPort` ; le port reprend la pointe figée du gel.
                 out = port.commit(
-                    int(lot), freeze=out.get("freeze") or freeze,
+                    int(lot), freeze=dict(out.get("freeze") or freeze,
+                                          target_tip=getattr(inputs, "target_tip", "")),
                     required=int(out.get("required") or 0), state=rd.DESIGNATED,
                     reviewers=(), missing=0,
                     why=GATE_COVERED_WHY if gate_open else COVERED_WHY,
