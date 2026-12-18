@@ -306,8 +306,10 @@ def recorded_base(db, lot: int, freeze_id: int) -> str | None:
     """La base enregistrée au gel `freeze_id` du lot, ou None si illisible.
 
     Lecture seule des marques de désignation de **ce** gel (la plus récente
-    décide), par leur texte : `base`, sinon `risk_trace.base`. Seul un commit
-    complet est une base ; une marque illisible ne fournit rien."""
+    décide), par leur texte : `target_tip` (#10413, la pointe de la cible au
+    gel), sinon `base`, sinon `risk_trace.base` (le début du delta, marques
+    antérieures). Seul un commit complet est une base ; une marque illisible
+    ne fournit rien."""
     patterns = ["%s%d:%d:%%" % (prefix, int(lot), int(freeze_id))
                 for prefix in MARK_PREFIXES]
     rows = db.query(
@@ -326,7 +328,8 @@ def recorded_base(db, lot: int, freeze_id: int) -> str | None:
             continue
         trace = mark.get("risk_trace") if isinstance(mark.get("risk_trace"),
                                                      Mapping) else {}
-        for value in (mark.get("base"), trace.get("base")):
+        for value in (mark.get("target_tip"), mark.get("base"),
+                      trace.get("base")):
             text = str(value or "").strip().lower()
             if _FULL_SHA.fullmatch(text):
                 return text

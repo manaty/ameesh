@@ -298,7 +298,7 @@ def _mark_note(lot: int, freeze_id: int, *, state: str, required: int, reviewers
                sent=(), unknown=(), base: str = "", continued=(),
                previous_freeze: Optional[Mapping] = None,
                risk_trace: Optional[Mapping] = None,
-               manual=()) -> str:
+               manual=(), target_tip: str = "") -> str:
     payload = {
         "state": state,
         "required": int(required),
@@ -339,6 +339,11 @@ def _mark_note(lot: int, freeze_id: int, *, state: str, required: int, reviewers
     if base:
         # #6365 : le début du delta désigné ; la porte relit la même plage.
         payload["base"] = base
+    tip = plan_git.full_commit_id(target_tip)
+    if tip:
+        # #10413 (R4) : la pointe de la cible au gel ; la preuve A8 la lit
+        # avant `base` (une cible déjà corrigée n'est jamais « rouge avant »).
+        payload["target_tip"] = tip
     trace = _risk_trace(risk_trace, freeze_id=freeze_id, sha=sha, base=base)
     if trace is not None:
         # #6661 : observation, sauf `required_from.canon_lowering` que la
@@ -949,7 +954,8 @@ class PgPort:
                           authors=authors, policy_ref=policy_ref, sha=sha,
                           sent=deposited, unknown=unknown_authors, base=base,
                           risk_trace=risk_trace, continued=continued,
-                          previous_freeze=context.get("freeze"), manual=manual)
+                          previous_freeze=context.get("freeze"), manual=manual,
+                          target_tip=str(freeze.get("target_tip") or ""))
         if base:
             # #6365 : la preuve passe par l'écrivain système, hors contrat L107.
             ops.record_designation_mark(lot, str(rows[0].get("state") or ""), text,

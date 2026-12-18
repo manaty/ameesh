@@ -3906,6 +3906,7 @@ def capacity(*, agents: Iterable[Mapping[str, Any]],
              turns: Iterable[Mapping[str, Any]] = (),
              startable: Iterable[Mapping[str, Any]] = (),
              footprint: Mapping[int, Iterable[Mapping[str, Any]]] | None = None,
+             prerequisites: Mapping[int, Iterable[int]] | None = None,
              open_lots: Iterable[Mapping[str, Any]] = (),
              packet_waits: Iterable[Mapping[str, Any]] = (),
              roadmap_notes: Iterable[Mapping[str, Any]] = (),
@@ -4097,6 +4098,19 @@ def capacity(*, agents: Iterable[Mapping[str, Any]],
         if lot.get("type") == "improvement":
             basket_by.setdefault(projects_mod.lot_project(lot) or "",
                                  []).append(int(lot["id"]))
+    # #10413 : un lot qu'un prérequis déclaré encore ouvert retient (attente
+    # `dependency` de `planned_waits`) n'est ni démarrable ni sous empreinte ;
+    # il attend son prérequis, pas un découpage.
+    prerequisite_by: dict[str, list[dict]] = {}
+    for ident, blockers in sorted((prerequisites or {}).items()):
+        ident = int(ident)
+        if ident in footprint or not blockers:
+            continue
+        lot = lots_by_id.get(ident) or {}
+        prerequisite_by.setdefault(projects_mod.lot_project(lot) or "", []).append({
+            "lot": ident, "state": lot.get("state") or "",
+            "blockers": [{"id": int(b), "state": (lots_by_id.get(int(b)) or {})
+                          .get("state") or "?"} for b in sorted(blockers)]})
     decoupage: dict[str, dict] = {}
     for lot in lots_by_id.values():
         project = _decoupage_project(lot)
@@ -4243,7 +4257,8 @@ def capacity(*, agents: Iterable[Mapping[str, Any]],
     projects_out = []
     alerts = []
     for project in sorted(set(by_project) | {p for p in startable_by if p}
-                          | {p for p in footprint_by if p}):
+                          | {p for p in footprint_by if p}
+                          | {p for p in prerequisite_by if p}):
         if not project:
             continue
         entry = summary(by_project.get(project, []), project)
@@ -4252,6 +4267,7 @@ def capacity(*, agents: Iterable[Mapping[str, Any]],
         entry["basket_lots"] = sorted(basket_by.get(project, []))
         entry["footprint_lots"] = sorted(footprint_by.get(project, []),
                                          key=lambda row: row["lot"])
+        entry["prerequisite_lots"] = prerequisite_by.get(project, [])
         entry["live_excluded"] = dict(sorted(
             live_excluded.get(project, {}).items()))
         entry["decoupage"] = decoupage.get(project)
@@ -4288,6 +4304,9 @@ def capacity(*, agents: Iterable[Mapping[str, Any]],
         quiet = (entry["decoupage"] or {}).get("quiet_s")
         fallback = bool(entry["decoupage"] is not None
                         and not entry["startable_lots"]
+                        # #10413 : le découpage n'est dû qu'en l'absence
+                        # d'un lot qui attend son prérequis
+                        and not entry["prerequisite_lots"]
                         and entry.get("roadmap_exhausted") is None
                         and window is None
                         and hold is None
@@ -4304,6 +4323,7 @@ def capacity(*, agents: Iterable[Mapping[str, Any]],
                 "startable_lots": entry["startable_lots"][:20],
                 "basket_lots": entry["basket_lots"][:20],
                 "footprint_lots": active_footprint[:20],
+                "prerequisite_lots": entry["prerequisite_lots"][:20],
                 "decoupage": entry["decoupage"],
                 "fallback": fallback,
                 "gesture": _capacity_gesture(
@@ -4375,6 +4395,10 @@ def _capacity_gesture(project: str, entry: Mapping[str, Any], *,
                         "d'une heure : le repli de l'%s (niveau 1) est dû"
                         % (entry["decoupage"]["lot"], AUDITOR_ROLES[0]))
         return gesture
+    if entry.get("prerequisite_lots"):
+        # #10413 : le geste est celui du prérequis ; le découpage n'est
+        # désigné qu'en l'absence d'un lot qui l'attend.
+        return head + _prerequisite_gesture(entry["prerequisite_lots"])
     if hold_text:
         return head + "le lot de découpage #%d est %s" % (entry["decoupage"]["lot"], hold_text)
     if entry.get("decoupage"):
@@ -4382,6 +4406,18 @@ def _capacity_gesture(project: str, entry: Mapping[str, Any], *,
                        "heure, sans lot démarrable — l'%s crée les lots (niveau 1, "
                        "spec §2.2)" % (entry["decoupage"]["lot"], AUDITOR_ROLES[0]))
     return head + "aucun lot de découpage ouvert — l'ouvrir au pilote (spec #3256 §2.2)"
+
+
+def _prerequisite_gesture(rows: Iterable[Mapping[str, Any]]) -> str:
+    """#10413 : « #V4 (intake) en attente de prérequis #V3 (build) » ; le geste
+    dû porte sur le prérequis, ni sur l'assignation ni sur le découpage."""
+    parts = ["#%d (%s) en attente de prérequis %s" % (
+        int(row["lot"]), row.get("state") or "intake",
+        ", ".join("#%d (%s)" % (int(b["id"]), b.get("state") or "?")
+                  for b in row.get("blockers") or ()))
+        for row in rows]
+    return ("lots en attente de prérequis : %s — le geste dû porte sur le "
+            "prérequis (livraison), pas sur le découpage" % " ; ".join(parts))
 
 
 def _footprint_gesture(rows: Iterable[Mapping[str, Any]]) -> str:
@@ -5286,9 +5322,13 @@ def read_capacity(db, *, cfg=None, now: float, hours: int, turns: list,
         # refuse) et se lit à part, avec ses bloqueurs et leur état (#4561).
         footprint = sous_utilisation.footprint_blockers(db, waiting, lots,
                                                         store=store)
-        startable, _blocked = sous_utilisation.split_startable(waiting, waits,
-                                                               footprint)
-        return startable, footprint
+        startable, blocked = sous_utilisation.split_startable(waiting, waits,
+                                                              footprint)
+        # #10413 : les lots retenus par un prérequis déclaré encore ouvert
+        prerequisites = {ident: list(wait.get("lots") or ())
+                         for ident, wait in blocked.items()
+                         if (wait or {}).get("what") == "dependency"}
+        return startable, footprint, prerequisites
 
     def budget_holds(rows):
         if cfg is None:
@@ -5308,8 +5348,9 @@ def read_capacity(db, *, cfg=None, now: float, hours: int, turns: list,
         if (hold := creation_gate.project_hold(db, project, cfg=cfg, now=now)) is not None
     }, {})
 
-    startable, footprint = (attempt("startable lots", startable_lots, ([], {}))
-                            if lots else ([], {}))
+    startable, footprint, prerequisites = (
+        attempt("startable lots", startable_lots, ([], {}, {}))
+        if lots else ([], {}, {}))
     # la tenue de budget ne se lit que pour les agents au repos (comme
     # `idle_capacity`) : un agent occupé n'entre pas dans la part au repos
     idle = sous_utilisation.idle_agents(
@@ -5338,7 +5379,8 @@ def read_capacity(db, *, cfg=None, now: float, hours: int, turns: list,
     losses = attempt("account gauges", lambda: plan_losses(
         sous_utilisation.latest_account_gauges(db, now), now), [], gating=False)
     out = capacity(agents=listing, turns=turns, startable=startable,
-                   footprint=footprint, open_lots=lots, packet_waits=packet_waits,
+                   footprint=footprint, prerequisites=prerequisites,
+                   open_lots=lots, packet_waits=packet_waits,
                    roadmap_notes=notes, roadmap_exhausted=roadmap_exhausted,
                    window_waits=list(window_waits or ()),
                    project_holds=project_holds,
@@ -5430,6 +5472,11 @@ def _capacity_text(cap: Mapping[str, Any] | None) -> list[str]:
                 ", ".join("%s %d" % item for item in live.items())))
         if row.get("footprint_lots"):
             parts.append("%d en attente d'empreinte" % len(row["footprint_lots"]))
+        for waiting in row.get("prerequisite_lots") or ():
+            # #10413 : nommé, comme le geste de l'alerte
+            parts.append("#%d en attente de prérequis %s" % (
+                int(waiting["lot"]), ", ".join(
+                    "#%d" % int(b["id"]) for b in waiting.get("blockers") or ())))
         if row.get("footprint_packet_wait_lots"):
             parts.append("%d empreinte(s) : paquet attendu depuis moins de 2 h"
                          % len(row["footprint_packet_wait_lots"]))
