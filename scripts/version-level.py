@@ -109,8 +109,14 @@ class Error(RuntimeError):
     pass
 
 
+def _git(*args: str) -> list[str]:
+    """`git` in `REPO`, trusted whoever owns it: a checkout copied into a
+    guest belongs to another user, and git refuses it otherwise (#10775)."""
+    return ["git", "-c", "safe.directory=" + str(pathlib.Path(REPO).resolve()), *args]
+
+
 def git(*args: str) -> str:
-    proc = subprocess.run(["git", *args], capture_output=True, text=True, cwd=REPO)
+    proc = subprocess.run(_git(*args), capture_output=True, text=True, cwd=REPO)
     if proc.returncode:
         raise Error("git %s: %s" % (" ".join(args), proc.stderr.strip()))
     return proc.stdout
@@ -119,7 +125,7 @@ def git(*args: str) -> str:
 def blobs(ref: str, names: list[str]) -> dict[str, str]:
     """The text of each file `names` at `ref`, read by one `git cat-file`
     (one `git show` per file cost a process each, #10773)."""
-    proc = subprocess.run(["git", "cat-file", "--batch"], capture_output=True, cwd=REPO,
+    proc = subprocess.run(_git("cat-file", "--batch"), capture_output=True, cwd=REPO,
                           input="".join("%s:%s\n" % (ref, n) for n in names).encode())
     if proc.returncode:
         raise Error("git cat-file: %s" % proc.stderr.decode(errors="replace").strip())

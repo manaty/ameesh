@@ -12,6 +12,7 @@ import contextlib
 import gc
 import importlib.util
 import io
+import os
 import pathlib
 import shutil
 import subprocess
@@ -516,6 +517,17 @@ class VersionLevelTest(unittest.TestCase):
         ok, message = vl.verdict((1, 9, 0), (1, 10, 0), "patch", ["package code changed"])
         self.assertTrue(ok)
         self.assertIn("above the patch found", message)
+
+    def test_a_repository_owned_by_another_user(self):
+        # #10775: a checkout copied into a guest belongs to another user; git
+        # refuses it as dubious unless told to trust it
+        self._write("src/ameesh/migrations/0002_b.sql", "create table b (y int);\n")
+        self._commit("1.3.0", "feature")
+        with mock.patch.dict(os.environ, {"GIT_TEST_ASSUME_DIFFERENT_OWNER": "1"}):
+            self.assertEqual(subprocess.run(["git", "ls-tree", "HEAD"], cwd=self.repo,
+                                            capture_output=True).returncode, 128)
+            self.assertIn("show", vl.surface("HEAD")["command"])
+            self.assertEqual(vl.level("v1.2.3", "HEAD")[0], "minor")
 
     def test_not_a_version_pr(self):
         self._write("src/ameesh/migrations/0002_b.sql", "create table b (y int);\n")
