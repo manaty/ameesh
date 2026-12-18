@@ -66,6 +66,8 @@ in the checkout that holds this script, whatever the current directory.
 from __future__ import annotations
 
 import ast
+import bisect
+import gc
 import pathlib
 import re
 import subprocess
@@ -107,11 +109,36 @@ class Error(RuntimeError):
     pass
 
 
+def _git(*args: str) -> list[str]:
+    """`git` in `REPO`, trusted whoever owns it: a checkout copied into a
+    guest belongs to another user, and git refuses it otherwise (#10775)."""
+    return ["git", "-c", "safe.directory=" + str(pathlib.Path(REPO).resolve()), *args]
+
+
 def git(*args: str) -> str:
-    proc = subprocess.run(["git", *args], capture_output=True, text=True, cwd=REPO)
+    proc = subprocess.run(_git(*args), capture_output=True, text=True, cwd=REPO)
     if proc.returncode:
         raise Error("git %s: %s" % (" ".join(args), proc.stderr.strip()))
     return proc.stdout
+
+
+def blobs(ref: str, names: list[str]) -> dict[str, str]:
+    """The text of each file `names` at `ref`, read by one `git cat-file`
+    (one `git show` per file cost a process each, #10773)."""
+    proc = subprocess.run(_git("cat-file", "--batch"), capture_output=True, cwd=REPO,
+                          input="".join("%s:%s\n" % (ref, n) for n in names).encode())
+    if proc.returncode:
+        raise Error("git cat-file: %s" % proc.stderr.decode(errors="replace").strip())
+    out, data, at = {}, proc.stdout, 0
+    for name in names:
+        end = data.index(b"\n", at)
+        header = data[at:end].split()
+        if len(header) != 3:
+            raise Error("git cat-file %s:%s: %s" % (ref, name, data[at:end].decode()))
+        at, size = end + 1, int(header[2])
+        out[name] = data[at:at + size].decode()
+        at += size + 1
+    return out
 
 
 def version_at(ref: str) -> tuple[int, int, int]:
@@ -223,7 +250,29 @@ def _sql(text: str, block: bool = False) -> str:
     return "".join(out)
 
 
+#: the calls that add a command or an option (`_Parsers.visit_Call`): a
+#: function that reaches none of them, itself or through its callees, adds
+#: nothing and is not run (#10773)
+_FILLERS = ("add_parser", "add_argument")
+_FILLS = ("", "<fills>")
 _NESTED = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+#: nodes that hold neither a call, an import nor a scope: never walked into
+_LEAVES = (ast.Name, ast.Constant, ast.expr_context, ast.operator, ast.cmpop,
+           ast.unaryop, ast.boolop)
+
+
+def _children(node) -> list:
+    """`ast.iter_child_nodes` without the leaves (#10773: the package is
+    walked twice, its leaves were most of the time)."""
+    out = []
+    for field in node._fields:
+        value = getattr(node, field, None)
+        if isinstance(value, list):
+            out += [one for one in value
+                    if isinstance(one, ast.AST) and not isinstance(one, _LEAVES)]
+        elif isinstance(value, ast.AST) and not isinstance(value, _LEAVES):
+            out.append(value)
+    return out
 
 
 def _scope(nodes):
@@ -234,7 +283,7 @@ def _scope(nodes):
         node = todo.pop()
         yield node
         if not isinstance(node, _NESTED):
-            todo.extend(ast.iter_child_nodes(node))
+            todo.extend(_children(node))
 
 
 def _alias(tree: ast.Module, modules: dict[str, str]) -> str | None:
@@ -301,16 +350,18 @@ class _Package:
     of another module (`plan_cli.add_parsers(work_sub, cmd_work)`) fills the
     caller's command, not the top level."""
 
-    def __init__(self, trees: dict[str, tuple[ast.Module, bool]]):
+    def __init__(self, trees: dict[str, tuple[ast.Module, bool, str | None]]):
         self.commands: set[str] = set()
         self.options: set[str] = set()
-        self.files = {module: _Parsers(tree, module, self, init)
-                      for module, (tree, init) in trees.items()}
+        self.files = {module: _Parsers(tree, module, self, init, text)
+                      for module, (tree, init, text) in trees.items()}
         #: a deprecated import path aliasing the module it moved to
         #: (`sys.modules[__name__]`, #4382): the parser it registers is the
         #: real module's
         self.redirects = {}
         for module, parsers in self.files.items():
+            if not parsers.may_alias:
+                continue
             target = _alias(parsers.tree, parsers.top[0])
             if target is not None and target != module:
                 self.redirects[module] = target
@@ -328,8 +379,25 @@ class _Package:
         #: functions called somewhere in the package: their callers say
         #: which parser they fill, so they are never also read as filling the
         #: top level (inlining such a helper, or moving it, changes nothing)
-        self.called = {self.resolve(callee) for parsers in self.files.values()
-                       for callee in parsers.calls()} - {None}
+        graph = {}
+        for module, parsers in self.files.items():
+            for name, (callees, fills) in parsers.calls().items():
+                graph[(module, name)] = ({self.resolve(c) for c in callees} - {None}, fills)
+        self.called = set().union(*(callees for callees, _ in graph.values()))
+        #: the functions that fill a parser, themselves or through a callee:
+        #: running any other adds nothing (#10773: running them all cost
+        #: most of the time once the package passed 20 MB)
+        self.fills = {key for key, (_, fills) in graph.items() if fills}
+        callers: dict = {}
+        for key, (callees, _) in graph.items():
+            for callee in callees:
+                callers.setdefault(callee, []).append(key)
+        todo = list(self.fills)
+        while todo:
+            for caller in callers.get(todo.pop(), ()):
+                if caller not in self.fills:
+                    self.fills.add(caller)
+                    todo.append(caller)
 
     def redirect(self, module: str) -> str:
         """The module an alias path hands back, following the chain."""
@@ -379,8 +447,19 @@ class _Parsers(ast.NodeVisitor):
     entries."""
 
     def __init__(self, tree: ast.Module, module: str = "?", package: "_Package | None" = None,
-                 init: bool = False):
+                 init: bool = False, text: str | None = None):
         self.tree = tree
+        #: the lines that hold `import`, when the text is known: a function
+        #: or class without one imports nothing, its body is not read for it
+        self.import_lines = None
+        if text is not None:
+            self.import_lines, line, at = [], 1, 0
+            for found in re.finditer(r"\bimport\b", text):
+                line += text.count("\n", at, found.start())
+                at = found.start()
+                self.import_lines.append(line)
+        #: `sys.modules[__name__] = …` (`_alias`) needs the word
+        self.may_alias = text is None or "modules" in text
         self.module = module
         self.init = init
         self.package = package
@@ -395,7 +474,7 @@ class _Parsers(ast.NodeVisitor):
         #: names a function imports itself: they hide the module's functions
         self.own: dict[str, set[str]] = {}
         for name, function in self.functions.items():
-            modules, imported = _imports(function.body, module, init)
+            modules, imported = self._imports(function)
             self.scopes[name] = (dict(self.top[0], **modules), dict(self.top[1], **imported))
             self.own[name] = set(modules) | set(imported)
         self.modules, self.imported = self.top
@@ -410,6 +489,14 @@ class _Parsers(ast.NodeVisitor):
         #: nests, neither method, lambda nor inner class
         self.outer = None
 
+    def _imports(self, node) -> tuple[dict[str, str], dict[str, tuple[str, str]]]:
+        """The imports of the scope of a function or class `node`."""
+        if self.import_lines is not None:
+            at = bisect.bisect_left(self.import_lines, node.lineno)
+            if at == len(self.import_lines) or self.import_lines[at] > node.end_lineno:
+                return {}, {}
+        return _imports(node.body, self.module, self.init)
+
     @property
     def commands(self) -> set[str]:
         return self.package.commands
@@ -418,20 +505,25 @@ class _Parsers(ast.NodeVisitor):
     def options(self) -> set[str]:
         return self.package.options
 
-    def calls(self):
-        """The callees of every call of the file, each read in its scope."""
+    def calls(self) -> dict[str | None, tuple[list[tuple[str, str]], bool]]:
+        """The callees of every call of the file, each read in its scope:
+        {function (None: the module): (callees, does it call `add_parser` or
+        `add_argument` itself)}."""
         scopes = [(None, [n for n in self.tree.body if n not in self.functions.values()])]
         scopes += [(name, function.body) for name, function in self.functions.items()]
         saved = self.modules, self.imported, self.local
-        found: list[tuple[str, str]] = []
+        out = {}
         try:
             for name, nodes in scopes:
                 self.modules, self.imported = self.scopes.get(name, self.top)
                 self.local = self.own.get(name, set())
+                found: list = []
                 self._calls(nodes, found)
+                fills = _FILLS in found
+                out[name] = ([c for c in found if c is not _FILLS], fills)
         finally:
             self.modules, self.imported, self.local = saved
-        return found
+        return out
 
     def _calls(self, nodes, found: list, outer=None) -> None:
         """The callees of the calls in `nodes`; a class body is read with its
@@ -453,18 +545,22 @@ class _Parsers(ast.NodeVisitor):
                 inside = self.modules, self.imported, self.local
                 self.modules, self.imported, self.local = outer
                 try:
-                    self._calls(ast.iter_child_nodes(node), found)
+                    self._calls(_children(node), found)
                 finally:
                     self.modules, self.imported, self.local = inside
                 continue
-            if isinstance(node, ast.Call) and self.callee(node.func):
-                found.append(self.callee(node.func))
-            self._calls(ast.iter_child_nodes(node), found, outer)
+            if isinstance(node, ast.Call):
+                callee = self.callee(node.func)
+                if callee:
+                    found.append(callee)
+                if isinstance(node.func, ast.Attribute) and node.func.attr in _FILLERS:
+                    found.append(_FILLS)
+            self._calls(_children(node), found, outer)
 
     def _enter_class(self, node) -> None:
         """The scope of a class body: the one around it, with its own imports
         on top (they hide a module function of the same name)."""
-        modules, imported = _imports(node.body, self.module, self.init)
+        modules, imported = self._imports(node)
         self.modules = dict(self.modules, **modules)
         self.imported = dict(self.imported, **imported)
         self.local = self.local | set(modules) | set(imported)
@@ -585,7 +681,7 @@ class _Parsers(ast.NodeVisitor):
         if callee is not None and self.package is not None:
             callee = self.package.resolve(callee)
             parsers, function = self.package.function(callee) if callee else (None, None)
-            if function is None:
+            if function is None or callee not in self.package.fills:
                 return
             if callee in self.package.stack:
                 self.package.cut = min(self.package.cut, self.package.stack.index(callee))
@@ -689,26 +785,39 @@ class _Parsers(ast.NodeVisitor):
         for statement in self.tree.body:
             self.visit(statement)
         for function in self.functions.values():
+            if (self.module, function.name) not in self.package.fills:
+                continue
             self.run(function, {},
                      unbound=(self.module, function.name) not in self.package.called)
 
 
 def surface(ref: str) -> dict[str, set[str]]:
     """The commands (with their aliases), the option strings of each command
-    and the settings of the package at `ref`."""
+    and the settings of the package at `ref`. The cyclic collector is off
+    meanwhile: the millions of nodes of the trees hold no cycle, and the
+    collections they set off cost as much as the parsing (#10773)."""
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        return _surface(ref)
+    finally:
+        if enabled:
+            gc.enable()
+
+
+def _surface(ref: str) -> dict[str, set[str]]:
     out: dict[str, set[str]] = {"command": set(), "option": set(), "setting": set()}
     names = [n for n in git("ls-tree", "-r", "--name-only", ref, "--", SOURCES).split()
              if n.endswith(".py")]
     trees = {}
-    for name in names:
-        text = git("show", "%s:%s" % (ref, name))
+    for name, text in blobs(ref, names).items():
         try:
             tree = ast.parse(text, filename=name)
         except SyntaxError as exc:
             raise Error("%s at %s: %s" % (name, ref, exc))
         module = name[len(SOURCES):-3].replace("/", ".")
         init = module == "__init__" or module.endswith(".__init__")
-        trees[module[:-len("__init__")].rstrip(".") if init else module] = (tree, init)
+        trees[module[:-len("__init__")].rstrip(".") if init else module] = (tree, init, text)
         if name == SOURCES + "main.py":
             for one, several in _MAIN_COMMAND.findall(text):
                 out["command"].update([one] if one else re.findall(r"""["']([\w-]+)["']""",
