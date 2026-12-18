@@ -40,7 +40,8 @@ def reduce_activity(rows, *, limit=1000):
         open_rows = None
     else:
         open_rows = [dict({key: lot.get(key) for key in
-                           ('id', 'state', 'assignee', 'planned_start', 'wake_ts',
+                           ('id', 'state', 'assignee', 'type', 'planned_start',
+                            'wake_ts', 'wake_claim_ts', 'external_claim_session',
                             'updated_ts')},
                           activity_ts=activity_ts(lot))
                      for lot in rows if lot.get('state') not in DONE]
@@ -94,7 +95,9 @@ class SnapshotEquivalenceTest(unittest.TestCase):
 
     def open_lot(self, lot_id, state, **extra):
         return dict(dict(id=lot_id, state=state, assignee='worker',
-                         planned_start=None, wake_ts=None, updated_ts=7000),
+                         type='evolution', planned_start=None, wake_ts=None,
+                         wake_claim_ts=None, external_claim_session=None,
+                         updated_ts=7000),
                     **extra)
 
     def test_idle_evidence_is_identical_with_closed_lots_in_latest_ts(self):

@@ -569,6 +569,9 @@ class Operations(interface.Operations):
                    -- dans le plafond de lots en vol (`work_footprints.is_exempt`)
                    w.source,
                    w.external_executor,
+                   -- #10759 : une prise externe (`ameesh work claim`) est une
+                   -- revendication qui garde #9961 ; lue sans requête par lot.
+                   w.external_claim_session,
                    -- #5424 N2 : le ticket du lot retenu (`review_family_paused`)
                    w.issue_ref,
                    -- #2335 : l'appartenance à un paquet se lit sur le porteur
@@ -581,6 +584,9 @@ class Operations(interface.Operations):
                    -- composition enregistrée après lui (recomposition en cours)
                    extract(epoch from w.branch_head_at)::float8 AS branch_head_ts,
                    extract(epoch from w.wake_at)::float8 AS wake_ts,
+                   -- #10759 : bail de livraison du réveil (`wake_claim_at`) ;
+                   -- un claim vivant interdit le gel du réveil en attente humaine.
+                   extract(epoch from w.wake_claim_at)::float8 AS wake_claim_ts,
                    to_char(w.planned_start, 'YYYY-MM-DD') AS planned_start,
                    CASE WHEN left(btrim(w.branch), 12) = 'integration/' THEN w.body END AS body,
                    to_jsonb(w.reviewers) AS reviewers,
@@ -621,8 +627,12 @@ class Operations(interface.Operations):
                     ("w.legacy_state,", "to_jsonb(w)->>'legacy_state' AS legacy_state,"),
                     ("w.reviewer,", "coalesce(to_jsonb(w)->>'reviewer', '') AS reviewer,"),
                     ("w.external_executor,", "to_jsonb(w)->>'external_executor' AS external_executor,"),
+                    ("w.external_claim_session,",
+                     "to_jsonb(w)->>'external_claim_session' AS external_claim_session,"),
                     ("extract(epoch from w.wake_at)",
                      "extract(epoch from (to_jsonb(w)->>'wake_at')::timestamptz)"),
+                    ("extract(epoch from w.wake_claim_at)",
+                     "extract(epoch from (to_jsonb(w)->>'wake_claim_at')::timestamptz)"),
                     ("to_jsonb(w.reviewers)", "to_jsonb(w)->'reviewers'"),
                     ("w.workflow_ref", "to_jsonb(w)->>'workflow_ref'")):
                 sql = sql.replace(direct, repli)

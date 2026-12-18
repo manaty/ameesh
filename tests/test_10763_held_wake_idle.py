@@ -42,9 +42,12 @@ def agent(**extra):
 
 def held_lot(**extra):
     # Wake ten minutes away (inside both the 30-min rest and 15-min wake
-    # horizons), hold posed before it: still blocking at NOW.
+    # horizons), hold posed before it: still blocking at NOW. The reduced
+    # `work.activity` projection carries `type`/planned_start/claims (#56207,
+    # #10759); keep the fixture shape real so its contribution is provable.
     return dict(dict(id=10706, state='intake', assignee='codex1',
-                     planned_start=None, wake_ts=NOW + 600,
+                     type='evolution', planned_start=None, wake_ts=NOW + 600,
+                     wake_claim_ts=None, external_claim_session=None,
                      updated_ts=NOW - 3600), **extra)
 
 
@@ -263,7 +266,8 @@ class TwentyFourHourSimulationTest(unittest.TestCase):
                        turn_started_ts=None, status_since_ts=last_turn,
                        last_turn_ts=last_turn)
             lot = dict(id=10706, state='intake', assignee='codex1',
-                       planned_start=None, wake_ts=wake_ts,
+                       type='evolution', planned_start=None, wake_ts=wake_ts,
+                       wake_claim_ts=None, external_claim_session=None,
                        updated_ts=lot_updated, activity_ts=lot_updated)
             fp = host_idle.project(
                 self.reading(t), list(history), [row], [lot], now=t,

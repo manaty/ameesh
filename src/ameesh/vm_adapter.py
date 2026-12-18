@@ -77,7 +77,7 @@ import uuid
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
-from . import ci_transition_cycle, config, db as db_mod, election, host_idle, host_lifecycle, host_release, storage
+from . import ci_transition_cycle, config, db as db_mod, election, host_idle, host_lifecycle, host_release, planned_waits, storage
 from .storage.postgres.vm_adapter import IDLE_IN_TRANSACTION_S, Queue
 
 
@@ -795,8 +795,60 @@ def hold_freezes(control, holds, host):
     return control.get('mode') == 'draining' and bool(control.get('automatic'))
 
 
+def _frozen_wake_gate(frozen, lot):
+    """#10759: the gate of a due wake currently deferred, or None."""
+    if frozen is None:
+        return None
+    ident = lot.get("id")
+    if ident is None or isinstance(ident, bool):
+        return None
+    try:
+        key = int(ident)
+    except (TypeError, ValueError):
+        return None
+    if hasattr(frozen, "get"):
+        return frozen.get(key) or None
+    return True if key in frozen else None
+
+
+def _scheduled_wake_holds(lot, *, now, horizon, frozen, past_without_frozen=False):
+    """#10759: does this lot's wake still ask the host to be up?
+
+    A future wake inside the horizon always does. A past wake does too unless
+    it was positively found frozen on an open human gate (#8285): then only
+    the 24 h backstop (`FROZEN_WAKE_MAX_DEFER_S`) entering the horizon wakes
+    the host. An un-frozen past wake (gate lifted/answered, or backstop
+    reached, or unreadable gate) wakes a resting host: the deferred wake must
+    be delivered, exactly as #9961 keeps it holding a running host.
+    `past_without_frozen` keeps the historical reading of callers that do not
+    know the gates: the elected-role wake already counted every past wake,
+    `wake_due` only counted future ones."""
+    wake = lot.get("wake_ts")
+    if isinstance(wake, bool) or not isinstance(wake, (float, int)):
+        return False
+    if now <= wake <= now + horizon:
+        return True
+    if wake > now:
+        return False
+    if frozen is None:
+        return past_without_frozen
+    gate = _frozen_wake_gate(frozen, lot)
+    if gate is not None:
+        return not planned_waits.frozen_beyond(lot, now + horizon)
+    return True
+
+
+def _parked_id(lot, parked):
+    """#10763: is this lot id in the effectively parked set?"""
+    try:
+        return lot.get("id") is not None and int(lot["id"]) in parked
+    except (TypeError, ValueError):
+        return False
+
+
 def wake_due(host, control, listing, lots, controls, holds, *, now, horizon, target,
-             ci=None, prevalidation=None, startable=(), due=None, held_lots=()):
+             ci=None, prevalidation=None, startable=(), due=None, frozen=None,
+             held_lots=()):
     """Only necessary capacity: immediate work, scheduled wake, CI queue,
     a due prevalidation (#8537), or a startable unassigned lot (#8419).
 
@@ -804,11 +856,15 @@ def wake_due(host, control, listing, lots, controls, holds, *, now, horizon, tar
     (#9718): the same reading that let the drain through decides the return,
     so a lot waiting on someone else cannot cancel the drain.
     `held_lots` (#10763): lots parked under an active hold; their scheduled
-    wake is a poll, not a reason to wake the host."""
+    wake is a poll, not a reason to wake the host. `frozen` (#10759): due
+    wakes deferred by an open human gate; both share the 24 h/claim rule
+    (`host_idle.parked_lots`)."""
     if host in holds:
         return False
-    parked = {int(ident) for ident in (held_lots or ())
-              if str(ident).lstrip('-').isdigit()}
+    raw_parked = {int(ident) for ident in (held_lots or ())
+                  if str(ident).lstrip('-').isdigit()}
+    parked = host_idle.parked_lots(lots, raw_parked, now=now,
+                                   horizon=now + horizon)
     due = host_release.due_without_parked(due, parked)
     # #10053: a dated manual drain waits for its announced return; the CI
     # queue and a prevalidation demand created by a packet do not cancel the
@@ -840,9 +896,9 @@ def wake_due(host, control, listing, lots, controls, holds, *, now, horizon, tar
                 and a.get('mode') in (None, 'execute') and a.get('status') != 'stopped'
                 and not (set(a.get('admitted_hosts') or ()) - {host}) & available}
     if any(lot.get('assignee') in eligible and lot.get('state') not in host_idle.DONE
-           and isinstance(lot.get('wake_ts'), (float, int))
-           and (lot.get('id') is None or int(lot['id']) not in parked)
-           and now <= lot['wake_ts'] <= now + horizon for lot in lots):
+           and not _parked_id(lot, parked)
+           and _scheduled_wake_holds(lot, now=now, horizon=horizon,
+                                     frozen=frozen) for lot in lots):
         return True
     if not eligible:
         return False
@@ -850,25 +906,37 @@ def wake_due(host, control, listing, lots, controls, holds, *, now, horizon, tar
     return isinstance(deadline, (float, int)) and deadline <= now + horizon
 
 
-def elected_wake_due(role, lots, *, now, horizon, release_due=False, held_lots=()):
-    """A role needs its executor for active mail or a scheduled lot."""
+def elected_wake_due(role, lots, *, now, horizon, release_due=False, frozen=None,
+                     held_lots=()):
+    """A role needs its executor for active mail or a scheduled lot.
+
+    #10759: the same frozen-wake rule as `wake_due` (`_scheduled_wake_holds`):
+    a due wake deferred by an open human gate does not wake the elected role's
+    host before the 24 h backstop, while a gate response/lift or the backstop
+    puts it back in the wake causes. #10763: an active-held lot parked by
+    `host_idle.parked_lots` does not wake the role either."""
     if (role.get('retired_ts') is not None
             or role.get('releve') not in ('election', 'preference')
             or role.get('lease_live') or role.get('status') == 'stopped'
             or role.get('mode') not in (None, 'execute')):
         return False
-    parked = {int(ident) for ident in (held_lots or ())
-              if str(ident).lstrip('-').isdigit()}
+    raw_parked = {int(ident) for ident in (held_lots or ())
+                  if str(ident).lstrip('-').isdigit()}
+    parked = host_idle.parked_lots(lots, raw_parked, now=now,
+                                   horizon=now + horizon)
     scheduled = any(lot.get('assignee') == role.get('name')
                     and lot.get('state') not in host_idle.DONE
-                    and isinstance(lot.get('wake_ts'), (int, float))
-                    and (lot.get('id') is None or int(lot['id']) not in parked)
-                    and lot['wake_ts'] <= now + horizon for lot in lots)
+                    and not _parked_id(lot, parked)
+                    and _scheduled_wake_holds(lot, now=now, horizon=horizon,
+                                              frozen=frozen,
+                                              past_without_frozen=True)
+                    for lot in lots)
     return bool(role.get('vm_wake_mail_id') or role.get('has_pending_prompt') or scheduled or release_due)
 
 
 def elected_wake_target(role, candidates, lots, targets, holds, *, now, horizon,
-                        stalled=(), open_hosts=(), release_due=False, held_lots=()):
+                        stalled=(), open_hosts=(), release_due=False, frozen=None,
+                        held_lots=()):
     """Choose one enrolled candidate for pending work on a lease-free role.
 
     A sleeping candidate has no fresh standing; its declared placement, not
@@ -879,7 +947,8 @@ def elected_wake_target(role, candidates, lots, targets, holds, *, now, horizon,
     already has.
     """
     if not elected_wake_due(role, lots, now=now, horizon=horizon,
-                            release_due=release_due, held_lots=held_lots):
+                            release_due=release_due, frozen=frozen,
+                            held_lots=held_lots):
         return None
     if any(c.get('declared') and c.get('admitted') and c.get('ready')
            and c.get('host') in open_hosts for c in candidates):
@@ -1133,12 +1202,12 @@ def settle_obsolete(db, host):
 
 
 def prepare_elected_wake(db, policy, host, listing, lots, controls, holds, *,
-                         release_roles=(), held_lots=()):
+                         release_roles=(), frozen=None, held_lots=()):
     """Persist a role return before contacting the provider, even if it fails."""
     if host in holds:
         return
-    parked = {int(ident) for ident in (held_lots or ())
-              if str(ident).lstrip('-').isdigit()}
+    raw_parked = {int(ident) for ident in (held_lots or ())
+                  if str(ident).lstrip('-').isdigit()}
     with db.transaction() as tx:
         q = Queue(tx)
         if not q.worker_lock(host):
@@ -1147,6 +1216,8 @@ def prepare_elected_wake(db, policy, host, listing, lots, controls, holds, *,
         if not control or control['claims_open'] or control['mode'] not in ('draining', 'returning'):
             return
         now = q.now()
+        parked = host_idle.parked_lots(
+            lots, raw_parked, now=now, horizon=now + policy['wake_delay_s'])
         # #8121: same open-host evidence as wake_due. A candidate ready on a
         # host whose claims are open (the hub, never an adapter target) takes
         # the role by election; no drained VM is woken for it.
@@ -1156,7 +1227,8 @@ def prepare_elected_wake(db, policy, host, listing, lots, controls, holds, *,
         for role in listing:
             release_due = role.get('name') in release_roles
             if not elected_wake_due(role, lots, now=now, horizon=policy['wake_delay_s'],
-                                    release_due=release_due, held_lots=held_lots):
+                                    release_due=release_due, frozen=frozen,
+                                    held_lots=parked):
                 continue
             status = election.status(tx, role['name'])
             if status.get('holder'):
@@ -1166,14 +1238,16 @@ def prepare_elected_wake(db, policy, host, listing, lots, controls, holds, *,
             if elected_wake_target(role, status['candidates'], lots, policy['targets'], holds,
                                    now=now, horizon=policy['wake_delay_s'], stalled=stalled,
                                    open_hosts=open_hosts, release_due=release_due,
-                                   held_lots=held_lots) == host:
+                                   frozen=frozen, held_lots=parked) == host:
                 q.return_intent(host, reason='elected role wake: %s' % role['name'])
                 q.request(host, control['generation'], control['release_epoch'], 'busy')
                 scheduled = next((lot for lot in lots if lot.get('assignee') == role['name']
                                   and lot.get('state') not in host_idle.DONE
-                                  and isinstance(lot.get('wake_ts'), (int, float))
-                                  and (lot.get('id') is None or int(lot['id']) not in parked)
-                                  and lot['wake_ts'] <= now + policy['wake_delay_s']), None)
+                                  and not _parked_id(lot, parked)
+                                  and _scheduled_wake_holds(
+                                      lot, now=now, horizon=policy['wake_delay_s'],
+                                      frozen=frozen,
+                                      past_without_frozen=True)), None)
                 cause = ({'mail_id': role['vm_wake_mail_id']} if role.get('vm_wake_mail_id')
                          else {'prompt': True} if role.get('has_pending_prompt')
                          else {'lot_id': scheduled.get('id')} if scheduled
@@ -1616,22 +1690,28 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state,
             cfg, db, now=time.time(), horizon=policy['wake_delay_s'])
     except Exception:
         release_roles = ()
+    wake_listing = store.operations.listing()
     open_lots = store.operations.open_lots_activity(None)
-    listing_pre = store.operations.listing()
+    try:
+        frozen = planned_waits.frozen_wakes(
+            db, open_lots, host=host, cfg=cfg, now=time.time(),
+            agents=wake_listing)
+    except Exception:  # noqa: BLE001 - doubt keeps #9961 (no frozen exemption)
+        frozen = {}
     # #10763: a lot under an active hold polls its holder; its scheduled wake
     # must neither show as due work nor wake a drained host. Only lots the
     # decisions below can name matter: scheduled wakes and the open lots of
     # agents whose aggregate `actionable_lots` is non-zero.
-    awake = {row.get('name') for row in listing_pre or ()
+    awake = {row.get('name') for row in wake_listing or ()
              if row.get('actionable_lots')}
     held_lots = host_idle.held_lots(
         db, [lot for lot in open_lots
              if lot.get('wake_ts') is not None or lot.get('assignee') in awake],
         cfg=cfg)
-    prepare_elected_wake(db, policy, host, listing_pre,
-                         open_lots, controls,
+    prepare_elected_wake(db, policy, host, wake_listing, open_lots, controls,
                          {h['host']: h for h in store.hosts.holds()},
-                         release_roles=release_roles, held_lots=held_lots)
+                         release_roles=release_roles, frozen=frozen,
+                         held_lots=held_lots)
     # #8419: the unassigned startable lots are a wake cause; read them before
     # the lock (the native gate holds no work view open) and once for both
     # `wake_due` calls. Unreadable evidence is no wake (the next tick decides).
@@ -1733,7 +1813,7 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state,
         due = wake_due(host, control, listing, lots, controls, holds, now=now,
                        horizon=delay, target=target, ci=ci,
                        prevalidation=prevalidation, startable=startable,
-                       due=author_due, held_lots=held_lots)
+                       due=author_due, frozen=frozen, held_lots=held_lots)
         if due or control.get('return_requested_ts') is not None or control['mode'] == 'returning':
             deadline = control.get('return_ts')
             deadline_only = (due and isinstance(deadline, (float, int))
@@ -1743,7 +1823,8 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state,
                                               horizon=delay, target=target, ci=ci,
                                               prevalidation=prevalidation,
                                               startable=startable,
-                                              due=author_due, held_lots=held_lots))
+                                              due=author_due, frozen=frozen,
+                                              held_lots=held_lots))
             if deadline_only:
                 for row in q.pending_all(host):
                     if row['state'] == 'idle-drained' and current(control, row):

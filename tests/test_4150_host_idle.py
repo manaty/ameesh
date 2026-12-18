@@ -108,7 +108,10 @@ class HostIdleTest(unittest.TestCase):
         self.assertEqual(out['leases'], 0)
 
     def test_held_nonactionable_session_does_not_reserve_host(self):
-        lot = dict(id=42, state='build', assignee='worker', updated_ts=7000)
+        # Forme réelle de la projection réduite (#56207) : type, date
+        # planifiée et échéance présents pour prouver la contribution.
+        lot = dict(id=42, state='build', assignee='worker', type='evolution',
+                   planned_start=None, wake_ts=None, updated_ts=7000)
         agent = self.agent(session_work_item='42', session_lot_state='build',
                            actionable_lots=1)
         out = self.project(agents=[agent], lots=[lot], holds={42: dict(since=7000)})

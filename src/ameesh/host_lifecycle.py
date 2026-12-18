@@ -194,8 +194,11 @@ def drain(cfg, db, host, *, duration=None, critical=(), actor=None,
     current = controls.get(host)
     if force_reason is None and not (
             current and current.get("mode") in ("draining", "lost")):
+        from . import planned_waits
         listing = store.operations.listing()
         lots = store.operations.open_lots_activity(None)
+        frozen = planned_waits.frozen_wakes(
+            db, lots, host=host, cfg=cfg, now=time.time(), agents=listing)
         check = host_release.release_check(
             host, listing, lots,
             controls=controls,
@@ -203,7 +206,7 @@ def drain(cfg, db, host, *, duration=None, critical=(), actor=None,
             due=host_release.author_due_lots(store, listing, host),
             wake_until=host_release.drain_wake_until(
                 time.time(), duration, getattr(cfg, "idle_after_s", 1800.0)),
-            held_lots=host_idle.held_lots(db, lots, cfg=cfg))
+            frozen=frozen, held_lots=host_idle.held_lots(db, lots, cfg=cfg))
         if not check["ok"]:
             raise ValueError(host_release.release_check_text(check))
     try:

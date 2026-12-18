@@ -876,7 +876,7 @@ def _unassigned_wake_hosts(listing, controls, startable, *, known_hosts, holds):
 
 
 def return_targets(control, listing, controls, *, known_hosts, holds,
-                   startable=(), due=None):
+                   startable=(), due=None, frozen_actions=None):
     """Agents whose pending work can only run on this withdrawn host.
 
     An elected role moves by election, never by waking a drained host. An
@@ -932,7 +932,13 @@ def return_targets(control, listing, controls, *, known_hosts, holds,
             continue
         name = row.get("name")
         if due is None or name not in due:
-            lots_work = bool(row.get("actionable_lots"))
+            # #10759: only frozen wakes proven to contribute to
+            # `actionable_lots` are subtracted from the aggregate fallback
+            # (`host_release.release_check` counts them, not every gated lot:
+            # a follow-up or non-actionable QA lot contributes zero and must
+            # not mask another due lot or a due review).
+            count = int(row.get("actionable_lots") or 0) - int((frozen_actions or {}).get(name, 0))
+            lots_work = count > 0
         elif due[name] is None:
             # An unreadable per-lot view is doubt: keep the host for it.
             lots_work = True
@@ -1465,7 +1471,7 @@ def drain_wake_until(now, duration, idle_after_s):
 
 
 def release_check(host, listing, lots, *, controls, holds, due=None,
-                  wake_until=None, held_lots=()):
+                  wake_until=None, frozen=None, now=None, held_lots=()):
     """#7874: the R1 entry guard of deploy/vm-adapter, read before a drain.
 
     `blockers` are the open lots assigned to an agent placed on `host` (its
@@ -1480,41 +1486,83 @@ def release_check(host, listing, lots, *, controls, holds, due=None,
     #9961: with `wake_until` (`drain_wake_until`), a lot whose `wake_ts`
     falls before it holds the drain even when it waits on someone else: the
     `host_idle.wake_holds` rule turns the host busy and `wake_due` brings it
-    back inside the window. Its entry carries `wake_ts`. #10763: a lot in
-    `held_lots` (under an active hold, `host_idle.held_lots`) is parked; its
-    scheduled wake, its due gesture and a lease on it do not hold the drain,
-    only a turn in progress or a running status does.
+    back inside the window. Its entry carries `wake_ts`.
+    #10759: a due wake deferred by an open human gate (`frozen`, mapping or
+    set from `planned_waits.frozen_wakes`) no longer holds the drain or
+    counts as a blocker; the lot is reported as waiting with its gate. Every
+    other past or near wake keeps the #9961 rule, as does an unreadable gate
+    (the caller then passes no frozen id). The shared 24 h ceiling
+    (`planned_waits.frozen_beyond`) is checked against `wake_until`: a
+    backstop falling inside the drain window keeps the ordinary wake hold.
+    #10763: a lot in `held_lots` (under an active hold, `host_idle.held_lots`)
+    is parked; its scheduled wake, its due gesture and a lease on it do not
+    hold the drain, only a turn in progress or a running status does. #10759
+    real wakes stay: a live claim, a backstop inside the window or a frozen
+    gate all keep the 24 h/wake rule; parked lots still subtract their proven
+    contribution from the aggregate fallback of `return_targets`.
+    # Only quiesced (frozen or parked) wakes that actually contribute to
+    `actionable_lots` (`planned_waits.actionable_contribution`) are subtracted
+    from the aggregate fallback of `return_targets`.
     `return_targets` names the placed agents whose pending work would wake the
     host right away, read as if `host` were already draining (the branch that
     decided the R1 return of 19/11). Read only; the adapter is unchanged."""
-    parked = {int(ident) for ident in (held_lots or ())
-              if str(ident).lstrip('-').isdigit()}
+    from . import planned_waits
+    now = time.time() if now is None else float(now)
+    raw_parked = {int(ident) for ident in (held_lots or ())
+                  if str(ident).lstrip('-').isdigit()}
+    parked = host_idle.parked_lots(lots, raw_parked, now=now,
+                                   horizon=wake_until)
     due = due_without_parked(due, parked)
     placed = {row.get("name"): row for row in listing or ()
               if row.get("host") == host and row.get("releve") not in ("election", "preference")
               and row.get("mode") in (None, "execute")}
+    def frozen_gate(ident):
+        if not frozen or ident is None or isinstance(ident, bool):
+            return None
+        try:
+            key = int(ident)
+        except (TypeError, ValueError):
+            return None
+        if hasattr(frozen, "get"):
+            return frozen.get(key) or None
+        return True if key in frozen else None
     blockers, waiting = [], []
+    frozen_actions = {}
     for lot in lots or ():
         row = placed.get(lot.get("assignee"))
         if row is None or lot.get("state") in host_idle.DONE:
             continue
-        owed = None if due is None else due.get(lot.get("assignee"))
         ident = None
         try:
             ident = int(lot["id"]) if lot.get("id") is not None else None
         except (TypeError, ValueError):
             ident = None
+        owed = None if due is None else due.get(lot.get("assignee"))
         parked_lot = ident is not None and ident in parked
-        woken = (wake_until is not None and not parked_lot
-                 and host_idle.wake_holds(lot, wake_until))
+        woken = wake_until is not None and host_idle.wake_holds(lot, wake_until)
+        gate = frozen_gate(ident) if woken else None
+        if gate is not None and not planned_waits.frozen_beyond(lot, wake_until):
+            # The 24 h backstop falls inside the drain window: the deferred
+            # wake would deliver before the host could rest (#9961 holds).
+            gate = None
+        if gate is not None:
+            woken = False
+        if parked_lot:
+            woken = False
+        if ((parked_lot or gate is not None)
+                and planned_waits.actionable_contribution(lot, now=now)):
+            frozen_actions[lot.get("assignee")] = frozen_actions.get(lot.get("assignee"), 0) + 1
         busy = _author_busy(row, parked)
         holds_drain = (busy if parked_lot else
                        (owed is None or woken or busy
                         or (ident is not None and ident in owed)))
-        entry = {"id": lot.get("id"), "state": lot.get("state"),
+        entry = {"id": ident if ident is not None else lot.get("id"),
+                 "state": lot.get("state"),
                  "assignee": lot.get("assignee"), "title": lot.get("title") or ""}
         if woken:
             entry["wake_ts"] = resources.finite_float(lot.get("wake_ts"))
+        if gate is not None and not holds_drain:
+            entry["frozen_gate"] = gate
         (blockers if holds_drain else waiting).append(entry)
     order = lambda lot: (str(lot["assignee"]), lot["id"] or 0)  # noqa: E731
     blockers.sort(key=order)
@@ -1523,7 +1571,7 @@ def release_check(host, listing, lots, *, controls, holds, due=None,
     control = dict((controls or {}).get(host) or {}, host=host, mode="draining", claims_open=False)
     wake = return_targets(control, listing, dict(controls or {}, **{host: control}),
                           known_hosts=known, holds={h: v for h, v in (holds or {}).items() if h != host},
-                          due=due)
+                          due=due, frozen_actions=frozen_actions)
     return {"host": host, "ok": not blockers, "blockers": blockers, "waiting": waiting,
             "return_targets": wake}
 
@@ -1544,10 +1592,18 @@ def release_check_text(result):
                 lines.append("    réveil programmé %s dans la fenêtre : choisir une "
                              "fenêtre après ce réveil ou le déplacer (#9961)"
                              % time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(lot["wake_ts"])))
-    if result.get("waiting"):
+    plain_waiting = [lot for lot in result.get("waiting") or ()
+                     if not lot.get("frozen_gate")]
+    if plain_waiting:
         lines.append("en attente d'autrui, sans retenue (#9696) : %s"
                      % ", ".join("#%s %s" % (lot["id"], lot["state"])
-                                 for lot in result["waiting"]))
+                                 for lot in plain_waiting))
+    deferred = [lot for lot in result.get("waiting") or ()
+                if lot.get("frozen_gate")]
+    if deferred:
+        lines.append("réveil différé par une porte humaine (#8285, #10759) : %s"
+                     % ", ".join("#%s %s" % (lot["id"], lot["state"])
+                                 for lot in deferred))
     if result["return_targets"]:
         lines.append("réveil immédiat (return_targets) : %s"
                      % ", ".join(result["return_targets"]))
