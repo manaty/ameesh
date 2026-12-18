@@ -96,12 +96,41 @@ def continued_mark_prefix(lot: int, freeze_id: Optional[int] = None) -> str:
     return "%s%d:%d:" % (CONTINUED_PREFIX, int(lot), int(freeze_id))
 
 
+def frozen_target_tip(db, lot: int, freeze_id: int) -> str:
+    """#10413 (R4) : la pointe de la cible figée pour le gel `freeze_id`, ou "".
+
+    La **première** marque du gel (désignation ou continuation) qui porte
+    `target_tip` la fige : une redésignation, une continuation ou un reseat
+    ultérieurs la réutilisent, même si la cible a avancé depuis (avis cx2 et
+    dev3 sur 81fcb831152c). Une marque illisible ne fournit rien."""
+    patterns = ["%s%d:%d:%%" % (prefix, int(lot), int(freeze_id))
+                for prefix in (MARK_PREFIX, CONTINUED_PREFIX)]
+    rows = db.query(
+        "SELECT note FROM work_item_events WHERE work_item_id = %s"
+        " AND (note LIKE %s OR note LIKE %s) ORDER BY id",
+        (int(lot), patterns[0], patterns[1]))
+    for row in rows or ():
+        _, separator, payload = str(row.get("note") or "").partition(": ")
+        if not separator:
+            continue
+        try:
+            mark = json.loads(payload)
+        except ValueError:
+            continue
+        if isinstance(mark, Mapping):
+            tip = plan_git.full_commit_id(mark.get("target_tip"))
+            if tip:
+                return tip
+    return ""
+
+
 def continued_mark_note(lot: int, freeze: Mapping, *, reviewers,
                         required: int, sent=(), previous: Optional[Mapping] = None,
                         why: str = "", authors=(), policy_ref: str = "",
                         base: str = "", unknown_authors=(),
                         canon_lowering: Optional[int] = None,
-                        canon_lowering_lowered: Optional[bool] = None) -> str:
+                        canon_lowering_lowered: Optional[bool] = None,
+                        target_tip: str = "") -> str:
     """La ligne de journal d'un regel sans nouvelle désignation (#8118).
 
     Elle nomme le gel, les sièges gardés, la tête précédente et les demandes
@@ -130,6 +159,10 @@ def continued_mark_note(lot: int, freeze: Mapping, *, reviewers,
         "base": str(base or ""),
         "unknown_authors": [str(name) for name in unknown_authors or ()],
     }
+    tip = plan_git.full_commit_id(target_tip)
+    if tip:
+        # #10413 (R4) : la pointe figée du gel, comme la marque de désignation
+        payload["target_tip"] = tip
     if canon_lowering is not None:
         payload["canon_lowering"] = int(canon_lowering)
     if canon_lowering_lowered is not None:
@@ -298,7 +331,7 @@ def _mark_note(lot: int, freeze_id: int, *, state: str, required: int, reviewers
                sent=(), unknown=(), base: str = "", continued=(),
                previous_freeze: Optional[Mapping] = None,
                risk_trace: Optional[Mapping] = None,
-               manual=()) -> str:
+               manual=(), target_tip: str = "") -> str:
     payload = {
         "state": state,
         "required": int(required),
@@ -339,6 +372,11 @@ def _mark_note(lot: int, freeze_id: int, *, state: str, required: int, reviewers
     if base:
         # #6365 : le début du delta désigné ; la porte relit la même plage.
         payload["base"] = base
+    tip = plan_git.full_commit_id(target_tip)
+    if tip:
+        # #10413 (R4) : la pointe de la cible au gel ; la preuve A8 la lit
+        # avant `base` (une cible déjà corrigée n'est jamais « rouge avant »).
+        payload["target_tip"] = tip
     trace = _risk_trace(risk_trace, freeze_id=freeze_id, sha=sha, base=base)
     if trace is not None:
         # #6661 : observation, sauf `required_from.canon_lowering` que la
@@ -949,7 +987,11 @@ class PgPort:
                           authors=authors, policy_ref=policy_ref, sha=sha,
                           sent=deposited, unknown=unknown_authors, base=base,
                           risk_trace=risk_trace, continued=continued,
-                          previous_freeze=context.get("freeze"), manual=manual)
+                          previous_freeze=context.get("freeze"), manual=manual,
+                          # #10413 : la pointe figée par la première marque
+                          # du gel l'emporte sur celle relue à ce passage
+                          target_tip=(frozen_target_tip(db, lot, freeze_id)
+                                      or str(freeze.get("target_tip") or "")))
         if base:
             # #6365 : la preuve passe par l'écrivain système, hors contrat L107.
             ops.record_designation_mark(lot, str(rows[0].get("state") or ""), text,

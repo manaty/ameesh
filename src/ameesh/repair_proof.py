@@ -306,8 +306,14 @@ def recorded_base(db, lot: int, freeze_id: int) -> str | None:
     """La base enregistrée au gel `freeze_id` du lot, ou None si illisible.
 
     Lecture seule des marques de désignation de **ce** gel (la plus récente
-    décide), par leur texte : `base`, sinon `risk_trace.base`. Seul un commit
-    complet est une base ; une marque illisible ne fournit rien."""
+    décide), par leur texte : `target_tip` (#10413, la pointe de la cible
+    figée par la première marque du gel, `frozen_target_tip`), sinon `base`,
+    sinon `risk_trace.base` (le début du delta, marques antérieures). Seul un
+    commit complet est une base ; une marque illisible ne fournit rien."""
+    from . import review_designation_pg
+    tip = review_designation_pg.frozen_target_tip(db, lot, freeze_id)
+    if tip:
+        return tip
     patterns = ["%s%d:%d:%%" % (prefix, int(lot), int(freeze_id))
                 for prefix in MARK_PREFIXES]
     rows = db.query(

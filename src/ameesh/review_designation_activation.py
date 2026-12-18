@@ -303,6 +303,9 @@ class Inputs:
     #: #4679 B/P2 : reçus de correctifs introuvables **sans rattachement de
     #: lot** ({name, sha, freeze}) : le gel les dit, ils n'excluent personne.
     doubts: list = field(default_factory=list)
+    #: #10413 (R4) : la pointe de la cible épinglée au gel (`Target.sha`). La
+    #: marque la garde ; la preuve A8 la lit avant le début du delta (#6365).
+    target_tip: str = ""
 
 
 # --------------------------------------------------------------------------
@@ -2428,7 +2431,8 @@ def prepare(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
                       authors=[], unknown_authors=[], correctors=[], candidates=[],
                       notify="", manual=manual, waiver=waiver, answered=answered,
                       runner_liveness=runner_liveness,
-                      basis=_prepared_basis(item, target, latest))
+                      basis=_prepared_basis(item, target, latest),
+                      target_tip=read_target)
     policy = _policy(cfg, db, project, paths)
     if isinstance(policy, Unavailable):
         return policy
@@ -2531,6 +2535,7 @@ def prepare(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
                                        repo, authors, correctors,
                                        global_families)
     return Inputs(item=item, freeze=freeze, repo=repo, base=start, paths=paths,
+                  target_tip=read_target,
                   commits=commits, policy=policy, authors=authors,
                   unknown_authors=unknown, correctors=correctors,
                   candidates=candidates, notify=notify,
@@ -4010,11 +4015,15 @@ class _TracedPort:
     """Vue du port qui joint la trace du risque à chaque marque écrite (#6661).
 
     Les ports enveloppés (`_ForcedPort`, `_FloorPort`, `_ReseatPort`) passent
-    les arguments au port réel : la trace l'atteint sans changer `rd.apply`."""
+    les arguments au port réel : la trace l'atteint sans changer `rd.apply`.
 
-    def __init__(self, port, trace: Mapping) -> None:
+    #10413 (R4) : de même, la pointe de la cible au gel rejoint le gel écrit
+    (`freeze["target_tip"]`), que le port garde dans la marque."""
+
+    def __init__(self, port, trace: Mapping, *, target_tip: str = "") -> None:
         self.port = port
         self.trace = dict(trace)
+        self.target_tip = str(target_tip or "").strip().lower()
 
     def latest_freeze(self, lot: int):
         return self.port.latest_freeze(lot)
@@ -4027,6 +4036,9 @@ class _TracedPort:
         return self.port.recorded(lot, freeze_id)
 
     def commit(self, lot: int, **kwargs) -> dict:
+        freeze = kwargs.get("freeze")
+        if self.target_tip and isinstance(freeze, Mapping):
+            kwargs["freeze"] = dict(freeze, target_tip=self.target_tip)
         return self.port.commit(lot, risk_trace=self.trace, **kwargs)
 
 
@@ -4055,7 +4067,8 @@ def _selection(inputs: Inputs, port, *, force: bool = False,
     supprime aucun verdict, il supersède la marque."""
     if force:
         port = _ForcedPort(port)
-    port = _TracedPort(port, risk_trace(inputs))
+    port = _TracedPort(port, risk_trace(inputs),
+                       target_tip=getattr(inputs, "target_tip", ""))
     held = _held_manual(inputs, reported)
     verdict_seats = (() if force
                      else list(getattr(inputs, "answered_seats", ()) or ()))
@@ -4340,7 +4353,10 @@ def _continued_in_transaction(tx, item: Mapping, inputs: "Inputs",
         canon_lowering=int((getattr(inputs.policy, "canon_lowering", None)
                             or {}).get("floor") or 0),
         canon_lowering_lowered=canon_lowering.lowered_of(
-            getattr(inputs.policy, "canon_lowering", None)))
+            getattr(inputs.policy, "canon_lowering", None)),
+        # #10413 (R4) : la pointe figée au gel, sinon celle de ce passage
+        target_tip=(pg.frozen_target_tip(tx, lot, freeze_id)
+                    or getattr(inputs, "target_tip", "")))
     state = str((item or {}).get("state") or "")
     if base:
         storage.of(tx).work.record_designation_mark(
@@ -6878,8 +6894,11 @@ def reseat(cfg, db, lot: int, *, freeze: Mapping, kept: Sequence[Mapping],
             else:
                 out = _selection(inputs, port, kept=port.kept)
             if out.get("state") == "manual" and (port.kept or gate_open):
+                # #10413 (R4) : ce commit direct ne passe pas par
+                # `_TracedPort` ; le port reprend la pointe figée du gel.
                 out = port.commit(
-                    int(lot), freeze=out.get("freeze") or freeze,
+                    int(lot), freeze=dict(out.get("freeze") or freeze,
+                                          target_tip=getattr(inputs, "target_tip", "")),
                     required=int(out.get("required") or 0), state=rd.DESIGNATED,
                     reviewers=(), missing=0,
                     why=GATE_COVERED_WHY if gate_open else COVERED_WHY,
