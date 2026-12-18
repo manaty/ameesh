@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """#4151: reserved idle capacity, observed and addressed to mesh agents only."""
+import time
+
 from . import host_idle, resources, storage
 
 TYPES = ('host_idle_reserved', 'baseline_oversized')
@@ -169,7 +171,7 @@ def alerts(cfg, db, listing, now, *, canons, readings, held_hosts=(), orchestrat
                    baseline_hosts=cfg.baseline_hosts, held_hosts=held_hosts,
                    draining_hosts=excluded, orchestrators=orchestrators,
                    provider_running=running,
-                   drain_refused=_drain_refused(db, footprints, listing, controls),
+                   drain_refused=_drain_refused(db, footprints, listing, controls, cfg=cfg),
                    permanent_hosts=_permanent_hosts(cfg, canons, readings))
 
 
@@ -199,7 +201,7 @@ def _permanent_hosts(cfg, canons, hosts):
     return out
 
 
-def _drain_refused(db, footprints, listing, controls):
+def _drain_refused(db, footprints, listing, controls, *, cfg=None):
     """#9694: the idle burst hosts `ameesh host drain` would refuse.
 
     The drain replays `release_check` (#8384) and refuses a host while an
@@ -212,7 +214,7 @@ def _drain_refused(db, footprints, listing, controls):
             if fp.get('state') == 'idle' and fp.get('capacity') == 'burst']
     if not idle:
         return {}
-    from . import host_release
+    from . import host_release, planned_waits
     store = storage.of(db)
     try:
         lots = store.operations.open_lots_activity(None)
@@ -221,9 +223,12 @@ def _drain_refused(db, footprints, listing, controls):
     by_host = {row['host']: row for row in controls}
     out = {}
     for host in idle:
+        frozen = planned_waits.frozen_wakes(
+            db, lots, host=host, cfg=cfg, now=time.time(), agents=listing)
         check = host_release.release_check(host, listing, lots,
                                            controls=by_host, holds={},
-                                           due=host_release.author_due_lots(store, listing, host))
+                                           due=host_release.author_due_lots(store, listing, host),
+                                           frozen=frozen)
         if not check['ok']:
             out[host] = [lot['id'] for lot in check['blockers']]
     return out

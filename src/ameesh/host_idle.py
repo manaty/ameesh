@@ -10,7 +10,7 @@ from ameesh import work_lifecycle as lifecycle
 import datetime
 import time
 
-from . import resources, storage
+from . import planned_waits, resources, storage
 from .host_lifecycle import staleness_s
 from .storage import interface
 
@@ -191,7 +191,7 @@ def wake_holds(lot, until):
 def project(reading, history, agents, lots, *, now, idle_after_s=1800,
             fresh_within=180, capacity='burst', cost_eur_h=None, holds=None,
             runs_declared=None, cost=None, latest_ts=None, rest_after_s=None,
-            session_lots=()):
+            session_lots=(), frozen_lots=()):
     """Pure projection. None inputs mean unreadable sources, never empty ones.
 
     `runs_declared` (#5905) is the `(interface, origin)` of `runs_interface`;
@@ -212,7 +212,11 @@ def project(reading, history, agents, lots, *, now, idle_after_s=1800,
 
     `rest_after_s` (#8029): the shorter rest of `exhausted_rest`; it replaces
     `idle_after_s` for the idle verdict only, scheduled wakes keep the
-    ordinary horizon. The footprint's `idle_after_s` is the threshold applied."""
+    ordinary horizon. The footprint's `idle_after_s` is the threshold applied.
+    `frozen_lots` (#10759) names the lots whose due wake is currently deferred
+    by an open human gate (#8285): their wake does not keep the host busy and
+    their contribution to the aggregate `actionable_lots` is subtracted, since
+    the runner will not run them until a human gesture or the 24 h backstop."""
     reading = reading or {}
     rest_s = idle_after_s if rest_after_s is None else min(idle_after_s, rest_after_s)
     out = resources.footprint(reading)
@@ -266,6 +270,28 @@ def project(reading, history, agents, lots, *, now, idle_after_s=1800,
     from .backlog import _hold_blocks
     held_lots = {int(lot['id']) for lot in lots if lot.get('id') is not None
                  and _hold_blocks(lot, (holds or {}).get(int(lot['id'])), now)}
+    # #10759: a wake frozen on an open human gate (#8285) is not work the
+    # runner will pick up; its host may rest while the gate guarantees the
+    # resume (human answer, hold lifted) and the 24 h backstop stays outside
+    # the horizon (`frozen_beyond`). A backstop falling inside the horizon
+    # keeps #9961 exactly as an ordinary near wake.
+    frozen = set()
+    for ident in frozen_lots or ():
+        try:
+            frozen.add(int(ident))
+        except (TypeError, ValueError):
+            continue
+    exempt_frozen = set()
+    for lot in lots:
+        try:
+            ident = int(lot.get('id'))
+        except (TypeError, ValueError):
+            continue
+        wake = resources.finite_float(lot.get('wake_ts'))
+        if (ident in frozen and wake is not None and wake <= now
+                and planned_waits.frozen_beyond(lot, now + idle_after_s)):
+            exempt_frozen.add(ident)
+    frozen_keys = {str(ident) for ident in exempt_frozen}
     future_wakes = {str(lot['id']) for lot in lots
                     if lot.get('id') is not None
                     and (resources.finite_float(lot.get('wake_ts')) or 0) > now}
@@ -289,14 +315,28 @@ def project(reading, history, agents, lots, *, now, idle_after_s=1800,
                      and agent.get('session_lot_state') in lifecycle.ACTIVE
                      and str(agent.get('session_work_item')) not in
                      {str(ident) for ident in held_lots})
-        lot_lease = lot_lease and str(agent.get('session_work_item')) not in future_wakes
+        lot_lease = (lot_lease
+                     and str(agent.get('session_work_item')) not in future_wakes
+                     and str(agent.get('session_work_item')) not in frozen_keys)
         leases += bool(lot_lease)
-        held_actions = sum(lot.get('assignee') == agent.get('name')
-                           and lot.get('state') in lifecycle.ACTIVE
-                           and str(lot.get('planned_start') or '')[:10] <= today
-                           and lot.get('id') in held_lots
-                           and (resources.finite_float(lot.get('wake_ts')) or 0) <= now
-                           for lot in lots)
+        held_actions = 0
+        for lot in lots:
+            if lot.get('assignee') != agent.get('name'):
+                continue
+            try:
+                ident = int(lot.get('id'))
+            except (TypeError, ValueError):
+                ident = None
+            # #10759: only a proven contribution to `actionable_lots`
+            # (`ac` lateral of operations.listing) is subtracted; a
+            # follow-up, future or non-active held/frozen lot contributes
+            # zero and must not mask another due lot or a due review.
+            if ident in held_lots or ident in exempt_frozen:
+                counted = planned_waits.actionable_contribution(
+                    lot, now=now, today=today)
+            else:
+                counted = False
+            held_actions += bool(counted)
         actionable = max(0, int(agent.get('actionable_lots') or 0) - held_actions)
         # L125: passive mail (`ack`, `cc`, `broadcast`, `radar`, `ci_passif`,
         # `info`) never opens a turn on its own, so it is not a work condition
@@ -343,7 +383,16 @@ def project(reading, history, agents, lots, *, now, idle_after_s=1800,
         # lot held AG1 (codex1's review session) busy after staging, with no
         # turn, lease or run, and no draining request issued.
         if not only_session and wake_holds(lot, now + idle_after_s):
-            busy = True
+            try:
+                ident = int(lot.get('id'))
+            except (TypeError, ValueError):
+                ident = None
+            wake = resources.finite_float(lot.get('wake_ts'))
+            # #10759: only a due wake (wake <= now) positively frozen on an
+            # open human gate whose backstop stays beyond the horizon releases
+            # the host; a future or near-backstop wake keeps #9961.
+            if ident not in exempt_frozen or wake is None or wake > now:
+                busy = True
     # Closed lots are absent from the reduced projection: their latest update
     # is carried separately, or a close would not reset the quiet interval.
     latest = resources.finite_float(latest_ts)
@@ -716,6 +765,7 @@ def snapshot(cfg, db, canons, readings, *, now=None, listing=None, controls=None
                 if row is not None:
                     by_id[int(ident)] = row
         ids = {ident for ident, lot in by_id.items() if lot.get('state') not in DONE}
+        gate = None
         if ids:
             events = storage.of(db).progress.lot_hold_events(
                 sorted(ids), planned_waits.HOLD_NOTE_PATTERNS)
@@ -724,8 +774,34 @@ def snapshot(cfg, db, canons, readings, *, now=None, listing=None, controls=None
             # ~6 s on the live mesh), which dominated the same projection.
             with canon_mod.configured_cache(cfg, canons):
                 holds = planned_waits.pilot_holds(db, events, cfg=cfg, strict=True)
+            # #10759: read the human gates once for the due wakes of open lots.
+            # Any unreadable source leaves `gate` None: the wake then keeps
+            # holding the host (#9961), never a rest on uncertain evidence.
+            due_ids = set()
+            for ident in ids:
+                row = by_id.get(ident) or {}
+                wake = resources.finite_float(row.get('wake_ts'))
+                if (wake is not None and wake <= now
+                        and now - wake < planned_waits.FROZEN_WAKE_MAX_DEFER_S):
+                    due_ids.add(ident)
+            if due_ids and not planned_waits.mediated_mode(db, cfg):
+                try:
+                    from . import decisions as decisions_mod
+                    with canon_mod.configured_cache(cfg, canons):
+                        active = planned_waits.active_holds(
+                            db, events, cfg=cfg, strict=True, agents=agents)
+                        routes = planned_waits._runtime_human_routes(
+                            db, cfg, agents=agents)
+                    requests = decisions_mod.pending(db, now)
+                    enrolled = planned_waits.mediated_executor_hosts(db)
+                    if enrolled is not None:
+                        gate = {'active': active, 'requests': requests,
+                                'executors': routes, 'enrolled': enrolled}
+                except Exception:  # noqa: BLE001 - doubt keeps #9961
+                    gate = None
     except Exception:  # unavailable inputs must prevent an idle verdict
         agents = None
+        gate = None
     capacity, costs = capacities(canons, names, protected=protected,
                                  baseline_hosts=cfg.baseline_hosts)
     # Ordinary views need elections only for an underspecified baseline
@@ -800,11 +876,16 @@ def snapshot(cfg, db, canons, readings, *, now=None, listing=None, controls=None
         rest_s = None
         if host in candidates and capacity[host] == 'burst' and host_lots is not None:
             rest_s = exhausted_rest(cfg, db, members, startable, exhausted)
+        frozen = {}
+        if gate is not None and host not in gate['enrolled'] and host_lots is not None:
+            frozen = planned_waits.frozen_wake_gates(
+                host_lots, gate['active'], gate['requests'], now=now,
+                executors=gate['executors'])
         out[host] = project(reading, history, members, host_lots, now=now,
                             idle_after_s=idle_s, fresh_within=fresh,
                             capacity=capacity[host], cost=costs.get(host), holds=holds,
                             latest_ts=latest_ts, rest_after_s=rest_s,
-                            session_lots=session_only,
+                            session_lots=session_only, frozen_lots=frozen,
                             runs_declared=runs_interface(cfg, canons, host))
         out[host]["baseline_guard"] = host in protected
         control = (controls or {}).get(host) if isinstance(controls, dict) else None
