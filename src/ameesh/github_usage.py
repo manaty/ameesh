@@ -72,7 +72,7 @@ def shared_usage(consumers: dict, hour: int) -> tuple[dict, dict]:
                record.get("role") or "", record.get("resource") or "core")
         by[key] += int(record.get("requests") or 0)
         not_modified[key] += int(record.get("not_modified") or 0)
-        token = str(record.get("token") or "")
+        token = str(record.get("token") or record.get("caller") or "")
         windows = record.get("windows")
         if not isinstance(windows, dict):
             # relevé d'avant #10778 : la dernière réponse seulement
@@ -84,7 +84,8 @@ def shared_usage(consumers: dict, hour: int) -> tuple[dict, dict]:
                 continue
             _merge_window(observed, "%s:%s" % (key[3], reset),
                           {"token": token, "hi": seen.get("hi"), "lo": seen.get("lo"),
-                           "cost": int(seen.get("cost") or 0)})
+                           "cost": int(seen.get("cost") or 0),
+                           "hi_cost": seen.get("hi_cost")})
     requests = sum(by.values())
     nm = sum(not_modified.values())
     shared = {"requests": requests, "not_modified": nm, "cost": requests - nm,
@@ -104,6 +105,10 @@ def _merge_window(observed: dict, window: str, seen) -> None:
     if not (isinstance(hi, int) and isinstance(lo, int)):
         return
     entry = observed.setdefault(window, {"token": "", "hi": hi, "lo": lo, "cost": 0})
+    if hi > entry["hi"] or "hi_cost" not in entry:
+        entry["hi_cost"] = seen.get("hi_cost")
+    elif hi == entry["hi"] and entry["hi_cost"] != seen.get("hi_cost"):
+        entry["hi_cost"] = None
     entry["hi"], entry["lo"] = max(entry["hi"], hi), min(entry["lo"], lo)
     entry["cost"] += int(seen.get("cost") or 0)
     entry["token"] = entry["token"] or str(seen.get("token") or "")
@@ -244,9 +249,13 @@ def _window_line(window: str, seen: dict, limit: int) -> str:
     # entre la première et la dernière réponse vues, le jeton a perdu hi − lo ;
     # le coût attribué compte aussi la réponse qui a vu `hi`
     lost = seen["hi"] - seen["lo"]
-    unattributed = max(0, lost - max(0, seen["cost"] - 1))
+    hi_cost = seen.get("hi_cost")
+    lower = max(0, lost - seen["cost"])
+    upper = max(0, lost - max(0, seen["cost"] - 1))
+    unattributed = str(upper if hi_cost == 1 else lower) if hi_cost in (0, 1) else (
+        str(lower) if lower == upper else "%d–%d" % (lower, upper))
     return ("  %s jeton %s, remise %s : restant %d → %d, consommé ≥ %d depuis la remise ; "
-            "attribué %d, non attribué %d"
+            "attribué %d, non attribué %s"
             % (resource, seen.get("token") or "?", at, seen["hi"], seen["lo"],
                limit - seen["lo"], seen["cost"], unattributed))
 

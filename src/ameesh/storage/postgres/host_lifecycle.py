@@ -193,6 +193,10 @@ def _convert_automatic_drain(tx, old, *, actor, duration,
     return row
 
 
+#: #10765 : résultat du `busy` soldé par le retrait d'un retour automatique
+#: sans cause ; seul ce marqueur est réarmé quand du travail revient.
+WITHDRAWN_RETURN_RESULT = "automatic return withdrawn: no cause remains"
+
 _LIVE_LEASE = ("host=%s AND released_at IS NULL "
                "AND expires_at > clock_timestamp()")
 
@@ -1243,7 +1247,7 @@ class HostLifecycle(interface.HostLifecycle):
 
     def note_return_request(self, host, *, actor, reason=None, automatic=False,
                             expect_generation=None, expect_release_epoch=None,
-                            expect_automatic=None):
+                            expect_automatic=None, adapter_cause=False):
         """Persist an explicit return intent without opening any claim.
 
         #9718: the first persisted intent journals `host.return_requested`
@@ -1278,6 +1282,8 @@ class HostLifecycle(interface.HostLifecycle):
                 raise ValueError("%s: a positive integer expected" % name)
         if expect_automatic is not None and not isinstance(expect_automatic, bool):
             raise ValueError("expect_automatic: a boolean expected")
+        if not isinstance(adapter_cause, bool):
+            raise ValueError("adapter_cause: a boolean expected")
         with self.db.transaction() as tx:
             Hosts._lock_gate(tx, host)
             control = HostLifecycle(tx).get(host)
@@ -1305,10 +1311,38 @@ class HostLifecycle(interface.HostLifecycle):
                 "return_requested_host_at+interval '1 microsecond'),"
                 "updated_at=clock_timestamp() WHERE singleton AND host=%s", (host,))
             first = control.get("return_requested_ts") is None
+            # #10765 : la provenance vm-adapter ne vaut que pour une cause
+            # propre de l'adaptateur (rôle élu, échéance planifiée, transition
+            # CI). Une simple reprise d'une intention existante ne la pose pas ;
+            # quand la cause adaptateur disparaît, la provenance d'origine (ou
+            # vide) est restaurée pour que le scanner puisse retirer une
+            # intention automatique sans cause. Un passage ultérieur du scanner
+            # n'efface jamais la provenance d'une cause adaptateur active.
+            old_by = control.get("return_requested_by")
+            if first:
+                target_by = actor
+            elif automatic and control.get("return_requested_automatic"):
+                if actor == "vm-adapter":
+                    if adapter_cause:
+                        target_by = "vm-adapter"
+                    elif old_by == "vm-adapter":
+                        previous = tx.query(
+                            "SELECT data->>'actor' AS actor FROM ameesh_events "
+                            "WHERE type='host.return_requested' AND object=%s "
+                            "ORDER BY id ASC LIMIT 1", ("host:" + host,))
+                        original = previous[0]["actor"] if previous else None
+                        target_by = (original if original
+                                     and original != "vm-adapter" else None)
+                    else:
+                        target_by = old_by
+                else:
+                    target_by = old_by
+            else:
+                target_by = old_by
             rows = tx.query(
                 "UPDATE host_lifecycle SET "
                 "return_requested_at=coalesce(return_requested_at,clock_timestamp()),"
-                "return_requested_by=coalesce(return_requested_by,%s),"
+                "return_requested_by=%s,"
                 # #10174: the first intent keeps its provenance; a later
                 # explicit note upgrades an automatic one, and a later
                 # automatic note never downgrades an explicit one.
@@ -1318,7 +1352,7 @@ class HostLifecycle(interface.HostLifecycle):
                 "  ELSE false END,"
                 "updated_at=clock_timestamp() "
                 "WHERE host=%s AND mode IN ('draining','returning') RETURNING " + _ROW,
-                (actor, bool(automatic), bool(automatic), host))
+                (target_by, bool(automatic), bool(automatic), host))
             if first and rows:
                 tx.execute(
                     "INSERT INTO ameesh_events(type,object,project,data) "
@@ -1332,6 +1366,85 @@ class HostLifecycle(interface.HostLifecycle):
                         "automatic": bool(automatic),
                     }, sort_keys=True)))
             return rows[0] if rows else None
+
+    def withdraw_automatic_return(self, host, *, generation, release_epoch,
+                                  actor, reason=None):
+        """#10765: retire une intention de retour automatique sans cause.
+
+        Un retour automatique du scanner est une décision recalculable (tik
+        dû, file CI, prévalidation). Si sa cause disparaît avant que la VM ne
+        soit effectivement relancée, l'intention ne doit pas rester collée :
+        elle réveillerait un hôte burst éteint pour rien et empêcherait le
+        staging de lire sa preuve d'arrêt soldée. Une intention posée par
+        l'adaptateur VM (`return_requested_by = 'vm-adapter'`) porte des
+        causes hors du scanner (rôle élu sans détenteur, échéance de réveil
+        planifiée) et n'est jamais retirée ici.
+        Sous le verrou de l'hôte, l'intention n'est effacée que sur un hôte
+        toujours en `idle-drained`, sans tentative d'adaptateur en vol et
+        sans power-on engagé. La requête `busy` en attente est soldée
+        `obsolete` dans la même transaction pour que l'adaptateur ne rallume
+        pas la VM ; le miroir du bail CI ne perd que la cause de l'hôte
+        (`return_requested_ci` est conservée).
+        """
+        for value, name in ((generation, "generation"),
+                            (release_epoch, "release_epoch")):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError("%s: a positive integer expected" % name)
+        if not isinstance(actor, str) or not actor.strip() \
+                or any(ord(c) < 32 for c in actor):
+            raise ValueError("return actor required")
+        if reason is not None:
+            if not isinstance(reason, str):
+                raise ValueError("return reason: text expected")
+            reason = " ".join(reason.split())[:500] or None
+        with self.db.transaction() as tx:
+            Hosts._lock_gate(tx, host)
+            old = HostLifecycle(tx).get(host)
+            if not old:
+                return None
+            rows = tx.query(
+                "UPDATE host_lifecycle SET return_requested_at=NULL,"
+                "return_requested_by=NULL,return_requested_automatic=false,"
+                "hook_wait_at=NULL,hook_wait_state=NULL,"
+                "hook_wait_generation=NULL,hook_wait_epoch=NULL,"
+                "updated_at=clock_timestamp() "
+                "WHERE host=%s AND generation=%s AND release_epoch=%s "
+                "AND mode='draining' AND release_state='idle-drained' "
+                "AND hook_state='idle-drained' AND NOT claims_open "
+                "AND return_requested_automatic "
+                "AND return_requested_at IS NOT NULL "
+                "AND coalesce(return_requested_by,'') <> 'vm-adapter' "
+                "AND hook_attempt_at IS NULL "
+                "AND NOT EXISTS (SELECT 1 FROM vm_adapter_observations o "
+                "  WHERE o.host=host_lifecycle.host AND o.poweron_at IS NOT NULL) "
+                "RETURNING " + _ROW,
+                (host, generation, release_epoch))
+            if not rows:
+                return None
+            row = rows[0]
+            tx.execute(
+                "UPDATE ci_vm_transition_lease SET return_requested_host_at=NULL,"
+                "return_requested=return_requested_ci,"
+                "updated_at=clock_timestamp() "
+                "WHERE singleton AND host=%s AND return_requested", (host,))
+            tx.execute(
+                "UPDATE vm_adapter_requests SET status='obsolete',"
+                "result=%s,"
+                "updated_at=clock_timestamp() "
+                "WHERE host=%s AND generation=%s AND release_epoch=%s "
+                "AND state='busy' AND status='pending'",
+                (WITHDRAWN_RETURN_RESULT, host, generation, release_epoch))
+            tx.execute(
+                "INSERT INTO ameesh_events(type,object,project,data) "
+                "VALUES ('host.return_request_dropped',%s,NULL,%s::jsonb)",
+                ("host:" + host, json.dumps({
+                    "actor": actor,
+                    "previous_by": old.get("return_requested_by"),
+                    "generation": row["generation"],
+                    "release_epoch": row["release_epoch"],
+                    "reason": reason or "automatic return intent dropped: no cause remains",
+                }, sort_keys=True)))
+            return row
 
     def reopen_return(self, host, *, generation, release_epoch, actor,
                       attempt_stale_after=None):

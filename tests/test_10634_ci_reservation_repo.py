@@ -215,7 +215,7 @@ class TickRefusalMotifTest(unittest.TestCase):
                 ci_read=object())
         self.assertEqual(result, 'returning')
         queue.return_intent.assert_called_once_with(
-            'ameesh-ci-1', reason='CI reservation waiting')
+            'ameesh-ci-1', reason='CI reservation waiting', adapter_cause=True)
         tick.assert_called_once()
         provider.action.assert_not_called()
     def test_unknown_failure_keeps_the_historical_generic_motif(self):

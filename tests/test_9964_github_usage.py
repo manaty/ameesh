@@ -36,7 +36,7 @@ class HostUsageTest(unittest.TestCase):
                          (15, 4, 11))
         self.assertEqual(shared["top"][0]["requests"], 15)
         # relevés d'avant #10778 (sans `windows`) : la dernière réponse seule
-        self.assertEqual(observed, {"core:7": {"token": "", "hi": 900, "lo": 300, "cost": 0}})
+        self.assertEqual(observed, {"core:7": {"token": "notify", "hi": 900, "lo": 300, "cost": 0, "hi_cost": None}})
 
     def test_direct_counts_only_the_hour_by_bucket(self):
         with tempfile.TemporaryDirectory() as d:
@@ -97,7 +97,7 @@ class AggregateTest(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["attributed"], 619)
         self.assertEqual(rows[0]["windows"],
-                         {"core:9": {"token": "", "hi": 2000, "lo": 1500, "cost": 0}})
+                         {"core:9": {"token": "", "hi": 2000, "lo": 1500, "cost": 0, "hi_cost": None}})
         text = "\n".join(github_usage.render(rows))
         self.assertIn("619 attribués", text)
         self.assertIn("consommé ≥ 3500", text)
@@ -128,7 +128,7 @@ class WindowTest(unittest.TestCase):
         text = "\n".join(github_usage.render(rows))
         # jeton :47 : 3000 perdus, 149 attribués après la 1re réponse
         self.assertIn("jeton aaaa, remise 06:47:00Z : restant 4900 → 1900, consommé ≥ 3100 "
-                      "depuis la remise ; attribué 150, non attribué 2851", text)
+                      "depuis la remise ; attribué 150, non attribué 2850–2851", text)
         # jeton :15 : 190 perdus, tous attribués — aucun écart croisé
         self.assertIn("jeton bbbb, remise 07:15:00Z : restant 4990 → 4800, consommé ≥ 200 "
                       "depuis la remise ; attribué 191, non attribué 0", text)
@@ -145,7 +145,15 @@ class WindowTest(unittest.TestCase):
                                        usage(HOUR + 1, 2900, 2000, 20)])
         for row in rows:
             self.assertEqual(row["windows"]["core:%d" % self.R15],
-                             {"token": "bbbb", "hi": 4000, "lo": 2000, "cost": 30})
+                             {"token": "bbbb", "hi": 4000, "lo": 2000, "cost": 30, "hi_cost": None})
+
+    def test_high_water_status_survives_merge_and_unknown_ties(self):
+        windows = {}
+        github_usage._merge_window(windows, "core:7", {"hi": 90, "lo": 80, "cost": 2, "hi_cost": 1})
+        github_usage._merge_window(windows, "core:7", {"hi": 100, "lo": 95, "cost": 1, "hi_cost": 0})
+        self.assertIn("non attribué 17", github_usage._window_line("core:7", windows["core:7"], 5000))
+        github_usage._merge_window(windows, "core:7", {"hi": 100, "lo": 99, "cost": 1, "hi_cost": 1})
+        self.assertIn("non attribué 16–17", github_usage._window_line("core:7", windows["core:7"], 5000))
 
     def test_v1_events_still_read(self):
         old = {"schema": "ameesh-github-usage/1", "host": "a1", "hour": HOUR,
@@ -174,8 +182,16 @@ class SharedClientWindowTest(unittest.TestCase):
         _, observed = github_usage.shared_usage(consumers, HOUR)
         a = plan_github.reads_scope(None, "secret-a").rpartition("|")[2]
         b = plan_github.reads_scope(None, "secret-b").rpartition("|")[2]
-        self.assertEqual(observed, {"core:47": {"token": a, "hi": 4000, "lo": 3000, "cost": 2},
-                                    "core:15": {"token": b, "hi": 4900, "lo": 4900, "cost": 1}})
+        self.assertEqual(observed, {"core:47": {"token": a, "hi": 4000, "lo": 3000, "cost": 2, "hi_cost": 1},
+                                    "core:15": {"token": b, "hi": 4900, "lo": 4900, "cost": 1, "hi_cost": 1}})
+
+    def test_304_at_high_water_mark_is_not_counted_as_paid(self):
+        from ameesh import plan_github
+        record = {}
+        plan_github._note_window(record, 100, 7, 304)
+        plan_github._note_window(record, 90, 7, 200)
+        seen = record["windows"]["7"]
+        self.assertIn("attribué 1, non attribué 9", github_usage._window_line("core:7", seen, 5000))
 
     def test_note_window(self):
         from ameesh import plan_github
@@ -185,8 +201,8 @@ class SharedClientWindowTest(unittest.TestCase):
         plan_github._note_window(record, 800, 7, 200)
         plan_github._note_window(record, 4999, 8, 200)
         plan_github._note_window(record, None, 8, 200)
-        self.assertEqual(record["windows"], {"7": {"hi": 950, "lo": 800, "cost": 2},
-                                             "8": {"hi": 4999, "lo": 4999, "cost": 1}})
+        self.assertEqual(record["windows"], {"7": {"hi": 950, "lo": 800, "cost": 2, "hi_cost": 0},
+                                             "8": {"hi": 4999, "lo": 4999, "cost": 1, "hi_cost": 1}})
 
 
 if __name__ == "__main__":
