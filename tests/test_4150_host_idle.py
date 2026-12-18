@@ -108,7 +108,10 @@ class HostIdleTest(unittest.TestCase):
         self.assertEqual(out['leases'], 0)
 
     def test_held_nonactionable_session_does_not_reserve_host(self):
-        lot = dict(id=42, state='build', assignee='worker', updated_ts=7000)
+        # Forme réelle de la projection réduite (#56207) : type, date
+        # planifiée et échéance présents pour prouver la contribution.
+        lot = dict(id=42, state='build', assignee='worker', type='evolution',
+                   planned_start=None, wake_ts=None, updated_ts=7000)
         agent = self.agent(session_work_item='42', session_lot_state='build',
                            actionable_lots=1)
         out = self.project(agents=[agent], lots=[lot], holds={42: dict(since=7000)})
@@ -120,9 +123,20 @@ class HostIdleTest(unittest.TestCase):
                                      lots=[lot], holds={42: dict(since=7000)})['state'], 'busy')
         self.assertEqual(self.project(agents=[dict(agent, unread=1)], lots=[lot],
                                      holds={42: dict(since=7000)})['state'], 'busy')
-        for wake in (NOW - 1, NOW + 60):
+        # #10763: the hold lasts until its lift or a state change, whatever
+        # the wake: a due or passed wake does not release it and the parked
+        # lot stays free. A future wake does not hold either, and a second
+        # actionable lot or mail still requires the host.
+        for wake in (NOW - 1, NOW):
             self.assertEqual(self.project(agents=[agent], lots=[dict(lot, wake_ts=wake)],
-                                         holds={42: dict(since=7000)})['state'], 'busy')
+                                          holds={42: dict(since=7000)})['state'], 'idle')
+        self.assertEqual(self.project(
+            agents=[self.agent(session_work_item='42', session_lot_state='build')],
+            lots=[dict(lot, wake_ts=NOW + 60)],
+            holds={42: dict(since=7000)})['state'], 'idle')
+        self.assertEqual(self.project(agents=[dict(agent, actionable_lots=2)],
+                                      lots=[dict(lot, wake_ts=NOW + 60)],
+                                      holds={42: dict(since=7000)})['state'], 'busy')
 
     def test_future_wake_releases_parked_session_until_near_deadline(self):
         lot = dict(id=42, state='build', assignee='worker', updated_ts=7000,
