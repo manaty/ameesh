@@ -113,6 +113,23 @@ class PasseTest(unittest.TestCase):
              "start_ts": 1.0, "end_ts": 2.0, "steps": ["tmp"], "extra": "x"}))
         self.assertNotIn("extra", disque.lire_passes()["job"])
 
+    def test_entree_forgee_ne_fige_pas_la_mesure_root(self):
+        valide = {"schema": disque.MENAGE_SCHEMA, "origin": "job", "outcome": "faite",
+                  "start_ts": 1.0, "end_ts": 2.0, "steps": []}
+        (self.dossier / "passe-timer.json").write_text(
+            '{"schema": "%s", "origin": "timer", "outcome": "faite", "start_ts": 1%s, '
+            '"end_ts": null, "steps": []}' % (disque.MENAGE_SCHEMA, "0" * 400))
+        (self.dossier / "passe-job.json").write_text(
+            json.dumps(dict(valide, steps=None))[:-1] + ', "x": ' + "[" * 5000 + "]" * 5000 + "}")
+        self.assertEqual(disque.lire_passes(), {"timer": None, "job": None})
+        with tempfile.TemporaryDirectory() as natif, \
+                mock.patch.object(disque, "NATIVE_DIR", pathlib.Path(natif)), \
+                mock.patch.object(disque.os, "geteuid", return_value=0), \
+                contextlib.redirect_stdout(io.StringIO()):
+            disque.mesure("ci-a", snapshot=True)
+            ecrit = json.loads((pathlib.Path(natif) / "snapshot.json").read_text())
+        self.assertEqual(ecrit["menage"], {"timer": None, "job": None})
+
     def test_dossier_absent_rien_ne_casse(self):
         absent = self.dossier / "absent"
         with mock.patch.object(disque, "MENAGE_DIR", absent):

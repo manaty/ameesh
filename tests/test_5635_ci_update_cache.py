@@ -614,7 +614,11 @@ class ProcessusTest(BaseTest):
 class MenageIntegrationTest(BaseTest):
     def test_menage_execute_la_politique_update(self):
         vide = {"etape": "test", "libere": 0, "sortie": ""}
+        # #10789 : jamais le vrai relevé de la VM qui exécute la suite.
+        releve = tempfile.TemporaryDirectory()
+        self.addCleanup(releve.cleanup)
         with mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), \
+                mock.patch.object(disque, "MENAGE_DIR", Path(releve.name)), \
                 mock.patch.object(disque, "docker_pret",
                                   return_value=(False, "absent")), \
                 mock.patch.object(disque, "_verrou",

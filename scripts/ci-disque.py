@@ -419,9 +419,15 @@ def _document_natif(chemin, *, protege=False):
 
 
 def _horodatage(valeur):
-    if type(valeur) not in (int, float) or not math.isfinite(valeur) or valeur <= 0:
+    if type(valeur) not in (int, float):
         return None
-    return round(float(valeur), 3)
+    try:
+        valeur = float(valeur)  # un entier JSON démesuré lève OverflowError
+    except (OverflowError, ValueError):
+        return None
+    if not math.isfinite(valeur) or valeur <= 0:
+        return None
+    return round(valeur, 3)
 
 
 def _passe_valide(brut, origine):
@@ -461,9 +467,11 @@ def lire_passes(dossier=None):
             if not stat.S_ISDIR(dossier.lstat().st_mode):
                 raise ValueError("dossier de ménage non régulier")
             brut = _document_natif(dossier / ("passe-%s.json" % origine))
-        except (OSError, ValueError):
-            brut = None
-        passes[origine] = _passe_valide(brut, origine)
+            passes[origine] = _passe_valide(brut, origine)
+        except (OSError, ValueError, RecursionError, OverflowError, TypeError):
+            # Inscriptible par les jobs : une entrée forgée ne fige jamais
+            # la mesure root (avis B ameesh-cx2, mty-amh-impl-05).
+            passes[origine] = None
     return passes
 
 
@@ -1819,7 +1827,9 @@ def menage(dry_run: bool = False, force: bool = False,
                 resultat = {"etape": etape.__name__, "libere": 0,
                             "sortie": "échec inattendu : %s" % erreur}
             resultats.append(resultat)
-            joues.append(etape.__name__.lstrip("_"))
+            nom = getattr(etape, "__name__", "").lstrip("_")
+            if nom in MENAGE_ETAPES:
+                joues.append(nom)
             detail = ("— " + resultat["sortie"]) if resultat["sortie"] else ""
             print("ménage %-32s %s %s" % (resultat["etape"], gib(resultat["libere"]), detail))
         apres = espace("/") if not dry_run else avant
