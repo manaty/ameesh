@@ -316,6 +316,17 @@ sinon `on_since`, jamais `off_since`). Après pose ou réintégration, vérifier
 actives que `sampled_ts` avance sur deux cycles de cinq minutes, puis contrôler le
 réveil suivant sans réveil artificiel d'une VM endormie.
 
+#10789 : chaque passe du ménage (minuterie ou job) écrit sa dernière passe
+dans /var/lib/ameesh-ci-menage/passe-{timer,job}.json (runner:runner 0755,
+posé par `install-disque.sh`) : début, fin, étapes jouées, ou
+`verrou_tenu` / `sans_verrou` quand elle est sautée ; `en_cours` sans fin
+reste visible si la passe est tuée. La mesure root recopie ces deux relevés,
+validés champ par champ (vocabulaire fermé, lecture sans lien, bornée), dans
+le champ `menage` de snapshot.json, que `ci-disque.yml` publie déjà. Les
+horodatages sont en secondes epoch UTC. Ce relevé est déclaré par l'uid des
+jobs (`declared_by: runner`) : il sert au diagnostic (le ménage a-t-il
+recouvert tel export ?), jamais à une alerte ni à la mesure du disque.
+
 Le répertoire de mesure est root:root 0755, le snapshot root:root 0644.
 Le lecteur refuse un fichier ou un parent inscriptible par l'uid des PR,
 un lien et un fichier spécial. Le workflow ci-disque.yml de la base appelle

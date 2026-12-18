@@ -74,6 +74,16 @@ import time
 from pathlib import Path
 
 NATIVE_DIR = Path("/var/lib/ameesh-ci-disk")
+#: #10789 : relevé des passes de ménage, écrit par le compte runner (jamais
+#: root) ; la mesure root le recopie, validé, dans snapshot.json.
+MENAGE_DIR = Path("/var/lib/ameesh-ci-menage")
+MENAGE_SCHEMA = "ameesh-ci-menage/1"
+MENAGE_ORIGINES = ("timer", "job")
+MENAGE_ISSUES = ("en_cours", "faite", "verrou_tenu", "sans_verrou")
+MENAGE_ETAPES = ("conteneurs", "volumes", "images", "images_inutilisees",
+                 "cache_build", "temp", "diag", "updates", "tmp")
+MENAGE_ETAPES_DOCKER = ("conteneurs", "volumes", "images", "images_inutilisees",
+                        "cache_build")
 GIB = 1024 ** 3
 SEUIL_GIB = 5.0
 AGE_HEURES = 6.0            # conteneurs arrêtés et volumes non utilisés
@@ -373,6 +383,7 @@ def mesure(hote=None, *, snapshot=False):
     if snapshot:
         if os.geteuid() != 0:
             raise PermissionError("le snapshot physique exige l'identité de la sonde protégée")
+        document["menage"] = lire_passes()
         dossier = NATIVE_DIR
         temporaire = None
         try:
@@ -405,6 +416,55 @@ def _document_natif(chemin, *, protege=False):
         if not stat.S_ISREG(etat.st_mode) or etat.st_size > 16384:
             raise ValueError("document natif non régulier ou trop grand")
         return json.loads(fichier.read(16385))
+
+
+def _horodatage(valeur):
+    if type(valeur) not in (int, float) or not math.isfinite(valeur) or valeur <= 0:
+        return None
+    return round(float(valeur), 3)
+
+
+def _passe_valide(brut, origine):
+    """#10789 : une passe déclarée par runner, recopiée champ par champ.
+
+    Le fichier est inscriptible par l'uid des jobs : rien n'en sort hors du
+    vocabulaire fermé, et il ne décide d'aucune alerte (le disque reste la
+    seule mesure protégée).
+    """
+    if (not isinstance(brut, dict) or brut.get("schema") != MENAGE_SCHEMA
+            or brut.get("origin") != origine or brut.get("outcome") not in MENAGE_ISSUES):
+        return None
+    debut, fin = _horodatage(brut.get("start_ts")), _horodatage(brut.get("end_ts"))
+    if debut is None or (brut.get("end_ts") is not None and (fin is None or fin < debut)):
+        return None
+    etapes = brut.get("steps")
+    if not isinstance(etapes, list) or len(etapes) > len(MENAGE_ETAPES) \
+            or any(e not in MENAGE_ETAPES for e in etapes):
+        return None
+    return {"origin": origine, "outcome": brut["outcome"], "start_ts": debut,
+            "end_ts": fin, "steps": list(etapes),
+            "docker_steps": [e for e in etapes if e in MENAGE_ETAPES_DOCKER],
+            "dry_run": brut.get("dry_run") is True, "declared_by": "runner"}
+
+
+def lire_passes(dossier=None):
+    """#10789 : dernière passe de ménage par origine (timer, job), ou None.
+
+    Le dossier appartient à runner sous /var/lib (parent root) : il ne peut
+    pas être remplacé par un lien ; chaque fichier est lu sans suivre de
+    lien, régulier et borné (`_document_natif`).
+    """
+    dossier = MENAGE_DIR if dossier is None else Path(dossier)
+    passes = {}
+    for origine in MENAGE_ORIGINES:
+        try:
+            if not stat.S_ISDIR(dossier.lstat().st_mode):
+                raise ValueError("dossier de ménage non régulier")
+            brut = _document_natif(dossier / ("passe-%s.json" % origine))
+        except (OSError, ValueError):
+            brut = None
+        passes[origine] = _passe_valide(brut, origine)
+    return passes
 
 
 def publication(hote):
@@ -497,23 +557,60 @@ def _dossier_verrou() -> Path | None:
     return home if str(home) not in ("", "/") else None
 
 
-def _verrou():
-    """Verrou par hôte : huit runners partagent le démon docker ; un seul élague."""
+def _origine() -> str:
+    """#10789 : un job GitHub, sinon la minuterie (ou un essai manuel)."""
+    return "job" if os.environ.get("GITHUB_ACTIONS") == "true" else "timer"
+
+
+def _noter_passe(issue: str, debut: float, fin=None, etapes=(), dry_run=False,
+                 dossier=None) -> None:
+    """#10789 : relevé de la passe pour la mesure root ; jamais un verdict."""
+    dossier = MENAGE_DIR if dossier is None else Path(dossier)
+    origine = _origine()
+    document = {"schema": MENAGE_SCHEMA, "origin": origine, "outcome": issue,
+                "start_ts": debut, "end_ts": fin, "steps": list(etapes),
+                "dry_run": bool(dry_run)}
+    temporaire = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", dir=dossier, prefix=".passe-",
+                                         delete=False) as fichier:
+            temporaire = Path(fichier.name)
+            json.dump(document, fichier)
+            os.fchmod(fichier.fileno(), 0o644)
+        os.replace(temporaire, dossier / ("passe-%s.json" % origine))
+        temporaire = None
+    except OSError:
+        pass  # dossier absent (VM non réinstallée) : la passe reste au journal
+    finally:
+        if temporaire is not None:
+            temporaire.unlink(missing_ok=True)
+
+
+def _verrou(motif: list | None = None):
+    """Verrou par hôte : huit runners partagent le démon docker ; un seul élague.
+
+    #10789 : `motif` reçoit la raison d'un refus (`verrou_tenu` ou
+    `sans_verrou`) pour le relevé de la passe.
+    """
+    motif = [] if motif is None else motif
     dossier = _dossier_verrou()
     if dossier is None:
         print("ménage : aucun dossier persistant pour le verrou, rien n'est supprimé")
+        motif.append("sans_verrou")
         return None
     try:
         fichier = open(dossier / (".ameesh-ci-disque-%s.lock" % os.getuid()),
                        "a+", encoding="utf-8")
     except OSError as erreur:
         print("ménage : verrou illisible (%s), rien n'est supprimé" % erreur)
+        motif.append("sans_verrou")
         return None
     try:
         fcntl.flock(fichier.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         fichier.close()
         print("ménage : un autre job élague déjà cet hôte, rien n'est supprimé")
+        motif.append("verrou_tenu")
         return None
     return fichier
 
@@ -1693,10 +1790,16 @@ def menage(dry_run: bool = False, force: bool = False,
     pret, version = docker_pret()
     if not pret:
         print("ménage : docker indisponible (%s), les étapes docker sont sautées" % version)
-    verrou = _verrou()
+    debut = time.time()
+    motif = []
+    verrou = _verrou(motif)
     if verrou is None:
+        _noter_passe(motif[0] if motif else "sans_verrou", debut, time.time(),
+                     dry_run=dry_run)
         return 0
+    joues = []
     try:
+        _noter_passe("en_cours", debut, dry_run=dry_run)
         avant = espace("/")
         print("ménage de %s (%s) : %s libres avant (docker %s)"
               % (socket.gethostname(), os.environ.get("RUNNER_NAME", "runner inconnu"),
@@ -1716,6 +1819,7 @@ def menage(dry_run: bool = False, force: bool = False,
                 resultat = {"etape": etape.__name__, "libere": 0,
                             "sortie": "échec inattendu : %s" % erreur}
             resultats.append(resultat)
+            joues.append(etape.__name__.lstrip("_"))
             detail = ("— " + resultat["sortie"]) if resultat["sortie"] else ""
             print("ménage %-32s %s %s" % (resultat["etape"], gib(resultat["libere"]), detail))
         apres = espace("/") if not dry_run else avant
@@ -1725,6 +1829,7 @@ def menage(dry_run: bool = False, force: bool = False,
                   "comptent à leur taille docker, le disque peut bouger avec les jobs "
                   "en cours)" % (gib(apres["libre"]), gib(libre)))
         _resume_menage(avant, apres, resultats, dry_run)
+        _noter_passe("faite", debut, time.time(), joues, dry_run)
         return 0
     finally:
         verrou.close()

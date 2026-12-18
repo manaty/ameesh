@@ -57,6 +57,7 @@ check() {
     else echo "OK $dest"; fi
   done
   [ -d "$R/var/lib/ameesh-ci-disk" ] || { echo 'KO native disk spool absent'; ko=1; }
+  [ -d "$R/var/lib/ameesh-ci-menage" ] || { echo 'KO cleanup pass record directory absent'; ko=1; }
   snap=$R/var/lib/ameesh-ci-disk/snapshot.json
   if [ "$controle" = full ] && { [ -z "$R" ] || [ -e "$snap" ]; }; then
     if [ ! -f "$snap" ]; then echo 'KO missing physical snapshot'; ko=1
@@ -66,6 +67,8 @@ check() {
   fi
   if [ -z "$R" ]; then
     [ "$(stat -c %u:%a /var/lib/ameesh-ci-disk)" = 0:755 ] || { echo 'KO protected measurement directory'; ko=1; }
+    # #10789 : relevé des passes de ménage, écrit par runner, lu par la mesure.
+    [ "$(stat -c %U:%a /var/lib/ameesh-ci-menage)" = runner:755 ] || { echo 'KO cleanup pass record directory'; ko=1; }
     [ "$(stat -c %u:%a /usr/local/lib/ameesh-ci)" = 0:755 ] || { echo 'KO protected executable directory'; ko=1; }
     [ "$(stat -c %u:%a /usr/local/lib/ameesh-ci/ci-disque.py)" = 0:755 ] || { echo 'KO protected probe executable'; ko=1; }
     systemctl is-active --quiet "$MEASURE_TIMER" || { echo "KO $MEASURE_TIMER inactive"; ko=1; }
@@ -89,12 +92,15 @@ main() {
         exit 1
       fi
       [ ! -L "$R/var/lib/ameesh-ci-disk" ] || { echo 'refusing linked native directory' >&2; exit 1; }
+      [ ! -L "$R/var/lib/ameesh-ci-menage" ] || { echo 'refusing linked cleanup record directory' >&2; exit 1; }
       if [ -z "$R" ]; then
         install -d -o root -g root -m 0755 /var/lib/ameesh-ci-disk
+        install -d -o runner -g runner -m 0755 /var/lib/ameesh-ci-menage
         [ ! -L /usr/local/lib/ameesh-ci ] || exit 1
         install -d -o root -g root -m 0755 /usr/local/lib/ameesh-ci
       else
         install -d -m 0755 "$R/var/lib/ameesh-ci-disk"
+        install -d -m 0755 "$R/var/lib/ameesh-ci-menage"
       fi
       install -D -m 0755 "$HERE/../../scripts/ci-disque.py" "$R$TOOL"
       for unit in "$SERVICE" "$TIMER" "$MEASURE_SERVICE" "$MEASURE_TIMER"; do
