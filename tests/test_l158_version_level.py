@@ -9,8 +9,10 @@ a breaking trailer, and the number the PR declares.
 from __future__ import annotations
 
 import contextlib
+import gc
 import importlib.util
 import io
+import os
 import pathlib
 import shutil
 import subprocess
@@ -516,6 +518,17 @@ class VersionLevelTest(unittest.TestCase):
         self.assertTrue(ok)
         self.assertIn("above the patch found", message)
 
+    def test_a_repository_owned_by_another_user(self):
+        # #10775: a checkout copied into a guest belongs to another user; git
+        # refuses it as dubious unless told to trust it
+        self._write("src/ameesh/migrations/0002_b.sql", "create table b (y int);\n")
+        self._commit("1.3.0", "feature")
+        with mock.patch.dict(os.environ, {"GIT_TEST_ASSUME_DIFFERENT_OWNER": "1"}):
+            self.assertEqual(subprocess.run(["git", "ls-tree", "HEAD"], cwd=self.repo,
+                                            capture_output=True).returncode, 128)
+            self.assertIn("show", vl.surface("HEAD")["command"])
+            self.assertEqual(vl.level("v1.2.3", "HEAD")[0], "minor")
+
     def test_not_a_version_pr(self):
         self._write("src/ameesh/migrations/0002_b.sql", "create table b (y int);\n")
         self._commit("1.2.3", "feature")
@@ -579,6 +592,73 @@ class SurfaceDurationTest(unittest.TestCase):
         # 1.36 at #10768 (16437 bodies for 12055 functions)
         self.assertLess(walked[0], 2 * functions)
         self.assertIn("work show", found["command"])
+
+
+#: #10775: a package that exercises what the faster surface skips (functions
+#: that reach no `add_parser`/`add_argument`, imports read only where the
+#: text holds `import`, `sys.modules` aliases, nested scopes)
+_WITNESS = {
+    "src/ameesh/cli.py": (
+        'import argparse\nfrom . import plan_cli as helper\nfrom .opts import common\n\n\n'
+        'def noise(x):\n    return [y * 2 for y in range(x)]\n\n\n'
+        'def build(sub):\n    def unused():\n        from . import other_cli as helper\n'
+        '    work = sub.add_parser("work").add_subparsers()\n    helper.fill(work)\n'
+        '    show = sub.add_parser("show")\n    common(show)\n    noise(3)\n'
+        '    for action in ("approve", "retry"):\n        sub.add_parser(action).add_argument("--by")\n\n\n'
+        'class Cli:\n    from .moved import fill\n'
+        '    sub = argparse.ArgumentParser(prog="ameesh").add_subparsers()\n'
+        '    host = sub.add_parser("host").add_subparsers()\n    fill(host)\n'),
+    "src/ameesh/plan_cli.py": (
+        'def fill(work):\n    _link(work)\n\n\n'
+        'def _link(work):\n    link = work.add_parser("link")\n    _opts(link)\n\n\n'
+        'def _opts(p):\n    p.add_argument("--to")\n\n\ndef idle():\n    return 1\n'),
+    "src/ameesh/other_cli.py": 'def fill(work):\n    pass\n',
+    "src/ameesh/opts.py": 'def common(p):\n    p.add_argument("--json", action="store_true")\n',
+    "src/ameesh/moved.py": 'import sys\nfrom . import real\nsys.modules[__name__] = real\n',
+    "src/ameesh/real.py": 'def fill(sub):\n    sub.add_parser("list").add_argument("--all")\n',
+}
+
+
+class SurfaceEqualityTest(unittest.TestCase):
+    """#10775: the faster surface finds what the one of v2.41.3 found, on two
+    tags of a package that exercises what it skips."""
+
+    def test_same_surface_as_before_on_two_tags(self):
+        if not (ROOT / ".git").exists():
+            self.skipTest("not a git checkout")
+        old = subprocess.run(["git", "show", "v2.41.3:scripts/version-level.py"], cwd=ROOT,
+                             capture_output=True, text=True)
+        if old.returncode:
+            self.skipTest("tag v2.41.3 absent: %s" % old.stderr.strip())
+        folder = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder)
+        (folder / "version_level_v2_41_3.py").write_text(old.stdout, encoding="utf-8")
+        spec = importlib.util.spec_from_file_location("version_level_v2_41_3",
+                                                      folder / "version_level_v2_41_3.py")
+        before = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(before)
+        case = VersionLevelTest("test_not_a_version_pr")
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        before.REPO = vl.REPO
+        for name, text in _WITNESS.items():
+            case._write(name, text)
+        case._commit("1.2.3", "witness")
+        case._git("tag", "witness-a")
+        changed = _WITNESS["src/ameesh/cli.py"].replace('("approve", "retry")', '("retry",)')
+        case._write("src/ameesh/cli.py", changed.replace("common(show)", "pass"))
+        case._write("src/ameesh/real.py", _WITNESS["src/ameesh/real.py"] + "\n\ndef idle():\n    pass\n")
+        case._commit("1.2.3", "witness changed")
+        case._git("tag", "witness-b")
+        surfaces = []
+        for tag in ("witness-a", "witness-b"):
+            with self.subTest(tag):
+                found = vl.surface(tag)
+                self.assertEqual(found, before.surface(tag))
+                self.assertIn("host list", found["command"])
+                surfaces.append(found)
+        self.assertNotEqual(surfaces[0], surfaces[1])
+        self.assertTrue(gc.isenabled())
 
 
 if __name__ == "__main__":
