@@ -35,7 +35,8 @@ class HostUsageTest(unittest.TestCase):
         self.assertEqual((shared["requests"], shared["not_modified"], shared["cost"]),
                          (15, 4, 11))
         self.assertEqual(shared["top"][0]["requests"], 15)
-        self.assertEqual(observed, {"core:7": 300})
+        # relevés d'avant #10778 (sans `windows`) : la dernière réponse seule
+        self.assertEqual(observed, {"core:7": {"token": "", "hi": 900, "lo": 300, "cost": 0}})
 
     def test_direct_counts_only_the_hour_by_bucket(self):
         with tempfile.TemporaryDirectory() as d:
@@ -95,10 +96,97 @@ class AggregateTest(unittest.TestCase):
                                        usage("a1", 1, 1, 0), {"schema": "other"}])
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["attributed"], 619)
-        self.assertEqual(rows[0]["observed"], {"core:9": 1500})
+        self.assertEqual(rows[0]["windows"],
+                         {"core:9": {"token": "", "hi": 2000, "lo": 1500, "cost": 0}})
         text = "\n".join(github_usage.render(rows))
         self.assertIn("619 attribués", text)
-        self.assertIn("≥ 3500", text)
+        self.assertIn("consommé ≥ 3500", text)
+
+
+class WindowTest(unittest.TestCase):
+    """#10778 : le core observé se groupe par fenêtre (jeton, reset), jamais
+    par heure civile ni entre jetons."""
+
+    R47, R15 = HOUR * 3600 + 47 * 60, HOUR * 3600 + 15 * 60 + 3600
+
+    def _record(self, token, reset, hi, lo, cost):
+        return {"agent": "a", "caller": "c-" + token, "role": "", "resource": "core",
+                "requests": cost, "not_modified": 0, "remaining": lo, "reset": reset,
+                "token": token, "windows": {str(reset): {"hi": hi, "lo": lo, "cost": cost}}}
+
+    def test_two_tokens_same_hour_give_two_windows_without_cross_gap(self):
+        consumers = {str(HOUR): {"x": self._record("aaaa", self.R47, 4900, 1900, 150),
+                                 "y": self._record("bbbb", self.R15, 4990, 4800, 191)}}
+        _, observed = github_usage.shared_usage(consumers, HOUR)
+        usage = {"schema": github_usage.SCHEMA, "host": "ag2", "hour": HOUR,
+                 "shared": {"cost": 341, "not_modified": 0, "top": []},
+                 "direct": {"invocations": 0, "by_resource": {}, "top": []},
+                 "observed": observed}
+        rows = github_usage.aggregate([usage])
+        self.assertEqual(sorted(rows[0]["windows"]),
+                         sorted(["core:%d" % self.R15, "core:%d" % self.R47]))
+        text = "\n".join(github_usage.render(rows))
+        # jeton :47 : 3000 perdus, 149 attribués après la 1re réponse
+        self.assertIn("jeton aaaa, remise 06:47:00Z : restant 4900 → 1900, consommé ≥ 3100 "
+                      "depuis la remise ; attribué 150, non attribué 2851", text)
+        # jeton :15 : 190 perdus, tous attribués — aucun écart croisé
+        self.assertIn("jeton bbbb, remise 07:15:00Z : restant 4990 → 4800, consommé ≥ 200 "
+                      "depuis la remise ; attribué 191, non attribué 0", text)
+        self.assertNotIn("≥ 3200", text)
+
+    def test_window_spanning_two_hours_is_merged(self):
+        def usage(hour, hi, lo, cost):
+            return {"schema": github_usage.SCHEMA, "host": "ag2", "hour": hour,
+                    "shared": {"cost": cost, "not_modified": 0, "top": []},
+                    "direct": {"invocations": 0, "by_resource": {}, "top": []},
+                    "observed": {"core:%d" % self.R15: {"token": "bbbb", "hi": hi,
+                                                         "lo": lo, "cost": cost}}}
+        rows = github_usage.aggregate([usage(HOUR, 4000, 3000, 10),
+                                       usage(HOUR + 1, 2900, 2000, 20)])
+        for row in rows:
+            self.assertEqual(row["windows"]["core:%d" % self.R15],
+                             {"token": "bbbb", "hi": 4000, "lo": 2000, "cost": 30})
+
+    def test_v1_events_still_read(self):
+        old = {"schema": "ameesh-github-usage/1", "host": "a1", "hour": HOUR,
+               "shared": {"cost": 1}, "direct": {}, "observed": {"core:9": 1200}}
+        rows = github_usage.aggregate([old])
+        self.assertEqual(rows[0]["windows"]["core:9"]["lo"], 1200)
+
+
+class SharedClientWindowTest(unittest.TestCase):
+    """#10778 : le client partagé note par fenêtre hi/lo/coût et l'empreinte
+    du jeton (jamais le jeton)."""
+
+    def test_two_tokens_on_one_host_feed_two_windows(self):
+        from ameesh import plan_github
+        now = HOUR * 3600 + 600
+        with tempfile.TemporaryDirectory() as d:
+            for token, remaining, reset in (("secret-a", 4000, 47), ("secret-a", 3000, 47),
+                                            ("secret-b", 4900, 15)):
+                reads = plan_github.SharedReads(
+                    d, caller="ci", scope=plan_github.reads_scope(None, token), env={})
+                reads.note({"X-RateLimit-Remaining": str(remaining),
+                            "X-RateLimit-Reset": str(reset),
+                            "X-RateLimit-Resource": "core"}, status=200, now=now)
+            consumers = plan_github.SharedReads(d)._load()["consumers"]
+            self.assertNotIn("secret", json.dumps(consumers))
+        _, observed = github_usage.shared_usage(consumers, HOUR)
+        a = plan_github.reads_scope(None, "secret-a").rpartition("|")[2]
+        b = plan_github.reads_scope(None, "secret-b").rpartition("|")[2]
+        self.assertEqual(observed, {"core:47": {"token": a, "hi": 4000, "lo": 3000, "cost": 2},
+                                    "core:15": {"token": b, "hi": 4900, "lo": 4900, "cost": 1}})
+
+    def test_note_window(self):
+        from ameesh import plan_github
+        record = {}
+        plan_github._note_window(record, 900, 7, 200)
+        plan_github._note_window(record, 950, 7, 304)
+        plan_github._note_window(record, 800, 7, 200)
+        plan_github._note_window(record, 4999, 8, 200)
+        plan_github._note_window(record, None, 8, 200)
+        self.assertEqual(record["windows"], {"7": {"hi": 950, "lo": 800, "cost": 2},
+                                             "8": {"hi": 4999, "lo": 4999, "cost": 1}})
 
 
 if __name__ == "__main__":

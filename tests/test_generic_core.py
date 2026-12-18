@@ -131,8 +131,7 @@ def scan_python(source: str, filename: str = "reader.py") -> Counter:
                   and node.body and isinstance(node.body[0], ast.Expr)
                   and isinstance(node.body[0].value, ast.Constant)
                   and isinstance(node.body[0].value.value, str)}
-    package = "ameesh" + ("." + ".".join(Path(filename).parent.parts)
-                          if str(Path(filename).parent) != "." else "")
+    package = _package(filename)
     counts = Counter()
     for node in ast.walk(tree):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
@@ -146,24 +145,52 @@ def scan_python(source: str, filename: str = "reader.py") -> Counter:
                                  else node.arg))
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             counts.update(motifs(node.name))
-        elif isinstance(node, ast.Import):
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
             for alias in node.names:
                 counts.update(motifs(alias.name))
                 if alias.asname:
                     counts.update(motifs(alias.asname))
-                if _module_implementation(alias.name):
-                    counts["module-import"] += 1
-        elif isinstance(node, ast.ImportFrom):
-            module = importlib.util.resolve_name("." * node.level + (node.module or ""),
-                                                 package) if node.level else node.module or ""
-            for alias in node.names:
-                counts.update(motifs(alias.name))
-                if alias.asname:
-                    counts.update(motifs(alias.asname))
-                if _module_implementation(module) or (
-                        module == "ameesh.modules" and alias.name in MODULE_PACKAGES):
-                    counts["module-import"] += 1
+            imported = _module_imports(node, package)
+            if imported:
+                counts["module-import"] += imported
     return counts
+
+
+def _package(filename: str) -> str:
+    return "ameesh" + ("." + ".".join(Path(filename).parent.parts)
+                       if str(Path(filename).parent) != "." else "")
+
+
+def _module_imports(node: ast.Import | ast.ImportFrom, package: str) -> int:
+    """Imports of module implementations by one import statement."""
+    if isinstance(node, ast.Import):
+        return sum(_module_implementation(alias.name) for alias in node.names)
+    module = importlib.util.resolve_name("." * node.level + (node.module or ""),
+                                         package) if node.level else node.module or ""
+    return sum(_module_implementation(module) or (
+        module == "ameesh.modules" and alias.name in MODULE_PACKAGES)
+        for alias in node.names)
+
+
+def _statements(body):
+    """Every statement under `body`: an import is a statement, and an
+    expression never holds one, so the expression nodes are skipped."""
+    for node in body:
+        yield node
+        for field in ("body", "orelse", "finalbody"):
+            yield from _statements(getattr(node, field, ()))
+        for clause in [*getattr(node, "handlers", ()), *getattr(node, "cases", ())]:
+            yield from _statements(clause.body)
+
+
+def scan_module_imports(source: str, filename: str = "reader.py") -> int:
+    """The `module-import` count of `scan_python`, without its lexical motifs
+    nor a walk of the expressions (#10771: the freeze guard needs only this
+    count; the full scan took 10 s locally, over 120 s on a loaded CI)."""
+    package = _package(filename)
+    return sum(_module_imports(node, package)
+               for node in _statements(ast.parse(source, filename=filename).body)
+               if isinstance(node, (ast.Import, ast.ImportFrom)))
 
 
 def scan_template(source: str) -> Counter:

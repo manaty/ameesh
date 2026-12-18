@@ -93,7 +93,8 @@ class ReplisDeLActivite(PgTestCase):
                         lambda o: o.build_lots_activity(5)):
             sql = self.lire(lecture)
             for colonne in ("w.legacy_state", "w.reviewer", "w.external_executor",
-                            "w.wake_at", "w.workflow_ref"):
+                            "w.external_claim_session", "w.wake_at",
+                            "w.wake_claim_at", "w.workflow_ref"):
                 self.assertNotIn(colonne, sql)
 
 
