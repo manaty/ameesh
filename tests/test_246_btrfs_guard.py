@@ -4,13 +4,14 @@ headroom) from sysfs and closes admission before the floor — offline, on a
 fake /sys tree with the golden values of the 2026-10-11 outage."""
 from __future__ import annotations
 
+import inspect
 import itertools
 import os
 import re
 import shutil
 import struct
+import sys
 import tempfile
-import time
 import unittest
 from unittest import mock
 
@@ -290,6 +291,49 @@ class ReaderTest(_Tmp):
         self.assertEqual(reading["btrfs_metadata_headroom_bytes"], 0)
 
 
+def raid10_turns(free: list[int]) -> int:
+    """How many turns `_raid10`'s loop takes on `free` (#10768): counted
+    by line events on that function alone — with sys.monitoring beside
+    coverage's tool on Python 3.12+, with a line tracer before."""
+    code = platform.host._raid10.__code__
+    lines, start = inspect.getsourcelines(code)
+    loop = start + next(i for i, line in enumerate(lines) if "while True:" in line) + 1
+    turns = 0
+    monitoring = getattr(sys, "monitoring", None)
+    if monitoring is None:      # Python 3.9-3.11: no sys.monitoring
+        def trace(frame, event, _arg):
+            nonlocal turns
+            if frame.f_code is not code:
+                return None
+            if event == "line" and frame.f_lineno == loop:
+                turns += 1
+            return trace
+
+        previous = sys.gettrace()
+        sys.settrace(trace)
+        try:
+            platform.host.btrfs_growth("raid10", free, 2)
+        finally:
+            sys.settrace(previous)
+        return turns
+
+    def line(_code, number):
+        nonlocal turns
+        turns += number == loop
+
+    tool = next(t for t in range(6) if monitoring.get_tool(t) is None)
+    monitoring.use_tool_id(tool, "test_246 raid10 turns")
+    try:
+        monitoring.register_callback(tool, monitoring.events.LINE, line)
+        monitoring.set_local_events(tool, code, monitoring.events.LINE)
+        platform.host.btrfs_growth("raid10", free, 2)
+    finally:
+        monitoring.set_local_events(tool, code, 0)
+        monitoring.register_callback(tool, monitoring.events.LINE, None)
+        monitoring.free_tool_id(tool)
+    return turns
+
+
 class ProfileGrowthTest(_Tmp):
     """#252: metadata grows into each device's unallocated space as its
     profile allows, not into the sum divided by the copy factor."""
@@ -384,10 +428,13 @@ class ProfileGrowthTest(_Tmp):
         self.assertEqual(platform.host.btrfs_growth("raid10", [stripe - 1] * 2, 2), 0)
         self.assertEqual(platform.host.btrfs_growth("raid1", [stripe - 1] * 2, 2), 0)
         self.assertEqual(platform.host.btrfs_growth("raid10", [stripe + 1] * 2, 2), stripe)
-        # by events, not by chunks: 5001 devices of 500 TiB at once
-        started = time.monotonic()
-        platform.host.btrfs_growth("raid10", [100 * GIB + i * GIB for i in range(5001)], 2)
-        self.assertLess(time.monotonic() - started, 2.0)
+        # by events, not by chunks: 5001 devices of 100 GiB to 5 TiB at once
+        # take one turn of the loop per device, however large they are —
+        # counted, not timed (#10768: 2.29 s on a CI host at load 44)
+        devices = [100 * GIB + i * GIB for i in range(5001)]
+        self.assertEqual(raid10_turns(devices), 5001)
+        self.assertEqual(raid10_turns([d * 1024 for d in devices]), 5001)
+        self.assertLessEqual(raid10_turns([GIB] * 5000 + [2 * GIB]), 2 * 5001)
 
     def test_degraded_raid1_cannot_grow(self):
         # #311 r1: one of two devices missing (btrfs_fs_info gives it no room):

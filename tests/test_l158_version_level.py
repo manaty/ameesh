@@ -15,7 +15,6 @@ import pathlib
 import shutil
 import subprocess
 import tempfile
-import time
 import unittest
 from unittest import mock
 
@@ -551,16 +550,34 @@ class WorkflowTest(unittest.TestCase):
 
 class SurfaceDurationTest(unittest.TestCase):
     """#8455: the surface of the repository itself stays well below the 300 s
-    `release_cutoff.version_floor` gives a range (two surfaces)."""
+    `release_cutoff.version_floor` gives a range (two surfaces): each function
+    body is walked about once, not once per path of calls — counted, not
+    timed (#10768: 63 s of CPU on a CI host at load 44)."""
 
     def test_the_repository_surface_is_well_below_a_minute(self):
         if not (ROOT / ".git").exists():
             self.skipTest("not a git checkout")
         self.addCleanup(setattr, vl, "REPO", vl.REPO)
         vl.REPO = str(ROOT)
-        started = time.process_time()
-        found = vl.surface("HEAD")
-        self.assertLess(time.process_time() - started, 60.0)
+        packages, walked = [], [0]
+        package_init, run = vl._Package.__init__, vl._Parsers.run
+
+        def counted_init(package, trees):
+            package_init(package, trees)
+            packages.append(package)
+
+        def counted_run(parsers, function, bound, unbound=True):
+            key = (parsers.module, function.name, frozenset(bound.items()), unbound)
+            walked[0] += key not in parsers.package.done
+            return run(parsers, function, bound, unbound)
+
+        with mock.patch.object(vl._Package, "__init__", counted_init), \
+                mock.patch.object(vl._Parsers, "run", counted_run):
+            found = vl.surface("HEAD")
+        functions = sum(len(p.functions) for p in packages[0].files.values())
+        self.assertGreater(functions, 1000)
+        # 1.36 at #10768 (16437 bodies for 12055 functions)
+        self.assertLess(walked[0], 2 * functions)
         self.assertIn("work show", found["command"])
 
 
