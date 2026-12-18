@@ -212,7 +212,11 @@ class MenageTest(unittest.TestCase):
             return 0, "", ""
 
         env = {"GITHUB_ACTIONS": "true", "RUNNER_NAME": "ameesh-ci-1-4"}
+        # #10789 : jamais le vrai relevé de la VM qui exécute la suite.
+        releve = tempfile.TemporaryDirectory()
+        self.addCleanup(releve.cleanup)
         with mock.patch.dict(os.environ, env), \
+                mock.patch.object(disque, "MENAGE_DIR", pathlib.Path(releve.name)), \
                 mock.patch.object(disque, "commande", side_effect=faux_commande), \
                 mock.patch.object(disque, "docker_pret", return_value=(True, "27.3.1")), \
                 mock.patch.object(disque, "espace", return_value={"chemin": "/", "total": 36 * GIB,
