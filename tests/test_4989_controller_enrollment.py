@@ -21,6 +21,19 @@ enroll = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(enroll)
 
 
+def private(path, *, parents=False, exist_ok=False):
+    """Publish a private directory at exactly 0700, clearing an inherited setgid.
+
+    mkdir(2) masks `mode` with the umask and inherits S_ISGID from its parent:
+    on an offloaded guest the job TMPDIR sits under a setgid jobs/ (2700), so a
+    plain mkdir(0o700) would yield 2700 and enrollment would refuse the stage
+    (#10787). chmod imposes the exact mode production requires.
+    """
+    path.mkdir(mode=0o700, parents=parents, exist_ok=exist_ok)
+    path.chmod(0o700)
+    return path
+
+
 class RealTransportKeyTest(unittest.TestCase):
     def test_real_generated_key_roundtrips_without_root_or_comment(self):
         # Only the trust of this disposable test directory is substituted.
@@ -51,6 +64,21 @@ class ProbeIsolationTest(unittest.TestCase):
                     system.probe_key(Path('/private/identity'), 'missing-executor')
             run.return_value = subprocess.CompletedProcess([], 1, b'', b'')
             system.probe_key(Path('/private/identity'), 'executor')
+
+
+class PrivateDirectoryTest(unittest.TestCase):
+    def test_private_directories_clear_an_inherited_setgid_bit(self):
+        # #10787: an offloaded guest creates its TMPDIR under a setgid jobs/
+        # directory (2700); mkdir(0o700) inherits S_ISGID there. The fixture
+        # must publish exact 0700 directories or enrollment refuses the stage.
+        with tempfile.TemporaryDirectory() as directory:
+            guest = Path(directory) / 'guest-tmp'
+            guest.mkdir(mode=0o700)
+            guest.chmod(0o2700)
+            root = private(guest / 'host')
+            stage = private(root / enroll.STAGE.lstrip('/') / 'fixture-enrollment', parents=True)
+            self.assertEqual(stat.S_IMODE(stage.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(root.stat().st_mode), 0o700)
 
 
 class System:
@@ -105,9 +133,9 @@ class EnrollmentTest(unittest.TestCase):
         base.setUp()
         self.addCleanup(base.doCleanups)
         self.root = base.root
+        self.root.chmod(0o700)
         self.operation = 'fixture-enrollment'
-        self.stage = self.root / enroll.STAGE.lstrip('/') / self.operation
-        self.stage.mkdir(mode=0o700, parents=True)
+        self.stage = private(self.root / enroll.STAGE.lstrip('/') / self.operation, parents=True)
         self.policy = dict(host='fixture-host', units=['ameesh-runner@probe.service'],
                            manager={'kind': 'system'}, restart_seconds=30,
                            controller_unit='ameesh-release-controller.service')
@@ -124,17 +152,17 @@ class EnrollmentTest(unittest.TestCase):
                 if path.is_dir() and not path.is_symlink():
                     path.chmod(0o700)
         self.addCleanup(writable)
-        self.path(enroll.UNIT).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        private(self.path(enroll.UNIT).parent, parents=True, exist_ok=True)
         self.path(enroll.UNIT).write_text(enroll.unit.UNIT)
         self.path(enroll.UNIT).chmod(0o644)
-        self.path(enroll.CONFIG).mkdir(mode=0o700, parents=True, exist_ok=True)
-        self.path('/var/lib/ameesh-release').mkdir(mode=0o700, parents=True, exist_ok=True)
+        private(self.path(enroll.CONFIG), parents=True, exist_ok=True)
+        private(self.path('/var/lib/ameesh-release'), parents=True, exist_ok=True)
         self.write(self.path(enroll.CONFIG + '/turn.json'), dict(agent='probe',
             unit='ameesh-runner@probe.service', account='executor', home='/home/executor', seconds=30))
         self.path(enroll.LOCK).write_text('')
         self.path(enroll.LOCK).chmod(0o600)
         self.lock_inode = self.path(enroll.LOCK).stat().st_ino
-        (self.stage / 'transport').mkdir(mode=0o700)
+        private(self.stage / 'transport')
         secret = self.stage / 'transport/identity'
         secret.write_text('synthetic-private-key')
         secret.chmod(0o600)
