@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
+-- rejeu-exempte: a bureau gesture, not a column contract: ALTER ROLE … SET tcp_keepalives_* on the host LOGIN roles needs ADMIN on each of them, which the migration owner lacks (no CREATEROLE); the bureau reruns it after each host admission (#10793).
 -- #10793 : keepalives TCP côté serveur par défaut sur les rôles de connexion
 -- des hôtes. Geste du BUREAU, hors migrations (L56) : un poste redémarré ou
 -- suspendu ne ferme pas ses sockets ; avec les défauts (7200 s puis 9 × 75 s)
