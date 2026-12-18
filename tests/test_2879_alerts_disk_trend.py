@@ -137,6 +137,95 @@ class TrendPreservedTest(unittest.TestCase):
 class DiskTrendAlertTest(PgTestCase):
     """L'alerte `host_disk_soon_full` se calcule sur la lecture étroite."""
 
+    def setUp(self):
+        super().setUp()
+        self.host = self._testMethodName
+
+    def record(self, runner, when, free, *, container=False):
+        self.db.execute(
+            "INSERT INTO host_resources (host, runner_id, sampled_at, volumes, cgroup)"
+            " VALUES (%s, %s, to_timestamp(%s), %s::jsonb, %s::jsonb)",
+            (self.host, runner, when, json.dumps([volume("/", free * GIB, 100 * GIB)]),
+             json.dumps({"container": container})))
+
+    def test_two_reporters_own_the_same_path_on_different_disks(self):
+        # Until 30s ago both runners are in each 5-minute bucket, and the
+        # healthy runner always reports last. The tight disk is still current.
+        now = 1000 * STEP + 100
+        for index in range(18):
+            when = now - index * STEP
+            self.record("tight", when - 30, 10, container=True)
+            self.record("roomy", when, 40)
+        self.record("roomy", now + 2 * STEP, 1)  # outside both requested snapshots
+        hosts = storage.of(self.db).hosts
+        rows = hosts.disk_history(self.host, WINDOW, STEP, per_runner=True, now=now)
+        self.assertEqual(len(rows), 36)
+        self.assertEqual([r["runner_id"] for r in rows[-2:]], ["tight", "roomy"])
+        self.assertIs(rows[-2]["container"], True)
+        self.assertIs(rows[-1]["container"], False)
+        states = {}
+        current = dict(rows[-1], host=self.host)
+        alert = exploitation._disk_soon_full_alert(
+            self.db, current, resources.thresholds(None), episodes=states, now=now)
+        self.assertIsNotNone(alert)
+        self.assertEqual(alert["value"], 1)
+        self.assertIn("runner tight: /", alert["detail"])
+        self.assertIn("image GC", alert["detail"])
+        self.assertIsNone(alert["floor_eta_s"])
+        self.assertEqual(set(states["by_runner"]), {"tight"})
+
+        # A later reading of the tight disk is the only one that can clear it.
+        self.record("tight", now + STEP, 25)
+        healthy = hosts.disk_history(self.host, WINDOW, STEP, per_runner=True,
+                                    now=now + STEP)[-1]
+        alert = exploitation._disk_soon_full_alert(
+            self.db, dict(healthy, host=self.host), resources.thresholds(None), episodes=states,
+            now=now + STEP)
+        self.assertIsNone(alert)
+        self.assertEqual(states, {})
+
+    def test_declining_disk_emits_its_own_eta_with_a_steady_neighbour(self):
+        now = 1000 * STEP + 100
+        for half_hour in range(10):
+            when = now - half_hour * HOUR / 2
+            self.record("declining", when - 30, 25 + 2 * half_hour)
+            self.record("steady", when, 50)
+        rows = storage.of(self.db).hosts.disk_history(
+            self.host, WINDOW, STEP, per_runner=True, now=now)
+        alert = exploitation._disk_soon_full_alert(
+            self.db, dict(rows[-1], host=self.host), resources.thresholds(None),
+            now=now)
+        self.assertEqual(alert["value"], 1)
+        self.assertTrue(alert["critical"])
+        self.assertIn("runner declining", alert["detail"])
+        self.assertAlmostEqual(alert["floor_eta_s"] / HOUR, (25 - 2) / 4, places=2)
+
+    def test_legacy_and_stale_sources_do_not_lend_their_episode(self):
+        now = 1000 * STEP + 100
+        self.record("retired", now - 700, 1)
+        self.record(None, now - 30, 40)
+        self.record("new", now, 17)  # 83%: in the used hysteresis band
+        hosts = storage.of(self.db).hosts
+        rows = hosts.disk_history(self.host, WINDOW, STEP, per_runner=True, now=now)
+        self.assertEqual([r["runner_id"] for r in rows], ["retired", None, "new"])
+        states = {"/": {"used": True}}  # old unscoped state, origin unknown
+        self.assertIsNone(exploitation._disk_soon_full_alert(
+            self.db, dict(rows[-1], host=self.host), resources.thresholds(None),
+            episodes=states, now=now))
+        self.assertEqual(states, {})
+
+    def test_single_named_reporter_inherits_its_pre_upgrade_episode(self):
+        now = 1000 * STEP + 100
+        self.record("solo", now, 17)
+        rows = storage.of(self.db).hosts.disk_history(
+            self.host, WINDOW, STEP, per_runner=True, now=now)
+        states = {"/": {"used": True}}
+        self.assertIsNotNone(exploitation._disk_soon_full_alert(
+            self.db, dict(rows[0], host=self.host), resources.thresholds(None),
+            episodes=states, now=now))
+        self.assertEqual(states, {"by_runner": {"solo": {
+            "/": {"used": True, "free": False}}}})
+
     def test_l_alerte_de_tendance_survit_au_sous_echantillonnage(self):
         base = 200 * GIB            # libre au relevé courant
         fall_per_step = 10 * GIB * 4 / 60  # 10 GiB/h, un point toutes les 4 min

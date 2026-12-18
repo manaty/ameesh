@@ -492,7 +492,7 @@ class Hosts(interface.HostResources):
             " AND sampled_at >= now() - make_interval(secs => %s)"
             " ORDER BY sampled_at, id", (host, float(since_s)))]
 
-    def disk_history(self, host, since_s, step_s) -> list[dict]:
+    def disk_history(self, host, since_s, step_s, *, per_runner=False, now=None) -> list[dict]:
         """#2879 : un point par tranche de `step_s`, champs de tendance seuls.
 
         La fenêtre de 6 h compte ~4 800 relevés par hôte (un toutes les 4 s)
@@ -504,22 +504,27 @@ class Hosts(interface.HostResources):
         (`path`, `paths`, `disk_free_bytes`, `disk_total_bytes` pour la part
         utilisée de l'hystérésis #9914) : quelques Ko par hôte.
         """
+        # The operator's host history keeps its original bucket and narrow shape.
+        # The disk alert needs the last reading of *each* reporting runner per bucket.
+        source = "runner_id, " if per_runner else ""
+        container = ", (cgroup->>'container' = 'true') AS container" if per_runner else ""
+        container_outer = ", container" if per_runner else ""
         return [_reading(row) for row in self.db.query(
-            """
-            WITH picked AS (
-                SELECT DISTINCT ON (bucket)
-                       id, sampled_at, volumes, disk_path, disk_free_bytes
+            f"""
+            WITH cutoff AS (SELECT coalesce(to_timestamp(%s::float8), now()) AS at), picked AS (
+                SELECT DISTINCT ON ({source}bucket)
+                       {source}id, sampled_at, volumes, disk_path, disk_free_bytes{container_outer}
                   FROM (
-                      SELECT id, sampled_at, volumes, disk_path, disk_free_bytes,
+                      SELECT {source}id, sampled_at, volumes, disk_path, disk_free_bytes{container},
                              floor(extract(epoch FROM sampled_at)::float8
                                    / %s::float8)::bigint AS bucket
-                        FROM host_resources
+                        FROM host_resources CROSS JOIN cutoff
                        WHERE host = %s
-                         AND sampled_at >= now() - make_interval(secs => %s)
+                         AND sampled_at >= cutoff.at - make_interval(secs => %s) AND sampled_at <= cutoff.at
                   ) AS dense
-                 ORDER BY bucket, sampled_at DESC, id DESC
+                 ORDER BY {source}bucket, sampled_at DESC, id DESC
             )
-            SELECT id,
+            SELECT {source}id{container_outer},
                    extract(epoch FROM sampled_at)::float8 AS sampled_ts,
                    coalesce((SELECT jsonb_agg(jsonb_build_object(
                                  'path', v->'path',
@@ -532,7 +537,7 @@ class Hosts(interface.HostResources):
                    disk_path, disk_free_bytes
               FROM picked
              ORDER BY sampled_at, id
-            """, (float(step_s), host, float(since_s)))]
+            """, (now, float(step_s), host, float(since_s)))]
 
     def record_harness_version(self, host, harness, *, path, version, raw) -> None:
         self.db.execute(
