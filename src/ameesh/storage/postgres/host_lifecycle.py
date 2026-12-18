@@ -1247,7 +1247,7 @@ class HostLifecycle(interface.HostLifecycle):
 
     def note_return_request(self, host, *, actor, reason=None, automatic=False,
                             expect_generation=None, expect_release_epoch=None,
-                            expect_automatic=None):
+                            expect_automatic=None, adapter_cause=False):
         """Persist an explicit return intent without opening any claim.
 
         #9718: the first persisted intent journals `host.return_requested`
@@ -1282,6 +1282,8 @@ class HostLifecycle(interface.HostLifecycle):
                 raise ValueError("%s: a positive integer expected" % name)
         if expect_automatic is not None and not isinstance(expect_automatic, bool):
             raise ValueError("expect_automatic: a boolean expected")
+        if not isinstance(adapter_cause, bool):
+            raise ValueError("adapter_cause: a boolean expected")
         with self.db.transaction() as tx:
             Hosts._lock_gate(tx, host)
             control = HostLifecycle(tx).get(host)
@@ -1309,19 +1311,38 @@ class HostLifecycle(interface.HostLifecycle):
                 "return_requested_host_at+interval '1 microsecond'),"
                 "updated_at=clock_timestamp() WHERE singleton AND host=%s", (host,))
             first = control.get("return_requested_ts") is None
+            # #10765 : la provenance vm-adapter ne vaut que pour une cause
+            # propre de l'adaptateur (rôle élu, échéance planifiée, transition
+            # CI). Une simple reprise d'une intention existante ne la pose pas ;
+            # quand la cause adaptateur disparaît, la provenance d'origine (ou
+            # vide) est restaurée pour que le scanner puisse retirer une
+            # intention automatique sans cause. Un passage ultérieur du scanner
+            # n'efface jamais la provenance d'une cause adaptateur active.
+            old_by = control.get("return_requested_by")
+            if first:
+                target_by = actor
+            elif automatic and control.get("return_requested_automatic"):
+                if actor == "vm-adapter":
+                    if adapter_cause:
+                        target_by = "vm-adapter"
+                    elif old_by == "vm-adapter":
+                        previous = tx.query(
+                            "SELECT data->>'actor' AS actor FROM ameesh_events "
+                            "WHERE type='host.return_requested' AND object=%s "
+                            "ORDER BY id ASC LIMIT 1", ("host:" + host,))
+                        original = previous[0]["actor"] if previous else None
+                        target_by = (original if original
+                                     and original != "vm-adapter" else None)
+                    else:
+                        target_by = old_by
+                else:
+                    target_by = old_by
+            else:
+                target_by = old_by
             rows = tx.query(
                 "UPDATE host_lifecycle SET "
                 "return_requested_at=coalesce(return_requested_at,clock_timestamp()),"
-                # #10765 : l'adaptateur VM marque sa cause sur l'intention
-                # automatique (rôle élu, échéance planifiée) et un passage
-                # ultérieur du scanner ne l'efface pas : la provenance reste
-                # vm-adapter tant que l'intention vit, pour que le retrait
-                # d'un retour automatique sans cause ne l'emporte jamais.
-                "return_requested_by=CASE "
-                "  WHEN return_requested_at IS NULL THEN %s "
-                "  WHEN %s AND return_requested_automatic "
-                "       AND %s = 'vm-adapter' THEN %s "
-                "  ELSE return_requested_by END,"
+                "return_requested_by=%s,"
                 # #10174: the first intent keeps its provenance; a later
                 # explicit note upgrades an automatic one, and a later
                 # automatic note never downgrades an explicit one.
@@ -1331,8 +1352,7 @@ class HostLifecycle(interface.HostLifecycle):
                 "  ELSE false END,"
                 "updated_at=clock_timestamp() "
                 "WHERE host=%s AND mode IN ('draining','returning') RETURNING " + _ROW,
-                (actor, bool(automatic), actor, actor,
-                 bool(automatic), bool(automatic), host))
+                (target_by, bool(automatic), bool(automatic), host))
             if first and rows:
                 tx.execute(
                     "INSERT INTO ameesh_events(type,object,project,data) "

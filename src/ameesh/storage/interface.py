@@ -6682,7 +6682,8 @@ class HostLifecycle(Domain):
                             automatic: bool = False,
                             expect_generation: int | None = None,
                             expect_release_epoch: int | None = None,
-                            expect_automatic: bool | None = None) -> dict | None:
+                            expect_automatic: bool | None = None,
+                            adapter_cause: bool = False) -> dict | None:
         """Persist an explicit return intent without opening any claim.
 
         #4148: an `undrain` issued while an `idle-drained` hook is in flight
@@ -6702,6 +6703,11 @@ class HostLifecycle(Domain):
         (`return_requested_automatic`): the conversion of an automatic drain
         drops a scanner intent (recomputable at the next pass) but keeps an
         operator's return (`automatic=False`), which no reading replaces.
+        #10765: `adapter_cause` marks a VM-adapter note as carrying its own
+        cause (elected role, announced return deadline, CI transition); a
+        scanner note preserves that provenance, and an adapter repeat without
+        cause restores the origin so the scanner may withdraw an automatic
+        intent whose causes are gone.
         """
 
     @abc.abstractmethod

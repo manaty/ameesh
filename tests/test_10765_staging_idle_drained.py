@@ -183,7 +183,7 @@ class AutoReturnWithdrawalTest(PgTestCase):
         # l'intention ni le busy. Un passage ultérieur du scanner ne
         # réécrit pas non plus cette provenance.
         Queue(self.db).return_intent(
-            HOST, reason="elected role wake: mesh-design")
+            HOST, reason="elected role wake: mesh-design", adapter_cause=True)
         control = self.api.host_lifecycle.get(HOST)
         self.assertEqual(control["return_requested_by"], "vm-adapter")
         self.assertEqual(self.dropped_events(), [])
@@ -205,6 +205,45 @@ class AutoReturnWithdrawalTest(PgTestCase):
             "AND state='busy'", (HOST,))[0]
         self.assertEqual(busy["status"], "pending")
         self.assertEqual(self.dropped_events(), [])
+
+    def test_adapter_repeat_without_cause_keeps_scanner_intent_withdrawable(self):
+        # #10765 B (ameesh-cx2) : le tick de l'adaptateur rappelle
+        # return_intent à chaque passage tant que return_requested_ts existe,
+        # même sans cause propre. Cette reprise ne doit pas promouvoir la
+        # provenance scanner en vm-adapter ; à l'expiration de la
+        # prévalidation, le scanner retire l'intention et le busy.
+        Queue(self.db).return_intent(HOST, reason="return already requested")
+        control = self.api.host_lifecycle.get(HOST)
+        self.assertEqual(control["return_requested_by"], "runner-auditeur")
+        self.assertTrue(control["return_requested_automatic"])
+        reason, transition = self.advance(prevalidation="idle", ci="idle")
+        self.assertEqual(reason, "idle-drained")
+        transition.assert_not_called()
+        control = self.api.host_lifecycle.get(HOST)
+        self.assertIsNone(control["return_requested_ts"])
+        busy = self.db.query(
+            "SELECT status FROM vm_adapter_requests WHERE host=%s "
+            "AND state='busy'", (HOST,))[0]
+        self.assertEqual(busy["status"], "obsolete")
+        self.assertEqual(len(self.dropped_events()), 1)
+
+    def test_adapter_cause_disappearing_restores_withdrawable_intent(self):
+        # Une cause adaptateur réelle marque vm-adapter ; sa disparition
+        # (reprise sans cause) restaure la provenance d'origine pour que le
+        # scanner puisse ensuite retirer l'intention automatique sans cause.
+        Queue(self.db).return_intent(
+            HOST, reason="elected role wake: mesh-design", adapter_cause=True)
+        self.assertEqual(
+            self.api.host_lifecycle.get(HOST)["return_requested_by"],
+            "vm-adapter")
+        Queue(self.db).return_intent(HOST, reason="return already requested")
+        control = self.api.host_lifecycle.get(HOST)
+        self.assertNotEqual(control["return_requested_by"], "vm-adapter")
+        reason, transition = self.advance(prevalidation="idle", ci="idle")
+        self.assertEqual(reason, "idle-drained")
+        transition.assert_not_called()
+        self.assertIsNone(
+            self.api.host_lifecycle.get(HOST)["return_requested_by"])
 
     def test_pending_busy_request_keeps_its_phase_timestamp(self):
         # #10765 B (ameesh-cx2) : redemander `busy` à chaque tick ne doit pas
