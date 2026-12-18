@@ -4366,6 +4366,20 @@ class Notifier:
                 raise
             except Exception as exc:  # le journal ne fait pas tomber les alertes
                 self.log("take refusal journal failed: %s" % _clean(exc, 200))
+            # #10764 : à l'échéance d'un hold qui déclare une attente owner ou
+            # bureau, le lot reste tenu et le pilote est réveillé au lieu de
+            # rouvrir la prise libre ; un courrier par échéance.
+            try:
+                for wake in take_refusals.wake_human_holds(
+                        self.cfg, db, now=now):
+                    self.log("human-wait hold wake: lot #%d -> %s (%s: %s)"
+                             % (int(wake["lot"]),
+                                ", ".join(wake.get("recipients") or ()),
+                                wake.get("executor"), wake.get("gesture")))
+            except db_mod.DbError:
+                raise
+            except Exception as exc:  # le réveil ne fait pas tomber les alertes
+                self.log("human-wait hold wake failed: %s" % _clean(exc, 200))
 
     def _queue_fill(self, db, now: float) -> None:
         """#3256 A : le lot de découpage d'un projet dont la file est vide alors

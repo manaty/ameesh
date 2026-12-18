@@ -132,6 +132,15 @@ A lot is stale when it is open and inactive beyond the configured threshold
   that carries the declaration is not external — it stays a plain agent wait
   and the debit says so in `unreadable`.
 
+  #10764 : such a human-wait hold also stays blocking past its scheduled
+  wake (`wake_at`, `[réveil programmé: …]`) for an unassigned lot: the
+  deadline does not reopen free automatic take while the owner/avatar
+  decision is open. At the deadline the notification pass sends an active
+  mail to the hold's pilot (or to the team's orchestrators when the author
+  is a human), once per `(lot, deadline, hold)`; the pilot lifts the hold or
+  re-arms the wake. `externe` waits and observation windows keep their
+  ordinary wake-release behaviour.
+
   #3773 : the same hold may declare an **external third party** without
   naming the bureau or the owner — `hold: attente externe : revue Apple`,
   `hold: attente externe : examen du store`. The third party is in the
