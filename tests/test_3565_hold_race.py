@@ -183,6 +183,11 @@ class _Proposal(_Prise):
 class ReviewProposalHoldTest(_Proposal):
     def note_hold(self, lot, text="hold: spec attendue"):
         storage.of(self.db).work.note(lot["id"], "qa", text, "human:proprio")
+        return self.db.query(
+            "SELECT extract(epoch from created_at)::float8 AS ts"
+            "  FROM work_item_events"
+            " WHERE work_item_id = %s AND note = %s"
+            " ORDER BY id DESC LIMIT 1", (lot["id"], text))[0]["ts"]
 
     def test_qa_lot_under_pilot_hold_is_not_proposed(self):
         """N2 : un lot `qa` sous hold pilote n'est pas proposé à un relecteur."""
@@ -201,15 +206,22 @@ class ReviewProposalHoldTest(_Proposal):
 
     def test_due_wake_after_hold_releases_review_proposal(self):
         """N2 : le réveil échu postérieur à la pose libère aussi la
-        proposition, comme la prise (#3556)."""
+        proposition, comme la prise (#3556).
+
+        #10796 : les instants du scénario partent de l'horodatage réel de la
+        pose du hold, relu dans le journal, jamais de `self.now` capturé au
+        début du témoin : la préparation (gel, marque, agents) prend plusieurs
+        secondes sous psql, et sur un runner lent elle dépassait les 60 s qui
+        séparaient `self.now` du réveil ; le réveil devenait alors antérieur à
+        la pose et ne libérait plus rien (rouge en CI seule, vert en local)."""
         self.auteur()
         lot = self.qa("relire", branch="lot/a-relire")
         self.agent("codex1", harness="codex", team="nexlink")
-        self.note_hold(lot)
-        work.schedule_wake(self.db, lot["id"], self.now + 60,
+        since = self.note_hold(lot)
+        work.schedule_wake(self.db, lot["id"], since + 60,
                            text="rendez-vous", actor="test")
 
-        self.assertEqual(self.take(), [])
+        self.assertEqual(self.take(now=since), [])
         self.assertEqual(
-            [(t["kind"], t["item"]["id"]) for t in self.take(now=self.now + 120)],
+            [(t["kind"], t["item"]["id"]) for t in self.take(now=since + 120)],
             [("review", lot["id"])])
