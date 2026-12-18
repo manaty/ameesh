@@ -8,11 +8,20 @@
 -- part en ~2 min, quel que soit le client (ameesh, psql, script).
 --
 --   psql "<DSN d'un rôle qui a ADMIN sur les rôles hôtes>" \
---        [-v group=ameesh_executor] [-v apply=1] -f deploy/sql/role-host-keepalives.sql
+--        [-v group=ameesh_executor] [-v role=<rôle>] [-v apply=1] \
+--        -f deploy/sql/role-host-keepalives.sql
 --
 -- Rôles visés (liste fixée par règle, jamais par nom) : les rôles LOGIN non
 -- superutilisateurs, membres DIRECTS du groupe `group` (`ameesh_executor` par défaut : un rôle par hôte, voir
--- « Executor PostgreSQL role » dans docs/EXPLOITATION.md). Sans `-v apply=1`,
+-- « Executor PostgreSQL role » dans docs/EXPLOITATION.md). #10805 : `-v role=`
+-- ajoute UN rôle nommé par l'opérateur sur la ligne de commande (jamais dans
+-- ce fichier), LOGIN non superutilisateur lui aussi : un rôle de connexion
+-- partagé par plusieurs hôtes (« ameesh » sur un mesh pas encore passé aux
+-- rôles par hôte), hors du groupe, que `ameesh doctor` signale. Un rôle peut
+-- poser ses propres défauts sans ADMIN : sous ce rôle lui-même,
+-- `-v role=<lui-même>` suffit (le groupe ne doit alors rien lister d'autre,
+-- sinon le refus ADMIN annule tout ; `-v group=` vide pour l'éviter).
+-- Sans `-v apply=1`,
 -- le script LIT seulement : il liste chaque rôle avec ses réglages actuels.
 -- Avec `-v apply=1`, une seule transaction pose les trois défauts sur chaque
 -- rôle de la liste (ALTER ROLE … SET, niveau rôle, toutes bases) ; une erreur
@@ -33,6 +42,10 @@
 \else
   \set group ameesh_executor
 \endif
+\if :{?role}
+\else
+  \set role ''
+\endif
 \if :{?apply}
 \else
   \set apply 0
@@ -44,21 +57,25 @@ SELECT r.rolname AS role,
             WHERE c LIKE 'tcp\_keepalives\_%'), ', '), ''), '(défauts du serveur)')
          AS keepalives
   FROM pg_roles r
-  JOIN pg_auth_members m ON m.member = r.oid
-  JOIN pg_roles g ON g.oid = m.roleid AND g.rolname = :'group'
   LEFT JOIN pg_db_role_setting s ON s.setrole = r.oid AND s.setdatabase = 0
  WHERE r.rolcanlogin AND NOT r.rolsuper
+   AND (r.rolname = :'role'
+        OR EXISTS (SELECT 1 FROM pg_auth_members m
+                     JOIN pg_roles g ON g.oid = m.roleid AND g.rolname = :'group'
+                    WHERE m.member = r.oid))
  ORDER BY r.rolname;
 
 -- surcharges par base, qui l'emporteraient sur le défaut du rôle
 SELECT r.rolname AS role, d.datname AS database, c AS override
   FROM pg_roles r
-  JOIN pg_auth_members m ON m.member = r.oid
-  JOIN pg_roles g ON g.oid = m.roleid AND g.rolname = :'group'
   JOIN pg_db_role_setting s ON s.setrole = r.oid AND s.setdatabase <> 0
   JOIN pg_database d ON d.oid = s.setdatabase
  CROSS JOIN LATERAL unnest(s.setconfig) AS c
- WHERE r.rolcanlogin AND NOT r.rolsuper AND c LIKE 'tcp\_keepalives\_%'
+ WHERE r.rolcanlogin AND NOT r.rolsuper
+   AND (r.rolname = :'role'
+        OR EXISTS (SELECT 1 FROM pg_auth_members m
+                     JOIN pg_roles g ON g.oid = m.roleid AND g.rolname = :'group'
+                    WHERE m.member = r.oid)) AND c LIKE 'tcp\_keepalives\_%'
  ORDER BY r.rolname, d.datname, c;
 
 \if :apply
@@ -66,22 +83,26 @@ BEGIN;
 SELECT format('ALTER ROLE %I IN DATABASE %I RESET %s', r.rolname, d.datname,
               split_part(c, '=', 1))
   FROM pg_roles r
-  JOIN pg_auth_members m ON m.member = r.oid
-  JOIN pg_roles g ON g.oid = m.roleid AND g.rolname = :'group'
   JOIN pg_db_role_setting s ON s.setrole = r.oid AND s.setdatabase <> 0
   JOIN pg_database d ON d.oid = s.setdatabase
  CROSS JOIN LATERAL unnest(s.setconfig) AS c
- WHERE r.rolcanlogin AND NOT r.rolsuper AND c LIKE 'tcp\_keepalives\_%'
+ WHERE r.rolcanlogin AND NOT r.rolsuper
+   AND (r.rolname = :'role'
+        OR EXISTS (SELECT 1 FROM pg_auth_members m
+                     JOIN pg_roles g ON g.oid = m.roleid AND g.rolname = :'group'
+                    WHERE m.member = r.oid)) AND c LIKE 'tcp\_keepalives\_%'
  ORDER BY r.rolname, d.datname, c
 \gexec
 SELECT format('ALTER ROLE %I SET %s = %s', r.rolname, k.name, k.value)
   FROM pg_roles r
-  JOIN pg_auth_members m ON m.member = r.oid
-  JOIN pg_roles g ON g.oid = m.roleid AND g.rolname = :'group'
  CROSS JOIN (VALUES ('tcp_keepalives_idle', 60),
                     ('tcp_keepalives_interval', 10),
                     ('tcp_keepalives_count', 6)) AS k(name, value)
  WHERE r.rolcanlogin AND NOT r.rolsuper
+   AND (r.rolname = :'role'
+        OR EXISTS (SELECT 1 FROM pg_auth_members m
+                     JOIN pg_roles g ON g.oid = m.roleid AND g.rolname = :'group'
+                    WHERE m.member = r.oid))
  ORDER BY r.rolname, k.name
 \gexec
 COMMIT;
