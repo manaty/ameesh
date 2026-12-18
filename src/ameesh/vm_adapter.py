@@ -413,7 +413,8 @@ def reconcile_fenced_ci_halt(cfg, db, policy, host, provider, read):
             except Exception:
                 allowed = False
             if not allowed:
-                queue.return_intent(host, reason='CI halt proof no longer available')
+                queue.return_intent(host, reason='CI halt proof no longer available',
+                                    adapter_cause=True)
 
     def remote(_host, verb, epoch):
         return ci_transition_ssh.invoke(settings['address'], settings['identity'],
@@ -890,6 +891,32 @@ def wake_due(host, control, listing, lots, controls, holds, *, now, horizon, tar
     if host_release.return_targets(control, listing, controls, known_hosts=known,
                                    holds=holds, startable=startable, due=due):
         return True
+    return adapter_wake_due(host, control, listing, lots, controls, holds,
+                            now=now, horizon=horizon, frozen=frozen,
+                            held_lots=held_lots)
+
+
+def adapter_wake_due(host, control, listing, lots, controls, holds, *,
+                     now, horizon, frozen=None, held_lots=()):
+    """#10765: causes propres à l'adaptateur, invisibles au scanner.
+
+    Un lot planifié dont l'échéance `wake_ts` entre dans l'horizon, ou une
+    échéance de retour annoncée (`return_ts`) : le scanner ne les lit pas dans
+    `host_release._advance`, l'adaptateur doit donc porter leur provenance
+    pour que le retrait d'une intention automatique sans cause du scanner ne
+    les emporte pas.
+
+    #10763: un lot parqué sous hold actif (`held_lots`, via
+    `host_idle.parked_lots`) ne réveille pas non plus l'hôte par sa seule
+    échéance.
+    """
+    if host in holds:
+        return False
+    raw_parked = {int(ident) for ident in (held_lots or ())
+                  if str(ident).lstrip('-').isdigit()}
+    parked = host_idle.parked_lots(lots, raw_parked, now=now,
+                                   horizon=now + horizon)
+    known = {h for a in listing for h in (a.get('admitted_hosts') or ())}
     available = host_release._open_hosts(controls, known, holds)
     eligible = {a['name'] for a in listing
                 if host in (a.get('admitted_hosts') or ()) and a.get('releve') not in ('election', 'preference')
@@ -1203,18 +1230,21 @@ def settle_obsolete(db, host):
 
 def prepare_elected_wake(db, policy, host, listing, lots, controls, holds, *,
                          release_roles=(), frozen=None, held_lots=()):
-    """Persist a role return before contacting the provider, even if it fails."""
+    """Persist a role return before contacting the provider, even if it fails.
+
+    Rend True quand une relève élue a demandé le retour de `host` dans cette
+    transaction (#10765 : cause propre à l'adaptateur)."""
     if host in holds:
-        return
+        return False
     raw_parked = {int(ident) for ident in (held_lots or ())
                   if str(ident).lstrip('-').isdigit()}
     with db.transaction() as tx:
         q = Queue(tx)
         if not q.worker_lock(host):
-            return
+            return False
         control = q.lock(host)
         if not control or control['claims_open'] or control['mode'] not in ('draining', 'returning'):
-            return
+            return False
         now = q.now()
         parked = host_idle.parked_lots(
             lots, raw_parked, now=now, horizon=now + policy['wake_delay_s'])
@@ -1239,7 +1269,8 @@ def prepare_elected_wake(db, policy, host, listing, lots, controls, holds, *,
                                    now=now, horizon=policy['wake_delay_s'], stalled=stalled,
                                    open_hosts=open_hosts, release_due=release_due,
                                    frozen=frozen, held_lots=parked) == host:
-                q.return_intent(host, reason='elected role wake: %s' % role['name'])
+                q.return_intent(host, reason='elected role wake: %s' % role['name'],
+                                adapter_cause=True)
                 q.request(host, control['generation'], control['release_epoch'], 'busy')
                 scheduled = next((lot for lot in lots if lot.get('assignee') == role['name']
                                   and lot.get('state') not in host_idle.DONE
@@ -1257,7 +1288,8 @@ def prepare_elected_wake(db, policy, host, listing, lots, controls, holds, *,
                            (host, role.get('project'), json.dumps(
                                dict(role=role['name'], generation=control['generation'],
                                     release_epoch=control['release_epoch'], **cause))))
-                return
+                return True
+    return False
 
 
 def run_poweron_effects(db, policy, effects, provider):
@@ -1282,7 +1314,8 @@ def run_poweron_effects(db, policy, effects, provider):
                 q.finish(pending[0], 'pending', POWERON_SENT)
 
 
-def tick_host(cfg, db, policy, host, provider, *, probe=run_probe, evidence=None):
+def tick_host(cfg, db, policy, host, provider, *, probe=run_probe, evidence=None,
+              adapter_cause=False):
     """One bounded operator tick; never opens native claims itself.
 
     #8382: the successful provider read of a tick stays durable even when the
@@ -1304,7 +1337,7 @@ def tick_host(cfg, db, policy, host, provider, *, probe=run_probe, evidence=None
     try:
         result = _tick_host(cfg, db, policy, host, provider, probe=probe,
                             evidence=evidence, tick_state=tick_state,
-                            effects=effects)
+                            effects=effects, adapter_cause=adapter_cause)
         if result == POWERON_INTENT:
             # The tick's transaction is committed: the wake intent is durable
             # before the provider call. The call is replayed every tick until
@@ -1418,12 +1451,15 @@ def tick_target(cfg, db, policy, host, provider, *, probe=run_probe,
         # the rows a return superseded; without this a stop request stays
         # pending while the VM serves (ci-3, generation 20, 01:26Z → 08:00Z).
         settle_obsolete(db, host)
+    ci_adapter_cause = False
     if target.get('ci_transition'):
         queue = Queue(db)
         slot = queue.ci_transition_current()
         if (slot.get('host') == host and slot.get('return_requested')
                 and control and control['mode'] in ('draining', 'returning')):
-            queue.return_intent(host, reason='CI reservation or return during transition')
+            queue.return_intent(host, reason='CI reservation or return during transition',
+                                adapter_cause=True)
+            ci_adapter_cause = True
             control = queue.control(host)
         try:
             if ci_read is None:
@@ -1436,12 +1472,15 @@ def tick_target(cfg, db, policy, host, provider, *, probe=run_probe,
             if not control or control.get('return_requested_ts') is None:
                 if not ci_draining_without_evidence(queue, host, control, slot):
                     return ci_observe(policy, host, provider, queue, reason)
-                queue.return_intent(host, reason=reason)
+                queue.return_intent(host, reason=reason, adapter_cause=True)
+                ci_adapter_cause = True
                 control = queue.control(host)
             observation = {'waiting': None}
         if observation['waiting']:
             if control and control['mode'] in ('draining', 'returning'):
-                queue.return_intent(host, reason='CI reservation waiting')
+                queue.return_intent(host, reason='CI reservation waiting',
+                                    adapter_cause=True)
+                ci_adapter_cause = True
                 control = queue.control(host)
             else:
                 return ci_observe(policy, host, provider, queue,
@@ -1450,7 +1489,7 @@ def tick_target(cfg, db, policy, host, provider, *, probe=run_probe,
         if control['claims_open']:
             return 'returning'
         result = tick_host(cfg, db, policy, host, provider, probe=probe,
-                           evidence=evidence)
+                           evidence=evidence, adapter_cause=ci_adapter_cause)
         if result == 'CI fenced halt ready':
             if ci_read is None:
                 return 'CI GitHub evidence unavailable'
@@ -1676,7 +1715,7 @@ def ci_ready(q, db, host, control, request, *, after, now):
 
 
 def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state,
-               effects):
+               effects, adapter_cause=False):
     target = policy['targets'][host]
     store = storage.of(db)
     controls = {c['host']: c for c in store.host_lifecycle.listing()}
@@ -1708,10 +1747,10 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state,
         db, [lot for lot in open_lots
              if lot.get('wake_ts') is not None or lot.get('assignee') in awake],
         cfg=cfg)
-    prepare_elected_wake(db, policy, host, wake_listing, open_lots, controls,
-                         {h['host']: h for h in store.hosts.holds()},
-                         release_roles=release_roles, frozen=frozen,
-                         held_lots=held_lots)
+    elected_wake = prepare_elected_wake(
+        db, policy, host, wake_listing, open_lots, controls,
+        {h['host']: h for h in store.hosts.holds()},
+        release_roles=release_roles, frozen=frozen, held_lots=held_lots)
     # #8419: the unassigned startable lots are a wake cause; read them before
     # the lock (the native gate holds no work view open) and once for both
     # `wake_due` calls. Unreadable evidence is no wake (the next tick decides).
@@ -1837,7 +1876,12 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state,
                 reason = 'return already requested'
             else:
                 reason = 'return in progress'
-            q.return_intent(host, reason=reason)
+            adapter_now = bool(
+                adapter_cause or elected_wake
+                or adapter_wake_due(host, control, listing, lots, controls,
+                                    holds, now=now, horizon=delay,
+                                    frozen=frozen, held_lots=held_lots))
+            q.return_intent(host, reason=reason, adapter_cause=adapter_now)
             q.request(host, control['generation'], control['release_epoch'], 'busy')
         pending = q.pending(host)
         if not pending:
@@ -1887,7 +1931,8 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state,
                 # the slot, so no halt is in flight: return to active instead
                 # of keeping a drained, billed VM until a human steps in.
                 q.finish(request, 'obsolete', 'CI transition recovered without halt')
-                q.return_intent(host, reason='CI transition recovered without halt')
+                q.return_intent(host, reason='CI transition recovered without halt',
+                                adapter_cause=True)
                 return 'CI transition recovered; return requested'
             if result in (STOP_PREPARED, HALT_INTENT):
                 # #9921: a staging sequence is a deliberate wait, not a halt
@@ -1940,7 +1985,8 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state,
                 # intent stuck by staging refusals expires here and returns.
                 q.finish(request, 'obsolete',
                          halt_superseded(request) or 'idle drain bound exceeded')
-                q.return_intent(host, reason='idle drain bound exceeded')
+                q.return_intent(host, reason='idle drain bound exceeded',
+                                adapter_cause=True)
                 q.request(host, control['generation'], control['release_epoch'], 'busy')
                 return 'idle drain bound exceeded; return requested'
             try:
@@ -1965,7 +2011,8 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state,
                     # the halt revokes the intent instead of keeping the VM
                     # drained; the next idle window opens a fresh drain.
                     q.finish(request, 'obsolete', 'CI rest lost before halt')
-                    q.return_intent(host, reason='CI rest lost before halt')
+                    q.return_intent(host, reason='CI rest lost before halt',
+                                    adapter_cause=True)
                     return 'CI rest lost; return requested'
                 # #8126: each canon refusal keeps its own durable marker, so
                 # the alert names the right cause; any other refusal still
@@ -2036,7 +2083,8 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state,
                     # Same exit as #9989: no halt was authorized, the next
                     # idle window opens a fresh drain.
                     q.finish(request, 'obsolete', 'CI stop intent expired before halt')
-                    q.return_intent(host, reason='CI stop intent expired before halt')
+                    q.return_intent(host, reason='CI stop intent expired before halt',
+                                    adapter_cause=True)
                     return 'CI stop intent expired; return requested'
                 q.refresh_stop_intent(host)
                 # The committed intent is consumed after this transaction by
