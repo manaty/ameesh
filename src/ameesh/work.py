@@ -5937,7 +5937,8 @@ def _close(db: Db, item_id: int, *, abandoned: bool = False,
                 item.get("issue_ref") or item.get("source") or "?")
             raise WorkError("review #%s not attached to its parent (%s): nothing "
                             "to close done" % (item_id, where))
-        if review and not _parent_verdict(db, parent, item):
+        if review and not _parent_verdict(db, parent, item) \
+                and not _reviewed_before_mission(db, item):
             raise WorkError("review #%s: no verdict milestone on its parent #%s from its "
                             "reader (%s) — the title attaches, it does not prove; record "
                             "the verdict on the parent first (ameesh work milestone %s "
@@ -6239,6 +6240,14 @@ def _parent_verdict(db: Db, parent: int | None, item: dict | None = None) -> boo
         if float(mark.get("at_ts") or 0) >= opened:
             return True
     return False
+
+
+def _reviewed_before_mission(db: Db, item: dict) -> bool:
+    """#10802 : la tête fusionnée avait déjà ses avis d'une autre famille
+    (dispense #2585) — la mission se clôt sans second verdict ; la garde
+    `guard_delivery` compte encore les avis dus."""
+    from . import review_lot
+    return review_lot.reviewed_before_mission(db, item)
 
 
 def _review_parent(item: dict) -> tuple[bool, int | None]:
