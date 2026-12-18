@@ -2642,6 +2642,10 @@ class Watcher:
             # #845 : le relevé liste lui-même les exécutions non conclues, tous
             # workflows et jusqu'à `GUARD_PER_PAGE` par état — la liste du suivi
             # des échecs (50, `tests.yml` seul) ne suffit pas à la garde
+            # Un job démarré entre les lectures doit pouvoir expliquer un
+            # runner occupé : lire les runners avant les runs et leurs jobs.
+            runner_data = api("repos/%s/actions/runners?per_page=%d"
+                              % (repo, GUARD_PER_PAGE)) or {}
             not_done: dict[int, dict] = {}
             truncated = False
             for status in LIVE_STATUSES:
@@ -2695,10 +2699,8 @@ class Watcher:
                                                 disk_probe=probe))
                     holding.update(snap.get("runners") or {})
                 if reason is None:
-                    data = api("repos/%s/actions/runners?per_page=%d"
-                               % (repo, GUARD_PER_PAGE)) or {}
-                    runners = data.get("runners") or ()
-                    if int(data.get("total_count") or 0) > len(runners):
+                    runners = runner_data.get("runners") or ()
+                    if int(runner_data.get("total_count") or 0) > len(runners):
                         reason = "runner_truncated"
                     else:
                         # #7015 : la file qui compte est celle de la capacité —

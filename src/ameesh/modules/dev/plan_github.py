@@ -485,6 +485,27 @@ def _atomic_write(path: str, data: dict) -> None:
         raise
 
 
+#: fenêtres (reset) gardées par relevé de consommateur et par heure
+CONSUMER_WINDOWS = 4
+
+
+def _note_window(record: dict, remaining, reset, status) -> None:
+    """#10778 : par fenêtre de quota (`reset`), le remaining le plus haut et le
+    plus bas vus et le coût (hors 304) des réponses de ce relevé."""
+    if not isinstance(remaining, int) or not isinstance(reset, (int, float)):
+        return
+    windows = record.get("windows")
+    if not isinstance(windows, dict):
+        windows = record["windows"] = {}
+    key = str(int(reset))
+    if key not in windows and len(windows) >= CONSUMER_WINDOWS:
+        windows.pop(min(windows, key=lambda k: int(k) if k.isdigit() else 0))
+    window = windows.setdefault(key, {"hi": remaining, "lo": remaining, "cost": 0})
+    window["hi"] = max(int(window.get("hi", remaining)), remaining)
+    window["lo"] = min(int(window.get("lo", remaining)), remaining)
+    window["cost"] = int(window.get("cost") or 0) + int(status != 304)
+
+
 def reads_scope(base: str | None, token: str | None = None) -> str:
     """La portée du cache partagé (#848, N4) : la base d'API et une empreinte
     non réversible du client (le jeton). Deux bases ou deux jetons ne se
@@ -897,7 +918,11 @@ class SharedReads:
                     if not old.isdigit() or int(old) < int(hour) - 23:
                         del windows[old]
                 bucket = windows.setdefault(hour, {})
-                identity = json.dumps(dict(self.consumer, resource=resource), sort_keys=True)
+                # #10778 : le jeton par l'empreinte de la portée (jamais lu ici) ;
+                # deux jetons d'un même appelant ont des fenêtres distinctes.
+                token = self.scope.rpartition("|")[2] if self.scope else ""
+                identity = json.dumps(dict(self.consumer, resource=resource, token=token),
+                                      sort_keys=True)
                 key = hashlib.sha256(identity.encode()).hexdigest()[:24]
                 if key not in bucket and len(bucket) >= 1024:
                     key = "overflow"
@@ -910,6 +935,8 @@ class SharedReads:
                 record["resource"] = resource
                 record["remaining"] = values.get("remaining")
                 record["reset"] = values.get("reset")
+                record["token"] = token
+                _note_window(record, values.get("remaining"), values.get("reset"), status)
                 if status == 304:
                     counters["not_modified"] = int(counters.get("not_modified") or 0) + 1
                 for key, value in values.items():
