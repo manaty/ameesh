@@ -112,6 +112,33 @@ class GenericCoreTest(FakeCoreCase):
         self.assertEqual(len(found), 1)
         self.assertIn("lecteur.py", found[0])
 
+    def test_imports_imbriques_comptes_comme_le_scan_entier(self):
+        # #10771 : le compte seul, sans motifs ni expressions, égale celui de
+        # `scan_python`, imports dans les corps de fonction, try, match compris
+        source = (
+            "import ameesh.modules.dev.x\n"
+            "class C:\n"
+            "    def f(self):\n"
+            "        lambda: [y for y in ()]\n"
+            "        from ..modules.dev import a, b\n"
+            "if X:\n    pass\nelse:\n    from ameesh.modules import dev\n"
+            "try:\n    pass\nexcept E:\n    import ameesh.modules.dev.y\n"
+            "finally:\n    from .modules import registry\n"
+            "match X:\n    case 1:\n        from ..modules.dev import c\n"
+            "with X:\n    for i in ():\n        while 1:\n"
+            "            import ameesh.modules.dev.z\n")
+        full = generic.scan_python(source, "sub/f.py")["module-import"]
+        self.assertEqual(full, 7)
+        self.assertEqual(generic.scan_module_imports(source, "sub/f.py"), full)
+
+    def test_garde_sans_scan_lexical(self):
+        # #10771 : les motifs lexicaux de `scan_python` coûtaient 10 s en
+        # local, plus de 120 s en CI chargée ; la garde ne les calcule pas
+        self.write("repair_proof.py", "from .modules.dev import plan_git\n")
+        with mock.patch.object(generic, "scan_python",
+                               side_effect=AssertionError("scan lexical")):
+            self.assertEqual(len(guard.generic_findings(generic)), 1)
+
     def test_fichiers_des_modules_et_non_python_ignores(self):
         self.write("modules/dev/x.py", "from ameesh.modules.dev import y\n")
         self.write("page.html", "from .modules.dev import x\n")
@@ -131,8 +158,8 @@ class GenericCoreTest(FakeCoreCase):
         # fichier non ASCII dépassait 120 s sur un runner CI chargé.
         self.write("accents.py", "# relecture du cœur\nx = 'été'\n")
         self.write("large.py", "from .\uff4dodules.dev import plan_git\n")
-        with mock.patch.object(generic, "scan_python",
-                               wraps=generic.scan_python) as scan:
+        with mock.patch.object(generic, "scan_module_imports",
+                               wraps=generic.scan_module_imports) as scan:
             found = guard.generic_findings(generic)
         self.assertEqual([call.args[1] for call in scan.call_args_list],
                          ["large.py"])
