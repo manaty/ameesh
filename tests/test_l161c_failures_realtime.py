@@ -570,6 +570,20 @@ def completed(path, conclusion, attempt=1):
             "run_attempt": attempt}
 
 
+class RunnerStuckEvidenceTest(unittest.TestCase):
+    def test_only_confirmed_observation_counts(self):
+        st = mock.Mock()
+        st.ci.queued_oldest.return_value = []
+        st.ci.stuck_runners.return_value = [
+            dict(repo=DEPOT, name="runner", since_ts=1000, seen_ts=1000, job=None)]
+        with mock.patch.object(exploitation.storage, "of", return_value=st):
+            self.assertEqual(exploitation._ci_guard(None, 1901), [])
+            st.ci.stuck_runners.return_value[0]["seen_ts"] = 1901
+            alerts = exploitation._ci_guard(None, 2000)
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("15 min", alerts[0]["detail"])
+
+
 class WatcherTest(PgTestCase):
     def setUp(self):
         super().setUp()
@@ -3277,6 +3291,10 @@ class WatcherTest(PgTestCase):
         self.api.live = [run_view(901, "9" * 40, "main")]
         self.api.jobs[901] = [job_view("psycopg 1/4", runner="ameesh-ci-1-1")]
         self.watcher.tick(self.db)
+        paths = self.guard_calls()
+        runner_index = next(i for i, path in enumerate(paths) if "/actions/runners" in path)
+        jobs_index = next(i for i, path in enumerate(paths) if "/jobs?" in path)
+        self.assertLess(runner_index, jobs_index)
         st = storage.of(self.db)
         self.assertEqual(st.ci.stuck_runners(), [])
         # le job disparaît : l'épisode s'ouvre au relevé suivant (espacé)
@@ -3288,9 +3306,12 @@ class WatcherTest(PgTestCase):
         # rien avant le seuil, l'alerte après (une par dépôt, non urgente)
         self.assertEqual([a for a in exploitation.alerts(self.cfg, self.db, now=horloge.t)
                           if a["type"] == "ci_runner_stuck"], [])
+        # Un second relevé complet confirme une durée supérieure au seuil.
+        self.db.execute("UPDATE ci_runner_state SET stuck_since = seen_at - interval '16 minutes' "
+                        "WHERE repo = %s AND runner_id = %s", (DEPOT, 21))
+        (row,) = st.ci.stuck_runners()
         (alerte,) = [a for a in exploitation.alerts(
-            self.cfg, self.db,
-            now=float(row["since_ts"]) + exploitation.CI_RUNNER_STUCK_S + 1)
+            self.cfg, self.db, now=float(row["seen_ts"]))
             if a["type"] == "ci_runner_stuck"]
         self.assertEqual(alerte["reason"], DEPOT)
         self.assertIn("ameesh-ci-1-1", alerte["detail"])
@@ -3702,7 +3723,7 @@ class WatcherTest(PgTestCase):
         self.watcher.tick(self.db)
         self.assertTrue(any("incomplete (truncated)" in line for line in logs), logs)
         self.assertEqual(len(storage.of(self.db).ci.stuck_runners()), 1)
-        self.assertEqual(self.scan_state(), (False, "truncated", len(ci.LIVE_STATUSES)))
+        self.assertEqual(self.scan_state(), (False, "truncated", len(ci.LIVE_STATUSES) + 1))
         self.api.truncated = False
         self.api.live = [run_view(900 + i, "%040d" % i, "main")
                          for i in range(ci.GUARD_SCAN_MAX_RUNS + 1)]
@@ -3715,6 +3736,10 @@ class WatcherTest(PgTestCase):
                          "un relevé incomplet a publié la file")
         self.assertEqual(self.runner_seen_ts(21), runner_avant,
                          "un relevé incomplet a rafraîchi les runners")
+        # Le temps passé depuis ce relevé ne prouve pas une panne de 15 min.
+        now = float(row["seen_ts"]) + exploitation.CI_RUNNER_STUCK_S + 1
+        self.assertEqual([a for a in exploitation.alerts(self.cfg, self.db, now=now)
+                          if a["type"] == "ci_runner_stuck"], [])
         # le relevé est périmé : l'alerte ne se lève plus sur un état ancien
         now = float(row["since_ts"]) + ci.GUARD_SCAN_S + exploitation.CI_GUARD_FRESH_S + 1
         self.assertEqual([a for a in exploitation.alerts(self.cfg, self.db, now=now)
@@ -3883,7 +3908,7 @@ class WatcherTest(PgTestCase):
         self.watcher.tick(self.db)
         self.assertTrue(any("incomplete (too_many_runs)" in line for line in logs), logs)
         self.assertEqual(self.scan_state(),
-                         (False, "too_many_runs", len(ci.LIVE_STATUSES)))
+                         (False, "too_many_runs", len(ci.LIVE_STATUSES) + 1))
         (file_apres,) = storage.of(self.db).ci.queued_oldest()
         self.assertEqual(file_apres["seen_ts"], file_avant["seen_ts"],
                          "un relevé incomplet a publié la file")
@@ -3994,9 +4019,8 @@ class WatcherTest(PgTestCase):
         horloge.avance(ci.GUARD_SCAN_S)
         self.watcher.tick(self.db)
         self.assertTrue(any("guard failed" in line for line in logs), logs)
-        # une liste par état vivant + 1 jobs + l'appel runners qui échoue
-        # (compté, puis levé)
-        self.assertEqual(self.scan_state(), (False, "failed", len(ci.LIVE_STATUSES) + 2))
+        # L'appel runners échoue avant les listes de runs et de jobs.
+        self.assertEqual(self.scan_state(), (False, "failed", 1))
         (file_apres,) = storage.of(self.db).ci.queued_oldest()
         self.assertEqual(file_apres["seen_ts"], file_avant["seen_ts"],
                          "une erreur du relevé a publié la file")
