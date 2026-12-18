@@ -1127,6 +1127,12 @@ class WorkItems(interface.WorkItems):
         journal garde `updated_at` (auteur inconnu : le doute ne prouve jamais
         le repos). Même règle que `interface.WorkItems.lot_activity_ts`.
 
+        #10759/#56207 : la réduction projette aussi `type`, `planned_start`
+        # (jour ISO), le bail de livraison du réveil et la prise externe —
+        # `planned_waits.actionable_contribution` doit lire la même vérité que
+        # le latéral `ac` d'`operations.listing` (un suivi ou un lot planifié
+        # plus tard ne contribue pas) ; un champ manquant reste un doute.
+
         Comme `items`, cette lecture exige le schéma courant (colonnes
         `wake_at`/`legacy_state`) et n'utilise que des colonnes directes, sans
         `to_jsonb(work_items)` : le corps du lot n'est jamais lu.
@@ -1148,9 +1154,11 @@ class WorkItems(interface.WorkItems):
             " THEN coalesce(jsonb_agg("
             "   jsonb_build_object("
             "     'id', id, 'state', state, 'assignee', assignee,"
-            # `items` ne projette pas planned_start : la réduction doit porter
-            # la même valeur (None), sinon held_actions changerait de résultat.
-            "     'planned_start', NULL,"
+            # #56207 : le type (suivi ou non) et la date planifiée réelle
+            # sont nécessaires pour prouver la contribution à
+            # `actionable_lots` ; les mettre à NULL rendait un suivi ou un lot
+            # planifié contributeur à tort.
+            "     'type', type, 'planned_start', planned_start,"
             "     'wake_ts', extract(epoch from wake_at)::float8,"
             # #10759 : la revendication du réveil et la prise externe gardent
             # #9961 ; projetées avec la réduction, sans lecture par lot.
@@ -1160,7 +1168,9 @@ class WorkItems(interface.WorkItems):
             "   ORDER BY updated_at DESC, id DESC) FILTER (WHERE state NOT IN (%s)), '[]'::jsonb)"
             " END AS open"
             " FROM ("
-            "   SELECT w.id, w.assignee, w.state, w.updated_at, w.wake_at,"
+            "   SELECT w.id, w.assignee, w.state, w.type,"
+            "          to_char(w.planned_start, 'YYYY-MM-DD') AS planned_start,"
+            "          w.updated_at, w.wake_at,"
             "          extract(epoch from w.wake_claim_at)::float8 AS wake_claim_ts,"
             "          %s AS external_claim_session,"
             "          extract(epoch from w.updated_at)::float8 AS updated_ts,"
@@ -1199,6 +1209,29 @@ class WorkItems(interface.WorkItems):
                 "open": list(row["open"]) if row["open"] is not None else None,
             }
         return out
+
+    def planned_starts(self, ids) -> dict[int, str | None] | None:
+        """#56207 : la date planifiée (`YYYY-MM-DD`) de ces lots, en une
+        requête, pour le repli `interface.WorkItems.activity`.
+
+        `items` ne projette pas `planned_start` ; sans cette lecture, la
+        réduction par défaut verrait toutes les dates comme NULL et
+        compterait un lot planifié plus tard comme actionnable."""
+        wanted = []
+        for ident in ids or ():
+            if ident is None or isinstance(ident, bool):
+                continue
+            try:
+                wanted.append(int(ident))
+            except (TypeError, ValueError):
+                continue
+        if not wanted:
+            return {}
+        rows = self.db.query(
+            "SELECT id, to_char(planned_start, 'YYYY-MM-DD') AS planned_start"
+            " FROM work_items WHERE id = ANY(%s::bigint[])",
+            (sorted(set(wanted)),))
+        return {int(row["id"]): row["planned_start"] for row in rows}
 
     def items_missing_ref(self, *, states, ref_prefix, limit,
                           attempt_prefix="", retry_s=0, terminal_prefix="",

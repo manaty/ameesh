@@ -3543,7 +3543,7 @@ class WorkItems(Domain):
         d'activité de l'hôte en epoch, ou None) et ``open`` (les lots non
         terminaux — même prédicat que ``work_lifecycle.COMPLETED`` sur
         ``state`` — réduits aux seuls champs utiles : ``id``, ``state``,
-        ``assignee``, ``planned_start``, ``wake_ts``, ``wake_claim_ts``,
+        ``assignee``, ``type``, ``planned_start``, ``wake_ts``, ``wake_claim_ts``,
         ``external_claim_session`` (#10759 : revendications du réveil),
         ``updated_ts``, ``activity_ts``), ou None quand la lecture est
         tronquée : une liste
@@ -3557,9 +3557,14 @@ class WorkItems(Domain):
         ``limit`` lots restent ouverts — lecture réellement tronquée,
         volontairement inconnue, jamais vide. L'appelant ne confond pas les
         deux : None signifie « lecture partielle », ``[]`` « aucun lot non
-        terminal ». ``planned_start`` vaut None, comme ``items`` ne projette
-        pas cette colonne : l'appelant lit la même valeur qu'avant la
-        réduction.
+        terminal ».
+
+        #56207 : ``type`` et ``planned_start`` sont projetés (le suivi et la
+        date planifiée future sont exclus du compteur ``ac`` d'``operations``).
+        ``items`` ne projette pas ``planned_start`` : le repli le lit par
+        ``planned_starts``, et si le pilote ne sait pas le rendre (None), la
+        clé est omise — ``planned_waits.actionable_contribution`` traite un
+        champ absent comme incertain et ne soustrait jamais sa contribution.
 
         #9968 : ``activity_ts`` est le dernier instant de mise à jour du lot
         qui est du travail de l'hôte (``lot_activity_ts``), None quand il n'y
@@ -3586,6 +3591,14 @@ class WorkItems(Domain):
         for name in dict.fromkeys(str(name) for name in assignees if name):
             rows = self.items(state=None, assignee=name, limit=limit)
             times = self.lot_activity_ts(rows)
+            truncated = len(rows) >= limit
+            open_rows = ([] if truncated else [
+                row for row in rows
+                if row.get("state") not in lifecycle.COMPLETED])
+            planned = (self.planned_starts([
+                row.get("id") for row in open_rows
+                if row.get("id") is not None and not isinstance(row.get("id"), bool)
+            ]) if open_rows else {})
 
             def activity_ts(row, times=times):
                 ident = row.get("id")
@@ -3595,20 +3608,42 @@ class WorkItems(Domain):
                 # dernière mise à jour compte, jamais le repos.
                 return times.get(int(ident), row.get("updated_ts"))
 
+            def reduced(row, planned=planned):
+                ident = row.get("id")
+                entry = {key: row.get(key) for key in
+                         ("id", "state", "assignee", "type", "wake_ts",
+                          "wake_claim_ts", "external_claim_session",
+                          "updated_ts")}
+                if planned is not None and ident is not None \
+                        and not isinstance(ident, bool):
+                    try:
+                        key = int(ident)
+                    except (TypeError, ValueError):
+                        key = None
+                    if key is not None and key in planned:
+                        entry["planned_start"] = planned[key]
+                entry["activity_ts"] = activity_ts(row)
+                return entry
+
             out[name] = {
                 "latest_updated_ts": max(
                     (float(ts) for ts in (activity_ts(row) for row in rows)
                      if ts is not None), default=None),
-                "open": (None if len(rows) >= limit else [
-                    dict({key: row.get(key) for key in
-                          ("id", "state", "assignee", "planned_start", "wake_ts",
-                           "wake_claim_ts", "external_claim_session",
-                           "updated_ts")},
-                         activity_ts=activity_ts(row))
-                    for row in rows
-                    if row.get("state") not in lifecycle.COMPLETED]),
+                "open": (None if truncated else [reduced(row) for row in open_rows]),
             }
         return out
+
+    def planned_starts(self, ids) -> dict[int, str | None] | None:
+        """#56207 : la date planifiée (jour ISO ou None) de ces lots, pour le
+        repli ``activity``.
+
+        Lecture DÉRIVÉE (pas une opération du contrat médié) : ``items`` ne
+        projette pas ``planned_start``. Le défaut rend None — inconnu ; la clé
+        ``planned_start`` est alors omise de la réduction et son absence est un
+        doute pour ``planned_waits.actionable_contribution`` (jamais soustrait
+        de ``actionable_lots``). Le pilote PostgreSQL agrège cette lecture en
+        une requête, sans changer le résultat."""
+        return None
 
     def lot_activity_ts(self, rows: Sequence[dict]) -> dict[int, float | None]:
         """#9968 : le dernier instant d'activité de l'hôte, par lot.

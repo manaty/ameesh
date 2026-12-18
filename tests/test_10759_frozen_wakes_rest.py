@@ -59,8 +59,12 @@ def agent(name="cx1", **over):
 
 
 def lot(wake_ts, *, ident=5465, state="build", assignee="cx1", **over):
+    # Forme réelle de la projection réduite `work.activity` (#56207) : le
+    # type, la date planifiée et les revendications sont toujours présents.
     row = dict(id=ident, state=state, assignee=assignee, title="lot",
-               wake_ts=wake_ts, updated_ts=NOW - 4000)
+               type="evolution", planned_start=None, wake_ts=wake_ts,
+               wake_claim_ts=None, external_claim_session=None,
+               updated_ts=NOW - 4000)
     row.update(over)
     return row
 
@@ -173,7 +177,18 @@ class FrozenGateRuleTest(unittest.TestCase):
         self.assertFalse(planned_waits.actionable_contribution(
             lot(due, planned_start="2999-01-01"), now=NOW))
         self.assertFalse(planned_waits.actionable_contribution(
+            lot(due, planned_start="illisible"), now=NOW))
+        self.assertFalse(planned_waits.actionable_contribution(
             lot("illisible"), now=NOW))
+        # #56207 : un champ absent de la projection est un doute, jamais une
+        # preuve de contribution (l'ancienne réduction qa/planifiée masquait
+        # une autre action).
+        for missing in ("type", "planned_start", "wake_ts"):
+            with self.subTest(missing=missing):
+                partial = lot(due)
+                partial.pop(missing)
+                self.assertFalse(planned_waits.actionable_contribution(
+                    partial, now=NOW))
 
 
 class ProjectionTest(unittest.TestCase):
@@ -315,7 +330,8 @@ class ReleaseCheckTest(unittest.TestCase):
         # to actionable_lots=1 (another due lot or a due review) and must not
         # hide the agent that still has to be woken.
         for frozen_lot in (lot(NOW - 3600, type="follow-up"),
-                           lot(NOW - 3600, state="qa")):
+                           lot(NOW - 3600, state="qa"),
+                           lot(NOW - 3600, planned_start="2999-01-01")):
             with self.subTest(lot=frozen_lot):
                 out = self.check([frozen_lot], frozen={5465: GATE_OWNER},
                                  due={})
@@ -436,12 +452,16 @@ class FrozenWakesDbTest(PgTestCase):
                 " - make_interval(secs => %s) WHERE id = %s",
                 ((len(rows) - 1 - i) * 60.0, row["id"]))
 
-    def _lot(self, title, *, assignee="cx1", state="build"):
-        item = work.add(self.db, title=title, force="test: frozen wakes #10759")
+    def _lot(self, title, *, assignee="cx1", state="build",
+             lot_type="evolution", planned_start=None):
+        item = work.add(
+            self.db, title=title, type=lot_type,
+            assignee=(assignee if lot_type == "follow-up" else None),
+            force="test: frozen wakes #10759")
         lot_id = item["id"]
         self.db.execute(
-            "UPDATE work_items SET assignee=%s, state=%s WHERE id=%s",
-            (assignee, state, lot_id))
+            "UPDATE work_items SET assignee=%s, state=%s, planned_start=%s"
+            " WHERE id=%s", (assignee, state, planned_start, lot_id))
         return lot_id
 
     def _hold(self, lot_id, note="hold: attente owner : login web",
@@ -642,6 +662,61 @@ class FrozenWakesDbTest(PgTestCase):
         # l'échéance stockée n'est jamais touchée
         row = self.db.query("SELECT wake_at FROM work_items WHERE id = %s", (a,))[0]
         self.assertIsNotNone(row["wake_at"])
+
+    def _activity_row(self, lot_id):
+        rows = storage.of(self.db).work.activity(["cx1"], limit=1000)["cx1"]["open"]
+        return next(row for row in rows if int(row["id"]) == int(lot_id))
+
+    def test_snapshot_frozen_follow_up_does_not_mask_another_actionable_lot(self):
+        """#56207 : le chemin réel `work.activity` → `snapshot`.
+
+        Un suivi actif gelé n'entre pas dans `actionable_lots` (`ac`) : sa
+        projection doit porter `type` et ne jamais être soustrait d'un autre
+        lot dû (actionable_lots=1), sinon l'hôte serait déclaré au repos à
+        tort. Un lot planifié plus tard suit la même règle avec sa vraie
+        `planned_start`.
+        """
+        due = self.now - 3600.0
+        follow = self._lot("suivi gelé", state="intake", lot_type="follow-up")
+        self._hold(follow)
+        self._wake(follow, due)
+        self._age_activity()
+        row = self._activity_row(follow)
+        self.assertEqual(row["type"], "follow-up")
+        self.assertIsNone(row["planned_start"])
+        self.assertIn("planned_start", row)
+        # seul le suivi gelé : il ne contribue pas, l'hôte peut se reposer
+        self.assertEqual(self._snapshot()["state"], "idle")
+        # un autre lot dû (actionable_lots=1) : le suivi ne masque pas l'action
+        self._lot("autre lot dû")
+        self._age_activity()
+        listing = storage.of(self.db).operations.listing()
+        cx1 = next(a for a in listing if a["name"] == "cx1")
+        self.assertEqual(int(cx1["actionable_lots"]), 1, cx1)
+        self.assertEqual(self._snapshot()["state"], "busy")
+
+    def test_snapshot_frozen_future_planned_lot_does_not_mask_another_actionable_lot(self):
+        """#56207 : la date planifiée réelle est projetée par `work.activity`.
+
+        Un lot actif planifié plus tard est exclu d'`actionable_lots`
+        (`start_defers`) ; la réduction qui mettait `planned_start` à NULL le
+        comptait comme commencé et masquait l'autre lot dû.
+        """
+        due = self.now - 3600.0
+        planned = self._lot("planifié plus tard", planned_start="2999-01-01")
+        self._hold(planned)
+        self._wake(planned, due)
+        self._age_activity()
+        row = self._activity_row(planned)
+        self.assertEqual(row["type"], "evolution")
+        self.assertEqual(row["planned_start"], "2999-01-01")
+        self.assertEqual(self._snapshot()["state"], "idle")
+        self._lot("autre lot dû")
+        self._age_activity()
+        listing = storage.of(self.db).operations.listing()
+        cx1 = next(a for a in listing if a["name"] == "cx1")
+        self.assertEqual(int(cx1["actionable_lots"]), 1, cx1)
+        self.assertEqual(self._snapshot()["state"], "busy")
 
 
 if __name__ == "__main__":

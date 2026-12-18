@@ -1341,19 +1341,34 @@ def actionable_contribution(lot, *, now, today=None):
     planifiée absente ou non future) et sans réveil futur. Conservateur : tout
     cas incertain (état hors actif, `qa` qui peut devoir un gel/correctif ou
     être compté par `review_due`, date planifiée future dont l'exception P1
-    planificateur n'est pas lisible ici, échéance illisible) rend False — on
-    ne soustrait jamais une contribution non prouvée, et le `review_due`
-    (relecture due) reste donc dans le compteur. Une échéance absente ne
-    diffère pas le lot (`wake_defers` SQL), elle contribue."""
+    planificateur n'est pas lisible ici, échéance illisible, champ requis
+    absent de la projection — `type`, `planned_start` ou `wake_ts`, #56207)
+    rend False — on ne soustrait jamais une contribution non prouvée, et le
+    `review_due` (relecture due) reste donc dans le compteur. Une échéance
+    explicitement absente (`None`) ne diffère pas le lot (`wake_defers` SQL),
+    elle contribue ; une clé manquante est un doute, pas une échéance absente."""
     if not lot or lot.get("state") not in lifecycle.ACTIVE:
+        return False
+    # #56207 : la projection réduite `work.activity` peut avoir omis ces
+    # champs ; leur absence ne prouve ni suivi, ni date passée, ni échéance.
+    if "type" not in lot or "planned_start" not in lot or "wake_ts" not in lot:
         return False
     if lifecycle.is_follow_up(lot):
         return False
-    if today is None:
-        today = datetime.date.fromtimestamp(float(now)).isoformat()
     planned = lot.get("planned_start")
-    if planned not in (None, "") and str(planned)[:10] > today:
-        return False
+    if planned not in (None, ""):
+        try:
+            planned_day = datetime.date.fromisoformat(str(planned)[:10])
+            if isinstance(today, str):
+                today_day = datetime.date.fromisoformat(today[:10])
+            elif today is None:
+                today_day = datetime.date.fromtimestamp(float(now))
+            else:
+                today_day = today
+        except (TypeError, ValueError):
+            return False                    # date illisible : doute
+        if planned_day > today_day:
+            return False
     raw = lot.get("wake_ts")
     if raw is not None:
         wake = None if isinstance(raw, bool) else _finite_ts(raw)

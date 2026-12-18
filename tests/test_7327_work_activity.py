@@ -71,9 +71,14 @@ class WorkActivityEquivalenceTest(support.PgTestCase):
                          [1, 2, 3, 4])
         self.assertEqual(aggregate['a1']['latest_updated_ts'], 9000.0)
         self.assertEqual(aggregate['a2'], {'latest_updated_ts': None, 'open': []})
-        # planned_start reste None : `items` ne projette pas cette colonne, et
-        # held_actions doit lire exactement la même valeur.
+        # #56207 : `planned_start` et `type` sont projetés (le lot 1 porte la
+        # date 2026-01-01) et le repli les lit par `planned_starts` : même
+        # résultat exact que la projection agrégée.
+        by_id = {lot['id']: lot for lot in aggregate['a1']['open']}
+        self.assertEqual(by_id[1]['planned_start'], '2026-01-01')
         self.assertTrue(all(lot['planned_start'] is None
+                            for ident, lot in by_id.items() if ident != 1))
+        self.assertTrue(all(lot['type'] == 'evolution'
                             for lot in aggregate['a1']['open']))
 
         bounded = self.store.activity(names, limit=2)
@@ -197,7 +202,7 @@ class WorkActivityEquivalenceTest(support.PgTestCase):
         self.assertEqual(out['a1']['latest_updated_ts'], 1022.0)
         self.assertEqual(out['a1']['open'], [{
             'id': 1023, 'state': 'build', 'assignee': 'a1',
-            'planned_start': None, 'wake_ts': 1234.0,
+            'type': 'evolution', 'planned_start': None, 'wake_ts': 1234.0,
             'wake_claim_ts': None, 'external_claim_session': None,
             'updated_ts': 1.0, 'activity_ts': 1.0}])
         # Le repli reste réellement tronqué sur tous les états : ses 2 lignes
