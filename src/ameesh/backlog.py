@@ -1059,14 +1059,21 @@ def lot_notice(item: dict, agent: str, idle_for_s: float) -> str:
 
 
 def _take_holds(db, rows, *, cfg=None):
-    """#3556 : une lecture ciblée des holds de pilote pour les candidats."""
+    """#3556 : une lecture ciblée des holds de pilote pour les candidats.
+
+    #10764 : chaque hold porte `human_wait` quand sa note déclare une attente
+    owner/avatar (`planned_waits.annotate_human_waits`) — la porte qui reste
+    fermée à l'échéance du réveil programmé."""
     from . import planned_waits
     ids = [int(row["id"]) for row in rows]
     if not ids:
         return {}
     events = storage.of(db).progress.lot_hold_events(
         ids, planned_waits.HOLD_NOTE_PATTERNS)
-    return planned_waits.pilot_holds(db, events, cfg=cfg, strict=True)
+    holds = planned_waits.pilot_holds(db, events, cfg=cfg, strict=True)
+    if not holds:
+        return {}
+    return planned_waits.annotate_human_waits(db, holds, cfg=cfg)
 
 
 def _hold_blocks(item: dict, hold, now: float | None = None) -> bool:
@@ -1074,9 +1081,17 @@ def _hold_blocks(item: dict, hold, now: float | None = None) -> bool:
 
     Un hold vivant retient jusqu'à sa levée ou son réveil échu ; seul un
     réveil échu POSTÉRIEUR à la pose libère. Un réveil plus ancien, jamais
-    consommé sur un lot sans assigné, ne lève pas un hold posé ensuite."""
+    consommé sur un lot sans assigné, ne lève pas un hold posé ensuite.
+
+    #10764 : un hold qui déclare une attente owner ou avatar (route humaine
+    du runtime comprise, `human_wait`) n'est jamais libéré par l'échéance du
+    réveil : la décision humaine est encore ouverte, le lot ne doit pas être
+    repris par la prise libre. `take_refusals.wake_human_holds` réveille le
+    pilote à cette échéance ; seule sa levée ou sa réaffectation ouvre."""
     if not hold:
         return False
+    if hold.get("human_wait"):
+        return True
     stamp = time.time() if now is None else float(now)
     wake = item.get("wake_ts")
     return (wake is None or float(wake) > stamp
@@ -1091,11 +1106,8 @@ def _held_now(db, item: dict, *, cfg=None, now: float | None = None) -> bool:
     d'écrire (`work.note`), et les transitions de lot passent par leur UPDATE :
     une pose concurrente est donc soit déjà visible à cette relecture, soit
     ordonnée après l'écriture de la prise — jamais perdue entre les deux."""
-    from . import planned_waits
     ident = int(item["id"])
-    events = storage.of(db).progress.lot_hold_events(
-        [ident], planned_waits.HOLD_NOTE_PATTERNS)
-    holds = planned_waits.pilot_holds(db, events, cfg=cfg, strict=True)
+    holds = _take_holds(db, [item], cfg=cfg)
     return _hold_blocks(item, holds.get(ident), now)
 
 
