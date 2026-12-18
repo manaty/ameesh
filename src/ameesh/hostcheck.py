@@ -1109,7 +1109,11 @@ def _keepalive_seconds(values: dict) -> float:
                  + one("tcp_keepalives_interval") * one("tcp_keepalives_count"))
 
 
-def tcp_keepalive_lines(db) -> list[str]:
+#: #10805 : le groupe des rôles par hôte que vise le geste du bureau
+HOST_ROLE_GROUP = "ameesh_executor"
+
+
+def tcp_keepalive_lines(db, pooled: bool = False) -> list[str]:
     """#10793 : lignes de `ameesh doctor` sur les keepalives TCP du serveur.
 
     Un poste redémarré ou suspendu ne ferme pas ses sockets : avec les défauts
@@ -1122,9 +1126,22 @@ def tcp_keepalive_lines(db) -> list[str]:
     d'administration (`deploy/sql/role-host-keepalives.sql`, rôles hôtes existants, puis
     à chaque admission) ; un rôle ordinaire peut aussi poser les siens
     (`ALTER ROLE CURRENT_USER SET`, sans ADMIN) : les commandes sont données,
-    jamais exécutées. Avertissements sans effet sur le verdict."""
+    jamais exécutées. Avertissements sans effet sur le verdict.
+
+    #10805 : `pooled` = la session passe par le pool PgBouncer local (base
+    configurée non distante, mais session TCP). Sa connexion serveur est celle
+    du pool : ameesh n'y pose rien (le pool refuse un `-c`, #3745) et un `SET`
+    serait effacé par `DISCARD ALL` ; seul le défaut du rôle la couvre, et
+    l'avertissement le dit au lieu de renvoyer à `AMEESH_SERVER_KEEPALIVES`.
+    Un rôle hors du groupe `ameesh_executor` (rôle partagé « ameesh ») n'est
+    pas visé par la règle du script : le doctor le dit, avec `-v role=`."""
     rows = db.query(
         "SELECT current_user AS role, inet_client_addr() IS NULL AS local_socket,"
+        "       EXISTS (SELECT 1 FROM pg_auth_members m"
+        "                 JOIN pg_roles g ON g.oid = m.roleid AND g.rolname = '%s'"
+        "                WHERE m.member = (SELECT oid FROM pg_roles"
+        "                                   WHERE rolname = current_user))"
+        "         AS host_role," % HOST_ROLE_GROUP
         + "".join(
             "       (SELECT setconfig FROM pg_db_role_setting"
             "         WHERE setrole = %s AND setdatabase = %s) AS %s,"
@@ -1147,6 +1164,13 @@ def tcp_keepalive_lines(db) -> list[str]:
                      % (total, session.get("tcp_keepalives_idle"),
                         session.get("tcp_keepalives_count"),
                         session.get("tcp_keepalives_interval"), "/".join(sources)))
+    elif pooled:
+        lines.append("warning    : this session goes through the local pool: its "
+                     "server connection is the pool's, holding ~%gs after a reboot "
+                     "or suspend (source %s); ameesh sets nothing there (the pool "
+                     "refuses -c, #3745; DISCARD ALL would reset a SET): only the "
+                     "role default below covers it (#10805)"
+                     % (total, "/".join(sources)))
     else:
         lines.append("warning    : TCP keepalives of this session let a dead client "
                      "hold its connection ~%gs (source %s): a rebooted or "
@@ -1179,6 +1203,14 @@ def tcp_keepalive_lines(db) -> list[str]:
                _keepalive_seconds(role_values),
                "; ".join("ALTER ROLE CURRENT_USER SET %s" % fix
                          for fix in _KEEPALIVE_FIX)))
+        if str(first.get("host_role")).lower() in ("false", "f", "0"):
+            role = _sql_name(str(first.get("role") or ""))
+            lines.append(
+                "warning    : role %s is not a direct member of %s: the admin "
+                "script covers it only when named (-v role=%s); a role shared by "
+                "several hosts should move to one role per host (docs/EXPLOITATION.md, "
+                "\"Executor PostgreSQL role\") (#10805)"
+                % (role, HOST_ROLE_GROUP, str(first.get("role") or "")))
     return lines
 
 
