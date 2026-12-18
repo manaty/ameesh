@@ -164,6 +164,48 @@ Chaque session du bureau commence ensuite par
 Avant le premier geste sur un hôte ou un geste à dépense, elle lance
 `ameesh work claim <lot> --session <id>`.
 
+## Identité git : une par session (#7872)
+
+Une identité git partagée entre deux exécutants rend l'attribution d'un
+commit invérifiable : la désignation des relecteurs s'arrête sur « author
+provenance unknown » et le lot attend. Chaque session porte donc la sienne.
+
+| Session | Identité git | Provenance du commit |
+|---|---|---|
+| bureau sur bureau-goal | `bureau <bureau@manaty.net>` | hooks de provenance du clone (reçu à chaque commit) |
+| session de chat du poste de l'owner | `poste (Claude) <poste@manaty.net>` | aucune par elle-même : voie ci-dessous |
+| session web (claude.ai/code) | `web (Claude) <web@manaty.net>` | aucune par elle-même : voie ci-dessous |
+| agent du mesh | son nom d'agent | hooks de son hôte |
+
+`bureau@manaty.net` est **réservé** aux sessions de bureau-goal, les seules
+du bureau à porter des hooks de provenance. Sur bureau-goal, l'identité est
+posée dans chaque clone où le bureau commite, jamais dans la configuration
+globale du compte :
+
+```sh
+git -C ~/ameesh config user.name bureau
+git -C ~/ameesh config user.email bureau@manaty.net
+```
+
+Une session externe (poste, web) pose la sienne dans l'environnement du
+harnais, pas dans la configuration git de l'humain, dont les commits gardent
+ainsi son propre nom :
+
+```sh
+GIT_AUTHOR_NAME="poste (Claude)"   GIT_AUTHOR_EMAIL=poste@manaty.net
+GIT_COMMITTER_NAME="poste (Claude)" GIT_COMMITTER_EMAIL=poste@manaty.net
+```
+
+Voie pour le commit d'une session externe destiné à un lot ameesh, au choix :
+
+1. un reçu de provenance **signé par l'owner** pour ce commit (précédent
+   #7705) ; l'accord de l'owner est demandé à chaque fois ;
+2. la reprise du contenu par un agent du mesh, sous son identité et avec ses
+   hooks ; le commit d'origine sort alors de la branche du lot.
+
+Une session de bureau-goal n'atteste jamais un commit qu'elle n'a pas fait,
+même signé « bureau » : elle le refuse et le note sur le lot (#7859, #10793).
+
 ## Retrait
 
 1. `REVOKE ALL` puis `DROP OWNED BY bureau_goal; DROP ROLE bureau_goal` (la
