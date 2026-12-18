@@ -60,6 +60,23 @@ class PureRuleTest(unittest.TestCase):
         with self.assertRaises(rpe.ExitError):
             rpe.validate_request(question.replace(" freeze=next", ""), OPTIONS, 7)
 
+    def test_declaration_in_an_option_is_refused_at_request(self):
+        # #10784 : seule la question est lue ; une déclaration dans une option
+        # serait signée pour rien, la demande est refusée avec sa cause
+        declaration = "provenance-exit/1 lot=7 sha=%s freeze=next grant=a" % CODEX
+        options = [{"key": "a", "label": "Oui — " + declaration},
+                   {"key": "b", "label": "Non"}]
+        with self.assertRaisesRegex(rpe.ExitError, "option 'a'.*question only"):
+            rpe.validate_request("Trancher ?", options, 7)
+        with self.assertRaisesRegex(rpe.ExitError, "option 'a'"):
+            rpe.validate_request("Trancher ?\n%s\n" % declaration, options, 7)
+        # la forme attendue : ligne seule dans la question, options Oui / Non
+        plain = [{"key": "a", "label": "Oui"}, {"key": "b", "label": "Non"}]
+        self.assertEqual(rpe.validate_request(
+            "Trancher ?\n%s\n" % declaration, plain, 7)["grant"], ("a",))
+        # la lecture d'une décision existante reste inchangée (pas de relecture)
+        self.assertIsNone(rpe.parse_declaration("Trancher ?", options))
+
     def test_signature_required_for_sql_rights_and_doubt(self):
         def klass(*paths, **over):
             return dict({"files": [{"path": path} for path in paths]}, **over)

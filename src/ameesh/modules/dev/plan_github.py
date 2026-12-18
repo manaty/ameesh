@@ -500,7 +500,10 @@ def _note_window(record: dict, remaining, reset, status) -> None:
     key = str(int(reset))
     if key not in windows and len(windows) >= CONSUMER_WINDOWS:
         windows.pop(min(windows, key=lambda k: int(k) if k.isdigit() else 0))
-    window = windows.setdefault(key, {"hi": remaining, "lo": remaining, "cost": 0})
+    window = windows.setdefault(key, {"hi": remaining, "lo": remaining, "cost": 0,
+                                      "hi_cost": int(status != 304)})
+    if remaining > int(window.get("hi", remaining)):
+        window["hi_cost"] = int(status != 304)
     window["hi"] = max(int(window.get("hi", remaining)), remaining)
     window["lo"] = min(int(window.get("lo", remaining)), remaining)
     window["cost"] = int(window.get("cost") or 0) + int(status != 304)

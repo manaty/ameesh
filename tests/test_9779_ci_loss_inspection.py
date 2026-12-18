@@ -210,7 +210,8 @@ class InspectionTest(unittest.TestCase):
              mock.patch.object(vm_adapter, 'tick_host', return_value='returning'):
             self.assertEqual(vm_adapter.tick_target(None, None, policy, 'ci-1', None, ci_read=object()),
                              'returning')
-        queue.return_intent.assert_called_once_with('ci-1', reason='CI reservation waiting')
+        queue.return_intent.assert_called_once_with(
+            'ci-1', reason='CI reservation waiting', adapter_cause=True)
 
     def test_return_intent_survives_unreadable_reservation_evidence(self):
         from ameesh import vm_adapter
@@ -302,7 +303,7 @@ class MissingReservationEvidenceTest(unittest.TestCase):
         self.assertEqual(observed, 'return requested')
         tick.assert_called_once()
         self.queue.return_intent.assert_called_once_with(
-            'ci-1', reason='CI reservation evidence unavailable')
+            'ci-1', reason='CI reservation evidence unavailable', adapter_cause=True)
 
     def test_held_transition_slot_keeps_the_strict_gate(self):
         self.queue.ci_transition_current.return_value = {

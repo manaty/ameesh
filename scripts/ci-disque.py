@@ -52,6 +52,7 @@ Usage :
   scripts/ci-disque.py fraicheur [--snapshot FICHIER] [--max-age S]
   scripts/ci-disque.py rapport [--complet] [--seuil-gib N]
   scripts/ci-disque.py menage [--dry-run] [--force] [--images-inutilisees]
+  scripts/ci-disque.py chemin-verrou
 """
 from __future__ import annotations
 
@@ -594,6 +595,23 @@ def _noter_passe(issue: str, debut: float, fin=None, etapes=(), dry_run=False,
             temporaire.unlink(missing_ok=True)
 
 
+def chemin_verrou() -> Path | None:
+    """Le fichier du verrou de ménage de l'hôte, partagé par tous ses runners.
+
+    #10788 : le build de l'image du runner (`image-runner.yml`) le tient
+    pendant `docker build` et l'attestation. Le timer `ameesh-ci-disque`
+    élague toutes les 30 min, hors de tout job, sur le démon docker partagé ;
+    un `prune` pendant l'export d'une couche déclenche le ramasse-miettes de
+    containerd, qui retire l'ingest en cours (« CreateDiff … rename
+    content/ingest/…/data … no such file or directory »). Tenu par le build,
+    le verrou fait sauter le ménage concurrent, sans rien supprimer.
+    """
+    dossier = _dossier_verrou()
+    if dossier is None:
+        return None
+    return dossier / (".ameesh-ci-disque-%s.lock" % os.getuid())
+
+
 def _verrou(motif: list | None = None):
     """Verrou par hôte : huit runners partagent le démon docker ; un seul élague.
 
@@ -601,14 +619,13 @@ def _verrou(motif: list | None = None):
     `sans_verrou`) pour le relevé de la passe.
     """
     motif = [] if motif is None else motif
-    dossier = _dossier_verrou()
-    if dossier is None:
+    chemin = chemin_verrou()
+    if chemin is None:
         print("ménage : aucun dossier persistant pour le verrou, rien n'est supprimé")
         motif.append("sans_verrou")
         return None
     try:
-        fichier = open(dossier / (".ameesh-ci-disque-%s.lock" % os.getuid()),
-                       "a+", encoding="utf-8")
+        fichier = open(chemin, "a+", encoding="utf-8")
     except OSError as erreur:
         print("ménage : verrou illisible (%s), rien n'est supprimé" % erreur)
         motif.append("sans_verrou")
@@ -1892,6 +1909,8 @@ def _analyse(argv=None):
     menage_parser.add_argument("--images-inutilisees", action="store_true",
                                help="élague aussi les images sans conteneur de plus de 7 jours "
                                     "(ménage dédié ; jamais dans un job de tests)")
+    sous.add_parser("chemin-verrou",
+                    help="imprime le fichier du verrou de ménage de l'hôte (#10788)")
     return analyseur.parse_args(argv)
 
 
@@ -1910,6 +1929,13 @@ def main(argv=None) -> int:
             print("KO %s" % exc)
             return 1
         print("OK mesure fraîche (%d s)" % result["age_s"])
+        return 0
+    if args.mode == "chemin-verrou":
+        chemin = chemin_verrou()
+        if chemin is None:
+            print("aucun dossier persistant pour le verrou", file=sys.stderr)
+            return 1
+        print(chemin)
         return 0
     if args.mode == "rapport":
         rapport(complet=args.complet, seuil_gib=args.seuil_gib)

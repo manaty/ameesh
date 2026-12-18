@@ -558,6 +558,22 @@ def split(pesees: dict[str, float], parts: int) -> list[list[str]]:
     return [sorted(c) for c in contenu]
 
 
+def legers_d_abord(shard: list[str], pesees: dict[str, float]) -> list[str]:
+    """#10786 : sous `--echeance`, un processus joue ses modules du plus léger
+    au plus lourd (poids du module sur toute la part), ses unités groupées.
+
+    L'ordre alphabétique de `split` faisait partir d'abord les classes d'un
+    module de 3331 s (`test_503_agent_host`) dans chaque processus : la part
+    s'arrêtait à son échéance avant des modules de quelques secondes
+    (`test_l102`, `test_l50`, `test_migrations_additives`). Le découpage, lui,
+    ne change pas ; hors échéance, l'ordre reste alphabétique."""
+    poids: collections.Counter = collections.Counter()
+    for unite, valeur in pesees.items():
+        poids[_module_of_test_id(unite)] += valeur
+    return sorted(shard, key=lambda unite: (
+        poids[_module_of_test_id(unite)], _module_of_test_id(unite), unite))
+
+
 def changed_files(depuis: str, repo: pathlib.Path = REPO) -> list[str] | None:
     """Fichiers changés entre `depuis` et HEAD, ou None si le diff est
     illisible (historique trop court, référence inconnue)."""
@@ -1512,6 +1528,8 @@ def run_parallel(args) -> int | None:
               f"{runners_hote} runners par hôte)", file=sys.stderr, flush=True)
         processus = plafond
     shards = [s for s in split(pesees, processus) if s]
+    if getattr(args, "echeance", None) is not None:
+        shards = [legers_d_abord(shard, pesees) for shard in shards]
     # une seule unité : rien à paralléliser. #10657 : sauf sous `--echeance`,
     # que seul ce chemin tient ; un processus enfant la joue alors, et la part
     # rend sa fin `interrompu` et ses restants avant le plafond du job (B/P1

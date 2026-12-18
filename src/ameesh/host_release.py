@@ -1896,6 +1896,28 @@ def _advance(cfg, api, db, row, *, controls, listing, canons, canon_unknown,
     # (due work, urgent mail, pending prompt, restart) still wake the host; an
     # automatic drain keeps waking on all of them.
     manual_window = _dated_manual_drain(row)
+    # #10765: une intention de retour automatique du scanner dont toutes les
+    # causes ont disparu (prévalidation expirée, file CI vidée, plus de
+    # travail dû) ne doit pas rester collée : elle réveillerait un hôte burst
+    # éteint pour rien et ferait lire sa preuve d'arrêt comme douteuse au
+    # staging. Les intentions posées par l'adaptateur VM (role élu à relever,
+    # échéance de réveil planifiée) portent des causes que ce scanner ne voit
+    # pas : il ne les retire jamais.
+    if (released
+            and row.get("return_requested_ts") is not None
+            and row.get("return_requested_automatic")
+            and row.get("return_requested_by") != "vm-adapter"
+            and not targets
+            and ci.get("state") in ("idle", "inert")
+            and prevalidation.get("state") in ("idle", "inert")):
+        withdraw = getattr(api, "withdraw_automatic_return", None)
+        if withdraw is not None:
+            dropped = withdraw(
+                host, generation=row.get("generation"),
+                release_epoch=row.get("release_epoch"), actor=actor,
+                reason="automatic return cause gone")
+            if isinstance(dropped, dict):
+                row = api.get(host) or row
     need_return = (targets
                    or row.get("return_requested_ts") is not None
                    or (not manual_window and ci.get("state") == "waiting")
