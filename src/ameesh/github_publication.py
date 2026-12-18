@@ -16,9 +16,14 @@ ticket GitHub :
 
 Visibilité d'un dépôt : la liste du canon (`private_repos` de la carte
 « Demandes externes (GitHub) », `owner/repo` ou `owner/*`) fait foi ; sinon le
-drapeau de l'API, gardé en cache. Une cible de visibilité inconnue est traitée
-comme publique. Le refus est bruyant : il nomme la référence fautive, ne publie
-rien et ne tronque jamais le texte en silence.
+drapeau de l'API, gardé en cache. Dans un canon fédéré borné par
+`extensions.ameesh.scope` (ou l'ancienne forme `ameesh.scope` de
+`federation.yaml`), la carte est lue sous chaque dossier du périmètre
+(`<dossier>/processus/demandes-github.md`) et jamais hors de celui-ci ; sans
+périmètre déclaré, elle reste à la racine (`processus/demandes-github.md`).
+Une cible de visibilité inconnue est traitée comme publique. Le refus est
+bruyant : il nomme la référence fautive, ne publie rien et ne tronque jamais le
+texte en silence.
 """
 from __future__ import annotations
 
@@ -29,8 +34,12 @@ import subprocess
 import sys
 import time
 
-#: la carte du canon qui porte la liste des dépôts privés du maillage
+#: la carte du canon qui porte la liste des dépôts privés du maillage ;
+#: dans un canon fédéré à périmètre, elle vit sous chaque dossier du périmètre
+#: (`<dossier>/processus/demandes-github.md`), jamais à la racine
 CANON_CARD = os.path.join("processus", "demandes-github.md")
+#: le manifeste d'un canon fédéré qui déclare le périmètre ameesh
+CANON_MANIFEST = "federation.yaml"
 CANON_KEY = "private_repos"
 #: liste supplémentaire (`owner/repo` ou `owner/*`, séparés par des virgules)
 ENV_PRIVATE = "AMEESH_PRIVATE_REPOS"
@@ -289,6 +298,57 @@ def declared_private(env=None):
     return _declared(env)[0]
 
 
+def _canon_card_paths(root):
+    """(chemins, doutes) : où lire la carte du canon `root`.
+
+    Sans `federation.yaml`, ou avec un manifeste sans périmètre ameesh
+    (`extensions.ameesh.scope`, ou l'ancienne forme `ameesh.scope`), la carte
+    est à la racine, comme avant. Un canon fédéré dont le manifeste borne les
+    fiches ameesh porte la carte sous chaque dossier du périmètre : la racine
+    et les dossiers hors périmètre ne sont jamais lus. Un manifeste ou un
+    périmètre illisible est un doute : aucune carte n'est lue."""
+    manifest_path = os.path.join(root, CANON_MANIFEST)
+    if not os.path.lexists(manifest_path):
+        return [os.path.join(root, CANON_CARD)], []
+    try:
+        with open(manifest_path, encoding="utf-8") as handle:
+            raw = handle.read()
+    except OSError as exc:
+        return [], ["canon card scope %s unreadable (%s)"
+                    % (manifest_path, exc.strerror or exc)]
+    from .canon import SCOPE_KEY, in_scope, load_yaml, parse_scope, process_path_ok
+    try:
+        manifest = load_yaml(raw)
+    except Exception as exc:  # noqa: BLE001 - un manifeste illisible est un doute
+        return [], ["canon card scope %s unreadable (%s)"
+                    % (manifest_path, type(exc).__name__)]
+    if not isinstance(manifest, dict):
+        return [], ["canon card scope %s unreadable (mapping expected)" % manifest_path]
+    ext = manifest.get("extensions")
+    ext = ext.get(SCOPE_KEY) if isinstance(ext, dict) else None
+    if ext is None:
+        ext = manifest.get(SCOPE_KEY)
+    if ext is None:
+        return [os.path.join(root, CANON_CARD)], []
+    if not isinstance(ext, dict):
+        return [], ["canon card scope %s: `extensions.%s` mapping expected"
+                    % (manifest_path, SCOPE_KEY)]
+    scope, problem = parse_scope(ext.get("scope"))
+    if problem:
+        return [], ["canon card scope %s: %s" % (manifest_path, problem)]
+    if scope is None:
+        return [os.path.join(root, CANON_CARD)], []
+    card = CANON_CARD.replace(os.sep, "/")
+    paths = []
+    for folder in scope:
+        rel = "%s/%s" % (folder, card) if folder else card
+        if in_scope(rel, scope) and process_path_ok(rel, scope):
+            paths.append(os.path.join(root, *rel.split("/")))
+    if not paths:
+        return [], ["canon card scope %s: no scoped card path" % manifest_path]
+    return paths, []
+
+
 def _declared(env=None):
     """(entrées, doutes) : un canon configuré dont la carte est absente ou
     illisible est un doute, pas une liste vide."""
@@ -296,25 +356,39 @@ def _declared(env=None):
     entries = [e.strip() for e in (env.get(ENV_PRIVATE) or "").split(",")]
     doubts = []
     for root in _canon_dirs(env):
-        path = os.path.join(root, CANON_CARD)
-        try:
-            with open(path, encoding="utf-8") as handle:
-                text = handle.read()
-        except OSError as exc:
-            doubts.append("canon card %s unreadable (%s)" % (path, exc.strerror or exc))
+        paths, scope_doubts = _canon_card_paths(root)
+        if scope_doubts:
+            doubts.extend(scope_doubts)
             continue
-        from .canon import load_yaml, split_frontmatter
-        try:
-            front = load_yaml(split_frontmatter(text) or "")
-        except Exception as exc:  # noqa: BLE001 - une carte illisible est un doute
-            doubts.append("canon card %s unreadable (%s)" % (path, type(exc).__name__))
-            continue
-        front = front or {}
-        value = front.get(CANON_KEY) if isinstance(front, dict) else None
-        if value is not None and not isinstance(value, list):
-            doubts.append("canon card %s: %s is not a list" % (path, CANON_KEY))
-        elif isinstance(value, list):
-            entries.extend(str(v).strip() for v in value)
+        missing, parsed = [], 0
+        for path in paths:
+            try:
+                with open(path, encoding="utf-8") as handle:
+                    text = handle.read()
+            except FileNotFoundError as exc:
+                missing.append("canon card %s unreadable (%s)"
+                               % (path, exc.strerror or exc))
+                continue
+            except OSError as exc:
+                doubts.append("canon card %s unreadable (%s)"
+                              % (path, exc.strerror or exc))
+                continue
+            from .canon import load_yaml, split_frontmatter
+            try:
+                front = load_yaml(split_frontmatter(text) or "")
+            except Exception as exc:  # noqa: BLE001 - une carte illisible est un doute
+                doubts.append("canon card %s unreadable (%s)"
+                              % (path, type(exc).__name__))
+                continue
+            parsed += 1
+            front = front or {}
+            value = front.get(CANON_KEY) if isinstance(front, dict) else None
+            if value is not None and not isinstance(value, list):
+                doubts.append("canon card %s: %s is not a list" % (path, CANON_KEY))
+            elif isinstance(value, list):
+                entries.extend(str(v).strip() for v in value)
+        if not parsed:
+            doubts.extend(missing)
     out = []
     for entry in entries:
         if entry and (re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/\*", entry)

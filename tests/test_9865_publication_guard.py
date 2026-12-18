@@ -307,6 +307,143 @@ class EdgeCaseTest(unittest.TestCase):
                                       "-t", "T", "-b", "B"], index=index()))
 
 
+class FederatedCanonCardTest(unittest.TestCase):
+    """#10797 : la carte `demandes-github.md` se lit dans le périmètre ameesh
+    déclaré par le `federation.yaml` du canon fédéré."""
+
+    @staticmethod
+    def write(root, rel, text):
+        path = os.path.join(root, *rel.split("/"))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+
+    @staticmethod
+    def card(*entries):
+        return ("---\ntype: Process\ntitle: \"Demandes\"\nprivate_repos:\n"
+                + "".join("  - %s\n" % entry for entry in entries)
+                + "---\n\nbody\n")
+
+    @staticmethod
+    def manifest(scope=None):
+        text = ("federation: \"0.1\"\nid: acme\nroot: home\nmembers:\n"
+                "  - id: home\n    ref: main\n    bundle: .\n"
+                "    entrypoint: index.md\n    workspace_path: home\n"
+                "    enforcement: required\n"
+                "extensions:\n  ameesh:\n")
+        if scope is None:
+            return text + "    projects: {}\n"
+        return text + "    scope: %s\n" % scope
+
+    def test_federated_canon_reads_the_card_in_its_scope(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.write(root, "federation.yaml", self.manifest("[ameesh]"))
+            self.write(root, "ameesh/processus/demandes-github.md",
+                       self.card(PRIVATE, "Other/Repo"))
+            env = {"AMEESH_CANON": root, gp.ENV_PRIVATE: "x/y"}
+            self.assertEqual(gp._declared(env),
+                             (("x/y", PRIVATE, "other/repo"), []))
+            env = {"AMEESH_CANON": root}
+            idx = gp.Index(env=env, read=fake_read({PUBLIC: "public"}))
+            self.assertEqual(idx.incomplete, [])
+            message = gp.refusal(comment("see %s#3" % PRIVATE), index=idx)
+            self.assertIn("%s#3" % PRIVATE, message)
+            self.assertNotIn("canon card", message)
+            self.assertIsNone(gp.refusal(comment("plain public text"), index=idx))
+
+    def test_legacy_scope_form_is_read_too(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.write(root, "federation.yaml",
+                       "federation: \"0.1\"\nroot: home\nmembers: []\n"
+                       "ameesh:\n  scope: ameesh\n")
+            self.write(root, "ameesh/processus/demandes-github.md", self.card(PRIVATE))
+            self.assertEqual(gp._declared({"AMEESH_CANON": root}),
+                             ((PRIVATE,), []))
+
+    def test_canon_without_scope_still_reads_the_root_card(self):
+        for manifest in (None, self.manifest(), self.manifest(".")):
+            with self.subTest(manifest=manifest):
+                with tempfile.TemporaryDirectory() as root:
+                    if manifest is not None:
+                        self.write(root, "federation.yaml", manifest)
+                    self.write(root, "processus/demandes-github.md", self.card(PRIVATE))
+                    self.assertEqual(gp._declared({"AMEESH_CANON": root}),
+                                     ((PRIVATE,), []))
+
+    def test_missing_card_in_both_locations_is_a_doubt(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.write(root, "federation.yaml", self.manifest("[ameesh]"))
+            env = {"AMEESH_CANON": root, gp.ENV_PRIVATE: "x/y"}
+            entries, doubts = gp._declared(env)
+            self.assertEqual(entries, ("x/y",))
+            self.assertEqual(len(doubts), 1)
+            self.assertIn("canon card", doubts[0])
+            self.assertIn(os.path.join("ameesh", "processus", "demandes-github.md"),
+                          doubts[0])
+            idx = gp.Index(env={"AMEESH_CANON": root},
+                           read=fake_read({PUBLIC: "public"}))
+            self.assertIn("canon card",
+                          gp.refusal(comment("plain text"), index=idx))
+
+    def test_card_outside_the_declared_scope_is_never_read(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.write(root, "federation.yaml", self.manifest("[ameesh]"))
+            self.write(root, "processus/demandes-github.md", self.card("acme/root-card"))
+            self.write(root, "other/processus/demandes-github.md",
+                       self.card("acme/other-card"))
+            self.write(root, "ameesh/processus/demandes-github.md", self.card("acme/scoped"))
+            self.assertEqual(gp._declared({"AMEESH_CANON": root}),
+                             (("acme/scoped",), []))
+            os.remove(os.path.join(root, "ameesh", "processus", "demandes-github.md"))
+            entries, doubts = gp._declared({"AMEESH_CANON": root})
+            self.assertEqual(entries, ())
+            self.assertEqual(len(doubts), 1)
+            self.assertIn("canon card", doubts[0])
+        with tempfile.TemporaryDirectory() as root:
+            self.write(root, "federation.yaml", self.manifest("[equipe-b]"))
+            self.write(root, "ameesh/processus/demandes-github.md",
+                       self.card("acme/wrong-scope"))
+            entries, doubts = gp._declared({"AMEESH_CANON": root})
+            self.assertEqual(entries, ())
+            self.assertEqual(len(doubts), 1)
+            self.assertIn("equipe-b", doubts[0])
+
+    def test_scope_list_reads_any_declared_folder_without_a_false_doubt(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.write(root, "federation.yaml", self.manifest("[ameesh, equipe-b]"))
+            self.write(root, "equipe-b/processus/demandes-github.md", self.card(PRIVATE))
+            self.assertEqual(gp._declared({"AMEESH_CANON": root}),
+                             ((PRIVATE,), []))
+            self.write(root, "ameesh/processus/demandes-github.md",
+                       self.card("acme/second"))
+            self.assertEqual(gp._declared({"AMEESH_CANON": root}),
+                             (("acme/second", PRIVATE), []))
+
+    def test_invalid_federation_or_scope_is_a_doubt(self):
+        cases = (
+            "federation: [unclosed\n",
+            "federation: \"0.1\"\nroot: home\nmembers: []\n"
+            "extensions:\n  ameesh:\n    scope: ../outside\n",
+            "federation: \"0.1\"\nroot: home\nmembers: []\n"
+            "extensions:\n  ameesh: [scope]\n",
+        )
+        for manifest in cases:
+            with self.subTest(manifest=manifest):
+                with tempfile.TemporaryDirectory() as root:
+                    self.write(root, "federation.yaml", manifest)
+                    self.write(root, "processus/demandes-github.md", self.card(PRIVATE))
+                    entries, doubts = gp._declared({"AMEESH_CANON": root})
+                    self.assertEqual(entries, ())
+                    self.assertTrue(doubts)
+
+    def test_scoped_subtree_as_canon_root_is_unchanged(self):
+        with tempfile.TemporaryDirectory() as repo:
+            self.write(repo, "federation.yaml", self.manifest("[ameesh]"))
+            self.write(repo, "ameesh/processus/demandes-github.md", self.card(PRIVATE))
+            self.assertEqual(gp._declared({"AMEESH_CANON": os.path.join(repo, "ameesh")}),
+                             ((PRIVATE,), []))
+
+
 class GuardTest(unittest.TestCase):
 
     def test_guard_withholds_private_reference(self):
