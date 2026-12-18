@@ -219,7 +219,8 @@ class AggregateRefusalTest(unittest.TestCase):
         self.assertEqual(result["state"], agregat.GREEN, result)
 
     def test_deferred_part_red_or_cancelled_or_timed_out_or_skipped_is_red(self):
-        for value in ("failure", "cancelled", "timed_out", "skipped"):
+        for value in ("failure", "cancelled", "timed_out", "skipped",
+                      "abandoned"):
             with self.subTest(value):
                 result = _classify(psycopg_apres=value)
                 self.assertEqual(result["state"], agregat.RED, result)

@@ -938,7 +938,52 @@ def pilot_holds(db, events, *, cfg=None,
             continue
         chosen = max(pilots, key=lambda hold: float(hold.get("since") or 0.0))
         out[lot] = {"what": "hold", "by": chosen.get("by"),
-                    "since": chosen.get("since")}
+                    "since": chosen.get("since"),
+                    # #10764 : le motif porte la déclaration d'attente
+                    # (`hold: attente owner|avatar|<route> : <geste>`), lue par
+                    # `annotate_human_waits` sans relire le journal.
+                    "note": chosen.get("note") or ""}
+    return out
+
+
+def human_wait(hold: dict | None, *, executors=()) -> dict | None:
+    """#10764 : l'attente humaine (`owner`/`avatar`/route du runtime) portée par
+    un hold, ou None.
+
+    Même lecture que `human_gate` (#8285) : un hold qui déclare une attente
+    externe (#3498) dont l'exécutant est une route humaine — `owner`,
+    `avatar`/`propriétaire`, ou un nom résolu au runtime (`bureau` déclaré
+    au canon ou au registre, #7634). Une attente `externe` n'en est pas une.
+    Rend `{executor, gesture}`."""
+    declared = external_hold((hold or {}).get("note"), executors=executors)
+    if declared is None or declared["executor"] not in ("owner", "avatar"):
+        return None
+    return {"executor": declared["executor"], "gesture": declared["gesture"]}
+
+
+def annotate_human_waits(db, holds, *, cfg=None, human_routes=None,
+                         agents=None) -> dict[int, dict]:
+    """#10764 : ajoute `human_wait` aux holds de pilote qui déclarent une
+    attente humaine (`human_wait`).
+
+    Les routes humaines du runtime sont lues une fois pour tous les holds, avec
+    la même lecture que `human_waits`/`lot_human_gate` (`_runtime_human_routes`,
+    #7634) ; un appelant qui les a déjà lues (fenêtre `human_routes_cache` ou
+    canons et registre du relevé) les passe par `human_routes`. Une lecture
+    illisible ne devine aucun nom : seules les routes du cœur restent
+    reconnues (le sens sûr de #7634)."""
+    if not holds:
+        return {}
+    cfg = getattr(db, "cfg", None) if cfg is None else cfg
+    if human_routes is None:
+        human_routes = _runtime_human_routes(db, cfg, agents=agents)
+    out: dict[int, dict] = {}
+    for lot, hold in holds.items():
+        copied = dict(hold or {})
+        declared = human_wait(copied, executors=human_routes)
+        if declared is not None:
+            copied["human_wait"] = declared
+        out[int(lot)] = copied
     return out
 
 
@@ -1214,8 +1259,8 @@ def human_gate(lot: int, holds, requests, *, executors=()) -> dict | None:
                     "executor": request.get("owner") or "owner",
                     "gesture": "decision #%s" % request.get("id")}
     for hold in (holds or {}).values():
-        declared = external_hold(hold.get("note"), executors=executors)
-        if declared and declared["executor"] in ("owner", "avatar"):
+        declared = human_wait(hold, executors=executors)
+        if declared:
             return {"what": "hold", "executor": declared["executor"],
                     "gesture": declared["gesture"], "by": hold.get("by")}
     return None

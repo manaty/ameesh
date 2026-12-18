@@ -950,3 +950,140 @@ def wake_deadline(cfg, db, *, now: float | None = None, listing: list | None = N
         if woken:
             out.append({"lot": row["id"], "project": project, "agents": woken})
     return out
+
+
+#: #10764 : clé d'idempotence et marque de charge du réveil de pilote.
+HUMAN_HOLD_WAKE_KEY = "hold-human-wake"
+
+
+def _human_hold_wake_body(item: dict, hold: dict, wait: dict,
+                          wake: float) -> str:
+    """Le courrier actif au pilote : échéance du hold, attente déclarée,
+    lot toujours retenu, gestes possibles."""
+    ident = int(item["id"])
+    since = hold.get("since")
+    moment = _moment(since) if since is not None else "unknown"
+    note = str(hold.get("note") or "")
+    return (
+        "Human-wait hold wake (lot #%d \"%s\"): the hold placed by %s at %s "
+        "declares an external wait (%s: %s) and its scheduled wake fell due "
+        "at %s. The decision is still open, so the hold stays active and the "
+        "lot is NOT reopened for free automatic take. Answer the wait and "
+        "lift the hold with `ameesh work note %d \"unhold: <reason>\"`, or "
+        "re-arm the wake with `ameesh work wake %d --at <ISO time with "
+        "timezone>` if the wait must continue. Hold note: %s"
+        % (ident, item.get("title") or "", hold.get("by") or "unknown",
+           moment, wait.get("executor") or "owner", wait.get("gesture") or "",
+           _moment(wake), ident, ident, note))
+
+
+def wake_human_holds(cfg, db, *, now: float | None = None,
+                     listing: list | None = None, orchestras=None,
+                     dry_run: bool = False) -> list[dict]:
+    """#10764 : à l'échéance d'un hold qui déclare une attente owner/bureau,
+    réveille le pilote au lieu de rouvrir la prise libre.
+
+    `backlog._hold_blocks` garde un tel hold bloquant après l'échéance du
+    réveil programmé : la décision humaine n'est pas répondue et le lot ne
+    doit pas être pris par la prise automatique (incident vague C, #10539 à
+    #10543). Cette passe nomme le geste resté en attente : un courrier actif
+    (`kind="event"`, sans `info`) part à l'auteur du hold s'il est un agent
+    réveillable, sinon aux orchestrateurs de l'équipe du lot. Une seule
+    échéance par `(lot, échéance, pose)` grâce à la clé d'idempotence ; une
+    échéance antérieure à la pose du hold ne se déclenche pas (#3565).
+    `dry_run` rend les réveils prévus sans écrire.
+
+    Rend `[{lot, title, kind, wake_ts, since, executor, gesture, recipients,
+    dry_run}]`, un par élément réveillé (ou prévu en `dry_run`)."""
+    from . import backlog, mail, sous_utilisation, storage
+    from .backlog import SENDER
+    from .resources import finite_float
+    now = time.time() if now is None else float(now)
+    st = storage.of(db)
+    if listing is None:
+        listing = st.operations.listing()
+    entries = _unassigned(db)
+    if not entries:
+        return []
+    items = [entry["item"] for entry in entries]
+    holds = backlog._take_holds(db, items, cfg=cfg)
+    if not holds:
+        return []
+    by_name = {str(row.get("name") or ""): row for row in listing or ()}
+    loaded = orchestras
+    out: list[dict] = []
+    for entry in entries:
+        item = entry["item"]
+        ident = int(item["id"])
+        hold = holds.get(ident)
+        if not hold:
+            continue
+        wait = hold.get("human_wait")
+        if not wait:
+            continue
+        wake = finite_float(item.get("wake_ts"))
+        since = finite_float(hold.get("since"))
+        if wake is None or wake > now:
+            continue
+        if since is not None and wake < since:
+            # réveil échu avant la pose : ce hold ne le consomme pas (#3565)
+            continue
+        author = str(hold.get("by") or "").strip()
+        recipients: list[str] = []
+        author_row = by_name.get(author)
+        if author and author_row is not None and _wakeable(author_row):
+            recipients = [author]
+        else:
+            if loaded is None:
+                try:
+                    loaded = sous_utilisation.orchestrators(cfg, db, listing)
+                except Exception:  # noqa: BLE001 — pas d'orchestrateur lisible
+                    loaded = []
+            team = item.get("lot_team") or item.get("app") or ""
+            for name in backlog._team_orchestrators(
+                    cfg, db, listing or [], team, orchestras=loaded):
+                row = by_name.get(name)
+                if row is not None and _wakeable(row):
+                    recipients.append(name)
+        recipients = sorted(set(recipients))
+        if not recipients:
+            continue
+        key = "%s:%d:%.3f:%.3f" % (
+            HUMAN_HOLD_WAKE_KEY, ident, float(wake),
+            float(since) if since is not None else 0.0)
+        body = _human_hold_wake_body(item, hold, wait, wake)
+        payload = {
+            "human_hold_wake": {
+                "lot": ident, "wake_ts": round(float(wake), 3),
+                "since": (round(float(since), 3) if since is not None else None),
+                "executor": wait.get("executor"),
+                "gesture": wait.get("gesture"),
+            }
+        }
+        sent: list[str] = []
+        for name in recipients:
+            try:
+                if not dry_run:
+                    existing = None
+                    try:
+                        existing = st.mailbox.by_idempotency_key(
+                            SENDER, name, key)
+                    except Exception:  # noqa: BLE001 — lecture absente : l'envoi dédoublonne
+                        existing = None
+                    if existing is not None:
+                        continue
+                    mail.send(db, SENDER, name, body, kind="event",
+                              work_item_id=str(ident), payload=payload,
+                              idempotency_key=key)
+                sent.append(name)
+            except Exception:  # noqa: BLE001 — un courrier en échec ne bloque rien
+                continue
+        if sent:
+            out.append({
+                "lot": ident, "title": item.get("title"),
+                "kind": entry.get("kind"), "wake_ts": float(wake),
+                "since": since, "executor": wait.get("executor"),
+                "gesture": wait.get("gesture"), "recipients": sent,
+                "dry_run": bool(dry_run),
+            })
+    return out

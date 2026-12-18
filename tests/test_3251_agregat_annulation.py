@@ -11,6 +11,10 @@ preuve absente : l'agrégat rougit. Seules les parts non requises (macOS,
 autre système de fichiers) restent des non-concluants consignés en
 `neutral`, que `fire.ready_pr` et `radar.commit_ci` consignent sans retenir
 le paquet ni la release ; un `FAILURE` de part reste un négatif qui bloque.
+#10781 : `abandoned` (résultat `needs.*.result` d'un runner perdu, run
+50241077133 : macOS API `cancelled`, runner vide, zéro étape) est un
+non-concluant pour une part non requise, mais bloquant pour une famille
+Linux requise.
 
 Ce fichier couvre le classifieur pur (`scripts/ci-agregat.py`) et les deux
 portes ; `tests/test_940_agregat_bash.py` garde le contrat du workflow et
@@ -71,12 +75,46 @@ class ClassifierTest(unittest.TestCase):
                 self.assertEqual(result["consigned"], [])
 
     def test_les_conclusions_non_concluantes_sont_toutes_acceptees(self):
-        for conclusion in ("cancelled", "timed_out", "startup_failure",
-                           "stale", "action_required"):
+        for conclusion in ("abandoned", "cancelled", "timed_out",
+                           "startup_failure", "stale", "action_required"):
             with self.subTest(conclusion=conclusion):
                 result = classify(platform_macos=conclusion)
                 self.assertEqual(result["state"], agregat.GREEN)
                 self.assertEqual(result["consigned"][0]["result"], conclusion)
+
+    def test_macos_abandonne_avec_preuve_linux_complete_est_consigne(self):
+        # #10781 : run 50241077133, 12/12 psycopg et 12/12 psql verts, macOS
+        # `abandoned` (runner perdu, zéro étape) : vert, seule la part non
+        # requise est consignée.
+        result = classify(
+            psycopg_parts="[%s]" % ", ".join(str(i) for i in range(1, 13)),
+            psql_parts="[%s]" % ", ".join(str(i) for i in range(1, 13)),
+            platform_macos="abandoned", fs_class="skipped")
+        self.assertEqual(result["state"], agregat.GREEN)
+        self.assertEqual((result["red"], result["missing"]), ([], []))
+        self.assertEqual(result["consigned"][0]["part"], "plateforme macOS")
+        self.assertEqual(result["consigned"][0]["result"], "abandoned")
+
+    def test_une_part_linux_requise_abandonnee_reste_bloquante(self):
+        # #10781 : l'abandon ne devient jamais neutre pour la preuve Linux.
+        for part, over in (
+                ("psycopg", {"psycopg": "abandoned",
+                             "psycopg_jobs": []}),
+                ("psql", {"psql": "abandoned", "psql_jobs": []}),
+                ("psql", {"psql": "abandoned", "psql_jobs": [
+                    {"name": "psql 1/1", "conclusion": "cancelled"}]}),
+                ("psql", {"psql": "abandoned", "psql_jobs": [
+                    {"name": "psql 1/2", "conclusion": "success"},
+                    {"name": "psql 2/2", "conclusion": "abandoned"}]}),
+                ("psql", {"psql": "abandoned", "psql_jobs": [
+                    {"name": "psql 1/1", "conclusion": "success"}]})):
+            with self.subTest(part=part, over=over):
+                result = classify(**over)
+                self.assertEqual(result["state"], agregat.RED)
+                self.assertEqual(result["consigned"], [])
+                self.assertTrue(
+                    any(gap.startswith(part + " (") for gap in result["missing"]
+                        + result["red"]), (result["missing"], result["red"]))
 
     def test_un_echec_de_part_rougit_l_agregat(self):
         for part, over in (("psycopg", {"psycopg": "failure"}),
