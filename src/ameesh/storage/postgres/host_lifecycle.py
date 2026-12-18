@@ -193,6 +193,10 @@ def _convert_automatic_drain(tx, old, *, actor, duration,
     return row
 
 
+#: #10765 : résultat du `busy` soldé par le retrait d'un retour automatique
+#: sans cause ; seul ce marqueur est réarmé quand du travail revient.
+WITHDRAWN_RETURN_RESULT = "automatic return withdrawn: no cause remains"
+
 _LIVE_LEASE = ("host=%s AND released_at IS NULL "
                "AND expires_at > clock_timestamp()")
 
@@ -1337,17 +1341,20 @@ class HostLifecycle(interface.HostLifecycle):
                                   actor, reason=None):
         """#10765: retire une intention de retour automatique sans cause.
 
-        Un retour automatique est une décision recalculable du scanner (tik
+        Un retour automatique du scanner est une décision recalculable (tik
         dû, file CI, prévalidation). Si sa cause disparaît avant que la VM ne
         soit effectivement relancée, l'intention ne doit pas rester collée :
         elle réveillerait un hôte burst éteint pour rien et empêcherait le
-        staging de lire sa preuve d'arrêt soldée. Sous le verrou de l'hôte,
-        l'intention n'est effacée que sur un hôte toujours en `idle-drained`,
-        sans tentative d'adaptateur en vol et sans power-on engagé. La
-        requête `busy` en attente est soldée `obsolete` dans la même
-        transaction pour que l'adaptateur ne rallume pas la VM ; le miroir
-        du bail CI ne perd que la cause de l'hôte (`return_requested_ci`
-        est conservée).
+        staging de lire sa preuve d'arrêt soldée. Une intention posée par
+        l'adaptateur VM (`return_requested_by = 'vm-adapter'`) porte des
+        causes hors du scanner (rôle élu sans détenteur, échéance de réveil
+        planifiée) et n'est jamais retirée ici.
+        Sous le verrou de l'hôte, l'intention n'est effacée que sur un hôte
+        toujours en `idle-drained`, sans tentative d'adaptateur en vol et
+        sans power-on engagé. La requête `busy` en attente est soldée
+        `obsolete` dans la même transaction pour que l'adaptateur ne rallume
+        pas la VM ; le miroir du bail CI ne perd que la cause de l'hôte
+        (`return_requested_ci` est conservée).
         """
         for value, name in ((generation, "generation"),
                             (release_epoch, "release_epoch")):
@@ -1376,6 +1383,7 @@ class HostLifecycle(interface.HostLifecycle):
                 "AND hook_state='idle-drained' AND NOT claims_open "
                 "AND return_requested_automatic "
                 "AND return_requested_at IS NOT NULL "
+                "AND coalesce(return_requested_by,'') <> 'vm-adapter' "
                 "AND hook_attempt_at IS NULL "
                 "AND NOT EXISTS (SELECT 1 FROM vm_adapter_observations o "
                 "  WHERE o.host=host_lifecycle.host AND o.poweron_at IS NOT NULL) "
@@ -1391,11 +1399,11 @@ class HostLifecycle(interface.HostLifecycle):
                 "WHERE singleton AND host=%s AND return_requested", (host,))
             tx.execute(
                 "UPDATE vm_adapter_requests SET status='obsolete',"
-                "result='automatic return withdrawn: no cause remains',"
+                "result=%s,"
                 "updated_at=clock_timestamp() "
                 "WHERE host=%s AND generation=%s AND release_epoch=%s "
                 "AND state='busy' AND status='pending'",
-                (host, generation, release_epoch))
+                (WITHDRAWN_RETURN_RESULT, host, generation, release_epoch))
             tx.execute(
                 "INSERT INTO ameesh_events(type,object,project,data) "
                 "VALUES ('host.return_request_dropped',%s,NULL,%s::jsonb)",

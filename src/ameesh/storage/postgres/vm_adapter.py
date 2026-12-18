@@ -2,7 +2,7 @@
 """#5925: operator adapter journal, fenced by native lifecycle generations."""
 import math
 from .hosts import Hosts
-from .host_lifecycle import HostLifecycle
+from .host_lifecycle import HostLifecycle, WITHDRAWN_RETURN_RESULT
 
 
 #: #8459: the bounded external call of a tick runs under this idle-in-
@@ -380,23 +380,33 @@ class Queue:
                AND mode IN ('draining','returning') AND NOT claims_open
             ON CONFLICT(host,generation,release_epoch,state) DO UPDATE
                SET host=excluded.host,
-                   -- #10765 : un `busy` soldé `obsolete` (retour automatique
-                   -- retiré faute de cause) est réarmable dans la même vague
-                   -- quand du travail revient ; `done` reste terminal.
+                   -- #10765 : seul le `busy` soldé par le retrait d'un retour
+                   -- automatique sans cause est réarmable dans la même vague
+                   -- quand du travail revient ; `done` reste terminal et les
+                   -- autres obsolètes ne repoussent pas leur date.
                    status=CASE WHEN vm_adapter_requests.state='busy'
                                AND vm_adapter_requests.status='obsolete'
+                               AND vm_adapter_requests.result=%s
                                THEN 'pending'
                                ELSE vm_adapter_requests.status END,
                    result=CASE WHEN vm_adapter_requests.state='busy'
                                AND vm_adapter_requests.status='obsolete'
+                               AND vm_adapter_requests.result=%s
                                THEN NULL ELSE vm_adapter_requests.result END,
                    created_at=CASE WHEN vm_adapter_requests.state='busy'
                                AND vm_adapter_requests.status='obsolete'
+                               AND vm_adapter_requests.result=%s
                                THEN clock_timestamp()
                                ELSE vm_adapter_requests.created_at END,
-                   updated_at=clock_timestamp()
+                   updated_at=CASE WHEN vm_adapter_requests.state='busy'
+                               AND vm_adapter_requests.status='obsolete'
+                               AND vm_adapter_requests.result=%s
+                               THEN clock_timestamp()
+                               ELSE vm_adapter_requests.updated_at END
             RETURNING status,extract(epoch FROM created_at)::float8 AS created_ts
-        """, (state, host, generation, epoch))
+        """, (state, host, generation, epoch, WITHDRAWN_RETURN_RESULT,
+              WITHDRAWN_RETURN_RESULT, WITHDRAWN_RETURN_RESULT,
+              WITHDRAWN_RETURN_RESULT))
         if not rows:
             return 'obsolete'
         if state == 'busy':

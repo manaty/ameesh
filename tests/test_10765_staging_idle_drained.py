@@ -155,6 +155,44 @@ class AutoReturnWithdrawalTest(PgTestCase):
         self.assertEqual(busy["status"], "pending")
         self.assertEqual(self.dropped_events(), [])
 
+    def test_adapter_requested_return_is_never_withdrawn(self):
+        # Une intention de l'adaptateur VM (rôle élu à relever, échéance de
+        # réveil planifiée) porte une cause que le scanner ne voit pas : le
+        # retrait ne doit jamais l'emporter.
+        self.db.execute(
+            "UPDATE host_lifecycle SET return_requested_by='vm-adapter' "
+            "WHERE host=%s", (HOST,))
+        reason, transition = self.advance(prevalidation="idle", ci="idle")
+        self.assertEqual(reason, "busy")
+        transition.assert_called_once()
+        control = self.api.host_lifecycle.get(HOST)
+        self.assertIsNotNone(control["return_requested_ts"])
+        self.assertTrue(control["return_requested_automatic"])
+        self.assertEqual(control["return_requested_by"], "vm-adapter")
+        busy = self.db.query(
+            "SELECT status FROM vm_adapter_requests WHERE host=%s "
+            "AND state='busy'", (HOST,))[0]
+        self.assertEqual(busy["status"], "pending")
+        self.assertEqual(self.dropped_events(), [])
+
+    def test_pending_busy_request_keeps_its_phase_timestamp(self):
+        # #10765 B (ameesh-cx2) : redemander `busy` à chaque tick ne doit pas
+        # repousser updated_at, dont dépend le délai borné de `probe admitted`.
+        self.db.execute(
+            "UPDATE vm_adapter_requests SET result='probe admitted',"
+            "updated_at=clock_timestamp()-interval '1 minute' "
+            "WHERE host=%s AND state='busy'", (HOST,))
+        before = self.db.query(
+            "SELECT updated_at,result FROM vm_adapter_requests "
+            "WHERE host=%s AND state='busy'", (HOST,))[0]
+        status = Queue(self.db).request(HOST, 70, 77, "busy")
+        self.assertEqual(status, "pending")
+        after = self.db.query(
+            "SELECT updated_at,result FROM vm_adapter_requests "
+            "WHERE host=%s AND state='busy'", (HOST,))[0]
+        self.assertEqual(after["updated_at"], before["updated_at"])
+        self.assertEqual(after["result"], "probe admitted")
+
     def test_work_returning_after_withdrawal_rearms_the_busy_request(self):
         reason, transition = self.advance(prevalidation="idle", ci="idle")
         self.assertEqual(reason, "idle-drained")
