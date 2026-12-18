@@ -379,7 +379,22 @@ class Queue:
              WHERE host=%s AND generation=%s AND release_epoch=%s
                AND mode IN ('draining','returning') AND NOT claims_open
             ON CONFLICT(host,generation,release_epoch,state) DO UPDATE
-               SET host=excluded.host
+               SET host=excluded.host,
+                   -- #10765 : un `busy` soldé `obsolete` (retour automatique
+                   -- retiré faute de cause) est réarmable dans la même vague
+                   -- quand du travail revient ; `done` reste terminal.
+                   status=CASE WHEN vm_adapter_requests.state='busy'
+                               AND vm_adapter_requests.status='obsolete'
+                               THEN 'pending'
+                               ELSE vm_adapter_requests.status END,
+                   result=CASE WHEN vm_adapter_requests.state='busy'
+                               AND vm_adapter_requests.status='obsolete'
+                               THEN NULL ELSE vm_adapter_requests.result END,
+                   created_at=CASE WHEN vm_adapter_requests.state='busy'
+                               AND vm_adapter_requests.status='obsolete'
+                               THEN clock_timestamp()
+                               ELSE vm_adapter_requests.created_at END,
+                   updated_at=clock_timestamp()
             RETURNING status,extract(epoch FROM created_at)::float8 AS created_ts
         """, (state, host, generation, epoch))
         if not rows:

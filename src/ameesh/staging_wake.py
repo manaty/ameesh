@@ -331,7 +331,20 @@ def ensure_request(db, cfg, host: str, target: dict, *,
                           reason="staging wake running stale (crash)")
             state = "failed"
         if state in ("pending", "running"):
-            return {"state": "pending", "wake": wake}
+            # #10765 : une demande en attente d'une preuve remplacee (une
+            # nouvelle attestation du meme commit a un autre evenement) ne
+            # doit pas etre consommee : elle ferait un reveil inutile. On la
+            # solde et on rearre pour la preuve courante. Une preuve absente
+            # (ancienne demande) reste couverte, comme avant.
+            older_proof = wake.get("proof_event")
+            if (state == "pending" and proof is not None
+                    and older_proof is not None and older_proof != proof):
+                wake = update(db, host, wake, state="failed", now=at,
+                              outcome="superseded", finished_ts=at,
+                              reason="preuve d'attestation remplacee")
+                state = "failed"
+            else:
+                return {"state": "pending", "wake": wake}
         if state in ("done", "failed"):
             # #10564 B (ameesh-cx2) : la preuve identifie la generation. Un
             # wake done/failed d'une preuve precedente du meme commit ne

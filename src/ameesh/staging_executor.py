@@ -2021,6 +2021,21 @@ def _wake_tick(db, cfg, options, env, lease, execution,
             reason="cible staging absente ou changee")
         return {"state": "wake_failed", "host": host, "sha": sha,
                 "outcome": "superseded", "wake_state": failed.get("state")}
+    # #10765 : une demande liee a une preuve partielle devient caduque quand
+    # une nouvelle sequence publie une autre attestation du meme commit qui
+    # reporte encore l'hote (il n'a pas ete reveille) : on la solde sans
+    # reveil. Si l'hote revient vraiment, l'adaptateur rearmera une demande
+    # sur la nouvelle preuve (ensure_request compare proof_event).
+    seen_proof = wake.get("proof_event")
+    target_proof = staging_wake.target_event_id(target)
+    if (seen_proof is not None and target_proof is not None
+            and seen_proof != target_proof):
+        failed = staging_wake.update(
+            db, host, wake, state="failed", now=time.time(),
+            outcome="superseded", finished_ts=time.time(),
+            reason="preuve d'attestation remplacee")
+        return {"state": "wake_failed", "host": host, "sha": sha,
+                "outcome": "superseded", "wake_state": failed.get("state")}
     # #6761: same configuration refusal as a normal staging request; the
     # pending wake stays queued for a later tick.
     if sequence_settings is None:

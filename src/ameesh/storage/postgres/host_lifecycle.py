@@ -1333,6 +1333,81 @@ class HostLifecycle(interface.HostLifecycle):
                     }, sort_keys=True)))
             return rows[0] if rows else None
 
+    def withdraw_automatic_return(self, host, *, generation, release_epoch,
+                                  actor, reason=None):
+        """#10765: retire une intention de retour automatique sans cause.
+
+        Un retour automatique est une décision recalculable du scanner (tik
+        dû, file CI, prévalidation). Si sa cause disparaît avant que la VM ne
+        soit effectivement relancée, l'intention ne doit pas rester collée :
+        elle réveillerait un hôte burst éteint pour rien et empêcherait le
+        staging de lire sa preuve d'arrêt soldée. Sous le verrou de l'hôte,
+        l'intention n'est effacée que sur un hôte toujours en `idle-drained`,
+        sans tentative d'adaptateur en vol et sans power-on engagé. La
+        requête `busy` en attente est soldée `obsolete` dans la même
+        transaction pour que l'adaptateur ne rallume pas la VM ; le miroir
+        du bail CI ne perd que la cause de l'hôte (`return_requested_ci`
+        est conservée).
+        """
+        for value, name in ((generation, "generation"),
+                            (release_epoch, "release_epoch")):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError("%s: a positive integer expected" % name)
+        if not isinstance(actor, str) or not actor.strip() \
+                or any(ord(c) < 32 for c in actor):
+            raise ValueError("return actor required")
+        if reason is not None:
+            if not isinstance(reason, str):
+                raise ValueError("return reason: text expected")
+            reason = " ".join(reason.split())[:500] or None
+        with self.db.transaction() as tx:
+            Hosts._lock_gate(tx, host)
+            old = HostLifecycle(tx).get(host)
+            if not old:
+                return None
+            rows = tx.query(
+                "UPDATE host_lifecycle SET return_requested_at=NULL,"
+                "return_requested_by=NULL,return_requested_automatic=false,"
+                "hook_wait_at=NULL,hook_wait_state=NULL,"
+                "hook_wait_generation=NULL,hook_wait_epoch=NULL,"
+                "updated_at=clock_timestamp() "
+                "WHERE host=%s AND generation=%s AND release_epoch=%s "
+                "AND mode='draining' AND release_state='idle-drained' "
+                "AND hook_state='idle-drained' AND NOT claims_open "
+                "AND return_requested_automatic "
+                "AND return_requested_at IS NOT NULL "
+                "AND hook_attempt_at IS NULL "
+                "AND NOT EXISTS (SELECT 1 FROM vm_adapter_observations o "
+                "  WHERE o.host=host_lifecycle.host AND o.poweron_at IS NOT NULL) "
+                "RETURNING " + _ROW,
+                (host, generation, release_epoch))
+            if not rows:
+                return None
+            row = rows[0]
+            tx.execute(
+                "UPDATE ci_vm_transition_lease SET return_requested_host_at=NULL,"
+                "return_requested=return_requested_ci,"
+                "updated_at=clock_timestamp() "
+                "WHERE singleton AND host=%s AND return_requested", (host,))
+            tx.execute(
+                "UPDATE vm_adapter_requests SET status='obsolete',"
+                "result='automatic return withdrawn: no cause remains',"
+                "updated_at=clock_timestamp() "
+                "WHERE host=%s AND generation=%s AND release_epoch=%s "
+                "AND state='busy' AND status='pending'",
+                (host, generation, release_epoch))
+            tx.execute(
+                "INSERT INTO ameesh_events(type,object,project,data) "
+                "VALUES ('host.return_request_dropped',%s,NULL,%s::jsonb)",
+                ("host:" + host, json.dumps({
+                    "actor": actor,
+                    "previous_by": old.get("return_requested_by"),
+                    "generation": row["generation"],
+                    "release_epoch": row["release_epoch"],
+                    "reason": reason or "automatic return intent dropped: no cause remains",
+                }, sort_keys=True)))
+            return row
+
     def reopen_return(self, host, *, generation, release_epoch, actor,
                       attempt_stale_after=None):
         """Atomic CAS of a return after a valid `busy` proof (see interface)."""
