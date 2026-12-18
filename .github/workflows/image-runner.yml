@@ -79,8 +79,28 @@ jobs:
         run: python3 scripts/garde-dockerfile.py
 
       - name: Build de l'image et attestation
+        # #10788 : le 18/12, v2.41.6 (ameesh-ci-3) et v2.41.8 (ameesh-ci-2)
+        # ont échoué à l'export d'une couche (« CreateDiff … rename
+        # content/ingest/…/data … no such file or directory ») sans aucun
+        # autre job ameesh sur la VM ; suspect : le timer `ameesh-ci-disque`
+        # (ménage hors job toutes les 30 min, `docker … prune` sur le démon
+        # partagé, qui déclenche le ramasse-miettes de containerd). Le build
+        # tient donc le verrou de ménage de l'hôte : un ménage concurrent
+        # (timer, tests, ménage dédié) se retire sans rien supprimer ; un
+        # ménage en cours est attendu (20 min, au-delà du plafond de 15 min
+        # du service).
         run: |
           set -euo pipefail
+          if verrou="$(python3 scripts/ci-disque.py chemin-verrou)"; then
+            exec 9>>"$verrou"
+            echo "verrou de ménage : $verrou"
+            if ! flock -w 1200 9; then
+              echo "::error::verrou de ménage $verrou tenu plus de 20 min : build non isolé, refusé"
+              exit 1
+            fi
+          else
+            echo "::warning::verrou de ménage introuvable : build sans isolation du ménage"
+          fi
           image="ameesh-runner:ci-${{ steps.meta.outputs.revision }}"
           docker build --platform linux/amd64 -t "$image" .
           docker image inspect --format 'image locale {{.Id}} {{.Os}}/{{.Architecture}} ({{.Size}} octets)' "$image"
