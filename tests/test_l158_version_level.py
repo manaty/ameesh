@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib.util
+import gc
 import io
 import pathlib
 import shutil
@@ -562,6 +563,8 @@ class SurfaceDurationTest(unittest.TestCase):
         found = vl.surface("HEAD")
         self.assertLess(time.process_time() - started, 60.0)
         self.assertIn("work show", found["command"])
+        # #10773: the collector, off while the trees are read, is back on
+        self.assertTrue(gc.isenabled())
 
 
 if __name__ == "__main__":
