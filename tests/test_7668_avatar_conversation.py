@@ -16,10 +16,12 @@ import unittest
 from unittest import mock
 
 from ameesh import canon as canon_mod
-from ameesh import chat, conversation, fil, mail, registry, work
+from ameesh import attach_journal, chat, conversation, fil, mail, registry, work
+from ameesh.identity import Binding
 from ameesh.mediated_executor.contract import NotSupportedRemotely
 
 from .support import PgTestCase
+from .test_canon import commit_all, fiche, publish, write
 
 
 class HelperTest(unittest.TestCase):
@@ -75,6 +77,8 @@ class HelperTest(unittest.TestCase):
                 mock.patch.object(canon_mod, "from_config_all", return_value=[canon]):
             self.assertTrue(mail._avatar_correspondence(db, "sender", "avatar"))
             self.assertFalse(mail._avatar_correspondence(db, "sender"))
+            canon.scope_unread = {"unavailable"}
+            self.assertTrue(mail._avatar_correspondence(db, "sender"))
 
     def test_a_mediated_contract_gap_without_canon_is_private(self):
         # Qualification inconnue : un canon non configuré ne dit pas « ce n'est
@@ -139,6 +143,105 @@ class AvatarConversationTest(PgTestCase):
         self.assertEqual([row["thread_text"] for row in rows], [None, None])
         self.assertEqual(self._files_with("PRIVATE-QUESTION"), [])
         self.assertEqual(self._files_with("PRIVATE-ANSWER"), [])
+
+    def _local_avatar(self):
+        _, root = publish(self.tmp, "fixture")
+        write(root, "members/operator.md", fiche(type="Member", title="operator"))
+        for name, extra in (("desk", {"avatar": "{conversation: local}"}),
+                            ("avatar-worker", {})):
+            write(root, "agents/%s.md" % name, fiche(
+                type="Agent", title=name, responsible="human:operator",
+                team="project-a", **extra))
+        commit_all(root)
+        self.cfg = dataclasses.replace(self.cfg, canon=root, canon_ref="origin/main")
+        self.db.cfg = self.cfg
+        canon = canon_mod.from_config(self.cfg)
+        for name in ("desk", "avatar-worker"):
+            registry.upsert(self.db, name, harness="claude", host=self.cfg.host, cwd=self.tmp)
+            self.db.execute("UPDATE agent_registry SET team='project-a', canon_ref=%s "
+                            "WHERE name=%s", (canon.agent(name).fiche.ref, name))
+        return root
+
+    def test_local_avatar_and_ordinary_card_with_same_human(self):
+        self._local_avatar()
+        row = self._row("desk")
+        self.assertEqual(row["releve"], "hote")
+        self.assertTrue(fil.private_conversation(row, self.cfg))
+        self.assertEqual(fil.conversation_project(self.db, self.cfg, row), "")
+        self.assertFalse(fil.private_conversation(self._row("avatar-worker"), self.cfg))
+        for sender, recipient in (("desk", "sender"), ("sender", "desk")):
+            mail.send(self.db, sender, recipient, "FIXTURE-LOCAL")
+        mail.send(self.db, "sender", "avatar-worker", "FIXTURE-ORDINARY")
+        self.assertEqual(self._files_with("FIXTURE-LOCAL"), [])
+        self.assertTrue(self._files_with("FIXTURE-ORDINARY"))
+        with mock.patch.object(registry, "get", side_effect=NotSupportedRemotely("fixture")):
+            self.assertTrue(mail._avatar_correspondence(self.db, "desk"))
+            self.assertFalse(mail._avatar_correspondence(self.db, "avatar-worker"))
+
+    def test_attach_does_not_republish_an_already_copied_pending_entry(self):
+        self._local_avatar()
+        old = self._log("desk", "project-a")
+        old.append("turn_end", "FIXTURE-OLD", thread_text="FIXTURE-OLD")
+        # Simulate the previous writer's filesystem post without its database receipt.
+        self.assertTrue(fil.record(self.cfg, self.db, sender="desk", recipients=[],
+                                   text="FIXTURE-OLD", project="project-a"))
+        path, = self._files_with("FIXTURE-OLD")
+        fullpath = os.path.join(self.cfg.threads_root, path)
+        with open(fullpath, "rb") as stream:
+            initial = stream.read()
+        binding = Binding(name="desk", source="runner", runner_id="attach:operator",
+                          epoch=1, ok=True)
+        with mock.patch.dict(os.environ, {attach_journal.ENV: "1"}):
+            for event, fields in (("UserPromptSubmit", {"prompt": "FIXTURE-PROMPT"}),
+                                  ("Stop", {"last_assistant_message": "FIXTURE-FINAL"})):
+                self.assertIsNotNone(attach_journal.capture(
+                    self.cfg, self.db, binding, event, dict(fields, session_id="fixture")))
+        self.assertEqual(self._log("desk", None).drain_threads(), 0)
+        with open(fullpath, "rb") as stream:
+            self.assertEqual(stream.read(), initial)
+        rows = self.db.query("SELECT kind, project, thread_text, thread_entry "
+                             "FROM conversation_log WHERE agent='desk' ORDER BY seq")
+        self.assertEqual(rows[0]["thread_entry"], "")
+        self.assertEqual([r["project"] for r in rows[1:]], [None, None])
+        self.assertTrue(all(r["thread_text"] is None for r in rows))
+        self.assertEqual(self._files_with("FIXTURE-PROMPT"), [])
+        self.assertEqual(self._files_with("FIXTURE-FINAL"), [])
+
+    def test_foreign_project_canon_cannot_qualify_an_ordinary_namesake(self):
+        self._local_avatar()
+        _, other = publish(self.tmp, "other")
+        write(other, "agents/desk.md", fiche(type="Agent", title="desk", team="project-a"))
+        commit_all(other)
+        cfg = dataclasses.replace(self.cfg, canon=other)
+        row = self._row("desk")
+        self.assertTrue(fil.private_conversation(row, cfg))
+        self.assertTrue(fil.private_conversation(row))
+        self.assertEqual(fil.conversation_project(self.db, cfg, row), "")
+
+    def test_each_pending_copy_uses_its_own_lot(self):
+        self._local_avatar()
+        lot = work.add(self.db, title="Fixture", app="project-b")
+        project = fil.conversation_project(self.db, self.cfg, self._row("desk"), lot["id"])
+        self.assertEqual(project, "project-b")
+        bounded = conversation.Log(self.db, self.cfg, agent="desk", project=project,
+                                   lot=str(lot["id"]))
+        private = self._log("desk", None)
+        for index, reader in enumerate((bounded, private)):
+            tag = str(index)
+            self._log("desk", "default").append("turn_end", "OLD" + tag, thread_text="OLD" + tag)
+            bounded.append("turn_end", "LOT" + tag, thread_text="LOT" + tag)
+            private.append("human_message", "PRIVATE" + tag, author="human:operator")
+            with mock.patch.object(fil, "lot_project", side_effect=RuntimeError("unavailable")):
+                with self.assertRaises(RuntimeError):
+                    reader.drain_threads()
+            self.assertEqual(reader.drain_threads(), 1)
+            self.assertEqual(self._files_with("OLD" + tag), [])
+            self.assertEqual(self._files_with("PRIVATE" + tag), [])
+            self.assertEqual(self._files_with("LOT" + tag),
+                             [os.path.join("project-b", "%s.md" % lot["id"])])
+        counts = self.db.query("SELECT count(*) AS kept, count(thread_text) AS pending "
+                               "FROM conversation_log WHERE agent='desk'")[0]
+        self.assertEqual((counts["kept"], counts["pending"]), (6, 0))
 
     def test_a_declared_project_still_publishes_its_readable_thread(self):
         project = fil.conversation_project(self.db, self.cfg, self._row("sender"))

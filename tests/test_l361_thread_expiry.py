@@ -18,7 +18,7 @@ from unittest import mock
 
 from ameesh import config as config_mod
 from ameesh import conversation as C
-from ameesh import fil, runner
+from ameesh import fil, registry, runner, work
 
 from .support import PgTestCase
 
@@ -962,7 +962,10 @@ class IndexAndOutboxTest(PgTestCase):
         self.assertEqual(self.index_row("order")["entries"], 3)
 
     def test_pending_r12_goes_only_past_thread_retention(self):
-        log = C.Log(self.db, self.cfg, agent="worker", project="acme", lot="361")
+        registry.upsert(self.db, "worker", chantier="acme", harness="claude",
+                        host=self.cfg.host, cwd=self.tmp)
+        lot = str(work.add(self.db, title="Retention fixture", app="acme")["id"])
+        log = C.Log(self.db, self.cfg, agent="worker", project="acme", lot=lot)
         log.append("human_message", "ancient question", author="human:alice", event_id="a")
         log.append("human_message", "old question", author="human:alice", event_id="b")
         log.append("text", "old detail")
@@ -979,7 +982,7 @@ class IndexAndOutboxTest(PgTestCase):
             log.prune(thread_days=-1)
         self.assertEqual(log.drain_threads(), 1)
         self.assertEqual([e.text for e in fil.transport_for(self.cfg).read(
-            fil.ThreadRef("acme", "361"))], ["old question"])
+            fil.ThreadRef("acme", lot))], ["old question"])
 
 
 class RecountTest(PgTestCase):
