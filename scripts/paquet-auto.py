@@ -1124,6 +1124,9 @@ class TestRun:
     #: (créneaux `heavy` occupés, charge par cœur, contrats en vol) ; dit
     #: avec le motif d'une série coupée.
     contention: str = ""
+    #: #10786 : contrat non lancé, sa durée mesurée dépasse à elle seule la
+    #: capacité de la passe (borne × voies) ; la CI complète du paquet le joue.
+    over_capacity: bool = False
 
     @property
     def green(self) -> bool:
@@ -1304,6 +1307,26 @@ class TestRun:
                     "tests (%s)" % ", ".join("%s info : %s" % pair for pair in
                                               sorted(self.unusable_engines)))
         return _one_line(found.group(0)) if found else "résultat non concluant"
+
+    def cause(self) -> str:
+        """#10786 : la famille du motif, comptée par la projection des contrats."""
+        if self.flaky_tests:
+            return "instable"
+        if self.base_red:
+            return "rouge-base"
+        if self.over_capacity:
+            return "hors-capacite"
+        if self.not_started:
+            return "non-lance"
+        if self.deadline_cut is not None:
+            return "coupe-serie"
+        if self.share_cut is not None:
+            return "coupe-part"
+        if self.timed_out:
+            return "delai"
+        if self.returncode not in (0, 1):
+            return "code-retour"
+        return "autre"
 
     def excerpt(self, lines: int = 3) -> str:
         """L'extrait : la ligne qui porte le motif, puis la fin de la sortie."""
@@ -4630,6 +4653,10 @@ OFFLOAD_WALL_GRACE_S = 15
 OFFLOAD_DRIVER = "psycopg"
 #: plan des contrats ajouté à l'instantané envoyé (jamais à l'arbre composé)
 OFFLOAD_PLAN_REL = ".ameesh-paquet-contrats.json"
+#: #10786 : processus de la part déportée (`PARALLEL_MAX` de
+#: `scripts/test-parts.py`, plancher `--parallel` du composeur) ; la capacité
+#: d'une passe déportée est sa borne fois ces voies
+OFFLOAD_GUEST_LANES = 4
 #: #10657 : la part déportée s'arrête d'elle-même (`run --echeance`) cette
 #: marge avant la fin du job : sa fin `interrompu` et ses `restants` (#8291)
 #: laissent le temps de la grâce d'arrêt (20 s), du `cat` du flux et du
@@ -5000,15 +5027,48 @@ class ContractTestRun(TestRun):
         return bool(self.children) and all(child.finished for child in self.children)
 
 
-def contract_order(worktree: Path, modules: list[str]) -> list[str]:
-    """Longest measured modules first, historical invariants before fallback."""
+def contract_durations(worktree: Path) -> dict:
+    """Measured module durations of the tree's test driver (`durees.json`)."""
     try:
         data = json.loads((worktree / "tests/parts/durees.json").read_text())
         table = data.get(test_driver(worktree), {}) if isinstance(data, dict) else {}
-        if not isinstance(table, dict):
-            table = {}
     except (OSError, ValueError):
-        table = {}
+        return {}
+    return table if isinstance(table, dict) else {}
+
+
+def contract_over_capacity(worktree: Path, modules: list[str], *, budget: float,
+                           lanes: int) -> dict[str, float]:
+    """#10786 : les contrats dont la durée mesurée dépasse, à elle seule, la
+    capacité de la passe (`budget` × `lanes`) : jamais finis dans la borne.
+
+    Témoin du 18/12 (43 modules de #10785, part déportée de 360 s, 4 voies) :
+    `test_503_agent_host` (3331 s mesurées) occupait 480 s des voies et
+    restait coupé ; sans lui, 11 modules non terminés au lieu de 22. Le
+    module n'est pas joué deux fois : la CI complète du paquet le porte."""
+    capacity = max(0.0, budget) * max(1, lanes)
+    table = contract_durations(worktree)
+    over = {}
+    for module in modules:
+        duration = table.get(module.removeprefix("tests."), 0)
+        if isinstance(duration, (int, float)) and not isinstance(duration, bool) \
+                and duration > capacity:
+            over[module] = float(duration)
+    return over
+
+
+def over_capacity_run(module: str, duration: float, *, budget: float,
+                      lanes: int) -> TestRun:
+    reason = ("durée mesurée %d s au-delà de la capacité de la passe (%d s × %d "
+              "voie(s)) : jamais terminé dans la borne, joué par la CI complète "
+              "du paquet (#10786)" % (duration, budget, max(1, lanes)))
+    return TestRun("contrats " + module, [module], None, reason, 0.0,
+                   timed_out=True, not_started=reason, over_capacity=True)
+
+
+def contract_order(worktree: Path, modules: list[str]) -> list[str]:
+    """Longest measured modules first, historical invariants before fallback."""
+    table = contract_durations(worktree)
     try:
         names = [line.split("#", 1)[0].strip()
                  for line in (worktree / CONTRACT_ALWAYS).read_text().splitlines()]
@@ -5100,15 +5160,48 @@ class FlowTestRun(TestRun):
             return "délai dépassé"
         if not self.flow.get("fins"):
             return "flux sans fin de part (code %s)" % self.returncode
+        if self._interrupted():
+            # #10786 : du travail vraiment non joué, pas un événement perdu :
+            # la part s'est arrêtée (échéance, signal) avant ce module.
+            stop = "part arrêtée (%s)%s" % (
+                self.flow["interrupted"],
+                " après %g s" % self.flow["part_s"] if self.flow.get("part_s") else "")
+            if not self.tests:
+                return "non joué : %s avant le départ du module" % stop
+            return "inachevé : %s, %d test(s) rendu(s) avant la fin du module" % (
+                stop, self.tests)
         if self.skipped:
             return "%d test(s) sauté(s) au flux : non joué(s)" % self.skipped
         if self.unexecuted:
-            return "module(s) demandé(s) sans test au flux : %s" % ", ".join(
-                self.unexecuted[:3])
+            # #10786 : la part a fini sans couper ce module ; aucun de ses
+            # tests n'est au flux : événements perdus ou mal attribués.
+            return ("module(s) demandé(s) sans test attribué au flux d'une part "
+                    "finie (événements perdus ou mal attribués) : %s"
+                    % ", ".join(self.unexecuted[:3]))
         if self.flow.get("environment"):
             return "échecs d'environnement seuls : %s" % ", ".join(
                 self.flow["environment"][:3])
-        return "résultat non concluant (code %s)" % self.returncode
+        return "résultat non concluant (code %s, fin %s)" % (
+            self.returncode, ", ".join(self.flow["fins"]))
+
+    def _interrupted(self) -> bool:
+        return bool(self.flow.get("interrupted")) and "interrompu" in self.flow["fins"]
+
+    def cause(self) -> str:
+        if self.not_started or self.deadline_cut is not None \
+                or self.share_cut is not None or self.timed_out:
+            return super().cause()
+        if not self.flow.get("fins"):
+            return "sans-fin"
+        if self._interrupted():
+            return "part-arretee-avant" if not self.tests else "part-arretee-pendant"
+        if self.skipped:
+            return "saute"
+        if self.unexecuted:
+            return "non-attribue"
+        if self.flow.get("environment"):
+            return "environnement"
+        return "autre"
 
 
 def _flow_play(text: str, schema: str) -> dict:
@@ -5134,6 +5227,36 @@ def _flow_play(text: str, schema: str) -> dict:
         elif event.get("module"):
             played.add(str(event["module"]))
     return {"skipped": skipped, "played": tuple(sorted(played))}
+
+
+def _flow_interruption(text: str) -> tuple[str, set[str] | None, float]:
+    """#10786 : la raison d'arrêt d'une part (`fin` `interrompu`), ses
+    `restants` et sa durée.
+
+    Raison vide : aucune part interrompue. `restants` None : une fin
+    interrompue sans liste (#10657 : rien n'est alors crédité)."""
+    reason, left, seconds = "", None, 0.0
+    listed = True
+    for line in (text or "").splitlines():
+        if not line.lstrip().startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or event.get("type") != "fin":
+            continue
+        if isinstance(event.get("duree_s"), (int, float)):
+            seconds = max(seconds, float(event["duree_s"]))
+        if event.get("statut") != "interrompu":
+            continue
+        reason = reason or str(event.get("raison") or "interrompue")
+        restants = event.get("restants")
+        if not isinstance(restants, list):
+            listed = False
+            continue
+        left = (left or set()) | {str(item) for item in restants}
+    return reason, (left if listed else None), seconds
 
 
 def run_declared_contracts(worktree: Path, modules: list[str], *, end: float,
@@ -5185,6 +5308,7 @@ def run_declared_contracts(worktree: Path, modules: list[str], *, end: float,
             events = ""
     parsed = prevalidation.parse_flow(events)
     parsed.update(_flow_play(events, prevalidation.FLOW_SCHEMA))
+    parsed["interrupted"], _left, parsed["part_s"] = _flow_interruption(events)
     if proc is None:
         return save_test_log(FlowTestRun(
             "contrats", list(modules), None,
@@ -5270,11 +5394,27 @@ def run_contract_modules(worktree: Path, modules: list[str], *,
         return run_declared_contracts(worktree, modules, end=end, tooling=tooling)
     # #8437 : `host` décidé par l'appelant (scellé dans l'attestation), sinon ici
     host = offload_host(tooling) if host is None else host
-    if host:
-        return run_offloaded_contracts(worktree, modules, end=end, parallel=parallel,
-                                       host=host, tooling=tooling,
-                                       local_parallel=local_parallel)
-    return _local_contract_modules(worktree, modules, end=end, parallel=parallel)
+    # #10786 : un contrat plus long que la passe entière n'y tient jamais ;
+    # lancé, il prenait les voies des modules légers.
+    budget = max(0.0, end - time.monotonic())
+    lanes = max(parallel, OFFLOAD_GUEST_LANES) if host else max(1, parallel)
+    over = contract_over_capacity(worktree, modules, budget=budget, lanes=lanes)
+    played = [module for module in modules if module not in over]
+    if not played:
+        run = ContractTestRun("contrats", [], None, "aucun contrat joué", 0.0)
+    elif host:
+        run = run_offloaded_contracts(worktree, played, end=end, parallel=parallel,
+                                      host=host, tooling=tooling,
+                                      local_parallel=local_parallel)
+    else:
+        run = _local_contract_modules(worktree, played, end=end, parallel=parallel)
+    if not over:
+        return run
+    out = merge_contract_runs(modules, run.children + [
+        over_capacity_run(module, over[module], budget=budget, lanes=lanes)
+        for module in modules if module in over], run.executor)
+    out.offload_refused = run.offload_refused
+    return out
 
 
 def _local_contract_modules(worktree: Path, modules: list[str], *,
@@ -5451,21 +5591,9 @@ def split_flow(events: str, names: dict, *, host: str, seconds: float,
     # #10657 : une part arrêtée à son échéance (#8291) nomme ses `restants` ;
     # un module absent de cette liste a rendu chacun de ses tests, sa fin
     # n'est pas l'interruption commune. Sans liste, rien n'est crédité.
-    left: set[str] | None = None
-    for line in lines:
-        if not line.lstrip().startswith("{"):
-            continue
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(event, dict) and event.get("type") == "fin" \
-                and event.get("statut") == "interrompu":
-            restants = event.get("restants")
-            if not isinstance(restants, list):
-                left = None
-                break
-            left = (left or set()) | {str(item) for item in restants}
+    # #10786 : un module des restants porte la raison d'arrêt de la part :
+    # non joué, pas « sans test attribué ».
+    stopped, left, part_s = _flow_interruption(events)
     runs = []
     for name, module in names.items():
         mine = "\n".join(line for owner, line in tagged if owner in (None, name))
@@ -5481,6 +5609,8 @@ def split_flow(events: str, names: dict, *, host: str, seconds: float,
                 return "echec" if parsed["failed"] else "succes"
             return fin
         parsed["fins"] = [own_fin(fin) for fin in parsed.get("fins") or ()]
+        parsed["interrupted"] = "" if done else stopped
+        parsed["part_s"] = part_s
         rc = returncode
         if rc is not None:
             rc = 1 if red else (0 if parsed["fins"] else rc)
