@@ -195,13 +195,15 @@ def drain(cfg, db, host, *, duration=None, critical=(), actor=None,
     if force_reason is None and not (
             current and current.get("mode") in ("draining", "lost")):
         listing = store.operations.listing()
+        lots = store.operations.open_lots_activity(None)
         check = host_release.release_check(
-            host, listing, store.operations.open_lots_activity(None),
+            host, listing, lots,
             controls=controls,
             holds={str(row["host"]): row for row in store.hosts.holds()},
             due=host_release.author_due_lots(store, listing, host),
             wake_until=host_release.drain_wake_until(
-                time.time(), duration, getattr(cfg, "idle_after_s", 1800.0)))
+                time.time(), duration, getattr(cfg, "idle_after_s", 1800.0)),
+            held_lots=host_idle.held_lots(db, lots, cfg=cfg))
         if not check["ok"]:
             raise ValueError(host_release.release_check_text(check))
     try:

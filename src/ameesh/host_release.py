@@ -1376,16 +1376,45 @@ def ci_runner_activity(db, host, *, now, fresh_s=CI_WAKE_FRESH_S, after=None):
             "busy": busy, "last_busy_ts": last_busy}
 
 
-def _author_busy(row):
+def _author_busy(row, held=()):
     """#9696: the agent is working now, whatever its lot: a turn, a running
     status, or a lease on a lot that still asks work from its holder. Same
     rule as `host_idle.snapshot` (#8536): a runner's lease lives between
     turns, and a lease on a `qa`/`validated`/`blocked`/`waiting_human` lot
-    reserves nothing."""
+    reserves nothing. #10763: a lease whose session lot is parked under an
+    active hold reserves nothing either, like `project`'s lot lease."""
+    session = row.get("session_work_item")
+    try:
+        parked_session = session is not None and int(session) in held
+    except (TypeError, ValueError):
+        parked_session = False
     return bool(row.get("turn_started_ts")
                 or row.get("status") in ("running", "working")
                 or (row.get("lease_live")
-                    and row.get("session_lot_state") in lifecycle.ACTIVE))
+                    and row.get("session_lot_state") in lifecycle.ACTIVE
+                    and not parked_session))
+
+
+def due_without_parked(due, parked):
+    """#10763: the per-agent due map without the lots parked under a hold.
+
+    The runner's own resume queue (`lot_sessions.actionable`) already reads
+    holds, but its SQL heuristic and `planned_waits.active_holds` can differ
+    (a plain assignee note, a pilot hold). The host retention and wake
+    decisions use the one hold reading, so a parked lot never holds a drain
+    nor wakes a host. `None` (unreadable per-lot view) stays doubt."""
+    if due is None or not parked:
+        return due
+    out = {}
+    for name, ids in due.items():
+        if ids is None:
+            out[name] = None
+            continue
+        try:
+            out[name] = {int(ident) for ident in ids} - parked
+        except (TypeError, ValueError):
+            out[name] = ids
+    return out
 
 
 def author_due_lots(store, listing, host):
@@ -1435,7 +1464,8 @@ def drain_wake_until(now, duration, idle_after_s):
     return now + float(duration or DRAIN_WINDOW_S) + float(idle_after_s)
 
 
-def release_check(host, listing, lots, *, controls, holds, due=None, wake_until=None):
+def release_check(host, listing, lots, *, controls, holds, due=None,
+                  wake_until=None, held_lots=()):
     """#7874: the R1 entry guard of deploy/vm-adapter, read before a drain.
 
     `blockers` are the open lots assigned to an agent placed on `host` (its
@@ -1450,10 +1480,16 @@ def release_check(host, listing, lots, *, controls, holds, due=None, wake_until=
     #9961: with `wake_until` (`drain_wake_until`), a lot whose `wake_ts`
     falls before it holds the drain even when it waits on someone else: the
     `host_idle.wake_holds` rule turns the host busy and `wake_due` brings it
-    back inside the window. Its entry carries `wake_ts`.
+    back inside the window. Its entry carries `wake_ts`. #10763: a lot in
+    `held_lots` (under an active hold, `host_idle.held_lots`) is parked; its
+    scheduled wake, its due gesture and a lease on it do not hold the drain,
+    only a turn in progress or a running status does.
     `return_targets` names the placed agents whose pending work would wake the
     host right away, read as if `host` were already draining (the branch that
     decided the R1 return of 19/11). Read only; the adapter is unchanged."""
+    parked = {int(ident) for ident in (held_lots or ())
+              if str(ident).lstrip('-').isdigit()}
+    due = due_without_parked(due, parked)
     placed = {row.get("name"): row for row in listing or ()
               if row.get("host") == host and row.get("releve") not in ("election", "preference")
               and row.get("mode") in (None, "execute")}
@@ -1463,9 +1499,18 @@ def release_check(host, listing, lots, *, controls, holds, due=None, wake_until=
         if row is None or lot.get("state") in host_idle.DONE:
             continue
         owed = None if due is None else due.get(lot.get("assignee"))
-        woken = wake_until is not None and host_idle.wake_holds(lot, wake_until)
-        holds_drain = (owed is None or woken or _author_busy(row)
-                       or (lot.get("id") is not None and int(lot["id"]) in owed))
+        ident = None
+        try:
+            ident = int(lot["id"]) if lot.get("id") is not None else None
+        except (TypeError, ValueError):
+            ident = None
+        parked_lot = ident is not None and ident in parked
+        woken = (wake_until is not None and not parked_lot
+                 and host_idle.wake_holds(lot, wake_until))
+        busy = _author_busy(row, parked)
+        holds_drain = (busy if parked_lot else
+                       (owed is None or woken or busy
+                        or (ident is not None and ident in owed)))
         entry = {"id": lot.get("id"), "state": lot.get("state"),
                  "assignee": lot.get("assignee"), "title": lot.get("title") or ""}
         if woken:
