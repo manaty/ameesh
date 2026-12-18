@@ -233,9 +233,18 @@ class ProjectionTest(unittest.TestCase):
         self.assertEqual(self.project([frozen_lot],
                                       agents=[dict(row, unread=1)],
                                       frozen_lots={5465})["state"], "busy")
-        # an ordinary hold with an expired wake keeps #9961 exactly as before
+        # #10763 supersedes the old _hold_blocks reading for an active hold:
+        # within the 24 h backstop an expired wake is a poll and the lot stays
+        # parked (idle); only a live claim or the backstop inside the horizon
+        # turns it back into real work (#10759 keeps that rule).
         hold = {5465: {"by": "cx1", "since": NOW - 7200}}
         self.assertEqual(self.project([frozen_lot], agents=[row], holds=hold)["state"],
+                         "idle")
+        claimed = lot(NOW - 3600, ident=5465, wake_claim_ts=NOW - 60)
+        self.assertEqual(self.project([claimed], agents=[row], holds=hold)["state"],
+                         "busy")
+        beyond = lot(NOW - planned_waits.FROZEN_WAKE_MAX_DEFER_S - 60, ident=5465)
+        self.assertEqual(self.project([beyond], agents=[row], holds=hold)["state"],
                          "busy")
 
     def test_frozen_wake_backstop_inside_horizon_keeps_9961(self):

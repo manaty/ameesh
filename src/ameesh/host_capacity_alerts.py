@@ -214,12 +214,14 @@ def _drain_refused(db, footprints, listing, controls, *, cfg=None):
             if fp.get('state') == 'idle' and fp.get('capacity') == 'burst']
     if not idle:
         return {}
-    from . import host_release, planned_waits
+    from . import host_idle, host_release, planned_waits
     store = storage.of(db)
     try:
         lots = store.operations.open_lots_activity(None)
     except Exception:
         return {}
+    held_lots = host_idle.held_lots(
+        db, lots, cfg=cfg if cfg is not None else getattr(db, 'cfg', None))
     by_host = {row['host']: row for row in controls}
     out = {}
     for host in idle:
@@ -228,7 +230,7 @@ def _drain_refused(db, footprints, listing, controls, *, cfg=None):
         check = host_release.release_check(host, listing, lots,
                                            controls=by_host, holds={},
                                            due=host_release.author_due_lots(store, listing, host),
-                                           frozen=frozen)
+                                           frozen=frozen, held_lots=held_lots)
         if not check['ok']:
             out[host] = [lot['id'] for lot in check['blockers']]
     return out

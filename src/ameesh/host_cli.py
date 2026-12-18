@@ -269,7 +269,7 @@ def cmd_minimum_version(cfg: Config, db, args) -> int:
 
 def cmd_release_check(cfg: Config, db, args) -> int:
     """#7874 : aucun lot d'agent placé sur l'hôte cible ne doit de geste à son auteur (#9696)."""
-    from . import estimates, host_release, planned_waits, storage
+    from . import estimates, host_idle, host_release, planned_waits, storage
     store = storage.of(db)
     listing = store.operations.listing()
     lots = store.operations.open_lots_activity(None)
@@ -283,7 +283,7 @@ def cmd_release_check(cfg: Config, db, args) -> int:
         wake_until=host_release.drain_wake_until(
             time.time(), estimates.parse(args.duration) * 60 if args.duration else None,
             cfg.idle_after_s),
-        frozen=frozen)
+        frozen=frozen, held_lots=host_idle.held_lots(db, lots, cfg=cfg))
     if args.json:
         print(json.dumps(dict(result, schema="ameesh-host-release-check/1"),
                          ensure_ascii=False, indent=2))
