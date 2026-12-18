@@ -95,7 +95,7 @@ def ameesh() -> tuple[Workflow, ...]:
                  ("scripts/test-parts.py", "cfc4e8123d13bf99e447f2f3ceee5d7f2928fb95"),
                  ("scripts/ci-flow.py", "c81e4aff4fcaf1b9ec9a75ba987b3beba50258c2"),
                  ("scripts/ci-test-space.py", "f5535ce3eadcd0b6a6e69567a8c36ed3a121420f"),
-                 ("scripts/ci-agregat.py", "836d0ef14bc84721d3a6e9712b9ae3b755e55376"),
+                 ("scripts/ci-agregat.py", "1b15b2cb0c439df1778eb3fe9fed6bb29dbc6c8d"),
                  ("scripts/ci-conclusion.py", "85e5c39fa23f34a45d6d7c99c980551185171feb"),
                  ("scripts/map.py", "f12aac2eaf022b7ebcfabce597616249a6c5ca76")),
         pins_at="src/ameesh/train_contracts.py",
