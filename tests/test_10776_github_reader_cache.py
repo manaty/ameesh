@@ -17,14 +17,21 @@ class ReaderCacheTest(unittest.TestCase):
         opener = mock.Mock()
         opener.open.side_effect = [Response(b'{"runs": [1]}'),
                                    HTTPError('url', 304, 'not modified', {}, None)]
-        with mock.patch('ameesh.ci_github_reader.time.monotonic', side_effect=[0, 1, 6]):
-            reader = GitHubReader('token', opener=opener)
-            first = reader('repos/a/b/actions/runs')
-            first['runs'].append(2)
-            self.assertEqual(reader('repos/a/b/actions/runs'), {'runs': [1]})
-            self.assertEqual(reader('repos/a/b/actions/runs'), {'runs': [1]})
+        reader = GitHubReader('token', opener=opener)
+        first = reader('repos/a/b/actions/runs')
+        first['runs'].append(2)
+        self.assertEqual(reader('repos/a/b/actions/runs'), {'runs': [1]})
         self.assertEqual(opener.open.call_count, 2)
         self.assertEqual(opener.open.call_args.args[0].get_header('If-none-match'), '"version-1"')
+
+    def test_changed_state_is_read_immediately(self):
+        opener = mock.Mock()
+        opener.open.side_effect = [Response(b'{"busy": false}'),
+                                   Response(b'{"busy": true}')]
+        reader = GitHubReader('token', opener=opener)
+        self.assertFalse(reader('repos/a/b/actions/runners')['busy'])
+        self.assertTrue(reader('repos/a/b/actions/runners')['busy'])
+        self.assertEqual(opener.open.call_count, 2)
 
     def test_distinct_paths_and_errors_are_not_cached(self):
         opener = mock.Mock()
