@@ -292,7 +292,20 @@ def parse_declaration(question, options=()) -> Optional[dict]:
 
 def validate_request(question, options, lot) -> Optional[dict]:
     """À la demande (`decide ask`) : déclaration exacte et même lot ; rendue,
-    elle exige la signature de la réponse."""
+    elle exige la signature de la réponse.
+
+    #10784 : `decision` ne lit la déclaration que dans la question ; posée
+    dans une option, elle serait signée sans jamais compter. Refusée ici, à la
+    création, avec sa cause ; les décisions déjà signées ne sont pas relues."""
+    for option in options or ():
+        texts = [v for v in (option or {}).values() if isinstance(v, str)]
+        if any(DECLARATION in text for text in texts):
+            raise ExitError(
+                "%s declaration found in option %r: it is read from the question "
+                "only; put the exact line `%s lot=<id> sha=<40 hex> freeze=<id|next> "
+                "grant=<options>` on its own line in the question, options "
+                "carrying only their answer" % (DECLARATION, option.get("key"),
+                                                DECLARATION))
     rule = parse_declaration(question, options)
     if rule is None:
         return None
