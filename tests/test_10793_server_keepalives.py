@@ -127,13 +127,15 @@ class RemoteDetectionTest(unittest.TestCase):
 
 class _Db:
     def __init__(self, session=(0, 0, 0), source="default", rolconfig=None,
-                 local_socket=False, db_config=None, role_db_config=None):
+                 local_socket=False, db_config=None, role_db_config=None,
+                 host_role=None):
         names = ("tcp_keepalives_idle", "tcp_keepalives_interval",
                  "tcp_keepalives_count")
         self.sql = ""
         self.rows = [{"role": "mesh_host_pc", "local_socket": local_socket,
                       "rolconfig": rolconfig, "db_config": db_config,
-                      "role_db_config": role_db_config, "name": name,
+                      "role_db_config": role_db_config, "host_role": host_role,
+                      "name": name,
                       "setting": str(value), "source": source}
                      for name, value in zip(names, session)]
 
@@ -202,6 +204,39 @@ class DoctorLinesTest(unittest.TestCase):
 
     def test_psql_driver_booleans_are_text(self):
         self.assertEqual(len(hostcheck.tcp_keepalive_lines(_Db(local_socket="t"))), 1)
+
+
+class SharedRoleAndPoolTest(unittest.TestCase):
+    """#10805 : les hôtes du mesh se connectaient sous le rôle partagé
+    « ameesh », hors d'`ameesh_executor`, et AG1 passait par son pool local
+    (session « source default », conseil `AMEESH_SERVER_KEEPALIVES` faux :
+    le pool refuse `-c`)."""
+
+    def test_the_pool_session_points_to_the_role_default_not_the_switch(self):
+        lines = hostcheck.tcp_keepalive_lines(_Db(), pooled=True)
+        self.assertIn("goes through the local pool", lines[0])
+        self.assertIn("~7875s", lines[0])
+        self.assertNotIn("AMEESH_SERVER_KEEPALIVES", lines[0])
+        self.assertTrue(lines[1].startswith("warning    : role"), lines)
+        # direct, le conseil d'origine reste
+        self.assertIn("AMEESH_SERVER_KEEPALIVES",
+                      hostcheck.tcp_keepalive_lines(_Db())[0])
+
+    def test_a_role_outside_the_host_group_is_named_with_the_script_option(self):
+        lines = hostcheck.tcp_keepalive_lines(_Db(host_role="f"))
+        self.assertEqual(len(lines), 3, lines)
+        self.assertIn('role "mesh_host_pc" is not a direct member of '
+                      'ameesh_executor', lines[2])
+        self.assertIn("-v role=mesh_host_pc", lines[2])
+        db = _Db(host_role=False)
+        hostcheck.tcp_keepalive_lines(db)
+        self.assertIn("g.rolname = 'ameesh_executor'", db.sql)
+
+    def test_no_membership_line_once_the_role_default_is_set(self):
+        self.assertEqual(len(hostcheck.tcp_keepalive_lines(
+            _Db((60, 10, 6), "user", ROLE_OK, host_role=False))), 2)
+        self.assertEqual(len(hostcheck.tcp_keepalive_lines(
+            _Db(host_role=True))), 2)
 
 
 class BureauGestureTest(unittest.TestCase):
@@ -278,6 +313,7 @@ class BureauGestureOnPostgresTest(unittest.TestCase):
         cls.psql("admin", "-c", "CREATE ROLE ameesh_executor NOLOGIN;"
                  " CREATE ROLE mesh_host_a LOGIN IN ROLE ameesh_executor;"
                  " CREATE ROLE outsider LOGIN;"
+                 " CREATE ROLE shared LOGIN;"
                  " CREATE ROLE prov LOGIN CREATEROLE;"
                  " GRANT mesh_host_a TO prov WITH ADMIN OPTION;"
                  " ALTER ROLE mesh_host_a IN DATABASE postgres"
@@ -320,6 +356,20 @@ class BureauGestureOnPostgresTest(unittest.TestCase):
                       "tcp_keepalives_interval=10}", after)
         self.assertIn("tcp_keepalives_idle=7200", self.settings("outsider"))
         self.assertEqual(self.psql("mesh_host_a", "-c", "SHOW tcp_keepalives_idle")
+                         .strip(), "60")
+
+    def test_a_named_role_is_added_and_can_set_its_own_defaults(self):
+        # #10805 : le rôle partagé, hors groupe, sous lui-même (sans ADMIN)
+        script = str(self.root / "deploy/sql/role-host-keepalives.sql")
+        self.assertNotIn("shared", self.psql("prov", "-f", script))
+        listed = self.psql("shared", "-v", "role=shared", "-v", "group=",
+                           "-f", script)
+        self.assertEqual(listed.strip(), "shared|(défauts du serveur)")
+        self.psql("shared", "-v", "role=shared", "-v", "group=", "-v", "apply=1",
+                  "-f", script)
+        self.assertIn("{tcp_keepalives_count=6,tcp_keepalives_idle=60,"
+                      "tcp_keepalives_interval=10}", self.settings("shared"))
+        self.assertEqual(self.psql("shared", "-c", "SHOW tcp_keepalives_idle")
                          .strip(), "60")
 
 

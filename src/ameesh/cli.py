@@ -3438,7 +3438,9 @@ def cmd_doctor(cfg: Config, notify_test: bool, probe: bool = False,
     # garde ses sessions et épuise la limite de connexions de son rôle).
     # Signalés, sans changer le verdict.
     try:
-        for line in hostcheck.tcp_keepalive_lines(db):
+        # #10805 : base non distante mais session TCP = pool local
+        for line in hostcheck.tcp_keepalive_lines(
+                db, pooled=not db_mod.is_remote(cfg)):
             print(line)
     except db_mod.DbError as exc:
         print("keepalive  : not checked (%s)" % exc)
