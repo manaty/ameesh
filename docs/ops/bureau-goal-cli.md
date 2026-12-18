@@ -169,22 +169,24 @@ Avant le premier geste sur un hôte ou un geste à dépense, elle lance
 Une identité git partagée entre deux exécutants rend l'attribution d'un
 commit invérifiable : la désignation des relecteurs s'arrête sur « author
 provenance unknown » et le lot attend. Chaque session porte donc la sienne.
+Les identités des sessions externes viennent de la décision owner #228576
+(option a, signée le 21/11).
 
 | Session | Identité git | Provenance du commit |
 |---|---|---|
 | bureau sur bureau-goal | `bureau <bureau@manaty.net>` | hooks de provenance du clone (reçu à chaque commit) |
-| session de chat du poste de l'owner | `poste (Claude) <poste@manaty.net>` | aucune par elle-même : voie ci-dessous |
-| session web (claude.ai/code) | `web (Claude) <web@manaty.net>` | aucune par elle-même : voie ci-dessous |
+| session de chat du poste de l'owner | `smichea-poste (Claude Code) <poste@manaty.net>` | aucune par elle-même : voie ci-dessous |
+| session web (claude.ai/code) | `smichea-web (Claude) <web@manaty.net>` | aucune par elle-même : voie ci-dessous |
 | agent du mesh | son nom d'agent | hooks de son hôte |
 
 `bureau@manaty.net` est **réservé** aux sessions de bureau-goal, les seules
 du bureau à porter des hooks de provenance. Sur bureau-goal, l'identité est
-posée dans chaque clone où le bureau commite, jamais dans la configuration
-globale du compte :
+posée dans chaque clone où le bureau commite (`~/ameesh-src` aujourd'hui),
+jamais dans la configuration globale du compte :
 
 ```sh
-git -C ~/ameesh config user.name bureau
-git -C ~/ameesh config user.email bureau@manaty.net
+git -C ~/ameesh-src config user.name bureau
+git -C ~/ameesh-src config user.email bureau@manaty.net
 ```
 
 Une session externe (poste, web) pose la sienne dans l'environnement du
@@ -192,8 +194,8 @@ harnais, pas dans la configuration git de l'humain, dont les commits gardent
 ainsi son propre nom :
 
 ```sh
-GIT_AUTHOR_NAME="poste (Claude)"   GIT_AUTHOR_EMAIL=poste@manaty.net
-GIT_COMMITTER_NAME="poste (Claude)" GIT_COMMITTER_EMAIL=poste@manaty.net
+GIT_AUTHOR_NAME="smichea-poste (Claude Code)"    GIT_AUTHOR_EMAIL=poste@manaty.net
+GIT_COMMITTER_NAME="smichea-poste (Claude Code)" GIT_COMMITTER_EMAIL=poste@manaty.net
 ```
 
 Voie pour le commit d'une session externe destiné à un lot ameesh, au choix :
