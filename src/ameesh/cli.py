@@ -3434,6 +3434,14 @@ def cmd_doctor(cfg: Config, notify_test: bool, probe: bool = False,
             print(line)
     except db_mod.DbError as exc:
         print("idle xact  : not checked (%s)" % exc)
+    # #10793 : keepalives TCP du serveur (poste redémarré ou suspendu qui
+    # garde ses sessions et épuise la limite de connexions de son rôle).
+    # Signalés, sans changer le verdict.
+    try:
+        for line in hostcheck.tcp_keepalive_lines(db):
+            print(line)
+    except db_mod.DbError as exc:
+        print("keepalive  : not checked (%s)" % exc)
     # #2580 : un compte déclaré aussi par un autre mesh de l'hôte — signalé,
     # sans changer le verdict par défaut (refuser arrêterait les deux meshes).
     try:

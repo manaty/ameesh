@@ -459,6 +459,22 @@ def _has_parameter(dsn: str, key: str) -> bool:
     return False
 
 
+def parameter(dsn: str, key: str) -> str | None:
+    """The last value of `key` in the DSN (URI query or key/value pair), or
+    None; a URI's authority is not a parameter (see `hosts`). #10793"""
+    if dsn.startswith(_URI_PREFIXES):
+        pairs = _uri_params(dsn)
+    elif "=" in dsn:
+        pairs = _tokens(dsn)
+    else:
+        return None
+    value = None
+    for k, v in pairs:
+        if k == key:
+            value = v
+    return value
+
+
 def _service(dsn: str) -> bool:
     """Does the DSN name a service (whose parameters are not read here)?"""
     if dsn.startswith(_URI_PREFIXES):
