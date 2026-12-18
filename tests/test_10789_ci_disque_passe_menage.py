@@ -31,6 +31,11 @@ class PasseTest(unittest.TestCase):
         patch = mock.patch.object(disque, "MENAGE_DIR", self.dossier)
         patch.start()
         self.addCleanup(patch.stop)
+        # L'origine de la passe suit GITHUB_ACTIONS : la CI ne doit pas la changer.
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("GITHUB_ACTIONS", None)
 
     def _menage(self, env, verrou):
         def etape(nom):
