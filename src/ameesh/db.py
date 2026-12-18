@@ -386,8 +386,38 @@ def startup_options(cfg: Config, existing: str = "") -> str:
     # relecteurs expiraient. Le JIT ne rapporte rien à ces volumes : il est
     # coupé dans CHAQUE session d'ameesh, après les réglages de l'utilisateur
     # (un `-c jit=on` du DSN ou de PGOPTIONS ne peut pas le rallumer).
+    # #10793 : keepalives TCP du serveur vers une base distante (avant jit,
+    # qui reste le dernier réglage)
+    parts.extend("-c %s=%d" % item for item in server_keepalive_settings(cfg))
     parts.append("-c jit=off")
     return " ".join(parts)
+
+
+#: #10793 : keepalives TCP côté serveur. Un poste qui redémarre ou se met en
+#: veille ne ferme pas ses sockets ; avec les défauts du noyau (7200 s, puis
+#: 9 sondes de 75 s), le serveur garde ses sessions ~2 h 10 et les compte dans
+#: `rolconnlimit` : le 18/12 sur le mesh d'un client, le rôle d'un hôte était à
+#: 12/12 et `ameesh attach` refusait (`too many connections for role`). Avec
+#: 60 + 6 × 10 s, une session morte part en ~2 min. Les keepalives de la DSN
+#: (`keepalives_idle=…`) sont ceux du client : ils ne servent à rien quand le
+#: client est mort. Ces réglages sont USERSET : la session les pose elle-même,
+#: sans droit sur le rôle (aucun `ALTER ROLE`).
+SERVER_KEEPALIVES = (("tcp_keepalives_idle", 60),
+                     ("tcp_keepalives_interval", 10),
+                     ("tcp_keepalives_count", 6))
+
+
+def server_keepalive_settings(cfg: Config) -> tuple:
+    """Les keepalives serveur à poser dans la session, ou `()`.
+
+    Automatique (`server_keepalives` absent) : seulement vers une base
+    distante. Une socket Unix n'a pas de keepalive, et le pool PgBouncer local
+    (socket ou boucle locale) refuse un `-c` qu'il ne suit pas (#3745) : sa
+    session serveur est celle du pool, vivant, pas celle du poste."""
+    wanted = getattr(cfg, "server_keepalives", None)
+    if wanted is None:
+        wanted = is_remote(cfg)
+    return SERVER_KEEPALIVES if wanted else ()
 
 
 def execute_without_statement_timeout(db, sql: str) -> None:
@@ -437,18 +467,71 @@ def _remote_host(host: str) -> bool:
     return host not in ("localhost", "127.0.0.1", "::1") and not host.startswith("127.")
 
 
+def _service_entry(name: str, env) -> dict:
+    """Les paramètres du service `name` (#10793), lus comme libpq : le fichier
+    de `PGSERVICEFILE` ou `~/.pg_service.conf`, puis `pg_service.conf` de
+    `PGSYSCONFDIR` (ou des emplacements usuels du système) ; le premier
+    fichier qui nomme le service décide. `{}` si aucun ne le nomme."""
+    files = [env.get("PGSERVICEFILE") or os.path.expanduser("~/.pg_service.conf")]
+    if env.get("PGSYSCONFDIR"):
+        files.append(os.path.join(env["PGSYSCONFDIR"], "pg_service.conf"))
+    else:
+        files += ["/etc/postgresql-common/pg_service.conf", "/etc/pg_service.conf",
+                  "/etc/sysconfig/pgsql/pg_service.conf"]
+    for path in files:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as handle:
+                lines = handle.read().splitlines()
+        except OSError:
+            continue
+        found, entry = False, {}
+        for line in lines:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                if found:
+                    break
+                found = line[1:-1].strip() == name
+            elif found and "=" in line:
+                key, _, value = line.partition("=")
+                entry[key.strip()] = value.strip()
+        if found:
+            return entry
+    return {}
+
+
+def _destinations(cfg: Config, env=None) -> list[str]:
+    """Les adresses que libpq joindrait (#10793) : chaque paramètre vient de
+    la DSN, sinon du service (`service=` ou `PGSERVICE`), sinon de
+    l'environnement (`PGHOST`, `PGHOSTADDR`) ; `hostaddr`, quand il est posé,
+    est l'adresse réellement jointe."""
+    env = os.environ if env is None else env
+    dsn = cfg.dsn or ""
+    try:
+        hosts = dsn_mod.hosts(dsn)
+        hostaddr = dsn_mod.parameter(dsn, "hostaddr")
+        service = dsn_mod.parameter(dsn, "service")
+    except dsn_mod.DsnError:
+        hosts, hostaddr, service = [], None, None
+    entry = _service_entry(service or env.get("PGSERVICE", ""), env) \
+        if (service or env.get("PGSERVICE")) else {}
+    hostaddr = hostaddr or entry.get("hostaddr") or env.get("PGHOSTADDR")
+    if hostaddr:
+        return hostaddr.split(",")
+    if not hosts:
+        hosts = (entry.get("host") or env.get("PGHOST", "")).split(",")
+    return hosts
+
+
 def is_remote(cfg: Config) -> bool:
     """La base est-elle hors de cette machine (ni socket Unix, ni boucle locale) ?
 
     #6869 : un DSN multi-hôtes est distant dès qu'UN de ses hôtes l'est ; le
-    premier hôte ne décide plus pour les autres."""
-    try:
-        hosts = dsn_mod.hosts(cfg.dsn or "")
-    except dsn_mod.DsnError:
-        hosts = []
-    if not hosts:
-        hosts = os.environ.get("PGHOST", "").split(",")
-    return any(_remote_host(host) for host in hosts)
+    premier hôte ne décide plus pour les autres. #10793 : un service libpq
+    (`service=`, `PGSERVICE`) et `hostaddr`/`PGHOSTADDR` sont lus comme libpq
+    les lit."""
+    return any(_remote_host(host) for host in _destinations(cfg))
 
 
 # --------------------------------------------------------------------------
@@ -742,6 +825,11 @@ class PsqlDriver:
             jit = "SET jit = off;"
             self._args += ["-c", jit[:-1]]
             self._bootstrap = jit + "\n" + self._bootstrap
+            # #10793 : idem pour les keepalives serveur (base distante)
+            for name, value in server_keepalive_settings(cfg):
+                keep = "SET %s = %d;" % (name, value)
+                self._args += ["-c", keep[:-1]]
+                self._bootstrap = keep + "\n" + self._bootstrap
         #: résultat de la vérification de schéma, faite avec la sonde de
         #: connexion (L61 : un seul sous-processus pour les deux)
         self._schema_ok: bool | None = None

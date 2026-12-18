@@ -300,6 +300,12 @@ class Config:
     #: DSN, PGOPTIONS hérité ou réglage du rôle écartés) ; posé par
     #: `AMEESH_PIN_SCHEMA`, celui d'une fixture attachée
     pin_schema: bool = False
+    #: #10793 : keepalives TCP côté serveur dans chaque session d'ameesh
+    #: (`tcp_keepalives_idle/interval/count`). None = automatique : posés
+    #: quand la base est distante (ni socket Unix, ni boucle locale, donc ni
+    #: le pool PgBouncer du poste) ; true les force, false les retire.
+    #: `AMEESH_SERVER_KEEPALIVES`.
+    server_keepalives: bool | None = None
     driver: str = "auto"  # auto | psycopg | psql
     backend: str = "auto"  # auto | pg | file | mediated
     state_dir: str = _expand(DEFAULT_STATE)
@@ -1283,6 +1289,8 @@ def load(env: dict | None = None, *, register_credentials: bool = True) -> Confi
         schema=pick("AMEESH_SCHEMA", "AGENT_MESH_SCHEMA", default=cfg.schema),
         pin_schema=bool(_as_bool(pick("AMEESH_PIN_SCHEMA"), cfg.pin_schema,
                                  "AMEESH_PIN_SCHEMA")),
+        server_keepalives=_as_bool(pick("AMEESH_SERVER_KEEPALIVES"),
+                                   cfg.server_keepalives, "AMEESH_SERVER_KEEPALIVES"),
         driver=pick("AMEESH_DRIVER", "AGENT_MESH_DRIVER", default=cfg.driver),
         backend=pick("AMEESH_BACKEND", "AGENT_MESH_BACKEND", default=cfg.backend),
         state_dir=state_dir,

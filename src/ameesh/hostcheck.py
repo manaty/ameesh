@@ -1080,6 +1080,108 @@ def idle_transaction_lines(db) -> list[str]:
             % (seconds, source, why, _sql_name(role), _sql_name(database))]
 
 
+#: #10793 : délai au-delà duquel une session morte (poste redémarré ou en
+#: veille) est signalée : keepalive + sondes, en secondes. 60 + 6 × 10 = 120.
+KEEPALIVE_MAX_S = 300.0
+#: défauts Linux quand le réglage vaut 0 (« celui du système »)
+_KEEPALIVE_OS = {"tcp_keepalives_idle": 7200, "tcp_keepalives_interval": 75,
+                 "tcp_keepalives_count": 9}
+#: niveaux de pg_db_role_setting, du moins précis au plus précis
+_ROLE_SETTING_LEVELS = (
+    ("0", "(SELECT oid FROM pg_database WHERE datname = current_database())",
+     "db_config"),
+    ("(SELECT oid FROM pg_roles WHERE rolname = current_user)", "0", "rolconfig"),
+    ("(SELECT oid FROM pg_roles WHERE rolname = current_user)",
+     "(SELECT oid FROM pg_database WHERE datname = current_database())",
+     "role_db_config"))
+_KEEPALIVE_FIX = ("tcp_keepalives_idle = 60", "tcp_keepalives_interval = 10",
+                  "tcp_keepalives_count = 6")
+
+
+def _keepalive_seconds(values: dict) -> float:
+    def one(name):
+        try:
+            value = int(float(str(values.get(name) or 0)))
+        except (TypeError, ValueError):
+            value = 0
+        return value if value > 0 else _KEEPALIVE_OS[name]
+    return float(one("tcp_keepalives_idle")
+                 + one("tcp_keepalives_interval") * one("tcp_keepalives_count"))
+
+
+def tcp_keepalive_lines(db) -> list[str]:
+    """#10793 : lignes de `ameesh doctor` sur les keepalives TCP du serveur.
+
+    Un poste redémarré ou suspendu ne ferme pas ses sockets : avec les défauts
+    (7200 s puis 9 × 75 s), le serveur garde ses sessions ~2 h 10 et les compte
+    dans `rolconnlimit` (mesh d'un client, 18/12 : 12/12 et `attach` refusé). ameesh
+    pose désormais les keepalives dans chacune de ses sessions vers une base
+    distante (`db.server_keepalive_settings`) ; ce contrôle lit la valeur
+    effective de la session et, à part, le défaut du RÔLE, qui seul couvre un
+    client hors ameesh (psql, script). Ce défaut est posé par le geste
+    d'administration (`deploy/sql/role-host-keepalives.sql`, rôles hôtes existants, puis
+    à chaque admission) ; un rôle ordinaire peut aussi poser les siens
+    (`ALTER ROLE CURRENT_USER SET`, sans ADMIN) : les commandes sont données,
+    jamais exécutées. Avertissements sans effet sur le verdict."""
+    rows = db.query(
+        "SELECT current_user AS role, inet_client_addr() IS NULL AS local_socket,"
+        + "".join(
+            "       (SELECT setconfig FROM pg_db_role_setting"
+            "         WHERE setrole = %s AND setdatabase = %s) AS %s,"
+            % (who, where, alias) for who, where, alias in _ROLE_SETTING_LEVELS)
+        + "       s.name, s.setting, s.source FROM pg_settings s"
+        " WHERE s.name IN ('tcp_keepalives_idle', 'tcp_keepalives_interval',"
+        "                  'tcp_keepalives_count')")
+    if not rows:
+        return ["keepalive  : not checked (pg_settings has no tcp_keepalives_* "
+                "on this server)"]
+    first = rows[0]
+    if str(first.get("local_socket")).lower() in ("true", "t", "1"):
+        return ["keepalive  : n/a (Unix socket session: no TCP keepalive)"]
+    session = {str(r.get("name")): r.get("setting") for r in rows}
+    sources = sorted({str(r.get("source") or "?").strip() for r in rows})
+    lines = []
+    total = _keepalive_seconds(session)
+    if total <= KEEPALIVE_MAX_S:
+        lines.append("keepalive  : session %gs (idle %s, %s x %ss, source %s)"
+                     % (total, session.get("tcp_keepalives_idle"),
+                        session.get("tcp_keepalives_count"),
+                        session.get("tcp_keepalives_interval"), "/".join(sources)))
+    else:
+        lines.append("warning    : TCP keepalives of this session let a dead client "
+                     "hold its connection ~%gs (source %s): a rebooted or "
+                     "suspended host can exhaust its role's connection limit "
+                     "(#10793); check AMEESH_SERVER_KEEPALIVES / server_keepalives"
+                     % (total, "/".join(sources)))
+    # #10793 : la valeur que recevrait une session sans réglage client, lue
+    # dans pg_db_role_setting comme le serveur l'applique : base, puis rôle,
+    # puis rôle dans cette base (le plus précis gagne)
+    role_values = {}
+    for _who, _where, alias in _ROLE_SETTING_LEVELS:
+        config = first.get(alias) or []
+        if isinstance(config, str):
+            config = [item.strip().strip('"') for item in config.strip("{}").split(",")
+                      if item.strip()]
+        for item in config:
+            name, _, value = str(item).partition("=")
+            if name.strip() in _KEEPALIVE_OS:
+                role_values[name.strip()] = value.strip()
+    if all(name in role_values for name in _KEEPALIVE_OS) and \
+            _keepalive_seconds(role_values) <= KEEPALIVE_MAX_S:
+        lines.append("keepalive  : role default %gs" % _keepalive_seconds(role_values))
+    else:
+        lines.append(
+            "warning    : role %s has no short TCP keepalive default: a client "
+            "outside ameesh (psql, script) keeps the ~%gs default (#10793); "
+            "admin gesture: deploy/sql/role-host-keepalives.sql "
+            "(docs/EXPLOITATION.md), or as that role: %s"
+            % (_sql_name(str(first.get("role") or "")),
+               _keepalive_seconds(role_values),
+               "; ".join("ALTER ROLE CURRENT_USER SET %s" % fix
+                         for fix in _KEEPALIVE_FIX)))
+    return lines
+
+
 def _sql_name(name: str) -> str:
     """Identifiant SQL entre guillemets (conseil de commande, jamais exécuté)."""
     return '"%s"' % str(name).replace('"', '""')

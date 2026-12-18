@@ -134,7 +134,10 @@ class RecipePoolSizing(unittest.TestCase):
 
 def every_startup_setting():
     """All the `-c` settings `db.startup_options` can send, read-only included."""
-    cfg = config_mod.Config(dsn='postgresql://u@h/db', schema='ameesh_test',
+    # #10793 : the pool is local (socket or loopback), so the server TCP
+    # keepalives are never sent to it in automatic mode.
+    cfg = config_mod.Config(dsn='host=/run/pgbouncer port=6432 dbname=db',
+                            schema='ameesh_test',
                             statement_timeout_ms=30000, read_only=True)
     return db_mod.startup_options(cfg)
 
