@@ -134,7 +134,12 @@ class BacklogTest(_Lots):
         # le projet doit être connu : un lot le déclare (comme dans la vie réelle)
         self.projet = work.add(self.db, title="projet ameesh", app="ameesh")
 
+    # le panier est un par jour (Europe/Paris) : horloge fixée à midi, sinon
+    # deux lignes de part et d'autre de minuit ouvrent deux paniers (CI 23:00 UTC)
+    NOW = 1797591600.0   # 2026-12-18 12:00 Europe/Paris
+
     def element(self, title, score, **kw):
+        kw.setdefault("now", self.NOW)
         with mock.patch.object(backlog, "rules", return_value=self.RULE):
             return backlog.add(self.db, title=title, expected_value="gain",
                                value_score=score, app="ameesh", actor="test", **kw)
