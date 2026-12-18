@@ -206,7 +206,7 @@ def drain(cfg, db, host, *, duration=None, critical=(), actor=None,
             due=host_release.author_due_lots(store, listing, host),
             wake_until=host_release.drain_wake_until(
                 time.time(), duration, getattr(cfg, "idle_after_s", 1800.0)),
-            frozen=frozen)
+            frozen=frozen, held_lots=host_idle.held_lots(db, lots, cfg=cfg))
         if not check["ok"]:
             raise ValueError(host_release.release_check_text(check))
     try:

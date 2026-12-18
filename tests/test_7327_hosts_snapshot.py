@@ -78,10 +78,12 @@ class SnapshotEquivalenceTest(unittest.TestCase):
     def snapshot(self, rows, *, legacy=False, holds=None):
         store = self.store(rows, legacy=legacy, holds=holds)
         cfg = config.Config(resource_interval=60)
+        active = {ident: {'holder': hold}
+                  for ident, hold in (holds or {}).items()}
         with mock.patch.object(storage, 'of', return_value=store), \
                 mock.patch('ameesh.host_lifecycle.critical_names', return_value=set()), \
-                mock.patch('ameesh.planned_waits.pilot_holds',
-                           return_value=holds or {}):
+                mock.patch('ameesh.planned_waits.active_holds',
+                           return_value=active):
             return host_idle.snapshot(cfg, 'db', [], {'vm': self.reading()},
                                       now=NOW)['vm']
 
@@ -170,8 +172,8 @@ class SnapshotEquivalenceTest(unittest.TestCase):
         cfg = config.Config(resource_interval=60)
         with mock.patch.object(storage, 'of', return_value=store), \
                 mock.patch('ameesh.host_lifecycle.critical_names', return_value=set()), \
-                mock.patch('ameesh.planned_waits.pilot_holds',
-                           return_value={42: {'since': 1000}}):
+                mock.patch('ameesh.planned_waits.active_holds',
+                           return_value={42: {'holder': {'since': 1000}}}):
             out = host_idle.snapshot(cfg, 'db', [], {'vm': self.reading()},
                                      now=NOW)['vm']
         self.assertEqual(out['leases'], 0)

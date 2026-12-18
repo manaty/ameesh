@@ -183,9 +183,91 @@ def wake_holds(lot, until):
     """A scheduled wake of an open lot keeps its host busy when it falls
     before `until`; a past wake not yet consumed holds too (no lower bound).
     #9961: `host_release.release_check` reads the same rule over the drain
-    window, so the guard never lets through a window this projection ends."""
+    window, so the guard never lets through a window this projection ends.
+
+    #10763: a lot under an active hold is parked; its scheduled wake is a
+    poll of the holder, not work for the host. `project`, the adapter wake
+    and `release_check` apply this rule only outside `held_lots`."""
     wake = resources.finite_float(lot.get('wake_ts'))
     return lot.get('state') not in DONE and wake is not None and wake < until
+
+
+def held_lots(db, lots, *, cfg=None):
+    """#10763: open lots parked under an active hold (any author).
+
+    AG1 (burst, 0 min off in 24 h): codex1 re-armed an hourly wake on #10706,
+    an intake lot parked by its own hold behind #10529. Each wake restarted a
+    turn and the projection's `wake_holds` marked the host busy from :42 to
+    :12, so the 30-minute rest was never acquired; the adapter's wake horizon
+    also kept it up. A wake under a hold is a poll of the holder: it does not
+    count as work for the host. #2466 still delivers the wake when the host
+    runs; only the host retention/wake decision ignores it.
+
+    The hold is the one of `planned_waits.active_holds`: it lasts until a
+    lift or a state change, whatever the scheduled wake (future, due or
+    passed). A wake that fell due while the host was draining neither
+    releases the hold nor turns the lot into work. An unreadable hold read
+    returns the empty set: doubt never hides a real wake that the old rule
+    would have raised."""
+    from . import canon as canon_mod
+    from . import planned_waits
+    candidates = []
+    for lot in lots or ():
+        if lot.get('state') in DONE:
+            continue
+        try:
+            candidates.append(int(lot['id']))
+        except (KeyError, TypeError, ValueError):
+            continue
+    if not candidates:
+        return set()
+    try:
+        events = storage.of(db).progress.lot_hold_events(
+            sorted(set(candidates)), planned_waits.HOLD_NOTE_PATTERNS)
+        with canon_mod.configured_cache(cfg):
+            holds = planned_waits.active_holds(
+                db, events, cfg=cfg, strict=True)
+    except Exception:  # noqa: BLE001 - unreadable hold never hides a wake
+        return set()
+    out = set()
+    known = set(candidates)
+    for ident in holds or {}:
+        try:
+            ident = int(ident)
+        except (TypeError, ValueError):
+            continue
+        if ident in known:
+            out.add(ident)
+    return out
+
+
+def parked_lots(lots, held_ids, *, now, horizon):
+    """#10763 + #10759: the effectively parked subset of active-held lots.
+
+    A hold parks its lot for host retention and wake decisions whatever its
+    scheduled wake (future, due or passed), but two readings from #10759
+    remain real wakes that must keep #9961: a live delivery/external claim
+    (`planned_waits._wake_claimed`, a turn or host gesture in progress) and a
+    24 h backstop falling inside `horizon` (`planned_waits.frozen_beyond`,
+    the runner will deliver the deferred wake before the host could rest).
+    Without a wake (`wake_ts` absent) only the claim reading applies."""
+    parked = set()
+    if not held_ids:
+        return parked
+    for lot in lots or ():
+        try:
+            ident = int(lot.get('id'))
+        except (TypeError, ValueError):
+            continue
+        if ident not in held_ids:
+            continue
+        if planned_waits._wake_claimed(lot, now=now):
+            continue
+        wake = resources.finite_float(lot.get('wake_ts'))
+        if (wake is None or wake > now or horizon is None
+                or planned_waits.frozen_beyond(lot, horizon)):
+            parked.add(ident)
+    return parked
 
 
 def project(reading, history, agents, lots, *, now, idle_after_s=1800,
@@ -267,9 +349,19 @@ def project(reading, history, agents, lots, *, now, idle_after_s=1800,
     if agents is None or lots is None:
         unknown.append('agent/lot activity unreadable')
         return out
-    from .backlog import _hold_blocks
-    held_lots = {int(lot['id']) for lot in lots if lot.get('id') is not None
-                 and _hold_blocks(lot, (holds or {}).get(int(lot['id'])), now)}
+    # #10763: `holds` already carries the active holds of
+    # `planned_waits.active_holds`; a parked lot stays held until its lift or
+    # a state change, whatever its scheduled wake (future, due or passed),
+    # except #10759 real wakes: a live claim or a 24 h backstop inside the
+    # horizon stays held by the wake.
+    held_ids = set()
+    for ident in (holds or {}):
+        try:
+            held_ids.add(int(ident))
+        except (TypeError, ValueError):
+            continue
+    held_lots = parked_lots(lots, held_ids, now=now,
+                            horizon=now + idle_after_s)
     # #10759: a wake frozen on an open human gate (#8285) is not work the
     # runner will pick up; its host may rest while the gate guarantees the
     # resume (human answer, hold lifted) and the 24 h backstop stays outside
@@ -388,10 +480,14 @@ def project(reading, history, agents, lots, *, now, idle_after_s=1800,
             except (TypeError, ValueError):
                 ident = None
             wake = resources.finite_float(lot.get('wake_ts'))
-            # #10759: only a due wake (wake <= now) positively frozen on an
-            # open human gate whose backstop stays beyond the horizon releases
-            # the host; a future or near-backstop wake keeps #9961.
-            if ident not in exempt_frozen or wake is None or wake > now:
+            # #10763: a lot parked under an active hold polls its holder; its
+            # scheduled wake does not keep the host up. #10759: only a due
+            # wake (wake <= now) positively frozen on an open human gate whose
+            # backstop stays beyond the horizon releases the host; a future or
+            # near-backstop wake keeps #9961.
+            if ident in held_lots:
+                pass
+            elif ident not in exempt_frozen or wake is None or wake > now:
                 busy = True
     # Closed lots are absent from the reduced projection: their latest update
     # is carried separately, or a close would not reset the quiet interval.
@@ -769,11 +865,27 @@ def snapshot(cfg, db, canons, readings, *, now=None, listing=None, controls=None
         if ids:
             events = storage.of(db).progress.lot_hold_events(
                 sorted(ids), planned_waits.HOLD_NOTE_PATTERNS)
-            # The canons were already read for this view: without seeding the
-            # cache, `pilot_holds` reloads them once per hold author (14 reads,
-            # ~6 s on the live mesh), which dominated the same projection.
+            # #10763: any active hold parks its lot, not only a pilot's, and
+            # until its lift or a state change whatever the wake (due or
+            # passed included). Without seeding the canon cache, the read
+            # reloads the canons once per hold author (14 reads, ~6 s on the
+            # live mesh), which dominated the same projection.
             with canon_mod.configured_cache(cfg, canons):
-                holds = planned_waits.pilot_holds(db, events, cfg=cfg, strict=True)
+                active = planned_waits.active_holds(
+                    db, events, cfg=cfg, strict=True, agents=agents)
+            holds = {}
+            for ident, by_author in (active or {}).items():
+                try:
+                    ident = int(ident)
+                except (TypeError, ValueError):
+                    continue
+                if ident not in by_id:
+                    continue
+                chosen = max((by_author or {}).values(),
+                             key=lambda hold: float(hold.get('since') or 0.0),
+                             default=None)
+                if chosen is not None:
+                    holds[ident] = chosen
             # #10759: read the human gates once for the due wakes of open lots.
             # Any unreadable source leaves `gate` None: the wake then keeps
             # holding the host (#9961), never a rest on uncertain evidence.
@@ -788,8 +900,6 @@ def snapshot(cfg, db, canons, readings, *, now=None, listing=None, controls=None
                 try:
                     from . import decisions as decisions_mod
                     with canon_mod.configured_cache(cfg, canons):
-                        active = planned_waits.active_holds(
-                            db, events, cfg=cfg, strict=True, agents=agents)
                         routes = planned_waits._runtime_human_routes(
                             db, cfg, agents=agents)
                     requests = decisions_mod.pending(db, now)
