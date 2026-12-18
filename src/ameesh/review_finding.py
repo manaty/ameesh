@@ -158,6 +158,12 @@ def _designation(db, lot: int, sha: str) -> Mapping[str, Any] | None:
     freeze_id = _freeze_id_for(db, lot, sha)
     if freeze_id is None:
         return None
+    return designation_of_freeze(db, lot, freeze_id)
+
+
+def designation_of_freeze(db, lot: int, freeze_id: int) -> Mapping[str, Any] | None:
+    """La dernière marque de désignation (ou de continuation, #8118) du gel
+    `freeze_id`, ou None — la lecture de `_designation`, par gel (#10802)."""
     try:
         marks = storage.of(db).work.events_noted(
             designation_pg.mark_prefix(int(lot), freeze_id), 0.0, ids=[int(lot)])

@@ -546,7 +546,8 @@ def _turns_harness(db, agent: str, at_ts: float, *, contains: bool = True) -> st
 
 
 def _author_at_freeze(db, lot: int, item: dict, *,
-                      freeze_id: int | None = None) -> dict:
+                      freeze_id: int | None = None,
+                      designation: bool = False) -> dict:
     """L'auteur du lot produit, et le harnais sous lequel il tournait au gel.
 
     #1053 : le gel est le geste de livraison — son acteur est l'auteur du lot
@@ -566,7 +567,12 @@ def _author_at_freeze(db, lot: int, item: dict, *,
     relus du plus récent au plus ancien, et l'on garde le premier dont l'acteur
     a tenu le lot (`_holders`). Le tiers écarté est nommé au corps (`refroze`).
     Si aucun acteur retenu n'a de tour tracé, on relit les tours de l'assigné,
-    qui porte la production."""
+    qui porte la production.
+
+    #10802 : `designation=True` (la relecture après fusion) retombe, faute de
+    tour tracé, sur les auteurs que la désignation du gel retenu a prouvés
+    (`_designated_author`). Off par défaut : la désignation elle-même lit
+    cette fonction et ne doit pas relire sa propre marque."""
     assignee = str(item.get("assignee") or "").strip()
     out = {"name": assignee, "harness": ""}
     try:
@@ -617,9 +623,48 @@ def _author_at_freeze(db, lot: int, item: dict, *,
                 out["harness"] = harness
         if third:
             out["refroze"] = third
+        if designation and not out["harness"] and freeze.get("id") is not None:
+            # #10802 : sans tour tracé (gel reposé par un tiers, exécutant
+            # externe sans assigné), la désignation de ce gel a déjà prouvé
+            # ses auteurs ; elle fait foi plutôt qu'un auteur inconnu.
+            designated = _designated_author(db, lot, int(freeze["id"]))
+            if designated:
+                out.update(designated)
     except Exception:  # noqa: BLE001 - toute trace illisible : famille inconnue
         pass
     return out
+
+
+def _designated_author(db, lot: int, freeze_id: int) -> dict:
+    """L'auteur que la désignation du gel `freeze_id` a prouvé, ou {} (#10802).
+
+    La marque `review-designation:<lot>:<gel>:` (ou sa continuation, #8118)
+    porte les auteurs du contenu gelé et leur famille, prouvés au gel — la
+    même preuve historique que la porte des avis, jamais le registre courant.
+    Elle ne vaut que si elle est complète et sans ambiguïté : au moins un
+    auteur, aucun `unknown_authors`, chaque auteur d'une seule famille, et
+    une seule famille pour tous. Sinon {} : le doute ne prouve rien (§8).
+    `harness` porte la famille (que `family_of` relit), `names` tous les
+    auteurs, qu'un avis de leur main ne couvre pas."""
+    try:
+        from . import review_finding
+        mark = review_finding.designation_of_freeze(db, int(lot), int(freeze_id))
+    except Exception:  # noqa: BLE001 - marque illisible : aucune preuve
+        return {}
+    if not mark or any(str(v or "").strip() for v in mark.get("unknown_authors") or ()):
+        return {}
+    names, families = [], set()
+    for entry in mark.get("authors") or ():
+        found = review_finding._entry_families(entry)[0]
+        name = str((entry or {}).get("name") or "").strip()
+        if len(found) != 1 or not name:
+            return {}
+        families |= found
+        names.append(name)
+    if len(families) != 1:
+        return {}
+    return {"name": names[0], "names": names, "harness": families.pop(),
+            "proof": "designation"}
 
 
 def review_ref(item: dict) -> str:
@@ -678,7 +723,8 @@ def _required_family(db, item: dict, families) -> Optional[str]:
         designated = _designated_family(db, item)
         if designated is not None:
             return designated
-        family = reviewer_family(_author_at_freeze(db, lot, source).get("harness"),
+        family = reviewer_family(_author_at_freeze(db, lot, source,
+                                                   designation=True).get("harness"),
                                  families)
     except Exception:  # noqa: BLE001 - lecture impossible : famille inconnue
         return ""
@@ -757,6 +803,9 @@ def body_of(item: dict, lot: int, *, klass: dict, merged_sha: str = "", pr=None,
     # famille) ; le corps doit annoncer exactement ce que la garde relira.
     author_family = family_of(author.get("harness"), families)
     harness = author.get("harness") or UNTRACED
+    if author.get("proof") == "designation":
+        # #10802 : la famille vient de la désignation du gel, pas d'un tour
+        harness += ", prouvé par la désignation du gel"
     if author.get("refroze"):
         # #1859 : un tiers a reposé le gel ; il n'est pas l'auteur
         harness += "; gel reposé par %s, qui n'a pas tenu le lot" % author["refroze"]
@@ -1430,6 +1479,8 @@ def _reviewed_on_head(db, item: dict, *, heads: list, required: int,
         return out
     author_family = family_of(author.get("harness"), families)
     author_human = name.lower().startswith(work.HUMAN_PREFIX)
+    authors = {name.lower()} | {str(other or "").strip().lower()
+                                for other in author.get("names") or ()}
     try:
         rows = work.milestones(db, int(item["id"]), limit=200) or []
     except Exception:  # noqa: BLE001 - lecture impossible : la relecture reste due
@@ -1470,7 +1521,7 @@ def _reviewed_on_head(db, item: dict, *, heads: list, required: int,
         if kind == "blocked":
             blocked.append(actor or "?")
             continue
-        if actor and actor.lower() == name.lower():
+        if actor and actor.lower() in authors:
             continue                      # on ne relit pas son propre travail
         if need_receipt:
             # #10149 : la famille du verdict est celle de son reçu exact
@@ -1651,7 +1702,7 @@ def open_after_merge(db, *, lot: int, klass: dict, item: Optional[dict] = None,
     if _marked(ops, lot, ref):
         out["why"] = "lot de relecture déjà marqué au journal de #%d" % lot
         return out
-    author = _author_at_freeze(db, lot, item)
+    author = _author_at_freeze(db, lot, item, designation=True)
     # #2664 : familles du canon compilé ; un canon illisible laisse la famille
     # inconnue (le corps et la marque le disent, la garde de livraison refuse
     # `--done` à deux avis). L'ouverture d'une relecture reste un fait dû.
@@ -1829,6 +1880,44 @@ def requirement_of(db, item: dict) -> Optional[dict]:
                 % item["id"])
         return found
     return None
+
+
+def reviewed_before_mission(db, item: dict) -> bool:
+    """La tête fusionnée relue par la mission porte-t-elle déjà ses avis ? (#10802)
+
+    La dispense #2585 de l'ouverture, relue à la clôture `--done` : une
+    mission `review-after-merge:#N` ouverte alors que les avis d'une autre
+    famille couvraient déjà la tête fusionnée (auteur alors inconnu) n'exige
+    pas un second verdict rendu après son ouverture. Même preuve
+    qu'`open_after_merge` : auteur au gel (désignation comprise), têtes que
+    Git prouve entrées, avis `ok` d'une famille tracée autre que l'auteur.
+    Une mission de famille nommée (#6990), une marque illisible ou toute
+    lecture impossible rendent False : la règle du verdict du lecteur reste."""
+    try:
+        source_lot = source_of_ref(review_ref(item or {}))
+        if not source_lot:
+            return False
+        source = work.get(db, source_lot)
+        if source is None:
+            return False
+        data = requirement_of(db, item) or {}
+        if data.get("families"):
+            return False
+        required = max(1, int(data.get("required") or 1))
+        merged = str(data.get("sha") or "").strip().lower() or _merged_sha(db, source)
+        if not merged:
+            return False
+        families = compiled_families(db)
+        repo = (_repo_of_agent(db, str(source.get("assignee") or ""))
+                or lot_class.repository(getattr(db, "cfg", None), source) or None)
+        heads = _heads_on_merge(db, source_lot, merged, repo=repo)
+        author = _author_at_freeze(db, source_lot, source, designation=True)
+        reviewed = _reviewed_on_head(db, source, heads=heads, required=required,
+                                     author=author, families=families,
+                                     merged=(heads[0] if heads else ""), repo=repo)
+    except Exception:  # noqa: BLE001 - lecture impossible : le verdict reste dû
+        return False
+    return bool(reviewed.get("done"))
 
 
 def _merged_sha(db, item: dict) -> str:
