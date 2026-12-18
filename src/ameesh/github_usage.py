@@ -13,12 +13,16 @@ hôte, un relevé `github.usage` dans le journal du mesh :
   par agent et commande, avec le bucket qu'elles dépensent (`core`,
   `graphql`, sinon `write`) — un minimum : `--paginate` et `run download`
   coûtent plusieurs appels ;
-* `observed` : le quota restant le plus bas vu par fenêtre (`reset`), le
-  total réel du jeton, attribué ou non.
+* `observed` : par fenêtre de quota `<ressource>:<reset>` (#10778), le
+  jeton (empreinte publiée par le client partagé), le remaining le plus haut
+  et le plus bas vus et le coût hors 304 des réponses de cette fenêtre.
 
-`ameesh github usage` agrège ces relevés de tous les hôtes : ce qui reste
-entre le total observé et la somme attribuée vient d'ailleurs (hôte sans
-exécuteur, `gh`/`curl` par chemin absolu, workflows sur le même jeton).
+`ameesh github usage` agrège ces relevés de tous les hôtes, fenêtre par
+fenêtre et non par heure civile : chaque jeton a ses propres remises, qui ne
+tombent pas à l'heure pile. Dans une fenêtre, ce que le remaining a perdu
+au-delà du coût attribué vient d'ailleurs (hôte sans exécuteur, `gh`/`curl`
+par chemin absolu, workflows sur le même jeton). Les `gh` directs, sans
+en-tête de quota, restent comptés par heure.
 Aucun appel à l'API GitHub ; le jeton n'est jamais lu.
 """
 from __future__ import annotations
@@ -31,7 +35,9 @@ import os
 import time
 
 EVENT = "github.usage"
-SCHEMA = "ameesh-github-usage/1"
+SCHEMA = "ameesh-github-usage/2"
+#: relevés d'avant #10778 : `observed` = {fenêtre: remaining le plus bas}
+SCHEMAS = ("ameesh-github-usage/1", SCHEMA)
 #: les plus gros consommateurs gardés par relevé (le reste est sommé)
 TOP = 20
 #: le marqueur de la dernière heure publiée par cet hôte
@@ -66,17 +72,41 @@ def shared_usage(consumers: dict, hour: int) -> tuple[dict, dict]:
                record.get("role") or "", record.get("resource") or "core")
         by[key] += int(record.get("requests") or 0)
         not_modified[key] += int(record.get("not_modified") or 0)
-        remaining, reset = record.get("remaining"), record.get("reset")
-        if isinstance(remaining, int) and isinstance(reset, (int, float)):
-            window = "%s:%d" % (key[3], int(reset))
-            if window not in observed or remaining < observed[window]:
-                observed[window] = remaining
+        token = str(record.get("token") or "")
+        windows = record.get("windows")
+        if not isinstance(windows, dict):
+            # relevé d'avant #10778 : la dernière réponse seulement
+            remaining, reset = record.get("remaining"), record.get("reset")
+            windows = {str(int(reset)): {"hi": remaining, "lo": remaining, "cost": 0}} \
+                if isinstance(remaining, int) and isinstance(reset, (int, float)) else {}
+        for reset, seen in windows.items():
+            if not (str(reset).isdigit() and isinstance(seen, dict)):
+                continue
+            _merge_window(observed, "%s:%s" % (key[3], reset),
+                          {"token": token, "hi": seen.get("hi"), "lo": seen.get("lo"),
+                           "cost": int(seen.get("cost") or 0)})
     requests = sum(by.values())
     nm = sum(not_modified.values())
     shared = {"requests": requests, "not_modified": nm, "cost": requests - nm,
               "top": _top(by, ("agent", "caller", "role", "resource"),
                           {k: {"not_modified": not_modified[k]} for k in by})}
     return shared, observed
+
+
+def _merge_window(observed: dict, window: str, seen) -> None:
+    """Fusionne dans `observed[window]` un relevé de fenêtre (dict, ou l'entier
+    `remaining` le plus bas des relevés d'avant #10778)."""
+    if isinstance(seen, int):
+        seen = {"hi": seen, "lo": seen, "cost": 0}
+    if not isinstance(seen, dict):
+        return
+    hi, lo = seen.get("hi"), seen.get("lo")
+    if not (isinstance(hi, int) and isinstance(lo, int)):
+        return
+    entry = observed.setdefault(window, {"token": "", "hi": hi, "lo": lo, "cost": 0})
+    entry["hi"], entry["lo"] = max(entry["hi"], hi), min(entry["lo"], lo)
+    entry["cost"] += int(seen.get("cost") or 0)
+    entry["token"] = entry["token"] or str(seen.get("token") or "")
 
 
 def _bucket_of(argv) -> str:
@@ -172,10 +202,13 @@ def publish(cfg, db, *, now: float | None = None) -> dict | None:
 
 def aggregate(usages: list[dict]) -> list[dict]:
     """Par heure, du plus récent au plus ancien : les hôtes, la somme attribuée
-    (client partagé hors 304 + gh directs) et le plus bas quota restant vu."""
+    (client partagé hors 304 + gh directs) et, sous `windows`, les fenêtres de
+    quota vues pendant l'heure, chacune fusionnée sur TOUTES les heures et
+    tous les hôtes (une fenêtre chevauche deux heures civiles, #10778)."""
     hours: dict = {}
+    windows: dict = {}
     for usage in usages:
-        if not isinstance(usage, dict) or usage.get("schema") != SCHEMA:
+        if not isinstance(usage, dict) or usage.get("schema") not in SCHEMAS:
             continue
         hour = int(usage.get("hour") or 0)
         entry = hours.setdefault(hour, {"hour": hour, "label": _hour_label(hour),
@@ -192,26 +225,42 @@ def aggregate(usages: list[dict]) -> list[dict]:
             "direct_paginated": int(direct.get("paginated") or 0),
             "top_shared": (shared.get("top") or [])[:5],
             "top_direct": (direct.get("top") or [])[:5]}
-        for window, remaining in (usage.get("observed") or {}).items():
-            if window not in entry["observed"] or remaining < entry["observed"][window]:
-                entry["observed"][window] = remaining
+        for window, seen in (usage.get("observed") or {}).items():
+            _merge_window(entry["observed"], window, seen)
+            _merge_window(windows, window, seen)
     out = []
     for hour in sorted(hours, reverse=True):
         entry = hours[hour]
         entry["attributed"] = sum(h["shared_cost"] + h["direct"]
                                   for h in entry["hosts"].values())
+        entry["windows"] = {w: dict(windows[w]) for w in entry["observed"]}
         out.append(entry)
     return out
+
+
+def _window_line(window: str, seen: dict, limit: int) -> str:
+    resource, _, reset = window.partition(":")
+    at = time.strftime("%H:%M:%SZ", time.gmtime(int(reset))) if reset.isdigit() else reset
+    # entre la première et la dernière réponse vues, le jeton a perdu hi − lo ;
+    # le coût attribué compte aussi la réponse qui a vu `hi`
+    lost = seen["hi"] - seen["lo"]
+    unattributed = max(0, lost - max(0, seen["cost"] - 1))
+    return ("  %s jeton %s, remise %s : restant %d → %d, consommé ≥ %d depuis la remise ; "
+            "attribué %d, non attribué %d"
+            % (resource, seen.get("token") or "?", at, seen["hi"], seen["lo"],
+               limit - seen["lo"], seen["cost"], unattributed))
 
 
 def render(rows: list[dict], *, limit: int = 5000) -> list[str]:
     lines = []
     for entry in rows:
-        core = [r for w, r in entry["observed"].items() if w.startswith("core:")]
-        seen = ("core consommé observé ≥ %d" % (limit - min(core))) if core \
-            else "core observé : aucun relevé"
+        windows = entry.get("windows") or {}
+        core = sorted(w for w in windows if w.startswith("core:"))
         lines.append("%s : %d attribués (client partagé hors 304 + gh directs) ; %s"
-                     % (entry["label"], entry["attributed"], seen))
+                     % (entry["label"], entry["attributed"],
+                        "fenêtres core (toutes heures et tous hôtes) :" if core
+                        else "core observé : aucun relevé"))
+        lines.extend(_window_line(w, windows[w], limit) for w in core)
         for host, h in sorted(entry["hosts"].items(),
                               key=lambda kv: -(kv[1]["shared_cost"] + kv[1]["direct"])):
             lines.append("  %-18s partagé %5d (+%d en 304)  gh directs %5d %s%s"
