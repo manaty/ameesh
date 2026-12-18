@@ -2354,6 +2354,9 @@ def empty_state() -> dict:
             "gates": {},
             #: #5912 : épisodes de capacité réservée déjà journalisés
             "capacity_journal": {},
+            #: #10762 : alertes levées déjà journalisées hors livraison
+            #: humaine (`active`) et capacité (`capacity_journal`)
+            "alert_journal": {},
             #: #7572 B1 : remises à zéro déjà re-briefées après leur passage
             #: (clé de brief → échéance), pour ne pas rouvrir l'épisode à
             #: chaque passe tant que la pause dure.
@@ -3818,7 +3821,13 @@ class Notifier:
                 if alert.get("type") in exploitation.ESCALATING:
                     entry["escalated"] = bool(alert.get("critical"))
                 self._raise(entry, router, now, db=db)
-                self._event(db, "alert.raised", key, alert)
+                journal = self.state.get("alert_journal")
+                if isinstance(journal, dict) and journal.pop(key, None) is not None:
+                    # #10762 : l'alerte était déjà journalisée par le journal
+                    # général ; `active` prend la main sans seconde levée.
+                    self.delivery_dirty = True
+                else:
+                    self._event(db, "alert.raised", key, alert)
             elif (alert.get("type") in exploitation.ESCALATING and alert.get("critical")
                   and not entry.get("escalated")):
                 # #246 : même épisode, niveau critique atteint — poussée une
@@ -3843,6 +3852,7 @@ class Notifier:
         self._notices(db, router, now)
         self._avatar_signals(db, now)
         self._journal_capacity(db, current, now)
+        self._journal_alerts(db, notifications)
         self._brief_agents(db, current, router, now, unreadable=unreadable)
         self._pause_pose_notices(db, now)
         for key in list(self.state["resolved"]):
@@ -4495,11 +4505,15 @@ class Notifier:
         self.state["fallback"] = kept
 
     # -- levée ----------------------------------------------------------------
-    def _event(self, db, kind: str, key: str, alert: dict) -> None:
+    def _event(self, db, kind: str, key: str, alert: dict) -> bool:
         """L85: the alert in the event log (`GET /api/v1/events`); a base
-        error is said, never fatal to the pass."""
+        error is said, never fatal to the pass.
+
+        Rend `True` quand l'événement est écrit, `False` sinon : le journal
+        général s'en sert pour ne garder son état qu'après une écriture
+        acquise (#10762)."""
         if self.dry_run or db is None or not self._effects_open():
-            return
+            return False
         from . import events
         data = {name: alert.get(name) for name in ("agent", "lot", "host")
                 if alert.get(name) is not None}
@@ -4515,6 +4529,67 @@ class Notifier:
                           **data)
         except Exception as exc:  # noqa: BLE001 — the notification goes on
             self.log("event %s not recorded: %s" % (kind, type(exc).__name__))
+            return False
+        return True
+
+    def _journal_alerts(self, db, current: list) -> None:
+        """#10762: `alert.raised` / `alert.resolved` for every alert raised by
+        the pass, not only for those delivered to a human through
+        `notify.types`; a briefed alert or one only visible in `ameesh alerts`
+        has its episode in `ameesh_events` too.
+
+        The capacity alerts keep their own journal (`capacity_journal`: rich
+        capacity data, 15 min episode gap) and the human-delivered alerts
+        already journaled by `active` are skipped so each alert produces
+        exactly one `alert.raised`. A key first journaled here and later
+        taken over by `active` is handed over in `run_pass` without a second
+        raised. A failed write keeps its episode pending and is retried on
+        the next pass."""
+        if self.dry_run or db is None or not self._effects_open():
+            return
+        from . import host_capacity_alerts
+        journal = self.state.get("alert_journal")
+        if not isinstance(journal, dict):
+            journal = self.state["alert_journal"] = {}
+        active = self.state.get("active") or {}
+        seen: dict = {}
+        for alert in current:
+            if alert.get("type") in host_capacity_alerts.TYPES:
+                continue
+            key = key_of(alert)
+            if key in active:
+                continue
+            seen.setdefault(key, alert)
+        changed = False
+        for key in list(journal):
+            if key in active:
+                del journal[key]
+                changed = True
+                continue
+            if key not in seen:
+                entry = journal[key]
+                if not isinstance(entry, dict):
+                    del journal[key]
+                    changed = True
+                    continue
+                if self._event(db, "alert.resolved", key, entry):
+                    del journal[key]
+                    changed = True
+        event_fields = ("type", "project", "agent", "lot", "host",
+                        "cause_key", "observed_version", "emitter_host")
+        for key, alert in seen.items():
+            stored = {k: alert.get(k) for k in event_fields
+                      if alert.get(k) is not None}
+            if key in journal:
+                if journal[key] != stored:
+                    journal[key] = stored
+                    changed = True
+                continue
+            if self._event(db, "alert.raised", key, alert):
+                journal[key] = stored
+                changed = True
+        if changed:
+            self.delivery_dirty = True
 
     def _journal_capacity(self, db, current: list, now: float) -> None:
         """#5912: reserved-capacity alerts journaled although they are not in
