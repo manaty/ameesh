@@ -20,7 +20,7 @@ from unittest import mock
 from ameesh import account_turn, accounts, db as db_mod, registry
 from ameesh.runner import AgentWorker, Reprise, Runner
 
-from .support import PgTestCase
+from .support import PgTestCase, scaled
 
 #: #8207 : la panne est simulée par `PanneDb` ; le texte reprenait mot pour mot
 #: un incident réel (10.0.0.1, 2026-10-10) et se lisait dans les journaux de
@@ -124,17 +124,30 @@ class PanneDeBaseTest(PgTestCase):
     # -- panne pendant l'attente --------------------------------------------
     def test_panne_pendant_l_attente_le_worker_survit_et_reprend(self):
         worker = self._worker()
+        reprise = threading.Event()
+        retablie = worker._base_retablie
+
+        def noter_reprise():
+            retablie()
+            reprise.set()
+
         self.pdb.coupe = True
-        self._lance(worker)
-        self.assertTrue(attendre(lambda: worker._reprise.echecs >= 3),
-                        "le worker doit réessayer, avec attente croissante")
-        self.assertTrue(worker.is_alive(), "une panne de base a tué le worker")
-        self.assertFalse(worker.lease_lost.is_set())
-        self.pdb.coupe = False
-        worker.wake.set()
-        self.assertTrue(attendre(lambda: not worker._reprise.en_panne),
-                        "la base revenue, le worker doit reprendre de lui-même")
-        self.assertTrue(worker.is_alive())
+        # #10770 : la reprise est constatée sur l'événement `_base_retablie`
+        # (fin d'une passe réussie), pas sur une horloge : sous PostgreSQL
+        # lent la passe dure plus de 10 s. La borne n'est qu'un garde-fou,
+        # échelonnée (#5629).
+        with mock.patch.object(worker, "_base_retablie", side_effect=noter_reprise):
+            self._lance(worker)
+            self.assertTrue(attendre(lambda: worker._reprise.echecs >= 3),
+                            "le worker doit réessayer, avec attente croissante")
+            self.assertTrue(worker.is_alive(), "une panne de base a tué le worker")
+            self.assertFalse(worker.lease_lost.is_set())
+            self.pdb.coupe = False
+            worker.wake.set()
+            self.assertTrue(reprise.wait(scaled(60)),
+                            "la base revenue, le worker doit reprendre de lui-même")
+            self.assertFalse(worker._reprise.en_panne)
+            self.assertTrue(worker.is_alive())
 
     def test_statut_base_injoignable_pose_puis_leve_au_retour(self):
         worker = self._worker()
@@ -165,19 +178,32 @@ class PanneDeBaseTest(PgTestCase):
     def test_consigne_consommee_puis_panne_est_remise_en_attente(self):
         worker = self._worker(prompt="fais le lot")
         appels = []
+        fini = threading.Event()
 
         def tour(spec):
             appels.append(spec)
             if len(appels) == 1:
                 raise db_mod.Unavailable(TIMEOUT)  # panne avant le lancement
             worker.stopping.set()
+            fini.set()
             return True
 
-        with mock.patch.object(worker, "run_turn", side_effect=tour):
+        def repos(pas):
+            # Une passe sans tour : la consigne n'a pas été remise. Verdict
+            # immédiat au lieu d'attendre la borne.
+            worker.stopping.set()
+            fini.set()
+            return False
+
+        # #10767 : le verdict tient à un événement (second tour ou repos), pas
+        # à une horloge. Les deux passes de choix (≈ 40 processus psql) prenaient
+        # 5 s en local et 16 s en CI, contre une borne fixe de 30 s (#3832) :
+        # rouge sous --parallel. La borne n'est plus qu'un garde-fou, échelonnée.
+        with mock.patch.object(worker, "run_turn", side_effect=tour), \
+                mock.patch.object(worker, "_idle_sleep", side_effect=repos):
             self._lance(worker)
-            # 30 s : sous charge, la base met 2 à 4 s à revenir ; la borne à 10 s
-            # était au ras en local et rougissait sous --parallel (#3832).
-            worker.join(timeout=30)
+            self.assertTrue(fini.wait(scaled(60)), "ni second tour ni repos")
+            worker.join(timeout=scaled(10))
         self.assertFalse(worker.is_alive())
         self.assertEqual(len(appels), 2, "la consigne remise doit être reprise")
         self.assertEqual(appels[1]["prompt"], "fais le lot")

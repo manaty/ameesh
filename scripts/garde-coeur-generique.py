@@ -19,7 +19,7 @@ règle recopiée), dans les deux sens, en ne lisant que ce que le diff gelé
 * `test_generic_core`, sur **tout** le cœur, préfiltré au texte `modules`
   (exact : un nom importé est un identifiant, ni échappé ni concaténé ; un
   fichier non ASCII est relu si sa forme NFKC le porte, l'identifiant étant
-  normalisé NFKC ; quelques secondes) :
+  normalisé NFKC ; seul le compte d'imports est calculé : < 1 s) :
   un fichier `.py` du cœur (hors `modules/`) n'importe une implémentation
   de module que s'il est un alias ou un import déclaré, et un alias déclaré importe encore son implémentation. Les exceptions et
   `MODULE_PACKAGES` sont globales : un lot qui retire une exception ou ajoute
@@ -94,7 +94,10 @@ def generic_findings(generic) -> list[str]:
     NFKC le porte (un identifiant est normalisé NFKC, et la forme NFKC d'un
     identifiant se retrouve dans celle du texte) : #10468, presque tout le
     cœur porte des accents, 564 fichiers relus et 120 s dépassées en CI
-    chargée. Environ 90 fichiers sur 650, quelques secondes."""
+    chargée. Environ 90 fichiers sur 650, comptés par `scan_module_imports`
+    (le compte `module-import` de `scan_python`, sans ses motifs lexicaux qui
+    coûtaient 10 s en local et plus de 120 s en CI chargée, #10771) :
+    moins d'une seconde."""
     expected = Counter({path: 1 for path in generic.COMPATIBILITY_ALIASES})
     expected.update({path: 1 for path in generic.DECLARED_IMPORTS})
     actual = Counter()
@@ -107,7 +110,7 @@ def generic_findings(generic) -> list[str]:
                 text.isascii()
                 or "modules" not in unicodedata.normalize("NFKC", text)):
             continue
-        count = generic.scan_python(text, relative)["module-import"]
+        count = generic.scan_module_imports(text, relative)
         if count:
             actual[relative] = count
     found = []
