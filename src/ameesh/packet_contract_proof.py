@@ -46,11 +46,40 @@ def projection(report, *, base, target):
             # #6291: a leaf says why it proves nothing (the composer runs
             # unittest -q: the skip count is known, not the skip reasons).
             node["reason"] = reason(run)
+            # #10786: the reason's family, counted below (before/after).
+            node["cause"] = cause(run)
         return node
     out = {"schema": SCHEMA, "head": report.head, "tree": report.tree,
            "base": base, "target": target, "result": result(report.run)}
     out.update(executor(report.run))
+    causes = tally(out["result"])
+    if causes:
+        out["causes"] = causes
     return out
+
+
+def cause(run):
+    """#10786: unplayed work (stopped part, cut, not started) apart from
+    lost or misattributed events (`non-attribue`) and the rest."""
+    if run.inconclusive and callable(getattr(run, "cause", None)):
+        return run.cause()
+    if not run.finished:
+        return "inacheve"
+    if getattr(run, "skipped", 0):
+        return "saute"
+    return "autre"
+
+
+def tally(node):
+    """#10786: inconclusive leaves per cause, sorted by name."""
+    counts = {}
+    def walk(item):
+        if item.get("cause"):
+            counts[item["cause"]] = counts.get(item["cause"], 0) + 1
+        for child in item.get("children") or ():
+            walk(child)
+    walk(node)
+    return dict(sorted(counts.items()))
 
 
 def executor(run):
