@@ -293,16 +293,21 @@ class EstimatesPgTest(PgTestCase):
         if work.get(self.db, lot_id)["state"] == "intake":
             work.move(self.db, lot_id, "build")
         work.close_merged(self.db, lot_id, sha="abcdef1")
+        # un seul instant pour les trois dates : avec le pilote psql, chaque
+        # requête a sa transaction, donc son propre now() (#10757)
+        at = float(self.db.query(
+            "SELECT extract(epoch from now())::float8 AS at_epoch")[0]["at_epoch"])
         self.db.execute(
-            "UPDATE work_items SET started_at = now() - make_interval(mins => %s)"
-            " WHERE id = %s", (int(started_min_ago), int(lot_id)))
+            "UPDATE work_items SET started_at = to_timestamp(%s) - make_interval(mins => %s)"
+            " WHERE id = %s", (at, int(started_min_ago), int(lot_id)))
         if estimated_before:
             self.db.execute(
-                "UPDATE work_item_estimates SET at = now() - make_interval(mins => %s)"
-                " WHERE work_item_id = %s", (int(started_min_ago) + 5, int(lot_id)))
+                "UPDATE work_item_estimates SET at = to_timestamp(%s) - make_interval(mins => %s)"
+                " WHERE work_item_id = %s", (at, int(started_min_ago) + 5, int(lot_id)))
         self.db.execute(
-            "UPDATE work_item_milestones SET at = now() - make_interval(mins => %s)"
-            " WHERE work_item_id = %s AND kind = 'merged'", (int(merged_min_ago), int(lot_id)))
+            "UPDATE work_item_milestones SET at = to_timestamp(%s) - make_interval(mins => %s)"
+            " WHERE work_item_id = %s AND kind = 'merged'",
+            (at, int(merged_min_ago), int(lot_id)))
 
     def test_show_et_ecarts(self):
         a = work.add(self.db, title="A", type="evolution", actor="orch", estimate="2h",
@@ -349,12 +354,19 @@ class EstimatesPgTest(PgTestCase):
         lot = work.add(self.db, title="rapport hors cible", actor="orch",
                        estimate="2h", app="p")
         work.move(self.db, lot["id"], "build", actor="dev1")
-        self.db.execute("UPDATE work_items SET started_at = now() - interval '90 minutes'"
-                        " WHERE id = %s", (lot["id"],))
-        # l'estimation posée à la création précède le début antidaté : pas tardive
-        self.db.execute("UPDATE work_item_estimates SET at = now() - interval '2 hours'"
-                        " WHERE work_item_id = %s", (lot["id"],))
         work.close(self.db, lot["id"], delivered=True, sha="abcdef1234567890", actor="dev1")
+        # un seul instant (le jalon delivered) pour les dates antidatées : le
+        # ratio exact ne dépend pas du délai entre les requêtes (#10757)
+        at = float(self.db.query(
+            "SELECT extract(epoch from at)::float8 AS at_epoch FROM work_item_milestones"
+            " WHERE work_item_id = %s AND kind = 'delivered'", (lot["id"],))[0]["at_epoch"])
+        self.db.execute(
+            "UPDATE work_items SET started_at = to_timestamp(%s) - interval '90 minutes'"
+            " WHERE id = %s", (at, lot["id"]))
+        # l'estimation posée à la création précède le début antidaté : pas tardive
+        self.db.execute(
+            "UPDATE work_item_estimates SET at = to_timestamp(%s) - interval '2 hours'"
+            " WHERE work_item_id = %s", (at, lot["id"]))
         rep = estimates.report(self.db, app="p")
         self.assertEqual(rep["delivered"], 1)
         self.assertEqual(rep["overall"]["lots"], 1)
