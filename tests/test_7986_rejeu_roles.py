@@ -40,6 +40,7 @@ ROLE_SCRIPTS = {
     "role-auditeur.sql",
     "role-bureau.sql",
     "role-executor.sql",
+    "role-host-keepalives.sql",
     "role-human-effort.sql",
     "role-module-writers.sql",
     "role-pod-provisioner.sql",

@@ -46,7 +46,9 @@ class StartupOptionsTest(unittest.TestCase):
         return config_mod.Config(**base)
 
     def test_jit_off_par_defaut(self):
-        self.assertEqual(db_mod.startup_options(self.cfg()), "-c jit=off")
+        # #10793 : base distante → keepalives serveur, jit reste le dernier
+        self.assertEqual(db_mod.startup_options(self.cfg(server_keepalives=False)),
+                         "-c jit=off")
 
     def test_jit_off_apres_les_options_de_l_utilisateur(self):
         options = db_mod.startup_options(self.cfg(), "-c jit=on -c work_mem=8MB")
