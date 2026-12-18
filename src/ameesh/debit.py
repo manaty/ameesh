@@ -278,6 +278,14 @@ GESTURES = {
     "hold_window": "fenêtre voulue et datée : aucune relance avant le {due} ; "
                    "à l'échéance, {motif}",
     "wake_overdue": "réveiller l'assigné : le réveil programmé est échu",
+    #: #10760 : le runner reporte le réveil tant que la porte humaine du lot
+    #: est ouverte (#8285) ; l'attente est celle de l'humain.
+    "wake_human_gate": "attendre {executor} ({gesture}) : le runner reporte "
+                       "le réveil jusqu'à la réponse",
+    #: #10760 : un lot rendu à la file garde son `wake_at` ; aucun réveil ne
+    #: part sans assigné (`due_wakes`).
+    "wake_orphan": "réveil armé sans assigné : désarmer (`ameesh work wake "
+                   "{lot} --cancel`) ou réassigner le lot",
     #: #10392 : le détenteur d'un hold est sur un hôte dont les claims sont
     #: fermés — le relancer n'ouvrira aucun tour, le geste est de réaffecter.
     "hold_unreachable": "réaffecter : l'hôte {host} de {who} a les claims fermés "
@@ -3335,6 +3343,7 @@ def build(*, items: Iterable[Mapping[str, Any]],
     #: un réveil sur une attente externe relance l'assigné qui doit porter le
     #: geste à l'avatar ; ce n'est pas une attente d'agent (#3498).
     external_lots = set(external_by_lot)
+    orphan_wakes: list[dict] = []
     for row in wakes_out:
         ident = int(row["lot"])
         # #7241 : le gel répond à l'ancien réveil sans annuler sa livraison.
@@ -3345,11 +3354,42 @@ def build(*, items: Iterable[Mapping[str, Any]],
             freeze and wake and freeze.get("at_ts") is not None
             and float(freeze["at_ts"]) >= float(row["due_ts"])
             and float(freeze["at_ts"]) >= float(wake.get("since") or 0.0))
+        # #10760 : un hold vivant posé après l'échéance (et après l'armement)
+        # répond au réveil : sa propre ligne porte l'attente.
+        answered = answered or any(
+            hold.get("posed_ts") is not None
+            and float(hold["posed_ts"]) >= float(row["due_ts"])
+            and float(hold["posed_ts"]) >= float(
+                (wake or {}).get("since") or 0.0)
+            for hold in holds_by_lot.get(ident, ()))
         reserved = bool(str(by_id[ident].get("external_executor") or "").strip())
+        if row.get("overdue") and not row.get("assignee"):
+            # #10760 : `due_wakes` filtre sur l'assigné, ce réveil ne part
+            # jamais ; il est signalé à part, hors attentes et hors --check.
+            row["orphan"] = True
+            orphan_wakes.append(dict(row, gesture=GESTURES["wake_orphan"]
+                                     .format(lot=ident)))
+            continue
         if (row.get("overdue") and ident not in external_lots
                 and not reserved and not answered):
             human = _human_wait(state_by_lot.get(int(row["lot"])),
                                 row.get("why"))
+            # #10760 : la porte humaine du runner (#8285, décision owner
+            # ouverte du lot) reporte le réveil au plus
+            # `FROZEN_WAKE_MAX_DEFER_S` ; le débit la lit de même. Les holds
+            # `attente owner|avatar` sont déjà des attentes externes.
+            gate = (planned_waits.human_gate(ident, {},
+                                             open_decisions.get(ident, ()))
+                    if now - float(row["due_ts"])
+                    < planned_waits.FROZEN_WAKE_MAX_DEFER_S else None)
+            if gate is not None:
+                add_wait("wake_overdue", row, row["due_ts"],
+                         gate["executor"],
+                         GESTURES["wake_human_gate"].format(
+                             executor=gate["executor"],
+                             gesture=gate["gesture"]),
+                         level=1, human=True, human_gate=gate)
+                continue
             unreachable = unreachable_host(row.get("assignee"))
             if unreachable is not None:
                 # #10392 : le réveil échu ne peut ouvrir aucun tour sur un
@@ -3545,6 +3585,8 @@ def build(*, items: Iterable[Mapping[str, Any]],
         #: ouverte (AUDITEUR point 12.1).
         "flagged_holds": len([row for row in holds_out if row.get("flag")]),
         "wakes": len(wakes_out),
+        #: #10760 : réveils échus sur un lot sans assigné, hors --check.
+        "orphan_wakes": len(orphan_wakes),
         "device_holds": len(device_holds),
         "undeployed_holds": len(undeployed_holds),
         "idle_with_work": len(idle_with_work),
@@ -3609,6 +3651,8 @@ def build(*, items: Iterable[Mapping[str, Any]],
             [row for row in holds_out if row.get("flag")],
             key=lambda row: (-float(row["age_s"] or 0.0), row["lot"])),
         "wakes": sorted(wakes_out, key=lambda row: (row["due_ts"], row["lot"])),
+        "orphan_wakes": sorted(orphan_wakes,
+                               key=lambda row: (row["due_ts"], row["lot"])),
         "device_holds": device_holds,
         "undeployed_holds": sorted(undeployed_holds,
                                    key=lambda row: (-float(row["age_s"] or 0.0),
@@ -5590,6 +5634,16 @@ def format_text(report: Mapping[str, Any]) -> str:
                          % (int(row.get("lot") or 0), str(row.get("kind")),
                             _duration(row.get("age_s")),
                             str(row.get("by") or "?")[:22],
+                            str(row.get("title") or "")[:48]))
+            lines.append("         → %s" % row.get("gesture"))
+    orphans = report.get("orphan_wakes") or []
+    if orphans:
+        lines.append("")
+        lines.append("Réveils échus sans assigné, hors --check (%d) — aucun "
+                     "ne part :" % len(orphans))
+        for row in orphans[:20]:
+            lines.append("  #%-6d échu le %s  %s"
+                         % (int(row.get("lot") or 0), row.get("due") or "?",
                             str(row.get("title") or "")[:48]))
             lines.append("         → %s" % row.get("gesture"))
     reviews = report.get("reviews_by_reviewer") or []
