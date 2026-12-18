@@ -1312,7 +1312,16 @@ class HostLifecycle(interface.HostLifecycle):
             rows = tx.query(
                 "UPDATE host_lifecycle SET "
                 "return_requested_at=coalesce(return_requested_at,clock_timestamp()),"
-                "return_requested_by=coalesce(return_requested_by,%s),"
+                # #10765 : l'adaptateur VM marque sa cause sur l'intention
+                # automatique (rôle élu, échéance planifiée) et un passage
+                # ultérieur du scanner ne l'efface pas : la provenance reste
+                # vm-adapter tant que l'intention vit, pour que le retrait
+                # d'un retour automatique sans cause ne l'emporte jamais.
+                "return_requested_by=CASE "
+                "  WHEN return_requested_at IS NULL THEN %s "
+                "  WHEN %s AND return_requested_automatic "
+                "       AND %s = 'vm-adapter' THEN %s "
+                "  ELSE return_requested_by END,"
                 # #10174: the first intent keeps its provenance; a later
                 # explicit note upgrades an automatic one, and a later
                 # automatic note never downgrades an explicit one.
@@ -1322,7 +1331,8 @@ class HostLifecycle(interface.HostLifecycle):
                 "  ELSE false END,"
                 "updated_at=clock_timestamp() "
                 "WHERE host=%s AND mode IN ('draining','returning') RETURNING " + _ROW,
-                (actor, bool(automatic), bool(automatic), host))
+                (actor, bool(automatic), actor, actor,
+                 bool(automatic), bool(automatic), host))
             if first and rows:
                 tx.execute(
                     "INSERT INTO ameesh_events(type,object,project,data) "

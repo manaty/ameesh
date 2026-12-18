@@ -175,6 +175,37 @@ class AutoReturnWithdrawalTest(PgTestCase):
         self.assertEqual(busy["status"], "pending")
         self.assertEqual(self.dropped_events(), [])
 
+    def test_adapter_cause_after_scanner_intent_is_preserved(self):
+        # #10765 B (ameesh-cx2) : une intention du scanner (prévalidation)
+        # puis une cause propre à l'adaptateur (rôle élu, réveil planifié).
+        # return_intent renouvelle l'intention et marque la provenance
+        # vm-adapter ; quand la prévalidation expire, le scanner ne retire ni
+        # l'intention ni le busy. Un passage ultérieur du scanner ne
+        # réécrit pas non plus cette provenance.
+        Queue(self.db).return_intent(
+            HOST, reason="elected role wake: mesh-design")
+        control = self.api.host_lifecycle.get(HOST)
+        self.assertEqual(control["return_requested_by"], "vm-adapter")
+        self.assertEqual(self.dropped_events(), [])
+        self.api.host_lifecycle.note_return_request(
+            HOST, actor="runner-auditeur", reason="prevalidation waiting",
+            automatic=True)
+        self.assertEqual(
+            self.api.host_lifecycle.get(HOST)["return_requested_by"],
+            "vm-adapter")
+        reason, transition = self.advance(prevalidation="idle", ci="idle")
+        self.assertEqual(reason, "busy")
+        transition.assert_called_once()
+        control = self.api.host_lifecycle.get(HOST)
+        self.assertIsNotNone(control["return_requested_ts"])
+        self.assertTrue(control["return_requested_automatic"])
+        self.assertEqual(control["return_requested_by"], "vm-adapter")
+        busy = self.db.query(
+            "SELECT status FROM vm_adapter_requests WHERE host=%s "
+            "AND state='busy'", (HOST,))[0]
+        self.assertEqual(busy["status"], "pending")
+        self.assertEqual(self.dropped_events(), [])
+
     def test_pending_busy_request_keeps_its_phase_timestamp(self):
         # #10765 B (ameesh-cx2) : redemander `busy` à chaque tick ne doit pas
         # repousser updated_at, dont dépend le délai borné de `probe admitted`.
