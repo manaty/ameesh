@@ -205,11 +205,24 @@ class SilentSuccessTest(unittest.TestCase):
         return code
 
     def test_annulation_non_requise_consignee_publie_neutral_et_ne_rougit_pas(self):
+        for etat in ("cancelled", "abandoned"):
+            with self.subTest(etat=etat):
+                gh = self.FakeGh()
+                self.assertEqual(self.run_main(
+                    ["--psql", "success", "--psql-parts", "[1]",
+                     "--plateforme-macos", etat], gh=gh), 0)
+                self.assertEqual(gh.created, [(agregat.DETAIL_CHECK, "neutral")])
+                self.assertIn("%s a été %s" % ("plateforme macOS", etat),
+                              self.output)
+
+    def test_abandon_d_une_part_linux_rougit_et_publie_failure(self):
+        # #10781 : abandon Linux requis = bloquant, jamais de vert neutre.
         gh = self.FakeGh()
-        self.assertEqual(self.run_main(["--psql", "success", "--psql-parts", "[1]",
-                                        "--plateforme-macos", "cancelled"],
-                                       gh=gh), 0)
-        self.assertEqual(gh.created, [(agregat.DETAIL_CHECK, "neutral")])
+        self.assertEqual(self.run_main(
+            ["--psql", "abandoned", "--psql-parts", "[1]",
+             "--plateforme-macos", "success"], gh=gh,
+            jobs=[{"name": "psql 1/1", "conclusion": "cancelled"}]), 1)
+        self.assertEqual(gh.created, [(agregat.DETAIL_CHECK, "failure")])
 
     def test_toutes_les_parts_annulees_rougissent_et_publient_failure(self):
         # #128512 : aucune part réussie = preuve absente. Le check requis
@@ -225,9 +238,13 @@ class SilentSuccessTest(unittest.TestCase):
     def test_annulation_non_requise_non_consignable_rougit(self):
         # #940 : on ne peut pas verdir quand l'annulation ne peut pas être
         # consignée. Une PR de fourche sans `checks: write` reste rouge.
-        self.assertEqual(self.run_main(["--psql", "success", "--psql-parts", "[1]",
-                                        "--plateforme-macos", "cancelled"],
-                                       gh=self.FakeGh(fail=True)), 2)
+        # #10781 : la consignation reste obligatoire pour un abandon aussi.
+        for etat in ("cancelled", "abandoned"):
+            with self.subTest(etat=etat):
+                self.assertEqual(self.run_main(
+                    ["--psql", "success", "--psql-parts", "[1]",
+                     "--plateforme-macos", etat],
+                    gh=self.FakeGh(fail=True)), 2)
 
     def test_annulation_d_une_famille_linux_rougit_et_publie_failure(self):
         # #3449 : macOS vert ne rachète pas 0/1 psql réussie.

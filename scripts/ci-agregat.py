@@ -36,14 +36,18 @@ Ce script sépare donc trois cas :
   0/8 psycopg et 0/16 psql réussies. Les jobs du run sont lus par l'API
   (`actions: read`) parce que `needs.psycopg.result` vaut `cancelled` dès
   qu'une part l'est, sans dire combien ont réussi ;
-* une **annulation d'une part non requise** (macOS, autre système de
-  fichiers) reste un non concluant : l'agrégat conclut vert s'il garde la
-  preuve Linux, et publie le check de détail en `neutral`, avec la part et
-  son état. `fire` et `radar` le consignent (lot de correction #3209) sans
-  retenir le paquet ni la release — canon §3. Le détail est aussi écrit en
-  annotation `::warning::`, jamais muet. Si **aucune** part due n'a réussi
-  (toutes annulées ou sautées), c'est l'absence de toute preuve : l'agrégat
-  rougit (décision #128512, #940).
+* une **annulation ou un abandon d'une part non requise** (macOS, autre
+  système de fichiers) reste un non concluant : l'agrégat conclut vert s'il
+  garde la preuve Linux, et publie le check de détail en `neutral`, avec la
+  part et son état. `fire` et `radar` le consignent (lot de correction #3209)
+  sans retenir le paquet ni la release — canon §3. L'état `abandoned` est
+  celui que GitHub rend dans `needs.*.result` quand le runner est perdu sans
+  que le job ait conclu (run 50241077133, 18/12 : job macOS `cancelled` via
+  l'API, runner vide, zéro étape). Le détail est aussi écrit en annotation
+  `::warning::`, jamais muet. Si **aucune** part due n'a réussi (toutes
+  annulées, abandonnées ou sautées), c'est l'absence de toute preuve :
+  l'agrégat rougit (décision #128512, #940). Une part Linux requise
+  abandonnée reste bloquante, comme une part absente ou annulée (#3449).
 * un **run annulé** ne conclut pas : l'étape `if: cancelled()` du workflow
   échoue explicitement avant le bilan, et une famille Linux sans part
   réussie est vue par la classification (`needs.*.result` et jobs du run),
@@ -96,9 +100,13 @@ QUALIFIED_ROW = "arbre qualifié"
 #: une empreinte git complète (preuve d'arbre qualifié)
 SHA = re.compile(r"^[0-9a-f]{40}$")
 
-#: conclusions de job qui ne prouvent rien (canon §3 : non concluant)
-NON_CONCLUSIVE = ("cancelled", "timed_out", "startup_failure", "stale",
-                  "action_required")
+#: conclusions de job qui ne prouvent rien (canon §3 : non concluant).
+#: `abandoned` est le résultat d'un `needs.*.result` quand le runner est
+#: perdu sans que le job ait conclu (run 50241077133 : job macOS `cancelled`
+#: par l'API, runner vide, zéro étape). Non concluant pour une part non
+#: requise, bloquant pour une famille Linux requise (#10781).
+NON_CONCLUSIVE = ("abandoned", "cancelled", "timed_out", "startup_failure",
+                  "stale", "action_required")
 
 #: état d'une part
 GREEN = "green"
