@@ -293,11 +293,29 @@ class ReaderTest(_Tmp):
 
 def raid10_turns(free: list[int]) -> int:
     """How many turns `_raid10`'s loop takes on `free` (#10768): counted
-    with sys.monitoring on that function alone, beside coverage's tool."""
-    monitoring, code = sys.monitoring, platform.host._raid10.__code__
+    by line events on that function alone — with sys.monitoring beside
+    coverage's tool on Python 3.12+, with a line tracer before."""
+    code = platform.host._raid10.__code__
     lines, start = inspect.getsourcelines(code)
     loop = start + next(i for i, line in enumerate(lines) if "while True:" in line) + 1
     turns = 0
+    monitoring = getattr(sys, "monitoring", None)
+    if monitoring is None:      # Python 3.9-3.11: no sys.monitoring
+        def trace(frame, event, _arg):
+            nonlocal turns
+            if frame.f_code is not code:
+                return None
+            if event == "line" and frame.f_lineno == loop:
+                turns += 1
+            return trace
+
+        previous = sys.gettrace()
+        sys.settrace(trace)
+        try:
+            platform.host.btrfs_growth("raid10", free, 2)
+        finally:
+            sys.settrace(previous)
+        return turns
 
     def line(_code, number):
         nonlocal turns
@@ -410,9 +428,9 @@ class ProfileGrowthTest(_Tmp):
         self.assertEqual(platform.host.btrfs_growth("raid10", [stripe - 1] * 2, 2), 0)
         self.assertEqual(platform.host.btrfs_growth("raid1", [stripe - 1] * 2, 2), 0)
         self.assertEqual(platform.host.btrfs_growth("raid10", [stripe + 1] * 2, 2), stripe)
-        # by events, not by chunks: 5001 devices of 500 TiB at once take one
-        # turn of the loop per device, however large they are — counted, not
-        # timed (#10768: 2.29 s on a CI host at load 44)
+        # by events, not by chunks: 5001 devices of 100 GiB to 5 TiB at once
+        # take one turn of the loop per device, however large they are —
+        # counted, not timed (#10768: 2.29 s on a CI host at load 44)
         devices = [100 * GIB + i * GIB for i in range(5001)]
         self.assertEqual(raid10_turns(devices), 5001)
         self.assertEqual(raid10_turns([d * 1024 for d in devices]), 5001)
