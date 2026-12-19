@@ -31,6 +31,11 @@ EXPIRABLE = ("ci-intent", "ci", "ready", "draining")
 #: that no dispatched run will come; this grace covers the runs a push
 #: contract started at publication, which the API may list late.
 DISPATCH_UNSENT_GRACE_S = 15 * 60.0
+#: #10823 : après une poussée confirmée, le run attendu est introuvable
+#: seulement au-delà de la borne poussée + mise en file + plus grand
+#: `timeout-minutes` des workflows dus (lu à la tête) + marge.
+RUN_QUEUE_MAX_S = 30 * 60.0
+RUN_BOUND_MARGIN_S = 15 * 60.0
 
 
 class TrainError(RuntimeError):
@@ -402,6 +407,9 @@ class Engine:
             return state, self._waiting({"result": "ci-uncertain", "error": str(exc)}, state)
         state.pop("ci_dispatch", None)
         state["phase"] = "ci"
+        # #10823 : publication et dispatch confirmés ; l'heure persiste pour
+        # qu'un nouveau détenteur relise la même borne.
+        state["ci_pushed_ts"] = now
         state = self._save(state)
         owed = self._owes_runs(state)
         if owed is not False:
@@ -443,6 +451,44 @@ class Engine:
         if isinstance(since, bool) or not isinstance(since, (int, float)):
             return False
         return now - since >= DISPATCH_UNSENT_GRACE_S
+
+    def _run_unfindable(self, state, ci, now):
+        """#10823 : la raison d'un run attendu introuvable, ou None.
+
+        La preuve est une borne, pas une absence : poussée confirmée
+        (`ci_pushed_ts`, persistée), plus la mise en file, plus le plus grand
+        `timeout-minutes` des workflows dus lu à la tête poussée, plus une
+        marge. `ci` est la lecture de cette passe, donc réussie : une API en
+        erreur lève avant d'arriver ici et ne libère rien. Un run dû encore
+        en cours (`pending`) retient la cible, même borne échue."""
+        if ci.get("status") != "absent" or ci.get("pending") is not False \
+                or state.get("fire") or state.get("ci_dispatch"):
+            return None
+        pushed = state.get("ci_pushed_ts")
+        if isinstance(pushed, bool) or not isinstance(pushed, (int, float)) \
+                or not math.isfinite(pushed) \
+                or now < pushed + RUN_QUEUE_MAX_S + RUN_BOUND_MARGIN_S:
+            return None
+        bound = getattr(self.ports, "ci_run_bound", None)
+        if not callable(bound):
+            return None
+        try:
+            minutes = bound(state["plan"])
+        except TrainError as exc:
+            self.ports.notify("train run bound unreadable, target kept: %s" % exc, state)
+            return None
+        if isinstance(minutes, bool) or not isinstance(minutes, int) or minutes <= 0:
+            return None
+        deadline = pushed + RUN_QUEUE_MAX_S + minutes * 60 + RUN_BOUND_MARGIN_S
+        if now < deadline:
+            return None
+        from datetime import datetime, timezone
+        at = lambda ts: datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return ("run introuvable: no CI run for head %s, push confirmed at %s, bound "
+                "%s passed (queue %d min + timeout-minutes %d + margin %d min), last "
+                "API read succeeded; plan failed without promotion (#10823)"
+                % (state["plan"]["head"][:12], at(pushed), at(deadline),
+                   RUN_QUEUE_MAX_S // 60, minutes, RUN_BOUND_MARGIN_S // 60))
 
     def _waiting(self, result, state):
         """#8541 (B cx2 #237798) : une attente sans run dû prouvé n'a aucun
@@ -538,6 +584,10 @@ class Engine:
                 if self._never_dispatched(state, ci, now):
                     return self._drained_terminal(state, self._unsent_reason(state),
                                                   stage="dispatch")
+                unfindable = self._run_unfindable(state, ci, now)
+                if unfindable:
+                    return self._drained_terminal(state, unfindable,
+                                                  stage="run-introuvable")
                 if ci["status"] == "absent":
                     # Une publication existe : la CI a pu partir et peut
                     # encore apparaître. L'alerte de durée (option du
@@ -712,6 +762,10 @@ class Engine:
             if state["phase"] in ("ci", "ci-intent"):
                 self._current(state)
                 ci = self._ci(state)
+                unfindable = self._run_unfindable(state, ci, now)
+                if unfindable:
+                    return self._drained_terminal(state, unfindable,
+                                                  stage="run-introuvable")
                 if ci.get("status") in ("pending", "absent"):
                     return {"result": "ci", "plan": state["plan"]}
                 state["attempts"][-1]["ci"] = ci
@@ -1282,6 +1336,9 @@ class Engine:
             return self._drained_terminal(
                 state, self._expired_reason(state, deadline) + "; "
                 + self._unsent_reason(state), stage="dispatch")
+        unfindable = self._run_unfindable(state, ci, deadline if now is None else now)
+        if unfindable:
+            return self._drained_terminal(state, unfindable, stage="run-introuvable")
         if ci["status"] in ("pending", "absent"):
             return {"result": "draining", "plan": state["plan"]}
         return self._drained_terminal(

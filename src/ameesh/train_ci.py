@@ -24,6 +24,10 @@ from .train import (DispatchNotSent, PublicationRefused, SuiteRefused, TrainErro
                     digest, identity)
 
 
+#: #10823 : le délai d'un job GitHub sans `timeout-minutes`.
+GITHUB_JOB_TIMEOUT_MINUTES = 360
+
+
 def _slurp_unsupported(proc) -> bool:
     """#2295 : le gh 2.45 de l'hôte ne connaît pas `--slurp`."""
     return "unknown flag: --slurp" in ((proc.stderr or "") + (proc.stdout or ""))
@@ -1472,6 +1476,59 @@ class GitHub:
         doc_only = getattr(self.workflows, "doc_only", None)
         return not (callable(doc_only) and doc_only(plan))
 
+    def run_bound_minutes(self, plan):
+        """#10823 : le plus grand `timeout-minutes` des jobs dus, à la tête.
+
+        Lu dans le clone du train, à la tête poussée, jamais une constante
+        (canon §3). Un job sans clé vaut le défaut GitHub (360) ; une valeur
+        non entière positive (expression comprise), un workflow illisible ou
+        un appel réutilisable hors dépôt lèvent : sans borne, rien n'est
+        libéré."""
+        if not self.repo:
+            raise TrainError("run bound requires the train repository")
+        try:
+            import yaml
+        except ImportError as exc:
+            raise TrainError("run bound requires PyYAML") from exc
+        paths = []
+        for workflow in self._due(plan):
+            paths.append(workflow.path)
+            if getattr(workflow, "called", ""):
+                paths.append(workflow.called)
+        if not paths:
+            raise TrainError("run bound without a due workflow")
+        seen, longest = set(), 0
+        while paths:
+            path = paths.pop()
+            if path in seen:
+                continue
+            seen.add(path)
+            text = _git_text(self.repo, "show", "%s:%s" % (plan["head"], path),
+                             what="workflow at the train head")
+            try:
+                document = yaml.safe_load(text)
+            except yaml.YAMLError as exc:
+                raise TrainError("unreadable workflow %s: %s" % (path, exc)) from exc
+            jobs = document.get("jobs") if isinstance(document, dict) else None
+            if not isinstance(jobs, dict) or not jobs:
+                raise TrainError("workflow without jobs: %s" % path)
+            for name, job in jobs.items():
+                if not isinstance(job, dict):
+                    raise TrainError("unreadable job %s in %s" % (name, path))
+                uses = job.get("uses")
+                if uses is not None:
+                    if not isinstance(uses, str) or not uses.startswith("./.github/workflows/"):
+                        raise TrainError("job %s in %s calls a workflow outside the "
+                                         "repository: no readable timeout" % (name, path))
+                    paths.append(uses[2:])
+                    continue
+                minutes = job.get("timeout-minutes", GITHUB_JOB_TIMEOUT_MINUTES)
+                if isinstance(minutes, bool) or not isinstance(minutes, int) or minutes <= 0:
+                    raise TrainError("invalid timeout-minutes for job %s in %s: %r"
+                                     % (name, path, minutes))
+                longest = max(longest, minutes)
+        return longest
+
     def _runs(self, plan, workflow):
         """Les runs exacts de ce workflow pour la tête et l'événement du plan."""
         name = quote(workflow.path.rsplit("/", 1)[-1], safe="")
@@ -1641,7 +1698,9 @@ class GitHub:
         status = "absent" if absent else "pending" if pending else "red" if red else "green"
         proof = dict(head=plan["head"], tree=plan["tree"],
                      complete=not absent and not pending,
-                     status=status, workflows=evidence)
+                     status=status, workflows=evidence,
+                     # #10823 : `absent` masque un run dû encore en cours.
+                     pending=pending)
         if doc_only:
             proof["doc_only"] = True
         if absent and not ran:
