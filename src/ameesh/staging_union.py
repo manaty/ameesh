@@ -138,14 +138,38 @@ def _verify_commits(git: Git, a: str, b: str, merged: bytes | None,
     if base is None:
         bases = git.bases(a, b)
         if len(bases) > 1:
-            # merge-tree merged a virtual base we cannot read: no silent choice
-            raise UnionRefused("%s union refused: several merge bases, both sides "
-                               "changed the file" % PATH)
+            # #10854 : a lot that embeds another lot's freeze and later merged
+            # the target (criss-cross) has two bases with the composed prefix
+            verify(_virtual_base(git, bases), ours, theirs, merged)
+            return
         base_commit = bases[0] if bases else None
     else:
         base_commit = base
     base_blob = git.blob("%s:%s" % (base_commit, PATH)) if base_commit else None
     verify(base_blob, ours, theirs, merged)
+
+
+def _virtual_base(git: Git, bases: list[str], depth: int = 0) -> bytes | None:
+    """#10854 : the file at the virtual base of two merge bases, as git's
+    recursive strategy builds it: the key union of both bases over their own
+    base. More than two bases, a deep recursion, a side deleting the file or
+    a key divergent between the bases is refused, never chosen."""
+    if len(bases) != 2 or depth > 4:
+        raise UnionRefused("%s union refused: %d merge bases, both sides changed "
+                           "the file" % (PATH, len(bases)))
+    first, second = (git.blob("%s:%s" % (commit, PATH)) for commit in bases)
+    if first == second:
+        return first
+    inner = git.bases(*bases)
+    if len(inner) > 1:
+        under = _virtual_base(git, inner, depth + 1)
+    else:
+        under = git.blob("%s:%s" % (inner[0], PATH)) if inner else None
+    if first is None or second is None:
+        if under is None and first is None and second is None:
+            return None
+        raise UnionRefused("%s union refused: file absent from one merge base" % PATH)
+    return merge(under, first, second)
 
 
 def merge_tree(repo: str, a: str, b: str, *, env: dict | None = None,
