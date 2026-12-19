@@ -3,9 +3,9 @@
 
 Quatre pièces, sans hôte réel (le trigger 0604 est rejoué sur le banc) :
 
-* `credential_probe_stale` : une alerte par (hôte, harnais) dont le dernier
-  relevé de `credential_health` dépasse trois périodes de la sonde (30 min) ;
-  la relecture d'une même paire ne refait pas un courrier ;
+* `credential_probe_stale` : une alerte par (hôte, harnais, compte) dont le
+  dernier relevé de `credential_health` dépasse trois périodes de la sonde
+  (30 min) ; la relecture d'une même clé ne refait pas un courrier ;
 * le battement de la sonde : un échec maintenu (`kept_failure`) est relu à
   chaque passage et `checked_at` est touché, sinon la paire paraîtrait muette
   alors que la sonde tourne (`Credentials.touch`) ;
@@ -67,25 +67,49 @@ class CredentialProbeAlertsTest(unittest.TestCase):
         row.update(kw)
         return row
 
-    def test_a_stale_pair_alerts_once_per_host_and_harness(self):
+    def test_a_stale_pair_alerts_once_per_profile(self):
+        # #10831 : la clé de l'alerte est celle de l'enregistrement des
+        # sondes (hôte, harnais, compte) ; un profil ne masque pas l'autre.
         stale = NOW - LIMIT - 5
         alerts = self._alerts([self._row(account="a", probed_ts=stale,
                                          checked_ts=stale),
                                self._row(account="b", probed_ts=stale - 10,
                                          checked_ts=stale - 10)])
-        [alert] = alerts
+        by_account = {alert["account"]: alert for alert in alerts}
+        self.assertEqual(sorted(by_account), ["a", "b"])
+        alert = by_account["a"]
         self.assertEqual(alert["type"], "credential_probe_stale")
         self.assertEqual((alert["host"], alert["harness"]), ("h1", "claude"))
-        self.assertEqual(alert["since"], stale)           # le plus récent du couple
+        self.assertEqual(alert["account"], "a")
+        self.assertEqual(alert["since"], stale)           # le plus récent du profil
         self.assertEqual(alert["threshold"], LIMIT)
         self.assertGreaterEqual(alert["value"], LIMIT)
+        self.assertIn("claude/a", alert["detail"])
         self.assertIn("ameesh-credentials.timer", alert["detail"])
         self.assertIn("deploy/mise-a-jour", alert["detail"])
+        self.assertNotEqual(exploitation.alert_key(by_account["a"]),
+                            exploitation.alert_key(by_account["b"]))
 
-    def test_one_fresh_account_proves_the_probe_runs(self):
+    def test_one_fresh_account_does_not_vouch_for_another_profile(self):
+        # #10831 : un profil frais ne cache plus un autre profil muet.
+        [alert] = self._alerts([
+            self._row(account="a", probed_ts=NOW - LIMIT - 5,
+                      checked_ts=NOW - LIMIT - 5),
+            self._row(account="b", probed_ts=NOW - 60, checked_ts=NOW - 60),
+        ])
+        self.assertEqual(alert["account"], "a")
+
+    def test_a_probe_skipped_row_does_not_alert(self):
+        # #10831 : un harnais/profil que la sentinelle ne sonde pas sur cet
+        # hôte (binaire absent, outil hors `probes`, profil retiré) est marqué
+        # `probe_skipped` ; sa date ancienne ne prouve pas un arrêt.
+        stale = NOW - LIMIT - 5
         self.assertEqual(self._alerts([
-            self._row(account="a", probed_ts=NOW - LIMIT - 5),
-            self._row(account="b", probed_ts=NOW - 60),
+            self._row(account="a", probed_ts=stale, checked_ts=stale,
+                      probe_skipped=True),
+            self._row(harness="gh", account="", probed_ts=None,
+                      probe_missing_ts=stale, checked_ts=stale,
+                      probe_skipped=True),
         ]), [])
 
     def test_the_limit_is_three_probe_periods(self):
@@ -580,7 +604,7 @@ class TouchStorageTest(unittest.TestCase):
         sql, params = db.query.call_args[0]
         self.assertEqual(sql.split(" where ", 1)[0],
                          "update credential_health set checked_at = now(), "
-                         "probed_at = now()")
+                         "probed_at = now(), probe_skipped = false")
         self.assertIn("state = 'failing'", sql)
         self.assertIn("failures = %s::int", sql)
         self.assertEqual(params, ("h1", "claude", "a", 2, 2))

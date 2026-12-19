@@ -5123,6 +5123,7 @@
     "annotate",
     "health",
     "listing",
+    "mark_probe_skipped",
     "probe_streak",
     "probe_transition",
     "report",
