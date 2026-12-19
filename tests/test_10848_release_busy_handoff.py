@@ -103,16 +103,17 @@ class HandoffReportTest(base.ReportTest):
         first = self.report(cfg=cfg, now=NOW, holders=[
             holder(state="pending", expires_at=iso(NOW + 30.0))])
         self.assert_transient(first)
-        # pending → running, then a new execution, both inside the first
-        # deadline (1030 + 60 = 1090): no second notice, no new deadline.
+        # pending → running (same execution: #10851, the grace follows its
+        # lease, 1080 + 60 = 1140), then a new execution inside it: no
+        # second notice, and the new holder never extends the deadline.
         running = self.report(cfg=cfg, now=NOW + 20.0, holders=[
             holder(state="running", expires_at=iso(NOW + 80.0))])
         running.assert_not_called()
         relayed = holder(execution="exec-2", state="running",
                          expires_at=iso(NOW + 150.0))
         self.report(cfg=cfg, now=NOW + 60.0, holders=[relayed]).assert_not_called()
-        self.report(cfg=cfg, now=NOW + 90.0, holders=[relayed]).assert_not_called()
-        urgent = self.report(cfg=cfg, now=NOW + 91.0, holders=[relayed])
+        self.report(cfg=cfg, now=NOW + 140.0, holders=[relayed]).assert_not_called()
+        urgent = self.report(cfg=cfg, now=NOW + 141.0, holders=[relayed])
         urgent.assert_called_once()
         self.assertIs(urgent.call_args.kwargs.get("urgent"), True)
 

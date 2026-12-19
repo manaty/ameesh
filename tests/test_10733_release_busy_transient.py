@@ -153,17 +153,18 @@ class ReportTest(unittest.TestCase):
                             expires_at=iso(NOW + 30.0))])
         self.assert_called_once_info(first)
         self.assertIn("Coupure 1.46.0 faite", first.call_args.args[3])
-        # Stored grace = 1030 + 60 = 1090: still information at 1090, urgent
-        # at 1091 even though the active sequence renewed its lease.
+        # #10851: the grace follows the renewed lease (1120 + 60 = 1180),
+        # never the first one; urgent only once that lease lapsed past it.
         renewed = holder(sha=SHA, state="running", expires_at=iso(NOW + 120.0))
-        boundary = self.report(cfg=cfg, holders=[renewed], now=NOW + 90.0)
+        self.report(cfg=cfg, holders=[renewed], now=NOW + 91.0).assert_not_called()
+        boundary = self.report(cfg=cfg, holders=[renewed], now=NOW + 180.0)
         boundary.assert_not_called()
-        urgent = self.report(cfg=cfg, holders=[renewed], now=NOW + 91.0)
+        urgent = self.report(cfg=cfg, holders=[renewed], now=NOW + 181.0)
         urgent.assert_called_once()
         self.assertIn("déjà taguée", urgent.call_args.args[3])
         self.assertIn("Aucun second tag", urgent.call_args.args[3])
         self.assertIs(urgent.call_args.kwargs.get("urgent"), True)
-        again = self.report(cfg=cfg, holders=[renewed], now=NOW + 92.0)
+        again = self.report(cfg=cfg, holders=[renewed], now=NOW + 182.0)
         again.assert_not_called()
 
     def test_same_tag_active_sequence_with_expired_lease_is_urgent(self):
@@ -220,19 +221,20 @@ class ReportTest(unittest.TestCase):
         live = self.report(cfg=cfg, holders=[holder(expires_at=iso(NOW + 30.0))],
                            now=NOW)
         self.assert_transient(live)
-        # First lease expiry 1030 + 60s margin = 1090: at 1090 still transient,
-        # at 1091 the renewed lock outlived its grace and alarms urgently.
+        # #10851: the renewed lease (1120) moves the grace to 1180; once it
+        # stops being renewed, still transient at 1180, urgent at 1181.
         renewed = holder(expires_at=iso(NOW + 120.0))
-        boundary = self.report(cfg=cfg, holders=[renewed], now=NOW + 90.0)
+        self.report(cfg=cfg, holders=[renewed], now=NOW + 91.0).assert_not_called()
+        boundary = self.report(cfg=cfg, holders=[renewed], now=NOW + 180.0)
         boundary.assert_not_called()
-        urgent = self.report(cfg=cfg, holders=[renewed], now=NOW + 91.0)
+        urgent = self.report(cfg=cfg, holders=[renewed], now=NOW + 181.0)
         urgent.assert_called_once()
         body = urgent.call_args.args[3]
         self.assertIn("déjà taguée", body)
         self.assertIn("Aucun second tag", body)
         self.assertIs(urgent.call_args.kwargs.get("urgent"), True)
         self.assertNotIn("transitoire.", body)
-        again = self.report(cfg=cfg, holders=[renewed], now=NOW + 92.0)
+        again = self.report(cfg=cfg, holders=[renewed], now=NOW + 182.0)
         again.assert_not_called()
 
     def test_holder_dead_or_gone_after_information_alarms_urgent(self):

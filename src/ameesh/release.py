@@ -468,14 +468,50 @@ def _dead_holder(holders: list[dict]) -> bool:
     return any(holder.get("active") is not True for holder in holders)
 
 
+def _holder_anchor(holders: list[dict]) -> list[list[str]]:
+    """#10851: who holds the episode — host and execution, never the state."""
+    return sorted([str(holder.get("host") or "").strip().lower(),
+                   str(holder.get("execution") or "").strip()]
+                  for holder in holders)
+
+
+def _same_anchor(slot: dict, holders: list[dict]) -> list[list[str]] | None:
+    """#10851: the episode's anchor refreshed when the holders keep it, else None.
+
+    Same identity = same host and same execution for every holder; a state
+    change (pending → running → held) keeps it. An execution not yet named
+    when the episode opened (a pending request) is adopted once named."""
+    anchor = slot.get("staging_transient_anchor")
+    if not isinstance(anchor, list) or not anchor or not holders:
+        return None
+    known = [list(entry) for entry in anchor
+             if isinstance(entry, (list, tuple)) and len(entry) == 2]
+    current = _holder_anchor(holders)
+    if len(known) != len(anchor) or len(current) != len(known):
+        return None
+    left = list(known)
+    for host, execution in current:
+        match = next((entry for entry in left if entry[0] == host
+                      and (entry[1] == execution or not entry[1])), None)
+        if match is None:
+            return None
+        left.remove(match)
+    return current
+
+
 def _transient_until(slot: dict, alarm_key: str, cutoff_at, lease_until: float,
-                     now: float) -> tuple[float, bool]:
+                     now: float, holders: list[dict] = ()) -> tuple[float, bool]:
     """#10733: the persistent deadline of this transient staging lock.
 
     #10848: a holder changing within the grace (pending → running, a new
     execution of the handoff) continues the same episode: its deadline is
     kept, never restarted, so the notice is not repeated and the escalation
-    is not pushed back. Past the deadline only the same alarm keeps it."""
+    is not pushed back. Past the deadline only the same alarm keeps it.
+
+    #10851: while the same holder (host, execution) keeps a live lease, the
+    deadline follows its current lease plus the margin, re-read at every
+    tick: a 45-minute sequence renewing its short lease (#6584) is never
+    urgent. A new holder identity keeps the deadline without extending it."""
     if slot.get("staging_transient_cutoff") == cutoff_at:
         candidate = slot.get("staging_transient_until")
         if (isinstance(candidate, (int, float)) and not isinstance(candidate, bool)
@@ -483,15 +519,61 @@ def _transient_until(slot: dict, alarm_key: str, cutoff_at, lease_until: float,
                      or now <= candidate)):
             changed = slot.get("staging_transient_key") != alarm_key
             slot["staging_transient_key"] = alarm_key
-            return float(candidate), changed
+            until = float(candidate)
+            # A live lease of the same holder proves it alive: it moves the
+            # deadline even on a tick landing just past the previous one.
+            anchor = _same_anchor(slot, holders)
+            if anchor is not None:
+                if anchor != slot.get("staging_transient_anchor"):
+                    slot["staging_transient_anchor"] = anchor
+                    changed = True
+                extended = lease_until + STAGING_BUSY_MARGIN_S
+                if extended > until:
+                    until = extended
+                    slot["staging_transient_until"] = until
+                    changed = True
+            return until, changed
     until = lease_until + STAGING_BUSY_MARGIN_S
     slot["staging_transient_cutoff"] = cutoff_at
     slot["staging_transient_key"] = alarm_key
     slot["staging_transient_until"] = until
     slot["staging_transient_at"] = now
+    slot["staging_transient_anchor"] = _holder_anchor(holders)
     slot.pop("staging_transient_info_key", None)
     slot.pop("staging_transient_info_cutoff", None)
     return until, True
+
+
+def _closing_staging_lock(slot: dict, cutoff_at, holders: list[dict],
+                          now: float, host: str, candidates=()) -> float | None:
+    """#10851: the open episode's deadline while its own holder winds down.
+
+    Right after exit 0 the request is terminal while the lease is not yet
+    returned (« held, activité non prouvée »), or a renewal lands a few
+    seconds late: within the stored grace, the same holder (host, execution),
+    neither blocked nor outside the candidates, is still the handoff. The
+    deadline is never extended here; past it, or for any other holder, the
+    caller keeps the urgent alarm."""
+    if slot.get("staging_transient_cutoff") != cutoff_at:
+        return None
+    until = slot.get("staging_transient_until")
+    if (not isinstance(until, (int, float)) or isinstance(until, bool)
+            or now > until):
+        return None
+    local = str(host or "").strip().lower()
+    allowed = {local} | {str(name or "").strip().lower() for name in candidates
+                         if str(name or "").strip()}
+    for holder in holders:
+        if str(holder.get("blocked_reason") or ""):
+            return None
+        if str(holder.get("host") or "").strip().lower() not in allowed:
+            return None
+        if (holder.get("active") is not True
+                and str(holder.get("state") or "") != "held"):
+            return None
+    if _same_anchor(slot, holders) is None:
+        return None
+    return float(until)
 
 
 #: #8182: after a GitHub quota reset, let the recharge settle before retrying.
@@ -727,14 +809,21 @@ def _report_error(cfg, db, project, exc, now: float) -> bool:
             lock_until = None
             grace_until = None
             if busy and _staging_handoff_cause(text):
+                candidates = _staging_candidates(project)
                 lock_until = _live_staging_lock(
-                    holders, now, getattr(cfg, "host", ""),
-                    _staging_candidates(project))
-            if lock_until is not None:
-                grace_until, grace_changed = _transient_until(
-                    slot, alarm_key, cutoff_at, lock_until, now)
-                if grace_changed:
-                    release_cutoff.save_state(cfg, state)
+                    holders, now, getattr(cfg, "host", ""), candidates)
+                if lock_until is None:
+                    # #10851: the episode's own holder winding down (held
+                    # after exit 0, a late renewal) stays within its grace.
+                    grace_until = _closing_staging_lock(
+                        slot, cutoff_at, holders, now,
+                        getattr(cfg, "host", ""), candidates)
+                    lock_until = grace_until
+                else:
+                    grace_until, grace_changed = _transient_until(
+                        slot, alarm_key, cutoff_at, lock_until, now, holders)
+                    if grace_changed:
+                        release_cutoff.save_state(cfg, state)
             if (tag and busy and same
                     and ((lock_until is not None and now <= grace_until)
                          or (lock_until is None
@@ -775,12 +864,14 @@ def _report_error(cfg, db, project, exc, now: float) -> bool:
                                                urgent=False, info=True)
                 return False
             if busy and lock_until is not None and now <= grace_until:
-                # #10848: one notice per episode (its deadline), whatever
-                # the holder's state changes within it.
-                if (slot.get("staging_transient_info_key") == grace_until
+                # #10848: one notice per episode, whatever the holder's
+                # state changes within it. #10851: the episode is named by
+                # its opening, its deadline now follows the live lease.
+                episode = slot.get("staging_transient_at", grace_until)
+                if (slot.get("staging_transient_info_key") == episode
                         and slot.get("staging_transient_info_cutoff") == cutoff_at):
                     return False
-                slot["staging_transient_info_key"] = grace_until
+                slot["staging_transient_info_key"] = episode
                 slot["staging_transient_info_cutoff"] = cutoff_at
                 slot["staging_transient_info_at"] = now
                 release_cutoff.save_state(cfg, state)

@@ -1,0 +1,92 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""#10851: the grace of a busy staging follows the holder's live lease.
+
+19/12 (2.43.3, 2.43.4): every cutoff landing during the previous staging
+(~45 min) sent an urgent alarm at each tick about two minutes in, the grace
+being frozen at the first lease seen + 60 s while the same holder renewed its
+short lease (#6584). The grace now follows the current lease of the same
+holder (host, execution); the closing of that sequence (held right after
+exit 0) is tolerated within the margin.
+"""
+from __future__ import annotations
+
+import unittest
+
+from ameesh import release
+from tests import test_10733_release_busy_transient as base
+from tests.test_10733_release_busy_transient import NOW, holder, iso
+
+
+class GraceFollowsLiveLeaseTest(base.ReportTest):
+    """Reuses the #10733 harness; every inherited case still holds."""
+
+    def assert_urgent(self, send):
+        send.assert_called_once()
+        self.assertIs(send.call_args.kwargs.get("urgent"), True)
+        self.assertNotIn("transitoire", send.call_args.args[3])
+
+    def test_45_minute_sequence_renewing_its_lease_is_never_urgent(self):
+        cfg = self.cfg()
+        self.assert_transient(self.report(cfg=cfg, now=NOW, holders=[holder()]))
+        # One tick a minute, the lease renewed every ~20 s with a 60 s TTL.
+        for minute in range(1, 46):
+            now = NOW + 60.0 * minute
+            with self.subTest(minute=minute):
+                self.report(cfg=cfg, now=now, holders=[
+                    holder(expires_at=iso(now + 45.0))]).assert_not_called()
+
+    def test_lease_expired_beyond_the_margin_is_urgent(self):
+        cfg = self.cfg()
+        self.assert_transient(self.report(cfg=cfg, now=NOW, holders=[holder()]))
+        last = NOW + 600.0
+        stale = holder(expires_at=iso(last + 45.0))
+        self.report(cfg=cfg, now=last, holders=[stale]).assert_not_called()
+        # The lease stops being renewed: tolerated up to 645 + 60 = 705.
+        self.report(cfg=cfg, now=last + 100.0, holders=[stale]).assert_not_called()
+        self.report(cfg=cfg, now=last + 105.0, holders=[stale]).assert_not_called()
+        self.assert_urgent(self.report(cfg=cfg, now=last + 106.0, holders=[stale]))
+
+    def test_held_closing_within_the_margin_then_released_is_not_urgent(self):
+        cfg = self.cfg()
+        self.assert_transient(self.report(cfg=cfg, now=NOW, holders=[holder()]))
+        live = NOW + 1200.0
+        self.report(cfg=cfg, now=live, holders=[
+            holder(expires_at=iso(live + 45.0))]).assert_not_called()
+        # exit 0: the request is terminal, the lease not yet returned.
+        closing = holder(active=False, state="held", sha="",
+                         expires_at=iso(live + 45.0))
+        for delay in (5.0, 20.0, 60.0):
+            with self.subTest(delay=delay):
+                self.report(cfg=cfg, now=live + delay,
+                            holders=[closing]).assert_not_called()
+        # The door is released: the next tick runs the cutoff's staging.
+        self.assertEqual(release._closing_staging_lock(
+            {}, 100.0, [closing], live, base.AG1), None)
+
+    def test_held_closing_beyond_the_margin_is_urgent(self):
+        cfg = self.cfg()
+        self.assert_transient(self.report(cfg=cfg, now=NOW, holders=[holder()]))
+        closing = holder(active=False, state="held", sha="",
+                         expires_at=iso(NOW + 30.0))
+        self.report(cfg=cfg, now=NOW + 90.0, holders=[closing]).assert_not_called()
+        self.assert_urgent(self.report(cfg=cfg, now=NOW + 91.0, holders=[closing]))
+
+    def test_held_lease_of_another_execution_stays_urgent(self):
+        cfg = self.cfg()
+        self.assert_transient(self.report(cfg=cfg, now=NOW, holders=[holder()]))
+        orphan = holder(active=False, state="held", sha="",
+                        execution="previous-execution")
+        self.assert_urgent(self.report(cfg=cfg, now=NOW + 10.0, holders=[orphan]))
+
+    def test_pending_without_execution_adopts_its_execution(self):
+        cfg = self.cfg()
+        self.assert_transient(self.report(cfg=cfg, now=NOW, holders=[
+            holder(state="pending", execution="")]))
+        for minute in range(1, 6):
+            now = NOW + 60.0 * minute
+            self.report(cfg=cfg, now=now, holders=[
+                holder(expires_at=iso(now + 45.0))]).assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
