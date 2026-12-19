@@ -23,7 +23,7 @@ from unittest import mock
 
 from ameesh import staging_union, train, train_git, train_migrations, train_runtime, work
 
-from .test_10724_train_migration_alert import TransferTest
+from . import test_10724_train_migration_alert as transfer_10724
 from .test_1467_train import MemoryPorts, row
 
 
@@ -153,7 +153,7 @@ class AllocatorScopeTest(unittest.TestCase):
         self.assertNotIsInstance(exc, train.HolderFirst)
 
 
-class WaveTransferTest(TransferTest):
+class WaveTransferTest(transfer_10724.TransferTest):
     """The storage side: a ready holder of the same train cedes its number.
     The #10724 witnesses run in their own module, not again here."""
 
@@ -189,7 +189,7 @@ class WaveTransferTest(TransferTest):
             self.take({self.holder["id"]})
 
 
-for _name in [name for name in vars(TransferTest) if name.startswith("test_")]:
+for _name in [name for name in vars(transfer_10724.TransferTest) if name.startswith("test_")]:
     setattr(WaveTransferTest, _name, None)
 
 
