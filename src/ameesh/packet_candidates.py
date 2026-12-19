@@ -119,6 +119,12 @@ serait perdue. La déclaration ne couvre que la tête qu'elle nomme ; une
 nouvelle tête gelée redonne le lot aux candidats tant qu'aucune exception ne
 la nomme. Un journal illisible ne prouve aucune exception : la liste est
 refusée (`CandidateError`), jamais un lot déclaré réputé composable.
+
+#10822 : une unité **retirée d'un paquet rouge** (`--exclude` de
+recomposition, note `packet-withdrawn` écrite par le composeur) porte le refus
+`withdrawn-red` tant que sa tête gelée n'a pas changé, sans borne de temps ni
+réadmission sur une nouvelle base de la cible (la mémoire bornée #5971 des
+rouges d'unité garde ses règles). Une nouvelle tête rend le lot candidat.
 """
 from __future__ import annotations
 
@@ -1273,15 +1279,18 @@ def inventory(db, project, *, repo: str, clone, target: str | None = None,
                 entry["ready"] = False
         if entry["ready"] and not entry["source"]:
             entry["source"] = entry["published_head"]
-    # #5971 : le retrait d'un porteur reste visible au tic suivant, même
+    # #5971/#10822 : le retrait d'un porteur reste visible au tic suivant, même
     # depuis un autre clone. Lecture ciblée des notes, pas du journal entier.
-    from . import packet_unit_red
+    # #10822 : une unité retirée d'un paquet rouge n'est plus prête tant que sa
+    # tête n'a pas changé (mémoire sans borne, distincte de #5971).
+    from . import packet_unit_red, packet_withdrawn
     ready_ids = [entry['work_item'] for entry in candidates if entry['ready']]
     if ready_ids:
         try:
             red_events = storage.of(db).progress.lot_hold_events(
-                ready_ids, [packet_unit_red.PATTERN])
+                ready_ids, [packet_unit_red.PATTERN, packet_withdrawn.PATTERN])
             packet_unit_red.apply(candidates, red_events, base=fetched_target)
+            packet_withdrawn.apply(candidates, red_events)
         except Exception as exc:
             raise CandidateError('cannot read unit-test exclusions: %s' % exc) from exc
     for entry in candidates:
@@ -1762,6 +1771,8 @@ WAITING_GESTURES = {
         "le lot",
     "unit-tests-red":
         "corriger le test rouge, puis regeler",
+    "withdrawn-red":
+        "corriger le rouge du paquet, puis regeler sur une nouvelle tête",
 }
 
 
