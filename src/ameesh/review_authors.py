@@ -113,9 +113,12 @@ import codecs
 import contextlib
 import contextvars
 import difflib
+import fcntl
 import hashlib
 import os
 import re
+import subprocess
+import sys
 import tempfile
 
 from typing import Callable, Mapping, Optional, Sequence
@@ -227,6 +230,184 @@ def _sweep_grep(repo: str, rev: str, args: Sequence[str], patterns: Sequence[str
 def _cache_wait() -> Optional[float]:
     sweep = _SWEEP.get()
     return None if sweep is None else sweep.deadline.remaining()
+
+
+def _scan_sources(repo: str, rev: str, patterns: Sequence[str]) -> Optional[list]:
+    # #3974 : seule la liste brute de `grep -l` est gardée par l'hôte (clé :
+    # arbre, motifs) ; le filtre de ligne entière de `_source_paths` relit
+    # les fichiers (cache #3753).
+    try:
+        proc = _sweep_grep(repo, rev, ("--no-color", "-l", "-I", "-F"), patterns,
+                           "git grep -l -I -F -f - %s" % rev)
+    except SweepDeadline:
+        raise
+    except Exception:  # noqa: BLE001 - lecture impossible : doute
+        return None
+    if proc is None or proc.returncode not in (0, 1):
+        return None
+    if proc.returncode == 1:
+        return []
+    prefix = str(rev) + ":"
+    return [line[len(prefix):] if line.startswith(prefix) else line
+            for line in proc.stdout.decode("utf-8", "replace").splitlines() if line]
+
+
+def _scan_tree_match(repo: str, rev: str, flag: str,
+                     patterns: Sequence[str]) -> Optional[list]:
+    try:
+        proc = _sweep_grep(repo, rev, ("--no-color", "--no-line-number",
+                                       "--no-column", "-h", flag, "-F"),
+                           patterns, "git grep -h %s -F -f - %s" % (flag, rev))
+    except SweepDeadline:
+        raise
+    except Exception:  # noqa: BLE001 - lecture impossible : doute
+        return None
+    if proc.returncode == 1:
+        return []
+    if proc.returncode != 0:
+        return None
+    # Ne garder que les lignes demandées : un motif court peut correspondre
+    # à des milliers de lignes, et l'entrée doit rester bornée par la
+    # demande (#4913).
+    return sorted({line.strip() for line in
+                   proc.stdout.decode("utf-8", "replace").splitlines()
+                   if line.strip()} & set(patterns))
+
+
+def _scan_tree_lines(repo: str, rev: str, flag: str) -> Optional[list]:
+    try:
+        proc = _sweep_grep(repo, rev, ("--no-color", "--no-line-number",
+                                       "--no-column", "-h", flag, "-G"),
+                           ["^"], "git grep -h %s -G -f - %s" % (flag, rev))
+    except SweepDeadline:
+        raise
+    except Exception:  # noqa: BLE001 - lecture impossible : doute
+        return None
+    if proc.returncode == 1:
+        return []
+    if proc.returncode != 0:
+        return None
+    return sorted({line.strip() for line in
+                   proc.stdout.decode("utf-8", "replace").splitlines()
+                   if line.strip()})
+
+
+def _sweep_compute(repo: str, rev: str, mode: str,
+                   patterns: Sequence[str]) -> Callable[[], Optional[list]]:
+    """Le balayage d'une entrée `grep_cache` de la lecture d'auctorialité."""
+    if mode == "sources-l-I":
+        return lambda: _scan_sources(repo, rev, patterns)
+    if mode in ("tree-match-I", "tree-match-a"):
+        return lambda: _scan_tree_match(repo, rev, mode[-2:], patterns)
+    if mode in ("tree-lines-I", "tree-lines-a"):
+        return lambda: _scan_tree_lines(repo, rev, mode[-2:])
+    raise ValueError("unknown authorship sweep mode %r" % mode)
+
+
+#: #10835 : budget d'une chauffe détachée, hors de l'échéance du passage
+WARM_BUDGET_S = 3600.0
+#: la chauffe part quand l'hôte est déjà chargé : priorité abaissée
+WARM_NICE = 10
+WARM_DIR = "warm"
+WARM_ENTRY = "import sys; from ameesh import review_authors; " \
+             "sys.exit(review_authors._warm_main(sys.argv[1]))"
+#: vrai dans le processus de chauffe : il n'en lance jamais une autre
+_WARMING = False
+#: chauffes lancées par ce processus, récoltées au lancement suivant
+_WARM_PROCS: list = []
+
+
+def _cached_sweep(repo: str, rev: str, mode: str, patterns: Sequence[str], *,
+                  precheck: str = "") -> Optional[list]:
+    """`grep_cache.cached` d'une étape de balayage, bornée par l'échéance.
+
+    #10835 : une étape refusée à l'échéance (avant ou pendant son `git grep`)
+    laisse une chauffe détachée finir la même entrée du cache de l'hôte ;
+    sans elle, un seul `git grep` plus long que le budget n'entrait jamais
+    au cache et le même refus revenait à chaque passage."""
+    try:
+        sweep = active_sweep()
+        if sweep is not None and precheck:
+            sweep.check(precheck)
+        return grep_cache.cached(repo, str(rev), mode, patterns,
+                                 _sweep_compute(repo, rev, mode, patterns),
+                                 wait=_cache_wait())
+    except SweepDeadline:
+        _warm_later(repo, rev, mode, patterns)
+        raise
+
+
+def _warm_later(repo: str, rev: str, mode: str, patterns: Sequence[str]) -> bool:
+    """Lance la chauffe détachée de l'entrée (arbre de `rev`, `mode`, motifs).
+
+    Elle tourne dans sa propre session, sans attendre ni être attendue ; une
+    seule par entrée à la fois (`_warm_main`). Rien n'est lancé sans cache de
+    l'hôte (le résultat serait perdu) ni depuis une chauffe."""
+    if _WARMING or not repo or not rev or not grep_cache.enabled():
+        return False
+    try:
+        folder = os.path.join(grep_cache.root(), WARM_DIR)
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        handle, path = tempfile.mkstemp(dir=folder, suffix=".json")
+        with os.fdopen(handle, "w", encoding="utf-8") as out:
+            json.dump({"repo": os.path.abspath(repo), "rev": str(rev),
+                       "mode": mode, "patterns": list(patterns)}, out)
+    except OSError:
+        return False
+    package = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        part for part in (package, env.get("PYTHONPATH", "")) if part)
+    _WARM_PROCS[:] = [proc for proc in _WARM_PROCS if proc.poll() is None]
+    try:
+        _WARM_PROCS.append(subprocess.Popen(
+            [sys.executable, "-c", WARM_ENTRY, path], env=env,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True))
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+        return False
+    return True
+
+
+def _warm_main(path: str) -> int:
+    """Corps de la chauffe détachée (#10835) : remplit l'entrée, rend 0 si
+    elle est lisible ensuite, 1 sinon (lecture impossible, jamais gardée)."""
+    global _WARMING
+    _WARMING = True
+    try:
+        with open(path, encoding="utf-8") as handle:
+            spec = json.load(handle)
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+    with contextlib.suppress(OSError):
+        os.nice(WARM_NICE)
+    repo, rev, mode = spec["repo"], spec["rev"], spec["mode"]
+    patterns = list(spec["patterns"])
+    digest = hashlib.sha256(json.dumps([repo, rev, mode, patterns]).encode(
+        "utf-8")).hexdigest()
+    locks = os.path.join(grep_cache.root(), grep_cache.LOCK_DIR)
+    os.makedirs(locks, mode=0o700, exist_ok=True)
+    fd = os.open(os.path.join(locks, "warm-%s.lock" % digest[:grep_cache.LOCK_STRIPE_CHARS]),
+                 os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return 0                   # une chauffe de cette tranche tourne déjà
+        with sweep_deadline(WARM_BUDGET_S, "warm"):
+            # B/P1 cx2, ds (gel ad4ea6d9e) : une entrée au-delà de
+            # MAX_ENTRY_BYTES ne vivait que dans le mémo de ce processus et
+            # mourait avec lui ; la chauffe la publie (plafond propre).
+            found = grep_cache.cached(repo, rev, mode, patterns,
+                                      _sweep_compute(repo, rev, mode, patterns),
+                                      wait=WARM_BUDGET_S,
+                                      max_entry_bytes=grep_cache.WARM_MAX_ENTRY_BYTES)
+        return 0 if found is not None else 1
+    finally:
+        os.close(fd)
 
 
 #: canon §2 : une correction de premier tour va jusqu'à ~50 lignes changées
@@ -3416,28 +3597,7 @@ def _source_paths(repo: str, rev: str, lines: Sequence[str], cache: dict):
         if not wanted or not repo or not rev:
             cache[key] = set()
         else:
-            def scan():
-                # #3974 : seule la liste brute de `grep -l` est gardée par
-                # l'hôte (clé : arbre, motifs) ; le filtre de ligne entière
-                # ci-dessous relit les fichiers (cache #3753).
-                try:
-                    proc = _sweep_grep(repo, rev,
-                                       ("--no-color", "-l", "-I", "-F"), wanted,
-                                       "git grep -l -I -F -f - %s" % rev)
-                except SweepDeadline:
-                    raise
-                except Exception:  # noqa: BLE001 - lecture impossible : doute
-                    return None
-                if proc is None or proc.returncode not in (0, 1):
-                    return None
-                if proc.returncode == 1:
-                    return []
-                prefix = str(rev) + ":"
-                return [line[len(prefix):] if line.startswith(prefix) else line
-                        for line in proc.stdout.decode(
-                            "utf-8", "replace").splitlines() if line]
-            listed = grep_cache.cached(repo, str(rev), "sources-l-I", wanted,
-                                       scan, wait=_cache_wait())
+            listed = _cached_sweep(repo, rev, "sources-l-I", wanted)
             if listed is None:
                 cache[key] = None
             else:
@@ -3692,49 +3852,7 @@ def _tree_lines(repo: str, rev: str, lines: Sequence[str], *,
                 and all("\n" not in line and "\x00" not in line
                         and "\ufffd" not in line
                         for line in wanted))
-    sweep = active_sweep()
-    if sweep is not None:
-        sweep.check("git grep -h %s %s -f - %s" %
-                    (flag, "-F" if targeted else "-G", rev))
     patterns = sorted(wanted)
-
-    def matches():
-        try:
-            proc = _sweep_grep(repo, rev, ("--no-color", "--no-line-number",
-                                           "--no-column", "-h", flag, "-F"),
-                               patterns,
-                               "git grep -h %s -F -f - %s" % (flag, rev))
-        except SweepDeadline:
-            raise
-        except Exception:  # noqa: BLE001 - lecture impossible : doute
-            return None
-        if proc.returncode == 1:
-            return []
-        if proc.returncode != 0:
-            return None
-        # Ne garder que les lignes demandées : un motif court peut correspondre
-        # à des milliers de lignes, et l'entrée doit rester bornée par la
-        # demande (#4913).
-        return sorted({line.strip() for line in
-                       proc.stdout.decode("utf-8", "replace").splitlines()
-                       if line.strip()} & wanted)
-
-    def scan():
-        try:
-            proc = _sweep_grep(repo, rev, ("--no-color", "--no-line-number",
-                                           "--no-column", "-h", flag, "-G"),
-                               ["^"], "git grep -h %s -G -f - %s" % (flag, rev))
-        except SweepDeadline:
-            raise
-        except Exception:  # noqa: BLE001 - lecture impossible : doute
-            return None
-        if proc.returncode == 1:
-            return []
-        if proc.returncode != 0:
-            return None
-        return sorted({line.strip() for line in
-                       proc.stdout.decode("utf-8", "replace").splitlines()
-                       if line.strip()})
 
     # Un motif multiligne, à NUL ou portant U+FFFD (une ligne décodée depuis
     # des octets invalides) ne peut pas passer par `-f -` : le motif part en
@@ -3744,15 +3862,15 @@ def _tree_lines(repo: str, rev: str, lines: Sequence[str], *,
     if targeted:
         # Le mode et les motifs entrent dans la clé : deux demandes
         # différentes ne se remplacent plus l'une l'autre (#4913).
-        found = grep_cache.cached(repo, str(rev), "tree-match" + flag,
-                                  patterns, matches, wait=_cache_wait())
+        found = _cached_sweep(repo, rev, "tree-match" + flag, patterns,
+                              precheck="git grep -h %s -F -f - %s" % (flag, rev))
         return None if found is None else wanted.intersection(found)
 
     # Le mode distingue ce résultat des entrées ciblées et des anciennes
     # entrées limitées aux motifs. grep_cache lie aussi la clé à l'arbre
     # immuable et à ses attributs (#3974).
-    found = grep_cache.cached(repo, str(rev), "tree-lines" + flag, [], scan,
-                              wait=_cache_wait())
+    found = _cached_sweep(repo, rev, "tree-lines" + flag, [],
+                          precheck="git grep -h %s -G -f - %s" % (flag, rev))
     return None if found is None else wanted.intersection(found)
 
 
