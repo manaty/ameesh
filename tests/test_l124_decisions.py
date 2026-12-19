@@ -443,6 +443,42 @@ class ReponseTest(_Base):
         self.assertTrue(out["lot"]["moved"])
         self.assertEqual(self.lot_state(), "build")
 
+    def test_10826_reemission_apres_un_retrait_au_deplacement_refuse(self):
+        """#10826 : le retrait dont le déplacement est refusé le dit (refus
+        réel), et la demande réémise reprend l'état d'avant de la close."""
+        view = self.ask()
+        with mock.patch.object(decisions.work, "move",
+                               side_effect=work.WorkError("session de rôle refusée")):
+            out = decisions.withdraw(self.cfg, self.db, view["id"], requester="orch")
+        self.assertEqual((out["lot"]["moved"], self.lot_state()), (False, "waiting_human"))
+        notes = [e["note"] for e in work.events(self.db, self.lot["id"])]
+        self.assertTrue(any("the move to build was refused (session de rôle refusée)" in n
+                            for n in notes), notes)
+        self.assertFalse(any("it was before the request" in n for n in notes), notes)
+        again = self.ask(question="Fusionner, finalement ?")
+        self.assertEqual(again["previous_state"], "build")
+        out = self.answer(again["id"], "a")
+        self.assertTrue(out["lot"]["moved"])
+        self.assertEqual(self.lot_state(), "build")
+
+    def test_10826_une_attente_etrangere_n_herite_pas_de_la_demande_close(self):
+        """#10826 : la dernière demande close a rendu le lot à build ; une
+        attente née d'autre chose ne reprend pas son état d'avant."""
+        first = self.ask()
+        self.answer(first["id"], "a")
+        self.assertEqual(self.lot_state(), "build")
+        # une attente étrangère (ancien chemin, hors demande) : écrite au journal
+        self.db.execute("UPDATE work_items SET state = 'waiting_human' WHERE id = %s",
+                        (self.lot["id"],))
+        self.db.execute("INSERT INTO work_item_events (work_item_id, state, note, actor)"
+                        " VALUES (%s, 'waiting_human', 'attente d''un tiers', 'orch')",
+                        (self.lot["id"],))
+        again = self.ask(question="Et la date de livraison ?")
+        self.assertIsNone(again["previous_state"])
+        out = self.answer(again["id"], "a")
+        self.assertFalse(out["lot"]["moved"])
+        self.assertEqual(self.lot_state(), "waiting_human")
+
     def test_retrait_par_le_demandeur(self):
         view = self.ask()
         with self.assertRaises(decisions.DecisionError) as ctx:
