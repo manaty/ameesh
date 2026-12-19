@@ -75,7 +75,7 @@ class RunUnfindableTest(unittest.TestCase):
         self.assertEqual(state["phase"], "invalidated")
         self.assertEqual(state["diagnosis"]["stage"], "run-introuvable")
         self.assertIn("run introuvable", state["error"])
-        self.assertIn("timeout-minutes 60", state["error"])
+        self.assertIn("workflow bound 60 min", state["error"])
         self.assertTrue(any("run introuvable" in n for n in self.ports.notices))
         self.assertFalse(self.ports.held)
         self.assertFalse(any(e[0] == "promote" for e in self.ports.effects))
@@ -157,25 +157,64 @@ class WorkflowBoundTest(unittest.TestCase):
                                            sources=((w, "0" * 40),)) for w in workflows)
         return train_ci.GitHub("o/r", contract, gh=None, repo=directory)
 
-    def test_largest_timeout_with_default_and_local_reusable(self):
-        directory, plan = self.repo({
-            ".github/workflows/a.yml": "jobs:\n  x:\n    timeout-minutes: 20\n"
-                                       "  y:\n    uses: ./.github/workflows/c.yml\n",
-            ".github/workflows/c.yml": "jobs:\n  z:\n    timeout-minutes: 75\n",
-            ".github/workflows/b.yml": "jobs:\n  w:\n    timeout-minutes: 5\n"})
-        adapter = self.adapter(directory, ".github/workflows/a.yml", ".github/workflows/b.yml")
-        self.assertEqual(adapter.run_bound_minutes(plan), 75)
-        directory, plan = self.repo({".github/workflows/a.yml": "jobs:\n  x:\n    runs-on: u\n"})
-        self.assertEqual(self.adapter(directory, ".github/workflows/a.yml")
-                         .run_bound_minutes(plan), train_ci.GITHUB_JOB_TIMEOUT_MINUTES)
+    def bound(self, files, *workflows):
+        directory, plan = self.repo(files)
+        return self.adapter(directory, *(workflows or (".github/workflows/a.yml",))) \
+            .run_bound_minutes(plan)
 
-    def test_expression_or_remote_reusable_is_refused(self):
+    def test_sequential_jobs_sum_along_the_needs_path(self):
+        # B cx2 sur 7ca756588669 : plan → attente (65) → psycopg (60) → tests,
+        # le plus grand timeout seul (65) laissait échoir la borne en cours.
+        q = train_ci.JOB_QUEUE_MINUTES
+        self.assertEqual(self.bound({".github/workflows/a.yml": (
+            "jobs:\n"
+            "  plan:\n    timeout-minutes: 5\n"
+            "  attente:\n    needs: plan\n    timeout-minutes: 65\n"
+            "  psycopg:\n    needs: [attente]\n    timeout-minutes: 60\n"
+            "  tests:\n    needs: [plan, psycopg]\n    timeout-minutes: 10\n"
+            "  court:\n    timeout-minutes: 3\n")}),
+            4 * q + 5 + 65 + 60 + 10)
+
+    def test_local_reusable_after_needs_and_parallel_workflows(self):
+        q = train_ci.JOB_QUEUE_MINUTES
+        files = {
+            ".github/workflows/a.yml": "jobs:\n  couverture:\n    timeout-minutes: 20\n"
+                                       "  suite:\n    needs: couverture\n"
+                                       "    uses: ./.github/workflows/c.yml\n",
+            ".github/workflows/c.yml": "jobs:\n  x:\n    timeout-minutes: 75\n"
+                                       "  y:\n    needs: x\n",
+            ".github/workflows/b.yml": "jobs:\n  w:\n    timeout-minutes: 5\n"}
+        self.assertEqual(self.bound(files, ".github/workflows/a.yml",
+                                    ".github/workflows/b.yml"),
+                         (q + 20) + (q + 75) + (q + train_ci.GITHUB_JOB_TIMEOUT_MINUTES))
+
+    def test_max_parallel_serializes_the_matrix(self):
+        q = train_ci.JOB_QUEUE_MINUTES
+        job = "jobs:\n  m:\n    timeout-minutes: 10\n    strategy:\n%s"
+        static = ("      max-parallel: 2\n      matrix:\n        a: [1, 2, 3]\n"
+                  "        include: [{a: 4}, {a: 5}]\n")
+        self.assertEqual(self.bound({".github/workflows/a.yml": job % static}), 3 * (q + 10))
+        free = "      matrix:\n        a: [1, 2, 3]\n"
+        self.assertEqual(self.bound({".github/workflows/a.yml": job % free}), q + 10)
+        choice = ("      max-parallel: ${{ inputs.full && 4 || 12 }}\n"
+                  "      matrix:\n        part: ${{ fromJSON(needs.plan.outputs.p) }}\n")
+        self.assertEqual(self.bound({".github/workflows/a.yml": job % choice}),
+                         64 * (q + 10))
+        # `a || b && 4 || 12` peut valoir `a` : une seule à la fois.
+        loose = ("      max-parallel: ${{ inputs.n || inputs.f && 4 || 12 }}\n"
+                 "      matrix:\n        a: [1, 2, 3]\n")
+        self.assertEqual(self.bound({".github/workflows/a.yml": job % loose}), 3 * (q + 10))
+
+    def test_unprovable_bound_is_refused(self):
         for text in ("jobs:\n  x:\n    timeout-minutes: ${{ inputs.t }}\n",
                      "jobs:\n  x:\n    timeout-minutes: 0\n",
-                     "jobs:\n  x:\n    uses: o/r/.github/workflows/c.yml@main\n"):
-            directory, plan = self.repo({".github/workflows/a.yml": text})
-            with self.assertRaises(train.TrainError):
-                self.adapter(directory, ".github/workflows/a.yml").run_bound_minutes(plan)
+                     "jobs:\n  x:\n    uses: o/r/.github/workflows/c.yml@main\n",
+                     "jobs:\n  x:\n    needs: y\n  y:\n    needs: x\n",
+                     "jobs:\n  x:\n    needs: inconnu\n"):
+            with self.subTest(text=text), self.assertRaises(train.TrainError):
+                self.bound({".github/workflows/a.yml": text})
+        with self.assertRaises(train.TrainError):
+            self.bound({".github/workflows/a.yml": "jobs:\n  x:\n    uses: ./.github/workflows/a.yml\n"})
 
 
 if __name__ == "__main__":
