@@ -14,6 +14,7 @@
         "U"
       ],
       "modules": [
+        "test_10831_credential_probe_scope",
         "test_1256_ci_runners",
         "test_2340_auditeur_role",
         "test_2449_garde_mecanique",
@@ -197,6 +198,7 @@
         "U"
       ],
       "modules": [
+        "test_10831_credential_probe_scope",
         "test_1256_ci_runners",
         "test_2340_auditeur_role",
         "test_2449_garde_mecanique",
