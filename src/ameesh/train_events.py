@@ -13,7 +13,11 @@ from . import config, merge_queue, plan_git, storage
 
 CHANNEL = "ameesh_train"
 SCHEMA = "ameesh-train-wakeup/1"
-KINDS = ("ci-terminal", "verdict", "fire", "requalification-request", "abandon-request")
+#: #10875: "enrollment" is emitted when a lot enters its target's queue outside
+#: the train's own lease (`ameesh work queue add`, packet enrollment): a lot
+#: whose verdict came earlier would otherwise wait for the next packet slot.
+KINDS = ("ci-terminal", "verdict", "fire", "requalification-request", "abandon-request",
+         "enrollment")
 #: #7806: a requalification request names only its project (the requester may
 #: run on a host that carries no train configuration, so no target is known
 #: there). This hint is project-scoped and deliberately carries no target.

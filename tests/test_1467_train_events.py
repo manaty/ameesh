@@ -338,6 +338,61 @@ class TrainEventTransactionTest(PgTestCase):
         work.milestone(self.db, item["id"], "frozen", sha="a" * 40, actor="fixture")
         self.assertIsNone(listener.wait(0.1))
 
+    def test_queue_add_wakes_the_train_after_commit_unless_the_train_holds_the_lease(self):
+        """#10875: a lot reviewed earlier and queued later woke nothing, and
+        waited for the next packet slot (#10137, 19/12/2026)."""
+        item = work.add(self.db, title="enrollment fixture", app="event-test",
+                        source="fixture", estimate=5, estimate_source="fixture",
+                        actor="fixture")
+        work.set_branch(self.db, item["id"], "lot/enroll", "origin/main", actor="fixture")
+        storage.of(self.db).work.add_milestone(
+            item["id"], "frozen", sha="a" * 40, actor="fixture", verdict=None, note="")
+        listener = self.listener()
+        st = storage.of(self.db).work
+        with self.assertRaisesRegex(RuntimeError, "rollback"):
+            with self.db.transaction() as tx:
+                self.assertIsNotNone(storage.of(tx).work.queue_add(
+                    item["id"], target="origin/main", frozen_sha="a" * 40,
+                    note="queued", actor="pilot"))
+                raise RuntimeError("rollback")
+        self.assertIsNone(listener.wait(0.1), "rolled-back entry emitted a hint")
+        with self.db.transaction() as tx:
+            self.assertIsNotNone(storage.of(tx).work.queue_add(
+                item["id"], target="origin/main", frozen_sha="a" * 40,
+                note="queued", actor="pilot"))
+            self.assertIsNone(listener.wait(0.1), "hint escaped before commit")
+        signal = json.loads(listener.wait(3)["payload"])
+        self.assertEqual((signal["kind"], signal["project"], signal["target"]),
+                         ("enrollment", "event-test", "main"))
+        # The train's own write, under its lease, does not wake it again.
+        st.queue_remove(item["id"], note="out", actor="pilot")
+        self.assertIsNone(listener.wait(0.1))
+        epoch = st.land_lock("event-test:main", "train", 60)
+        self.assertIsNotNone(epoch)
+        self.assertIsNotNone(st.queue_add(
+            item["id"], target="origin/main", frozen_sha="a" * 40, note="train",
+            actor="train", lease=("event-test:main", "train", epoch)))
+        self.assertIsNone(listener.wait(0.2), "the train's own entry woke it")
+        # A lot with no train subject keeps its entry and emits nothing.
+        bare = work.add(self.db, title="bare fixture", app="", source="fixture",
+                        estimate=5, estimate_source="fixture", actor="fixture")
+        storage.of(self.db).work.add_milestone(
+            bare["id"], "frozen", sha="b" * 40, actor="fixture", verdict=None, note="")
+        self.assertIsNotNone(st.queue_add(
+            bare["id"], target="origin/main", frozen_sha="b" * 40, note="queued",
+            actor="pilot"))
+        self.assertIsNone(listener.wait(0.1))
+
+    def test_enrollment_hint_routes_to_its_project_and_target(self):
+        service = train_runner.Service(types.SimpleNamespace(schema="test_mesh"),
+            [types.SimpleNamespace(project=types.SimpleNamespace(
+                name="p", target="refs/remotes/origin/develop"))],
+            stop=threading.Event(), report=mock.Mock())
+        service.pending.clear()
+        self.assertFalse(service.event(kind="enrollment", project="p", target="main"))
+        self.assertTrue(service.event(kind="enrollment", project="p", target="develop"))
+        self.assertEqual(service.pending, {0})
+
     def packet(self):
         project = types.SimpleNamespace(name="event-test", target="develop")
         ledger = train_store.Ledger(self.db, project, "develop", "events")
