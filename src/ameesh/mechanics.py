@@ -208,7 +208,11 @@ _DEPLOYED_KEYS = ("staging_missed_releases", "root_age_seconds",
 _AUTO_TAKE_KEYS = ("excluded_families", "expire")
 #: #4448 : clés du bloc optionnel `session` (rotation par harnais) ; #6046 :
 #: `by_role`, les réglages de contexte par classe de rôle
-_SESSION_KEYS = ("max_tokens", "max_tokens_by_harness", "by_role")
+_SESSION_KEYS = ("max_tokens", "max_tokens_by_harness", "by_role",
+                 "role_resume_idle_seconds")
+#: #10829 : silence (s) au-delà duquel une session de rôle Claude n'est plus
+#: reprise pour du courrier non urgent, sous le TTL d'une heure du cache
+ROLE_RESUME_IDLE_SECONDS = 55 * 60
 #: #6046 : réglages admis sous `session.by_role.<classe>`
 ROLE_SETTINGS = ("turn_reread_budget", "compact_tokens")
 #: #6040 : plus petit seuil de compaction native admis (jamais 0 : compaction
@@ -405,11 +409,16 @@ class Session:
 
     #6046 : `by_role` porte les réglages de contexte d'une classe de rôle
     (`((classe, ((clé, valeur), …)), …)`, `()` si aucun) ; ils ne passent
-    qu'après le réglage propre de l'agent."""
+    qu'après le réglage propre de l'agent.
+
+    #10829 : `role_resume_idle_seconds`, le silence au-delà duquel une session
+    de rôle Claude n'est plus reprise pour du courrier non urgent (`None` :
+    clé absente, défaut `ROLE_RESUME_IDLE_SECONDS` ; `0` : jamais de brief)."""
 
     max_tokens: int
     by_harness: tuple[tuple[str, int], ...] = ()
     by_role: tuple[tuple[str, tuple[tuple[str, int], ...]], ...] = ()
+    role_resume_idle_seconds: int | None = None
 
     def max_tokens_for(self, harness: str) -> float:
         """Le seuil du harnais, sinon la valeur commune du bloc."""
@@ -439,6 +448,8 @@ class Session:
                 name: value for name, value in self.by_harness}
         if self.by_role:
             out["by_role"] = {name: dict(settings) for name, settings in self.by_role}
+        if self.role_resume_idle_seconds is not None:
+            out["role_resume_idle_seconds"] = self.role_resume_idle_seconds
         return out
 
 
@@ -1345,8 +1356,14 @@ def _session(value, where: str, families: tuple[str, ...]) -> Session:
                 % (where, name, ", ".join(families)))
         items.append((name, _positive_int(
             tokens, "%s.max_tokens_by_harness.%s" % (where, name))))
+    idle = data.get("role_resume_idle_seconds")
+    if idle is not None and (isinstance(idle, bool) or not isinstance(idle, int)
+                             or idle < 0):
+        raise MechanicsError("%s.role_resume_idle_seconds: a non-negative integer "
+                             "is required" % where)
     return Session(max_tokens=common, by_harness=tuple(sorted(items)),
-                   by_role=_by_role(data.get("by_role", {}), where + ".by_role"))
+                   by_role=_by_role(data.get("by_role", {}), where + ".by_role"),
+                   role_resume_idle_seconds=idle)
 
 
 def _by_role(value, where: str) -> tuple[tuple[str, tuple[tuple[str, int], ...]], ...]:
@@ -1787,6 +1804,18 @@ def session_max_tokens(cfg, harness: str, fallback: float) -> float:
     except Exception:  # noqa: BLE001 — canon absent/illisible : repli local, jamais fatal
         return float(fallback)
     return document.session_max_tokens(harness, fallback)
+
+
+def role_resume_idle_seconds(cfg) -> int:
+    """#10829 : le silence (s) au-delà duquel une session de rôle Claude n'est
+    plus reprise pour du courrier non urgent. `session.role_resume_idle_seconds`
+    du canon appliqué fait foi (`0` : toujours reprendre) ; canon absent ou
+    illisible, bloc ou clé absents : `ROLE_RESUME_IDLE_SECONDS` (55 min, sous
+    le TTL d'une heure du cache de prompt)."""
+    block = session_block(cfg)
+    if block is None or block.role_resume_idle_seconds is None:
+        return ROLE_RESUME_IDLE_SECONDS
+    return block.role_resume_idle_seconds
 
 
 def session_block(cfg) -> Session | None:
