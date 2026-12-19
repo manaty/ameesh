@@ -531,6 +531,54 @@ class AuthBlockedLotTest(_Base):
         self.assertEqual(resumed.state["auth_blocked_closures"], {})
         self.assertEqual(len(_desktop_log(self.desk)), 2)
 
+    def test_pending_recovery_interrupted_before_state_save_reuses_episode_lot(self):
+        alert = _blocked(since=self.now)
+        key = notify.key_of(alert)
+        notifier = self.notifier(self.ncfg())
+        with mock.patch.object(auth_blocked_lots, "ensure_lot",
+                               side_effect=RuntimeError("db down")):
+            self.passe(notifier, [alert])
+            self.now += 60
+            self.passe(notifier, [])
+            self.now += notify.AUTH_BLOCKED_GAP_S
+            self.passe(notifier, [])
+        persisted = self.persisted(notifier.state)
+        self.assertTrue(persisted["auth_blocked_pending"][key]["resolved"])
+        self.assertIsNone(persisted["auth_blocked_pending"][key]["lot"])
+        # première reprise : lot créé, événements écrits, lot clos, mais le
+        # processus s'arrête avant la sauvegarde de l'état (`persisted` reste
+        # l'état d'avant la reprise)
+        first = self.notifier(self.ncfg(), state=self.persisted(persisted))
+        self.now += 60
+        self.passe(first, [])
+        [lot] = self.lots()
+        self.assertEqual(work.get(self.db, lot["id"])["state"], "closed")
+        self.assertEqual(len(self.raised(alert)), 1)
+        self.assertEqual(len(self.resolved(alert)), 1)
+        # redémarrage depuis l'état réellement persisté (pending sans lot) :
+        # l'identité de l'épisode retrouve le lot déjà créé, sans fausse
+        # récidive ni seconde paire d'événements
+        second = self.notifier(self.ncfg(), state=self.persisted(persisted))
+        self.now += 60
+        self.passe(second, [])
+        self.assertEqual(len(self.lots()), 1)
+        self.assertEqual(work.get(self.db, lot["id"])["state"], "closed")
+        self.assertEqual(len(self.raised(alert)), 1)
+        self.assertEqual(len(self.resolved(alert)), 1)
+        self.assertEqual(self.raised(alert)[0]["data"].get("lot"),
+                         int(lot["id"]))
+        self.assertEqual(self.resolved(alert)[0]["data"].get("lot"),
+                         int(lot["id"]))
+        self.assertEqual(second.state["auth_blocked_pending"], {})
+        self.assertEqual(second.state["auth_blocked_closures"], {})
+        # une passe suivante depuis le même état persisté ne crée rien de plus
+        third = self.notifier(self.ncfg(), state=self.persisted(persisted))
+        self.now += 60
+        self.passe(third, [])
+        self.assertEqual(len(self.lots()), 1)
+        self.assertEqual(len(self.raised(alert)), 1)
+        self.assertEqual(len(self.resolved(alert)), 1)
+
     def test_pending_journal_episode_recovers_after_disappearance(self):
         alert = _blocked(since=self.now)
         key = notify.key_of(alert)

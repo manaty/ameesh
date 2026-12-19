@@ -4619,11 +4619,14 @@ class Notifier:
                 pass
         return alert
 
-    def _queue_auth_blocked_pending(self, alert: dict, now=None) -> None:
+    def _queue_auth_blocked_pending(self, alert: dict, now=None,
+                                    episode_ref=None) -> None:
+        from . import auth_blocked_lots
         key = key_of(alert)
         pending = self._auth_blocked_pending_state()
         record = pending.get(key)
         snapshot = self._auth_blocked_pending_alert(alert)
+        ref = episode_ref or auth_blocked_lots.episode_ref(alert, key=key)
         if not isinstance(record, dict):
             if now is None:
                 clock = getattr(self, "clock", None)
@@ -4634,14 +4637,22 @@ class Notifier:
                 "lot": None,
                 "resolved": False,
                 "queued_ts": float(now),
+                "episode_ref": ref,
             }
             self.delivery_dirty = True
             return
+        changed = False
+        if not record.get("episode_ref"):
+            record["episode_ref"] = ref
+            changed = True
         if record.get("alert") != snapshot:
             record["alert"] = snapshot
+            changed = True
+        if changed:
             self.delivery_dirty = True
 
     def _mark_auth_blocked_pending_resolved(self, key, alert, now=None) -> None:
+        from . import auth_blocked_lots
         pending = self._auth_blocked_pending_state()
         record = pending.get(key)
         snapshot = self._auth_blocked_pending_alert(alert)
@@ -4654,8 +4665,11 @@ class Notifier:
                 clock = getattr(self, "clock", None)
                 now = clock() if callable(clock) else time.time()
             record = {"key": key, "alert": snapshot, "lot": None,
-                      "resolved": False, "queued_ts": float(now)}
+                      "resolved": False, "queued_ts": float(now),
+                      "episode_ref": auth_blocked_lots.episode_ref(alert)}
             pending[key] = record
+        if not record.get("episode_ref"):
+            record["episode_ref"] = auth_blocked_lots.episode_ref(alert)
         if record.get("alert") != snapshot:
             record["alert"] = snapshot
         if alert.get("lot") is not None and record.get("lot") is None:
@@ -4713,12 +4727,17 @@ class Notifier:
                 record["resolved_ts"] = float(now)
                 changed = True
             alert = self._auth_blocked_pending_with_lot(record)
+            ref = record.get("episode_ref")
+            if not isinstance(ref, str) or not ref:
+                ref = auth_blocked_lots.episode_ref(alert, key=key)
+                record["episode_ref"] = ref
+                changed = True
             lot_id = record.get("lot")
             if lot_id is None:
                 try:
                     created = auth_blocked_lots.ensure_lot(
                         db, alert, cfg=self.cfg, router=router, now=now,
-                        log=self.log, closing=closing)
+                        log=self.log, closing=closing, episode=ref)
                 except Exception as exc:  # noqa: BLE001 — reprise ultérieure
                     self.log("[auth_blocked] pending lot not created: %s"
                              % _clean(_scrub(exc, ()), 160))
@@ -4801,22 +4820,27 @@ class Notifier:
                 existing = (entry.get("alert") or {}).get("lot")
             if existing is None and saved is not None:
                 existing = saved.get("lot")
+            ref = None
+            if isinstance(pending_record, dict):
+                ref = pending_record.get("episode_ref")
+            if not isinstance(ref, str) or not ref:
+                ref = auth_blocked_lots.episode_ref(alert, key=key)
             try:
                 if existing is not None:
                     lot_id = int(existing)
                 else:
                     created = auth_blocked_lots.ensure_lot(
                         db, alert, cfg=self.cfg, router=router, now=now,
-                        log=self.log, closing=closing)
+                        log=self.log, closing=closing, episode=ref)
                     lot_id = int(created["lot"]) if created else None
             except Exception as exc:  # noqa: BLE001 — la passe continue
                 self.log("[auth_blocked] follow-up lot not linked: %s"
                          % _clean(_scrub(exc, ()), 160))
-                self._queue_auth_blocked_pending(alert, now)
+                self._queue_auth_blocked_pending(alert, now, episode_ref=ref)
                 deferred.add(key)
                 continue
             if lot_id is None:
-                self._queue_auth_blocked_pending(alert, now)
+                self._queue_auth_blocked_pending(alert, now, episode_ref=ref)
                 deferred.add(key)
                 continue
             alert["lot"] = lot_id
@@ -4826,6 +4850,7 @@ class Notifier:
             if saved is not None:
                 saved["lot"] = lot_id
             if isinstance(pending_record, dict):
+                pending_record["episode_ref"] = ref
                 pending_record["lot"] = lot_id
                 pending_record["alert"] = self._auth_blocked_pending_alert(alert)
                 self.delivery_dirty = True

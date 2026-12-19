@@ -1182,7 +1182,8 @@ def _decision_lot(db: Db, *, title: str, requester: str, app: str, cfg=None) -> 
 
 def _human_followup_lot(db: Db, *, title: str, source: str = "", app: str = "",
                         body: str = "", assignee: str, priority: int | None = 2,
-                        note: str = "", actor: str = SYSTEM_SENDER, cfg=None) -> dict:
+                        note: str = "", actor: str = SYSTEM_SENDER, cfg=None,
+                        unique_ref: str | None = None) -> dict:
     """#10847 : lot de suivi créé par la mécanique pour un geste humain.
 
     Comme un lot de décision (#540), il ne va pas dans la file d'équipe et
@@ -1193,7 +1194,7 @@ def _human_followup_lot(db: Db, *, title: str, source: str = "", app: str = "",
     return _create(db, title=title, type="evolution", source=source, app=app,
                    body=body, assignee=assignee, priority=priority, note=note,
                    actor=actor, cfg=cfg, team_queue=False, footprint=[],
-                   impact=None)
+                   impact=None, unique_ref=unique_ref)
 
 
 def _is_vehicle_branch(branch) -> bool:

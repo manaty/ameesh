@@ -23,7 +23,11 @@ l'instant d'épisode, ni `lot`, ni `title`) sert de `source` au lot :
   `alert.raised` / `alert.resolved` portent le `lot` du suivi ; une levée
   dont le lot n'a pas pu être créé attend la passe suivante, et l'écriture
   d'un événement déjà présent pour la même clé et le même lot est idempotente
-  après une interruption.
+  après une interruption ;
+* chaque lot porte l'identité durable de son épisode (`unique_ref`, dérivée
+  de la cause, de la clé de notification et de `since`) : une reprise après
+  arrêt avant sauvegarde de l'état retrouve le lot déjà créé, même clos, sans
+  ouvrir de fausse récidive ni doubler la paire d'événements.
 
 Aucune migration : `work_items.source` (index 0492) et le `data` JSONB des
 événements suffisent. Les écritures sont sérialisées par un verrou consultatif
@@ -31,6 +35,7 @@ sur la source, comme les empreintes (#3607).
 """
 from __future__ import annotations
 
+import hashlib
 import time
 
 from . import exploitation, storage, work
@@ -48,6 +53,28 @@ def source_for(alert: dict) -> str:
              if key not in ("lot", "title")}
     clean["type"] = "auth_blocked"
     return exploitation.alert_cause_key(clean) or "auth_blocked"
+
+
+def episode_ref(alert: dict, key: str | None = None) -> str:
+    """#10847 : identité durable d'un épisode, portée par le lot (`unique_ref`).
+
+    Une récidive de la même cause a la même clé de notification ; l'instant
+    `since` distingue les épisodes. Le hachage borne la clé et la sépare des
+    autres usages de `unique_ref`. Relue par le magasin à la création, elle
+    rend le lot déjà créé pour cet épisode même après une interruption qui
+    n'aurait pas sauvegardé l'état de notification."""
+    if key is None:
+        from . import notify as notify_mod
+        key = notify_mod.key_of(alert)
+    source = source_for(alert)
+    since = alert.get("since") if isinstance(alert, dict) else None
+    try:
+        since_token = "%.6f" % float(since) if since is not None else ""
+    except (TypeError, ValueError):
+        since_token = repr(since)
+    digest = hashlib.sha256(
+        ("%s|%s|%s" % (source, key, since_token)).encode("utf-8")).hexdigest()
+    return "auth_blocked:episode:" + digest
 
 
 def _text(value, limit: int = 240) -> str:
@@ -146,7 +173,8 @@ def _is_open(row: dict) -> bool:
 
 def ensure_lot(db, alert: dict, *, cfg=None, router=None, human: str | None = None,
                actor: str = work.SYSTEM_SENDER, now=None, log=None,
-               closing: set[int] | None = None) -> dict | None:
+               closing: set[int] | None = None,
+               episode: str | None = None) -> dict | None:
     """Rattache `alert` à son lot de suivi ouvert, ou en ouvre un.
 
     Rend `{lot, created, recurrence_of, source}` ; `None` si aucun humain
@@ -154,6 +182,9 @@ def ensure_lot(db, alert: dict, *, cfg=None, router=None, human: str | None = No
     consultatif sur la source, un seul lot ouvert existe par cause. Un lot
     dont la clôture est en attente (`closing`, intention durable #10847)
     n'est jamais réutilisé : le nouvel épisode ouvre une récidive explicite.
+    Chaque lot porte l'identité durable de son épisode (`unique_ref`, #10847) :
+    un appel rejoué après une interruption rend ce lot, même clos, au lieu
+    d'ouvrir une fausse récidive.
     """
     if not isinstance(alert, dict) or alert.get("type") != "auth_blocked":
         return None
@@ -171,6 +202,7 @@ def ensure_lot(db, alert: dict, *, cfg=None, router=None, human: str | None = No
                 "for %s" % source)
         return None
     app = _project_for(db, alert, cfg)
+    ref = episode or episode_ref(alert)
     with db.transaction() as tx:
         tx.query("SELECT pg_advisory_xact_lock(hashtextextended(lower(%s), 0))",
                  (source,))
@@ -192,9 +224,15 @@ def ensure_lot(db, alert: dict, *, cfg=None, router=None, human: str | None = No
             source=source, app=app, body=_body(
                 alert, source, previous if recurrence else None),
             assignee=human, priority=2, actor=actor, cfg=cfg,
+            unique_ref=ref,
             note=("récidive du lot #%d (alerte auth_blocked close)" % previous_id
                   if recurrence else
                   "alerte auth_blocked rattachée à un lot de suivi (#10847)"))
+        if item.get("existing"):
+            # #10847 : l'épisode avait déjà son lot (interruption avant la
+            # sauvegarde de l'état) ; c'est le même épisode, pas une récidive.
+            return {"lot": int(item["id"]), "created": False,
+                    "recurrence_of": None, "source": source}
         return {"lot": int(item["id"]), "created": True,
                 "recurrence_of": previous_id if recurrence else None,
                 "source": source}
