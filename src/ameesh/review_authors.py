@@ -398,9 +398,13 @@ def _warm_main(path: str) -> int:
         except OSError:
             return 0                   # une chauffe de cette tranche tourne déjà
         with sweep_deadline(WARM_BUDGET_S, "warm"):
+            # B/P1 cx2, ds (gel ad4ea6d9e) : une entrée au-delà de
+            # MAX_ENTRY_BYTES ne vivait que dans le mémo de ce processus et
+            # mourait avec lui ; la chauffe la publie (plafond propre).
             found = grep_cache.cached(repo, rev, mode, patterns,
                                       _sweep_compute(repo, rev, mode, patterns),
-                                      wait=WARM_BUDGET_S)
+                                      wait=WARM_BUDGET_S,
+                                      max_entry_bytes=grep_cache.WARM_MAX_ENTRY_BYTES)
         return 0 if found is not None else 1
     finally:
         os.close(fd)

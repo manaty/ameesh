@@ -51,6 +51,9 @@ class WarmTest(unittest.TestCase):
         switch = mock.patch.object(grep_cache, "ENABLED", True)
         switch.start()
         self.addCleanup(switch.stop)
+        procs = mock.patch.object(review_authors, "_WARM_PROCS", [], create=True)
+        procs.start()
+        self.addCleanup(procs.stop)
         canon._content_cache_clear()
         self.addCleanup(canon._content_cache_clear)
         # Plus de lignes que TREE_LINES_WHOLE_MAX : lecture complète (-G).
@@ -177,6 +180,31 @@ class WarmTest(unittest.TestCase):
                 proc.wait(timeout=60)
             return
         self.fail("the detached warm never filled the host cache")
+
+    def test_an_oversized_entry_warmed_in_another_process_is_served(self):
+        """B/P1 cx2, ds : au-delà de MAX_ENTRY_BYTES, l'entrée chauffée est
+        publiée et relue par un autre processus, pas seulement mémoïsée."""
+        small = mock.patch.object(grep_cache, "MAX_ENTRY_BYTES", 1)
+        entry = mock.patch.object(
+            review_authors, "WARM_ENTRY",
+            "import sys; from ameesh import grep_cache, review_authors; "
+            "grep_cache.MAX_ENTRY_BYTES = 1; "
+            "sys.exit(review_authors._warm_main(sys.argv[1]))")
+        with small, entry:
+            # Un passage qui finit son balayage ne publie pas l'entrée trop
+            # grosse : le processus suivant n'a rien sur disque.
+            self.assertEqual(self.passage()[0], {"un = 1"})
+            self.assertEqual(grep_cache.stats()["oversized"], 1)
+            with self.over_budget():
+                with self.assertRaises(review_authors.SweepDeadline):
+                    self.passage()
+            for proc in review_authors._WARM_PROCS:
+                self.assertEqual(proc.wait(timeout=60), 0)
+            with self.over_budget():
+                found, sweep = self.passage()   # mémo vidé : lu sur disque
+        self.assertEqual(found, {"un = 1"})
+        self.assertEqual(sweep.tripped, "")
+        self.assertEqual(grep_cache.stats()["memo_hits"], 0)
 
 
 if __name__ == "__main__":
