@@ -22,6 +22,7 @@ import tempfile
 from dataclasses import dataclass
 
 from . import migrations, plan_git, resolutions, staging_migrations
+from .db import DbError, is_unique_violation
 from .train import MemberDeferred, TrainError
 
 #: a numbered migration file, any width (Nexlink 3, ameesh 4)
@@ -31,6 +32,8 @@ COMPANION = re.compile(r"^(\d+)([_-])(.*)$")
 MAX_NUMBER = 9999
 #: modes Git may report for a regular file; a symlink or submodule is refused
 REGULAR = ("100644", "100755")
+#: #10845 : suffix of a slot the train derived from a named slot
+_CARRIED = re.compile(r"\.train-\d+$")
 
 
 @dataclass(frozen=True)
@@ -554,9 +557,9 @@ class Allocator:
         mapping keeps it meaningful until the lot lands and ``landed`` frees
         the whole set.
 
-        #10582 : a number the lot already holds in a named slot (L122
-        ``--slot``) is checked, never re-reserved through the legacy path
-        (which refuses named lots). ``base`` is the composed prefix.
+        #10582, #10845 : a lot holding named slots (L122 ``--slot``) is
+        covered by them (``_named``), never through the legacy path (which
+        refuses named lots). ``base`` is the composed prefix.
         """
         from . import work
 
@@ -606,41 +609,54 @@ class Allocator:
 
     def _named(self, row: dict, path: str, old: int, number: int,
                target: Layout, base: str | None) -> bool:
-        """#10582 : True when ``old`` is the number of an active named slot of
-        the lot that stays valid for this composition, which then needs no
-        new reservation. The slot must concord with the composed repository
-        and target branch, its ``targetSha`` must be an ancestor of ``base``
-        and its number still free there; otherwise the member is deferred.
-        A renumbered named slot is deferred too: re-reserving it is the
-        slot owner's explicit act, never a legacy number added here.
-        False (no active named slot holds ``old``) keeps the legacy path and
-        its guard against named lots unchanged. Nothing is written.
+        """#10582, #10845 : True when the lot's named slots cover ``number``
+        for this composition; False only for a lot without an active named
+        slot, which keeps the legacy path and its guard. A named lot never
+        reaches the legacy path: it is covered here or deferred.
+
+        The slot is the one holding ``old`` (the frozen file's number), else
+        the lot's only original named slot, whatever the file's number. It must
+        concord with the composed repository and target branch, its
+        ``targetSha`` must be an ancestor of ``base`` and ``number`` must be
+        free there. A ``number`` the lot already holds on that target is
+        covered as is; otherwise ``number`` is reserved
+        on the derived slot ``<slot>.train-<number>`` (same target and
+        targetSha), under the repository lock and journaled; the slot keeps its
+        number until landing releases the whole set (#2481). A replay finds
+        the derived slot and writes nothing.
         """
-        from . import merge_queue, storage
+        from . import merge_queue, storage, work
 
         lot = int(row["work_item_id"])
         try:
             rows = storage.of(self.db).migration_reservations.for_lot(lot)
         except Exception as exc:
             raise TrainError("cannot read migration slots of lot #%s: %s" % (lot, exc)) from exc
-        holding = [slot for slot in rows
-                   if slot["status"] == "reserved" and int(slot["number"]) == int(old)
-                   and slot["slot"] != "default"
-                   and not (slot["slot"] == "legacy-%d" % int(slot["number"])
-                            and slot.get("target_sha") is None)]
-        if not holding:
+        named = [slot for slot in rows
+                 if slot["status"] == "reserved" and slot["slot"] != "default"
+                 and not (slot["slot"] == "legacy-%d" % int(slot["number"])
+                          and slot.get("target_sha") is None)]
+        if not named:
             return False
-        slot = holding[0]
+        if any(int(slot["work_item_id"]) != lot for slot in named):
+            raise TrainError("migration slots of lot #%s read from another lot" % lot)
+        holding = [slot for slot in named if int(slot["number"]) == int(old)]
+        origins = [slot for slot in named if not _CARRIED.search(slot["slot"])]
+        if holding:
+            slot = holding[0]
+        elif len(origins) == 1:
+            slot = origins[0]
+        else:
+            raise MemberDeferred(row, "migration %s -> %s: lot #%s holds named slots %s, none "
+                                 "at %s: rename the frozen file to its slot's number, or "
+                                 "release the slots (`ameesh work migration %s --slot <slot> "
+                                 "--release --target-branch <branch> --target-sha <sha>`)" % (
+                                     target.label(old), target.label(number), lot,
+                                     ", ".join("%s (%s)" % (s["slot"], target.label(s["number"]))
+                                               for s in origins or named),
+                                     target.label(old), lot))
         where = "migration %s -> %s: named slot %s of lot #%s" % (
             target.label(old), target.label(number), slot["slot"], lot)
-        if int(slot["work_item_id"]) != lot:
-            raise TrainError("%s read from lot #%s" % (where, slot["work_item_id"]))
-        if number != old:
-            raise MemberDeferred(row, "%s holds %s; the composition needs %s: release and "
-                                 "reserve the slot again on the target (`ameesh work "
-                                 "migration %s --slot %s`)" % (
-                                     where, target.label(old), target.label(number),
-                                     lot, slot["slot"]))
         host, _, repo = merge_queue.source_of(path).partition("/")
         composed = "github.com/" + repo.lower() if (
             host.split(":", 1)[0].lower() == "github.com") else host + "/" + repo
@@ -665,6 +681,27 @@ class Allocator:
         if present:
             raise MemberDeferred(row, "%s: %s already on the composed base (%s)" % (
                 where, target.label(number), ", ".join(sorted(present)[:3])))
+        if any(int(held["number"]) == int(number)
+               and (held["target_repo"], held["target_branch"])
+               == (slot["target_repo"], slot["target_branch"]) for held in named):
+            return True
+        carried = "%s.train-%04d" % (_CARRIED.sub("", slot["slot"]), int(number))
+        try:
+            result = storage.of(self.db).migration_reservations.carry(
+                lot, slot, carried, int(number), actor=self.actor)
+        except DbError as exc:
+            if not is_unique_violation(exc, "work_migration_reservations_active_idx"):
+                raise TrainError("%s: cannot reserve %s: %s" % (
+                    where, target.label(number), exc)) from exc
+            slug = slot["target_repo"].split("/", 1)[-1]
+            holder = storage.of(self.db).work.migration_holder(int(number), slug)
+            raise MemberDeferred(row, _DEFERRED % (
+                target.label(old), target.label(number), work.MIGRATION_HELD % (
+                    target.label(number), slug, holder["id"] if holder else "?",
+                    holder["title"] if holder else "concurrent reservation",
+                    "; named slot %s of lot #%s not carried" % (slot["slot"], lot)))) from exc
+        if isinstance(result, dict) and "error" in result:
+            raise MemberDeferred(row, "%s: %s" % (where, result["error"]))
         return True
 
     def landed(self, plan: dict, *, path: str | None = None) -> list[str]:

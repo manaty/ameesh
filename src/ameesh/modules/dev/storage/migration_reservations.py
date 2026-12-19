@@ -135,3 +135,35 @@ class MigrationReservations(DevDomain, Contract):
                 self._journal(tx, row, actor, 'reserved')
                 result.append(row)
             return result
+
+    def carry(self, item_id, source, slot, number, *, actor):
+        with self.db.transaction() as tx:
+            api = MigrationReservations(tx)
+            api.lock_target(source['target_repo'], source['target_branch'])
+            lot = tx.query('SELECT id, state FROM work_items WHERE id = %s FOR UPDATE',
+                           (item_id,))
+            if not lot:
+                return {'error': 'unknown lot'}
+            if lot[0]['state'] in lifecycle.COMPLETED:
+                return {'error': 'lot already finished: no reservation'}
+            rows = {row['slot']: row for row in tx.query(
+                'SELECT ' + _COLUMNS + ' FROM work_migration_reservations'
+                ' WHERE work_item_id = %s FOR UPDATE', (item_id,))}
+            if rows.get(source['slot']) != source or source['status'] != 'reserved':
+                return {'error': 'slot %s changed meanwhile; retry' % source['slot']}
+            live = rows.get(slot)
+            if live and live['status'] == 'reserved' and int(live['number']) == int(number):
+                return live
+            if live and live['status'] == 'landed':
+                return {'error': 'landed slot cannot reserve again'}
+            row = tx.query('INSERT INTO work_migration_reservations'
+                           ' (work_item_id, slot, number, project, target_repo, target_branch, target_sha, status)'
+                           ' VALUES (%s, %s, %s, %s, %s, %s, %s, %s)'
+                           ' ON CONFLICT (work_item_id, slot) DO UPDATE SET number = excluded.number,'
+                           ' target_sha = excluded.target_sha, status = excluded.status,'
+                           ' updated_at = now() RETURNING ' + _COLUMNS,
+                           (item_id, slot, int(number), source['project'], source['target_repo'],
+                            source['target_branch'], source['target_sha'], 'reserved'))[0]
+            self._journal(tx, row, actor, 'reserved by the train from slot %s %s (#10845)' % (
+                source['slot'], source['number']))
+            return row
