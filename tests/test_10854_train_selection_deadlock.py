@@ -25,6 +25,7 @@ from ameesh import staging_union, train, train_git, train_migrations, train_runt
 
 from . import test_10724_train_migration_alert as transfer_10724
 from .test_1467_train import MemoryPorts, row
+from .test_l160b_radar import git_env
 
 
 class WavePorts(MemoryPorts):
@@ -240,10 +241,9 @@ for _name in [name for name in vars(transfer_10724.TransferTest) if name.startsw
 
 
 def _git(path, *args):
+    # hermetic to the host's git configuration (merge.ff, rerere…, #1943)
     return subprocess.run(["git", "-C", path, *args], check=True, capture_output=True,
-                          text=True, env=dict(os.environ, GIT_AUTHOR_NAME="t",
-                                              GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
-                                              GIT_COMMITTER_EMAIL="t@t")).stdout.strip()
+                          text=True, env=git_env()).stdout.strip()
 
 
 def _policy(*names, decision="auto"):
@@ -276,8 +276,8 @@ class CrissCrossUnionTest(GitTest):
     stacked prefix already has #10137, so the merge has two bases."""
 
     def merge(self, rev, files):
-        subprocess.run(["git", "-C", self.repo, "merge", "-q", "--no-commit", rev],
-                       capture_output=True, check=False)
+        subprocess.run(["git", "-C", self.repo, "merge", "-q", "--no-ff", "--no-commit", rev],
+                       capture_output=True, check=False, env=git_env())
         self.commit("merge " + rev[:7], files)
 
     def history(self, changed="auto", target="auto"):
@@ -300,7 +300,7 @@ class CrissCrossUnionTest(GitTest):
     def test_two_bases_verified_against_the_virtual_base(self):
         prefix, b = self.history()
         union = _policy("0846_base", "0847_a", "0847_t", "0848_t2", "0848_b").encode()
-        git = staging_union.Git(self.repo)
+        git = staging_union.Git(self.repo, env=git_env())
         staging_union._verify_commits(git, prefix, b, union)    # no refusal
         with self.assertRaisesRegex(staging_union.UnionRefused, "differs from the key union"):
             staging_union._verify_commits(git, prefix, b, _policy(
@@ -311,7 +311,7 @@ class CrissCrossUnionTest(GitTest):
         # cannot be united, whatever each merge chose
         prefix, b = self.history(changed="manual", target="review")
         with self.assertRaisesRegex(staging_union.UnionRefused, "changed differently"):
-            staging_union._verify_commits(staging_union.Git(self.repo), prefix, b, _policy(
+            staging_union._verify_commits(staging_union.Git(self.repo, env=git_env()), prefix, b, _policy(
                 "0846_base", "0847_a", "0847_t", "0848_t2", "0848_b").encode())
 
 
