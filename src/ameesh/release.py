@@ -468,19 +468,30 @@ def _dead_holder(holders: list[dict]) -> bool:
     return any(holder.get("active") is not True for holder in holders)
 
 
+def _holder_lease_identity(holder: dict) -> tuple[str, str]:
+    """#10851: a holder's host and stable execution — the lease when named.
+
+    The lease execution names the same holder through pending (bail),
+    running (whose `execution` is the attempt's run) and held after exit 0;
+    a holder without a lease is named by its execution."""
+    return (str(holder.get("host") or "").strip().lower(),
+            str(holder.get("lease") or holder.get("execution") or "").strip())
+
+
 def _holder_anchor(holders: list[dict]) -> list[list[str]]:
     """#10851: who holds the episode — host and execution, never the state."""
-    return sorted([str(holder.get("host") or "").strip().lower(),
-                   str(holder.get("execution") or "").strip()]
-                  for holder in holders)
+    return sorted([list(entry) for entry in
+                   {_holder_lease_identity(holder) for holder in holders}])
 
 
 def _same_anchor(slot: dict, holders: list[dict]) -> list[list[str]] | None:
     """#10851: the episode's anchor refreshed when the holders keep it, else None.
 
-    Same identity = same host and same execution for every holder; a state
-    change (pending → running → held) keeps it. An execution not yet named
-    when the episode opened (a pending request) is adopted once named."""
+    Same identity = same host and same lease (or execution) for every
+    holder; a state change (pending → running → held) keeps it. An execution
+    not yet named when the episode opened (a pending request) is adopted once
+    named. An anchor stored by an earlier writer under the attempt's run
+    still matches that holder's execution."""
     anchor = slot.get("staging_transient_anchor")
     if not isinstance(anchor, list) or not anchor or not holders:
         return None
@@ -489,13 +500,18 @@ def _same_anchor(slot: dict, holders: list[dict]) -> list[list[str]] | None:
     current = _holder_anchor(holders)
     if len(known) != len(anchor) or len(current) != len(known):
         return None
-    left = list(known)
-    for host, execution in current:
-        match = next((entry for entry in left if entry[0] == host
-                      and (entry[1] == execution or not entry[1])), None)
-        if match is None:
+    matched = set()
+    for holder in holders:
+        host = str(holder.get("host") or "").strip().lower()
+        names = {str(holder.get(field) or "").strip()
+                 for field in ("lease", "execution")} - {""}
+        index = next((i for i, entry in enumerate(known) if entry[0] == host
+                      and (entry[1] in names or not entry[1])), None)
+        if index is None:
             return None
-        left.remove(match)
+        matched.add(index)
+    if len(matched) != len(known):
+        return None
     return current
 
 

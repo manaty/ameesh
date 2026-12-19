@@ -5145,6 +5145,7 @@ def staging_holders(project: ProjectRelease, db) -> list[dict]:
         return []
     holders: list[dict] = []
     sequences = _staging_sequences(db)
+    run_leases: dict[str, str] = {}
 
     def add(holder: dict) -> None:
         if not holder:
@@ -5167,7 +5168,8 @@ def staging_holders(project: ProjectRelease, db) -> list[dict]:
             if (holder.get("state") == "running"
                     and existing.get("state") in ("", "held", "pending")):
                 existing["state"] = "running"
-            for field in ("sha", "started", "version", "tag", "expires_at"):
+            for field in ("sha", "started", "version", "tag", "expires_at",
+                          "lease"):
                 if not existing.get(field) and holder.get(field):
                     existing[field] = holder[field]
             return
@@ -5188,6 +5190,13 @@ def staging_holders(project: ProjectRelease, db) -> list[dict]:
                 sha = str(request.get("sha") or "")
                 request_host = str(request.get("host") or "")
                 request_run = str(request.get("run") or "")
+                # #10851: the lease execution names the holder across
+                # pending → running → held; the attempt's run changes.
+                request_bits = str(request.get("execution") or "").split(":")
+                request_lease = request_bits[2] if len(request_bits) > 2 else ""
+                lease_execution = owner_execution if lease else ""
+                if request_run and request_lease:
+                    run_leases[request_run] = request_lease
                 active = _staging_request_active(
                     request, lease, sequences,
                     start_timeout_s=options.get("start_timeout_s"))
@@ -5195,6 +5204,7 @@ def staging_holders(project: ProjectRelease, db) -> list[dict]:
                     add({"kind": "elected", "active": True,
                          "host": request_host or (owner_host if lease else ""),
                          "execution": request_run or (owner_execution if lease else ""),
+                         "lease": lease_execution or request_lease,
                          "sha": sha, "state": state,
                          "expires_at": str((lease or {}).get("expires_at") or "")})
                 else:
@@ -5204,6 +5214,7 @@ def staging_holders(project: ProjectRelease, db) -> list[dict]:
                     if lease:
                         add({"kind": "elected", "active": False,
                              "host": owner_host, "execution": owner_execution,
+                             "lease": owner_execution,
                              "sha": "", "state": "held",
                              "expires_at": str(lease.get("expires_at") or "")})
                     if state in ("pending", "running") and sha:
@@ -5220,6 +5231,7 @@ def staging_holders(project: ProjectRelease, db) -> list[dict]:
         add({"kind": "sequence", "active": True,
              "host": str(data.get("host") or ""),
              "execution": run, "sha": str(data.get("sha") or ""),
+             "lease": run_leases.get(run, ""),
              "state": "running", "started": data.get("started")})
     by_commit = _tags_by_commit(project)
     for holder in holders:

@@ -14,6 +14,7 @@ import unittest
 
 from ameesh import release
 from tests import test_10733_release_busy_transient as base
+from tests import test_6992_release_busy_start_window as real
 from tests.test_10733_release_busy_transient import NOW, holder, iso
 
 
@@ -86,6 +87,88 @@ class GraceFollowsLiveLeaseTest(base.ReportTest):
             now = NOW + 60.0 * minute
             self.report(cfg=cfg, now=now, holders=[
                 holder(expires_at=iso(now + 45.0))]).assert_not_called()
+
+
+def real_shape(data, held, sequences=(), *, expires):
+    """#10851 review: a holder as `staging_holders` really builds it."""
+    found = real.holders(data, held, sequences)
+    for entry in found:
+        entry["expires_at"] = iso(expires)
+    return found
+
+
+def preparing(expires):
+    """Pending under its lease (the previous release's staging): the elected holder is named by the lease."""
+    return real_shape(real.pending(execution=real.OWNER, sha=real.OTHER),
+                      real.lease(), expires=expires)
+
+
+def running(expires):
+    """Running: the elected holder is named by the attempt's run."""
+    return real_shape(real.request(execution=real.OWNER, sha=real.OTHER),
+                      real.lease(), [real.sequence(sha=real.OTHER)],
+                      expires=expires)
+
+
+def closing(expires):
+    """Terminal request, lease not yet returned: an orphan `held` entry."""
+    return real_shape(real.request(state="succeeded", execution=real.OWNER,
+                                   sha=real.OTHER),
+                      real.lease(), expires=expires)
+
+
+class RealHolderShapesTest(base.ReportTest):
+    """#10851 review (mty-amh-docs-01): the anchor survives the executor's
+    real pending → running → held shapes, whose `execution` changes."""
+
+    assert_urgent = GraceFollowsLiveLeaseTest.assert_urgent
+
+    def test_the_real_shapes_name_one_stable_lease(self):
+        shapes = [preparing(NOW + 30.0), running(NOW + 30.0),
+                  closing(NOW + 30.0)]
+        executions = {entry["execution"] for shape in shapes for entry in shape}
+        self.assertEqual(len(executions), 2)  # the run differs from the lease
+        for shape in shapes:
+            self.assertEqual(len(shape), 1)
+            self.assertEqual(release._holder_anchor(shape),
+                             [[real.AG1, real.OWNER.split(":")[2]]])
+
+    def test_preparing_then_running_keeps_following_the_lease(self):
+        cfg = self.cfg()
+        self.assert_transient(self.report(cfg=cfg, now=NOW,
+                                          holders=preparing(NOW + 30.0)))
+        for minute in range(1, 46):
+            now = NOW + 60.0 * minute
+            with self.subTest(minute=minute):
+                self.report(cfg=cfg, now=now, holders=running(
+                    now + 45.0)).assert_not_called()
+
+    def test_running_then_held_after_exit_0_is_not_urgent(self):
+        cfg = self.cfg()
+        self.assert_transient(self.report(cfg=cfg, now=NOW,
+                                          holders=running(NOW + 45.0)))
+        live = NOW + 1200.0
+        self.report(cfg=cfg, now=live, holders=running(
+            live + 45.0)).assert_not_called()
+        for delay in (5.0, 20.0, 60.0):
+            with self.subTest(delay=delay):
+                self.report(cfg=cfg, now=live + delay, holders=closing(
+                    live + 45.0)).assert_not_called()
+
+    def test_held_of_another_lease_after_running_stays_urgent(self):
+        cfg = self.cfg()
+        self.assert_transient(self.report(cfg=cfg, now=NOW,
+                                          holders=running(NOW + 45.0)))
+        other = real_shape(
+            real.request(state="succeeded", execution=real.OWNER,
+                                   sha=real.OTHER),
+            real.lease("staging-execution:%s:%s" % (real.AG1, "f" * 32)),
+            expires=NOW + 45.0)
+        self.assert_urgent(self.report(cfg=cfg, now=NOW + 10.0, holders=other))
+
+    def test_an_anchor_stored_under_the_run_still_matches(self):
+        slot = {"staging_transient_anchor": [[real.AG1, real.RUN]]}
+        self.assertIsNotNone(release._same_anchor(slot, running(NOW)))
 
 
 if __name__ == "__main__":
