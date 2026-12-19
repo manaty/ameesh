@@ -323,6 +323,17 @@ class Runtime:
         self._materialize(plan)
         return owes(plan)
 
+    def retract(self, plan, epoch):
+        """#10823 : neutralise un plan « run introuvable » : sa référence
+        d'intégration est supprimée sous le verrou du dépôt et le bail."""
+        self._held(epoch)
+        self.repository.retract(plan, key=self.ledger.key, epoch=epoch,
+                                owner=self.ledger.owner)
+
+    def cancel_late_runs(self, head):
+        """#10823 : annule les runs apparus pour une tête neutralisée."""
+        return self.ci_adapter.cancel_head(head)
+
     def ci(self, plan):
         self._materialize(plan)
         evidence = self.ci_adapter.read(plan)

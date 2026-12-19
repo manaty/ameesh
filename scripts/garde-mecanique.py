@@ -117,6 +117,7 @@ SCHEMA_KEYS = (
     "file.repos_s",
     "file.wake_mail_s",
     "veille.repos_epuise_s",
+    "train.run_unfindable_seconds",
     "deployed.staging_missed_releases",
     "deployed.root_age_seconds",
     "deployed.poste_missed_releases",
@@ -200,6 +201,8 @@ BINDINGS = {
     "wake_mail_s": "file.wake_mail_s",
     # #8029 : le repos d'un hôte aux routes épuisées
     "repos_epuise_s": "veille.repos_epuise_s",
+    # #10823 : la borne du run introuvable d'un train
+    "run_unfindable_seconds": "train.run_unfindable_seconds",
     # #10438 : les bornes de déploiement par chemin de pose
     "staging_missed_releases": "deployed.staging_missed_releases",
     "root_age_seconds": "deployed.root_age_seconds",
@@ -286,6 +289,7 @@ DICT_BINDINGS = {
     "repos_s": "file.repos_s",
     "wake_mail_s": "file.wake_mail_s",
     "repos_epuise_s": "veille.repos_epuise_s",
+    "run_unfindable_seconds": "train.run_unfindable_seconds",
     # #10438 : les bornes de déploiement par chemin de pose
     "staging_missed_releases": "deployed.staging_missed_releases",
     "root_age_seconds": "deployed.root_age_seconds",
@@ -637,6 +641,9 @@ def _valid_binding(key: str, value, name: str, train_context: bool,
     if key == "veille.repos_epuise_s":
         # #8029 : le repos d'un hôte aux routes épuisées, en secondes
         return type(value) is int and value > 0
+    if key == "train.run_unfindable_seconds":
+        # #10823 : la borne du run introuvable, en secondes
+        return type(value) is int and value > 0
     if key.startswith("deployed."):
         # #10438 : une borne de déploiement, entière strictement positive
         return type(value) is int and value > 0
@@ -731,6 +738,8 @@ def _binding_key(name: str, value, train_context: bool,
         key = "file.wake_mail_s"
     if key is None and lower.endswith("repos_epuise_s"):
         key = "veille.repos_epuise_s"
+    if key is None and lower.endswith("run_unfindable_seconds"):
+        key = "train.run_unfindable_seconds"
     if key is None and lower.endswith("session_max_tokens_by_harness"):
         key = "session.max_tokens_by_harness"
     if key is None and lower.endswith("role_resume_idle_seconds"):

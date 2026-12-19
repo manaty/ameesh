@@ -31,6 +31,11 @@ EXPIRABLE = ("ci-intent", "ci", "ready", "draining")
 #: that no dispatched run will come; this grace covers the runs a push
 #: contract started at publication, which the API may list late.
 DISPATCH_UNSENT_GRACE_S = 15 * 60.0
+#: #10823 (règle mesh-design #261655) : une tête neutralisée « run
+#: introuvable » est surveillée ce temps, un relevé par intervalle : tout run
+#: apparu est annulé (au mieux) et signalé, jamais compté.
+LATE_RUN_WATCH_S = 24 * 3600.0
+LATE_RUN_RECHECK_S = 5 * 60.0
 
 
 class TrainError(RuntimeError):
@@ -117,13 +122,18 @@ class Policy:
     # No implicit extra CI for the packet-replaces-lot-CI rule (canon §12).
     ci_mode: str = "packet"
     max_failures: int = 8
+    #: #10823 : `train.run_unfindable_seconds` du canon compilé, la borne
+    #: après la poussée confirmée au-delà de laquelle un run attendu et
+    #: introuvable est neutralisé (défaut du lecteur : 30 min).
+    run_unfindable: int = 1800
 
     def __post_init__(self):
         if self.ci_mode not in ("packet", "targeted"):
             raise ValueError("ci_mode: packet | targeted expected")
         if self.build_beta and self.ci_mode != "packet":
             raise ValueError("build/beta requires packet CI without per-lot CI")
-        if self.interval_s <= 0 or self.threshold <= 0 or self.max_failures <= 0:
+        if self.interval_s <= 0 or self.threshold <= 0 or self.max_failures <= 0 \
+                or self.run_unfindable <= 0:
             raise ValueError("positive train limits expected")
 
 
@@ -258,6 +268,8 @@ class Engine:
     def __init__(self, ports: Ports, *, source: str, target: str, policy: Policy):
         self.ports, self.source, self.target, self.policy = ports, source, target, policy
         self.epoch: int | None = None
+        #: #10823 : runs apparus pour une tête neutralisée, vus à cette passe
+        self.late_runs: list[dict] = []
 
     def _save(self, state: dict) -> dict:
         phase = state.get("phase")
@@ -402,6 +414,9 @@ class Engine:
             return state, self._waiting({"result": "ci-uncertain", "error": str(exc)}, state)
         state.pop("ci_dispatch", None)
         state["phase"] = "ci"
+        # #10823 : publication et dispatch confirmés ; l'heure persiste pour
+        # qu'un nouveau détenteur relise la même borne.
+        state["ci_pushed_ts"] = now
         state = self._save(state)
         owed = self._owes_runs(state)
         if owed is not False:
@@ -444,6 +459,109 @@ class Engine:
             return False
         return now - since >= DISPATCH_UNSENT_GRACE_S
 
+    def _run_unfindable(self, state, ci, now):
+        """#10823 : la raison d'un run attendu introuvable, ou None.
+
+        Règle mesh-design #261655 : la borne est courte, lue au canon
+        (`Policy.run_unfindable`, poussée confirmée + 30 min par défaut) ; la
+        sûreté vient de la neutralisation, pas du temps écoulé. `ci` est la
+        lecture de cette passe, donc réussie : une API en erreur lève avant
+        d'arriver ici et ne libère rien. Un run dû encore en cours
+        (`pending`) retient la cible."""
+        if ci.get("status") != "absent" or ci.get("pending") is not False \
+                or state.get("fire") or state.get("ci_dispatch"):
+            return None
+        pushed = state.get("ci_pushed_ts")
+        if isinstance(pushed, bool) or not isinstance(pushed, (int, float)) \
+                or not math.isfinite(pushed):
+            return None
+        deadline = pushed + self.policy.run_unfindable
+        if now < deadline:
+            return None
+        from datetime import datetime, timezone
+        at = lambda ts: datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return ("run introuvable: no CI run for head %s, push confirmed at %s, bound "
+                "%s passed (%d min), last API read succeeded; frozen SHA abandoned, "
+                "integration ref retracted, plan failed without promotion (#10823)"
+                % (state["plan"]["head"][:12], at(pushed), at(deadline),
+                   self.policy.run_unfindable // 60))
+
+    def _unfindable_terminal(self, state, why, now):
+        """#10823 : neutraliser, puis libérer (règle mesh-design #261655).
+
+        La référence d'intégration est retirée sous le verrou du dépôt et le
+        bail : sans elle, aucun run de cette tête ne peut plus porter une
+        fusion (promotion liée à la référence et `--match-head-commit`). Un
+        retrait en erreur ne libère rien. La tête reste surveillée
+        (`unfindable_heads`) : un run apparu plus tard est annulé, jamais
+        compté. Le runner alerte le pilote par courrier.
+
+        B ameesh-cx2 sur 9c3341947596 : l'intention (`unfindable_intent`) est
+        persistée sous bail avant l'effet distant ; une passe interrompue après
+        la suppression est reprise en tête de `step`, sans lecture de CI ni
+        matérialisation de la tête supprimée."""
+        plan = state["plan"]
+        if not state.get("unfindable_intent"):
+            state["unfindable_intent"] = dict(head=plan["head"], why=why, at_ts=now)
+            # En place : `step` libère d'après son propre dictionnaire d'état.
+            state.update(self._save(state))
+        retract = getattr(self.ports, "retract", None)
+        try:
+            if not callable(retract):
+                raise TrainError("no train ref retraction port")
+            retract(plan, self.epoch)
+        except TrainError as exc:
+            self.ports.notify("run introuvable: neutralisation failed, target kept: %s"
+                              % exc, state)
+            return self._waiting({"result": "ci-uncertain", "error": str(exc),
+                                  "plan": plan}, state)
+        state.pop("unfindable_intent", None)
+        state.setdefault("unfindable_heads", []).append(
+            dict(plan=plan.get("id"), head=plan["head"], branch=plan.get("branch"),
+                 at_ts=now, checked_ts=None, runs=[]))
+        state = self._sweep_late_runs(state, now, force=True)
+        result = self._drained_terminal(state, why, stage="run-introuvable")
+        result["unfindable"] = True
+        return result
+
+    def _sweep_late_runs(self, state, now, *, force=False):
+        """#10823 : annule (au mieux) les runs apparus pour une tête neutralisée.
+
+        Un relevé par `LATE_RUN_RECHECK_S`, pendant `LATE_RUN_WATCH_S`. Un run
+        vu est journalisé et signalé (`self.late_runs`) ; son résultat n'est
+        jamais lu : le plan est abandonné et sa référence retirée. Une API en
+        erreur est journalisée, la passe continue."""
+        cancel = getattr(self.ports, "cancel_late_runs", None)
+        watched = (state or {}).get("unfindable_heads") or []
+        if not callable(cancel) or not watched:
+            return state
+        changed = False
+        for entry in watched:
+            if now - float(entry.get("at_ts") or 0) >= LATE_RUN_WATCH_S:
+                continue
+            checked = entry.get("checked_ts")
+            if not force and checked is not None and now - checked < LATE_RUN_RECHECK_S:
+                continue
+            entry["checked_ts"], changed = now, True
+            try:
+                runs = cancel(entry["head"])
+            except TrainError as exc:
+                self.ports.notify("run introuvable: late run check failed for %s: %s"
+                                  % (entry["head"][:12], exc), state)
+                continue
+            known = set(entry.get("runs") or [])
+            for run in runs:
+                if run["id"] in known:
+                    continue
+                entry.setdefault("runs", []).append(run["id"])
+                late = dict(run, head=entry["head"], plan=entry.get("plan"))
+                self.late_runs.append(late)
+                self.ports.notify("run introuvable: late run %s for abandoned head %s "
+                                  "ignored%s" % (run["id"], entry["head"][:12],
+                                                 ", cancelled" if run.get("cancelled")
+                                                 else ""), state)
+        return self._save(state) if changed and not force else state
+
     def _waiting(self, result, state):
         """#8541 (B cx2 #237798) : une attente sans run dû prouvé n'a aucun
         `ci-terminal` garanti pour la réveiller ; le service repasse vite."""
@@ -477,6 +595,11 @@ class Engine:
         try:
             if state is not None and (state["source"], state["target"]) != (self.source, self.target):
                 raise TrainError("persisted train belongs to another repository or target")
+            state = self._sweep_late_runs(state, now)
+            intent = (state or {}).get("unfindable_intent")
+            if intent and state["phase"] not in TERMINAL:
+                # #10823 : neutralisation interrompue, reprise avant tout.
+                return self._unfindable_terminal(state, intent["why"], now)
             if state is not None and state.get("abandon_request"):
                 abandoned = self._requested_abandon(state, now)
                 if abandoned is not None:
@@ -538,6 +661,9 @@ class Engine:
                 if self._never_dispatched(state, ci, now):
                     return self._drained_terminal(state, self._unsent_reason(state),
                                                   stage="dispatch")
+                unfindable = self._run_unfindable(state, ci, now)
+                if unfindable:
+                    return self._unfindable_terminal(state, unfindable, now)
                 if ci["status"] == "absent":
                     # Une publication existe : la CI a pu partir et peut
                     # encore apparaître. L'alerte de durée (option du
@@ -599,6 +725,11 @@ class Engine:
                                  if not r.get("stage")],
                              enrollment_checked_ts=(state or {}).get("enrollment_checked_ts"),
                              abandon_events=copy.deepcopy((state or {}).get("abandon_events") or []),
+                             # #10823 : les têtes neutralisées restent surveillées.
+                             unfindable_heads=[
+                                 copy.deepcopy(e) for e in
+                                 (state or {}).get("unfindable_heads") or []
+                                 if now - float(e.get("at_ts") or 0) < LATE_RUN_WATCH_S],
                              # #6978 : une demande nommait un plan précédent.
                              abandon_request=None)
                 state = self._save(state)
@@ -712,6 +843,9 @@ class Engine:
             if state["phase"] in ("ci", "ci-intent"):
                 self._current(state)
                 ci = self._ci(state)
+                unfindable = self._run_unfindable(state, ci, now)
+                if unfindable:
+                    return self._unfindable_terminal(state, unfindable, now)
                 if ci.get("status") in ("pending", "absent"):
                     return {"result": "ci", "plan": state["plan"]}
                 state["attempts"][-1]["ci"] = ci
@@ -1282,6 +1416,9 @@ class Engine:
             return self._drained_terminal(
                 state, self._expired_reason(state, deadline) + "; "
                 + self._unsent_reason(state), stage="dispatch")
+        unfindable = self._run_unfindable(state, ci, deadline if now is None else now)
+        if unfindable:
+            return self._unfindable_terminal(state, unfindable, deadline if now is None else now)
         if ci["status"] in ("pending", "absent"):
             return {"result": "draining", "plan": state["plan"]}
         return self._drained_terminal(

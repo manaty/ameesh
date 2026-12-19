@@ -472,6 +472,41 @@ class Repository:
             if proc.returncode:
                 raise TrainError("atomic train publication refused")
 
+    def retract(self, plan, *, key, epoch, owner):
+        """#10823 : supprime la référence d'intégration d'un plan neutralisé.
+
+        Sous le verrou de worktree et le bail distant, comme la publication :
+        suppression atomique, refusée si la référence nomme une autre tête.
+        Absente, rien à faire (réponse perdue d'une passe antérieure). Ni la
+        tête ni la base ne sont matérialisées (B ameesh-cx2 sur 9c3341947596) :
+        après une suppression interrompue, un clone neuf ne peut plus les
+        lire, et la reprise doit pourtant conclure."""
+        branch = self._guard(plan["target"])
+        if not plan["branch"].startswith("integration/train-"):
+            raise TrainError("retraction outside the train namespace")
+        ref = "refs/heads/" + plan["branch"]
+        plan_git.check_ref(ref, "train branch")
+        with self.clone.locked():
+            self.clone.ensure()
+            url = land._origin(self.project) or self.project.repo
+            lease_ref = self.project.lease_ref + branch
+            if radar.lease_collides(self.project.lease_ref, branch):
+                raise TrainError("lease namespace collides with target")
+            mine = land.take_remote_lease(self.clone.path, url, lease_ref, key, epoch, owner)
+            old = self._read(url, ref)
+            if not old:
+                return
+            if old != plan["head"]:
+                raise TrainError("train ref names another head: not retracted")
+            after = land.lease_commit(self.clone.path, key, epoch, owner, parent=mine)
+            proc = resolutions._run(self.clone.path, "push", "--quiet", "--no-verify", "--atomic",
+                                     "--force-with-lease=%s:%s" % (ref, plan["head"]),
+                                     "--force-with-lease=%s:%s" % (lease_ref, mine), url,
+                                     ":%s" % ref, "%s:%s" % (after, lease_ref),
+                                     timeout=FETCH_TIMEOUT)
+            if proc.returncode:
+                raise TrainError("atomic train ref retraction refused")
+
     def promote(self, plan, *, key, epoch, owner):
         # #10371 : même verrou que le ménage des clones d'état (voir `publish`).
         with self.clone.locked():

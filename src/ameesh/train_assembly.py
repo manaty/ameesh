@@ -728,7 +728,8 @@ def _passage(cfg, spec: ProjectConfig, mode, report):
             canon=canon)
     else:
         passage = train_runner.Passage(
-            cfg, project, owner=cfg.runner, policy=train.Policy(enabled=True),
+            cfg, project, owner=cfg.runner, policy=train.Policy(
+                enabled=True, run_unfindable=rules.train_run_unfindable_seconds),
             policy_path=spec.canon, policy_commit=commit, workflows=workflows,
             provider=provider, mechanics=mechanics, notify=lambda reason, state: report(reason),
             reservation=reservation, candidate=candidate, initial=initial, canon=canon)
