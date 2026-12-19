@@ -708,7 +708,7 @@ INSERT INTO pg_temp.ameesh_contrat (rel, cols) VALUES
     ('credential_health', ARRAY[
         'host', 'harness', 'account', 'state', 'reason', 'source', 'checked_at',
         'probed_at', 'probe_missing_since', 'failing_since', 'expires_at',
-        'last_failure_at', 'failures'
+        'last_failure_at', 'failures', 'probe_skipped'
     ]),
     -- provider account credits (#4164, 0500 ; #4166, 0504): account NAMES,
     -- their state, the declared prepaid and the last assessed balance;

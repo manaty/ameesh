@@ -755,6 +755,10 @@ writes the result to `credential_health` (`source = 'sentinel'`):
 
 A harness whose binary is missing, or whose default credential file is
 absent without declared accounts, is not used on the host: it is skipped. A
+harness/profile that the sentinel does not probe on that host is marked
+`probe_skipped` on its `credential_health` row (#10831), so the old date of a
+probe that no longer runs is never read as a stopped timer; a verdict or a
+probe heartbeat clears the mark, a `turn`/`manual`/`relay` write keeps it. A
 probe that cannot conclude (timeout, unreadable file) writes `unknown`,
 which is never a verdict. The same goes for a CLI probe (gcloud, gh, scw)
 that exits non-zero without saying its credential is refused: a network
@@ -784,11 +788,14 @@ Alerts, computed by `ameesh notify` from the table (all hosts):
   forecast is absolute — set at login, not extended by use — and the detail
   says so;
 * `credential_probe_stale` (pushed by default): no probe reading of a
-  non-failing (host, harness) pair for three probe periods (30 min): the
-  timer is stopped, so an expiry would now be silent. Repeated turn failures
-  do not refresh the probe date, and a pair that has never been probed is
-  named once its `probe_missing_since` anchor is older than the same limit.
-  One alert per pair; it resolves when a fresh reading lands. A `failing`
+  non-failing (host, harness, account) row for three probe periods (30 min):
+  the timer is stopped, so an expiry would now be silent. Repeated turn
+  failures do not refresh the probe date, and a row that has never been
+  probed is named once its `probe_missing_since` anchor is older than the
+  same limit. Rows marked `probe_skipped` (#10831: harness/profile not probed
+  on that host) are ignored, and one fresh profile does not vouch for
+  another. One alert per (host, harness, account), the storage key; it
+  resolves when a fresh reading lands. A `failing`
   row is read through its probe date alone: an N-1 kept failure writes no
   heartbeat, so it is named by `credential_failing`, not by this guard; a
   new sentinel `touch` gives it a probe heartbeat again. A host that has

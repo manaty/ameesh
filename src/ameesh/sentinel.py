@@ -18,7 +18,10 @@ through `storage.of(db).credentials.report(..., source='sentinel')`:
 
 A harness without its binary, or without any credential file and no declared
 account, is not used on this host: it is skipped. A probe that cannot conclude
-(timeout, unreadable file) reports `unknown`, never a verdict.
+(timeout, unreadable file) reports `unknown`, never a verdict. A row whose
+harness/profile is not probed on that host is marked `probe_skipped` (#10831),
+so its old date is never read as a stopped probe; a verdict or a heartbeat
+clears the mark.
 
 A `failing` credential (detected by a turn, L226b, or by an earlier probe) is
 cleared by a positive proof of a fresh login: a healthy probe AND a
@@ -673,7 +676,9 @@ def check(cfg, db, *, now: float | None = None, run=_run, environ=None,
     known: dict = {} if dry_run else {
         harness: storage.of(db).credentials.health(cfg.host, harness)
         for harness in settings(cfg)["probes"]}
+    probed: set[tuple[str, str]] = set()
     for verdict in probe_all(cfg, now, run, environ):
+        probed.add((verdict.harness, verdict.account or ""))
         row = {"host": cfg.host, "harness": verdict.harness, "account": verdict.account,
                "state": verdict.state, "reason": verdict.text(),
                "expires_at": verdict.expires_at, "previous": None}
@@ -733,6 +738,22 @@ def check(cfg, db, *, now: float | None = None, run=_run, environ=None,
                 row["previous"] = (done or {}).get("previous")
         rows.append(row)
     if not dry_run:
+        # #10831 : une ligne dont le harnais/profil n'est pas sondé sur cet
+        # hôte (binaire absent, harnais hors `probes`, profil retiré) n'est
+        # plus rafraîchie ; on la marque pour que sa date ancienne ne soit
+        # jamais lue comme une minuterie arrêtée. La sonde ne lit que les
+        # lignes de CET hôte ; un report ou un battement efface la marque.
+        creds = storage.of(db).credentials
+        lister = getattr(creds, "listing", None)
+        existing = lister(cfg.host) if callable(lister) else None
+        if isinstance(existing, list):
+            for row in existing:
+                if row.get("host") not in (None, cfg.host):
+                    continue
+                harness = row.get("harness")
+                account = row.get("account") or ""
+                if harness in PROBES and (harness, account) not in probed:
+                    creds.mark_probe_skipped(cfg.host, harness, account)
         from . import relay
         rows.extend(relay.probe_credentials(cfg, db, environ=environ, now=now))
     return rows
