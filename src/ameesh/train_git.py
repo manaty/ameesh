@@ -477,10 +477,22 @@ class Repository:
 
         Sous le verrou de worktree et le bail distant, comme la publication :
         suppression atomique, refusée si la référence nomme une autre tête.
-        Absente, rien à faire (réponse perdue d'une passe antérieure)."""
+        Absente, rien à faire (réponse perdue d'une passe antérieure). Ni la
+        tête ni la base ne sont matérialisées (B ameesh-cx2 sur 9c3341947596) :
+        après une suppression interrompue, un clone neuf ne peut plus les
+        lire, et la reprise doit pourtant conclure."""
+        branch = self._guard(plan["target"])
+        if not plan["branch"].startswith("integration/train-"):
+            raise TrainError("retraction outside the train namespace")
+        ref = "refs/heads/" + plan["branch"]
+        plan_git.check_ref(ref, "train branch")
         with self.clone.locked():
-            self.materialize(plan, require_head=False)
-            _branch, ref, url, lease_ref, mine = self._lease(plan, key, epoch, owner)
+            self.clone.ensure()
+            url = land._origin(self.project) or self.project.repo
+            lease_ref = self.project.lease_ref + branch
+            if radar.lease_collides(self.project.lease_ref, branch):
+                raise TrainError("lease namespace collides with target")
+            mine = land.take_remote_lease(self.clone.path, url, lease_ref, key, epoch, owner)
             old = self._read(url, ref)
             if not old:
                 return

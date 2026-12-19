@@ -119,6 +119,36 @@ class RunUnfindableTest(unittest.TestCase):
         self.assertEqual(self.engine.step(BOUND + 120)["result"], "invalidated")
         self.assertFalse(self.ports.held)
 
+    def test_interrupted_after_the_deletion_a_new_holder_concludes(self):
+        # B ameesh-cx2 sur 9c3341947596 : arrêt après le push de suppression,
+        # avant la sauvegarde ; le nouveau détenteur ne peut plus lire la tête.
+        real = self.ports.retract
+
+        def crash(plan, epoch):
+            real(plan, epoch)
+            raise SystemExit("runner killed after the remote deletion")
+
+        self.ports.retract = crash
+        with self.assertRaises(SystemExit):
+            self.engine.step(BOUND)
+        self.assertIn("unfindable_intent", self.ports.document)
+        self.assertEqual(self.ports.document["phase"], "ci")
+        self.ports.held = False
+        self.ports.retract = real
+
+        def missing(plan):
+            raise train.TrainObjectMissing(plan.get("id"), plan["head"], "branch deleted")
+
+        self.ports.ci = missing
+        result = self.make().step(BOUND + 60)
+        self.assertEqual(result["result"], "invalidated", result)
+        self.assertTrue(result["unfindable"])
+        state = self.ports.document
+        self.assertNotIn("unfindable_intent", state)
+        self.assertEqual([e["head"] for e in state["unfindable_heads"]], [self.head])
+        self.assertEqual(self.ports.retracted, [self.head, self.head])
+        self.assertFalse(self.ports.held)
+
     def test_partial_absence_with_a_running_run_keeps_the_target(self):
         real = self.ports.ci
         self.ports.ci = lambda plan: dict(real(plan), pending=True)
@@ -266,6 +296,19 @@ class RetractTest(base._Land):
         with self.assertRaisesRegex(train.TrainError, "ref moved"):
             self.repository.promote(plan, key="p:main", epoch=1, owner="one")
         self.assertEqual(_git(self.origin, "rev-parse", "main"), plan["base"])
+
+    def test_retract_from_a_fresh_clone_needs_no_head_object(self):
+        # B ameesh-cx2 sur 9c3341947596 : la reprise se fait sur un clone neuf.
+        plan = self.plan()
+        self.repository.publish(plan, key="p:main", epoch=1, owner="one",
+                                workflows=self.workflows)
+        fresh = train_git.Repository(self.project, resolutions.Replayer(
+            self.repo, os.path.join(self.tmp, "fresh.clone")))
+        fresh.retract(plan, key="p:main", epoch=1, owner="one")
+        self.assertEqual(self.repository.published(plan), "")
+        empty = train_git.Repository(self.project, resolutions.Replayer(
+            self.repo, os.path.join(self.tmp, "empty.clone")))
+        empty.retract(plan, key="p:main", epoch=1, owner="one")
 
     def test_a_ref_naming_another_head_is_not_retracted(self):
         plan = self.plan()

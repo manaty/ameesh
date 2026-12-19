@@ -494,8 +494,17 @@ class Engine:
         fusion (promotion liée à la référence et `--match-head-commit`). Un
         retrait en erreur ne libère rien. La tête reste surveillée
         (`unfindable_heads`) : un run apparu plus tard est annulé, jamais
-        compté. Le runner alerte le pilote par courrier."""
+        compté. Le runner alerte le pilote par courrier.
+
+        B ameesh-cx2 sur 9c3341947596 : l'intention (`unfindable_intent`) est
+        persistée sous bail avant l'effet distant ; une passe interrompue après
+        la suppression est reprise en tête de `step`, sans lecture de CI ni
+        matérialisation de la tête supprimée."""
         plan = state["plan"]
+        if not state.get("unfindable_intent"):
+            state["unfindable_intent"] = dict(head=plan["head"], why=why, at_ts=now)
+            # En place : `step` libère d'après son propre dictionnaire d'état.
+            state.update(self._save(state))
         retract = getattr(self.ports, "retract", None)
         try:
             if not callable(retract):
@@ -506,6 +515,7 @@ class Engine:
                               % exc, state)
             return self._waiting({"result": "ci-uncertain", "error": str(exc),
                                   "plan": plan}, state)
+        state.pop("unfindable_intent", None)
         state.setdefault("unfindable_heads", []).append(
             dict(plan=plan.get("id"), head=plan["head"], branch=plan.get("branch"),
                  at_ts=now, checked_ts=None, runs=[]))
@@ -586,6 +596,10 @@ class Engine:
             if state is not None and (state["source"], state["target"]) != (self.source, self.target):
                 raise TrainError("persisted train belongs to another repository or target")
             state = self._sweep_late_runs(state, now)
+            intent = (state or {}).get("unfindable_intent")
+            if intent and state["phase"] not in TERMINAL:
+                # #10823 : neutralisation interrompue, reprise avant tout.
+                return self._unfindable_terminal(state, intent["why"], now)
             if state is not None and state.get("abandon_request"):
                 abandoned = self._requested_abandon(state, now)
                 if abandoned is not None:
