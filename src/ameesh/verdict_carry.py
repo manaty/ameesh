@@ -312,6 +312,31 @@ def pending(marks, frozen) -> dict:
             if key not in current and not _same(mark.get("sha"), frozen)}
 
 
+def _union_merge(repo: str, objects: str, scratch: str, target: str, head: str, *,
+                 attributes: str | None = None, base: str | None = None,
+                 favor: str | None = None,
+                 conflict_style: str | None = None) -> dict | None:
+    """Fusion d'essai par `staging_union.merge_tree` (#10651, #10825) : le
+    fichier `.ameesh/staging-migrations.json` est fusionné clé par clé comme
+    dans le train, le radar, la file et la CI. Les objets écrits vont dans le
+    dossier jetable `scratch` (le dépôt en alternates) : rien n'entre dans
+    `.git` (L230). Rend le résultat de `staging_union.merge_tree`, ou None si
+    git n'a pas pu tourner."""
+    from . import radar, staging_union
+    env = radar._git_env()
+    env.update(GIT_OBJECT_DIRECTORY=scratch, GIT_ALTERNATE_OBJECT_DIRECTORIES=objects)
+    config = ["--no-pager", "--no-replace-objects", "-c", "core.fsmonitor=false",
+              "-c", "core.hooksPath=%s" % os.devnull,
+              "-c", "attr.tree=%s" % (attributes or target)]
+    if conflict_style:
+        config += ["-c", "merge.conflictStyle=%s" % conflict_style]
+    try:
+        return staging_union.merge_tree(
+            repo, target, head, env=env, config=tuple(config), base=base, favor=favor)
+    except (radar.GitError, OSError, subprocess.TimeoutExpired):
+        return None
+
+
 def merged_tree(repo: str, target: str, head: str, *, base: str | None = None,
                 attributes: str | None = None, favor: str | None = None) -> str | None:
     """L'arbre de la fusion d'essai **propre** de `head` dans `target`, ou None
@@ -321,37 +346,34 @@ def merged_tree(repo: str, target: str, head: str, *, base: str | None = None,
     (L230). Les attributs de fusion se lisent dans l'arbre de `attributes`, la
     cible par défaut (#1517). `favor` (#4053, `ours` = `target`, `theirs` =
     `head`) résout les morceaux en conflit de contenu de ce côté (`-X`) ; un
-    conflit d'une autre nature (suppression, renommage) reste un échec."""
-    from . import radar
+    conflit d'une autre nature (suppression, renommage) reste un échec.
+    #10825 : `.ameesh/staging-migrations.json` est fusionné clé par clé
+    (`staging_union`), comme toutes les portes qui recalculent l'arbre du
+    train."""
     objects = plan_git._out(repo, "rev-parse", "--path-format=absolute",
                             "--git-path", "objects")
     if not objects:
         return None
-    extra = ["--merge-base", base] if base else []
-    if favor:
-        if favor not in ("ours", "theirs"):
-            raise ValueError("favor: ours or theirs")
-        extra += ["-X", favor]
+    if favor and favor not in ("ours", "theirs"):
+        raise ValueError("favor: ours or theirs")
     scratch = tempfile.mkdtemp(prefix="ameesh-carry-")
     try:
-        proc = radar._scratch_git(repo, objects, scratch,
-                                  "-c", "attr.tree=%s" % (attributes or target),
-                                  "merge-tree", "--write-tree", "-z", "--name-only",
-                                  "--no-messages", *extra, target, head)
-    except radar.GitError:
-        return None
+        merged = _union_merge(repo, objects, scratch, target, head,
+                              attributes=attributes, base=base, favor=favor)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
-    if proc.returncode != 0:
+    if (not merged or merged["conflicts"] is None or merged["conflicts"]
+            or not merged.get("tree")):
         return None
-    lines = radar._lines(proc)
-    return lines[0].strip() if lines else None
+    return merged["tree"]
 
 
 def conflict_hunks(repo: str, target: str, head: str) -> int | None:
     """#4053 : le nombre de morceaux en conflit de la fusion d'essai de `head`
     dans `target` (marques `<<<<<<<` de l'arbre écrit par git), ou None si
-    rien n'est lisible. Sert à la raison tracée, jamais à la preuve."""
+    rien n'est lisible. Sert à la raison tracée, jamais à la preuve. #10825 :
+    même union clé par clé de `.ameesh/staging-migrations.json` que
+    `merged_tree` ; le fichier résolu par l'union n'est plus un conflit."""
     from . import radar
     objects = plan_git._out(repo, "rev-parse", "--path-format=absolute",
                             "--git-path", "objects")
@@ -359,19 +381,16 @@ def conflict_hunks(repo: str, target: str, head: str) -> int | None:
         return None
     scratch = tempfile.mkdtemp(prefix="ameesh-carry-")
     try:
-        proc = radar._scratch_git(repo, objects, scratch,
-                                  "-c", "attr.tree=%s" % target,
-                                  "merge-tree", "--write-tree", "-z", "--name-only",
-                                  "--no-messages", target, head)
-        if proc.returncode != 1:
+        merged = _union_merge(repo, objects, scratch, target, head, attributes=target)
+        if not merged or not merged["conflicts"]:
             return None
-        lines = radar._lines(proc)
-        if len(lines) < 2:
+        written = merged.get("written") or ""
+        if not written:
             return None
         hunks = 0
-        for path in dict.fromkeys(lines[1:]):
+        for path in dict.fromkeys(merged["conflicts"]):
             blob = radar._scratch_git(repo, objects, scratch, "cat-file", "blob",
-                                      "%s:%s" % (lines[0].strip(), path))
+                                      "%s:%s" % (written, path))
             if blob.returncode != 0:
                 return None
             hunks += sum(1 for line in blob.stdout.splitlines()
@@ -1156,11 +1175,8 @@ def _merge_adaptation(repo: str, left: str, right: str, *, head: str | None = No
     scratch = tempfile.mkdtemp(prefix="ameesh-carry-")
 
     def merge(one: str, other: str):
-        return radar._scratch_git(repo, objects, scratch,
-                                  "-c", "attr.tree=%s" % one,
-                                  "-c", "merge.conflictStyle=diff3",
-                                  "merge-tree", "--write-tree", "-z", "--name-only",
-                                  "--no-messages", one, other)
+        return _union_merge(repo, objects, scratch, one, other,
+                            attributes=one, conflict_style="diff3")
 
     def blob(root: str, path: str) -> bytes | None:
         proc = radar._scratch_git(repo, objects, scratch, "cat-file", "blob",
@@ -1169,17 +1185,32 @@ def _merge_adaptation(repo: str, left: str, right: str, *, head: str | None = No
 
     try:
         trial = merge(left, right)
-        lines = radar._lines(trial)
-        if trial.returncode not in (0, 1) or not lines:
+        if not trial or trial["conflicts"] is None:
             return dict(refused, why="the trial merge cannot be computed")
-        base = lines[0].strip()
-        conflicts = set(lines[1:]) if trial.returncode == 1 else set()
+        base = trial.get("written") or ""
+        if not base:
+            return dict(refused, why="the trial merge cannot be computed")
+        conflicts = set(trial["conflicts"])
+        union_refusal = ""
+        if trial.get("refused") and conflicts == {_DECLARATIONS}:
+            union_refusal = trial["refused"]
         if tree is None:
             landed = merge(left, head)
-            lines = radar._lines(landed)
-            if landed.returncode != 0 or not lines:
+            if not landed or landed["conflicts"] is None:
                 return dict(refused, why="the frozen head does not merge cleanly")
-            tree = lines[0].strip()
+            if landed["conflicts"]:
+                # #10651/#10825 : l'union refuse la déclaration (côté mal formé
+                # ou clé divergente). On garde l'arbre écrit par git pour rendre
+                # le refus précis (#10702, renumérotation) ; jamais une adaptation.
+                if landed.get("refused") and set(landed["conflicts"]) == {_DECLARATIONS}:
+                    union_refusal = landed["refused"]
+                    tree = landed.get("written") or ""
+                if not tree:
+                    return dict(refused, why="the frozen head does not merge cleanly")
+            else:
+                tree = landed.get("tree") or ""
+                if not tree:
+                    return dict(refused, why="the frozen head does not merge cleanly")
         diff = radar._scratch_git(repo, objects, scratch, "diff-tree", "-r", "--no-renames",
                                   "--name-status", "-z", base, tree)
         if diff.returncode != 0:
@@ -1240,6 +1271,9 @@ def _merge_adaptation(repo: str, left: str, right: str, *, head: str | None = No
                 return dict(refused, why="conflict in %s is not resolved by keeping both "
                             "sides' changes and nothing else" % path)
             hunks += found
+        if union_refusal:
+            return dict(refused, why="%s differs outside a test or a conflict; %s may change"
+                        % (_DECLARATIONS, _DECLARATION_PROOF))
         return {"ok": True, "why": "", "tests": tests, "hunks": hunks,
                 "declarations": declarations, "renumbered": renamed["mapping"]}
     except radar.GitError as exc:
