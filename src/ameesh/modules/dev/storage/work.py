@@ -934,7 +934,39 @@ class DevWork(DevDomain):
     def queue_add(self, item_id, *, target, frozen_sha, note, actor,
                   source="", frozen_id=None, packet=None, packet_initial=False, lease=None,
                   withdrawn_after=None) -> dict | None:
+        """#10875: an entry written outside the train's own lease wakes the
+        train of its target in the same transaction (delivered after COMMIT).
+        Before, only a verdict, a fire or a terminal CI woke it: a lot that
+        reached its quorum earlier and entered the queue later waited for the
+        next packet slot (#10137, 19/12/2026). The train's own writes (lease
+        held) do not wake it: it is already passing."""
         with self.db.transaction() as tx:
+            row = self._queue_add(tx, item_id, target=target, frozen_sha=frozen_sha,
+                                  note=note, actor=actor, source=source,
+                                  frozen_id=frozen_id, packet=packet,
+                                  packet_initial=packet_initial, lease=lease,
+                                  withdrawn_after=withdrawn_after)
+            if row is not None and lease is None:
+                self._wake_train(tx, item_id, target)
+            return row
+
+    @staticmethod
+    def _wake_train(tx, item_id, target):
+        from .... import merge_queue, train_events
+        app = tx.query("SELECT app FROM work_items WHERE id = %s", (int(item_id),))
+        try:
+            train_events.emit(tx, kind="enrollment",
+                              project=(app[0].get("app") if app else "") or "",
+                              target=merge_queue._remote_branch(target or ""))
+        except ValueError:
+            # A lot without a train routing subject (no app, unscoped target):
+            # the queue entry stays valid; the next slot still composes it.
+            pass
+
+    def _queue_add(self, outer, item_id, *, target, frozen_sha, note, actor,
+                   source="", frozen_id=None, packet=None, packet_initial=False, lease=None,
+                   withdrawn_after=None) -> dict | None:
+        with outer.transaction() as tx:
             lot = tx.query("SELECT state, app, branch, branch_target, type FROM work_items WHERE id = %s"
                            f" AND state NOT IN ('{lifecycle.DELIVERY_RECORDED}', '{lifecycle.PROMOTED}', '{lifecycle.CLOSED}')"
                            " FOR NO KEY UPDATE", (int(item_id),))
