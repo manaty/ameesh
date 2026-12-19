@@ -579,6 +579,60 @@ class AuthBlockedLotTest(_Base):
         self.assertEqual(len(self.raised(alert)), 1)
         self.assertEqual(len(self.resolved(alert)), 1)
 
+    def test_pending_recovery_does_not_reuse_a_newer_open_episode_lot(self):
+        alert = _blocked(since=self.now)
+        key = notify.key_of(alert)
+        notifier = self.notifier(self.ncfg())
+        with mock.patch.object(auth_blocked_lots, "ensure_lot",
+                               side_effect=RuntimeError("db down")):
+            self.passe(notifier, [alert])
+            self.now += 60
+            self.passe(notifier, [])
+            self.now += notify.AUTH_BLOCKED_GAP_S
+            self.passe(notifier, [])
+        persisted = self.persisted(notifier.state)
+        # première reprise de l'ancien pending : lot A créé, événements
+        # écrits et lot clos, puis interruption avant sauvegarde de l'état
+        first = self.notifier(self.ncfg(), state=self.persisted(persisted))
+        self.now += 60
+        self.passe(first, [])
+        [lot_a] = self.lots()
+        self.assertEqual(work.get(self.db, lot_a["id"])["state"], "closed")
+        # entre-temps, un nouvel épisode de même cause ouvre un lot B resté
+        # ouvert (récidive du lot A)
+        self.now += 3600
+        second_alert = _blocked(since=self.now)
+        other = self.notifier(self.ncfg())
+        self.passe(other, [second_alert])
+        lots = self.lots()
+        self.assertEqual(len(lots), 2)
+        lot_b = lots[1]
+        self.assertNotEqual(lot_a["id"], lot_b["id"])
+        self.assertEqual(work.get(self.db, lot_b["id"])["state"], "intake")
+        body_b = work.get(self.db, lot_b["id"])["body"]
+        # reprise de l'ancien état persisté (pending sans lot) : l'épisode
+        # retrouve A par sa référence, sans toucher au lot B ouvert
+        resumed = self.notifier(self.ncfg(), state=self.persisted(persisted))
+        self.now += 60
+        self.passe(resumed, [])
+        self.assertEqual(len(self.lots()), 2)
+        self.assertEqual(work.get(self.db, lot_a["id"])["state"], "closed")
+        self.assertEqual(work.get(self.db, lot_b["id"])["state"], "intake")
+        self.assertEqual(work.get(self.db, lot_b["id"])["body"], body_b)
+        old_raised = [row for row in self.raised(alert)
+                      if row["data"].get("lot") == int(lot_a["id"])]
+        old_resolved = [row for row in self.resolved(alert)
+                        if row["data"].get("lot") == int(lot_a["id"])]
+        self.assertEqual(len(old_raised), 1)
+        self.assertEqual(len(old_resolved), 1)
+        new_raised = [row for row in self.raised(second_alert)
+                      if row["data"].get("lot") == int(lot_b["id"])]
+        self.assertEqual(len(new_raised), 1)
+        self.assertEqual(len(self.events("alert.raised")), 2)
+        self.assertEqual(len(self.events("alert.resolved")), 1)
+        self.assertEqual(resumed.state["auth_blocked_pending"], {})
+        self.assertEqual(resumed.state["auth_blocked_closures"], {})
+
     def test_pending_journal_episode_recovers_after_disappearance(self):
         alert = _blocked(since=self.now)
         key = notify.key_of(alert)

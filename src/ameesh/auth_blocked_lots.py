@@ -184,7 +184,8 @@ def ensure_lot(db, alert: dict, *, cfg=None, router=None, human: str | None = No
     n'est jamais réutilisé : le nouvel épisode ouvre une récidive explicite.
     Chaque lot porte l'identité durable de son épisode (`unique_ref`, #10847) :
     un appel rejoué après une interruption rend ce lot, même clos, au lieu
-    d'ouvrir une fausse récidive.
+    d'ouvrir une fausse récidive ; la référence d'épisode est cherchée en
+    premier, avant tout réemploi d'un lot ouvert de la même cause.
     """
     if not isinstance(alert, dict) or alert.get("type") != "auth_blocked":
         return None
@@ -206,6 +207,13 @@ def ensure_lot(db, alert: dict, *, cfg=None, router=None, human: str | None = No
     with db.transaction() as tx:
         tx.query("SELECT pg_advisory_xact_lock(hashtextextended(lower(%s), 0))",
                  (source,))
+        # #10847 : l'épisode déjà matérialisé (même si son lot est clos) prime
+        # sur tout lot ouvert de la même cause : une reprise après interruption
+        # ne doit jamais réutiliser le lot d'une récidive plus récente.
+        existing = storage.of(tx).work.by_unique_ref(ref)
+        if existing is not None:
+            return {"lot": int(existing["id"]), "created": False,
+                    "recurrence_of": None, "source": source}
         rows = list(storage.of(tx).work.by_source(source))
         open_row = next((row for row in rows
                          if _is_open(row) and int(row["id"]) not in closing_ids),
