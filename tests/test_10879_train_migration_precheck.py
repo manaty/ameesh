@@ -161,6 +161,55 @@ class PrecheckPassTest(PgTestCase):
             self.assertIn("#%s" % lot["id"], body)
 
 
+class PrecheckShiftTest(PgTestCase):
+    """Revue #10879 : le numéro d'un membre ne se prédit pas après un membre
+    antérieur à migration non encore composé. Ici 101 est libre, 102 réservé :
+    B ne doit pas être reporté (102) parce que A ajoute une migration avant lui
+    — A pourrait être reporté par qualify/conflit/preflight et B prendrait 101."""
+
+    def setUp(self):
+        super().setUp()
+        self.repo = _depot(os.path.join(self.tmp, "nexlink"), "manaty/nexlink",
+                           NEXLINK.directory, ["100_base.sql"],
+                           {"lot/a": ["150_a.sql"], "lot/b": ["151_b.sql"]})
+        self.cfg = _declare(self.db, self.cfg,
+                            nexlink=(self.repo, "manaty/nexlink", NEXLINK.directory))
+        self.base = _sha(self.repo, "develop")
+        holder = work.add(self.db, title="holder", issue_ref="manaty/nexlink#1",
+                          app="nexlink", actor="mesh-design", branch="lot/holder",
+                          branch_target="develop")
+        work.reserve_migration(self.db, holder["id"], 102, repo=self.repo)
+        self.db.execute("UPDATE work_items SET state = 'validated' WHERE id = %s",
+                        (holder["id"],))
+        self.rows = []
+        for n, title in enumerate(("a", "b"), start=1):
+            lot = work.add(self.db, title=title, issue_ref="manaty/nexlink#%d" % n,
+                           app="nexlink", actor="mesh-design", branch="lot/" + title,
+                           branch_target="develop")
+            self.db.execute("UPDATE work_items SET state = 'validated' WHERE id = %s",
+                            (lot["id"],))
+            self.rows.append(dict(
+                work_item_id=lot["id"], generation=lot["id"], frozen_id=lot["id"],
+                frozen_sha=_sha(self.repo, "lot/" + title), target="develop",
+                source="github.com/manaty/nexlink", branch="lot/" + title,
+                queued_ts=0))
+
+    def test_second_member_is_not_predicted_after_an_uncomposed_first(self):
+        allocator = train_migrations.Allocator(self.db, cfg=self.cfg, actor="ameesh train")
+        runtime = object.__new__(train_runtime.Runtime)
+        runtime.migrations = allocator
+        runtime.repository = SimpleNamespace(
+            project=SimpleNamespace(name="nexlink", github="manaty/nexlink",
+                                    repo=self.repo, migrations=NEXLINK.directory),
+            clone=SimpleNamespace(path=self.repo),
+            source="github.com/manaty/nexlink", target_branch="develop")
+        runtime.admissions = SimpleNamespace(wave=lambda: [])
+        # Sans la revue, B était prédit en 102 (réservé) et levait MemberDeferred.
+        runtime.precheck(self.rows, self.base)
+        for row in self.rows:
+            self.assertEqual(work.get(self.db, row["work_item_id"])["migrations"], [])
+
+
 class PrecheckHolderFirstTest(PgTestCase):
     """#10854 conserve son ordre : un détenteur validé placé après le lot
     bloqué est essayé d'abord (HolderFirst), pas reporté comme un conflit."""

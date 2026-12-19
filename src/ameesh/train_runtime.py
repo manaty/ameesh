@@ -191,7 +191,9 @@ class Runtime:
         Le chemin normal (``reserve``) reste seul juge des écritures et des
         créneaux nommés : toute lecture impossible ou non prise en charge rend
         la main à ``qualify``/``compose``. Les motifs levés sont identiques à
-        ceux du compose pour l'alerte groupée #10728.
+        ceux du compose pour l'alerte groupée #10728. Seul le premier membre
+        du plan qui ajoute des migrations est prédit : les numéros des suivants
+        supposeraient sa composition, qui peut être refusée plus tard.
         """
         precheck = getattr(self.migrations, "precheck", None)
         if not callable(precheck) or not rows:
@@ -246,7 +248,12 @@ class Runtime:
                 raise
             except Exception:
                 return
-            top = first + len(added) - 1
+            # #10879 (revue) : seul le premier membre porteur de migration est
+            # prédit. Les suivants dépendraient de sa composition (conflit,
+            # refus de qualify, preflight) : les prédire décalerait leur
+            # numéro et pourrait en reporter un à tort. L'Engine retire un
+            # membre refusé puis rappelle precheck sur le plan réduit.
+            return
 
     def sync(self, base):
         return self.repository.main_sync(self.target_branch, base)
