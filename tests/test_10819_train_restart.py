@@ -10,6 +10,24 @@ from ameesh.runner import Runner
 
 
 class TrainRestartTest(unittest.TestCase):
+    def test_automatic_restarts_wait_for_active_train(self):
+        runner = Runner.__new__(Runner)
+        runner.lock, runner.workers = threading.Lock(), {}
+        runner.background = mock.Mock()
+        runner.background.running_count.return_value = 0
+        runner.train_service = mock.Mock()
+        runner._runtime_quiet = mock.Mock()
+        runner._runtime_quiet.observer.side_effect = lambda quiet: quiet
+        runner.restart_for_stale, runner.restart_for_runtime = True, False
+        with mock.patch("ameesh.runner.runtime_restart.interpreteur_remplace", return_value=""), \
+             mock.patch("ameesh.runner.runtime_restart.enfants_actifs", return_value=[]):
+            for active in (True, False):
+                runner.train_service.active_passage.return_value = active
+                self.assertEqual(runner._stale_restart_ready(), not active)
+                runner.restart_for_runtime = True
+                self.assertEqual(runner._runtime_restart_ready(), not active)
+                runner.restart_for_runtime = False
+
     def test_drain_waits_for_active_passage_and_stops_new_passes(self):
         entered, finish = threading.Event(), threading.Event()
         passage = mock.Mock()

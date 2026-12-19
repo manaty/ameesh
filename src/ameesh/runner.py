@@ -17283,7 +17283,9 @@ class Runner:
             for _nom, worker in workers:
                 worker.wake.set()
         vivants = [name for name, worker in workers if worker.is_alive()]
-        return not vivants and not self.background.running_count()
+        train_service = getattr(self, "train_service", None)
+        return (not vivants and not self.background.running_count()
+                and not (train_service and train_service.active_passage()))
 
     def _runtime_restart_ready(self) -> bool:
         """#10748 : le redémarrage pour interpréteur remplacé attend le repos.
@@ -17302,7 +17304,9 @@ class Runner:
             for _nom, worker in workers:
                 worker.wake.set()
         vivants = [name for name, worker in workers if worker.is_alive()]
+        train_service = getattr(self, "train_service", None)
         quiet = (not vivants and not self.background.running_count()
+                 and not (train_service and train_service.active_passage())
                  and not getattr(self, "harness_pids", None)
                  and runtime_restart.enfants_actifs() == [])
         releve = getattr(self, "_runtime_quiet", None)
