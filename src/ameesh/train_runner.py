@@ -17,7 +17,7 @@ import threading
 import time
 import uuid
 
-from . import (merge_queue, radar, resolutions, storage, train, train_admissions,
+from . import (land, merge_queue, radar, resolutions, storage, train, train_admissions,
                train_candidates, train_ci, train_events, train_fire, train_git,
                train_history, train_migrations, train_policy, train_runtime,
                train_store)
@@ -212,7 +212,7 @@ class HostLease:
 #: (`ledger.acquire`) precedes every effect; publication is fenced at its
 #: push and composition at its migration reservations, so a long
 #: prevalidation or replay never holds the service lease's lock.
-_FENCED = (("save", "abandon", "release", "enroll", "quarantine", "start_ci", "reconcile", "promote"),
+_FENCED = (("save", "abandon", "release", "enroll", "quarantine", "start_ci", "cancel_ci", "reconcile", "promote"),
            ("acquire", "before_publish"),
            ("publish",),
            ("reserve", "landed"))
@@ -652,6 +652,10 @@ class Passage:
         engine = train.Engine(runtime, source=runtime.repository.source,
                               target=runtime.target_branch, policy=runtime.policy)
         engine.epoch = self.epoch
+        done = threading.Event()
+        beat = threading.Thread(target=self._target_beat, args=(engine, done),
+                                daemon=True, name="integration-trains-target-lease")
+        beat.start()
         try:
             result = engine.step(now)
             expired = getattr(runtime.ledger, "expired_promoting", None)
@@ -673,10 +677,46 @@ class Passage:
                 result["enrollment"] = runtime.enrollment_result
             return result
         finally:
+            done.set()
+            beat.join(timeout=HEARTBEAT_JOIN_S)
             self.epoch = engine.epoch
             self.maintenance_at = (runtime.ledger.next_maintenance()
                 if self.reservation is not None and self.epoch is not None else None)
 
+
+    def _target_beat(self, engine, done):
+        """Renew only the epoch in this passage, without changing its revision."""
+        from .scoped_db import ScopedDb
+        while engine.epoch is None:
+            if done.wait(min(1.0, land.LOCK_TTL_S / 4.0)):
+                return
+        delay = land.LOCK_TTL_S / 2.0
+        while not done.wait(delay):
+            epoch = engine.epoch
+            if epoch is None:
+                return
+            db = ScopedDb(self.cfg, family="runner.scoped.train.target-heartbeat")
+            try:
+                ledger = self.reservation_ledger(db)
+                state = ledger.load()
+                from .train_reservation import HELD_WHEN_EXPIRED
+                ordinary = (state and state.get("phase") in HELD_WHEN_EXPIRED
+                            and ledger._expired(state))
+                if state and state.get("reservation") and state.get("phase") not in train.TERMINAL and not ordinary:
+                    ticket = ledger._ticket(state, epoch)
+                    ledger._renew(ticket, ledger.reservation.clock())
+                    delay = min(land.LOCK_TTL_S, ticket.ttl_s) / 2.0
+                elif storage.of(db).work.land_lock(ledger.key, ledger.owner,
+                                                   land.LOCK_TTL_S, epoch=epoch) != epoch:
+                    raise train.TrainError("target reservation lost during passage")
+                else:
+                    delay = land.LOCK_TTL_S / 2.0
+            except Exception as exc:
+                self.notify("train target heartbeat failed: %s" % exc, None)
+                # A transient SQL failure must not consume another half-TTL.
+                delay = min(5.0, land.LOCK_TTL_S / 10.0)
+            finally:
+                db.close()
 
     @staticmethod
     def _busy_holder(runtime):
@@ -706,7 +746,9 @@ class Service:
     Connections and runtime ports never survive a passage.
     """
     def __init__(self, cfg, passages, *, stop, report, clock=time.time, lease=None,
-                 role=None, refresh=None):
+                 role=None, refresh=None, draining=None):
+        self.draining = draining or threading.Event()
+        self._active_passage = False
         self.cfg, self.passages = cfg, tuple(passages)
         self.stop, self.report, self.clock = stop, report, clock
         self.lease = lease
@@ -729,6 +771,10 @@ class Service:
         self.deadlines = {}
         self.maintenance = {}
         self.thread = None
+
+    def active_passage(self):
+        with self.condition:
+            return self._active_passage
 
     def wake(self):
         with self.condition:
@@ -804,8 +850,19 @@ class Service:
 
     def pass_once(self, index, now):
         from .scoped_db import ScopedDb
-        if self.stop.is_set():
-            return None
+        with self.condition:
+            if self.stop.is_set() or self.draining.is_set():
+                return None
+            self._active_passage = True
+        try:
+            return self._pass_once(index, now)
+        finally:
+            with self.condition:
+                self._active_passage = False
+                self.condition.notify_all()
+
+    def _pass_once(self, index, now):
+        from .scoped_db import ScopedDb
         self._apply_requalification_requests()
         retry = self._reload_pin()
         if retry is not None:

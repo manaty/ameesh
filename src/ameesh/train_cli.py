@@ -41,7 +41,7 @@ import sys
 import time
 
 from . import (config, db as db_mod, merge_queue, radar, train_fire,
-               train_requalify, train_store, work)
+               train_events, train_requalify, train_store, work)
 from .train import TERMINAL, TrainError, digest
 
 
@@ -54,7 +54,7 @@ def _pilot(cfg, db, action="train abandon"):
                          % (action, exc)) from exc
 
 
-def _abandon(ledger, plan, *, actor, reason, now):
+def _abandon(ledger, plan, *, actor, reason, now, wake=None):
     """Durably terminate one exact non-fired plan and give its lease back."""
     fingerprint = train_fire.binding(plan)
     state = ledger.load()
@@ -78,16 +78,23 @@ def _abandon(ledger, plan, *, actor, reason, now):
                          % fire["state"])
     # The target lease is the same reservation as a merge: take it, or adopt an
     # expired one, only for the terminal write, then give it back.
-    epoch = ledger.acquire(None)
+    needs_reconciliation = phase in ("publishing", "ci-intent", "ci", "ready", "draining")
+    epoch = None if needs_reconciliation else ledger.acquire(None)
     if epoch is None:
-        # #6978 : le service vivant tient le bail ; il applique la demande à
-        # son prochain pas, sous ce bail, avec les mêmes gardes.
-        request = dict(actor=actor, at_ts=now, reason=reason, plan=current["id"],
-                       fire=(fire or {}).get("id"))
-        requested = ledger.request_abandon(current["id"], request)
-        if requested is None:
-            raise TrainError("target reservation is held by another live train and the "
-                             "abandon request was refused: plan, phase or fire changed")
+        # A published or uncertain plan needs forge reconciliation and run
+        # cancellation by the train service, even when the pilot can take the
+        # lease directly. Persist the request before returning that lease.
+        try:
+            request = dict(actor=actor, at_ts=now, reason=reason, plan=current["id"],
+                           fire=(fire or {}).get("id"))
+            requested = ledger.request_abandon(current["id"], request)
+            if requested is None:
+                raise TrainError("abandon request refused: plan, phase or fire changed")
+        finally:
+            if epoch is not None:
+                ledger.release(epoch)
+        if wake is not None:
+            wake()
         return dict(phase=requested["phase"], revision=requested["revision"],
                     plan=requested["plan"], abandon_request=requested["abandon_request"],
                     fire=ledger.ops.train_fire_read(ledger.key, current["id"]))
@@ -155,7 +162,9 @@ def execute(cfg, db, project, action, *, manifest=None, receipt=None, reason=Non
         return fires.give(manifest)
     if action == "abandon":
         return _abandon(ledger, manifest, actor=_pilot(cfg, db),
-                        reason=reason or "", now=time.time())
+                        reason=reason or "", now=time.time(),
+                        wake=lambda: train_events.emit(db, kind="abandon-request",
+                                                       project=project.name, target=target))
     if isinstance(receipt, bool) or not isinstance(receipt, int) or receipt <= 0:
         raise TrainError("positive exact fire receipt required for withdrawal")
     return fires.withdraw(manifest, receipt)

@@ -13,7 +13,7 @@ from . import config, merge_queue, plan_git, storage
 
 CHANNEL = "ameesh_train"
 SCHEMA = "ameesh-train-wakeup/1"
-KINDS = ("ci-terminal", "verdict", "fire", "requalification-request")
+KINDS = ("ci-terminal", "verdict", "fire", "requalification-request", "abandon-request")
 #: #7806: a requalification request names only its project (the requester may
 #: run on a host that carries no train configuration, so no target is known
 #: there). This hint is project-scoped and deliberately carries no target.

@@ -37,6 +37,10 @@ class TrainError(RuntimeError):
     """A missing proof or an uncertain effect: do not merge."""
 
 
+class AbandonPending(TrainError):
+    """The persisted plan was asked to stop before the remote push."""
+
+
 class SuiteRefused(TrainError):
     """#7967 : la CI d'une tête a rendu un refus terminal.
 
@@ -379,12 +383,10 @@ class Engine:
         None quand la preuve se lit dans cette même passe (#8541)."""
         self._held()
         previous = state.get("ci_dispatch")
-        if isinstance(previous, dict):
-            # Rejeu : l'intention est durable avant l'effet. Une mort entre
-            # l'appel et la sauvegarde laisse `sending`, jamais rejoué ni pris
-            # pour un dispatch absent (B cx2 #259102, dev3 #259107).
-            state["ci_dispatch"] = dict(previous, state="sending", at=now)
-            state = self._save(state)
+        # Persist before every dispatch, including the first: an interruption
+        # after the external call must never look like a proven unsent call.
+        state["ci_dispatch"] = dict(previous or {}, state="sending", at=now)
+        state = self._save(state)
         try:
             self.ports.start_ci(state["plan"])
         except DispatchNotSent as exc:
@@ -589,6 +591,7 @@ class Engine:
                                  (state or {}).get("enrollment_deferred") or []
                                  if not r.get("stage")],
                              enrollment_checked_ts=(state or {}).get("enrollment_checked_ts"),
+                             abandon_events=copy.deepcopy((state or {}).get("abandon_events") or []),
                              # #6978 : une demande nommait un plan précédent.
                              abandon_request=None)
                 state = self._save(state)
@@ -613,9 +616,25 @@ class Engine:
                     state, result = shrunk
                     return result
                 self._held()
+                current = self.ports.load()
+                if current is None or digest(current.get("plan")) != digest(state.get("plan")):
+                    raise TrainError("persisted plan changed before publication")
+                if current.get("abandon_request"):
+                    abandoned = self._requested_abandon(current, now)
+                    if abandoned is not None:
+                        state = abandoned.pop("state")
+                        return abandoned
                 # Idempotent compare-and-swap publication of an immutable ref.
                 try:
                     self.ports.publish(state["plan"], self.epoch)
+                except AbandonPending:
+                    current = self.ports.load()
+                    if current and current.get("abandon_request"):
+                        abandoned = self._requested_abandon(current, now)
+                        if abandoned is not None:
+                            state = abandoned.pop("state")
+                            return abandoned
+                    return {"result": "abandon-pending", "recheck": True}
                 except PrevalidationRed as exc:
                     # Un rouge de prévalidation est un résultat, pas une
                     # réponse perdue : on arrête le paquet (terminal, donc
@@ -657,8 +676,20 @@ class Engine:
                         state = self._save(state)
                     self.ports.notify(str(exc), state)
                     return {"result": "publication-uncertain", "error": str(exc)}
+                current = self.ports.load()
+                if current and current.get("abandon_request"):
+                    abandoned = self._requested_abandon(current, now)
+                    if abandoned is not None:
+                        state = abandoned.pop("state")
+                        return abandoned
                 state["phase"] = "ci-intent"
+                state["ci_dispatch"] = {"state": "unsent", "since": now}
                 state = self._save(state)
+                if state.get("abandon_request"):
+                    abandoned = self._requested_abandon(state, now)
+                    if abandoned is not None:
+                        state = abandoned.pop("state")
+                        return abandoned
                 state, result = self._dispatch(state, now)
                 if result is not None:
                     return result
@@ -757,6 +788,8 @@ class Engine:
                     state["phase"] = ("draining" if state.get("phase") in
                         ("publishing", "ci-intent", "ci", "ready", "draining")
                         else "invalidated")
+                    if state["phase"] == "draining" and previous_phase != "draining":
+                        state["draining_from"] = previous_phase
                     if isinstance(exc, TrainObjectMissing) and previous_phase == "publishing":
                         state["phase"] = "publishing"
                     state["error"] = str(exc)
@@ -933,7 +966,46 @@ class Engine:
                 or not callable(abandon):
             return None
         self._held()
+        # Claim under the same target-row transaction that checks for a fire.
+        # A later fire is refused while the claim is present; interruption
+        # leaves the original phase and the request available to a successor.
+        if not state.get("abandon_claimed"):
+            claimed = copy.deepcopy(state)
+            claimed["abandon_claimed"] = plan["id"]
+            claimed.setdefault("abandon_events", []).append(dict(
+                kind="claimed", plan=plan["id"], branch=plan.get("branch"),
+                actor=request.get("actor"), at_ts=now))
+            try:
+                state = abandon(claimed, int(state.get("revision", 0)), self.epoch)
+            except TrainError as exc:
+                state["abandon_request"] = dict(request, refused=str(exc))
+                state = self._save(state)
+                self.ports.notify("abandon request refused under the lease: %s" % exc, state)
+                return {"result": "abandon-refused", "error": str(exc), "state": state}
+        cancel = getattr(self.ports, "cancel_ci", None)
+        if callable(cancel) and phase in ("publishing", "ci-intent", "ci", "ready", "draining"):
+            try:
+                remote = self.ports.published(plan)
+                if remote and remote != plan.get("head"):
+                    raise TrainError("published train ref names another head")
+                if not remote and phase != "publishing" and not (
+                        phase == "draining" and state.get("draining_from") == "publishing"):
+                    raise TrainError("published train ref unexpectedly absent")
+                origin = state.get("draining_from") if phase == "draining" else phase
+                unsent = (origin == "publishing" or
+                          (origin == "ci-intent" and
+                           (state.get("ci_dispatch") is None or self._unsent(state))))
+                if remote and not cancel(plan, dispatch_unsent=unsent):
+                    return {"result": "abandon-pending", "recheck": True, "state": state}
+            except TrainError as exc:
+                self.ports.notify("abandon waiting for publication reconciliation: %s" % exc, state)
+                return {"result": "abandon-pending", "error": str(exc),
+                        "recheck": True, "state": state}
         terminal = copy.deepcopy(state)
+        terminal.pop("abandon_claimed", None)
+        terminal.setdefault("abandon_events", []).append(dict(
+            kind="settled", plan=plan["id"], branch=plan.get("branch"),
+            actor=request.get("actor"), at_ts=now))
         terminal["phase"] = "invalidated"
         terminal["abandoned"] = dict(actor=request.get("actor"), at_ts=request.get("at_ts"),
                                      reason=request.get("reason", ""), previous_phase=phase,
@@ -949,11 +1021,11 @@ class Engine:
         try:
             saved = abandon(terminal, int(state.get("revision", 0)), self.epoch)
         except TrainError as exc:
-            # Un objet, pas None : `train_save` garderait sinon la demande.
-            state["abandon_request"] = dict(request, refused=str(exc))
-            state = self._save(state)
-            self.ports.notify("abandon request refused under the lease: %s" % exc, state)
-            return {"result": "abandon-refused", "error": str(exc), "state": state}
+            # The durable claim already excludes new fires. Keep it and retry
+            # if the final write loses its lease or encounters a transient error.
+            self.ports.notify("abandon finalization will be retried: %s" % exc, state)
+            return {"result": "abandon-pending", "error": str(exc),
+                    "recheck": True, "state": state}
         self.ports.notify("plan abandoned at the pilot's request", saved)
         return {"result": "abandoned", "plan": saved["plan"], "abandoned": saved["abandoned"],
                 "state": saved}
