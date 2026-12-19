@@ -60,12 +60,15 @@ class EngineDispatchTest(unittest.TestCase):
         self.assertEqual(calls, [head, head])
         self.assertEqual(self.ports.effects, [("publish", head), ("ci", head)])
         self.assertEqual(self.ports.document["phase"], "ci")
+        self.assertEqual(self.ports.document["phase_started_ts"], 3660)
         self.assertNotIn("ci_dispatch", self.ports.document)
 
     def test_repeated_unsent_keeps_its_first_instant(self):
         self.make(mock.Mock(side_effect=train.DispatchNotSent("gh down")))
         self.engine.step(3600)
+        self.assertEqual(self.ports.document["phase_started_ts"], 3600)
         self.engine.step(3700)
+        self.assertEqual(self.ports.document["phase_started_ts"], 3600)
         dispatch = self.ports.document["ci_dispatch"]
         self.assertEqual((dispatch["since"], dispatch["at"], dispatch["attempts"]),
                          (3600, 3700, 2))
@@ -283,6 +286,14 @@ class UndispatchedAlertTest(unittest.TestCase):
         alerts = self.alerts(16 * 60, phase="ci-intent")
         self.assertEqual(len(alerts), 1)
         self.assertIn("CI dispatch not confirmed", alerts[0]["detail"])
+
+    def test_phase_age_starts_at_transition_not_train_start(self):
+        self.assertEqual(self.alerts(2 * 3600, phase="ci-intent",
+                                     phase_started_ts=1000.0 + 2 * 3600 - 120), [])
+        alerts = self.alerts(2 * 3600, phase="ci-intent",
+                             phase_started_ts=1000.0 + 2 * 3600 - 16 * 60)
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("started 1970-01-01T00:16Z", alerts[0]["detail"])
 
     def test_a_dispatched_packet_keeps_the_cadence(self):
         self.assertEqual(self.alerts(16 * 60, phase="ci"), [])
