@@ -22,7 +22,7 @@ import time
 import unittest
 from unittest import mock
 
-from ameesh import mail, registry, storage, work
+from ameesh import mail, registry, storage, watch, work
 from ameesh.runner import AgentWorker
 
 from .support import FAKEBIN, SRC
@@ -200,7 +200,13 @@ class RunnerSessionLotEnvTest(_Dedicated):
                                   command=self._cmd("work", "milestone", ident,
                                                     "frozen", "--sha", "a" * 40))
             self.assertEqual(env["AMEESH_SESSION_LOT"], "")
-            self.assertIn("ameesh work wake %d --in 1s" % ident, run["stderr"])
+            suggested = "ameesh work wake %d --in %ds" % (ident, watch.MIN_WAKE_S)
+            self.assertIn(suggested, run["stderr"])
+            _, wake_run = self._turn(
+                worker, lot=None, text="reprendre le lot", session="sess-role",
+                command=self._cmd("work", "wake", ident, "--in",
+                                  "%ds" % watch.MIN_WAKE_S, "--why", "resume lot session"))
+            self.assertEqual(wake_run["code"], 0, wake_run)
             work.schedule_wake(self.db, ident, time.time() - 1,
                                text="resume lot session", actor="w10860")
             worker._scheduled_wake_checked = float("-inf")

@@ -1550,10 +1550,11 @@ def role_session_write_refusal(db: Db, item: dict, gesture: str) -> str:
     if not session:
         return ""
     if str(item.get("assignee") or "").strip() == agent:
-        next_step = ("Run `ameesh work wake %d --in 1s --why 'resume lot session'` "
+        from .watch import MIN_WAKE_S
+        next_step = ("Run `ameesh work wake %d --in %ds --why 'resume lot session'` "
                      "and end this turn; the scheduled wake resumes the lot session "
                      "for its assignee. This replaces any existing scheduled wake."
-                     % item_id)
+                     % (item_id, MIN_WAKE_S))
     else:
         next_step = "Ask the assignee to resume the lot session."
     return ("%s refused: this turn is the role session of %s (no lot); lot #%d "
