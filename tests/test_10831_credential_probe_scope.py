@@ -40,6 +40,9 @@ class ProbeSkippedSchemaTest(unittest.TestCase):
         text = Path(migration.path).read_text(encoding="utf-8").lower()
         self.assertIn("add column if not exists probe_skipped", text)
         self.assertIn("boolean not null default false", text)
+        self.assertIn("-- ameesh: trigger compatible with previous code", text)
+        self.assertIn("create trigger credential_health_probe_skipped", text)
+        self.assertIn("new.probe_skipped := false", text)
         role = (ROOT / "deploy/sql/role-superviseur.sql").read_text(encoding="utf-8")
         start = role.index("('credential_health', ARRAY[")
         block = role[start:role.index("]),", start)]
@@ -266,6 +269,23 @@ class ProbeSkippedPgTest(PgTestCase):
             " where host = %s and harness = %s and account = %s",
             (self.HOST, self.HARNESS, self.ACCOUNT))[0]
 
+    def _epoch(self, value):
+        return self.db.query(
+            "select extract(epoch from (%s::timestamptz))::float8 as ts",
+            (value,))[0]["ts"]
+
+    def _probe_alerts(self, now):
+        store = SimpleNamespace(credentials=self.creds)
+        with mock.patch.object(exploitation.storage, "of", return_value=store):
+            return [a for a in exploitation._credential_probe_alerts(object(), now)
+                    if a.get("host") == self.HOST]
+
+    def _credential_alerts(self, now):
+        store = SimpleNamespace(credentials=self.creds)
+        with mock.patch.object(exploitation.storage, "of", return_value=store):
+            return [a for a in exploitation._credentials(object(), now)
+                    if a.get("host") == self.HOST]
+
     def test_marks_cleared_by_sentinel_report_heartbeat_and_streak(self):
         self.creds.report(self.HOST, self.HARNESS, self.ACCOUNT, "healthy",
                           source="turn", expect_failures=0)
@@ -332,6 +352,98 @@ class ProbeSkippedPgTest(PgTestCase):
                 [a for a in exploitation._credential_probe_alerts(
                     object(), old_ts + LIMIT + 5) if a.get("host") == self.HOST],
                 [])
+
+    def test_an_n1_probe_update_clears_the_skip_then_a_stopped_probe_alerts(self):
+        # #10831 B (mty-amh-impl-11) : la compatibilité N-1 ne couvre pas que
+        # l'INSERT. Une ligne marquée probe_skipped=true est reprise par une
+        # ancienne sonde dont l'UPDATE ne nomme pas la colonne : le trigger
+        # remet la marque à false. La ligne redevient lisible, et l'arrêt de
+        # la sonde rallume credential_probe_stale comme l'alerte d'expiration.
+        old = _db_time(-2 * 3600)
+        old_ts = self._epoch(old)
+        self.creds.report(self.HOST, self.HARNESS, self.ACCOUNT, "healthy",
+                          source="sentinel", expect_failures=0)
+        self.db.execute(
+            "update credential_health set checked_at = %s, probed_at = %s,"
+            " expires_at = %s where host = %s and harness = %s and account = %s",
+            (old, old, _db_time(-3600), self.HOST, self.HARNESS, self.ACCOUNT))
+        self.assertTrue(self.creds.mark_probe_skipped(
+            self.HOST, self.HARNESS, self.ACCOUNT))
+        self.assertTrue(self._row()["probe_skipped"])
+        # Marked skipped: neither the stale guard nor the expiry alert reads it.
+        self.assertEqual(self._probe_alerts(old_ts + LIMIT + 5), [])
+        self.assertEqual(self._credential_alerts(old_ts + 10), [])
+        # An N-1 sentinel report updates the row without naming probe_skipped.
+        fresh = _db_time(-60)
+        fresh_ts = self._epoch(fresh)
+        self.previous_update(
+            "credential_health",
+            {"state": "healthy", "reason": "ok", "source": "sentinel",
+             "checked_at": fresh, "probed_at": fresh,
+             "expires_at": _db_time(3600)},
+            where={"host": self.HOST, "harness": self.HARNESS,
+                   "account": self.ACCOUNT},
+            added=("probe_skipped",))
+        self.assertFalse(self._row()["probe_skipped"])
+        [expiring] = self._credential_alerts(fresh_ts + 10)
+        self.assertEqual(expiring["type"], "credential_expiring")
+        # The opened probe then stops: the new reader sees the stale date.
+        [stale] = self._probe_alerts(fresh_ts + LIMIT + 5)
+        self.assertEqual(stale["type"], "credential_probe_stale")
+        self.assertAlmostEqual(stale["since"], fresh_ts, delta=2)
+
+    def test_an_n1_turn_write_keeps_the_skip_mark(self):
+        # An N-1 `turn` write advances checked_at but is not a probe; the
+        # trigger must leave the mark so an unprobed tool stays silent.
+        self.creds.report(self.HOST, self.HARNESS, self.ACCOUNT, "healthy",
+                          source="sentinel", expect_failures=0)
+        self.assertTrue(self.creds.mark_probe_skipped(
+            self.HOST, self.HARNESS, self.ACCOUNT))
+        self.previous_update(
+            "credential_health",
+            {"state": "failing", "reason": "auth", "source": "turn",
+             "checked_at": _db_time(-30)},
+            where={"host": self.HOST, "harness": self.HARNESS,
+                   "account": self.ACCOUNT},
+            added=("probe_skipped",))
+        self.assertTrue(self._row()["probe_skipped"])
+
+    def test_an_n1_touch_on_a_failing_row_clears_the_skip_mark(self):
+        self.creds.report(self.HOST, self.HARNESS, self.ACCOUNT, "failing",
+                          reason="refused", source="sentinel",
+                          fingerprint="fp", expect_failures=0)
+        self.assertTrue(self.creds.mark_probe_skipped(
+            self.HOST, self.HARNESS, self.ACCOUNT))
+        fresh = _db_time(-30)
+        self.previous_update(
+            "credential_health",
+            {"checked_at": fresh, "probed_at": fresh},
+            where={"host": self.HOST, "harness": self.HARNESS,
+                   "account": self.ACCOUNT},
+            added=("probe_skipped",))
+        self.assertFalse(self._row()["probe_skipped"])
+
+    def test_an_n1_failing_report_without_a_probe_date_clears_the_mark(self):
+        # Older N-1 failing report: source=sentinel, checked_at advances, no
+        # probe date of its own. The 0604 trigger keeps probed_at null, so
+        # only the sentinel report branch can clear the mark.
+        old = _db_time(-2 * 3600)
+        self.previous_insert(
+            "credential_health",
+            {"host": self.HOST, "harness": self.HARNESS, "account": self.ACCOUNT,
+             "state": "failing", "reason": "auth", "source": "sentinel",
+             "checked_at": old},
+            added=("probe_skipped",))
+        self.assertTrue(self.creds.mark_probe_skipped(
+            self.HOST, self.HARNESS, self.ACCOUNT))
+        self.previous_update(
+            "credential_health",
+            {"state": "failing", "reason": "still failing", "source": "sentinel",
+             "checked_at": _db_time(-30)},
+            where={"host": self.HOST, "harness": self.HARNESS,
+                   "account": self.ACCOUNT},
+            added=("probe_skipped",))
+        self.assertFalse(self._row()["probe_skipped"])
 
     def test_the_alert_ignores_a_stale_skipped_row(self):
         self.db.execute(

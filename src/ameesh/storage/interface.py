@@ -2061,8 +2061,10 @@ class Credentials(Domain):
     @abc.abstractmethod
     def mark_probe_skipped(self, host: str, harness: str, account: str) -> bool:
         """#10831: marks the row `probe_skipped`: this harness/profile is not
-        probed on this host, so its old date is not a stopped probe. True if
-        the mark landed (False: absent row or already marked)."""
+        probed on this host, so its old date is not a stopped probe. Any probe
+        write clears it, including an N-1 update that does not name the column
+        (0670 trigger, `probed_at` or sentinel `checked_at` advancing). True
+        if the mark landed (False: absent row or already marked)."""
 
     @abc.abstractmethod
     def health(self, host: str, harness: str) -> dict[str, dict]:

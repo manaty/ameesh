@@ -758,7 +758,10 @@ absent without declared accounts, is not used on the host: it is skipped. A
 harness/profile that the sentinel does not probe on that host is marked
 `probe_skipped` on its `credential_health` row (#10831), so the old date of a
 probe that no longer runs is never read as a stopped timer; a verdict or a
-probe heartbeat clears the mark, a `turn`/`manual`/`relay` write keeps it. A
+probe heartbeat clears the mark, including an N-1 sentinel's update that does
+not name the column (a trigger clears it when `probed_at` advances, or
+`checked_at` for `source = 'sentinel'`), while a `turn`/`manual`/`relay`
+write keeps it. A
 probe that cannot conclude (timeout, unreadable file) writes `unknown`,
 which is never a verdict. The same goes for a CLI probe (gcloud, gh, scw)
 that exits non-zero without saying its credential is refused: a network
