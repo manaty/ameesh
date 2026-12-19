@@ -387,6 +387,35 @@ class InventoryTest(unittest.TestCase):
                     milestone['sha'] = current
             self.assertIn(1, self.inventory()['ready'])
 
+    def test_withdrawn_unit_is_not_ready_until_its_head_changes(self):
+        from ameesh import packet_withdrawn
+        previous = self.tips[1]
+        self.hold(1, packet_withdrawn.note(previous, previous, 'main',
+                                          package='h-20261213-20'),
+                  actor='composer')
+        payload = self.inventory()
+        entry = self.by_id(payload)[1]
+        self.assertNotIn(1, payload['ready'])
+        self.assertEqual([cause['code'] for cause in entry['causes']],
+                         ['withdrawn-red'])
+        self.assertIn('h-20261213-20', entry['causes'][0]['detail'])
+        # Une nouvelle tête de la cible ne réadmet pas la même tête du lot.
+        _write(self.repo, 'target-fix-10822.py', 'fixed\n')
+        _commit(self.repo, 'target repair')
+        _git(self.repo, 'push', '-q', 'origin', 'main')
+        self.assertNotIn(1, self.inventory()['ready'])
+        # Une nouvelle tête gelée du lot est admise immédiatement.
+        _git(self.repo, 'switch', '-q', self.branches[1])
+        _write(self.repo, 'fix-10822.py', 'fixed\n')
+        current = _commit(self.repo, 'fix then freeze again')
+        _git(self.repo, 'push', '-q', 'origin', self.branches[1])
+        _git(self.repo, 'switch', '-q', 'main')
+        self.tips[1] = current
+        for milestone in self.marks[1]:
+            if milestone.get('sha') == previous:
+                milestone['sha'] = current
+        self.assertIn(1, self.inventory()['ready'])
+
     # ------------------------------------------------------------------
     # #6893 : une exception de paquet déclarée écarte le lot des candidats
     # ------------------------------------------------------------------

@@ -9197,6 +9197,64 @@ def remember_unit_red(repo: Path, lot: int, source: str, target: str,
             connection.close()
 
 
+def remember_withdrawals(repo: Path, lots, *, payload: dict,
+                         sources: dict[int, str], target: str, package: str,
+                         sender: str | None,
+                         kept_sources: dict[int, str] | None = None) -> None:
+    """#10822 : mémoire déterministe d'une unité retirée du paquet (`--exclude`).
+
+    La note porte la tête gelée et la source composée retirées ; la liste
+    calculée refuse le lot tant que sa tête n'a pas changé (sans borne de
+    temps ni réadmission sur une nouvelle base). Une mémoire impossible à
+    écrire arrête la tentative : aucun retrait réputé durable sans sa note,
+    même règle que la mémoire des rouges d'unité (#5971).
+
+    #7271 : une unité regelée depuis la composition rouge garde l'ancienne
+    source retirée (`kept_sources`, celle du manifeste conservé) ; la nouvelle
+    tête n'est pas bloquée, seule l'ancienne l'est.
+    """
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+    from ameesh import config, db, packet_withdrawn
+    entries = {int(entry.get("work_item") or 0): entry
+               for entry in payload.get("candidates") or []}
+    kept_sources = dict(kept_sources or {})
+    connection = None
+    try:
+        connection = db.connect(config.load())
+        for lot in lots:
+            lot = int(lot)
+            entry = entries.get(lot) or {}
+            current_source = str(sources.get(lot) or entry.get("source")
+                                 or entry.get("published_head") or "").strip()
+            current_head = str(entry.get("frozen_sha")
+                               or entry.get("published_head")
+                               or current_source).strip()
+            prior = str(kept_sources.get(lot) or "").strip()
+            if prior and prior != current_source and prior != current_head:
+                source = head = prior
+            else:
+                source = prior or current_source
+                head = current_head or source
+            if not source or not head:
+                continue
+            try:
+                packet_withdrawn.remember(
+                    connection, lot, source, head, target,
+                    package=package, actor=sender or '')
+            except Exception as exc:
+                raise PaquetAutoError(
+                    'mémoire de retrait #%d non enregistrée : %s'
+                    % (lot, exc)) from exc
+    except PaquetAutoError:
+        raise
+    except Exception as exc:
+        raise PaquetAutoError(
+            'mémoire de retrait non enregistrée : %s' % exc) from exc
+    finally:
+        if connection is not None:
+            connection.close()
+
+
 def return_unit_red_to_build(repo: Path, lot: int, *, tests, source: str,
                              target: str, base, name: str, reason: str) -> tuple[bool, str]:
     """#9944 : le lot dont le rouge d'unité est attribué à lui seul repasse en build.
@@ -10261,6 +10319,7 @@ def compose_packet(args: argparse.Namespace) -> int:
         # suivante, nommés aux écartés (le contrôle d'inclusion lit ce motif).
         keep = str(getattr(args, "keep_composition", None) or "")
         admitted_lots: list[int] = []
+        kept_sources: dict[int, str] = {}
         refreshed_lots = [int(lot) for lot in getattr(args, "refresh", None) or ()]
         if keep:
             specs, prior_discarded = composition_snapshot(
@@ -10273,6 +10332,7 @@ def compose_packet(args: argparse.Namespace) -> int:
                 already_discarded={item.lot for item in errors},
                 prior_discarded=prior_discarded, base=base_sha,
                 kept_ci=kept_ci, refresh=refreshed_lots)
+            kept_sources = {lot: source for lots, source in specs for lot in lots}
             member_lots = {lot for lots, _source in specs for lot in lots}
             admitted_lots = [candidate.lot for candidate in candidates
                              if candidate.lot not in member_lots]
@@ -10286,6 +10346,17 @@ def compose_packet(args: argparse.Namespace) -> int:
                       % (candidate.lot, candidate.state or "état inconnu",
                          base_sha[:12], KEEP_READY_REASON), flush=True)
             errors = errors + kept_discards
+        if excluded and not getattr(args, "local", False) \
+                and not getattr(args, "no_packet_record", False):
+            # #10822 : la liste calculée refuse la tête retirée jusqu'à ce que
+            # le lot en change ; écrite avant la composition, même si elle
+            # n'aboutit qu'à une composition vide (paquet rouge abandonné).
+            remember_withdrawals(
+                worktree, excluded, payload=payload,
+                sources=discarded_sources(payload, listed, excluded),
+                target=args.target, package=args.name,
+                sender=getattr(args, "sender", None),
+                kept_sources=kept_sources)
         if not args.no_packet_record:
             # #8290 : une unité déjà portée par un autre paquet ouvert n'entre
             # pas dans celui-ci (h-20261126-01/02 : #8285 dans deux paquets).

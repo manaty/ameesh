@@ -311,7 +311,7 @@ def body(watch: ProjectWatch, at: dict, payload: dict, *, now: float | None = No
                                          entry.get("branch") or ""))
     for entry in payload.get("candidates") or ():
         for cause in entry.get("causes") or ():
-            if cause.get("code") == "unit-tests-red":
+            if cause.get("code") in ("unit-tests-red", "withdrawn-red"):
                 lines.append("  #%s %s" % (entry["work_item"], cause["detail"]))
     if payload.get("errors"):
         # #3813 : une erreur propre à un lot laisse les autres composables.
