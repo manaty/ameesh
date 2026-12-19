@@ -227,6 +227,18 @@ class PlafondRepriseRunnerTest(_Base):
         self.assertIn("--resume", self.turns()[-1]["argv"])
         self.assertEqual(self._events("cap-usd-sous"), [])
 
+    def test_deux_depassements_du_meme_agent_une_seule_alerte(self):
+        events = storage.of(self.db).events
+        for lot, tokens in (("1", 600_000), ("2", 800_000)):
+            events.record(exploitation.RESUME_CAP_EVENT, "agent:cap-double",
+                          "ameesh", {"agent": "cap-double", "lot": lot,
+                                     "size_tokens": tokens,
+                                     "cap_input_tokens": 500_000})
+        alerts = [a for a in exploitation.resume_cost_capped_alerts(self.db)
+                  if a["agent"] == "cap-double"]
+        self.assertEqual([(a["type"], a["value"], a["lot"]) for a in alerts],
+                         [("resume_turn_cost_capped", 800_000, "2")])
+
 
 class RoutagePiloteTest(unittest.TestCase):
     def test_alerte_briefee_au_pilote_du_projet(self):
