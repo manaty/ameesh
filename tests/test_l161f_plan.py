@@ -1006,6 +1006,7 @@ class MapTest(unittest.TestCase):
     def test_always_list_sorted_and_known(self):
         always = plan.read_list(plan.ALWAYS_FILE, parts.modules())
         self.assertEqual(always, [
+            'test_10831_credential_probe_scope',
             'test_1256_ci_runners',
             'test_2340_auditeur_role',
             'test_2449_garde_mecanique',
