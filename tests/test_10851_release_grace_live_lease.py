@@ -25,6 +25,47 @@ class GraceFollowsLiveLeaseTest(base.ReportTest):
         self.assertIs(send.call_args.kwargs.get("urgent"), True)
         self.assertNotIn("transitoire", send.call_args.args[3])
 
+    def test_legacy_episode_recovers_identity_and_renews(self):
+        original = holder()
+        key = release._alarm_key("staging execution busy", [original], None)
+        slot = {"staging_transient_cutoff": 100.0,
+                "staging_transient_key": key,
+                "staging_transient_until": NOW + 90.0}
+        renewed = holder(expires_at=iso(NOW + 145.0))
+        until, changed = release._transient_until(
+            slot, key, 100.0, NOW + 145.0, NOW + 100.0, [renewed])
+        self.assertTrue(changed)
+        self.assertEqual(until, NOW + 205.0)
+        self.assertEqual(slot["staging_transient_anchor"], [[base.AG1, "exec-1"]])
+
+    def test_legacy_episode_closes_only_for_original_holder(self):
+        key = release._alarm_key("staging execution busy", [holder()], None)
+        slot = {"staging_transient_cutoff": 100.0,
+                "staging_transient_key": key,
+                "staging_transient_until": NOW + 90.0}
+        closing = holder(active=False, state="held", sha="")
+        self.assertEqual(release._closing_staging_lock(
+            slot, 100.0, [closing], NOW + 20.0, base.AG1), NOW + 90.0)
+        closing["execution"] = "other"
+        self.assertIsNone(release._closing_staging_lock(
+            slot, 100.0, [closing], NOW + 20.0, base.AG1))
+        self.assertIsNone(release._closing_staging_lock(
+            slot, 100.0, [holder(active=False, state="held")], NOW + 91.0, base.AG1))
+
+    def test_legacy_episode_does_not_adopt_another_holder(self):
+        key = release._alarm_key("staging execution busy", [holder()], None)
+        slot = {"staging_transient_cutoff": 100.0,
+                "staging_transient_key": key,
+                "staging_transient_until": NOW + 90.0}
+        other = holder(execution="other")
+        other_key = release._alarm_key("staging execution busy", [other], None)
+        until, _ = release._transient_until(
+            slot, other_key, 100.0, NOW + 145.0, NOW + 20.0, [other])
+        self.assertEqual(until, NOW + 90.0)
+        until, _ = release._transient_until(
+            slot, other_key, 100.0, NOW + 155.0, NOW + 30.0, [other])
+        self.assertEqual(until, NOW + 90.0)
+
     def test_45_minute_sequence_renewing_its_lease_is_never_urgent(self):
         cfg = self.cfg()
         self.assert_transient(self.report(cfg=cfg, now=NOW, holders=[holder()]))

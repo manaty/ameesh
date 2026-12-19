@@ -475,13 +475,33 @@ def _holder_anchor(holders: list[dict]) -> list[list[str]]:
                   for holder in holders)
 
 
+def _episode_anchor(slot: dict):
+    """Read the anchor, including identities stored by pre-#10851 versions."""
+    anchor = slot.get("staging_transient_anchor")
+    if "staging_transient_anchor" not in slot:
+        # Older episodes stored the holder identities in the alarm key only.
+        # Recover those identities, never infer them from the current holder.
+        try:
+            identities = json.loads(slot.get("staging_transient_key", ""))["holders"]
+            if (not isinstance(identities, list) or not identities
+                    or any(not isinstance(item, list) or len(item) != 7
+                           or item[1] is not True or not item[2]
+                           for item in identities)):
+                return None
+            anchor = sorted([str(item[2]).strip().lower(), str(item[3]).strip()]
+                            for item in identities)
+        except (ValueError, TypeError, KeyError):
+            return None
+    return anchor
+
+
 def _same_anchor(slot: dict, holders: list[dict]) -> list[list[str]] | None:
     """#10851: the episode's anchor refreshed when the holders keep it, else None.
 
     Same identity = same host and same execution for every holder; a state
     change (pending → running → held) keeps it. An execution not yet named
     when the episode opened (a pending request) is adopted once named."""
-    anchor = slot.get("staging_transient_anchor")
+    anchor = _episode_anchor(slot)
     if not isinstance(anchor, list) or not anchor or not holders:
         return None
     known = [list(entry) for entry in anchor
@@ -518,11 +538,15 @@ def _transient_until(slot: dict, alarm_key: str, cutoff_at, lease_until: float,
                 and (slot.get("staging_transient_key") == alarm_key
                      or now <= candidate)):
             changed = slot.get("staging_transient_key") != alarm_key
-            slot["staging_transient_key"] = alarm_key
             until = float(candidate)
+            if "staging_transient_anchor" not in slot:
+                # Preserve the old identity even if the current holder differs.
+                slot["staging_transient_anchor"] = _episode_anchor(slot)
+                changed = True
             # A live lease of the same holder proves it alive: it moves the
             # deadline even on a tick landing just past the previous one.
             anchor = _same_anchor(slot, holders)
+            slot["staging_transient_key"] = alarm_key
             if anchor is not None:
                 if anchor != slot.get("staging_transient_anchor"):
                     slot["staging_transient_anchor"] = anchor
