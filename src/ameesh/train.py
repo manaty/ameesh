@@ -624,7 +624,6 @@ class Engine:
                     if abandoned is not None:
                         state = abandoned.pop("state")
                         return abandoned
-                state = current
                 # Idempotent compare-and-swap publication of an immutable ref.
                 try:
                     self.ports.publish(state["plan"], self.epoch)
