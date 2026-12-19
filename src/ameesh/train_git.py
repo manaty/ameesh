@@ -60,12 +60,23 @@ class Repository:
             raise TrainError("cannot compare main with the target base")
         return proc.returncode == 0
 
-    def embedded(self, rows):
+    def embedded(self, target, rows):
         """#10854 : (lot, embedded lot) for each member whose freeze contains
         another member's freeze; the embedding lot is composed after it.
 
-        An unreadable pair (object not fetched yet) yields no edge: ordering
-        never refuses, the composition still checks every merge."""
+        Ordering runs before qualification: a frozen commit absent from this
+        clone (a cold or stale clone) is fetched first with the exact member
+        check; one still unreadable, or an ancestry git cannot tell, refuses
+        the passage rather than drop the edge (fail closed)."""
+        def missing():
+            return [row for row in rows if resolutions._run(
+                self.clone.path, "cat-file", "-e", row["frozen_sha"] + "^{commit}").returncode]
+        if rows and missing():
+            self.check_members(target, rows)
+            absent = missing()
+            if absent:
+                raise TrainError("frozen commit of %s unreadable in the train clone" % ", ".join(
+                    "#%s (%s)" % (row["work_item_id"], row["frozen_sha"]) for row in absent))
         pairs = []
         for row in rows:
             for other in rows:
@@ -73,6 +84,9 @@ class Repository:
                     continue
                 proc = resolutions._run(self.clone.path, "merge-base", "--is-ancestor",
                                         other["frozen_sha"], row["frozen_sha"])
+                if proc.returncode not in (0, 1):
+                    raise TrainError("cannot compare the freezes of #%s and #%s" % (
+                        row["work_item_id"], other["work_item_id"]))
                 if proc.returncode == 0:
                     pairs.append((int(row["work_item_id"]), int(other["work_item_id"])))
         return pairs

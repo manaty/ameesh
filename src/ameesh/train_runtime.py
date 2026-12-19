@@ -11,7 +11,7 @@ import time
 
 from . import land, merge_queue, radar, train, train_ci, train_diagnosis, work_lifecycle
 from .train import (DispatchNotSent, MemberDeferred, SCHEMA, TrainError,
-                    TrainObjectMissing, digest, evidence, identity, ordered)
+                    TrainObjectMissing, digest, evidence, identity, consistent)
 
 
 class Runtime:
@@ -137,7 +137,7 @@ class Runtime:
         another member's freeze is composed after it."""
         edges = list(self.admissions.dependencies(rows))
         embedded = getattr(self.repository, "embedded", None)
-        pairs = embedded(rows) if callable(embedded) else ()
+        pairs = embedded(self.target_branch, rows) if callable(embedded) else ()
         if isinstance(pairs, list):
             edges += [dict(work_item_id=lot, blocker_id=blocker, blocking=True)
                       for lot, blocker in pairs]
@@ -265,8 +265,9 @@ class Runtime:
             other = current.get(row["work_item_id"])
             if other is None or identity(other) != identity(row):
                 raise TrainError("member withdrawn, refrozen or requeued before train effect")
-        admissible = ordered(plan["members"], self.dependencies(plan["members"]))
-        if [identity(row) for row in admissible] != [identity(row) for row in plan["members"]]:
+        # #10854 : the composition may have tried a holder before the lots it
+        # blocked: the order follows the prerequisites, not the queue rank
+        if not consistent(plan["members"], self.dependencies(plan["members"])):
             raise TrainError("prerequisites changed before train effect")
         self.repository.check_members(self.target_branch, plan["members"])
         # JSON persistence changes tuples to arrays; their semantic proof is

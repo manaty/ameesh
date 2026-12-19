@@ -104,6 +104,13 @@ class SelectionTest(unittest.TestCase):
         self.assertEqual(ports.landed, {5: 848, 1: 849, 2: 850, 3: 851})
         self.assertEqual([r["work_item_id"] for r in state["deferred"]], [4])
 
+    def test_a_later_deferral_keeps_the_holder_first_order(self):
+        ports = self.wave(conflicts={2})
+        result, state = self.compose(ports)
+        self.assertEqual(result["result"], "ci", result)
+        self.assertEqual([r["work_item_id"] for r in state["plan"]["members"]], [5, 4, 1, 3])
+        self.assertEqual([r["work_item_id"] for r in state["deferred"]], [2])
+
     def test_holder_without_prerequisite_is_moved_then_composed(self):
         rows = [row(lot, rank=lot) for lot in (1, 2, 3)]
         ports = WavePorts(rows, slots={848: 3}, migrations={1, 3})
@@ -120,6 +127,45 @@ class SelectionTest(unittest.TestCase):
         # 5 blocked by its dependent holder: deferred with it, the rest composed
         self.assertEqual([r["work_item_id"] for r in state["plan"]["members"]], [1, 2, 3])
         self.assertEqual(sorted(r["work_item_id"] for r in state["deferred"]), [4, 5])
+
+
+class CurrentPlanTest(unittest.TestCase):
+    """The runtime check before publication and promotion accepts the order
+    the composition chose, as long as prerequisites come first."""
+
+    def runtime(self, members, edges):
+        runtime = object.__new__(train_runtime.Runtime)
+        runtime.repository = mock.Mock(source="github.com/o/r", embedded=lambda *a: [])
+        runtime.target_branch = "main"
+        runtime.target = lambda: "a" * 40
+        runtime.entries = lambda: members
+        runtime.admissions = SimpleNamespace(dependencies=lambda rows: edges)
+        runtime.policy = train.Policy(enabled=True)
+        runtime.qualify = lambda rows, base, mode: {"members": [train.identity(r) for r in rows]}
+        return runtime
+
+    def plan(self, order):
+        members = [row(lot, rank=lot) for lot in order]
+        return members, dict(source="github.com/o/r", target="main", base="a" * 40,
+                             members=members,
+                             proof={"members": [train.identity(r) for r in members]})
+
+    def test_moved_holder_is_still_current(self):
+        members, plan = self.plan([5, 4, 1, 2, 3])
+        edges = [dict(work_item_id=4, blocker_id=5, blocking=True)]
+        self.runtime(members, edges)._current(plan)   # no refusal
+
+    def test_prerequisite_after_its_dependent_is_refused(self):
+        members, plan = self.plan([4, 5, 1, 2, 3])
+        edges = [dict(work_item_id=4, blocker_id=5, blocking=True)]
+        with self.assertRaisesRegex(train.TrainError, "prerequisites changed"):
+            self.runtime(members, edges)._current(plan)
+
+    def test_open_prerequisite_outside_the_plan_is_refused(self):
+        members, plan = self.plan([5, 4, 1])
+        edges = [dict(work_item_id=1, blocker_id=9, blocking=True)]
+        with self.assertRaisesRegex(train.TrainError, "prerequisites changed"):
+            self.runtime(members, edges)._current(plan)
 
 
 class AllocatorScopeTest(unittest.TestCase):
@@ -270,29 +316,57 @@ class CrissCrossUnionTest(GitTest):
 
 
 class EmbeddedOrderTest(GitTest):
-    def test_embedding_lot_follows_the_embedded_freeze(self):
+    def history(self):
         self.commit("base", {"x": "0\n"})
         a = self.commit("A", {"a": "a\n"})
         b = self.commit("B", {"b": "b\n"})
         _git(self.repo, "checkout", "-q", "-b", "c", "HEAD~2")
         c = self.commit("C", {"c": "c\n"})
+        return [dict(work_item_id=2, frozen_sha=b), dict(work_item_id=1, frozen_sha=a),
+                dict(work_item_id=3, frozen_sha=c)]
+
+    def repository(self, path, fetch=None):
         repository = object.__new__(train_git.Repository)
-        repository.clone = SimpleNamespace(path=self.repo)
-        rows = [dict(work_item_id=2, frozen_sha=b), dict(work_item_id=1, frozen_sha=a),
-                dict(work_item_id=3, frozen_sha=c),
-                dict(work_item_id=4, frozen_sha="f" * 40)]   # not fetched: no edge
-        self.assertEqual(repository.embedded(rows), [(2, 1)])
+        repository.clone = SimpleNamespace(path=path)
+        repository.check_members = mock.Mock(side_effect=fetch)
+        return repository
+
+    def test_embedding_lot_follows_the_embedded_freeze(self):
+        rows = self.history()
+        repository = self.repository(self.repo)
+        self.assertEqual(repository.embedded("main", rows), [(2, 1)])
+        repository.check_members.assert_not_called()          # every freeze is here
         runtime = object.__new__(train_runtime.Runtime)
-        runtime.repository = repository
+        runtime.repository, runtime.target_branch = repository, "main"
         runtime.admissions = SimpleNamespace(dependencies=lambda rows: [
             dict(work_item_id=3, blocker_id=1, blocking=True)])
         self.assertEqual(runtime.dependencies(rows), [
             dict(work_item_id=3, blocker_id=1, blocking=True),
             dict(work_item_id=2, blocker_id=1, blocking=True)])
-        ranks = {2: 1, 1: 2, 3: 3, 4: 4}                     # the embedding lot ranks first
+        ranks = {2: 1, 1: 2, 3: 3}                            # the embedding lot ranks first
         ordered = train.ordered([dict(r, rank=ranks[r["work_item_id"]]) for r in rows],
                                 runtime.dependencies(rows))
-        self.assertEqual([r["work_item_id"] for r in ordered], [1, 2, 3, 4])
+        self.assertEqual([r["work_item_id"] for r in ordered], [1, 2, 3])
+
+    def test_cold_clone_fetches_the_freezes_before_ordering(self):
+        rows = self.history()
+        cold = tempfile.mkdtemp(prefix="t10854-cold-")
+        self.addCleanup(subprocess.run, ["rm", "-rf", cold])
+        _git(cold, "init", "-q")
+
+        def fetch(target, members):
+            self.assertEqual(target, "main")
+            _git(cold, "fetch", "-q", self.repo, "develop", "c")
+        repository = self.repository(cold, fetch)
+        self.assertEqual(repository.embedded("main", rows), [(2, 1)])
+        repository.check_members.assert_called_once_with("main", rows)
+
+    def test_freeze_still_unreadable_refuses_the_passage(self):
+        rows = self.history() + [dict(work_item_id=4, frozen_sha="f" * 40)]
+        repository = self.repository(self.repo)
+        with self.assertRaisesRegex(train.TrainError, "#4 .* unreadable"):
+            repository.embedded("main", rows)
+        repository.check_members.assert_called_once_with("main", rows)
 
 
 class StackedCulpritTest(unittest.TestCase):

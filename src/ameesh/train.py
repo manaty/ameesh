@@ -193,6 +193,25 @@ def ordered(rows: list[dict], dependencies: list[dict]) -> list[dict]:
     return result
 
 
+def kept_in_order(rows: list[dict], dependencies: list[dict]) -> list[dict]:
+    """#10854 : the rows `ordered` keeps, in their own order. A composition
+    that tried a holder first keeps that order when another member leaves."""
+    kept = {identity(r) for r in ordered(rows, dependencies)}
+    return [r for r in rows if identity(r) in kept]
+
+
+def consistent(rows: list[dict], dependencies: list[dict]) -> bool:
+    """#10854 : every row is admissible and follows its prerequisites among
+    `rows`; the queue rank is not imposed (a holder may have been tried first)."""
+    if kept_in_order(rows, dependencies) != rows:
+        return False
+    at = {int(r["work_item_id"]): index for index, r in enumerate(rows)}
+    return all(at[int(edge["blocker_id"])] < at[int(edge["work_item_id"])]
+               for edge in dependencies
+               if edge["blocking"] and int(edge["work_item_id"]) in at
+               and int(edge["blocker_id"]) in at)
+
+
 def _admitted(ports, rows: list[dict], at: float) -> list[dict]:
     """Rows admissible at the pass instant, through the port or its queue fallback."""
     admitted = getattr(ports, "admitted", None)
@@ -912,7 +931,7 @@ class Engine:
         if exc.admission not in [identity(r) for r in members]:
             raise TrainError("composition deferred an unknown admission") from exc
         candidates = [r for r in members if identity(r) != exc.admission]
-        available = ordered(candidates, self.ports.dependencies(candidates))
+        available = kept_in_order(candidates, self.ports.dependencies(candidates))
         kept = {identity(r) for r in available}
         deferred = [r for r in members if identity(r) not in kept]
         state.setdefault("deferred", []).extend(deferred)
