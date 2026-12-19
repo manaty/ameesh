@@ -3209,6 +3209,10 @@ class AgentWorker(threading.Thread):
     #: l'alerte `attached_session_forgotten`
     ATTACHED_FORGOTTEN_EVENT = "agent.session_forgotten"
 
+    #: #10830 : type d'événement d'un tour de reprise refusé au-delà du
+    #: plafond de coût, relu par l'alerte `resume_turn_cost_capped`
+    RESUME_CAP_EVENT = "agent.resume_cost_capped"
+
     def _attached_human(self) -> str | None:
         """#8204 : l'humain qui s'attache à la session de cet agent, ou None.
 
@@ -5762,6 +5766,128 @@ class AgentWorker(threading.Thread):
         self._fil_note(note.replace("{suite}", suite),
                        meta={"action": action, "session": refusee,
                              "reprise": principale or ""})
+
+    def _resume_turn_over_cap(self, spec: dict, session: str, harness: str,
+                              model: str, *, emprunte: bool = False,
+                              compte=None) -> bool:
+        """#10830 : le plafond d'un tour de reprise est-il dépassé ?
+
+        Lu du canon (`session.resume_max_usd` / `session.resume_max_input_tokens`,
+        relus à chaque appel) sur la taille de session connue avant le tour :
+        le contexte du dernier appel du fil principal (`last_turn_context`,
+        repli `last_turn_reread`), seulement s'il porte sur CETTE session. Une
+        mesure inconnue, ou aucune clé de plafond au canon, laisse le
+        comportement actuel (reprise).
+
+        Au-delà : la session est oubliée fencée par le bail (comme une session
+        inconnue du harnais), un brief déterministe est gardé pour ouvrir la
+        session neuve, et un événement `agent.resume_cost_capped` est écrit
+        pour l'alerte au pilote (lot, agent, taille, coût estimé). Aucun tour
+        n'est coupé : la règle ne s'applique qu'avant le lancement d'une
+        reprise. Ne lève jamais : une erreur de lecture rend False.
+        """
+        from . import mechanics
+        try:
+            block = mechanics.session_block(self.cfg)
+        except Exception as exc:  # noqa: BLE001 — lecture canon jamais fatale
+            log_async("[%s] resume cap canon unreadable (%s)" % (self.name, exc))
+            return False
+        if block is None or (block.resume_max_usd is None
+                             and block.resume_max_input_tokens is None):
+            return False
+        self._restore_last_context()
+        tokens, mesure = self.last_turn_context_reread()
+        if not tokens or tokens <= 0 or mesure not in (None, session):
+            return False
+        estimated: float | None = None
+        try:
+            from . import cost as cost_mod
+            chemin, _origine = cost_mod.prices_path()
+            prices = cost_mod.load_prices(chemin)
+            tier = "" if emprunte else (
+                self._state_read("tier") or (self.agent or {}).get("tier") or "")
+            triplet, _mark = cost_mod.price_for(
+                prices, harness, model or None, service_tier=tier or None)
+            if triplet is not None:
+                # taille connue × tarif d'entrée du modèle du tour : estimation
+                # du contexte relu au tarif d'entrée, sans supposer le cache.
+                estimated = tokens / 1_000_000.0 * float(triplet[0])
+        except Exception as exc:  # noqa: BLE001 — estimation seule, jamais fatale
+            log_async("[%s] resume cap cost estimate unavailable (%s)"
+                      % (self.name, exc))
+        cap_tokens = block.resume_max_input_tokens
+        cap_usd = block.resume_max_usd
+        over_tokens = cap_tokens is not None and tokens > cap_tokens
+        over_usd = (cap_usd is not None and estimated is not None
+                    and estimated > cap_usd)
+        if not over_tokens and not over_usd:
+            return False
+        lot = (spec.get("lot") or self._workdir_lot
+               or (self.agent or {}).get("session_work_item"))
+        lot = str(lot) if lot else None
+        try:
+            project = fil.project_for(
+                self.cfg, (self.agent or {}).get("team")
+                or (self.agent or {}).get("chantier"))
+        except Exception:
+            project = ""
+        parts = []
+        if over_tokens:
+            parts.append("session size %d input tokens > cap %d"
+                         % (tokens, cap_tokens))
+        if over_usd:
+            parts.append("estimated cost $%.2f > cap $%.2f" % (estimated, cap_usd))
+        motif = "resume turn over cost cap: " + "; ".join(parts)
+        # Oubli fencé par le bail (L11 B3) : bail perdu, rien n'est touché.
+        if not registry.clear_session(self.db, self.name, self.runner.runner_id,
+                                      self.epoch):
+            log_async("[%s] resume cap: session %s kept (lease lost)"
+                      % (self.name, session))
+            return False
+        try:
+            os.unlink(self._path("session"))  # sinon `current_session` le relirait
+        except OSError:
+            pass
+        self.agent = registry.get(self.db, self.name) or self.agent
+        self._reset_session_counts()
+        self._state_note("session_harness", "")
+        try:
+            from . import reprise
+            brief = reprise.deterministic_brief(
+                self.cfg, self.db, self.agent, session=session, account=compte,
+                reason=motif,
+                consigne="This turn's instruction follows this brief: resume your "
+                         "work from there.")
+            if not self._resume_keep(brief, "ameesh", continuation=True):
+                self.resume_summary, self.resume_origin = brief, "ameesh"
+                self.resume_continuation = True
+        except Exception as exc:  # noqa: BLE001 — un brief manquant n'empêche pas l'oubli
+            log_async("[%s] deterministic resume brief unavailable (%s)"
+                      % (self.name, exc))
+        cost_txt = ("$%.2f" % estimated) if estimated is not None else "unknown"
+        lot_txt = ("lot #%s" % lot) if lot else "no lot"
+        detail = (
+            "Resume turn over cost cap for %s (%s): session %s known at %d input "
+            "tokens, estimated %s (%s); a new session opens on the deterministic "
+            "brief instead of resuming (no turn was cut)."
+            % (self.name, lot_txt, session, tokens, cost_txt, motif))
+        log_async("[%s] %s" % (self.name, motif))
+        self._fil_note(detail, meta={
+            "action": "reprise-plafond", "session": session, "lot": lot or "",
+            "size_tokens": tokens,
+            "estimated_usd": round(estimated, 4) if estimated is not None else None})
+        try:
+            events_mod.record(
+                self.db, self.RESUME_CAP_EVENT, "agent:" + self.name,
+                project=project or None, agent=self.name, session=session,
+                lot=lot, size_tokens=tokens,
+                estimated_usd=(round(estimated, 4) if estimated is not None else None),
+                cap_usd=cap_usd, cap_input_tokens=cap_tokens,
+                harness=harness, model=model or None, reason=motif[:300])
+        except Exception as exc:  # noqa: BLE001 — le brief neuf reste acquis
+            log_async("[%s] resume cap event not recorded (%s)" % (self.name, exc))
+        self._signal_attached_forgotten(session, motif)
+        return True
 
     #: L224 : harnais dont le stockage de sessions est connu (`reprise.find_session`)
     SESSION_STORES = ("claude", "codex", "deepseek")
@@ -11825,11 +11951,6 @@ class AgentWorker(threading.Thread):
             # puis arrêt) ; dernière session principale connue, sinon brief.
             self._ecarte_session_inconnue(session, connue)
             session = self.current_session()
-        # Session neuve : résumé de rotation (règles relues) ou, sans résumé,
-        # règles de travail du canon (premier démarrage) — `_ouverture` calcule
-        # les deux, règles bornées comprises.
-        with self._preparing("session opening and canon"):
-            resume = self._ouverture()
         # Modèle et effort par agent (0019) : lus à chaque tour, donc un
         # `ameesh set` prend effet au tour suivant. DeepSeek reçoit un patch YAML.
         from . import dsh_provider
@@ -11838,6 +11959,19 @@ class AgentWorker(threading.Thread):
         except dsh_provider.ProviderError as exc:
             self._host_missing(str(exc))
             return False
+        # #10830 : plafond d'un tour de REPRISE (kind `idle`), jugé avant de
+        # reprendre la session, sur la taille de session connue ; au-delà, une
+        # session neuve s'ouvre sur le brief déterministe et le pilote est
+        # alerté. Jamais de coupure en plein tour.
+        if (session and spec.get("kind") == "idle" and not self.runner.dry_run
+                and self._resume_turn_over_cap(spec, session, harness, model,
+                                               emprunte=emprunte, compte=compte)):
+            session = self.current_session()
+        # Session neuve : résumé de rotation (règles relues) ou, sans résumé,
+        # règles de travail du canon (premier démarrage) — `_ouverture` calcule
+        # les deux, règles bornées comprises.
+        with self._preparing("session opening and canon"):
+            resume = self._ouverture()
         effort = "" if emprunte else (self._state_read("effort")
                                       or self.agent.get("effort") or "")
         # Tier (L26) : passé par le descripteur du harnais (Codex :

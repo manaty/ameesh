@@ -111,6 +111,11 @@ mécanique, ce que l'outillage exécute sans agent :
   contrat (`pilot`, `review`, `build`…). Ordre de lecture, champ par champ :
   agent (registre) → rôle (canon) → hôte (`AMEESH_*`) → défaut du harnais ;
   un agent à plusieurs rôles prend la valeur la plus stricte de ses classes.
+- `session.resume_max_usd` et `session.resume_max_input_tokens` (#10830, clés
+  optionnelles du bloc) : le plafond d'un tour de **reprise** — le coût estimé
+  en USD, ou la taille connue de la session en jetons d'entrée. Au-delà, le
+  runner ouvre une session neuve sur le brief déterministe au lieu de
+  reprendre, et alerte le pilote ; une clé absente n'impose aucun plafond.
 
 Les classes sensibles et le nombre d'avis par chemin ne sont pas répétés : ils
 viennent de `federation.yaml` (`review_policies.risk_classes` et
@@ -209,7 +214,8 @@ _AUTO_TAKE_KEYS = ("excluded_families", "expire")
 #: #4448 : clés du bloc optionnel `session` (rotation par harnais) ; #6046 :
 #: `by_role`, les réglages de contexte par classe de rôle
 _SESSION_KEYS = ("max_tokens", "max_tokens_by_harness", "by_role",
-                 "role_resume_idle_seconds")
+                 "role_resume_idle_seconds", "resume_max_usd",
+                 "resume_max_input_tokens")
 #: #10829 : silence (s) au-delà duquel une session de rôle Claude n'est plus
 #: reprise pour du courrier non urgent, sous le TTL d'une heure du cache
 ROLE_RESUME_IDLE_SECONDS = 55 * 60
@@ -413,12 +419,18 @@ class Session:
 
     #10829 : `role_resume_idle_seconds`, le silence au-delà duquel une session
     de rôle Claude n'est plus reprise pour du courrier non urgent (`None` :
-    clé absente, défaut `ROLE_RESUME_IDLE_SECONDS` ; `0` : jamais de brief)."""
+    clé absente, défaut `ROLE_RESUME_IDLE_SECONDS` ; `0` : jamais de brief).
+
+    #10830 : `resume_max_usd` et `resume_max_input_tokens` plafonnent un tour
+    de reprise, l'un en coût estimé (USD), l'autre en taille connue de la
+    session (jetons d'entrée) ; `None` quand la clé est absente."""
 
     max_tokens: int
     by_harness: tuple[tuple[str, int], ...] = ()
     by_role: tuple[tuple[str, tuple[tuple[str, int], ...]], ...] = ()
     role_resume_idle_seconds: int | None = None
+    resume_max_usd: float | None = None
+    resume_max_input_tokens: int | None = None
 
     def max_tokens_for(self, harness: str) -> float:
         """Le seuil du harnais, sinon la valeur commune du bloc."""
@@ -450,6 +462,10 @@ class Session:
             out["by_role"] = {name: dict(settings) for name, settings in self.by_role}
         if self.role_resume_idle_seconds is not None:
             out["role_resume_idle_seconds"] = self.role_resume_idle_seconds
+        if self.resume_max_usd is not None:
+            out["resume_max_usd"] = self.resume_max_usd
+        if self.resume_max_input_tokens is not None:
+            out["resume_max_input_tokens"] = self.resume_max_input_tokens
         return out
 
 
@@ -1361,9 +1377,18 @@ def _session(value, where: str, families: tuple[str, ...]) -> Session:
                              or idle < 0):
         raise MechanicsError("%s.role_resume_idle_seconds: a non-negative integer "
                              "is required" % where)
+    cap_usd = data.get("resume_max_usd")
+    if cap_usd is not None:
+        cap_usd = _number(cap_usd, where + ".resume_max_usd")
+        if cap_usd <= 0:
+            raise MechanicsError("%s.resume_max_usd: a positive number is required" % where)
+    cap_tokens = data.get("resume_max_input_tokens")
+    if cap_tokens is not None:
+        cap_tokens = _positive_int(cap_tokens, where + ".resume_max_input_tokens")
     return Session(max_tokens=common, by_harness=tuple(sorted(items)),
                    by_role=_by_role(data.get("by_role", {}), where + ".by_role"),
-                   role_resume_idle_seconds=idle)
+                   role_resume_idle_seconds=idle,
+                   resume_max_usd=cap_usd, resume_max_input_tokens=cap_tokens)
 
 
 def _by_role(value, where: str) -> tuple[tuple[str, tuple[tuple[str, int], ...]], ...]:

@@ -467,6 +467,8 @@ TYPE_LABELS = {
     "session_too_big": "session too big",
     # #8204 : la session d'un avatar, celle à laquelle son humain s'attache
     "attached_session_forgotten": "avatar session forgotten",
+    # #10830 : un tour de reprise au-delà du plafond de coût du canon
+    "resume_turn_cost_capped": "resume turn over cost cap",
     "stale_lot": "stale {work}",
     # #789 t2 (canon §9) : adressée aux agents (alert_briefs) ; poussée aux
     # humains si le type est dans `notify.types`
