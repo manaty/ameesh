@@ -106,6 +106,7 @@ class TrainCommandTest(PgTestCase):
             json.dump(self.plan, output)
         cfg = types.SimpleNamespace()
         db = mock.Mock(wraps=self.db)
+        db.cfg = self.db.cfg
         with mock.patch.object(train_cli.config, "load", return_value=cfg), \
                 mock.patch.object(train_cli.radar, "settings_of", return_value=types.SimpleNamespace(
                     projects={"fire-test": self.project})), \
@@ -121,6 +122,7 @@ class TrainCommandTest(PgTestCase):
     def test_requalify_command_is_pilot_gated_and_closes_its_connection(self):
         cfg = types.SimpleNamespace()
         db = mock.Mock(wraps=self.db)
+        db.cfg = self.db.cfg
         with mock.patch.object(train_cli.config, "load", return_value=cfg), \
                 mock.patch.object(train_cli.db_mod, "open_db", return_value=db), \
                 mock.patch.object(train_cli, "_pilot", return_value="pilot") as pilot, \
@@ -139,6 +141,7 @@ class TrainCommandTest(PgTestCase):
     def test_requalify_dry_run_passes_the_flag(self):
         cfg = types.SimpleNamespace()
         db = mock.Mock(wraps=self.db)
+        db.cfg = self.db.cfg
         with mock.patch.object(train_cli.config, "load", return_value=cfg), \
                 mock.patch.object(train_cli.db_mod, "open_db", return_value=db), \
                 mock.patch.object(train_cli, "_pilot", return_value="pilot"), \
@@ -151,33 +154,15 @@ class TrainCommandTest(PgTestCase):
         execute.assert_called_once_with(cfg, db, "ameesh", lot=3366,
                                         actor="pilot", dry_run=True)
 
-    def test_abandon_terminates_an_unfired_plan_and_frees_the_lease(self):
+    def test_abandon_requests_reconciliation_for_an_unfired_publishing_plan(self):
         item, document = self.unfired()
-        with mock.patch.object(work, "corrector", return_value="pilot") as guard:
+        with mock.patch.object(work, "corrector", return_value="pilot"):
             result = self.execute("abandon", manifest=item, reason="incident")
-        self.assertEqual(result["phase"], "invalidated")
-        self.assertEqual(result["plan"], item)
-        self.assertIsNone(result["fire"])
-        self.assertEqual(result["abandoned"], dict(
-            actor="pilot", at_ts=result["abandoned"]["at_ts"], reason="incident",
-            previous_phase="publishing", plan=item["id"], fire=None))
-        state = self.ledger.load()
-        self.assertEqual(state["phase"], "invalidated")
-        self.assertEqual(state["revision"], document["revision"] + 1)
-        self.assertEqual(state["abandoned"], result["abandoned"])
-        self.assertNotIn("recompose", state)
-        self.assertEqual(self.db.query(
-            "SELECT owner FROM merge_locks WHERE target = %s", (self.ledger.key,)),
-            [{"owner": None}])
-        # a new plan can take the target lease at once
-        epoch = self.ledger.acquire(None)
-        self.assertIsNotNone(epoch)
-        self.ledger.release(epoch)
-        self.assertEqual(guard.call_args, mock.call(None, self.db, None, history=False))
-        # show exposes the terminal gesture and no fire
-        shown = self.execute("show")
-        self.assertEqual((shown["phase"], shown["abandoned"], shown["fire"]),
-                         ("invalidated", result["abandoned"], None))
+        self.assertEqual(result["phase"], "publishing")
+        self.assertEqual(result["abandon_request"]["actor"], "pilot")
+        self.assertEqual(result["abandon_request"]["plan"], item["id"])
+        self.assertEqual(self.ledger.load()["revision"], document["revision"])
+        self.assertEqual(self.execute("show")["abandon_request"], result["abandon_request"])
 
     def test_abandon_refuses_a_fired_plan_without_its_receipt(self):
         before = self.ledger.load()
@@ -203,9 +188,10 @@ class TrainCommandTest(PgTestCase):
                 self.execute("abandon", manifest=dict(item, nonce="0" * 64))
         self.assertEqual(self.ledger.load()["phase"], "publishing")
         with mock.patch.object(work, "corrector", return_value="pilot"):
-            self.execute("abandon", manifest=item)
-            with self.assertRaisesRegex(train.TrainError, "already terminal"):
-                self.execute("abandon", manifest=item)
+            result = self.execute("abandon", manifest=item)
+            self.assertEqual(result["abandon_request"]["plan"], item["id"])
+            with self.assertRaisesRegex(train.TrainError, "exact persisted plan"):
+                self.execute("abandon", manifest=dict(item, nonce="0" * 64))
 
     def paused(self, item=None, fire_plan=False):
         """#6853 : un train arrêté (`paused`) sur un plan, bail rendu."""
@@ -291,10 +277,10 @@ class TrainCommandTest(PgTestCase):
         self.ledger.release(self.epoch)
         with mock.patch.object(work, "corrector", return_value="pilot"):
             result = self.execute("abandon", manifest=self.plan)
-        self.assertEqual(result["phase"], "invalidated")
-        self.assertEqual(result["abandoned"]["fire"], self.fire["id"])
+        self.assertEqual(result["phase"], "publishing")
+        self.assertEqual(result["abandon_request"]["fire"], self.fire["id"])
 
-    def test_abandon_waits_for_a_live_foreign_lease_then_takes_the_expired_one(self):
+    def test_abandon_requests_reconciliation_even_after_foreign_lease_expires(self):
         item, _ = self.unfired()
         epoch = self.ledger.acquire(None)
         self.assertIsNotNone(epoch)
@@ -308,11 +294,8 @@ class TrainCommandTest(PgTestCase):
                             " - interval '1 second' WHERE target = %s", (self.ledger.key,))
             with mock.patch.object(work, "corrector", return_value="pilot"):
                 result = self.execute("abandon", manifest=item)
-            self.assertEqual(result["phase"], "invalidated")
-            self.assertIsNone(self.ledger.load()["abandon_request"])
-            self.assertEqual(self.db.query(
-                "SELECT owner FROM merge_locks WHERE target = %s", (self.ledger.key,)),
-                [{"owner": None}])
+            self.assertEqual(result["phase"], "publishing")
+            self.assertEqual(self.ledger.load()["abandon_request"]["plan"], item["id"])
         finally:
             self.ledger.release(epoch)
 
@@ -323,6 +306,7 @@ class TrainCommandTest(PgTestCase):
             json.dump(item, output)
         cfg = types.SimpleNamespace()
         db = mock.Mock(wraps=self.db)
+        db.cfg = self.db.cfg
         with mock.patch.object(train_cli.config, "load", return_value=cfg), \
                 mock.patch.object(train_cli.radar, "settings_of", return_value=types.SimpleNamespace(
                     projects={"fire-test": self.project})), \
@@ -332,7 +316,7 @@ class TrainCommandTest(PgTestCase):
             result = train_cli.main(["--project", "fire-test", "abandon", "--manifest", path,
                                      "--reason", "incident"])
         self.assertEqual(result, 0)
-        self.assertEqual(json.loads(output.getvalue())["phase"], "invalidated")
+        self.assertEqual(json.loads(output.getvalue())["abandon_request"]["plan"], item["id"])
         db.close.assert_called_once_with()
 
     def test_storage_abandon_refuses_a_fire_granted_after_the_command_read(self):
@@ -353,22 +337,20 @@ class TrainCommandTest(PgTestCase):
             self.ledger.release(epoch)
 
     def test_abandon_command_refuses_a_grant_committed_after_its_read(self):
-        # B1 cx2 (#3138): the command checks the fire, then takes the lease.
-        # A give that commits in that window must not lead to invalidating an
-        # authorized plan: the terminal write rechecks under the SQL lock that
-        # give itself takes.
+        # A fire committed after the command read must prevent the durable
+        # request, under the same storage lock as the grant.
         item, document = self.unfired()
-        real_acquire = train_store.Ledger.acquire
+        real_request = train_store.Ledger.request_abandon
         granted = []
-        def grant_then_acquire(ledger, epoch):
+        def grant_then_request(ledger, plan_id, request):
             if not granted:
                 granted.append(True)
                 with mock.patch.object(work, "corrector", return_value="pilot"):
                     train_fire.Fires(None, ledger).give(item, actor="pilot")
-            return real_acquire(ledger, epoch)
-        with mock.patch.object(train_store.Ledger, "acquire", grant_then_acquire), \
+            return real_request(ledger, plan_id, request)
+        with mock.patch.object(train_store.Ledger, "request_abandon", grant_then_request), \
                 mock.patch.object(work, "corrector", return_value="pilot"):
-            with self.assertRaisesRegex(train.TrainError, "fire changed"):
+            with self.assertRaisesRegex(train.TrainError, "plan, phase or fire changed"):
                 self.execute("abandon", manifest=item)
         self.assertEqual(self.ledger.load()["phase"], "publishing")
         self.assertEqual(self.db.query(
