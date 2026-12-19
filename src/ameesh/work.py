@@ -1798,7 +1798,8 @@ def reserve_migration(db: Db, item_id: int, number: int | None = None, *,
                       skip_worktree: bool = False,
                       target: str | None = None,
                       repository: str | None = None,
-                      preempt=None, preempt_context: str = "") -> dict:
+                      preempt=None, preempt_context: str = "",
+                      preempt_wave=()) -> dict:
     """L122, #443, #2481, #2620 : réserve au lot le numéro de sa migration,
     avant d'écrire le fichier, dans le dépôt du lot (`lot_repository`) : le
     dossier et la numérotation sont les siens, jamais ceux d'ameesh pour un
@@ -1838,6 +1839,8 @@ def reserve_migration(db: Db, item_id: int, number: int | None = None, *,
     (`storage…transfer_migration`, une transaction sous le verrou du dépôt) ;
     `preempt(tx, holder, member, after_commit)` y dépose la notification ;
     `preempt_context` (le gel du lot prêt) est journalisé sur les deux lots.
+    `preempt_wave` (#10854) : les lots en file du même train, renumérotés à
+    leur propre composition ; un tel détenteur prêt cède aussi le numéro.
     Sinon le refus nomme le détenteur et la raison (`not preempted: …`).
     Rend le lot, avec `migration_file` et la liste `migrations`. Une correction
     concurrente de `issue_ref` pendant le scan du dépôt est refusée (#1830 :
@@ -1975,6 +1978,7 @@ def reserve_migration(db: Db, item_id: int, number: int | None = None, *,
                 moved = storage.of(db).work.transfer_migration(
                     item_id, slug, number, note=note, actor=actor,
                     issue_ref=item.get("issue_ref"), context=preempt_context,
+                    wave=preempt_wave,
                     on_transfer=lambda tx, held, member: preempt(tx, held, member, threads))
             except Exception as transfer_exc:
                 moved = {"refused": "transfer failed: %s" % transfer_exc}

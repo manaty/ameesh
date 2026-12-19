@@ -211,6 +211,13 @@ class Admissions:
                 if row["state"] == "queued" and row["source"] == self.source
                 and row["item_state"] in work.TO_VALIDATE]
 
+    def wave(self):
+        """#10854 : les lignes de file (en file ou éjectées) des lots encore en
+        qa ou validated ; le train les renumérote à leur propre composition."""
+        return [row for row in self.ops.queue(None)
+                if row["state"] in ("queued", "ejected") and row["source"] == self.source
+                and row["item_state"] in work.TO_VALIDATE]
+
     def dependencies(self, rows):
         return storage.of(self.db).work_dependencies.for_items(
             [int(row["work_item_id"]) for row in rows]) if rows else []

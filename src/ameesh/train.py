@@ -109,6 +109,15 @@ class MemberDeferred(TrainError):
         self.admission = identity(row)
 
 
+class HolderFirst(MemberDeferred):
+    """#10854 : `row` attend un numéro de migration tenu par le lot `holder`,
+    membre plus loin dans la même composition. La composition l'essaie avant
+    `row` ; ailleurs qu'à la composition, c'est un report ordinaire de `row`."""
+    def __init__(self, row, reason, holder: int):
+        super().__init__(row, reason)
+        self.holder = int(holder)
+
+
 @dataclass(frozen=True)
 class Policy:
     enabled: bool = False
@@ -192,6 +201,25 @@ def ordered(rows: list[dict], dependencies: list[dict]) -> list[dict]:
         done.add(int(ready["work_item_id"]))
         remaining.remove(ready)
     return result
+
+
+def kept_in_order(rows: list[dict], dependencies: list[dict]) -> list[dict]:
+    """#10854 : the rows `ordered` keeps, in their own order. A composition
+    that tried a holder first keeps that order when another member leaves."""
+    kept = {identity(r) for r in ordered(rows, dependencies)}
+    return [r for r in rows if identity(r) in kept]
+
+
+def consistent(rows: list[dict], dependencies: list[dict]) -> bool:
+    """#10854 : every row is admissible and follows its prerequisites among
+    `rows`; the queue rank is not imposed (a holder may have been tried first)."""
+    if kept_in_order(rows, dependencies) != rows:
+        return False
+    at = {int(r["work_item_id"]): index for index, r in enumerate(rows)}
+    return all(at[int(edge["blocker_id"])] < at[int(edge["work_item_id"])]
+               for edge in dependencies
+               if edge["blocking"] and int(edge["work_item_id"]) in at
+               and int(edge["blocker_id"]) in at)
 
 
 def _admitted(ports, rows: list[dict], at: float) -> list[dict]:
@@ -965,9 +993,35 @@ class Engine:
         Bounded by the number of admissions: no CI is dispatched while
         incompatible contexts and their dependents are removed. Returns the
         saved state, in `publishing` or (nothing left) `empty`."""
+        moved, ceded = set(), set()
         while state["members"]:
             try:
                 return self._plan(state, state["members"], now)
+            except HolderFirst as exc:
+                # #10854 : the holder is tried before the lot it blocks; when
+                # it cannot be (it depends on that lot, or was already moved),
+                # it cedes the number: it is renumbered at its own
+                # composition. One move and one cession per holder at most,
+                # then an ordinary deferral.
+                first = None if exc.holder in moved else self._holder_first(
+                    state["members"], exc)
+                cede = getattr(self.ports, "cede", None)
+                if first is not None:
+                    state["members"] = first
+                    moved.add(exc.holder)
+                    step = "first"
+                elif exc.holder not in ceded and callable(cede):
+                    cede(exc.holder)
+                    ceded.add(exc.holder)
+                    step = "cede"
+                else:
+                    state = self._without(state, state["members"], exc)
+                    state = self._save(state)
+                    self.ports.notify("train member deferred at composition: %s" % exc, state)
+                    continue
+                state.setdefault("selection", []).append(
+                    {"admission": exc.admission, "reason": str(exc), step: exc.holder})
+                state = self._save(state)
             except MemberDeferred as exc:
                 state = self._without(state, state["members"], exc)
                 state = self._save(state)
@@ -975,12 +1029,43 @@ class Engine:
         state["phase"] = "empty"
         return self._save(state)
 
+    def _holder_first(self, members, exc):
+        """#10854 : `members` où le détenteur `exc.holder` (et ceux de ses
+        prérequis placés après le lot bloqué) passe juste avant ce lot, ou
+        None quand il n'est pas après lui ou qu'il en dépend.
+
+        Borné : le détenteur ne repasse jamais derrière le lot ; s'il le
+        bloque encore, il est composé avant lui et le numéro lui est repris."""
+        ids = [identity(r) for r in members]
+        if exc.admission not in ids:
+            raise TrainError("composition deferred an unknown admission") from exc
+        at = ids.index(exc.admission)
+        later = members[at + 1:]
+        if not any(int(r["work_item_id"]) == exc.holder for r in later):
+            return None
+        needs: dict = {}
+        for edge in self.ports.dependencies(members):
+            if edge["blocking"]:
+                needs.setdefault(int(edge["work_item_id"]), set()).add(int(edge["blocker_id"]))
+        blocked = int(members[at]["work_item_id"])
+        moved, todo = set(), [exc.holder]
+        while todo:
+            lot = todo.pop()
+            if lot == blocked:
+                return None
+            if lot not in moved and any(int(r["work_item_id"]) == lot for r in later):
+                moved.add(lot)
+                todo.extend(needs.get(lot, ()))
+        first = [r for r in later if int(r["work_item_id"]) in moved]
+        rest = [r for r in members[at:] if int(r["work_item_id"]) not in moved]
+        return members[:at] + first + rest
+
     def _without(self, state, members, exc, stage="composition"):
         """Retire l'admission refusée et ses dépendants, avec la trace."""
         if exc.admission not in [identity(r) for r in members]:
             raise TrainError("composition deferred an unknown admission") from exc
         candidates = [r for r in members if identity(r) != exc.admission]
-        available = ordered(candidates, self.ports.dependencies(candidates))
+        available = kept_in_order(candidates, self.ports.dependencies(candidates))
         kept = {identity(r) for r in available}
         deferred = [r for r in members if identity(r) not in kept]
         state.setdefault("deferred", []).extend(deferred)

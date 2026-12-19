@@ -728,7 +728,7 @@ class DevWork(DevDomain):
                    lifecycle.BLOCKED, lifecycle.WAITING_HUMAN)
 
     def transfer_migration(self, item_id, repo, number, *, note, actor, issue_ref,
-                           on_transfer=None, context="") -> dict:
+                           on_transfer=None, context="", wave=()) -> dict:
         """#10724 : le numéro legacy `number` du dépôt `repo`, tenu par un autre
         lot, passe au lot `item_id` dans une seule transaction, sous le verrou
         du dépôt : le détenteur, son état et sa priorité sont relus sous ce
@@ -743,7 +743,14 @@ class DevWork(DevDomain):
         l'autre avec `context` (le gel du lot prêt) ;
         `on_transfer(tx, holder, member)` est appelé dans la transaction (la
         notification durable) et son échec annule tout. Rend
-        `{"row", "holder"}`, ou `{"refused", "holder"}` sans rien écrire."""
+        `{"row", "holder"}`, ou `{"refused", "holder"}` sans rien écrire.
+
+        #10854 : `wave`, les lots en file du même train que le train renumérote
+        à leur propre composition (composés avant `item_id` dans ce plan, ou
+        différés dans cette passe). Un tel détenteur, `qa` ou `validated`, cède
+        aussi son numéro, quels que soient son avis et sa priorité : sinon un
+        lot différé tient le numéro de tous ceux qui le suivent."""
+        wave = frozenset(int(lot) for lot in wave)
         repo_key = "github.com/" + repo
         with self.db.transaction() as tx:
             before = tx.query("SELECT migration_repo FROM work_items WHERE id = %s",
@@ -787,11 +794,14 @@ class DevWork(DevDomain):
                 return refused("lot #%s is %s, not validated" % (item_id, member["state"]))
             if (member["issue_ref"] or "") != (issue_ref or ""):
                 return refused("lot #%s issue reference changed meanwhile" % item_id)
-            if holder["state"] not in self.PREEMPTIBLE:
+            queued = holder_id in wave
+            if queued and holder["state"] not in (lifecycle.QA, lifecycle.VALIDATED):
+                return refused("holder #%s is %s, not queued" % (holder_id, holder["state"]))
+            if not queued and holder["state"] not in self.PREEMPTIBLE:
                 return refused("holder #%s is %s" % (holder_id, holder["state"]))
             # the milestone writers take the same repository lock, then the
             # lot row: no verdict lands between this read and the transfer
-            reviewed = tx.query(
+            reviewed = [] if queued else tx.query(
                 "SELECT f.sha FROM work_item_milestones f"
                 " WHERE f.work_item_id = %s AND f.kind = 'frozen'"
                 "   AND f.id = (SELECT max(id) FROM work_item_milestones"
@@ -803,7 +813,7 @@ class DevWork(DevDomain):
             if reviewed:
                 return refused("holder #%s is frozen at %s with an ok review" % (
                     holder_id, str(reviewed[0]["sha"])[:12]))
-            if int(holder["priority"]) < int(member["priority"]):
+            if not queued and int(holder["priority"]) < int(member["priority"]):
                 return refused("holder #%s has priority P%s, lot #%s P%s" % (
                     holder_id, holder["priority"], item_id, member["priority"]))
             holder_slots = tx.query(
@@ -834,10 +844,12 @@ class DevWork(DevDomain):
                 tx, holder_id, slots=holder_slots, scalar=holder["migration"],
                 number=int(number),
                 note=("migration %s ceded to ready lot #%s (P%s%s) under the repository lock: "
-                      "lot #%s (P%s, %s) is renumbered at its own composition (#10724)" % (
+                      "lot #%s (P%s, %s%s) is renumbered at its own composition (%s)" % (
                           number, item_id, member["priority"],
                           ", " + context if context else "", holder_id,
-                          holder["priority"], holder["state"])).replace("%", "%%"),
+                          holder["priority"], holder["state"],
+                          ", queued in the same train" if queued else "",
+                          "#10854" if queued else "#10724")).replace("%", "%%"),
                 actor=actor, state=holder["state"], repo=repo)
             if released is None:
                 return refused("holder #%s no longer holds %s" % (holder_id, number))
@@ -860,9 +872,10 @@ class DevWork(DevDomain):
                     (int(item_id), "legacy-%d" % int(number), int(number),
                      member["app"] or "", repo_key))
             self._event(tx, int(item_id), member["state"],
-                        "%s; ceded by lot #%s (P%s, %s)%s, #10724" % (
+                        "%s; ceded by lot #%s (P%s, %s)%s, %s" % (
                             note, holder_id, holder["priority"], holder["state"],
-                            "; " + context if context else ""), actor)
+                            "; " + context if context else "",
+                            "#10854" if queued else "#10724"), actor)
             row = self._migration_row(tx, item_id)
             if on_transfer is not None:
                 on_transfer(_raw(tx), dict(holder), dict(member))
