@@ -20,7 +20,10 @@ l'instant d'épisode, ni `lot`, ni `title`) sert de `source` au lot :
 * un nouvel épisode après clôture ouvre un lot de récidive qui cite le
   précédent dans son titre et son corps ;
 * aucun événement historique n'est réécrit : seuls les nouveaux
-  `alert.raised` / `alert.resolved` portent le `lot` du suivi.
+  `alert.raised` / `alert.resolved` portent le `lot` du suivi ; une levée
+  dont le lot n'a pas pu être créé attend la passe suivante, et l'écriture
+  d'un événement déjà présent pour la même clé et le même lot est idempotente
+  après une interruption.
 
 Aucune migration : `work_items.source` (index 0492) et le `data` JSONB des
 événements suffisent. Les écritures sont sérialisées par un verrou consultatif

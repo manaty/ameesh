@@ -205,6 +205,27 @@ def record(db, type: str, object: str, *, project: str | None = None, **data) ->
     return storage.of(db).events.record(type, object, project, data)
 
 
+def alert_event_exists(db, kind: str, key: str, lot) -> bool:
+    """Un événement d'alerte `kind` porte-t-il déjà cette clé et ce lot ?
+
+    #10847 : la reprise après interruption réévalue une résolution dont
+    l'événement est déjà écrit ; cette lecture rend l'écriture idempotente
+    sans rejouer `alert.raised` ni `alert.resolved`. Un lot distingue deux
+    épisodes successifs de même clé (récidive = nouveau lot).
+    """
+    try:
+        lot_id = int(lot)
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(key, str) or not key:
+        return False
+    rows = db.query(
+        "select 1 from ameesh_events where type = %s and object = %s"
+        " and data->>'key' = %s and data->>'lot' = %s limit 1",
+        (kind, "alert:auth_blocked", key, str(lot_id)))
+    return bool(rows)
+
+
 def retention_days(env=None) -> int:
     """The retention of the log, in days: `AMEESH_EVENTS_RETENTION_DAYS`, else 365."""
     raw = (env if env is not None else os.environ).get(RETENTION_ENV, "").strip()

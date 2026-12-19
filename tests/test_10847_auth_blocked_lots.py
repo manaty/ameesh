@@ -12,6 +12,7 @@ sont jamais réécrits et restent comptés par la synthèse `repair.sweep`.
 from __future__ import annotations
 
 import json
+import os
 import time
 import unittest
 from unittest import mock
@@ -43,6 +44,14 @@ class AuthBlockedLotTest(_Base):
             "UPDATE agent_registry SET team = 'ameesh',"
             " responsible = 'human:proprio' WHERE name = 'impl-11'")
         self.db.execute("TRUNCATE ameesh_events, ameesh_events_pruned")
+
+    def persisted(self, state):
+        """Aller-retour par le vrai fichier d'état (0600, schéma relu)."""
+        path = os.path.join(self.tmp, "notify-state-10847.json")
+        notify.save_state(path, state)
+        loaded = notify.load_state(path)
+        self.assertIsNotNone(loaded)
+        return loaded
 
     def lots(self, source=None):
         if source is None:
@@ -265,7 +274,7 @@ class AuthBlockedLotTest(_Base):
         self.assertIn(str(lot["id"]), notifier.state["auth_blocked_closures"])
         # l'état survit à un redémarrage (aller-retour JSON) et la passe
         # suivante reprend la clôture sans dupliquer alert.resolved
-        persisted = json.loads(json.dumps(notifier.state))
+        persisted = self.persisted(notifier.state)
         resumed = self.notifier(self.ncfg(), state=persisted)
         self.now += 60
         self.passe(resumed, [])
@@ -298,7 +307,7 @@ class AuthBlockedLotTest(_Base):
         self.assertEqual(notifier.state["auth_blocked_closures"][str(lot_id)]
                          ["lot"], lot_id)
         self.assertEqual(work.get(self.db, lot_id)["state"], "intake")
-        persisted = json.loads(json.dumps(notifier.state))
+        persisted = self.persisted(notifier.state)
         resumed = self.notifier(self.ncfg(), state=persisted)
         self.now += 60
         self.passe(resumed, [])
@@ -361,6 +370,110 @@ class AuthBlockedLotTest(_Base):
             self.db, dict(alert, lot=lot_id), {}, self.now, journal={})
         self.assertEqual(work.get(self.db, lot_id)["state"], "closed")
         self.assertEqual(notifier.state["auth_blocked_closures"], {})
+
+    def test_active_resolution_interrupted_after_event_restarts_from_persisted_state(self):
+        alert = _blocked(since=self.now)
+        notifier = self.notifier(self.ncfg())
+        self.passe(notifier, [alert])
+        [lot] = self.lots()
+        self.now += 60
+        self.passe(notifier, [])
+        self.now += notify.AUTH_BLOCKED_GAP_S
+        # état réellement persisté avant la passe de résolution
+        persisted = self.persisted(notifier.state)
+        working = self.persisted(persisted)
+        interrupted = self.notifier(self.ncfg(), state=working)
+        with mock.patch.object(notify.Notifier, "_close_auth_blocked_lot",
+                               side_effect=RuntimeError("process killed")):
+            with self.assertRaises(RuntimeError):
+                self.passe(interrupted, [])
+        # l'événement est écrit, mais l'état persisté reste l'ancien
+        self.assertEqual(len(self.resolved(alert)), 1)
+        self.assertIn(notify.key_of(alert), persisted["active"])
+        self.assertEqual(work.get(self.db, lot["id"])["state"], "intake")
+        # redémarrage depuis l'état persisté : la résolution est reprise sans
+        # second alert.resolved et le lot est finalement clos
+        resumed = self.notifier(self.ncfg(), state=persisted)
+        self.now += 60
+        self.passe(resumed, [])
+        self.assertEqual(len(self.resolved(alert)), 1)
+        self.assertEqual(work.get(self.db, lot["id"])["state"], "closed")
+        self.assertEqual(resumed.state["auth_blocked_closures"], {})
+        self.assertNotIn(notify.key_of(alert), resumed.state["active"])
+
+    def test_journal_resolution_interrupted_after_event_restarts_from_persisted_state(self):
+        alert = _blocked(since=self.now)
+        key = notify.key_of(alert)
+        created = auth_blocked_lots.ensure_lot(self.db, alert, cfg=self.cfg)
+        lot_id = int(created["lot"])
+        state = notify.empty_state()
+        state["alert_journal"][key] = {
+            "type": "auth_blocked", "project": "ameesh", "agent": "impl-11",
+            "lot": lot_id, "host": "ag3",
+            "cause_key": exploitation.alert_cause_key(alert)}
+        persisted = self.persisted(state)
+        working = self.persisted(persisted)
+        interrupted = self.notifier(self.ncfg(), state=working)
+        with mock.patch.object(notify.Notifier, "_close_auth_blocked_lot",
+                               side_effect=RuntimeError("process killed")):
+            with self.assertRaises(RuntimeError):
+                self.passe(interrupted, [])
+        self.assertEqual(len(self.resolved(alert)), 1)
+        self.assertIn(key, persisted["alert_journal"])
+        self.assertEqual(work.get(self.db, lot_id)["state"], "intake")
+        resumed = self.notifier(self.ncfg(), state=persisted)
+        self.now += 60
+        self.passe(resumed, [])
+        self.assertEqual(len(self.resolved(alert)), 1)
+        self.assertEqual(work.get(self.db, lot_id)["state"], "closed")
+        self.assertEqual(resumed.state["alert_journal"], {})
+        self.assertEqual(resumed.state["auth_blocked_closures"], {})
+
+    def test_raise_resumes_with_lot_after_transient_lot_creation_failure(self):
+        alert = _blocked(since=self.now)
+        notifier = self.notifier(self.ncfg())
+        with mock.patch.object(auth_blocked_lots, "ensure_lot",
+                               side_effect=RuntimeError("db down")):
+            self.passe(notifier, [alert])
+        # pas de lot : pas d'événement de levée sans référence ni d'entrée
+        self.assertEqual(self.lots(), [])
+        self.assertEqual(self.events("alert.raised"), [])
+        self.assertEqual(notifier.state["active"], {})
+        self.assertEqual(notifier.state["alert_journal"], {})
+        # reprise : le lot est créé et la levée porte son lot
+        self.now += 60
+        self.passe(notifier, [alert])
+        [lot] = self.lots()
+        raised = self.raised(alert)
+        self.assertEqual(len(raised), 1)
+        self.assertEqual(raised[0]["data"].get("lot"), int(lot["id"]))
+        self.assertEqual(notifier.state["active"][notify.key_of(alert)]
+                         ["alert"].get("lot"), int(lot["id"]))
+
+    def test_raise_waits_for_a_responsible_human_before_journaling(self):
+        alert = _blocked(since=self.now)
+        alert.pop("responsible", None)
+        alert["host"] = "hote-sans-humain-10847"
+        self.db.execute(
+            "UPDATE agent_registry SET responsible = NULL,"
+            " host = 'hote-sans-humain-10847' WHERE name = 'impl-11'")
+        notifier = self.notifier(self.ncfg())
+        self.passe(notifier, [alert])
+        self.assertEqual(self.lots(), [])
+        self.assertEqual(self.events("alert.raised"), [])
+        self.assertEqual(notifier.state["active"], {})
+        self.assertEqual(notifier.state["alert_journal"], {})
+        # l'humain redevient joignable : la levée reprend avec son lot
+        self.db.execute(
+            "UPDATE agent_registry SET responsible = 'human:proprio'"
+            " WHERE name = 'impl-11'")
+        self.now += 60
+        self.passe(notifier, [alert])
+        [lot] = self.lots()
+        self.assertEqual(lot["assignee"], "human:proprio")
+        raised = self.raised(alert)
+        self.assertEqual(len(raised), 1)
+        self.assertEqual(raised[0]["data"].get("lot"), int(lot["id"]))
 
     def test_a_dry_run_writes_no_lot_and_no_event(self):
         alert = _blocked(since=self.now)

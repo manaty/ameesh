@@ -3663,14 +3663,18 @@ class Notifier:
         records: list = []
         self._records = records
         router = Router(self.cfg, db, self.ncfg)
+        deferred_auth_blocked = set()
         if db is not None:
             # #10847 : reprendre les clôtures de lots de suivi en attente
             # avant de rattacher les épisodes courants (une récidive ne doit
             # pas réutiliser un lot dont la clôture est encore due).
             self._flush_auth_blocked_lot_closures(db, now)
             # #10847 : chaque épisode auth_blocked est rattaché à son lot de
-            # suivi avant les événements et le calcul de wanted.
-            self._link_auth_blocked_lots(db, current, router, now)
+            # suivi avant les événements et le calcul de wanted ; un épisode
+            # sans lot (échec passager, humain introuvable) attend la passe
+            # suivante plutôt que d'écrire un événement sans référence.
+            deferred_auth_blocked = self._link_auth_blocked_lots(
+                db, current, router, now)
         acknowledgements = []
         if db is not None:
             # #1473 : un accusé se juge dans le périmètre qui l'a pris ; cette
@@ -3709,7 +3713,8 @@ class Notifier:
         # `slo_breach`, jamais poussé à l'owner (décision owner 18/10) ; ses
         # dépassements restent filtrables et partent aux rôles par courrier.
         wanted = {key_of(a): a for a in notifications
-                  if self._deliverable(a) and not _presence_deferred(a)}
+                  if self._deliverable(a) and not _presence_deferred(a)
+                  and key_of(a) not in deferred_auth_blocked}
         active = self.state["active"]
         self._reconcile_orphan_groups(active, wanted, router)
         self._reconcile_decision_groups(active, wanted)
@@ -3722,6 +3727,10 @@ class Notifier:
                     entry.update(human=human, source=source, status="nouvelle", channels={})
         for key in list(active):
             if key in wanted:
+                continue
+            if key in deferred_auth_blocked:
+                # #10847 : le lot n'a pas pu être rattaché à cette passe ;
+                # l'épisode actif reste ouvert et sera retenté, pas résolu.
                 continue
             entry = active[key]
             if entry["alert"].get("type") in LOCAL_TYPES:
@@ -3876,7 +3885,7 @@ class Notifier:
         self._notices(db, router, now)
         self._avatar_signals(db, now)
         self._journal_capacity(db, current, now)
-        self._journal_alerts(db, notifications)
+        self._journal_alerts(db, notifications, deferred=deferred_auth_blocked)
         self._brief_agents(db, current, router, now, unreadable=unreadable)
         self._pause_pose_notices(db, now)
         for key in list(self.state["resolved"]):
@@ -4567,16 +4576,17 @@ class Notifier:
             stored["cause_key"] = auth_blocked_lots.source_for(alert)
         return stored
 
-    def _link_auth_blocked_lots(self, db, current, router, now) -> None:
+    def _link_auth_blocked_lots(self, db, current, router, now) -> set:
         """#10847 : lie chaque alerte auth_blocked courante à un lot de suivi.
 
         Réutilise le lot déjà porté par l'entrée active ou le journal (même
         épisode), sinon `ensure_lot` retrouve le lot ouvert de la cause ou
         ouvre une récidive. Un lot dont la clôture est en attente n'est
-        jamais réutilisé. Un échec est journalisé et la passe continue ;
-        l'alerte sera rattachée à la passe suivante."""
+        jamais réutilisé. Un échec est journalisé : la clé est rendue dans
+        l'ensemble différé pour que la passe n'écrive ni `alert.raised` ni
+        entrée active sans lot, et la levée reprend à la passe suivante."""
         if self.dry_run or db is None or not self._effects_open():
-            return
+            return set()
         from . import auth_blocked_lots
         active = self.state.get("active")
         active = active if isinstance(active, dict) else {}
@@ -4590,12 +4600,15 @@ class Notifier:
             except (TypeError, ValueError):
                 continue
         bound = {}
+        deferred = set()
         for alert in current or ():
             if not isinstance(alert, dict) or alert.get("type") != "auth_blocked":
                 continue
             key = key_of(alert)
             if key in bound:
                 alert["lot"] = bound[key]
+                continue
+            if key in deferred:
                 continue
             entry = active.get(key)
             saved = journal.get(key)
@@ -4616,8 +4629,10 @@ class Notifier:
             except Exception as exc:  # noqa: BLE001 — la passe continue
                 self.log("[auth_blocked] follow-up lot not linked: %s"
                          % _clean(_scrub(exc, ()), 160))
+                deferred.add(key)
                 continue
             if lot_id is None:
+                deferred.add(key)
                 continue
             alert["lot"] = lot_id
             bound[key] = lot_id
@@ -4625,6 +4640,7 @@ class Notifier:
                 entry.setdefault("alert", {})["lot"] = lot_id
             if saved is not None:
                 saved["lot"] = lot_id
+        return deferred
 
     def _close_auth_blocked_lot(self, db, alert, active=None, now=None,
                                 journal=None) -> None:
@@ -4741,6 +4757,11 @@ class Notifier:
             if value not in (None, ""):
                 data[name] = value
         try:
+            if (alert.get("type") == "auth_blocked"
+                    and alert.get("lot") is not None
+                    and events.alert_event_exists(db, kind, key,
+                                                  alert.get("lot"))):
+                return True
             events.record(db, kind, ("alert:%s" % alert.get("type"))[:300],
                           project=alert.get("project"), alert=alert.get("type"), key=key,
                           **data)
@@ -4749,7 +4770,7 @@ class Notifier:
             return False
         return True
 
-    def _journal_alerts(self, db, current: list) -> None:
+    def _journal_alerts(self, db, current: list, deferred=None) -> None:
         """#10762: `alert.raised` / `alert.resolved` for every alert raised by
         the pass, not only for those delivered to a human through
         `notify.types`; a briefed alert or one only visible in `ameesh alerts`
@@ -4769,12 +4790,13 @@ class Notifier:
         if not isinstance(journal, dict):
             journal = self.state["alert_journal"] = {}
         active = self.state.get("active") or {}
+        deferred = set(deferred or ())
         seen: dict = {}
         for alert in current:
             if alert.get("type") in host_capacity_alerts.TYPES:
                 continue
             key = key_of(alert)
-            if key in active:
+            if key in active or key in deferred:
                 continue
             seen.setdefault(key, alert)
         changed = False
@@ -4782,6 +4804,10 @@ class Notifier:
             if key in active:
                 del journal[key]
                 changed = True
+                continue
+            if key in deferred:
+                # #10847 : l'épisode courant n'a pas encore son lot ; ne pas
+                # résoudre son entrée de journal avant le rattachement.
                 continue
             if key not in seen:
                 entry = journal[key]
