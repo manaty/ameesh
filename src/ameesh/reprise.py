@@ -714,7 +714,8 @@ def fixes_owed_lines(db, name: str, *, now: float | None = None) -> list[str]:
     calcul unique des avis dus (#3033) : un lot ouvert dont le dernier gel porte
     un verdict `blocked` non annulé, sans gel plus récent, dont l'agent est
     l'assigné. Un lot blocked sous hold de pilote actif reste dû, mais ne
-    relance pas son porteur (#7069). C'est le travail qui passe avant tout autre : le blocage d'un
+    relance pas son porteur (#7069) ; de même un lot figé sur un geste owner
+    encore ouvert — décision en attente, `hold: attente owner : …` (#10820). C'est le travail qui passe avant tout autre : le blocage d'un
     relecteur n'expire pas parce que son auteur travaille ailleurs. Une lecture
     illisible le dit, elle ne rend jamais une liste vide."""
     from . import review_designation_activation as activation

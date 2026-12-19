@@ -3,7 +3,7 @@
 import time
 from unittest import mock
 
-from ameesh import file_decoupage, planned_waits, reprise, storage, work
+from ameesh import decisions, file_decoupage, planned_waits, reprise, storage, work
 from ameesh import review_designation_activation as activation
 
 from .test_3288_fixes_owed import _Base
@@ -67,3 +67,37 @@ class ParkedFixTest(_Base):
             owed, error = file_decoupage.owed_work(self.db, ["author"], [])
         self.assertEqual(owed, {})
         self.assertIn("hold read", str(error))
+
+    # #10820 (cas #10543): a fix waiting on an open owner gesture stays owed
+    # but no longer wakes its debtor; the answer wakes it again.
+
+    def test_open_owner_decision_parks_until_answered(self):
+        pending = [{"id": 261029, "lot": self.lot, "owner": "smichea",
+                    "due_ts": time.time() + 3600}]
+        with mock.patch.object(decisions, "pending", return_value=pending):
+            self.assert_actionable(False)
+        with mock.patch.object(decisions, "pending", return_value=[]):
+            self.assert_actionable(True)
+
+    def test_decision_on_another_lot_does_not_park(self):
+        pending = [{"id": 1, "lot": self.lot + 1000, "owner": "smichea"}]
+        with mock.patch.object(decisions, "pending", return_value=pending):
+            self.assert_actionable(True)
+
+    def test_own_owner_wait_hold_parks_until_lifted(self):
+        work.move(self.db, self.lot, "blocked")
+        work.note(self.db, self.lot, "hold: attente owner : décision #261029",
+                  actor="author")
+        self.assert_actionable(False)
+        storage.of(self.db).work.note(self.lot, "blocked",
+                                       "unhold: décision rendue", "author")
+        self.assert_actionable(True)
+
+    def test_unreadable_decisions_never_report_nothing_due(self):
+        with mock.patch.object(decisions, "pending",
+                               side_effect=RuntimeError("decisions read")):
+            self.assertIn("fixes owed unreadable",
+                          reprise.fixes_owed_lines(self.db, "author")[0])
+            owed, error = file_decoupage.owed_work(self.db, ["author"], [])
+        self.assertEqual(owed, {})
+        self.assertIn("decisions read", str(error))

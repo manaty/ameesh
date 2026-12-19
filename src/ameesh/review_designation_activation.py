@@ -1547,11 +1547,19 @@ def actionable_fixes(db, agent: Optional[str] = None, *, cfg=None,
                      now: float | None = None) -> list:
     """#7069: fixes that may wake their debtor now; parked debts stay owed.
 
-    Only a blocked lot with a live pilot hold is parked. Reuse the intake
-    hold reader and its scheduled-wake rule. Unreadable holds raise.
+    A blocked lot with a live pilot hold is parked (intake hold reader and its
+    scheduled-wake rule). #10820: so is a lot frozen on a human gesture still
+    open — an owner decision pending on the lot, or a `hold: attente
+    owner|avatar : <gesture>` of any author (`planned_waits.lots_human_gates`,
+    the reader that defers scheduled wakes, #8285); the fix wakes again at
+    the answer. Unreadable holds or decisions raise.
     """
-    from . import backlog
+    from . import backlog, decisions, planned_waits
     rows = due_fixes(db, agent)
+    if rows:
+        gates = planned_waits.lots_human_gates(
+            db, [row["lot"] for row in rows], decisions.pending(db, now), cfg=cfg)
+        rows = [row for row in rows if int(row["lot"]) not in gates]
     parked = [{"id": row["lot"]} for row in rows
               if row.get("state") == "blocked"]
     holds = backlog._take_holds(db, parked, cfg=cfg)
