@@ -3212,6 +3212,8 @@ class AgentWorker(threading.Thread):
     #: #10830 : type d'événement d'un tour de reprise refusé au-delà du
     #: plafond de coût, relu par l'alerte `resume_turn_cost_capped`
     RESUME_CAP_EVENT = "agent.resume_cost_capped"
+    #: #10830 : plafond dépassé sans brief gardé : session gardée, tour différé
+    RESUME_CAP_DEFERRED = "deferred"
 
     def _attached_human(self) -> str | None:
         """#8204 : l'humain qui s'attache à la session de cet agent, ou None.
@@ -5770,7 +5772,7 @@ class AgentWorker(threading.Thread):
 
     def _resume_turn_over_cap(self, spec: dict, session: str, harness: str,
                               model: str, *, emprunte: bool = False,
-                              compte=None) -> bool:
+                              compte=None) -> bool | str:
         """#10830 : le plafond d'un tour de reprise est-il dépassé ?
 
         Vaut pour tout tour de travail qui reprend une session (idle, prompt,
@@ -5784,10 +5786,13 @@ class AgentWorker(threading.Thread):
         mesure inconnue, ou aucune clé de plafond au canon, laisse le
         comportement actuel (reprise).
 
-        Au-delà : la session est oubliée fencée par le bail (comme une session
-        inconnue du harnais), un brief déterministe est gardé pour ouvrir la
-        session neuve, et un événement `agent.resume_cost_capped` est écrit
-        pour l'alerte au pilote (lot, agent, taille, coût estimé). Aucun tour
+        Au-delà : un brief déterministe est produit et gardé sur disque, puis
+        la session est oubliée fencée par le bail (comme une session inconnue
+        du harnais) pour ouvrir la session neuve sur ce brief ; un événement
+        `agent.resume_cost_capped` est écrit pour l'alerte au pilote (lot,
+        agent, taille, coût estimé). Brief indisponible ou non gardé : la
+        session est gardée, l'événement porte `deferred` et la valeur rendue
+        est `RESUME_CAP_DEFERRED` — l'appelant diffère le tour. Aucun tour
         n'est coupé : la règle ne s'applique qu'avant le lancement d'une
         reprise. Ne lève jamais : une erreur de lecture rend False.
         """
@@ -5853,13 +5858,21 @@ class AgentWorker(threading.Thread):
                 consigne="This turn's instruction follows this brief: resume your "
                          "work from there.")
         except Exception as exc:  # noqa: BLE001 — sans brief, la session est gardée
-            log_async("[%s] resume cap: session %s kept, deterministic brief "
-                      "unavailable (%s)" % (self.name, session, exc))
-            return False
-        if not brief or not self._resume_keep(brief, "ameesh", continuation=True):
-            log_async("[%s] resume cap: session %s kept, brief not kept on disk"
-                      % (self.name, session))
-            return False
+            brief, echec = "", "deterministic brief unavailable (%s)" % exc
+        else:
+            echec = ("" if brief and self._resume_keep(brief, "ameesh",
+                                                        continuation=True)
+                     else "deterministic brief not kept on disk")
+        if echec:
+            # B ameesh-cx2 #56669, mty-amh-docs-01 #56670 : la session est
+            # gardée, mais le tour coûteux n'est pas lancé : il est différé
+            # (consigne remise, « hôte non prêt », nouvel essai à échéance) et
+            # le pilote est alerté comme pour un dépassement.
+            motif = "%s; turn deferred: %s" % (motif, echec)
+            self._resume_cap_signal(session, lot, project, tokens, estimated,
+                                    cap_usd, cap_tokens, harness, model, motif,
+                                    deferred=True)
+            return self.RESUME_CAP_DEFERRED
         # Oubli fencé par le bail (L11 B3) : bail perdu, rien n'est touché.
         if not registry.clear_session(self.db, self.name, self.runner.runner_id,
                                       self.epoch):
@@ -5874,17 +5887,33 @@ class AgentWorker(threading.Thread):
         self.agent = registry.get(self.db, self.name) or self.agent
         self._reset_session_counts()
         self._state_note("session_harness", "")
+        self._resume_cap_signal(session, lot, project, tokens, estimated,
+                                cap_usd, cap_tokens, harness, model, motif)
+        self._signal_attached_forgotten(session, motif)
+        return True
+
+    def _resume_cap_signal(self, session: str, lot: str | None, project: str,
+                           tokens: int, estimated: float | None,
+                           cap_usd: float | None, cap_tokens: int | None,
+                           harness: str, model: str, motif: str, *,
+                           deferred: bool = False) -> None:
+        """#10830 : trace du dépassement (journal, fil, événement
+        `agent.resume_cost_capped` pour l'alerte au pilote). `deferred` : la
+        session est gardée et le tour différé, faute de brief gardé."""
         cost_txt = ("$%.2f" % estimated) if estimated is not None else "unknown"
         lot_txt = ("lot #%s" % lot) if lot else "no lot"
+        suite = ("the session is kept and the turn deferred (no brief kept)"
+                 if deferred else
+                 "a new session opens on the deterministic brief instead of "
+                 "resuming")
         detail = (
             "Resume turn over cost cap for %s (%s): session %s known at %d input "
-            "tokens, estimated %s (%s); a new session opens on the deterministic "
-            "brief instead of resuming (no turn was cut)."
-            % (self.name, lot_txt, session, tokens, cost_txt, motif))
+            "tokens, estimated %s (%s); %s (no turn was cut)."
+            % (self.name, lot_txt, session, tokens, cost_txt, motif, suite))
         log_async("[%s] %s" % (self.name, motif))
         self._fil_note(detail, meta={
             "action": "reprise-plafond", "session": session, "lot": lot or "",
-            "size_tokens": tokens,
+            "size_tokens": tokens, "deferred": deferred,
             "estimated_usd": round(estimated, 4) if estimated is not None else None})
         try:
             events_mod.record(
@@ -5893,11 +5922,10 @@ class AgentWorker(threading.Thread):
                 lot=lot, size_tokens=tokens,
                 estimated_usd=(round(estimated, 4) if estimated is not None else None),
                 cap_usd=cap_usd, cap_input_tokens=cap_tokens,
-                harness=harness, model=model or None, reason=motif[:300])
+                harness=harness, model=model or None, deferred=deferred,
+                reason=motif[:300])
         except Exception as exc:  # noqa: BLE001 — le brief neuf reste acquis
             log_async("[%s] resume cap event not recorded (%s)" % (self.name, exc))
-        self._signal_attached_forgotten(session, motif)
-        return True
 
     #: L224 : harnais dont le stockage de sessions est connu (`reprise.find_session`)
     SESSION_STORES = ("claude", "codex", "deepseek")
@@ -11976,9 +12004,14 @@ class AgentWorker(threading.Thread):
         # urgent, suite) ; les tours internes de rotation (résumé, compaction)
         # gardent leur propre seuil et ne sont pas oubliés ici. Jamais de
         # coupure en plein tour.
-        if (session and not spec.get("_maintenance") and not self.runner.dry_run
-                and self._resume_turn_over_cap(spec, session, harness, model,
-                                               emprunte=emprunte, compte=compte)):
+        cap = (session and not spec.get("_maintenance") and not self.runner.dry_run
+               and self._resume_turn_over_cap(spec, session, harness, model,
+                                              emprunte=emprunte, compte=compte))
+        if cap == self.RESUME_CAP_DEFERRED:
+            self._host_missing("resume turn over cost cap, deterministic brief "
+                               "not kept: turn deferred")
+            return False
+        if cap:
             session = self.current_session()
         # Session neuve : résumé de rotation (règles relues) ou, sans résumé,
         # règles de travail du canon (premier démarrage) — `_ouverture` calcule

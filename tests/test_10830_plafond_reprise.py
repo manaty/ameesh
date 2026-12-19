@@ -191,36 +191,41 @@ class PlafondRepriseRunnerTest(_Base):
     _CAP_DOC = ("session:\n  max_tokens: 150000\n"
                 "  resume_max_input_tokens: 500000\n")
 
-    def test_brief_indisponible_la_session_est_gardee(self):
-        # B ameesh-cx2 #56665 : sans brief, l'ancienne session n'est pas oubliée.
-        worker = self._worker("cap-sans-brief")
+    def _differe(self, name: str, patcher) -> None:
+        # B ameesh-cx2 #56669, mty-amh-docs-01 #56670 : plafond dépassé et brief
+        # non gardé — session gardée, tour coûteux non lancé (différé, consigne
+        # remise), événement de plafond et alerte au pilote.
+        worker = self._worker(name)
         with mock.patch.object(mechanics, "configured",
                                return_value=document(self._CAP_DOC)):
             self.assertTrue(self._tour(worker, reread=800_000))
-            with mock.patch.object(reprise, "deterministic_brief",
-                                   side_effect=RuntimeError("panne")):
-                self.assertTrue(self._tour(worker, kind="idle", reread=800_000,
-                                           new_session="sess-10830-b"))
-        argv = self.turns()[-1]["argv"]
-        self.assertIn("--resume", argv)
-        self.assertIn("sess-10830-a", argv)
-        self.assertEqual(self._events("cap-sans-brief"), [])
+            lances = len(self.turns())
+            with patcher:
+                self.assertFalse(self._tour(worker, kind="idle", reread=800_000,
+                                            new_session="sess-10830-b"))
+        self.assertEqual(len(self.turns()), lances, "aucune reprise lancée")
+        self.assertEqual(registry.get(self.db, name)["session_id"], "sess-10830-a")
+        self.assertEqual(worker.current_session(), "sess-10830-a")
+        events = self._events(name)
+        self.assertEqual(len(events), 1)
+        data = events[0]["data"]
+        if isinstance(data, str):
+            data = json.loads(data)
+        self.assertTrue(data["deferred"])
+        self.assertEqual(data["size_tokens"], 800_000)
+        alerts = [a for a in exploitation.resume_cost_capped_alerts(self.db)
+                  if a["agent"] == name]
+        self.assertEqual(len(alerts), 1)
+        self.assertTrue(alerts[0]["deferred"])
+        self.assertIn("turn deferred", alerts[0]["detail"])
 
-    def test_brief_non_persiste_la_session_est_gardee(self):
-        # B ameesh-cx2 #56665 : brief non écrit sur disque, session gardée.
-        worker = self._worker("cap-sans-disque")
-        with mock.patch.object(mechanics, "configured",
-                               return_value=document(self._CAP_DOC)):
-            self.assertTrue(self._tour(worker, reread=800_000))
-            with mock.patch.object(AgentWorker, "_resume_keep", return_value=False):
-                self.assertTrue(self._tour(worker, kind="idle", reread=800_000,
-                                           new_session="sess-10830-b"))
-        argv = self.turns()[-1]["argv"]
-        self.assertIn("--resume", argv)
-        self.assertIn("sess-10830-a", argv)
-        self.assertEqual(registry.get(self.db, "cap-sans-disque")["session_id"],
-                         "sess-10830-a")
-        self.assertEqual(self._events("cap-sans-disque"), [])
+    def test_brief_indisponible_session_gardee_tour_differe(self):
+        self._differe("cap-sans-brief", mock.patch.object(
+            reprise, "deterministic_brief", side_effect=RuntimeError("panne")))
+
+    def test_brief_non_persiste_session_gardee_tour_differe(self):
+        self._differe("cap-sans-disque", mock.patch.object(
+            AgentWorker, "_resume_keep", return_value=False))
 
     def test_brief_sur_disque_avant_l_oubli(self):
         # B ameesh-cx2 #56665 : un arrêt juste après l'oubli retrouve le brief.
