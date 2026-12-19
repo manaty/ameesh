@@ -158,16 +158,9 @@ def _comment_numbers(text: str, old: int, new: int) -> str:
     A SQL/script comment that names the migration is a trace, not a literal:
     code, strings and test fixtures keep their bytes so an incidental number
     can never change behavior. Path references are handled separately by their
-    exact file name.
+    exact file name. Shared with the staging gate since #10865.
     """
-    lines = text.splitlines(keepends=True)
-    pattern = re.compile(r"(?<![0-9])%d(?![0-9])" % old)
-    for index, line in enumerate(lines):
-        stripped = line.lstrip()
-        if stripped.startswith("--") or stripped.startswith("#") \
-                or stripped.startswith("//"):
-            lines[index] = pattern.sub(str(new), line)
-    return "".join(lines)
+    return migrations.comment_number_rewrite(text, old, new)
 
 
 def _rename(row: dict, name: str, reason: str) -> MemberDeferred:
@@ -204,13 +197,15 @@ _UNREADABLE_POLICY = object()
 def _rewrite_staging_policy(text: bytes, renames: dict[str, str],
                             names: dict[str, str], old_bytes: dict[str, bytes],
                             new_bytes: dict[str, bytes], row: dict):
-    """#10710: move the staging declaration key with its unchanged migration.
+    """#10710, #10865: move the staging declaration key with its migration.
 
     A declaration is keyed by migration path and carries the SQL checksum. When
-    the renumbering leaves the migration bytes (and so its checksum) identical
-    and the declaration is bound to that exact checksum, its key, restore path
-    and other string path references follow the path correspondence. A changed
-    checksum is never silently re-bound: the declaration stays untouched under
+    the renumbering leaves the migration bytes (and so its checksum) identical,
+    or transforms them by the deterministic renumbering only (comment numbers
+    and renamed basenames, #10865), and the declaration is bound to the old
+    checksum, its key, restore path and other string path references follow the
+    path correspondence; its checksum follows the new bytes. Any other content
+    change is never silently re-bound: the declaration stays untouched under
     its old key, so the staging gate keeps refusing it. Returns None when the
     file is not a readable policy or no declaration moves.
     """
@@ -232,11 +227,23 @@ def _rewrite_staging_policy(text: bytes, renames: dict[str, str],
         entry = declarations.get(old_path)
         if not isinstance(entry, dict):
             continue
-        old_sum = hashlib.sha256(old_bytes[old_path]).hexdigest()
-        new_sum = hashlib.sha256(new_bytes[old_path]).hexdigest()
-        if old_sum != new_sum or entry.get("checksum") != old_sum:
+        old_data, new_data = old_bytes[old_path], new_bytes[old_path]
+        old_sum = hashlib.sha256(old_data).hexdigest()
+        new_sum = hashlib.sha256(new_data).hexdigest()
+        if entry.get("checksum") != old_sum:
             continue
-        moves[old_path] = (new_path, _substitute_names(entry, names, pattern))
+        old_number = migrations.numbered_basename_number(old_path)
+        new_number = migrations.numbered_basename_number(new_path)
+        moved_only = old_sum == new_sum or (
+            old_number is not None and new_number is not None
+            and migrations.renumber_equivalent(
+                old_data, new_data, old_number, new_number, names))
+        if not moved_only:
+            continue
+        moved_entry = dict(_substitute_names(entry, names, pattern))
+        if new_sum != old_sum:
+            moved_entry["checksum"] = new_sum
+        moves[old_path] = (new_path, moved_entry)
     if not moves:
         return None
     staying = set(declarations) - set(moves)
@@ -375,10 +382,7 @@ def rewrite(path: str, base: str, head: str, target: Layout, row: dict, *,
         # reservations are still moved before publication.
         return dict(tree=_git_out(path, "rev-parse", head + "^{tree}"),
                     migrations=entries)
-    names = {os.path.basename(old_name): os.path.basename(new_name)
-             for old_name, new_name in renames.items()}
-    name_pattern = re.compile("|".join(re.escape(name) for name in
-                                     sorted(names, key=len, reverse=True)))
+    names = migrations.renumber_basenames(sorted(renames.items()))
     rewritten: dict[str, bytes] = {}
     policy_path = staging_migrations.POLICY_PATH
     for status, name in changes:
@@ -391,9 +395,11 @@ def rewrite(path: str, base: str, head: str, target: Layout, row: dict, *,
             if name in renames:
                 raise _rename(row, name, "a renamed artifact must be UTF-8")
             continue
-        changed = name_pattern.sub(lambda match: names[match.group()], text)
         if name in renames:
-            changed = _comment_numbers(changed, source_old[name], new_for_old[source_old[name]])
+            changed = migrations.renumber_artifact_text(
+                text, source_old[name], new_for_old[source_old[name]], names)
+        else:
+            changed = migrations.substitute_renamed_basenames(text, names)
         if changed != text:
             rewritten[name] = changed.encode("utf-8")
     old_bytes = {old_name: _read(path, head, old_name) for old_name in renames}
@@ -414,8 +420,8 @@ def rewrite(path: str, base: str, head: str, target: Layout, row: dict, *,
                 policy_source = None
             policy_text = None
             if policy_source is not None:
-                changed = name_pattern.sub(lambda match: names[match.group()],
-                                           policy_source)
+                changed = migrations.substitute_renamed_basenames(
+                    policy_source, names)
                 if changed != policy_source:
                     policy_text = changed.encode("utf-8")
         elif policy_text is _UNREADABLE_POLICY:

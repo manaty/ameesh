@@ -46,40 +46,50 @@ For a relaxation, add this entry before applying:
 ```
 
 When the train renumbers an added migration (#10710), it moves the
-declaration key to the new path (and any renamed restore path) only when the
-SQL checksum is unchanged and matches the declared checksum; a changed
-checksum leaves the declaration under the old path and the gate refuses it.
-The final train commit carries one `ameesh-migration-path: {"from":…,"to":…,"lot":N}`
-line per renamed file. If a declaration is still keyed by the old path, the
-gate resolves it through that trace, accepts it only at the same checksum,
-and records `renumbered_from` in the report row. A declaration keyed by the
-current path is authoritative, and is still checked against the carrier lot's
-frozen declaration and migration bytes when the train renumbered the file.
+declaration key to the new path (and any renamed restore path) when the SQL
+checksum is unchanged and matches the declared checksum, or when the bytes
+are exactly the deterministic renumbering of the old migration (renamed
+basenames substituted, own number rewritten in comment lines only, #10865);
+the declaration checksum then follows the new bytes. Any other byte change
+leaves the declaration under the old path and the gate refuses it. The final
+train commit carries one `ameesh-migration-path: {"from":…,"to":…,"lot":N}`
+line per renamed file. If a declaration is still keyed by the old path (with
+the old frozen checksum), the gate resolves it through that trace, accepts it
+when the SQL bytes are the frozen migration or its exact deterministic
+renumbering, and records `renumbered_from` in the report row. A declaration
+keyed by the current path is authoritative, and is still checked against the
+carrier lot's frozen declaration and migration bytes when the train
+renumbered the file.
 
 The gate only trusts an authenticated train composition commit: its author
 and committer are `ameesh train <train@ameesh.invalid>`, its message carries
 the `Integration train` JSON header with `base` and `members`, the lot is
 declared in `ameesh-work:` and `ameesh-migration:` trailers, the old and new
 names match that numbering, and the old file blob in the member parent is
-byte-identical to the new blob in the composed tree. A trace line in any
-other commit message, or with a mismatched lot, numbering or content, grants
-nothing. Trace lines are read across the whole reachable history of the frozen
-head, not a fixed recent window: the binding stays enforced however many
-commits were added after the train composition. Records are kept by
-destination and provenance even when an older train reused the same source
-path with another destination; an ambiguous correspondence for the checked
-destination is refused, never treated as no renumbering.
+byte-identical to the new blob in the composed tree or transforms into it by
+the exact deterministic renumbering only (renamed basenames and own number in
+comment lines). A trace line in any other commit message, or with a
+mismatched lot, numbering or content, grants nothing. Trace lines are read
+across the whole reachable history of the frozen head, not a fixed recent
+window: the binding stays enforced however many commits were added after the
+train composition. Records are kept by destination and provenance even when
+an older train reused the same source path with another destination; an
+ambiguous correspondence for the checked destination is refused, never
+treated as no renumbering.
 
 For a renumbered migration, the gate proves the correspondence: the SQL bytes
 at the new path must equal the migration bytes frozen in the carrier lot's
-commit, and the current declaration must match the declaration frozen in the
-carrier lot's policy (or the target/base policy when the declaration was
-committed there first), modulo the authenticated file renames; only
-`decision` and `approval_option` may follow #10702. A modified SQL or a
-re-bound declaration checksum is refused. Historical owner decisions keep
-their contract (carrier lot, project, option, and owner proof); their signed
-text needs no path or checksum, so existing decisions such as #258601 or
-#250472 remain valid outside and through renumbering.
+commit or their exact deterministic renumbering, and the current declaration
+must match the declaration frozen in the carrier lot's policy (or the
+target/base policy when the declaration was committed there first), modulo
+the authenticated file renames; only `decision`, `approval_option` and the
+mechanically renumbered checksum may follow (#10702, #10865). Any other
+modified SQL or correspondence is refused. A signed staging authorization
+naming the old number (declaration and owner decision) thus follows the
+renumbered migration. Historical owner decisions keep their contract
+(carrier lot, project, option, and owner proof); their signed text needs no
+path or checksum, so existing decisions such as #258601 or #250472 remain
+valid outside and through renumbering.
 
 The frozen entry itself is the declaration reviewed with the migration's lot.
 No extra note is required. The restore path must be a regular nonempty file in

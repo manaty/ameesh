@@ -53,6 +53,84 @@ create table if not exists schema_migrations (
 """
 
 
+# --------------------------------------------------------------------------
+# #10865 : renumérotation du train — transformation déterministe des fichiers
+# --------------------------------------------------------------------------
+
+#: préfixes de ligne dont le train renumérote le numéro propre d'un fichier
+_COMMENT_PREFIXES = ("--", "#", "//")
+#: basename numéroté d'une migration ou d'un compagnon : `847_x.sql`, `847-x`
+_NUMBERED_BASENAME = re.compile(r"^(\d+)([_-].*)$")
+
+
+def comment_number_rewrite(text: str, old: int, new: int) -> str:
+    """#10865 : réécrit `old` en `new`, sur les seules lignes de commentaire.
+
+    Même règle que le train : un numéro en jeton entier dans un commentaire
+    suit la migration ; le code et les littéraux gardent leurs octets.
+    """
+    if int(old) == int(new):
+        return text
+    pattern = re.compile(r"(?<![0-9])%d(?![0-9])" % int(old))
+    lines = text.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        stripped = line.lstrip()
+        if stripped.startswith(_COMMENT_PREFIXES):
+            lines[index] = pattern.sub(str(int(new)), line)
+    return "".join(lines)
+
+
+def numbered_basename_number(path: str) -> int | None:
+    """Le numéro préfixe du nom de base de `path`, ou None."""
+    match = _NUMBERED_BASENAME.match(path.rsplit("/", 1)[-1])
+    return int(match.group(1)) if match else None
+
+
+def renumber_basenames(pairs) -> dict[str, str]:
+    """#10865 : `{ancien nom de base: nouveau}` des couples (ancien, nouveau)."""
+    names: dict[str, str] = {}
+    for old, new in sorted(pairs):
+        old_name = old.rsplit("/", 1)[-1]
+        new_name = new.rsplit("/", 1)[-1]
+        if old_name and new_name and old_name != new_name:
+            names[old_name] = new_name
+    return names
+
+
+def substitute_renamed_basenames(text: str, names) -> str:
+    """#10865 : substitue les noms de base renommés, en une passe."""
+    if not names:
+        return text
+    pattern = re.compile("|".join(re.escape(name) for name in
+                                  sorted(names, key=len, reverse=True)))
+    return pattern.sub(lambda match: names[match.group()], text)
+
+
+def renumber_artifact_text(text: str, old: int, new: int, names) -> str:
+    """#10865 : transformation exacte du train sur un artefact renuméroté."""
+    return comment_number_rewrite(
+        substitute_renamed_basenames(text, names), old, new)
+
+
+def renumber_equivalent(old: bytes, new: bytes, old_number: int,
+                        new_number: int, names) -> bool:
+    """#10865 : `new` est-il exactement la transformation renumérotée de `old` ?
+
+    Comparaison octet pour octet après la transformation déterministe du train
+    (noms de base renommés, numéro propre réécrit dans les commentaires). Un
+    seul octet étranger refuse la correspondance.
+    """
+    if old == new:
+        return True
+    try:
+        old_text = old.decode("utf-8")
+        new_text = new.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    expected = renumber_artifact_text(old_text, old_number, new_number, names)
+    return expected.encode("utf-8") == new
+
+
 @dataclass(frozen=True)
 class Migration:
     version: int
