@@ -126,6 +126,8 @@ SCHEMA_KEYS = (
     "session.max_tokens_by_harness",
     "session.by_role",
     "session.role_resume_idle_seconds",
+    "session.resume_max_usd",
+    "session.resume_max_input_tokens",
     "production.branch",
     "production.workflows",
     "production.mode_marked_workflows",
@@ -224,6 +226,11 @@ BINDINGS = {
     "session_by_role": "session.by_role",
     # #10829 : le silence au-delà duquel une session de rôle n'est pas reprise
     "role_resume_idle_seconds": "session.role_resume_idle_seconds",
+    # #10830 : les plafonds d'un tour de reprise
+    "resume_max_usd": "session.resume_max_usd",
+    "session_resume_max_usd": "session.resume_max_usd",
+    "resume_max_input_tokens": "session.resume_max_input_tokens",
+    "session_resume_max_input_tokens": "session.resume_max_input_tokens",
 }
 
 #: constantes d'implémentation historiques dont le nom ne porte pas la clé
@@ -289,6 +296,9 @@ DICT_BINDINGS = {
     "by_role": "session.by_role",
     # #10829 : le seuil de reprise d'une session de rôle recopié en mapping
     "role_resume_idle_seconds": "session.role_resume_idle_seconds",
+    # #10830 : les plafonds d'un tour de reprise recopiés dans un mapping
+    "resume_max_usd": "session.resume_max_usd",
+    "resume_max_input_tokens": "session.resume_max_input_tokens",
 }
 #: clés du bloc `prevalidation` dans un mapping, seulement dans un fichier
 #: qui parle de prévalidation
@@ -647,6 +657,13 @@ def _valid_binding(key: str, value, name: str, train_context: bool,
     if key == "session.role_resume_idle_seconds":
         # #10829 : le silence d'une session de rôle, en secondes (0 : éteint)
         return type(value) is int and value >= 0
+    if key == "session.resume_max_usd":
+        # #10830 : le plafond en dollars d'un tour de reprise
+        return (isinstance(value, (int, float)) and not isinstance(value, bool)
+                and value > 0)
+    if key == "session.resume_max_input_tokens":
+        # #10830 : le plafond en jetons d'entrée d'un tour de reprise
+        return type(value) is int and value > 0
     if key in ("repair_policy", "post_incident_bounds"):
         return value == "<dict>"
     if key == "repair_policy.schema":

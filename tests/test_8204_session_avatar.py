@@ -239,6 +239,21 @@ class AttachedForgottenSignalTest(_Base):
         self.assertEqual(self.forgotten("dev2"), [])
         self.assertEqual(self.alerts("dev2"), [])
 
+    def test_deux_oublis_du_meme_agent_une_seule_alerte(self):
+        """B auditeur #261307 : deux oublis du même agent en 24 h donnent une
+        seule alerte `attached_session_forgotten`, sur l'oubli le plus récent."""
+        worker = self._worker("av3", avatar=True)
+        self._human_session(worker, "sess-oubliee-1")
+        with mock.patch.object(worker, "_fil_note"):
+            self.assertTrue(worker._forget_lotless_session())
+        self._human_session(worker, "sess-oubliee-2")
+        with mock.patch.object(worker, "_fil_note"):
+            self.assertTrue(worker._forget_lotless_session())
+        self.assertEqual(len(self.forgotten("av3")), 2)
+        alerts = self.alerts("av3")
+        self.assertEqual([(a["type"], a["agent"], a["value"]) for a in alerts],
+                         [("attached_session_forgotten", "av3", "sess-oubliee-2")])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -973,8 +973,11 @@ def rotate(worker, harness: str, old, new, session: str, *, new_label: str | Non
         if switch:
             worker._harness_override = harness
         try:
+            # #10830 : tour interne de rotation — le plafond d'un tour de
+            # reprise ne doit pas l'oublier : le résumé porte sur la session
+            # qu'il reprend, jamais sur une session neuve vide.
             if worker.run_turn({"kind": "prompt", "prompt": adapters.SUMMARY_PROMPT,
-                                "ids": []}):
+                                "ids": [], "_maintenance": True}):
                 resume = worker.turn_summary()  # L218 : entier, borné
         finally:
             worker._account_override = None
