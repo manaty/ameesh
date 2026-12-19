@@ -264,6 +264,50 @@ def _rewrite_staging_policy(text: bytes, renames: dict[str, str],
     return (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
 
+def commit_present(path: str, sha: str) -> bool:
+    """#10879 : le commit exact est-il lisible dans le clone ?"""
+    if not sha or not isinstance(sha, str):
+        return False
+    return _run(path, "cat-file", "-e", sha + "^{commit}").returncode == 0
+
+
+def precheck_additions(path: str, base: str, head: str,
+                       target: Layout) -> list[tuple[int, str]] | None:
+    """#10879 : migrations numérotées que la fusion de ``head`` sur ``base``
+    ajoute, lues sans toucher l'arbre de travail ni les réservations.
+
+    None quand la composition normale doit trancher : fusion en conflit,
+    lecture impossible, nom de migration invalide ou numéro hors bornes.
+    La fusion est calculée par ``git merge-tree`` : une base plus récente que
+    le gel du lot n'apparaît pas comme une suppression, et les ajouts sont
+    ceux de la fusion réelle (même quand ``base`` contient déjà le fichier).
+    """
+    proc = _run(path, "merge-tree", "--write-tree", "--no-messages", base, head)
+    if proc.returncode:
+        return None
+    lines = resolutions._text(proc).splitlines()
+    tree = lines[0].strip() if lines else ""
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", tree):
+        return None
+    try:
+        changes = _diff(path, base, tree)
+    except TrainError:
+        return None
+    numbered = []
+    for status, name in changes:
+        if status != "A" or not target.under(name) or not name.endswith(".sql"):
+            continue
+        match = MIGRATION.match(os.path.basename(name))
+        if match is None:
+            return None
+        number = int(match.group(1))
+        if not 1 <= number <= MAX_NUMBER:
+            return None
+        numbered.append((number, name))
+    numbered.sort()
+    return numbered
+
+
 def rewrite(path: str, base: str, head: str, target: Layout, row: dict, *,
             expected: dict | list | None = None, allocator=None) -> dict | None:
     """Renumber the migrations one clean merge adds, and return the new tree.
@@ -609,6 +653,78 @@ class Allocator:
         except Exception as exc:
             raise TrainError("cannot reserve migration %s -> %s for lot #%s: %s" % (
                 target.label(old), target.label(number), row["work_item_id"], exc)) from exc
+
+    def _named_slots(self, lot: int):
+        """#10879 : créneaux nommés actifs du lot, None si illisibles."""
+        from . import storage
+
+        try:
+            rows = storage.of(self.db).migration_reservations.for_lot(int(lot))
+        except Exception:
+            return None
+        return [slot for slot in rows
+                if slot["status"] == "reserved" and slot["slot"] != "default"
+                and not (slot["slot"] == "legacy-%d" % int(slot["number"])
+                         and slot.get("target_sha") is None)]
+
+    def precheck(self, row: dict, old: int, number: int, target: Layout) -> bool:
+        """#10879 : prédit le refus de ``reserve`` pour ce numéro, sans écrire
+        ni scanner les auteurs.
+
+        True si le numéro est libre, déjà tenu par le lot, ou serait cédé par
+        le transfert ; False quand seul le chemin normal peut trancher
+        (créneaux nommés, lecture impossible, état inattendu). Un refus avéré
+        lève le même ``MemberDeferred``/``HolderFirst`` et le même motif que
+        ``reserve``, pour que l'alerte groupée #10728 reste unique.
+        """
+        from . import storage, work
+
+        lot = int(row["work_item_id"])
+        named = self._named_slots(lot)
+        if named is None or named:
+            # #10582 : les créneaux nommés décident (pose ou refus) dans
+            # `_named` ; on ne reproduit pas leurs écritures ici.
+            return False
+        try:
+            item = work.get(self.db, lot)
+        except Exception:
+            return False
+        if item is None or item["state"] in work.lifecycle.COMPLETED:
+            return False
+        try:
+            held = {int(entry["number"]) for entry in work.reserved_migrations(item)}
+        except Exception:
+            return False
+        if int(number) in held:
+            return True
+        try:
+            slug = work.lot_repository(item, self.cfg)
+            holder = storage.of(self.db).work.migration_holder(int(number), slug)
+        except Exception:
+            return False
+        if holder is None or int(holder["id"]) == lot:
+            return True
+        ready = (self._before | (self._wave - self._after) | self._ceded) - {lot}
+        try:
+            moved = storage.of(self.db).work.transfer_migration(
+                lot, slug, int(number), note="", actor=self.actor,
+                issue_ref=item.get("issue_ref"), wave=ready, dry_run=True)
+        except Exception:
+            return False
+        if not isinstance(moved, dict):
+            return False
+        if moved.get("would_transfer") or moved.get("row") is not None:
+            return True
+        holder = moved.get("holder") or holder
+        refusal = "; not preempted: %s" % moved.get("refused")
+        reason = _DEFERRED % (
+            target.label(old), target.label(number), work.MIGRATION_HELD % (
+                target.label(number), slug, holder["id"] if holder else "?",
+                holder["title"] if holder else "concurrent reservation", refusal))
+        parsed = reservation_holder(reason)
+        if parsed and parsed[1].isdigit() and int(parsed[1]) in self._after:
+            raise HolderFirst(row, reason, int(parsed[1]))
+        raise MemberDeferred(row, reason)
 
     @staticmethod
     def _notify_transfer(tx, holder: dict, member: dict, after: list, label: str,

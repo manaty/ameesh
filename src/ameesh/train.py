@@ -313,6 +313,13 @@ class Engine:
 
     def _plan(self, state, members, now, *, diagnostic=False, suspects=None,
               preflight=True):
+        if preflight and not diagnostic:
+            # #10879 : lire la réservation de migration avant le balayage
+            # d'auteurs de `qualify` ; un membre bloqué est reporté au même
+            # motif que le compose, sans coût de qualification.
+            precheck = getattr(self.ports, "precheck", None)
+            if callable(precheck):
+                precheck(members, state["base"])
         proof = self.ports.qualify(members, state["base"], self.policy.ci_mode)
         if not isinstance(proof, dict) or not proof:
             raise TrainError("missing structured admission evidence")

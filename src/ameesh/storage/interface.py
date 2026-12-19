@@ -3113,13 +3113,16 @@ class WorkItems(Domain):
     @abc.abstractmethod
     def transfer_migration(self, item_id: int, repo: str, number: int, *, note: str,
                            actor: str, issue_ref: str | None,
-                           on_transfer=None, context: str = "", wave=()) -> dict:
+                           on_transfer=None, context: str = "", wave=(),
+                           dry_run: bool = False) -> dict:
         """#10724, #10865 : transfère au lot validé `item_id` le numéro legacy
         `number` de `repo` tenu par un lot non prêt (absent de la file de
         fusion), quelle que soit sa priorité (#10854 : ou par un lot de `wave`,
         en file du même train, renuméroté à sa propre composition), sous le
         verrou du dépôt et dans une transaction (journal des deux lots,
-        `on_transfer(tx, holder, member)` dans la transaction). Rend
+        `on_transfer(tx, holder, member)` dans la transaction). `dry_run=True`
+        (#10879) : mêmes validations et refus, aucune écriture ; un transfert
+        possible rend `{"would_transfer": True, "holder": holder}`. Rend
         `{"row", "holder"}`, ou `{"refused", "holder"}` sans écriture."""
 
     @abc.abstractmethod
