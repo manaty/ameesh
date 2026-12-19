@@ -160,11 +160,22 @@ class CancelRunsTest(unittest.TestCase):
         engine = train.Engine(ports, source="x", target="main", policy=train.Policy())
         engine.epoch = 7
         with mock.patch.object(adapter, "_runs", return_value=[]):
-            for phase in ("ci-intent", "draining"):
-                state = {"phase": phase, "draining_from": "ci-intent", "revision": 1,
-                         "plan": plan, "ci_dispatch": {"state": "unsent"},
+            for phase, origin, dispatch in (("publishing", None, None),
+                                            ("draining", "publishing", None),
+                                            ("ci-intent", None, None),
+                                            ("ci-intent", None, {"state": "unsent"}),
+                                            ("draining", "ci-intent", {"state": "unsent"})):
+                state = {"phase": phase, "draining_from": origin, "revision": 1,
+                         "plan": plan, "ci_dispatch": dispatch,
                          "abandon_request": {"plan": "packet", "actor": "pilot"}}
                 self.assertEqual(engine._requested_abandon(state, 10)["result"], "abandoned")
+            for phase, dispatch in (("ci-intent", {"state": "sending"}),
+                                    ("ci-intent", {"state": "uncertain"}),
+                                    ("ci", None)):
+                state = {"phase": phase, "revision": 1, "plan": plan,
+                         "ci_dispatch": dispatch,
+                         "abandon_request": {"plan": "packet", "actor": "pilot"}}
+                self.assertEqual(engine._requested_abandon(state, 10)["result"], "abandon-pending")
             with mock.patch.object(adapter, "_due", return_value=[push]):
                 self.assertFalse(adapter.cancel(plan, dispatch_unsent=True))
 

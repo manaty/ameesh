@@ -993,7 +993,9 @@ class Engine:
                         phase == "draining" and state.get("draining_from") == "publishing"):
                     raise TrainError("published train ref unexpectedly absent")
                 origin = state.get("draining_from") if phase == "draining" else phase
-                unsent = origin == "ci-intent" and self._unsent(state)
+                unsent = (origin == "publishing" or
+                          (origin == "ci-intent" and
+                           (state.get("ci_dispatch") is None or self._unsent(state))))
                 if remote and not cancel(plan, dispatch_unsent=unsent):
                     return {"result": "abandon-pending", "recheck": True, "state": state}
             except TrainError as exc:
