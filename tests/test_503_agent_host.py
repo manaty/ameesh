@@ -621,6 +621,16 @@ TIMEOUT = ('#!/usr/bin/env python3\n'
            'real = os.environ["REAL_TIMEOUT"]\n'
            'os.execv(real, [real] + args)\n')
 
+#: #10877 : un `vm.sh agents redemarrer` lance ~330 interpréteurs, presque tous
+#: ces faux ; le test ne mesure que des démarrages de processus (98 s médians
+#: en CI, 300 s de borne dépassés sur un hôte chargé, run 50517030183). Chaque
+#: faux démarre l'interpréteur du test directement (sans `env`) et sans `site`
+#: (-S) : ils n'importent que la bibliothèque standard.
+PYTHON_FAUX = '#!%s -S\n' % sys.executable
+SSH, RUNUSER, AMEESH, SYSTEMCTL, SYSTEMD_RUN, DB_PYTHON, TIMEOUT = (
+    source.replace('#!/usr/bin/env python3\n', PYTHON_FAUX, 1)
+    for source in (SSH, RUNUSER, AMEESH, SYSTEMCTL, SYSTEMD_RUN, DB_PYTHON, TIMEOUT))
+
 
 class AgentHostTest(unittest.TestCase):
     #: #3608 : le faux ssh stallé écrit son pid ici (sa session propre).
@@ -699,8 +709,13 @@ class AgentHostTest(unittest.TestCase):
             self._processus_venv(self.venv_current)
         (self.state / 'scenario').write_text(scenario)
         (self.state / 'agents.json').write_text(json.dumps(self.agents if agents is None else agents))
+        # #10877 : borne anti-blocage, pas une mesure. Le banc n'attend rien en
+        # temps réel (faux `sleep`) : sa durée n'est que celle des démarrages
+        # de processus, ~98 s médians en CI pour test_3114 (tests/parts/
+        # durees.json). 300 s (3×) cédaient sous la charge d'un hôte partagé ;
+        # 900 s gardent un blocage nommé bien avant le plafond du job.
         return subprocess.run(['bash', str(SCRIPT), 'agents', action], env=self.env,
-                              capture_output=True, text=True, timeout=300)
+                              capture_output=True, text=True, timeout=900)
 
     def _processus_venv(self, venv, marque='mainpid'):
         """#3311 : processus vivant dont l'argv[0] est le python concret du venv.
