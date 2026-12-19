@@ -108,14 +108,17 @@ class _Base(PgTestCase):
         self.addCleanup(worker.watchdog_stop.set)
         return worker
 
+    def _env(self, *, reread: int = 0, new_session: str = "sess-10830-a"):
+        return {"AMEESH_BIN_DIR": FAKEBIN, "AMEESH_TEST_LOG": self.turns_log,
+                "AMEESH_SESSION_STORE_CHECK": "0",
+                "AMEESH_TEST_NEW_SESSION": new_session,
+                "AMEESH_PRICES": self.prices_path,
+                "AMEESH_TEST_CLAUDE_CALLS": json.dumps([{"reread": reread}])}
+
     def _tour(self, worker: AgentWorker, *, kind: str = "prompt", reread: int = 0,
               new_session: str = "sess-10830-a", lot: str | None = None,
               model: str | None = None):
-        env = {"AMEESH_BIN_DIR": FAKEBIN, "AMEESH_TEST_LOG": self.turns_log,
-               "AMEESH_SESSION_STORE_CHECK": "0",
-               "AMEESH_TEST_NEW_SESSION": new_session,
-               "AMEESH_PRICES": self.prices_path,
-               "AMEESH_TEST_CLAUDE_CALLS": json.dumps([{"reread": reread}])}
+        env = self._env(reread=reread, new_session=new_session)
         spec = {"kind": kind, "ids": [],
                 "prompt": "travail" if kind == "prompt" else adapters.RETRY_PROMPT}
         if lot is not None:
@@ -199,6 +202,37 @@ class PlafondRepriseRunnerTest(_Base):
                 self.assertEqual(registry.get(self.db, name)["session_id"],
                                  "sess-%s-b" % name)
                 self.assertEqual(len(self._events(name)), 1)
+
+    def test_resume_de_rotation_de_compte_non_plafonne(self):
+        # B auditeur : le résumé de rotation de compte/harnais est un tour
+        # interne ; au-dessus du plafond, il doit reprendre la session visée
+        # (`--resume`), sans l'oublier ni alerter le pilote.
+        from ameesh import account_turn, accounts, auth_failure, provider_credits
+        worker = self._worker("cap-rotation")
+        self.assertTrue(self._tour(worker, reread=800_000))
+        self.assertEqual(registry.get(self.db, "cap-rotation")["session_id"],
+                         "sess-10830-a")
+        old = accounts.Profile("claude", "primaire",
+                               path=os.path.join(self.tmp, "compte-old"))
+        new = accounts.Profile("claude", "secondaire",
+                               path=os.path.join(self.tmp, "compte-new"))
+        with mock.patch.object(mechanics, "configured", return_value=document(
+                "session:\n  max_tokens: 150000\n"
+                "  resume_max_input_tokens: 500000\n")), \
+                mock.patch.object(accounts, "profiles", return_value=[old, new]), \
+                mock.patch.object(accounts, "check", return_value=[]), \
+                mock.patch.object(account_turn, "summary_possible",
+                                  return_value=(True, "")), \
+                mock.patch.object(auth_failure, "failing", return_value={}), \
+                mock.patch.object(provider_credits, "exhausted", return_value=None), \
+                mock.patch.dict(os.environ, self._env(reread=800_000), clear=False):
+            self.assertTrue(account_turn.rotate(
+                worker, "claude", old, new, "sess-10830-a"))
+        argv = self.turns()[-1]["argv"]
+        self.assertIn("--resume", argv)
+        self.assertIn("sess-10830-a", argv)
+        self.assertEqual(argv[-1], adapters.SUMMARY_PROMPT)
+        self.assertEqual(self._events("cap-rotation"), [])
 
     def test_plafond_en_dollars_et_taille_estimee(self):
         worker = self._worker("cap-usd", model="claude-opus-5-5")
