@@ -1983,6 +1983,26 @@ def limits(profile: Profile, gauges, now: float, *, critical: bool = False,
     return out
 
 
+def effective_limits(profile: Profile, gauges, now: float, *,
+                     critical: bool = False, reserve: bool = False,
+                     ceilings: dict | None = None,
+                     floors: dict | None = None) -> dict:
+    """#10832 : la règle unique des plafonds effectifs d'un compte — plafonds
+    de rythme (`pace_ceilings`), planchers de sous-utilisation
+    (`underused_floors`), plafonds fixes et réserve (`limits`).
+
+    `evaluate` et `plan_underused` l'appellent tous les deux : la pause et
+    l'alerte de sous-utilisation lisent ainsi le même chiffre et la même
+    règle, sans qu'une fenêtre au plafond de l'une soit promise par l'autre.
+    Rend `{clé: (plafond, libellé)}` comme `limits`."""
+    if ceilings is None:
+        ceilings = pace_ceilings(profile, gauges, now)
+    if floors is None:
+        floors = underused_floors(profile, gauges, now)
+    return limits(profile, gauges, now, critical=critical, reserve=reserve,
+                  ceilings=ceilings, floors=floors)
+
+
 def summary_margin_gauge(result, now: float,
                          margin: float = SUMMARY_MARGIN) -> tuple | None:
     """#7006 : la jauge qui impose de quitter le compte avant sa saturation.
@@ -2218,8 +2238,9 @@ def evaluate(book, profile: Profile, items: list[Profile], now: float,
     result.raises = {g.key: g.expiring(now)[1] for g in result.gauges if g.key in floors}
     if result.raises and record:
         journal_raises(book, profile, result.gauges, result.raises, now)
-    result.limits = limits(profile, result.gauges, now, critical=critical, reserve=reserve,
-                           ceilings=result.ceilings, floors=floors)
+    result.limits = effective_limits(profile, result.gauges, now, critical=critical,
+                                     reserve=reserve, ceilings=result.ceilings,
+                                     floors=floors)
     depasses = []
     for gauge in result.gauges:
         # fenêtre remise à zéro depuis le relevé : vierge (L71 : `used_at`
