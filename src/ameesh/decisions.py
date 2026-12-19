@@ -1817,15 +1817,39 @@ def _closed_reason(view: dict) -> str:
         fil.excerpt(answer.get("text") or "", 120))
 
 
+def _waiting_entry(db, lot_id: int) -> dict | None:
+    """L'événement par lequel le lot est entré dans son attente
+    `waiting_human` en cours (journal), ou None s'il n'y est pas."""
+    entry = None
+    for event in storage.of(db).work.events(int(lot_id), None):   # du plus récent
+        if event.get("state") != "waiting_human":
+            break
+        entry = event
+    return entry
+
+
 def _last_closed_previous_state(db, lot_id: int, now: float) -> str | None:
     """#10826 : l'état d'avant de la plus récente demande close du lot, si
-    elle en porte un ; une demande plus ancienne ne fait jamais foi."""
+    elle en porte un et que l'attente en cours est celle qu'elle a laissée :
+    le lot est en `waiting_human` sans interruption depuis cette demande
+    (entré avant sa création, ou par elle). Sinon None : une attente née
+    d'autre chose n'est jamais levée par une réponse étrangère."""
     for row in storage.of(db).decisions.for_work_item(str(lot_id)):
         view = view_of(row, now)
         if view.get("state") == "pending":
             continue
         previous = view.get("previous_state")
-        return previous if previous and previous != "waiting_human" else None
+        if not previous or previous == "waiting_human":
+            return None
+        entry = _waiting_entry(db, lot_id)
+        if entry is None:
+            return None
+        by_it = str(entry.get("note") or "").startswith(
+            "decision #%d requested " % int(view["id"]))
+        if not by_it and float(entry.get("created_ts") or 0.0) > float(
+                view.get("created_ts") or 0.0):
+            return None
+        return previous
     return None
 
 
