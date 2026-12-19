@@ -382,19 +382,24 @@ def _lease_expiry(holder: dict) -> float | None:
     return moment.timestamp()
 
 
-def _live_staging_lock(holders: list[dict], now: float, host: str) -> float | None:
-    """#10733: the live local staging lease holding the door, else None.
+def _live_staging_lock(holders: list[dict], now: float, host: str,
+                       candidates=()) -> float | None:
+    """#10733: the live staging lease holding the door, else None.
 
     A busy staging is transient while every holder proves an active sequence
-    (`active` true) holding a lease of this host still running
-    (`expires_at > now`) and none is blocked. An inactive orphan lease, an
-    expired or unreadable lease, another host, or a blocked request is not
-    that proof: the caller keeps the urgent alarm. The returned instant is
-    the latest lease deadline, used to bound the retry grace.
+    (`active` true) holding a lease still running (`expires_at > now`) and
+    none is blocked. #10848: the lease lives in the shared database, so one
+    held by another declared staging candidate proves its holder alive as
+    well as a local one. An inactive orphan lease, an expired or unreadable
+    lease, a host outside this one and the candidates, or a blocked request
+    is not that proof: the caller keeps the urgent alarm. The returned
+    instant is the latest lease deadline, used to bound the retry grace.
     """
     local = str(host or "").strip().lower()
     if not local or not holders:
         return None
+    allowed = {local} | {str(name or "").strip().lower() for name in candidates
+                         if str(name or "").strip()}
     deadline = None
     for holder in holders:
         if holder.get("active") is not True:
@@ -402,7 +407,7 @@ def _live_staging_lock(holders: list[dict], now: float, host: str) -> float | No
         if str(holder.get("blocked_reason") or ""):
             return None
         holder_host = str(holder.get("host") or "").strip().lower()
-        if holder_host != local:
+        if holder_host not in allowed:
             return None
         expires = _lease_expiry(holder)
         if expires is None or expires <= now:
@@ -422,6 +427,38 @@ def _stale_lease(holders: list[dict], now: float) -> bool:
     return False
 
 
+#: #10848: the refusals of a staging door held by a normal handoff (another
+#: execution's lease, another commit's unfinished request, `staging.sh`'s
+#: single-operator lock). A settled (#9567) or blocked request, or any other
+#: error naming staging, is never one of them and stays the urgent alarm.
+STAGING_HANDOFF_CAUSES = (
+    "staging execution busy",
+    "an unfinished staging request already exists",
+    "staging is running (code 75",
+)
+
+
+def _staging_handoff_cause(text: str) -> bool:
+    """Whether a busy refusal is a staging handoff a live lease may excuse."""
+    lowered = str(text or "").lower()
+    return any(lowered.startswith(cause) for cause in STAGING_HANDOFF_CAUSES)
+
+
+def _staging_candidates(project) -> list[str]:
+    """#10848: the elected staging candidates, read for diagnostics only."""
+    path = str(getattr(project, "staging_executor", "") or "")
+    if not path:
+        return []
+    try:
+        from . import staging_executor
+        options = staging_executor.settings(os.path.expanduser(path))
+    except Exception:  # noqa: BLE001 - unreadable: only this host proves it
+        return []
+    if options.get("project") != project.name:
+        return []
+    return [str(host) for host in options.get("candidates") or []]
+
+
 def _dead_holder(holders: list[dict]) -> bool:
     """#10733: an orphan lease or inactive request is a dead holder.
 
@@ -433,12 +470,20 @@ def _dead_holder(holders: list[dict]) -> bool:
 
 def _transient_until(slot: dict, alarm_key: str, cutoff_at, lease_until: float,
                      now: float) -> tuple[float, bool]:
-    """#10733: the persistent deadline of this transient staging lock."""
-    if (slot.get("staging_transient_key") == alarm_key
-            and slot.get("staging_transient_cutoff") == cutoff_at):
+    """#10733: the persistent deadline of this transient staging lock.
+
+    #10848: a holder changing within the grace (pending → running, a new
+    execution of the handoff) continues the same episode: its deadline is
+    kept, never restarted, so the notice is not repeated and the escalation
+    is not pushed back. Past the deadline only the same alarm keeps it."""
+    if slot.get("staging_transient_cutoff") == cutoff_at:
         candidate = slot.get("staging_transient_until")
-        if isinstance(candidate, (int, float)) and not isinstance(candidate, bool):
-            return float(candidate), False
+        if (isinstance(candidate, (int, float)) and not isinstance(candidate, bool)
+                and (slot.get("staging_transient_key") == alarm_key
+                     or now <= candidate)):
+            changed = slot.get("staging_transient_key") != alarm_key
+            slot["staging_transient_key"] = alarm_key
+            return float(candidate), changed
     until = lease_until + STAGING_BUSY_MARGIN_S
     slot["staging_transient_cutoff"] = cutoff_at
     slot["staging_transient_key"] = alarm_key
@@ -681,10 +726,10 @@ def _report_error(cfg, db, project, exc, now: float) -> bool:
                 return False
             lock_until = None
             grace_until = None
-            if (busy and "staging" in text.lower()
-                    and "target lease" not in text.lower()):
+            if busy and _staging_handoff_cause(text):
                 lock_until = _live_staging_lock(
-                    holders, now, getattr(cfg, "host", ""))
+                    holders, now, getattr(cfg, "host", ""),
+                    _staging_candidates(project))
             if lock_until is not None:
                 grace_until, grace_changed = _transient_until(
                     slot, alarm_key, cutoff_at, lock_until, now)
@@ -730,10 +775,12 @@ def _report_error(cfg, db, project, exc, now: float) -> bool:
                                                urgent=False, info=True)
                 return False
             if busy and lock_until is not None and now <= grace_until:
-                if (slot.get("staging_transient_info_key") == alarm_key
+                # #10848: one notice per episode (its deadline), whatever
+                # the holder's state changes within it.
+                if (slot.get("staging_transient_info_key") == grace_until
                         and slot.get("staging_transient_info_cutoff") == cutoff_at):
                     return False
-                slot["staging_transient_info_key"] = alarm_key
+                slot["staging_transient_info_key"] = grace_until
                 slot["staging_transient_info_cutoff"] = cutoff_at
                 slot["staging_transient_info_at"] = now
                 release_cutoff.save_state(cfg, state)
