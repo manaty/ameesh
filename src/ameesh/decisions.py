@@ -1092,6 +1092,10 @@ def ask(cfg: Config, db, *, requester: str, question: str, options=(), lot: str 
             inherited = [view_of(r, now).get("previous_state")
                          for r in storage.of(db).decisions.pending_for_lot(str(lot_id))]
             previous = next((p for p in inherited if p), None)
+            if previous is None:
+                # #10826 : retrait puis réémission, le lot resté en attente
+                # (déplacement refusé) : la dernière demande close le tenait
+                previous = _last_closed_previous_state(db, lot_id, now)
         decision = {
             "v": 1, "state": "pending", "question": question, "options": opts,
             "recommend": recommend, "why": why, "urgent": bool(urgent),
@@ -1813,6 +1817,18 @@ def _closed_reason(view: dict) -> str:
         fil.excerpt(answer.get("text") or "", 120))
 
 
+def _last_closed_previous_state(db, lot_id: int, now: float) -> str | None:
+    """#10826 : l'état d'avant de la plus récente demande close du lot, si
+    elle en porte un ; une demande plus ancienne ne fait jamais foi."""
+    for row in storage.of(db).decisions.for_work_item(str(lot_id)):
+        view = view_of(row, now)
+        if view.get("state") == "pending":
+            continue
+        previous = view.get("previous_state")
+        return previous if previous and previous != "waiting_human" else None
+    return None
+
+
 def _release_lot(db, view: dict, *, actor: str, note: str, replay: bool = False) -> dict:
     """Après la réponse (ou le retrait) : le lot revient à son état d'avant la
     demande s'il attend encore et qu'aucune autre demande ne le tient ; sinon
@@ -1843,13 +1859,16 @@ def _release_lot(db, view: dict, *, actor: str, note: str, replay: bool = False)
     # #4957 : au profil nu, aucune transition n'est connue ; le lot reste en
     # `waiting_human` et la note le dit (même repli qu'un déplacement refusé).
     allowed = work.development_transitions().get("waiting_human", ())
+    refused = None
     if item["state"] == "waiting_human" and not others and target \
             and target in allowed:
         try:
             work.move(db, int(lot), target, note="%s — the work item returns to %s" % (note, target),
                       actor=actor)
             return {"lot": int(lot), "state": target, "moved": True, "others": 0}
-        except work.WorkError:
+        except work.WorkError as exc:
+            # #10826 : le refus réel est écrit dans la note, jamais tu
+            refused = str(exc) or exc.__class__.__name__
             item = work.get(db, int(lot)) or item
     if replay:
         # une réponse identique ne laisse jamais de seconde note sur le lot
@@ -1857,8 +1876,18 @@ def _release_lot(db, view: dict, *, actor: str, note: str, replay: bool = False)
                 "others": len(others)}
     suffix = ""
     if item["state"] == "waiting_human":
-        suffix = (" — the work item stays waiting: %d other decision(s) pending" % len(others)
-                  if others else " — the work item stays in waiting_human (it was before the request)")
+        if others:
+            suffix = " — the work item stays waiting: %d other decision(s) pending" % len(others)
+        elif refused is not None:
+            suffix = (" — the work item stays in waiting_human: the move to %s was refused (%s)"
+                      % (target, fil.excerpt(refused, 300)))
+        elif target and target != "waiting_human":
+            suffix = (" — the work item stays in waiting_human: no transition to %s from it"
+                      % target)
+        elif not target:
+            suffix = " — the work item stays in waiting_human (no state recorded before the request)"
+        else:
+            suffix = " — the work item stays in waiting_human (it was before the request)"
     work.note(db, int(lot), note + suffix, actor=actor)
     return {"lot": int(lot), "state": item["state"], "moved": False, "others": len(others)}
 
