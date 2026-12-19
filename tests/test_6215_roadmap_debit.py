@@ -175,6 +175,17 @@ class SplitHoldTest(unittest.TestCase):
         self.assertIn("Feuilles de route épuisées, hors --check",
                       debit.format_text(report))
 
+    def test_undated_exhausted_roadmap_hold_is_not_an_unreadable_window(self):
+        report = run(
+            items=[self.split_item()],
+            events=[event(5138, 1, BUILD_T - 3 * H,
+                          "hold: fenêtre : roadmap: épuisée nexlink",
+                          actor="orchestrateur", state="intake")],
+            roadmap_exhausted={"nexlink": {"lot": 5138, "at_ts": BUILD_T - H}})
+        self.assertEqual(report["totals"]["roadmap_waits"], 1)
+        self.assertFalse(any("observation window due date unreadable" in text
+                             for text in report["unreadable"]))
+
     def test_a_hold_after_the_note_stays_a_slow_wait(self):
         # un hold reposé après la note est un geste nouveau : il n'est pas
         # couvert par l'épuisement et --check le voit (canon §9).

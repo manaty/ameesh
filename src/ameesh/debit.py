@@ -1909,7 +1909,7 @@ def build(*, items: Iterable[Mapping[str, Any]],
     # (`work.set_external_executor`) et ce lecteur. #3498 : même lecture pour
     # la déclaration d'attente externe d'un hold.
     from .storage.interface import EXTERNAL_EXECUTOR_NOTE
-    from . import planned_waits
+    from . import file_decoupage, planned_waits
     now = time.time() if now is None else float(now)
     installed = installed_version() if installed is None else str(installed)
     installed_triple = _version(installed)
@@ -2491,7 +2491,9 @@ def build(*, items: Iterable[Mapping[str, Any]],
             # #4235 : une fenêtre d'observation est un geste de pilote, comme
             # la déclaration externe ; une échéance illisible ne devine rien et
             # laisse le hold en attente d'agent (le sens sûr).
-            window, due_ts = planned_waits.observation_for_hold(hold, wake=wake)
+            # Le marqueur de roadmap épuisée se rouvre sur événement, sans date.
+            window, due_ts = ((None, None) if file_decoupage.EXHAUSTED_RE.match(note)
+                              else planned_waits.observation_for_hold(hold, wake=wake))
             if window is not None:
                 if holds_authoritative and hold.get("pilot") is False:
                     # Le lot peut être couvert par la fenêtre d'un autre hold :
