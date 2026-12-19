@@ -1549,11 +1549,18 @@ def role_session_write_refusal(db: Db, item: dict, gesture: str) -> str:
     session = _dedicated_session_of(db, agent, item_id)
     if not session:
         return ""
+    if str(item.get("assignee") or "").strip() == agent:
+        from .watch import MIN_WAKE_S
+        next_step = ("Run `ameesh work wake %d --in %ds --why 'resume lot session'` "
+                     "and end this turn; the scheduled wake resumes the lot session "
+                     "for its assignee. This replaces any existing scheduled wake."
+                     % (item_id, MIN_WAKE_S))
+    else:
+        next_step = "Ask the assignee to resume the lot session."
     return ("%s refused: this turn is the role session of %s (no lot); lot #%d "
             "has its own session %s, so its branch, freeze and state changes "
-            "belong to that session. Send the request linked to lot #%d "
-            "(--lot %d) so the turn runs in it (#10165)."
-            % (gesture, agent, item_id, session, item_id, item_id))
+            "belong to that session. %s (#10165)."
+            % (gesture, agent, item_id, session, next_step))
 
 
 def branch_write_refusal(db: Db, item: dict) -> str:
