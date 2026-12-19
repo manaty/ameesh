@@ -1510,7 +1510,7 @@ class DevWork(DevDomain):
             current = rows[0]["document"] if rows else {}
             if isinstance(current, str):
                 current = json.loads(current)
-            if current.get("plan") != document["plan"] or current.get("phase") not in (
+            if current.get("abandon_claimed") or current.get("plan") != document["plan"] or current.get("phase") not in (
                     "publishing", "ci-intent", "ci", "ready"):
                 return None
             ops = type(self)(tx)

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import time
 
-from . import land, merge_queue, radar, train_ci, train_diagnosis, work_lifecycle
+from . import land, merge_queue, radar, train, train_ci, train_diagnosis, work_lifecycle
 from .train import (DispatchNotSent, MemberDeferred, SCHEMA, TrainError,
                     TrainObjectMissing, digest, evidence, identity, ordered)
 
@@ -263,8 +263,17 @@ class Runtime:
         self._held(epoch)
         if hasattr(self.ledger, "before_publish"):
             self.ledger.before_publish(plan, epoch)
+        state = self.ledger.load()
+        if not state or train.digest(state.get("plan")) != train.digest(plan):
+            raise TrainError("persisted plan changed before remote publication")
+        if state.get("abandon_request") and not state["abandon_request"].get("refused"):
+            raise train.AbandonPending("abandon requested before remote publication")
         self.repository.publish(plan, key=self.ledger.key, epoch=epoch,
                                 owner=self.ledger.owner, workflows=self.ci_adapter.workflows)
+
+    def cancel_ci(self, plan):
+        """Cancel the exact published plan and wait for its runs to stop."""
+        return self.ci_adapter.cancel(plan)
 
     def published(self, plan):
         """#6978 : la tête que nomme la référence distante du plan ("" : absente)."""

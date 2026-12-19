@@ -1482,6 +1482,27 @@ class GitHub:
                 and _same_branch(r, workflow, plan)
                 and r.get("path") == workflow.path and r.get("event") == workflow.event]
 
+    def cancel(self, plan):
+        """Cancel exact nonterminal runs; False until they are observable and stopped."""
+        waiting = False
+        for workflow in self._due(plan):
+            runs = self._runs(plan, workflow)
+            # A push starts its run asynchronously; an absent run is not proof
+            # that it will not appear after a successor starts another packet.
+            if workflow.event == "push" and not runs:
+                waiting = True
+            for run in runs:
+                if run.get("status") == "completed":
+                    continue
+                run_id = run.get("id")
+                if isinstance(run_id, bool) or not isinstance(run_id, int) or run_id <= 0:
+                    raise TrainError("cannot cancel train run without an exact id")
+                proc = self.gh(["run", "cancel", str(run_id), "--repo", self.slug])
+                if proc.returncode:
+                    raise TrainError("train CI cancellation failed or uncertain")
+                waiting = True
+        return not waiting
+
     def _unfinished(self, plan, workflows):
         """#7967: un workflow dû a-t-il encore un run non terminal ?
 

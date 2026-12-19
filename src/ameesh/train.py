@@ -37,6 +37,10 @@ class TrainError(RuntimeError):
     """A missing proof or an uncertain effect: do not merge."""
 
 
+class AbandonPending(TrainError):
+    """The persisted plan was asked to stop before the remote push."""
+
+
 class SuiteRefused(TrainError):
     """#7967 : la CI d'une tête a rendu un refus terminal.
 
@@ -613,9 +617,26 @@ class Engine:
                     state, result = shrunk
                     return result
                 self._held()
+                current = self.ports.load()
+                if current is None or digest(current.get("plan")) != digest(state.get("plan")):
+                    raise TrainError("persisted plan changed before publication")
+                if current.get("abandon_request"):
+                    abandoned = self._requested_abandon(current, now)
+                    if abandoned is not None:
+                        state = abandoned.pop("state")
+                        return abandoned
+                state = current
                 # Idempotent compare-and-swap publication of an immutable ref.
                 try:
                     self.ports.publish(state["plan"], self.epoch)
+                except AbandonPending:
+                    current = self.ports.load()
+                    if current and current.get("abandon_request"):
+                        abandoned = self._requested_abandon(current, now)
+                        if abandoned is not None:
+                            state = abandoned.pop("state")
+                            return abandoned
+                    return {"result": "abandon-pending", "recheck": True}
                 except PrevalidationRed as exc:
                     # Un rouge de prévalidation est un résultat, pas une
                     # réponse perdue : on arrête le paquet (terminal, donc
@@ -657,8 +678,19 @@ class Engine:
                         state = self._save(state)
                     self.ports.notify(str(exc), state)
                     return {"result": "publication-uncertain", "error": str(exc)}
+                current = self.ports.load()
+                if current and current.get("abandon_request"):
+                    abandoned = self._requested_abandon(current, now)
+                    if abandoned is not None:
+                        state = abandoned.pop("state")
+                        return abandoned
                 state["phase"] = "ci-intent"
                 state = self._save(state)
+                if state.get("abandon_request"):
+                    abandoned = self._requested_abandon(state, now)
+                    if abandoned is not None:
+                        state = abandoned.pop("state")
+                        return abandoned
                 state, result = self._dispatch(state, now)
                 if result is not None:
                     return result
@@ -933,7 +965,35 @@ class Engine:
                 or not callable(abandon):
             return None
         self._held()
+        # Claim under the same target-row transaction that checks for a fire.
+        # A later fire is refused while the claim is present; interruption
+        # leaves the original phase and the request available to a successor.
+        if not state.get("abandon_claimed"):
+            claimed = copy.deepcopy(state)
+            claimed["abandon_claimed"] = plan["id"]
+            try:
+                state = abandon(claimed, int(state.get("revision", 0)), self.epoch)
+            except TrainError as exc:
+                state["abandon_request"] = dict(request, refused=str(exc))
+                state = self._save(state)
+                self.ports.notify("abandon request refused under the lease: %s" % exc, state)
+                return {"result": "abandon-refused", "error": str(exc), "state": state}
+        cancel = getattr(self.ports, "cancel_ci", None)
+        if callable(cancel) and phase in ("publishing", "ci-intent", "ci", "ready", "draining"):
+            try:
+                remote = self.ports.published(plan)
+                if remote and remote != plan.get("head"):
+                    raise TrainError("published train ref names another head")
+                if not remote and phase != "publishing":
+                    raise TrainError("published train ref unexpectedly absent")
+                if remote and not cancel(plan):
+                    return {"result": "abandon-pending", "recheck": True, "state": state}
+            except TrainError as exc:
+                self.ports.notify("abandon waiting for publication reconciliation: %s" % exc, state)
+                return {"result": "abandon-pending", "error": str(exc),
+                        "recheck": True, "state": state}
         terminal = copy.deepcopy(state)
+        terminal.pop("abandon_claimed", None)
         terminal["phase"] = "invalidated"
         terminal["abandoned"] = dict(actor=request.get("actor"), at_ts=request.get("at_ts"),
                                      reason=request.get("reason", ""), previous_phase=phase,
@@ -949,11 +1009,11 @@ class Engine:
         try:
             saved = abandon(terminal, int(state.get("revision", 0)), self.epoch)
         except TrainError as exc:
-            # Un objet, pas None : `train_save` garderait sinon la demande.
-            state["abandon_request"] = dict(request, refused=str(exc))
-            state = self._save(state)
-            self.ports.notify("abandon request refused under the lease: %s" % exc, state)
-            return {"result": "abandon-refused", "error": str(exc), "state": state}
+            # The durable claim already excludes new fires. Keep it and retry
+            # if the final write loses its lease or encounters a transient error.
+            self.ports.notify("abandon finalization will be retried: %s" % exc, state)
+            return {"result": "abandon-pending", "error": str(exc),
+                    "recheck": True, "state": state}
         self.ports.notify("plan abandoned at the pilot's request", saved)
         return {"result": "abandoned", "plan": saved["plan"], "abandoned": saved["abandoned"],
                 "state": saved}

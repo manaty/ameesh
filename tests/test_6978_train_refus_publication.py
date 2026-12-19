@@ -114,6 +114,7 @@ class RequestedAbandonTest(Base):
                                      manifest=plan, reason="plan tenu")
 
     def test_pilot_request_is_applied_by_the_holder_at_its_next_step(self):
+        self.repository.published.return_value = ""  # remote read proves no push
         state = self.held()
         requested = self.abandon(state["plan"])
         self.assertEqual(requested["phase"], "publishing")
@@ -154,6 +155,32 @@ class RequestedAbandonTest(Base):
             self.abandon(state["plan"])
         self.assertIsNone(self.ledger.ops.train_abandon_request(
             self.ledger.key, state["plan"]["id"], dict(plan=state["plan"]["id"])))
+
+    def test_request_during_prevalidation_prevents_push_and_dispatch(self):
+        self.repository.published.return_value = ""
+        def request(*_args):
+            plan = self.ledger.load()["plan"]
+            self.ledger.request_abandon(plan["id"], dict(plan=plan["id"], actor="pilot"))
+        self.runtime.prevalidation = request
+        result = self.engine.step(3600)
+        self.assertEqual(result["result"], "abandoned", result)
+        self.repository.publish.assert_not_called()
+        self.ci.start.assert_not_called()
+
+    def test_claim_blocks_new_fire_until_published_run_is_cancelled(self):
+        state = self.held()
+        self.abandon(state["plan"])
+        self.repository.published.return_value = state["plan"]["head"]
+        self.ci.cancel.side_effect = [False, True]
+        waiting = self.engine.step(3700)
+        self.assertEqual(waiting["result"], "abandon-pending", waiting)
+        self.assertEqual(self.ledger.load()["abandon_claimed"], state["plan"]["id"])
+        with mock.patch.object(work, "corrector", return_value="pilot"):
+            with self.assertRaises(train.TrainError):
+                self.fires.give(state["plan"], actor="pilot")
+        result = self.engine.step(3701)
+        self.assertEqual(result["result"], "abandoned", result)
+        self.assertEqual(self.ci.cancel.call_count, 2)
 
     def test_fire_given_after_the_request_keeps_the_plan(self):
         state = self.held()
