@@ -1,15 +1,17 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """#10830 — plafond du coût d'un tour de reprise, alerte au pilote.
 
-Le canon peut plafonner un tour de **reprise** (`kind` idle, libellé
-« reprise ») en coût estimé (`session.resume_max_usd`) ou en taille connue de
-la session (`session.resume_max_input_tokens`). Le runner juge avant de
-reprendre, sur la taille de session connue (`last_turn_context` de la session
-courante) : au-delà, il oublie la session (fencé par le bail) et ouvre une
-session neuve sur le brief déterministe, sans couper de tour ; un événement
+Le canon peut plafonner un tour de **reprise** en coût estimé
+(`session.resume_max_usd`) ou en taille connue de la session
+(`session.resume_max_input_tokens`). Le runner juge avant de reprendre, sur la
+taille de session connue (`last_turn_context` de la session courante), tout
+tour de travail qui reprend une session (idle, prompt, mail, urgent, suite) ;
+les tours internes de rotation (résumé, compaction) gardent leur propre seuil.
+Au-delà, il oublie la session (fencé par le bail) et ouvre une session neuve
+sur le brief déterministe, sans couper de tour ; un événement
 `agent.resume_cost_capped` alimente l'alerte `resume_turn_cost_capped` au
-pilote du projet (lot, agent, taille, coût estimé). Sans clé au canon, le
-comportement reste la reprise ordinaire.
+pilote du projet (lot, agent, taille, coût estimé), construite puis routée
+jusqu'à lui. Sans clé au canon, le comportement reste la reprise ordinaire.
 """
 from __future__ import annotations
 
@@ -182,17 +184,21 @@ class PlafondRepriseRunnerTest(_Base):
         self.assertIn("#%s" % lot, alert["detail"])
         self.assertIn("800000", alert["detail"])
 
-    def test_le_plafond_ne_touche_pas_un_tour_de_consigne(self):
-        worker = self._worker("cap-consigne")
-        with mock.patch.object(mechanics, "configured", return_value=document(
-                "session:\n  max_tokens: 150000\n"
-                "  resume_max_input_tokens: 100000\n")):
-            self.assertTrue(self._tour(worker, reread=800_000))
-            # un tour de consigne n'est pas une reprise : la session est reprise
-            # (aucune coupure en plein tour, le plafond ne vise que `idle`).
-            self.assertTrue(self._tour(worker, kind="prompt", reread=800_000))
-        self.assertIn("--resume", self.turns()[-1]["argv"])
-        self.assertEqual(self._events("cap-consigne"), [])
+    def test_le_plafond_touche_toute_reprise_de_tour_de_travail(self):
+        for index, kind in enumerate(("prompt", "mail", "urgent", "suite", "idle")):
+            name = "cap-kind-%d" % index
+            with self.subTest(kind=kind):
+                worker = self._worker(name)
+                with mock.patch.object(mechanics, "configured", return_value=document(
+                        "session:\n  max_tokens: 150000\n"
+                        "  resume_max_input_tokens: 100000\n")):
+                    self.assertTrue(self._tour(worker, reread=800_000))
+                    self.assertTrue(self._tour(worker, kind=kind, reread=800_000,
+                                               new_session="sess-%s-b" % name))
+                self.assertNotIn("--resume", self.turns()[-1]["argv"])
+                self.assertEqual(registry.get(self.db, name)["session_id"],
+                                 "sess-%s-b" % name)
+                self.assertEqual(len(self._events(name)), 1)
 
     def test_plafond_en_dollars_et_taille_estimee(self):
         worker = self._worker("cap-usd", model="claude-opus-5-5")
@@ -238,6 +244,34 @@ class PlafondRepriseRunnerTest(_Base):
                   if a["agent"] == "cap-double"]
         self.assertEqual([(a["type"], a["value"], a["lot"]) for a in alerts],
                          [("resume_turn_cost_capped", 800_000, "2")])
+
+    def test_alerte_construite_porte_le_pilote_et_le_brief_l_atteint(self):
+        worker = self._worker("cap-pilote")
+        self.db.execute("UPDATE agent_registry SET team = 'ameesh' WHERE name = 'cap-pilote'")
+        worker.agent["team"] = "ameesh"
+        self.register("pilot-10830", "claude", cwd=os.path.join(self.tmp, "work", "pilot"))
+        self.db.execute("UPDATE agent_registry SET team = 'ameesh' WHERE name = 'pilot-10830'")
+        self.assertIsNotNone(registry.claim(
+            self.db, "pilot-10830", worker.runner.runner_id, 3600))
+        lot = work.add(self.db, title="lot 10830 pilote", assignee="cap-pilote",
+                       force="test")["id"]
+        with mock.patch.object(mechanics, "configured", return_value=document(
+                "session:\n  max_tokens: 150000\n"
+                "  resume_max_input_tokens: 500000\n")):
+            self.assertTrue(self._tour(worker, reread=800_000, lot=str(lot)))
+            self.assertTrue(self._tour(worker, kind="idle", reread=800_000,
+                                       new_session="sess-10830-p", lot=str(lot)))
+        alerts = [a for a in exploitation.alerts(
+            self.cfg, self.db, orchestrators_declared=["pilot-10830"])
+            if a["type"] == "resume_turn_cost_capped" and a["agent"] == "cap-pilote"]
+        self.assertEqual(len(alerts), 1)
+        alert = alerts[0]
+        self.assertIn("pilot-10830", alert.get("orchestrators") or ())
+        listing = storage.of(self.db).operations.listing()
+        briefs = alert_briefs.briefs(alert, listing, auditor_names=[],
+                                     orchestrator_names=["pilot-10830"])
+        self.assertIn("pilot-10830", briefs)
+        self.assertIn("cap-pilote", briefs["pilot-10830"])
 
 
 class RoutagePiloteTest(unittest.TestCase):

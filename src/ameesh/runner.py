@@ -4342,7 +4342,8 @@ class AgentWorker(threading.Thread):
         mesure_avant = self._window_measure
         rp.compact_requested()
         ok = self.run_turn({"kind": "prompt",
-                            "prompt": resident_runner.COMPACT_COMMAND, "ids": []})
+                            "prompt": resident_runner.COMPACT_COMMAND, "ids": [],
+                            "_maintenance": True})
         courant = self.resident or rp
         if courant.compactions <= avant:
             # CTX-04b : rien n'a changé dans la session, la mesure d'avant vaut
@@ -4511,7 +4512,7 @@ class AgentWorker(threading.Thread):
         else:
             self._refus_pression = False
             ok = self.run_turn({"kind": "prompt", "prompt": adapters.SUMMARY_PROMPT,
-                                "ids": []})
+                                "ids": [], "_maintenance": True})
             if ok is None:
                 # #1686 N2 : tour différé (attach, verrou de session) — pas un
                 # échec du résumé : ni attente croissante, ni compte vers la
@@ -5771,6 +5772,10 @@ class AgentWorker(threading.Thread):
                               model: str, *, emprunte: bool = False,
                               compte=None) -> bool:
         """#10830 : le plafond d'un tour de reprise est-il dépassé ?
+
+        Vaut pour tout tour de travail qui reprend une session (idle, prompt,
+        mail, urgent, suite) ; les tours internes de rotation (résumé,
+        compaction, marqués `_maintenance`) gardent leur propre seuil.
 
         Lu du canon (`session.resume_max_usd` / `session.resume_max_input_tokens`,
         relus à chaque appel) sur la taille de session connue avant le tour :
@@ -11959,11 +11964,14 @@ class AgentWorker(threading.Thread):
         except dsh_provider.ProviderError as exc:
             self._host_missing(str(exc))
             return False
-        # #10830 : plafond d'un tour de REPRISE (kind `idle`), jugé avant de
-        # reprendre la session, sur la taille de session connue ; au-delà, une
-        # session neuve s'ouvre sur le brief déterministe et le pilote est
-        # alerté. Jamais de coupure en plein tour.
-        if (session and spec.get("kind") == "idle" and not self.runner.dry_run
+        # #10830 : plafond d'un tour de reprise, jugé avant de reprendre la
+        # session, sur la taille de session connue ; au-delà, une session neuve
+        # s'ouvre sur le brief déterministe et le pilote est alerté. Vaut pour
+        # tout tour de travail qui reprend une session (idle, prompt, mail,
+        # urgent, suite) ; les tours internes de rotation (résumé, compaction)
+        # gardent leur propre seuil et ne sont pas oubliés ici. Jamais de
+        # coupure en plein tour.
+        if (session and not spec.get("_maintenance") and not self.runner.dry_run
                 and self._resume_turn_over_cap(spec, session, harness, model,
                                                emprunte=emprunte, compte=compte)):
             session = self.current_session()
