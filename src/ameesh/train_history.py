@@ -170,16 +170,20 @@ class Recorded:
                 self.db, item, freeze, self.families,
                 provider=self.provider, strict=True,
                 families_out=reference_families)
-            # #4478 : le train ne reçoit ni `cfg` ni la porte du parent ; il
-            # garde donc la lecture complète (les commits d'un parent empilé
-            # comptent) : l'admission d'un lot empilé ne prouve pas la porte
-            # du parent, elle attend sa fusion.
+            # #10842 : la même borne que la désignation et la porte : les
+            # commits d'un parent d'empilement ne sont pas des auteurs de
+            # l'enfant. La porte ci-dessous refuse l'admission (`blocked_by
+            # #N`) tant que ce parent n'a pas atterri : le train attend sa
+            # fusion au lieu de réclamer un avis que la désignation n'a pas
+            # demandé (#10534, avant : lecture complète au train seul).
+            parents = review_authors.stacked_parent_heads(
+                self.db, item, self.path, head)
             authors, unknown = review_authors.authors(
                 self.db, item, freeze, commits, self.path, self.families,
                 reference=reference, reference_families=reference_families,
                 provider=self.provider, strict=True,
                 base=base, head=head, target=base,
-                admitted_heads=(synced,) if synced else ())
+                admitted_heads=((synced,) if synced else ()) + parents)
             if unknown:
                 raise TrainError("unknown historical author for commit %s" % unknown[0])
             # #3584 : un auteur prouvé sous plusieurs familles n'est pas sans

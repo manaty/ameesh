@@ -753,54 +753,6 @@ def _exact_verdict_receipt(db, mark) -> dict | None:
         return None
 
 
-def _admitted_stacked_parents(db, cfg, item, repo, frozen) -> tuple[str, ...]:
-    """Les têtes parentes d'empilement dont la propre porte est satisfaite.
-
-    #4478 : un lot empilé ne relit pas les commits de son parent **relu**.
-    Encore faut-il que le parent ait passé sa propre porte sur cette tête
-    exacte : les dépendances ne bornent que la prise, pas la fusion, et rien
-    n'empêche l'enfant de fusionner avant son parent. Un parent jamais relu,
-    ou bloqué, reste donc dans le périmètre de l'enfant : ses auteurs comptent
-    (le §2 interdit à leur famille de relire l'enfant), comme pour une tête qui
-    n'est pas `admitted_heads` du même véhicule (#3513).
-
-    La porte du parent se lit comme celle des membres d'un paquet : sa classe
-    sur sa propre cible, ses avis sur sa tête, et une provenance effectivement
-    lue (`attribution_read`, #3513). Une lecture impossible ne l'admet pas :
-    le doute conserve les auteurs. Rend les SHA admis, les plus proches
-    d'abord (l'ordre de `review_authors.stacked_parents`)."""
-    if db is None or cfg is None or not repo or not item:
-        return ()
-    from . import lot_class, review_authors
-
-    admitted: list[str] = []
-    for parent in review_authors.stacked_parents(db, item, repo, frozen):
-        lot = int((parent or {}).get("lot") or 0)
-        sha = str((parent or {}).get("frozen") or "").strip()
-        if not lot or not sha:
-            continue
-        try:
-            row = work.get(db, lot)
-            if row is None:
-                continue
-            marks = storage.of(db).work.milestones(lot, None)
-            target = lot_class.default_base(cfg, row, repo)
-            base = _class_base(repo, target) if target else None
-            base_sha = plan_git._commit(repo, base) if base else None
-            klass = lot_class.of_lot(db, lot, cfg=cfg, item=row, repo=repo,
-                                     head=sha, milestones=marks,
-                                     base=target, base_sha=base_sha)
-            if not klass or (klass.get("doubt") and not klass.get("files")):
-                continue
-            gate = review_gate(db, marks, sha, repo=repo, klass=klass,
-                               item=row, cfg=cfg, target=base_sha or target)
-        except Exception:  # noqa: BLE001 - porte du parent illisible : non admis
-            continue
-        if gate.get("ok") and gate.get("attribution_read"):
-            admitted.append(sha)
-    return tuple(admitted)
-
-
 def _paused_family_fallback(db, item, marks, klass, families, cfg, frozen, now):
     """#6990 : la preuve de repli d'une famille en pause, ou `None`.
 
@@ -865,13 +817,61 @@ def _record_paused_family_fallback(db, item, frozen, evidence) -> None:
               evidence=review_family_paused.fallback_evidence(evidence, frozen))
 
 
-def review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
-                item=None, families=None, required=None, family_of=None,
-                authors=None, authors_complete=False, cfg=None, project=None,
-                target=None, vehicle=None, exclude_author_family=None,
-                distinct_families=None, admitted_heads=(), production_cache=None,
-                record: bool = False, packet: bool | None = None,
-                now: float | None = None) -> dict:
+def review_gate(db, marks, frozen, *, repo: str | None = None, item=None,
+                admitted_heads=(), vehicle=None, record: bool = False,
+                **options) -> dict:
+    """La porte des avis de la tête gelée (`_review_gate`), et l'attente d'un
+    parent d'empilement ouvert (#10842).
+
+    Une seule lecture des parents d'empilement
+    (`review_authors.stacked_parents`) pour la désignation, la porte et
+    l'admission au train : leurs deltas sont exclus partout. Le §2 du canon
+    (« independence is never assumed ») tranche pour l'option (b) : ces deltas
+    ne sont relus que sur la tête de leur lot, l'enfant ne peut donc pas les
+    faire atterrir avant lui. Tant qu'un parent n'a pas atterri, ni n'est
+    couvert par une tête admise du même véhicule (#3513), la porte refuse
+    avec `blocked_by` (lots retenant) et la cause `blocked_by #N` ; le quorum
+    n'est jamais baissé, et la preuve de repli n'est pas écrite pour une porte
+    qui ne s'ouvre pas. Avant #10842, la porte retirait un parent dont la
+    propre porte était satisfaite (#4478) quand le train le comptait : un lot
+    validé ne pouvait pas entrer (#10534)."""
+    from . import review_authors
+    frozen_text = str(frozen or "").strip().lower()
+    stacked: list = []
+    if db is not None and repo and item and frozen_text:
+        stacked = review_authors.stacked_parents(db, item, repo, frozen_text)
+    # Un parent déjà contenu dans la cible lue a atterri, même avant que le
+    # balayage des fusions ne le dise fusionné.
+    landed = (options.get("target")
+              or (options.get("klass") or {}).get("base_sha") or "")
+    covered = tuple(admitted_heads or ()) + tuple(
+        (vehicle or {}).get("admitted_heads") or ()) + ((landed,) if landed else ())
+    blockers = (review_authors.stacked_blockers(repo, stacked, covered)
+                if stacked else [])
+    out = _review_gate(db, marks, frozen, repo=repo, item=item,
+                       admitted_heads=admitted_heads, vehicle=vehicle,
+                       record=record and not blockers, stacked=stacked,
+                       **options)
+    if not blockers:
+        return out
+    text = review_authors.blocked_by_text(blockers)
+    out["blocked_by"] = [int(row["lot"]) for row in blockers]
+    if out.get("ok"):
+        out["ok"] = False
+        out["completed_ts"] = None
+        out["why"] = text
+    else:
+        out["why"] = "; ".join(part for part in (out.get("why"), text) if part)
+    return out
+
+
+def _review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
+                 item=None, families=None, required=None, family_of=None,
+                 authors=None, authors_complete=False, cfg=None, project=None,
+                 target=None, vehicle=None, exclude_author_family=None,
+                 distinct_families=None, admitted_heads=(), production_cache=None,
+                 record: bool = False, packet: bool | None = None,
+                 now: float | None = None, stacked=()) -> dict:
     """Les avis requis sur la tête gelée `frozen`, et eux seuls (#1374).
 
     `admitted_heads` ne vient que de la porte du véhicule : les gels de ses
@@ -1505,15 +1505,13 @@ def review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
             out["production_scope_error"] = publication_error
         inherited = tuple((vehicle or {}).get("admitted_heads") or ())
         from . import review_authors
-        # #4478 : une tête de parent d'empilement n'est hors du périmètre de
-        # relecture de l'enfant que si sa **propre** porte est satisfaite sur
-        # cette tête exacte, comme les `admitted_heads` des membres d'un même
-        # véhicule (#3513). Un parent jamais relu ou bloqué reste compté :
-        # l'enfant ne peut pas le faire atterrir sans une relecture
-        # indépendante de sa famille d'auteur.
+        # #4478/#10842 : les têtes des parents d'empilement sortent du
+        # périmètre de relecture de l'enfant, comme à la désignation et au
+        # train ; un parent ouvert hors du véhicule retient l'enfant
+        # (`blocked_by`, `review_gate`) au lieu d'atterrir par lui.
         stacked = tuple(
-            {"head": sha, "reason": "stacked-parent", "ref": "parent"}
-            for sha in _admitted_stacked_parents(db, cfg, item, repo, frozen))
+            {"head": parent["frozen"], "reason": "stacked-parent", "ref": "parent"}
+            for parent in stacked or ())
         scopes = (tuple(admitted_heads) + inherited + stacked
                   + ((production,) if production else ()))
         if scopes and repo:
@@ -2720,9 +2718,9 @@ def _complete_authors(db, item, frozen, repo: str | None, target: str | None,
                       klass=None, marks=None, cfg=None):
     """(auteurs `{name, family}`, familles) pour la porte des avis (#1515 N1).
 
-    `cfg` est nécessaire pour admettre les têtes d'un parent d'empilement
-    (#4478) : seule une tête dont la propre porte est satisfaite sort de la
-    lecture ; sans `cfg`, aucune ne l'est (le doute garde les auteurs).
+    Les têtes d'un parent d'empilement (#4478) sortent de la lecture, comme
+    à la désignation et au train ; la porte retient l'enfant tant que le
+    parent n'a pas atterri (#10842).
 
     Les auteurs de **contenu** sont ceux du lecteur partagé (#2681,
     `review_authors.reading`) : reçus exacts, familles **historiques** du
@@ -2823,13 +2821,12 @@ def _complete_authors(db, item, frozen, repo: str | None, target: str | None,
                 target_repo=target_repo, queue=queue, args=("--format=%an",))):
             add(name)
     else:
-        # #4478 : un lot empilé sur la tête gelée d'un parent (prérequis
-        # déclaré ou membre du paquet) ne relit pas les commits de ce parent
-        # **s'il a passé sa propre porte**. Un parent jamais relu ou bloqué
-        # reste dans le delta : sa famille d'auteur compte, et la porte ne peut
-        # pas lui opposer un avis de cette famille. La borne s'applique aussi
-        # aux fusions du parent.
-        parent_heads = _admitted_stacked_parents(db, cfg, item, repo, frozen)
+        # #4478/#10842 : un lot empilé sur la tête gelée d'un parent
+        # (prérequis déclaré ou membre du paquet) ne relit pas les commits de
+        # ce parent, comme la désignation et le train ; la porte
+        # (`review_gate`) le retient tant que le parent n'a pas atterri. La
+        # borne s'applique aussi aux fusions du parent.
+        parent_heads = review_authors.stacked_parent_heads(db, item, repo, frozen)
         commits = _delta_commits(repo, item, frozen, base=base, base_repo=base_repo,
                                  target=target, target_repo=target_repo, queue=queue,
                                  exclude=parent_heads)
