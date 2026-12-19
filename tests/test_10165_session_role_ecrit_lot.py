@@ -18,6 +18,7 @@ from __future__ import annotations
 import os
 import shlex
 import sys
+import time
 import unittest
 from unittest import mock
 
@@ -185,6 +186,34 @@ class RunnerSessionLotEnvTest(_Dedicated):
         self.assertEqual(len(envs), 1, entries)
         self.assertEqual(len(runs), 1, entries)
         return envs[0]["env"], runs[0]["run"]
+
+    def test_refus_indique_un_reveil_qui_reprend_la_session_du_lot(self):
+        worker = self._worker("w10860")
+        try:
+            ident = work.add(self.db, title="lot de w10860", assignee="w10860",
+                             force=_FORCE)["id"]
+            work.move(self.db, ident, "build", actor="w10860")
+            self._turn(worker, lot=ident, text="commence", session="sess-lot",
+                       command=self._cmd("work", "branch", ident, "lot/10860-test"))
+            env, run = self._turn(worker, lot=None, text="passage de rôle",
+                                  session="sess-role",
+                                  command=self._cmd("work", "milestone", ident,
+                                                    "frozen", "--sha", "a" * 40))
+            self.assertEqual(env["AMEESH_SESSION_LOT"], "")
+            self.assertIn("ameesh work wake %d --in 1s" % ident, run["stderr"])
+            work.schedule_wake(self.db, ident, time.time() - 1,
+                               text="resume lot session", actor="w10860")
+            worker._scheduled_wake_checked = float("-inf")
+            spec = worker.rotate_for_lot(worker._scheduled_wake_spec())
+            self.assertEqual(spec["lot"], str(ident))
+            self.assertFalse(spec.get("lot_switch_failed"), spec)
+            self.assertEqual(worker.agent["session_work_item"], str(ident))
+            with mock.patch.dict(os.environ, {"AGENT_MAIL_NAME": "w10860",
+                                              work.SESSION_LOT_ENV: str(ident)}):
+                self.assertEqual(work.role_session_write_refusal(
+                    self.db, work.get(self.db, ident), "freeze"), "")
+        finally:
+            worker.watchdog_stop.set()
 
     def test_tour_sans_lot_refuse_la_branche_et_le_tour_du_lot_l_accepte(self):
         worker = self._worker("w10165")
