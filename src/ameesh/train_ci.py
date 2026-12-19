@@ -1472,6 +1472,34 @@ class GitHub:
         doc_only = getattr(self.workflows, "doc_only", None)
         return not (callable(doc_only) and doc_only(plan))
 
+    def cancel_head(self, head):
+        """#10823 : annule tout run non terminal de `head` (filtre head_sha).
+
+        `head` est la tête d'un plan neutralisé « run introuvable » : unique à
+        ce plan (nonce de composition), aucun run de cette tête ne peut plus
+        compter. Rend les runs vus, chacun avec `cancelled` (annulation
+        acceptée) ; une API ou une annulation en erreur lève."""
+        if not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head):
+            raise TrainError("cannot cancel runs without an exact head")
+        seen = []
+        for page in self._api("actions/runs?head_sha=%s&per_page=100" % head):
+            for run in page.get("workflow_runs", ()):
+                if run.get("head_sha") != head:
+                    continue
+                run_id = run.get("id")
+                if isinstance(run_id, bool) or not isinstance(run_id, int) or run_id <= 0:
+                    raise TrainError("cannot cancel train run without an exact id")
+                cancelled = False
+                if run.get("status") != "completed":
+                    proc = self.gh(["run", "cancel", str(run_id), "--repo", self.slug])
+                    if proc.returncode:
+                        raise TrainError("late run cancellation failed or uncertain")
+                    cancelled = True
+                seen.append(dict(id=run_id, status=run.get("status"),
+                                 conclusion=run.get("conclusion"),
+                                 path=run.get("path"), cancelled=cancelled))
+        return seen
+
     def _runs(self, plan, workflow):
         """Les runs exacts de ce workflow pour la tête et l'événement du plan."""
         name = quote(workflow.path.rsplit("/", 1)[-1], safe="")
@@ -1534,6 +1562,8 @@ class GitHub:
     def read(self, plan):
         self.verify(plan)
         evidence, pending, red, absent = [], False, False, False
+        #: #10823 : un run dû existe et n'est pas terminé.
+        running = False
         #: #10691 : un run, quel qu'il soit, existe pour un workflow dû.
         ran = False
         due = self._due(plan)
@@ -1561,7 +1591,7 @@ class GitHub:
                 # dispatch) are all owed: the newest carries the verdict, but
                 # the target is not released while any of them still runs.
                 if any(other.get("status") != "completed" for other in runs):
-                    pending = True
+                    pending = running = True
                     continue
                 run = max(runs, key=lambda r: (int(r["id"]), int(r.get("run_attempt", 1))))
                 attempt = int(run.get("run_attempt", 1))
@@ -1638,10 +1668,21 @@ class GitHub:
             # Un refus terminal est prouvé mais un run dû court encore : la
             # passe suivante relira et conclura (jamais deux CI de paquet).
             pending = True
+            # #10823 (B ameesh-dev3) : un refus différé par un seul workflow
+            # absent ne court pas ; seul un run non terminal retient la cible.
+            # Les workflows après le refus ne sont pas lus : leur absence
+            # aussi est relevée, pour que la borne s'applique.
+            for workflow in due:
+                runs = self._runs(plan, workflow)
+                absent = absent or not runs
+                running = running or any(run.get("status") != "completed"
+                                         for run in runs)
         status = "absent" if absent else "pending" if pending else "red" if red else "green"
         proof = dict(head=plan["head"], tree=plan["tree"],
                      complete=not absent and not pending,
-                     status=status, workflows=evidence)
+                     status=status, workflows=evidence,
+                     # #10823 : `absent` masque un run dû encore en cours.
+                     pending=running)
         if doc_only:
             proof["doc_only"] = True
         if absent and not ran:
