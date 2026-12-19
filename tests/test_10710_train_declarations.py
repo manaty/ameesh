@@ -1,19 +1,22 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""#10710: train renumbering carries staging declarations and their trace.
+"""#10710, #10865: train renumbering carries staging declarations and their trace.
 
 The train renumbers the migrations a member adds (max+1 of the target). The
 staging declaration is keyed by migration path and bound to the SQL checksum:
-when the renumbering leaves the SQL bytes (and so its checksum) identical, the
-declaration key moves with the migration and its restore path follows. The
-plan and the final commit message carry the old -> new path correspondence.
-The staging gate accepts a declaration keyed by the old path, or moved to the
-new path, only when an authenticated train commit maps it to the new path,
-the SQL bytes equal the carrier lot's frozen migration bytes and the
-declaration matches the carrier lot's frozen declaration (decision and
-approval_option may still follow #10702). A different checksum is always
-refused. Historical signed decisions keep their contract (carrier lot,
-project, option and proof), including those whose text cites neither the
-checksum nor the path (#258601, #250472).
+when the renumbering leaves the SQL bytes (and so its checksum) identical, or
+transforms them only by the deterministic renumbering (renamed basenames,
+own number in comment lines, #10865), the declaration key moves with the
+migration, its restore path follows and its checksum follows the new bytes.
+The plan and the final commit message carry the old -> new path
+correspondence. The staging gate accepts a declaration keyed by the old path,
+or moved to the new path, only when an authenticated train commit maps it to
+the new path, the SQL bytes equal the carrier lot's frozen migration bytes or
+their exact deterministic renumbering, and the declaration matches the
+carrier lot's frozen declaration (decision and approval_option may still
+follow #10702). Any other SQL content or correspondence is refused.
+Historical signed decisions keep their contract (carrier lot, project, option
+and proof), including those whose text cites neither the checksum nor the
+path (#258601, #250472).
 """
 from __future__ import annotations
 
@@ -272,34 +275,68 @@ class RewriteDeclarationsTest(unittest.TestCase):
         self.assertEqual(data["declarations"][new_sql]["checksum"], _sha(sql))
         self.assertEqual(data["declarations"][new_sql]["restore"], new_restore)
 
-    def test_a_changed_checksum_is_not_carried_and_the_gate_refuses(self):
-        sql = "-- 848 feature\nALTER TABLE legacy DROP CONSTRAINT fk;\n"
+    def test_comment_renumbering_carries_signed_decision_and_gate_accepts(self):
+        # #10865 : la migration 0848 -> 0847 réécrit son numéro dans un
+        # commentaire (`_comment_numbers`). L'autorisation de staging signée
+        # pour l'ancien numéro suit la migration renumérotée : sa déclaration
+        # est déplacée, son restore et son checksum deviennent ceux des octets
+        # transformés.
+        sql = "-- 848 feature\nDROP TABLE legacy;\n"
+        new_text = "-- 847 feature\nDROP TABLE legacy;\n"
         old_sql = MIG + "/0848_feature.sql"
         new_sql = MIG + "/0847_feature.sql"
         old_restore = "src/ameesh/rollback/0848_restore.sql"
         new_restore = "src/ameesh/rollback/0847_restore.sql"
         declaration = dict(_declaration(sql, 1, old_restore,
                                         decision=42, approval_option="a"))
-        _, head = self.merge("lot/3", {
+        frozen, head = self.merge("lot/3", {
             old_sql: sql,
-            old_restore: "-- restore feature\n",
+            old_restore: "-- restore 848\n",
             POLICY: _policy({old_sql: declaration}),
         })
         out = train_migrations.rewrite(self.repo, self.base, head, self.layout, self.row)
+        self.assertEqual(out["migrations"][0]["files"], [
+            {"from": old_sql, "to": new_sql},
+            {"from": old_restore, "to": new_restore},
+        ])
         data = self.policy_at(out["tree"])
-        # The bytes changed with the comment number: the declaration keeps its
-        # old path and old checksum, never silently re-bound.
-        self.assertEqual(list(data["declarations"]), [old_sql])
-        self.assertEqual(data["declarations"][old_sql], declaration)
-        new_text = _git(self.repo, "show", out["tree"] + ":" + new_sql)
-        self.assertIn("-- 847 feature", new_text)
-        self.assertNotEqual(_sha(new_text), _sha(sql))
-        tree = sm.GitTree(self.repo, self.commit_tree(out["tree"], head))
-        report = sm.inventory(tree, [new_sql], signed_decision=lambda *args: False)
-        self.assertFalse(report["allowed"])
-        self.assertIn("missing declaration for this checksum",
-                      report["files"][0]["reason"])
-        self.assertNotIn("renumbered_from", report["files"][0])
+        self.assertEqual(list(data["declarations"]), [new_sql])
+        moved = data["declarations"][new_sql]
+        self.assertEqual(moved["checksum"], _sha(new_text))
+        self.assertEqual(moved["restore"], new_restore)
+        self.assertEqual((moved["lot"], moved["decision"], moved["approval_option"]),
+                         (1, 42, "a"))
+        self.assertEqual(_git(self.repo, "show", out["tree"] + ":" + new_sql),
+                         new_text.rstrip("\n"))
+        calls = []
+        traces = [(moved["from"], moved["to"], 1)
+                  for entry in out["migrations"] for moved in entry["files"]]
+        sha = _train_commit(self.repo, out["tree"], self.base,
+                            [_member(1, frozen)], [(1, 848, 847)], traces)
+        report = sm.inventory(sm.GitTree(self.repo, sha), [new_sql],
+                              signed_decision=lambda *args: calls.append(args) or True)
+        self.assertTrue(report["allowed"], report)
+        self.assertEqual(calls, [(42, 1, "a")])
+        self.assertEqual(report["files"][0]["renumbered_from"], old_sql)
+        # Une autre migration ne peut pas se réclamer de la même autorisation :
+        # un contenu étranger à la migration gelée est refusé, même si sa
+        # déclaration réutilise la décision 42.
+        other_sql = "DROP TABLE other;\n"
+        later_files = {
+            MIG + "/0846_base.sql": "-- 846 base\n",
+            "src/ameesh/rollback/0846_restore.sql": "-- 846 restore\n",
+            new_sql: other_sql,
+            new_restore: "-- restore 847\n",
+            POLICY: _policy({new_sql: dict(
+                _declaration(other_sql, 1, new_restore),
+                decision=42, approval_option="a")}),
+        }
+        later = _commit_tree(self.repo, _write_tree(self.repo, later_files),
+                             [sha], "another file")
+        refused = sm.inventory(sm.GitTree(self.repo, later), [new_sql],
+                               signed_decision=lambda *args: True)
+        self.assertFalse(refused["allowed"])
+        self.assertIn("frozen declaration", refused["files"][0]["reason"])
 
     def test_two_migrations_one_lot_with_same_suffix_chained_restores(self):
         # ameesh convention rollback/NNNN_restore.sql: two migrations of one
@@ -482,6 +519,38 @@ class GateTraceTest(unittest.TestCase):
         report = self.inventory([new_sql], checked, lambda *args: True)
         self.assertFalse(report["allowed"])
         self.assertIn("frozen declaration", report["files"][0]["reason"])
+
+    def test_old_path_declaration_follows_a_comment_renumbering(self):
+        # #10865 : une déclaration restée sous l'ancien chemin, avec le
+        # checksum de la migration gelée, autorise la migration renumérotée
+        # dont les seuls octets changés sont le numéro en commentaire.
+        sql = "-- 848 feature\nDROP TABLE legacy;\n"
+        new_sql_text = "-- 847 feature\nDROP TABLE legacy;\n"
+        old_sql = MIG + "/0848_drop.sql"
+        new_sql = MIG + "/0847_drop.sql"
+        old_restore = "src/ameesh/rollback/0848_restore.sql"
+        new_restore = "src/ameesh/rollback/0847_restore.sql"
+        declaration = {"checksum": _sha(sql), "lot": 1, "decision": 42,
+                       "approval_option": "a", "restore": old_restore}
+        frozen = self.member(old_sql, sql, {
+            POLICY: _policy({old_sql: declaration}),
+            old_restore: "-- restore 848\n"})
+        files = dict(self.base_files)
+        files.update({new_sql: new_sql_text, new_restore: "-- restore 847\n",
+                      POLICY: _policy({old_sql: dict(declaration,
+                                                      restore=new_restore)})})
+        sha = self.train(files, [_member(1, frozen)], [(1, 848, 847)],
+                         [(old_sql, new_sql, 1),
+                          (old_restore, new_restore, 1)])
+        calls = []
+        report = self.inventory([new_sql], sha,
+                                lambda *args: calls.append(args) or True)
+        self.assertTrue(report["allowed"], report)
+        self.assertEqual(calls, [(42, 1, "a")])
+        self.assertEqual(report["files"][0]["renumbered_from"], old_sql)
+        refused = self.inventory([new_sql], sha, lambda *args: False)
+        self.assertFalse(refused["allowed"])
+        self.assertIn("signed owner agreement", refused["files"][0]["reason"])
 
     def test_old_path_declaration_with_a_different_checksum_is_refused(self):
         sql = "ALTER TABLE legacy DROP CONSTRAINT fk;\n"

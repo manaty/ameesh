@@ -264,10 +264,16 @@ class TransferTest(PgTestCase):
                         (self.holder["id"],))
         self.assertRefused("is validated")
 
-    def test_more_urgent_holder_keeps_its_number(self):
-        self.db.execute("UPDATE work_items SET priority = 1 WHERE id = %s",
-                        (self.holder["id"],))
-        self.assertRefused("priority P1")
+    def test_more_urgent_offqueue_holder_cedes_its_number(self):
+        # #10865 : la priorité ne protège plus un détenteur hors de la file
+        # de fusion ; seuls validated ou un lot de la vague peuvent atterrir.
+        self.db.execute("UPDATE work_items SET state = 'waiting_human', priority = 1"
+                        " WHERE id = %s", (self.holder["id"],))
+        self.take()
+        self.assertEqual(self.numbers(self.member), [847, 850])
+        self.assertEqual(self.numbers(self.holder), [])
+        self.assertEqual(self.notices, [(self.holder["id"], self.member["id"])])
+        self.assertIn("P1, waiting_human", self.events(self.holder)[-1])
 
     def test_frozen_and_reviewed_holder_keeps_its_number(self):
         # a quorum not yet synchronised to `validated`: the lot is still qa

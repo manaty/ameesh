@@ -729,21 +729,22 @@ class DevWork(DevDomain):
 
     def transfer_migration(self, item_id, repo, number, *, note, actor, issue_ref,
                            on_transfer=None, context="", wave=()) -> dict:
-        """#10724 : le numéro legacy `number` du dépôt `repo`, tenu par un autre
-        lot, passe au lot `item_id` dans une seule transaction, sous le verrou
-        du dépôt : le détenteur, son état et sa priorité sont relus sous ce
-        verrou et sous celui des deux lignes. Le transfert n'a lieu que si
-        `item_id` est `validated`, le détenteur dans `PREEMPTIBLE`, sans avis
-        `ok` sur son dernier gel (un quorum pas encore synchronisé en
-        `validated`), de priorité égale ou moindre (`coalesce(priority, 2)`),
-        et que le numéro
-        n'est tenu que par son créneau `default` ou `legacy-<n>` sans SHA : un
-        créneau nommé (#10582) n'est jamais repris. La libération est
-        journalisée sur le détenteur, la réservation sur `item_id`, l'une et
-        l'autre avec `context` (le gel du lot prêt) ;
-        `on_transfer(tx, holder, member)` est appelé dans la transaction (la
-        notification durable) et son échec annule tout. Rend
-        `{"row", "holder"}`, ou `{"refused", "holder"}` sans rien écrire.
+        """#10724, #10865 : le numéro legacy `number` du dépôt `repo`, tenu par un
+        autre lot, passe au lot `item_id` dans une seule transaction, sous le
+        verrou du dépôt : le détenteur et son état sont relus sous ce verrou et
+        sous celui des deux lignes. Le transfert n'a lieu que si `item_id` est
+        `validated`, le détenteur dans `PREEMPTIBLE` (absent de la file de
+        fusion : ni `validated`, ni dans la vague), sans avis `ok` sur son
+        dernier gel (un quorum pas encore synchronisé en `validated`), et que
+        le numéro n'est tenu que par son créneau `default` ou `legacy-<n>`
+        sans SHA : un créneau nommé (#10582) n'est jamais repris. #10865 : la
+        priorité du détenteur ne le protège plus : seul un lot qui peut
+        atterrir dans ce train garde son numéro. La libération est journalisée
+        sur le détenteur, la réservation sur `item_id`, l'une et l'autre avec
+        `context` (le gel du lot prêt) ; `on_transfer(tx, holder, member)` est
+        appelé dans la transaction (la notification durable) et son échec
+        annule tout. Rend `{"row", "holder"}`, ou `{"refused", "holder"}` sans
+        rien écrire.
 
         #10854 : `wave`, les lots en file du même train que le train renumérote
         à leur propre composition (composés avant `item_id` dans ce plan, ou
@@ -813,9 +814,6 @@ class DevWork(DevDomain):
             if reviewed:
                 return refused("holder #%s is frozen at %s with an ok review" % (
                     holder_id, str(reviewed[0]["sha"])[:12]))
-            if not queued and int(holder["priority"]) < int(member["priority"]):
-                return refused("holder #%s has priority P%s, lot #%s P%s" % (
-                    holder_id, holder["priority"], item_id, member["priority"]))
             holder_slots = tx.query(
                 "SELECT slot, number, target_repo, target_sha, target_branch"
                 "  FROM work_migration_reservations"

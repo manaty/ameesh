@@ -876,11 +876,11 @@ def check(path, data, policy, *, read_file, signed_decision, proves_new=None,
         declarations = {}
     declaration, declaration_path = _declaration_for(
         path, declarations, checksum, renumbered)
+    if bind_declaration is not None and isinstance(declaration, dict):
+        declaration_path, declaration = bind_declaration(
+            path, declaration_path, declaration, data)
     if not isinstance(declaration, dict) or declaration.get("checksum") != checksum:
         raise Refused(reason + "; missing declaration for this checksum")
-    if bind_declaration is not None:
-        declaration_path = bind_declaration(
-            path, declaration_path, declaration, data)
     if declaration_path != path:
         result = Classification(result.kind, result.reasons, result.creates_trigger,
                                 declaration_path)
@@ -939,14 +939,23 @@ class GitTree:
             return None
         return self.git("show", commit + ":" + path)
 
+    def _blob_bytes(self, oid):
+        """Raw bytes of a regular blob OID already listed in a tree."""
+        if not re.fullmatch(r"[0-9a-f]{40}", str(oid)):
+            return None
+        return self.git("cat-file", "blob", oid)
+
     def _train_mapping(self, commit, parents, message):
         """Authenticated renames of one train composition commit.
 
         Only a deterministic train commit shape counts: train identity, the
         `Integration train` JSON header with its members, trailer lots, the
         matching `ameesh-migration:` numbering (several migrations per lot are
-        allowed, #2481), and the actual byte-identical rename from a member
-        parent to the composed tree. Any other message or line grants nothing.
+        allowed, #2481), and the actual rename from a member parent to the
+        composed tree. The rename is authenticated when the bytes are identical
+        or when the new bytes are exactly the deterministic renumbering of the
+        old ones (renamed basenames substituted, own number rewritten in
+        comment lines only, #10865); any other byte change grants nothing.
         """
         lines = message.splitlines()
         if (len(lines) < 3 or lines[0] != "Integration train"
@@ -971,14 +980,14 @@ class GitTree:
                     or not re.fullmatch(r"[0-9a-f]{40}", member[4])):
                 return []
             members[member[0]] = member[4]
-        migrations, works, traces = {}, set(), []
+        numbering, works, traces = {}, set(), []
         for line in lines[3:]:
             if line.startswith("ameesh-migration: "):
                 match = re.fullmatch(r"ameesh-migration: (\d+) (\d+) (\d+)", line)
                 if not match:
                     return []
                 lot, reserved, landed = (int(group) for group in match.groups())
-                migrations.setdefault(lot, set()).add((reserved, landed))
+                numbering.setdefault(lot, set()).add((reserved, landed))
             elif line.startswith("ameesh-work: "):
                 match = re.fullmatch(r"ameesh-work: (\d+)", line)
                 if not match:
@@ -997,8 +1006,9 @@ class GitTree:
                     continue
                 traces.append((old, new, lot))
         found = {}
+        by_lot: dict[int, list[dict]] = {}
         for old, new, lot in traces:
-            if lot not in works or lot not in migrations or lot not in members:
+            if lot not in works or lot not in numbering or lot not in members:
                 continue
             frozen = members[lot]
             if frozen not in parents:
@@ -1012,22 +1022,55 @@ class GitTree:
                     or old_match.group(2) != new_match.group(2)
                     or len(old_match.group(1)) != len(new_match.group(1))):
                 continue
-            pair = (int(old_match.group(1)), int(new_match.group(1)))
-            if pair not in migrations[lot]:
+            old_number, new_number = int(old_match.group(1)), int(new_match.group(1))
+            pair = (old_number, new_number)
+            if pair not in numbering[lot]:
                 continue
             old_blob = self._blob_id(frozen, old)
             new_blob = self._blob_id(commit, new)
             # In a chained composition the old path or the new path may be
             # another rename's counterpart in the same train (e.g.
             # 0848_restore -> 0847_restore and 0849_restore -> 0848_restore):
-            # the bytes moved if the old blob equals the new blob and is no
-            # longer left at the old path.
-            if (old_blob is None or new_blob is None or old_blob != new_blob
+            # the bytes moved if the old blob is no longer left at the old
+            # path.
+            if (old_blob is None or new_blob is None
                     or self._blob_id(commit, old) == old_blob):
                 continue
-            record = Renumbering(old, new, lot, commit, frozen,
-                                 header["base"], tuple(parents), old_blob)
-            found[(old, new, lot)] = record
+            by_lot.setdefault(lot, []).append(dict(
+                old=old, new=new, frozen=frozen, old_number=old_number,
+                new_number=new_number, old_blob=old_blob, new_blob=new_blob))
+        for lot, candidates in sorted(by_lot.items()):
+            # #10865 : a changed blob is authenticated only as the exact
+            # deterministic renumbering of the old one. The basename map comes
+            # from the renames of this same train commit and lot; when an entry
+            # fails, that map shrinks and the remaining entries are rechecked,
+            # so no forged name substitution can grant another file.
+            active = candidates
+            accepted: list[dict] = []
+            while active:
+                names = migrations.renumber_basenames(
+                    sorted((item["old"], item["new"]) for item in active))
+                keep = []
+                for item in active:
+                    if item["old_blob"] == item["new_blob"]:
+                        keep.append(item)
+                        continue
+                    old_data = self._blob_bytes(item["old_blob"])
+                    new_data = self._blob_bytes(item["new_blob"])
+                    if (old_data is not None and new_data is not None
+                            and migrations.renumber_equivalent(
+                                old_data, new_data, item["old_number"],
+                                item["new_number"], names)):
+                        keep.append(item)
+                if len(keep) == len(active):
+                    accepted = keep
+                    break
+                active = keep
+            for item in accepted:
+                record = Renumbering(item["old"], item["new"], lot, commit,
+                                     item["frozen"], header["base"],
+                                     tuple(parents), item["old_blob"])
+                found[(record.old, record.new, lot)] = record
         return list(found.values())
 
     def renumberings(self):
@@ -1135,13 +1178,8 @@ class GitTree:
 
 
 def _declaration_renames(renumberings):
-    names = {}
-    for item in renumberings:
-        old_name = PurePosixPath(item.old).name
-        new_name = PurePosixPath(item.new).name
-        if old_name and new_name and old_name != new_name:
-            names[old_name] = new_name
-    return names
+    return migrations.renumber_basenames(
+        sorted((item.old, item.new) for item in renumberings))
 
 
 def _substitute_declaration(value, pattern, names):
@@ -1158,27 +1196,33 @@ def _substitute_declaration(value, pattern, names):
 
 
 def _core_declaration(entry):
-    # #10702: only decision and approval_option may change mechanically.
+    # #10702: only decision and approval_option may change mechanically;
+    # #10865: the checksum follows a proven deterministic renumbering.
     return {key: value for key, value in entry.items()
-            if key not in ("decision", "approval_option")}
+            if key not in ("decision", "approval_option", "checksum")}
 
 
 def _bind_renumbered_declaration(tree, path, data, declaration,
                                  declaration_path, renumberings):
-    """#10710: link a renumbered declaration to the carrier lot's frozen one.
+    """#10710, #10865: link a renumbered declaration to the carrier lot's frozen one.
 
     Historical declarations outside renumbering keep the reviewed-policy
     contract. When the train moved a file old -> new, the declaration now
     under `path` (new key or old key resolved by the trace) must match the
     declaration frozen in the carrier lot's parent/base policy and the SQL
-    bytes must equal the frozen migration bytes. Decision fields may still
-    follow the mechanical adaptation of #10702.
+    bytes must be the frozen migration bytes, or exactly their deterministic
+    renumbering (#10865: renamed basenames substituted, own number rewritten
+    in comment lines only). Decision fields and approval_option may still
+    follow #10702; the checksum may follow the transformed bytes only after
+    that proof. Returns the effective declaration path and declaration (with
+    its checksum rebound when the frozen one still carries the old bytes'
+    digest).
     """
     if not isinstance(declaration, dict):
-        return declaration_path
+        return declaration_path, declaration
     candidates = [item for item in renumberings if item.new == path]
     if not candidates:
-        return declaration_path
+        return declaration_path, declaration
     identities = {(item.old, item.lot, item.frozen) for item in candidates}
     if len(identities) != 1:
         raise Refused("%s: ambiguous renumbering trace for this declaration" % path)
@@ -1194,6 +1238,15 @@ def _bind_renumbered_declaration(tree, path, data, declaration,
     def normalized(value):
         return _substitute_declaration(value, pattern, names)
 
+    current_sum = hashlib.sha256(data).hexdigest()
+    frozen_bytes = tree._read_at(record.frozen, record.old)
+    frozen_sum = (hashlib.sha256(frozen_bytes).hexdigest()
+                  if frozen_bytes is not None else None)
+    declared_sum = declaration.get("checksum")
+    if not isinstance(declared_sum, str) or declared_sum not in (current_sum, frozen_sum):
+        # Neither the frozen authorization nor a declaration re-bound to the
+        # current bytes: leave the checksum refusal to `check`.
+        return declaration_path, declaration
     # The train already renamed the current declaration's paths: normalize the
     # frozen entry only, once (a current path may be another old name in a
     # chained restore renumbering, e.g. 0701_restore -> 0700_restore while
@@ -1220,14 +1273,21 @@ def _bind_renumbered_declaration(tree, path, data, declaration,
             break
     if frozen_entry is None:
         raise Refused("%s: renumbered declaration absent from the carrier lot's frozen policy" % path)
+    if frozen_entry.get("checksum") != frozen_sum:
+        raise Refused("%s: renumbered declaration differs from the carrier lot's frozen declaration" % path)
     if normalized(_core_declaration(frozen_entry)) != current_core:
         raise Refused("%s: renumbered declaration differs from the carrier lot's frozen declaration" % path)
-    frozen_bytes = tree._read_at(record.frozen, record.old)
-    if frozen_bytes is None or frozen_bytes != data:
-        raise Refused("%s: renumbered SQL differs from the carrier lot's frozen migration" % path)
+    old_number = migrations.numbered_basename_number(record.old)
+    new_number = migrations.numbered_basename_number(record.new)
+    if (frozen_bytes is None or old_number is None or new_number is None
+            or not migrations.renumber_equivalent(
+                frozen_bytes, data, old_number, new_number, names)):
+        raise Refused("%s: renumbered SQL differs from the carrier lot's frozen declaration" % path)
+    if declared_sum != current_sum:
+        declaration = dict(declaration, checksum=current_sum)
     if declaration_path != path:
-        return declaration_path
-    return record.old
+        return declaration_path, declaration
+    return record.old, declaration
 
 
 def decision_verifier(db, project, *, public_only=False):
