@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import time
 import unittest
+from unittest import mock
 
 from ameesh import auth_blocked_lots, exploitation, notify, registry, repair_report, repair_sweep, work
 
@@ -246,6 +247,120 @@ class AuthBlockedLotTest(_Base):
         self.assertEqual(len(resolved), 1)
         self.assertNotIn("lot", resolved[0]["data"])
         self.assertEqual(notifier.state["alert_journal"], {})
+
+    def test_active_resolution_close_failure_resumes_from_durable_intent(self):
+        alert = _blocked(since=self.now)
+        notifier = self.notifier(self.ncfg())
+        self.passe(notifier, [alert])
+        [lot] = self.lots()
+        self.now += 60
+        self.passe(notifier, [])
+        self.now += notify.AUTH_BLOCKED_GAP_S
+        with mock.patch.object(work, "close",
+                               side_effect=RuntimeError("db down")):
+            self.passe(notifier, [])
+        # l'alerte est résolue une seule fois ; la clôture en échec reste due
+        self.assertEqual(len(self.resolved(alert)), 1)
+        self.assertEqual(work.get(self.db, lot["id"])["state"], "intake")
+        self.assertIn(str(lot["id"]), notifier.state["auth_blocked_closures"])
+        # l'état survit à un redémarrage (aller-retour JSON) et la passe
+        # suivante reprend la clôture sans dupliquer alert.resolved
+        persisted = json.loads(json.dumps(notifier.state))
+        resumed = self.notifier(self.ncfg(), state=persisted)
+        self.now += 60
+        self.passe(resumed, [])
+        self.assertEqual(work.get(self.db, lot["id"])["state"], "closed")
+        self.assertEqual(len(self.resolved(alert)), 1)
+        self.assertEqual(resumed.state["auth_blocked_closures"], {})
+        # une nouvelle reprise ne change plus rien (idempotence)
+        self.now += 60
+        self.passe(resumed, [])
+        self.assertEqual(len(self.resolved(alert)), 1)
+
+    def test_journal_resolution_close_failure_resumes_without_duplicate_event(self):
+        alert = _blocked(since=self.now)
+        key = notify.key_of(alert)
+        created = auth_blocked_lots.ensure_lot(self.db, alert, cfg=self.cfg)
+        lot_id = int(created["lot"])
+        state = notify.empty_state()
+        state["alert_journal"][key] = {
+            "type": "auth_blocked", "project": "ameesh", "agent": "impl-11",
+            "lot": lot_id, "host": "ag3",
+            "cause_key": exploitation.alert_cause_key(alert)}
+        notifier = self.notifier(self.ncfg(), state=state)
+        with mock.patch.object(work, "close",
+                               side_effect=RuntimeError("db down")):
+            self.passe(notifier, [])
+        # alert.resolved est écrit une fois, l'entrée du journal est partie,
+        # mais l'intention de clôture reste dans l'état durable
+        self.assertEqual(len(self.resolved(alert)), 1)
+        self.assertEqual(notifier.state["alert_journal"], {})
+        self.assertEqual(notifier.state["auth_blocked_closures"][str(lot_id)]
+                         ["lot"], lot_id)
+        self.assertEqual(work.get(self.db, lot_id)["state"], "intake")
+        persisted = json.loads(json.dumps(notifier.state))
+        resumed = self.notifier(self.ncfg(), state=persisted)
+        self.now += 60
+        self.passe(resumed, [])
+        self.assertEqual(work.get(self.db, lot_id)["state"], "closed")
+        self.assertEqual(len(self.resolved(alert)), 1)
+        self.assertEqual(resumed.state["auth_blocked_closures"], {})
+        self.now += 60
+        self.passe(resumed, [])
+        self.assertEqual(len(self.resolved(alert)), 1)
+
+    def test_pending_closure_does_not_reuse_the_lot_for_a_new_episode(self):
+        first = _blocked(since=self.now)
+        notifier = self.notifier(self.ncfg())
+        self.passe(notifier, [first])
+        [lot1] = self.lots()
+        self.now += 60
+        self.passe(notifier, [])
+        self.now += notify.AUTH_BLOCKED_GAP_S
+        with mock.patch.object(work, "close",
+                               side_effect=RuntimeError("db down")):
+            self.passe(notifier, [])
+            # un nouvel épisode arrive pendant que la clôture reste due :
+            # il n'ouvre pas à tort une réutilisation du lot encore ouvert,
+            # mais une récidive explicite
+            self.now += 3600
+            second = _blocked(since=self.now)
+            self.passe(notifier, [second])
+        lots = self.lots()
+        self.assertEqual(len(lots), 2)
+        second_lot = lots[1]
+        self.assertNotEqual(int(lot1["id"]), int(second_lot["id"]))
+        self.assertIn("récidive de #%d" % lot1["id"], second_lot["title"])
+        self.assertEqual(work.get(self.db, lot1["id"])["state"], "intake")
+        self.assertIn(str(lot1["id"]), notifier.state["auth_blocked_closures"])
+        # à la reprise, l'ancien lot se ferme sans toucher au nouveau
+        self.now += 60
+        self.passe(notifier, [second])
+        self.assertEqual(work.get(self.db, lot1["id"])["state"], "closed")
+        self.assertEqual(work.get(self.db, second_lot["id"])["state"], "intake")
+        self.assertEqual(notifier.state["auth_blocked_closures"], {})
+
+    def test_closure_waits_for_other_active_episode_sharing_the_lot(self):
+        alert = _blocked(since=self.now)
+        created = auth_blocked_lots.ensure_lot(self.db, alert, cfg=self.cfg)
+        lot_id = int(created["lot"])
+        notifier = self.notifier(self.ncfg())
+        active = {"other-key": {"alert": {"type": "auth_blocked",
+                                          "lot": lot_id}}}
+        journal = {"other-journal": {"type": "auth_blocked", "lot": lot_id}}
+        notifier._close_auth_blocked_lot(
+            self.db, dict(alert, lot=lot_id), active, self.now, journal={})
+        self.assertEqual(work.get(self.db, lot_id)["state"], "intake")
+        self.assertEqual(notifier.state["auth_blocked_closures"], {})
+        notifier._close_auth_blocked_lot(
+            self.db, dict(alert, lot=lot_id), {}, self.now, journal=journal)
+        self.assertEqual(work.get(self.db, lot_id)["state"], "intake")
+        self.assertEqual(notifier.state["auth_blocked_closures"], {})
+        # une fois le dernier épisode résolu, la clôture est planifiée et faite
+        notifier._close_auth_blocked_lot(
+            self.db, dict(alert, lot=lot_id), {}, self.now, journal={})
+        self.assertEqual(work.get(self.db, lot_id)["state"], "closed")
+        self.assertEqual(notifier.state["auth_blocked_closures"], {})
 
     def test_a_dry_run_writes_no_lot_and_no_event(self):
         alert = _blocked(since=self.now)

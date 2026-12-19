@@ -14,8 +14,9 @@ l'instant d'épisode, ni `lot`, ni `title`) sert de `source` au lot :
 * le lot est assigné à l'humain responsable (jamais à un agent : la
   reconnexion est un geste physique, aucun jeton n'est lu ni copié) ;
 * à la résolution effective de l'alerte (une seule fois, après l'événement
-  `alert.resolved`), le lot est clos `done` avec une note de résolution
-  explicite ;
+  `alert.resolved`), une intention durable de clôture est écrite dans l'état
+  de notification puis reprise à chaque passe jusqu'à ce que le lot soit clos
+  `done` avec une note de résolution explicite ;
 * un nouvel épisode après clôture ouvre un lot de récidive qui cite le
   précédent dans son titre et son corps ;
 * aucun événement historique n'est réécrit : seuls les nouveaux
@@ -141,18 +142,25 @@ def _is_open(row: dict) -> bool:
 
 
 def ensure_lot(db, alert: dict, *, cfg=None, router=None, human: str | None = None,
-               actor: str = work.SYSTEM_SENDER, now=None, log=None) -> dict | None:
+               actor: str = work.SYSTEM_SENDER, now=None, log=None,
+               closing: set[int] | None = None) -> dict | None:
     """Rattache `alert` à son lot de suivi ouvert, ou en ouvre un.
 
     Rend `{lot, created, recurrence_of, source}` ; `None` si aucun humain
     responsable n'est joignable (rien n'est inventé). Sous verrou
-    consultatif sur la source, un seul lot ouvert existe par cause.
+    consultatif sur la source, un seul lot ouvert existe par cause. Un lot
+    dont la clôture est en attente (`closing`, intention durable #10847)
+    n'est jamais réutilisé : le nouvel épisode ouvre une récidive explicite.
     """
     if not isinstance(alert, dict) or alert.get("type") != "auth_blocked":
         return None
     source = source_for(alert)
     if not source:
         return None
+    try:
+        closing_ids = {int(value) for value in (closing or ())}
+    except (TypeError, ValueError):
+        closing_ids = set()
     human = human or _human_for(alert, router=router, cfg=cfg)
     if not human:
         if log is not None:
@@ -164,7 +172,9 @@ def ensure_lot(db, alert: dict, *, cfg=None, router=None, human: str | None = No
         tx.query("SELECT pg_advisory_xact_lock(hashtextextended(lower(%s), 0))",
                  (source,))
         rows = list(storage.of(tx).work.by_source(source))
-        open_row = next((row for row in rows if _is_open(row)), None)
+        open_row = next((row for row in rows
+                         if _is_open(row) and int(row["id"]) not in closing_ids),
+                        None)
         if open_row is not None:
             locked = storage.of(tx).work.lock(int(open_row["id"]))
             if locked is not None and _is_open(locked):
@@ -172,7 +182,8 @@ def ensure_lot(db, alert: dict, *, cfg=None, router=None, human: str | None = No
                         "recurrence_of": None, "source": source}
         previous = rows[-1] if rows else None
         previous_id = int(previous["id"]) if previous is not None else None
-        recurrence = previous is not None and not _is_open(previous)
+        recurrence = previous is not None and (
+            not _is_open(previous) or previous_id in closing_ids)
         item = work._human_followup_lot(
             tx, title=_title(alert, previous_id if recurrence else None),
             source=source, app=app, body=_body(
@@ -187,30 +198,32 @@ def ensure_lot(db, alert: dict, *, cfg=None, router=None, human: str | None = No
 
 
 def resolve_lot(db, alert: dict, *, now=None, actor: str = work.SYSTEM_SENDER,
-                log=None) -> bool:
+                log=None) -> str:
     """Clôt le lot de suivi d'un épisode résolu, une seule fois.
 
-    Rend `True` si le lot a été clos par cet appel ; un lot déjà clos,
-    fusionné ou absent est un no-op. Une erreur est journalisée, jamais
+    Rend un état explicite pour la reprise durable (#10847) :
+    `closed` si cet appel a clos le lot, `terminal` si le lot est déjà clos
+    ou absent (ou l'alerte sans lot), `retry` si la lecture ou la clôture a
+    échoué et doit être retentée. Une erreur est journalisée, jamais
     fatale à la passe de notification.
     """
     if not isinstance(alert, dict) or alert.get("type") != "auth_blocked":
-        return False
+        return "terminal"
     try:
         lot_id = int(alert.get("lot"))
     except (TypeError, ValueError):
-        return False
+        return "terminal"
     if lot_id <= 0:
-        return False
+        return "terminal"
     try:
         item = work.get(db, lot_id)
-    except Exception as exc:  # noqa: BLE001 — lecture en échec, rien de fatal
+    except Exception as exc:  # noqa: BLE001 — lecture en échec, à retenter
         if log is not None:
             log("[auth_blocked] follow-up lot #%s unreadable: %s"
                 % (lot_id, type(exc).__name__))
-        return False
+        return "retry"
     if item is None or not _is_open(item):
-        return False
+        return "terminal"
     note = ("alerte auth_blocked résolue (cause %s, agent %s, hôte %s)"
             % (_text(alert.get("cause_key") or source_for(alert), 200),
                _text(alert.get("agent"), 160) or "—",
@@ -224,14 +237,14 @@ def resolve_lot(db, alert: dict, *, now=None, actor: str = work.SYSTEM_SENDER,
         except Exception:  # noqa: BLE001
             current = None
         if current is not None and not _is_open(current):
-            return False
+            return "terminal"
         if log is not None:
             log("[auth_blocked] follow-up lot #%d not closed: %s"
                 % (lot_id, _text(exc, 160)))
-        return False
+        return "retry"
     except Exception as exc:  # noqa: BLE001 — la notification continue
         if log is not None:
             log("[auth_blocked] follow-up lot #%d not closed: %s"
                 % (lot_id, _text(exc, 160)))
-        return False
-    return True
+        return "retry"
+    return "closed"
