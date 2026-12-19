@@ -1,0 +1,247 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""#10830 — plafond du coût d'un tour de reprise, alerte au pilote.
+
+Le canon peut plafonner un tour de **reprise** (`kind` idle, libellé
+« reprise ») en coût estimé (`session.resume_max_usd`) ou en taille connue de
+la session (`session.resume_max_input_tokens`). Le runner juge avant de
+reprendre, sur la taille de session connue (`last_turn_context` de la session
+courante) : au-delà, il oublie la session (fencé par le bail) et ouvre une
+session neuve sur le brief déterministe, sans couper de tour ; un événement
+`agent.resume_cost_capped` alimente l'alerte `resume_turn_cost_capped` au
+pilote du projet (lot, agent, taille, coût estimé). Sans clé au canon, le
+comportement reste la reprise ordinaire.
+"""
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+import unittest
+from unittest import mock
+
+from ameesh import adapters, alert_briefs, exploitation, mechanics, registry, storage, work
+from ameesh.runner import AgentWorker, Runner
+
+from .support import FAKEBIN, PgTestCase
+
+BLOC_VIDE = """
+schema: ameesh-mechanics/1
+timezone: Europe/Paris
+cutoffs: ["11:00", "23:00"]
+build: {max_in_build: 2}
+ci:
+  packet: full
+  incident_label: ci-full
+  environment_red: does_not_block
+  faulty_lot: removed_without_new_review
+reviews:
+  families: [claude, codex, deepseek]
+  exclude_author_family: true
+  distinct_families: true
+  light_reviews: 1
+merge:
+  named_fire: false
+  repeat_freeze: false
+  on_green_packet: true
+  post_merge_red: forward_or_revert
+"""
+
+
+def document(session_block: str = "") -> mechanics.Document:
+    return mechanics.compile_document(BLOC_VIDE + session_block)
+
+
+class CanonPlafondRepriseTest(unittest.TestCase):
+    def test_plafond_absent_comportement_inchange(self):
+        doc = document("session:\n  max_tokens: 150000\n")
+        self.assertIsNone(doc.session.resume_max_usd)
+        self.assertIsNone(doc.session.resume_max_input_tokens)
+        self.assertEqual(doc.to_dict()["session"], {"max_tokens": 150000})
+
+    def test_plafonds_lus_et_serialises(self):
+        doc = document("session:\n  max_tokens: 150000\n"
+                       "  resume_max_usd: 2.5\n"
+                       "  resume_max_input_tokens: 500000\n")
+        self.assertEqual(doc.session.resume_max_usd, 2.5)
+        self.assertEqual(doc.session.resume_max_input_tokens, 500_000)
+        self.assertEqual(doc.to_dict()["session"],
+                         {"max_tokens": 150000, "resume_max_usd": 2.5,
+                          "resume_max_input_tokens": 500_000})
+
+    def test_valeurs_invalides_refusees(self):
+        for bloc in (
+                "session:\n  max_tokens: 150000\n  resume_max_usd: 0\n",
+                "session:\n  max_tokens: 150000\n  resume_max_usd: -1\n",
+                "session:\n  max_tokens: 150000\n  resume_max_usd: abc\n",
+                "session:\n  max_tokens: 150000\n  resume_max_input_tokens: 0\n",
+                "session:\n  max_tokens: 150000\n  resume_max_input_tokens: 1.5\n",
+                "session:\n  max_tokens: 150000\n  resume_max_tokens: 1000\n"):
+            with self.subTest(bloc=bloc):
+                with self.assertRaises(mechanics.MechanicsError):
+                    document(bloc)
+
+
+class _Base(PgTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.db.execute("TRUNCATE turn_costs, spend_pending CASCADE")
+        self.cfg = dataclasses.replace(self.cfg, session_min_turns=3,
+                                       context_max_tokens=0.0,
+                                       session_max_tokens=150000.0)
+        self.prices_path = os.path.join(self.tmp, "prices.json")
+        with open(self.prices_path, "w", encoding="utf-8") as fh:
+            json.dump({"claude-opus-5-5": [10.0, 1.0, 50.0]}, fh)
+
+    def _worker(self, name: str, *, model: str | None = None):
+        runner = Runner(self.cfg, self.db, once=True)
+        cwd = os.path.join(self.tmp, "work", name)
+        os.makedirs(cwd, exist_ok=True)
+        self.register(name, "claude", cwd=cwd)
+        if model:
+            self.db.execute(
+                "UPDATE agent_registry SET model = %s WHERE name = %s", (model, name))
+        lease = registry.claim(self.db, name, runner.runner_id, 3600)
+        self.assertIsNotNone(lease)
+        worker = AgentWorker(runner, registry.get(self.db, name), lease)
+        self.addCleanup(worker.watchdog_stop.set)
+        return worker
+
+    def _tour(self, worker: AgentWorker, *, kind: str = "prompt", reread: int = 0,
+              new_session: str = "sess-10830-a", lot: str | None = None,
+              model: str | None = None):
+        env = {"AMEESH_BIN_DIR": FAKEBIN, "AMEESH_TEST_LOG": self.turns_log,
+               "AMEESH_SESSION_STORE_CHECK": "0",
+               "AMEESH_TEST_NEW_SESSION": new_session,
+               "AMEESH_PRICES": self.prices_path,
+               "AMEESH_TEST_CLAUDE_CALLS": json.dumps([{"reread": reread}])}
+        spec = {"kind": kind, "ids": [],
+                "prompt": "travail" if kind == "prompt" else adapters.RETRY_PROMPT}
+        if lot is not None:
+            spec["lot"] = lot
+        if model:
+            worker.agent["model"] = model
+        with mock.patch.dict(os.environ, env, clear=False):
+            return worker.run_turn(spec)
+
+    def _events(self, agent: str) -> list[dict]:
+        return storage.of(self.db).events.recent_type(
+            AgentWorker.RESUME_CAP_EVENT, 1, 20, object="agent:" + agent)
+
+
+class PlafondRepriseRunnerTest(_Base):
+    def test_sans_plafond_au_canon_la_reprise_continue(self):
+        worker = self._worker("cap-sans")
+        self.assertTrue(self._tour(worker, reread=600_000))
+        self.assertTrue(self._tour(worker, kind="idle", reread=600_000))
+        argv = self.turns()[-1]["argv"]
+        self.assertIn("--resume", argv)
+        self.assertEqual(self._events("cap-sans"), [])
+
+    def test_sous_le_plafond_la_reprise_continue(self):
+        worker = self._worker("cap-sous")
+        with mock.patch.object(mechanics, "configured", return_value=document(
+                "session:\n  max_tokens: 150000\n"
+                "  resume_max_input_tokens: 1000000\n")):
+            self.assertTrue(self._tour(worker, reread=600_000))
+            self.assertTrue(self._tour(worker, kind="idle", reread=600_000))
+        argv = self.turns()[-1]["argv"]
+        self.assertIn("--resume", argv)
+        self.assertIn("sess-10830-a", argv)
+        self.assertEqual(self._events("cap-sous"), [])
+
+    def test_au_dessus_du_plafond_brief_neuf_et_alerte_pilote(self):
+        worker = self._worker("cap-sur")
+        lot = work.add(self.db, title="lot 10830", assignee="cap-sur", force="test")["id"]
+        with mock.patch.object(mechanics, "configured", return_value=document(
+                "session:\n  max_tokens: 150000\n"
+                "  resume_max_input_tokens: 500000\n")):
+            self.assertTrue(self._tour(worker, reread=800_000, lot=str(lot)))
+            self.assertTrue(self._tour(worker, kind="idle", reread=800_000,
+                                       new_session="sess-10830-b", lot=str(lot)))
+        argv = self.turns()[-1]["argv"]
+        self.assertNotIn("--resume", argv, "un brief neuf ouvre la session, pas l'ancienne")
+        self.assertEqual(registry.get(self.db, "cap-sur")["session_id"], "sess-10830-b")
+        events = self._events("cap-sur")
+        self.assertEqual(len(events), 1)
+        data = events[0]["data"]
+        if isinstance(data, str):
+            data = json.loads(data)
+        self.assertEqual((data["agent"], data["lot"]), ("cap-sur", str(lot)))
+        self.assertEqual(data["size_tokens"], 800_000)
+        self.assertEqual(data["cap_input_tokens"], 500_000)
+        self.assertIsNotNone(data["estimated_usd"])
+        self.assertGreater(data["estimated_usd"], 0)
+        alerts = [a for a in exploitation.resume_cost_capped_alerts(self.db)
+                  if a["agent"] == "cap-sur"]
+        self.assertEqual(len(alerts), 1)
+        alert = alerts[0]
+        self.assertEqual(alert["type"], "resume_turn_cost_capped")
+        self.assertEqual((alert["lot"], alert["size_tokens"]),
+                         (str(lot), 800_000))
+        self.assertIn("cap-sur", alert["detail"])
+        self.assertIn("#%s" % lot, alert["detail"])
+        self.assertIn("800000", alert["detail"])
+
+    def test_le_plafond_ne_touche_pas_un_tour_de_consigne(self):
+        worker = self._worker("cap-consigne")
+        with mock.patch.object(mechanics, "configured", return_value=document(
+                "session:\n  max_tokens: 150000\n"
+                "  resume_max_input_tokens: 100000\n")):
+            self.assertTrue(self._tour(worker, reread=800_000))
+            # un tour de consigne n'est pas une reprise : la session est reprise
+            # (aucune coupure en plein tour, le plafond ne vise que `idle`).
+            self.assertTrue(self._tour(worker, kind="prompt", reread=800_000))
+        self.assertIn("--resume", self.turns()[-1]["argv"])
+        self.assertEqual(self._events("cap-consigne"), [])
+
+    def test_plafond_en_dollars_et_taille_estimee(self):
+        worker = self._worker("cap-usd", model="claude-opus-5-5")
+        with mock.patch.object(mechanics, "configured", return_value=document(
+                "session:\n  max_tokens: 150000\n  resume_max_usd: 1\n")):
+            self.assertTrue(self._tour(worker, reread=600_000,
+                                       model="claude-opus-5-5"))
+            self.assertTrue(self._tour(worker, kind="idle", reread=600_000,
+                                       new_session="sess-10830-c",
+                                       model="claude-opus-5-5"))
+        argv = self.turns()[-1]["argv"]
+        self.assertNotIn("--resume", argv)
+        events = self._events("cap-usd")
+        self.assertEqual(len(events), 1)
+        data = events[0]["data"]
+        if isinstance(data, str):
+            data = json.loads(data)
+        # 600 000 jetons × 10 USD/M (tarif d'entrée fixé par le test) = 6 USD
+        self.assertAlmostEqual(data["estimated_usd"], 6.0, places=2)
+        alert = exploitation.resume_cost_capped_alerts(self.db)[0]
+        self.assertEqual(alert["type"], "resume_turn_cost_capped")
+        self.assertEqual((alert["value"], alert["threshold"]), (6.0, 1.0))
+
+    def test_plafond_dollars_sous_le_seuil_reprend(self):
+        worker = self._worker("cap-usd-sous", model="claude-opus-5-5")
+        with mock.patch.object(mechanics, "configured", return_value=document(
+                "session:\n  max_tokens: 150000\n  resume_max_usd: 10\n")):
+            self.assertTrue(self._tour(worker, reread=600_000,
+                                       model="claude-opus-5-5"))
+            self.assertTrue(self._tour(worker, kind="idle", reread=600_000,
+                                       model="claude-opus-5-5"))
+        self.assertIn("--resume", self.turns()[-1]["argv"])
+        self.assertEqual(self._events("cap-usd-sous"), [])
+
+
+class RoutagePiloteTest(unittest.TestCase):
+    def test_alerte_briefee_au_pilote_du_projet(self):
+        listing = [{"name": "orch", "team": "ameesh", "roles": []},
+                   {"name": "dev", "team": "ameesh", "roles": []},
+                   {"name": "auditeur", "team": "", "roles": ["auditeur"]}]
+        alert = {"type": "resume_turn_cost_capped", "agent": "dev",
+                 "lot": "42", "project": "ameesh",
+                 "detail": "Resume turn over cost cap for dev (lot #42)",
+                 "orchestrators": ["orch"]}
+        out = alert_briefs.briefs(alert, listing, auditor_names=["auditeur"])
+        self.assertIn("orch", out)
+        self.assertIn("lot #42", out["orch"])
+        self.assertIn("resume_turn_cost_capped", alert_briefs.BRIEFED_TYPES)
+
+
+if __name__ == "__main__":
+    unittest.main()

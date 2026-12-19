@@ -125,6 +125,8 @@ SCHEMA_KEYS = (
     "session.max_tokens",
     "session.max_tokens_by_harness",
     "session.by_role",
+    "session.resume_max_usd",
+    "session.resume_max_input_tokens",
     "production.branch",
     "production.workflows",
     "production.mode_marked_workflows",
@@ -221,6 +223,11 @@ BINDINGS = {
     "max_tokens_by_harness": "session.max_tokens_by_harness",
     # #6046 : les réglages de contexte par classe de rôle
     "session_by_role": "session.by_role",
+    # #10830 : les plafonds d'un tour de reprise
+    "resume_max_usd": "session.resume_max_usd",
+    "session_resume_max_usd": "session.resume_max_usd",
+    "resume_max_input_tokens": "session.resume_max_input_tokens",
+    "session_resume_max_input_tokens": "session.resume_max_input_tokens",
 }
 
 #: constantes d'implémentation historiques dont le nom ne porte pas la clé
@@ -284,6 +291,9 @@ DICT_BINDINGS = {
     "max_tokens_by_harness": "session.max_tokens_by_harness",
     # #6046 : une table de réglages par rôle recopiée dans un mapping
     "by_role": "session.by_role",
+    # #10830 : les plafonds d'un tour de reprise recopiés dans un mapping
+    "resume_max_usd": "session.resume_max_usd",
+    "resume_max_input_tokens": "session.resume_max_input_tokens",
 }
 #: clés du bloc `prevalidation` dans un mapping, seulement dans un fichier
 #: qui parle de prévalidation
@@ -639,6 +649,13 @@ def _valid_binding(key: str, value, name: str, train_context: bool,
     if key == "session.by_role":
         # #6046 : la table des réglages par classe de rôle, recopiée en mapping
         return value == "<dict>"
+    if key == "session.resume_max_usd":
+        # #10830 : le plafond en dollars d'un tour de reprise
+        return (isinstance(value, (int, float)) and not isinstance(value, bool)
+                and value > 0)
+    if key == "session.resume_max_input_tokens":
+        # #10830 : le plafond en jetons d'entrée d'un tour de reprise
+        return type(value) is int and value > 0
     if key in ("repair_policy", "post_incident_bounds"):
         return value == "<dict>"
     if key == "repair_policy.schema":

@@ -60,6 +60,8 @@ PACKET_VEHICLE_MERGE = ("packet vehicle: merged by the pilot (§12), the train "
 
 #: types adressés aux agents (en plus de l'humain, s'ils sont dans `notify.types`)
 BRIEFED_TYPES = ("host_disk_soon_full", "host_unsampled", "staging_interrupted",
+                 # #10830 : un tour de reprise au-delà du plafond de coût du canon
+                 "resume_turn_cost_capped",
                  # #5727 : le pilote fait poser une copie du canon à jour
                  "staging_canon_stale",
                  # #7164 : le pilote fait poser le venv de l'exécuteur
@@ -2166,6 +2168,11 @@ def briefs(alert: dict, listing: list, lot_titles: dict | None = None,
         elif kind == "fingerprints_source_failing":
             text = alert["detail"]
             teams = {alert["project"]} if alert.get("project") else set()
+        elif kind == "resume_turn_cost_capped":
+            # #10830 : le pilote du projet du lot (ou de l'agent à défaut)
+            text = alert["detail"]
+            teams = ({alert["project"]} if alert.get("project")
+                     else _projects(by_name, alert.get("agent")))
         elif kind in ("train_paused", "train_stuck"):
             text = alert["detail"]
             teams = {alert["project"]} if alert.get("project") else set()
