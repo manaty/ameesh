@@ -17410,7 +17410,9 @@ class Runner:
             for _nom, worker in workers:
                 worker.wake.set()
         vivants = [name for name, worker in workers if worker.is_alive()]
-        return not vivants and not self.background.running_count()
+        train_service = getattr(self, "train_service", None)
+        return (not vivants and not self.background.running_count()
+                and not (train_service and train_service.active_passage()))
 
     def _runtime_restart_ready(self) -> bool:
         """#10748 : le redémarrage pour interpréteur remplacé attend le repos.
@@ -17429,7 +17431,9 @@ class Runner:
             for _nom, worker in workers:
                 worker.wake.set()
         vivants = [name for name, worker in workers if worker.is_alive()]
+        train_service = getattr(self, "train_service", None)
         quiet = (not vivants and not self.background.running_count()
+                 and not (train_service and train_service.active_passage())
                  and not getattr(self, "harness_pids", None)
                  and runtime_restart.enfants_actifs() == [])
         releve = getattr(self, "_runtime_quiet", None)
@@ -17521,8 +17525,10 @@ class Runner:
                 worker.wake.set()
         en_tour = sorted(nom for nom, worker in workers if worker.is_alive())
         fond = self.background.running_count()
+        train_service = getattr(self, "train_service", None)
+        train_en_cours = bool(train_service and train_service.active_passage())
         duree = int(time.monotonic() - self._drain_since)
-        if not en_tour and not fond:
+        if not en_tour and not fond and not train_en_cours:
             log_async("draining finished in %ds: no turn or background work left, "
                       "stopping" % duree)
             return True
@@ -17530,7 +17536,8 @@ class Runner:
             log_async("draining: %ds limit reached — stopping what remains (%s)"
                       % (int(self.drain_seconds), ", ".join(
                           (["turn of %s" % ", ".join(en_tour)] if en_tour else [])
-                          + (["background work of %d turn(s)" % fond] if fond else []))))
+                          + (["background work of %d turn(s)" % fond] if fond else [])
+                          + (["train passage (durable state resumable)"] if train_en_cours else []))))
             return True
         return False
 
@@ -19205,7 +19212,7 @@ class Runner:
             self.cfg, passages, stop=self.stop, report=log_async,
             lease=getattr(self, "train_service_lease", None),
             role=getattr(self, "train_role", None),
-            refresh=getattr(self, "train_refresh", None))
+            refresh=getattr(self, "train_refresh", None), draining=getattr(self, "draining", None))
         self.train_service.start()
 
     def start_branch_sweep_poll(self) -> None:

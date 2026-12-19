@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import os
 import time
+from dataclasses import replace
 
 from . import work_lifecycle as lifecycle
 from . import accounts as accounts_mod
@@ -283,12 +284,31 @@ def _gauge_history(db, *, since_s: float) -> list:
             pass
 
 
+class _AccountGauges(list):
+    """[(Gauge, vu)] d'un compte, avec les drapeaux d'overage du relevé
+    (#10832) : `plan_underused` lit ainsi la même capacité d'overage que la
+    pause, sans relire le journal du compte ni la perdre à l'agrégation."""
+
+    overage = None
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self._capable = None
+        self._in_use = False
+        self._known = False
+
+
 def latest_account_gauges(db, now: float) -> dict:
-    """{(harnais, compte) : [Gauge]} : le dernier relevé de chaque jauge.
+    """{(harnais, compte) : [(Gauge, vu)]} : le dernier relevé de chaque jauge.
 
     Les relevés sans compte (`account` nul : `ameesh cost gauges`, hôte sans
     comptes déclarés) d'un harnais qui a aussi des relevés de compte sont
-    écartés : ce sont ceux du compte par défaut, déjà comptés."""
+    écartés : ce sont ceux du compte par défaut, déjà comptés.
+
+    #10832 : les drapeaux d'overage de la ligne (`overage_capable`,
+    `overage_in_use`) sont conservés sur la liste du compte (`overage`) au
+    lieu d'être perdus — la règle `accounts.limits` en dépend (plafond
+    d'overage, plancher de fin de fenêtre)."""
     rows = storage.of(db).operations.latest_gauges(since_s=PLAN_GAUGES_SINCE_S)
     named = {row["harness"] for row in rows if row.get("account")}
     out: dict = {}
@@ -296,15 +316,29 @@ def latest_account_gauges(db, now: float) -> dict:
         account = row.get("account") or None
         if account is None and row["harness"] in named:
             continue
-        out.setdefault((row["harness"], account), []).append(
-            (_gauge(row), row.get("observed_ts")))
+        bucket = out.get((row["harness"], account))
+        if bucket is None:
+            bucket = _AccountGauges()
+            out[(row["harness"], account)] = bucket
+        bucket.append((_gauge(row), row.get("observed_ts")))
+        if row.get("overage_capable") is not None or row.get("overage_in_use") is not None:
+            bucket._known = True
+            capable = row.get("overage_capable")
+            if capable is not None and bucket._capable is None:
+                bucket._capable = bool(capable)
+            if row.get("overage_in_use"):
+                bucket._in_use = True
+    for bucket in out.values():
+        if bucket._known:
+            bucket.overage = cost_mod.Overage(bucket._capable, bucket._in_use)
     return out
 
 
 def _projected_plan_loss(gauge, account, now: float, history: list, *,
                          multiplier: float = 1.0,
                          ceiling: float = cost_mod.PACE_CEILING,
-                         reserve: float = accounts_mod.RESERVE) -> tuple:
+                         reserve: float = accounts_mod.RESERVE,
+                         pause_cap=None) -> tuple:
     """(perte, source, durée) : débit des six dernières heures de production.
 
     Même harnais, compte, jauge et échéance ; les échos d'un relevé ne
@@ -317,6 +351,10 @@ def _projected_plan_loss(gauge, account, now: float, history: list, *,
     moyenne de fenêtre. #5408 : le relevé est écarté aussi à moins d'un point
     du plafond (`GAUGE_STEP`) — l'utilisation est entière, le plafond continu,
     et un relevé à 63,00 % pour un plafond de 63,003 % est un relevé de pause.
+    #10832 : `pause_cap(relevé, instant)` applique la règle effective de la
+    pause (`accounts.effective_limits` : plancher de sous-utilisation,
+    plafond de fin de fenêtre, plafonds fixes, réserve, overage) ; sans lui,
+    le plafond nominal reste le repli des appelants historiques.
     """
     points = {}
     for row in history:
@@ -333,8 +371,15 @@ def _projected_plan_loss(gauge, account, now: float, history: list, *,
         if abs(float(reset) - float(gauge.resets_at)) > 1.0:
             continue
         used_at_stamp = float(row.get("used") or 0.0)
-        if used_at_stamp >= (gauge.held_cap(stamp, reserve, multiplier, ceiling)
-                             - GAUGE_STEP):
+        if pause_cap is None:
+            held = gauge.held_cap(stamp, reserve, multiplier, ceiling)
+        else:
+            reading = replace(
+                gauge, used=used_at_stamp, resets_at=float(reset),
+                window_s=float(row.get("window_s") or gauge.window_s),
+                read_at=stamp, produced_at=stamp)
+            held = pause_cap(reading, stamp)
+        if used_at_stamp >= held - GAUGE_STEP:
             continue
         points[stamp] = used_at_stamp
     samples = sorted(points.items())
@@ -400,6 +445,13 @@ def plan_underused(db, listing: list, now: float, *,
     #7193 : un forfait `scope: organization` n'a pas de réserve personnelle
     (#7023) — le seuil de pause, le plafond annoncé et le crible des relevés
     de débit valent sans les dix points, comme `accounts.limits`.
+    #10832 : le plafond de pause, celui annoncé (`pace_cap`) et le crible des
+    relevés de débit viennent tous de `accounts.effective_limits` — la règle
+    exacte d'`accounts.evaluate` (planchers, plafonds de fin de fenêtre,
+    plafonds fixes, overage) — et les drapeaux d'overage du dernier relevé
+    sont conservés ; un agent dont le prochain tour est tenu par le rythme
+    (ou le budget) n'est plus compté comme capacité oisive, et l'alerte se
+    tait quand tous les agents du harnais sont tenus.
     """
     used_max = max(0.0, float(used_pct)) / 100.0
     gap_min = max(0.0, float(pace_gap_pct)) / 100.0
@@ -431,14 +483,22 @@ def plan_underused(db, listing: list, now: float, *,
         blocking = [(g, seen) for g, seen in gauges
                     if not g.scope and not g.reset_passed(now)]
         caps = {}
+        overage = getattr(gauges, "overage", None)
+        pause_cap = None
         if profile is not None:
-            measured = cost_mod.Gauges(g for g, _ in gauges)
+            measured = cost_mod.Gauges((g for g, _ in gauges), overage=overage)
             # #2233 : l'historique ne porte pas la capacité d'overage. Ne
             # lire le journal du compte que si son plafond pourrait bloquer.
             # #7193 : la borne dure de 95 % d'un forfait d'organisation
             # remplace `overage_cap` (#7023) ; son journal n'est jamais lu.
-            if profile.scope != "organization" and profile.overage == "auto" and any(
-                    g.used_at(now) >= profile.overage_cap for g, _ in blocking):
+            # #10832 : les drapeaux du dernier relevé sont déjà portés par
+            # `latest_account_gauges` ; le journal n'est relu que s'ils
+            # manquent (ancien relevé ou appelant de test sans drapeaux).
+            if (profile.scope != "organization" and profile.overage == "auto"
+                    and (measured.overage is None
+                         or measured.overage.capable is None)
+                    and any(g.used_at(now) >= profile.overage_cap
+                            for g, _ in blocking)):
                 try:
                     if book is None:
                         book = cost_mod.CostBook(state_dir=cfg.state_dir, db=db)
@@ -446,34 +506,38 @@ def plan_underused(db, listing: list, now: float, *,
                     measured.overage = getattr(current, "overage", None)
                 except Exception:  # compte illisible : aucune capacité promise
                     continue
-            # Comme avant #2233, aucun relèvement de fin de fenêtre sans
-            # preuve fraîche ; les plafonds fixes et courts viennent de limits.
-            # #2648 : même éligible que la pause d'un agent non critique — la
-            # réserve des critiques (10 points) comprise. Sans elle, une
-            # fenêtre dans cette bande (ex. seven_day à 83 % pour un rythme
-            # ramené à 80 %) laissait annoncer une capacité qu'aucun agent ne
-            # pouvait consommer : la pause jugeait le compte au seuil.
-            caps = accounts_mod.limits(profile, measured, now, reserve=bool(cut),
-                                       ceilings={
-                                           g.key: accounts_mod.Ceiling(ceiling)
-                                           for g in measured})
+            # #10832 : la même règle que la pause (`accounts.evaluate`) —
+            # plafonds de fin de fenêtre (`pace_ceilings`), planchers de
+            # sous-utilisation (`underused_floors`), plafonds fixes, réserve et
+            # overage, dans une seule lecture (`effective_limits`).
+            caps = accounts_mod.effective_limits(profile, measured, now,
+                                                 reserve=True)
             # #5408 : un point de marge, comme partout ici — l'utilisation
             # est entière, le plafond continu ; à moins d'un point on ne
             # prouve pas une capacité libre.
             if any(g.used_at(now) >= caps[g.key][0] - GAUGE_STEP
                    for g, _ in blocking):
                 continue
+
+            def pause_cap(reading, stamp):
+                one = cost_mod.Gauges([reading], overage=overage)
+                return accounts_mod.effective_limits(
+                    profile, one, stamp, reserve=True)[reading.key][0]
+
         for gauge, seen in live:
             # #2648 : le rythme annoncé est celui de la pause d'un
             # non-critique (réserve déduite), pas le plafond ordinaire.
             # #5408 : la même comparaison vaut sans compte déclaré (`caps`
             # vide) — c'est la pause, pas la déclaration, qui ferme la
             # capacité — et laisse un point de résolution à la jauge.
-            # #7193 : `cut` est nulle pour un forfait d'organisation.
-            cap = gauge.held_cap(now, cut, multiplier, ceiling)
+            # #10832 : avec un compte déclaré, le plafond est celui de
+            # `effective_limits`, celui que `evaluate` applique — jamais un
+            # plafond nominal qui divergerait du plancher ou du plafond fixe.
+            if caps:
+                cap = caps[gauge.key][0]
+            else:
+                cap = gauge.held_cap(now, cut, multiplier, ceiling)
             if gauge.used_at(now) >= cap - GAUGE_STEP:
-                continue
-            if caps and gauge.used_at(now) >= caps[gauge.key][0] - GAUGE_STEP:
                 continue
             if profile is None and any(
                     other.used_at(now) >= (other.held_cap(
@@ -488,7 +552,7 @@ def plan_underused(db, listing: list, now: float, *,
                 history = _gauge_history(db, since_s=PLAN_RATE_WINDOW_S)
             lost_at_pace, rate_source, rate_span = _projected_plan_loss(
                 gauge, account, now, history, multiplier=multiplier,
-                ceiling=ceiling, reserve=cut)
+                ceiling=ceiling, reserve=cut, pause_cap=pause_cap)
             if gap_min > 0 and lost_at_pace <= gap_min:
                 continue
             reason = None
@@ -503,9 +567,20 @@ def plan_underused(db, listing: list, now: float, *,
                 continue
             # #254 : les agents de ce harnais tous arrêtés par une pause
             # d'hôte voulue — rien n'est perdu par négligence
-            agents = [row["name"] for row in listing if row.get("harness") == harness
-                      and (row.get("mode") or "execute") == "execute"]
+            agent_rows = [row for row in listing if row.get("harness") == harness
+                          and (row.get("mode") or "execute") == "execute"]
+            agents = [row["name"] for row in agent_rows]
             if held and agents and all(name in held for name in agents):
+                continue
+            # #10832 : la tenue fraîche du prochain tour (rythme, budget,
+            # authentification), lue là où l'exécuteur la calcule
+            # (`account_turn.turn_hold`, comme `idle_capacity` #1021) : un
+            # agent retenu par le rythme n'est ni une capacité oisive, ni une
+            # capacité perdue par négligence — l'alerte se tait quand tous
+            # les agents du harnais sont tenus (même intention que #254/#2816).
+            budget_held = _budget_held(cfg, db, agent_rows) if agent_rows else {}
+            if agents and budget_held and all(
+                    name in held or name in budget_held for name in agents):
                 continue
             who = "%s/%s" % (harness, account) if account else harness
             if reason == "fin_de_fenetre":
@@ -524,7 +599,8 @@ def plan_underused(db, listing: list, now: float, *,
                           if row.get("harness") == harness
                           and (row.get("mode") or "execute") == "execute"
                           and _state(row) == "idle" and _awake_runner(row)
-                          and row["name"] not in held)
+                          and row["name"] not in held
+                          and row["name"] not in budget_held)
             if idle:
                 detail += "; idle %s agents: %s" % (harness, ", ".join(idle))
             if paid and harness not in paid:

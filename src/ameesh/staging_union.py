@@ -129,32 +129,47 @@ class Git:
         return proc.stdout.decode().split() if proc.returncode == 0 else []
 
 
-def _verify_commits(git: Git, a: str, b: str, merged: bytes | None) -> None:
+def _verify_commits(git: Git, a: str, b: str, merged: bytes | None,
+                    base: str | None = None) -> None:
     ours, theirs = git.blob("%s:%s" % (a, PATH)), git.blob("%s:%s" % (b, PATH))
     if ours == theirs:
         verify(ours, ours, theirs, merged)   # only checks the result
         return
-    bases = git.bases(a, b)
-    if len(bases) > 1:
-        # merge-tree merged a virtual base we cannot read: no silent choice
-        raise UnionRefused("%s union refused: several merge bases, both sides "
-                           "changed the file" % PATH)
-    base = git.blob("%s:%s" % (bases[0], PATH)) if bases else None
-    verify(base, ours, theirs, merged)
+    if base is None:
+        bases = git.bases(a, b)
+        if len(bases) > 1:
+            # merge-tree merged a virtual base we cannot read: no silent choice
+            raise UnionRefused("%s union refused: several merge bases, both sides "
+                               "changed the file" % PATH)
+        base_commit = bases[0] if bases else None
+    else:
+        base_commit = base
+    base_blob = git.blob("%s:%s" % (base_commit, PATH)) if base_commit else None
+    verify(base_blob, ours, theirs, merged)
 
 
 def merge_tree(repo: str, a: str, b: str, *, env: dict | None = None,
-               config=()) -> dict:
+               config=(), base: str | None = None,
+               favor: str | None = None) -> dict:
     """`git merge-tree --write-tree` of `b` into `a`, this file merged key by
     key: `{tree, conflicts, refused, written}`. `tree` is the merged tree
     (None while a conflict remains), `written` the tree git wrote, markers
     included, the union applied when it holds; `conflicts` the paths still
     conflicted (`None`: git could not merge), `refused` the named refusal of
-    the union, if any. Every
+    the union, if any. `base` imposes the merge base (a cherry-pick replay)
+    and `favor` (`ours` = `a`, `theirs` = `b`) passes git's `-X` option; the
+    key union is still verified against that explicit base (#10825). Every
     gate that recomputes a merge tree uses this, so the train's commit, the
     packet's and the CI composition's trees are the same."""
     git = Git(repo, env=env, config=config)
-    proc = git("merge-tree", "--write-tree", "-z", "--no-messages", a, b)
+    args = ["merge-tree", "--write-tree", "-z", "--no-messages"]
+    if base:
+        args += ["--merge-base", base]
+    if favor:
+        if favor not in ("ours", "theirs"):
+            raise ValueError("favor: ours or theirs")
+        args += ["-X", favor]
+    proc = git(*args, a, b)
     if proc.returncode not in (0, 1):
         return {"tree": None, "conflicts": None, "refused": None,
                 "error": proc.stderr.decode("utf-8", "replace").strip()[-300:]
@@ -172,7 +187,7 @@ def merge_tree(repo: str, a: str, b: str, *, env: dict | None = None,
     conflicts, refused = sorted(stages), None
     try:
         if PATH not in stages:
-            _verify_commits(git, a, b, git.blob("%s:%s" % (tree, PATH)))
+            _verify_commits(git, a, b, git.blob("%s:%s" % (tree, PATH)), base=base)
         else:
             one = stages[PATH]
             union = merge(*(git.blob(one[n][1]) if n in one else None for n in (1, 2, 3)))

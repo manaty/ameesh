@@ -94,6 +94,11 @@ MAX_BYTES = 256 * 1024 * 1024
 #: d'arbre de 22 Mio était réécrite en boucle. Les arbres de `main` (~10 Mio)
 #: restent gardés.
 MAX_ENTRY_BYTES = 16 * 1024 * 1024
+#: #10835 : plafond d'une entrée publiée par une chauffe détachée
+#: (`review_authors._warm_main`). Elle ne part qu'après un passage refusé à
+#: l'échéance : sans publication, son résultat mourait avec elle et le refus
+#: revenait à chaque passage (arbres Nexlink de 21-22 Mio). Un quart du budget.
+WARM_MAX_ENTRY_BYTES = MAX_BYTES // 4
 #: magasins entre deux élagages des petites entrées
 PRUNE_EVERY = 256
 #: au-delà, une écriture paie un élagage immédiat : c'est la taille des
@@ -449,7 +454,7 @@ def _read(name: str):
     return True, list(value)           # le mémo garde l'original
 
 
-def _write(name: str, value: list) -> None:
+def _write(name: str, value: list, limit: Optional[int] = None) -> None:
     global _PENDING_BYTES, _STORES
     _state()
     path = _path(name)
@@ -460,7 +465,7 @@ def _write(name: str, value: list) -> None:
             with os.fdopen(fd, "wb") as handle:
                 _write_entry(handle, value)
             size = os.path.getsize(tmp)
-            if size > MAX_ENTRY_BYTES:
+            if size > (MAX_ENTRY_BYTES if limit is None else limit):
                 os.unlink(tmp)
                 _count("oversized")
                 # #4964 : non publiée, mais mémoïsée dans le processus. Le
@@ -621,13 +626,15 @@ class _KeyLock:
 
 def cached(repo: str, rev: str, mode: str, patterns: Sequence[str],
            compute: Callable[[], Optional[list]], *,
-           wait: Optional[float] = None) -> Optional[list]:
+           wait: Optional[float] = None,
+           max_entry_bytes: Optional[int] = None) -> Optional[list]:
     """Le résultat de `compute()` pour (arbre de `rev`, `mode`, `patterns`).
 
     `compute` rend une liste JSON (le résultat) ou None (lecture impossible,
     jamais gardée) ; il balaie avec `neutral_attributes(rev)`. Sans cache,
     sans arbre ou attributs lisibles, sans `GIT_ATTR_SOURCE` ou sans dossier
-    inscriptible, `compute` est simplement appelé."""
+    inscriptible, `compute` est simplement appelé. `max_entry_bytes` remplace
+    `MAX_ENTRY_BYTES` pour cette publication (chauffe, #10835)."""
     if not enabled() or not repo or not rev or not _attr_source_supported():
         return compute()
     tree = tree_of(repo, rev)
@@ -649,5 +656,5 @@ def cached(repo: str, rev: str, mode: str, patterns: Sequence[str],
         value = compute()
         _count("computed")
         if value is not None:
-            _write(name, list(value))
+            _write(name, list(value), max_entry_bytes)
     return value
