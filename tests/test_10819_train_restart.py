@@ -112,7 +112,28 @@ class AbandonRaceTest(unittest.TestCase):
         self.assertEqual(result["state"]["abandon_claimed"], "packet")
         self.ports.cancel_ci.assert_not_called()
 
+    def test_absent_ref_after_failed_publication_can_be_abandoned(self):
+        self.state.update(phase="draining", draining_from="publishing")
+        self.ports.published.return_value = None
+        result = self.engine._requested_abandon(self.state, 10)
+        self.assertEqual(result["result"], "abandoned")
+        self.ports.cancel_ci.assert_not_called()
+
+    def test_absent_ref_after_ci_remains_pending(self):
+        self.state.update(phase="draining", draining_from="ci")
+        self.ports.published.return_value = None
+        self.assertEqual(self.engine._requested_abandon(self.state, 10)["result"], "abandon-pending")
+
 class CancelRunsTest(unittest.TestCase):
+    def test_dispatch_run_not_yet_visible_is_pending(self):
+        from ameesh import train_ci
+        workflow = train_ci.Workflow(".github/workflows/test.yml", ("test",),
+                                     event="workflow_dispatch",
+                                     sources=((".github/workflows/test.yml", "d" * 40),))
+        adapter = train_ci.GitHub("org/repo", [workflow], gh=mock.Mock())
+        with mock.patch.object(adapter, "_runs", return_value=[]):
+            self.assertFalse(adapter.cancel({"head": "a" * 40, "branch": "integration/p"}))
+
     def test_waits_for_push_run_and_confirms_cancellation(self):
         from ameesh import train_ci
         workflow = train_ci.Workflow(".github/workflows/test.yml", ("test",),

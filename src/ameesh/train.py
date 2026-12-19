@@ -790,6 +790,8 @@ class Engine:
                     state["phase"] = ("draining" if state.get("phase") in
                         ("publishing", "ci-intent", "ci", "ready", "draining")
                         else "invalidated")
+                    if state["phase"] == "draining" and previous_phase != "draining":
+                        state["draining_from"] = previous_phase
                     if isinstance(exc, TrainObjectMissing) and previous_phase == "publishing":
                         state["phase"] = "publishing"
                     state["error"] = str(exc)
@@ -988,7 +990,8 @@ class Engine:
                 remote = self.ports.published(plan)
                 if remote and remote != plan.get("head"):
                     raise TrainError("published train ref names another head")
-                if not remote and phase != "publishing":
+                if not remote and phase != "publishing" and not (
+                        phase == "draining" and state.get("draining_from") == "publishing"):
                     raise TrainError("published train ref unexpectedly absent")
                 if remote and not cancel(plan):
                     return {"result": "abandon-pending", "recheck": True, "state": state}

@@ -1487,9 +1487,8 @@ class GitHub:
         waiting = False
         for workflow in self._due(plan):
             runs = self._runs(plan, workflow)
-            # A push starts its run asynchronously; an absent run is not proof
-            # that it will not appear after a successor starts another packet.
-            if workflow.event == "push" and not runs:
+            # Both push and dispatch runs can appear asynchronously.
+            if not runs:
                 waiting = True
             for run in runs:
                 if run.get("status") == "completed":
