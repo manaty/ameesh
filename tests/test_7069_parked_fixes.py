@@ -36,6 +36,8 @@ class ParkedFixTest(_Base):
         self.assert_actionable(True)
         self.park()
         self.assert_actionable(False)
+        brief = reprise.fixes_owed_lines(self.db, "author", include_parked=True)
+        self.assertIn("parked (pilot hold)", brief[0])
         storage.of(self.db).work.note(self.lot, "blocked",
                                        "unhold: prerequisite delivered", "pilot")
         self.assert_actionable(True)
@@ -76,6 +78,11 @@ class ParkedFixTest(_Base):
                     "due_ts": time.time() + 3600}]
         with mock.patch.object(decisions, "pending", return_value=pending):
             self.assert_actionable(False)
+            # B de ameesh-cx2 : le brief la liste encore, sans la relance
+            brief = reprise.fixes_owed_lines(self.db, "author", include_parked=True)
+            self.assertEqual(len(brief), 1)
+            self.assertIn("#%d" % self.lot, brief[0])
+            self.assertIn("parked (waiting for smichea: decision #261029)", brief[0])
         with mock.patch.object(decisions, "pending", return_value=[]):
             self.assert_actionable(True)
 
