@@ -728,7 +728,7 @@ class DevWork(DevDomain):
                    lifecycle.BLOCKED, lifecycle.WAITING_HUMAN)
 
     def transfer_migration(self, item_id, repo, number, *, note, actor, issue_ref,
-                           on_transfer=None, context="", wave=()) -> dict:
+                           on_transfer=None, context="", wave=(), dry_run=False) -> dict:
         """#10724, #10865 : le numéro legacy `number` du dépôt `repo`, tenu par un
         autre lot, passe au lot `item_id` dans une seule transaction, sous le
         verrou du dépôt : le détenteur et son état sont relus sous ce verrou et
@@ -743,8 +743,10 @@ class DevWork(DevDomain):
         sur le détenteur, la réservation sur `item_id`, l'une et l'autre avec
         `context` (le gel du lot prêt) ; `on_transfer(tx, holder, member)` est
         appelé dans la transaction (la notification durable) et son échec
-        annule tout. Rend `{"row", "holder"}`, ou `{"refused", "holder"}` sans
-        rien écrire.
+        annule tout. `dry_run=True` (#10879) : mêmes validations et mêmes
+        refus, sans aucune écriture ; un transfert possible rend
+        `{"would_transfer": True, "holder": holder}`. Rend `{"row", "holder"}`,
+        ou `{"refused", "holder"}` sans écriture.
 
         #10854 : `wave`, les lots en file du même train que le train renumérote
         à leur propre composition (composés avant `item_id` dans ce plan, ou
@@ -838,6 +840,8 @@ class DevWork(DevDomain):
             if (scalar is None and member_slots) or (
                     scalar is not None and member["migration_repo"] != repo):
                 return refused("lot #%s reservations are not in %s alone" % (item_id, repo))
+            if dry_run:
+                return {"would_transfer": True, "holder": dict(holder)}
             released = self._release_migration_rows(
                 tx, holder_id, slots=holder_slots, scalar=holder["migration"],
                 number=int(number),

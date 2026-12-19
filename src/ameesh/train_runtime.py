@@ -184,6 +184,70 @@ class Runtime:
             raise TrainError("missing structured historical admission evidence")
         return proof
 
+    def precheck(self, rows, base):
+        """#10879 : reporter un membre bloqué par une réservation de migration
+        avant le balayage d'auteurs de ``qualify``.
+
+        Le chemin normal (``reserve``) reste seul juge des écritures et des
+        créneaux nommés : toute lecture impossible ou non prise en charge rend
+        la main à ``qualify``/``compose``. Les motifs levés sont identiques à
+        ceux du compose pour l'alerte groupée #10728.
+        """
+        precheck = getattr(self.migrations, "precheck", None)
+        if not callable(precheck) or not rows:
+            return
+        from . import train_migrations
+        try:
+            layout = train_migrations.layout(self.repository.project)
+        except Exception:
+            return
+        if layout is None:
+            return
+        path = getattr(getattr(self.repository, "clone", None), "path", "")
+        if not path:
+            return
+        try:
+            if any(not train_migrations.commit_present(path, row.get("frozen_sha") or "")
+                   for row in rows):
+                self.repository.check_members(self.target_branch, rows)
+        except Exception:
+            return
+        try:
+            base = base or self.target()
+            top = train_migrations.maximum(path, base, layout)
+            lots = [int(row["work_item_id"]) for row in rows]
+            wave = self.wave()
+            ceded = frozenset(self.__dict__.get("_ceded", ()))
+        except Exception:
+            return
+        for index, row in enumerate(rows):
+            try:
+                added = train_migrations.precheck_additions(
+                    path, base, row.get("frozen_sha") or "", layout)
+            except Exception:
+                return
+            if added is None:
+                return
+            if not added:
+                continue
+            first = top + 1
+            if first + len(added) - 1 > train_migrations.MAX_NUMBER:
+                return
+            try:
+                self.migrations.scope(before=lots[:index], after=lots[index + 1:],
+                                      wave=wave, ceded=ceded)
+            except Exception:
+                return
+            try:
+                for offset, (old, _name) in enumerate(added):
+                    if precheck(row, old, first + offset, layout) is False:
+                        return
+            except MemberDeferred:
+                raise
+            except Exception:
+                return
+            top = first + len(added) - 1
+
     def sync(self, base):
         return self.repository.main_sync(self.target_branch, base)
 
