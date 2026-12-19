@@ -260,7 +260,12 @@ class Engine:
         self.epoch: int | None = None
 
     def _save(self, state: dict) -> dict:
-        return self.ports.save(state, int(state.get("revision", 0)), self.epoch)
+        phase = state.get("phase")
+        if phase != self._saved_phase:
+            state["phase_started_ts"] = self._step_now
+        result = self.ports.save(state, int(state.get("revision", 0)), self.epoch)
+        self._saved_phase = phase
+        return result
 
     def _held(self):
         if self.ports.acquire(self.epoch) != self.epoch:
@@ -467,6 +472,8 @@ class Engine:
             return {"result": "busy"}
         self.epoch = epoch
         state = self.ports.load()
+        self._saved_phase = (state or {}).get("phase")
+        self._step_now = now
         try:
             if state is not None and (state["source"], state["target"]) != (self.source, self.target):
                 raise TrainError("persisted train belongs to another repository or target")
