@@ -60,11 +60,12 @@ auteurs, avec les mêmes exceptions du canon §2 :
   qui survit, ou une lecture impossible, garde l'exclusion ;
 * un lot empilé sur la tête gelée d'un parent — prérequis déclaré ou membre
   du même paquet — lit `parent..tête` (#4343/#4478) : les commits du parent,
-  relus sur sa propre tête, ne sont ni auteurs ni inconnus de l'enfant. La
-  porte de fusion ne retire cette tête que si la **propre porte du parent**
-  est satisfaite sur elle (`merge_queue._admitted_stacked_parents`) ; un
-  parent jamais relu ou bloqué reste dans le périmètre de l'enfant. Le doute
-  (parent, gel ou objet illisible) conserve l'auteur ;
+  relus sur sa propre tête, ne sont ni auteurs ni inconnus de l'enfant.
+  #10842 : la désignation, la porte et l'admission au train lisent la même
+  borne ; tant que le parent n'a pas atterri (ni admis dans le même
+  véhicule), l'enfant attend avec la cause `blocked_by #N`
+  (`stacked_blockers`), jamais fusionné sur un contenu que sa porte n'a pas
+  compté. Le doute (parent, gel ou objet illisible) conserve l'auteur ;
 * un ancien commit sans reçu et sans attribution ne bloque plus quand son
   contenu a disparu, ou quand le même auteur l'a réémis avec reçu exact et
   patch-id verbatim identique dans la plage courante (#3301, constat
@@ -1910,10 +1911,10 @@ def stacked_parents(db, item: Mapping, repo: str, head: str) -> list[dict]:
     git) ne retire rien : le doute conserve les auteurs.
 
     Comme #3513 pour les têtes des membres admis, une tête absente de
-    l'historique de `head` ne retire aucun commit. La porte de fusion ne
-    retire en plus que les parents dont la **propre porte** est satisfaite
-    (`merge_queue._admitted_stacked_parents`) : un parent jamais relu ou
-    bloqué reste dans le périmètre de l'enfant.
+    l'historique de `head` ne retire aucun commit. #10842 : la désignation,
+    la porte de fusion et l'admission au train retirent toutes ces têtes ; un
+    parent ouvert hors du véhicule fait attendre l'enfant
+    (`stacked_blockers`), jamais relire ses commits.
     """
     lot = int((item or {}).get("id") or 0)
     if not lot:
@@ -1964,6 +1965,54 @@ def stacked_parent_heads(db, item: Mapping, repo: str, head: str) -> tuple[str, 
     """Les SHA des têtes gelées des parents d'empilement (#4478)."""
     return tuple(entry["frozen"] for entry in
                  stacked_parents(db, item, repo, head))
+
+
+def stacked_blockers(repo: str, parents, covered=()) -> list[dict]:
+    """Les parents d'empilement qui retiennent encore l'enfant (#10842).
+
+    Option (b) du lot : les deltas d'un parent ouvert sont exclus partout
+    (désignation, porte, admission) et l'enfant attend son atterrissage. Le
+    canon §2 (« independence is never assumed ») interdit l'autre lecture
+    sans relecture : ces deltas ne sont relus que sur la tête du parent, et
+    l'enfant ne peut donc pas les faire atterrir avant lui. Un parent déjà
+    fusionné n'est plus rendu par `stacked_parents` ; un parent couvert par
+    une tête admise du même véhicule (`covered`, #3513 : sa tête gelée en est
+    l'ancêtre ou l'égale) atterrit avec l'enfant et ne le retient pas.
+
+    Rend les entrées de `parents` qui retiennent, une par lot."""
+    heads = []
+    for scope in covered or ():
+        sha = scope.get("head") if isinstance(scope, Mapping) else scope
+        sha = _read_local_commit(repo, str(sha or "")) if sha else ""
+        if sha:
+            heads.append(sha)
+    out: list[dict] = []
+    seen: set = set()
+    for parent in parents or ():
+        lot = int((parent or {}).get("lot") or 0)
+        frozen = str((parent or {}).get("frozen") or "")
+        if not lot or lot in seen:
+            continue
+        if any(canon.git_contains(repo, frozen, sha) for sha in heads):
+            continue
+        seen.add(lot)
+        out.append(dict(parent))
+    return out
+
+
+def blocked_by_text(blockers) -> str:
+    """La cause explicite d'un lot retenu par un parent ouvert (#10842)."""
+    rows = list(blockers or ())
+    if not rows:
+        return ""
+    lots = ", ".join("#%d" % int(row["lot"]) for row in rows)
+    heads = "; ".join("lot #%d frozen %s" % (int(row["lot"]),
+                                              str(row.get("frozen") or "")[:12])
+                      for row in rows)
+    return ("blocked_by %s: the frozen head embeds the freeze of an open lot not "
+            "yet landed in the target (%s); its deltas are reviewed on its own "
+            "head, never counted for this lot (canon §2: independence is never "
+            "assumed): this lot waits for %s to land" % (lots, heads, lots))
 
 
 def _applied_in(repo: str, target: str, sha: str) -> bool:
