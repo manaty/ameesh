@@ -491,6 +491,13 @@ class Engine:
                 % (state["plan"]["head"][:12], at(pushed), at(deadline),
                    RUN_QUEUE_MAX_S // 60, minutes, RUN_BOUND_MARGIN_S // 60))
 
+    def _unfindable_terminal(self, state, why):
+        """#10823 : plan en échec « run introuvable » ; le runner alerte le
+        pilote par courrier (B ameesh-dev3 : `notify` n'est qu'un journal)."""
+        result = self._drained_terminal(state, why, stage="run-introuvable")
+        result["unfindable"] = True
+        return result
+
     def _waiting(self, result, state):
         """#8541 (B cx2 #237798) : une attente sans run dû prouvé n'a aucun
         `ci-terminal` garanti pour la réveiller ; le service repasse vite."""
@@ -587,8 +594,7 @@ class Engine:
                                                   stage="dispatch")
                 unfindable = self._run_unfindable(state, ci, now)
                 if unfindable:
-                    return self._drained_terminal(state, unfindable,
-                                                  stage="run-introuvable")
+                    return self._unfindable_terminal(state, unfindable)
                 if ci["status"] == "absent":
                     # Une publication existe : la CI a pu partir et peut
                     # encore apparaître. L'alerte de durée (option du
@@ -765,8 +771,7 @@ class Engine:
                 ci = self._ci(state)
                 unfindable = self._run_unfindable(state, ci, now)
                 if unfindable:
-                    return self._drained_terminal(state, unfindable,
-                                                  stage="run-introuvable")
+                    return self._unfindable_terminal(state, unfindable)
                 if ci.get("status") in ("pending", "absent"):
                     return {"result": "ci", "plan": state["plan"]}
                 state["attempts"][-1]["ci"] = ci
@@ -1339,7 +1344,7 @@ class Engine:
                 + self._unsent_reason(state), stage="dispatch")
         unfindable = self._run_unfindable(state, ci, deadline if now is None else now)
         if unfindable:
-            return self._drained_terminal(state, unfindable, stage="run-introuvable")
+            return self._unfindable_terminal(state, unfindable)
         if ci["status"] in ("pending", "absent"):
             return {"result": "draining", "plan": state["plan"]}
         return self._drained_terminal(

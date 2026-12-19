@@ -6,12 +6,15 @@ libère est une borne, pas une absence : poussée confirmée + mise en file +
 plus grand `timeout-minutes` dû (lu à la tête) + marge. Après la borne, seule
 une lecture réussie (même vide) libère ; une API en erreur ne libère rien.
 """
+import json
 import os
 import subprocess
 import tempfile
+import types
 import unittest
+from unittest import mock
 
-from ameesh import train, train_ci
+from ameesh import train, train_ci, train_runner
 from .test_1467_train import MemoryPorts, row
 
 PUSHED = 3600
@@ -215,6 +218,77 @@ class WorkflowBoundTest(unittest.TestCase):
                 self.bound({".github/workflows/a.yml": text})
         with self.assertRaises(train.TrainError):
             self.bound({".github/workflows/a.yml": "jobs:\n  x:\n    uses: ./.github/workflows/a.yml\n"})
+
+
+class PendingMeansRunningTest(unittest.TestCase):
+    """B ameesh-dev3 sur 6b685f399268 : un refus différé par un workflow
+    absent n'est pas un run en cours ; seul un run non terminal retient."""
+    plan = dict(head="b" * 40, base="a" * 40, tree="c" * 40, branch="integration/train-x")
+
+    def read(self, runs_by_workflow):
+        def gh(args):
+            path = args[-1]
+            name = path.split("/workflows/", 1)[1].split("/", 1)[0] \
+                if "/workflows/" in path else ""
+            return types.SimpleNamespace(returncode=0, stdout=json.dumps(
+                [dict(workflow_runs=runs_by_workflow.get(name, []))]), stderr="")
+        ci = train_ci.GitHub("o/r", tuple(train_ci.Workflow(
+            ".github/workflows/%s" % name, ("suite",), "workflow_dispatch",
+            sources=((".github/workflows/%s" % name, "d" * 40),))
+            for name in ("a.yml", "b.yml")), gh=gh)
+        with mock.patch.object(train_ci.GitHub, "verify"):
+            return ci.read(self.plan)
+
+    def make_run(self, status, conclusion=None):
+        return dict(id=7, head_sha=self.plan["head"], path=".github/workflows/a.yml",
+                    event="workflow_dispatch", status=status, conclusion=conclusion,
+                    head_branch=self.plan["branch"])
+
+    def test_a_cancelled_run_beside_an_absent_workflow_is_not_running(self):
+        proof = self.read({"a.yml": [self.make_run("completed", "cancelled")]})
+        self.assertEqual(proof["status"], "absent")
+        self.assertIs(proof["pending"], False)
+
+    def test_an_in_progress_run_is_running(self):
+        proof = self.read({"a.yml": [self.make_run("in_progress")]})
+        self.assertEqual(proof["status"], "absent")
+        self.assertIs(proof["pending"], True)
+        self.assertIs(self.read({})["pending"], False)
+
+
+class PilotAlertTest(unittest.TestCase):
+    """B ameesh-dev3 : `notify` n'est qu'un journal ; le pilote reçoit un
+    courrier, une fois par plan."""
+
+    def passage(self):
+        passage = object.__new__(train_runner.Passage)
+        passage.cfg, passage.owner = object(), "runner@h"
+        passage.project = types.SimpleNamespace(name="ameesh", target="main")
+        passage.notify = mock.Mock()
+        return passage
+
+    def test_run_introuvable_mails_the_pilot_once_per_plan(self):
+        result = dict(result="invalidated", unfindable=True, error="run introuvable: x",
+                      plan=dict(id="e69f", head="b" * 40,
+                                members=[dict(work_item_id=12)]))
+        with mock.patch("ameesh.train_canon.pilot_of",
+                        return_value=lambda db: "pilote"), \
+                mock.patch("ameesh.mail.send") as send:
+            self.passage()._notify_unfindable(object(), result)
+            self.passage()._notify_unfindable(object(), dict(result="invalidated",
+                                                             error="autre"))
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[2], "pilote")
+        self.assertIn("run introuvable", send.call_args.args[3])
+        self.assertIn("#12", send.call_args.args[3])
+        self.assertEqual(send.call_args.kwargs["idempotency_key"],
+                         "train-run-introuvable:e69f:pilote")
+
+    def test_an_alert_failure_never_breaks_the_pass(self):
+        passage = self.passage()
+        with mock.patch("ameesh.train_canon.pilot_of", return_value=lambda db: None):
+            passage._notify_unfindable(object(), dict(unfindable=True, plan={}))
+        self.assertIn("run introuvable alert failed", passage.notify.call_args.args[0])
 
 
 if __name__ == "__main__":

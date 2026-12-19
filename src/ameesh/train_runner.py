@@ -424,6 +424,7 @@ class Passage:
         result = refused if refused is not None else self._step(runtime, now)
         self._notify_paused(db, runtime, result)
         self._notify_incident(db, result)
+        self._notify_unfindable(db, result)
         self._notify_migration_blocked(db, runtime)
         return result
 
@@ -442,6 +443,7 @@ class Passage:
         result = refused if refused is not None else self._step(runtime, now)
         self._notify_paused(db, runtime, result)
         self._notify_incident(db, result)
+        self._notify_unfindable(db, result)
         self._notify_migration_blocked(db, runtime)
         deadline = now + IDLE_RECHECK_S
         if isinstance(result, dict) and result.get("result") in ("landed", "invalidated",
@@ -498,6 +500,34 @@ class Passage:
                    ", ".join(runs) or "aucun run disponible", plan_id))
         mail.send(db, "ameesh", recipient, body,
                   idempotency_key="train-paused:%s:%s" % (plan_id, recipient))
+
+    def _notify_unfindable(self, db, result):
+        """#10823 : un plan terminé « run introuvable » est signalé au pilote,
+        une fois par plan (clé d'idempotence). La passe est déjà jouée : un
+        échec d'alerte est signalé, jamais remonté."""
+        if not isinstance(result, dict) or result.get("unfindable") is not True:
+            return
+        plan = result.get("plan") or {}
+        try:
+            from . import mail, train_canon
+            recipient = train_canon.pilot_of(self.cfg, self.project.name)(db)
+            if not recipient:
+                raise train.TrainError("no project pilot recipient")
+            lots = ", ".join("#%s" % row.get("work_item_id")
+                             for row in plan.get("members", [])) or "aucun"
+            body = ("Train %s (%s) : run introuvable, plan %s (lots %s) terminé en "
+                    "échec sans promotion ; la cible est rendue et le train "
+                    "recompose.\n%s\nVérifier les runs de la tête %s à la forge "
+                    "(filtre head_sha) : un run apparu plus tard n'est pas une preuve "
+                    "de ce paquet." % (self.project.name, self.project.target,
+                                       plan.get("id") or "?", lots, result.get("error"),
+                                       plan.get("head") or "?"))
+            mail.send(db, "ameesh", recipient, body,
+                      idempotency_key="train-run-introuvable:%s:%s"
+                      % (plan.get("id") or plan.get("head"), recipient))
+        except Exception as exc:  # noqa: BLE001 - une alerte ne casse pas la passe
+            self._say_once("run-unfindable-alert-failed",
+                           "run introuvable alert failed: %s" % exc, None)
 
     def _notify_migration_blocked(self, db, runtime):
         """Alert the project pilot when ready members hit an L122 reservation.

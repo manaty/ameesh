@@ -1664,6 +1664,8 @@ class GitHub:
     def read(self, plan):
         self.verify(plan)
         evidence, pending, red, absent = [], False, False, False
+        #: #10823 : un run dû existe et n'est pas terminé.
+        running = False
         #: #10691 : un run, quel qu'il soit, existe pour un workflow dû.
         ran = False
         due = self._due(plan)
@@ -1691,7 +1693,7 @@ class GitHub:
                 # dispatch) are all owed: the newest carries the verdict, but
                 # the target is not released while any of them still runs.
                 if any(other.get("status") != "completed" for other in runs):
-                    pending = True
+                    pending = running = True
                     continue
                 run = max(runs, key=lambda r: (int(r["id"]), int(r.get("run_attempt", 1))))
                 attempt = int(run.get("run_attempt", 1))
@@ -1768,12 +1770,21 @@ class GitHub:
             # Un refus terminal est prouvé mais un run dû court encore : la
             # passe suivante relira et conclura (jamais deux CI de paquet).
             pending = True
+            # #10823 (B ameesh-dev3) : un refus différé par un seul workflow
+            # absent ne court pas ; seul un run non terminal retient la cible.
+            # Les workflows après le refus ne sont pas lus : leur absence
+            # aussi est relevée, pour que la borne s'applique.
+            for workflow in due:
+                runs = self._runs(plan, workflow)
+                absent = absent or not runs
+                running = running or any(run.get("status") != "completed"
+                                         for run in runs)
         status = "absent" if absent else "pending" if pending else "red" if red else "green"
         proof = dict(head=plan["head"], tree=plan["tree"],
                      complete=not absent and not pending,
                      status=status, workflows=evidence,
                      # #10823 : `absent` masque un run dû encore en cours.
-                     pending=pending)
+                     pending=running)
         if doc_only:
             proof["doc_only"] = True
         if absent and not ran:
