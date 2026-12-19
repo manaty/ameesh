@@ -15,8 +15,8 @@ import unittest
 from unittest import mock
 
 from ameesh import release, release_cutoff
-from tests.test_10733_release_busy_transient import (AG1, AG2, NOW, SHA,
-                                                     ReportTest, holder, iso)
+from tests import test_10733_release_busy_transient as base
+from tests.test_10733_release_busy_transient import AG1, AG2, NOW, SHA, holder, iso
 
 AG3 = "ameesh-agents-3"
 
@@ -60,7 +60,7 @@ class CandidatesReadTest(unittest.TestCase):
         self.assertEqual(release._staging_candidates(self.project("")), [])
 
 
-class HandoffReportTest(ReportTest):
+class HandoffReportTest(base.ReportTest):
     """Reuses the #10733 harness; every inherited case still holds."""
 
     def report(self, *args, candidates=(), **kwargs):
@@ -128,8 +128,6 @@ class HandoffReportTest(ReportTest):
         self.assert_called_once_info(send)
         self.assertIn("Coupure 1.46.0 faite", send.call_args.args[3])
 
-
-del ReportTest
 
 if __name__ == "__main__":
     unittest.main()
