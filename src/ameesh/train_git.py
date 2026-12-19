@@ -17,6 +17,17 @@ from .canon import FETCH_TIMEOUT, GitError
 from .train import MemberDeferred, TrainError, TrainObjectMissing, digest, identity
 
 
+def _stacked_on(stacked, files) -> str:
+    """#10854 : the composed members of this stack that changed a conflicting
+    file, or the target base when none did (the reason names the culprit)."""
+    files = set(files or ())
+    if not stacked:
+        return ""
+    culprits = ["#%s" % lot for lot, changed in stacked if files & set(changed)]
+    return ("; stacked on %s" % ", ".join(culprits) if culprits
+            else "; no stacked member changed these files")
+
+
 class Repository:
     def __init__(self, project, replayer, *, transports=None, migrations=None):
         self.project, self.clone = project, replayer
@@ -48,6 +59,23 @@ class Repository:
         if proc.returncode not in (0, 1):
             raise TrainError("cannot compare main with the target base")
         return proc.returncode == 0
+
+    def embedded(self, rows):
+        """#10854 : (lot, embedded lot) for each member whose freeze contains
+        another member's freeze; the embedding lot is composed after it.
+
+        An unreadable pair (object not fetched yet) yields no edge: ordering
+        never refuses, the composition still checks every merge."""
+        pairs = []
+        for row in rows:
+            for other in rows:
+                if other is row or other["frozen_sha"] == row["frozen_sha"]:
+                    continue
+                proc = resolutions._run(self.clone.path, "merge-base", "--is-ancestor",
+                                        other["frozen_sha"], row["frozen_sha"])
+                if proc.returncode == 0:
+                    pairs.append((int(row["work_item_id"]), int(other["work_item_id"])))
+        return pairs
 
     def _fresh_main(self):
         try:
@@ -176,7 +204,7 @@ class Repository:
         return tree
 
     def compose(self, target, base, rows, nonce="", *, transports=None,
-                migrations=None, sync=None):
+                migrations=None, sync=None, wave=None, ceded=()):
         branch = self._guard(target)
         if not rows or self.target(branch) != base:
             raise TrainError("composition requires members and the exact current base")
@@ -194,6 +222,10 @@ class Repository:
         migration_layout = train_migrations.layout(self.project)
         recorded_migrations = []
         head, receipts = base, []
+        # #10854 : what each composed member changed, to name the one a later
+        # conflict comes from
+        stacked = []
+        lots = [int(row["work_item_id"]) for row in rows]
         if sync is not None:
             tree = self._merge_sync(base, sync["sha"])
             sync_head = self._commit(tree, [base, sync["sha"]],
@@ -204,7 +236,12 @@ class Repository:
                 raise TrainError("reconstructed main sync differs from persisted intent")
             sync = dict(sync, head=sync_head, tree=tree)
             head = sync_head
-        for row in rows:
+        for index, row in enumerate(rows):
+            scope = getattr(self.migrations, "scope", None)
+            if callable(scope):
+                scope(before=lots[:index], after=lots[index + 1:], wave=wave or (),
+                      ceded=ceded)
+            before_member = head
             expected = next((r for r in pending if isinstance(r, dict) and
                              digest(r.get("admission")) == digest(identity(row))), None)
             receipt = (self._transport(branch, row, head, expected=expected)
@@ -216,6 +253,8 @@ class Repository:
                     train_migrations.guard_transport(
                         self.clone.path, head, receipt["head"], migration_layout, row)
                 head = receipt["head"]
+                stacked.append((row["work_item_id"], land.changed(
+                    self.clone.path, before_member, head) or []))
                 receipts.append(receipt)
                 if expected is not None:
                     pending.remove(expected)
@@ -226,9 +265,11 @@ class Repository:
                 # A resolution needs exact-delta qualification before the
                 # adapter can accept it; never inherit a pair's old approval.
                 raise MemberDeferred(row, "train conflict needs a reviewed delta: "
-                                 "#%s base=%s frozen=%s state=%s files=%s" % (
+                                 "#%s base=%s frozen=%s state=%s files=%s%s%s" % (
                                      row["work_item_id"], head, row["frozen_sha"],
-                                     merged["state"], ", ".join(merged.get("files", ()))))
+                                     merged["state"], ", ".join(merged.get("files", ())),
+                                     _stacked_on(stacked, merged.get("files", ())),
+                                     ": " + merged["error"] if merged.get("error") else ""))
             # Stable intermediate identities let an exact transport context
             # survive reconstruction after the first publication was lost.
             tree = plan_git._out(self.clone.path, "rev-parse", merged["sha"] + "^{tree}")
@@ -253,6 +294,8 @@ class Repository:
             head = self._commit(tree, list(dict.fromkeys([head, row["frozen_sha"]])),
                 "Train intermediate\n\n" + json.dumps(dict(source=self.source,
                     target=branch, base=head, admission=identity(row)), sort_keys=True))
+            stacked.append((row["work_item_id"],
+                            land.changed(self.clone.path, before_member, head) or []))
         if pending:
             raise TrainError("persisted transport no longer belongs to this composition")
         if pending_migrations:

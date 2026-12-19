@@ -23,7 +23,7 @@ from dataclasses import dataclass
 
 from . import migrations, plan_git, resolutions, staging_migrations
 from .db import DbError, is_unique_violation
-from .train import MemberDeferred, TrainError
+from .train import HolderFirst, MemberDeferred, TrainError
 
 #: a numbered migration file, any width (Nexlink 3, ameesh 4)
 MIGRATION = re.compile(r"^(\d+)_(.+)\.sql$")
@@ -538,6 +538,22 @@ class Allocator:
         # #10724 : the project pilot reader, read once and before any transfer
         # transaction (the registry is never read under the repository lock).
         self._pilot_reader, self._pilot = pilot, None
+        self._before = self._after = self._wave = self._ceded = frozenset()
+
+    def scope(self, *, before=(), after=(), wave=(), ceded=()) -> None:
+        """#10854 : the member being composed sits after the lots ``before``
+        and ahead of ``after`` in this plan; ``wave`` are the lots of this
+        train (queued or ejected) that the train renumbers at their own
+        composition. A legacy number held by a lot ``before`` (a stale slot of
+        an earlier pass) or by a lot of the wave absent from this plan
+        (deferred in this pass) is ceded to the member; a number held by a
+        lot ``after`` makes the composition try that lot first, unless the
+        composition already asked it to cede (``ceded``: it depends on the
+        member it blocks)."""
+        self._ceded = frozenset(int(lot) for lot in ceded)
+        self._before = frozenset(int(lot) for lot in before)
+        self._after = frozenset(int(lot) for lot in after)
+        self._wave = frozenset(int(lot) for lot in wave)
 
     def pilot(self) -> str:
         if self._pilot is None:
@@ -566,6 +582,8 @@ class Allocator:
         if self._named(row, path, old, number, target, base):
             return
         pilot = self.pilot()
+        lot = int(row["work_item_id"])
+        ready = (self._before | (self._wave - self._after) | self._ceded) - {lot}
         try:
             work.reserve_migration(
                 self.db, row["work_item_id"], number, repo=path, cfg=self.cfg,
@@ -574,10 +592,14 @@ class Allocator:
                 preempt=lambda tx, holder, member, after: self._notify_transfer(
                     tx, holder, member, after, target.label(number), pilot,
                     row.get("frozen_sha") or ""),
-                preempt_context="frozen %s" % (row.get("frozen_sha") or "unknown"))
+                preempt_context="frozen %s" % (row.get("frozen_sha") or "unknown"),
+                preempt_wave=ready)
         except work.WorkError as exc:
-            raise MemberDeferred(row, _DEFERRED % (
-                target.label(old), target.label(number), exc)) from exc
+            reason = _DEFERRED % (target.label(old), target.label(number), exc)
+            held = reservation_holder(reason)
+            if held and held[1].isdigit() and int(held[1]) in self._after:
+                raise HolderFirst(row, reason, int(held[1])) from exc
+            raise MemberDeferred(row, reason) from exc
         except Exception as exc:
             raise TrainError("cannot reserve migration %s -> %s for lot #%s: %s" % (
                 target.label(old), target.label(number), row["work_item_id"], exc)) from exc
@@ -595,11 +617,14 @@ class Allocator:
                                         if name))
         if not recipients:
             raise TrainError("no recipient for the transfer notice of lot #%s" % holder["id"])
-        body = ("Train : la migration %s réservée par le lot #%s (P%s, %s, non prêt) est cédée "
+        # #10854 : un détenteur validé est un lot du même train, pas un lot non prêt
+        body = ("Train : la migration %s réservée par le lot #%s (P%s, %s, %s) est cédée "
                 "au lot prêt #%s (P%s, gel %s), sous le verrou du dépôt. Le lot #%s sera "
                 "renuméroté à sa propre composition par le train ; aucun geste n'est requis "
                 "(#10724)."
-                % (label, holder["id"], holder["priority"], holder["state"], member["id"],
+                % (label, holder["id"], holder["priority"], holder["state"],
+                   "en file du même train" if holder["state"] == "validated" else "non prêt",
+                   member["id"],
                    member["priority"], frozen or "inconnu", holder["id"]))
         for recipient in recipients:
             mail.send(tx, "ameesh", recipient, body, work_item_id=str(holder["id"]),

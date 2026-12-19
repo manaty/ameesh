@@ -133,7 +133,30 @@ class Runtime:
         return rows
 
     def dependencies(self, rows):
-        return self.admissions.dependencies(rows)
+        """Declared prerequisites, plus #10854: a lot whose freeze embeds
+        another member's freeze is composed after it."""
+        edges = list(self.admissions.dependencies(rows))
+        embedded = getattr(self.repository, "embedded", None)
+        pairs = embedded(rows) if callable(embedded) else ()
+        if isinstance(pairs, list):
+            edges += [dict(work_item_id=lot, blocker_id=blocker, blocking=True)
+                      for lot, blocker in pairs]
+        return edges
+
+    def cede(self, holder):
+        """#10854: a later member that depends on the lot it blocks cedes the
+        number at the next composition of this passage."""
+        self.__dict__.setdefault("_ceded", set()).add(int(holder))
+
+    def wave(self):
+        """#10854: lots of this train renumbered at their own composition."""
+        reader = getattr(self.admissions, "wave", None)
+        rows = reader() if callable(reader) else ()
+        if not isinstance(rows, list):
+            return frozenset()
+        return frozenset(int(row["work_item_id"]) for row in rows
+                         if row["source"] == self.repository.source
+                         and merge_queue._remote_branch(row["target"]) == self.target_branch)
 
     def plan_faults(self, plan):
         """#8096 : fautifs explicitement nommés pour ce plan paused (journal)."""
@@ -165,7 +188,12 @@ class Runtime:
         return self.repository.main_sync(self.target_branch, base)
 
     def compose(self, base, rows, nonce, sync=None):
-        return self.repository.compose(self.target_branch, base, rows, nonce, sync=sync)
+        # #10854 : the wave and the cessions, only when the passage has some
+        context = {key: value for key, value in (
+            ("wave", self.wave()), ("ceded", frozenset(self.__dict__.get("_ceded", ()))))
+            if value}
+        return self.repository.compose(self.target_branch, base, rows, nonce, sync=sync,
+                                       **context)
 
     def preflight(self, plan):
         """#8305/#10599: defer the only lot whose composed delta breaks CI or privacy.
