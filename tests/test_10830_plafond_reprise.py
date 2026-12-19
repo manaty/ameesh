@@ -21,7 +21,8 @@ import os
 import unittest
 from unittest import mock
 
-from ameesh import adapters, alert_briefs, exploitation, mechanics, registry, storage, work
+from ameesh import (adapters, alert_briefs, exploitation, mechanics, registry, reprise,
+                    storage, work)
 from ameesh.runner import AgentWorker, Runner
 
 from .support import FAKEBIN, PgTestCase
@@ -186,6 +187,67 @@ class PlafondRepriseRunnerTest(_Base):
         self.assertIn("cap-sur", alert["detail"])
         self.assertIn("#%s" % lot, alert["detail"])
         self.assertIn("800000", alert["detail"])
+
+    _CAP_DOC = ("session:\n  max_tokens: 150000\n"
+                "  resume_max_input_tokens: 500000\n")
+
+    def test_brief_indisponible_la_session_est_gardee(self):
+        # B ameesh-cx2 #56665 : sans brief, l'ancienne session n'est pas oubliée.
+        worker = self._worker("cap-sans-brief")
+        with mock.patch.object(mechanics, "configured",
+                               return_value=document(self._CAP_DOC)):
+            self.assertTrue(self._tour(worker, reread=800_000))
+            with mock.patch.object(reprise, "deterministic_brief",
+                                   side_effect=RuntimeError("panne")):
+                self.assertTrue(self._tour(worker, kind="idle", reread=800_000,
+                                           new_session="sess-10830-b"))
+        argv = self.turns()[-1]["argv"]
+        self.assertIn("--resume", argv)
+        self.assertIn("sess-10830-a", argv)
+        self.assertEqual(self._events("cap-sans-brief"), [])
+
+    def test_brief_non_persiste_la_session_est_gardee(self):
+        # B ameesh-cx2 #56665 : brief non écrit sur disque, session gardée.
+        worker = self._worker("cap-sans-disque")
+        with mock.patch.object(mechanics, "configured",
+                               return_value=document(self._CAP_DOC)):
+            self.assertTrue(self._tour(worker, reread=800_000))
+            with mock.patch.object(AgentWorker, "_resume_keep", return_value=False):
+                self.assertTrue(self._tour(worker, kind="idle", reread=800_000,
+                                           new_session="sess-10830-b"))
+        argv = self.turns()[-1]["argv"]
+        self.assertIn("--resume", argv)
+        self.assertIn("sess-10830-a", argv)
+        self.assertEqual(registry.get(self.db, "cap-sans-disque")["session_id"],
+                         "sess-10830-a")
+        self.assertEqual(self._events("cap-sans-disque"), [])
+
+    def test_brief_sur_disque_avant_l_oubli(self):
+        # B ameesh-cx2 #56665 : un arrêt juste après l'oubli retrouve le brief.
+        worker = self._worker("cap-panne")
+        pending = worker._path(AgentWorker.RESUME_PENDING)
+        vu = []
+        real_clear = registry.clear_session
+
+        def clear(*args, **kwargs):
+            with open(pending, encoding="utf-8") as fh:
+                vu.append(json.load(fh))
+            return real_clear(*args, **kwargs)
+
+        with mock.patch.object(mechanics, "configured",
+                               return_value=document(self._CAP_DOC)):
+            self.assertTrue(self._tour(worker, reread=800_000))
+            with mock.patch.object(registry, "clear_session", side_effect=clear):
+                self.assertTrue(worker._resume_turn_over_cap(
+                    {"kind": "idle"}, "sess-10830-a", "claude", ""))
+        self.assertEqual(len(vu), 1)
+        self.assertEqual(vu[0]["origin"], "ameesh")
+        self.assertTrue(vu[0]["continuation"])
+        self.assertTrue(vu[0]["resume"])
+        # redémarrage : le worker relit le brief resté en attente
+        worker.resume_summary = ""
+        worker._resume_load()
+        self.assertEqual(worker.resume_summary, vu[0]["resume"])
 
     def test_le_plafond_touche_toute_reprise_de_tour_de_travail(self):
         for index, kind in enumerate(("prompt", "mail", "urgent", "suite", "idle")):

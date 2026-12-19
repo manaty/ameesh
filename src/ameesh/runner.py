@@ -5843,11 +5843,29 @@ class AgentWorker(threading.Thread):
         if over_usd:
             parts.append("estimated cost $%.2f > cap $%.2f" % (estimated, cap_usd))
         motif = "resume turn over cost cap: " + "; ".join(parts)
+        # Le brief est produit et gardé sur disque AVANT l'oubli (#389 r1) : un
+        # brief indisponible ou non persisté garde l'ancienne session (#389 r2).
+        try:
+            from . import reprise
+            brief = reprise.deterministic_brief(
+                self.cfg, self.db, self.agent, session=session, account=compte,
+                reason=motif,
+                consigne="This turn's instruction follows this brief: resume your "
+                         "work from there.")
+        except Exception as exc:  # noqa: BLE001 — sans brief, la session est gardée
+            log_async("[%s] resume cap: session %s kept, deterministic brief "
+                      "unavailable (%s)" % (self.name, session, exc))
+            return False
+        if not brief or not self._resume_keep(brief, "ameesh", continuation=True):
+            log_async("[%s] resume cap: session %s kept, brief not kept on disk"
+                      % (self.name, session))
+            return False
         # Oubli fencé par le bail (L11 B3) : bail perdu, rien n'est touché.
         if not registry.clear_session(self.db, self.name, self.runner.runner_id,
                                       self.epoch):
             log_async("[%s] resume cap: session %s kept (lease lost)"
                       % (self.name, session))
+            self._resume_drop()
             return False
         try:
             os.unlink(self._path("session"))  # sinon `current_session` le relirait
@@ -5856,19 +5874,6 @@ class AgentWorker(threading.Thread):
         self.agent = registry.get(self.db, self.name) or self.agent
         self._reset_session_counts()
         self._state_note("session_harness", "")
-        try:
-            from . import reprise
-            brief = reprise.deterministic_brief(
-                self.cfg, self.db, self.agent, session=session, account=compte,
-                reason=motif,
-                consigne="This turn's instruction follows this brief: resume your "
-                         "work from there.")
-            if not self._resume_keep(brief, "ameesh", continuation=True):
-                self.resume_summary, self.resume_origin = brief, "ameesh"
-                self.resume_continuation = True
-        except Exception as exc:  # noqa: BLE001 — un brief manquant n'empêche pas l'oubli
-            log_async("[%s] deterministic resume brief unavailable (%s)"
-                      % (self.name, exc))
         cost_txt = ("$%.2f" % estimated) if estimated is not None else "unknown"
         lot_txt = ("lot #%s" % lot) if lot else "no lot"
         detail = (
