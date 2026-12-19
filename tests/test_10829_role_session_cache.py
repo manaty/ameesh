@@ -98,6 +98,46 @@ class RepriseOuBriefTest(l165c._Base):
                 finally:
                     worker.watchdog_stop.set()
 
+    def test_politique_taille_session_de_role_froide_brief_neuf(self):
+        """Hors `par-lot` (`taille`), le tour sans lot ne passe pas par la
+        bascule : sa session de rôle froide ouvre aussi un brief neuf ; une
+        session notée pour un lot reste reprise."""
+        from ameesh import storage
+        for minutes, reprise in ((50, True), (120, False)):
+            with self.subTest(minutes=minutes):
+                name = "w10829t%d" % minutes
+                worker = self._worker(name)
+                try:
+                    storage.of(self.db).operations.set_settings(
+                        name, {"session_policy": "taille"})
+                    worker.agent = registry.get(self.db, name)
+                    self._tour_sans_lot(worker, "sess-1")
+                    self._silence(name, "sess-1", minutes)
+                    argv = self._tour_sans_lot(worker, "sess-2")
+                    if reprise:
+                        self.assertEqual(argv[argv.index("--resume") + 1], "sess-1")
+                    else:
+                        self.assertNotIn("--resume", argv)
+                        self.assertIn("role session was not resumed", " ".join(argv))
+                        self.assertEqual(registry.get(self.db, name)["session_id"],
+                                         "sess-2")
+                finally:
+                    worker.watchdog_stop.set()
+        name = "w10829tlot"
+        worker = self._worker(name)
+        try:
+            storage.of(self.db).operations.set_settings(
+                name, {"session_policy": "taille"})
+            worker.agent = dict(registry.get(self.db, name),
+                                session_work_item="42")
+            with mock.patch.object(worker, "current_session", return_value="s"), \
+                    mock.patch.object(worker, "_role_session_idle") as idle:
+                spec = {"kind": "mail", "lotless": True}
+                self.assertIs(worker.rotate_for_lot(spec), spec)
+                idle.assert_not_called()
+        finally:
+            worker.watchdog_stop.set()
+
     def test_courrier_urgent_humain_harnais_et_seuil_reprennent(self):
         worker = self._worker("w10829c")
         try:

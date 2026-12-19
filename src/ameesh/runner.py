@@ -4803,6 +4803,12 @@ class AgentWorker(threading.Thread):
                         and len(projects_mod.agent_projects(self.agent)) > 1
                         and str(lot) != str((self.agent or {}).get("session_work_item") or ""))
         if self.proc is not None or (self.session_policy() != "par-lot" and not multi_switch):
+            if self.proc is None and not lot:
+                # #10829 : hors `par-lot` (politique `taille`), le tour sans lot
+                # part aussi dans la session de rôle courante ; son cache expiré
+                # pour un courrier non urgent ouvre de même un brief neuf (une
+                # session notée pour un lot reste exclue, comme en `par-lot`)
+                self._expire_idle_role_session(spec)
             return spec
         courant = str((self.agent or {}).get("session_work_item") or "").strip()
         fini = False
@@ -5115,13 +5121,21 @@ class AgentWorker(threading.Thread):
         du cache) et que le courrier n'est pas urgent, la reprendre réécrirait
         tout son cache : le tour ouvre une session neuve sur le brief
         déterministe (`_role_session_brief`). Ne lève jamais."""
-        session = self.current_session()
-        if session and not str((self.agent or {}).get("session_work_item") or "").strip():
-            motif = self._role_session_idle(spec, session)
-            if motif:
-                self._role_session_brief(session, motif)
+        if self._expire_idle_role_session(spec):
             return
         self._resume_role_session(spec)
+
+    def _expire_idle_role_session(self, spec: dict | None) -> bool:
+        """#10829 : la session active, si elle est de rôle (aucun lot noté),
+        est-elle là ? Rend True si oui ; son cache expiré pour un courrier non
+        urgent l'oublie alors pour le brief déterministe. Ne lève jamais."""
+        session = self.current_session()
+        if not session or str((self.agent or {}).get("session_work_item") or "").strip():
+            return False
+        motif = self._role_session_idle(spec, session)
+        if motif:
+            self._role_session_brief(session, motif)
+        return True
 
     def _role_session_idle(self, spec: dict | None, session: str) -> str:
         """#10829 : le motif d'ouvrir un brief neuf au lieu de reprendre la
