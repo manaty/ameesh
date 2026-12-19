@@ -1,32 +1,34 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """#10823 : le run attendu reste introuvable après une poussée confirmée.
 
-Suite de #10819 : sans run, la cible restait tenue sans fin. La preuve qui
-libère est une borne, pas une absence : poussée confirmée + mise en file +
-plus grand `timeout-minutes` dû (lu à la tête) + marge. Après la borne, seule
-une lecture réussie (même vide) libère ; une API en erreur ne libère rien.
+Suite de #10819 : sans run, la cible restait tenue sans fin. Règle mesh-design
+#261655 : borne courte lue au canon (`train.run_unfindable_seconds`, poussée +
+30 min par défaut) ; après elle, sur lecture réussie et vide, neutraliser
+(tête abandonnée, référence d'intégration retirée sous verrou) puis libérer.
+Un run apparu plus tard est annulé et ne compte jamais. API en erreur : rien
+n'est libéré.
 """
 import json
 import os
-import subprocess
-import tempfile
 import types
 import unittest
 from unittest import mock
 
-from ameesh import train, train_ci, train_runner
+from ameesh import land, mechanics, resolutions, train, train_ci, train_git, train_runner
+from . import test_1467_train as base
 from .test_1467_train import MemoryPorts, row
+from .test_l160b_radar import _git
 
 PUSHED = 3600
-MINUTES = 60
-BOUND = (PUSHED + train.RUN_QUEUE_MAX_S + MINUTES * 60 + train.RUN_BOUND_MARGIN_S)
+BOUND = PUSHED + 1800
 
 
 class BoundPorts(MemoryPorts):
     def __init__(self, rows):
         super().__init__(rows)
         self.reading = "absent"
-        self.bounds = []
+        self.retracted, self.late = [], {}
+        self.retract_error = None
 
     def ci(self, plan):
         if isinstance(self.reading, Exception):
@@ -36,9 +38,19 @@ class BoundPorts(MemoryPorts):
                     status=self.reading, workflows=[],
                     pending=self.reading == "pending")
 
-    def ci_run_bound(self, plan):
-        self.bounds.append(plan["head"])
-        return MINUTES
+    def retract(self, plan, epoch):
+        if not self.held or epoch != self.epoch:
+            raise train.TrainError("target reservation lost before train effect")
+        if self.retract_error:
+            raise train.TrainError(self.retract_error)
+        self.retracted.append(plan["head"])
+        self.effects.append(("retract", plan["head"]))
+
+    def cancel_late_runs(self, head):
+        runs = self.late.get(head, [])
+        if isinstance(runs, Exception):
+            raise runs
+        return [dict(r) for r in runs]
 
 
 class RunUnfindableTest(unittest.TestCase):
@@ -49,15 +61,17 @@ class RunUnfindableTest(unittest.TestCase):
         result = self.engine.step(PUSHED)
         self.assertEqual(result["result"], "ci", result)
         self.assertEqual(self.ports.document["ci_pushed_ts"], PUSHED)
+        self.head = self.ports.document["plan"]["head"]
 
-    def make(self):
+    def make(self, **policy):
         return train.Engine(self.ports, source="github.com/o/r", target="main",
-                            policy=train.Policy(enabled=True, build_beta=False))
+                            policy=train.Policy(enabled=True, build_beta=False, **policy))
 
     def assertHeld(self, result, expected="ci"):
         self.assertEqual(result["result"], expected, result)
         self.assertTrue(self.ports.held)
         self.assertNotIn(self.ports.document["phase"], train.TERMINAL)
+        self.assertEqual(self.ports.retracted, [])
 
     def test_run_appearing_before_the_bound_is_awaited(self):
         self.assertHeld(self.engine.step(PUSHED + 60))
@@ -65,31 +79,49 @@ class RunUnfindableTest(unittest.TestCase):
         self.assertHeld(self.engine.step(BOUND - 1))
         # Un run dû encore en cours retient la cible, borne échue ou non.
         self.assertHeld(self.engine.step(BOUND + 3600))
-        self.ports.ci_by_head[self.ports.document["plan"]["head"]] = "green"
+        self.ports.ci_by_head[self.head] = "green"
         self.ports.reading = "green"
         self.ports.fired = True
         self.assertEqual(self.engine.step(BOUND + 3601)["result"], "landed")
 
-    def test_bound_passed_with_a_successful_empty_read_fails_the_plan(self):
+    def test_bound_passed_neutralises_then_frees(self):
         self.assertHeld(self.engine.step(BOUND - 1))
         result = self.engine.step(BOUND)
         self.assertEqual(result["result"], "invalidated", result)
+        self.assertTrue(result["unfindable"])
         state = self.ports.document
         self.assertEqual(state["phase"], "invalidated")
         self.assertEqual(state["diagnosis"]["stage"], "run-introuvable")
         self.assertIn("run introuvable", state["error"])
-        self.assertIn("workflow bound 60 min", state["error"])
+        self.assertIn("integration ref retracted", state["error"])
+        # Neutraliser d'abord : le retrait a lieu sous le bail, avant la libération.
+        self.assertEqual(self.ports.retracted, [self.head])
+        self.assertEqual([e["head"] for e in state["unfindable_heads"]], [self.head])
         self.assertTrue(any("run introuvable" in n for n in self.ports.notices))
         self.assertFalse(self.ports.held)
         self.assertFalse(any(e[0] == "promote" for e in self.ports.effects))
 
+    def test_the_bound_is_read_from_the_canon(self):
+        self.ports.held = False
+        short = self.make(run_unfindable=600)
+        self.assertEqual(short.step(PUSHED + 600)["result"], "invalidated")
+        self.assertIn("(10 min)", self.ports.document["error"])
+
+    def test_failed_retraction_frees_nothing(self):
+        self.ports.retract_error = "atomic train ref retraction refused"
+        result = self.engine.step(BOUND + 60)
+        self.assertEqual(result["result"], "ci-uncertain", result)
+        self.assertTrue(self.ports.held)
+        self.assertEqual(self.ports.document["phase"], "ci")
+        self.assertFalse(self.ports.document.get("unfindable_heads"))
+        self.assertTrue(any("neutralisation failed" in n for n in self.ports.notices))
+        self.ports.retract_error = None
+        self.assertEqual(self.engine.step(BOUND + 120)["result"], "invalidated")
+        self.assertFalse(self.ports.held)
+
     def test_partial_absence_with_a_running_run_keeps_the_target(self):
         real = self.ports.ci
-
-        def partial(plan):
-            return dict(real(plan), pending=True)
-
-        self.ports.ci = partial
+        self.ports.ci = lambda plan: dict(real(plan), pending=True)
         self.assertHeld(self.engine.step(BOUND + 60))
 
     def test_bound_passed_with_an_api_error_releases_nothing(self):
@@ -98,7 +130,7 @@ class RunUnfindableTest(unittest.TestCase):
         self.assertEqual(result["result"], "refused", result)
         self.assertEqual(self.ports.document["phase"], "draining")
         self.assertTrue(self.ports.held)
-        self.assertTrue(self.ports.notices)
+        self.assertEqual(self.ports.retracted, [])
         result = self.engine.step(BOUND + 120)
         self.assertEqual(result["result"], "refused", result)
         self.assertTrue(self.ports.held)
@@ -107,22 +139,14 @@ class RunUnfindableTest(unittest.TestCase):
         result = self.engine.step(BOUND + 180)
         self.assertEqual(result["result"], "invalidated", result)
         self.assertEqual(self.ports.document["diagnosis"]["stage"], "run-introuvable")
+        self.assertEqual(self.ports.retracted, [self.head])
         self.assertFalse(self.ports.held)
-
-    def test_unreadable_bound_keeps_the_target_and_alerts(self):
-        def unreadable(plan):
-            raise train.TrainError("invalid timeout-minutes for job x")
-
-        self.ports.ci_run_bound = unreadable
-        self.assertHeld(self.engine.step(BOUND + 86400))
-        self.assertTrue(any("run bound unreadable" in n for n in self.ports.notices))
 
     def test_new_holder_rereads_the_push_time_from_the_state(self):
         self.assertHeld(self.engine.step(PUSHED + 60))
         self.ports.held = False
         successor = self.make()
         self.assertHeld(successor.step(BOUND - 1))
-        self.assertEqual(self.ports.document["ci_pushed_ts"], PUSHED)
         self.assertEqual(successor.step(BOUND)["result"], "invalidated")
         self.assertFalse(self.ports.held)
 
@@ -131,148 +155,131 @@ class RunUnfindableTest(unittest.TestCase):
         state["ci_dispatch"] = dict(state="uncertain", since=PUSHED, at=PUSHED)
         self.ports.document = state
         self.assertHeld(self.engine.step(BOUND + 86400))
-        self.assertEqual(self.ports.bounds, [])
+
+    def test_a_late_run_after_release_is_cancelled_ignored_and_alerted(self):
+        self.assertEqual(self.engine.step(BOUND)["result"], "invalidated")
+        # Le run invisible apparaît après la libération, et finit vert.
+        self.ports.late[self.head] = [dict(id=91, status="in_progress", conclusion=None,
+                                           path=".github/workflows/tests.yml",
+                                           cancelled=True)]
+        self.ports.ci_by_head[self.head] = "green"
+        late = BOUND + train.LATE_RUN_RECHECK_S
+        engine = self.make()
+        result = engine.step(late)
+        self.assertEqual([(r["id"], r["head"]) for r in engine.late_runs], [(91, self.head)])
+        self.assertTrue(any("late run 91" in n and "ignored" in n
+                            for n in self.ports.notices))
+        # Le plan abandonné reste en échec : le run vert ne porte rien.
+        state = self.ports.document
+        self.assertEqual(state["phase"], "invalidated")
+        self.assertEqual([e["head"] for e in state["unfindable_heads"]], [self.head])
+        self.assertNotIn(("promote", self.head),
+                         [(e[0], e[1]) for e in self.ports.effects if len(e) > 1])
+        self.assertNotEqual(result.get("result"), "landed")
+        # Signalé une fois : le même run n'est plus remonté.
+        self.ports.held = False
+        again = self.make()
+        again.step(late + train.LATE_RUN_RECHECK_S)
+        self.assertEqual(again.late_runs, [])
+
+    def test_late_run_watch_ends_and_errors_never_break_the_pass(self):
+        self.assertEqual(self.engine.step(BOUND)["result"], "invalidated")
+        self.ports.late[self.head] = train.TrainError("cannot read exact train CI evidence")
+        engine = self.make()
+        engine.step(BOUND + train.LATE_RUN_RECHECK_S)
+        self.assertTrue(any("late run check failed" in n for n in self.ports.notices))
+        self.ports.late[self.head] = [dict(id=92, status="queued", cancelled=True)]
+        self.ports.held = False
+        later = self.make()
+        later.step(BOUND + train.LATE_RUN_WATCH_S + 1)
+        self.assertEqual(later.late_runs, [])
 
 
-def _git(repo, *args):
-    subprocess.run(["git", "-C", repo, *args], check=True, capture_output=True)
+class CanonKeyTest(unittest.TestCase):
+
+    def test_block_is_optional_strict_and_compiles_identically_when_absent(self):
+        self.assertEqual(mechanics.TRAIN_RUN_UNFINDABLE_SECONDS, 1800)
+        self.assertEqual(mechanics._train({"run_unfindable_seconds": 900}, "m.train"), 900)
+        for bad in ({"run_unfindable_seconds": 0}, {"run_unfindable_seconds": True},
+                    {"run_unfindable_seconds": 900, "autre": 1}, {}):
+            with self.subTest(bad=bad), self.assertRaises(mechanics.MechanicsError):
+                mechanics._train(bad, "m.train")
+        self.assertIn("train", mechanics._DOCUMENT_KEYS)
 
 
-class WorkflowBoundTest(unittest.TestCase):
+class CancelHeadTest(unittest.TestCase):
+    head = "b" * 40
+    contract = (train_ci.Workflow(".github/workflows/a.yml", ("suite",), "push",
+                                  sources=((".github/workflows/a.yml", "d" * 40),)),)
 
-    def repo(self, files):
-        directory = tempfile.mkdtemp(prefix="ameesh-10823-", dir=os.environ.get("TMPDIR"))
-        self.addCleanup(subprocess.run, ["rm", "-rf", directory])
-        _git(directory, "init", "-q")
-        for path, text in files.items():
-            full = os.path.join(directory, path)
-            os.makedirs(os.path.dirname(full), exist_ok=True)
-            with open(full, "w") as handle:
-                handle.write(text)
-        _git(directory, "add", "-A")
-        _git(directory, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "w")
-        head = subprocess.run(["git", "-C", directory, "rev-parse", "HEAD"], check=True,
-                              capture_output=True, text=True).stdout.strip()
-        return directory, dict(head=head, base=head, tree="t", branch="train/x")
+    def test_cancels_only_nonterminal_runs_of_the_exact_head(self):
+        calls = []
 
-    def adapter(self, directory, *workflows):
-        contract = tuple(train_ci.Workflow(path=w, event="push", jobs=("j",),
-                                           sources=((w, "0" * 40),)) for w in workflows)
-        return train_ci.GitHub("o/r", contract, gh=None, repo=directory)
-
-    def bound(self, files, *workflows):
-        directory, plan = self.repo(files)
-        return self.adapter(directory, *(workflows or (".github/workflows/a.yml",))) \
-            .run_bound_minutes(plan)
-
-    def test_sequential_jobs_sum_along_the_needs_path(self):
-        # B cx2 sur 7ca756588669 : plan → attente (65) → psycopg (60) → tests,
-        # le plus grand timeout seul (65) laissait échoir la borne en cours.
-        q = train_ci.JOB_QUEUE_MINUTES
-        self.assertEqual(self.bound({".github/workflows/a.yml": (
-            "jobs:\n"
-            "  plan:\n    timeout-minutes: 5\n"
-            "  attente:\n    needs: plan\n    timeout-minutes: 65\n"
-            "  psycopg:\n    needs: [attente]\n    timeout-minutes: 60\n"
-            "  tests:\n    needs: [plan, psycopg]\n    timeout-minutes: 10\n"
-            "  court:\n    timeout-minutes: 3\n")}),
-            4 * q + 5 + 65 + 60 + 10)
-
-    def test_local_reusable_after_needs_and_parallel_workflows(self):
-        q = train_ci.JOB_QUEUE_MINUTES
-        files = {
-            ".github/workflows/a.yml": "jobs:\n  couverture:\n    timeout-minutes: 20\n"
-                                       "  suite:\n    needs: couverture\n"
-                                       "    uses: ./.github/workflows/c.yml\n",
-            ".github/workflows/c.yml": "jobs:\n  x:\n    timeout-minutes: 75\n"
-                                       "  y:\n    needs: x\n",
-            ".github/workflows/b.yml": "jobs:\n  w:\n    timeout-minutes: 5\n"}
-        self.assertEqual(self.bound(files, ".github/workflows/a.yml",
-                                    ".github/workflows/b.yml"),
-                         (q + 20) + (q + 75) + (q + train_ci.GITHUB_JOB_TIMEOUT_MINUTES))
-
-    def test_max_parallel_serializes_the_matrix(self):
-        q = train_ci.JOB_QUEUE_MINUTES
-        job = "jobs:\n  m:\n    timeout-minutes: 10\n    strategy:\n%s"
-        static = ("      max-parallel: 2\n      matrix:\n        a: [1, 2, 3]\n"
-                  "        include: [{a: 4}, {a: 5}]\n")
-        self.assertEqual(self.bound({".github/workflows/a.yml": job % static}), 3 * (q + 10))
-        # B ameesh-cx2 : la capacité des runners n'est pas lisible ; sans
-        # `max-parallel`, les trois entrées peuvent passer une à une.
-        free = "      matrix:\n        a: [1, 2, 3]\n"
-        self.assertEqual(self.bound({".github/workflows/a.yml": job % free}), 3 * (q + 10))
-        choice = ("      max-parallel: ${{ inputs.full && 4 || 12 }}\n"
-                  "      matrix:\n        part: ${{ fromJSON(needs.plan.outputs.p) }}\n")
-        self.assertEqual(self.bound({".github/workflows/a.yml": job % choice}),
-                         min(64 * (q + 10), train_ci.WORKFLOW_RUN_MAX_MINUTES))
-        static_choice = choice.replace("${{ fromJSON(needs.plan.outputs.p) }}",
-                                       "[1, 2, 3, 4, 5, 6, 7, 8, 9]")
-        self.assertEqual(self.bound({".github/workflows/a.yml": job % static_choice}),
-                         3 * (q + 10))
-        # `a || b && 4 || 12` peut valoir `a` : une seule à la fois.
-        loose = ("      max-parallel: ${{ inputs.n || inputs.f && 4 || 12 }}\n"
-                 "      matrix:\n        a: [1, 2, 3]\n")
-        self.assertEqual(self.bound({".github/workflows/a.yml": job % loose}), 3 * (q + 10))
-
-    def test_guaranteed_limits_and_the_run_cap(self):
-        # B ameesh-cx2 : file garantie de GitHub (24 h par job), pas supposée.
-        self.assertEqual(train_ci.JOB_QUEUE_MINUTES, 24 * 60)
-        dynamic = ("jobs:\n  m:\n    timeout-minutes: 60\n    strategy:\n"
-                   "      matrix:\n        part: ${{ fromJSON(needs.plan.outputs.p) }}\n")
-        self.assertEqual(self.bound({".github/workflows/a.yml": dynamic}),
-                         train_ci.WORKFLOW_RUN_MAX_MINUTES)
-
-    def test_unprovable_bound_is_refused(self):
-        for text in ("jobs:\n  x:\n    timeout-minutes: ${{ inputs.t }}\n",
-                     "jobs:\n  x:\n    timeout-minutes: 0\n",
-                     "jobs:\n  x:\n    uses: o/r/.github/workflows/c.yml@main\n",
-                     "jobs:\n  x:\n    needs: y\n  y:\n    needs: x\n",
-                     "jobs:\n  x:\n    needs: inconnu\n"):
-            with self.subTest(text=text), self.assertRaises(train.TrainError):
-                self.bound({".github/workflows/a.yml": text})
-        with self.assertRaises(train.TrainError):
-            self.bound({".github/workflows/a.yml": "jobs:\n  x:\n    uses: ./.github/workflows/a.yml\n"})
-
-
-class PendingMeansRunningTest(unittest.TestCase):
-    """B ameesh-dev3 sur 6b685f399268 : un refus différé par un workflow
-    absent n'est pas un run en cours ; seul un run non terminal retient."""
-    plan = dict(head="b" * 40, base="a" * 40, tree="c" * 40, branch="integration/train-x")
-
-    def read(self, runs_by_workflow):
         def gh(args):
-            path = args[-1]
-            name = path.split("/workflows/", 1)[1].split("/", 1)[0] \
-                if "/workflows/" in path else ""
-            return types.SimpleNamespace(returncode=0, stdout=json.dumps(
-                [dict(workflow_runs=runs_by_workflow.get(name, []))]), stderr="")
-        ci = train_ci.GitHub("o/r", tuple(train_ci.Workflow(
-            ".github/workflows/%s" % name, ("suite",), "workflow_dispatch",
-            sources=((".github/workflows/%s" % name, "d" * 40),))
-            for name in ("a.yml", "b.yml")), gh=gh)
-        with mock.patch.object(train_ci.GitHub, "verify"):
-            return ci.read(self.plan)
+            calls.append(args)
+            if args[0] == "api":
+                return types.SimpleNamespace(returncode=0, stderr="", stdout=json.dumps([dict(
+                    workflow_runs=[dict(id=5, head_sha=self.head, status="in_progress"),
+                                   dict(id=6, head_sha=self.head, status="completed",
+                                        conclusion="success"),
+                                   dict(id=7, head_sha="c" * 40, status="queued")])]))
+            return types.SimpleNamespace(returncode=0, stderr="", stdout="")
 
-    def make_run(self, status, conclusion=None):
-        return dict(id=7, head_sha=self.plan["head"], path=".github/workflows/a.yml",
-                    event="workflow_dispatch", status=status, conclusion=conclusion,
-                    head_branch=self.plan["branch"])
+        runs = train_ci.GitHub("o/r", self.contract, gh=gh).cancel_head(self.head)
+        self.assertEqual([(r["id"], r["cancelled"]) for r in runs], [(5, True), (6, False)])
+        self.assertIn("head_sha=%s" % self.head, calls[0][-1])
+        self.assertEqual([c for c in calls if c[0] == "run"],
+                         [["run", "cancel", "5", "--repo", "o/r"]])
+        with self.assertRaises(train.TrainError):
+            train_ci.GitHub("o/r", self.contract, gh=gh).cancel_head("main")
 
-    def test_a_cancelled_run_beside_an_absent_workflow_is_not_running(self):
-        proof = self.read({"a.yml": [self.make_run("completed", "cancelled")]})
-        self.assertEqual(proof["status"], "absent")
-        self.assertIs(proof["pending"], False)
 
-    def test_an_in_progress_run_is_running(self):
-        proof = self.read({"a.yml": [self.make_run("in_progress")]})
-        self.assertEqual(proof["status"], "absent")
-        self.assertIs(proof["pending"], True)
-        self.assertIs(self.read({})["pending"], False)
+class RetractTest(base._Land):
+    plan = base.TrainGitTest.plan
+
+    def setUp(self):
+        super().setUp()
+        path = ".github/workflows/tests.yml"
+        os.makedirs(os.path.join(self.repo, ".github/workflows"))
+        with open(os.path.join(self.repo, path), "w") as fh:
+            fh.write("audited test workflow\n")
+        _git(self.repo, "checkout", "-q", "main")
+        _git(self.repo, "add", path)
+        _git(self.repo, "commit", "-qm", "test CI contract")
+        _git(self.repo, "push", "-q", "origin", "main")
+        self.workflows = (train_ci.Workflow(path, ("suite",), sources=(
+            (path, _git(self.repo, "rev-parse", "main:" + path)),)),)
+        self.clone = resolutions.Replayer(self.repo, os.path.join(self.tmp, "train.clone"))
+        self.repository = train_git.Repository(self.project, self.clone)
+
+    def test_retract_deletes_the_exact_train_ref_under_the_lease(self):
+        plan = self.plan()
+        self.repository.publish(plan, key="p:main", epoch=1, owner="one",
+                                workflows=self.workflows)
+        with self.assertRaises(land._LeaseRefused):
+            self.repository.retract(plan, key="p:main", epoch=0, owner="zero")
+        self.assertEqual(self.repository.published(plan), plan["head"])
+        self.repository.retract(plan, key="p:main", epoch=1, owner="one")
+        self.assertEqual(self.repository.published(plan), "")
+        # Réponse perdue : déjà absente, rien à faire.
+        self.repository.retract(plan, key="p:main", epoch=1, owner="one")
+        with self.assertRaisesRegex(train.TrainError, "ref moved"):
+            self.repository.promote(plan, key="p:main", epoch=1, owner="one")
+        self.assertEqual(_git(self.origin, "rev-parse", "main"), plan["base"])
+
+    def test_a_ref_naming_another_head_is_not_retracted(self):
+        plan = self.plan()
+        self.repository.publish(plan, key="p:main", epoch=1, owner="one",
+                                workflows=self.workflows)
+        _git(self.origin, "update-ref", "refs/heads/" + plan["branch"], plan["base"])
+        with self.assertRaisesRegex(train.TrainError, "another head"):
+            self.repository.retract(plan, key="p:main", epoch=1, owner="one")
+        self.assertEqual(_git(self.origin, "rev-parse", plan["branch"]), plan["base"])
 
 
 class PilotAlertTest(unittest.TestCase):
     """B ameesh-dev3 : `notify` n'est qu'un journal ; le pilote reçoit un
-    courrier, une fois par plan."""
+    courrier, une fois par plan, et une fois par run tardif."""
 
     def passage(self):
         passage = object.__new__(train_runner.Passage)
@@ -297,6 +304,18 @@ class PilotAlertTest(unittest.TestCase):
         self.assertIn("#12", send.call_args.args[3])
         self.assertEqual(send.call_args.kwargs["idempotency_key"],
                          "train-run-introuvable:e69f:pilote")
+
+    def test_a_late_run_mails_the_pilot_once_per_run(self):
+        result = dict(result="idle", late_runs=[dict(id=91, head="b" * 40, plan="e69f",
+                                                     cancelled=True)])
+        with mock.patch("ameesh.train_canon.pilot_of",
+                        return_value=lambda db: "pilote"), \
+                mock.patch("ameesh.mail.send") as send:
+            self.passage()._notify_unfindable(object(), result)
+        send.assert_called_once()
+        self.assertIn("résultat ignoré, annulé", send.call_args.args[3])
+        self.assertEqual(send.call_args.kwargs["idempotency_key"],
+                         "train-run-tardif:91:pilote")
 
     def test_an_alert_failure_never_breaks_the_pass(self):
         passage = self.passage()

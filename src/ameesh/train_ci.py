@@ -24,60 +24,6 @@ from .train import (DispatchNotSent, PublicationRefused, SuiteRefused, TrainErro
                     digest, identity)
 
 
-#: #10823 : le délai d'un job GitHub sans `timeout-minutes`.
-GITHUB_JOB_TIMEOUT_MINUTES = 360
-#: #10823 (B ameesh-cx2) : bornes garanties par GitHub, pas supposées. Un
-#: job reste au plus 24 h en file avant d'échouer ; un run entier (file et
-#: attentes comprises) est annulé après 35 jours.
-JOB_QUEUE_MINUTES = 24 * 60
-WORKFLOW_RUN_MAX_MINUTES = 35 * 24 * 60
-#: #10823 : la taille maximale d'une matrice GitHub (matrice dynamique).
-GITHUB_MATRIX_MAX = 256
-
-
-_MAX_PARALLEL_CHOICE = re.compile(r"\$\{\{[^{}|]*&&\s*([1-9][0-9]*)\s*\|\|\s*([1-9][0-9]*)\s*\}\}")
-
-
-def _matrix_waves(job, name, path):
-    """#10823 : combien de vagues successives une matrice peut faire.
-
-    La taille est statique (produit des listes, plus `include`) ou, si elle
-    est dynamique, le plafond GitHub. La capacité des runners n'est pas
-    lisible (B ameesh-cx2) : sans `max-parallel`, les entrées peuvent passer
-    une à une. Avec, `cond && N || M` vaut le plus petit ; toute autre
-    expression compte pour 1."""
-    strategy = job.get("strategy")
-    if strategy is None:
-        return 1
-    if not isinstance(strategy, dict):
-        raise TrainError("unreadable strategy of job %s in %s" % (name, path))
-    limit = strategy.get("max-parallel", 1)
-    if isinstance(limit, str):
-        # `cond && N || M` (N non nul) vaut N ou M : le plus petit borne.
-        both = _MAX_PARALLEL_CHOICE.fullmatch(limit)
-        limit = min(int(both.group(1)), int(both.group(2))) if both else 1
-    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
-        limit = 1
-    matrix, size = strategy.get("matrix"), None
-    if isinstance(matrix, dict):
-        size = 1
-        for key, values in matrix.items():
-            if key in ("include", "exclude"):
-                continue
-            if not isinstance(values, list):
-                size = None
-                break
-            size *= len(values)
-        if size is not None and "include" in matrix:
-            size = (size + len(matrix["include"])
-                    if isinstance(matrix["include"], list) else None)
-        if size is not None and "exclude" in matrix \
-                and not isinstance(matrix["exclude"], list):
-            size = None
-    size = GITHUB_MATRIX_MAX if size is None else max(1, min(size, GITHUB_MATRIX_MAX))
-    return -(-size // limit)
-
-
 def _slurp_unsupported(proc) -> bool:
     """#2295 : le gh 2.45 de l'hôte ne connaît pas `--slurp`."""
     return "unknown flag: --slurp" in ((proc.stderr or "") + (proc.stdout or ""))
@@ -1526,85 +1472,33 @@ class GitHub:
         doc_only = getattr(self.workflows, "doc_only", None)
         return not (callable(doc_only) and doc_only(plan))
 
-    def run_bound_minutes(self, plan):
-        """#10823 : la durée maximale prouvée d'un run dû, en minutes, à la tête.
+    def cancel_head(self, head):
+        """#10823 : annule tout run non terminal de `head` (filtre head_sha).
 
-        Lu dans le clone du train, à la tête poussée, jamais une constante
-        (canon §3). Un workflow dure au plus son plus long chemin `needs`
-        (B cx2 sur 7ca756588669) : chaque job y coûte sa file garantie
-        (`JOB_QUEUE_MINUTES`) plus son `timeout-minutes` (défaut GitHub 360),
-        autant de fois que sa matrice a de vagues possibles, et un appel
-        réutilisable local la borne du workflow appelé. Les workflows dus
-        courent en parallèle : la borne est le plus grand, plafonnée par la
-        durée maximale d'un run GitHub (`WORKFLOW_RUN_MAX_MINUTES`). Une valeur non
-        entière positive (expression comprise), un cycle, un `needs` inconnu,
-        un workflow illisible ou un appel hors dépôt lèvent : sans borne
-        démontrée, rien n'est libéré."""
-        if not self.repo:
-            raise TrainError("run bound requires the train repository")
-        try:
-            import yaml
-        except ImportError as exc:
-            raise TrainError("run bound requires PyYAML") from exc
-        paths = set()
-        for workflow in self._due(plan):
-            paths.add(workflow.path)
-            if getattr(workflow, "called", ""):
-                paths.add(workflow.called)
-        if not paths:
-            raise TrainError("run bound without a due workflow")
-        bounds = {}
-
-        def workflow_bound(path, stack):
-            if path in bounds:
-                return bounds[path]
-            if path in stack:
-                raise TrainError("reusable workflow cycle at %s" % path)
-            text = _git_text(self.repo, "show", "%s:%s" % (plan["head"], path),
-                             what="workflow at the train head")
-            try:
-                document = yaml.safe_load(text)
-            except yaml.YAMLError as exc:
-                raise TrainError("unreadable workflow %s: %s" % (path, exc)) from exc
-            jobs = document.get("jobs") if isinstance(document, dict) else None
-            if not isinstance(jobs, dict) or not jobs:
-                raise TrainError("workflow without jobs: %s" % path)
-            done = {}
-
-            def job_bound(name, chain):
-                if name in done:
-                    return done[name]
-                if name in chain:
-                    raise TrainError("needs cycle at job %s in %s" % (name, path))
-                job = jobs.get(name)
-                if not isinstance(job, dict):
-                    raise TrainError("unknown or unreadable job %s in %s" % (name, path))
-                needs = job.get("needs", [])
-                needs = [needs] if isinstance(needs, str) else needs
-                if not isinstance(needs, list) or not all(isinstance(n, str) for n in needs):
-                    raise TrainError("unreadable needs of job %s in %s" % (name, path))
-                before = max([job_bound(n, chain | {name}) for n in needs] or [0])
-                uses = job.get("uses")
-                if uses is not None:
-                    if not isinstance(uses, str) or not uses.startswith("./.github/workflows/"):
-                        raise TrainError("job %s in %s calls a workflow outside the "
-                                         "repository: no readable timeout" % (name, path))
-                    own = workflow_bound(uses[2:], stack | {path})
-                else:
-                    minutes = job.get("timeout-minutes", GITHUB_JOB_TIMEOUT_MINUTES)
-                    if isinstance(minutes, bool) or not isinstance(minutes, int) \
-                            or minutes <= 0:
-                        raise TrainError("invalid timeout-minutes for job %s in %s: %r"
-                                         % (name, path, minutes))
-                    own = JOB_QUEUE_MINUTES + minutes
-                done[name] = before + own * _matrix_waves(job, name, path)
-                return done[name]
-
-            bounds[path] = max(job_bound(name, frozenset()) for name in jobs)
-            return bounds[path]
-
-        return min(WORKFLOW_RUN_MAX_MINUTES,
-                   max(workflow_bound(path, frozenset()) for path in sorted(paths)))
+        `head` est la tête d'un plan neutralisé « run introuvable » : unique à
+        ce plan (nonce de composition), aucun run de cette tête ne peut plus
+        compter. Rend les runs vus, chacun avec `cancelled` (annulation
+        acceptée) ; une API ou une annulation en erreur lève."""
+        if not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head):
+            raise TrainError("cannot cancel runs without an exact head")
+        seen = []
+        for page in self._api("actions/runs?head_sha=%s&per_page=100" % head):
+            for run in page.get("workflow_runs", ()):
+                if run.get("head_sha") != head:
+                    continue
+                run_id = run.get("id")
+                if isinstance(run_id, bool) or not isinstance(run_id, int) or run_id <= 0:
+                    raise TrainError("cannot cancel train run without an exact id")
+                cancelled = False
+                if run.get("status") != "completed":
+                    proc = self.gh(["run", "cancel", str(run_id), "--repo", self.slug])
+                    if proc.returncode:
+                        raise TrainError("late run cancellation failed or uncertain")
+                    cancelled = True
+                seen.append(dict(id=run_id, status=run.get("status"),
+                                 conclusion=run.get("conclusion"),
+                                 path=run.get("path"), cancelled=cancelled))
+        return seen
 
     def _runs(self, plan, workflow):
         """Les runs exacts de ce workflow pour la tête et l'événement du plan."""

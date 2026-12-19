@@ -502,10 +502,14 @@ class Passage:
                   idempotency_key="train-paused:%s:%s" % (plan_id, recipient))
 
     def _notify_unfindable(self, db, result):
-        """#10823 : un plan terminé « run introuvable » est signalé au pilote,
-        une fois par plan (clé d'idempotence). La passe est déjà jouée : un
-        échec d'alerte est signalé, jamais remonté."""
-        if not isinstance(result, dict) or result.get("unfindable") is not True:
+        """#10823 : un plan terminé « run introuvable », ou un run apparu plus
+        tard pour une tête neutralisée, est signalé au pilote, une fois (clé
+        d'idempotence par plan, par run). La passe est déjà jouée : un échec
+        d'alerte est signalé, jamais remonté."""
+        if not isinstance(result, dict):
+            return
+        late = result.get("late_runs") or []
+        if result.get("unfindable") is not True and not late:
             return
         plan = result.get("plan") or {}
         try:
@@ -513,18 +517,28 @@ class Passage:
             recipient = train_canon.pilot_of(self.cfg, self.project.name)(db)
             if not recipient:
                 raise train.TrainError("no project pilot recipient")
-            lots = ", ".join("#%s" % row.get("work_item_id")
-                             for row in plan.get("members", [])) or "aucun"
-            body = ("Train %s (%s) : run introuvable, plan %s (lots %s) terminé en "
-                    "échec sans promotion ; la cible est rendue et le train "
-                    "recompose.\n%s\nVérifier les runs de la tête %s à la forge "
-                    "(filtre head_sha) : un run apparu plus tard n'est pas une preuve "
-                    "de ce paquet." % (self.project.name, self.project.target,
-                                       plan.get("id") or "?", lots, result.get("error"),
-                                       plan.get("head") or "?"))
-            mail.send(db, "ameesh", recipient, body,
-                      idempotency_key="train-run-introuvable:%s:%s"
-                      % (plan.get("id") or plan.get("head"), recipient))
+            if result.get("unfindable") is True:
+                lots = ", ".join("#%s" % row.get("work_item_id")
+                                 for row in plan.get("members", [])) or "aucun"
+                body = ("Train %s (%s) : run introuvable, plan %s (lots %s) terminé en "
+                        "échec sans promotion ; tête abandonnée, référence "
+                        "d'intégration retirée, la cible est rendue et le train "
+                        "recompose.\n%s\nUn run de la tête %s apparu plus tard est "
+                        "annulé et ne compte jamais." % (
+                            self.project.name, self.project.target, plan.get("id") or "?",
+                            lots, result.get("error"), plan.get("head") or "?"))
+                mail.send(db, "ameesh", recipient, body,
+                          idempotency_key="train-run-introuvable:%s:%s"
+                          % (plan.get("id") or plan.get("head"), recipient))
+            for run in late:
+                body = ("Train %s (%s) : run %s apparu pour la tête abandonnée %s "
+                        "(plan %s, run introuvable) : résultat ignoré, %s." % (
+                            self.project.name, self.project.target, run.get("id"),
+                            run.get("head"), run.get("plan") or "?",
+                            "annulé" if run.get("cancelled") else "déjà terminé"))
+                mail.send(db, "ameesh", recipient, body,
+                          idempotency_key="train-run-tardif:%s:%s"
+                          % (run.get("id"), recipient))
         except Exception as exc:  # noqa: BLE001 - une alerte ne casse pas la passe
             self._say_once("run-unfindable-alert-failed",
                            "run introuvable alert failed: %s" % exc, None)
@@ -705,6 +719,8 @@ class Passage:
                     adopted)
             if runtime.enrollment_result is not None:
                 result["enrollment"] = runtime.enrollment_result
+            if engine.late_runs and isinstance(result, dict):
+                result["late_runs"] = engine.late_runs
             return result
         finally:
             done.set()

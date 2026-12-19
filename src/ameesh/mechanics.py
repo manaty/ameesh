@@ -169,7 +169,7 @@ _SHA = re.compile(r"^([0-9a-f]{40}|[0-9a-f]{64})$")
 _DOCUMENT_KEYS = ("schema", "timezone", "cutoffs", "packets", "build", "ci", "reviews",
                   "merge", "prevalidation", "backlog", "staging", "accounts",
                   "paquet", "packet_tests", "file", "session", "auto_take", "projects", "prod_go_max_hours",
-                  "post_incident_bounds", "release", "veille", "deployed")
+                  "post_incident_bounds", "release", "veille", "deployed", "train")
 _OVERRIDE_KEYS = ("timezone", "cutoffs", "packets", "build", "ci", "production",
                   "contract_selection", "repair_policy", "prevalidation")
 _PRODUCTION_KEYS = ("branch", "workflows", "mode_marked_workflows")
@@ -205,6 +205,12 @@ _PACKET_TESTS_OPTIONAL = ("total_timeout_seconds", "contracts_timeout_seconds")
 #: #3256 A : clés du bloc optionnel `file` (déclencheur du lot de découpage)
 _FILE_KEYS = ("repos_part", "repos_s", "wake_mail_s")
 _VEILLE_KEYS = ("repos_epuise_s",)
+#: #10823 : clés du bloc optionnel `train`
+_TRAIN_KEYS = ("run_unfindable_seconds",)
+#: #10823 (règle mesh-design #261655) : borne après la poussée confirmée
+#: au-delà de laquelle un run attendu et introuvable est neutralisé (l'horizon
+#: de `train_stuck` pour une CI non partie)
+TRAIN_RUN_UNFINDABLE_SECONDS = 30 * 60
 #: #10438 : bornes de déploiement par chemin de pose (étude #10426 V4).
 #: Bloc absent = aucun lot de déploiement ; présent, chaque borne est requise.
 _DEPLOYED_KEYS = ("staging_missed_releases", "root_age_seconds",
@@ -596,6 +602,8 @@ class Document:
     veille_repos_epuise_s: int | None = None
     #: #10438 : bornes de déploiement par chemin de pose ; None = bloc absent
     deployed: DeployedBounds | None = None
+    #: #10823 : borne du run introuvable ; None = bloc absent
+    train_run_unfindable_seconds: int | None = None
 
     # #7726: absent means production attestations cannot be issued.
     prod_go_max_hours: int | None = None
@@ -718,6 +726,9 @@ class Document:
         if self.deployed is not None:
             # #10438 : absent, la clé n'existe pas (compilation identique)
             payload["deployed"] = self.deployed.to_dict()
+        if self.train_run_unfindable_seconds is not None:
+            # #10823 : absent, la clé n'existe pas (compilation identique)
+            payload["train"] = {"run_unfindable_seconds": self.train_run_unfindable_seconds}
         return payload
 
 
@@ -784,6 +795,8 @@ class Mechanics:
     #: #9861 : déclencheur de release et délai sans nouvelle fusion de paquet
     release_trigger: str = RELEASE_TRIGGERS[0]
     release_debounce_seconds: int | None = None
+    #: #10823 : borne du run introuvable, défaut du lecteur si bloc absent
+    train_run_unfindable_seconds: int = TRAIN_RUN_UNFINDABLE_SECONDS
 
     # -- coupures -----------------------------------------------------------
 
@@ -1491,6 +1504,13 @@ def _veille(value, where: str) -> int:
     return _positive_int(data.get("repos_epuise_s"), where + ".repos_epuise_s")
 
 
+def _train(value, where: str) -> int:
+    """Le bloc `train` (#10823) : `run_unfindable_seconds` entier > 0, requis."""
+    data = _mapping(value, where, _TRAIN_KEYS)
+    return _positive_int(data.get("run_unfindable_seconds"),
+                         where + ".run_unfindable_seconds")
+
+
 def _deployed(value, where: str) -> DeployedBounds:
     """Le bloc `deployed` (#10438) : les trois bornes de pose, entières > 0.
 
@@ -1635,6 +1655,8 @@ def compile_document(text: str, *, source: str = PATH) -> Document:
                                if "veille" in parsed else None),
         deployed=(_deployed(parsed["deployed"], source + ".deployed")
                   if "deployed" in parsed else None),
+        train_run_unfindable_seconds=(_train(parsed["train"], source + ".train")
+                                      if "train" in parsed else None),
     )
 
 
@@ -2073,6 +2095,8 @@ def load(repo: str, commit: str, project: str, *,
         paused_family_min_hours=document.paused_family_min_hours,
         release_trigger=document.release_trigger,
         release_debounce_seconds=document.release_debounce_seconds,
+        train_run_unfindable_seconds=(document.train_run_unfindable_seconds
+                                      or TRAIN_RUN_UNFINDABLE_SECONDS),
         merge_named_fire=document.merge_named_fire,
         merge_repeat_freeze=document.merge_repeat_freeze,
         merge_on_green_packet=document.merge_on_green_packet,

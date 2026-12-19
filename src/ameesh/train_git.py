@@ -472,6 +472,29 @@ class Repository:
             if proc.returncode:
                 raise TrainError("atomic train publication refused")
 
+    def retract(self, plan, *, key, epoch, owner):
+        """#10823 : supprime la référence d'intégration d'un plan neutralisé.
+
+        Sous le verrou de worktree et le bail distant, comme la publication :
+        suppression atomique, refusée si la référence nomme une autre tête.
+        Absente, rien à faire (réponse perdue d'une passe antérieure)."""
+        with self.clone.locked():
+            self.materialize(plan, require_head=False)
+            _branch, ref, url, lease_ref, mine = self._lease(plan, key, epoch, owner)
+            old = self._read(url, ref)
+            if not old:
+                return
+            if old != plan["head"]:
+                raise TrainError("train ref names another head: not retracted")
+            after = land.lease_commit(self.clone.path, key, epoch, owner, parent=mine)
+            proc = resolutions._run(self.clone.path, "push", "--quiet", "--no-verify", "--atomic",
+                                     "--force-with-lease=%s:%s" % (ref, plan["head"]),
+                                     "--force-with-lease=%s:%s" % (lease_ref, mine), url,
+                                     ":%s" % ref, "%s:%s" % (after, lease_ref),
+                                     timeout=FETCH_TIMEOUT)
+            if proc.returncode:
+                raise TrainError("atomic train ref retraction refused")
+
     def promote(self, plan, *, key, epoch, owner):
         # #10371 : même verrou que le ménage des clones d'état (voir `publish`).
         with self.clone.locked():

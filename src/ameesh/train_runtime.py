@@ -323,13 +323,16 @@ class Runtime:
         self._materialize(plan)
         return owes(plan)
 
-    def ci_run_bound(self, plan):
-        """#10823 : le plus grand `timeout-minutes` dû, lu à la tête poussée."""
-        bound = getattr(self.ci_adapter, "run_bound_minutes", None)
-        if not callable(bound):
-            raise TrainError("CI adapter has no run bound")
-        self._materialize(plan)
-        return bound(plan)
+    def retract(self, plan, epoch):
+        """#10823 : neutralise un plan « run introuvable » : sa référence
+        d'intégration est supprimée sous le verrou du dépôt et le bail."""
+        self._held(epoch)
+        self.repository.retract(plan, key=self.ledger.key, epoch=epoch,
+                                owner=self.ledger.owner)
+
+    def cancel_late_runs(self, head):
+        """#10823 : annule les runs apparus pour une tête neutralisée."""
+        return self.ci_adapter.cancel_head(head)
 
     def ci(self, plan):
         self._materialize(plan)
