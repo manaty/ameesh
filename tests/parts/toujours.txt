@@ -29,6 +29,7 @@
 # Carte et imports ne suffisent pas à prouver ces comportements transverses ;
 # ils restent obligatoires sans carte et avec un canon N-1.
 
+test_10831_credential_probe_scope  # #10831: migration 0670 (`probe_skipped`) et périmètre par profil de `credential_probe_stale`
 test_1256_ci_runners  # shell/systemd guest runner isolation (#6264 h-03-17, h-03-18)
 test_2340_auditeur_role  # #2340: auditeur login role, read-only, two supervisory contracts, refusals
 test_2449_garde_mecanique  # #2449: canon mechanics (no hardcoded parameter, named/dated exemptions), ui workflow trigger

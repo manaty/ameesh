@@ -171,6 +171,7 @@ POSITIVE = {
         'SESSION_MAX_TOKENS_BY_HARNESS = {"codex": 2000000}\n',
     "session.by_role":
         'SESSION_BY_ROLE = {"review": {"compact_tokens": 100000}}\n',
+    "session.role_resume_idle_seconds": "ROLE_RESUME_IDLE_SECONDS = 3300\n",
     "projects": 'PROJECT_OVERRIDES = {"ameesh": {"build": {"max_in_build": 3}}}\n',
     "production.branch": 'production_branch = "main"\n',
     "production.workflows": 'production_workflows = ["deploy.yml"]\n',

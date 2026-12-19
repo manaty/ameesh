@@ -2024,8 +2024,10 @@ class Credentials(Domain):
         report stamps `last_failure_at`, stores `fingerprint` (of the
         credential that failed, never the credential) and counts one more
         failure. Any other report with `expect_failures` lands only if the
-        failure count is still that one (0 for a missing row). Returns
-        {state, previous} (previous: None if new), or {skipped: True}."""
+        failure count is still that one (0 for a missing row). A sentinel
+        report clears `probe_skipped`, a `turn`/`manual`/`relay` report
+        preserves it (#10831). Returns {state, previous} (previous: None if
+        new), or {skipped: True}."""
 
     @abc.abstractmethod
     def annotate(self, host: str, harness: str, account: str, reason: str, *,
@@ -2040,8 +2042,8 @@ class Credentials(Domain):
         """#8062: the sentinel read the credential again without changing its
         verdict (`kept_failure`): stamps `probed_at` (the probe's own
         heartbeat) and `checked_at`, nothing else, and only while the failure
-        count is still `expect_failures` (None: no condition). True if
-        written."""
+        count is still `expect_failures` (None: no condition). Clears
+        `probe_skipped` (#10831). True if written."""
 
     @abc.abstractmethod
     def probe_streak(self, host: str, harness: str, account: str, *, healthy: bool,
@@ -2051,20 +2053,30 @@ class Credentials(Domain):
         series when at least `interval` seconds have passed since the last
         counted one, and restarts it when a failure newer than that anchor
         was recorded; any other verdict breaks the series. Stamps the probe
-        heartbeat (`checked_at`, `probed_at`). Returns the new series length
-        (0 included), or None when the row moved (the failure count is no
-        longer `expect_failures`) and nothing was written."""
+        heartbeat (`checked_at`, `probed_at`) and clears `probe_skipped`
+        (#10831). Returns the new series length (0 included), or None when
+        the row moved (the failure count is no longer `expect_failures`) and
+        nothing was written."""
+
+    @abc.abstractmethod
+    def mark_probe_skipped(self, host: str, harness: str, account: str) -> bool:
+        """#10831: marks the row `probe_skipped`: this harness/profile is not
+        probed on this host, so its old date is not a stopped probe. Any probe
+        write clears it, including an N-1 update that does not name the column
+        (0670 trigger, `probed_at` or sentinel `checked_at` advancing). True
+        if the mark landed (False: absent row or already marked)."""
 
     @abc.abstractmethod
     def health(self, host: str, harness: str) -> dict[str, dict]:
         """{account: row} for a harness on a host: state, reason, source,
         checked_ts, probed_ts, probe_missing_ts, failing_since_ts, expires_ts,
-        last_failure_ts, failing_fingerprint, failures."""
+        last_failure_ts, failing_fingerprint, failures, probe_skipped."""
 
     @abc.abstractmethod
     def listing(self, host: str | None = None) -> list[dict]:
         """Every row (of a host, or of all hosts), without
-        `failing_fingerprint`: only columns the supervisor role reads."""
+        `failing_fingerprint`: only columns the supervisor role reads
+        (`probe_skipped` included, #10831)."""
 
     @abc.abstractmethod
     def probe_transition(self) -> float | None:

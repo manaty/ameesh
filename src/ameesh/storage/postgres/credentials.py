@@ -22,7 +22,7 @@ _COLUMNS = ("select host, harness, account, state, reason, source,"
             " extract(epoch from failing_since)::float8 as failing_since_ts,"
             " extract(epoch from expires_at)::float8 as expires_ts,"
             " extract(epoch from last_failure_at)::float8 as last_failure_ts,"
-            " failures")
+            " failures, probe_skipped")
 _LISTING = _COLUMNS + " from credential_health"
 #: and the fingerprint, for the sentinel and the runner (full role)
 _ROW = _COLUMNS + ", failing_fingerprint from credential_health"
@@ -39,12 +39,13 @@ class Credentials(interface.Credentials):
             "             where host = %s and harness = %s and account = %s)"
             " insert into credential_health"
             " (host, harness, account, state, reason, source, checked_at, probed_at,"
-            "  failing_since, expires_at, last_failure_at, failing_fingerprint, failures)"
+            "  failing_since, expires_at, last_failure_at, failing_fingerprint, failures,"
+            "  probe_skipped)"
             " values (%s, %s, %s, %s, %s, %s, now(),"
             "         case when %s = 'sentinel' then now() end,"
             "         case when %s = 'failing' then now() end, to_timestamp(%s::float8),"
             "         case when %s = 'failing' then now() end, %s,"
-            "         case when %s = 'failing' then 1 else 0 end)"
+            "         case when %s = 'failing' then 1 else 0 end, false)"
             " on conflict (host, harness, account) do update set"
             "   state = excluded.state, reason = excluded.reason,"
             "   source = excluded.source, checked_at = now(),"
@@ -60,6 +61,8 @@ class Credentials(interface.Credentials):
             "     then credential_health.failing_fingerprint"
             "     else excluded.failing_fingerprint end,"
             "   healthy_streak = 0, healthy_probe_at = null,"
+            "   probe_skipped = case when excluded.source = 'sentinel' then false"
+            "     else credential_health.probe_skipped end,"
             "   failures = credential_health.failures + excluded.failures"
             " where excluded.state = 'failing' or %s::int is null"
             "    or credential_health.failures = %s::int"
@@ -73,7 +76,8 @@ class Credentials(interface.Credentials):
             # #8062 : un échec de tour a gagné la course, le verdict n'est pas
             # écrit, mais la sonde a bien relu l'identifiant : sa date avance.
             self.db.query(
-                "update credential_health set probed_at = now()"
+                "update credential_health set probed_at = now(),"
+                " probe_skipped = false"
                 " where host = %s and harness = %s and account = %s"
                 " returning account",
                 (host, harness, account or ""))
@@ -94,7 +98,8 @@ class Credentials(interface.Credentials):
         # écritures `turn` ne touchent pas. L'état et le compteur d'échecs
         # restent intacts ; `checked_at` suit la dernière lecture.
         rows = self.db.query(
-            "update credential_health set checked_at = now(), probed_at = now()"
+            "update credential_health set checked_at = now(), probed_at = now(),"
+            " probe_skipped = false"
             " where host = %s and harness = %s and account = %s"
             "   and state = 'failing'"
             "   and (%s::int is null or failures = %s::int) returning account",
@@ -113,7 +118,7 @@ class Credentials(interface.Credentials):
         # de la sonde (#8062).
         rows = self.db.query(
             "update credential_health set"
-            " checked_at = now(), probed_at = now(),"
+            " checked_at = now(), probed_at = now(), probe_skipped = false,"
             " healthy_streak = case"
             "   when %s::boolean is false then 0"
             "   when healthy_probe_at is null"
@@ -135,6 +140,16 @@ class Credentials(interface.Credentials):
             (bool(healthy), float(interval), bool(healthy), float(interval),
              host, harness, account or "", expect_failures, expect_failures))
         return int(rows[0]["healthy_streak"]) if rows else None
+
+    def mark_probe_skipped(self, host, harness, account) -> bool:
+        # #10831 : ce harnais/profil n'est pas sondé sur cet hôte ; sa date
+        # ancienne ne prouve pas que la minuterie s'est tue.
+        rows = self.db.query(
+            "update credential_health set probe_skipped = true"
+            " where host = %s and harness = %s and account = %s"
+            "   and probe_skipped = false returning account",
+            (host, harness, account or ""))
+        return bool(rows)
 
     def health(self, host, harness) -> dict:
         rows = self.db.query(_ROW + " where host = %s and harness = %s order by account",
