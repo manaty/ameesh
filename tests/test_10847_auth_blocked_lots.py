@@ -19,7 +19,7 @@ from unittest import mock
 
 from ameesh import auth_blocked_lots, exploitation, notify, registry, repair_report, repair_sweep, work
 
-from .test_l38_notify import _Base
+from .test_l38_notify import _Base, _desktop_log
 
 
 def _blocked(agent="impl-11", since=1000.0, account="primaire", host="ag3",
@@ -431,29 +431,38 @@ class AuthBlockedLotTest(_Base):
 
     def test_raise_resumes_with_lot_after_transient_lot_creation_failure(self):
         alert = _blocked(since=self.now)
+        key = notify.key_of(alert)
         notifier = self.notifier(self.ncfg())
         with mock.patch.object(auth_blocked_lots, "ensure_lot",
                                side_effect=RuntimeError("db down")):
             self.passe(notifier, [alert])
-        # pas de lot : pas d'événement de levée sans référence ni d'entrée
+        # pas de lot : pas d'événement de levée sans référence, mais
+        # l'épisode est gardé durablement et l'humain est notifié quand même
         self.assertEqual(self.lots(), [])
         self.assertEqual(self.events("alert.raised"), [])
-        self.assertEqual(notifier.state["active"], {})
-        self.assertEqual(notifier.state["alert_journal"], {})
-        # reprise : le lot est créé et la levée porte son lot
+        self.assertIn(key, notifier.state["auth_blocked_pending"])
+        self.assertEqual(notifier.state["auth_blocked_pending"][key]["resolved"],
+                         False)
+        self.assertIn(key, notifier.state["active"])
+        self.assertEqual(len(_desktop_log(self.desk)), 1)
+        # reprise : le lot est créé et la levée porte son lot, sans seconde
+        # notification
         self.now += 60
         self.passe(notifier, [alert])
         [lot] = self.lots()
         raised = self.raised(alert)
         self.assertEqual(len(raised), 1)
         self.assertEqual(raised[0]["data"].get("lot"), int(lot["id"]))
-        self.assertEqual(notifier.state["active"][notify.key_of(alert)]
-                         ["alert"].get("lot"), int(lot["id"]))
+        self.assertEqual(notifier.state["active"][key]["alert"].get("lot"),
+                         int(lot["id"]))
+        self.assertEqual(notifier.state["auth_blocked_pending"], {})
+        self.assertEqual(len(_desktop_log(self.desk)), 1)
 
     def test_raise_waits_for_a_responsible_human_before_journaling(self):
         alert = _blocked(since=self.now)
         alert.pop("responsible", None)
         alert["host"] = "hote-sans-humain-10847"
+        key = notify.key_of(alert)
         self.db.execute(
             "UPDATE agent_registry SET responsible = NULL,"
             " host = 'hote-sans-humain-10847' WHERE name = 'impl-11'")
@@ -461,9 +470,10 @@ class AuthBlockedLotTest(_Base):
         self.passe(notifier, [alert])
         self.assertEqual(self.lots(), [])
         self.assertEqual(self.events("alert.raised"), [])
-        self.assertEqual(notifier.state["active"], {})
-        self.assertEqual(notifier.state["alert_journal"], {})
-        # l'humain redevient joignable : la levée reprend avec son lot
+        self.assertIn(key, notifier.state["auth_blocked_pending"])
+        self.assertNotIn(key, notifier.state["alert_journal"])
+        # l'humain redevient joignable : la levée reprend avec son lot et la
+        # notification humaine part
         self.db.execute(
             "UPDATE agent_registry SET responsible = 'human:proprio'"
             " WHERE name = 'impl-11'")
@@ -474,6 +484,78 @@ class AuthBlockedLotTest(_Base):
         raised = self.raised(alert)
         self.assertEqual(len(raised), 1)
         self.assertEqual(raised[0]["data"].get("lot"), int(lot["id"]))
+        self.assertEqual(notifier.state["auth_blocked_pending"], {})
+        self.assertEqual(notifier.state["active"][key]["alert"].get("lot"),
+                         int(lot["id"]))
+        self.assertEqual(len(_desktop_log(self.desk)), 1)
+
+    def test_pending_episode_recovers_after_disappearance_and_notifies_human(self):
+        alert = _blocked(since=self.now)
+        key = notify.key_of(alert)
+        notifier = self.notifier(self.ncfg())
+        with mock.patch.object(auth_blocked_lots, "ensure_lot",
+                               side_effect=RuntimeError("db down")):
+            self.passe(notifier, [alert])
+            # l'humain est notifié pendant la panne de rattachement
+            self.assertEqual(len(_desktop_log(self.desk)), 1)
+            self.assertIn(key, notifier.state["active"])
+            # l'alerte disparaît et se résout pendant que le lot manque
+            self.now += 60
+            self.passe(notifier, [])
+            self.now += notify.AUTH_BLOCKED_GAP_S
+            self.passe(notifier, [])
+        self.assertEqual(len(_desktop_log(self.desk)), 2)
+        self.assertEqual(self.lots(), [])
+        self.assertEqual(self.events("alert.raised"), [])
+        self.assertEqual(self.events("alert.resolved"), [])
+        self.assertNotIn(key, notifier.state["active"])
+        pending = notifier.state["auth_blocked_pending"][key]
+        self.assertTrue(pending["resolved"])
+        self.assertIsNone(pending["lot"])
+        persisted = self.persisted(notifier.state)
+        # la reprise après disparition crée le lot, les deux événements avec
+        # son lot, et le lot est clos ; aucune notification supplémentaire
+        resumed = self.notifier(self.ncfg(), state=persisted)
+        self.now += 60
+        self.passe(resumed, [])
+        [lot] = self.lots()
+        self.assertEqual(work.get(self.db, lot["id"])["state"], "closed")
+        self.assertEqual(work.get(self.db, lot["id"])["close_reason"], "done")
+        raised = self.raised(alert)
+        resolved = self.resolved(alert)
+        self.assertEqual(len(raised), 1)
+        self.assertEqual(len(resolved), 1)
+        self.assertEqual(raised[0]["data"].get("lot"), int(lot["id"]))
+        self.assertEqual(resolved[0]["data"].get("lot"), int(lot["id"]))
+        self.assertEqual(resumed.state["auth_blocked_pending"], {})
+        self.assertEqual(resumed.state["auth_blocked_closures"], {})
+        self.assertEqual(len(_desktop_log(self.desk)), 2)
+
+    def test_pending_journal_episode_recovers_after_disappearance(self):
+        alert = _blocked(since=self.now)
+        key = notify.key_of(alert)
+        state = notify.empty_state()
+        state["alert_journal"][key] = {
+            "type": "auth_blocked", "project": "ameesh", "agent": "impl-11",
+            "host": "ag3", "cause_key": exploitation.alert_cause_key(alert)}
+        notifier = self.notifier(self.ncfg(), state=state)
+        notifier._queue_auth_blocked_pending(alert, self.now)
+        persisted = self.persisted(notifier.state)
+        # l'alerte a disparu avant la reprise du rattachement ; seul le
+        # journal et l'épisode en attente subsistent
+        resumed = self.notifier(self.ncfg(), state=persisted)
+        self.now += 60
+        self.passe(resumed, [])
+        [lot] = self.lots()
+        self.assertEqual(work.get(self.db, lot["id"])["state"], "closed")
+        self.assertEqual(len(self.raised(alert)), 1)
+        self.assertEqual(len(self.resolved(alert)), 1)
+        self.assertEqual(self.raised(alert)[0]["data"].get("lot"),
+                         int(lot["id"]))
+        self.assertEqual(self.resolved(alert)[0]["data"].get("lot"),
+                         int(lot["id"]))
+        self.assertEqual(resumed.state["auth_blocked_pending"], {})
+        self.assertEqual(resumed.state["alert_journal"], {})
 
     def test_a_dry_run_writes_no_lot_and_no_event(self):
         alert = _blocked(since=self.now)
