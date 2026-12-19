@@ -2,9 +2,9 @@
 """#10832 : la pause pace et `plan_underused` lisent le même chiffre et la
 même règle (régression de #4021/#5408).
 
-Incident du 16/12 : `tpk-dev-tony` et `tpk-docs-tony` retenus pour « pace »
+Incident du 16/12 : `contoso-dev-1` et `contoso-docs-1` retenus pour « pace »
 sur `claude/primary` à 13 % utilisés pour 13 % écoulés, puis `plan_underused`
-levé sur le même compte avec `tpk-dev-tony` compté parmi les agents oisifs.
+levé sur le même compte avec `contoso-dev-1` compté parmi les agents oisifs.
 
 Témoins :
 * plancher de sous-utilisation (`underused_loss`) : le plafond effectif de la
@@ -227,24 +227,24 @@ class PaceUnderusedSameRuleTest(unittest.TestCase):
                            budget_held=budget_held)
 
     def test_a_pace_held_agent_is_not_idle_capacity(self):
-        listing = [self.agent("tpk-dev-tony"), self.agent("tpk-dev-other",
+        listing = [self.agent("contoso-dev-1"), self.agent("contoso-dev-2",
                                                          status="running")]
-        [alert] = self.alert_with_agents(listing, {"tpk-dev-tony": "pace"})
+        [alert] = self.alert_with_agents(listing, {"contoso-dev-1": "pace"})
         self.assertEqual(alert["idle_agents"], [])
         self.assertNotIn("idle claude agents", alert["detail"])
         # Contre-épreuve : sans tenue, le même agent est nommé.
         [alert] = self.alert_with_agents(listing, {})
-        self.assertEqual(alert["idle_agents"], ["tpk-dev-tony"])
+        self.assertEqual(alert["idle_agents"], ["contoso-dev-1"])
 
     def test_the_alert_is_muted_when_every_agent_is_held(self):
-        listing = [self.agent("tpk-dev-tony"), self.agent("tpk-docs-tony")]
-        held = {"tpk-dev-tony": "pace", "tpk-docs-tony": "pace"}
+        listing = [self.agent("contoso-dev-1"), self.agent("contoso-docs-1")]
+        held = {"contoso-dev-1": "pace", "contoso-docs-1": "pace"}
         self.assertEqual(self.alert_with_agents(listing, held), [])
 
     def test_one_live_agent_keeps_the_alert(self):
-        listing = [self.agent("tpk-dev-tony"), self.agent("tpk-dev-other",
+        listing = [self.agent("contoso-dev-1"), self.agent("contoso-dev-2",
                                                          status="running")]
-        [alert] = self.alert_with_agents(listing, {"tpk-dev-tony": "pace"})
+        [alert] = self.alert_with_agents(listing, {"contoso-dev-1": "pace"})
         self.assertEqual(alert["gauge"], "seven_day")
 
 
