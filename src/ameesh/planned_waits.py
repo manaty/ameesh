@@ -1274,15 +1274,29 @@ def lot_human_gate(db, lot: int, requests, *, cfg=None) -> dict | None:
     `cfg` par défaut : celui de `db` (#8287) — omis, les routes humaines et
     l'autorité des holds se liraient sans configuration, et un nom de route
     déclaré au canon (`bureau`) ne figerait plus le lot."""
+    return lots_human_gates(db, [int(lot)], requests, cfg=cfg).get(int(lot))
+
+
+def lots_human_gates(db, lots, requests, *, cfg=None) -> dict[int, dict]:
+    """#10820 : `lot_human_gate` pour plusieurs lots, en une lecture du
+    journal, du registre et des canons. Rend `{lot: porte}` pour les seuls
+    lots figés."""
     from . import canon as canon_mod
+    ids = sorted({int(lot) for lot in lots or ()})
+    if not ids:
+        return {}
     cfg = getattr(db, "cfg", None) if cfg is None else cfg
-    events = storage.of(db).progress.lot_hold_events([int(lot)], HOLD_NOTE_PATTERNS)
+    events = storage.of(db).progress.lot_hold_events(ids, HOLD_NOTE_PATTERNS)
     with canon_mod.configured_cache():
         agents = _human_agent_rows(db)
         routes = _runtime_human_routes(db, cfg, agents=agents)
         holds = active_holds(db, events, cfg=cfg, agents=agents)
-    return human_gate(int(lot), holds.get(int(lot)) or {}, requests,
-                      executors=routes)
+    out = {}
+    for lot in ids:
+        gate = human_gate(lot, holds.get(lot) or {}, requests, executors=routes)
+        if gate:
+            out[lot] = gate
+    return out
 
 
 #: #10759 : au-delà de ce délai après son échéance, un réveil reporté par

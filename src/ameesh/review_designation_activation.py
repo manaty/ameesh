@@ -1547,25 +1547,50 @@ def actionable_fixes(db, agent: Optional[str] = None, *, cfg=None,
                      now: float | None = None) -> list:
     """#7069: fixes that may wake their debtor now; parked debts stay owed.
 
-    Only a blocked lot with a live pilot hold is parked. Reuse the intake
-    hold reader and its scheduled-wake rule. Unreadable holds raise.
+    The first half of `split_fixes`. Unreadable holds or decisions raise.
     """
-    from . import backlog
+    return split_fixes(db, agent, cfg=cfg, now=now)[0]
+
+
+def split_fixes(db, agent: Optional[str] = None, *, cfg=None,
+                now: float | None = None) -> tuple[list, list]:
+    """`(actionable, parked)` of `due_fixes` (#7069, #10820).
+
+    A blocked lot with a live pilot hold is parked (intake hold reader and its
+    scheduled-wake rule). #10820: so is a lot frozen on a human gesture still
+    open — an owner decision pending on the lot, or a `hold: attente
+    owner|avatar : <gesture>` of any author (`planned_waits.lots_human_gates`,
+    the reader that defers scheduled wakes, #8285); the fix wakes again at
+    the answer. A parked row carries `parked`, the reason, for the brief that
+    still lists it (only the actionable half wakes). Unreadable holds or
+    decisions raise.
+    """
+    from . import backlog, decisions, planned_waits
     rows = due_fixes(db, agent)
-    parked = [{"id": row["lot"]} for row in rows
-              if row.get("state") == "blocked"]
-    holds = backlog._take_holds(db, parked, cfg=cfg)
-    out = []
+    if not rows:
+        return [], []
+    gates = planned_waits.lots_human_gates(
+        db, [row["lot"] for row in rows], decisions.pending(db, now), cfg=cfg)
+    blocked = [{"id": row["lot"]} for row in rows
+               if row.get("state") == "blocked" and int(row["lot"]) not in gates]
+    holds = backlog._take_holds(db, blocked, cfg=cfg)
+    out, parked = [], []
     for row in rows:
+        gate = gates.get(int(row["lot"]))
+        if gate:
+            parked.append(dict(row, parked="waiting for %s: %s"
+                               % (gate["executor"], gate["gesture"])))
+            continue
         hold = holds.get(row["lot"])
         if row.get("state") == "blocked" and hold:
             item = storage.of(db).work.get(int(row["lot"]))
             if item is None:
                 raise RuntimeError("parked fix lot #%s unreadable" % row["lot"])
             if item.get("state") == "blocked" and backlog._hold_blocks(item, hold, now):
+                parked.append(dict(row, parked="pilot hold"))
                 continue
         out.append(row)
-    return out
+    return out, parked
 
 
 def owed_work(db) -> tuple[list, list]:
