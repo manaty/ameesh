@@ -707,27 +707,41 @@ NO_FIX_OWED = "No blocking verdict waits for your fix."
 FIX_OWED_HEADER = "## Fixes you owe (blocking verdict on your frozen head)"
 
 
-def fixes_owed_lines(db, name: str, *, now: float | None = None) -> list[str]:
+def fixes_owed_lines(db, name: str, *, now: float | None = None,
+                     include_parked: bool = False) -> list[str]:
     """#3288 : les corrections que l'agent doit encore livrer, une ligne par lot.
 
     La lecture est `review_designation_activation.due_fixes`, l'autre moitié du
     calcul unique des avis dus (#3033) : un lot ouvert dont le dernier gel porte
     un verdict `blocked` non annulé, sans gel plus récent, dont l'agent est
     l'assigné. Un lot blocked sous hold de pilote actif reste dû, mais ne
-    relance pas son porteur (#7069). C'est le travail qui passe avant tout autre : le blocage d'un
+    relance pas son porteur (#7069) ; de même un lot figé sur un geste owner
+    encore ouvert — décision en attente, `hold: attente owner : …` (#10820).
+    `include_parked` (le brief de reprise) les liste quand même, marqués
+    « parked » avec leur motif ; la relance (sans) ne voit que l'actionnable. C'est le travail qui passe avant tout autre : le blocage d'un
     relecteur n'expire pas parce que son auteur travaille ailleurs. Une lecture
     illisible le dit, elle ne rend jamais une liste vide."""
     from . import review_designation_activation as activation
     from .sous_utilisation import _duration
     try:
-        rows = activation.actionable_fixes(db, name, now=now)
+        rows, parked = activation.split_fixes(db, name, now=now)
     except Exception as exc:  # noqa: BLE001 - illisible : dit, jamais « rien dû »
         return ["(fixes owed unreadable: %s)" % fil.excerpt(str(exc), 120)]
+    if include_parked:
+        rows = rows + parked
     if not rows:
         return [NO_FIX_OWED]
     now = time.time() if now is None else float(now)
     out = []
     for row in rows[:FIXES_MAX]:
+        if row.get("parked"):
+            out.append("- #%s [%s] %s — blocking verdict by %s on frozen head %s: "
+                       "parked (%s); no action until it is answered or lifted" % (
+                           row["lot"], row.get("state") or "?",
+                           fil.excerpt(row.get("title") or "", 100),
+                           row.get("blocked_by") or "a reviewer",
+                           str(row.get("sha") or "")[:12], row["parked"]))
+            continue
         since = row.get("blocked_ts")
         age = (" %s ago" % _duration(now - float(since))) if since is not None else ""
         by = row.get("blocked_by") or "a reviewer"
@@ -850,7 +864,7 @@ def deterministic_brief(cfg: Config, db, row: dict | None, *, session: str | Non
     fin = ["## Instructions", (consigne or DEFAULT_RESUME).strip()]
     # #3288 : une correction due passe avant tout autre travail — section en
     # tête, avant les lots assignés et avant les avis à rendre (#3033).
-    fixes_sec = [FIX_OWED_HEADER] + fixes_owed_lines(db, name) + [""]
+    fixes_sec = [FIX_OWED_HEADER] + fixes_owed_lines(db, name, include_parked=True) + [""]
     lots_sec = ["## Work items assigned to you"] + lots + [""]
     # #3033 : les avis dus survivent à la rotation (la désignation est un
     # courrier déjà lu) ; ils passent avant le fil, qui prend le reste.
