@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""#4478 — la porte de fusion d'un lot empilé lit le parent seulement s'il est relu.
+"""#4478 — la porte de fusion d'un lot empilé ne relit pas le parent (#10842 : attend).
 
 Constat (Nexlink #4476, AM13-5) : le lot est empilé sur la tête gelée de son
 prérequis #4461. La désignation sait borner sa lecture au delta propre (#4343),
@@ -8,12 +8,13 @@ auteurs du parent (claude) sont alors exclues de la tête de l'enfant (codex),
 et l'avis d'une famille rendue éligible est refusé comme non indépendant.
 
 `freeze_stack.candidates` porte les parents d'empilement déclarés (`work
-dependencies`) et les membres du même paquet (#3589). Une tête parente ne sort
-du périmètre de l'enfant que si sa **propre porte** est satisfaite sur cette
-tête exacte, comme `admitted_heads` d'un même véhicule (#3513) : un parent
-jamais relu ou bloqué reste compté, et sa famille d'auteur ne peut pas relire
-l'enfant. La désignation au gel garde la borne large : elle n'ouvre pas la
-fusion.
+dependencies`) et les membres du même paquet (#3589).
+
+#10842 (option b, canon §2) : la tête parente sort du périmètre de l'enfant
+partout — désignation, porte, train — et l'enfant attend que le parent
+atterrisse (`blocked_by`), sauf si le parent est une tête admise du même
+véhicule (#3513). Un parent jamais relu ou bloqué ne peut donc ni atterrir
+par l'enfant ni être relu à sa place.
 """
 from __future__ import annotations
 
@@ -115,7 +116,7 @@ class StackedGateTest(_ActivationFixture, PgTestCase):
             marks=work.milestones(self.db, self.lot), cfg=self.cfg)
 
     # -- témoins ----------------------------------------------------------
-    def test_the_gate_does_not_count_an_admitted_parents_authors(self):
+    def test_the_gate_does_not_count_a_parents_authors_and_waits(self):
         self._stack(dependency=True)
         self._admit_parent()
         _mark, out = self.freeze()
@@ -126,22 +127,28 @@ class StackedGateTest(_ActivationFixture, PgTestCase):
         self._verdict("r2", "codex")
         authors, _families = self._authors()
         self.assertEqual([row["name"] for row in authors], ["author"], authors)
+        # #10842 : le quorum de l'enfant est acquis sur ses propres deltas,
+        # mais le parent n'a pas atterri : la porte attend.
         gate = self._gate()
-        self.assertTrue(gate["ok"], gate["why"])
+        self.assertFalse(gate["ok"], gate)
+        self.assertEqual(gate["blocked_by"], [self.parent])
+        self.assertTrue(gate["why"].startswith("blocked_by #%d" % self.parent),
+                        gate["why"])
         self.assertEqual({row["actor"] for row in gate["accepted"]},
                          {"r1", "r2"})
         # Le feu pré-lit les auteurs complets puis les passe à la porte
-        # (`authors_complete=True`) : cette lecture-là doit porter la même
-        # borne, sinon la porte refuse l'avis d'une famille rendue éligible.
+        # (`authors_complete=True`) : cette lecture-là porte la même borne.
         pre_read = self._gate(authors=authors, authors_complete=True)
-        self.assertTrue(pre_read["ok"], pre_read["why"])
+        self.assertEqual(pre_read["blocked_by"], [self.parent])
         self.assertEqual({row["actor"] for row in pre_read["accepted"]},
                          {"r1", "r2"})
+        # Parent admis dans le même véhicule (#3513) : la porte s'ouvre.
+        vehicle = self._gate(admitted_heads=(self.parent_frozen,))
+        self.assertTrue(vehicle["ok"], vehicle["why"])
 
     def test_a_blocked_parent_cannot_land_through_the_child(self):
-        # Témoin de l'auditeur : la porte du parent est bloquée. Ses commits
-        # restent donc dans le périmètre de l'enfant, et sa famille d'auteur
-        # ne peut pas fournir l'un des deux avis (r1 est claude).
+        # Témoin de l'auditeur : la porte du parent est bloquée. #10842 : ses
+        # commits ne sont pas relus par l'enfant, qui attend son atterrissage.
         self._stack(dependency=True)
         self._admit_parent(blocked=True)
         _mark, out = self.freeze()
@@ -149,10 +156,10 @@ class StackedGateTest(_ActivationFixture, PgTestCase):
         self._verdict("r1", "claude")
         self._verdict("r2", "codex")
         authors, _families = self._authors()
-        self.assertIn("parent-author", [row["name"] for row in authors])
+        self.assertEqual([row["name"] for row in authors], ["author"], authors)
         gate = self._gate()
         self.assertFalse(gate["ok"], gate["why"])
-        self.assertIn("claude", gate["why"])
+        self.assertEqual(gate["blocked_by"], [self.parent])
         changed = self.repo.git("diff", "--name-only", self.base, self.frozen)
         self.assertIn("src/ameesh/parent.py", changed)
 
@@ -165,8 +172,10 @@ class StackedGateTest(_ActivationFixture, PgTestCase):
         self._verdict("r1", "claude")
         self._verdict("r2", "codex")
         authors, _families = self._authors()
-        self.assertIn("parent-author", [row["name"] for row in authors])
-        self.assertFalse(self._gate()["ok"])
+        self.assertEqual([row["name"] for row in authors], ["author"], authors)
+        gate = self._gate()
+        self.assertFalse(gate["ok"])
+        self.assertEqual(gate["blocked_by"], [self.parent])
 
     def test_a_packet_member_is_a_frozen_parent_of_the_child(self):
         # Même empilement, mais le parent n'est lié que par le paquet : la
@@ -191,7 +200,10 @@ class StackedGateTest(_ActivationFixture, PgTestCase):
         self.assertEqual([row["name"] for row in authors], ["author"], authors)
         self._verdict("r1", "claude")
         self._verdict("r2", "codex")
-        self.assertTrue(self._gate()["ok"])
+        # Hors du véhicule, le membre parent n'a pas atterri : attente ; la
+        # porte du véhicule, qui a admis le parent avant lui, s'ouvre.
+        self.assertEqual(self._gate()["blocked_by"], [self.parent])
+        self.assertTrue(self._gate(admitted_heads=(self.parent_frozen,))["ok"])
 
 
 if __name__ == "__main__":  # pragma: no cover
