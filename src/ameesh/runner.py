@@ -4830,8 +4830,9 @@ class AgentWorker(threading.Thread):
                                  % courant):
                     return dict(spec, lot_switch_failed=True)
             # #9822 : la session de rôle mise de côté au dernier tour de lot
-            # est reprise, au lieu d'en ouvrir une neuve à chaque passage
-            self._resume_role_session()
+            # est reprise, au lieu d'en ouvrir une neuve à chaque passage ;
+            # #10829 : sauf si son cache a expiré pour un courrier non urgent
+            self._role_turn_session(spec)
             return spec
         if not fini and courant != str(lot):
             # #1898 N1 : un lot fini ne rouvre jamais de session dédiée. Le
@@ -4848,7 +4849,7 @@ class AgentWorker(threading.Thread):
                         courant, "the turn is on lot #%s, which is finished"
                         % lot):
                     return dict(spec, lot_switch_failed=True)
-            self._resume_role_session()  # #9822
+            self._role_turn_session(spec)  # #9822, #10829
             spec["lot_finished"] = True
             return spec
         if courant:
@@ -5106,13 +5107,119 @@ class AgentWorker(threading.Thread):
                              "remplacee": out.get("replaced") or ""})
         return True
 
-    def _resume_role_session(self) -> bool:
+    def _role_turn_session(self, spec: dict) -> None:
+        """#10829 : la session d'un tour sans lot (ou d'un lot fini). La
+        session de rôle active, ou celle mise de côté (#9822), est reprise ;
+        mais si son dernier tour Claude date de plus que le seuil du canon
+        (`mechanics.role_resume_idle_seconds`, 55 min sous le TTL d'une heure
+        du cache) et que le courrier n'est pas urgent, la reprendre réécrirait
+        tout son cache : le tour ouvre une session neuve sur le brief
+        déterministe (`_role_session_brief`). Ne lève jamais."""
+        session = self.current_session()
+        if session and not str((self.agent or {}).get("session_work_item") or "").strip():
+            motif = self._role_session_idle(spec, session)
+            if motif:
+                self._role_session_brief(session, motif)
+            return
+        self._resume_role_session(spec)
+
+    def _role_session_idle(self, spec: dict | None, session: str) -> str:
+        """#10829 : le motif d'ouvrir un brief neuf au lieu de reprendre la
+        session de rôle `session`, ou '' pour la reprendre. Le choix et son
+        motif sont journalisés pour une session Claude. Reprise : courrier
+        urgent ou humain, harnais autre que Claude, session d'avatar (lien
+        avec son humain), seuil `0`, ou silence inconnu (aucun tour inscrit,
+        grand livre illisible) — jamais un silence supposé."""
+        spec = spec or {}
+        if self.turn_harness() != "claude":
+            return ""
+        if spec.get("kind") == "urgent" or spec.get("human"):
+            log_async("[%s] role session %s resumed: urgent or human mail"
+                      % (self.name, session))
+            return ""
+        if self._attached_human():
+            return ""
+        from . import mechanics
+        seuil = mechanics.role_resume_idle_seconds(getattr(self, "cfg", None))
+        if seuil <= 0:
+            return ""
+        try:
+            total = storage.of(self.db).turn_costs.session_total(self.name, session)
+        except Exception as exc:  # noqa: BLE001 — sans mesure, la session est reprise
+            log_async("[%s] role session %s resumed: last turn unreadable (%s)"
+                      % (self.name, session, " ".join(str(exc).split())[:160]))
+            return ""
+        if not total or total.get("last_ts") is None or total.get("harness") != "claude":
+            return ""
+        silence = time.time() - float(total["last_ts"])
+        if silence <= seuil:
+            log_async("[%s] role session %s resumed: last turn %d min ago "
+                      "(threshold %d min)" % (self.name, session, silence // 60,
+                                              seuil // 60))
+            return ""
+        return ("last turn %d min ago (threshold %d min): the prompt cache has "
+                "expired and the mail is not urgent" % (silence // 60, seuil // 60))
+
+    def _role_session_brief(self, session: str, motif: str) -> bool:
+        """#10829 : oublie la session de rôle `session`, dont le cache a
+        expiré, et ouvre le tour sur le brief déterministe (sans appel de
+        modèle). Fencé par le bail, comme `_forget_lotless_session` ; bail
+        perdu ou base injoignable : la session est reprise, comme avant."""
+        try:
+            oubliee = registry.clear_session(self.db, self.name, self.runner.runner_id,
+                                             self.epoch)
+        except db_mod.DbError as exc:
+            log_async("[%s] role session %s resumed: not forgotten (%s)"
+                      % (self.name, session, exc))
+            return False
+        if not oubliee:
+            log_async("[%s] role session %s resumed: not forgotten, lease lost"
+                      % (self.name, session))
+            return False
+        try:
+            os.unlink(self._path("session"))
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            # même oubli durable que `_forget_lotless_session`
+            log_async("[%s] local session file not removed (%s): already stale "
+                      "after the reset" % (self.name, exc))
+        self.agent = registry.get(self.db, self.name) or self.agent
+        self._reset_session_counts()
+        self._state_note("session_harness", "")
+        if not self.resume_summary:
+            try:
+                from . import reprise
+                brief = reprise.deterministic_brief(
+                    self.cfg, self.db, self.agent, session=session,
+                    reason="the role session was not resumed: %s" % motif,
+                    consigne="This turn is a role turn (no lot): handle the mail "
+                             "delivered with it.")
+            except Exception as exc:  # un brief manquant n'empêche pas l'oubli
+                log_async("[%s] deterministic brief unavailable (%s)" % (self.name, exc))
+            else:
+                if not self._resume_keep(brief, "ameesh"):
+                    self.resume_summary, self.resume_origin = brief, "ameesh"
+                    self.resume_continuation = False
+        log_async("[%s] role session %s not resumed: %s; new session on the "
+                  "deterministic brief" % (self.name, session, motif))
+        self._fil_note("Role session %s not resumed: %s; a new session opens on "
+                       "the deterministic brief (#10829)." % (session, motif),
+                       meta={"action": "session-role-brief", "session": session,
+                             "motif": motif})
+        return True
+
+    def _resume_role_session(self, spec: dict | None = None) -> bool:
         """#9822 : avant un tour sans lot, reprend la session de rôle mise de
         côté par le dernier tour de lot, si aucune session n'est active et
         qu'elle a été ouverte sous le harnais, le compte et le dossier du
         prochain tour (sous le seuil de reprise, #6403/#6404) ; sinon elle
         est écartée et le tour ouvre une session neuve, comme avant. Ne lève
-        jamais ; rend True si une session a été reprise."""
+        jamais ; rend True si une session a été reprise.
+
+        #10829 : une session reprise dont le cache a expiré pour le courrier
+        non urgent de `spec` est aussitôt oubliée pour le brief déterministe
+        (`_role_session_idle`)."""
         if self.fresh_session() or self.current_session():
             return False
         compte = account_turn.for_turn(self)
@@ -5133,6 +5240,9 @@ class AgentWorker(threading.Thread):
             log_async("[%s] role session %s not resumed (%s)"
                       % (self.name, out["discarded"], out.get("discard_reason")))
         if not repris:
+            return False
+        motif = self._role_session_idle(spec, repris)
+        if motif and self._role_session_brief(repris, motif):
             return False
         self._state_note("session_harness", harnais)
         self.write_session_file(repris)
