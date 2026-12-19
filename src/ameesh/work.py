@@ -1841,9 +1841,10 @@ def reserve_migration(db: Db, item_id: int, number: int | None = None, *,
     dont le ticket miroir vit dans Nexlink). Sans lui, le dépôt reste celui de
     l'issue (`lot_repository`). Le clone passé par `--repo` doit être celui de
     ce dépôt.
-    `preempt` (#10724, le train) : un `number` exact tenu par un autre lot
-    lui est transféré si ce détenteur n'est pas prêt et pas plus prioritaire
-    (`storage…transfer_migration`, une transaction sous le verrou du dépôt) ;
+    `preempt` (#10724, #10865, le train) : un `number` exact tenu par un autre
+    lot lui est transféré si ce détenteur n'est pas prêt, quelle que soit sa
+    priorité (`storage…transfer_migration`, une transaction sous le verrou du
+    dépôt) ;
     `preempt(tx, holder, member, after_commit)` y dépose la notification ;
     `preempt_context` (le gel du lot prêt) est journalisé sur les deux lots.
     `preempt_wave` (#10854) : les lots en file du même train, renumérotés à
