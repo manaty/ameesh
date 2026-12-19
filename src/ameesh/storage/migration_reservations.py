@@ -33,3 +33,12 @@ class MigrationReservations(abc.ABC):
         Allocation and journaling commit together. Lot state and slot are
         checked under locks; different lots share the target's allocator.
         """
+
+    @abc.abstractmethod
+    def carry(self, item_id: int, source: dict, slot: str, number: int, *,
+              actor: str) -> dict:
+        """#10845 : reserve ``number`` for the lot under ``slot``, derived from
+        its active named slot ``source`` (same target and targetSha), which
+        stays reserved until landing. Under the repository and target locks;
+        a replay returns the live record; the active index refuses a number
+        held elsewhere. Return the record or ``{'error': …}``."""
