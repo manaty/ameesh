@@ -3091,7 +3091,13 @@ def leave_shared_state(db, notifier, lease, *, log=None,
 
 
 def key_of(alert: dict) -> str:
-    """Clé de dédoublonnage : celle d'`ameesh alerts --follow`, en texte."""
+    """Clé de dédoublonnage : celle d'`ameesh alerts --follow`, en texte.
+
+    #10847 : le `lot` de suivi rattaché à un `auth_blocked` est une trace,
+    jamais une part de l'identité de l'épisode ; sans cela un rattachement
+    changerait la clé de l'alerte (et celle de son acquittement)."""
+    if alert.get("type") == "auth_blocked" and alert.get("lot") is not None:
+        alert = {name: value for name, value in alert.items() if name != "lot"}
     key = list(exploitation.alert_key(alert))
     if alert.get("type") == "orphan_lot" and alert.get("grouped"):
         key.append(alert.get("responsible"))
@@ -3653,6 +3659,10 @@ class Notifier:
         records: list = []
         self._records = records
         router = Router(self.cfg, db, self.ncfg)
+        if db is not None:
+            # #10847 : chaque épisode auth_blocked est rattaché à son lot de
+            # suivi avant les événements et le calcul de wanted.
+            self._link_auth_blocked_lots(db, current, router, now)
         acknowledgements = []
         if db is not None:
             # #1473 : un accusé se juge dans le périmètre qui l'a pris ; cette
@@ -3750,6 +3760,8 @@ class Notifier:
                 continue
             self._resolved(key, entry, now, db=db)
             self._event(db, "alert.resolved", key, entry["alert"])
+            if entry["alert"].get("type") == "auth_blocked":
+                self._close_auth_blocked_lot(db, entry["alert"], active, now)
         for key, alert in wanted.items():
             # #9994 : un gel apparu pendant la passe arrête la boucle avant
             # la prochaine levée ou le prochain envoi ; l'état de cette passe
@@ -4506,6 +4518,96 @@ class Notifier:
             kept = dict(newest)
         self.state["fallback"] = kept
 
+    def _link_auth_blocked_lots(self, db, current, router, now) -> None:
+        """#10847 : lie chaque alerte auth_blocked courante à un lot de suivi.
+
+        Réutilise le lot déjà porté par l'entrée active ou le journal (même
+        épisode), sinon `ensure_lot` retrouve le lot ouvert de la cause ou
+        ouvre une récidive. Un échec est journalisé et la passe continue ;
+        l'alerte sera rattachée à la passe suivante."""
+        if self.dry_run or db is None or not self._effects_open():
+            return
+        from . import auth_blocked_lots
+        active = self.state.get("active")
+        active = active if isinstance(active, dict) else {}
+        journal = self.state.get("alert_journal")
+        journal = journal if isinstance(journal, dict) else {}
+        bound = {}
+        for alert in current or ():
+            if not isinstance(alert, dict) or alert.get("type") != "auth_blocked":
+                continue
+            key = key_of(alert)
+            if key in bound:
+                alert["lot"] = bound[key]
+                continue
+            entry = active.get(key)
+            saved = journal.get(key)
+            saved = saved if isinstance(saved, dict) else None
+            existing = None
+            if isinstance(entry, dict):
+                existing = (entry.get("alert") or {}).get("lot")
+            if existing is None and saved is not None:
+                existing = saved.get("lot")
+            try:
+                if existing is not None:
+                    lot_id = int(existing)
+                else:
+                    created = auth_blocked_lots.ensure_lot(
+                        db, alert, cfg=self.cfg, router=router, now=now,
+                        log=self.log)
+                    lot_id = int(created["lot"]) if created else None
+            except Exception as exc:  # noqa: BLE001 — la passe continue
+                self.log("[auth_blocked] follow-up lot not linked: %s"
+                         % _clean(_scrub(exc, ()), 160))
+                continue
+            if lot_id is None:
+                continue
+            alert["lot"] = lot_id
+            bound[key] = lot_id
+            if isinstance(entry, dict):
+                entry.setdefault("alert", {})["lot"] = lot_id
+            if saved is not None:
+                saved["lot"] = lot_id
+
+    def _close_auth_blocked_lot(self, db, alert, active, now=None,
+                                journal=None) -> None:
+        """#10847 : clôt le lot de suivi d'un épisode auth_blocked résolu.
+
+        Ne clôt pas si un autre épisode actif (ou une autre entrée du journal)
+        porte encore le même lot : l'alerte commune à plusieurs agents reste
+        ouverte tant qu'un épisode vit."""
+        if self.dry_run or db is None or not self._effects_open():
+            return
+        if not isinstance(alert, dict) or alert.get("type") != "auth_blocked":
+            return
+        try:
+            lot_id = int(alert.get("lot"))
+        except (TypeError, ValueError):
+            return
+        if lot_id <= 0:
+            return
+        for other in (active or {}).values():
+            if not isinstance(other, dict):
+                continue
+            try:
+                if int((other.get("alert") or {}).get("lot")) == lot_id:
+                    return
+            except (TypeError, ValueError):
+                continue
+        for other in (journal or {}).values():
+            if isinstance(other, dict):
+                try:
+                    if int(other.get("lot")) == lot_id:
+                        return
+                except (TypeError, ValueError):
+                    continue
+        from . import auth_blocked_lots
+        try:
+            auth_blocked_lots.resolve_lot(db, alert, now=now, log=self.log)
+        except Exception as exc:  # noqa: BLE001 — la passe continue
+            self.log("[auth_blocked] follow-up lot #%s not closed: %s"
+                     % (lot_id, _clean(_scrub(exc, ()), 160)))
+
     # -- levée ----------------------------------------------------------------
     def _event(self, db, kind: str, key: str, alert: dict) -> bool:
         """L85: the alert in the event log (`GET /api/v1/events`); a base
@@ -4577,6 +4679,11 @@ class Notifier:
                 if self._event(db, "alert.resolved", key, entry):
                     del journal[key]
                     changed = True
+                    if (isinstance(entry, dict)
+                            and entry.get("type") == "auth_blocked"):
+                        close = getattr(self, "_close_auth_blocked_lot", None)
+                        if close is not None:
+                            close(db, entry, active, journal=journal)
         event_fields = ("type", "project", "agent", "lot", "host",
                         "cause_key", "observed_version", "emitter_host")
         for key, alert in seen.items():

@@ -1,0 +1,256 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""#10847 — rattacher chaque épisode `auth_blocked` à un lot de suivi.
+
+Un nouvel épisode `auth_blocked` ouvre un lot de suivi assigné à l'humain
+responsable (geste physique de reconnexion, aucun jeton partagé), lié au
+`data->>'lot'` de l'événement `alert.raised` ; les réblocages courts de
+l'hystérésis #10331 ne créent pas de lot par battement ; la résolution de
+l'alerte clôt le lot avec une note explicite ; un épisode suivant ouvre une
+récidive qui cite le lot précédent ; les événements historiques sans lot ne
+sont jamais réécrits et restent comptés par la synthèse `repair.sweep`.
+"""
+from __future__ import annotations
+
+import json
+import time
+import unittest
+
+from ameesh import auth_blocked_lots, exploitation, notify, registry, repair_report, repair_sweep, work
+
+from .test_l38_notify import _Base
+
+
+def _blocked(agent="impl-11", since=1000.0, account="primaire", host="ag3",
+             **extra):
+    alert = {
+        "schema": "ameesh-alert/1", "type": "auth_blocked", "agent": agent,
+        "since": since, "host": host, "harness": "codex", "account": account,
+        "responsible": "human:proprio",
+        "detail": "authentication failing on codex/%s (host %s): 401 — log in again"
+                  % (account, host),
+    }
+    alert.update(extra)
+    return alert
+
+
+class AuthBlockedLotTest(_Base):
+    def setUp(self):
+        super().setUp()
+        registry.upsert(self.db, "impl-11", harness="codex", host="ag3",
+                        cwd=self.tmp, status="blocked")
+        self.db.execute(
+            "UPDATE agent_registry SET team = 'ameesh',"
+            " responsible = 'human:proprio' WHERE name = 'impl-11'")
+        self.db.execute("TRUNCATE ameesh_events, ameesh_events_pruned")
+
+    def lots(self, source=None):
+        if source is None:
+            rows = self.db.query("SELECT * FROM work_items ORDER BY id")
+        else:
+            rows = self.db.query(
+                "SELECT * FROM work_items WHERE source = %s ORDER BY id",
+                (source,))
+        return rows
+
+    def events(self, kind=None):
+        sql = "SELECT id, type, project, data FROM ameesh_events"
+        params = ()
+        if kind is not None:
+            sql += " WHERE type = %s"
+            params = (kind,)
+        sql += " ORDER BY id"
+        rows = self.db.query(sql, params)
+        for row in rows:
+            if isinstance(row["data"], str):
+                row["data"] = json.loads(row["data"])
+        return rows
+
+    def raised(self, alert):
+        key = notify.key_of(alert)
+        return [row for row in self.events("alert.raised")
+                if row["data"].get("key") == key]
+
+    def resolved(self, alert):
+        key = notify.key_of(alert)
+        return [row for row in self.events("alert.resolved")
+                if row["data"].get("key") == key]
+
+    def test_raise_creates_one_human_followup_lot_and_links_the_event(self):
+        alert = _blocked(since=self.now)
+        notifier = self.notifier(self.ncfg())
+        self.passe(notifier, [alert])
+        lots = self.lots()
+        self.assertEqual(len(lots), 1)
+        lot = lots[0]
+        self.assertEqual(lot["type"], "evolution")
+        self.assertEqual(lot["priority"], 2)
+        self.assertEqual(lot["assignee"], "human:proprio")
+        self.assertEqual(lot["app"], "ameesh")
+        self.assertEqual(lot["state"], "intake")
+        self.assertIsNone(lot["branch"])
+        self.assertEqual(lot["source"], exploitation.alert_cause_key(alert))
+        self.assertEqual(lot["source"], auth_blocked_lots.source_for(alert))
+        body = lot["body"] or ""
+        self.assertIn("Reconnexion physique", body)
+        self.assertIn("Aucun jeton n'est lu ni", body)
+        self.assertIn("auth_blocked", body)
+        raised = self.raised(alert)
+        self.assertEqual(len(raised), 1)
+        self.assertEqual(raised[0]["data"].get("lot"), int(lot["id"]))
+        self.assertEqual(raised[0]["project"], "ameesh")
+        self.assertEqual(notifier.state["active"][notify.key_of(alert)]
+                         ["alert"].get("lot"), int(lot["id"]))
+        # le lot rattaché ne change pas la clé de l'alerte ni de l'accusé
+        self.assertEqual(notify.key_of(dict(alert, lot=int(lot["id"]))),
+                         notify.key_of(alert))
+        # une passe suivante du même épisode ne crée ni lot ni levée en double
+        self.now += 30
+        self.passe(notifier, [_blocked(since=self.now)])
+        self.assertEqual(len(self.lots()), 1)
+        self.assertEqual(len(self.raised(alert)), 1)
+
+    def test_short_reblocks_do_not_create_a_lot_per_beat(self):
+        alert = _blocked(since=self.now)
+        notifier = self.notifier(self.ncfg())
+        self.passe(notifier, [alert])
+        [lot] = self.lots()
+        for _cycle in range(4):
+            self.now += 60
+            self.assertEqual(self.passe(notifier, []), [])
+            self.now += 400
+            self.assertEqual(self.passe(notifier, [_blocked(since=self.now)]), [])
+        self.assertEqual(len(self.lots()), 1)
+        self.assertEqual(len(self.raised(alert)), 1)
+        self.assertEqual(len(self.resolved(alert)), 0)
+        self.assertEqual(work.get(self.db, lot["id"])["state"], "intake")
+
+    def test_durable_absence_closes_the_lot_with_an_explicit_resolution(self):
+        alert = _blocked(since=self.now)
+        notifier = self.notifier(self.ncfg())
+        self.passe(notifier, [alert])
+        [lot] = self.lots()
+        self.now += 60
+        self.passe(notifier, [])
+        self.now += notify.AUTH_BLOCKED_GAP_S
+        self.passe(notifier, [])
+        closed = work.get(self.db, lot["id"])
+        self.assertEqual(closed["state"], "closed")
+        self.assertEqual(closed["close_reason"], "done")
+        resolved = self.resolved(alert)
+        self.assertEqual(len(resolved), 1)
+        self.assertEqual(resolved[0]["data"].get("lot"), int(lot["id"]))
+        notes = self.db.query(
+            "SELECT note FROM work_item_events WHERE work_item_id = %s"
+            " ORDER BY id", (int(lot["id"]),))
+        self.assertTrue(any("alerte auth_blocked résolue" in (row["note"] or "")
+                            for row in notes))
+        # une seconde passe de résolution est un no-op
+        self.now += 60
+        self.passe(notifier, [])
+        self.assertEqual(len(self.resolved(alert)), 1)
+        self.assertEqual(work.get(self.db, lot["id"])["state"], "closed")
+
+    def test_a_later_episode_opens_an_explicit_recurrence_lot(self):
+        first_alert = _blocked(since=self.now)
+        notifier = self.notifier(self.ncfg())
+        self.passe(notifier, [first_alert])
+        [first] = self.lots()
+        self.now += 60
+        self.passe(notifier, [])
+        self.now += notify.AUTH_BLOCKED_GAP_S
+        self.passe(notifier, [])
+        self.assertEqual(work.get(self.db, first["id"])["state"], "closed")
+        # nouvel épisode après la clôture : même cause, nouveau lot
+        self.now += 3600
+        second_alert = _blocked(since=self.now)
+        self.passe(notifier, [second_alert])
+        lots = self.lots()
+        self.assertEqual(len(lots), 2)
+        second = lots[1]
+        self.assertNotEqual(first["id"], second["id"])
+        self.assertEqual(second["state"], "intake")
+        self.assertEqual(second["source"], first["source"])
+        self.assertIn("récidive de #%d" % first["id"], second["title"])
+        self.assertIn("Récidive du lot #%d" % first["id"], second["body"])
+        raised = self.raised(second_alert)
+        self.assertEqual(raised[-1]["data"].get("lot"), int(second["id"]))
+        self.assertEqual(work.get(self.db, first["id"])["state"], "closed")
+        # résoudre le second lot laisse le premier clos et sa note intacte
+        self.now += 60
+        self.passe(notifier, [])
+        self.now += notify.AUTH_BLOCKED_GAP_S
+        self.passe(notifier, [])
+        self.assertEqual(work.get(self.db, second["id"])["state"], "closed")
+        self.assertEqual(work.get(self.db, first["id"])["state"], "closed")
+
+    def test_historical_events_without_lot_are_not_rewritten_or_hidden(self):
+        now = time.time()
+        self.db.execute(
+            "INSERT INTO ameesh_events (type, object, project, data, created_at)"
+            " VALUES ('alert.raised', 'alert:auth_blocked', 'ameesh', %s::jsonb,"
+            " to_timestamp(%s))",
+            (json.dumps({"alert": "auth_blocked", "key": "historical-key",
+                         "cause_key": "auth_blocked:old:codex:primaire",
+                         "host": "old", "since": 1}), now - 3600))
+        before = self.db.query(
+            "SELECT id, data FROM ameesh_events WHERE object ="
+            " 'alert:auth_blocked' AND data->>'key' = 'historical-key'")[0]
+        alert = _blocked(since=self.now)
+        notifier = self.notifier(self.ncfg())
+        self.passe(notifier, [alert])
+        after = self.db.query(
+            "SELECT id, data FROM ameesh_events WHERE id = %s", (before["id"],))[0]
+        self.assertEqual(after["data"], before["data"])
+        self.assertNotIn("lot", after["data"])
+        [lot] = self.lots()
+        raised = self.raised(alert)
+        self.assertEqual(raised[-1]["data"].get("lot"), int(lot["id"]))
+        # la synthèse repair.sweep ne compte plus le nouvel épisode rattaché,
+        # mais l'historique sans lot reste compté et n'a pas de lien inventé
+        synthesized = repair_sweep.collect_alerts(
+            self.db, project="ameesh", start=now - 7200, end=now + 3600)
+        self.assertEqual(synthesized["total"], 1)
+        by_key = {entry["cle"]: entry["alertes"]
+                  for entry in synthesized["par_cle"]}
+        self.assertEqual(by_key, {"auth_blocked:old:codex:primaire": 1})
+        # le rapport U1 (A2) applique le même filtre `lot IS NULL`
+        report = repair_report.read(
+            self.db, project="ameesh", now=now + 3600,
+            start=repair_report.iso_z(now - 7200),
+            end=repair_report.iso_z(now + 3600))
+        a2 = next(cap for cap in report["capabilities"] if cap["id"] == "A2")
+        self.assertEqual(a2["counters"]["alertes_levees"], 2)
+        self.assertEqual(a2["counters"]["alertes_sans_reference_lot"], 1)
+        self.assertEqual(a2["counters"]["alertes_par_type"],
+                         {"auth_blocked": 2})
+
+    def test_key_and_durable_source_ignore_the_attached_lot(self):
+        for alert in (_blocked(), {"type": "auth_blocked", "agent": "a",
+                                   "since": 1.0}):
+            with_lot = dict(alert, lot=12)
+            self.assertEqual(notify.key_of(with_lot), notify.key_of(alert))
+            self.assertEqual(auth_blocked_lots.source_for(with_lot),
+                             auth_blocked_lots.source_for(alert))
+
+    def test_historical_journal_entry_resolves_without_inventing_a_lot(self):
+        alert = _blocked(since=self.now)
+        key = notify.key_of(alert)
+        state = notify.empty_state()
+        state["alert_journal"][key] = {
+            "type": "auth_blocked", "project": "ameesh", "agent": "impl-11",
+            "host": "ag3", "cause_key": exploitation.alert_cause_key(alert)}
+        notifier = self.notifier(self.ncfg(), state=state)
+        self.passe(notifier, [])
+        self.assertEqual(self.lots(), [])
+        resolved = self.events("alert.resolved")
+        self.assertEqual(len(resolved), 1)
+        self.assertNotIn("lot", resolved[0]["data"])
+        self.assertEqual(notifier.state["alert_journal"], {})
+
+    def test_a_dry_run_writes_no_lot_and_no_event(self):
+        alert = _blocked(since=self.now)
+        notifier = self.notifier(self.ncfg())
+        notifier.dry_run = True
+        self.passe(notifier, [alert])
+        self.assertEqual(self.lots(), [])
+        self.assertEqual(self.events("alert.raised"), [])
