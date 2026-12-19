@@ -1657,6 +1657,64 @@ def _digest(value) -> str:
                           .encode("utf-8")).hexdigest()[:8]
 
 
+class _ProjectionRefusals:
+    """Remember only hashes of deterministic refusals, never the rejected text.
+
+    Issue projection has one writer on the configured GitHub host. As with the
+    stage-comment checkpoint, this file survives a notify process restart.
+    """
+
+    def __init__(self, db, repo, report, dry_run):
+        self.repo, self.report, self.dry_run = repo, report, dry_run
+        folder = getattr(getattr(db, "cfg", None), "state_dir", None)
+        self.path = os.path.join(str(folder), "github-projection-refusals.json") if folder else None
+        self.data = {}
+        self.writable = True
+        if self.path:
+            try:
+                with open(self.path, encoding="utf-8") as fh:
+                    loaded = json.load(fh)
+                if isinstance(loaded, dict) and loaded.get("schema") == 1:
+                    self.data = loaded.get("entries", {})
+                    if not isinstance(self.data, dict):
+                        self.data = {}
+                        self.writable = False
+                else:
+                    self.writable = False  # a newer format must not be overwritten
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError):
+                # The guard still runs even when its journal cannot be read.
+                self.writable = False
+
+    def _save(self):
+        if self.path and not self.dry_run and self.writable:
+            try:
+                os.makedirs(os.path.dirname(self.path), exist_ok=True)
+                _atomic_write(self.path, {"schema": 1, "entries": self.data})
+            except OSError:
+                pass  # do not turn a publication refusal into a failed pass
+
+    def key(self, lot, action):
+        return "%s#%s/%s" % (self.repo.casefold(), lot, action)
+
+    def refuse(self, lot, action, value, reasons):
+        key = self.key(lot, action)
+        fingerprint = hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True)
+                                     .encode("utf-8")).hexdigest()
+        if self.data.get(key) != fingerprint:
+            self.report["durable_refusals"].append({"work_item": lot, "action": action,
+                                                   "fingerprint": fingerprint,
+                                                   "reasons": reasons})
+            if not self.dry_run:
+                self.data[key] = fingerprint
+                self._save()
+
+    def clear(self, lot, action):
+        if not self.dry_run and self.data.pop(self.key(lot, action), None) is not None:
+            self._save()
+
+
 def _clean(body: str | None, marker_re=None) -> str:
     """Le corps sans marqueur, fins de ligne normalisées."""
     text = (marker_re or _MARKER_RE).sub("", (body or "").replace("\r\n", "\n")).strip()
@@ -3373,7 +3431,8 @@ def project_lots(db, gh, project: str, repo: str, *, dry_run: bool = False,
                     "public": public, "dry_run": bool(dry_run), "issues": [],
                     "labels_created": [], "refused": [], "withheld": [], "human_edits": [],
                     "issue_refs": [], "duplicates": [], "orphans": [], "errors": [],
-                    "projection_refused": [], "comments": [], "notes": []}
+                    "projection_refused": [], "durable_refusals": [], "comments": [], "notes": []}
+    refusals = _ProjectionRefusals(db, repo, report, dry_run)
     issues = gh_repo.issues()
     by_number = {int(i["number"]): i for i in issues if i.get("number") is not None}
     markers: dict = {}
@@ -3543,6 +3602,21 @@ def project_lots(db, gh, project: str, repo: str, *, dry_run: bool = False,
             payload["body"] = _restamp(issue.get("body"), marker)
         if not payload:
             continue
+        # A restamp preserves the existing GitHub body. It may contain text
+        # which did not come from the lot and was therefore not checked by
+        # lot_view. Check the actual outgoing text before spending write credit.
+        problems = sorted({problem for field in ("title", "body") if field in payload
+                           for problem in guard.problems(payload[field], public=public)})
+        if problems:
+            entry["action"] = "deferred" if PRIVATE_UNVERIFIED in problems else "refused"
+            refused_lots.add(lot_id)
+            stage_closings.pop(lot_id, None)
+            if PRIVATE_UNVERIFIED not in problems:
+                refusals.refuse(lot_id, "issue-text",
+                                {key: payload[key] for key in ("title", "body") if key in payload},
+                                problems)
+            continue
+        refusals.clear(lot_id, "issue-text")
         closing = "state" in write and view.state == "closed" \
             and (issue.get("state") or "").lower() == "open"
         entry["action"] = "close" if closing else "update"
@@ -3603,6 +3677,19 @@ def project_lots(db, gh, project: str, repo: str, *, dry_run: bool = False,
                 if issue is None or (ref and ref[0].casefold() == repo.casefold()
                                      and ref[1] == int(issue["number"])):
                     continue
+                if item.get("issue_ref") and (not ref or ref[0].casefold() != repo.casefold()):
+                    continue  # another tool's reference is retained, no UPDATE needed
+                if (item.get("state") == "delivered" and not item.get("workflow_ref")
+                        and item.get("workflow_stage") not in ("merged", "promoted")):
+                    # Restored historical rows can have a legacy delivery
+                    # phase but no workflow stage. Any UPDATE would trip the
+                    # database's delivery guard, even an issue_ref update.
+                    state = {k: item.get(k) for k in
+                             ("state", "legacy_state", "workflow_ref", "workflow_stage", "issue_ref")}
+                    refusals.refuse(int(item["id"]), "issue-ref-state", state,
+                                    ["delivered without a development delivery stage"])
+                    continue
+                refusals.clear(int(item["id"]), "issue-ref-state")
                 try:
                     _remember_ref(db, st, gh_repo, report, item, int(issue["number"]),
                                   created=False)
@@ -4210,6 +4297,10 @@ class Projector:
                        % (where, row["work_item"], row["ref"] or "(none)", row["version"],
                           ", ".join(row["codes"]),
                           "#%d" % row["number"] if row["number"] else "no issue created"))
+        for row in report.get("durable_refusals", ()):
+            self.log("GitHub issues %s: work item %d, %s refused (%s), fingerprint %s"
+                     % (where, row["work_item"], row["action"],
+                        ", ".join(row["reasons"]), row["fingerprint"]))
         for row in report["withheld"]:
             self._once(("withheld", row["work_item"], row["field"], tuple(row["reasons"])),
                        "GitHub issues %s: work item %d, %s not published (%s)"
