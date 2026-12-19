@@ -182,6 +182,29 @@ class RequestedAbandonTest(Base):
         self.assertEqual(result["result"], "abandoned", result)
         self.assertEqual(self.ci.cancel.call_count, 2)
 
+    def test_successor_settles_claim_after_holder_dies(self):
+        from ameesh import train_store, train_fire
+        state = self.held()
+        self.abandon(state["plan"])
+        self.repository.published.side_effect = KeyboardInterrupt("holder killed")
+        with self.assertRaises(KeyboardInterrupt):
+            self.engine.step(3700)
+        claimed = self.ledger.load()
+        self.assertEqual(claimed["abandon_claimed"], state["plan"]["id"])
+        self.assertEqual(claimed["abandon_events"][0]["actor"], "pilot")
+        self.ledger.release(self.engine.epoch)
+        successor = train_store.Ledger(self.db, self.project, "main", "successor")
+        runtime = self.runtime_for(ledger=successor, fires=train_fire.Fires(None, successor))
+        engine = self.engine_for(runtime)
+        self.repository.published.side_effect = None
+        self.repository.published.return_value = state["plan"]["head"]
+        self.ci.cancel.return_value = True
+        result = engine.step(3701)
+        self.assertEqual(result["result"], "abandoned", result)
+        saved = successor.load()
+        self.assertEqual([e["kind"] for e in saved["abandon_events"]], ["claimed", "settled"])
+        self.assertEqual(saved["abandon_events"][-1]["branch"], state["plan"]["branch"])
+
     def test_fire_given_after_the_request_keeps_the_plan(self):
         state = self.held()
         self.abandon(state["plan"])

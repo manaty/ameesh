@@ -593,6 +593,7 @@ class Engine:
                                  (state or {}).get("enrollment_deferred") or []
                                  if not r.get("stage")],
                              enrollment_checked_ts=(state or {}).get("enrollment_checked_ts"),
+                             abandon_events=copy.deepcopy((state or {}).get("abandon_events") or []),
                              # #6978 : une demande nommait un plan précédent.
                              abandon_request=None)
                 state = self._save(state)
@@ -971,6 +972,9 @@ class Engine:
         if not state.get("abandon_claimed"):
             claimed = copy.deepcopy(state)
             claimed["abandon_claimed"] = plan["id"]
+            claimed.setdefault("abandon_events", []).append(dict(
+                kind="claimed", plan=plan["id"], branch=plan.get("branch"),
+                actor=request.get("actor"), at_ts=now))
             try:
                 state = abandon(claimed, int(state.get("revision", 0)), self.epoch)
             except TrainError as exc:
@@ -994,6 +998,9 @@ class Engine:
                         "recheck": True, "state": state}
         terminal = copy.deepcopy(state)
         terminal.pop("abandon_claimed", None)
+        terminal.setdefault("abandon_events", []).append(dict(
+            kind="settled", plan=plan["id"], branch=plan.get("branch"),
+            actor=request.get("actor"), at_ts=now))
         terminal["phase"] = "invalidated"
         terminal["abandoned"] = dict(actor=request.get("actor"), at_ts=request.get("at_ts"),
                                      reason=request.get("reason", ""), previous_phase=phase,

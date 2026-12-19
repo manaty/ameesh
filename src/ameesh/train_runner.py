@@ -699,7 +699,10 @@ class Passage:
             try:
                 ledger = self.reservation_ledger(db)
                 state = ledger.load()
-                if state and state.get("reservation") and state.get("phase") not in train.TERMINAL:
+                from .train_reservation import HELD_WHEN_EXPIRED
+                ordinary = (state and state.get("phase") in HELD_WHEN_EXPIRED
+                            and ledger._expired(state))
+                if state and state.get("reservation") and state.get("phase") not in train.TERMINAL and not ordinary:
                     ticket = ledger._ticket(state, epoch)
                     ledger._renew(ticket, ledger.reservation.clock())
                     delay = min(land.LOCK_TTL_S, ticket.ttl_s) / 2.0

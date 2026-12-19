@@ -126,3 +126,57 @@ class CancelRunsTest(unittest.TestCase):
             self.assertFalse(adapter.cancel(plan))
             self.assertTrue(adapter.cancel(plan))
         gh.assert_called_once_with(["run", "cancel", "12", "--repo", "org/repo"])
+
+class ExpiredTargetTest(unittest.TestCase):
+    def test_expired_ticket_renews_ordinary_lock_for_either_epoch(self):
+        for epoch in (7, 8):
+            with self.subTest(epoch=epoch):
+                done = threading.Event()
+                engine = types.SimpleNamespace(epoch=epoch)
+                passage = train_runner.Passage.__new__(train_runner.Passage)
+                passage.cfg, passage.notify = object(), mock.Mock()
+                ledger = mock.Mock()
+                ledger.key, ledger.owner = "target", "train:runner"
+                ledger.load.return_value = {"phase": "ci", "reservation": {"epoch": 7}}
+                ledger._expired.return_value = True
+                passage.reservation_ledger = mock.Mock(return_value=ledger)
+                ops = mock.Mock()
+                def renew(*args, **kwargs):
+                    done.set()
+                    return epoch
+                ops.land_lock.side_effect = renew
+                db = mock.Mock()
+                with mock.patch.object(train_runner.land, "LOCK_TTL_S", 0.02), \
+                     mock.patch("ameesh.scoped_db.ScopedDb", return_value=db), \
+                     mock.patch.object(train_runner.storage, "of", return_value=types.SimpleNamespace(work=ops)):
+                    thread = threading.Thread(target=passage._target_beat, args=(engine, done))
+                    thread.start()
+                    thread.join(2)
+                self.assertFalse(thread.is_alive())
+                ops.land_lock.assert_called_once_with("target", "train:runner", 0.02, epoch=epoch)
+                ledger._ticket.assert_not_called()
+                ledger._renew.assert_not_called()
+
+    def test_successor_settles_recorded_claim_once(self):
+        plan = {"id": "packet", "head": "a" * 40, "branch": "integration/packet"}
+        state = {"phase": "publishing", "revision": 1, "plan": plan,
+                 "abandon_request": {"plan": "packet", "actor": "pilot"}}
+        ports = mock.Mock()
+        ports.acquire.return_value = 7
+        ports.abandon.side_effect = lambda value, revision, epoch: dict(value, revision=revision + 1)
+        ports.published.return_value = plan["head"]
+        ports.cancel_ci.side_effect = [False, True]
+        engine = train.Engine(ports, source="x", target="main", policy=train.Policy())
+        engine.epoch = 7
+        pending = engine._requested_abandon(state, 10)
+        self.assertEqual(pending["result"], "abandon-pending")
+        # The old holder dies; a different engine resumes the durable document.
+        successor = train.Engine(ports, source="x", target="main", policy=train.Policy())
+        successor.epoch = 8
+        ports.acquire.return_value = 8
+        result = successor._requested_abandon(pending["state"], 11)
+        self.assertEqual(result["result"], "abandoned")
+        events = result["state"]["abandon_events"]
+        self.assertEqual([event["kind"] for event in events], ["claimed", "settled"])
+        self.assertTrue(all(event["actor"] == "pilot" and event["branch"] == plan["branch"] for event in events))
+        self.assertEqual(ports.abandon.call_count, 2)
