@@ -5147,6 +5147,10 @@ class AgentWorker(threading.Thread):
         spec = spec or {}
         if self.turn_harness() != "claude":
             return ""
+        # un message d'humain passe avant le courrier urgent d'agent (L77,
+        # rangs 1-2) : il ouvre ou poursuit un échange, que le brief ne rend
+        # pas (seul le fil en garde des extraits) ; il est rare au regard des
+        # passages horaires, qui font le coût visé
         if spec.get("kind") == "urgent" or spec.get("human"):
             log_async("[%s] role session %s resumed: urgent or human mail"
                       % (self.name, session))
