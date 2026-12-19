@@ -1482,13 +1482,13 @@ class GitHub:
                 and _same_branch(r, workflow, plan)
                 and r.get("path") == workflow.path and r.get("event") == workflow.event]
 
-    def cancel(self, plan):
+    def cancel(self, plan, *, dispatch_unsent=False):
         """Cancel exact nonterminal runs; False until they are observable and stopped."""
         waiting = False
         for workflow in self._due(plan):
             runs = self._runs(plan, workflow)
             # Both push and dispatch runs can appear asynchronously.
-            if not runs:
+            if not runs and (workflow.event != "workflow_dispatch" or not dispatch_unsent):
                 waiting = True
             for run in runs:
                 if run.get("status") == "completed":

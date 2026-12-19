@@ -383,12 +383,10 @@ class Engine:
         None quand la preuve se lit dans cette même passe (#8541)."""
         self._held()
         previous = state.get("ci_dispatch")
-        if isinstance(previous, dict):
-            # Rejeu : l'intention est durable avant l'effet. Une mort entre
-            # l'appel et la sauvegarde laisse `sending`, jamais rejoué ni pris
-            # pour un dispatch absent (B cx2 #259102, dev3 #259107).
-            state["ci_dispatch"] = dict(previous, state="sending", at=now)
-            state = self._save(state)
+        # Persist before every dispatch, including the first: an interruption
+        # after the external call must never look like a proven unsent call.
+        state["ci_dispatch"] = dict(previous or {}, state="sending", at=now)
+        state = self._save(state)
         try:
             self.ports.start_ci(state["plan"])
         except DispatchNotSent as exc:
@@ -686,6 +684,7 @@ class Engine:
                         state = abandoned.pop("state")
                         return abandoned
                 state["phase"] = "ci-intent"
+                state["ci_dispatch"] = {"state": "unsent", "since": now}
                 state = self._save(state)
                 if state.get("abandon_request"):
                     abandoned = self._requested_abandon(state, now)
@@ -993,7 +992,9 @@ class Engine:
                 if not remote and phase != "publishing" and not (
                         phase == "draining" and state.get("draining_from") == "publishing"):
                     raise TrainError("published train ref unexpectedly absent")
-                if remote and not cancel(plan):
+                origin = state.get("draining_from") if phase == "draining" else phase
+                unsent = origin == "ci-intent" and self._unsent(state)
+                if remote and not cancel(plan, dispatch_unsent=unsent):
                     return {"result": "abandon-pending", "recheck": True, "state": state}
             except TrainError as exc:
                 self.ports.notify("abandon waiting for publication reconciliation: %s" % exc, state)

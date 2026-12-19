@@ -271,9 +271,9 @@ class Runtime:
         self.repository.publish(plan, key=self.ledger.key, epoch=epoch,
                                 owner=self.ledger.owner, workflows=self.ci_adapter.workflows)
 
-    def cancel_ci(self, plan):
+    def cancel_ci(self, plan, *, dispatch_unsent=False):
         """Cancel the exact published plan and wait for its runs to stop."""
-        return self.ci_adapter.cancel(plan)
+        return self.ci_adapter.cancel(plan, dispatch_unsent=dispatch_unsent)
 
     def published(self, plan):
         """#6978 : la tête que nomme la référence distante du plan ("" : absente)."""

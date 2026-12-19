@@ -143,6 +143,31 @@ class AbandonRaceTest(unittest.TestCase):
         self.assertEqual(self.engine._requested_abandon(self.state, 10)["result"], "abandon-pending")
 
 class CancelRunsTest(unittest.TestCase):
+    def test_unsent_dispatch_abandon_succeeds_but_push_still_waits(self):
+        from ameesh import train_ci
+        dispatch = train_ci.Workflow(".github/workflows/test.yml", ("test",),
+                                     event="workflow_dispatch",
+                                     sources=((".github/workflows/test.yml", "d" * 40),))
+        push = train_ci.Workflow(".github/workflows/push.yml", ("test",),
+                                 sources=((".github/workflows/push.yml", "d" * 40),))
+        adapter = train_ci.GitHub("org/repo", [dispatch], gh=mock.Mock())
+        plan = {"id": "packet", "head": "a" * 40, "branch": "integration/p"}
+        ports = mock.Mock()
+        ports.acquire.return_value = 7
+        ports.published.return_value = plan["head"]
+        ports.abandon.side_effect = lambda state, revision, epoch: dict(state, revision=revision + 1)
+        ports.cancel_ci.side_effect = adapter.cancel
+        engine = train.Engine(ports, source="x", target="main", policy=train.Policy())
+        engine.epoch = 7
+        with mock.patch.object(adapter, "_runs", return_value=[]):
+            for phase in ("ci-intent", "draining"):
+                state = {"phase": phase, "draining_from": "ci-intent", "revision": 1,
+                         "plan": plan, "ci_dispatch": {"state": "unsent"},
+                         "abandon_request": {"plan": "packet", "actor": "pilot"}}
+                self.assertEqual(engine._requested_abandon(state, 10)["result"], "abandoned")
+            with mock.patch.object(adapter, "_due", return_value=[push]):
+                self.assertFalse(adapter.cancel(plan, dispatch_unsent=True))
+
     def test_dispatch_run_not_yet_visible_is_pending(self):
         from ameesh import train_ci
         workflow = train_ci.Workflow(".github/workflows/test.yml", ("test",),
