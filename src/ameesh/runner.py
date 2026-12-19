@@ -5141,18 +5141,17 @@ class AgentWorker(threading.Thread):
         """#10829 : le motif d'ouvrir un brief neuf au lieu de reprendre la
         session de rôle `session`, ou '' pour la reprendre. Le choix et son
         motif sont journalisés pour une session Claude. Reprise : courrier
-        urgent ou humain, harnais autre que Claude, session d'avatar (lien
+        urgent (humain compris), harnais autre que Claude, session d'avatar (lien
         avec son humain), seuil `0`, ou silence inconnu (aucun tour inscrit,
         grand livre illisible) — jamais un silence supposé."""
         spec = spec or {}
         if self.turn_harness() != "claude":
             return ""
-        # un message d'humain passe avant le courrier urgent d'agent (L77,
-        # rangs 1-2) : il ouvre ou poursuit un échange, que le brief ne rend
-        # pas (seul le fil en garde des extraits) ; il est rare au regard des
-        # passages horaires, qui font le coût visé
-        if spec.get("kind") == "urgent" or spec.get("human"):
-            log_async("[%s] role session %s resumed: urgent or human mail"
+        # seul l'urgent est exempté (un humain urgent porte `kind=urgent`) ;
+        # le courrier humain ordinaire suit la règle : le brief garde les
+        # derniers échanges du fil et le message est remis avec le tour
+        if spec.get("kind") == "urgent":
+            log_async("[%s] role session %s resumed: urgent mail"
                       % (self.name, session))
             return ""
         if self._attached_human():

@@ -138,13 +138,17 @@ class RepriseOuBriefTest(l165c._Base):
         finally:
             worker.watchdog_stop.set()
 
-    def test_courrier_urgent_humain_harnais_et_seuil_reprennent(self):
+    def test_courrier_urgent_harnais_et_seuil_reprennent(self):
         worker = self._worker("w10829c")
         try:
             self._silence("w10829c", "s", 120)
             self.assertTrue(worker._role_session_idle({"kind": "mail"}, "s"))
             self.assertEqual(worker._role_session_idle({"kind": "urgent"}, "s"), "")
-            self.assertEqual(worker._role_session_idle({"human": True}, "s"), "")
+            self.assertEqual(worker._role_session_idle(
+                {"kind": "urgent", "human": True}, "s"), "")
+            # le courrier humain ordinaire n'est pas exempté
+            self.assertTrue(worker._role_session_idle(
+                {"kind": "mail", "human": True}, "s"))
             self.assertEqual(worker._role_session_idle({"kind": "mail"}, "inconnue"), "")
             with mock.patch.object(worker, "turn_harness", return_value="codex"):
                 self.assertEqual(worker._role_session_idle({"kind": "mail"}, "s"), "")
