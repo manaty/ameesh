@@ -9218,26 +9218,42 @@ def remember_withdrawals(repo: Path, lots, *, payload: dict,
     entries = {int(entry.get("work_item") or 0): entry
                for entry in payload.get("candidates") or []}
     kept_sources = dict(kept_sources or {})
+
+    def resolved(value) -> str:
+        # Le manifeste écrit les sources abrégées (`--short=12`) ; la note
+        # packet-withdrawn exige des SHA complets et la comparaison porte sur
+        # la même forme des deux côtés (B cx2 #56564).
+        text = str(value or "").strip()
+        if not text:
+            return ""
+        if re.fullmatch(r"[0-9a-f]{40}", text):
+            return text
+        resolved_sha = rev(repo, text)
+        if resolved_sha is None:
+            raise ValueError("source %r introuvable dans le clone" % text)
+        return resolved_sha
+
     connection = None
     try:
         connection = db.connect(config.load())
         for lot in lots:
             lot = int(lot)
             entry = entries.get(lot) or {}
-            current_source = str(sources.get(lot) or entry.get("source")
-                                 or entry.get("published_head") or "").strip()
-            current_head = str(entry.get("frozen_sha")
-                               or entry.get("published_head")
-                               or current_source).strip()
-            prior = str(kept_sources.get(lot) or "").strip()
-            if prior and prior != current_source and prior != current_head:
-                source = head = prior
-            else:
-                source = prior or current_source
-                head = current_head or source
-            if not source or not head:
-                continue
             try:
+                current_source = resolved(sources.get(lot)
+                                          or entry.get("source")
+                                          or entry.get("published_head"))
+                current_head = resolved(entry.get("frozen_sha")
+                                        or entry.get("published_head")
+                                        or current_source)
+                prior = resolved(kept_sources.get(lot))
+                if prior and prior != current_source and prior != current_head:
+                    source = head = prior
+                else:
+                    source = prior or current_source
+                    head = current_head or source
+                if not source or not head:
+                    continue
                 packet_withdrawn.remember(
                     connection, lot, source, head, target,
                     package=package, actor=sender or '')

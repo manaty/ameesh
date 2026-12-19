@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """#10822 : une unité retirée d'un paquet rouge n'est plus prête avant sa nouvelle tête."""
+import argparse
 import pathlib
+import subprocess
+import tempfile
 import unittest
 from unittest import mock
 
@@ -138,6 +141,179 @@ class WithdrawalPersistenceTest(unittest.TestCase):
                                         'source': X}]},
                     sources={1: X}, target='main', package='h-x',
                     sender='pilote')
+
+
+class _WithdrawalRepoCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='paquet-10822-')
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = pathlib.Path(self.tmp.name) / 'repo'
+        self.repo.mkdir()
+        self.git('init', '-q', '-b', 'main')
+        self.git('config', 'user.name', 'banc')
+        self.git('config', 'user.email', 'banc@example.invalid')
+        self.git('config', 'commit.gpgsign', 'false')
+        (self.repo / 'base.txt').write_text('base\n', encoding='utf-8')
+        self.base = self.commit('base')
+
+    def git(self, *args):
+        proc = subprocess.run(
+            ['git', '-C', str(self.repo), *args],
+            capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise AssertionError('git %s : %s' % (' '.join(args), proc.stderr))
+        return proc
+
+    def commit(self, message):
+        self.git('add', '-A')
+        self.git('commit', '-qm', message)
+        return self.git('rev-parse', 'HEAD').stdout.strip()
+
+    def lot(self, number, name, content):
+        self.git('switch', '-q', '-c', 'lot/%d' % number, 'main')
+        (self.repo / name).write_text(content, encoding='utf-8')
+        sha = self.commit('#%d : %s' % (number, name))
+        self.git('switch', '-q', 'main')
+        return sha
+
+
+class WithdrawalAbbreviatedSourceTest(_WithdrawalRepoCase):
+    def test_remember_withdrawals_resolves_manifest_abbreviated_source(self):
+        lot_sha = self.lot(1, 'un.txt', '1\n')
+
+        class Connection:
+            def close(self):
+                pass
+
+        connection = Connection()
+        calls = []
+
+        def remember(db, lot, source, head, target, **kwargs):
+            memory.note(source, head, target, package=kwargs.get('package', ''))
+            calls.append((db, lot, source, head, target, kwargs))
+
+        with mock.patch('ameesh.db.connect', return_value=connection), \
+                mock.patch('ameesh.config.load', return_value=object()), \
+                mock.patch('ameesh.packet_withdrawn.remember',
+                           side_effect=remember):
+            paquet_auto.remember_withdrawals(
+                self.repo, [1], payload={'candidates': [{
+                    'work_item': 1, 'frozen_sha': lot_sha,
+                    'source': lot_sha, 'published_head': lot_sha}]},
+                sources={1: lot_sha}, target='main', package='h-x',
+                sender='pilote', kept_sources={1: lot_sha[:12]})
+        self.assertEqual(calls, [(
+            connection, 1, lot_sha, lot_sha, 'main',
+            {'package': 'h-x', 'actor': 'pilote'})])
+
+    def test_remember_withdrawals_abbreviated_old_source_keeps_refreeze_ready(self):
+        old_source = self.lot(1, 'un.txt', '1\n')
+        self.git('switch', '-q', 'lot/1')
+        (self.repo / 'fix.txt').write_text('fix\n', encoding='utf-8')
+        new_head = self.commit('#1 : correctif')
+        self.git('switch', '-q', 'main')
+
+        class Connection:
+            def close(self):
+                pass
+
+        connection = Connection()
+        calls = []
+
+        def remember(db, lot, source, head, target, **kwargs):
+            memory.note(source, head, target, package=kwargs.get('package', ''))
+            calls.append((db, lot, source, head, target, kwargs))
+
+        with mock.patch('ameesh.db.connect', return_value=connection), \
+                mock.patch('ameesh.config.load', return_value=object()), \
+                mock.patch('ameesh.packet_withdrawn.remember',
+                           side_effect=remember):
+            paquet_auto.remember_withdrawals(
+                self.repo, [1], payload={'candidates': [{
+                    'work_item': 1, 'frozen_sha': new_head,
+                    'source': new_head, 'published_head': new_head}]},
+                sources={1: new_head}, target='main', package='h-x',
+                sender='pilote', kept_sources={1: old_source[:12]})
+        self.assertEqual(calls, [(
+            connection, 1, old_source, old_source, 'main',
+            {'package': 'h-x', 'actor': 'pilote'})])
+        rows = [candidate(source=new_head, head=new_head)]
+        memory.apply(rows, [dict(work_item_id=1, created_ts=1,
+                                 note=memory.note(old_source, old_source,
+                                                  'main'))])
+        self.assertTrue(rows[0]['ready'])
+
+
+class WithdrawalCompositionPathTest(_WithdrawalRepoCase):
+    def test_compose_packet_recomposition_with_exclude_resolves_manifest_source(self):
+        first = self.lot(1, 'un.txt', '1\n')
+        second = self.lot(2, 'deux.txt', '2\n')
+        (self.repo / 'scripts').mkdir(parents=True, exist_ok=True)
+        (self.repo / 'scripts' / 'paquet-compose.py').write_text(
+            '', encoding='utf-8')
+        (self.repo / 'reviews').mkdir(parents=True, exist_ok=True)
+        (self.repo / 'reviews' / 'integration-paquet-banc.md').write_text(
+            "# Paquet\n\n## Composition (2 unités, 2 lots)\n\n"
+            "| unité | lot(s) | source | commit | note |\n"
+            "|---|---|---|---|---|\n"
+            "| 1 | #1 | `%s` | `1111111` | composition |\n"
+            "| 2 | #2 | `%s` | `2222222` | composition |\n"
+            % (first[:12], second[:12]), encoding='utf-8')
+        keep = self.commit('manifeste')
+
+        class Connection:
+            def close(self):
+                pass
+
+        connection = Connection()
+        calls = []
+
+        class StopComposition(BaseException):
+            pass
+
+        def remember(db, lot, source, head, target, **kwargs):
+            memory.note(source, head, target, package=kwargs.get('package', ''))
+            calls.append((db, lot, source, head, target, kwargs))
+            raise StopComposition()
+
+        args = argparse.Namespace(
+            repo=str(self.repo), name='banc', target='main', carrier=99,
+            base=None, local=False, no_packet_record=False, keep_worktree=True,
+            keep_failed_hours=24.0, force=True, tests_timeout=10,
+            tests_parallel=1, pilot='pilote', sender='pilote', exclude=[2],
+            exclude_reason=['rouge ci-full'], keep_composition=keep)
+        payload = {'ready': [1, 2], 'waiting': [], 'candidates': [
+            {'work_item': 1, 'source': first, 'frozen_sha': first,
+             'published_head': first},
+            {'work_item': 2, 'source': second, 'frozen_sha': second,
+             'published_head': second}]}
+        patches = dict(
+            validate_target=None, validate_branch=None, check_epoch=None,
+            check_carrier_open=None, fresh_base=self.base,
+            remote_branch=None, ensure_carrier_branch=None,
+            prune_stale_worktrees=[], make_worktree=self.repo,
+            SeriesCache=mock.DEFAULT, kept_ci_started=None,
+            compute_candidates=(
+                [paquet_auto.Candidate(1, first),
+                 paquet_auto.Candidate(2, second)], payload),
+            PackageLock=mock.DEFAULT, CompositionClaim=mock.DEFAULT,
+            compose_candidates=mock.DEFAULT, remove_worktree=None,
+            temporary_parent=pathlib.Path(self.tmp.name))
+        with mock.patch.multiple(
+                paquet_auto, **{key: mock.DEFAULT for key in patches}) as mocks, \
+                mock.patch('ameesh.db.connect', return_value=connection), \
+                mock.patch('ameesh.config.load', return_value=object()), \
+                mock.patch('ameesh.packet_withdrawn.remember',
+                           side_effect=remember):
+            for key, value in patches.items():
+                mocks[key].return_value = value
+            mocks["PackageLock"].return_value = mock.MagicMock()
+            mocks["CompositionClaim"].return_value = mock.MagicMock()
+            with self.assertRaises(StopComposition):
+                paquet_auto.compose_packet(args)
+        self.assertEqual(calls, [(
+            connection, 2, second, second, 'main',
+            {'package': 'banc', 'actor': 'pilote'})])
 
 
 class WithdrawalDurableTest(PgTestCase):
