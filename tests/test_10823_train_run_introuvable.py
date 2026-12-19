@@ -197,16 +197,30 @@ class WorkflowBoundTest(unittest.TestCase):
         static = ("      max-parallel: 2\n      matrix:\n        a: [1, 2, 3]\n"
                   "        include: [{a: 4}, {a: 5}]\n")
         self.assertEqual(self.bound({".github/workflows/a.yml": job % static}), 3 * (q + 10))
+        # B ameesh-cx2 : la capacité des runners n'est pas lisible ; sans
+        # `max-parallel`, les trois entrées peuvent passer une à une.
         free = "      matrix:\n        a: [1, 2, 3]\n"
-        self.assertEqual(self.bound({".github/workflows/a.yml": job % free}), q + 10)
+        self.assertEqual(self.bound({".github/workflows/a.yml": job % free}), 3 * (q + 10))
         choice = ("      max-parallel: ${{ inputs.full && 4 || 12 }}\n"
                   "      matrix:\n        part: ${{ fromJSON(needs.plan.outputs.p) }}\n")
         self.assertEqual(self.bound({".github/workflows/a.yml": job % choice}),
-                         64 * (q + 10))
+                         min(64 * (q + 10), train_ci.WORKFLOW_RUN_MAX_MINUTES))
+        static_choice = choice.replace("${{ fromJSON(needs.plan.outputs.p) }}",
+                                       "[1, 2, 3, 4, 5, 6, 7, 8, 9]")
+        self.assertEqual(self.bound({".github/workflows/a.yml": job % static_choice}),
+                         3 * (q + 10))
         # `a || b && 4 || 12` peut valoir `a` : une seule à la fois.
         loose = ("      max-parallel: ${{ inputs.n || inputs.f && 4 || 12 }}\n"
                  "      matrix:\n        a: [1, 2, 3]\n")
         self.assertEqual(self.bound({".github/workflows/a.yml": job % loose}), 3 * (q + 10))
+
+    def test_guaranteed_limits_and_the_run_cap(self):
+        # B ameesh-cx2 : file garantie de GitHub (24 h par job), pas supposée.
+        self.assertEqual(train_ci.JOB_QUEUE_MINUTES, 24 * 60)
+        dynamic = ("jobs:\n  m:\n    timeout-minutes: 60\n    strategy:\n"
+                   "      matrix:\n        part: ${{ fromJSON(needs.plan.outputs.p) }}\n")
+        self.assertEqual(self.bound({".github/workflows/a.yml": dynamic}),
+                         train_ci.WORKFLOW_RUN_MAX_MINUTES)
 
     def test_unprovable_bound_is_refused(self):
         for text in ("jobs:\n  x:\n    timeout-minutes: ${{ inputs.t }}\n",

@@ -32,9 +32,8 @@ EXPIRABLE = ("ci-intent", "ci", "ready", "draining")
 #: contract started at publication, which the API may list late.
 DISPATCH_UNSENT_GRACE_S = 15 * 60.0
 #: #10823 : après une poussée confirmée, le run attendu est introuvable
-#: seulement au-delà de la borne poussée + mise en file + plus grand
-#: chemin `needs` des workflows dus (jobs en file + `timeout-minutes`,
-#: lus à la tête) + marge.
+#: seulement au-delà de la borne poussée + apparition du run + durée
+#: maximale garantie des workflows dus (lue à la tête, `train_ci`) + marge.
 RUN_QUEUE_MAX_S = 30 * 60.0
 RUN_BOUND_MARGIN_S = 15 * 60.0
 

@@ -26,8 +26,11 @@ from .train import (DispatchNotSent, PublicationRefused, SuiteRefused, TrainErro
 
 #: #10823 : le délai d'un job GitHub sans `timeout-minutes`.
 GITHUB_JOB_TIMEOUT_MINUTES = 360
-#: #10823 : l'attente de runner admise pour chaque job du chemin `needs`.
-JOB_QUEUE_MINUTES = 30
+#: #10823 (B ameesh-cx2) : bornes garanties par GitHub, pas supposées. Un
+#: job reste au plus 24 h en file avant d'échouer ; un run entier (file et
+#: attentes comprises) est annulé après 35 jours.
+JOB_QUEUE_MINUTES = 24 * 60
+WORKFLOW_RUN_MAX_MINUTES = 35 * 24 * 60
 #: #10823 : la taille maximale d'une matrice GitHub (matrice dynamique).
 GITHUB_MATRIX_MAX = 256
 
@@ -36,20 +39,19 @@ _MAX_PARALLEL_CHOICE = re.compile(r"\$\{\{[^{}|]*&&\s*([1-9][0-9]*)\s*\|\|\s*([1
 
 
 def _matrix_waves(job, name, path):
-    """#10823 : combien de vagues successives une matrice `max-parallel` fait.
+    """#10823 : combien de vagues successives une matrice peut faire.
 
-    Sans `max-parallel`, les entrées partent ensemble (l'attente de runner
-    est la mise en file du job). Avec, la taille statique (produit des
-    listes, plus `include`) ou, si elle est dynamique, le plafond GitHub ;
-    un `max-parallel` en expression compte pour 1."""
+    La taille est statique (produit des listes, plus `include`) ou, si elle
+    est dynamique, le plafond GitHub. La capacité des runners n'est pas
+    lisible (B ameesh-cx2) : sans `max-parallel`, les entrées peuvent passer
+    une à une. Avec, `cond && N || M` vaut le plus petit ; toute autre
+    expression compte pour 1."""
     strategy = job.get("strategy")
     if strategy is None:
         return 1
     if not isinstance(strategy, dict):
         raise TrainError("unreadable strategy of job %s in %s" % (name, path))
-    if "max-parallel" not in strategy:
-        return 1
-    limit = strategy["max-parallel"]
+    limit = strategy.get("max-parallel", 1)
     if isinstance(limit, str):
         # `cond && N || M` (N non nul) vaut N ou M : le plus petit borne.
         both = _MAX_PARALLEL_CHOICE.fullmatch(limit)
@@ -1529,11 +1531,12 @@ class GitHub:
 
         Lu dans le clone du train, à la tête poussée, jamais une constante
         (canon §3). Un workflow dure au plus son plus long chemin `needs`
-        (B cx2 sur 7ca756588669) : chaque job y coûte sa mise en file
+        (B cx2 sur 7ca756588669) : chaque job y coûte sa file garantie
         (`JOB_QUEUE_MINUTES`) plus son `timeout-minutes` (défaut GitHub 360),
-        une matrice sérialisée par `max-parallel` autant de fois, et un appel
+        autant de fois que sa matrice a de vagues possibles, et un appel
         réutilisable local la borne du workflow appelé. Les workflows dus
-        courent en parallèle : la borne est le plus grand. Une valeur non
+        courent en parallèle : la borne est le plus grand, plafonnée par la
+        durée maximale d'un run GitHub (`WORKFLOW_RUN_MAX_MINUTES`). Une valeur non
         entière positive (expression comprise), un cycle, un `needs` inconnu,
         un workflow illisible ou un appel hors dépôt lèvent : sans borne
         démontrée, rien n'est libéré."""
@@ -1600,7 +1603,8 @@ class GitHub:
             bounds[path] = max(job_bound(name, frozenset()) for name in jobs)
             return bounds[path]
 
-        return max(workflow_bound(path, frozenset()) for path in sorted(paths))
+        return min(WORKFLOW_RUN_MAX_MINUTES,
+                   max(workflow_bound(path, frozenset()) for path in sorted(paths)))
 
     def _runs(self, plan, workflow):
         """Les runs exacts de ce workflow pour la tête et l'événement du plan."""
