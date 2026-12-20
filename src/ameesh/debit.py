@@ -2638,7 +2638,8 @@ def build(*, items: Iterable[Mapping[str, Any]],
     # paquet` motivée qui nomme le lot bloquant) n'attend pas un paquet : il
     # est « bloqué par #N », hors qa_merge. Le geste est porté par le lot
     # bloquant, qui reste la destination de l'attente.
-    deferrals = packet_deferral.train_blockers(train_documents or ())
+    deferrals = packet_deferral.train_blockers(
+        train_documents or (), milestones_by_lot=milestones_by_lot)
     known_lots = set(by_id) | set(milestones_by_lot)
 
     def note_pilots_for(app: str) -> list[str]:
@@ -4881,6 +4882,20 @@ def _read(db, *, cfg, now, hours, wait_s, ci_hours, ci_slow_s, canons,
         events = _rows(db, _EVENTS_SQL, (packed_open, horizon))
     else:
         events = []
+    # Les bloqueurs fermés peuvent être absents des lots ouverts et paquets.
+    known_ids = set(all_ids)
+    blocker_ids = {row["blocker"] for row in
+                   packet_deferral.train_blockers(train_documents).values()}
+    for event in events:
+        blocker = packet_deferral.note_blocker(
+            event.get("note"), own_lot=event.get("work_item_id"),
+            known_lots=known_ids)
+        if blocker is not None:
+            blocker_ids.add(blocker)
+    missing_ids = sorted(blocker_ids - known_ids)
+    if missing_ids:
+        packed_blockers = ",".join(str(ident) for ident in missing_ids)
+        milestones.extend(_rows(db, _MILESTONES_SQL, (packed_blockers,)))
     # Le jour de la mesure qa_merge est le jour local du canon (§11 bis) ;
     # un canon illisible ne devine pas Europe/Paris : il dit UTC, sans
     # ajouter une lecture illisible au rapport des lots.

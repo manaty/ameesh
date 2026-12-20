@@ -34,6 +34,8 @@ TRUSTED_CHECKS = (
               "--root", "{root}",
               "--fingerprints", "{trusted}/tests/client_fingerprints.txt",
               "--commits", "{range}"),
+        # #10893 : délai déclaré par le contrat ameesh, pas un défaut du cœur.
+        timeout=300,
     ),
 )
 

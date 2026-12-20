@@ -193,7 +193,9 @@ def _document_pairs(documents: Iterable[Any]) -> Iterable[tuple[str, Mapping]]:
             yield project, document
 
 
-def train_blockers(documents: Iterable[Any]) -> dict[tuple[str, int], dict]:
+def train_blockers(documents: Iterable[Any], *,
+                   milestones_by_lot: Mapping[int, Iterable[Mapping[str, Any]]]
+                   | None = None) -> dict[tuple[str, int], dict]:
     """Les reports de composition déterministes des documents de train.
 
     `documents` est une suite de `(target_key|row, document)` comme
@@ -230,4 +232,6 @@ def train_blockers(documents: Iterable[Any]) -> dict[tuple[str, int], dict]:
                 "blocker": blocker,
                 "reason": reason, "checked_ts": checked,
             }
-    return latest
+    return {key: row for key, row in latest.items()
+            if not _resolved_blocker(row["blocker"], row["checked_ts"],
+                                     milestones_by_lot=milestones_by_lot)}

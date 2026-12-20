@@ -69,6 +69,18 @@ sous la tête, ou qui laisse un trou au-dessus, refuse avec le remède
 (renuméroter, réserver, regeler). Un numéro réservé activement par un autre
 lot comble son trou : sans cela, deux lots à migration se sérialiseraient au
 gel et le remède (renuméroter) créerait une collision.
+
+#10891 : un trou au-dessus de la tête (cas « gap ») ne refuse plus le gel
+quand un train d'intégration dessert la cible du lot (`<projet>:<branche>`
+dans `integration_trains`) : le train renumérote lui-même chaque migration
+ajoutée au premier numéro libre de son préfixe composé (#10724, #10865,
+`train_migrations.rewrite`). Nexlink #10535 (866 sur develop à 849, 850–859
+réservés) était refusé à 860 et son auteur renommait à la main, au prix de
+ses avis. Le trou est alors noté dans le jalon et averti ; le refus reste dû
+au train quand la renumérotation est impossible (migration historique
+modifiée, nom ou numéro invalide, transport qualifié). Un numéro à ou sous la
+tête (« behind »), un projet sans train et un dépôt sans disposition de
+migrations lisible (le train ne renumérote alors rien) refusent comme avant.
 """
 from __future__ import annotations
 
@@ -315,9 +327,42 @@ def _reserved_by_others(db, lot, slug: str, target: str) -> set[int]:
             if int(row["work_item_id"]) != int(lot)}
 
 
+def train_renumbers(db, item: dict, target: str) -> bool:
+    """#10891 : un train d'intégration dessert-il la cible du lot ?
+
+    La clé du train est `<projet>:<branche>` (`land.lock_key`) ; le projet
+    est l'`app` du lot. Sans base, sans projet ou registre illisible : False,
+    le gel garde alors la qualification stricte (#10334), jamais un vert
+    supposé."""
+    from . import merge_queue, storage
+    project = str(item.get("app") or "").strip()
+    if db is None or not project or not target:
+        return False
+    key = "%s:%s" % (project, merge_queue._remote_branch(target))
+    try:
+        return key in set(storage.of(db).work.train_projects())
+    except Exception:  # noqa: BLE001 - registre illisible : qualification stricte
+        return False
+
+
+def _train_layout(cfg, repo: str, base: str, slug: str) -> str:
+    """#10891 : le répertoire de migrations que le train résoudra sur la
+    cible, ou "" : la configuration (`layout_for`), sinon l'inférence sur
+    l'arbre de la base de la cible, jamais sur le checkout du lot. Toute
+    lecture impossible rend "" (le refus est gardé)."""
+    from . import migrations
+    try:
+        declared = migrations.layout_for(slug, cfg) if slug else None
+        found = declared or migrations.inferred_layout_at(repo, base, slug)
+    except Exception:  # noqa: BLE001 - disposition illisible : refus gardé
+        return ""
+    return found.directory if found is not None else ""
+
+
 def migration_gap(cfg, item: dict, repo: str, commit: str, *, db=None,
                   lot: int | None = None,
-                  paths: list[str] | None = None) -> str | None:
+                  paths: list[str] | None = None,
+                  tolerated: list[str] | None = None) -> str | None:
     """#10334 : la qualification `migration-gap` du train, au gel.
 
     Une migration ajoutée par le diff gelé depuis la cible doit prendre le
@@ -333,7 +378,14 @@ def migration_gap(cfg, item: dict, repo: str, commit: str, *, db=None,
     laisse le contrôle se faire. `db`/`lot` lisent les réservations actives
     des autres lots ([`_reserved_by_others`]) : un numéro réservé comble le
     trou qu'il occupe, sans quoi deux lots à migration se sérialiseraient au
-    gel et le remède proposé (renuméroter) créerait une collision."""
+    gel et le remède proposé (renuméroter) créerait une collision.
+
+    #10891 : quand un train dessert la cible ([`train_renumbers`]), que le
+    dépôt est celui du projet (pas un compagnon) et que la disposition des
+    migrations que le train résout sur la cible ([`_train_layout`]) nomme le
+    même répertoire, un trou est
+    comblé par la renumérotation du train à la composition : son détail va
+    dans `tolerated` (quand fourni) au lieu du refus."""
     from . import lot_class, migrations, packet_candidates
     if paths is not None and not any(
             _MIGRATION_FILE.match(os.path.basename(path)) for path in paths):
@@ -405,6 +457,24 @@ def migration_gap(cfg, item: dict, repo: str, commit: str, *, db=None,
                 missing += 1
         causes.extend(packet_candidates.migration_gap_causes(
             head, missing, mine, target))
+    # B mty-amh-impl-11 : le train ne renumérote que le répertoire de sa
+    # disposition ; sans elle il saute `rewrite`. B mty-amh-impl-11 et
+    # mty-amh-docs-01 (302567bce, ab2622af5) : la disposition lue plus haut
+    # vient du checkout du lot, qui porte déjà ses migrations ; le train
+    # (`train_assembly`, puis `train_migrations.layout`) la résout sur la
+    # cible : configuration, sinon inférence sur son clone. Le gel rejoue
+    # cette résolution sur la base de la cible ([`migrations.inferred_layout_at`],
+    # même règle, ambiguïté comprise) ; seul le même répertoire, déjà peuplé
+    # sur la cible, est toléré (une première migration se numérote à la main).
+    if layout is not None and heads.get(layout.directory) \
+            and any(cause.get("case") == "gap" for cause in causes) \
+            and _train_layout(cfg, repo, base, slug) == layout.directory \
+            and not lot_class.companion_repository(cfg, item, repo) \
+            and train_renumbers(db, item, target):
+        for cause in causes:
+            if cause.get("case") == "gap" and tolerated is not None:
+                tolerated.append(cause["detail"])
+        causes = [cause for cause in causes if cause.get("case") != "gap"]
     if not causes:
         return None
     return "\n".join(cause["detail"] for cause in causes)
@@ -569,9 +639,17 @@ def before_freeze(cfg, db, lot: int, sha: str, *, repo: str | None = None,
     # #10334 : la qualification migration-gap du train, avant la relecture et
     # la CI du paquet ; le remède est dans le détail. Déterministe et sans
     # script : un budget de gel épuisé ne la saute pas (B claude #10687).
-    gap = migration_gap(cfg, item, where, commit, db=db, lot=lot, paths=paths)
+    tolerated: list[str] = []
+    gap = migration_gap(cfg, item, where, commit, db=db, lot=lot, paths=paths,
+                        tolerated=tolerated)
     if gap:
         raise Refused("migration-gap", gap)
+    if tolerated:
+        # #10891 : le train renumérote à la composition ; trou noté, pas refusé.
+        mark = ("migration gap left to the train renumbering (#10891): %s"
+                % "; ".join(tolerated))
+        warn(mark)
+        note = "%s — %s" % (note.strip(), mark) if note.strip() else mark
     # #10687 : un budget épuisé ne saute que le script (et ses entrées) ; les
     # gardes déterministes ci-dessus ont déjà qualifié le diff.
     if deadline is not None and deadline.expired():

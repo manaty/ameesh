@@ -65,7 +65,8 @@ class RunUnfindableTest(unittest.TestCase):
 
     def make(self, **policy):
         return train.Engine(self.ports, source="github.com/o/r", target="main",
-                            policy=train.Policy(enabled=True, build_beta=False, **policy))
+                            policy=train.Policy(enabled=True, build_beta=False, **policy),
+                            clock=lambda: PUSHED)
 
     def assertHeld(self, result, expected="ci"):
         self.assertEqual(result["result"], expected, result)
