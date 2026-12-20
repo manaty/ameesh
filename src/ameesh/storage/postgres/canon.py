@@ -271,6 +271,7 @@ class Canon(interface.Canon):
         # the previous result and never hides a recent completion (#5493).
         rows = self.db.query(
             "SELECT status, diagnostic, sync_signature, "
+            "extract(epoch FROM clock_timestamp() - checked_at)::float8 AS checked_age_s, "
             "extract(epoch FROM clock_timestamp() - greatest("
             "sync_completed_at, sync_completed_claim_at))::float8 "
             "AS completed_age_s FROM canon_state "
