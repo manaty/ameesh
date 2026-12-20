@@ -240,7 +240,7 @@ class DeferredNoteTest(PgTestCase):
         admissions.db = object()
         with mock.patch.object(work, "note") as note:
             self.assertEqual(admissions.note_deferred(row(1), "why"), "")
-        note.assert_called_once_with(admissions.db, 1, "train: why",
+        note.assert_called_once_with(admissions.db, 1, "train: deferred: why",
                                      actor="ameesh train", once=True)
         with mock.patch.object(work, "note", side_effect=work.WorkError("journal down")):
             self.assertEqual(admissions.note_deferred(row(1), "why"), "journal down")
@@ -254,4 +254,4 @@ class DeferredNoteTest(PgTestCase):
         self.assertEqual(admissions.note_deferred(member, "source changed"), "")
         self.assertEqual(admissions.note_deferred(member, "source changed"), "")
         notes = [event.get("note") or "" for event in work.events(self.db, item["id"])]
-        self.assertEqual(notes.count("train: source changed"), 1)
+        self.assertEqual(notes.count("train: deferred: source changed"), 1)

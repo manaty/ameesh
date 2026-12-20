@@ -117,15 +117,18 @@ class Progress(interface.Progress):
         return [last[lot] for lot in sorted(last)]
 
     def packet_exits(self, *, since_ts) -> list[dict]:
-        from ...slo import PACKET_COMPOSITION_NOTE, VEHICLE_EXIT_MARK
+        from ...slo import PACKET_COMPOSITION_NOTE, VEHICLE_EXIT_MARK, VEHICLE_EXIT_PREFIXES
 
         return self.db.query(
             "SELECT id, work_item_id, note,"
             "       extract(epoch from created_at)::float8 AS created_ts"
             "  FROM work_item_events"
-            " WHERE created_at >= to_timestamp(%s) AND note LIKE %s"
+            " WHERE created_at >= to_timestamp(%s) AND (note LIKE %s"
+            " OR note LIKE ANY(%s) OR (note LIKE %s AND note LIKE %s))"
             " ORDER BY id",
-            (float(since_ts), PACKET_COMPOSITION_NOTE + "%" + VEHICLE_EXIT_MARK + "%"))
+            (float(since_ts), PACKET_COMPOSITION_NOTE + "%" + VEHICLE_EXIT_MARK + "%",
+             [prefix + "%" for prefix in VEHICLE_EXIT_PREFIXES],
+             "merge queue of %", "%: ejected, %"))
 
     def lot_delivery_notes(self, item_ids) -> list[dict]:
         # #7893 : seules les notes de l'étape de livraison sortent (état du
