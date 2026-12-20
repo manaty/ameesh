@@ -1153,7 +1153,7 @@ def agent_project(row: dict | None) -> str:
     return str(row.get("chantier") or "").strip()
 
 
-def lot_project(db, lot) -> str:
+def lot_project(db, lot, *, require_read=False) -> str:
     """Projet du fil d'un lot (`work_items.app`, L118c) : vide si le lot est
     inconnu, sans projet, si `lot` est une étiquette libre (pas un numéro), ou
     si la base ne répond pas — l'appelant garde alors la règle historique
@@ -1169,6 +1169,8 @@ def lot_project(db, lot) -> str:
     try:
         item = storage.of(db).work.get(item_id)
     except Exception as exc:
+        if require_read:  # une copie déjà en attente se reprendra après la panne
+            raise
         _warn("lot %s: project unreadable (%s)" % (lot, exc))
         return ""
     return str((item or {}).get("app") or "").strip()
@@ -1186,31 +1188,60 @@ def card_project(row: dict | None) -> str:
     return str(row.get("team") or row.get("chantier") or "").strip()
 
 
+def card_private_correspondent(agent) -> bool:
+    """Une fiche portant un bloc avatar garde ses échanges privés, même si
+    sa déclaration est incomplète. Cette restriction ne donne aucun droit."""
+    from .avatars import CARD_SECTION
+    fiche = getattr(agent, "fiche", None)
+    return (agent.releve == "preference"
+            or CARD_SECTION in (getattr(fiche, "data", None) or {}))
+
+
 def avatar_conversation(row: dict | None) -> bool:
-    """La conversation de cet agent est-elle privée par sa relève d'avatar ?
-
-    `releve: preference` est la relève qui porte la conversation d'un avatar
-    (design 5322 §3.3) : son courrier et son journal ne sont pas publiés dans
-    le fil d'un projet hors du lot qu'il traite (#7668). Un agent sans projet
-    mais sans cette relève garde son journal privé, sans changer le routage
-    de son courrier : le fil d'un message reste celui de son projet."""
-    return bool(row) and str(row.get("releve") or "") == "preference"
+    """Marque historique de relève d'avatar, indépendante du canon local."""
+    return bool(row) and row.get("releve") == "preference"
 
 
-def private_conversation(row: dict | None) -> bool:
-    """La conversation de cet agent reste-t-elle hors des fils de projet ?
-
-    Un avatar (`releve: preference`, la relève qui porte la conversation) et
-    tout agent dont la fiche ne déclare aucun projet (ni `team` ni `chantier`)
-    ne publient pas leur conversation au fil d'un projet : elle reste dans
-    `conversation_log`, et dans le fil du lot qu'ils traitent s'il y en a un
-    (#7668, vie privée). Une ligne inconnue est privée : le défaut n'est pas
-    une déclaration de la fiche."""
-    if not row:
-        return True
+def private_correspondent(row: dict | None, cfg=None) -> bool:
+    """Qualification pour le fil uniquement. Une fiche gouvernée illisible
+    reste privée ; un registre impératif sans fiche garde sa route historique."""
     if avatar_conversation(row):
         return True
-    return not card_project(row)
+    if not row or not (row.get("canon_ref") or row.get("canon")):
+        return False
+    from . import canon as canon_mod
+    ref = canon_mod.split_ref(row.get("canon_ref"))
+    if not ref or cfg is None:
+        return True
+    try:
+        for canon in canon_mod.from_config_all(cfg):
+            if not canon.owns(row.get("canon")) or not canon.readable:
+                continue
+            card = canon.agent(row["name"])
+            if card is None:
+                continue
+            # Deux postes peuvent avoir des canons par défaut différents :
+            # vérifier aussi le membre et le chemin de la fiche enregistrée.
+            actual = canon_mod.split_ref(card.fiche.ref)
+            if not actual or actual[:3] != ref[:3]:
+                continue
+            if card_private_correspondent(card) or card.fiche.untrusted:
+                return True
+            if actual == ref:
+                return False
+            # Une autre révision ne confirme la qualification publique que si
+            # la fiche enregistrée appartient à cette histoire et reste identique.
+            source = next((s for s in canon.sources if s.member == ref[1]), None)
+            if source and canon_mod.git_contains(source.repo, ref[3], actual[3]):
+                return canon_mod.git_diff(source.repo, ref[3], actual[3], ref[2]) != b""
+    except Exception:  # noqa: BLE001 — une copie lisible est facultative
+        pass
+    return True
+
+
+def private_conversation(row: dict | None, cfg=None) -> bool:
+    """Le journal hors lot reste privé sans projet déclaré, ou pour un avatar."""
+    return not card_project(row) or private_correspondent(row, cfg)
 
 
 def conversation_project(db, cfg, row: dict | None, lot=None) -> str:
@@ -1224,7 +1255,7 @@ def conversation_project(db, cfg, row: dict | None, lot=None) -> str:
     project = lot_project(db, lot)
     if project:
         return project
-    if private_conversation(row):
+    if private_conversation(row, cfg):
         return ""
     return project_for(cfg, agent_project(row))
 
