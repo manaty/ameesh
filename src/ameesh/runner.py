@@ -18104,6 +18104,7 @@ class Runner:
         sans rien écrire (canon_state, responsables et placements restent au
         dernier passage valide) et demande un redémarrage entre deux tours.
         """
+        self._canon_shared_wait = None
         if getattr(self, "mediated", False):
             return True  # L109 : le canon est synchronisé par le serveur
         # #7694 (design 7633 §3.1) : le runner d'un tenant lit le canon monté
@@ -18212,6 +18213,12 @@ class Runner:
                         # from its completed one: do not open the host gate.
                         continue
                     Runner._canon_incomplete(self, getattr(canon, "id", ""), None, db=db)
+                    age = getattr(report, "shared_age_s", None)
+                    if getattr(report, "shared", False) and isinstance(age, (int, float)):
+                        remaining = max(0.0, interval - age)
+                        previous = self._canon_shared_wait
+                        self._canon_shared_wait = (remaining if previous is None
+                                                   else min(previous, remaining))
                     actually_synced |= not getattr(report, "shared", False)
                     synced.append(canon)
                     status = getattr(report, "status", None)
@@ -18358,10 +18365,16 @@ class Runner:
 
     def _canon_sync_loop(self) -> None:
         while not self.stop.is_set():
+            started = time.monotonic()
             settled = self._canon_sync_pass()
             # avant la première porte fixée, on réessaie vite
             wait = (self.canon_sync_interval if settled or self.canon_sync_interval <= 0
                     else min(self.canon_sync_interval, GATE_SETTLE_RETRY_S))
+            shared_wait = getattr(self, "_canon_shared_wait", None)
+            if settled and wait > 0 and shared_wait is not None:
+                # Account for work after the shared result was read; avoid a
+                # busy loop while another executor holds an unfinished claim.
+                wait = min(wait, max(5.0, shared_wait - (time.monotonic() - started)))
             if wait <= 0:
                 # pas de sync périodique : seulement jusqu'à la première porte fixée
                 if settled:

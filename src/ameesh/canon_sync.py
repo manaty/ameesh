@@ -376,6 +376,7 @@ class SyncReport:
     #: #1616 : paramètres mécaniques compilés du canon appliqué (constat)
     mechanics: "MechanicsSync | None" = None
     shared: bool = False             # #3963: reused periodic host result
+    shared_age_s: float | None = None  # age of the reused completion
     #: #5854 : signature du canon RÉELLEMENT appliqué après `catch_up` (il peut
     #: différer de celui lu par l'appelant). `periodic_sync` publie celle-ci :
     #: l'instantané partagé doit décrire le registre appliqué, pas l'entrée.
@@ -2016,7 +2017,9 @@ def periodic_sync(db: Db, canon: Canon, host: str, interval_s: float, *,
                 and _reusable_completed(shared, signature, max_age_s)):
             return SyncReport(host, str(canon.root), False, [], [],
                               status=shared["status"],
-                              diagnostic=shared["diagnostic"], shared=True)
+                              diagnostic=shared["diagnostic"], shared=True,
+                              shared_age_s=max(float(shared["completed_age_s"]),
+                                               float(shared.get("checked_age_s") or 0)))
     claimed = store.claim_sync(host, key, token, interval_s)
     if not claimed and unsettled:
         claimed = store.claim_sync(host, key, token, interval_s, takeover=signature)
@@ -2052,7 +2055,9 @@ def periodic_sync(db: Db, canon: Canon, host: str, interval_s: float, *,
                         max_age_s, SYNC_REUSE_MAX_INTERVALS, interval_s, sources))
             return None
         return SyncReport(host, str(canon.root), False, [], [],
-                          status=shared["status"], diagnostic=shared["diagnostic"], shared=True)
+                          status=shared["status"], diagnostic=shared["diagnostic"], shared=True,
+                          shared_age_s=max(float(shared["completed_age_s"]),
+                                           float(shared.get("checked_age_s") or 0)))
     # #5854: `sync` can outlast `interval_s` (fetch on a loaded host). Keep
     # the claim fresh while THIS process runs so no second executor replaces
     # it and drops our completion; a dead claimant stops beating and its
