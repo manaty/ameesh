@@ -1139,9 +1139,13 @@ def check(path, data, policy, *, read_file, signed_decision, proves_new=None,
         declarations = {}
     declaration, declaration_path = _declaration_for(
         path, declarations, checksum, renumbered)
+    frozen_checksum = None
     if bind_declaration is not None and isinstance(declaration, dict):
-        declaration_path, declaration = bind_declaration(
-            path, declaration_path, declaration, data)
+        bound = bind_declaration(path, declaration_path, declaration, data)
+        if len(bound) == 3:
+            declaration_path, declaration, frozen_checksum = bound
+        else:
+            declaration_path, declaration = bound
     if result.kind == "additive" and not result.creates_trigger:
         # An additive migration needs no declaration; a renumbered declaration
         # is still bound to the carrier lot's frozen one (#10925).
@@ -1168,7 +1172,7 @@ def check(path, data, policy, *, read_file, signed_decision, proves_new=None,
                 or not isinstance(option, str) or not option):
             raise Refused(reason + "; signed owner agreement attached to carrier lot required")
         verdict = _call_signed_decision(signed_decision, identifier, lot, option,
-                                        checksum)
+                                        checksum, frozen_checksum)
         if not verdict:
             detail = _decision_refusal_detail(verdict)
             raise Refused(reason + "; " + (detail or
@@ -1621,7 +1625,8 @@ def _bind_renumbered_declaration(tree, path, data, declaration,
                 "signed owner decision" % (path, current_core["lot"]))
         verdict = (None if signed_decision is None else
                    _call_signed_decision(signed_decision, identifier,
-                                         current_core["lot"], option, current_sum))
+                                         current_core["lot"], option, current_sum,
+                                         frozen_sum))
         if not verdict:
             message = ("%s: renumbered declaration carrier lot %s is not authorized by "
                        "signed owner decision %s"
@@ -1631,8 +1636,8 @@ def _bind_renumbered_declaration(tree, path, data, declaration,
     if declared_sum != current_sum:
         declaration = dict(declaration, checksum=current_sum)
     if declaration_path != path:
-        return declaration_path, declaration
-    return record.old, declaration
+        return declaration_path, declaration, frozen_sum
+    return record.old, declaration, frozen_sum
 
 
 class _SignedDecisionRefusal:
@@ -1674,29 +1679,38 @@ def _collect_sha256(value, found):
             _collect_sha256(item, found)
 
 
+def _option_checksums(option, found):
+    if not isinstance(option, dict):
+        return
+    for field in ("label", "text", "title"):
+        if isinstance(option.get(field), str):
+            _collect_sha256(option[field], found)
+    for key, value in option.items():
+        if isinstance(key, str) and key.lower() in _CHECKSUM_FIELDS:
+            _collect_sha256(value, found)
+
+
 def signed_decision_checksums(view):
-    """SHA-256 sums carried by the signed content of a decision view.
+    """SHA-256 sums carried by the approved signed content of a decision view.
 
     The owner-signed document covers the question, option labels and answer
-    text, plus optional structured checksum fields. Proof metadata (the answer
-    digest, approval id, signature key) is never a migration checksum. An empty
-    tuple keeps the historical contract: a decision citing no checksum still
-    authorizes its carrier lot by lot, project, option and owner proof.
+    text, plus optional structured checksum fields. Only the approved scope
+    counts: the question, the selected option (the answer's option; sums in a
+    rejected option must not authorize the file), the answer text and its
+    checksum fields. Proof metadata (the answer digest, approval id, signature
+    key) is never a migration checksum.
     """
     if not isinstance(view, dict):
         return ()
     found = set()
     if isinstance(view.get("question"), str):
         _collect_sha256(view["question"], found)
-    for option in view.get("options") or []:
-        if isinstance(option, dict):
-            for field in ("label", "text", "title"):
-                if isinstance(option.get(field), str):
-                    _collect_sha256(option[field], found)
-            for key, value in option.items():
-                if isinstance(key, str) and key.lower() in _CHECKSUM_FIELDS:
-                    _collect_sha256(value, found)
     answer = view.get("answer")
+    selected = answer.get("option") if isinstance(answer, dict) else None
+    if selected is not None:
+        for option in view.get("options") or []:
+            if isinstance(option, dict) and option.get("key") == selected:
+                _option_checksums(option, found)
     if isinstance(answer, dict):
         if isinstance(answer.get("text"), str):
             _collect_sha256(answer["text"], found)
@@ -1709,25 +1723,37 @@ def signed_decision_checksums(view):
     return tuple(sorted(found))
 
 
-def _call_signed_decision(callback, identifier, lot, option, checksum=None):
-    """Call a signed-decision proof callback, passing the file checksum when
-    it accepts one (legacy three-argument callbacks still work)."""
-    if checksum is None:
+def _call_signed_decision(callback, identifier, lot, option, checksum=None,
+                          frozen_checksum=None):
+    """Call a signed-decision proof callback, passing the file checksum (and,
+    for a proven renumbering, the carrier lot's frozen checksum) when it
+    accepts them; legacy three-argument callbacks still work."""
+    if checksum is None and frozen_checksum is None:
         return callback(identifier, lot, option)
     try:
         parameters = inspect.signature(callback).parameters
     except (TypeError, ValueError):
         return callback(identifier, lot, option)
-    named = parameters.get("checksum")
-    if named is not None and named.kind in (
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            inspect.Parameter.KEYWORD_ONLY):
-        return callback(identifier, lot, option, checksum=checksum)
-    positional = [parameter for parameter in parameters.values()
-                  if parameter.kind in (inspect.Parameter.POSITIONAL_ONLY,
-                                        inspect.Parameter.POSITIONAL_OR_KEYWORD)]
-    if len(positional) >= 4:
-        return callback(identifier, lot, option, checksum)
+    named_kinds = (inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                   inspect.Parameter.KEYWORD_ONLY)
+
+    def named(name):
+        parameter = parameters.get(name)
+        return parameter is not None and parameter.kind in named_kinds
+
+    kwargs = {}
+    if checksum is not None and named("checksum"):
+        kwargs["checksum"] = checksum
+    if frozen_checksum is not None and named("frozen_checksum"):
+        kwargs["frozen_checksum"] = frozen_checksum
+    if kwargs:
+        return callback(identifier, lot, option, **kwargs)
+    if checksum is not None:
+        positional = [parameter for parameter in parameters.values()
+                      if parameter.kind in (inspect.Parameter.POSITIONAL_ONLY,
+                                            inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+        if len(positional) >= 4:
+            return callback(identifier, lot, option, checksum)
     return callback(identifier, lot, option)
 
 
@@ -1739,11 +1765,13 @@ def _decision_refusal_detail(verdict):
 def decision_verifier(db, project, *, public_only=False):
     """Use full authority before migrations, or public consumed proofs for bureau.
 
-    When the caller supplies the file's SHA-256 (`checksum`), a decision whose
-    signed content cites one or more SHA-256 sums must cite this exact sum. A
-    mismatch is refused with a reason naming the file sum and the signed sum(s).
+    When the caller supplies the file's SHA-256 (`checksum`), the cited
+    decision's approved signed content must carry that exact sum — or, for a
+    proven renumbering, the carrier lot's frozen file sum (`frozen_checksum`).
+    A decision with no full signed SHA-256 is refused (no proof binds it to
+    the file); a mismatch names the file sum(s) and the signed sum(s).
     """
-    def verify(identifier, lot, option, checksum=None):
+    def verify(identifier, lot, option, checksum=None, frozen_checksum=None):
         from . import decisions
         view = decisions.get(db, identifier)
         answer = (view or {}).get("answer") or {}
@@ -1761,13 +1789,23 @@ def decision_verifier(db, project, *, public_only=False):
             return False
         if not valid:
             return False
-        if checksum is not None:
+        if checksum is not None or frozen_checksum is not None:
+            accepted = list(dict.fromkeys(
+                value for value in (checksum, frozen_checksum)
+                if isinstance(value, str) and value))
             signed = signed_decision_checksums(view)
-            if signed and checksum not in signed:
+            if not accepted:
+                return False
+            if not signed:
+                return _SignedDecisionRefusal(
+                    "signed owner agreement attached to carrier lot required: "
+                    "decision #%d signs no full sha256 checksum, not file sha256 %s"
+                    % (int(identifier), ", ".join(accepted)))
+            if not set(signed) & set(accepted):
                 return _SignedDecisionRefusal(
                     "signed owner agreement attached to carrier lot required: "
                     "decision #%d signs sha256 %s, not file sha256 %s"
-                    % (int(identifier), ", ".join(signed), checksum))
+                    % (int(identifier), ", ".join(signed), ", ".join(accepted)))
         return True
     return verify
 
@@ -2030,13 +2068,14 @@ def inventory(tree, paths, *, signed_decision):
     renumbered = [(item.old, item.new) for item in renumberings]
     verified = {}
 
-    def decision(identifier, lot, option, checksum=None):
+    def decision(identifier, lot, option, checksum=None, frozen_checksum=None):
         # #10925: a decision proven for the renumbered binding is not proven
         # again for the same file check.
-        key = (identifier, lot, option, checksum)
+        key = (identifier, lot, option, checksum, frozen_checksum)
         if key not in verified:
             verified[key] = _call_signed_decision(
-                signed_decision, identifier, lot, option, checksum)
+                signed_decision, identifier, lot, option, checksum,
+                frozen_checksum)
         return verified[key]
 
     def bind(path, declaration_path, declaration, data):
@@ -2078,7 +2117,8 @@ def check_inventory(repo, sha, project, paths, *, cfg=None):
     connection = None
     public_only = False
 
-    def signed_decision(identifier, lot, option, checksum=None):
+    def signed_decision(identifier, lot, option, checksum=None,
+                        frozen_checksum=None):
         nonlocal connection, public_only
         # The usual ameesh proof reader is opened only for destructive SQL.
         # No staging credential, SQL execution, or credential CLI option.
@@ -2092,7 +2132,8 @@ def check_inventory(repo, sha, project, paths, *, cfg=None):
                 "SELECT to_regclass('ameesh_decision_proofs') IS NOT NULL AS present"
             )[0]["present"]
         return decision_verifier(connection, project, public_only=public_only)(
-            identifier, lot, option, checksum=checksum)
+            identifier, lot, option, checksum=checksum,
+            frozen_checksum=frozen_checksum)
 
     try:
         return inventory(GitTree(repo, sha), paths, signed_decision=signed_decision)

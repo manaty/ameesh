@@ -212,13 +212,13 @@ class RewriteDeclarationsTest(unittest.TestCase):
             [(1, 848, 847)],
             [(old_sql, new_sql, 1), (old_restore, new_restore, 1)])
         # The owner decision was answered on 0848 before the train renumbered
-        # it; as with the real historical decisions (#258601, #250472) its
-        # signed text cites neither the checksum nor a path, and the
-        # declaration moved to 0847. The gate proves the correspondence from
-        # the frozen migration/declaration and keeps the historical decision
-        # contract.
+        # it; its signed text cites the checksum of the frozen file (old
+        # number), and the declaration moved to 0847. The gate proves the
+        # correspondence from the frozen migration/declaration and accepts
+        # the frozen sum as well as the renumbered file's sum (#10946).
         view = {"state": "answered", "project": "p", "lot": 1,
-                "question": "Autoriser les migrations 0848_drop au staging puis en prod ?",
+                "question": "Autoriser les migrations 0848_drop (sha256 %s) "
+                            "au staging puis en prod ?" % _sha(sql),
                 "options": [{"key": "a", "label": "oui : staging puis prod"},
                             {"key": "b", "label": "staging seulement"},
                             {"key": "c", "label": "non"}],
@@ -232,6 +232,18 @@ class RewriteDeclarationsTest(unittest.TestCase):
                                   signed_decision=verifier)
         self.assertTrue(report["allowed"], report)
         self.assertEqual(report["files"][0]["renumbered_from"], old_sql)
+        # Without a full signed SHA-256 the gate refuses: no proof binds the
+        # agreement to the exact file.
+        no_sum = dict(view, question=(
+            "Autoriser les migrations 0848_drop au staging puis en prod ?"))
+        with mock.patch.object(decisions, "get", return_value=no_sum), \
+             mock.patch.object(decisions, "require_current"), \
+             mock.patch.object(decisions, "verify_proof",
+                               return_value=(True, "verified")):
+            refused = sm.inventory(sm.GitTree(self.repo, sha), [new_sql],
+                                   signed_decision=verifier)
+        self.assertFalse(refused["allowed"])
+        self.assertIn("no full sha256 checksum", refused["files"][0]["reason"])
         # A later commit modifying the SQL and re-binding the declaration
         # checksum while reusing the same decision is refused against the
         # carrier lot's frozen declaration.

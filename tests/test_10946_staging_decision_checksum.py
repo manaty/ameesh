@@ -4,10 +4,13 @@
 Incident Nexlink 11fb : 856_slack_import_c6b (sha256 92989b94…) était couverte
 par la déclaration du lot 10811 citant #261506, qui avait signé la version 861
 (sha256 e8215aee…). La garde acceptait la décision sur le seul couple
-lot/projet/option. Désormais, quand la décision signée cite des sommes SHA-256
-(texte de la question, libellés d'options, texte de réponse ou champ
-structuré), la somme exacte du fichier doit figurer parmi elles ; le refus cite
-les deux sommes. Une décision historique sans somme garde son contrat.
+lot/projet/option. Désormais, la décision citée doit porter la somme SHA-256
+exacte du fichier dans son contenu signé approuvé (question, option retenue,
+texte de réponse ou champ structuré) ; une décision sans somme complète est
+refusée faute de preuve, une somme d'une option rejetée n'autorise rien, et le
+refus cite les sommes en présence. Une migration renumérotée prouvée accepte
+aussi la somme gelée du lot porteur (ancien numéro) en plus de la somme
+courante.
 """
 from __future__ import annotations
 
@@ -121,7 +124,8 @@ class DecisionChecksumBindingTests(unittest.TestCase):
             self.assertFalse(verdict)
             self.assertIn(self.checksum, verdict.reason)
             self.assertIn(signed, verdict.reason)
-            # Sans somme fournie par l'appelant, le contrat historique tient.
+            # Sans somme fournie par l'appelant, le canal de preuve à trois
+            # arguments ne fait pas le liage au fichier.
             self.assertTrue(verifier(42, 10811, "a"))
 
     def test_signed_answer_text_and_structured_checksum_fields_bind_the_file(self):
@@ -145,15 +149,19 @@ class DecisionChecksumBindingTests(unittest.TestCase):
             "Migration sha256 %s ; rollback sha256 %s" % (other, other)))
         self.assertFalse(self.run_inventory(wrong)["allowed"])
 
-    def test_proof_metadata_is_not_read_as_a_signed_file_sum(self):
+    def test_proof_metadata_is_not_a_signed_file_sum_and_absence_is_refused(self):
         # digest et signature_key sont des SHA-256 hexadécimaux, mais ils ne
-        # sont pas le contenu signé : une décision sans somme doit rester
-        # acceptée, comme les décisions historiques #258601 ou #250472.
+        # sont pas le contenu signé : la décision ne porte aucune somme signée,
+        # donc la porte refuse faute de preuve liant l'accord au fichier.
         view = self.view(extra_answer={"proof": {
             "digest": "f" * 64, "signature_key": "e" * 64,
             "approval_id": 1660, "approver": "smichea"}})
         report = self.run_inventory(view)
-        self.assertTrue(report["allowed"], report)
+        self.assertFalse(report["allowed"], report)
+        reason = report["files"][0]["reason"]
+        self.assertIn("decision #42", reason)
+        self.assertIn("no full sha256 checksum", reason)
+        self.assertIn(self.checksum, reason)
 
     def test_structured_checksum_field_is_signed_without_moving_old_digests(self):
         from ameesh import decisions
@@ -168,14 +176,45 @@ class DecisionChecksumBindingTests(unittest.TestCase):
             decisions.answer_digest(plain, "a", "a", "human:smichea"),
             decisions.answer_digest(proof_meta, "a", "a", "human:smichea"))
 
-    def test_historical_decision_without_any_checksum_keeps_legacy_contract(self):
-        view = self.view(question=(
+    def test_checksum_in_a_rejected_option_does_not_authorize_the_file(self):
+        # La somme n'est retenue que dans la portée approuvée : le libellé de
+        # l'option non choisie ne prouve pas l'accord sur le fichier.
+        for label, options in (
+            ("label", [{"key": "a", "label": "oui"},
+                       {"key": "b", "label": "non, rejeter sha256 %s" % self.checksum}]),
+            ("structured field", [{"key": "a", "label": "oui"},
+                                  {"key": "b", "label": "non",
+                                   "sha256": self.checksum}]),
+        ):
+            with self.subTest(label=label):
+                view = self.view(question="Autoriser la migration ?", options=options)
+                report = self.run_inventory(view)
+                self.assertFalse(report["allowed"], report)
+                reason = report["files"][0]["reason"]
+                self.assertIn("decision #42", reason)
+                self.assertIn("no full sha256 checksum", reason)
+                self.assertIn(self.checksum, reason)
+
+    def test_decision_without_any_full_checksum_is_refused_by_the_gate(self):
+        # Décision historique sans somme (style #258601) et somme tronquée
+        # (style #250472) : aucune preuve complète ne lie le fichier.
+        historical = self.view(question=(
             "Nexlink A8 : autoriser les migrations 844_managed_accounts et "
             "845_managed_realtime_revocation au staging puis en prod ?"),
             options=[{"key": "a", "label": "oui : staging puis prod"},
                      {"key": "b", "label": "staging seulement"},
                      {"key": "c", "label": "non"}])
-        self.assertTrue(self.run_inventory(view)["allowed"])
+        truncated = self.view(question=(
+            "Nexlink : migration 828 (checksum 283be46f\u20261315) : "
+            "classer 828 comme 827 ?"))
+        for label, view in (("historical", historical), ("truncated", truncated)):
+            with self.subTest(label=label):
+                report = self.run_inventory(view)
+                self.assertFalse(report["allowed"], report)
+                reason = report["files"][0]["reason"]
+                self.assertIn("decision #42", reason)
+                self.assertIn("no full sha256 checksum", reason)
+                self.assertIn(self.checksum, reason)
 
     def test_checksum_mismatch_refused_through_renumbered_carrier_decision(self):
         # Une déclaration renumérotée qui change de lot vers celui d'une
@@ -217,9 +256,11 @@ class DecisionChecksumBindingTests(unittest.TestCase):
             POLICY: _policy({new_path: declaration}),
         }), [train], "declaration 10905")
         checksum = hashlib.sha256(new_sql.encode()).hexdigest()
+        frozen_checksum = hashlib.sha256(old_sql.encode()).hexdigest()
         wrong = hashlib.sha256(b"other sql").hexdigest()
         verifier = sm.decision_verifier(object(), "p")
-        for signed, allowed in ((checksum, True), (wrong, False)):
+        for signed, allowed in ((checksum, True), (frozen_checksum, True),
+                                (wrong, False)):
             view = {
                 "id": 42, "state": "answered", "project": "p", "lot": 10905,
                 "question": "Autoriser 851 (sha256 %s) ?" % signed,
@@ -240,6 +281,79 @@ class DecisionChecksumBindingTests(unittest.TestCase):
                 reason = report["files"][0]["reason"]
                 self.assertIn("not authorized by signed owner decision 42", reason)
                 self.assertIn(checksum, reason)
+                self.assertIn(frozen_checksum, reason)
+                self.assertIn(wrong, reason)
+
+    def test_renumbered_file_unchanged_lot_accepts_frozen_or_current_sum_in_check(self):
+        # Le liage de la somme vaut aussi dans check() quand le lot porteur ne
+        # change pas : la décision signée sur le fichier gelé (ancien numéro)
+        # autorise la migration renumérotée équivalente.
+        from ameesh import decisions
+        from .test_10710_train_declarations import (
+            POLICY, _commit_tree, _declaration, _member, _policy, _train_commit,
+            _write_tree, _git)
+        repo = Path(self.temp.name) / "renumbered-check"
+        repo.mkdir()
+        _git(str(repo), "init", "-q")
+        _git(str(repo), "config", "user.name", "test")
+        _git(str(repo), "config", "user.email", "test@localhost")
+        base = _commit_tree(str(repo), _write_tree(str(repo), {"README.md": "base\n"}),
+                            [], "base")
+        old_sql = "-- 852 — alertes\nDROP TABLE public.legacy_alert_keys;\n"
+        new_sql = "-- 851 — alertes\nDROP TABLE public.legacy_alert_keys;\n"
+        old_path = "supabase/migrations/852_mesh_org_alert_keys.sql"
+        new_path = "supabase/migrations/851_mesh_org_alert_keys.sql"
+        old_restore = "supabase/rollback/852_restore.sql"
+        new_restore = "supabase/rollback/851_restore.sql"
+        frozen_entry = _declaration(old_sql, 10538, old_restore)
+        frozen = _commit_tree(str(repo), _write_tree(str(repo), {
+            "README.md": "base\n", old_path: old_sql, old_restore: "-- restore 852\n",
+            POLICY: _policy({old_path: frozen_entry}),
+        }), [base], "member 10538")
+        train = _train_commit(
+            str(repo), _write_tree(str(repo), {
+                "README.md": "base\n", new_path: new_sql,
+                new_restore: "-- restore 851\n",
+                POLICY: _policy({new_path: _declaration(new_sql, 10538, new_restore)}),
+            }), base, [_member(10538, frozen)], [(10538, 852, 851)],
+            [(old_path, new_path, 10538), (old_restore, new_restore, 10538)])
+        declaration = dict(_declaration(new_sql, 10538, new_restore),
+                           decision=42, approval_option="a")
+        head = _commit_tree(str(repo), _write_tree(str(repo), {
+            "README.md": "base\n", new_path: new_sql,
+            new_restore: "-- restore 851\n",
+            POLICY: _policy({new_path: declaration}),
+        }), [train], "declaration 10538")
+        current_sum = hashlib.sha256(new_sql.encode()).hexdigest()
+        frozen_sum = hashlib.sha256(old_sql.encode()).hexdigest()
+        wrong = hashlib.sha256(b"other sql").hexdigest()
+        verifier = sm.decision_verifier(object(), "p")
+        for signed, allowed in ((frozen_sum, True), (current_sum, True),
+                                (wrong, False), (None, False)):
+            question = ("Autoriser 852 (sha256 %s) ?" % (
+                wrong if signed is None else signed))
+            view = {
+                "id": 42, "state": "answered", "project": "p", "lot": 10538,
+                "question": question,
+                "options": [{"key": "a", "label": "oui"}],
+                "answer": {"option": "a", "text": "a"},
+            }
+            with mock.patch.object(decisions, "get", return_value=view), \
+                 mock.patch.object(decisions, "require_current"), \
+                 mock.patch.object(decisions, "verify_proof",
+                                   return_value=(True, "verified")):
+                report = sm.inventory(sm.GitTree(str(repo), head), [new_path],
+                                      signed_decision=verifier)
+            if allowed:
+                self.assertTrue(report["allowed"], report)
+                self.assertEqual(report["files"][0]["renumbered_from"], old_path)
+            else:
+                self.assertFalse(report["allowed"])
+                reason = report["files"][0]["reason"]
+                self.assertIn("decision #42", reason)
+                self.assertIn("signs sha256", reason)
+                self.assertIn(current_sum, reason)
+                self.assertIn(frozen_sum, reason)
                 self.assertIn(wrong, reason)
 
 
