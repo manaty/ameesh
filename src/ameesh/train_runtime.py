@@ -267,15 +267,16 @@ class Runtime:
                                        **context)
 
     def preflight(self, plan):
-        """#8305/#10599: defer the only lot whose composed delta breaks CI or privacy.
+        """#8305/#10599/#10893: defer the lot whose composed delta breaks CI or privacy.
 
         The attribution is read from exact Git tree values and the audited
         contract; it never names a member on an inherited base mismatch, a
         mechanical main sync or an unreadable read. The lot keeps its journal
         trace even while the rest of the packet is published. A privacy check
-        that cannot prove a finding (incomplete proof) names nobody and is
-        reported while CI remains the proof; an unattributable novel finding
-        stops the composition without naming a lot.
+        whose proof stays incomplete after its one retry defers one named lot
+        with its reason: no lot is published without its green proof. An
+        unattributable novel finding stops the composition without naming a
+        lot.
         """
         self._belongs(plan)
         self._materialize(plan)
@@ -286,13 +287,10 @@ class Runtime:
             self._defer_member(found[0], found[1])
         row, reason, status = train_ci.privacy_preflight(
             self.repository.clone.path, plan, self.ci_adapter.workflows, rows)
-        if status == "faults":
+        if status in ("faults", "incomplete"):
             self._defer_member(row, reason)
         if status == "unattributable":
             raise TrainError("train privacy preflight: %s" % (reason or status))
-        if status == "incomplete":
-            self.notify("train privacy preflight incomplete, no lot deferred: %s"
-                        % (reason or "preuve incomplète"), plan)
 
     def _defer_member(self, row, reason):
         """Journal the deferral once and raise it for the composing engine."""

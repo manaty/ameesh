@@ -55,6 +55,8 @@ _NEXLINK_TRUSTED_CHECKS = (
                "scripts/client-confidentiality.fingerprints"),
         argv=("{node}", "{trusted}/scripts/client-confidentiality-guard.mjs",
               "--messages", "{range}"),
+        # #10893 : délai déclaré par le contrat Nexlink, pas un défaut du cœur.
+        timeout=300,
     ),
 )
 

@@ -749,6 +749,10 @@ _JS_GUARD = (
     "scripts/client-confidentiality-guard.mjs",
     "scripts/client-confidentiality.fingerprints",
 )
+#: #10893 : délai de la convention historique de secours (aucun contrat de
+#: projet déclaré). Un projet déclare son contrôle et son délai ; le cœur n'a
+#: pas de défaut implicite.
+_CONVENTIONAL_CHECK_TIMEOUT = 300
 
 
 @dataclass(frozen=True)
@@ -764,13 +768,14 @@ class TrustedCheck:
     ``{range}`` (``base..head``), ``{python}``, ``{node}``.
 
     Sortie 0 = vert, 1 = rouge (findings lisibles), autre = preuve
-    incomplète : aucun lot n'est alors attribué.
+    incomplète : aucun lot n'est alors attribué. ``timeout`` (secondes) est
+    déclaré par le contrat du projet, sans défaut implicite du cœur (#10893).
     """
 
     name: str
     files: tuple[str, ...]
     argv: tuple[str, ...]
-    timeout: int = 120
+    timeout: int
 
     def __post_init__(self):
         if not isinstance(self.name, str) or not self.name.strip():
@@ -871,6 +876,7 @@ def _conventional_check(repo, base):
             argv=("{python}", "{trusted}/" + _AMEESH_GUARD[0], "--root", "{root}",
                   "--fingerprints", "{trusted}/" + _AMEESH_GUARD[1],
                   "--commits", "{range}"),
+            timeout=_CONVENTIONAL_CHECK_TIMEOUT,
         )
     if all(path in names for path in _JS_GUARD):
         return TrustedCheck(
@@ -878,6 +884,7 @@ def _conventional_check(repo, base):
             files=_JS_GUARD,
             argv=("{node}", "{trusted}/" + _JS_GUARD[0],
                   "--messages", "{range}"),
+            timeout=_CONVENTIONAL_CHECK_TIMEOUT,
         )
     return None
 
@@ -1081,7 +1088,7 @@ def _is_ancestor(repo, sha, base):
     return bool(sha) and _git_ok(repo, "merge-base", "--is-ancestor", sha, base)
 
 
-def _privacy_verdict(repo, plan, workflows, rows, *, check=None, log=None):
+def _privacy_verdict_once(repo, plan, workflows, rows, *, check=None, log=None):
     """#10599 : attribue les findings de confidentialité aux membres du train.
 
     Une tête verte ne nomme personne. Un rouge est attribué au delta exact du
@@ -1256,6 +1263,21 @@ def _privacy_verdict(repo, plan, workflows, rows, *, check=None, log=None):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _privacy_verdict(repo, plan, workflows, rows, *, check=None, log=None):
+    """#10599/#10893 : rejoue une fois un contrôle dont la preuve est incomplète.
+
+    Un contrôle expiré ou illisible n'est jamais un vert : une seule nouvelle
+    tentative est faite ; si elle reste incomplète, le prévol nomme un lot à
+    différer sans publier.
+    """
+    verdict = _privacy_verdict_once(repo, plan, workflows, rows,
+                                    check=check, log=log)
+    if verdict["status"] != "incomplete":
+        return verdict
+    return _privacy_verdict_once(repo, plan, workflows, rows,
+                                 check=check, log=log)
+
+
 def privacy_check_faults(path, plan, workflows, rows, *, check=None, log=None):
     """#10599 : ``(faults, why)`` du contrôle de confidentialité du train.
 
@@ -1283,23 +1305,43 @@ def _privacy_reason(check_name, row, findings):
                sample, more))
 
 
-def privacy_preflight(path, plan, workflows, rows, *, check=None, log=None):
-    """#10599 : prévol du train ; rend ``(row, reason, status)``.
+def _privacy_check_name(check, workflows):
+    if check is not None:
+        return check.name
+    names = tuple(item.name for item in trusted_checks(workflows))
+    return names[0] if names else "confidentialite"
 
-    Seul un rouge attribuable nomme un lot (``row`` non nul). Une preuve
-    incomplète ou un finding hérité ne nomme personne ; un rouge non
-    attribuable nomme personne et n'est pas un vert (``status`` le dit).
+
+def _privacy_incomplete_reason(check_name, row, why):
+    frozen = str(row.get("frozen_sha") or "")[:12]
+    return ("contrôle de confidentialité (%s) non concluant à la tête composée "
+            "(lot #%s, gel %s) après une seconde tentative : %s ; lot différé seul, "
+            "aucune publication sans preuve verte"
+            % (check_name, row.get("work_item_id"), frozen,
+               why or "preuve incomplète"))
+
+
+def privacy_preflight(path, plan, workflows, rows, *, check=None, log=None):
+    """#10599/#10893 : prévol du train ; rend ``(row, reason, status)``.
+
+    Un rouge attribuable nomme le lot fautif. Une preuve incomplète est
+    rejouée une fois ; si elle reste incomplète, un lot de la composition est
+    nommé pour être différé seul (aucune publication sans preuve verte). Un
+    rouge non attribuable nomme personne et n'est pas un vert (``status`` le
+    dit) ; un finding hérité ne nomme personne.
     """
     verdict = _privacy_verdict(path, plan, workflows, rows, check=check, log=log)
+    name = _privacy_check_name(check, workflows)
+    if verdict["status"] == "incomplete":
+        row = min(rows, key=lambda r: (int(r["work_item_id"]),
+                                       str(r.get("frozen_sha") or "")))
+        return row, _privacy_incomplete_reason(name, row, verdict["why"]), "incomplete"
     if verdict["status"] != "faults":
         return None, verdict["why"], verdict["status"]
     faults = verdict["faults"]
     row = min((r for r in rows if r.get("work_item_id") in faults),
               key=lambda r: (int(r["work_item_id"]), str(r.get("frozen_sha") or "")))
-    names = ((check.name,) if check is not None else
-             tuple(item.name for item in trusted_checks(workflows)) or
-             ("confidentialite",))
-    return row, _privacy_reason(names[0], row, faults[row["work_item_id"]]), "faults"
+    return row, _privacy_reason(name, row, faults[row["work_item_id"]]), "faults"
 
 
 def deferred_privacy_member(path, plan, workflows, rows):
@@ -1310,8 +1352,7 @@ def deferred_privacy_member(path, plan, workflows, rows):
     faults = verdict["faults"]
     row = min((r for r in rows if r.get("work_item_id") in faults),
               key=lambda r: (int(r["work_item_id"]), str(r.get("frozen_sha") or "")))
-    checks = trusted_checks(workflows)
-    name = checks[0].name if checks else "confidentialite"
+    name = _privacy_check_name(None, workflows)
     return row, _privacy_reason(name, row, faults[row["work_item_id"]])
 
 
