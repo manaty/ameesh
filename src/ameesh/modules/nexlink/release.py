@@ -381,7 +381,12 @@ def pending_already_cut(project, pending):
     version = pending.get("version")
     tags = release_tags(project)
     if version in tags:
-        return None
+        # #10943: a handover can leave this host's pending for a version that
+        # another host released at its own candidate SHA. Only the tag naming
+        # this candidate reconciles; a tag naming another commit supersedes it.
+        if tags[version] == pending.get("sha"):
+            return None
+        return version, False
     at_base = {value for value, commit in tags.items() if commit == pending["base"]}
     if at_base:
         return max(at_base, key=version_key), False
@@ -754,14 +759,45 @@ def merge_candidate(project, base, main, *, version="", cutoff_at=None):
         rc._drop_worktree(project.repo, folder, path)
 
 
-def ensure_ref(project, ref, sha):
-    """Create only; never overwrite a release or another operator's candidate."""
+def ensure_ref(project, ref, sha, *, slot=None, save=None, version=""):
+    """Create only; never overwrite a release or another operator's candidate.
+
+    #10943: the frozen cutoff's integration ref (`slot`/`save`/`version`
+    given) is shared across hosts while pending state is local. After a host
+    handover the previous host's pushed candidate can stay on the remote with
+    no local pending; the next same-version cutoff must not be refused forever.
+    An unreleased conflicting candidate is recorded in `abandoned_integration`
+    and deleted under its exact SHA lease (`drop_abandoned`) before the frozen
+    candidate is pushed. A version already covered by a release branch or tag
+    is never touched: the immutable refusal stays.
+    """
     proc = rc._git(project.repo, "ls-remote", project.remote, ref, check=True)
     if proc.stdout.strip():
         found = proc.stdout.split()[0]
         if found != sha:
-            raise rc.ReleaseError("immutable ref %s differs from the frozen candidate" % ref)
-        return
+            if slot is None or save is None or not version:
+                raise rc.ReleaseError(
+                    "immutable ref %s differs from the frozen candidate" % ref)
+            if version in branches(project):
+                raise rc.ReleaseError(
+                    "immutable ref %s differs from the frozen candidate" % ref)
+            stale = {"ref": ref.removeprefix("refs/heads/"), "sha": found}
+            slot["abandoned_integration"] = stale
+            save()
+            outcome = drop_abandoned(project, slot, save)
+            if outcome == "moved":
+                raise rc.ReleaseError(
+                    "immutable ref %s differs from the frozen candidate" % ref)
+            if outcome not in ("dropped", "absent"):
+                raise rc.ReleaseError(
+                    "Nexlink integration ref %s not retired (%s)" % (ref, outcome))
+            if outcome == "dropped":
+                retired = slot.setdefault("retired_integrations", [])
+                retired.append(dict(stale, version=version, at=time.time()))
+                del retired[:-10]
+                save()
+        else:
+            return
     rc._git(project.repo, "push", "--force-with-lease=%s:" % ref,
             project.remote, "%s:%s" % (sha, ref), check=True)
 
@@ -1709,6 +1745,24 @@ def retag(cfg, db, project, *, version, sha, reason, actor, now):
             rc.save_state(cfg, state)
         return report
 
+def _remember_abandoned_integration(slot, pending):
+    """Record a removed pending's integration ref before the pending is gone.
+
+    #10943: every path that retires `pending_nexlink` after its ref may have
+    been pushed keeps `abandoned_integration` durable so `drop_abandoned`
+    deletes that ref under its exact lease now or on the next tick. Returns
+    the recorded entry, or None when the pending carries no integration ref.
+    """
+    if not isinstance(pending, dict):
+        return None
+    ref, sha = pending.get("integration"), pending.get("sha")
+    if not (isinstance(ref, str) and ref and isinstance(sha, str) and sha):
+        return None
+    stale = {"ref": ref, "sha": sha}
+    slot["abandoned_integration"] = stale
+    return stale
+
+
 def drop_abandoned(project, slot, save):
     """B1 cx3 (gel 34030): the refused cutoff pushed its integration ref but
     no tag, so the next cutoff reuses the version. Delete that ref only while
@@ -2313,9 +2367,19 @@ def _skip_cutoff(cfg, db, project, slot, at, label, source, now, save, *,
     """
     # A stale pending skipped after a later slot leaves that slot intact;
     # its own cutoff and label are in the report below.
+    # #10943: removing a pending whose integration ref may already be pushed
+    # keeps that ref recorded (`abandoned_integration`) and drops it under its
+    # exact lease; a failed drop leaves the record for the next tick.
+    pending = slot.get("pending_nexlink")
+    _remember_abandoned_integration(slot, pending)
     _record_cutoff(slot, at, label, "skipped")
     slot.pop("pending_nexlink", None)
     save()
+    if slot.get("abandoned_integration"):
+        try:
+            drop_abandoned(project, slot, save)
+        except rc.ReleaseError as dropped:  # retried with the next tick
+            print("release: %s" % dropped)
     if empty:
         message = ("créneau sauté : coupe vide, aucun contenu nouveau à publier "
                    "(release-%s non posée)" % version)
@@ -2501,6 +2565,8 @@ def _cut(cfg, db, project, slot, state, rules, source, *, now, at, label, force,
             return _skip_cutoff(cfg, db, project, slot, at, label, source,
                                 now, save, version=value, head=head, base=base,
                                 empty=True)
+        previous_pending = slot.get("pending_nexlink")
+        _remember_abandoned_integration(slot, previous_pending)
         pending = slot["pending_nexlink"] = dict(
             schema=rc.SCHEMA, project=project.name,
             version=value, tag=TAG_PREFIX + value, integration="integration/release-" + value,
@@ -2508,6 +2574,11 @@ def _cut(cfg, db, project, slot, state, rules, source, *, now, at, label, force,
             previous=previous, empty=rc.same_tree(project.repo, previous, sha),
             canon_commit=source.commit, tree_green=proof)
         save()
+        if previous_pending is not None and slot.get("abandoned_integration"):
+            try:
+                drop_abandoned(project, slot, save)
+            except rc.ReleaseError as dropped:  # retried with the next tick
+                print("release: %s" % dropped)
         return {"pending": pending}
 
 
@@ -2545,15 +2616,10 @@ def execute(cfg, db, project, *, now, force=False, no_staging=False, version=Non
                 # #6152: a pending opened before this guard (the real 11av at
                 # 10:00Z, base already tagged 11au), or an empty candidate left
                 # by an earlier tick, must not resume and tag a tree a release
-                # already covers. Drop its integration candidate (lease) and
-                # record its slot as skipped, then let a due slot proceed.
+                # already covers. `_skip_cutoff` records and drops its
+                # integration candidate (lease) and records the slot skipped,
+                # then a due slot proceeds.
                 earlier, empty = skip
-                slot["abandoned_integration"] = {
-                    "ref": pending["integration"], "sha": pending["sha"]}
-                try:
-                    drop_abandoned(project, slot, save)
-                except rc.ReleaseError as dropped:  # retried with the next tick
-                    print("release: %s" % dropped)
                 passed = _skip_cutoff(
                     cfg, db, project, slot, pending["cutoff_at"],
                     pending.get("label") or label, source, now, save,
@@ -2602,7 +2668,8 @@ def execute(cfg, db, project, *, now, force=False, no_staging=False, version=Non
             pending = cut["pending"]
         elif version and version != pending["version"]:
             raise rc.ReleaseError("a frozen Nexlink cutoff is already in progress")
-        ensure_ref(project, "refs/heads/" + pending["integration"], pending["sha"])
+        ensure_ref(project, "refs/heads/" + pending["integration"], pending["sha"],
+                   slot=slot, save=save, version=pending.get("version") or "")
         fetch(project, pending["integration"])
         if "ci_parts" not in pending:
             planned = ci_plan(project, pending)
