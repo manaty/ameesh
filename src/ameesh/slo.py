@@ -667,8 +667,10 @@ def hold_release_ts(events: Iterable[dict], *,
 #: (`PACKET_COMPOSITION_NOTE`) quand la recomposition retire des unités
 #: (`WorkItems.record_packet`) : « ; removed: #12, #34 ».
 VEHICLE_EXIT_MARK = "; removed: "
-VEHICLE_EXIT_PREFIXES = ("merge queue: taken out", "train: deferred",
-                         "integration train: ")
+#: #10902 : `merge queue: withdrawn` = retrait par la revue de production
+#: (`decisions._recheck_production_review`), une sortie comme les autres.
+VEHICLE_EXIT_PREFIXES = ("merge queue: taken out", "merge queue: withdrawn",
+                         "train: deferred", "integration train: ")
 
 
 def vehicle_exits(events: Iterable[dict]) -> dict[int, float]:
