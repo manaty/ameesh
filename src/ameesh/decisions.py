@@ -1279,12 +1279,45 @@ def _option_label(view: dict, key: str | None) -> str | None:
     return None
 
 
+#: #10946: optional structured checksum fields carried by a decision request
+#: or answer. When present, they are part of the signed answer document so a
+#: migration gate can bind the owner's signed content to an exact file SHA-256
+#: without trusting unsigned payload metadata.
+SIGNED_CHECKSUM_FIELDS = frozenset({
+    "checksum", "checksums", "sha256", "sha256s", "sha256_hex",
+    "sha256sum", "sha256sums", "artifact_sha256", "artifact_sha256s",
+    "migration_checksum", "migration_checksums", "migration_sha256",
+    "migration_sha256s", "digest", "digests", "hash", "hashes",
+})
+
+
+def _signed_checksum_fields(view):
+    """Structured checksum fields entering the signed answer document."""
+    found = {}
+    def take(source, prefix):
+        if not isinstance(source, dict):
+            return
+        for key, value in source.items():
+            if isinstance(key, str) and key.lower() in SIGNED_CHECKSUM_FIELDS:
+                found[prefix + key] = value
+    take(view, "request.")
+    answer = view.get("answer")
+    take(answer, "answer.")
+    options = view.get("options")
+    if isinstance(options, list):
+        for index, option in enumerate(options):
+            take(option, "options.%d." % index)
+    return found
+
+
 def answer_document(view: dict, text: str, option: str | None, human: str,
                     signer: dict | None = None) -> dict:
     """L'empreinte que signe une réponse (sha256 hex) : la demande (numéro,
     demandeur, lot, question, options, heure), le plan de réparation (clé et
     empreinte de contenu) quand il y en a un, la réponse exacte, son auteur —
-    et (#7631) qui a tenu la clé, `signer`, quand la réponse le dit."""
+    et (#7631) qui a tenu la clé, `signer`, quand la réponse le dit. Les
+    champs structurés de somme éventuels (#10946) entrent aussi dans le
+    document signé (`request.checksum_fields`)."""
     document = {
         "v": 1, "kind": "ameesh-decision-answer", "decision": int(view["id"]),
         "request": {"requester": view.get("requester"), "lot": view.get("lot"),
@@ -1292,6 +1325,9 @@ def answer_document(view: dict, text: str, option: str | None, human: str,
                     "created": int(float(view.get("created_ts") or 0))},
         "answer": text, "option": option, "by": human,
     }
+    checksums = _signed_checksum_fields(view)
+    if checksums:
+        document["request"]["checksum_fields"] = checksums
     # Preserve every pre-existing signature; only new replacement requests
     # extend the signed document with the exact authority they replace.
     if view.get("supersedes") is not None:

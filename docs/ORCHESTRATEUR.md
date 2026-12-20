@@ -1214,8 +1214,14 @@ restée 4 h fusionnée sans être déployée, actualisées selon le
    (déclaration et décision owner) suit ainsi la migration
    renumérotée ; toute autre correspondance est refusée. Le contrat historique
    des décisions owner est préservé (lot porteur, projet, option signée et
-   preuve) : leur texte signé n'a pas à citer chemin ni checksum, les
-   décisions existantes comme #258601 ou #250472 restent valides. Après
+   preuve) quand leur contenu signé ne cite aucune somme SHA-256 complète :
+   leur texte signé n'a pas à citer chemin ni checksum, les décisions
+   existantes comme #258601 ou #250472 restent valides. Depuis #10946, si le
+   contenu signé de la décision citée porte une ou plusieurs sommes SHA-256
+   de 64 hexadécimaux (question, libellé d'option, texte de réponse ou champ
+   structuré), la somme exacte du fichier doit figurer parmi elles ; sinon la
+   porte refuse en citant la somme du fichier et la ou les sommes signées.
+   Une somme tronquée n'est pas une somme signée du fichier. Après
    promotion
    confirmée, le premier numéro atterri est enregistré (`migration_landed`,
    la correspondance complète reste dans le plan et le journal) et toutes les

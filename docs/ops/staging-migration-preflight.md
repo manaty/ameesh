@@ -96,9 +96,14 @@ renumbered declaration, although an additive migration still needs no
 declaration. Any other modified SQL or correspondence is refused. A signed
 staging authorization naming the old number (declaration and owner decision)
 thus follows the renumbered migration. Historical owner decisions keep their
-contract (carrier lot, project, option, and owner proof); their signed text
-needs no path or checksum, so existing decisions such as #258601 or #250472
-remain valid outside and through renumbering.
+contract (carrier lot, project, option, and owner proof) when their signed
+content cites no full SHA-256 checksum, so existing decisions such as #258601
+or #250472 remain valid outside and through renumbering. Since #10946, when
+the cited decision's signed content carries one or more full 64-hex SHA-256
+sums (in the question, option labels, answer text, or a structured checksum
+field), the file's exact SHA-256 must be one of them; otherwise the gate
+refuses and names both the file checksum and the signed checksum(s). A
+truncated checksum citation is not treated as a signed file sum.
 
 The frozen entry itself is the declaration reviewed with the migration's lot.
 No extra note is required. The restore path must be a regular nonempty file in
@@ -145,9 +150,14 @@ channel only when it encounters a destructive or doubtful file. The decision mus
 answered on that carrier lot and project, with the specified agreement option.
 The existing `verify_proof` and `require_current` checks re-verify the owner
 signature and reject superseded authority. The owner answer needs no special
-text format. The reviewed policy entry binds the file digest to this decision,
-and when the train renumbered the migration (#10710, see above) the gate also
-proves the SQL bytes and declaration match the carrier lot's frozen ones.
+text format, but (#10946) a full 64-hex SHA-256 checksum written in the signed
+decision content (question, option label, answer text, or structured checksum
+field) binds that decision to the exact migration file: the gate requires the
+file's SHA-256 to be among the signed sums and refuses on a mismatch, citing
+both the file sum and the signed sum(s). The reviewed policy entry binds the
+file digest to this decision, and when the train renumbered the migration
+(#10710, see above) the gate also proves the SQL bytes and declaration match
+the carrier lot's frozen ones.
 
 The release handoff's Git delta is only advisory: it can include files already
 applied in staging. Its `migration_safety` report and handoff message warn about
