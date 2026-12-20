@@ -601,6 +601,58 @@ def _fresh_reading(cfg, db, host, *, now, after=None):
     return row
 
 
+#: #10935: prefix of the refusal recorded when a host holds a governance role
+#: with no ready candidate on another host; `alerts()` matches it too.
+GOVERNANCE_BLOCKED_PREFIX = "governance: "
+
+
+def governance_drain_blocker(db, host):
+    """#10935: why draining `host` would leave a governance role without a
+    ready successor, or None.
+
+    Canon §11: a mesh never stops with a host; each governance role has
+    several candidate hosts and relief takes less than 5 min. Governance
+    roles are the `releve: election` roles elected by availability (#7059);
+    a `preference` avatar is not one. A role blocks only while its live lease
+    is on `host`, the role is not stopped, and no candidate on another host
+    is `ready` in `election.status` (fresh standing, placement, canon, open
+    gate and fresh reading). Unreadable election state is doubt and refuses
+    the drain.
+
+    Returns a readable reason naming the role(s) and candidate diagnostics,
+    or None when every held role has a successor elsewhere.
+    """
+    from . import election
+    try:
+        names = election.governance_names(db)
+    except Exception as exc:  # noqa: BLE001 - doubt refuses the drain
+        return GOVERNANCE_BLOCKED_PREFIX + "roles unreadable: %s" % exc
+    blocked = []
+    for name in names:
+        try:
+            status = election.status(db, name)
+        except Exception as exc:  # noqa: BLE001 - doubt refuses the drain
+            return (GOVERNANCE_BLOCKED_PREFIX
+                    + "role %s unreadable: %s" % (name, exc))
+        if status.get("stopped") or status.get("holder") != host:
+            continue
+        others = [item for item in status.get("candidates") or ()
+                  if item.get("host") != host]
+        if any(item.get("ready") for item in others):
+            continue
+        seen = "; ".join(
+            "%s: %s" % (item.get("host") or "?",
+                        item.get("diagnostic") or "not ready")
+            for item in others) or "no candidate declared"
+        blocked.append("%s (epoch %s; %s)" % (
+            name, status.get("epoch"), seen))
+    if not blocked:
+        return None
+    return (GOVERNANCE_BLOCKED_PREFIX
+            + "no ready candidate elsewhere for role(s) held on %s: %s"
+            % (host, "; ".join(blocked)))
+
+
 def auto_drain_blocker(footprint, control, *, hook, held=None):
     """Why a burst host must not be drained automatically, or None.
 
@@ -1655,8 +1707,12 @@ def _auto_drain_due(cfg, db, canons, host, *, hook, control, listing, holds,
     rest = resources.finite_float(footprint.get("idle_after_s"))
     if now - since < (float(cfg.idle_after_s) if rest is None else rest) - margin:
         return False
-    return auto_drain_blocker(dict(footprint, state="idle"), control,
-                              hook=hook, held=(holds or {}).get(host)) is None
+    if auto_drain_blocker(dict(footprint, state="idle"), control,
+                          hook=hook, held=(holds or {}).get(host)) is not None:
+        return False
+    # #10935: a held governance role without a ready successor elsewhere is no
+    # automatic withdrawal due either: the scanner would refuse it too.
+    return governance_drain_blocker(db, host) is None
 
 
 def adapter_lot_hosts(cfg, db, listing, *, canons, now=None):
@@ -2099,6 +2155,12 @@ def _auto_drain(cfg, api, db, host, *, owner, listing, canons, holds, controls,
                                      source=source)
         else:
             api.note_release_blocked(host, owner=owner)
+        return None
+    # #10935: never withdraw the last ready candidate of a governance role.
+    governance = governance_drain_blocker(db, host)
+    if governance is not None:
+        api.note_release_blocked(host, owner=owner, reason=governance,
+                                 source="governance")
         return None
     api.note_release_blocked(host, owner=owner)
     # #8553 (B de cx2): a declared lending host proves its guest shell and
@@ -2818,4 +2880,27 @@ def alerts(cfg, db, now, *, listing=None, orchestrators=()):
                           max(0.0, now - since), 0.0, detail,
                           host=host, runs_source=lock.get("blocked_source"),
                           orchestrators=list(orchestrators)))
+    # #10935: a host held by a governance role with no ready candidate
+    # elsewhere is not drained automatically; alert the pilots, who can ready
+    # a successor or hand the role over before the host rests.
+    for lock in locks:
+        reason = str(lock.get("blocked_reason") or "")
+        if not reason.startswith(GOVERNANCE_BLOCKED_PREFIX):
+            continue
+        seen = resources.finite_float(lock.get("updated_ts"))
+        since = resources.finite_float(lock.get("blocked_since_ts")) or seen
+        if seen is None or now - seen > fresh_s or since is None:
+            continue
+        host = lock["host"]
+        detail = (
+            "Host %s is idle and burst, but its automatic drain is refused: %s. "
+            "Canon §11: a mesh never stops with a host; each governance role "
+            "has several candidates and relief takes less than 5 min. Ready a "
+            "candidate on another host (wake/start its runner, restore its "
+            "standing or placement) or hand the role over before the host "
+            "rests; an operator can still open a forced window "
+            "(`ameesh host drain %s --force REASON`)." % (host, reason, host))
+        out.append(_alert("host_release_governance_blocked", None, since,
+                          max(0.0, now - since), 0.0, detail,
+                          host=host, orchestrators=list(orchestrators)))
     return out

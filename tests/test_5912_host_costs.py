@@ -93,6 +93,7 @@ class CostStatesTest(unittest.TestCase):
         with mock.patch.object(host_lifecycle, 'critical_names', return_value=set()), \
              mock.patch.object(host_lifecycle.work, 'configured_canons', return_value=[]), \
              mock.patch('ameesh.canon.configured', return_value=[]), \
+             mock.patch('ameesh.host_release.governance_drain_blocker', return_value=None), \
              mock.patch.object(host_lifecycle.storage, 'of', return_value=store):
             row = host_lifecycle.drain(None, None, 'vm', actor='human:test')
         self.assertEqual(row['mode'], 'draining')

@@ -123,8 +123,11 @@ def drain(cfg, db, host, *, duration=None, critical=(), actor=None,
 
     #8384: before opening a window, the R1 entry guard is replayed here: an
     open lot of an agent placed on the host refuses the drain, naming the lots
-    exactly as `ameesh host release-check` does. `force_reason` (the CLI's
-    `--force REASON`) records an explicit override in the journal.
+    exactly as `ameesh host release-check` does. #10935: a governance role
+    (`releve: election`) held on the host without a ready candidate elsewhere
+    refuses the drain too, in the automatic path as well
+    (`host_release.governance_drain_blocker`, canon §11). `force_reason` (the
+    CLI's `--force REASON`) records an explicit override in the journal.
 
     #8553: a live guest (offload) lease defers the drain
     ([`GuestDrainDeferred`]) and leaves a pending marker that refuses every
@@ -209,6 +212,12 @@ def drain(cfg, db, host, *, duration=None, critical=(), actor=None,
             frozen=frozen, held_lots=host_idle.held_lots(db, lots, cfg=cfg))
         if not check["ok"]:
             raise ValueError(host_release.release_check_text(check))
+        # #10935: a drain releases the elected leases held on this host, so
+        # it must not leave a governance role without a ready successor on
+        # another host (canon §11). `force_reason` overrides and is journaled.
+        governance = host_release.governance_drain_blocker(db, host)
+        if governance is not None:
+            raise ValueError("drain refused: " + governance)
     try:
         hook = host_release.hook_for(cfg, canons, host)
     except ValueError:
@@ -567,7 +576,7 @@ def main(argv=None):
     withdraw.add_argument("--for", dest="duration", help="request return after this duration, e.g. 8h")
     withdraw.add_argument("--force-court", metavar="REASON", help="override the short-drain bound with a reason")
     withdraw.add_argument("--force", metavar="REASON",
-                          help="override the release-check guard with a traced reason")
+                          help="override the release-check and governance guards with a traced reason")
     withdraw.add_argument("--actor", help="who drains (human:<id>) from an unbound terminal")
     restore = commands.add_parser("undrain", help="reopen the host and request agents' return")
     restore.add_argument("host")
