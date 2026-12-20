@@ -660,6 +660,18 @@ def _simple_name(value):
     return bool(value) and '"' not in value
 
 
+def _table_created_by_migration(code, table):
+    """Prove ``table`` is new in this migration.
+
+    Only a bare ``CREATE TABLE`` proves it: PostgreSQL refuses that statement
+    on an existing object. A replayable ``CREATE TABLE IF NOT EXISTS`` (or a
+    guarded creation in a DO block) may target a pre-existing table, so
+    enabling RLS there keeps its previous doubtful class. Quoted identifiers
+    are never proven.
+    """
+    return _simple_name(table) and migrations._proven_new(code, "table", table)
+
+
 def _proven_additive(statement, code, literals, *, proves_new, constraint_marker,
                      trigger_marker, added_constraints, created_triggers,
                      unconditional):
@@ -674,6 +686,12 @@ def _proven_additive(statement, code, literals, *, proves_new, constraint_marker
         table, actions = altered
         reasons = []
         for action in actions:
+            if action == "enable row level security":
+                if (unconditional and _simple_name(table)
+                        and _table_created_by_migration(code, table)):
+                    reasons.append("row level security enabled on a table created by this migration")
+                    continue
+                return None
             if _additive_column_action(action, literals):
                 reasons.append("additive column: " + action)
                 continue
@@ -748,7 +766,9 @@ def classify(sql, policy=None, *, proves_new=None):
     if not code.strip(" ;"):
         return Classification("unknown", ("no SQL statement",))
     rank = {"additive": 0, "relaxation": 1, "destructive": 2, "unknown": 3}
-    unconditional = not re.search(r"\bdo\b", migrations._lex(sql)[1], re.I)
+    # A statement-level DO block may guard its DDL (to_regclass checks);
+    # `ON CONFLICT (...) DO NOTHING` is not such a block.
+    unconditional = not re.search(r"(?:^|;)\s*do\b", migrations._lex(sql)[1], re.I)
     constraint_marker = bool(migrations._CONSTRAINT_MARKER.search(sql))
     trigger_marker = bool(migrations._TRIGGER_MARKER.search(sql))
     # Names are collected before judging any statement, so a DROP CONSTRAINT
