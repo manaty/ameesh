@@ -362,6 +362,33 @@ def already_cut(project, base, previous):
     return None
 
 
+def _tag_descends_from(project, ancestor, commit, version):
+    """#10943: is the remote `release-<version>` commit a descendant?
+
+    The tag commit is fetched when the local object database lacks it (the
+    pilot pushes the tag before `release retag` fetches it). If ancestry still
+    cannot be verified, an active handoff is presumed a retag and resumes:
+    skipping a published pending would delete its pending and integration ref.
+    """
+    if not (isinstance(ancestor, str) and ancestor and isinstance(commit, str)
+            and commit):
+        return False
+    try:
+        if rc._git(project.repo, "cat-file", "-e", ancestor + "^{commit}",
+                   check=False).returncode:
+            return False
+        if rc._git(project.repo, "cat-file", "-e", commit + "^{commit}",
+                   check=False).returncode:
+            rc._git(project.repo, "fetch", "--no-tags", project.remote,
+                    "refs/tags/" + TAG_PREFIX + version, check=False)
+            if rc._git(project.repo, "cat-file", "-e", commit + "^{commit}",
+                       check=False).returncode:
+                return True
+        return rc.is_ancestor(project.repo, ancestor, commit)
+    except (subprocess.SubprocessError, OSError):
+        return True
+
+
 def pending_already_cut(project, pending):
     """#6152: `(version, empty)` when a frozen candidate must not resume.
 
@@ -383,8 +410,14 @@ def pending_already_cut(project, pending):
     if version in tags:
         # #10943: a handover can leave this host's pending for a version that
         # another host released at its own candidate SHA. Only the tag naming
-        # this candidate reconciles; a tag naming another commit supersedes it.
+        # this candidate reconciles. A tag naming another commit supersedes an
+        # unpublished pending, but an active handoff whose tag was already
+        # pushed on a descendant (the `release retag` gesture, B auditeur on
+        # #10943) must resume so the pending reaches retag.
         if tags[version] == pending.get("sha"):
+            return None
+        if pending.get("handoff") and _tag_descends_from(
+                project, pending.get("sha"), tags[version], version):
             return None
         return version, False
     at_base = {value for value, commit in tags.items() if commit == pending["base"]}
@@ -782,8 +815,15 @@ def ensure_ref(project, ref, sha, *, slot=None, save=None, version=""):
                 raise rc.ReleaseError(
                     "immutable ref %s differs from the frozen candidate" % ref)
             stale = {"ref": ref.removeprefix("refs/heads/"), "sha": found}
-            slot["abandoned_integration"] = stale
-            save()
+            existing = slot.get("abandoned_integration")
+            if existing and existing != stale:
+                # #10943 (B cx2): an earlier trace not retired yet is resolved
+                # first; if that retry fails the error propagates and this
+                # candidate is neither recorded over it nor pushed.
+                drop_abandoned(project, slot, save)
+            if slot.get("abandoned_integration") != stale:
+                slot["abandoned_integration"] = stale
+                save()
             outcome = drop_abandoned(project, slot, save)
             if outcome == "moved":
                 raise rc.ReleaseError(
@@ -1745,13 +1785,16 @@ def retag(cfg, db, project, *, version, sha, reason, actor, now):
             rc.save_state(cfg, state)
         return report
 
-def _remember_abandoned_integration(slot, pending):
+def _remember_abandoned_integration(project, slot, save, pending):
     """Record a removed pending's integration ref before the pending is gone.
 
     #10943: every path that retires `pending_nexlink` after its ref may have
     been pushed keeps `abandoned_integration` durable so `drop_abandoned`
     deletes that ref under its exact lease now or on the next tick. Returns
     the recorded entry, or None when the pending carries no integration ref.
+    An earlier trace still unresolved is retired first; if that fails the
+    ReleaseError propagates and the caller leaves its pending in place rather
+    than overwrite a trace that may still name an orphan ref (B cx2).
     """
     if not isinstance(pending, dict):
         return None
@@ -1759,7 +1802,12 @@ def _remember_abandoned_integration(slot, pending):
     if not (isinstance(ref, str) and ref and isinstance(sha, str) and sha):
         return None
     stale = {"ref": ref, "sha": sha}
-    slot["abandoned_integration"] = stale
+    existing = slot.get("abandoned_integration")
+    if existing and existing != stale:
+        drop_abandoned(project, slot, save)
+    if existing != stale:
+        slot["abandoned_integration"] = stale
+        save()
     return stale
 
 
@@ -2371,7 +2419,7 @@ def _skip_cutoff(cfg, db, project, slot, at, label, source, now, save, *,
     # keeps that ref recorded (`abandoned_integration`) and drops it under its
     # exact lease; a failed drop leaves the record for the next tick.
     pending = slot.get("pending_nexlink")
-    _remember_abandoned_integration(slot, pending)
+    _remember_abandoned_integration(project, slot, save, pending)
     _record_cutoff(slot, at, label, "skipped")
     slot.pop("pending_nexlink", None)
     save()
@@ -2566,7 +2614,7 @@ def _cut(cfg, db, project, slot, state, rules, source, *, now, at, label, force,
                                 now, save, version=value, head=head, base=base,
                                 empty=True)
         previous_pending = slot.get("pending_nexlink")
-        _remember_abandoned_integration(slot, previous_pending)
+        _remember_abandoned_integration(project, slot, save, previous_pending)
         pending = slot["pending_nexlink"] = dict(
             schema=rc.SCHEMA, project=project.name,
             version=value, tag=TAG_PREFIX + value, integration="integration/release-" + value,

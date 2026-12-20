@@ -93,6 +93,43 @@ class IntegrationRefTests(unittest.TestCase):
         self.assertEqual(slot, {})
         self.assertEqual(saves, [])
 
+    def test_an_active_handoff_with_tag_on_a_descendant_resumes(self):
+        """B auditeur: `release retag` moves the tag before updating pending."""
+        self.git(self.repo, "tag", "release-11fb", self.new)
+        self.git(self.repo, "push", "-q", "origin", "refs/tags/release-11fb")
+        active = pending(sha=self.old, handoff={"to": "bureau"})
+        self.assertIsNone(nx.pending_already_cut(self.project, active))
+        # The same tag without any handoff is a stale pending from a handover.
+        self.assertEqual(nx.pending_already_cut(self.project,
+                                                pending(sha=self.old)),
+                         ("11fb", False))
+
+    def test_an_unresolved_earlier_trace_is_not_overwritten_by_a_new_conflict(self):
+        """B cx2: a failed drop leaves the earlier trace intact and refuses."""
+        earlier = {"ref": "integration/release-11fa", "sha": "a" * 40}
+        slot = {"abandoned_integration": dict(earlier)}
+        with mock.patch.object(nx, "drop_abandoned",
+                               side_effect=rc.ReleaseError("git push failed")):
+            with self.assertRaisesRegex(rc.ReleaseError, "git push failed"):
+                nx.ensure_ref(self.project, self.ref, self.new,
+                              slot=slot, save=lambda: None, version="11fb")
+        self.assertEqual(slot["abandoned_integration"], earlier)
+        self.assertEqual(self.remote_ref(self.ref), self.old)
+
+    def test_an_earlier_trace_is_retired_before_recording_the_new_conflict(self):
+        earlier_ref = "refs/heads/integration/release-11fa"
+        self.git(self.repo, "push", "-q", "origin", self.old + ":" + earlier_ref)
+        slot = {"abandoned_integration": {
+            "ref": "integration/release-11fa", "sha": self.old}}
+        saves = []
+        nx.ensure_ref(self.project, self.ref, self.new,
+                      slot=slot, save=lambda: saves.append(1), version="11fb")
+        self.assertIsNone(self.remote_ref(earlier_ref))
+        self.assertEqual(self.remote_ref(self.ref), self.new)
+        self.assertNotIn("abandoned_integration", slot)
+        self.assertEqual(slot["retired_integrations"][-1]["ref"],
+                         "integration/release-11fb")
+
     def test_a_ref_moved_during_the_lease_is_not_overwritten(self):
         slot = {}
         with mock.patch.object(nx, "drop_abandoned", return_value="moved"):
@@ -165,6 +202,17 @@ class PendingRetirementTests(unittest.TestCase):
         self.assertNotIn("pending_nexlink", saved)
         self.assertEqual(saved["abandoned_integration"],
                          {"ref": "integration/release-11fb", "sha": "c" * 40})
+
+    def test_an_unresolved_trace_is_not_overwritten_when_retiring_a_pending(self):
+        earlier = {"ref": "integration/release-11fa", "sha": "a" * 40}
+        slot = {"pending_nexlink": pending(),
+                "abandoned_integration": dict(earlier)}
+        with mock.patch.object(nx, "drop_abandoned",
+                               side_effect=rc.ReleaseError("git push failed")):
+            with self.assertRaisesRegex(rc.ReleaseError, "git push failed"):
+                nx._remember_abandoned_integration(
+                    self.project, slot, lambda: None, pending())
+        self.assertEqual(slot["abandoned_integration"], earlier)
 
     def test_cut_replacing_a_pending_keeps_the_old_integration_recorded(self):
         slot = {"pending_nexlink": pending(
