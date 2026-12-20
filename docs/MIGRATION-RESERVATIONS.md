@@ -1,21 +1,31 @@
 # Migration reservations (L122, #711)
 
 Reserve numbers before writing migration files. The existing command remains
-compatible, including its single-lot JSON object and repository-wide scan:
+compatible, including its single-lot JSON object and target-branch scan:
 
 ```sh
 git fetch origin
 ameesh work migration 711 --repo /path/to/clone
 ```
 
-The legacy next-free allocation keeps its repository-wide scan (worktree and
-all branches, #1603). An exact number (`--number N`) reads only the lot's
-target branch (#2620: `branch_target`, else the project target, else the
-repository's declared target — `git config ameesh.target`; never the clone's
-default branch `origin/HEAD`, and without a declared target the command
-refuses, #2660; published `origin/` first): a number carried by an
-unmerged branch no longer refuses it, since a package renumbers that branch's
-migration when it lands (#2400).
+The legacy next-free allocation reads the same source as the `migration-gap`
+gate (#10900): the lot's target branch and its active reservations. The
+proposed number is the smallest free number above the target head, skipping
+active reservations of that target (a slot reservation on another target
+branch does not count). A legacy scalar `work_items.migration` of another lot
+in the same repository is skipped too, on any target: `0390` keeps its unique
+index global to the repository. The default slot is aligned on the target
+read for the allocation, even when the lot has no recorded `branch_target`.
+Unmerged branches, the worktree and the installed package no longer count, as
+for an exact number (`--number N`, #2620). The target is
+`branch_target`, else the project target, else the repository's declared
+target — `git config ameesh.target`; never the clone's default branch
+`origin/HEAD`, and without a declared target the command refuses (#2660);
+published `origin/` first. `--skip-branch` is still accepted and still refuses
+a trunk branch (#1603), but it no longer changes the next-free scan. An exact
+number reads only the target branch (#2620): a number carried by an unmerged
+branch no longer refuses it, since a package renumbers that branch's migration
+when it lands (#2400).
 
 Landing consumers can reserve several symbolic slots in one transaction. Fetch
 the target first, then pass its full commit SHA. Repeat `--slot` in the required
@@ -57,8 +67,10 @@ context data: projects sharing a repository and target share their numbers. The 
 number is `max(migrations on the target at targetSha, active reservations of
 the same key) + 1`. Source branches, other branches, the worktree and installed
 package do not contribute to this floor. Legacy reservations are projected
-into the same records and the legacy allocator also reads active slot numbers.
-There is no independent migration counter.
+into the same records and the legacy allocator also reads active slot numbers,
+picking the smallest free number above the target head among the active
+reservations of the same target (#10900). There is no independent migration
+counter.
 
 The target is inspected in the provided clone: its `origin/<branch>` ref takes
 precedence over the local branch. The CLI does not fetch or attest remote
