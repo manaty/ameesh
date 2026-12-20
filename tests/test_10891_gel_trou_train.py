@@ -183,6 +183,57 @@ class GelTrouTrainTest(unittest.TestCase):
         self.assertIn("005", detail)
         self.assertEqual(tolerated, [])
 
+    def test_an_ambiguous_target_layout_keeps_the_refusal(self) -> None:
+        """B mty-amh-impl-11/mty-amh-docs-01 (ab2622af5) : la cible porte
+        `db1/migrations` et `db2/migrations`, sans préférence : le train n'y
+        infère aucune disposition. Le lot supprime le fichier de db1 et
+        ajoute 005 dans db2 : son checkout devient univoque et db2 est peuplé
+        sur la cible, mais le train ne renumérotera rien : refus gardé."""
+        repo = os.path.join(self.tmp, "ambigu")
+        os.makedirs(repo)
+        _git(repo, "init", "-q", "-b", "develop")
+        _git(repo, "config", "commit.gpgsign", "false")
+        _git(repo, "remote", "add", "origin", "https://github.com/manaty/nexlink.git")
+        base = _commit(repo, {"db1/migrations/001_a.sql": "-- a\n",
+                              "db2/migrations/001_b.sql": "-- b\n"}, "cible ambiguë")
+        _git(repo, "switch", "-q", "-c", "lot/10535", "develop")
+        _git(repo, "rm", "-q", "db1/migrations/001_a.sql")
+        sha = _commit(repo, {"db2/migrations/005_x.sql": "-- 005\n"}, "lot")
+        from ameesh import migrations
+        self.assertIsNone(migrations.inferred_layout_at(repo, base))
+        self.assertEqual(migrations.inferred_layout(repo).directory, "db2/migrations")
+        tolerated: list[str] = []
+        paths = freeze_checks.changed_paths(None, ITEM, repo, sha)
+        with mock.patch("ameesh.storage.of", return_value=store()):
+            detail = freeze_checks.migration_gap(
+                None, ITEM, repo, sha, db=object(), lot=ITEM["id"],
+                paths=paths, tolerated=tolerated)
+        self.assertIn("005", detail)
+        self.assertIn("missing 2", detail)
+        self.assertEqual(tolerated, [])
+
+    def test_target_layout_is_read_in_the_git_tree_like_the_checkout(self) -> None:
+        """`inferred_layout_at` suit la règle d'`inferred_layout` : même
+        dossier et largeur sur la base, préférence `src/ameesh/migrations`,
+        dossiers ignorés, profondeur bornée, référence illisible = None."""
+        from ameesh import migrations
+        found = migrations.inferred_layout_at(self.repo, self.base, "manaty/nexlink")
+        self.assertEqual((found.directory, found.width), (MIG, 3))
+        repo = os.path.join(self.tmp, "regle")
+        os.makedirs(repo)
+        _git(repo, "init", "-q", "-b", "develop")
+        _git(repo, "config", "commit.gpgsign", "false")
+        head = _commit(repo, {
+            "src/ameesh/migrations/0001_a.sql": "-- a\n",
+            "other/migrations/001_b.sql": "-- b\n",
+            "node_modules/x/migrations/001_c.sql": "-- c\n",
+            "a/b/c/d/migrations/001_d.sql": "-- d\n"}, "règle")
+        tree = migrations.inferred_layout_at(repo, head)
+        work = migrations.inferred_layout(repo)
+        self.assertEqual((tree.directory, tree.width), (work.directory, work.width))
+        self.assertEqual(tree.directory, "src/ameesh/migrations")
+        self.assertIsNone(migrations.inferred_layout_at(repo, "refs/heads/absente"))
+
     def test_a_number_below_the_head_is_refused_even_with_a_train(self) -> None:
         sha = self.lot({MIG + "/849_again.sql": "-- 849 bis\n"})
         tolerated: list[str] = []

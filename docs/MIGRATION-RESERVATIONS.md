@@ -160,8 +160,10 @@ The gap is printed as a warning and written in the freeze milestone note
 (#10891). The train still refuses what it cannot renumber, and a number at or
 below the target head, a target with no train, or a repository whose
 migration layout cannot be read, or whose migration directory has no numbered
-file yet on the target base (the train reads the layout on its target clone
-and would then renumber nothing), is still refused at freeze.
+file yet on the target base, is still refused at freeze. The layout is resolved
+as the train resolves it on its target clone: the configuration, otherwise
+inference on the target base tree (same rule, an ambiguous tree gives none),
+never on the lot's checkout; a gap is tolerated only in that same directory.
 
 The named allocator takes a repository advisory lock (unknown legacy targets
 span branches), then the target lock, then affected lot rows in id order.
