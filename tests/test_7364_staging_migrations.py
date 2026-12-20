@@ -229,6 +229,74 @@ class ClassificationTests(unittest.TestCase):
             "-- ameesh: constraint not tightened\nALTER TABLE protected ADD CONSTRAINT ck CHECK (a > 0);",
             policy).kind, 'destructive')
 
+    def test_enable_rls_on_table_created_in_same_migration_is_additive(self):
+        # #10907: 851 enables RLS on a table the same file creates with a bare
+        # CREATE TABLE, which PostgreSQL refuses on an existing object.
+        sql = ("CREATE TABLE public.t (id int);\n"
+               "ALTER TABLE public.t ENABLE ROW LEVEL SECURITY;")
+        self.assertEqual(sm.classify(sql).kind, 'additive')
+        self.assertEqual(sm.check('rls.sql', sql.encode(), sm.load_policy(),
+                                  read_file=lambda p: b'',
+                                  signed_decision=lambda *a: False).kind,
+                         'additive')
+        # An upsert's DO NOTHING is not a conditional DO block.
+        upsert_policy = sm.load_policy(json.dumps({
+            'schema': 'ameesh-staging-migrations/1',
+            'exceptions': {'additive': [{
+                'pattern': r'insert into ops\.table_domains .*',
+                'reason': 'fixture domain registry'}]}}))
+        sql = ("CREATE TABLE public.t (id int);\n"
+               "INSERT INTO ops.table_domains (table_name, domain) VALUES ('t', 'd') "
+               "ON CONFLICT (table_name) DO NOTHING;\n"
+               "ALTER TABLE public.t ENABLE ROW LEVEL SECURITY;")
+        self.assertEqual(sm.classify(sql, upsert_policy).kind, 'additive')
+        # IF NOT EXISTS may target a pre-existing table; without proof it is
+        # new, RLS activation keeps the cautious doubtful class (#10907
+        # blocking review: the table may already exist).
+        for sql in (
+                "ALTER TABLE public.t ENABLE ROW LEVEL SECURITY;",
+                "CREATE TABLE IF NOT EXISTS public.t (id int);\n"
+                "ALTER TABLE public.t ENABLE ROW LEVEL SECURITY;",
+                "CREATE TABLE other (id int);\n"
+                "ALTER TABLE public.t ENABLE ROW LEVEL SECURITY;",
+                "DO $$ BEGIN IF to_regclass('public.t') IS NULL THEN "
+                "CREATE TABLE public.t (id int); END IF; END $$;\n"
+                "ALTER TABLE public.t ENABLE ROW LEVEL SECURITY;",
+                'CREATE TABLE "t" (id int);\n'
+                'ALTER TABLE "t" ENABLE ROW LEVEL SECURITY;'):
+            with self.subTest(sql=sql):
+                self.assertEqual(sm.classify(sql).kind, 'unknown')
+        # The project's destructive exception still wins.
+        policy = sm.load_policy(json.dumps({'schema': 'ameesh-staging-migrations/1',
+            'exceptions': {'destructive': [{'pattern': r'alter table protected .*',
+                                            'reason': 'protected table'}]}}))
+        self.assertEqual(sm.classify(
+            "CREATE TABLE protected (id int);\n"
+            "ALTER TABLE protected ENABLE ROW LEVEL SECURITY;", policy).kind,
+            'destructive')
+
+    def test_drop_constraint_if_exists_without_marker_stays_cautious(self):
+        # #10907 blocking review: a same-name re-add does not prove the
+        # pre-existing constraint was identical or not tightened. Only the
+        # L151 `constraint not tightened` marker authorizes a replacement.
+        single = ("ALTER TABLE t DROP CONSTRAINT IF EXISTS c;\n"
+                  "ALTER TABLE t ADD CONSTRAINT c CHECK (a > 0);")
+        result = sm.classify(single)
+        self.assertNotIn('re-added in this migration', '; '.join(result.reasons))
+        self.assertIn('constraint added', result.reasons)
+        # A multi-action guarded drop stays outside the SQL rules without the
+        # marker, as before.
+        multi = ("ALTER TABLE public.t DROP CONSTRAINT IF EXISTS c1, "
+                 "DROP CONSTRAINT IF EXISTS c2;\n"
+                 "ALTER TABLE public.t ADD CONSTRAINT c1 CHECK (a > 0), "
+                 "ADD CONSTRAINT c2 CHECK (b > 0);")
+        result = sm.classify(multi)
+        self.assertEqual(result.kind, 'unknown')
+        self.assertIn('statement outside SQL rules', '; '.join(result.reasons))
+        # A lone guarded drop still keeps its relaxation class.
+        self.assertEqual(sm.classify(
+            "ALTER TABLE t DROP CONSTRAINT IF EXISTS c;").kind, 'relaxation')
+
     def test_trigger_marker_and_new_table_are_additive(self):
         # #7655: 0567 declares its triggers compatible with previous code;
         # 0572 creates its trigger on a table created by the same migration.

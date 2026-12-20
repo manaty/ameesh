@@ -182,6 +182,16 @@ own. A single unsafe action (`DROP COLUMN`, an unmarked constraint, a
 mandatory column without a proven constant default) keeps the whole statement
 in its old class.
 
+Enabling row level security on a table created by the same migration is
+additive only when that table is proven new by a bare `CREATE TABLE` (never
+inside a conditional `DO` block). A replayable `CREATE TABLE IF NOT EXISTS` is
+not proof: the table may pre-exist, so RLS on it keeps its old doubtful class,
+as does RLS on any other table (#10907). Likewise a same-name `DROP CONSTRAINT
+IF EXISTS` / `ADD CONSTRAINT ... CHECK` pair without the L151 `constraint not
+tightened` marker keeps its previous class: the pre-existing constraint may
+have had a different, weaker definition, and the re-add may tighten it
+(#10907 blocking review).
+
 The L151 review markers are honored as the frozen migration's declaration,
 with a narrower scope than `migrations.non_additive`:
 
