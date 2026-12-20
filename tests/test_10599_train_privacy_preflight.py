@@ -297,7 +297,7 @@ class PrivacyPreflightTest(unittest.TestCase):
         self.assertEqual(status, "faults")
         self.assertEqual(found["work_item_id"], 1)
 
-    def test_missing_base_guard_names_one_lot_after_retry(self):
+    def test_missing_base_guard_is_an_incomplete_proof_naming_nobody(self):
         root = pathlib.Path(self.tmp.name) / "no-guard"
         root.mkdir()
         subprocess.run(["git", "-C", str(root), "init", "-q", "-b", "main"],
@@ -325,10 +325,12 @@ class PrivacyPreflightTest(unittest.TestCase):
                     head=tip, members=[member(1, tip)])
         found, reason, status = train_ci.privacy_preflight(
             str(root), plan, Contract(), [member(1, tip)])
-        self.assertEqual(found["work_item_id"], 1)
+        self.assertIsNone(found)
         self.assertEqual(status, "incomplete")
         self.assertIn("preuve incomplète", reason)
-        self.assertIn("lot #1", reason)
+        self.assertIn("aucun lot nommé", reason)
+        self.assertIn("composition retenue", reason)
+        self.assertNotIn("lot #1", reason)
         faults, why = train_ci.privacy_check_faults(
             str(root), plan, Contract(), [member(1, tip)])
         self.assertEqual(faults, {})
@@ -346,10 +348,11 @@ class PrivacyPreflightTest(unittest.TestCase):
                                base=base)
         head = self.repo.compose([bad], base=base)
         found, reason, status = self.verdict(head, [member(1, bad)], base=base)
-        self.assertEqual(found["work_item_id"], 1)
+        self.assertIsNone(found)
         self.assertEqual(status, "incomplete")
         self.assertIn("preuve incomplète", reason)
-        self.assertIn("lot #1", reason)
+        self.assertIn("composition retenue", reason)
+        self.assertNotIn("lot #1", reason)
 
     def test_an_incomplete_proof_is_retried_once_and_can_turn_green(self):
         good = self.repo.branch("lot/1-good", {"pkg/a.txt": "a\n"})
@@ -360,8 +363,8 @@ class PrivacyPreflightTest(unittest.TestCase):
             timeout=30)
         with mock.patch.object(
                 train_ci, "_run_check",
-                side_effect=[(2, "contrôle confidentialite expiré après 30 s"),
-                             (0, "")]) as run:
+                side_effect=[(2, "contrôle confidentialite expiré après 30 s", True),
+                             (0, "", False)]) as run:
             found, reason, status = train_ci.privacy_preflight(
                 str(self.repo.root), self.plan(head, [member(1, good)]),
                 Contract(), [member(1, good)], check=check)
@@ -369,7 +372,26 @@ class PrivacyPreflightTest(unittest.TestCase):
         self.assertIsNone(found)
         self.assertEqual((reason, status), ("", "green"))
 
-    def test_a_check_that_exceeds_its_timeout_names_the_lot_to_defer(self):
+    def test_a_deterministic_incomplete_proof_is_not_retried(self):
+        good = self.repo.branch("lot/1-good", {"pkg/a.txt": "a\n"})
+        head = self.repo.compose([good])
+        check = train_ci.TrustedCheck(
+            name="confidentialite", files=(GUARD_REL,),
+            argv=("{python}", "{trusted}/" + GUARD_REL),
+            timeout=30)
+        with mock.patch.object(
+                train_ci, "_run_check",
+                side_effect=[(2, "code 2", False)]) as run:
+            found, reason, status = train_ci.privacy_preflight(
+                str(self.repo.root), self.plan(head, [member(1, good)]),
+                Contract(), [member(1, good)], check=check)
+        self.assertEqual(run.call_count, 1)
+        self.assertIsNone(found)
+        self.assertEqual(status, "incomplete")
+        self.assertIn("preuve incomplète : code 2", reason)
+        self.assertIn("composition retenue", reason)
+
+    def test_a_check_that_exceeds_its_timeout_holds_the_composition(self):
         good = self.repo.branch("lot/1-good", {"pkg/a.txt": "a\n"})
         head = self.repo.compose([good])
         check = train_ci.TrustedCheck(
@@ -379,11 +401,13 @@ class PrivacyPreflightTest(unittest.TestCase):
         found, reason, status = train_ci.privacy_preflight(
             str(self.repo.root), self.plan(head, [member(1, good)]),
             Contract(), [member(1, good)], check=check)
+        self.assertIsNone(found)
         self.assertEqual(status, "incomplete")
-        self.assertEqual(found["work_item_id"], 1)
-        self.assertIn("lot #1", reason)
+        self.assertIn("contrôle de confidentialité (lente)", reason)
         self.assertIn("expiré après 1 s", reason)
-        self.assertIn("après une seconde tentative", reason)
+        self.assertIn("aucun lot nommé", reason)
+        self.assertIn("composition retenue", reason)
+        self.assertNotIn("lot #1", reason)
 
     def test_contracts_declare_their_trusted_check_timeout(self):
         from ameesh.modules.nexlink import packet_ci
@@ -429,33 +453,37 @@ class PrivacyPreflightTest(unittest.TestCase):
         self.assertTrue(caught.exception.noted)
         runtime.notify.assert_not_called()
 
-    def test_runtime_preflight_defers_a_lot_when_a_check_exceeds_its_timeout(self):
-        good = self.repo.branch("lot/1-good", {"pkg/a.txt": "a\n"})
-        head = self.repo.compose([good])
-        members = [member(1, good)]
+    def test_runtime_preflight_holds_two_lots_on_incomplete_without_cascade(self):
+        good1 = self.repo.branch("lot/1-good", {"pkg/a.txt": "a\n"})
+        good2 = self.repo.branch("lot/2-good", {"pkg/b.txt": "b\n"})
+        head = self.repo.compose([good1, good2])
+        members = [member(1, good1), member(2, good2)]
         plan = self.plan(head, members)
         runtime = object.__new__(train_runtime.Runtime)
         runtime.repository = types.SimpleNamespace(
             source="github.com/o/r", target=lambda _target: self.repo.base,
             clone=types.SimpleNamespace(path=str(self.repo.root)))
+        # Contrôle invalide : preuve incomplète déterministe. Aucun lot n'est
+        # différé ni nommé — la composition entière est retenue, sans cascade.
         runtime.ci_adapter = mock.Mock(
-            workflows=types.SimpleNamespace(trusted_checks=(
-                train_ci.TrustedCheck(
-                    name="lente", files=(GUARD_REL,),
-                    argv=("{python}", "-c", "import time; time.sleep(30)"),
-                    timeout=1),)))
+            workflows=types.SimpleNamespace(trusted_checks=("invalide",)))
         runtime.admissions = mock.Mock()
         runtime.admissions.note_deferred.return_value = ""
         runtime.target_branch = "main"
         runtime.notify = mock.Mock()
-        with self.assertRaises(train.MemberDeferred) as caught:
+        with self.assertRaises(train.TrainError) as caught:
             runtime.preflight(plan)
-        self.assertEqual(caught.exception.admission, train.identity(members[0]))
-        self.assertIn("expiré après 1 s", str(caught.exception))
-        self.assertIn("lot #1", str(caught.exception))
-        self.assertIn("preuve", str(caught.exception))
-        runtime.admissions.note_deferred.assert_called_once()
-        runtime.notify.assert_not_called()
+        self.assertNotIsInstance(caught.exception, train.MemberDeferred)
+        self.assertIn("train privacy preflight incomplete",
+                      str(caught.exception))
+        self.assertIn("contrôle de confiance invalide",
+                      str(caught.exception))
+        self.assertIn("composition retenue", str(caught.exception))
+        runtime.admissions.note_deferred.assert_not_called()
+        runtime.notify.assert_called_once()
+        self.assertIn("no lot deferred", runtime.notify.call_args.args[0])
+        self.assertIn("contrôle de confiance invalide",
+                      runtime.notify.call_args.args[0])
 
     def test_runtime_preflight_stops_without_naming_on_unattributable(self):
         good = self.repo.branch("lot/1-good", {"pkg/a.txt": "a\n"})
@@ -504,28 +532,26 @@ class EnginePrivacyDeferralTest(unittest.TestCase):
         self.assertEqual(ports.effects, [("publish", state["plan"]["head"]),
                                          ("ci", state["plan"]["head"])])
 
-    def test_an_incomplete_privacy_proof_defers_the_only_lot_without_publish(self):
-        ports = MemoryPorts([row(1)])
-        first = ports.rows[0]
+    def test_an_incomplete_privacy_proof_holds_composition_without_publish(self):
+        ports = MemoryPorts([row(1), row(2)])
 
         def preflight(plan):
-            exc = train.MemberDeferred(
-                first,
-                "contrôle de confidentialité (confidentialite) non concluant "
-                "à la tête composée (lot #1, gel %s) : preuve incomplète ; "
-                "lot différé seul, aucune publication sans preuve verte"
-                % first["frozen_sha"][:12])
-            exc.noted = True
-            raise exc
+            ports.notify("train privacy preflight incomplete, no lot deferred: "
+                         "composition retenue", ports.document)
+            raise train.TrainError(
+                "train privacy preflight incomplete: contrôle de confidentialité "
+                "non concluant ; composition retenue")
 
         ports.preflight = preflight
         engine = train.Engine(ports, source="github.com/o/r", target="main",
                               policy=train.Policy(enabled=True, build_beta=False))
         outcome = engine.step(3600)
-        self.assertEqual(outcome["result"], "empty", outcome)
+        self.assertEqual(outcome["result"], "refused", outcome)
+        self.assertIn("composition retenue", outcome["error"])
+        self.assertEqual(ports.probes, [[1, 2]])
         self.assertEqual(ports.effects, [])
-        self.assertIn("preuve incomplète",
-                      ports.document["selection"][0]["reason"])
+        self.assertTrue(any("no lot deferred" in notice
+                            for notice in ports.notices))
 
 
 if __name__ == "__main__":
