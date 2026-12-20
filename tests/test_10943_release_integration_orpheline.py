@@ -247,5 +247,111 @@ class PendingRetirementTests(unittest.TestCase):
         self.assertNotIn("abandoned_integration", slot)
 
 
+class RefusalTraceTests(unittest.TestCase):
+    """B cx2: preflight and CI refusals never overwrite an unresolved trace."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR"))
+        self.addCleanup(temp.cleanup)
+        self.cfg = types.SimpleNamespace(state_dir=temp.name, host="test-host")
+        self.project = rc.ProjectRelease(
+            "nexlink", "/unused", target="develop", model="nexlink")
+        self.earlier = {"ref": "integration/release-11fa", "sha": "a" * 40}
+
+    def _state(self, row):
+        slot = {"pending_nexlink": row,
+                "abandoned_integration": dict(self.earlier)}
+        state = {"schema": rc.SCHEMA, "projects": {"nexlink": slot}}
+        rc.save_state(self.cfg, state)
+        return slot, state
+
+    def _dropping(self, seen):
+        def drop(project, slot, save):
+            seen.append(dict(slot.get("abandoned_integration") or {}))
+            slot.pop("abandoned_integration", None)
+            save()
+            return "dropped"
+        return drop
+
+    def _red_pending(self):
+        return pending(dispatches={"ci/backend-suite.yml": {
+            "intent_at": 1.0, "accepted": True,
+            "run": {"databaseId": 7, "status": "completed",
+                    "conclusion": "failure", "url": "https://example/run/7"}}})
+
+    def test_preflight_refusal_retires_the_earlier_trace_then_records_its_own(self):
+        row = pending()
+        slot, state = self._state(row)
+        seen = []
+        with mock.patch.object(nx, "drop_abandoned",
+                               side_effect=self._dropping(seen)), \
+                mock.patch.object(nx, "_announce"):
+            with self.assertRaisesRegex(rc.ReleaseError, "preflight"):
+                nx._preflight_refused(
+                    self.cfg, None, self.project, slot, row,
+                    rc.ReleaseError("bad preflight"),
+                    lambda: rc.save_state(self.cfg, state), 500.0)
+        self.assertEqual(seen, [
+            self.earlier,
+            {"ref": "integration/release-11fb", "sha": "c" * 40}])
+        saved = rc.load_state(self.cfg)["projects"]["nexlink"]
+        self.assertNotIn("pending_nexlink", saved)
+        self.assertNotIn("abandoned_integration", saved)
+        self.assertEqual(saved["last_result"], "refused-preflight")
+
+    def test_preflight_refusal_failure_preserves_the_earlier_trace_and_pending(self):
+        row = pending()
+        slot, state = self._state(row)
+        with mock.patch.object(nx, "drop_abandoned",
+                               side_effect=rc.ReleaseError("git push failed")), \
+                mock.patch.object(nx, "_announce"):
+            with self.assertRaisesRegex(rc.ReleaseError, "git push failed"):
+                nx._preflight_refused(
+                    self.cfg, None, self.project, slot, row,
+                    rc.ReleaseError("bad preflight"),
+                    lambda: rc.save_state(self.cfg, state), 500.0)
+        saved = rc.load_state(self.cfg)["projects"]["nexlink"]
+        self.assertEqual(saved["abandoned_integration"], self.earlier)
+        self.assertEqual(saved["pending_nexlink"], row)
+        self.assertNotEqual(saved.get("last_result"), "refused-preflight")
+
+    def test_ci_refusal_retires_the_earlier_trace_then_records_its_own(self):
+        row = self._red_pending()
+        slot, state = self._state(row)
+        seen = []
+        with mock.patch.object(nx, "release_tags", return_value={}), \
+                mock.patch.object(nx, "drop_abandoned",
+                                  side_effect=self._dropping(seen)), \
+                mock.patch.object(rc, "write_report", return_value="/state/r.json"), \
+                mock.patch.object(rc, "send_report",
+                                  return_value={"ok": True}):
+            result = nx.abandon(self.cfg, None, self.project, now=500.0,
+                                reason="red backend", actor="mesh-design")
+        self.assertTrue(result["integration_dropped"])
+        self.assertEqual(seen, [
+            self.earlier,
+            {"ref": "integration/release-11fb", "sha": "c" * 40}])
+        saved = rc.load_state(self.cfg)["projects"]["nexlink"]
+        self.assertNotIn("pending_nexlink", saved)
+        self.assertNotIn("abandoned_integration", saved)
+        self.assertEqual(saved["last_result"], "refused-ci")
+        self.assertEqual(saved["abandoned_pending"]["sha"], "c" * 40)
+
+    def test_ci_refusal_failure_preserves_the_earlier_trace_and_pending(self):
+        row = self._red_pending()
+        slot, state = self._state(row)
+        with mock.patch.object(nx, "release_tags", return_value={}), \
+                mock.patch.object(nx, "drop_abandoned",
+                                  side_effect=rc.ReleaseError("git push failed")):
+            with self.assertRaisesRegex(rc.ReleaseError, "git push failed"):
+                nx.abandon(self.cfg, None, self.project, now=500.0,
+                           reason="red backend", actor="mesh-design")
+        saved = rc.load_state(self.cfg)["projects"]["nexlink"]
+        self.assertEqual(saved["abandoned_integration"], self.earlier)
+        self.assertEqual(saved["pending_nexlink"], row)
+        self.assertNotIn("abandoned_pending", saved)
+        self.assertNotEqual(saved.get("last_result"), "refused-ci")
+
+
 if __name__ == "__main__":
     unittest.main()

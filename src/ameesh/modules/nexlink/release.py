@@ -1868,10 +1868,12 @@ def _preflight_refused(cfg, db, project, slot, pending, exc, save, now):
         reason = "git %s timed out" % " ".join(map(str, exc.cmd[-2:]))
     else:
         reason = str(exc) or type(exc).__name__
+    # #10943 (B cx2): an earlier trace still unresolved is retired before this
+    # refusal records its own ref; if that retry fails the trace is preserved
+    # and the pending stays in place for the next tick.
+    _remember_abandoned_integration(project, slot, save, pending)
     _record_cutoff(slot, pending["cutoff_at"], pending.get("label"),
                    "refused-preflight")
-    slot["abandoned_integration"] = dict(ref=pending["integration"],
-                                         sha=pending["sha"])
     slot.pop("pending_nexlink")
     save()
     try:
@@ -2023,15 +2025,17 @@ def abandon(cfg, db, project, *, now, reason, actor):
                      base=pending.get("base"), integration=pending.get("integration"),
                      cutoff_at=pending.get("cutoff_at"), label=pending.get("label"),
                      red=red, failures=failures, by=actor, why=text, at=now)
+        save = lambda: rc.save_state(cfg, state)
+        # #10943 (B cx2): an earlier trace still unresolved is retired first;
+        # if that retry fails the gesture refuses, leaving the pending and the
+        # earlier trace intact rather than overwriting it.
+        _remember_abandoned_integration(project, slot, save, pending)
         # An older candidate leaves a later recorded slot intact; its own
         # cutoff and label are kept in the trace below.
         _record_cutoff(slot, pending["cutoff_at"], pending.get("label"),
                        "refused-ci")
-        slot["abandoned_integration"] = dict(ref=pending["integration"],
-                                             sha=pending["sha"])
         slot["abandoned_pending"] = trace
         slot.pop("pending_nexlink")
-        save = lambda: rc.save_state(cfg, state)
         save()
         dropped = ""
         moved = False
