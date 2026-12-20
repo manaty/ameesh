@@ -802,7 +802,7 @@ class DevWork(DevDomain):
             # the queue row, so its state cannot change during the transfer.
             queue_rows = tx.query("SELECT state FROM merge_queue WHERE work_item_id = %s"
                                   " FOR UPDATE", (holder_id,))
-            if not queued and queue_rows and queue_rows[0]["state"] in ("queued", "landing"):
+            if not queued and queue_rows and queue_rows[0]["state"] != "ejected":
                 return refused("holder #%s is queued" % holder_id)
             if not queued and holder["state"] not in self.PREEMPTIBLE:
                 return refused("holder #%s is %s" % (holder_id, holder["state"]))

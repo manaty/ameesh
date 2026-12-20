@@ -267,6 +267,25 @@ class TransferTest(PgTestCase):
                         (self.holder["id"], "develop", "a" * 40, "test"))
         self.assertRefused("is queued")
 
+    def test_landed_validated_holder_keeps_its_number(self):
+        self.db.execute("UPDATE work_items SET state = 'validated' WHERE id = %s",
+                        (self.holder["id"],))
+        self.db.execute("INSERT INTO merge_queue (work_item_id, target, frozen_sha, queued_by, state)"
+                        " VALUES (%s, %s, %s, %s, 'landed')",
+                        (self.holder["id"], "develop", "a" * 40, "test"))
+        self.assertRefused("is queued")
+
+    def test_ejected_validated_holder_cedes_its_number(self):
+        self.db.execute("UPDATE work_items SET state = 'validated' WHERE id = %s",
+                        (self.holder["id"],))
+        self.db.execute("INSERT INTO merge_queue (work_item_id, target, frozen_sha, queued_by, state)"
+                        " VALUES (%s, %s, %s, %s, 'ejected')",
+                        (self.holder["id"], "develop", "a" * 40, "test"))
+        self.take()
+        self.assertEqual(self.numbers(self.holder), [])
+        self.assertEqual(self.numbers(self.member), [847, 850])
+        self.assertEqual(self.notices, [(self.holder["id"], self.member["id"])])
+
     def test_more_urgent_offqueue_holder_cedes_its_number(self):
         # #10865 : la priorité ne protège plus un détenteur hors de la file
         # de fusion ; les lots en file ou dans la vague peuvent atterrir.
