@@ -26,10 +26,12 @@ from . import test_6014_release_missed
 class EngineDispatchTest(unittest.TestCase):
 
     def make(self, start):
+        self.now = 3600
         self.ports = MemoryPorts([row(1)])
         self.ports.start_ci = start
         self.engine = train.Engine(self.ports, source="github.com/o/r", target="main",
-                                   policy=train.Policy(enabled=True, build_beta=False))
+                                   policy=train.Policy(enabled=True, build_beta=False),
+                                   clock=lambda: self.now)
 
     def test_unsent_dispatch_is_retried_at_the_next_pass(self):
         calls = []
@@ -54,6 +56,7 @@ class EngineDispatchTest(unittest.TestCase):
         # toujours ; une lecture en échec glissait en `draining`.
         self.ports.ci = mock.Mock(side_effect=train.TrainError(
             "cannot read exact train CI evidence"))
+        self.now = 3660
         result = self.engine.step(3660)
         self.assertEqual(result["result"], "ci", result)
         head = self.ports.document["plan"]["head"]
@@ -62,6 +65,27 @@ class EngineDispatchTest(unittest.TestCase):
         self.assertEqual(self.ports.document["phase"], "ci")
         self.assertEqual(self.ports.document["phase_started_ts"], 3660)
         self.assertNotIn("ci_dispatch", self.ports.document)
+
+    def test_phase_start_uses_transition_time_after_slow_composition(self):
+        self.make(mock.Mock(side_effect=train.DispatchNotSent("gh down")))
+        compose = self.ports.compose
+
+        def slow_compose(*args, **kwargs):
+            self.now = 7200
+            return compose(*args, **kwargs)
+
+        self.ports.compose = slow_compose
+        self.engine.step(3600)
+        state = self.ports.document
+        self.assertEqual(state["phase"], "ci-intent")
+        self.assertEqual(state["phase_started_ts"], 7200)
+        db = test_6014_release_missed.TrainPausedAlertTest.Db([
+            {"target_key": "nexlink:develop", "revision": 1, "document": state}])
+        self.assertEqual(exploitation._train_stuck(db, 7202), [])
+        self.assertEqual(len(exploitation._train_stuck(db, 7200 + 16 * 60)), 1)
+        self.now = 7300
+        self.engine.step(7300)
+        self.assertEqual(self.ports.document["phase_started_ts"], 7200)
 
     def test_repeated_unsent_keeps_its_first_instant(self):
         self.make(mock.Mock(side_effect=train.DispatchNotSent("gh down")))

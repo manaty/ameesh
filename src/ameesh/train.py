@@ -293,7 +293,9 @@ class Ports(Protocol):
 
 
 class Engine:
-    def __init__(self, ports: Ports, *, source: str, target: str, policy: Policy):
+    def __init__(self, ports: Ports, *, source: str, target: str, policy: Policy,
+                 clock=time.time):
+        self._clock = clock
         self.ports, self.source, self.target, self.policy = ports, source, target, policy
         self.epoch: int | None = None
         #: #10823 : runs apparus pour une tête neutralisée, vus à cette passe
@@ -302,7 +304,7 @@ class Engine:
     def _save(self, state: dict) -> dict:
         phase = state.get("phase")
         if phase != self._saved_phase:
-            state["phase_started_ts"] = self._step_now
+            state["phase_started_ts"] = self._clock()
         result = self.ports.save(state, int(state.get("revision", 0)), self.epoch)
         self._saved_phase = phase
         return result
@@ -626,7 +628,6 @@ class Engine:
         self.epoch = epoch
         state = self.ports.load()
         self._saved_phase = (state or {}).get("phase")
-        self._step_now = now
         try:
             if state is not None and (state["source"], state["target"]) != (self.source, self.target):
                 raise TrainError("persisted train belongs to another repository or target")
