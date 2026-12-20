@@ -5545,8 +5545,7 @@ class Progress(Domain):
         return [{"work_item_id": lot, "last_ts": last[lot]} for lot in sorted(last)]
 
     def packet_exits(self, *, since_ts: float) -> list[dict]:
-        """#4369 : notes de composition de porteur (tout état) qui nomment
-        des unités retirées (`slo.VEHICLE_EXIT_MARK`), écrites depuis
+        """Notes de composition et retraits, éjections ou reports de lots, écrits depuis
         `since_ts` (id, work_item_id, note, created_ts). La sortie d'une unité
         doit survivre à la fusion ou à la clôture de son porteur. Repli : aucune
         sortie connue — l'horloge part alors du GO, le sens qui n'éteint

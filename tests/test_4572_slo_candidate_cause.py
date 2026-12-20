@@ -305,6 +305,22 @@ class EscaladeAuteurTest(_SloBase):
         self.assertIn("author dev1", text)
         self.assertIn("do not wait for the composer", text)
 
+    def test_recent_author_push_suspends_escalation_until_idle(self):
+        from dataclasses import replace
+        from ameesh import mechanics
+        document = mechanics.configured(self.cfg)
+        document = replace(document, queue_fill=mechanics.QueueFill(0.2, 1800))
+        self.now = self.GO + 3 * 1800 + 1
+        self.db.execute(
+            "UPDATE work_items SET branch_head_at = to_timestamp(%s) WHERE id = %s",
+            (self.now - 32, self.lot["id"]))
+        with mock.patch.object(mechanics, "configured", return_value=document), \
+             mock.patch.object(packet_candidates, "candidate_refusal", return_value=dict(self.CAUSE)):
+            self.assertEqual(self.alert(), [])
+            self.now += 1800
+            alerts = self.alert()
+        self.assertEqual([a["level"] for a in alerts], [3])
+
     def test_un_conflit_nomme_le_geste_de_l_auteur(self):
         cause = dict(self.CAUSE, code="conflict", detail="conflict with main: f",
                      gesture="resolve the conflict with the target, then freeze")

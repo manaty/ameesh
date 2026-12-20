@@ -430,7 +430,7 @@ class Admissions:
         without turning it into a publication refusal.
         """
         try:
-            work.note(self.db, int(row["work_item_id"]), "train: " + reason,
+            work.note(self.db, int(row["work_item_id"]), "train: deferred: " + reason,
                       actor="ameesh train", once=True)
         except Exception as exc:  # noqa: BLE001 - the deferral is the fact
             return str(exc)

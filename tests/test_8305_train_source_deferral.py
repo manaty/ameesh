@@ -222,7 +222,7 @@ class EngineDeferralTest(test_1467_train_runtime.TrainRuntimeTest):
         self.assertEqual(state["selection"][0]["admission"], list(train.identity(first)))
         self.assertIn("source CI auditée changée", state["selection"][0]["reason"])
         self.admissions.note_deferred.assert_called_once_with(
-            first, "source CI auditée changée")
+            first, "source CI auditée changée [composition 3600]")
         self.assertEqual(self.repository.publish.call_count, 1)
 
     def test_an_abstaining_preflight_publishes_every_member(self):
@@ -240,7 +240,7 @@ class DeferredNoteTest(PgTestCase):
         admissions.db = object()
         with mock.patch.object(work, "note") as note:
             self.assertEqual(admissions.note_deferred(row(1), "why"), "")
-        note.assert_called_once_with(admissions.db, 1, "train: why",
+        note.assert_called_once_with(admissions.db, 1, "train: deferred: why",
                                      actor="ameesh train", once=True)
         with mock.patch.object(work, "note", side_effect=work.WorkError("journal down")):
             self.assertEqual(admissions.note_deferred(row(1), "why"), "journal down")
@@ -254,4 +254,4 @@ class DeferredNoteTest(PgTestCase):
         self.assertEqual(admissions.note_deferred(member, "source changed"), "")
         self.assertEqual(admissions.note_deferred(member, "source changed"), "")
         notes = [event.get("note") or "" for event in work.events(self.db, item["id"])]
-        self.assertEqual(notes.count("train: source changed"), 1)
+        self.assertEqual(notes.count("train: deferred: source changed"), 1)

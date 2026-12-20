@@ -67,6 +67,23 @@ class _FakeDriver:
             raise db_mod.ClientTimeout(TIMEOUT)
         if outcome == "unavailable":
             raise db_mod.Unavailable("psql could not start: boom")
+        if outcome == "server-timeout":
+            # #10901 : sortie réelle du journal AG2 03:45:14Z, psql verbose
+            return subprocess.CompletedProcess(
+                args=args, returncode=3, stdout="",
+                stderr="psql:role-roadmap-portfolio.sql:14: ERROR:  57014: "
+                       "canceling statement due to statement timeout\n"
+                       "LOCATION:  ProcessInterrupts, postgres.c:3365\n")
+        if outcome == "lock-timeout":
+            return subprocess.CompletedProcess(
+                args=args, returncode=3, stdout="",
+                stderr="psql:role-roadmap-portfolio.sql:14: ERREUR:  55P03: "
+                       "annulation de la requête à cause du délai d'attente du verrou\n")
+        if outcome == "refusal-verbose":
+            return subprocess.CompletedProcess(
+                args=args, returncode=3, stdout="",
+                stderr="psql:role-roadmap-portfolio.sql:30: ERROR:  P0001: "
+                       "missing SELECT on roadmap_portfolios.owner\n")
         if outcome == "refusal":
             return subprocess.CompletedProcess(
                 args=args, returncode=3, stdout="",
@@ -152,6 +169,40 @@ class DelaiRejeuTest(unittest.TestCase):
                 mock.patch.object(droits_roles.config, "load", return_value=object()):
             code = droits_roles.main(["--sql-dir", SQL, "--only", "role-executor.sql"])
         self.assertEqual(code, 3)
+
+
+class DelaiServeurTest(unittest.TestCase):
+    """#10901 : un délai serveur (57014, 55P03) sur rc=3 n'est pas un refus."""
+
+    setUp = DelaiRejeuTest.setUp
+    replay = DelaiRejeuTest.replay
+
+    def test_statement_timeout_puis_succes(self):
+        code, verdict = self.replay("server-timeout", "ok")
+        self.assertEqual(code, 0, verdict)
+        self.assertEqual(len(_FakeDriver.cfgs), 2)
+        self.assertGreaterEqual(_FakeDriver.cfgs[1].statement_timeout_ms, 60000.0)
+
+    def test_deux_statement_timeouts_rendent_non_concluant(self):
+        code, verdict = self.replay("server-timeout", "server-timeout")
+        self.assertEqual(code, droits_roles.NON_CONCLUSIVE, verdict)
+        self.assertIn("audit non concluante", verdict)
+        self.assertIn("57014", verdict)
+        self.assertNotIn("refuse", verdict)
+
+    def test_lock_timeout_en_locale_traduite(self):
+        code, verdict = self.replay("lock-timeout", "lock-timeout")
+        self.assertEqual(code, droits_roles.NON_CONCLUSIVE, verdict)
+        self.assertIn("55P03", verdict)
+
+    def test_refus_verbose_reste_un_refus(self):
+        code, verdict = self.replay("refusal-verbose")
+        self.assertEqual(code, droits_roles.REFUSED, verdict)
+        self.assertEqual(len(_FakeDriver.cfgs), 1)
+
+    def test_delai_serveur_puis_refus_rend_le_refus(self):
+        code, verdict = self.replay("server-timeout", "refusal")
+        self.assertEqual(code, droits_roles.REFUSED, verdict)
 
 
 class PsqlClientTimeoutTest(unittest.TestCase):

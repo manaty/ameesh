@@ -1110,7 +1110,9 @@ class Engine:
             if callable(note) and not noted:
                 where = ("before publication" if stage == "publication"
                          else "at " + stage)
-                problem = note(r, "deferred %s: %s" % (where, reason))
+                attempt = state.get("started_ts")
+                suffix = " [composition %s]" % attempt if attempt is not None else ""
+                problem = note(r, "deferred %s: %s%s" % (where, reason, suffix))
                 if problem:
                     self.ports.notify("deferral note not written: %s" % problem, state)
         lots = {row["lot"] for row in rows}

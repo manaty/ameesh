@@ -196,6 +196,18 @@ class PaquetTest(_Base):
             self.assertIn("left its packet at recomposition", text)
             self.assertNotIn("reassign it now", text)
 
+    def test_queue_removal_restarts_verdict_merge_clock(self):
+        self.qa_at(self.GO)
+        work.note(self.db, self.lot["id"], "merge queue: taken out (red)", actor="orch")
+        self.db.execute(
+            "UPDATE work_item_events SET created_at = to_timestamp(%s)"
+            " WHERE work_item_id = %s AND note = %s",
+            (self.GO + 60 * 60, self.lot["id"], "merge queue: taken out (red)"))
+        self.now = self.GO + 74 * 60
+        alerts = [a for a in self.slo() if a["lot"] == self.lot["id"]
+                  and a.get("step") == "verdict_merge"]
+        self.assertEqual(alerts, [])
+
     def test_vehicle_exits_lit_la_derniere_sortie_des_notes_de_composition(self):
         # #4369 : un composeur qui rejoue le paquet pas à pas « retire » puis
         # remet les unités ; seule la dernière sortie compte, et une unité
