@@ -635,6 +635,14 @@ SSH, RUNUSER, AMEESH, SYSTEMCTL, SYSTEMD_RUN, DB_PYTHON, TIMEOUT = (
 class AgentHostTest(unittest.TestCase):
     #: #3608 : le faux ssh stallé écrit son pid ici (sa session propre).
     SSH_PID = 'ssh-pid'
+    #: #10915 : borne anti-blocage des bancs directs (Popen) du drain, pas une
+    #: mesure. Elle couvre tout `vm.sh agents redemarrer` (préflight, lecture,
+    #: pose, trap), soit des dizaines de démarrages d'interpréteur : ~15 s
+    #: médianes en CI (tests/parts/durees.json), 30 s dépassés sous charge
+    #: (paquet #10914, run 50600713200). La borne du drain elle-même est prouvée
+    #: par « appel de drain expiré » et le code de sortie : le faux ssh stallé
+    #: ne rend jamais la main, sans borne l'appel pendrait jusqu'ici.
+    BORNE_BANC_DIRECT = 300
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='ameesh-503-')
@@ -1298,8 +1306,9 @@ class AgentHostTest(unittest.TestCase):
                                 start_new_session=True)
         try:
             # #3832 : la borne locale vaut 2 s ; 10 s de récolte ne laissaient
-            # pas de marge à l'ordonnancement sous --parallel (h-32).
-            _, stderr = proc.communicate(timeout=30)
+            # pas de marge à l'ordonnancement sous --parallel (h-32), 30 s non
+            # plus sous charge (#10915).
+            _, stderr = proc.communicate(timeout=self.BORNE_BANC_DIRECT)
         except subprocess.TimeoutExpired:
             self._terminer_l_appel(proc)
             self.fail('drain call outlived its deadline with a live SSH client')
@@ -1319,7 +1328,7 @@ class AgentHostTest(unittest.TestCase):
                                 stderr=subprocess.PIPE, text=True,
                                 start_new_session=True)
         try:
-            _, stderr = proc.communicate(timeout=30)
+            _, stderr = proc.communicate(timeout=self.BORNE_BANC_DIRECT)
         except subprocess.TimeoutExpired:
             self._terminer_l_appel(proc)
             self.fail('drain call outlived its deadline with a live SSH client')
@@ -1342,7 +1351,7 @@ class AgentHostTest(unittest.TestCase):
                                 stderr=subprocess.PIPE, text=True,
                                 start_new_session=True)
         try:
-            limite = time.monotonic() + 30
+            limite = time.monotonic() + self.BORNE_BANC_DIRECT
             while not (self.state / 'ssh-commence').exists() \
                     and time.monotonic() < limite:
                 time.sleep(0.05)
@@ -1351,7 +1360,7 @@ class AgentHostTest(unittest.TestCase):
             # témoin, pour que la récolte de repli puisse la tuer.
             self.assertTrue((self.state / self.SSH_PID).exists())
             os.killpg(proc.pid, signal.SIGINT)
-            _, stderr = proc.communicate(timeout=30)
+            _, stderr = proc.communicate(timeout=self.BORNE_BANC_DIRECT)
         except subprocess.TimeoutExpired:
             self._terminer_l_appel(proc)
             self.fail('interrupted drain call did not end')
