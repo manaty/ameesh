@@ -722,10 +722,9 @@ class DevWork(DevDomain):
                 " AND migration_repo = %s"
                 f" AND state NOT IN ('{lifecycle.DELIVERY_RECORDED}', '{lifecycle.PROMOTED}', '{lifecycle.CLOSED}')", (int(number), repo))
         return rows[0] if rows else None
-    #: #10724 : un détenteur dans l'un de ces états n'est pas prêt ; un lot
-    #: `validated` (ou au-delà) garde toujours son numéro.
+    #: États ouverts dont un détenteur hors file peut céder son numéro.
     PREEMPTIBLE = (lifecycle.REQUESTED, lifecycle.IN_PROGRESS, lifecycle.QA,
-                   lifecycle.BLOCKED, lifecycle.WAITING_HUMAN)
+                   lifecycle.BLOCKED, lifecycle.WAITING_HUMAN, lifecycle.VALIDATED)
 
     def transfer_migration(self, item_id, repo, number, *, note, actor, issue_ref,
                            on_transfer=None, context="", wave=(), dry_run=False) -> dict:
@@ -733,9 +732,8 @@ class DevWork(DevDomain):
         autre lot, passe au lot `item_id` dans une seule transaction, sous le
         verrou du dépôt : le détenteur et son état sont relus sous ce verrou et
         sous celui des deux lignes. Le transfert n'a lieu que si `item_id` est
-        `validated`, le détenteur dans `PREEMPTIBLE` (absent de la file de
-        fusion : ni `validated`, ni dans la vague), sans avis `ok` sur son
-        dernier gel (un quorum pas encore synchronisé en `validated`), et que
+        `validated`, le détenteur dans `PREEMPTIBLE` et absent de la file active
+        (sauf vague), et que
         le numéro n'est tenu que par son créneau `default` ou `legacy-<n>`
         sans SHA : un créneau nommé (#10582) n'est jamais repris. #10865 : la
         priorité du détenteur ne le protège plus : seul un lot qui peut
@@ -800,22 +798,14 @@ class DevWork(DevDomain):
             queued = holder_id in wave
             if queued and holder["state"] not in (lifecycle.QA, lifecycle.VALIDATED):
                 return refused("holder #%s is %s, not queued" % (holder_id, holder["state"]))
+            # Insertion/removal locks the holder row above; updates also lock
+            # the queue row, so its state cannot change during the transfer.
+            queue_rows = tx.query("SELECT state FROM merge_queue WHERE work_item_id = %s"
+                                  " FOR UPDATE", (holder_id,))
+            if not queued and queue_rows and queue_rows[0]["state"] in ("queued", "landing"):
+                return refused("holder #%s is queued" % holder_id)
             if not queued and holder["state"] not in self.PREEMPTIBLE:
                 return refused("holder #%s is %s" % (holder_id, holder["state"]))
-            # the milestone writers take the same repository lock, then the
-            # lot row: no verdict lands between this read and the transfer
-            reviewed = [] if queued else tx.query(
-                "SELECT f.sha FROM work_item_milestones f"
-                " WHERE f.work_item_id = %s AND f.kind = 'frozen'"
-                "   AND f.id = (SELECT max(id) FROM work_item_milestones"
-                "                WHERE work_item_id = %s AND kind = 'frozen')"
-                "   AND EXISTS (SELECT 1 FROM work_item_milestones v"
-                "                WHERE v.work_item_id = f.work_item_id AND v.kind = 'verdict'"
-                "                  AND v.verdict = 'ok' AND v.sha = f.sha AND v.id > f.id)",
-                (holder_id, holder_id))
-            if reviewed:
-                return refused("holder #%s is frozen at %s with an ok review" % (
-                    holder_id, str(reviewed[0]["sha"])[:12]))
             holder_slots = tx.query(
                 "SELECT slot, number, target_repo, target_sha, target_branch"
                 "  FROM work_migration_reservations"

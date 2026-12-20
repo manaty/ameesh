@@ -64,6 +64,9 @@ class PrecheckPassTest(PgTestCase):
         work.reserve_migration(self.db, self.holder["id"], 848, repo=self.repo)
         self.db.execute("UPDATE work_items SET state = 'validated' WHERE id = %s",
                         (self.holder["id"],))
+        self.db.execute("INSERT INTO merge_queue (work_item_id, target, frozen_sha, queued_by)"
+                        " VALUES (%s, %s, %s, %s)",
+                        (self.holder["id"], "develop", self.base, "test"))
         self.candidates = []
         for n in range(1, 5):
             row = self.lot("c%d" % n, "lot/c%d" % n)
@@ -99,7 +102,7 @@ class PrecheckPassTest(PgTestCase):
 
     def expected_reason(self, holder):
         return ("migration %s -> %s: migration %s of manaty/nexlink already reserved "
-                "by lot #%s (%s); not preempted: holder #%s is validated" % (
+                "by lot #%s (%s); not preempted: holder #%s is queued" % (
                     NEXLINK.label(850), NEXLINK.label(848), NEXLINK.label(848),
                     holder["id"], holder["title"], holder["id"]))
 
@@ -243,6 +246,9 @@ class PrecheckHolderFirstTest(PgTestCase):
         section = dict(work_item_id=self.member["id"], generation=1, frozen_id=1,
                        frozen_sha=self.frozen, target="develop",
                        source="github.com/manaty/nexlink", branch="lot/ready")
+        self.db.execute("INSERT INTO merge_queue (work_item_id, target, frozen_sha, queued_by)"
+                        " VALUES (%s, %s, %s, %s)",
+                        (self.holder["id"], "develop", self.frozen, "test"))
         allocator = self.allocator(after=[self.holder["id"]])
         old = 850
         with self.assertRaises(train.HolderFirst) as caught:
@@ -251,7 +257,7 @@ class PrecheckHolderFirstTest(PgTestCase):
         reason = str(caught.exception)
         self.assertEqual(reason, (
             "migration 850 -> 848: migration 848 of manaty/nexlink already reserved "
-            "by lot #%s (holder); not preempted: holder #%s is validated"
+            "by lot #%s (holder); not preempted: holder #%s is queued"
             % (self.holder["id"], self.holder["id"])))
         self.assertEqual(work.get(self.db, self.member["id"])["migrations"], [])
         # Une fois le détenteur passé avant (ou cédé), le transfert est permis :
@@ -327,6 +333,9 @@ class DryRunTransferTest(PgTestCase):
     def test_dry_run_refusal_matches_real_refusal(self):
         self.db.execute("UPDATE work_items SET state = 'validated' WHERE id = %s",
                         (self.holder["id"],))
+        self.db.execute("INSERT INTO merge_queue (work_item_id, target, frozen_sha, queued_by)"
+                        " VALUES (%s, %s, %s, %s)",
+                        (self.holder["id"], "develop", "a" * 40, "test"))
         storage_work = storage.of(self.db).work
         dry = storage_work.transfer_migration(
             self.member["id"], "manaty/nexlink", 848, note="", actor="ameesh train",
@@ -338,3 +347,23 @@ class DryRunTransferTest(PgTestCase):
         self.assertEqual(int(dry["holder"]["id"]), self.holder["id"])
         self.assertEqual(self.numbers(self.holder), [848])
         self.assertEqual(self.numbers(self.member), [849])
+
+    def test_removed_validated_holder_cedes_number(self):
+        self.db.execute("UPDATE work_items SET state = 'validated' WHERE id = %s",
+                        (self.holder["id"],))
+        self.db.execute("INSERT INTO merge_queue (work_item_id, target, frozen_sha, queued_by)"
+                        " VALUES (%s, %s, %s, %s)",
+                        (self.holder["id"], "develop", "a" * 40, "test"))
+        self.db.execute("DELETE FROM merge_queue WHERE work_item_id = %s", (self.holder["id"],))
+        for kind, verdict in (("frozen", None), ("verdict", "ok")):
+            self.db.execute("INSERT INTO work_item_milestones (work_item_id, kind, sha, actor, verdict)"
+                            " VALUES (%s, %s, %s, %s, %s)",
+                            (self.holder["id"], kind, "a" * 40, "test", verdict))
+        storage_work = storage.of(self.db).work
+        args = (self.member["id"], "manaty/nexlink", 848)
+        kwargs = dict(note="", actor="ameesh train", issue_ref=self.member["issue_ref"])
+        self.assertTrue(storage_work.transfer_migration(*args, **kwargs, dry_run=True).get("would_transfer"))
+        moved = storage_work.transfer_migration(*args, **kwargs)
+        self.assertEqual(int(moved["holder"]["id"]), self.holder["id"])
+        self.assertEqual(self.numbers(self.holder), [])
+        self.assertEqual(self.numbers(self.member), [848, 849])
