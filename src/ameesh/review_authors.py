@@ -134,6 +134,23 @@ _SWEEP: contextvars.ContextVar = contextvars.ContextVar(
     "review_authors_sweep", default=None)
 
 
+_TARGET_READS: contextvars.ContextVar = contextvars.ContextVar(
+    "review_authors_target_reads", default=None)
+
+
+@contextlib.contextmanager
+def target_read_context():
+    """Share published target reads only within one command or pass."""
+    if _TARGET_READS.get() is not None:
+        yield
+        return
+    token = _TARGET_READS.set({})
+    try:
+        yield
+    finally:
+        _TARGET_READS.reset(token)
+
+
 class SweepDeadline(RuntimeError):
     """#3974 : l'échéance du balayage d'auctorialité est épuisée.
 
@@ -1838,7 +1855,13 @@ def refreshed_target(repo: str, target: str) -> str:
     un appelant qui a besoin de distinguer une cible prouvée fraîche d'une
     ref de clone périmée (la base de la porte) ne reçoit que la première.
     """
-    return _published_target(repo, target)
+    cache = _TARGET_READS.get()
+    if cache is None:
+        return _published_target(repo, target)
+    key = (os.path.realpath(os.fspath(repo)) if repo else "", str(target or "").strip())
+    if key not in cache:
+        cache[key] = _published_target(repo, target)
+    return cache[key]
 
 
 def target_commit(repo: str, target: str, *, fetch: bool = False) -> str:

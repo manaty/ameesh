@@ -8,6 +8,8 @@ only its fencing epoch survives between calls, never a closed connection.
 """
 from __future__ import annotations
 
+from . import review_authors
+
 import contextlib
 import hashlib
 import os
@@ -894,6 +896,7 @@ class Service:
                         % (type(exc).__name__, exc))
             return []
 
+    @review_authors.target_read_context()
     def pass_once(self, index, now):
         from .scoped_db import ScopedDb
         with self.condition:
