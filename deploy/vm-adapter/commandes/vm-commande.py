@@ -38,6 +38,9 @@ as nothing at all; failure is a wait, never an effect.
   the stage reached and the receipt's verdict and booleans. The worker
   journals it, so a return that does not complete reads without a remote
   inspection. Never a remote byte, a path, a full nonce or a secret.
+  #10934: a remote 75 (EX_TEMPFAIL) during the health checks is a bounded
+  wait (`checks=wait`, exit 75), not a failure; a remote refusal's fixed
+  `vm-remote motif=<word>` on stderr becomes the validated `motif` field.
 - reconcile: closed return only (never opens claims, never forces `lost`),
   then the operator's remote reconciliation commands.
 
@@ -100,8 +103,18 @@ REPORT = {'stage': ('control', 'admission', 'launched', 'receipt', 'checks',
           'delivered': ('true', 'false', 'absent'),
           'acknowledged': ('true', 'false', 'absent'),
           'turn_ended': ('true', 'false', 'absent'),
-          'checks': ('ok', 'transport', 'failed', 'unstarted', 'timeout'),
-          'previous_boot': ('ok', 'transport', 'failed', 'unstarted', 'timeout')}
+          # #10934: `wait` is a remote 75 (EX_TEMPFAIL) on a health check
+          # (native `runners`, `mail`): a bounded wait, never a failure.
+          'checks': ('ok', 'transport', 'wait', 'failed', 'unstarted', 'timeout'),
+          'previous_boot': ('ok', 'transport', 'failed', 'unstarted', 'timeout'),
+          # #10934: fixed words of `vm-remote.py` MOTIFS (plus its generic
+          # `error` and the two local refusals `busy`/`output`); same table as
+          # `HEALTH_REPORT` in src/ameesh/vm_adapter.py.
+          'motif': ('argv', 'busy', 'checks', 'command', 'deadline', 'deposit',
+                    'document', 'enrollment', 'error', 'freshness', 'gate',
+                    'identity', 'lock', 'login', 'nonce', 'output', 'path',
+                    'probe', 'root', 'state', 'verb')}
+MOTIF_LINE = re.compile(r'vm-remote motif=([a-z]+)\Z')
 
 
 class Refus(ValueError):
@@ -325,14 +338,26 @@ class Commande:
         runner stopping during a slow doctor). The suite is replayed from
         zero every tick, so the ready is backed by a single fresh pass; only
         the receipt is durable. Each check owns the remaining budget.
+        #10934: a remote 75 (EX_TEMPFAIL) is a wait, not a failure: the
+        native `runners`/`mail` endpoints answer it while the host gate is
+        not yet quiet. It returns 75 to the worker, bounded by
+        `health_deadline_s`, and never re-admits the probe on every tick.
+        A remote refusal's fixed motif is read from stderr only when it is
+        one of the closed words of `REPORT['motif']`; any other byte is
+        dropped.
         """
         checks = self.t['remote']['health']
         for index, command in enumerate(checks, 1):
             self.step = index
             self.stage_budget(max(0.0, self.left()))
-            verdict = transport(self.ssh(command)[0])
+            code, _out, err = self.ssh(command, capture=True)
             self.stage_budget(None)
+            verdict = health_transport(code)
             if verdict != 'ok':
+                if verdict == 'failed':
+                    word = remote_motif(err)
+                    if word is not None:
+                        self.note(motif=word)
                 if verdict in ('unstarted', 'timeout'):
                     if progress['stage'] == 'check':
                         progress['tries'] += 1
@@ -512,7 +537,12 @@ class Commande:
             self.drop('checks')  # a new launch starts its health checks from zero
             self.launch = launch
             self.note(stage='launched')
-            self.ssh(self.substituted(self.t['remote']['probe_start'], launch))
+            code, _out, err = self.ssh(
+                self.substituted(self.t['remote']['probe_start'], launch), capture=True)
+            if transport(code) == 'failed':
+                word = remote_motif(err)
+                if word is not None:
+                    self.note(motif=word)
             return WAIT
         self.launch = launch
         progress = self.progress(launch)
@@ -524,11 +554,15 @@ class Commande:
             # a receipt is durable for its nonce, and the budget goes to the
             # stages that are not done yet.
             self.stage_budget(max(1.0, self.t['budget_s'] - PREVIOUS_BOOT_BUDGET_S))
-            code, out, _err = self.ssh(self.substituted(self.t['remote']['probe_receipt'], launch),
-                                       capture=True)
+            code, out, err = self.ssh(self.substituted(self.t['remote']['probe_receipt'], launch),
+                                      capture=True)
             self.stage_budget(None)
             answer = transport(code)
             self.note(answer=answer)
+            if answer == 'failed':
+                word = remote_motif(err)
+                if word is not None:
+                    self.note(motif=word)
             if answer in ('unstarted', 'timeout'):
                 if progress['stage'] == 'receipt':
                     progress['tries'] += 1
@@ -587,7 +621,7 @@ class Commande:
         self.note(stage='checks')
         verdict = self.health_checks(progress)
         self.note(checks=verdict, **({'step': self.step} if verdict != 'ok' else {}))
-        if verdict == 'transport':
+        if verdict in ('transport', 'wait'):
             return WAIT
         if verdict in ('unstarted', 'timeout'):
             return 1 if progress['tries'] >= MAX_STAGE_TRIES else WAIT
@@ -614,6 +648,32 @@ def transport(code):
     if code in ('unstarted', 'timeout'):
         return code
     return 'transport' if code in (None, 255) else 'failed'
+
+
+def health_transport(code):
+    """#10934: a health check's verdict. The remote 75 (EX_TEMPFAIL) that the
+    native endpoints answer while the gate is not quiet is a wait ('wait'),
+    bounded by health_deadline_s like a transport cut; any other non-zero is
+    still a failure."""
+    if code == WAIT:
+        return 'wait'
+    return transport(code)
+
+
+def remote_motif(raw):
+    """#10934: the fixed motif of a remote refusal, or None.
+
+    Only one of the closed words of `REPORT['motif']` is accepted, from a
+    line `vm-remote motif=<word>` on the remote command's stderr; no other
+    remote byte is ever copied to the health line."""
+    if not isinstance(raw, bytes) or len(raw) > OUTPUT:
+        return None
+    found = None
+    for line in raw.decode('ascii', 'replace').splitlines():
+        match = MOTIF_LINE.fullmatch(line.strip())
+        if match and match.group(1) in REPORT['motif']:
+            found = match.group(1)
+    return found
 
 
 def _receipt_of(raw, launch):

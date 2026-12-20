@@ -987,7 +987,10 @@ class Tracker:
         restants: list[str] = []
         if runtime is not None:
             try:
-                restants = [c["id"] for c in runtime.turn_containers(entry.turn_id) or ()]
+                # #10934 / L73: lot-scoped containers live until the lot ends
+                # (housekeeping owns them), never a survivor of this turn.
+                restants = [c["id"] for c in runtime.turn_containers(entry.turn_id) or ()
+                            if not c.get("lot")]
             except Exception:
                 restants = []
         orphelin = bool(restants) or survives or entry.unverified

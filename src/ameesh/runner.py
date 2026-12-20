@@ -11167,7 +11167,12 @@ class AgentWorker(threading.Thread):
         runtime = self.runner.container_runtime()
         if runtime is not None:
             try:
-                conteneurs = runtime.running_for_turn(turn_id)
+                # #10934 / L73: a container carrying `ameesh.lot` is a lot
+                # base kept until the lot ends by housekeeping, never a
+                # survivor of this turn; only containers without a lot are
+                # the turn's own background work.
+                conteneurs = [c["id"] for c in runtime.turn_containers(turn_id) or ()
+                              if not c.get("lot")]
             except Exception:  # un moteur indisponible n'est pas un orphelin
                 conteneurs = []
         emptied = None
@@ -20537,6 +20542,8 @@ class Runner:
         #6999 : les tours encore suivis localement et les verdicts en attente
         de reprise sont exclus ; un cgroup noté doit être absent ou lisiblement
         vide. Un suivi local illisible interdit tout règlement.
+        #10934 / L73 : un conteneur qui porte `ameesh.lot` est une base de lot
+        gardée par le ménage jusqu'à la fin du lot, jamais un survivant du tour.
         Rend les lignes soldées. Ne lève jamais."""
         from . import containers as containers_mod, platform as os_layer
         from . import resources as resources_mod
@@ -20682,7 +20689,10 @@ class Runner:
     @staticmethod
     def _running_containers(runtime) -> dict | None:
         """L147 : les conteneurs en cours par étiquette de tour (`ameesh.turn`),
-        en un seul relevé ; {} sans moteur ; None si le moteur ne répond pas."""
+        en un seul relevé ; {} sans moteur ; None si le moteur ne répond pas.
+        #10934 / L73 : un conteneur qui porte aussi `ameesh.lot` est une base
+        de lot, gardée par le ménage jusqu'à la fin du lot, jamais une
+        ressource survivante du tour."""
         if runtime is None:
             return {}
         listed = runtime.list_all()
@@ -20690,8 +20700,9 @@ class Runner:
             return None
         out: dict = {}
         for row in listed:
-            turn = (row.get("labels") or {}).get("ameesh.turn")
-            if turn:
+            labels = row.get("labels") or {}
+            turn = labels.get("ameesh.turn")
+            if turn and not labels.get("ameesh.lot"):
                 out.setdefault(turn, []).append(row["id"])
         return out
 
