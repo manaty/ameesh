@@ -659,8 +659,9 @@ class FileTransport:
 
     name = "file"
 
-    def __init__(self, root: str):
+    def __init__(self, root: str, *, wait_for_lock: bool = True):
         self.root = os.path.abspath(os.path.expanduser(root))
+        self.wait_for_lock = wait_for_lock
         #: census laissé par le dernier `post` de cette instance, par fil :
         #: (périphérique, inode, taille, mtime_ns, ctime_ns, entrées, dernière
         #: ligne, fin logique). `census_after_post` ne le rend que si le fichier
@@ -759,7 +760,7 @@ class FileTransport:
             fd = -1
             try:
                 fd = self._open_file(dir_fd, thread, write)
-                fcntl.flock(fd, mode)
+                fcntl.flock(fd, mode if self.wait_for_lock else mode | fcntl.LOCK_NB)
                 held = os.fstat(fd)
                 try:
                     named = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
@@ -1110,9 +1111,9 @@ class FileTransport:
         return found
 
 
-def transport_for(cfg: Config) -> FileTransport:
+def transport_for(cfg: Config, *, wait_for_lock: bool = True) -> FileTransport:
     """Le transport des fils (v1 : `file` seulement)."""
-    return FileTransport(cfg.threads_root)
+    return FileTransport(cfg.threads_root, wait_for_lock=wait_for_lock)
 
 
 # --------------------------------------------------------------------------
@@ -1273,6 +1274,10 @@ def record(cfg: Config, db, *, sender: str, recipients: Sequence[str], text: str
         external_id = transport.post(
             thread, entry, with_census=db is not None and storage.is_remote(db))
     except Exception as exc:
+        if isinstance(meta, dict) and "conversation" in meta:
+            _warn("conversation thread copy remains pending (%s)"
+                  % " ".join(str(exc).split())[:200])
+            return None
         _warn("thread write failed (%s) — message kept %s" % (
             " ".join(str(exc).split())[:200],
             "in the mailbox (id %s)" % ", ".join(map(str, ids)) if ids
