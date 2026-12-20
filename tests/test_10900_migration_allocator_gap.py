@@ -14,7 +14,7 @@ from __future__ import annotations
 import os
 import subprocess
 
-from ameesh import freeze_checks, work
+from ameesh import freeze_checks, migration_reservations, work
 
 from .support import PgTestCase
 from .test_l122_numeros_de_migration import (
@@ -84,6 +84,27 @@ class AllocateurMigrationGapTest(PgTestCase):
         third = self._lot("troisieme", 13)
         self.assertEqual(work.reserve_migration(
             self.db, third["id"], repo=self.repo, cfg=self.cfg, actor="dev")["migration"], 855)
+
+    def test_scalaire_d_une_autre_cible_est_saute_et_creneau_aligne(self):
+        """B (impl-11, auditeur) : `work_items_migration_repo_idx` (0390) est
+        global au dépôt ; un scalaire 861 tenu sur `main` ne doit pas faire
+        boucler l'allocation `develop` sur 861. Le créneau `default` du lot
+        alloué suit la cible lue (develop), même si le lot n'a pas de
+        `branch_target` enregistrée."""
+        _git(self.repo, "branch", "main", "develop")
+        other = self._branch_lot("main-861", 30)
+        work.set_branch(self.db, other["id"], "lot/main-861", "main", actor="dev")
+        self.assertEqual(work.reserve_migration(
+            self.db, other["id"], 861, repo=self.repo, cfg=self.cfg,
+            actor="dev")["migration"], 861)
+        # Lot sans branch_target : la cible develop vient de `ameesh.target`.
+        lot = self._lot("develop-spans-scalar", 31)
+        got = work.reserve_migration(self.db, lot["id"], repo=self.repo,
+                                     cfg=self.cfg, actor="dev")
+        self.assertEqual((got["migration"], got["migration_repo"]), (862, "manaty/nexlink"))
+        rows = migration_reservations.listing(self.db, lot["id"])
+        default = next(row for row in rows if row["slot"] == "default")
+        self.assertEqual((default["number"], default["target"]["branch"]), (862, "develop"))
 
     def test_allocation_sans_cible_declaree_refuse(self):
         """Même résolution de cible que `--number` (#2620, #2660) : sans cible

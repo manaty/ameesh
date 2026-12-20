@@ -1106,7 +1106,10 @@ restée 4 h fusionnée sans être déployée, actualisées selon le
    cible seule et les réservations actives de cette cible —, sans compter
    l'arbre de travail, le paquet installé ni les branches non fusionnées ; une
    réservation active comble son trou (854 à 860 réservés au-dessus d'une
-   cible à 853 → 861). `--number N` réserve un numéro
+   cible à 853 → 861) ; le scalaire legacy d'un autre lot du dépôt reste
+   sauté toutes cibles confondues (index unique global 0390), et le créneau
+   `default` est aligné sur la cible lue (même sans `branch_target` du lot).
+   `--number N` réserve un numéro
    précis : il est refusé s'il existe déjà **sur la branche cible du lot**
    (#2620 : sa `branch_target`, sinon la cible du projet, sinon la cible
    déclarée du clone — `git config ameesh.target` —, jamais sa branche par

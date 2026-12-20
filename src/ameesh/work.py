@@ -1815,8 +1815,10 @@ def reserve_migration(db: Db, item_id: int, number: int | None = None, *,
     dépôt du lot. Sans `number` : le plus petit numéro libre au-dessus de la
     tête de la branche cible du lot, en sautant les réservations actives de
     cette cible (#10900, même source que la porte `migration-gap`) ; l'arbre
-    de travail, le paquet installé, les autres branches et les autres cibles
-    ne comptent pas.
+    de travail, le paquet installé, les autres branches et les créneaux des
+    autres cibles ne comptent pas. Le scalaire legacy `work_items.migration`
+    d'un autre lot du dépôt reste sauté : son index unique est global au
+    dépôt (0390), toutes cibles confondues.
     `number` est refusé s'il existe déjà **sur la branche cible du lot** —
     `branch_target`, sinon la cible de son projet, sinon celle que le clone
     déclare (`git config ameesh.target`), `origin/` publiée d'abord ; sans

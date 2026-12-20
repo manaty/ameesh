@@ -481,15 +481,22 @@ class DevWork(DevDomain):
         """#10900 : plus petit numéro libre au-dessus de `floor` pour la cible
         du lot, source de la porte `migration-gap` : les réservations actives
         de `(repo, target_branch)` (une réservation legacy sans branche
-        `target_branch IS NULL` occupe toutes les cibles). Sans cible connue
+        `target_branch IS NULL` occupe toutes les cibles), et les scalaires
+        `work_items.migration` non NULL du dépôt : l'index unique
+        `work_items_migration_repo_idx` (0390) porte sur (dépôt, numéro) toutes
+        cibles et tous états confondus ; les ignorer ferait retomber sur le
+        même numéro et bouclerait jusqu'à la contention. Sans cible connue
         (appel storage direct d'avant #10900), l'ancien calcul GLOBAL du dépôt
         est conservé."""
         if target_branch and self.slots_available(tx):
             reserved = {int(row["number"]) for row in tx.query(
                 "SELECT number FROM work_migration_reservations"
                 " WHERE target_repo = %s AND status = 'reserved'"
-                "   AND (target_branch = %s OR target_branch IS NULL)",
-                ("github.com/" + repo, target_branch))}
+                "   AND (target_branch = %s OR target_branch IS NULL)"
+                " UNION"
+                " SELECT migration FROM work_items"
+                " WHERE migration_repo = %s AND migration IS NOT NULL",
+                ("github.com/" + repo, target_branch, repo))}
             value = max(1, int(floor))
             while value in reserved:
                 value += 1
@@ -504,6 +511,20 @@ class DevWork(DevDomain):
             "  WHERE target_repo = %s AND status = 'reserved')) AS n",
             (int(floor), repo, "github.com/" + repo))[0]
         return int(row["n"])
+
+    def _align_default_slot_target(self, tx, item_id, target_branch):
+        """#10900 : le déclencheur 0419 projette le créneau `default` sur
+        `work_items.branch_target` (NULL quand le lot n'a pas de cible
+        enregistrée) ; quand l'allocation a lu une cible explicite, le créneau
+        est aligné sur ce périmètre pour que l'occupation stockée et le calcul
+        portent sur la même branche."""
+        if not target_branch or not self.slots_available(tx):
+            return
+        tx.execute(
+            "UPDATE work_migration_reservations SET target_branch = %s,"
+            " updated_at = now() WHERE work_item_id = %s AND slot = 'default'"
+            "   AND status = 'reserved' AND target_branch IS DISTINCT FROM %s",
+            (target_branch, int(item_id), target_branch))
 
     def reserve_migration(self, item_id, repo, number, floor, *, note, actor,
                           issue_ref, release=False, release_number=None,
@@ -642,6 +663,8 @@ class DevWork(DevDomain):
                             params + (repo, int(item_id), issue_ref))
                         if not rows:
                             return None
+                        if number is None:
+                            self._align_default_slot_target(tx, item_id, target_branch)
                         self._event(
                             tx, int(item_id), rows[0]["state"],
                             note % {"number": int(rows[0]["migration"] or 0)}, actor)
@@ -691,6 +714,8 @@ class DevWork(DevDomain):
                         params + (repo, int(item_id), issue_ref))
                     if not rows:
                         return None
+                    if number is None:
+                        self._align_default_slot_target(tx, item_id, target_branch)
                     self._event(
                         tx, int(item_id), rows[0]["state"],
                         note % {"number": int(rows[0]["migration"] or 0)}, actor)

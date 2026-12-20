@@ -11,9 +11,13 @@ ameesh work migration 711 --repo /path/to/clone
 The legacy next-free allocation reads the same source as the `migration-gap`
 gate (#10900): the lot's target branch and its active reservations. The
 proposed number is the smallest free number above the target head, skipping
-active reservations of that target (a reservation on another target branch
-does not count). Unmerged branches, the worktree and the installed package no
-longer count, as for an exact number (`--number N`, #2620). The target is
+active reservations of that target (a slot reservation on another target
+branch does not count). A legacy scalar `work_items.migration` of another lot
+in the same repository is skipped too, on any target: `0390` keeps its unique
+index global to the repository. The default slot is aligned on the target
+read for the allocation, even when the lot has no recorded `branch_target`.
+Unmerged branches, the worktree and the installed package no longer count, as
+for an exact number (`--number N`, #2620). The target is
 `branch_target`, else the project target, else the repository's declared
 target — `git config ameesh.target`; never the clone's default branch
 `origin/HEAD`, and without a declared target the command refuses (#2660);
