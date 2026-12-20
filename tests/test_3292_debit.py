@@ -749,6 +749,27 @@ class WitnessTest(PgTestCase):
             hosts=[], processes=[types.SimpleNamespace(
                 title="Processus de lot", body=self.RULE)])
 
+    def test_note_bloqueur_fusionne_hors_lots_et_paquets(self):
+        self._item(10529, "auteur")
+        self._item(10137, "autre")
+        self.db.execute("UPDATE work_items SET state = 'merged' WHERE id = %s",
+                        (10137,))
+        self._milestone(10529, 200, "frozen", T - 25 * H)
+        self._mark(10529, 201, T - 25 * H, 200, ["relecteur"])
+        self._milestone(10529, 202, "verdict", T - 24 * H,
+                        actor="relecteur", verdict="ok")
+        self._event(10529, 203, T - 3 * H,
+                    "Hors paquet derrière #10137", actor="pilote")
+        self._milestone(10137, 204, "merged", T - H)
+        report = debit.read(self.db, cfg=self.cfg, now=T, canons=[],
+                            installed="1.20.0", jobs=False)
+        self.assertNotIn((10529, "blocked_by"),
+                         [(row["lot"], row["kind"])
+                          for row in report["slow_waits"]])
+        self.assertIn((10529, "qa_merge"),
+                      [(row["lot"], row["kind"])
+                       for row in report["slow_waits"]])
+
     def test_temoin_du_24_10_03_20z(self):
         canons = self._seed()
         report = debit.read(self.db, cfg=self.cfg, now=T, hours=6, wait_s=2 * H,
