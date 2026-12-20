@@ -56,6 +56,7 @@ class FakeVM:
         self.up, self.provider = True, 'running'
         self.calls, self.launches, self.receipt = [], [], None
         self.failing, self.unreachable = set(), {}
+        self.errors = {}
         self.on_halt = self.on_start = None
         self.clock, self.delays = None, {}
 
@@ -75,7 +76,7 @@ class FakeVM:
         if name in self.unreachable:  # the transport, not the guest
             return self.unreachable[name], b'', b''
         if name in self.failing:
-            return 1, b'', b''
+            return 1, b'', self.errors.get(name, b'')
         if name == 'sudo':
             if self.on_halt:
                 self.on_halt()
@@ -607,6 +608,68 @@ class CloudCycleTest(Files, PgTestCase):
             self.complete()
             self.assertEqual(self.tick(), 'health failed')  # a red doctor
         self.assertEqual(self.control(), ('draining', False, None))
+
+    def test_a_remote_wait_on_a_health_check_is_pending_not_failed(self):
+        # #10934: `remote/runners` answers 75 (EX_TEMPFAIL) while a turn
+        # resource is not settled; health must wait (bounded by
+        # health_deadline_s), keep the same probe and never re-admit it on
+        # every tick. Exit 1 = checks=failed step=2 was the AG2 loop.
+        self.returning()
+        with FRESH:
+            self.assertEqual(self.tick(), 'probe admitted')
+            self.assertEqual(self.tick(), 'health pending')
+            self.complete()
+            self.vm.unreachable = {'runners': cmd.WAIT}
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(self.tick(), 'health pending')
+            self.assertIn('checks=wait', out.getvalue())
+            self.assertIn('step=2', out.getvalue())
+            self.assertNotIn('checks=failed', out.getvalue())
+            self.assertEqual(self.control(), ('returning', False, 'burst-probe'))
+            self.assertEqual(len(self.vm.launches), 1)
+            self.assertEqual(self.tick(), 'health pending')
+            self.assertEqual(len(self.vm.launches), 1)
+            self.vm.unreachable = {}
+            self.assertEqual(self.tick(), 'ready')
+
+    def test_a_remote_refusal_motif_is_bounded_in_the_health_line(self):
+        # #10934: a vm-remote refusal publishes one fixed motif, surfaced
+        # in the health line; free remote bytes never reach it.
+        self.returning()
+        with FRESH:
+            self.assertEqual(self.tick(), 'probe admitted')
+            self.assertEqual(self.tick(), 'health pending')
+            self.complete()
+            self.vm.failing.add('runners')
+            self.vm.errors['runners'] = b'vm-remote motif=gate\npassword=secret\n'
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(self.tick(), 'health failed')
+            line = out.getvalue()
+            self.assertIn('checks=failed', line)
+            self.assertIn('step=2', line)
+            self.assertIn('motif=gate', line)
+            self.assertNotIn('password', line)
+            self.assertNotIn('secret', line)
+            # An unknown or malformed motif is dropped, never echoed.
+            self.vm.errors['runners'] = b'vm-remote motif=foreign\nfree text\n'
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(self.tick(), 'probe admitted')
+                self.assertEqual(self.tick(), 'health pending')
+                self.complete()
+                self.assertEqual(self.tick(), 'health failed')
+            self.assertNotIn('motif=', out.getvalue())
+            self.assertNotIn('foreign', out.getvalue())
+
+    def test_remote_motif_and_wait_helpers_use_closed_words(self):
+        self.assertEqual(cmd.health_transport(cmd.WAIT), 'wait')
+        self.assertEqual(cmd.health_transport(1), 'failed')
+        self.assertEqual(cmd.health_transport(255), 'transport')
+        self.assertEqual(cmd.remote_motif(b'x\nvm-remote motif=gate\n'), 'gate')
+        self.assertIsNone(cmd.remote_motif(b'vm-remote motif=foreign\n'))
+        self.assertIsNone(cmd.remote_motif(b'password=secret\n'))
 
     def test_reconcile_failure_keeps_claims_closed(self):
         self.returning()

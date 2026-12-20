@@ -652,8 +652,15 @@ HEALTH_REPORT = {
     'delivered': ('true', 'false', 'absent'),
     'acknowledged': ('true', 'false', 'absent'),
     'turn_ended': ('true', 'false', 'absent'),
-    'checks': ('ok', 'transport', 'failed', 'unstarted', 'timeout'),
+    # #10934: `wait` is a remote 75 (EX_TEMPFAIL) on a health check, bounded
+    # by health_deadline_s; `motif` carries a fixed word of `vm-remote.py`
+    # MOTIFS so a remote refusal is not mute.
+    'checks': ('ok', 'transport', 'wait', 'failed', 'unstarted', 'timeout'),
     'previous_boot': ('ok', 'transport', 'failed', 'unstarted', 'timeout'),
+    'motif': ('argv', 'busy', 'checks', 'command', 'deadline', 'deposit',
+              'document', 'enrollment', 'error', 'freshness', 'gate',
+              'identity', 'lock', 'login', 'nonce', 'output', 'path',
+              'probe', 'root', 'state', 'verb'),
 }
 HEALTH_HOST = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z')
 HEALTH_NONCE = re.compile(r'[0-9a-f]{8}\Z')

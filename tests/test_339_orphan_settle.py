@@ -102,6 +102,48 @@ class SettleDeadTurnsTest(PgTestCase):
         self.assertNotIn(avec, soldes)
         self.assertEqual(self.turns.get(avec)["status"], "orphan")
 
+    def test_a_lot_scoped_container_does_not_keep_the_row(self):
+        # #10934 / L73: `nexlink-sqltest-...` is a lot test base with
+        # `ameesh.lot`, kept by housekeeping until the lot ends; the turn
+        # row is settled instead of blocking the host return forever.
+        lot = self._row("lot", pgid=self.mort, status="orphan")
+        moteur = self._engine([{"id": "c1", "name": "nexlink-sqltest-331898",
+                                "image": "postgres", "created": "",
+                                "labels": {"ameesh.turn": lot, "ameesh.lot": "10539"}}])
+        self.assertIn(lot, self._review(moteur))
+        self.assertEqual(self.turns.get(lot)["status"], "done")
+
+    def test_a_lot_base_does_not_hide_the_turns_own_container(self):
+        # #10934 negative witness: excluding `ameesh.lot` from turn survivors
+        # is narrow; another running container of the same turn still keeps
+        # the row orphan.
+        turn = self._row("lh", pgid=self.mort, status="orphan")
+        moteur = self._engine([
+            {"id": "base", "name": "nexlink-sqltest-331898", "image": "postgres",
+             "created": "", "labels": {"ameesh.turn": turn, "ameesh.lot": "10539"}},
+            {"id": "job", "name": "turn-job", "image": "busybox", "created": "",
+             "labels": {"ameesh.turn": turn}}])
+        self.assertEqual(self._review(moteur), [])
+        self.assertEqual(self.turns.get(turn)["status"], "orphan")
+
+    def test_no_container_before_asking_the_execution_engines(self):
+        # #10934 (mesh-design 17:10Z): a row that noted no container is never
+        # settled on a bare "no container" without asking the execution
+        # account's engine (every context); the negative witness for the
+        # erroneous manual settle of 108662.
+        turn = self._row("ne", pgid=self.mort, status="orphan", containers=None)
+        vide = self._engine([])
+        racine = self._engine([{"id": "c1", "name": "nexlink-sqltest-331898",
+                                "image": "postgres", "created": "",
+                                "labels": {"ameesh.turn": turn}}],
+                              "docker", "rootless")
+        self.assertEqual(self._review(engines=([vide, racine], [])), [])
+        self.assertEqual(self.turns.get(turn)["status"], "orphan")
+        self.assertEqual(
+            self._review(engines=([vide, self._engine([], "docker", "rootless")], [])),
+            [turn])
+        self.assertEqual(self.turns.get(turn)["status"], "done")
+
     def test_failed_close_retried_with_its_verdict_and_alert_cleared(self):
         turn = self._row('retry', pgid=self.mort,
                          age_s=2 * exploitation.ORPHAN_GRACE_S)

@@ -380,8 +380,17 @@ SSH tourne en `-F none` et `BatchMode`, avec `StrictHostKeyChecking=yes`,
   réadmission (après un refus) relance une seule sonde, avec un nouveau nonce.
   Base ou transport indisponible (borne atteinte, `ssh` non lancé, 255 de
   `ssh` lui-même) : 75, borné par `health_deadline_s`, y compris pendant les
-  contrôles de santé et la lecture du journal précédent. Seule une commande
-  distante qui répond non zéro est un échec (1).
+  contrôles de santé et la lecture du journal précédent. Un contrôle de santé
+  qui répond 75 (`EX_TEMPFAIL`) est une attente (`checks=wait step=N`), bornée
+  par le même `health_deadline_s` : c'est la réponse normale de `runners` (et
+  `mail`) tant qu'une ressource de tour de l'hôte n'est pas soldée ; la sonde
+  reste la même, sans réadmission à chaque passe (#10934). Seule une
+  commande distante qui répond un autre code non nul est un échec (1).
+  Un refus de `remote/vm-remote.py` publie sur stderr une ligne fixe
+  `vm-remote motif=<motif>` (table `MOTIFS`, mots fermés) ; le lecteur SSH
+  recopie ce seul mot validé dans le champ `motif` de la ligne health
+  (`checks=failed step=2 motif=gate`), jamais le texte de l'exception ni un
+  autre octet distant.
   #8072 : `health` écrit une seule ligne bornée sur sa sortie, que le worker
   journalise après validation (`health host=… nonce=<8 hex> stage=…`, suivie
   de `(exit N)`). Elle nomme l'étape atteinte (`control`, `admission`,
@@ -401,7 +410,11 @@ SSH tourne en `-F none` et `BatchMode`, avec `StrictHostKeyChecking=yes`,
 Les cinq commandes ne tournent que dans le worker, qui les appelle aux étapes
 prévues. Seule `halt` agit sur la VM. Les valeurs de `previous_boot_end` et la
 fin réelle du journal d'un arrêt propre se vérifient au premier cycle mesuré
-par le bureau.
+par le bureau. Un refus de `vm-remote.py` (enrôlement, porte native, dépôt de
+sonde, délai de réconciliation, argument, état privé…) rend 1 après une seule
+ligne bornée sur stderr, `vm-remote motif=<motif>` (#10934, table `MOTIFS`) ;
+le texte de l'exception, un chemin, un DSN ou une sortie de commande ne sont
+jamais imprimés.
 
 ## Commandes natives dans la VM (#6276)
 
