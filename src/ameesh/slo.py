@@ -667,7 +667,7 @@ def hold_release_ts(events: Iterable[dict], *,
 #: (`PACKET_COMPOSITION_NOTE`) quand la recomposition retire des unités
 #: (`WorkItems.record_packet`) : « ; removed: #12, #34 ».
 VEHICLE_EXIT_MARK = "; removed: "
-VEHICLE_EXIT_PREFIXES = ("merge queue: taken out", "train: deferred ",
+VEHICLE_EXIT_PREFIXES = ("merge queue: taken out", "train: deferred",
                          "integration train: ")
 
 
@@ -678,8 +678,8 @@ def vehicle_exits(events: Iterable[dict]) -> dict[int, float]:
     « véhicule » : son retard est celui du paquet, l'unité n'alerte pas
     (#2919). Retiré par une recomposition, il revient à `verdict_merge` ; le
     temps passé dans le véhicule n'est pas le sien, l'horloge repart de la
-    sortie. `events` : journaux de porteurs ; seules leurs notes de
-    composition portant la marque comptent."""
+    sortie. `events` comprend les notes de composition des porteurs et les
+    notes de retrait, éjection ou report écrites sur les lots."""
     out: dict[int, float] = {}
     for ev in events or ():
         note = str(ev.get("note") or "")

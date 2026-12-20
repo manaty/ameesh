@@ -11,8 +11,9 @@ class VehicleExitsTest(unittest.TestCase):
             {"work_item_id": 3, "note": "train: deferred at composition: conflict", "created_ts": 62},
             {"work_item_id": 4, "note": "integration train: CI red", "created_ts": 63},
             {"work_item_id": 5, "note": "merge queue of main: queued", "created_ts": 64},
+            {"work_item_id": 6, "note": "train: deferred: source changed", "created_ts": 65},
         ]
-        self.assertEqual(slo.vehicle_exits(events), {1: 60, 2: 61, 3: 62, 4: 63})
+        self.assertEqual(slo.vehicle_exits(events), {1: 60, 2: 61, 3: 62, 4: 63, 6: 65})
 
     def test_packet_and_queue_exits_keep_latest(self):
         events = [
@@ -20,3 +21,16 @@ class VehicleExitsTest(unittest.TestCase):
             {"work_item_id": 99, "note": "packet composition recorded: x; removed: #9", "created_ts": 70},
         ]
         self.assertEqual(slo.vehicle_exits(events), {9: 70})
+
+
+class RecentAuthorTest(unittest.TestCase):
+    def test_only_recent_author_actions_or_branch_head_count(self):
+        from ameesh.exploitation import _recent_author_activity
+        row = {"assignee": "author", "branch_head_ts": 70}
+        self.assertTrue(_recent_author_activity(row, [], [], 74, 30))
+        row["branch_head_ts"] = 40
+        self.assertFalse(_recent_author_activity(row, [{"actor": "pilot", "created_ts": 73}], [], 74, 30))
+        self.assertTrue(_recent_author_activity(row, [{"actor": "author", "created_ts": 70}], [], 74, 30))
+        self.assertTrue(_recent_author_activity(row, [], [{"actor": "author", "at_ts": 70}], 74, 30))
+        self.assertFalse(_recent_author_activity(row, [], [], 74, 30))
+        self.assertFalse(_recent_author_activity({"assignee": "author", "branch_head_ts": 80}, [], [], 74, 30))
