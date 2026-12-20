@@ -1031,8 +1031,8 @@ def _renumbered(changes: Mapping, renumber: Renumbering | None, before, after) -
     au moins un fichier du répertoire de migrations renommé du seul préfixe
     numérique ; chaque nouveau numéro réservé par le lot ; un seul nouveau numéro
     par ancien ; le contenu de chaque migration ou compagnon renommé (ou compagnon
-    retouché) **égal octet pour octet** à l'ancien, numéros remplacés en jetons
-    entiers (`_substitute`). Un test renommé suit la règle des tests (adaptable)."""
+    retouché) **égal octet pour octet** à l'ancien, ou à l'ancien avec les numéros
+    remplacés en jetons entiers (`_substitute`). Un test renommé suit la règle des tests (adaptable)."""
     out = {"mapping": {}, "paths": set(), "why": ""}
     if renumber is None or renumber.owned is None:
         return out
@@ -1070,7 +1070,8 @@ def _renumbered(changes: Mapping, renumber: Renumbering | None, before, after) -
         if zone != "test":
             old_blob, new_blob = before(old), after(new)
             if (old_blob is None or new_blob is None or old_blob[0] != new_blob[0]
-                    or _substitute(old_blob[1], {number: renamed}) != new_blob[1]):
+                    or (old_blob[1] != new_blob[1]
+                        and _substitute(old_blob[1], {number: renamed}) != new_blob[1])):
                 out["why"] = ("%s is not %s with only %s→%s changed"
                               % (new, old, number, renamed))
                 return out
@@ -1080,7 +1081,8 @@ def _renumbered(changes: Mapping, renumber: Renumbering | None, before, after) -
                 and renumber.zone(path) == "companion"):
             old_blob, new_blob = before(path), after(path)
             if (old_blob is None or new_blob is None or old_blob[0] != new_blob[0]
-                    or _substitute(old_blob[1], _own_mapping(path, mapping)) != new_blob[1]):
+                    or (old_blob[1] != new_blob[1]
+                        and _substitute(old_blob[1], _own_mapping(path, mapping)) != new_blob[1])):
                 out["why"] = "%s is changed beyond the renumbering" % path
                 return out
             paths.add(path)
