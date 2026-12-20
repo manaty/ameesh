@@ -833,6 +833,13 @@ def inferred_layout(checkout: str, repo: str = "") -> Layout | None:
         if widths:
             relative = os.path.relpath(root, checkout).replace(os.sep, "/")
             candidates.append((relative, widths))
+    return _chosen_layout(candidates, repo)
+
+
+def _chosen_layout(candidates: list[tuple[str, list[int]]],
+                   repo: str) -> Layout | None:
+    """La règle de choix de [`inferred_layout`] : un seul candidat, ou
+    l'unique `src/ameesh/migrations` parmi plusieurs ; sinon None."""
     if not candidates:
         return None
     if len(candidates) > 1:
@@ -843,6 +850,39 @@ def inferred_layout(checkout: str, repo: str = "") -> Layout | None:
     directory, widths = candidates[0]
     width = max(set(widths), key=widths.count)
     return Layout(repo or "", directory, width)
+
+
+def inferred_layout_at(checkout: str, ref: str, repo: str = "") -> Layout | None:
+    """#10891 : [`inferred_layout`] lue dans l'arbre Git de `ref` (la base de
+    la cible), pas dans l'arbre de travail : le gel prouve ainsi la
+    disposition que le train infère sur son clone de la cible, ambiguïté
+    comprise. Mêmes profondeur, dossiers ignorés et choix ; une lecture Git
+    impossible rend None (doute, jamais un choix)."""
+    if not checkout or not ref:
+        return None
+    try:
+        import subprocess
+        proc = subprocess.run(
+            ["git", "-C", checkout, "ls-tree", "-r", "--name-only", "-z", ref],
+            capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode:
+        return None
+    found: dict[str, list[int]] = {}
+    for name in proc.stdout.decode("utf-8", "replace").split("\0"):
+        parts = name.split("/")
+        # os.walk lit les fichiers des dossiers de profondeur 0 à 3
+        if len(parts) < 2 or len(parts) - 1 > 3:
+            continue
+        directories = parts[:-1]
+        if directories[-1] != "migrations" \
+                or any(part in _INFER_SKIP for part in directories):
+            continue
+        match = _REPO_FILE_RE.match(parts[-1])
+        if match:
+            found.setdefault("/".join(directories), []).append(len(match.group(1)))
+    return _chosen_layout(sorted(found.items()), repo)
 
 
 def width_of(project, known: Layout | None = None, *, checkout: str | None = None) -> int:
