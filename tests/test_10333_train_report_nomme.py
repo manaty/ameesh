@@ -50,9 +50,18 @@ class ReportNommeTest(unittest.TestCase):
         self.assertEqual(listed[0]["reason"], REASON)
         self.assertEqual(listed[0]["stage"], "composition")
         self.assertEqual(listed[0]["frozen_sha"], row(1)["frozen_sha"])
-        self.assertEqual(self.notes, [(1, "deferred at composition: " + REASON)])
+        self.assertEqual(self.notes, [(1, "deferred at composition: " + REASON + " [composition 3600]")])
         self.assertIn("train member deferred at composition: " + REASON,
                       self.ports.notices)
+
+    def test_same_reason_in_two_compositions_has_distinct_receipts(self):
+        self.make([row(1)], refused={1})
+        exc = train.MemberDeferred(row(1), REASON)
+        for started in (3600, 3601):
+            self.engine._trace_deferred({"started_ts": started}, [row(1)], exc, "composition")
+        self.assertEqual(len(self.notes), 2)
+        self.assertIn("[composition 3600]", self.notes[0][1])
+        self.assertIn("[composition 3601]", self.notes[1][1])
 
     def test_a_deferral_already_noted_by_the_runtime_is_not_noted_twice(self):
         # la qualification (train_runtime) note déjà le refus au lot ; la
@@ -147,7 +156,7 @@ class RealRefusalTest(unittest.TestCase):
         listed = ports.document["enrollment_deferred"]
         self.assertEqual([(r["lot"], r["reason"], r["stage"]) for r in listed],
                          [(1, reason, "composition")])
-        self.assertEqual(notes, [(1, "deferred at composition: " + reason)])
+        self.assertEqual(notes, [(1, "deferred at composition: " + reason + " [composition 3600]")])
         self.assertEqual(ports.document["selection"][0]["reason"], reason)
 
 
