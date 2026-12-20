@@ -9,7 +9,8 @@ au premier numéro libre de son préfixe composé (#10724, #10865).
 Témoins : avec un train sur `nexlink:develop`, le gel passe, avertit et note
 le trou dans le jalon ; la composition renumérote 866 en 860 ; sans train,
 registre des trains illisible, dépôt compagnon, disposition de migrations
-illisible (B mty-amh-impl-11) ou numéro sous la tête, le gel
+illisible (B mty-amh-impl-11), dossier de migrations encore vide sur la cible
+(lu seulement dans le checkout du lot) ou numéro sous la tête, le gel
 refuse comme avant ; une migration historique modifiée reste refusée par le
 train.
 """
@@ -143,6 +144,43 @@ class GelTrouTrainTest(unittest.TestCase):
             detail = self.gap(sha, store(), tolerated)
         self.assertIn("005", detail)
         self.assertIn("missing 1", detail)
+        self.assertEqual(tolerated, [])
+
+    def test_a_layout_read_only_on_the_lot_checkout_keeps_the_refusal(self) -> None:
+        """B mty-amh-impl-11/mty-amh-docs-01 (302567bce) : la cible n'a aucun
+        dossier `migrations` ; le lot ajoute `migrations/005_x.sql`. Le
+        checkout du lot infère une disposition, le clone de la cible du train
+        n'en voit aucune et ne renumérote rien : refus gardé, sans mock."""
+        repo = os.path.join(self.tmp, "first")
+        os.makedirs(repo)
+        _git(repo, "init", "-q", "-b", "develop")
+        _git(repo, "config", "commit.gpgsign", "false")
+        _git(repo, "remote", "add", "origin", "https://github.com/manaty/nexlink.git")
+        _commit(repo, {"README.md": "cible\n"}, "cible sans migrations")
+        _git(repo, "switch", "-q", "-c", "lot/10535", "develop")
+        sha = _commit(repo, {"migrations/005_x.sql": "-- 005\n"}, "lot")
+        from ameesh import migrations
+        self.assertIsNotNone(migrations.inferred_layout(repo, "manaty/nexlink"))
+        tolerated: list[str] = []
+        paths = freeze_checks.changed_paths(None, ITEM, repo, sha)
+        with mock.patch("ameesh.storage.of", return_value=store()):
+            detail = freeze_checks.migration_gap(
+                None, ITEM, repo, sha, db=object(), lot=ITEM["id"],
+                paths=paths, tolerated=tolerated)
+        self.assertIn("005", detail)
+        self.assertIn("missing 1", detail)
+        self.assertEqual(tolerated, [])
+
+    def test_a_declared_layout_empty_on_the_target_keeps_the_refusal(self) -> None:
+        """Même une disposition déclarée ne prouve rien tant que la cible n'a
+        aucune migration dans ce dossier : la composition lit son clone."""
+        sha = self.lot({"db/migrations/005_x.sql": "-- 005\n"})
+        from ameesh import migrations
+        declared = migrations.Layout("manaty/nexlink", "db/migrations", 3)
+        tolerated: list[str] = []
+        with mock.patch("ameesh.migrations.layout_for", return_value=declared):
+            detail = self.gap(sha, store(), tolerated)
+        self.assertIn("005", detail)
         self.assertEqual(tolerated, [])
 
     def test_a_number_below_the_head_is_refused_even_with_a_train(self) -> None:

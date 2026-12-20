@@ -368,7 +368,8 @@ def migration_gap(cfg, item: dict, repo: str, commit: str, *, db=None,
 
     #10891 : quand un train dessert la cible ([`train_renumbers`]), que le
     dépôt est celui du projet (pas un compagnon) et que la disposition des
-    migrations se lit (celle que le train renumérote), un trou (« gap ») est
+    migrations se lit avec un répertoire déjà peuplé sur la base de la cible
+    (celui que le train, sur son clone de la cible, renumérote), un trou est
     comblé par la renumérotation du train à la composition : son détail va
     dans `tolerated` (quand fourni) au lieu du refus."""
     from . import lot_class, migrations, packet_candidates
@@ -443,10 +444,15 @@ def migration_gap(cfg, item: dict, repo: str, commit: str, *, db=None,
         causes.extend(packet_candidates.migration_gap_causes(
             head, missing, mine, target))
     # B mty-amh-impl-11 : le train ne renumérote que le répertoire de sa
-    # disposition (`train_assembly` : `layout_for` puis `inferred_layout`, la
-    # même lecture qu'ici) ; sans elle il saute `rewrite`. Le repli par les
+    # disposition ; sans elle il saute `rewrite`. Le repli par les
     # répertoires du diff ne prouve donc aucune renumérotation : refus gardé.
-    if layout is not None \
+    # B mty-amh-impl-11/mty-amh-docs-01 (302567bce) : la disposition lue ici
+    # vient du checkout du lot, qui porte déjà ses migrations ; le train
+    # (`train_migrations.layout`) lit le clone de la cible. Seul un répertoire
+    # déjà peuplé sur la base de la cible prouve que le train le verra : les
+    # dossiers candidats du lot contiennent ceux de la cible, donc l'unique
+    # candidat du lot, peuplé sur la cible, est aussi l'unique de la cible.
+    if layout is not None and heads.get(layout.directory) \
             and any(cause.get("case") == "gap" for cause in causes) \
             and not lot_class.companion_repository(cfg, item, repo) \
             and train_renumbers(db, item, target):

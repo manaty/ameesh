@@ -159,8 +159,9 @@ migration to the first free number above its composed prefix (#10724, #10865).
 The gap is printed as a warning and written in the freeze milestone note
 (#10891). The train still refuses what it cannot renumber, and a number at or
 below the target head, a target with no train, or a repository whose
-migration layout cannot be read (the train then renumbers nothing) is still
-refused at freeze.
+migration layout cannot be read, or whose migration directory has no numbered
+file yet on the target base (the train reads the layout on its target clone
+and would then renumber nothing), is still refused at freeze.
 
 The named allocator takes a repository advisory lock (unknown legacy targets
 span branches), then the target lock, then affected lot rows in id order.
