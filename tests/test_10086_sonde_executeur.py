@@ -371,42 +371,49 @@ class SondeExecuteurTest(PgTestCase):
                         " last_error='boom' WHERE name=%s", (PROBE,))
         self.assertFalse(worker._sonde_sans_tour(spec))
 
-    def test_a_mixed_batch_keeps_the_model_turn(self):
+    def test_a_probe_is_settled_before_ordinary_mail(self):
+        # #10911 : la sonde mêlée à du courrier ordinaire est soldée seule,
+        # par l'exécuteur, avant lui ; le courrier passe au tour suivant par
+        # le modèle (avant : un seul tour de modèle servait les deux, et la
+        # sonde attendait la fin de ce tour).
         self.normal_host()
+        ordinary = int(mail.send(self.db, 'dev1', PROBE,
+                                 'relance du pilote sur le lot 10086', host=HOST))
         probe = self.staging_probe()
-        ordinary = mail.send(self.db, 'dev1', PROBE,
-                             'relance du pilote sur le lot 10086', host=HOST)
         runner, worker = self.worker()
         spec = worker.pick()
-        self.assertFalse(spec.get('executor_ack'))
-        self.assertEqual(sorted(spec['ids']), sorted([probe, int(ordinary)]))
-        # Le harnais (factice) sert le lot : aucun accusé d'exécuteur déposé.
+        self.assertTrue(spec.get('executor_ack'))
+        self.assertEqual(spec['ids'], [probe])
+        self.assertTrue(worker.run_turn(spec))
+        self.facts(probe, spec, JETON)
+        self.assertEqual(runner.turns, 0)
+        non_lus = [int(row['id']) for row in mail.unread(self.db, PROBE)]
+        self.assertIn(ordinary, non_lus)
+        suite = worker.pick()
+        self.assertFalse(suite.get('executor_ack'))
+        # Le courrier ordinaire (et l'accusé passif de l'exécuteur) ; la
+        # sonde, elle, est déjà remise.
+        self.assertIn(ordinary, suite['ids'])
+        self.assertNotIn(probe, suite['ids'])
         with mock.patch.dict(os.environ, {'AMEESH_BIN_DIR': FAKEBIN,
                                          'AMEESH_TEST_LOG': self.turns_log},
                             clear=False):
-            self.assertTrue(worker.run_turn(spec))
-        self.assertTrue(self.turns())
-        ack = self.db.query(
-            "SELECT count(*) AS n FROM agent_mailbox WHERE sender=%s AND "
-            "payload @> '{\"executeur\":true}'::jsonb", (PROBE,))[0]
-        self.assertEqual(int(ack['n']), 0)
+            self.assertTrue(worker.run_turn(suite))
         self.assertEqual(runner.turns, 1)
-        # #10647 : quand la sonde mêlée à du courrier passe par le modèle,
-        # c'est bien le tour du harnais qui est compté (jamais un accusé
-        # d'exécuteur à 0 $).
-        turn_id = self.db.query(
-            "SELECT meta->'consigne'->>'turn' AS turn FROM agent_mailbox"
-            " WHERE id=%s", (probe,))[0]['turn']
-        ledgers = self.db.query(
-            "SELECT turn, inputs FROM turn_costs WHERE turn_id=%s",
-            (turn_id,))
-        self.assertEqual(len(ledgers), 1)
-        self.assertNotEqual(ledgers[0]['turn'], 'sonde-executeur')
-        inputs = ledgers[0]['inputs']
-        if isinstance(inputs, str):
-            inputs = json.loads(inputs)
-        self.assertEqual(sorted(str(i) for i in inputs),
-                         sorted(str(i) for i in (probe, ordinary)))
+
+    def test_an_older_lot_request_does_not_hold_the_probe(self):
+        # #10911 (staging 2.43.17, agents-3) : une demande de relecture d'un
+        # lot, déposée avant la sonde, ouvrait un tour de modèle de 5 min ; la
+        # sonde n'était accusée qu'après son délai de 300 s.
+        self.normal_host()
+        mail.send(self.db, 'ameesh', PROBE, 'Automatic designation at freeze: '
+                  'review 1/2 of lot #10695.', host=HOST, kind='request',
+                  work_item_id='10695')
+        probe = self.staging_probe()
+        _runner, worker = self.worker()
+        spec = worker.pick()
+        self.assertTrue(spec.get('executor_ack'))
+        self.assertEqual(spec['ids'], [probe])
 
 
 class ExecutorProbeReadTest(unittest.TestCase):
