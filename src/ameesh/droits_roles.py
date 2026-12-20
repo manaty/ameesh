@@ -28,14 +28,16 @@ or exempted.
 
 Exit codes: 0 every replay succeeded or was skipped, 1 one contract was refused
 (the violated right is named on stderr), 2 could not run (psql, database or
-script unavailable), 3 the audit did not conclude (client timeout, after the
-one bounded retry). A refusal wins over a non-conclusive audit: it is the only
-code that means the rights drifted (#10345).
+script unavailable), 3 the audit did not conclude (client timeout, or server
+timeout SQLSTATE 57014/55P03 (#10901), after the one bounded retry).
+A refusal wins over a non-conclusive audit: it is the only code that means the
+rights drifted (#10345).
 """
 from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 import time
 from dataclasses import dataclass, replace
@@ -115,6 +117,25 @@ REFUSED = 1
 UNAVAILABLE = 2
 NON_CONCLUSIVE = 3
 
+#: #10901 : SQLSTATE d'un délai côté serveur sur une sortie psql rc=3 :
+#: 57014 (`statement_timeout`, requête annulée) et 55P03 (`lock_timeout`,
+#: verrou non obtenu). Le script n'a pas conclu, il n'a pas été refusé : non
+#: concluant, rejoué une fois avec la borne doublée comme un délai client.
+SERVER_TIMEOUT_STATES = frozenset((db_mod.QUERY_CANCELED, "55P03"))
+#: ligne de sévérité psql `verbose` d'un script `-f` : préfixe
+#: « psql:<fichier>:<ligne>: », puis « <sévérité>:  <SQLSTATE>: ». La sévérité
+#: peut être traduite (ERREUR) : seul le code tranche, jamais le libellé.
+_SCRIPT_ERROR_RE = re.compile(
+    r"^(?:psql:[^\n]*?:\d+:\s+)?(\w+):\s+([0-9A-Z]{5}):", re.MULTILINE)
+
+
+def _script_sqlstate(stderr: str) -> str | None:
+    """SQLSTATE de la première erreur (hors classes 00/01/02) d'un script psql."""
+    for match in _SCRIPT_ERROR_RE.finditer(stderr or ""):
+        if match.group(2)[:2] not in ("00", "01", "02"):
+            return match.group(2)
+    return None
+
 
 def _role_headers(sql_dir: str, marker: str) -> dict[str, str]:
     """Role scripts whose header starts with `marker`, with the rest of the line."""
@@ -192,14 +213,20 @@ def _attempt(cfg, item: Replay, path: str, *, timeout_ms: float | None = None
     detail = next((line.split("ERROR:", 1)[1].strip() for line in proc.stderr.splitlines()
                    if "ERROR:" in line), "psql code %d" % proc.returncode)
     # psql -v ON_ERROR_STOP : 3 = SQL error of the script, the rest did not run it
-    code = REFUSED if proc.returncode == 3 else UNAVAILABLE
-    return code, "%s refuse : %s" % (item.role_script, detail)
+    if proc.returncode == 3:
+        state = _script_sqlstate(proc.stderr)
+        if state in SERVER_TIMEOUT_STATES:
+            # #10901 : un délai serveur (verrou attendu, requête annulée) n'est
+            # pas un refus de droit : même traitement que le délai client.
+            return NON_CONCLUSIVE, "délai serveur SQLSTATE %s : %s" % (state, detail)
+        return REFUSED, "%s refuse : %s" % (item.role_script, detail)
+    return UNAVAILABLE, "%s refuse : %s" % (item.role_script, detail)
 
 
 def replay(cfg, sql_dir: str, item: Replay, *,
            retry_pause: float = RETRY_PAUSE_S,
            retry_timeout_ms: float | None = None) -> tuple[int, str]:
-    """Run one replay script, with one bounded retry on a client timeout.
+    """Run one replay script, with one bounded retry on a client or server timeout.
 
     #10345 : the 35 s client timeout used to surface as the same code 7 as an
     audit refusal, and a single slow query launched a GRANT-drift hunt. A
