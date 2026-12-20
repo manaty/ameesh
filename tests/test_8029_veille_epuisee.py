@@ -157,6 +157,8 @@ class AutoDrainDueTest(unittest.TestCase):
                                     idle_after_s=1800.0, host_release_settle=60.0)
         with mock.patch.object(host_release, '_fresh_reading',
                                return_value={'sampled_ts': NOW}), \
+                mock.patch.object(host_release, 'governance_drain_blocker',
+                                  return_value=None), \
                 mock.patch.object(host_release.host_idle, 'snapshot',
                                   return_value={'vm': fp}):
             return host_release._auto_drain_due(

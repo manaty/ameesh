@@ -30,7 +30,8 @@ class CloseResourceTest(unittest.TestCase):
         threading.Thread.__init__(worker, name='a1')
         worker.db, worker._turn_open = object(), True
         runtime = mock.Mock()
-        runtime.running_for_turn.return_value = container_ids or []
+        runtime.turn_containers.return_value = [
+            {'id': ident, 'lot': None} for ident in (container_ids or [])]
         worker.runner = types.SimpleNamespace(container_runtime=lambda: runtime)
         with mock.patch.object(platform, 'process_table',
                                **({'side_effect': table} if isinstance(table, Exception)
@@ -55,6 +56,31 @@ class CloseResourceTest(unittest.TestCase):
         for kwargs in ({'survives': True}, {'container_ids': ['c1']}):
             with self.subTest(**kwargs):
                 self.assertTrue(self.close([process()], **kwargs)['orphan'])
+
+    def test_a_lot_scoped_container_is_not_a_turn_survivor(self):
+        # #10934 / L73: a lot test base outlives its turn until the lot ends;
+        # closing the turn stays `done`, without an orphan resource.
+        worker = AgentWorker.__new__(AgentWorker)
+        threading.Thread.__init__(worker, name='a1')
+        worker.db, worker._turn_open = object(), True
+        runtime = mock.Mock()
+        runtime.turn_containers.return_value = [
+            {'id': 'base1', 'lot': '10539'}, {'id': 'c1', 'lot': None}]
+        worker.runner = types.SimpleNamespace(container_runtime=lambda: runtime)
+        with mock.patch.object(platform, 'process_table', return_value=[process()]), \
+                mock.patch.object(storage, 'of') as store, \
+                mock.patch.object(runner, 'log'):
+            worker._close_turn_resource('turn', 4242)
+        store.return_value.turn_resources.close_turn.assert_called_once_with(
+            'turn', orphan=True, containers=['c1'])
+        runtime.turn_containers.return_value = [{'id': 'base1', 'lot': '10539'}]
+        worker._turn_open = True
+        with mock.patch.object(platform, 'process_table', return_value=[process()]), \
+                mock.patch.object(storage, 'of') as store, \
+                mock.patch.object(runner, 'log'):
+            worker._close_turn_resource('turn', 4242)
+        store.return_value.turn_resources.close_turn.assert_called_once_with(
+            'turn', orphan=False, containers=None)
 
     def test_unknown_process_table_keeps_orphan(self):
         for error in (platform.NotAvailable('process table', 'denied'), PermissionError('denied')):

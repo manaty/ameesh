@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Native VM helpers, with native DB evidence and a simulated SSH guest."""
+import contextlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -30,6 +32,13 @@ def config(state):
     return cfg
 
 
+def stderr_for(error):
+    stderr = io.StringIO()
+    with contextlib.redirect_stderr(stderr):
+        remote.failure(error)
+    return stderr.getvalue()
+
+
 class DispatchTest(unittest.TestCase):
     def test_only_exact_enrolled_commands_are_accepted(self):
         for verb in ('reconcile', 'quiesce', 'runners', 'mail', 'doctor', 'version-mode'):
@@ -51,10 +60,34 @@ class DispatchTest(unittest.TestCase):
 
     def test_refusal_occurs_before_any_connection_or_command(self):
         connect, run = mock.Mock(), mock.Mock()
-        self.assertEqual(remote.main(['dispatch'], environ={'SSH_ORIGINAL_COMMAND': 'id'},
-                                     connect=connect, runner=run), 1)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(remote.main(['dispatch'], environ={'SSH_ORIGINAL_COMMAND': 'id'},
+                                         connect=connect, runner=run), 1)
+        self.assertEqual(stderr.getvalue(), 'vm-remote motif=command\n')
         connect.assert_not_called()
         run.assert_not_called()
+
+    def test_refusal_motif_is_bounded_and_shared_with_the_health_line(self):
+        # #10934: every vm-remote exit 1 prints one fixed motif on stderr,
+        # never exception text, a path or a secret; the health line accepts
+        # exactly this closed vocabulary (plus busy/output/error).
+        self.assertEqual(stderr_for(remote.Refus('native gate not closed for operation')),
+                         'vm-remote motif=gate\n')
+        self.assertEqual(stderr_for(remote.Refus('reconciliation deadline passed')),
+                         'vm-remote motif=deadline\n')
+        self.assertEqual(stderr_for(remote.Refus('unknown private text')),
+                         'vm-remote motif=error\n')
+        with mock.patch.object(remote, 'dispatch',
+                               side_effect=ValueError('dsn=postgres://secret')):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                self.assertEqual(remote.main(['dispatch'], environ={
+                    'SSH_ORIGINAL_COMMAND': remote.PREFIX + 'runners'}), 1)
+        self.assertEqual(stderr.getvalue(), 'vm-remote motif=error\n')
+        expected = set(remote.MOTIFS.values()) | {'busy', 'output', 'error'}
+        self.assertEqual(expected, set(cmd.REPORT['motif']))
+        self.assertEqual(cmd.REPORT['motif'], vm.HEALTH_REPORT['motif'])
 
     def test_enrollment_bounds_and_fixed_checks(self):
         cfg = config('/private/state')

@@ -14,6 +14,10 @@ class DrainPolicyTest(unittest.TestCase):
         self.stack.enter_context(mock.patch('ameesh.work.configured_canons', return_value=[]))
         self.stack.enter_context(mock.patch('ameesh.host_lifecycle.critical_names', return_value=set()))
         self.hook = self.stack.enter_context(mock.patch('ameesh.host_release.hook_for', return_value='hook'))
+        # #10935: these witnesses carry no database; the governance guard reads
+        # the elected roles from it, so keep it out of their scope.
+        self.stack.enter_context(mock.patch('ameesh.host_release.governance_drain_blocker',
+                                            return_value=None))
         self.queue = self.stack.enter_context(mock.patch('ameesh.storage.postgres.vm_adapter.Queue'))
         self.queue.return_value.observed_wake_delay.return_value = None
         self.store = self.stack.enter_context(mock.patch('ameesh.host_lifecycle.storage.of'))

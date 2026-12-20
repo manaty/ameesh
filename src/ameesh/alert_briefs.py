@@ -71,6 +71,7 @@ BRIEFED_TYPES = ("host_disk_soon_full", "host_unsampled", "staging_interrupted",
                  "vm_checks_stale",
                  "host_idle_reserved", "baseline_oversized", "host_release_failed",
                  "host_release_overdue", "host_release_no_runs",
+                 "host_release_governance_blocked",
                  "host_release_canon_unreadable",
                  # #5932 : worker de l'adaptateur VM arrêté après une intention
                  # d'arrêt durable ; une requête en attente jeune reste normale
@@ -2153,7 +2154,8 @@ def briefs(alert: dict, listing: list, lot_titles: dict | None = None,
                      if kind == "operator_pause_host" else _projects(by_name, alert.get("agent")))
         elif kind in ("host_idle_reserved", "baseline_oversized",
                      "host_release_failed", "host_release_overdue",
-                     "host_release_no_runs", "host_release_canon_unreadable",
+                     "host_release_no_runs", "host_release_governance_blocked",
+                     "host_release_canon_unreadable",
                      "host_release_adapter_stalled",
                      "host_release_standby_exit_failed"):
             text = alert["detail"]

@@ -527,6 +527,7 @@ TYPE_LABELS = {
     "host_release_failed": "host release adapter failed",
     "host_release_overdue": "host release overdue",
     "host_release_no_runs": "host release blocked by unknown runs",
+    "host_release_governance_blocked": "host release blocked by governance successor",
     "host_release_canon_unreadable": "host release blocked by unreadable canon",
     # #5932: a queued VM adapter request is a normal wait; this type names the
     # worker that stopped progressing after a durable poweroff intent.

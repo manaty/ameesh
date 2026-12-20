@@ -7,6 +7,9 @@ Only SSH_ORIGINAL_COMMAND is parsed; it is never executed. All commands are
 selected from an exact allowlist. The enrollment is installed by the bureau,
 not supplied over SSH. No cloud credential, privilege escalation for Python,
 claim reopening or lost-host recovery belongs here.
+#10934: an exit 1 prints one bounded `vm-remote motif=<word>` line on stderr
+(closed table `MOTIFS`); stdout stays the protocol output, and exception
+text, paths, DSNs or command output never reach a log.
 """
 from __future__ import annotations
 
@@ -32,10 +35,54 @@ HALT = ['/usr/bin/sudo', '-n', '/usr/bin/systemctl', 'poweroff', '--no-block']
 JOURNAL = ['/usr/bin/journalctl', '-b', '-1', '-n', '1', '-o', 'cat', '--no-pager']
 VERBS = ('probe-start', 'probe-receipt', 'reconcile', 'quiesce', 'runners', 'mail',
          'version-mode', 'doctor')
+#: #10934: fixed motifs for the known refusals, printed on stderr only. stdout
+#: stays the protocol (receipt JSON); exception text, a path, a DSN or command
+#: output never reaches a log. The table is the same closed vocabulary as
+#: `REPORT['motif']` in deploy/vm-adapter/commandes/vm-commande.py and
+#: `HEALTH_REPORT['motif']` in src/ameesh/vm_adapter.py (a test keeps them
+#: equal). An unknown exception prints the generic `error`.
+MOTIFS = {
+    'unsafe private document': 'document',
+    'absolute enrolled path required': 'path',
+    'invalid remote enrollment': 'enrollment',
+    'invalid identity': 'identity',
+    'invalid freshness bound': 'freshness',
+    'invalid reconciliation deadline': 'deadline',
+    'fixed health checks required': 'checks',
+    'fixed health argv required': 'argv',
+    'invalid SSH command': 'command',
+    'command not enrolled': 'command',
+    'private state directory required': 'state',
+    'unsafe lock': 'lock',
+    'native gate not closed for operation': 'gate',
+    'probe deposit missing': 'deposit',
+    'native probe deposit refused': 'deposit',
+    'reconciliation deadline passed': 'deadline',
+    'foreign probe': 'probe',
+    'nonce reused for another return': 'nonce',
+    'unknown native verb': 'verb',
+    'health executable writable outside root': 'root',
+    'health executable symlink loop': 'root',
+    'health executable is not regular': 'root',
+    'non-root VM account required': 'login',
+}
 
 
 class Refus(ValueError):
     pass
+
+
+def motif(error):
+    """The bounded word of a refusal, or `error`; never the exception text."""
+    if (isinstance(error, Refus) and len(error.args) == 1
+            and isinstance(error.args[0], str)):
+        return MOTIFS.get(error.args[0], 'error')
+    return 'error'
+
+
+def failure(error):
+    """#10934: one bounded line on stderr so an exit 1 is not mute."""
+    print('vm-remote motif=' + motif(error), file=sys.stderr)
 
 
 def private_json(path, *, root=False):
@@ -377,6 +424,7 @@ def main(argv=None, *, environ=None, connect=None, runner=subprocess.run):
             done = runner([verb] + tail, env=ENV, stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5, check=False)
             if len(done.stdout) > LIMIT:
+                print('vm-remote motif=output', file=sys.stderr)
                 return 1
             if verb == '/usr/bin/journalctl' and done.returncode == 0:
                 sys.stdout.buffer.write(done.stdout)
@@ -397,6 +445,7 @@ def main(argv=None, *, environ=None, connect=None, runner=subprocess.run):
         native = Native(db, cfg)
         if verb == '/usr/bin/sudo':
             if not native.quiet(returning=False):
+                print('vm-remote motif=busy', file=sys.stderr)
                 return 1
             return runner(HALT, env=ENV, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL, timeout=5, check=False).returncode
@@ -404,8 +453,9 @@ def main(argv=None, *, environ=None, connect=None, runner=subprocess.run):
         if value is not None:
             print(json.dumps(value, sort_keys=True))
         return code
-    except (Exception, SystemExit):
+    except (Exception, SystemExit) as error:
         # No DSN, private path, command output or provider error in receipts.
+        failure(error)
         return 1
     finally:
         if db is not None:
