@@ -174,7 +174,13 @@ _LITERAL = r"__staging_lit_\d+__"
 _LITERAL_RE = re.compile(_LITERAL)
 
 
-def _code(sql, *, procedural=False, depth=0, literals=None):
+def _code(sql, *, procedural=False, depth=0, literals=None, opaque_do=None):
+    """Normalized SQL code, string literals as opaque tokens.
+
+    With `opaque_do` (a list), each top-level DO block is neither expanded
+    nor analysed: it becomes the statement ``__staging_do_<i>__`` and its raw
+    body is appended to the list, for a caller that judges it whole (#10926).
+    """
     if depth > 20:
         raise Refused("procedural nesting exceeds lexical analysis")
     literals = {} if literals is None else literals
@@ -204,7 +210,11 @@ def _code(sql, *, procedural=False, depth=0, literals=None):
     for i, body in enumerate(bodies):
         token = "__staging_body_%d__" % i
         pattern = r"\bdo\s+(?:language\s+plpgsql\s+)?" + token + r"(?:\s+language\s+plpgsql)?"
-        if re.search(pattern, code):
+        if opaque_do is not None and re.search(pattern, code):
+            opaque_do.append(body)
+            marker = " __staging_do_%d__ " % (len(opaque_do) - 1)
+            code = re.sub(pattern, lambda m: marker, code, count=1)
+        elif re.search(pattern, code):
             expanded = _code(body, procedural=True, depth=depth + 1, literals=literals)
             code = re.sub(pattern, lambda m: expanded, code, count=1)
         else:
@@ -268,7 +278,10 @@ _BROAD_ROUTINE = re.compile(
     r"(?P<to>to|from)\s+(?P<roles>.+?)"
     r"(?:\s+with\s+grant\s+option)?(?:\s+(?:cascade|restrict))?", re.I)
 _BROAD_ROUTINE_ACL_GREP = (
-    r"(functions|routines|procedures)|drop[[:space:]]+schema")
+    r"(functions|routines|procedures)|drop[[:space:]]+schema"
+    # A DO block or top-level CALL may change any routine's ACL
+    # without naming it: the replay must read it (#10926).
+    r"|(^|;)[[:space:]]*(do|call)([[:space:]]|$)")
 
 
 def _routine_base_name(name):
@@ -289,6 +302,35 @@ def _routine_proof_name(name):
         return name
     schema, base = name.rsplit(".", 1)
     return base if schema == "public" else None
+
+
+def _routine_qualified(name):
+    """``schema.name`` of a simple routine name (unqualified = public)."""
+    if not isinstance(name, str) or not _ROUTINE_NAME.fullmatch(name):
+        return None
+    parts = name.split(".")
+    if len(parts) == 1:
+        return "public." + name
+    return name if len(parts) == 2 else None
+
+
+def _routine_comment(statement):
+    """``COMMENT ON FUNCTION ... IS`` documents a routine, never its ACL."""
+    match = re.fullmatch(r"comment\s+on\s+(?:function|procedure|routine)\s+(.+?)\s+is\b.*",
+                         statement)
+    return match is not None and _routine_targets(match.group(1)) is not None
+
+
+# A DO block or dynamic statement may change any routine's privileges unless
+# it names neither the routine nor any DDL/privilege/dynamic keyword (#10926).
+_OPAQUE_ACL_RISK = re.compile(
+    r"\b(?:execute|grant|revoke|alter|drop|create|call|rename|owner|security|"
+    r"set\s+role|set\s+session)\b", re.I)
+
+
+def _opaque_inert(text, base):
+    return (re.search(r"(?<![\w$])%s(?![\w$])" % re.escape(base), text, re.I) is None
+            and _OPAQUE_ACL_RISK.search(text) is None)
 
 
 def _routine_mentions(statement, base):
@@ -384,9 +426,10 @@ def _routine_created_here(prefix, name, signature, proves_new):
     unexplained statement naming it (ALTER ... RENAME, ...), keeps it
     doubtful.
     """
-    base = _routine_proof_name(name)
-    if base is None:
+    qualified = _routine_qualified(name)
+    if qualified is None:
         return False
+    base = qualified.rsplit(".", 1)[-1]
     found_bare = found_replace = False
     for statement in prefix.split(";"):
         statement = statement.strip()
@@ -395,7 +438,7 @@ def _routine_created_here(prefix, name, signature, proves_new):
         create = _CREATE_ROUTINE.match(statement)
         if create is not None:
             if (create.group("kind") == "function"
-                    and _routine_proof_name(create.group("name")) == base
+                    and _routine_qualified(create.group("name")) == qualified
                     and _routine_param_types(
                         create.group("params"), named=True) == signature):
                 if create.group("replace"):
@@ -405,19 +448,25 @@ def _routine_created_here(prefix, name, signature, proves_new):
             continue
         drop = _DROP_ROUTINE.match(statement)
         if drop is not None:
-            if _routine_proof_name(drop.group("name")) == base:
+            if _routine_base_name(drop.group("name")) in (base, None):
                 return False
             continue
         if not _routine_mentions(statement, base):
             continue
         if (_routine_revoke_targets(statement) is not None
-                or _routine_grant_targets(statement) is not None):
+                or _routine_grant_targets(statement) is not None
+                or _routine_comment(statement)):
             continue
         return False
     if not (found_bare or found_replace):
         return False
     if found_bare:
+        # A bare CREATE fails on an existing routine: whatever the simple
+        # schema, the routine is new with default privileges (#10926).
         return True
+    if _routine_proof_name(name) is None:
+        # OR REPLACE outside public is never proven new (platform schemas).
+        return False
     return bool(proves_new("function", name, ", ".join(signature)))
 
 
@@ -434,11 +483,10 @@ def _new_routine_revoke(statement, prefix, proves_new, proves_revoke):
         return False
     targets, roles = parsed
     for name, signature in targets:
-        if _routine_proof_name(name) is None:
-            return False
         if _routine_created_here(prefix, name, signature, proves_new):
             continue
-        if proves_revoke(name, signature, roles):
+        if (_routine_proof_name(name) is not None
+                and proves_revoke(name, signature, roles)):
             continue
         return False
     return True
@@ -1612,7 +1660,12 @@ def _history_prover(tree, path):
       from every role in `roles`, with no later grant: neither a targeted
       grant nor a broad ``GRANT ... ON ALL FUNCTIONS IN SCHEMA public`` or a
       quoted/dropped/renamed definition grants a proof. The initial privilege
-      state is thus proven, and the current REVOKE removes nothing.
+      state is thus proven, and the current REVOKE removes nothing. A DO
+      block or CALL stays opaque (#10926): before the routine exists in the
+      replay it matters only if it names it (it may then have created it, and
+      only a later bare CREATE restores a proven state); afterwards, unless
+      it names neither the routine nor any DDL, privilege or dynamic keyword,
+      it cancels the proof.
     """
     if not isinstance(path, str) or not path:
         return None, None
@@ -1636,7 +1689,8 @@ def _history_prover(tree, path):
                 # Any tree reader exposing the original grep contract still
                 # yields broad privilege files (plural keywords).
                 found = set()
-                for word in ("functions", "routines", "procedures", "schema"):
+                for word in ("functions", "routines", "procedures", "schema",
+                             "do", "call"):
                     found.update(tree.grep(word, directory))
                 paths = sorted(found)
             broad_cache.append(list(paths))
@@ -1681,25 +1735,26 @@ def _history_prover(tree, path):
         return raw_earlier[candidate]
 
     def migration_statements(candidate):
+        """``(statements, do_bodies)`` of an earlier file, None if unreadable.
+
+        A DO block stays opaque (``__staging_do_<i>__``, body in
+        `do_bodies`): its conditions and dynamic SQL are judged whole by the
+        replay, never flattened into proven statements (#10926).
+        """
         if candidate in parsed_earlier:
             return parsed_earlier[candidate]
-        statements = None
+        result = None
         text = raw_text(candidate)
         if text is not None:
             try:
-                # Conditional DO blocks and dynamic SQL cannot prove a
-                # privilege state: refuse the whole earlier file.
-                top = migrations._lex(text)[1]
-                if not re.search(r"(?:^|;)\s*do\b", top, re.I):
-                    code = _code(text)
-                    parts = [part.strip() for part in code.split(";") if part.strip()]
-                    if not any(re.match(r"(?:execute|call)\b", part, re.I)
-                               for part in parts):
-                        statements = parts
+                bodies = []
+                code = _code(text, opaque_do=bodies)
+                parts = [part.strip() for part in code.split(";") if part.strip()]
+                result = (parts, bodies)
             except (Refused, UnicodeError, ValueError):
-                statements = None
-        parsed_earlier[candidate] = statements
-        return statements
+                result = None
+        parsed_earlier[candidate] = result
+        return result
 
     def proves_revoke(name, signature, roles):
         base = _routine_proof_name(name)
@@ -1709,35 +1764,61 @@ def _history_prover(tree, path):
         if key in revoke_cache:
             return revoke_cache[key]
         result = False
-        created, revoked = False, set()
+        # `unknown`: an opaque file or statement may have created the routine
+        # or changed its privileges; only a later bare CREATE (which fails on
+        # an existing routine, then starts from default privileges) restores
+        # a proven state (#10926).
+        created, revoked, unknown = False, set(), False
         paths = acl_paths(base)
         if len({number for number, _ in paths}) != len(paths):
             # Two files with the same version have no proven application order.
             revoke_cache[key] = False
             return False
         for _earlier, candidate in paths:
-            statements = migration_statements(candidate)
+            parsed = migration_statements(candidate)
             text = raw_text(candidate)
-            if statements is None or text is None:
-                break
+            if parsed is None or text is None:
+                if created or text is None or _routine_mentions(text.lower(), base):
+                    break
+                # Unreadable but silent about the routine before it exists in
+                # the replay: by the absence contract of proves_new, it
+                # cannot have created it (#10926).
+                continue
+            statements, do_bodies = parsed
             # A quoted identifier naming the routine is hidden by the lexer;
             # refuse the proof rather than guess which object it designates.
             if re.search(r'"[^"\n]*\b%s\b[^"\n]*"' % re.escape(base), text, re.I):
                 break
             usable = True
             for statement in statements:
+                opaque = re.fullmatch(r"__staging_do_(\d+)__", statement)
+                if opaque is not None or re.match(r"(?:execute|call)\b", statement):
+                    body = statement if opaque is None else do_bodies[int(opaque.group(1))]
+                    if _opaque_inert(body, base):
+                        continue
+                    if created:
+                        # Conditional or dynamic SQL may touch this ACL.
+                        usable = False
+                        break
+                    if _routine_mentions(body.lower(), base):
+                        # It may create the routine with an unknown ACL.
+                        created, revoked, unknown = False, set(), True
+                    # Otherwise, before the routine exists, it is silent
+                    # about it: it cannot create it (absence contract).
+                    continue
                 create = _CREATE_ROUTINE.match(statement)
                 if create is not None and create.group("kind") == "function":
                     if (_routine_proof_name(create.group("name")) == base
                             and _routine_param_types(
                                 create.group("params"), named=True) == signature
-                            and (create.group("replace") is None or not created)):
+                            and (create.group("replace") is None
+                                 or not (created or unknown))):
                         # A bare CREATE always creates a new routine; an OR
                         # REPLACE with no routine created yet (first history
                         # definition, or after a DROP) also creates one with
                         # default privileges. Replacing an existing routine
                         # preserves its ACL.
-                        created, revoked = True, set()
+                        created, revoked, unknown = True, set(), False
                     continue
                 drop = _DROP_ROUTINE.match(statement)
                 if drop is not None:
@@ -1786,6 +1867,8 @@ def _history_prover(tree, path):
                         else:
                             revoked.difference_update(grantees)
                     continue
+                if _routine_comment(statement):
+                    continue
                 if _routine_mentions(statement, base):
                     # An unrecognised statement naming the routine (ALTER ...
                     # RENAME, COMMENT, DROP of another schema, ...) cancels
@@ -1795,7 +1878,7 @@ def _history_prover(tree, path):
             if not usable:
                 break
         else:
-            result = bool(created and roles <= revoked)
+            result = bool(created and not unknown and roles <= revoked)
         revoke_cache[key] = result
         return result
 
