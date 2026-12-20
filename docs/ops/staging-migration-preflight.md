@@ -209,14 +209,34 @@ with a narrower scope than `migrations.non_additive`:
   unmarked trigger on an existing table remains a relaxation requiring its
   declaration and frozen restore (`rejects_previous_writes`, see above).
 
-A `CREATE OR REPLACE FUNCTION` or `PROCEDURE` is additive only when its name
-is absent from every migration of a lower version in the frozen tree: under
-`OR REPLACE`, a new name creates a new object rather than replacing one. The
+A `CREATE OR REPLACE FUNCTION` or `PROCEDURE` is additive only when the frozen
+tree proves its name absent from every migration of a lower version in the
+same migration directory: under `OR REPLACE`, a new name creates a new object
+rather than replacing one, but `OR REPLACE` alone never proves newness. The
 proof is read from Git at the frozen SHA, never from the worktree; a mention
 in an earlier migration, even in a comment, keeps the routine a relaxation.
-Qualified, quoted and non-simple names are not proven. 0567 and 0575 thus pass
-without a declaration (#7655); 0583/0584 replace the function created by 0567
-and remain declared relaxations.
+The migration directory and number width come from the checked path itself, so
+a project storing three-digit files in `supabase/migrations` gets the same
+proof as ameesh's four-digit `src/ameesh/migrations` (#10921). Qualified
+simple names (`public.f`) are proven by searching the bare name; quoted and
+non-simple names are not proven. 0567 and 0575 thus pass without a
+declaration (#7655); 0583/0584 replace the function created by 0567 and remain
+declared relaxations.
+
+A `REVOKE ALL ON FUNCTION ... FROM ...` is additive only for a routine whose
+privilege state is proven to remove nothing that earlier code could use:
+either the routine was created new earlier in the same migration (a bare
+`CREATE FUNCTION`, or `CREATE OR REPLACE` proven new by the frozen tree), or
+earlier frozen migrations of the same directory created that exact routine
+name and signature and already revoked all privileges from every named role,
+with no later grant of them (a grant to `PUBLIC` restores access to every
+role). `CREATE OR REPLACE` on an existing routine does not make its revoke
+additive; the initial privilege state must be proven from earlier migrations.
+A conditional `DO` block, dynamic SQL or an unparsed broad privilege statement
+in the earlier history grants no proof (#10921). Thus 857 creates its
+`public.google_directory_*` routines and revokes them additively, while 858
+replaces one of them and repeats the same revoke, proven a no-op from 857, so
+only its routine replacement and trigger remain a relaxation.
 
 The complete 799 fixture remains doubtful because its outer DO contains an
 unsupported RAISE EXCEPTION; classifying its new trigger as relaxation does
