@@ -44,6 +44,8 @@ class AutoDrainDueTest(unittest.TestCase):
     def due(self, fp, *, control=None, holds=None, reading=True):
         with mock.patch.object(host_release, "_fresh_reading",
                                return_value={"sampled_ts": NOW} if reading else None), \
+                mock.patch.object(host_release, "governance_drain_blocker",
+                                  return_value=None), \
                 mock.patch.object(host_release.host_idle, "snapshot",
                                   return_value={"vm": fp}):
             return host_release._auto_drain_due(

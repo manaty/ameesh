@@ -1300,6 +1300,17 @@ def elected_names(db) -> list[str]:
     return [row["name"] for row in rows]
 
 
+def governance_names(db) -> list[str]:
+    """The governance roles elected by availability (#7059, #10935).
+
+    A `preference` avatar is a human's presence, not a governance role: it
+    does not merge or hold a mesh duty on the role's behalf. Only `releve:
+    election` roles are kept up until another candidate can take over."""
+    rows = db.query(
+        "SELECT name FROM agent_registry WHERE releve = 'election' ORDER BY name")
+    return [row["name"] for row in rows]
+
+
 def status(db, name: str) -> dict:
     """The observable state of one elected role (`ameesh role status`).
 
