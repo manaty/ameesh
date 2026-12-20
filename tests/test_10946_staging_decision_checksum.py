@@ -7,10 +7,11 @@ par la déclaration du lot 10811 citant #261506, qui avait signé la version 861
 lot/projet/option. Désormais, la décision citée doit porter la somme SHA-256
 exacte du fichier dans son contenu signé approuvé (question, option retenue,
 texte de réponse ou champ structuré) ; une décision sans somme complète est
-refusée faute de preuve, une somme d'une option rejetée n'autorise rien, et le
-refus cite les sommes en présence. Une migration renumérotée prouvée accepte
-aussi la somme gelée du lot porteur (ancien numéro) en plus de la somme
-courante.
+refusée faute de preuve, une somme d'une option rejetée n'autorise rien, et
+plusieurs sommes distinctes dans la portée approuvée sont refusées comme
+ambiguës (une somme alternative ou rejetée ne doit pas autoriser le fichier).
+Une migration renumérotée prouvée accepte aussi la somme gelée du lot porteur
+(ancien numéro) en plus de la somme courante.
 """
 from __future__ import annotations
 
@@ -140,14 +141,39 @@ class DecisionChecksumBindingTests(unittest.TestCase):
                 report = self.run_inventory(view)
                 self.assertTrue(report["allowed"], report)
 
-    def test_any_matching_checksum_among_several_is_enough(self):
-        other = hashlib.sha256(b"rollback file").hexdigest()
-        view = self.view(question=(
-            "Migration sha256 %s ; rollback sha256 %s" % (self.checksum, other)))
-        self.assertTrue(self.run_inventory(view)["allowed"])
-        wrong = self.view(question=(
-            "Migration sha256 %s ; rollback sha256 %s" % (other, other)))
-        self.assertFalse(self.run_inventory(wrong)["allowed"])
+    def test_several_distinct_sums_are_refused_as_ambiguous(self):
+        # Une question qui cite une alternative (A plutôt que B) ou une somme
+        # rejetée à côté de la somme approuvée ne lie pas sans ambiguïté
+        # l'accord au fichier : la porte refuse en nommant les sommes.
+        other = hashlib.sha256(b"alternative or rejected file").hexdigest()
+        cases = (
+            ("question alternative", self.view(question=(
+                "Autoriser A (sha256 %s) plutôt que B (sha256 %s) ?"
+                % (self.checksum, other)))),
+            ("answer rejected sum", self.view(
+                question="Autoriser la migration (sha256 %s) ?" % self.checksum,
+                answer_text="oui sha256 %s ; non à B (sha256 %s)"
+                            % (self.checksum, other))),
+            ("structured list", self.view(
+                extra_answer={"sha256": [self.checksum, other]})),
+        )
+        for label, view in cases:
+            with self.subTest(label=label):
+                report = self.run_inventory(view)
+                self.assertFalse(report["allowed"], report)
+                reason = report["files"][0]["reason"]
+                self.assertIn("decision #42", reason)
+                self.assertIn("signs several sha256 sums", reason)
+                self.assertIn("ambiguous", reason)
+                self.assertIn(self.checksum, reason)
+                self.assertIn(other, reason)
+
+    def test_same_sum_repeated_in_question_and_answer_is_not_ambiguous(self):
+        view = self.view(
+            question="Autoriser la migration (sha256 %s) ?" % self.checksum,
+            answer_text="oui sha256 %s" % self.checksum)
+        report = self.run_inventory(view)
+        self.assertTrue(report["allowed"], report)
 
     def test_proof_metadata_is_not_a_signed_file_sum_and_absence_is_refused(self):
         # digest et signature_key sont des SHA-256 hexadécimaux, mais ils ne

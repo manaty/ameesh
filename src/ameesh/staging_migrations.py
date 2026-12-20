@@ -1769,7 +1769,9 @@ def decision_verifier(db, project, *, public_only=False):
     decision's approved signed content must carry that exact sum — or, for a
     proven renumbering, the carrier lot's frozen file sum (`frozen_checksum`).
     A decision with no full signed SHA-256 is refused (no proof binds it to
-    the file); a mismatch names the file sum(s) and the signed sum(s).
+    the file); several distinct signed sums are refused as ambiguous (an
+    alternative or rejected sum must not authorize the file); a mismatch names
+    the file sum(s) and the signed sum(s).
     """
     def verify(identifier, lot, option, checksum=None, frozen_checksum=None):
         from . import decisions
@@ -1801,11 +1803,17 @@ def decision_verifier(db, project, *, public_only=False):
                     "signed owner agreement attached to carrier lot required: "
                     "decision #%d signs no full sha256 checksum, not file sha256 %s"
                     % (int(identifier), ", ".join(accepted)))
-            if not set(signed) & set(accepted):
+            if len(signed) > 1:
+                return _SignedDecisionRefusal(
+                    "signed owner agreement attached to carrier lot required: "
+                    "decision #%d signs several sha256 sums (%s), ambiguous for "
+                    "file sha256 %s"
+                    % (int(identifier), ", ".join(signed), ", ".join(accepted)))
+            if signed[0] not in accepted:
                 return _SignedDecisionRefusal(
                     "signed owner agreement attached to carrier lot required: "
                     "decision #%d signs sha256 %s, not file sha256 %s"
-                    % (int(identifier), ", ".join(signed), ", ".join(accepted)))
+                    % (int(identifier), signed[0], ", ".join(accepted)))
         return True
     return verify
 

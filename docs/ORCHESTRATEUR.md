@@ -1217,8 +1217,11 @@ restée 4 h fusionnée sans être déployée, actualisées selon le
    option retenue, texte de réponse ou champ structuré) la somme SHA-256
    complète du fichier ; sinon la porte refuse faute de preuve liant l'accord
    au fichier exact, en citant la somme du fichier et la ou les sommes signées.
-   Les sommes d'une option non retenue ne comptent pas, et une somme tronquée
-   n'est pas une somme signée du fichier. Pour une migration renumérotée
+   Les sommes d'une option non retenue ne comptent pas, une somme tronquée
+   n'est pas une somme signée du fichier, et plusieurs sommes distinctes dans
+   la portée approuvée (alternative A/B ou somme rejetée à côté de la somme
+   approuvée) sont refusées comme ambiguës en nommant les sommes. Pour une
+   migration renumérotée
    prouvée, la somme gelée du lot porteur (ancien numéro) est acceptée comme la
    somme courante du fichier renuméroté. Après
    promotion
