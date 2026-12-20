@@ -392,10 +392,73 @@ class ClassificationTests(unittest.TestCase):
             "CREATE OR REPLACE PROCEDURE p() LANGUAGE sql AS $$ SELECT 1 $$;",
             proves_new=lambda kind, name, signature="": kind == "procedure").kind,
             'additive')
-        # Qualified or quoted names are not proven by the frozen-tree search.
+        # Qualified simple names are proven by the frozen-tree search (#10921);
+        # quoted names are still never proven.
+        for proved, kind in ((True, 'additive'), (False, 'relaxation')):
+            with self.subTest(qualified_proved=proved):
+                self.assertEqual(sm.classify(
+                    "CREATE OR REPLACE FUNCTION public.f() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;",
+                    proves_new=lambda kind, name, signature="", value=proved: value).kind,
+                    kind)
         self.assertEqual(sm.classify(
-            "CREATE OR REPLACE FUNCTION public.f() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;",
+            'CREATE OR REPLACE FUNCTION "f"() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;',
             proves_new=lambda kind, name, signature="": True).kind, 'relaxation')
+
+    def test_privilege_removal_on_new_or_already_revoked_routines(self):
+        # #10921: a routine created new earlier in the same file (bare CREATE
+        # or CREATE OR REPLACE proven absent from earlier migrations) can
+        # lose PUBLIC/anon/authenticated privileges additively, including
+        # with a schema-qualified name.
+        qualified = (
+            "CREATE OR REPLACE FUNCTION public.directory_set_role(p_page uuid) "
+            "RETURNS text LANGUAGE plpgsql SECURITY DEFINER AS $$\n"
+            "BEGIN RETURN 'ok'; END $$;\n"
+            "REVOKE ALL ON FUNCTION public.directory_set_role(uuid) "
+            "FROM PUBLIC, anon, authenticated;\n"
+            "GRANT EXECUTE ON FUNCTION public.directory_set_role(uuid) TO service_role;")
+        proved_new = lambda kind, name, signature="": name == "public.directory_set_role"
+        self.assertEqual(sm.classify(qualified, proves_new=proved_new).kind, 'additive')
+        # OR REPLACE is never presumed new without the frozen proof.
+        self.assertEqual(sm.classify(qualified).kind, 'destructive')
+        # A quoted routine name is never proven new.
+        quoted = qualified.replace("public.directory_set_role", '"directory_set_role"')
+        self.assertEqual(sm.classify(quoted, proves_new=lambda *a: True).kind, 'destructive')
+        bare = (
+            "CREATE FUNCTION public.directory_bare(uuid) RETURNS text "
+            "LANGUAGE sql AS $$ SELECT 'ok' $$;\n"
+            "REVOKE ALL ON FUNCTION public.directory_bare(uuid) FROM PUBLIC;")
+        self.assertEqual(sm.classify(bare).kind, 'additive')
+        # A revoke before its creation or on another overload is not covered.
+        before = (
+            "REVOKE ALL ON FUNCTION public.directory_bare(uuid) FROM PUBLIC;\n"
+            "CREATE FUNCTION public.directory_bare(uuid) RETURNS text "
+            "LANGUAGE sql AS $$ SELECT 'ok' $$;")
+        self.assertEqual(sm.classify(before).kind, 'destructive')
+        overload = (
+            "CREATE OR REPLACE FUNCTION public.directory_set_role(p_page uuid) "
+            "RETURNS text LANGUAGE sql AS $$ SELECT 'ok' $$;\n"
+            "REVOKE ALL ON FUNCTION public.directory_set_role(text) FROM PUBLIC;")
+        self.assertEqual(sm.classify(overload, proves_new=proved_new).kind, 'destructive')
+
+        # #10921: a replacement repeating a revoke proven already applied by
+        # earlier migrations removes no privilege; the replacement itself
+        # stays a relaxation.
+        repeated = (
+            "CREATE OR REPLACE FUNCTION public.directory_set_role(p_page uuid) "
+            "RETURNS text LANGUAGE sql AS $$ SELECT 'new' $$;\n"
+            "REVOKE ALL ON FUNCTION public.directory_set_role(uuid) "
+            "FROM PUBLIC, anon, authenticated;")
+        proved_revoke = (lambda name, signature, roles:
+                         name == "public.directory_set_role"
+                         and signature == ("uuid",)
+                         and roles == frozenset({"public", "anon", "authenticated"}))
+        result = sm.classify(repeated, proves_revoke=proved_revoke)
+        self.assertEqual(result.kind, 'relaxation')
+        self.assertNotIn('privilege removed', result.reasons)
+        # The callback is only asked for the exact statement roles/signature.
+        self.assertEqual(sm.classify(
+            repeated.replace("FROM PUBLIC, anon, authenticated", "FROM PUBLIC, anon"),
+            proves_revoke=proved_revoke).kind, 'destructive')
 
     def test_trigger_previous_writes_declaration_and_owner_proof(self):
         for timing in ('BEFORE', 'AFTER'):
@@ -695,6 +758,99 @@ class GitInventoryTests(unittest.TestCase):
         with self.assertRaisesRegex(sm.Refused, 'policy unreadable'):
             sm.inventory(sm.GitTree(str(self.repo), sha), ['sql/1.sql'],
                          signed_decision=lambda *args: False)
+
+    def test_qualified_directory_revoke_and_history_state(self):
+        # #10921: the Directory migrations live in supabase/migrations with
+        # three-digit numbers, outside ameesh's src/ameesh/migrations layout.
+        # 857 introduces public.google_directory_* with CREATE OR REPLACE and
+        # revokes them; 858 replaces one routine and repeats the same revoke,
+        # whose initial state is proven by 857. 858 also creates a trigger on
+        # an existing table, so it stays a declared relaxation.
+        earlier = (
+            "CREATE OR REPLACE FUNCTION public.google_directory_set_role(p_account uuid)\n"
+            "RETURNS text LANGUAGE plpgsql SECURITY DEFINER AS $$\n"
+            "BEGIN RETURN 'ok'; END $$;\n"
+            "REVOKE ALL ON FUNCTION public.google_directory_set_role(uuid)\n"
+            "  FROM PUBLIC, anon, authenticated;\n"
+            "GRANT EXECUTE ON FUNCTION public.google_directory_set_role(uuid)\n"
+            "  TO service_role;\n")
+        later = (
+            "CREATE FUNCTION public.google_directory_invalidate_role_request()\n"
+            "RETURNS trigger LANGUAGE plpgsql AS $$\n"
+            "BEGIN NEW.directory_pending_role := NULL; RETURN NEW; END $$;\n"
+            "CREATE TRIGGER google_directory_invalidate_role_request\n"
+            "BEFORE UPDATE OF role_kind ON public.page_members\n"
+            "FOR EACH ROW EXECUTE FUNCTION public.google_directory_invalidate_role_request();\n"
+            "CREATE OR REPLACE FUNCTION public.google_directory_set_role(p_account uuid)\n"
+            "RETURNS text LANGUAGE plpgsql SECURITY DEFINER AS $$\n"
+            "BEGIN RETURN 'new'; END $$;\n"
+            "REVOKE ALL ON FUNCTION public.google_directory_set_role(uuid)\n"
+            "  FROM PUBLIC, anon, authenticated;\n"
+            "GRANT EXECUTE ON FUNCTION public.google_directory_set_role(uuid)\n"
+            "  TO service_role;\n")
+        path_a = 'supabase/migrations/857_google_directory_role_requests.sql'
+        path_b = 'supabase/migrations/858_google_directory_role_invalidation.sql'
+        self.put(path_a, earlier)
+        self.put(path_b, later)
+        self.put('supabase/rollback/857_restore.sql', '-- reviewed restore\n')
+        self.put('supabase/rollback/858_restore.sql', '-- reviewed restore\n')
+        declarations = {
+            path_a: {'checksum': hashlib.sha256(earlier.encode()).hexdigest(),
+                     'lot': 10535, 'restore': 'supabase/rollback/857_restore.sql'},
+            path_b: {'checksum': hashlib.sha256(later.encode()).hexdigest(),
+                     'lot': 10535, 'restore': 'supabase/rollback/858_restore.sql'},
+        }
+        self.policy(declarations)
+        report = self.run_inventory([path_a, path_b])
+        by_path = {row['path']: row for row in report['files']}
+        self.assertTrue(by_path[path_a]['allowed'], report)
+        self.assertEqual(by_path[path_a]['classification'], 'additive')
+        # Trigger declaration fields are still required before 858 passes.
+        self.assertFalse(by_path[path_b]['allowed'])
+        self.assertIn('rejects_previous_writes', by_path[path_b]['reason'])
+        self.assertNotIn('privilege removed', by_path[path_b]['reason'])
+        self.assertNotIn('destructive', by_path[path_b]['reason'])
+        declarations[path_b].update(
+            rejects_previous_writes=False,
+            previous_writes_justification='The trigger only clears new pending columns')
+        self.policy(declarations)
+        report = self.run_inventory([path_a, path_b])
+        by_path = {row['path']: row for row in report['files']}
+        self.assertTrue(report['allowed'], report)
+        self.assertEqual(by_path[path_b]['classification'], 'relaxation')
+        self.assertNotIn('privilege removed', '; '.join(by_path[path_b]['reasons']))
+
+    def test_repeated_revoke_needs_proven_initial_state(self):
+        # Without an earlier revoke on the exact routine, or after a later
+        # grant to a revoked role, repeating REVOKE remains destructive.
+        self.put('supabase/migrations/100_plain_base.sql',
+                 "CREATE FUNCTION public.plain_fn(uuid) RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;\n")
+        self.put('supabase/migrations/101_plain_later.sql',
+                 "CREATE OR REPLACE FUNCTION public.plain_fn(uuid) RETURNS int LANGUAGE sql AS $$ SELECT 2 $$;\n"
+                 "REVOKE ALL ON FUNCTION public.plain_fn(uuid) FROM anon;\n")
+        self.put('supabase/migrations/110_granted_base.sql',
+                 "CREATE OR REPLACE FUNCTION public.granted_fn(uuid) RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;\n"
+                 "REVOKE ALL ON FUNCTION public.granted_fn(uuid) FROM anon;\n"
+                 "GRANT EXECUTE ON FUNCTION public.granted_fn(uuid) TO anon;\n")
+        self.put('supabase/migrations/111_granted_later.sql',
+                 "CREATE OR REPLACE FUNCTION public.granted_fn(uuid) RETURNS int LANGUAGE sql AS $$ SELECT 2 $$;\n"
+                 "REVOKE ALL ON FUNCTION public.granted_fn(uuid) FROM anon;\n")
+        self.put('supabase/migrations/120_partial_base.sql',
+                 "CREATE OR REPLACE FUNCTION public.partial_fn(uuid) RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;\n"
+                 "REVOKE ALL ON FUNCTION public.partial_fn(uuid) FROM PUBLIC;\n")
+        self.put('supabase/migrations/121_partial_later.sql',
+                 "CREATE OR REPLACE FUNCTION public.partial_fn(uuid) RETURNS int LANGUAGE sql AS $$ SELECT 2 $$;\n"
+                 "REVOKE ALL ON FUNCTION public.partial_fn(uuid) FROM PUBLIC, anon;\n")
+        report = self.run_inventory([
+            'supabase/migrations/101_plain_later.sql',
+            'supabase/migrations/111_granted_later.sql',
+            'supabase/migrations/121_partial_later.sql'])
+        by_path = {row['path']: row for row in report['files']}
+        for path in by_path:
+            with self.subTest(path=path):
+                self.assertFalse(by_path[path]['allowed'])
+                self.assertIn('destructive', by_path[path]['reason'])
+                self.assertIn('privilege removed', by_path[path]['reason'])
 
 
 class DecisionTests(unittest.TestCase):
