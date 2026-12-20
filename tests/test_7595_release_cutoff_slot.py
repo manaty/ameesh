@@ -130,13 +130,23 @@ class EngineSlotTests(unittest.TestCase):
     def test_an_older_skip_leaves_the_later_slot_intact(self):
         slot = self.state(dict(later_slot(), pending_nexlink=pending()))
         source = types.SimpleNamespace(commit="f" * 40)
-        with mock.patch.object(rc, "write_report", return_value="/state/report.json"):
+        seen = []
+
+        def drop(project, row, save):
+            seen.append(dict(row["abandoned_integration"]))
+            row.pop("abandoned_integration")
+            save()
+            return "dropped"
+
+        with mock.patch.object(rc, "write_report", return_value="/state/report.json"), \
+                mock.patch.object(nx, "drop_abandoned", side_effect=drop):
             nx._skip_cutoff(self.cfg, None, self.project, slot, 100.0, "11:00",
                             source, 300.0, lambda: None, version="11bo",
                             head="c" * 40, base=BASE)
         self.assertEqual((slot["last_cutoff"], slot["last_result"], slot["last_label"]),
                          (LATER, "released", "12:00"))
         self.assertNotIn("pending_nexlink", slot)
+        self.assertEqual(seen, [{"ref": "integration/release-11bo", "sha": SHA}])
 
     def test_a_missed_cutoff_records_its_label(self):
         slot = self.state({"pending_nexlink": pending()})
