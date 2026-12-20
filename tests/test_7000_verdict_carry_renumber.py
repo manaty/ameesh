@@ -51,6 +51,19 @@ class RenumberingTest(unittest.TestCase):
     ROLL = "supabase/rollback/%s_restore.sql"
     TEST = "supabase/tests/%s_hub_service_test.sql"
 
+    def test_identical_renamed_migration_and_companion_keep_verdict(self):
+        frozen = self.rename()
+        ok, why, adaptation = self.carriable(frozen)
+        self.assertTrue(ok and adaptation, why)
+
+    def test_identical_rename_without_number_in_contents_keeps_verdict(self):
+        _put(self.root, self.MIG % "784", "SELECT 1;\n")
+        _put(self.root, self.ROLL % "784", "SELECT 2;\n")
+        self.reviewed = _commit(self.root, "contents without number")
+        frozen = self.rename()
+        ok, why, adaptation = self.carriable(frozen)
+        self.assertTrue(ok and adaptation, why)
+
     def setUp(self) -> None:
         self.repo = Repo()
         self.addCleanup(self.repo.cleanup)
