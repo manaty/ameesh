@@ -259,14 +259,36 @@ class TransferTest(PgTestCase):
         self.assertEqual(self.numbers(self.member), [850])
         self.assertEqual(self.notices, [])
 
-    def test_validated_holder_keeps_its_number(self):
+    def test_queued_validated_holder_keeps_its_number(self):
         self.db.execute("UPDATE work_items SET state = 'validated' WHERE id = %s",
                         (self.holder["id"],))
-        self.assertRefused("is validated")
+        self.db.execute("INSERT INTO merge_queue (work_item_id, target, frozen_sha, queued_by)"
+                        " VALUES (%s, %s, %s, %s)",
+                        (self.holder["id"], "develop", "a" * 40, "test"))
+        self.assertRefused("is queued")
+
+    def test_landed_validated_holder_keeps_its_number(self):
+        self.db.execute("UPDATE work_items SET state = 'validated' WHERE id = %s",
+                        (self.holder["id"],))
+        self.db.execute("INSERT INTO merge_queue (work_item_id, target, frozen_sha, queued_by, state)"
+                        " VALUES (%s, %s, %s, %s, 'landed')",
+                        (self.holder["id"], "develop", "a" * 40, "test"))
+        self.assertRefused("is queued")
+
+    def test_ejected_validated_holder_cedes_its_number(self):
+        self.db.execute("UPDATE work_items SET state = 'validated' WHERE id = %s",
+                        (self.holder["id"],))
+        self.db.execute("INSERT INTO merge_queue (work_item_id, target, frozen_sha, queued_by, state)"
+                        " VALUES (%s, %s, %s, %s, 'ejected')",
+                        (self.holder["id"], "develop", "a" * 40, "test"))
+        self.take()
+        self.assertEqual(self.numbers(self.holder), [])
+        self.assertEqual(self.numbers(self.member), [847, 850])
+        self.assertEqual(self.notices, [(self.holder["id"], self.member["id"])])
 
     def test_more_urgent_offqueue_holder_cedes_its_number(self):
         # #10865 : la priorité ne protège plus un détenteur hors de la file
-        # de fusion ; seuls validated ou un lot de la vague peuvent atterrir.
+        # de fusion ; les lots en file ou dans la vague peuvent atterrir.
         self.db.execute("UPDATE work_items SET state = 'waiting_human', priority = 1"
                         " WHERE id = %s", (self.holder["id"],))
         self.take()
@@ -275,14 +297,16 @@ class TransferTest(PgTestCase):
         self.assertEqual(self.notices, [(self.holder["id"], self.member["id"])])
         self.assertIn("P1, waiting_human", self.events(self.holder)[-1])
 
-    def test_frozen_and_reviewed_holder_keeps_its_number(self):
-        # a quorum not yet synchronised to `validated`: the lot is still qa
+    def test_frozen_and_reviewed_offqueue_holder_cedes(self):
+        # A review alone does not put the holder in the queue.
         self.db.execute("UPDATE work_items SET state = 'qa' WHERE id = %s", (self.holder["id"],))
         for kind, verdict in (("frozen", None), ("verdict", "ok")):
             self.db.execute("INSERT INTO work_item_milestones (work_item_id, kind, sha, actor,"
                             " verdict) VALUES (%s, %s, %s, 'dev', %s)",
                             (self.holder["id"], kind, "b" * 40, verdict))
-        self.assertRefused("frozen at bbbbbbbbbbbb with an ok review")
+        self.take()
+        self.assertEqual(self.numbers(self.holder), [])
+        self.assertEqual(self.numbers(self.member), [847, 850])
 
     def test_frozen_holder_without_review_cedes(self):
         self.db.execute("UPDATE work_items SET state = 'qa' WHERE id = %s", (self.holder["id"],))
@@ -328,6 +352,10 @@ class TransferTest(PgTestCase):
 
     def test_two_concurrent_compositions_have_one_winner(self):
         other = self.lot("other", 851, "validated", 2)
+        for lot in (self.member, other):
+            self.db.execute("INSERT INTO merge_queue (work_item_id, target, frozen_sha, queued_by)"
+                            " VALUES (%s, %s, %s, %s)",
+                            (lot["id"], "develop", "a" * 40, "test"))
         barrier = threading.Barrier(2)
         won, lost = [], []
 
@@ -352,7 +380,7 @@ class TransferTest(PgTestCase):
         self.assertEqual(len(won), 1, (won, lost))
         self.assertEqual(len(lost), 1, (won, lost))
         self.assertIn("already reserved by lot #%s" % won[0], lost[0][1])
-        self.assertIn("not preempted: holder #%s is validated" % won[0], lost[0][1])
+        self.assertIn("not preempted: holder #%s is queued" % won[0], lost[0][1])
         holder = storage.of(self.db).work.migration_holder(847, "manaty/nexlink")
         self.assertEqual(int(holder["id"]), won[0])
         self.assertEqual(len(self.notices), 1)

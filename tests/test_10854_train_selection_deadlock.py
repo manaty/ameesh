@@ -224,7 +224,10 @@ class WaveTransferTest(transfer_10724.TransferTest):
     def test_validated_holder_outside_the_wave_keeps_its_number(self):
         self.db.execute("UPDATE work_items SET state = 'validated' WHERE id = %s",
                         (self.holder["id"],))
-        with self.assertRaisesRegex(work.WorkError, "not preempted: holder #%s is validated"
+        self.db.execute("INSERT INTO merge_queue (work_item_id, target, frozen_sha, queued_by)"
+                        " VALUES (%s, %s, %s, %s)",
+                        (self.holder["id"], "develop", "a" * 40, "test"))
+        with self.assertRaisesRegex(work.WorkError, "not preempted: holder #%s is queued"
                                     % self.holder["id"]):
             self.take({self.member["id"] + 100})
         self.assertEqual(self.numbers(self.holder), [847])
