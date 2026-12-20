@@ -285,11 +285,11 @@ class Runtime:
         found = train_ci.deferred_source_member(
             self.repository.clone.path, plan, self.ci_adapter.workflows, rows)
         if found is not None:
-            self._defer_member(found[0], found[1])
+            self._defer_member(found[0], found[1], plan.get("created_ts"))
         row, reason, status = train_ci.privacy_preflight(
             self.repository.clone.path, plan, self.ci_adapter.workflows, rows)
         if status == "faults":
-            self._defer_member(row, reason)
+            self._defer_member(row, reason, plan.get("created_ts"))
         if status == "unattributable":
             raise TrainError("train privacy preflight: %s" % (reason or status))
         if status == "incomplete":
@@ -298,11 +298,12 @@ class Runtime:
             raise TrainError("train privacy preflight incomplete: %s"
                              % (reason or "preuve incomplète"))
 
-    def _defer_member(self, row, reason):
+    def _defer_member(self, row, reason, attempt=None):
         """Journal the deferral once and raise it for the composing engine."""
         note = getattr(self.admissions, "note_deferred", None)
         if callable(note):
-            problem = note(row, reason)
+            suffix = " [composition %s]" % attempt if attempt is not None else ""
+            problem = note(row, reason + suffix)
             if problem:
                 self.notify("deferred lot #%s note not written: %s"
                             % (row.get("work_item_id"), problem), row)

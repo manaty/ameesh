@@ -34,3 +34,21 @@ class RecentAuthorTest(unittest.TestCase):
         self.assertTrue(_recent_author_activity(row, [], [{"actor": "author", "at_ts": 70}], 74, 30))
         self.assertFalse(_recent_author_activity(row, [], [], 74, 30))
         self.assertFalse(_recent_author_activity({"assignee": "author", "branch_head_ts": 80}, [], [], 74, 30))
+
+
+class RuntimeDeferralTest(unittest.TestCase):
+    def test_preflight_receipts_distinguish_compositions(self):
+        from unittest import mock
+        from ameesh import train, train_runtime
+        runtime = object.__new__(train_runtime.Runtime)
+        runtime.admissions = mock.Mock()
+        runtime.admissions.note_deferred.return_value = ""
+        runtime.notify = mock.Mock()
+        row = {"work_item_id": 1, "generation": 1, "frozen_id": 1,
+               "frozen_sha": "a" * 40, "target": "main", "source": "repo"}
+        for attempt in (3600, 3601):
+            with self.assertRaises(train.MemberDeferred):
+                runtime._defer_member(row, "CI source changed", attempt)
+        notes = [call.args[1] for call in runtime.admissions.note_deferred.call_args_list]
+        self.assertEqual(notes, ["CI source changed [composition 3600]",
+                                 "CI source changed [composition 3601]"])

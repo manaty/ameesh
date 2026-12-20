@@ -222,7 +222,7 @@ class EngineDeferralTest(test_1467_train_runtime.TrainRuntimeTest):
         self.assertEqual(state["selection"][0]["admission"], list(train.identity(first)))
         self.assertIn("source CI auditée changée", state["selection"][0]["reason"])
         self.admissions.note_deferred.assert_called_once_with(
-            first, "source CI auditée changée")
+            first, "source CI auditée changée [composition 3600]")
         self.assertEqual(self.repository.publish.call_count, 1)
 
     def test_an_abstaining_preflight_publishes_every_member(self):
