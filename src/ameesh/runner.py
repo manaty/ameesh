@@ -8617,6 +8617,20 @@ class AgentWorker(threading.Thread):
         # #8112 : même sans page pleine, le budget de 20 Ko peut s'épuiser
         # avant le courrier du jour situé en fin de page : priorité stable.
         messages = mail.priority_order(messages, mail.day_start())
+        # #10911 : une sonde de santé (#1155, #10086) se solde sans tour de
+        # modèle, avant tout autre courrier et hors fenêtre de regroupement.
+        # Sinon un courrier de lot plus ancien ouvrait un long tour (relecture
+        # de 5 min, staging 2.43.17 sur agents-3) et la sonde, déjà en attente,
+        # n'était accusée qu'après son délai de 300 s. Le reste du courrier
+        # passe au tour suivant, sans attendre.
+        if not getattr(self.runner, "mediated", False):
+            sondes = [m for m in messages
+                      if not mail.passive_reason(m)
+                      and mail.executor_probe(m, self.name)]
+            if sondes:
+                self.nudged = False
+                self._reprise_attach = False
+                return self._courrier_spec("mail", sondes)
         humans = [m for m in messages
                   if self._from_human(m) and not mail.passive_reason(m)
                   and not mail.is_decision_answer(m)]
