@@ -749,6 +749,10 @@ _JS_GUARD = (
     "scripts/client-confidentiality-guard.mjs",
     "scripts/client-confidentiality.fingerprints",
 )
+#: #10893 : délai de la convention historique de secours (aucun contrat de
+#: projet déclaré). Un projet déclare son contrôle et son délai ; le cœur n'a
+#: pas de défaut implicite.
+_CONVENTIONAL_CHECK_TIMEOUT = 300
 
 
 @dataclass(frozen=True)
@@ -764,13 +768,14 @@ class TrustedCheck:
     ``{range}`` (``base..head``), ``{python}``, ``{node}``.
 
     Sortie 0 = vert, 1 = rouge (findings lisibles), autre = preuve
-    incomplète : aucun lot n'est alors attribué.
+    incomplète : aucun lot n'est alors attribué. ``timeout`` (secondes) est
+    déclaré par le contrat du projet, sans défaut implicite du cœur (#10893).
     """
 
     name: str
     files: tuple[str, ...]
     argv: tuple[str, ...]
-    timeout: int = 120
+    timeout: int
 
     def __post_init__(self):
         if not isinstance(self.name, str) or not self.name.strip():
@@ -871,6 +876,7 @@ def _conventional_check(repo, base):
             argv=("{python}", "{trusted}/" + _AMEESH_GUARD[0], "--root", "{root}",
                   "--fingerprints", "{trusted}/" + _AMEESH_GUARD[1],
                   "--commits", "{range}"),
+            timeout=_CONVENTIONAL_CHECK_TIMEOUT,
         )
     if all(path in names for path in _JS_GUARD):
         return TrustedCheck(
@@ -878,6 +884,7 @@ def _conventional_check(repo, base):
             files=_JS_GUARD,
             argv=("{node}", "{trusted}/" + _JS_GUARD[0],
                   "--messages", "{range}"),
+            timeout=_CONVENTIONAL_CHECK_TIMEOUT,
         )
     return None
 
@@ -893,7 +900,13 @@ def _copy_trusted(repo, base, check, trusted):
 
 
 def _run_check(check, *, repo, trusted, worktree, base, head):
-    """Joue le contrôle de confiance ; rend ``(code, sortie)`` lisible."""
+    """Joue le contrôle de confiance ; rend ``(code, sortie, rejouable)``.
+
+    ``rejouable`` n'est vrai que pour un dépassement du délai (#10893), seule
+    preuve incomplète dont une seconde tentative peut changer l'issue : un
+    contrat invalide, une garde absente ou une sortie illisible sont
+    déterministes et ne sont pas rejoués.
+    """
     argv = _check_argv(check, trusted=trusted, root=worktree, base=base, head=head)
     env = {"PATH": os.environ.get("PATH") or os.defpath,
            "HOME": os.path.dirname(trusted), "TMPDIR": os.path.dirname(trusted),
@@ -904,16 +917,16 @@ def _run_check(check, *, repo, trusted, worktree, base, head):
         proc = subprocess.run(argv, cwd=worktree, env=env, stdin=subprocess.DEVNULL,
                               capture_output=True, timeout=check.timeout)
     except FileNotFoundError:
-        return 2, "interpréteur ou commande absente : %s" % argv[0]
+        return 2, "interpréteur ou commande absente : %s" % argv[0], False
     except subprocess.TimeoutExpired:
-        return 2, "contrôle %s expiré après %d s" % (check.name, check.timeout)
+        return 2, "contrôle %s expiré après %d s" % (check.name, check.timeout), True
     except OSError as exc:
-        return 2, "contrôle %s impossible : %s" % (check.name, exc)
+        return 2, "contrôle %s impossible : %s" % (check.name, exc), False
     output = (proc.stderr or b"").decode("utf-8", "replace")
     output += "\n" + (proc.stdout or b"").decode("utf-8", "replace")
     if proc.returncode not in (0, 1):
-        return 2, output.strip()[-400:] or "code %d" % proc.returncode
-    return proc.returncode, output
+        return 2, output.strip()[-400:] or "code %d" % proc.returncode, False
+    return proc.returncode, output, False
 
 
 _FINDING_COMMIT = re.compile(
@@ -1081,7 +1094,12 @@ def _is_ancestor(repo, sha, base):
     return bool(sha) and _git_ok(repo, "merge-base", "--is-ancestor", sha, base)
 
 
-def _privacy_verdict(repo, plan, workflows, rows, *, check=None, log=None):
+def _privacy_incomplete(why, *, retryable=False):
+    return {"faults": {}, "why": why, "status": "incomplete",
+            "retryable": retryable}
+
+
+def _privacy_verdict_once(repo, plan, workflows, rows, *, check=None, log=None):
     """#10599 : attribue les findings de confidentialité aux membres du train.
 
     Une tête verte ne nomme personne. Un rouge est attribué au delta exact du
@@ -1106,8 +1124,7 @@ def _privacy_verdict(repo, plan, workflows, rows, *, check=None, log=None):
             return {"faults": {}, "why": "", "status": "green"}
     for item in checks:
         if not isinstance(item, TrustedCheck):
-            return {"faults": {}, "why": "contrôle de confiance invalide",
-                    "status": "incomplete"}
+            return _privacy_incomplete("contrôle de confiance invalide")
     # Chemins réels : la garde Node compare `process.argv[1]` à
     # `import.meta.url` (chemin résolu) ; un TMPDIR symbolique ferait sauter
     # son `main` en silence avec un code 0.
@@ -1117,8 +1134,7 @@ def _privacy_verdict(repo, plan, workflows, rows, *, check=None, log=None):
     try:
         ranges = _member_ranges(repo_path, plan, rows)
         if len(ranges) != len(rows):
-            return {"faults": {}, "why": "delta d'un membre illisible",
-                    "status": "incomplete"}
+            return _privacy_incomplete("delta d'un membre illisible")
         commits = {lot: info["commits"] for lot, info in ranges.items()}
         paths = {lot: info["paths"] for lot, info in ranges.items()}
         for index, item in enumerate(checks):
@@ -1127,8 +1143,7 @@ def _privacy_verdict(repo, plan, workflows, rows, *, check=None, log=None):
             try:
                 _copy_trusted(repo_path, base, item, trusted)
             except TrainError as exc:
-                return {"faults": {}, "why": "preuve incomplète : %s" % exc,
-                        "status": "incomplete"}
+                return _privacy_incomplete("preuve incomplète : %s" % exc)
             if head_root is None:
                 head_root = os.path.join(tmp, "head")
                 head_add = subprocess.run(
@@ -1136,20 +1151,19 @@ def _privacy_verdict(repo, plan, workflows, rows, *, check=None, log=None):
                      "--quiet", head_root, head],
                     capture_output=True, timeout=120)
                 if head_add.returncode:
-                    return {"faults": {}, "why": "worktree de la tête impossible",
-                            "status": "incomplete"}
+                    return _privacy_incomplete("worktree de la tête impossible")
                 worktrees.append(head_root)
-            rc, output = _run_check(item, repo=repo_path, trusted=trusted,
-                                    worktree=head_root, base=base, head=head)
+            rc, output, retryable = _run_check(
+                item, repo=repo_path, trusted=trusted, worktree=head_root,
+                base=base, head=head)
             if rc == 0:
                 continue
             if rc != 1:
-                return {"faults": {}, "why": "preuve incomplète : %s" % output,
-                        "status": "incomplete"}
+                return _privacy_incomplete("preuve incomplète : %s" % output,
+                                           retryable=retryable)
             findings = _parse_findings(output)
             if not findings:
-                return {"faults": {}, "why": "rouge sans finding lisible",
-                        "status": "incomplete"}
+                return _privacy_incomplete("rouge sans finding lisible")
             # Base déjà fautive : la base n'est relue qu'après un rouge, et
             # ses findings sont hérités, jamais attribués à un membre.
             if base_root is None:
@@ -1159,15 +1173,15 @@ def _privacy_verdict(repo, plan, workflows, rows, *, check=None, log=None):
                      "--quiet", base_root, base],
                     capture_output=True, timeout=120)
                 if base_add.returncode:
-                    return {"faults": {}, "why": "worktree de la base impossible",
-                            "status": "incomplete"}
+                    return _privacy_incomplete("worktree de la base impossible")
                 worktrees.append(base_root)
-            base_rc, base_output = _run_check(
+            base_rc, base_output, base_retryable = _run_check(
                 item, repo=repo_path, trusted=trusted, worktree=base_root,
                 base=base, head=base)
             if base_rc not in (0, 1):
-                return {"faults": {}, "why": "preuve incomplète (base) : %s"
-                        % base_output, "status": "incomplete"}
+                return _privacy_incomplete("preuve incomplète (base) : %s"
+                                           % base_output,
+                                           retryable=base_retryable)
             base_findings = _parse_findings(base_output) if base_rc == 1 else []
             sensitive_paths = {f["value"] for f in findings + base_findings
                                if f["kind"] == "path" and f["line"] == 0}
@@ -1206,8 +1220,8 @@ def _privacy_verdict(repo, plan, workflows, rows, *, check=None, log=None):
                 if line > 0:
                     blame = _blame_commit(repo_path, head, path, line)
                     if not blame:
-                        return {"faults": {}, "why": "blame illisible : %s"
-                                % _masked_path(path, line), "status": "incomplete"}
+                        return _privacy_incomplete(
+                            "blame illisible : %s" % _masked_path(path, line))
                     mapped = [lot for lot in _commit_owners(blame, commits)
                               if lot in owners] or _commit_owners(blame, commits)
                     if mapped:
@@ -1244,8 +1258,8 @@ def _privacy_verdict(repo, plan, workflows, rows, *, check=None, log=None):
                 return {"faults": blamed, "why": "", "status": "faults"}
         return {"faults": {}, "why": "", "status": "green"}
     except Exception as exc:  # noqa: BLE001 - un contrôle illisible ne nomme personne
-        return {"faults": {}, "why": "preuve incomplète : %s: %s"
-                % (type(exc).__name__, str(exc)[:200]), "status": "incomplete"}
+        return _privacy_incomplete(
+            "preuve incomplète : %s: %s" % (type(exc).__name__, str(exc)[:200]))
     finally:
         for root in worktrees:
             try:
@@ -1254,6 +1268,22 @@ def _privacy_verdict(repo, plan, workflows, rows, *, check=None, log=None):
             except (OSError, subprocess.SubprocessError):
                 pass
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _privacy_verdict(repo, plan, workflows, rows, *, check=None, log=None):
+    """#10599/#10893 : rejoue une seule fois un contrôle expiré.
+
+    Un contrôle expiré ou illisible n'est jamais un vert. Seul un dépassement
+    du délai est rejoué ; une preuve incomplète déterministe (contrat invalide,
+    garde absente, delta illisible) ne l'est pas. Si la preuve reste
+    incomplète, le prévol retient la composition sans nommer de lot.
+    """
+    verdict = _privacy_verdict_once(repo, plan, workflows, rows,
+                                    check=check, log=log)
+    if verdict["status"] != "incomplete" or not verdict.get("retryable"):
+        return verdict
+    return _privacy_verdict_once(repo, plan, workflows, rows,
+                                 check=check, log=log)
 
 
 def privacy_check_faults(path, plan, workflows, rows, *, check=None, log=None):
@@ -1283,23 +1313,47 @@ def _privacy_reason(check_name, row, findings):
                sample, more))
 
 
-def privacy_preflight(path, plan, workflows, rows, *, check=None, log=None):
-    """#10599 : prévol du train ; rend ``(row, reason, status)``.
+def _privacy_check_name(check, workflows):
+    if check is not None:
+        name = getattr(check, "name", "")
+        if isinstance(name, str) and name.strip():
+            return name
+    for item in trusted_checks(workflows):
+        name = getattr(item, "name", "")
+        if isinstance(name, str) and name.strip():
+            return name
+    return "confidentialite"
 
-    Seul un rouge attribuable nomme un lot (``row`` non nul). Une preuve
-    incomplète ou un finding hérité ne nomme personne ; un rouge non
-    attribuable nomme personne et n'est pas un vert (``status`` le dit).
+
+def _privacy_incomplete_reason(check_name, plan, rows, why):
+    head = str(plan.get("head") or "")[:12]
+    return ("contrôle de confidentialité (%s) non concluant à la tête composée "
+            "%s (%d lot(s)) : %s ; aucun lot nommé, composition retenue sans "
+            "publication"
+            % (check_name, head or "?", len(rows), why or "preuve incomplète"))
+
+
+def privacy_preflight(path, plan, workflows, rows, *, check=None, log=None):
+    """#10599/#10893 : prévol du train ; rend ``(row, reason, status)``.
+
+    Un rouge attribuable nomme le lot fautif et lui seul. Une preuve
+    incomplète (délai dépassé après une seconde tentative, contrat invalide,
+    garde absente) est une propriété de la tête composée, pas d'un membre :
+    elle ne nomme aucun lot et retient la composition sans publication
+    (``status`` vaut ``incomplete``). Un rouge non attribuable nomme personne
+    et n'est pas un vert ; un finding hérité ne nomme personne.
     """
     verdict = _privacy_verdict(path, plan, workflows, rows, check=check, log=log)
+    name = _privacy_check_name(check, workflows)
+    if verdict["status"] == "incomplete":
+        return None, _privacy_incomplete_reason(
+            name, plan, rows, verdict["why"]), "incomplete"
     if verdict["status"] != "faults":
         return None, verdict["why"], verdict["status"]
     faults = verdict["faults"]
     row = min((r for r in rows if r.get("work_item_id") in faults),
               key=lambda r: (int(r["work_item_id"]), str(r.get("frozen_sha") or "")))
-    names = ((check.name,) if check is not None else
-             tuple(item.name for item in trusted_checks(workflows)) or
-             ("confidentialite",))
-    return row, _privacy_reason(names[0], row, faults[row["work_item_id"]]), "faults"
+    return row, _privacy_reason(name, row, faults[row["work_item_id"]]), "faults"
 
 
 def deferred_privacy_member(path, plan, workflows, rows):
@@ -1310,8 +1364,7 @@ def deferred_privacy_member(path, plan, workflows, rows):
     faults = verdict["faults"]
     row = min((r for r in rows if r.get("work_item_id") in faults),
               key=lambda r: (int(r["work_item_id"]), str(r.get("frozen_sha") or "")))
-    checks = trusted_checks(workflows)
-    name = checks[0].name if checks else "confidentialite"
+    name = _privacy_check_name(None, workflows)
     return row, _privacy_reason(name, row, faults[row["work_item_id"]])
 
 
