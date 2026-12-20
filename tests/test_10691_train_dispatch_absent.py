@@ -79,6 +79,10 @@ class EngineDispatchTest(unittest.TestCase):
         state = self.ports.document
         self.assertEqual(state["phase"], "ci-intent")
         self.assertEqual(state["phase_started_ts"], 7200)
+        self.assertEqual((state["ci_dispatch"]["since"], state["ci_dispatch"]["at"]),
+                         (7200, 7200))
+        self.assertFalse(self.engine._never_dispatched(
+            state, {"status": "absent", "no_run": True}, 7202))
         db = test_6014_release_missed.TrainPausedAlertTest.Db([
             {"target_key": "nexlink:develop", "revision": 1, "document": state}])
         self.assertEqual(exploitation._train_stuck(db, 7202), [])
@@ -87,10 +91,26 @@ class EngineDispatchTest(unittest.TestCase):
         self.engine.step(7300)
         self.assertEqual(self.ports.document["phase_started_ts"], 7200)
 
+    def test_slow_composition_does_not_consume_run_bound(self):
+        self.make(mock.Mock())
+        compose = self.ports.compose
+
+        def slow_compose(*args, **kwargs):
+            self.now = 7200
+            return compose(*args, **kwargs)
+
+        self.ports.compose = slow_compose
+        self.engine.step(3600)
+        state = self.ports.document
+        self.assertEqual(state["ci_pushed_ts"], 7200)
+        self.assertIsNone(self.engine._run_unfindable(
+            state, {"status": "absent", "pending": False}, 7202))
+
     def test_repeated_unsent_keeps_its_first_instant(self):
         self.make(mock.Mock(side_effect=train.DispatchNotSent("gh down")))
         self.engine.step(3600)
         self.assertEqual(self.ports.document["phase_started_ts"], 3600)
+        self.now = 3700
         self.engine.step(3700)
         self.assertEqual(self.ports.document["phase_started_ts"], 3600)
         dispatch = self.ports.document["ci_dispatch"]

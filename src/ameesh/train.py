@@ -439,7 +439,7 @@ class Engine:
         previous = state.get("ci_dispatch")
         # Persist before every dispatch, including the first: an interruption
         # after the external call must never look like a proven unsent call.
-        state["ci_dispatch"] = dict(previous or {}, state="sending", at=now)
+        state["ci_dispatch"] = dict(previous or {}, state="sending", at=self._clock())
         state = self._save(state)
         try:
             self.ports.start_ci(state["plan"])
@@ -453,7 +453,7 @@ class Engine:
         state["phase"] = "ci"
         # #10823 : publication et dispatch confirmés ; l'heure persiste pour
         # qu'un nouveau détenteur relise la même borne.
-        state["ci_pushed_ts"] = now
+        state["ci_pushed_ts"] = self._clock()
         state = self._save(state)
         owed = self._owes_runs(state)
         if owed is not False:
@@ -469,7 +469,8 @@ class Engine:
     def _dispatch_failed(self, state, kind, exc, now):
         previous = state.get("ci_dispatch")
         previous = previous if isinstance(previous, dict) else {}
-        state["ci_dispatch"] = dict(state=kind, since=previous.get("since", now), at=now,
+        at = self._clock()
+        state["ci_dispatch"] = dict(state=kind, since=previous.get("since", at), at=at,
                                     attempts=int(previous.get("attempts", 0)) + 1,
                                     error=str(exc)[:500])
         state = self._save(state)
@@ -857,7 +858,7 @@ class Engine:
                         state = abandoned.pop("state")
                         return abandoned
                 state["phase"] = "ci-intent"
-                state["ci_dispatch"] = {"state": "unsent", "since": now}
+                state["ci_dispatch"] = {"state": "unsent", "since": self._clock()}
                 state = self._save(state)
                 if state.get("abandon_request"):
                     abandoned = self._requested_abandon(state, now)
