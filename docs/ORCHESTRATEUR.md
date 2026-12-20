@@ -1200,8 +1200,18 @@ restée 4 h fusionnée sans être déployée, actualisées selon le
    gelée du lot porteur (ou de la cible/base si elle y a été déclarée
    d'abord), aux renommages et au checksum renuméroté près ; seuls
    `decision`, `approval_option` et ce checksum mécanique peuvent suivre
-   (#10702, #10865). Une autorisation de staging signée qui nomme l'ancien
-   numéro (déclaration et décision owner) suit ainsi la migration
+   (#10702, #10865). Depuis #10925, la déclaration renumérotée peut aussi
+   changer `lot` vers le lot porteur d'une décision owner signée qui couvre
+   la même migration (même SQL gelé, même lien de checksum), la porte
+   revérifiant `decision` et `approval_option` pour ce nouveau lot par la
+   preuve signée ordinaire, et recevoir les champs trigger
+   `rejects_previous_writes` et `previous_writes_justification` absents de la
+   déclaration gelée ; des champs trigger déjà gelés restent fixes, et tout
+   autre changement de cœur ou changement de lot sans décision signée valide
+   sur le nouveau lot est refusé (le liage vaut aussi pour la déclaration
+   renumérotée d'une migration additive, même si celle-ci n'en exige pas).
+   Une autorisation de staging signée qui nomme l'ancien numéro
+   (déclaration et décision owner) suit ainsi la migration
    renumérotée ; toute autre correspondance est refusée. Le contrat historique
    des décisions owner est préservé (lot porteur, projet, option signée et
    preuve) : leur texte signé n'a pas à citer chemin ni checksum, les

@@ -1069,9 +1069,6 @@ def check(path, data, policy, *, read_file, signed_decision, proves_new=None,
                           proves_revoke=proves_revoke)
     except UnicodeError:
         result = Classification("unknown", ("SQL is not UTF-8",))
-    if result.kind == "additive" and not result.creates_trigger:
-        return result
-    reason = "%s: %s (%s)" % (path, result.kind, "; ".join(result.reasons))
     checksum = hashlib.sha256(data).hexdigest()
     declarations = policy.get("declarations", {})
     if not isinstance(declarations, dict):
@@ -1081,6 +1078,11 @@ def check(path, data, policy, *, read_file, signed_decision, proves_new=None,
     if bind_declaration is not None and isinstance(declaration, dict):
         declaration_path, declaration = bind_declaration(
             path, declaration_path, declaration, data)
+    if result.kind == "additive" and not result.creates_trigger:
+        # An additive migration needs no declaration; a renumbered declaration
+        # is still bound to the carrier lot's frozen one (#10925).
+        return result
+    reason = "%s: %s (%s)" % (path, result.kind, "; ".join(result.reasons))
     if not isinstance(declaration, dict) or declaration.get("checksum") != checksum:
         raise Refused(reason + "; missing declaration for this checksum")
     if declaration_path != path:
@@ -1424,16 +1426,22 @@ def _substitute_declaration(value, pattern, names):
     return value
 
 
+_TRIGGER_DECLARATION_FIELDS = (
+    "rejects_previous_writes", "previous_writes_justification")
+
+
 def _core_declaration(entry):
-    # #10702: only decision and approval_option may change mechanically;
-    # #10865: the checksum follows a proven deterministic renumbering.
+    # #10702: decision and approval_option may change mechanically;
+    # #10865: the checksum follows a proven deterministic renumbering;
+    # #10925: carrier lot and trigger fields have their own check below.
     return {key: value for key, value in entry.items()
             if key not in ("decision", "approval_option", "checksum")}
 
 
 def _bind_renumbered_declaration(tree, path, data, declaration,
-                                 declaration_path, renumberings):
-    """#10710, #10865: link a renumbered declaration to the carrier lot's frozen one.
+                                 declaration_path, renumberings,
+                                 signed_decision=None):
+    """#10710, #10865, #10925: link a renumbered declaration to the carrier lot's frozen one.
 
     Historical declarations outside renumbering keep the reviewed-policy
     contract. When the train moved a file old -> new, the declaration now
@@ -1442,10 +1450,17 @@ def _bind_renumbered_declaration(tree, path, data, declaration,
     bytes must be the frozen migration bytes, or exactly their deterministic
     renumbering (#10865: renamed basenames substituted, own number rewritten
     in comment lines only). Decision fields and approval_option may still
-    follow #10702; the checksum may follow the transformed bytes only after
-    that proof. Returns the effective declaration path and declaration (with
-    its checksum rebound when the frozen one still carries the old bytes'
-    digest).
+    follow #10702. #10925: the carrier lot may move to the lot of a signed
+    owner decision covering the same migration — the new lot is accepted only
+    after `signed_decision(decision, lot, approval_option)` proves that
+    decision, and the SQL/checksum binding above proves it is the same
+    migration — and trigger declaration fields (rejects_previous_writes,
+    previous_writes_justification) may be added when the frozen declaration
+    does not carry them; existing trigger fields stay fixed. Any other core
+    change is refused. The checksum may follow the transformed bytes only
+    after that proof. Returns the effective declaration path and declaration
+    (with its checksum rebound when the frozen one still carries the old
+    bytes' digest).
     """
     if not isinstance(declaration, dict):
         return declaration_path, declaration
@@ -1504,14 +1519,42 @@ def _bind_renumbered_declaration(tree, path, data, declaration,
         raise Refused("%s: renumbered declaration absent from the carrier lot's frozen policy" % path)
     if frozen_entry.get("checksum") != frozen_sum:
         raise Refused("%s: renumbered declaration differs from the carrier lot's frozen declaration" % path)
-    if normalized(_core_declaration(frozen_entry)) != current_core:
+    frozen_core = normalized(_core_declaration(frozen_entry))
+    bound = ("lot",) + _TRIGGER_DECLARATION_FIELDS
+    if ({key: value for key, value in frozen_core.items() if key not in bound}
+            != {key: value for key, value in current_core.items()
+                if key not in bound}):
         raise Refused("%s: renumbered declaration differs from the carrier lot's frozen declaration" % path)
+    for field in _TRIGGER_DECLARATION_FIELDS:
+        if field in frozen_core and (field not in current_core
+                                     or current_core[field] != frozen_core[field]):
+            raise Refused(
+                "%s: renumbered declaration differs from the carrier lot's "
+                "frozen declaration" % path)
+    lot_changed = current_core.get("lot") != frozen_core.get("lot")
+    if lot_changed and (type(current_core.get("lot")) is not int
+                        or current_core.get("lot") <= 0):
+        raise Refused("%s: carrier lot required" % path)
     old_number = migrations.numbered_basename_number(record.old)
     new_number = migrations.numbered_basename_number(record.new)
     if (frozen_bytes is None or old_number is None or new_number is None
             or not migrations.renumber_equivalent(
                 frozen_bytes, data, old_number, new_number, names)):
         raise Refused("%s: renumbered SQL differs from the carrier lot's frozen declaration" % path)
+    if lot_changed:
+        identifier, option = (declaration.get("decision"),
+                              declaration.get("approval_option"))
+        if (type(identifier) is not int or identifier <= 0
+                or not isinstance(option, str) or not option):
+            raise Refused(
+                "%s: renumbered declaration changes carrier lot to %s without a "
+                "signed owner decision" % (path, current_core["lot"]))
+        if (signed_decision is None
+                or not signed_decision(identifier, current_core["lot"], option)):
+            raise Refused(
+                "%s: renumbered declaration carrier lot %s is not authorized by "
+                "signed owner decision %s"
+                % (path, current_core["lot"], identifier))
     if declared_sum != current_sum:
         declaration = dict(declaration, checksum=current_sum)
     if declaration_path != path:
@@ -1762,17 +1805,28 @@ def inventory(tree, paths, *, signed_decision):
     policy, rows, refused = tree.policy(), [], False
     renumberings = tree.renumberings()
     renumbered = [(item.old, item.new) for item in renumberings]
+    verified = {}
+
+    def decision(identifier, lot, option):
+        # #10925: a decision proven for the renumbered binding is not proven
+        # again for the same file check.
+        key = (identifier, lot, option)
+        if key not in verified:
+            verified[key] = signed_decision(identifier, lot, option)
+        return verified[key]
 
     def bind(path, declaration_path, declaration, data):
         return _bind_renumbered_declaration(
-            tree, path, data, declaration, declaration_path, renumberings)
+            tree, path, data, declaration, declaration_path, renumberings,
+            signed_decision=decision)
 
     for path in dict.fromkeys(paths):
+        verified.clear()
         try:
             data = tree.read(path)
             proves_new, proves_revoke = _history_prover(tree, path)
             classification = check(path, data, policy, read_file=tree.read,
-                                   signed_decision=signed_decision,
+                                   signed_decision=decision,
                                    proves_new=proves_new,
                                    proves_revoke=proves_revoke,
                                    renumbered=renumbered,

@@ -83,25 +83,35 @@ commit or their exact deterministic renumbering, and the current declaration
 must match the declaration frozen in the carrier lot's policy (or the
 target/base policy when the declaration was committed there first), modulo
 the authenticated file renames; only `decision`, `approval_option` and the
-mechanically renumbered checksum may follow (#10702, #10865). Any other
-modified SQL or correspondence is refused. A signed staging authorization
-naming the old number (declaration and owner decision) thus follows the
-renumbered migration. Historical owner decisions keep their contract
-(carrier lot, project, option, and owner proof); their signed text needs no
-path or checksum, so existing decisions such as #258601 or #250472 remain
-valid outside and through renumbering.
+mechanically renumbered checksum may follow (#10702, #10865). Since #10925,
+the carrier `lot` may also move to the lot of a signed owner decision covering
+the same migration — the gate re-verifies `decision` and `approval_option` for
+that new lot through the ordinary signed-decision proof channel — and trigger
+declaration fields (`rejects_previous_writes`,
+`previous_writes_justification`) may be added when the frozen declaration
+does not carry them. Existing trigger fields stay fixed, and any other core
+change or lot change without a valid signed owner decision on the new lot is
+refused. The binding applies even when an additive migration carries a
+renumbered declaration, although an additive migration still needs no
+declaration. Any other modified SQL or correspondence is refused. A signed
+staging authorization naming the old number (declaration and owner decision)
+thus follows the renumbered migration. Historical owner decisions keep their
+contract (carrier lot, project, option, and owner proof); their signed text
+needs no path or checksum, so existing decisions such as #258601 or #250472
+remain valid outside and through renumbering.
 
 The frozen entry itself is the declaration reviewed with the migration's lot.
 No extra note is required. The restore path must be a regular nonempty file in
 the same frozen tree, with a name ending in `_restore.sql`. This checks its
 presence; migration review and rollback tests establish its correctness.
 
-Adding or changing only the owner decision reference fields (`decision`,
+For verdict carry (separate from the renumbered gate binding above), adding or
+changing only the owner decision reference fields (`decision`,
 `approval_option`) of an existing entry without changing its SQL path,
 `checksum`, `lot`, `restore`, trigger fields or the rest of the file is a
-mechanical adaptation for verdict carry (#10702): acquired favorable reviews
-are carried without re-review, and the gate re-verifies the signed owner
-decision on the frozen entry before application. Changing `lot`, `restore`,
+mechanical adaptation (#10702): acquired favorable reviews are carried without
+re-review, and the gate re-verifies the signed owner decision on the frozen
+entry before application. Changing `lot`, `restore`,
 `rejects_previous_writes` or `previous_writes_justification` is not carried: the
 gate trusts the reviewed restore presence and trigger declaration, so such a
 change requires review. Any SQL or checksum change requires review.
