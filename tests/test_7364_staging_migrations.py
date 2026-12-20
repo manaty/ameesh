@@ -403,6 +403,14 @@ class ClassificationTests(unittest.TestCase):
         self.assertEqual(sm.classify(
             'CREATE OR REPLACE FUNCTION "f"() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;',
             proves_new=lambda kind, name, signature="": True).kind, 'relaxation')
+        # Platform schemas never appear in migrations: their absence proves
+        # nothing, even when a stale callback would say otherwise (#10921 B1).
+        for name in ('storage.foldername', 'auth.uid', 'extensions.digest'):
+            with self.subTest(platform=name):
+                self.assertEqual(sm.classify(
+                    "CREATE OR REPLACE FUNCTION %s(name text) RETURNS text "
+                    "LANGUAGE sql AS $$ SELECT 'x' $$;" % name,
+                    proves_new=lambda *args: True).kind, 'relaxation')
 
     def test_privilege_removal_on_new_or_already_revoked_routines(self):
         # #10921: a routine created new earlier in the same file (bare CREATE
@@ -459,6 +467,14 @@ class ClassificationTests(unittest.TestCase):
         self.assertEqual(sm.classify(
             repeated.replace("FROM PUBLIC, anon, authenticated", "FROM PUBLIC, anon"),
             proves_revoke=proved_revoke).kind, 'destructive')
+        # Platform schemas are never proven revoked either.
+        storage_revoke = (
+            "CREATE OR REPLACE FUNCTION storage.foldername(p_name text) "
+            "RETURNS text LANGUAGE sql AS $$ SELECT 'x' $$;\n"
+            "REVOKE ALL ON FUNCTION storage.foldername(text) FROM PUBLIC;")
+        self.assertEqual(sm.classify(
+            storage_revoke, proves_new=lambda *args: True,
+            proves_revoke=lambda *args: True).kind, 'destructive')
 
     def test_trigger_previous_writes_declaration_and_owner_proof(self):
         for timing in ('BEFORE', 'AFTER'):
@@ -758,6 +774,60 @@ class GitInventoryTests(unittest.TestCase):
         with self.assertRaisesRegex(sm.Refused, 'policy unreadable'):
             sm.inventory(sm.GitTree(str(self.repo), sha), ['sql/1.sql'],
                          signed_decision=lambda *args: False)
+
+    def test_platform_schema_routine_is_not_proven_new(self):
+        # #10921 B1: a platform routine replaced by CREATE OR REPLACE stays a
+        # relaxation; absence from the migration directory proves nothing.
+        storage = ("CREATE OR REPLACE FUNCTION storage.foldername(name text) "
+                   "RETURNS text LANGUAGE sql AS $$ SELECT 'x' $$;\n")
+        path = 'supabase/migrations/0100_storage.sql'
+        self.put('supabase/migrations/0001_base.sql', 'SELECT 1;\n')
+        self.put(path, storage)
+        self.put('supabase/rollback/0100_restore.sql', '-- reviewed restore\n')
+        self.policy({path: {'checksum': hashlib.sha256(storage.encode()).hexdigest(),
+                            'lot': 1, 'restore': 'supabase/rollback/0100_restore.sql'}})
+        report = self.run_inventory([path])
+        row = report['files'][0]
+        self.assertTrue(row['allowed'], report)
+        self.assertEqual(row['classification'], 'relaxation')
+        self.assertNotIn('absent from earlier migrations', row['reasons'])
+
+    def test_revoke_history_rejects_broad_grant_drop_and_rename(self):
+        # #10921 B2/B3: a broad GRANT on all public functions, a DROP on the
+        # unqualified base name and an ALTER ... RENAME each cancel the proof
+        # that the repeated REVOKE removes nothing.
+        routines = ('broad_fn', 'drop_fn', 'rename_fn')
+        base_statements = []
+        for name in routines:
+            base_statements.append(
+                "CREATE OR REPLACE FUNCTION public.%s(p_id uuid) RETURNS text "
+                "LANGUAGE sql AS $$ SELECT '1' $$;" % name)
+            base_statements.append(
+                "REVOKE ALL ON FUNCTION public.%s(uuid) FROM PUBLIC, anon, authenticated;" % name)
+        self.put('supabase/migrations/0100_base.sql', '\n'.join(base_statements) + '\n')
+        self.put('supabase/migrations/0150_grant_all.sql',
+                 "GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO anon;\n")
+        self.put('supabase/migrations/0160_drop.sql',
+                 "DROP FUNCTION drop_fn(uuid);\n")
+        self.put('supabase/migrations/0170_rename.sql',
+                 "ALTER FUNCTION public.rename_fn(uuid) RENAME TO rename_fn_old;\n")
+        later = {}
+        for version, name in ((200, 'broad_fn'), (201, 'drop_fn'), (202, 'rename_fn')):
+            path = 'supabase/migrations/%d_later.sql' % version
+            self.put(path, (
+                "CREATE OR REPLACE FUNCTION public.%s(p_id uuid) RETURNS text "
+                "LANGUAGE sql AS $$ SELECT '2' $$;\n"
+                "REVOKE ALL ON FUNCTION public.%s(uuid) FROM PUBLIC, anon, authenticated;\n"
+                % (name, name)))
+            later[name] = path
+        report = self.run_inventory(list(later.values()))
+        by_name = {name: next(row for row in report['files'] if row['path'] == path)
+                   for name, path in later.items()}
+        for name in routines:
+            with self.subTest(routine=name):
+                self.assertFalse(by_name[name]['allowed'])
+                self.assertIn('destructive', by_name[name]['reason'])
+                self.assertIn('privilege removed', by_name[name]['reason'])
 
     def test_qualified_directory_revoke_and_history_state(self):
         # #10921: the Directory migrations live in supabase/migrations with

@@ -217,23 +217,29 @@ proof is read from Git at the frozen SHA, never from the worktree; a mention
 in an earlier migration, even in a comment, keeps the routine a relaxation.
 The migration directory and number width come from the checked path itself, so
 a project storing three-digit files in `supabase/migrations` gets the same
-proof as ameesh's four-digit `src/ameesh/migrations` (#10921). Qualified
-simple names (`public.f`) are proven by searching the bare name; quoted and
-non-simple names are not proven. 0567 and 0575 thus pass without a
-declaration (#7655); 0583/0584 replace the function created by 0567 and remain
-declared relaxations.
+proof as ameesh's four-digit `src/ameesh/migrations` (#10921). Only simple
+names in `public` are proven: unqualified names and `public.f` are searched by
+their bare name, while quoted names and every other schema (`storage.*`,
+`auth.*`, `extensions.*`, ...) are never proven absent — platform routines do
+not appear in migrations. 0567 and 0575 thus pass without a declaration
+(#7655); 0583/0584 replace the function created by 0567 and remain declared
+relaxations.
 
-A `REVOKE ALL ON FUNCTION ... FROM ...` is additive only for a routine whose
-privilege state is proven to remove nothing that earlier code could use:
-either the routine was created new earlier in the same migration (a bare
+A `REVOKE ALL ON FUNCTION ... FROM ...` is additive only for a public routine
+whose privilege state is proven to remove nothing that earlier code could
+use: either the routine was created new earlier in the same migration (a bare
 `CREATE FUNCTION`, or `CREATE OR REPLACE` proven new by the frozen tree), or
 earlier frozen migrations of the same directory created that exact routine
 name and signature and already revoked all privileges from every named role,
-with no later grant of them (a grant to `PUBLIC` restores access to every
-role). `CREATE OR REPLACE` on an existing routine does not make its revoke
-additive; the initial privilege state must be proven from earlier migrations.
-A conditional `DO` block, dynamic SQL or an unparsed broad privilege statement
-in the earlier history grants no proof (#10921). Thus 857 creates its
+with no later grant of them. The history proof reads earlier migrations that
+name the routine and those with broad privilege changes
+(`GRANT`/`REVOKE ... ON ALL FUNCTIONS IN SCHEMA public`, `DROP SCHEMA`); a
+grant to `PUBLIC` restores access to every role. A `DROP` on the bare routine
+name, a quoted routine identifier, an `ALTER ... RENAME`, any other
+unrecognised statement naming the routine, a conditional `DO` block or
+dynamic SQL cancels the proof. `CREATE OR REPLACE` on an existing routine
+does not make its revoke additive; the initial privilege state must be proven
+from earlier migrations (#10921). Thus 857 creates its
 `public.google_directory_*` routines and revokes them additively, while 858
 replaces one of them and repeats the same revoke, proven a no-op from 857, so
 only its routine replacement and trigger remain a relaxation.
