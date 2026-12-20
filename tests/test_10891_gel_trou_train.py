@@ -8,7 +8,8 @@ au premier numéro libre de son préfixe composé (#10724, #10865).
 
 Témoins : avec un train sur `nexlink:develop`, le gel passe, avertit et note
 le trou dans le jalon ; la composition renumérote 866 en 860 ; sans train,
-registre des trains illisible, dépôt compagnon ou numéro sous la tête, le gel
+registre des trains illisible, dépôt compagnon, disposition de migrations
+illisible (B mty-amh-impl-11) ou numéro sous la tête, le gel
 refuse comme avant ; une migration historique modifiée reste refusée par le
 train.
 """
@@ -130,6 +131,19 @@ class GelTrouTrainTest(unittest.TestCase):
         with mock.patch("ameesh.lot_class.companion_repository",
                         return_value="manaty/manaty-its"):
             self.assertIn("missing 860", self.gap(sha, store(), []))
+
+    def test_without_a_migration_layout_the_gap_is_still_refused(self) -> None:
+        """B mty-amh-impl-11 : sans disposition, le train saute `rewrite` ;
+        le repli par les répertoires du diff ne tolère donc aucun trou
+        (ajout initial `migrations/005_x.sql` sur une cible sans dossier)."""
+        sha = self.lot({"migrations/005_x.sql": "-- 005\n"})
+        tolerated: list[str] = []
+        with mock.patch("ameesh.migrations.layout_for", return_value=None), \
+                mock.patch("ameesh.migrations.inferred_layout", return_value=None):
+            detail = self.gap(sha, store(), tolerated)
+        self.assertIn("005", detail)
+        self.assertIn("missing 1", detail)
+        self.assertEqual(tolerated, [])
 
     def test_a_number_below_the_head_is_refused_even_with_a_train(self) -> None:
         sha = self.lot({MIG + "/849_again.sql": "-- 849 bis\n"})

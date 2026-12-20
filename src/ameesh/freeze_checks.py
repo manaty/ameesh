@@ -79,7 +79,8 @@ réservés) était refusé à 860 et son auteur renommait à la main, au prix de
 ses avis. Le trou est alors noté dans le jalon et averti ; le refus reste dû
 au train quand la renumérotation est impossible (migration historique
 modifiée, nom ou numéro invalide, transport qualifié). Un numéro à ou sous la
-tête (« behind ») et un projet sans train refusent comme avant.
+tête (« behind »), un projet sans train et un dépôt sans disposition de
+migrations lisible (le train ne renumérote alors rien) refusent comme avant.
 """
 from __future__ import annotations
 
@@ -365,8 +366,9 @@ def migration_gap(cfg, item: dict, repo: str, commit: str, *, db=None,
     trou qu'il occupe, sans quoi deux lots à migration se sérialiseraient au
     gel et le remède proposé (renuméroter) créerait une collision.
 
-    #10891 : quand un train dessert la cible ([`train_renumbers`]) et que le
-    dépôt est celui du projet (pas un compagnon), un trou (« gap ») est
+    #10891 : quand un train dessert la cible ([`train_renumbers`]), que le
+    dépôt est celui du projet (pas un compagnon) et que la disposition des
+    migrations se lit (celle que le train renumérote), un trou (« gap ») est
     comblé par la renumérotation du train à la composition : son détail va
     dans `tolerated` (quand fourni) au lieu du refus."""
     from . import lot_class, migrations, packet_candidates
@@ -440,7 +442,12 @@ def migration_gap(cfg, item: dict, repo: str, commit: str, *, db=None,
                 missing += 1
         causes.extend(packet_candidates.migration_gap_causes(
             head, missing, mine, target))
-    if any(cause.get("case") == "gap" for cause in causes) \
+    # B mty-amh-impl-11 : le train ne renumérote que le répertoire de sa
+    # disposition (`train_assembly` : `layout_for` puis `inferred_layout`, la
+    # même lecture qu'ici) ; sans elle il saute `rewrite`. Le repli par les
+    # répertoires du diff ne prouve donc aucune renumérotation : refus gardé.
+    if layout is not None \
+            and any(cause.get("case") == "gap" for cause in causes) \
             and not lot_class.companion_repository(cfg, item, repo) \
             and train_renumbers(db, item, target):
         for cause in causes:
