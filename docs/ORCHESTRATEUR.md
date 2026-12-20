@@ -1220,7 +1220,12 @@ restée 4 h fusionnée sans être déployée, actualisées selon le
    Les sommes d'une option non retenue ne comptent pas, une somme tronquée
    n'est pas une somme signée du fichier, et plusieurs sommes distinctes dans
    la portée approuvée (alternative A/B ou somme rejetée à côté de la somme
-   approuvée) sont refusées comme ambiguës en nommant les sommes. Pour une
+   approuvée) sont refusées comme ambiguës en nommant les sommes. La liaison
+   doit être explicitement affirmative : une somme citée dans une clause sans
+   autorisation/approbation positive, une clause négative ou exceptive (même
+   avec une seule somme : « ne pas autoriser la migration sha256 H ? »,
+   réponse « oui, sauf H »), une autorisation niée ou une option retenue
+   négative sont refusées, en nommant les sommes. Pour une
    migration renumérotée
    prouvée, la somme gelée du lot porteur (ancien numéro) est acceptée comme la
    somme courante du fichier renuméroté. Après

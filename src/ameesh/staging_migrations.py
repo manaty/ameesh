@@ -1679,48 +1679,164 @@ def _collect_sha256(value, found):
             _collect_sha256(item, found)
 
 
-def _option_checksums(option, found):
-    if not isinstance(option, dict):
+_CLAUSE_SPLIT = re.compile(r"[.!?;]+(?=\s|$)|\n+")
+_WORD = re.compile(r"\w+", re.UNICODE)
+_STRONG_NEGATION = re.compile(
+    r"(?:"
+    r"\bne\b|\bn['\u2019]|\bpas\b|\bni\b|\bjamais\b|\baucun\w*\b|"
+    r"\bsauf\b|\bexcept\w*\b|\bhormis\b|\bautre\s+que\b|"
+    r"\bplut[o\u00f4]t\s+que\b|\b[\u00e0a]\s+l['\u2019]exclusion\b|"
+    r"\brefus\w*\b|\brejet\w*\b|\binterdi\w*\b|\binterdire\b|"
+    r"\bprohib\w*\b|\bexclu\w*\b|\bexclure\b|\bexclusion\b|"
+    r"\bnon\s*(?:[,.;:!?]|$)|\bnon\s+(?:[\u00e0a]|au|aux|pour|contre|sur|de)\b|"
+    r"\bnot\b|\bnever\b|\bno\b|\bexcept\b|\bexcluding\b|"
+    r"\bexclude\w*\b|\bdeny\b|\bdenied\b|\breject\w*\b|"
+    r"\brefuse\w*\b|\bdisallow\w*\b|\bforbid\w*\b|"
+    r"\bprohibit\w*\b|\bcannot\b|\bcan['\u2019]t\b|"
+    r"\bdon['\u2019]t\b|\bdo\s+not\b|\bdoes\s+not\b|"
+    r"\bdoesn['\u2019]t\b|\bisn['\u2019]t\b|\bis\s+not\b|"
+    r"\baren['\u2019]t\b|\bwon['\u2019]t\b|\bother\s+than\b|"
+    r"\brather\s+than\b|\binstead\s+of\b"
+    r")", re.I)
+_PROXIMITY_NEGATION = re.compile(r"\b(?:sans|without)\b", re.I)
+_WITHOUT_AUTHORIZATION = re.compile(
+    r"\b(?:sans|without)\s+(?:(?:la|le|les|ce|cette|de|du|des|the)\s+)?"
+    r"(?:l['\u2019]|d['\u2019])?"
+    r"(?:autoris\w*|approuv\w*|valid\w*|accept\w*|authori[sz]\w*|"
+    r"approv\w*|allow\w*)", re.I)
+_WITHOUT_FILLERS = frozenset({
+    "la", "le", "les", "ce", "cette", "de", "du", "des", "l", "d",
+    "the", "migration", "migrations", "fichier", "version", "sha256",
+    "sha", "256", "checksum", "somme", "empreinte", "hash", "digest",
+})
+_AFFIRMATION = re.compile(
+    r"\b(?:autoris\w*|approuv\w*|valid\w*|accept\w*|accord\w*|"
+    r"attribu\w*|octroi\w*|octroy\w*|grant\w*|oui|ok|go|"
+    r"authori[sz]\w*|approv\w*|allow\w*|yes|confirm\w*|feu\s+vert)\b",
+    re.I)
+_AUTHORIZATION_VERB = re.compile(
+    r"\b(?:autoris\w*|approuv\w*|valid\w*|accept\w*|accord\w*|"
+    r"attribu\w*|octroi\w*|octroy\w*|grant\w*|authori[sz]\w*|"
+    r"approv\w*|allow\w*)\b", re.I)
+_NEGATIVE_AUTHORIZATION = re.compile(
+    r"\b(?:refuser|rejeter|interdire|prohiber|exclure|reject|deny|forbid|"
+    r"disallow|prohibit)\b", re.I)
+
+
+def _clauses(text):
+    return [part for part in _CLAUSE_SPLIT.split(text)
+            if part and part.strip()]
+
+
+def _negated_clause(clause, position):
+    if _STRONG_NEGATION.search(clause):
+        return True
+    for marker in _PROXIMITY_NEGATION.finditer(clause):
+        if marker.end() <= position:
+            between = clause[marker.end():position]
+            words = [word.lower() for word in _WORD.findall(between)]
+            if len(words) <= 3 and set(words) <= _WITHOUT_FILLERS:
+                return True
+    return False
+
+
+def _authorization_negated(text):
+    for clause in _clauses(text):
+        if _NEGATIVE_AUTHORIZATION.search(clause):
+            return True
+        if _WITHOUT_AUTHORIZATION.search(clause):
+            return True
+        verbs = list(_AUTHORIZATION_VERB.finditer(clause))
+        if not verbs:
+            continue
+        markers = list(_STRONG_NEGATION.finditer(clause))
+        for marker in markers:
+            for verb in verbs:
+                if marker.end() <= verb.start():
+                    between = clause[marker.end():verb.start()]
+                    if len(_WORD.findall(between)) <= 2:
+                        return True
+    return False
+
+
+def _scan_signed_text(text, affirmative, negated, found):
+    for clause in _clauses(text):
+        for match in _SHA256_HEX.finditer(clause):
+            checksum = match.group(0).lower()
+            found.add(checksum)
+            if _negated_clause(clause, match.start()):
+                negated.add(checksum)
+            elif _AFFIRMATION.search(clause):
+                affirmative.add(checksum)
+
+
+def _collect_structured(source, affirmative, found):
+    if not isinstance(source, dict):
         return
-    for field in ("label", "text", "title"):
-        if isinstance(option.get(field), str):
-            _collect_sha256(option[field], found)
-    for key, value in option.items():
+    for key, value in source.items():
         if isinstance(key, str) and key.lower() in _CHECKSUM_FIELDS:
-            _collect_sha256(value, found)
+            sums = set()
+            _collect_sha256(value, sums)
+            found.update(sums)
+            affirmative.update(sums)
 
 
-def signed_decision_checksums(view):
-    """SHA-256 sums carried by the approved signed content of a decision view.
+def _signed_decision_binding(view):
+    """Classify every SHA-256 sum carried by the approved signed content.
 
-    The owner-signed document covers the question, option labels and answer
-    text, plus optional structured checksum fields. Only the approved scope
-    counts: the question, the selected option (the answer's option; sums in a
-    rejected option must not authorize the file), the answer text and its
-    checksum fields. Proof metadata (the answer digest, approval id, signature
-    key) is never a migration checksum.
+    Only the approved scope counts: the question, the selected option (the
+    answer's option; sums in a rejected option must not authorize the file),
+    the answer text and structured checksum fields. Proof metadata (answer
+    digest, approval id, signature key) is never a migration checksum.
+
+    A text sum is affirmatively bound only when its clause explicitly
+    authorizes/approves it (``autoriser``, ``approuver``, ``valider``,
+    ``oui``...) and no negation or exception applies to that clause. A
+    structured checksum field of the approved scope is explicitly affirmative.
+    A negated or exceptional mention of a sum (``ne pas autoriser ... H``,
+    ``oui, sauf H``), a negated authorization or a negative selected option
+    disqualifies the sum even when another mention is positive.
     """
+    affirmative, negated, found = set(), set(), set()
+    authorization_negated = False
+    approval_negated = False
     if not isinstance(view, dict):
-        return ()
-    found = set()
-    if isinstance(view.get("question"), str):
-        _collect_sha256(view["question"], found)
+        return (), affirmative, negated, authorization_negated, approval_negated
+    question = view.get("question")
+    if isinstance(question, str):
+        _scan_signed_text(question, affirmative, negated, found)
+        authorization_negated = authorization_negated or \
+            _authorization_negated(question)
     answer = view.get("answer")
     selected = answer.get("option") if isinstance(answer, dict) else None
     if selected is not None:
         for option in view.get("options") or []:
             if isinstance(option, dict) and option.get("key") == selected:
-                _option_checksums(option, found)
+                for field in ("label", "text", "title"):
+                    if isinstance(option.get(field), str):
+                        _scan_signed_text(option[field], affirmative, negated,
+                                          found)
+                        authorization_negated = authorization_negated or \
+                            _authorization_negated(option[field])
+                        if _STRONG_NEGATION.search(option[field]):
+                            approval_negated = True
+                _collect_structured(option, affirmative, found)
     if isinstance(answer, dict):
         if isinstance(answer.get("text"), str):
-            _collect_sha256(answer["text"], found)
-        for key, value in answer.items():
-            if isinstance(key, str) and key.lower() in _CHECKSUM_FIELDS:
-                _collect_sha256(value, found)
-    for key, value in view.items():
-        if isinstance(key, str) and key.lower() in _CHECKSUM_FIELDS:
-            _collect_sha256(value, found)
-    return tuple(sorted(found))
+            _scan_signed_text(answer["text"], affirmative, negated, found)
+            authorization_negated = authorization_negated or \
+                _authorization_negated(answer["text"])
+            if _STRONG_NEGATION.search(answer["text"]):
+                approval_negated = True
+        _collect_structured(answer, affirmative, found)
+    _collect_structured(view, affirmative, found)
+    return (tuple(sorted(found)), affirmative, negated,
+            authorization_negated, approval_negated)
+
+
+def signed_decision_checksums(view):
+    """SHA-256 sums carried by the approved signed content of a decision view."""
+    return _signed_decision_binding(view)[0]
 
 
 def _call_signed_decision(callback, identifier, lot, option, checksum=None,
@@ -1770,8 +1886,11 @@ def decision_verifier(db, project, *, public_only=False):
     proven renumbering, the carrier lot's frozen file sum (`frozen_checksum`).
     A decision with no full signed SHA-256 is refused (no proof binds it to
     the file); several distinct signed sums are refused as ambiguous (an
-    alternative or rejected sum must not authorize the file); a mismatch names
-    the file sum(s) and the signed sum(s).
+    alternative or rejected sum must not authorize the file); a negated or
+    exceptional mention of the sum, a negated authorization or a negative
+    answer is refused (mere presence in signed text is not positive
+    authorization); a sum only cited without affirmative authorization is
+    refused; a mismatch names the file sum(s) and the signed sum(s).
     """
     def verify(identifier, lot, option, checksum=None, frozen_checksum=None):
         from . import decisions
@@ -1795,7 +1914,8 @@ def decision_verifier(db, project, *, public_only=False):
             accepted = list(dict.fromkeys(
                 value for value in (checksum, frozen_checksum)
                 if isinstance(value, str) and value))
-            signed = signed_decision_checksums(view)
+            (signed, affirmative, negated, authorization_negated,
+             approval_negated) = _signed_decision_binding(view)
             if not accepted:
                 return False
             if not signed:
@@ -1809,11 +1929,25 @@ def decision_verifier(db, project, *, public_only=False):
                     "decision #%d signs several sha256 sums (%s), ambiguous for "
                     "file sha256 %s"
                     % (int(identifier), ", ".join(signed), ", ".join(accepted)))
-            if signed[0] not in accepted:
+            signed_sum = signed[0]
+            if (signed_sum in negated or authorization_negated
+                    or approval_negated):
+                return _SignedDecisionRefusal(
+                    "signed owner agreement attached to carrier lot required: "
+                    "decision #%d negates or excludes sha256 %s, not an "
+                    "affirmative authorization of file sha256 %s"
+                    % (int(identifier), signed_sum, ", ".join(accepted)))
+            if signed_sum not in affirmative:
+                return _SignedDecisionRefusal(
+                    "signed owner agreement attached to carrier lot required: "
+                    "decision #%d cites sha256 %s without an affirmative "
+                    "authorization of file sha256 %s"
+                    % (int(identifier), signed_sum, ", ".join(accepted)))
+            if signed_sum not in accepted:
                 return _SignedDecisionRefusal(
                     "signed owner agreement attached to carrier lot required: "
                     "decision #%d signs sha256 %s, not file sha256 %s"
-                    % (int(identifier), signed[0], ", ".join(accepted)))
+                    % (int(identifier), signed_sum, ", ".join(accepted)))
         return True
     return verify
 

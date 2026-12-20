@@ -6,12 +6,15 @@ par la déclaration du lot 10811 citant #261506, qui avait signé la version 861
 (sha256 e8215aee…). La garde acceptait la décision sur le seul couple
 lot/projet/option. Désormais, la décision citée doit porter la somme SHA-256
 exacte du fichier dans son contenu signé approuvé (question, option retenue,
-texte de réponse ou champ structuré) ; une décision sans somme complète est
-refusée faute de preuve, une somme d'une option rejetée n'autorise rien, et
-plusieurs sommes distinctes dans la portée approuvée sont refusées comme
-ambiguës (une somme alternative ou rejetée ne doit pas autoriser le fichier).
-Une migration renumérotée prouvée accepte aussi la somme gelée du lot porteur
-(ancien numéro) en plus de la somme courante.
+texte de réponse ou champ structuré), de façon explicitement affirmative :
+la clause qui cite la somme doit autoriser/approuver le fichier sans négation
+ni exception (« ne pas autoriser … H », « oui, sauf H » sont refusés, même
+avec une seule somme). Une mention neutre sans autorisation affirmative est
+refusée ; une décision sans somme complète est refusée faute de preuve ; une
+somme d'une option rejetée n'autorise rien ; plusieurs sommes distinctes dans
+la portée approuvée sont refusées comme ambiguës. Une migration renumérotée
+prouvée accepte aussi la somme gelée du lot porteur (ancien numéro) en plus
+de la somme courante.
 """
 from __future__ import annotations
 
@@ -131,7 +134,7 @@ class DecisionChecksumBindingTests(unittest.TestCase):
 
     def test_signed_answer_text_and_structured_checksum_fields_bind_the_file(self):
         for label, view in (
-            ("answer text", self.view(answer_text="a sha256 %s" % self.checksum)),
+            ("answer text", self.view(answer_text="oui, sha256 %s" % self.checksum)),
             ("answer field", self.view(extra_answer={"sha256": self.checksum})),
             ("view checksums", self.view(extra_view={"checksums": [self.checksum]})),
             ("option label", self.view(options=[
@@ -167,6 +170,83 @@ class DecisionChecksumBindingTests(unittest.TestCase):
                 self.assertIn("ambiguous", reason)
                 self.assertIn(self.checksum, reason)
                 self.assertIn(other, reason)
+
+    def test_negated_or_exceptional_single_sum_is_refused(self):
+        # Une somme unique ne suffit pas : sa présence dans un texte signé ne
+        # prouve pas une autorisation positive. Une question négative, une
+        # réponse qui excepte la somme, une option retenue négative ou une
+        # autorisation niée sont refusées, en nommant les sommes.
+        cases = (
+            ("negated question", self.view(question=(
+                "Ne pas autoriser la migration (sha256 %s) ?" % self.checksum),
+                answer_text="oui")),
+            ("n'est pas autorisée", self.view(question=(
+                "La migration (sha256 %s) n'est pas autorisée ?" % self.checksum))),
+            ("exceptional answer", self.view(
+                question="Autoriser la migration (sha256 %s) ?" % self.checksum,
+                answer_text="oui, sauf sha256 %s" % self.checksum)),
+            ("answer exception without sum", self.view(
+                question="Autoriser la migration (sha256 %s) ?" % self.checksum,
+                answer_text="oui, sauf la migration 856")),
+            ("english negation", self.view(question=(
+                "Do not authorize migration sha256 %s ?" % self.checksum))),
+            ("negated selected option", self.view(
+                question="Autoriser la migration (sha256 %s) ?" % self.checksum,
+                options=[
+                    {"key": "a", "label": "non : refuser sha256 %s" % self.checksum},
+                    {"key": "b", "label": "oui"}])),
+            ("negated structured question", self.view(
+                question="Ne pas autoriser la migration ?",
+                extra_answer={"sha256": self.checksum})),
+            ("without sum", self.view(
+                question="Autoriser la migration (sha256 %s) ?" % self.checksum,
+                answer_text="oui, sans sha256 %s" % self.checksum)),
+        )
+        for label, view in cases:
+            with self.subTest(label=label):
+                report = self.run_inventory(view)
+                self.assertFalse(report["allowed"], report)
+                reason = report["files"][0]["reason"]
+                self.assertIn("decision #42", reason)
+                self.assertIn("negates or excludes", reason)
+                self.assertIn(self.checksum, reason)
+
+    def test_checksum_cited_without_affirmative_authorization_is_refused(self):
+        # Mention neutre de la somme (sans verbe d'autorisation dans la
+        # clause) : présence unique ne vaut pas accord positif.
+        view = self.view(
+            question="Migration 856_slack_import_c6b (sha256 %s), staging "
+                     "puis prod ?" % self.checksum)
+        report = self.run_inventory(view)
+        self.assertFalse(report["allowed"], report)
+        reason = report["files"][0]["reason"]
+        self.assertIn("decision #42", reason)
+        self.assertIn("without an affirmative authorization", reason)
+        self.assertIn(self.checksum, reason)
+
+    def test_positive_wording_with_unrelated_negations_is_accepted(self):
+        # Le style réel des décisions (#261506, #263870) : clause d'accord
+        # affirmative avec la somme, puis des phrases sans rapport qui
+        # contiennent « sans compte », « ne s'exécute pas », « aucune ».
+        question = (
+            "Nexlink C6b #10811 (import Slack : messages de bots et "
+            "réactions d'auteurs sans compte, manaty/nexlink#5136) : "
+            "autoriser la migration 856_slack_import_c6b (sha256 %s, "
+            "1450 lignes, hub et contenu), au staging puis en prod avec sa "
+            "release ? Elle remplace une version antérieure. Le DELETE ne "
+            "s'exécute pas à l'application. Aucune donnée modifiée."
+            % self.checksum)
+        report = self.run_inventory(self.view(question=question))
+        self.assertTrue(report["allowed"], report)
+
+    def test_affirmative_answer_with_structured_field_is_accepted(self):
+        # Champ structuré dans la portée approuvée : liage explicite, même
+        # si la question ne porte que la somme.
+        view = self.view(
+            question="Migration 856 (sha256 %s) ?" % self.checksum,
+            extra_answer={"sha256": self.checksum})
+        report = self.run_inventory(view)
+        self.assertTrue(report["allowed"], report)
 
     def test_same_sum_repeated_in_question_and_answer_is_not_ambiguous(self):
         view = self.view(
