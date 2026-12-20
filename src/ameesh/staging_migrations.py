@@ -251,20 +251,197 @@ def _code(sql, *, procedural=False, depth=0, literals=None):
     return "; ".join(result)
 
 
-def _new_routine_revoke(statement, code):
-    """Revoking implicit PUBLIC grants on routines created here is additive."""
-    match = re.fullmatch(r"revoke\s+all\s+on\s+function\s+(.+?)\s+from\s+[\w, ]+", statement)
-    if not match:
-        return False
+# A routine whose newness or privilege state is proven must be a simple
+# identifier in `public` (an unqualified name resolves there): platform
+# schemas (storage, auth, extensions) never appear in migrations, so their
+# absence proves nothing, and quoted identifiers become one neutral token in
+# the lexer (#10921).
+_ROUTINE_NAME = re.compile(r"[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)*")
+_CREATE_ROUTINE = re.compile(
+    r"create (?:(?P<replace>or replace) )?(?P<kind>function|procedure) "
+    r"(?P<name>[\w.\"]+)\s*\((?P<params>[^)]*)\)", re.I)
+_DROP_ROUTINE = re.compile(
+    r"drop (?:function|procedure|routine) (?:if exists )?(?P<name>[\w.\"]+)", re.I)
+_BROAD_ROUTINE = re.compile(
+    r"(?P<action>grant|revoke)\s+.+?\s+on\s+all\s+"
+    r"(?:functions|routines|procedures)\s+in\s+schema\s+(?P<schema>[\w.\"]+)\s+"
+    r"(?P<to>to|from)\s+(?P<roles>.+?)"
+    r"(?:\s+with\s+grant\s+option)?(?:\s+(?:cascade|restrict))?", re.I)
+_BROAD_ROUTINE_ACL_GREP = (
+    r"(functions|routines|procedures)|drop[[:space:]]+schema")
+
+
+def _routine_base_name(name):
+    if not isinstance(name, str) or not _ROUTINE_NAME.fullmatch(name):
+        return None
+    return name.rsplit(".", 1)[-1]
+
+
+def _routine_proof_name(name):
+    """Base name of a simple routine in `public` (unqualified = public).
+
+    Returns None for quoted, malformed or other-schema names: neither absence
+    from migrations nor an earlier migration proves anything about them.
+    """
+    if not isinstance(name, str) or not _ROUTINE_NAME.fullmatch(name):
+        return None
+    if "." not in name:
+        return name
+    schema, base = name.rsplit(".", 1)
+    return base if schema == "public" else None
+
+
+def _routine_mentions(statement, base):
+    return re.search(r"(?<![\w$])%s(?![\w$])" % re.escape(base), statement) is not None
+
+
+def _broad_routine_acl(statement):
+    """``(action, schema, roles)`` of GRANT/REVOKE ... ON ALL FUNCTIONS ... .
+
+    A quoted schema or unparseable role list returns None so the caller
+    refuses the proof; a simple schema other than public is returned so the
+    caller ignores a statement that cannot touch a public routine.
+    """
+    match = _BROAD_ROUTINE.fullmatch(statement)
+    if match is None:
+        return None
+    action, schema, direction = (match.group("action"), match.group("schema"),
+                                 match.group("to"))
+    if (action == "grant") != (direction == "to"):
+        return None
+    roles = _routine_roles(match.group("roles"))
+    if roles is None:
+        return None
+    if schema != "public" and not re.fullmatch(r"[a-z_][a-z0-9_]*", schema):
+        return None
+    return action, schema, roles
+
+
+def _routine_param_types(params, *, named):
+    params = re.sub(r"\s+", " ", params.strip())
+    if not params:
+        return ()
+    return tuple(" ".join(part.split())
+                 for part in migrations._param_types(params, named=named))
+
+
+def _routine_targets(text):
+    """Parse ``fn(types), schema.fn(types)`` into ``(name, types)`` pairs."""
     targets, end = [], 0
-    for target in re.finditer(r"([\w.]+)\s*(\([^()]*\))", match[1]):
-        if match[1][end:target.start()].strip(" ,"):
-            return False
-        targets.append(target.groups())
+    for target in re.finditer(r"([\w.]+)\s*\(([^()]*)\)", text):
+        if text[end:target.start()].strip(" ,"):
+            return None
+        name = target.group(1)
+        if _routine_base_name(name) is None:
+            return None
+        targets.append((name, _routine_param_types(target.group(2), named=False)))
         end = target.end()
-    return bool(targets) and not match[1][end:].strip() and all(
-        migrations._proven_new(code, "function", name, signature)
-        for name, signature in targets)
+    if not targets or text[end:].strip():
+        return None
+    return targets
+
+
+def _routine_roles(text):
+    roles = [role.strip() for role in text.split(",")]
+    if not roles or any(not re.fullmatch(r"[a-z_][a-z0-9_]*", role) for role in roles):
+        return None
+    return frozenset(roles)
+
+
+def _routine_revoke_targets(statement):
+    """``(targets, roles)`` of ``REVOKE ALL ON FUNCTION ... FROM ...``."""
+    match = re.fullmatch(r"revoke\s+all\s+on\s+function\s+(.+?)\s+from\s+([\w, ]+)", statement)
+    if not match:
+        return None
+    targets = _routine_targets(match.group(1))
+    roles = _routine_roles(match.group(2))
+    if targets is None or roles is None:
+        return None
+    return targets, roles
+
+
+def _routine_grant_targets(statement):
+    """``(targets, roles)`` of ``GRANT ... ON FUNCTION ... TO ...``."""
+    match = re.fullmatch(
+        r"grant\s+.+?\s+on\s+function\s+(.+?)\s+to\s+([\w, ]+)"
+        r"(?:\s+with\s+grant\s+option)?", statement)
+    if not match:
+        return None
+    targets = _routine_targets(match.group(1))
+    roles = _routine_roles(match.group(2))
+    if targets is None or roles is None:
+        return None
+    return targets, roles
+
+
+def _routine_created_here(prefix, name, signature, proves_new):
+    """Prove ``name(signature)`` was created earlier in this migration.
+
+    A bare ``CREATE FUNCTION`` always creates a new object. A ``CREATE OR
+    REPLACE FUNCTION`` proves it only when the frozen history shows the name
+    absent from every earlier migration: ``OR REPLACE`` alone never proves a
+    routine new (#10921). A DROP of the base name in the prefix, or any
+    unexplained statement naming it (ALTER ... RENAME, ...), keeps it
+    doubtful.
+    """
+    base = _routine_proof_name(name)
+    if base is None:
+        return False
+    found_bare = found_replace = False
+    for statement in prefix.split(";"):
+        statement = statement.strip()
+        if not statement:
+            continue
+        create = _CREATE_ROUTINE.match(statement)
+        if create is not None:
+            if (create.group("kind") == "function"
+                    and _routine_proof_name(create.group("name")) == base
+                    and _routine_param_types(
+                        create.group("params"), named=True) == signature):
+                if create.group("replace"):
+                    found_replace = True
+                else:
+                    found_bare = True
+            continue
+        drop = _DROP_ROUTINE.match(statement)
+        if drop is not None:
+            if _routine_proof_name(drop.group("name")) == base:
+                return False
+            continue
+        if not _routine_mentions(statement, base):
+            continue
+        if (_routine_revoke_targets(statement) is not None
+                or _routine_grant_targets(statement) is not None):
+            continue
+        return False
+    if not (found_bare or found_replace):
+        return False
+    if found_bare:
+        return True
+    return bool(proves_new("function", name, ", ".join(signature)))
+
+
+def _new_routine_revoke(statement, prefix, proves_new, proves_revoke):
+    """Revoking privileges absent from the proven initial state is additive.
+
+    Either the routine was created new earlier in this file (bare CREATE, or
+    CREATE OR REPLACE proven absent from earlier migrations), or frozen
+    history proves the same roles already lost all privileges on this exact
+    routine signature, with no later grant since (#10921).
+    """
+    parsed = _routine_revoke_targets(statement)
+    if parsed is None:
+        return False
+    targets, roles = parsed
+    for name, signature in targets:
+        if _routine_proof_name(name) is None:
+            return False
+        if _routine_created_here(prefix, name, signature, proves_new):
+            continue
+        if proves_revoke(name, signature, roles):
+            continue
+        return False
+    return True
 
 
 class _Unsupported(Exception):
@@ -571,7 +748,7 @@ _TRIGGER_TARGET = re.compile(r"\bon (?:only )?([\w.\"]+)", re.I)
 _DROP_TRIGGER = re.compile(
     r"drop trigger (if exists )?(?P<name>[\w\"]+) on (?P<table>[\w.\"]+)", re.I)
 _CREATE_OR_REPLACE_ROUTINE = re.compile(
-    r"create or replace (?P<kind>function|procedure) (?P<name>[\w\"]+)\s*\(", re.I)
+    r"create or replace (?P<kind>function|procedure) (?P<name>[\w.\"]+)\s*\(", re.I)
 _NULLABLE_COLUMN = (
     r"add column (?:if not exists )?(?P<column>[\w\"]+) "
     + _PLAIN_TYPE + r"(?:\[\])?(?: null)?")
@@ -735,7 +912,7 @@ def _proven_additive(statement, code, literals, *, proves_new, constraint_marker
     routine = _CREATE_OR_REPLACE_ROUTINE.match(statement)
     if routine is not None:
         name = routine.group("name")
-        if re.fullmatch(r"[a-z_][a-z0-9_]*", name) and proves_new(routine.group("kind"), name):
+        if _routine_proof_name(name) is not None and proves_new(routine.group("kind"), name):
             return ("routine %s absent from earlier migrations" % name,)
         return None
     return None
@@ -753,9 +930,10 @@ def _residual_hits(policy, statement):
     return hits
 
 
-def classify(sql, policy=None, *, proves_new=None):
+def classify(sql, policy=None, *, proves_new=None, proves_revoke=None):
     policy = load_policy() if policy is None else policy
     proves_new = (lambda kind, name, signature="": False) if proves_new is None else proves_new
+    proves_revoke = (lambda name, signature, roles: False) if proves_revoke is None else proves_revoke
     literals = {}
     try:
         code = _code(sql, literals=literals)
@@ -789,13 +967,16 @@ def classify(sql, policy=None, *, proves_new=None):
                 created_triggers.add((target.group(1), trigger.group("name")))
     kind, reasons = "additive", []
     unsafe_trigger = False
+    seen = []
     for statement in code.split(";"):
         statement = statement.strip()
         if not statement:
             continue
+        prefix = "; ".join(seen)
+        seen.append(statement)
         if re.match(r"(?:execute|call|do)\b", statement):
             return Classification("unknown", ("dynamic SQL not analysed",), creates_trigger)
-        if unconditional and _new_routine_revoke(statement, code):
+        if unconditional and _new_routine_revoke(statement, prefix, proves_new, proves_revoke):
             continue
         proof = _proven_additive(
             statement, code, literals, proves_new=proves_new,
@@ -881,10 +1062,11 @@ def _declaration_for(path, declarations, checksum, renumbered):
 
 
 def check(path, data, policy, *, read_file, signed_decision, proves_new=None,
-          renumbered=None, bind_declaration=None):
+          proves_revoke=None, renumbered=None, bind_declaration=None):
     """The frozen policy entry itself is the reviewed migration declaration."""
     try:
-        result = classify(data.decode("utf-8"), policy, proves_new=proves_new)
+        result = classify(data.decode("utf-8"), policy, proves_new=proves_new,
+                          proves_revoke=proves_revoke)
     except UnicodeError:
         result = Classification("unknown", ("SQL is not UTF-8",))
     if result.kind == "additive" and not result.creates_trigger:
@@ -1150,16 +1332,18 @@ class GitTree:
         except (OSError, subprocess.SubprocessError) as exc:
             raise Refused("frozen Git read failed: %s" % " ".join(args)) from exc
 
-    def grep(self, word):
+    def grep(self, word, directory=None):
         """Repository-relative migration paths whose frozen text contains
         `word`, case-insensitively. A fixed-string search: the word is SQL, not
         a pattern. Exit 1 is an honest "no match"; any other failure refuses."""
-        if word in self._grep_cache:
-            return self._grep_cache[word]
+        directory = migrations.REPO_PATH if directory is None else directory
+        key = (word, directory)
+        if key in self._grep_cache:
+            return self._grep_cache[key]
         try:
             result = subprocess.run(
                 ["git", "-C", self.repo, "grep", "-l", "-i", "-w", "-F", "-e",
-                 word, self.sha, "--", migrations.REPO_PATH],
+                 word, self.sha, "--", directory],
                 capture_output=True, timeout=30)
         except (OSError, subprocess.SubprocessError) as exc:
             raise Refused("frozen Git read failed: git grep") from exc
@@ -1171,7 +1355,32 @@ class GitTree:
             paths = [line.partition(":")[2] for line in
                      result.stdout.decode("utf-8", "replace").splitlines()
                      if line.partition(":")[2]]
-        self._grep_cache[word] = paths
+        self._grep_cache[key] = paths
+        return paths
+
+    def grep_regex(self, pattern, directory=None):
+        """Repository-relative paths whose frozen text matches a POSIX
+        extended regex, case-insensitively, under `directory`."""
+        directory = migrations.REPO_PATH if directory is None else directory
+        key = ("re", pattern, directory)
+        if key in self._grep_cache:
+            return self._grep_cache[key]
+        try:
+            result = subprocess.run(
+                ["git", "-C", self.repo, "grep", "-l", "-i", "-E", "-e",
+                 pattern, self.sha, "--", directory],
+                capture_output=True, timeout=30)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise Refused("frozen Git read failed: git grep") from exc
+        if result.returncode == 1:
+            paths = []
+        elif result.returncode != 0:
+            raise Refused("frozen Git read failed: git grep")
+        else:
+            paths = [line.partition(":")[2] for line in
+                     result.stdout.decode("utf-8", "replace").splitlines()
+                     if line.partition(":")[2]]
+        self._grep_cache[key] = paths
         return paths
 
     def read(self, path, *, optional=False):
@@ -1331,38 +1540,223 @@ def decision_verifier(db, project, *, public_only=False):
     return verify
 
 
-def _migration_version(path):
+def _migration_version(path, directory=None):
     """Version of a top-level frozen migration file, or None for any other path."""
     if not isinstance(path, str):
         return None
     candidate = PurePosixPath(path)
-    if candidate.parent != PurePosixPath(migrations.REPO_PATH):
+    expected = (PurePosixPath(directory) if directory is not None
+                else PurePosixPath(migrations.REPO_PATH))
+    if candidate.parent != expected:
         return None
-    match = re.fullmatch(r"(\d{4})_[A-Za-z0-9._-]+\.sql", candidate.name)
+    match = re.fullmatch(r"(\d+)_[A-Za-z0-9._-]+\.sql", candidate.name)
     return int(match.group(1)) if match else None
 
 
 def _history_prover(tree, path):
-    """Prove a routine new from the frozen tree: its name is absent from every
-    migration of a *lower* version. Mentions in later files, rollback files and
-    the migration itself do not count. Unknown paths or non-simple names stay
-    conservative (no proof)."""
-    version = _migration_version(path)
+    """Frozen-tree proofs for one pending migration path.
+
+    The migration directory and number width come from `path` itself, never a
+    project name or hard-coded layout (#10921). Returns two callbacks:
+
+    * ``proves_new(kind, name, signature="")``: the public routine name
+      (unqualified or ``public.*``, simple identifiers) is absent from every
+      migration of the same directory with a *lower* version. Other schemas,
+      quoted or non-simple names are never proven. Mentions in later files,
+      rollback files and the migration itself do not count.
+    * ``proves_revoke(name, signature, roles)``: earlier migrations of that
+      directory created this exact public routine and revoked all privileges
+      from every role in `roles`, with no later grant: neither a targeted
+      grant nor a broad ``GRANT ... ON ALL FUNCTIONS IN SCHEMA public`` or a
+      quoted/dropped/renamed definition grants a proof. The initial privilege
+      state is thus proven, and the current REVOKE removes nothing.
+    """
+    if not isinstance(path, str) or not path:
+        return None, None
+    directory = str(PurePosixPath(path).parent)
+    version = _migration_version(path, directory)
     if version is None:
-        return None
+        return None, None
+    parsed_earlier = {}
+    raw_earlier = {}
+    revoke_cache = {}
+    name_cache = {}
+    acl_cache = {}
+    broad_cache = []
+
+    def broad_paths():
+        if not broad_cache:
+            grep_regex = getattr(tree, "grep_regex", None)
+            if grep_regex is not None:
+                paths = grep_regex(_BROAD_ROUTINE_ACL_GREP, directory)
+            else:
+                # Any tree reader exposing the original grep contract still
+                # yields broad privilege files (plural keywords).
+                found = set()
+                for word in ("functions", "routines", "procedures", "schema"):
+                    found.update(tree.grep(word, directory))
+                paths = sorted(found)
+            broad_cache.append(list(paths))
+        return broad_cache[0]
+
+    def earlier_than_version(candidates):
+        found = set()
+        for candidate in candidates:
+            earlier = _migration_version(candidate, directory)
+            if earlier is not None and earlier < version:
+                found.add((earlier, candidate))
+        return sorted(found)
+
+    def name_paths(base):
+        if base not in name_cache:
+            name_cache[base] = earlier_than_version(tree.grep(base, directory))
+        return name_cache[base]
+
+    def acl_paths(base):
+        if base not in acl_cache:
+            # A broad GRANT/REVOKE or DROP SCHEMA may change the routine's
+            # privileges without naming it: read those files too (#10921).
+            candidates = {candidate for _, candidate in name_paths(base)}
+            candidates.update(broad_paths())
+            acl_cache[base] = earlier_than_version(candidates)
+        return acl_cache[base]
 
     def proves_new(kind, name, signature=""):
-        if kind not in ("function", "procedure") or not re.fullmatch(
-                r"[a-z_][a-z0-9_]*", name):
+        if kind not in ("function", "procedure"):
             return False
-        for found in tree.grep(name):
-            earlier = _migration_version(found)
-            if earlier is not None and earlier < version:
-                return False
-        return True
+        base = _routine_proof_name(name)
+        if base is None:
+            return False
+        return not name_paths(base)
 
-    return proves_new
+    def raw_text(candidate):
+        if candidate not in raw_earlier:
+            try:
+                raw_earlier[candidate] = tree.read(candidate).decode("utf-8")
+            except (Refused, UnicodeError):
+                raw_earlier[candidate] = None
+        return raw_earlier[candidate]
 
+    def migration_statements(candidate):
+        if candidate in parsed_earlier:
+            return parsed_earlier[candidate]
+        statements = None
+        text = raw_text(candidate)
+        if text is not None:
+            try:
+                # Conditional DO blocks and dynamic SQL cannot prove a
+                # privilege state: refuse the whole earlier file.
+                top = migrations._lex(text)[1]
+                if not re.search(r"(?:^|;)\s*do\b", top, re.I):
+                    code = _code(text)
+                    parts = [part.strip() for part in code.split(";") if part.strip()]
+                    if not any(re.match(r"(?:execute|call)\b", part, re.I)
+                               for part in parts):
+                        statements = parts
+            except (Refused, UnicodeError, ValueError):
+                statements = None
+        parsed_earlier[candidate] = statements
+        return statements
+
+    def proves_revoke(name, signature, roles):
+        base = _routine_proof_name(name)
+        if base is None or not roles:
+            return False
+        key = (name, signature, roles)
+        if key in revoke_cache:
+            return revoke_cache[key]
+        result = False
+        created, revoked = False, set()
+        paths = acl_paths(base)
+        if len({number for number, _ in paths}) != len(paths):
+            # Two files with the same version have no proven application order.
+            revoke_cache[key] = False
+            return False
+        for _earlier, candidate in paths:
+            statements = migration_statements(candidate)
+            text = raw_text(candidate)
+            if statements is None or text is None:
+                break
+            # A quoted identifier naming the routine is hidden by the lexer;
+            # refuse the proof rather than guess which object it designates.
+            if re.search(r'"[^"\n]*\b%s\b[^"\n]*"' % re.escape(base), text, re.I):
+                break
+            usable = True
+            for statement in statements:
+                create = _CREATE_ROUTINE.match(statement)
+                if create is not None and create.group("kind") == "function":
+                    if (_routine_proof_name(create.group("name")) == base
+                            and _routine_param_types(
+                                create.group("params"), named=True) == signature
+                            and (create.group("replace") is None or not created)):
+                        # A bare CREATE always creates a new routine; an OR
+                        # REPLACE with no routine created yet (first history
+                        # definition, or after a DROP) also creates one with
+                        # default privileges. Replacing an existing routine
+                        # preserves its ACL.
+                        created, revoked = True, set()
+                    continue
+                drop = _DROP_ROUTINE.match(statement)
+                if drop is not None:
+                    if _routine_proof_name(drop.group("name")) == base:
+                        created, revoked = False, set()
+                    continue
+                if re.match(r"drop\s+schema\b", statement):
+                    usable = False
+                    break
+                broad = _broad_routine_acl(statement)
+                if broad is not None:
+                    action, schema, grantees = broad
+                    if schema == "public":
+                        if action == "grant":
+                            if "public" in grantees:
+                                revoked.clear()
+                            else:
+                                revoked.difference_update(grantees)
+                        else:
+                            revoked.update(grantees)
+                    continue
+                if (re.match(r"(?:grant|revoke)\b", statement)
+                        and re.search(r"\bon\s+all\s+"
+                                      r"(?:functions|routines|procedures)\b",
+                                      statement)):
+                    # A broad privilege statement we could not pair safely.
+                    usable = False
+                    break
+                target_parsed = _routine_revoke_targets(statement)
+                if target_parsed is not None:
+                    targets, affected = target_parsed
+                    if created and any(
+                            _routine_proof_name(target_name) == base
+                            and target_signature == signature
+                            for target_name, target_signature in targets):
+                        revoked.update(affected)
+                    continue
+                grant_parsed = _routine_grant_targets(statement)
+                if grant_parsed is not None:
+                    targets, grantees = grant_parsed
+                    if any(_routine_proof_name(target_name) == base
+                           and target_signature == signature
+                           for target_name, target_signature in targets):
+                        if "public" in grantees:
+                            revoked.clear()
+                        else:
+                            revoked.difference_update(grantees)
+                    continue
+                if _routine_mentions(statement, base):
+                    # An unrecognised statement naming the routine (ALTER ...
+                    # RENAME, COMMENT, DROP of another schema, ...) cancels
+                    # the proof instead of being assumed inert (#10921).
+                    usable = False
+                    break
+            if not usable:
+                break
+        else:
+            result = bool(created and roles <= revoked)
+        revoke_cache[key] = result
+        return result
+
+    return proves_new, proves_revoke
 
 def inventory(tree, paths, *, signed_decision):
     policy, rows, refused = tree.policy(), [], False
@@ -1376,9 +1770,11 @@ def inventory(tree, paths, *, signed_decision):
     for path in dict.fromkeys(paths):
         try:
             data = tree.read(path)
+            proves_new, proves_revoke = _history_prover(tree, path)
             classification = check(path, data, policy, read_file=tree.read,
                                    signed_decision=signed_decision,
-                                   proves_new=_history_prover(tree, path),
+                                   proves_new=proves_new,
+                                   proves_revoke=proves_revoke,
                                    renumbered=renumbered,
                                    bind_declaration=bind)
             row = dict(path=path, checksum=hashlib.sha256(data).hexdigest(),
