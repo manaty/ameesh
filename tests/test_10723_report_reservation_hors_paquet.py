@@ -109,6 +109,32 @@ class DebitReportReservationTest(unittest.TestCase):
                    if (row["lot"], row["kind"]) == (10137, "qa_merge")][0]
         self.assertIn(10529, carrier.get("dependents") or [])
 
+    def test_bloqueur_fusionne_apres_report_libere_note_et_train(self):
+        member_ms, member_ev = reviewed(10529, 200, T - 25 * H)
+        note = event(10529, 500, T - 3 * H,
+                     "Hors paquet derrière #10137")
+        merged = {"work_item_id": 10137, "id": 800, "kind": "merged",
+                  "at_ts": T - H}
+        documents = [({"target_key": "nexlink:develop"}, {
+            "enrollment_deferred": [
+                {"lot": 10529, "reason": REASON, "checked_ts": T - 2 * H}]})]
+        for docs in ([], documents):
+            with self.subTest(train=bool(docs)):
+                report = run(items=[item(10529, branch="lot/10529-b")],
+                             milestones=member_ms + [merged],
+                             events=member_ev + [note], train_documents=docs,
+                             review_pilots={"nexlink": "orchestrateur"})
+                self.assertNotIn((10529, "blocked_by"),
+                                 [(row["lot"], row["kind"])
+                                  for row in report["slow_waits"]])
+
+    def test_train_postérieur_au_jalon_reste_bloquant(self):
+        documents = [("nexlink:develop", {"enrollment_deferred": [
+            {"lot": 10529, "reason": REASON, "checked_ts": T}]})]
+        milestones = {10137: [{"kind": "merged", "at_ts": T - H}]}
+        self.assertIn(("nexlink", 10529), packet_deferral.train_blockers(
+            documents, milestones_by_lot=milestones))
+
     def test_note_pilote_hors_paquet_motivee_donne_bloque_par_lot(self):
         blocker_ms, blocker_ev = reviewed(10664, 300, T - 30 * H)
         member_ms, member_ev = reviewed(10137, 400, T - 25 * H)
