@@ -131,6 +131,23 @@ class HistoryDoBlockTests(unittest.TestCase):
                          "public.dir_set_role(uuid, text) TO anon''; END';")
                 self.assertRefused(self.classify_later())
 
+    def test_unexplained_do_forms_never_hide_dynamic_acl(self):
+        bodies = (
+            "DO 'BEGIN EXECUTE ''GRANT EXECUTE ON FUNCTION public.dir_set_role(uuid, text) TO anon''; END' LANGUAGE 'plpgsql';",
+            "DO 'BEGIN EXECUTE ''GRANT EXECUTE ON FUNCTION public.dir_set_role(uuid, text) TO anon''; END' LANGUAGE plpython3u;",
+            "DO LANGUAGE \"plpgsql\" 'BEGIN EXECUTE ''GRANT EXECUTE ON FUNCTION public.dir_set_role(uuid, text) TO anon''; END';",
+            "DO LANGUAGE 'plpgsql' 'BEGIN EXECUTE ''CREATE FUNCTION public.dir_set_role(uuid, text) RETURNS text''; END';",
+            "DO 'BEGIN '\n'EXECUTE ''CREATE FUNCTION public.dir_set_role(uuid, text) RETURNS text''; END';",
+        )
+        for body in bodies:
+            for filename in ('100_dynamic.sql', '855_dynamic.sql'):
+                with self.subTest(body=body, filename=filename):
+                    for old in ('100_dynamic.sql', '855_dynamic.sql'):
+                        (self.repo / 'supabase/migrations' / old).unlink(missing_ok=True)
+                    self.put('850_base.sql', BASE)
+                    self.put(filename, body)
+                    self.assertRefused(self.classify_later())
+
     def test_unknown_procedural_actions_cancel_the_proof(self):
         for body in ("PERFORM dangerous()", "UPDATE pg_proc SET proacl = NULL WHERE oid = 1"):
             with self.subTest(body=body):

@@ -212,6 +212,12 @@ def _code(sql, *, procedural=False, depth=0, literals=None, opaque_do=None):
             opaque_do.append(literals[match.group(1)])
             return " __staging_do_%d__ " % (len(opaque_do) - 1)
         code = re.sub(pattern, capture_do, code)
+        # Do not discard unexplained strings from a DO statement: they may
+        # be a language name or part of a concatenated body.
+        for part in code.split(";"):
+            if (re.search(r"\bdo\b|__staging_do_\d+__", part)
+                    and _LITERAL_RE.search(part)):
+                raise Refused("unexplained literal in DO statement")
     code = ";".join(part if re.match(r"\s*alter table\b.*\badd column\b", part)
                     else _LITERAL_RE.sub(" ", part)
                     for part in code.split(";"))
@@ -233,6 +239,11 @@ def _code(sql, *, procedural=False, depth=0, literals=None, opaque_do=None):
                        for part in statements):
                 raise Refused("dollar body outside a routine definition or DO")
             code = code.replace(token, " ")
+    if opaque_do is not None:
+        for part in code.split(";"):
+            if (re.search(r"__staging_do_\d+__", part)
+                    and not re.fullmatch(r"\s*__staging_do_\d+__\s*", part)):
+                raise Refused("unexplained DO statement remainder")
     if not procedural:
         return code
     # Only understood control structures are stripped. All branch SQL remains
