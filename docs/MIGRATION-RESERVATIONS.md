@@ -152,6 +152,14 @@ longer fills its slot, so the check is repeated. The author renumbers and
 freezes again; the composer never renumbers. Modifying an existing historical
 migration does not require a new reservation.
 
+The freeze gate applies the same check to the lot alone (#10334). When an
+integration train serves the lot's target (`<project>:<branch>`), a gap
+(`case: gap`) does not refuse the freeze: the train renumbers each added
+migration to the first free number above its composed prefix (#10724, #10865).
+The gap is printed as a warning and written in the freeze milestone note
+(#10891). The train still refuses what it cannot renumber, and a number at or
+below the target head, or a target with no train, is still refused at freeze.
+
 The named allocator takes a repository advisory lock (unknown legacy targets
 span branches), then the target lock, then affected lot rows in id order.
 Ancestry and lifecycle observations are made under the repository and target
