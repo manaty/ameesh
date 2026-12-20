@@ -95,11 +95,13 @@ class ScopedReservationsTest(PgTestCase):
         self.assertEqual((default['slot'], default['number'], default['target']['branch']), ('default', 400, 'develop'))
         work.reserve_migration(self.db, self.b['id'], release=True)
         self.assertEqual(reservations.listing(self.db, self.b['id'])[0]['status'], 'released')
-        # Legacy next-free scans other source branches as before, plus slots.
+        # #10900 : le prochain libre legacy lit la cible du lot et ses
+        # réservations actives, comme la porte migration-gap ; la branche
+        # `unrelated` et son créneau 9001 ne comptent plus.
         high = self.reserve(self.lot('high'), slots=('high',), target_branch='unrelated',
                             target_sha=reservations._git(self.repo, 'rev-parse', 'unrelated'))[0]
         self.assertEqual(high['number'], 9001)
-        self.assertEqual(work.reserve_migration(self.db, self.lot('legacy')['id'], repo=self.repo)['migration'], 9002)
+        self.assertEqual(work.reserve_migration(self.db, self.lot('legacy')['id'], repo=self.repo)['migration'], 377)
 
     def test_upgrade_backfills_legacy_records_and_replays_additively(self):
         work.set_branch(self.db, self.a['id'], 'agent/a', target='refs/heads/develop', actor='dev')
@@ -851,4 +853,4 @@ class ScopedReservationsTest(PgTestCase):
         self.assertNotEqual(proc.returncode, 0)
         proc = self.mesh('work', 'migration', str(self.b['id']), '--repo', self.repo, '--json')
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(json.loads(proc.stdout)['migration'], 9001)
+        self.assertEqual(json.loads(proc.stdout)['migration'], 379)

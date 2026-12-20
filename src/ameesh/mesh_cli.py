@@ -5301,7 +5301,10 @@ def build_parser(vocabulary=None, only: str | None = None) -> argparse.ArgumentP
     repair_proof.add_parser(work_sub, cmd_work)  # R4 (étude #6308)
     pw_mig = work_sub.add_parser(
         "migration", help=("reserve the next free migration number for the %s (L122), "
-                          "before writing the file; idempotent, visible in work show") % v.noun)
+                          "before writing the file; the next free is the smallest free "
+                          "above the target head among the target branch and active "
+                          "reservations, as the migration-gap gate (#10900); idempotent, "
+                          "visible in work show") % v.noun)
     pw_mig.add_argument("id", type=int)
     pw_mig.add_argument("--number", type=int, default=None,
                         help=("reserve this exact number (refused if it already exists on the "
@@ -5315,14 +5318,15 @@ def build_parser(vocabulary=None, only: str | None = None) -> argparse.ArgumentP
                              "(the %s no longer adds those migrations)") % (v.noun, v.noun))
     pw_mig.add_argument("--repo", default=None,
                         help=("local clone of the %s's repository (that of its issue), whose "
-                             "worktree and branches count (default: the clone declared in "
+                             "target branch is read (default: the clone declared in "
                              "radar.projects, else the current git repository; its origin "
                              "must be the %s's repository)") % (v.noun, v.noun))
     pw_mig.add_argument("--skip-branch", action="append", default=None, metavar="BRANCH",
-                        help=("also ignore this branch in the next-free scan, in addition to the "
-                             "%s's own branch (repeatable): the integration branch of a package "
-                             "being composed, whose renumbered files must not count against the "
-                             "reservation (#1603); an exact number reads the target only (#2620)") % v.noun)
+                        help=("branch to ignore in the former next-free branch scan "
+                             "(repeatable, #1603); the next free now reads the target branch "
+                             "and active reservations only, so unmerged branches do not count "
+                             "(#10900); a trunk branch is still refused; an exact number reads "
+                             "the target only (#2620)"))
     pw_mig.add_argument("--repository", default=None, metavar="OWNER/REPO",
                         help=("#3885: reserve in this repository when the code lives in another "
                              "repository than the %s's issue (a mirror ticket); the local clone "

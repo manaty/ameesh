@@ -3347,10 +3347,12 @@ class WorkItems(interface.WorkItems):
         return self._dev._release_migration_rows(tx, item_id, slots=slots, scalar=scalar, number=number, note=note, actor=actor, state=state, repo=repo)
 
     @_retry_deadlock
-    def reserve_migration(self, item_id, repo, number, floor, *, note, actor, issue_ref, release=False, release_number=None):
+    def reserve_migration(self, item_id, repo, number, floor, *, note, actor, issue_ref, release=False, release_number=None, target_branch=None):
         """Réserve (ou libère, `release`) un numéro de migration d'un lot
                 ouvert dans le dépôt `repo`, avec une ligne de journal. Sans
-                `number` : le prochain libre de ce dépôt, au moins `floor` ; l'index
+                `number` : le prochain libre de ce dépôt, au moins `floor` — avec
+                `target_branch` (#10900), le plus petit libre au-dessus de `floor`
+                parmi les réservations actives de cette cible ; l'index
                 unique `work_items_migration_repo_idx` et le garde de
                 `work_migration_reservations` tranchent entre deux réservations
                 simultanées : la perdante attend un délai plein jitter croissant,
@@ -3370,7 +3372,7 @@ class WorkItems(interface.WorkItems):
                 libre) est AJOUTÉ comme créneau `legacy-<numéro>` de
                 `work_migration_reservations`, et le scalaire reste la réservation
                 principale. `release` libère tout, ou seulement `release_number`."""
-        return self._dev.reserve_migration(item_id, repo, number, floor, note=note, actor=actor, issue_ref=issue_ref, release=release, release_number=release_number)
+        return self._dev.reserve_migration(item_id, repo, number, floor, note=note, actor=actor, issue_ref=issue_ref, release=release, release_number=release_number, target_branch=target_branch)
 
     def transfer_migration(self, item_id, repo, number, *, note, actor, issue_ref,
                            on_transfer=None, context="", wave=(), dry_run=False):
