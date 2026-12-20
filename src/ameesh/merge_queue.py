@@ -47,7 +47,7 @@ import time
 from collections.abc import Mapping
 from types import SimpleNamespace
 
-from . import packet_guard, plan_git, staging_union, storage, work
+from . import packet_guard, plan_git, review_authors, staging_union, storage, work
 from .canon import FETCH_TIMEOUT, GitError
 
 STATES = ("queued", "landing", "landed", "ejected")
@@ -4326,6 +4326,7 @@ def _eject(db, row: dict, reason: str, text: str, data: dict) -> dict:
     return {"lot": lot, "to": row.get("assignee"), "kind": "ejected", "message_id": sent}
 
 
+@review_authors.target_read_context()
 def run_pass(cfg, db, project, report: dict, *, replayer=None, cache=None) -> dict:
     """One pass of the queues of `project`, after the radar scan and the
     replay of the resolutions. Writes ranks and ejections; returns
@@ -4696,6 +4697,7 @@ def working_clone(cfg, repo: str, project) -> tuple:
     return resolutions.Replayer(repo, os.path.join(scratch, "clone")), scratch
 
 
+@review_authors.target_read_context()
 def run(cfg, db, args) -> int:
     import sys
     from . import radar, resolutions
