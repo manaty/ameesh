@@ -204,6 +204,14 @@ def _code(sql, *, procedural=False, depth=0, literals=None, opaque_do=None):
     if not sure:
         raise Refused("SQL lexical analysis incomplete")
     code = re.sub(r"\s+", " ", code.lower()).strip()
+    if opaque_do is not None:
+        # A DO body may also be a SQL string, not just a dollar literal.
+        pattern = (r"\bdo\s+(?:language\s+plpgsql\s+)?"
+                   r"(" + _LITERAL + r")(?:\s+language\s+plpgsql)?")
+        def capture_do(match):
+            opaque_do.append(literals[match.group(1)])
+            return " __staging_do_%d__ " % (len(opaque_do) - 1)
+        code = re.sub(pattern, capture_do, code)
     code = ";".join(part if re.match(r"\s*alter table\b.*\badd column\b", part)
                     else _LITERAL_RE.sub(" ", part)
                     for part in code.split(";"))
@@ -281,7 +289,7 @@ _BROAD_ROUTINE_ACL_GREP = (
     r"(functions|routines|procedures)|drop[[:space:]]+schema"
     # A DO block or top-level CALL may change any routine's ACL
     # without naming it: the replay must read it (#10926).
-    r"|(^|;)[[:space:]]*(do|call)([[:space:]]|$)")
+    r"|(^|[^[:alnum:]_])(do|call)([^[:alnum:]_]|$)")
 
 
 def _routine_base_name(name):
@@ -321,16 +329,12 @@ def _routine_comment(statement):
     return match is not None and _routine_targets(match.group(1)) is not None
 
 
-# A DO block or dynamic statement may change any routine's privileges unless
-# it names neither the routine nor any DDL/privilege/dynamic keyword (#10926).
-_OPAQUE_ACL_RISK = re.compile(
-    r"\b(?:execute|grant|revoke|alter|drop|create|call|rename|owner|security|"
-    r"set\s+role|set\s+session)\b", re.I)
-
-
 def _opaque_inert(text, base):
-    return (re.search(r"(?<![\w$])%s(?![\w$])" % re.escape(base), text, re.I) is None
-            and _OPAQUE_ACL_RISK.search(text) is None)
+    # Only an empty block or a literal NOTICE has a proven absence of SQL
+    # side effects. Unknown procedural calls and expressions are not inert.
+    literal = r"'(?:[^']|'')*'"
+    return bool(re.fullmatch(r"\s*begin\s+(?:null|raise\s+notice\s+" + literal +
+                             r")\s*;\s*end\s*;?\s*", text, re.I))
 
 
 def _routine_mentions(statement, base):
@@ -1664,8 +1668,7 @@ def _history_prover(tree, path):
       block or CALL stays opaque (#10926): before the routine exists in the
       replay it matters only if it names it (it may then have created it, and
       only a later bare CREATE restores a proven state); afterwards, unless
-      it names neither the routine nor any DDL, privilege or dynamic keyword,
-      it cancels the proof.
+      it is a proven side-effect-free block, it cancels the proof.
     """
     if not isinstance(path, str) or not path:
         return None, None
@@ -1792,7 +1795,7 @@ def _history_prover(tree, path):
             usable = True
             for statement in statements:
                 opaque = re.fullmatch(r"__staging_do_(\d+)__", statement)
-                if opaque is not None or re.match(r"(?:execute|call)\b", statement):
+                if opaque is not None or re.match(r"(?:do|execute|call)\b", statement):
                     body = statement if opaque is None else do_bodies[int(opaque.group(1))]
                     if _opaque_inert(body, base):
                         continue

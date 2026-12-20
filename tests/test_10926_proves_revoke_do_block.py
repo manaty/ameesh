@@ -122,6 +122,28 @@ class HistoryDoBlockTests(unittest.TestCase):
             "GRANT EXECUTE ON FUNCTION %s TO anon"))
         self.assertRefused(self.classify_later())
 
+    def test_string_body_do_cancels_the_proof(self):
+        for prefix in ("DO ", "DO LANGUAGE plpgsql "):
+            with self.subTest(prefix=prefix):
+                self.put('850_base.sql', BASE)
+                self.put('855_dynamic.sql', prefix +
+                         "'BEGIN EXECUTE ''GRANT EXECUTE ON FUNCTION "
+                         "public.dir_set_role(uuid, text) TO anon''; END';")
+                self.assertRefused(self.classify_later())
+
+    def test_unknown_procedural_actions_cancel_the_proof(self):
+        for body in ("PERFORM dangerous()", "UPDATE pg_proc SET proacl = NULL WHERE oid = 1"):
+            with self.subTest(body=body):
+                self.put('850_base.sql', BASE)
+                self.put('855_dynamic.sql', 'DO $$ BEGIN ' + body + '; END $$;')
+                self.assertRefused(self.classify_later())
+
+    def test_comment_before_do_does_not_hide_dynamic_acl(self):
+        self.put('850_base.sql', BASE)
+        self.put('855_dynamic.sql', "/* header */ DO $$ BEGIN EXECUTE "
+                 "format('GRANT EXECUTE ON FUNCTION %s TO anon', 'x'); END $$;")
+        self.assertRefused(self.classify_later())
+
     def test_do_naming_the_routine_after_creation_cancels_the_proof(self):
         self.put('850_base.sql', BASE)
         self.put('855_grant.sql',
