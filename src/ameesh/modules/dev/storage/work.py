@@ -477,8 +477,37 @@ class DevWork(DevDomain):
             note = note % ", ".join(str(value) for value in numbers)
         self._event(tx, int(item_id), state, note, actor)
         return self._migration_row(tx, item_id)
+    def _next_migration_number(self, tx, repo, floor, target_branch):
+        """#10900 : plus petit numéro libre au-dessus de `floor` pour la cible
+        du lot, source de la porte `migration-gap` : les réservations actives
+        de `(repo, target_branch)` (une réservation legacy sans branche
+        `target_branch IS NULL` occupe toutes les cibles). Sans cible connue
+        (appel storage direct d'avant #10900), l'ancien calcul GLOBAL du dépôt
+        est conservé."""
+        if target_branch and self.slots_available(tx):
+            reserved = {int(row["number"]) for row in tx.query(
+                "SELECT number FROM work_migration_reservations"
+                " WHERE target_repo = %s AND status = 'reserved'"
+                "   AND (target_branch = %s OR target_branch IS NULL)",
+                ("github.com/" + repo, target_branch))}
+            value = max(1, int(floor))
+            while value in reserved:
+                value += 1
+            return value
+        row = tx.query(
+            "SELECT greatest(%s,"
+            " (SELECT coalesce(max(migration), 0) + 1 FROM work_items"
+            "  WHERE migration_repo = %s"
+            f"    AND state NOT IN ('{lifecycle.DELIVERY_RECORDED}', '{lifecycle.PROMOTED}', '{lifecycle.CLOSED}')),"
+            " (SELECT coalesce(max(number), 0) + 1"
+            "  FROM work_migration_reservations"
+            "  WHERE target_repo = %s AND status = 'reserved')) AS n",
+            (int(floor), repo, "github.com/" + repo))[0]
+        return int(row["n"])
+
     def reserve_migration(self, item_id, repo, number, floor, *, note, actor,
-                          issue_ref, release=False, release_number=None) -> dict | None:
+                          issue_ref, release=False, release_number=None,
+                          target_branch=None) -> dict | None:
         """Réserve (ou libère, `release`) un numéro de migration d'un lot
         ouvert dans le dépôt `repo`, avec une ligne de journal. Sans
         `number` : le prochain libre de ce dépôt, au moins `floor` ; l'index
@@ -500,7 +529,11 @@ class DevWork(DevDomain):
         #2481 : quand le lot a déjà une réservation, `number` (ou le prochain
         libre) est AJOUTÉ comme créneau `legacy-<numéro>` de
         `work_migration_reservations`, et le scalaire reste la réservation
-        principale. `release` libère tout, ou seulement `release_number`."""
+        principale. `release` libère tout, ou seulement `release_number`.
+        #10900 : avec `target_branch` (allocation du prochain libre par
+        `work.reserve_migration`), `floor` est la tête de la cible + 1 et le
+        plus petit numéro libre au-dessus est retenu parmi les réservations
+        actives de cette cible (même source que la porte `migration-gap`)."""
         if release:
             repo = repo or None
         deadline = time.monotonic() + self._core()._RESERVE_BUDGET_S
@@ -596,14 +629,8 @@ class DevWork(DevDomain):
                                 " WHERE work_item_id = %s AND status = 'reserved'",
                                 (int(item_id),))
                         if number is None:
-                            value, params = (
-                                "greatest(%s, (SELECT coalesce(max(migration), 0) + 1"
-                                " FROM work_items WHERE migration_repo = %s"
-                                f"   AND state NOT IN ('{lifecycle.DELIVERY_RECORDED}', '{lifecycle.PROMOTED}', '{lifecycle.CLOSED}')),"
-                                " (SELECT coalesce(max(number), 0) + 1"
-                                "  FROM work_migration_reservations"
-                                "  WHERE target_repo = %s AND status = 'reserved'))",
-                                (int(floor), repo, "github.com/" + repo))
+                            value, params = "%s", (
+                                self._next_migration_number(tx, repo, floor, target_branch),)
                         else:
                             value, params = "%s", (int(number),)
                         rows = tx.query(
@@ -628,29 +655,21 @@ class DevWork(DevDomain):
                                     int(row["number"]) == value for row in slots):
                                 return self._migration_row(tx, item_id)
                         else:
-                            row = tx.query(
-                                "SELECT greatest(%s,"
-                                " (SELECT coalesce(max(migration), 0) + 1 FROM work_items"
-                                "  WHERE migration_repo = %s"
-                                f"    AND state NOT IN ('{lifecycle.DELIVERY_RECORDED}', '{lifecycle.PROMOTED}', '{lifecycle.CLOSED}')),"
-                                " (SELECT coalesce(max(number), 0) + 1"
-                                "  FROM work_migration_reservations"
-                                "  WHERE target_repo = %s AND status = 'reserved')) AS n",
-                                (int(floor), repo, "github.com/" + repo))[0]
-                            value = int(row["n"])
+                            value = self._next_migration_number(
+                                tx, repo, floor, target_branch)
                         slot = "legacy-%d" % value
                         tx.execute(
                             "INSERT INTO work_migration_reservations"
                             " (work_item_id, slot, number, project, target_repo,"
                             "  target_branch, status)"
-                            " VALUES (%s, %s, %s, %s, %s, NULL, 'reserved')"
+                            " VALUES (%s, %s, %s, %s, %s, %s, 'reserved')"
                             " ON CONFLICT (work_item_id, slot) DO UPDATE SET"
                             "   number = excluded.number, project = excluded.project,"
                             "   target_repo = excluded.target_repo,"
                             "   target_branch = excluded.target_branch,"
                             "   status = 'reserved', updated_at = now()",
                             (int(item_id), slot, value, current["app"] or "",
-                             "github.com/" + repo))
+                             "github.com/" + repo, target_branch))
                         self._event(
                             tx, int(item_id), current["state"],
                             note % {"number": value}, actor)
@@ -658,14 +677,8 @@ class DevWork(DevDomain):
                     # aucune réservation : le scalaire reste la principale,
                     # le déclencheur 0419 crée son créneau `default`
                     if number is None:
-                        value, params = (
-                            "greatest(%s, (SELECT coalesce(max(migration), 0) + 1"
-                            " FROM work_items WHERE migration_repo = %s"
-                            f"   AND state NOT IN ('{lifecycle.DELIVERY_RECORDED}', '{lifecycle.PROMOTED}', '{lifecycle.CLOSED}')),"
-                            " (SELECT coalesce(max(number), 0) + 1"
-                            "  FROM work_migration_reservations"
-                            "  WHERE target_repo = %s AND status = 'reserved'))",
-                            (int(floor), repo, "github.com/" + repo))
+                        value, params = "%s", (
+                            self._next_migration_number(tx, repo, floor, target_branch),)
                     else:
                         value, params = "%s", (int(number),)
                     rows = tx.query(

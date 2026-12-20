@@ -1098,12 +1098,15 @@ restée 4 h fusionnée sans être déployée, actualisées selon le
    son dossier et sa largeur (`src/ameesh/migrations` sur 4 chiffres pour
    ameesh, `supabase/migrations` sur 3 pour nexlink ; un autre dépôt se
    déclare dans `radar.projects.<p>` avec `github` et `migrations`). Sans
-   numéro, le prochain libre passe au-delà de tout fichier numéroté (`N_…`)
-   de l'arbre et de toutes les branches d'un clone local du dépôt (locales et
-   distantes, sans fetch : faire `git fetch` avant ; `--repo <clone>`, défaut :
-   le clone déclaré à l'hôte, sinon le dépôt courant, dont l'`origin` doit
-   être le dépôt du lot sur l'hôte github.com exactement), et
-   des numéros déjà réservés pour ce dépôt. `--number N` réserve un numéro
+   numéro, le prochain libre est le plus petit numéro libre au-dessus de la
+   tête de la branche cible du lot (même cible que `--number` : sa
+   `branch_target`, sinon la cible du projet, sinon `ameesh.target` ; jamais
+   `origin/HEAD`, sans cible déclarée la commande refuse — #2620, #2660) :
+   l'allocateur lit la même source que la porte `migration-gap` (#10900) — la
+   cible seule et les réservations actives de cette cible —, sans compter
+   l'arbre de travail, le paquet installé ni les branches non fusionnées ; une
+   réservation active comble son trou (854 à 860 réservés au-dessus d'une
+   cible à 853 → 861). `--number N` réserve un numéro
    précis : il est refusé s'il existe déjà **sur la branche cible du lot**
    (#2620 : sa `branch_target`, sinon la cible du projet, sinon la cible
    déclarée du clone — `git config ameesh.target` —, jamais sa branche par
@@ -1130,15 +1133,13 @@ restée 4 h fusionnée sans être déployée, actualisées selon le
    `--number` s'ajoute à sa liste `migrations`, le premier numéro restant la
    réservation principale lue par les clients d'avant #2481 ; `--release
    --number N` ne libère que ce numéro, `--release` les libère tous.
-   `--skip-branch BRANCHE` (répétable, #1603) ajoute une branche au scan
-   ignoré, en plus de celle du lot : à la composition d'un paquet, la branche
-   d'intégration porte déjà les fichiers renumérotés et ferait choisir un
-   numéro au-delà pour l'allocation du prochain libre ; l'option ne dispense
-   pas de la réservation (un
-   numéro retenu par un autre lot reste refusé), et une branche de tronc
-   (`main`, `master`, `develop`, la branche par défaut d'`origin`) ne s'ignore
-   jamais. Une réservation à numéro exact lit la cible seule : `--skip-branch`
-   n'y change rien. Un lot dont l'`issue_ref`
+   `--skip-branch BRANCHE` (répétable, #1603) reste accepté et refuse toujours
+   une branche de tronc (`main`, `master`, `develop`, la branche par défaut
+   d'`origin`) ; depuis #10900, le prochain libre lit la cible et les
+   réservations actives seules, donc aucune branche non fusionnée ne compte et
+   l'option ne change plus son choix. Une réservation à numéro exact lit la
+   cible seule : `--skip-branch` n'y change rien non plus. Un lot dont
+   l'`issue_ref`
    désigne un autre dépôt se corrige avant de réserver :
    `ameesh work issue-ref <lot> owner/repo#N` (ou `--none` pour effacer),
    réservé aux correcteurs comme `work set-app` et journalisé ; refusé tant

@@ -3089,10 +3089,15 @@ class WorkItems(Domain):
     def reserve_migration(self, item_id: int, repo: str | None, number: int | None,
                           floor: int, *, note: str, actor: str, issue_ref: str | None,
                           release: bool = False,
-                          release_number: int | None = None) -> dict | None:
+                          release_number: int | None = None,
+                          target_branch: str | None = None) -> dict | None:
         """L122, #443, #2481 : réserve un numéro de migration du dépôt `repo`
         au lot ouvert (journalisé) : `number` s'il est donné, sinon le prochain
-        libre de ce dépôt, au moins `floor`. Un lot garde ses réservations
+        libre de ce dépôt, au moins `floor`. Avec `target_branch` (#10900), le
+        prochain libre est le plus petit numéro libre au-dessus de `floor`
+        parmi les réservations actives de cette cible (même source que la
+        porte `migration-gap`), `floor` étant la tête de cible + 1 ; sans lui,
+        l'ancien calcul global du dépôt est conservé. Un lot garde ses réservations
         précédentes : `number` s'ajoute à la liste (`migrations`), il ne
         remplace plus le numéro courant. L'unicité (dépôt, numéro) est celle
         des index uniques : deux réservations simultanées ne prennent jamais

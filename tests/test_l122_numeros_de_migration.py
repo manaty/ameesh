@@ -348,7 +348,9 @@ class ReservationTest(MeshConfigMixin, PgTestCase):
         # `develop` (pas d'`origin/HEAD`, pas de main), la cible est déclarée.
         _git(self.nexlink, "config", "ameesh.target", "develop")
         _git(self.ameesh, "config", "ameesh.target", "develop")
-        self.floor = max(migrations.repo_numbers(self.ameesh, AMEESH)) + 1
+        # #10900 : le prochain libre se lit sur la cible (0005 → 0006), pas
+        # sur le paquet installé ni les autres branches.
+        self.floor = max(migrations.target_numbers(self.ameesh, AMEESH, "develop")) + 1
         self.mesh_config = _mesh_config(
             self.tmp,
             ameesh=(self.ameesh, "manaty/ameesh", AMEESH.directory, AMEESH.width),
@@ -380,19 +382,23 @@ class ReservationTest(MeshConfigMixin, PgTestCase):
                       proc.stdout)
 
     def test_branche_du_paquet_ignoree_hors_cible(self):
-        """#1603 × #2620 : à la composition, la branche d'intégration porte déjà
-        les fichiers renumérotés ; un numéro exact ne lit que la cible et n'a
-        plus besoin de `--skip-branch` ; l'allocation du prochain libre, elle,
-        l'ignore sur demande, sans exempter de l'unicité entre lots."""
+        """#1603 × #2620 × #10900 : à la composition, la branche d'intégration
+        porte déjà les fichiers renumérotés ; un numéro exact lit la cible
+        seule et n'a plus besoin de `--skip-branch`. Le prochain libre aussi ne
+        lit que la cible et les réservations actives de cette cible (#10900) :
+        les branches non fusionnées — intégration comprise — ne comptent plus,
+        `--skip-branch` reste accepté et un tronc ne s'ignore jamais."""
         _git(self.nexlink, "checkout", "-qb", "integration/paquet-5")
         _commit(self.nexlink, NEXLINK.directory, "453_demo.sql", "455_autre.sql")
         _git(self.nexlink, "checkout", "-q", "develop")
-        # prochain libre : la branche d'intégration compte, sauf --skip-branch
+        # prochain libre : la cible seule (375, 376) et les réservations
+        # actives ; la branche d'intégration (453/455) et `agent/autre` (377)
+        # ne comptent plus, avec ou sans --skip-branch.
         skipped = self._lot("nx", "manaty/nexlink")
         self.assertEqual(self._nx(skipped, skip_branches=("integration/paquet-5",))["migration"],
-                         378)      # 375, 376, 377 (agent/autre), sans 453/455
+                         377)
         other = self._lot("nx2", "manaty/nexlink", 2)
-        self.assertEqual(self._nx(other)["migration"], 456)   # au-delà de 453/455
+        self.assertEqual(self._nx(other)["migration"], 378)   # 377 réservé par `skipped`
         # un numéro exact lit la cible seule : 453 et 455 sont libres
         lot = self._lot("nx3", "manaty/nexlink", 3)
         self.assertEqual(self._nx(lot, 453)["migration"], 453)
@@ -410,19 +416,20 @@ class ReservationTest(MeshConfigMixin, PgTestCase):
             with self.assertRaises(work.WorkError) as ctx:
                 self._nx(other, 376, skip_branches=(trunk,))
             self.assertIn("trunk branch", str(ctx.exception))
-        self.assertEqual(work.get(self.db, other["id"])["migration"], 456)
+        self.assertEqual(work.get(self.db, other["id"])["migration"], 378)
 
     def test_lot_nexlink_dossier_et_numerotation_de_nexlink(self):
         lot = self._lot("nx", "manaty/nexlink", 169)
-        # 377 n'existe que sur une autre branche : il compte quand même
+        # #10900 : 377 n'existe que sur une branche non fusionnée : la cible
+        # seule (375, 376) donne 377 ; la réservation suivante prend 378.
         got = self._nx(lot)
-        self.assertEqual((got["migration"], got["migration_repo"]), (378, "manaty/nexlink"))
-        self.assertEqual(got["migration_file"], "supabase/migrations/378_<name>.sql")
+        self.assertEqual((got["migration"], got["migration_repo"]), (377, "manaty/nexlink"))
+        self.assertEqual(got["migration_file"], "supabase/migrations/377_<name>.sql")
         proc = self.mesh("work", "migration", str(self._lot("nx2", "manaty/nexlink", 170)["id"]),
                          "--repo", self.nexlink)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("migration 379 reserved in manaty/nexlink — file "
-                      "supabase/migrations/379_<name>.sql", proc.stdout)
+        self.assertIn("migration 378 reserved in manaty/nexlink — file "
+                      "supabase/migrations/378_<name>.sql", proc.stdout)
         self.assertNotIn("src/ameesh", proc.stdout)
 
     def test_suites_independantes_par_depot(self):
@@ -436,9 +443,11 @@ class ReservationTest(MeshConfigMixin, PgTestCase):
             self._nx(other, 9000)
         self.assertIn("lot #%d" % nx["id"], str(ctx.exception))
         self.assertIn("manaty/nexlink", str(ctx.exception))
-        # le prochain libre de nexlink passe au-delà de ses réservations, pas de celles d'ameesh
-        self.assertEqual(self._nx(other)["migration"], 9001)
-        self.assertEqual(self._am(self._lot("am2"))["migration"], 9001)
+        # #10900 : le prochain libre est le plus petit libre au-dessus de la
+        # tête de la cible (375, 376 → 377 ; 0005 → 0006), pas max+1 : la
+        # réservation haute 9000 reste active mais ne décale pas le trou.
+        self.assertEqual(self._nx(other)["migration"], 377)
+        self.assertEqual(self._am(self._lot("am2"))["migration"], 6)
 
     def test_un_numero_d_une_branche_non_fusionnee_ne_refuse_plus(self):
         """#2620 : le témoin du défaut — `377` n'existe que sur la branche non
@@ -542,16 +551,16 @@ class ReservationTest(MeshConfigMixin, PgTestCase):
             "migrations": NEXLINK.directory}}})
         upper = self._lot("nx", "Manaty/Nexlink", 3)
         got = work.reserve_migration(self.db, upper["id"], cfg=cfg)
-        self.assertEqual((got["migration"], got["migration_repo"]), (378, "manaty/nexlink"))
-        self.assertEqual(got["migration_file"], "supabase/migrations/378_<name>.sql")
+        self.assertEqual((got["migration"], got["migration_repo"]), (377, "manaty/nexlink"))
+        self.assertEqual(got["migration_file"], "supabase/migrations/377_<name>.sql")
         lower = self._lot("nx2", "manaty/nexlink", 4)
         with self.assertRaises(work.WorkError) as ctx:
-            work.reserve_migration(self.db, lower["id"], 378, cfg=cfg)
+            work.reserve_migration(self.db, lower["id"], 377, cfg=cfg)
         self.assertIn("lot #%d" % upper["id"], str(ctx.exception))
-        self.assertEqual(work.reserve_migration(self.db, lower["id"], cfg=cfg)["migration"], 379)
+        self.assertEqual(work.reserve_migration(self.db, lower["id"], cfg=cfg)["migration"], 378)
         # en base aussi : un dépôt écrit en majuscules tombe dans la même suite
         with self.assertRaises(DbError):
-            self.db.execute("UPDATE work_items SET migration = 379,"
+            self.db.execute("UPDATE work_items SET migration = 378,"
                             " migration_repo = 'MANATY/nexlink' WHERE id = %d"
                             % self._lot("nx3", n=5)["id"])
 
@@ -991,6 +1000,7 @@ class ReservationsSimultaneesTest(PgTestCase):
         super().setUp()
         self.nexlink = _depot(os.path.join(self.tmp, "nexlink"), "manaty/nexlink",
                               NEXLINK.directory, ["376_b.sql"])
+        _git(self.nexlink, "config", "ameesh.target", "develop")   # #10900 : cible déclarée
         self.cfg = _declare(self.db, self.cfg, nexlink=(self.nexlink, "manaty/nexlink", NEXLINK.directory))
 
     def _lots(self, n):
@@ -1142,6 +1152,7 @@ class RetryReservationTest(PgTestCase):
         super().setUp()
         self.nexlink = _depot(os.path.join(self.tmp, "nexlink"), "manaty/nexlink",
                               NEXLINK.directory, ["376_b.sql"])
+        _git(self.nexlink, "config", "ameesh.target", "develop")   # #10900 : cible déclarée
         self.cfg = _declare(self.db, self.cfg, nexlink=(self.nexlink, "manaty/nexlink", NEXLINK.directory))
 
     def _lot(self):

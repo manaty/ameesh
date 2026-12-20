@@ -1812,8 +1812,11 @@ def reserve_migration(db: Db, item_id: int, number: int | None = None, *,
     dossier et la numérotation sont les siens, jamais ceux d'ameesh pour un
     autre dépôt. `repo` : un clone local de ce dépôt (défaut : celui que
     l'hôte déclare, sinon le dépôt git courant) ; son `origin` doit être le
-    dépôt du lot. Sans `number` : le prochain libre, au-delà des numéros du
-    dépôt (arbre, toutes ses branches) et de ceux déjà réservés pour ce dépôt.
+    dépôt du lot. Sans `number` : le plus petit numéro libre au-dessus de la
+    tête de la branche cible du lot, en sautant les réservations actives de
+    cette cible (#10900, même source que la porte `migration-gap`) ; l'arbre
+    de travail, le paquet installé, les autres branches et les autres cibles
+    ne comptent pas.
     `number` est refusé s'il existe déjà **sur la branche cible du lot** —
     `branch_target`, sinon la cible de son projet, sinon celle que le clone
     déclare (`git config ameesh.target`), `origin/` publiée d'abord ; sans
@@ -1828,14 +1831,14 @@ def reserve_migration(db: Db, item_id: int, number: int | None = None, *,
     remplace plus la première (#2481). `release` libère toutes les
     réservations, ou seulement `number`, y compris sur un lot déjà terminal
     (#956 : un lot fusionné gardait sa réservation et bloquait le numéro).
-    `skip_branches` (#1603) : branches supplémentaires ignorées par le scan du
-    prochain libre, en plus de celle du lot — la branche d'intégration d'un
-    paquet en composition, dont les fichiers renumérotés ne doivent pas compter
-    contre la réservation. `skip_worktree` (#2400) : ignorer l'arbre de travail
-    du clone de lecture — le train y compose justement la migration à réserver.
-    `target` (#2620) : la cible à lire pour un numéro exact quand l'appelant la
-    connaît déjà (le train compose une cible explicite), sinon la cible
-    déclarée du lot (#2660).
+    `skip_branches` (#1603) : reste accepté, et une branche de tronc y est
+    toujours refusée ; depuis #10900 il ne change plus l'allocation du prochain
+    libre, qui ne lit que la cible et ses réservations actives.
+    `skip_worktree` (#2400) : conservé pour compatibilité de l'appelant (le
+    train) ; l'allocation ne lit plus l'arbre de travail.
+    `target` (#2620) : la cible à lire quand l'appelant la connaît déjà (le
+    train compose une cible explicite), pour un numéro exact comme pour le
+    prochain libre ; sinon la cible déclarée du lot (#2660).
     `repository` (#3885) : le dépôt dont l'espace de numérotation est réservé,
     quand le code vit dans un autre dépôt que l'issue du lot (un lot ameesh
     dont le ticket miroir vit dans Nexlink). Sans lui, le dépôt reste celui de
@@ -1928,10 +1931,37 @@ def reserve_migration(db: Db, item_id: int, number: int | None = None, *,
     if trunks:
         # ignorer le tronc cacherait les migrations déjà fusionnées (#1603)
         raise WorkError("--skip-branch %s: a trunk branch is always scanned" % trunks[0])
-    if number is None:
-        present = migrations.repo_numbers(checkout, layout, skip_branch=item.get("branch"),
-                                          also_skip=tuple(skip_branches),
-                                          worktree=not skip_worktree)
+    allocation = number is None
+    target = (target or "").strip() or _migration_target(item, checkout, cfg)
+    present = migrations.target_numbers(checkout, layout, target) if target else None
+    if present is None:
+        if target:
+            detail = "target branch %r of lot #%s is unknown in %s" % (
+                target, item_id, checkout)
+            hint = "fetch it (`git fetch origin`) or name the target"
+        else:
+            detail = "no target branch is declared for lot #%s (checkout %s)" % (
+                item_id, checkout)
+            hint = ("the clone's default branch (`origin/HEAD`) is never read for a "
+                    "migration number (#2660); name the target")
+        if allocation:
+            raise WorkError(
+                "migration: %s — the next free number is read on the target branch "
+                "only (#2620); %s (`ameesh work branch %s <branch> --target <target>`, "
+                "or `git config ameesh.target <target>`)"
+                % (detail, hint, item_id))
+        raise WorkError(
+            "migration %s: %s — an exact number is checked against the target branch "
+            "only (#2620); %s (`ameesh work branch %s <branch> --target <target>`, or "
+            "`git config ameesh.target <target>`)"
+            % (layout.label(number), detail, hint, item_id))
+    if allocation:
+        # #10900 : même source que la porte `migration-gap` — la cible seule
+        # (jamais les branches non fusionnées, l'arbre de travail ni le paquet
+        # installé, #2620) et les réservations actives de cette cible, que le
+        # stockage lit sous verrou. On transmet la tête de la cible + 1 : le
+        # stockage choisit le plus petit numéro libre au-dessus, celui que la
+        # porte accepterait.
         floor = max(present or [0]) + 1
         note = "migration %%(number)0%dd reserved (%s)" % (layout.width, slug)
     else:
@@ -1939,23 +1969,6 @@ def reserve_migration(db: Db, item_id: int, number: int | None = None, *,
         # #2620 : un numéro exact se lit sur la cible seule. Une branche non
         # fusionnée qui porte le même numéro ne l'a pas fait atterrir : elle
         # sera renumérotée à sa fusion (#2400), elle ne bloque pas ce lot.
-        target = (target or "").strip() or _migration_target(item, checkout, cfg)
-        present = migrations.target_numbers(checkout, layout, target)
-        if present is None:
-            if target:
-                detail = "target branch %r of lot #%s is unknown in %s" % (
-                    target, item_id, checkout)
-                hint = "fetch it (`git fetch origin`) or name the target"
-            else:
-                detail = "no target branch is declared for lot #%s (checkout %s)" % (
-                    item_id, checkout)
-                hint = ("the clone's default branch (`origin/HEAD`) is never read for an "
-                        "exact number (#2660); name the target")
-            raise WorkError(
-                "migration %s: %s — an exact number is checked against the target branch "
-                "only (#2620); %s (`ameesh work branch %s <branch> --target <target>`, or "
-                "`git config ameesh.target <target>`)"
-                % (layout.label(number), detail, hint, item_id))
         if number in present:
             raise WorkError("migration %s already in %s (%s): choose another number" % (
                 layout.label(number), slug, ", ".join(sorted(present[number])[:3])))
@@ -1963,10 +1976,12 @@ def reserve_migration(db: Db, item_id: int, number: int | None = None, *,
         note = "migration %s reserved (%s; before: %s)" % (
             layout.label(number), slug,
             layout.label(current) if current is not None else "none")
+    from . import merge_queue
+    target_branch = merge_queue._remote_branch(target) if allocation else None
     try:
-        row = storage.of(db).work.reserve_migration(item_id, slug, number, floor, note=note,
-                                                    actor=actor,
-                                                    issue_ref=item.get("issue_ref"))
+        row = storage.of(db).work.reserve_migration(
+            item_id, slug, number, floor, note=note, actor=actor,
+            issue_ref=item.get("issue_ref"), target_branch=target_branch)
     except storage.ReservationContention as exc:
         # #478 : budget de réessais épuisé sous la rafale — message lisible,
         # jamais la DbError brute de l'index unique
