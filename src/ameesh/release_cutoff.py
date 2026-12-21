@@ -4344,7 +4344,7 @@ def report_recipients(cfg, db, project: ProjectRelease) -> list[str]:
 
 def send_report(cfg, db, project: ProjectRelease, body: str, payload: dict,
                 *, urgent: bool = False, info: bool = False,
-                also: tuple = ()) -> dict[str, bool]:
+                also: tuple = (), also_info: bool = False) -> dict[str, bool]:
     """Mail a release report and write it in the project's own thread.
 
     #6014: the mailbox alone left a missed cutoff invisible in the project's
@@ -4362,19 +4362,24 @@ def send_report(cfg, db, project: ProjectRelease, body: str, payload: dict,
     #10453: `info` marks a report that asks no gesture (release done, staging
     queued, nothing new, retried next tick): the recipient reads it at its
     next turn without being woken. An urgent report is never passive.
+    #10957: `info` applies to the project's report recipients (report + pilot);
+    # a recipient in `also` is woken (the staging handoff asks that agent a
+    # gesture) unless `also_info=True` keeps that copy passive too.
     """
     from . import fil
-    payload = {**(payload or {}), **({"urgent": True} if urgent else
-                                     {"info": True} if info else {})}
-    recipients = report_recipients(cfg, db, project)
-    recipients += [name for name in also if name and name not in recipients]
+    payload = dict(payload or {})
+    normal = report_recipients(cfg, db, project)
+    extra = [name for name in also if name and name not in normal]
     delivered: dict[str, bool] = {}
-    for recipient in recipients:
+    for recipient in normal + extra:
+        flags = ({"urgent": True} if urgent else
+                 {"info": True} if info and (recipient in normal or also_info) else {})
+        message_payload = {**payload, **flags}
         try:
             # The thread write is explicit below, in the release project:
             # `mail.send` would otherwise derive the sender's project.
             message_id = mail.send(db, work.SYSTEM_SENDER, recipient, body, kind="event",
-                                   payload=payload, thread=False)
+                                   payload=message_payload, thread=False)
         except Exception as exc:  # a report failure never undoes a release
             delivered[recipient] = False
             print("release: report not delivered to %s: %s" % (recipient, exc),

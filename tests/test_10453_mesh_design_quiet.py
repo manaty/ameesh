@@ -35,6 +35,43 @@ class SendReportInfoTest(unittest.TestCase):
         self.assertEqual(self.send(urgent=True, info=True),
                          {"result": "released", "urgent": True})
 
+    def send_also(self, **kwargs):
+        project = release_cutoff.ProjectRelease(name="ameesh", repo="/fixture", target="main")
+        sent = {}
+
+        def fake_send(db, sender, recipient, body, **kw):
+            sent[recipient] = kw["payload"]
+            return 7
+
+        with mock.patch.object(release_cutoff, "report_recipients",
+                               return_value=["pilot"]), \
+                mock.patch.object(release_cutoff.mail, "send", side_effect=fake_send), \
+                mock.patch("ameesh.fil.record"):
+            release_cutoff.send_report(config.Config(), object(), project, "corps",
+                                       {"result": "waiting-attestation"},
+                                       also=("bureau",), **kwargs)
+        return sent
+
+    def test_10957_info_informs_report_recipients_but_wakes_the_also_actor(self):
+        """#10957 : la remise de staging informe le pilote (passif) ; le
+        bureau, qui applique et atteste, reste réveillé."""
+        sent = self.send_also(info=True)
+        self.assertEqual(sent["pilot"],
+                         {"result": "waiting-attestation", "info": True})
+        self.assertEqual(sent["bureau"], {"result": "waiting-attestation"})
+
+    def test_10957_also_info_keeps_the_copy_passive_too(self):
+        sent = self.send_also(info=True, also_info=True)
+        self.assertEqual(sent["bureau"],
+                         {"result": "waiting-attestation", "info": True})
+
+    def test_10957_urgent_wakes_the_also_actor_even_when_info(self):
+        sent = self.send_also(urgent=True, info=True)
+        self.assertEqual(sent["pilot"],
+                         {"result": "waiting-attestation", "urgent": True})
+        self.assertEqual(sent["bureau"],
+                         {"result": "waiting-attestation", "urgent": True})
+
 
 class CarrierLotWakeTest(PgTestCase):
     def setUp(self):

@@ -351,8 +351,10 @@ class HandoffPipelineTests(unittest.TestCase):
         self.sent = []
         self.real_send_report = rc.send_report
 
-        def record_send(cfg, db, project, body, report, *, urgent=False, also=()):
-            self.sent.append((body, report, {"urgent": urgent, "also": also}))
+        def record_send(cfg, db, project, body, report, *, urgent=False, also=(),
+                        info=False, also_info=False):
+            self.sent.append((body, report, {"urgent": urgent, "also": also,
+                                             "info": info, "also_info": also_info}))
             return {name: True for name in (project.report, *also) if name}
 
         patcher = mock.patch.object(rc, "send_report", side_effect=record_send)
@@ -399,6 +401,9 @@ class HandoffPipelineTests(unittest.TestCase):
                          ("bureau", 4600, 77))
         body, _report, kw = self.sent[-1]
         self.assertEqual(kw["also"], ("bureau",))
+        # #10957 : le pilote reçoit l'avis passif ; le bureau (also) reste réveillé.
+        self.assertTrue(kw["info"])
+        self.assertFalse(kw["also_info"])
         self.assertIn("release-11at", body)
         self.assertIn("--migration hub:540:" + CHECKSUM, body)
         self.assertIn("Lot d'attestation : #77", body)
@@ -476,6 +481,9 @@ class HandoffPipelineTests(unittest.TestCase):
         self.assertNotIn("pending_nexlink", self.slot())
         self.assertEqual(self.slot()["last_cutoff"], 100)
         self.assertIn("staging attesté par bureau", self.sent[-1][0])
+        # #10957 : release faite et staging attesté, aucun geste dû : passif.
+        self.assertTrue(self.sent[-1][2]["info"])
+        self.assertFalse(self.sent[-1][2]["urgent"])
         self.assertEqual(self.close.call_args.args[1], 77)
 
     def test_released_report_names_its_lots_for_the_mirrors(self):

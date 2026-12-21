@@ -129,6 +129,8 @@ class PushedMemberTest(_Base):
         self.assertIn(composed[:12], mails[0]["body"])
         self.assertIn("#4581", mails[0]["body"])
         self.assertEqual(str(mails[0]["work_item_id"]), str(self.member_id))
+        # #10957 : « aucun geste n'est demandé de plus au pilote » → passif.
+        self.assertIs(mails[0]["payload"].get("info"), True)
         payload = (mails[0].get("payload") or {}).get("freeze_packet_pushed") or {}
         self.assertEqual(payload.get("lot"), self.member_id)
         self.assertEqual(payload["carriers"][0]["pushed"], composed)

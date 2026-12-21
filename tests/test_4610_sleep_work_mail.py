@@ -172,6 +172,25 @@ class SleepWorkMailTest(PgTestCase):
         self.assertEqual(lifted["reason"],
                          "automatic sleep lifted: unread mail from pilote")
 
+    def test_passive_pilot_mail_does_not_wake_the_sleeper(self):
+        """#10957 témoin : courrier pour information ne réveille pas un agent
+        endormi (il sera lu au tour suivant) ; un courrier actif le réveille."""
+        self.sleep_all()
+        mail.send(self.db, "pilote", "dev1", "Pour information.",
+                  payload={"info": True})
+        self.assertEqual(mail.passive_reason(mail.unread(self.db, "dev1")[-1]),
+                         "info")
+        out = self.run_pass(2000)
+        self.assertFalse([g for g in out if g["kind"] == "wake"])
+        self.assertTrue(registry.get(self.db, "dev1")["operator_paused"])
+        mail.send(self.db, "pilote", "dev1", "Nouveau travail : regarde ce lot.")
+        out = self.run_pass(2100)
+        woken = [g for g in out if g["kind"] == "wake"]
+        self.assertEqual(len(woken), 1)
+        self.assertEqual(woken[0]["agents"], ["dev1"])
+        self.assertFalse(registry.get(self.db, "dev1")["operator_paused"])
+        self.assertTrue(registry.get(self.db, "dev0")["operator_paused"])
+
     def test_orchestrator_mail_wakes_the_sleeper(self):
         # le rôle n'est pas un nom en dur : il vient de la lecture du registre
         registry.upsert(self.db, "orchestrateur", harness="deepseek",

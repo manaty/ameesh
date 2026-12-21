@@ -3775,6 +3775,12 @@ class Watcher:
         # urgente) : passif, le dernier verdict réveille.
         if _same_lot(row, pending) and (status == "success" or row.get("urgent_message_id")):
             payload["info"] = True
+        # #10957 : sur une tête de train (`integration/train-*`), le train
+        # mène sa CI et sa fusion (`train_ci`) : un vert ne demande aucun geste
+        # du porteur du lot, il est lu au tour suivant. Un rouge reste actif.
+        if status == "success" and str(row.get("branch") or "").startswith(
+                "integration/train-"):
+            payload["info"] = True
         # #10649 : passif en attendant un autre workflow de la tête ; le filet
         # de fin de passage réveille si ce dernier ne rend rien
         held = bool(_same_lot(row, pending))
