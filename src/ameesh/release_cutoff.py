@@ -4369,11 +4369,16 @@ def send_report(cfg, db, project: ProjectRelease, body: str, payload: dict,
     from . import fil
     payload = dict(payload or {})
     normal = report_recipients(cfg, db, project)
-    extra = [name for name in also if name and name not in normal]
+    also_set = {name for name in also if name}
+    extra = [name for name in also_set if name not in normal]
     delivered: dict[str, bool] = {}
     for recipient in normal + extra:
+        # #10957 (relecture ameesh-cx2) : le rôle actif de `also` prime sur le
+        # rapport quand les deux listes se recouvrent (bureau aussi pilote ou
+        # rapport configuré) ; `also_info=True` rend la copie passive à part.
         flags = ({"urgent": True} if urgent else
-                 {"info": True} if info and (recipient in normal or also_info) else {})
+                 {"info": True} if info and (recipient not in also_set or also_info)
+                 else {})
         message_payload = {**payload, **flags}
         try:
             # The thread write is explicit below, in the release project:

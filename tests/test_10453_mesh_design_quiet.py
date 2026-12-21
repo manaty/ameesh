@@ -35,7 +35,7 @@ class SendReportInfoTest(unittest.TestCase):
         self.assertEqual(self.send(urgent=True, info=True),
                          {"result": "released", "urgent": True})
 
-    def send_also(self, **kwargs):
+    def send_also(self, recipients=("pilot",), **kwargs):
         project = release_cutoff.ProjectRelease(name="ameesh", repo="/fixture", target="main")
         sent = {}
 
@@ -44,7 +44,7 @@ class SendReportInfoTest(unittest.TestCase):
             return 7
 
         with mock.patch.object(release_cutoff, "report_recipients",
-                               return_value=["pilot"]), \
+                               return_value=list(recipients)), \
                 mock.patch.object(release_cutoff.mail, "send", side_effect=fake_send), \
                 mock.patch("ameesh.fil.record"):
             release_cutoff.send_report(config.Config(), object(), project, "corps",
@@ -71,6 +71,14 @@ class SendReportInfoTest(unittest.TestCase):
                          {"result": "waiting-attestation", "urgent": True})
         self.assertEqual(sent["bureau"],
                          {"result": "waiting-attestation", "urgent": True})
+
+    def test_10957_overlap_also_wins_over_report_recipients(self):
+        """Relecture ameesh-cx2 : si le bureau est aussi destinataire du
+        rapport (pilote ou rapport configuré), sa remise reste active."""
+        sent = self.send_also(recipients=("pilot", "bureau"), info=True)
+        self.assertEqual(sent["pilot"],
+                         {"result": "waiting-attestation", "info": True})
+        self.assertEqual(sent["bureau"], {"result": "waiting-attestation"})
 
 
 class CarrierLotWakeTest(PgTestCase):
