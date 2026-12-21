@@ -124,7 +124,10 @@ class OrphelinsArchiveTest(PgTestCase):
         _write_text(os.path.join(main, "f.txt"), text="côté main\n")
         _git("add", "f.txt", cwd=main)
         _git("commit", "-q", "-m", "côté main", cwd=main)
-        merge = subprocess.run(["git", "-C", wt, "merge", "main"], capture_output=True)
+        merge = subprocess.run(
+            ["git", "-C", wt, "merge", "main"], capture_output=True,
+            env=dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+                     GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t"))
         self.assertNotEqual(merge.returncode, 0)
         self.assertIn("UU f.txt", _git("status", "--porcelain", cwd=wt))
         now = time.time() + LATER
