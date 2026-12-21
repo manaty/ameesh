@@ -138,6 +138,10 @@ qu'elle nomme a été livré depuis, le pilote reçoit une alerte `note périmé
 #N` (courrier et journal du lot de découpage, une fois par ensemble de faits
 nouveaux) pour réexaminer la note. L'état `roadmap:` et le sommeil gardent
 leur règle propre : l'alerte ne rouvre ni ne rendort à la place du pilote.
+#10969 : les véhicules de paquet (source `paquet-horaire` #3845, branche
+`integration/**`, titre de porteur horaire) sont ignorés par les deux
+lectures (`created` et `delivered`) : la coupure d'un paquet n'est pas un
+fait nouveau pour la note.
 
 #8199 : le **mouvement** du lot de découpage (§2.2, repli) se lit sur les
 mêmes notes que la feuille de route : seule une note `roadmap:` du pilote
