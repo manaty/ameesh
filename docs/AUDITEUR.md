@@ -187,9 +187,12 @@ attente de plus de 2 h. Le geste dépend de l'état :
   bloqueurs attendant au plus un paquet depuis moins de 2 h) se lit à part
   (`footprint_human_wait_lots`, « en attente humaine ») et ne fait pas sortir
   `--check` 2 (#10982). L'attente d'un bloqueur est celle de ses lignes
-  d'attente du débit (hold `attente owner|externe` humain ; `hold_undeployed`,
-  self-hold sans décision ouverte, hold de pilote sur lot validé jamais
-  humains ; une ligne d'agent l'emporte), à défaut son état `waiting_human`. Une fenêtre
+  d'attente du débit (`debit.footprint_waits`) : attente humaine, externe
+  (hold `attente owner|avatar|externe`), fenêtre datée non échue ou décision
+  signée le tiennent hors geste d'agent ; `hold_undeployed`, self-hold sans
+  décision ouverte et hold de pilote sur lot validé restent des gestes
+  d'agent, et une ligne d'agent l'emporte. Sans ligne, son état
+  `waiting_human` décide. Une fenêtre
   d'observation non échue sur le lot tient ce repli jusqu'à son échéance
   (#8199) ; une alerte `capacity.alerts` qui dure au-delà de l'heure porte
   `fallback: true` et le courrier de repli part de lui-même (#8388).

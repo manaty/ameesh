@@ -4068,10 +4068,11 @@ def capacity(*, agents: Iterable[Mapping[str, Any]],
                           if row.get("packet_wait_since_ts") is not None
                           and 0 <= now - float(row["packet_wait_since_ts"]) < 7200}
     # #10982 : l'attente d'un bloqueur se lit sur les attentes de `build`
-    # (`slow_waits`, `human_waits`), qui tranchent déjà `hold_undeployed`,
-    # self-hold sans décision ouverte et hold de pilote sur lot validé
-    # (jamais humains) comme les holds `attente owner|externe` (humains).
-    # Une attente d'agent l'emporte ; sans ligne, l'état `waiting_human`.
+    # (`footprint_waits`), qui tranchent déjà `hold_undeployed`, self-hold
+    # sans décision ouverte et hold de pilote sur lot validé (gestes d'agent)
+    # comme les holds `attente owner|externe`, fenêtres datées et décisions
+    # signées (hors `--check`). Une attente d'agent l'emporte ; sans ligne,
+    # l'état `waiting_human`.
     human_by_lot: dict[int, bool] = {}
     for row in lot_waits or ():
         if row.get("lot") is None:
@@ -5167,11 +5168,24 @@ def _read(db, *, cfg, now, hours, wait_s, ci_hours, ci_slow_s, canons,
                                        roadmap_exhausted=roadmap_exhausted,
                                        window_waits=report.get("window_waits"),
                                        packet_waits=report.get("qa"),
-                                       lot_waits=list(report.get("slow_waits") or ())
-                                       + list(report.get("human_waits") or ()))
+                                       lot_waits=footprint_waits(report))
     report["totals"]["capacity_alerts"] = len(report["capacity"]["alerts"])
     report["unreadable"] = list(dict.fromkeys(list(report["unreadable"]) + unreadable))
     return report
+
+
+def footprint_waits(report: Mapping[str, Any]) -> list[dict]:
+    """#10982 : les attentes de `build`, par lot, pour classer les bloqueurs
+    d'empreinte de `capacity`. `human` dit « pas un geste d'agent » : les
+    `slow_waits` ne le sont jamais ; `human_waits`, attentes externes (hold
+    `attente owner|avatar|externe`, exécutant externe), fenêtres datées non
+    échues et attentes couvertes par une décision signée le sont toutes,
+    comme pour `--check`."""
+    rows = [dict(row, human=False) for row in report.get("slow_waits") or ()]
+    for key in ("human_waits", "external_waits", "window_waits",
+                "decision_waits"):
+        rows.extend(dict(row, human=True) for row in report.get(key) or ())
+    return rows
 
 
 def annotate_candidate_causes(db, cfg, report: Mapping[str, Any],

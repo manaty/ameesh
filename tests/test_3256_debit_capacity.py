@@ -237,6 +237,26 @@ class TriggerTest(unittest.TestCase):
                                  {"lot": 10, "kind": "qa", "human": False}])
         self.assertEqual(cap["alerts"][0]["footprint_lots"][0]["lot"], 12)
 
+    def test_footprint_waits_wire_build_classification(self):
+        # #10982, relecture 2 : un hold `attente owner` du bloqueur sort par
+        # `external_waits` de `build`, sans clé `human` ; `footprint_waits`
+        # le porte à `capacity`. Un hold ordinaire reste un geste d'agent.
+        from .test_3498_hold_externe import event, item, run
+        lots = [{"id": 12, "app": "ameesh", "state": "intake"},
+                {"id": 9, "app": "ameesh", "state": "build"}]
+        for note, alerts in (("hold: attente owner : signer le go", 0),
+                             ("hold: attend un paquet Nexlink réel", 1)):
+            with self.subTest(note=note):
+                report = run(items=[item(9)],
+                             events=[event(9, 1, T - 3 * H, note)], now=T)
+                cap = measure(team(2, 8), open_lots=lots,
+                              footprint={12: [{"id": 9}]},
+                              lot_waits=debit.footprint_waits(report))
+                self.assertEqual(len(cap["alerts"]), alerts)
+                self.assertEqual(
+                    len(cap["projects"][0]["footprint_human_wait_lots"]),
+                    1 - alerts)
+
     def test_other_blocker_keeps_footprint_actionable(self):
         cap = measure(team(2, 8),
                       open_lots=[{"id": 12, "app": "ameesh", "state": "intake"}],
