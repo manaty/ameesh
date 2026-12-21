@@ -1213,19 +1213,17 @@ restée 4 h fusionnée sans être déployée, actualisées selon le
    Une autorisation de staging signée qui nomme l'ancien numéro
    (déclaration et décision owner) suit ainsi la migration
    renumérotée ; toute autre correspondance est refusée. Depuis #10946, la
-   décision owner citée doit porter dans son contenu signé approuvé (question,
-   option retenue, texte de réponse ou champ structuré) la somme SHA-256
-   complète du fichier ; sinon la porte refuse faute de preuve liant l'accord
-   au fichier exact, en citant la somme du fichier et la ou les sommes signées.
-   Les sommes d'une option non retenue ne comptent pas, une somme tronquée
-   n'est pas une somme signée du fichier, et plusieurs sommes distinctes dans
-   la portée approuvée (alternative A/B ou somme rejetée à côté de la somme
-   approuvée) sont refusées comme ambiguës en nommant les sommes. La liaison
-   doit être explicitement affirmative : une somme citée dans une clause sans
-   autorisation/approbation positive, une clause négative ou exceptive (même
-   avec une seule somme : « ne pas autoriser la migration sha256 H ? »,
-   réponse « oui, sauf H »), une autorisation niée ou une option retenue
-   négative sont refusées, en nommant les sommes. Pour une
+   décision owner citée doit porter la somme SHA-256 complète du fichier dans
+   un champ structuré explicitement approuvé de sa portée signée (demande,
+   option retenue ou réponse : `approved_checksums`, `approved_sha256`,
+   `authorized_...`) ; `ameesh decide ask --approved-sha256 <SHA256>` le pose
+   dans la demande signée et l'affiche à l'owner. Le texte libre (question,
+   libellé, réponse) et les champs de somme génériques ne sont pas une preuve,
+   leur rôle étant ambigu (« ne pas autoriser … H », « oui, sauf H », « hors
+   H ») ; sans champ approuvé complet la porte refuse en citant la somme du
+   fichier, un champ approuvé invalide est refusé, et plusieurs sommes
+   approuvées distinctes sont refusées comme ambiguës en nommant les sommes.
+   Les champs d'une option non retenue ne comptent pas. Pour une
    migration renumérotée
    prouvée, la somme gelée du lot porteur (ancien numéro) est acceptée comme la
    somme courante du fichier renuméroté. Après

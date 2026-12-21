@@ -96,19 +96,18 @@ renumbered declaration, although an additive migration still needs no
 declaration. Any other modified SQL or correspondence is refused. A signed
 staging authorization naming the old number (declaration and owner decision)
 thus follows the renumbered migration. Since #10946, the cited owner decision
-must carry the file's full SHA-256 in its approved signed content (question,
-selected option, answer text, or structured checksum field); otherwise the
-gate refuses: no proof binds the agreement to the exact file, and the refusal
-names the file checksum and the signed checksum(s). Sums in a rejected option
-do not count, a truncated checksum citation is not treated as a signed file
-sum, and several distinct sums in the approved scope (an A/B alternative or a
-rejected sum beside the approved one) are refused as ambiguous, naming the
-sums. The binding must be explicitly affirmative: a checksum cited in a clause
-without positive authorization/approval, a negated or exceptional clause—even
-with a single sum ("ne pas autoriser la migration sha256 H ?", answer
-"oui, sauf H")—a negated authorization or a negative selected option is
-refused, naming the sums. For a proven renumbering, the carrier lot's frozen
-file sum (old number) is accepted as well as the renumbered file's current sum.
+must carry the file's full SHA-256 in an explicit structured approved-checksum
+field of its signed approved scope (request, selected option or answer:
+`approved_checksums`, `approved_sha256`, `authorized_...`). Free text
+(question, label, answer text) and generic checksum fields are not proof:
+their role is ambiguous ("ne pas autoriser … H", "oui, sauf H", "hors H").
+Without a full approved field the gate refuses and names the file checksum; an
+invalid approved field is refused; approved checksums in a rejected option do
+not count; several distinct approved sums are refused as ambiguous, naming the
+sums. `ameesh decide ask --approved-sha256 <SHA256>` records the structured
+field in the signed request and shows it to the owner. For a proven
+renumbering, the carrier lot's frozen file sum (old number) is accepted as
+well as the renumbered file's current sum.
 
 The frozen entry itself is the declaration reviewed with the migration's lot.
 No extra note is required. The restore path must be a regular nonempty file in
@@ -155,16 +154,17 @@ channel only when it encounters a destructive or doubtful file. The decision mus
 answered on that carrier lot and project, with the specified agreement option.
 The existing `verify_proof` and `require_current` checks re-verify the owner
 signature and reject superseded authority. The owner answer needs no special
-text format, but (#10946) a full 64-hex SHA-256 checksum written in the
-decision's approved signed content (question, selected option, answer text, or
-structured checksum field) binds that decision to the exact migration file:
-the gate requires the file's SHA-256 — or the carrier lot's frozen sum for a
-proven renumbering — to be the approved signed sum, refuses when no full
-signed sum is present, refuses several distinct signed sums as ambiguous, and
-names the file sum and the signed sum(s) on a mismatch. The sum must be
-linked affirmatively: a clause that negates or excepts it (single sum
-included), a negated authorization, a negative selected option or a neutral
-mention without positive approval is refused. The reviewed policy
+text format, but (#10946) the signed decision must carry a full 64-hex SHA-256
+in an explicit structured approved-checksum field (`approved_checksums`,
+`approved_sha256`, `authorized_...`) of its approved scope (request, selected
+option or answer). That signed field is the proof that binds the decision to
+the exact migration file; free text mentions and generic checksum fields are
+ignored. The gate requires the file's SHA-256 — or the carrier lot's frozen sum
+for a proven renumbering — to be the approved signed sum, refuses when no such
+approved field is present, refuses an invalid approved field, refuses several
+distinct approved sums as ambiguous, and names the file sum and the approved
+signed sum(s) on a mismatch. Use `ameesh decide ask --approved-sha256 <SHA256>`
+so the request carries and displays the signed field. The reviewed policy
 entry binds the
 file digest to this decision, and when the train renumbered the migration
 (#10710, see above) the gate also proves the SQL bytes and declaration match

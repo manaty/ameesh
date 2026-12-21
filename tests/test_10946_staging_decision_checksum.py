@@ -1,20 +1,21 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""#10946: la décision owner citée par une migration est liée à la somme signée.
+"""#10946: la décision owner citée est liée à la somme exacte par une preuve
+structurée explicite.
 
 Incident Nexlink 11fb : 856_slack_import_c6b (sha256 92989b94…) était couverte
 par la déclaration du lot 10811 citant #261506, qui avait signé la version 861
 (sha256 e8215aee…). La garde acceptait la décision sur le seul couple
 lot/projet/option. Désormais, la décision citée doit porter la somme SHA-256
-exacte du fichier dans son contenu signé approuvé (question, option retenue,
-texte de réponse ou champ structuré), de façon explicitement affirmative :
-la clause qui cite la somme doit autoriser/approuver le fichier sans négation
-ni exception (« ne pas autoriser … H », « oui, sauf H » sont refusés, même
-avec une seule somme). Une mention neutre sans autorisation affirmative est
-refusée ; une décision sans somme complète est refusée faute de preuve ; une
-somme d'une option rejetée n'autorise rien ; plusieurs sommes distinctes dans
-la portée approuvée sont refusées comme ambiguës. Une migration renumérotée
-prouvée accepte aussi la somme gelée du lot porteur (ancien numéro) en plus
-de la somme courante.
+exacte du fichier dans un champ structuré explicitement approuvé
+(`approved_checksums`, `approved_sha256`, `authorized_...`) de sa portée
+signée approuvée : demande, option retenue ou réponse. Le texte libre
+(question, libellé, texte de réponse) et les champs de somme génériques ne
+sont pas une preuve : leur rôle est ambigu (« ne pas autoriser … H »,
+« oui, sauf H », « hors H »). Une décision sans champ approuvé complet est
+refusée, un champ approuvé invalide est refusé, des sommes approuvées
+distinctes sont refusées comme ambiguës, et les champs d'une option rejetée
+ne comptent pas. Une migration renumérotée prouvée accepte aussi la somme
+gelée du lot porteur (ancien numéro) en plus de la somme courante.
 """
 from __future__ import annotations
 
@@ -97,19 +98,74 @@ class DecisionChecksumBindingTests(unittest.TestCase):
             return sm.inventory(sm.GitTree(str(self.repo), self.sha), [PATH],
                                 signed_decision=verifier)
 
-    def test_signed_question_checksum_matching_the_file_is_accepted(self):
-        view = self.view(question=(
-            "Nexlink C6b #10811 : autoriser 856_slack_import_c6b "
-            "(sha256 %s, hub et contenu) ?" % self.checksum))
-        report = self.run_inventory(view)
-        self.assertTrue(report["allowed"], report)
-        self.assertEqual(report["files"][0]["classification"], "destructive")
+    def test_explicit_approved_checksum_field_binds_the_file(self):
+        cases = (
+            ("request list", self.view(
+                question="Migration 856 (sha256 %s) ?" % self.checksum,
+                extra_view={"approved_checksums": [self.checksum]})),
+            ("request singular", self.view(
+                question="Migration 856 ?",
+                extra_view={"approved_sha256": self.checksum})),
+            ("authorized alias", self.view(
+                question="Migration 856 ?",
+                extra_view={"authorized_sha256": self.checksum})),
+            ("answer field", self.view(
+                extra_answer={"approved_sha256": self.checksum})),
+            ("selected option field", self.view(
+                options=[{"key": "a", "label": "oui",
+                          "approved_checksums": [self.checksum]},
+                         {"key": "b", "label": "non"}])),
+        )
+        for label, view in cases:
+            with self.subTest(label=label):
+                report = self.run_inventory(view)
+                self.assertTrue(report["allowed"], report)
+                self.assertEqual(report["files"][0]["classification"],
+                                 "destructive")
 
-    def test_signed_question_checksum_mismatch_is_refused_with_both_sums(self):
+    def test_free_text_checksum_is_not_a_proof(self):
+        # Le texte libre ne lie pas sans ambiguïté la somme à l'accord :
+        # autorisation affirmative, négation, exception, exclusion « hors »
+        # et champ structuré générique sont tous refusés sans champ approuvé.
+        cases = (
+            ("affirmative question text", self.view(question=(
+                "Nexlink C6b #10811 : autoriser 856_slack_import_c6b "
+                "(sha256 %s, hub et contenu) ?" % self.checksum))),
+            ("affirmative answer text", self.view(question=(
+                "Autoriser la migration ?"),
+                answer_text="oui, sha256 %s" % self.checksum)),
+            ("affirmative option label", self.view(options=[
+                {"key": "a", "label": "oui sha256 %s" % self.checksum},
+                {"key": "b", "label": "non"}])),
+            ("explicit exclusion hors", self.view(question=(
+                "Autoriser les migrations hors SHA-256 %s ?" % self.checksum),
+                answer_text="oui")),
+            ("negated question", self.view(question=(
+                "Ne pas autoriser la migration SHA-256 %s ?" % self.checksum),
+                answer_text="oui")),
+            ("exceptional answer", self.view(question=(
+                "Autoriser la migration (sha256 %s) ?" % self.checksum),
+                answer_text="oui, sauf %s" % self.checksum)),
+            ("generic answer checksum", self.view(
+                extra_answer={"sha256": self.checksum})),
+            ("generic request checksums", self.view(
+                extra_view={"checksums": [self.checksum]})),
+        )
+        for label, view in cases:
+            with self.subTest(label=label):
+                report = self.run_inventory(view)
+                self.assertFalse(report["allowed"], report)
+                reason = report["files"][0]["reason"]
+                self.assertIn("decision #42", reason)
+                self.assertIn("signs no full sha256 checksum", reason)
+                self.assertIn("explicit approved field", reason)
+                self.assertIn("free text is not proof", reason)
+                self.assertIn(self.checksum, reason)
+
+    def test_approved_checksum_mismatch_is_refused_with_both_sums(self):
         signed = hashlib.sha256(b"the 861 version signed by the owner").hexdigest()
-        view = self.view(question=(
-            "Nexlink C6b #10811 : autoriser 861_slack_import_c6b "
-            "(sha256 %s, hub et contenu) ?" % signed))
+        view = self.view(question="Migration 861 ?",
+                         extra_view={"approved_checksums": [signed]})
         report = self.run_inventory(view)
         self.assertFalse(report["allowed"])
         reason = report["files"][0]["reason"]
@@ -132,33 +188,17 @@ class DecisionChecksumBindingTests(unittest.TestCase):
             # arguments ne fait pas le liage au fichier.
             self.assertTrue(verifier(42, 10811, "a"))
 
-    def test_signed_answer_text_and_structured_checksum_fields_bind_the_file(self):
-        for label, view in (
-            ("answer text", self.view(answer_text="oui, sha256 %s" % self.checksum)),
-            ("answer field", self.view(extra_answer={"sha256": self.checksum})),
-            ("view checksums", self.view(extra_view={"checksums": [self.checksum]})),
-            ("option label", self.view(options=[
-                {"key": "a", "label": "oui sha256 %s" % self.checksum}])),
-        ):
-            with self.subTest(label=label):
-                report = self.run_inventory(view)
-                self.assertTrue(report["allowed"], report)
-
-    def test_several_distinct_sums_are_refused_as_ambiguous(self):
-        # Une question qui cite une alternative (A plutôt que B) ou une somme
-        # rejetée à côté de la somme approuvée ne lie pas sans ambiguïté
-        # l'accord au fichier : la porte refuse en nommant les sommes.
-        other = hashlib.sha256(b"alternative or rejected file").hexdigest()
+    def test_several_distinct_approved_sums_are_refused_as_ambiguous(self):
+        other = hashlib.sha256(b"alternative file").hexdigest()
         cases = (
-            ("question alternative", self.view(question=(
-                "Autoriser A (sha256 %s) plutôt que B (sha256 %s) ?"
-                % (self.checksum, other)))),
-            ("answer rejected sum", self.view(
-                question="Autoriser la migration (sha256 %s) ?" % self.checksum,
-                answer_text="oui sha256 %s ; non à B (sha256 %s)"
-                            % (self.checksum, other))),
-            ("structured list", self.view(
-                extra_answer={"sha256": [self.checksum, other]})),
+            ("request", self.view(
+                extra_view={"approved_checksums": [self.checksum, other]})),
+            ("answer", self.view(
+                extra_answer={"approved_checksums": [self.checksum, other]})),
+            ("selected option", self.view(options=[
+                {"key": "a", "label": "oui",
+                 "approved_checksums": [self.checksum, other]},
+                {"key": "b", "label": "non"}])),
         )
         for label, view in cases:
             with self.subTest(label=label):
@@ -171,94 +211,58 @@ class DecisionChecksumBindingTests(unittest.TestCase):
                 self.assertIn(self.checksum, reason)
                 self.assertIn(other, reason)
 
-    def test_negated_or_exceptional_single_sum_is_refused(self):
-        # Une somme unique ne suffit pas : sa présence dans un texte signé ne
-        # prouve pas une autorisation positive. Une question négative, une
-        # réponse qui excepte la somme, une option retenue négative ou une
-        # autorisation niée sont refusées, en nommant les sommes.
-        cases = (
-            ("negated question", self.view(question=(
-                "Ne pas autoriser la migration (sha256 %s) ?" % self.checksum),
-                answer_text="oui")),
-            ("n'est pas autorisée", self.view(question=(
-                "La migration (sha256 %s) n'est pas autorisée ?" % self.checksum))),
-            ("exceptional answer", self.view(
-                question="Autoriser la migration (sha256 %s) ?" % self.checksum,
-                answer_text="oui, sauf sha256 %s" % self.checksum)),
-            ("answer exception without sum", self.view(
-                question="Autoriser la migration (sha256 %s) ?" % self.checksum,
-                answer_text="oui, sauf la migration 856")),
-            ("english negation", self.view(question=(
-                "Do not authorize migration sha256 %s ?" % self.checksum))),
-            ("negated selected option", self.view(
-                question="Autoriser la migration (sha256 %s) ?" % self.checksum,
-                options=[
-                    {"key": "a", "label": "non : refuser sha256 %s" % self.checksum},
-                    {"key": "b", "label": "oui"}])),
-            ("negated structured question", self.view(
-                question="Ne pas autoriser la migration ?",
-                extra_answer={"sha256": self.checksum})),
-            ("without sum", self.view(
-                question="Autoriser la migration (sha256 %s) ?" % self.checksum,
-                answer_text="oui, sans sha256 %s" % self.checksum)),
-        )
-        for label, view in cases:
+    def test_same_sum_repeated_in_request_and_answer_is_not_ambiguous(self):
+        view = self.view(
+            extra_view={"approved_checksums": [self.checksum]},
+            extra_answer={"approved_sha256": self.checksum})
+        report = self.run_inventory(view)
+        self.assertTrue(report["allowed"], report)
+
+    def test_invalid_approved_checksum_field_is_refused(self):
+        for label, value in (
+            ("truncated", "283be46f…1315"),
+            ("not hex", "not-a-checksum"),
+            ("number", 12345),
+        ):
             with self.subTest(label=label):
+                view = self.view(extra_view={"approved_checksums": [value]})
                 report = self.run_inventory(view)
                 self.assertFalse(report["allowed"], report)
                 reason = report["files"][0]["reason"]
                 self.assertIn("decision #42", reason)
-                self.assertIn("negates or excludes", reason)
+                self.assertIn("invalid approved sha256 field", reason)
                 self.assertIn(self.checksum, reason)
 
-    def test_checksum_cited_without_affirmative_authorization_is_refused(self):
-        # Mention neutre de la somme (sans verbe d'autorisation dans la
-        # clause) : présence unique ne vaut pas accord positif.
+    def test_approved_checksum_uppercase_is_normalised(self):
         view = self.view(
-            question="Migration 856_slack_import_c6b (sha256 %s), staging "
-                     "puis prod ?" % self.checksum)
-        report = self.run_inventory(view)
-        self.assertFalse(report["allowed"], report)
-        reason = report["files"][0]["reason"]
-        self.assertIn("decision #42", reason)
-        self.assertIn("without an affirmative authorization", reason)
-        self.assertIn(self.checksum, reason)
-
-    def test_positive_wording_with_unrelated_negations_is_accepted(self):
-        # Le style réel des décisions (#261506, #263870) : clause d'accord
-        # affirmative avec la somme, puis des phrases sans rapport qui
-        # contiennent « sans compte », « ne s'exécute pas », « aucune ».
-        question = (
-            "Nexlink C6b #10811 (import Slack : messages de bots et "
-            "réactions d'auteurs sans compte, manaty/nexlink#5136) : "
-            "autoriser la migration 856_slack_import_c6b (sha256 %s, "
-            "1450 lignes, hub et contenu), au staging puis en prod avec sa "
-            "release ? Elle remplace une version antérieure. Le DELETE ne "
-            "s'exécute pas à l'application. Aucune donnée modifiée."
-            % self.checksum)
-        report = self.run_inventory(self.view(question=question))
-        self.assertTrue(report["allowed"], report)
-
-    def test_affirmative_answer_with_structured_field_is_accepted(self):
-        # Champ structuré dans la portée approuvée : liage explicite, même
-        # si la question ne porte que la somme.
-        view = self.view(
-            question="Migration 856 (sha256 %s) ?" % self.checksum,
-            extra_answer={"sha256": self.checksum})
+            extra_view={"approved_sha256": self.checksum.upper()})
         report = self.run_inventory(view)
         self.assertTrue(report["allowed"], report)
 
-    def test_same_sum_repeated_in_question_and_answer_is_not_ambiguous(self):
-        view = self.view(
-            question="Autoriser la migration (sha256 %s) ?" % self.checksum,
-            answer_text="oui sha256 %s" % self.checksum)
-        report = self.run_inventory(view)
-        self.assertTrue(report["allowed"], report)
+    def test_approved_checksum_in_rejected_option_does_not_authorize(self):
+        for label, options in (
+            ("selected option absent", [
+                {"key": "a", "label": "oui"},
+                {"key": "b", "label": "non",
+                 "approved_checksums": [self.checksum]}]),
+            ("selected option wrong", [
+                {"key": "a", "label": "oui",
+                 "approved_checksums": ["0" * 64]},
+                {"key": "b", "label": "non",
+                 "approved_checksums": [self.checksum]}]),
+        ):
+            with self.subTest(label=label):
+                view = self.view(options=options)
+                report = self.run_inventory(view)
+                self.assertFalse(report["allowed"], report)
+                reason = report["files"][0]["reason"]
+                self.assertIn("decision #42", reason)
+                self.assertIn(self.checksum, reason)
 
-    def test_proof_metadata_is_not_a_signed_file_sum_and_absence_is_refused(self):
+    def test_proof_metadata_is_not_an_approved_checksum_and_absence_is_refused(self):
         # digest et signature_key sont des SHA-256 hexadécimaux, mais ils ne
-        # sont pas le contenu signé : la décision ne porte aucune somme signée,
-        # donc la porte refuse faute de preuve liant l'accord au fichier.
+        # sont pas un champ d'approbation structuré : la porte refuse faute de
+        # preuve liant l'accord au fichier.
         view = self.view(extra_answer={"proof": {
             "digest": "f" * 64, "signature_key": "e" * 64,
             "approval_id": 1660, "approver": "smichea"}})
@@ -266,65 +270,51 @@ class DecisionChecksumBindingTests(unittest.TestCase):
         self.assertFalse(report["allowed"], report)
         reason = report["files"][0]["reason"]
         self.assertIn("decision #42", reason)
-        self.assertIn("no full sha256 checksum", reason)
+        self.assertIn("signs no full sha256 checksum", reason)
+        self.assertIn("explicit approved field", reason)
         self.assertIn(self.checksum, reason)
 
-    def test_structured_checksum_field_is_signed_without_moving_old_digests(self):
+    def test_approved_checksum_field_is_signed_without_moving_old_digests(self):
         from ameesh import decisions
         plain = self.view(answer_text="a")
-        structured = self.view(answer_text="a", extra_answer={"sha256": self.checksum})
+        approved = self.view(answer_text="a",
+                             extra_view={"approved_checksums": [self.checksum]})
         proof_meta = self.view(answer_text="a", extra_answer={"proof": {
             "digest": "f" * 64, "signature_key": "e" * 64}})
         self.assertNotEqual(
             decisions.answer_digest(plain, "a", "a", "human:smichea"),
-            decisions.answer_digest(structured, "a", "a", "human:smichea"))
+            decisions.answer_digest(approved, "a", "a", "human:smichea"))
         self.assertEqual(
             decisions.answer_digest(plain, "a", "a", "human:smichea"),
             decisions.answer_digest(proof_meta, "a", "a", "human:smichea"))
+        document = decisions.answer_document(
+            approved, "a", "a", "human:smichea")
+        self.assertEqual(
+            document["request"]["checksum_fields"]["request.approved_checksums"],
+            [self.checksum])
 
-    def test_checksum_in_a_rejected_option_does_not_authorize_the_file(self):
-        # La somme n'est retenue que dans la portée approuvée : le libellé de
-        # l'option non choisie ne prouve pas l'accord sur le fichier.
-        for label, options in (
-            ("label", [{"key": "a", "label": "oui"},
-                       {"key": "b", "label": "non, rejeter sha256 %s" % self.checksum}]),
-            ("structured field", [{"key": "a", "label": "oui"},
-                                  {"key": "b", "label": "non",
-                                   "sha256": self.checksum}]),
-        ):
-            with self.subTest(label=label):
-                view = self.view(question="Autoriser la migration ?", options=options)
-                report = self.run_inventory(view)
-                self.assertFalse(report["allowed"], report)
-                reason = report["files"][0]["reason"]
-                self.assertIn("decision #42", reason)
-                self.assertIn("no full sha256 checksum", reason)
-                self.assertIn(self.checksum, reason)
-
-    def test_decision_without_any_full_checksum_is_refused_by_the_gate(self):
-        # Décision historique sans somme (style #258601) et somme tronquée
-        # (style #250472) : aucune preuve complète ne lie le fichier.
-        historical = self.view(question=(
-            "Nexlink A8 : autoriser les migrations 844_managed_accounts et "
-            "845_managed_realtime_revocation au staging puis en prod ?"),
-            options=[{"key": "a", "label": "oui : staging puis prod"},
-                     {"key": "b", "label": "staging seulement"},
-                     {"key": "c", "label": "non"}])
-        truncated = self.view(question=(
-            "Nexlink : migration 828 (checksum 283be46f\u20261315) : "
-            "classer 828 comme 827 ?"))
-        for label, view in (("historical", historical), ("truncated", truncated)):
-            with self.subTest(label=label):
-                report = self.run_inventory(view)
-                self.assertFalse(report["allowed"], report)
-                reason = report["files"][0]["reason"]
-                self.assertIn("decision #42", reason)
-                self.assertIn("no full sha256 checksum", reason)
-                self.assertIn(self.checksum, reason)
+    def test_approved_checksum_is_rendered_and_survives_view_of(self):
+        from ameesh import decisions
+        view = self.view(
+            extra_view={"approved_checksums": [self.checksum]})
+        text = decisions.request_text(view, requester="mty",
+                                      owner=None, decision_id=42)
+        self.assertIn("Approved SHA-256 checksum(s)", text)
+        self.assertIn(self.checksum, text)
+        stored = decisions.view_of({
+            "id": 42, "payload": {"decision": view}, "sender": "mty",
+            "created_ts": 0.0})
+        self.assertEqual(stored.get("approved_checksums"), [self.checksum])
+        plain = decisions.view_of({
+            "id": 42, "payload": {"decision": self.view()}, "sender": "mty",
+            "created_ts": 0.0})
+        self.assertNotEqual(
+            decisions.answer_digest(stored, "a", "a", "human:smichea"),
+            decisions.answer_digest(plain, "a", "a", "human:smichea"))
 
     def test_checksum_mismatch_refused_through_renumbered_carrier_decision(self):
         # Une déclaration renumérotée qui change de lot vers celui d'une
-        # décision signée passe par le même liage de somme exacte.
+        # décision signée passe par la même preuve structurée de somme exacte.
         from ameesh import decisions
         from .test_10710_train_declarations import (
             POLICY, _commit_tree, _declaration, _member, _policy, _train_commit,
@@ -369,7 +359,8 @@ class DecisionChecksumBindingTests(unittest.TestCase):
                                 (wrong, False)):
             view = {
                 "id": 42, "state": "answered", "project": "p", "lot": 10905,
-                "question": "Autoriser 851 (sha256 %s) ?" % signed,
+                "question": "Autoriser 851 ?",
+                "approved_checksums": [signed],
                 "options": [{"key": "a", "label": "oui"}],
                 "answer": {"option": "a", "text": "a"},
             }
@@ -391,7 +382,7 @@ class DecisionChecksumBindingTests(unittest.TestCase):
                 self.assertIn(wrong, reason)
 
     def test_renumbered_file_unchanged_lot_accepts_frozen_or_current_sum_in_check(self):
-        # Le liage de la somme vaut aussi dans check() quand le lot porteur ne
+        # La preuve structurée vaut aussi dans check() quand le lot porteur ne
         # change pas : la décision signée sur le fichier gelé (ancien numéro)
         # autorise la migration renumérotée équivalente.
         from ameesh import decisions
@@ -434,33 +425,38 @@ class DecisionChecksumBindingTests(unittest.TestCase):
         frozen_sum = hashlib.sha256(old_sql.encode()).hexdigest()
         wrong = hashlib.sha256(b"other sql").hexdigest()
         verifier = sm.decision_verifier(object(), "p")
-        for signed, allowed in ((frozen_sum, True), (current_sum, True),
-                                (wrong, False), (None, False)):
-            question = ("Autoriser 852 (sha256 %s) ?" % (
-                wrong if signed is None else signed))
-            view = {
-                "id": 42, "state": "answered", "project": "p", "lot": 10538,
-                "question": question,
-                "options": [{"key": "a", "label": "oui"}],
-                "answer": {"option": "a", "text": "a"},
-            }
-            with mock.patch.object(decisions, "get", return_value=view), \
-                 mock.patch.object(decisions, "require_current"), \
-                 mock.patch.object(decisions, "verify_proof",
-                                   return_value=(True, "verified")):
-                report = sm.inventory(sm.GitTree(str(repo), head), [new_path],
-                                      signed_decision=verifier)
-            if allowed:
-                self.assertTrue(report["allowed"], report)
-                self.assertEqual(report["files"][0]["renumbered_from"], old_path)
-            else:
-                self.assertFalse(report["allowed"])
-                reason = report["files"][0]["reason"]
-                self.assertIn("decision #42", reason)
-                self.assertIn("signs sha256", reason)
-                self.assertIn(current_sum, reason)
-                self.assertIn(frozen_sum, reason)
-                self.assertIn(wrong, reason)
+        for label, approved, allowed in (
+            ("frozen sum", [frozen_sum], True),
+            ("current sum", [current_sum], True),
+            ("wrong sum", [wrong], False),
+            ("no approved field", None, False),
+        ):
+            with self.subTest(label=label):
+                view = {
+                    "id": 42, "state": "answered", "project": "p", "lot": 10538,
+                    "question": "Autoriser 852 ?",
+                    "options": [{"key": "a", "label": "oui"}],
+                    "answer": {"option": "a", "text": "a"},
+                }
+                if approved is not None:
+                    view["approved_checksums"] = approved
+                with mock.patch.object(decisions, "get", return_value=view), \
+                     mock.patch.object(decisions, "require_current"), \
+                     mock.patch.object(decisions, "verify_proof",
+                                       return_value=(True, "verified")):
+                    report = sm.inventory(sm.GitTree(str(repo), head), [new_path],
+                                          signed_decision=verifier)
+                if allowed:
+                    self.assertTrue(report["allowed"], report)
+                    self.assertEqual(report["files"][0]["renumbered_from"], old_path)
+                else:
+                    self.assertFalse(report["allowed"])
+                    reason = report["files"][0]["reason"]
+                    self.assertIn("decision #42", reason)
+                    self.assertIn(current_sum, reason)
+                    self.assertIn(frozen_sum, reason)
+                    if approved is not None:
+                        self.assertIn(wrong, reason)
 
 
 if __name__ == "__main__":

@@ -212,13 +212,15 @@ class RewriteDeclarationsTest(unittest.TestCase):
             [(1, 848, 847)],
             [(old_sql, new_sql, 1), (old_restore, new_restore, 1)])
         # The owner decision was answered on 0848 before the train renumbered
-        # it; its signed text cites the checksum of the frozen file (old
-        # number), and the declaration moved to 0847. The gate proves the
-        # correspondence from the frozen migration/declaration and accepts
-        # the frozen sum as well as the renumbered file's sum (#10946).
+        # it; its signed structured approved field carries the checksum of the
+        # frozen file (old number), and the declaration moved to 0847. The
+        # gate proves the correspondence from the frozen migration/declaration
+        # and accepts the frozen sum as well as the renumbered file's sum
+        # (#10946).
         view = {"state": "answered", "project": "p", "lot": 1,
                 "question": "Autoriser les migrations 0848_drop (sha256 %s) "
                             "au staging puis en prod ?" % _sha(sql),
+                "approved_checksums": [_sha(sql)],
                 "options": [{"key": "a", "label": "oui : staging puis prod"},
                             {"key": "b", "label": "staging seulement"},
                             {"key": "c", "label": "non"}],
@@ -236,6 +238,7 @@ class RewriteDeclarationsTest(unittest.TestCase):
         # agreement to the exact file.
         no_sum = dict(view, question=(
             "Autoriser les migrations 0848_drop au staging puis en prod ?"))
+        no_sum.pop("approved_checksums", None)
         with mock.patch.object(decisions, "get", return_value=no_sum), \
              mock.patch.object(decisions, "require_current"), \
              mock.patch.object(decisions, "verify_proof",
