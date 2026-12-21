@@ -523,7 +523,12 @@ class VersionLevelTest(unittest.TestCase):
         # refuses it as dubious unless told to trust it
         self._write("src/ameesh/migrations/0002_b.sql", "create table b (y int);\n")
         self._commit("1.3.0", "feature")
-        with mock.patch.dict(os.environ, {"GIT_TEST_ASSUME_DIFFERENT_OWNER": "1"}):
+        # #10953: actions/checkout adds a global safe.directory on the runner,
+        # which made git trust the repository: the test reads no git
+        # configuration but its own
+        with mock.patch.dict(os.environ, {"GIT_TEST_ASSUME_DIFFERENT_OWNER": "1",
+                                          "GIT_CONFIG_GLOBAL": os.devnull,
+                                          "GIT_CONFIG_NOSYSTEM": "1"}):
             self.assertEqual(subprocess.run(["git", "ls-tree", "HEAD"], cwd=self.repo,
                                             capture_output=True).returncode, 128)
             self.assertIn("show", vl.surface("HEAD")["command"])
