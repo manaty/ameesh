@@ -14,9 +14,11 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 from contextlib import redirect_stdout
@@ -513,6 +515,11 @@ SHA=1234567890123456789012345678901234567890
 
 class StagingTest(unittest.TestCase):
     maxDiff = None
+    #: #10963 : budget du lanceur staging.sh (run_staging). L'attente de
+    #: l'evenement de demarrage d'une etape attend l'evenement lui-meme et
+    #: borne son absence par ce budget, jamais par un delai fixe plus court
+    #: sous la charge des runners (rouge CI seul, vert local).
+    STAGING_TIMEOUT_S = 180
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='ameesh-1155-')
@@ -652,7 +659,7 @@ class StagingTest(unittest.TestCase):
         self.assertEqual(env.get('AMEESH_DSN'), DSN_REFUSE)
         p = subprocess.run(['bash', str(self.script_dir / 'staging.sh'), *args],
                            env=env, capture_output=True, text=True,
-                           timeout=180)
+                           timeout=self.STAGING_TIMEOUT_S)
         self.assert_no_escape()
         return p
 
@@ -665,6 +672,39 @@ class StagingTest(unittest.TestCase):
                 self.assertTrue(chemin.startswith(str(self.root)),
                                 'executable hors bac a sable : %s' % line)
 
+    def wait_for_step_start(self, marker, proc, step):
+        """#10963 : attend l'evenement de demarrage d'une etape dans calls.log.
+
+        Le succes vient du marqueur ecrit par le stub (`marker`), jamais d'un
+        delai fixe. Si le lanceur sort avant, l'echec est immediat ; sinon la
+        borne de securite est celle du lanceur (STAGING_TIMEOUT_S). Le rouge
+        porte les derniers appels et la sortie d'erreur pour diagnostiquer.
+        """
+        deadline = time.monotonic() + self.STAGING_TIMEOUT_S
+        while marker not in self.calls():
+            rc = proc.poll()
+            if rc is not None:
+                out, err = proc.communicate(timeout=10)
+                self.fail(self._step_start_failure(
+                    step, marker, 'staging exited %s' % rc, out, err))
+            if time.monotonic() >= deadline:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                out, err = proc.communicate(timeout=10)
+                self.fail(self._step_start_failure(
+                    step, marker,
+                    'no event within %ss' % self.STAGING_TIMEOUT_S, out, err))
+            time.sleep(0.05)
+
+    def _step_start_failure(self, step, marker, why, out, err):
+        calls = self.calls()
+        return ('the %s step never started: %s (marker %r)\n'
+                'last calls:\n%s\nstdout:\n%s\nstderr:\n%s'
+                % (step, why, marker, '\n'.join(calls[-20:]),
+                   out[-1000:], err[-2000:]))
+
     def test_term_on_an_open_step_hands_the_return_to_the_supervisor(self):
         """#5450: the trap never runs a return inside the killed group.
 
@@ -672,8 +712,6 @@ class StagingTest(unittest.TestCase):
         separate bounded step (`--retour-sur-arret`), which is where the
         rolling restart that outlives STOP_GRACE_S belongs.
         """
-        import signal
-        import time
         (self.state / 'scenario').write_text(
             'lent=ameesh-agents-2:installer\nlent=ameesh-agents-2:retour\n')
         env = dict(self.env, DUREE_LENT='400')
@@ -682,13 +720,8 @@ class StagingTest(unittest.TestCase):
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             start_new_session=True)
         self.addCleanup(lambda: proc.poll() is None and proc.kill())
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            if 'slow host=ameesh-agents-2 action=installer' in self.calls():
-                break
-            time.sleep(0.05)
-        else:
-            self.fail('the installer step never started')
+        self.wait_for_step_start(
+            'slow host=ameesh-agents-2 action=installer', proc, 'installer')
         os.killpg(proc.pid, signal.SIGTERM)
         out, err = proc.communicate(timeout=60)
         self.assertEqual(proc.returncode, 1, (out, err))
@@ -727,13 +760,8 @@ class StagingTest(unittest.TestCase):
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             start_new_session=True)
         self.addCleanup(lambda: retour.poll() is None and retour.kill())
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            if 'slow host=ameesh-agents-2 action=retour' in self.calls():
-                break
-            time.sleep(0.05)
-        else:
-            self.fail('the return step never started')
+        self.wait_for_step_start(
+            'slow host=ameesh-agents-2 action=retour', retour, 'return')
         before = [line for line in self.calls() if line.startswith('call host=')]
         second = self.run_staging()
         self.assertEqual(second.returncode, 75, second.stderr)
@@ -763,8 +791,6 @@ class StagingTest(unittest.TestCase):
 
     def test_term_under_sans_retour_never_returns_the_code(self):
         """#4616 + #5450: a non-additive migration keeps the manual path."""
-        import signal
-        import time
         (self.state / 'scenario').write_text('lent=ameesh-agents-2:installer\n')
         env = dict(self.env, DUREE_LENT='400')
         proc = subprocess.Popen(
@@ -773,13 +799,8 @@ class StagingTest(unittest.TestCase):
             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             start_new_session=True)
         self.addCleanup(lambda: proc.poll() is None and proc.kill())
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            if 'slow host=ameesh-agents-2 action=installer' in self.calls():
-                break
-            time.sleep(0.05)
-        else:
-            self.fail('the installer step never started')
+        self.wait_for_step_start(
+            'slow host=ameesh-agents-2 action=installer', proc, 'installer')
         os.killpg(proc.pid, signal.SIGTERM)
         out, err = proc.communicate(timeout=60)
         self.assertEqual(proc.returncode, 1, (out, err))
@@ -1483,8 +1504,6 @@ class StagingTest(unittest.TestCase):
     def test_term_on_same_sha_host_leaves_no_return_to_the_supervisor(self):
         """#6778 : l'arret surveille d'un hote deja au commit vise ne laisse
         aucun retour au superviseur : previous-sha redescendrait sous le SHA."""
-        import signal
-        import time
         (self.state / 'scenario').write_text(
             'deja-10.77.0.4=%s\nlent=ameesh-agents-2:redemarrer\n' % self.sha)
         env = dict(self.env, DUREE_LENT='400')
@@ -1493,13 +1512,8 @@ class StagingTest(unittest.TestCase):
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             start_new_session=True)
         self.addCleanup(lambda: proc.poll() is None and proc.kill())
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            if 'slow host=ameesh-agents-2 action=redemarrer' in self.calls():
-                break
-            time.sleep(0.05)
-        else:
-            self.fail('the restart step never started')
+        self.wait_for_step_start(
+            'slow host=ameesh-agents-2 action=redemarrer', proc, 'restart')
         os.killpg(proc.pid, signal.SIGTERM)
         out, err = proc.communicate(timeout=60)
         self.assertEqual(proc.returncode, 1, (out, err))
