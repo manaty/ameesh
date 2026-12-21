@@ -43,6 +43,20 @@ class NamedLotsTest(unittest.TestCase):
         self.assertEqual(fd.referenced_lots(text),
                          [10928, 10941, 262922, 10930, 10931])
 
+    def test_a_packet_vehicle_is_recognized_by_source_branch_or_title(self):
+        # #10969 : véhicule de paquet (source horaire #3845, porteur d'un
+        # paquet `integration/**` ou titre horaire), jamais un lot ordinaire.
+        self.assertTrue(fd.is_packet_vehicle(
+            {"source": "paquet-horaire (#3845), minuterie"}))
+        self.assertTrue(fd.is_packet_vehicle(
+            {"branch": "integration/paquet-h-20261221-07"}))
+        self.assertTrue(fd.is_packet_vehicle(
+            {"title": "Paquet horaire h-20261221-07 — composition"}))
+        self.assertFalse(fd.is_packet_vehicle(
+            {"branch": "lot/10969-note-epuisement-vehicules-paquets",
+             "source": "mesh-design:#10810",
+             "title": "Note d'épuisement périmée : ignorer les paquets horaires"}))
+
 
 class StaleNotePassTest(PgTestCase):
     def setUp(self):
@@ -82,6 +96,16 @@ class StaleNotePassTest(PgTestCase):
                              actor="pilote")["id"])
         work.assign(self.db, ident, "devb0", actor="pilote")
         return ident
+
+    def new_packet_vehicle(self, name="h-20261221-07"):
+        """Un véhicule de paquet horaire (#3845), ouvert et non démarrable."""
+        return int(work.add(
+            self.db,
+            title="Paquet horaire %s — composition automatique (§11 bis, §12)" % name,
+            type="evolution", app="ameesh", assignee="pilote", priority=1,
+            branch="integration/paquet-%s" % name, branch_target="main",
+            source="paquet-horaire (#3845), minuterie",
+            cfg=self.cfg)["id"])
 
     def asleep(self, *names):
         return [agent(name, operator_paused=True,
@@ -185,6 +209,48 @@ class StaleNotePassTest(PgTestCase):
         self.assertEqual([g["kind"] for g in out], ["sleep"])
         self.assertEqual(self.mails("pilote"), [])
         self.assertEqual(self.stale_notes(split), [])
+
+    # -- #10969 : les véhicules de paquet ne sont pas des faits nouveaux ----
+    def test_a_packet_vehicle_created_after_the_note_does_not_alert(self):
+        split = self.make_split()
+        work.note(self.db, split,
+                  "roadmap: épuisée ameesh — rien de plus pour l'instant",
+                  actor="pilote")
+        vehicle = self.new_packet_vehicle()
+        out = self.run_pass(1900)
+        self.assertEqual([g["kind"] for g in out], ["sleep"])
+        self.assertEqual(self.mails("pilote"), [])
+        self.assertEqual(self.stale_notes(split), [])
+        self.assertTrue(vehicle)
+
+    def test_a_named_packet_vehicle_delivered_after_the_note_does_not_alert(self):
+        split = self.make_split()
+        vehicle = self.new_packet_vehicle("h-20261221-08")
+        work.note(self.db, split,
+                  "roadmap: épuisée ameesh — attendre #%d" % vehicle,
+                  actor="pilote")
+        self.assertEqual([g["kind"] for g in self.run_pass(1900)], ["sleep"])
+        work.close_merged(self.db, vehicle, sha="abcdef1", actor="pilote")
+        listing = self.asleep("dev0", "dev1")
+        self.assertEqual(self.run_pass(2000, listing), [])
+        self.assertEqual(self.mails("pilote"), [])
+        self.assertEqual(self.stale_notes(split), [])
+
+    def test_a_manual_packet_carrier_created_after_the_note_does_not_alert(self):
+        split = self.make_split()
+        work.note(self.db, split,
+                  "roadmap: épuisée ameesh — rien de plus pour l'instant",
+                  actor="pilote")
+        carrier = int(work.add(
+            self.db, title="Paquet manuel — composition (§12)",
+            type="evolution", app="ameesh", assignee="pilote", priority=1,
+            branch="integration/paquet-manuel-10969", branch_target="main",
+            source="mesh-design", cfg=self.cfg)["id"])
+        out = self.run_pass(1900)
+        self.assertEqual([g["kind"] for g in out], ["sleep"])
+        self.assertEqual(self.mails("pilote"), [])
+        self.assertEqual(self.stale_notes(split), [])
+        self.assertTrue(carrier)
 
 
 if __name__ == "__main__":
