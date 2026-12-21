@@ -32,6 +32,8 @@ with open(EMPTY_CONFIG, "w", encoding="utf-8") as _fh:
     _fh.write("{}\n")
 os.environ["AMEESH_CONFIG"] = EMPTY_CONFIG
 os.environ["AGENT_MESH_CONFIG"] = EMPTY_CONFIG
+# Le ménage du cache des paquets ne doit jamais balayer le vrai home du banc.
+os.environ["AMEESH_PAQUET_CACHE_ROOT"] = os.path.join(_CONFIG_TMP, "paquet-cache")
 #: le canon de l'hôte, lui, ne se remplace pas par un fichier : il se retire.
 #: Un test qui en veut un le pose explicitement (`AMEESH_CANON` +
 #: `AMEESH_CANON_REF`, ou `support.mechanics_canon()`).

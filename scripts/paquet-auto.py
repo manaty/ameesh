@@ -4606,31 +4606,33 @@ def run_tests(worktree: Path, label: str, modules: list[str], *,
         cmd = [wrapper, "heavy", "--max-duration", "%ds" % timeout, "--", *cmd]
         env["AMEESH_SCHEMA"] = "t_paq_%d_%d" % (os.getpid(), next(_SERIES))
         wait = timeout + 60
-    if wall is not None:
-        proc = run_walled(cmd, cwd=worktree, env=env, wall=wall)
-        if proc is None:
+    # La série a sa propre racine, nettoyée même si elle dépasse sa borne.
+    # run_walled arrête le groupe avant de rendre la main au nettoyage.
+    with tempfile.TemporaryDirectory(prefix="serie-", dir=str(temporary_parent())) as scratch:
+        for variable in ("TMPDIR", "TMP", "TEMP", "AMEESH_TMPDIR"):
+            env[variable] = scratch
+        limit = wall if wall is not None else timeout + wait
+        try:
+            proc = run_walled(cmd, cwd=worktree, env=env, wall=limit)
+        except FileNotFoundError:
             return save_test_log(TestRun(
                 label=label, modules=list(modules), returncode=None,
-                output="borne totale des tests par unité atteinte après %d s "
-                       "(attente du créneau comprise) : série arrêtée (#4463)" % wall,
-                seconds=time.monotonic() - start, timed_out=True,
+                output="commande introuvable : %s" % cmd[0],
+                seconds=time.monotonic() - start, timed_out=True))
+        if proc is None:
+            if wall is not None:
+                output = ("borne totale des tests par unité atteinte après %d s "
+                          "(attente du créneau comprise) : série arrêtée (#4463)" % wall)
+            else:
+                output = "commande %s : délai de %s s dépassé" % (cmd[0], limit)
+            return save_test_log(TestRun(
+                label=label, modules=list(modules), returncode=None,
+                output=output, seconds=time.monotonic() - start, timed_out=True,
                 deadline_cut=wall))
         return save_test_log(probe_engines(TestRun(
             label=label, modules=list(modules), returncode=proc.returncode,
             output=_output(proc), seconds=time.monotonic() - start,
             timed_out=bool(wrapper) and proc.returncode == HEAVY_CAPPED_EXIT), env))
-    try:
-        proc = run_command(cmd, cwd=worktree, timeout=timeout + wait, env=env)
-        result = probe_engines(TestRun(
-            label=label, modules=list(modules),
-            returncode=proc.returncode, output=_output(proc),
-            seconds=time.monotonic() - start,
-            timed_out=bool(wrapper) and proc.returncode == HEAVY_CAPPED_EXIT), env)
-    except PaquetAutoError as exc:
-        result = TestRun(label=label, modules=list(modules), returncode=None,
-                       output=str(exc), seconds=time.monotonic() - start,
-                       timed_out=True)
-    return save_test_log(result)
 
 
 # ---------------------------------------------------------------------------
@@ -4906,6 +4908,12 @@ def offload_tests_script(modules: list[str], *, failfast: bool = False) -> str:
     names = " ".join(shlex.quote(module) for module in modules)
     probe = "exec(%r)" % offload_engine_probe()
     return (
+        'parent="${TMPDIR:-$HOME/.cache/ameesh/paquet-auto}"; '
+        'mkdir -p "$parent" || exit 1; '
+        'scratch=$(mktemp -d "$parent/serie-XXXXXXXX") || exit 1; '
+        "trap 'rm -rf -- \"$scratch\"' EXIT; "
+        "trap 'exit 143' TERM HUP INT; "
+        'export TMPDIR="$scratch" TMP="$scratch" TEMP="$scratch" AMEESH_TMPDIR="$scratch"; '
         'py="${AMEESH_TEST_VENV:+$AMEESH_TEST_VENV/bin/python3}"; '
         '[ -n "$py" ] || py=python3; '
         'out=$(mktemp); '
