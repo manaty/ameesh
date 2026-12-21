@@ -172,6 +172,13 @@ For a destructive or doubtful migration, the entry contains `checksum`, `lot`, `
 agreement option). The command reads the ordinary ameesh decision proof
 channel only when it encounters a destructive or doubtful file. The decision must be
 answered on that carrier lot and project, with the specified agreement option.
+Since #10967 the decision may instead be answered on another lot of the same
+project, but only when the owner signature is verified and the selected option
+carries the file's exact full SHA-256 (or, for a proven renumbering, the
+carrier lot's frozen sum) in an explicit structured approved-checksum field; a
+legacy free-text-only decision, a missing or invalid approved field, a
+different sum or another project is refused, and the refusal names both lots
+and both sums. The same-lot rules below are unchanged.
 The existing `verify_proof` and `require_current` checks re-verify the owner
 signature and reject superseded authority. The owner answer needs no special
 text format, but (#10946, #10961) the signed decision must prove the file's

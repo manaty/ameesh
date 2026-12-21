@@ -1241,6 +1241,14 @@ restée 4 h fusionnée sans être déployée, actualisées selon le
    (comportement 2.43.27 pour cet ensemble clos), sans heuristique de négation
    (métadonnées de preuve et options rejetées exclues). Une somme partielle
    ou un préfixe ne compte jamais.
+   Depuis #10967, la décision citée peut aussi être ouverte sur un autre lot
+   du même projet : elle n'est acceptée que si la signature owner est vérifiée
+   et que l'option retenue porte la somme exacte du fichier (ou la somme gelée
+   du porteur pour une renumérotation prouvée) dans un champ structuré
+   approuvé explicite ; une décision héritée à somme purement textuelle, un
+   champ absent ou invalide, une somme différente ou un autre projet sont
+   refusés, le message nommant les deux lots et les deux sommes. Le cas d'une
+   décision sur le lot déclaré reste inchangé.
    Pour une migration renumérotée prouvée, la somme gelée du lot
    porteur (ancien numéro) est acceptée comme la somme courante du fichier
    renuméroté. Après
