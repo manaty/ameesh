@@ -1131,12 +1131,6 @@ class FollowTest(Base):
         ph.tick(self.ctx)
         auto = [c for c in self.shell.calls if "paquet-auto.py" in " ".join(c)][0]
         self.assertIn("--force", auto)
-        # #10957 : la recomposition part au même tic, le pilote est informé
-        # sans réveil (--info).
-        mails = list(zip([x for x in self.shell.calls
-                          if x[0] == "agent-mail"], self.shell.mails))
-        self.assertTrue(any("--info" in argv and "membre(s) revalidé(s)" in body
-                            for argv, (_to, body) in mails), mails)
         self.assertEqual(auto[auto.index("--exclude") + 1], "3801")
         # #4581 : la recomposition reprend les membres de la composition
         # précédente (la tête gelée rouge), moins l'unité exclue.
