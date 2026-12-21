@@ -132,6 +132,13 @@ La lecture du journal (`ROADMAP_NOTE_RE`) applique le même filtre que le SQL
 du débit (`~*`, `roadmap\s*:`) : casse et blancs libres, sinon le sommeil et
 la règle 1 verraient moins que le débit (revue B).
 
+#10955 : la note d'épuisement n'est pas un état final. À chaque passe, si un
+lot ouvert du projet créé après elle n'y est pas nommé (`#N`) ou si un lot
+qu'elle nomme a été livré depuis, le pilote reçoit une alerte `note périmée :
+#N` (courrier et journal du lot de découpage, une fois par ensemble de faits
+nouveaux) pour réexaminer la note. L'état `roadmap:` et le sommeil gardent
+leur règle propre : l'alerte ne rouvre ni ne rendort à la place du pilote.
+
 #8199 : le **mouvement** du lot de découpage (§2.2, repli) se lit sur les
 mêmes notes que la feuille de route : seule une note `roadmap:` du pilote
 (préfixe `hold:`/`unhold:` admis, #8198) ou la création d'un lot qui cite le
