@@ -79,8 +79,9 @@ or a deleted review branch would otherwise keep every old clone forever.
 Any other local ref or detached HEAD still keeps the clone unless its commit
 is reachable from the cache tips (or a live origin ref), named exactly by
 the live origin, or a mechanically derived train commit whose parents are
-proved (`_derived`). The strict proof above is unchanged for designated
-train clones, `shadow/` and `radar/`.
+proved (`_derived`). A designated train clone is never removed at all (the
+live engines' current clone, whatever its idle time or refs); the strict
+proof above is unchanged for `shadow/` and `radar/`.
 
 Everything else is reported with the reason and kept. The pass is a dry run
 by default; a removal goes through the host lock and trash journal of
@@ -719,8 +720,11 @@ def reap(cfg, *, dry_run: bool, now: float, lock_path: str | None = None,
     means the live owners could not be read (doubt: no orphan removal); the
     orphan rule only applies when `cfg.train` is present and valid. Under
     disk `pressure` an orphan train clone is removed after
-    `TRAIN_ORPHAN_PRESSURE_IDLE_S` instead of `TRAIN_ORPHAN_IDLE_S`. Never
-    `shadow/` nor a designated clone (they keep the #10371 proof)."""
+    `TRAIN_ORPHAN_PRESSURE_IDLE_S` instead of `TRAIN_ORPHAN_IDLE_S`. A
+    designated clone is never removed: it is a live engine's current clone,
+    whatever its idle time or refs. Never `shadow/` either; and when the
+    train configuration is present but the live owners cannot be read, every
+    direct train clone is kept (doubt)."""
     if not cfg or not getattr(cfg, "state_dir", ""):
         return [], [], ["state clones: no state directory"]
     entries: list[dict] = []
@@ -732,14 +736,20 @@ def reap(cfg, *, dry_run: bool, now: float, lock_path: str | None = None,
     # of a project share it); a failed listing is cached as a doubt
     remote: dict = {}
     forges = tuple(getattr(cfg, "forge_hosts", None) or DEFAULT_FORGES)
+    train_configured = bool(getattr(cfg, "train", None))
     orphan_rule = False
     designated_real: set[str] = set()
-    if getattr(cfg, "train", None):
+    if train_configured:
         if owners is None:
             skipped.append("state clones: live train owners unreadable; "
                            "orphan train clones kept")
         else:
-            designated, doubt = designated_train_clones(cfg, owners=owners)
+            owner_set = {str(owner).strip() for owner in owners
+                         if str(owner).strip()}
+            runner = str(getattr(cfg, "runner", "") or "").strip()
+            if runner:
+                owner_set.add(runner)
+            designated, doubt = designated_train_clones(cfg, owners=owner_set)
             if doubt:
                 skipped.append("state clones: %s; orphan train clones kept" % doubt)
             else:
@@ -763,12 +773,26 @@ def reap(cfg, *, dry_run: bool, now: float, lock_path: str | None = None,
             inspected += 1
             base = {"kind": "state-clone", "path": path, "agent": None, "lot": None,
                     "data": {"source": source}}
-            orphan = (source == "train" and orphan_rule
-                      and _real(path) not in designated_real)
+            train_clone = source == "train"
+            designated = (train_clone and orphan_rule
+                          and _real(path) in designated_real)
+            orphan = train_clone and orphan_rule and not designated
+            train_doubt = train_clone and train_configured and not orphan_rule
             if orphan:
                 base["data"]["orphan"] = True
+            if designated:
+                base["data"]["designated"] = True
             if _real(path) in protected_real:
                 detail = "protected path; kept"
+                plan.append(dict(base, action="garde", detail=detail))
+                continue
+            if designated:
+                detail = "designated train clone of a live engine; kept"
+                plan.append(dict(base, action="garde", detail=detail))
+                continue
+            if train_doubt:
+                detail = ("train clone kept (live owners or train configuration "
+                          "unreadable)")
                 plan.append(dict(base, action="garde", detail=detail))
                 continue
             if budget is not None and budget.expired():

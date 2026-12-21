@@ -146,20 +146,34 @@ class TrainOrphanStateClonesTest(unittest.TestCase):
         row = self.plan_for(path, self.reap(now=two_days, pressure=True))
         self.assertEqual(row["action"], "retrait")
 
-    def test_designated_train_clones_keep_the_strict_ref_guard(self):
-        paths = []
-        for owner in sorted(self.owners):
-            path = self.clone_at(self.designated_by_owner[owner])
-            self.add_unproved_cache_refs(path)
-            paths.append(path)
+    def test_clean_orphan_with_proved_refs_is_removed(self):
+        path = self.clone()
+        row = self.plan_for(path, self.reap(pressure=True))
+        self.assertEqual(row["action"], "retrait")
+        self.assertTrue(row["data"].get("orphan"))
+
+    def test_designated_train_clone_is_never_removed(self):
+        clean = self.clone_at(self.designated_by_owner["runner-live@ag-test"])
+        unproved = self.clone_at(
+            self.designated_by_owner["runner-current@ag-test"])
+        self.add_unproved_cache_refs(unproved)
         _entries, plan, skipped = self.reap(pressure=True)
         self.assertEqual(skipped, [])
-        for path in paths:
+        for path in (clean, unproved):
             row = self.plan_for(path, (_entries, plan, skipped))
             self.assertEqual(row["action"], "garde")
+            self.assertTrue(row["data"].get("designated"))
             self.assertNotIn("orphan", row["data"])
-            self.assertIn("not proved on origin", row["detail"])
+            self.assertIn("designated", row["detail"])
             self.assertTrue(os.path.isdir(path))
+        entries, plan, _skipped = self.reap(dry_run=False, pressure=True)
+        self.assertFalse([e for e in entries
+                          if e["action"] in ("removed", "partial")])
+        for path in (clean, unproved):
+            self.assertTrue(os.path.isdir(path))
+            self.assertFalse([row for row in plan
+                              if row["path"] == path
+                              and row["action"] == "retrait"])
 
     def test_shadow_clone_is_never_an_orphan(self):
         path = self.clone("trains/shadow")
@@ -247,18 +261,17 @@ class TrainOrphanStateClonesTest(unittest.TestCase):
 
     def test_unknown_live_owners_disable_the_orphan_rule(self):
         path = self.clone()
-        self.add_unproved_cache_refs(path)
         _entries, plan, skipped = self.reap(pressure=True, owners=None)
         row = self.plan_for(path, (_entries, plan, skipped))
         self.assertEqual(row["action"], "garde")
         self.assertNotIn("orphan", row["data"])
+        self.assertIn("train clone kept", row["detail"])
         self.assertTrue(any("live train owners unreadable" in line
                             for line in skipped))
         self.assertTrue(os.path.isdir(path))
 
     def test_invalid_train_configuration_is_a_doubt(self):
         path = self.clone()
-        self.add_unproved_cache_refs(path)
         cfg = SimpleNamespace(state_dir=self.state, host="ag-test",
                               runner="runner-current@ag-test",
                               forge_hosts=("github.com",),
@@ -267,6 +280,7 @@ class TrainOrphanStateClonesTest(unittest.TestCase):
         row = self.plan_for(path, (_entries, plan, skipped))
         self.assertEqual(row["action"], "garde")
         self.assertNotIn("orphan", row["data"])
+        self.assertIn("train clone kept", row["detail"])
         self.assertTrue(any("orphan train clones kept" in line
                             for line in skipped))
         self.assertTrue(os.path.isdir(path))
