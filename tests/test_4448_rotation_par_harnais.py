@@ -13,6 +13,8 @@ Ce témoin couvre les quatre attendus : le seuil du harnais vient du canon
 compilé, un canon sans bloc retombe sur la valeur commune, l'alerte et la
 rotation s'accordent sur la même session, et la garde mécanique refuse une
 valeur de harnais codée en dur (voir aussi `test_2449_garde_mecanique`).
+Depuis #10958, le cumul de session Codex ne déclenche plus la rotation (le
+contexte du dernier appel la juge) ; l'alerte garde cette mesure et ce seuil.
 Postgres réel ; faux harnais `codex` du banc, jamais `~/.codex`.
 """
 from __future__ import annotations
@@ -181,20 +183,20 @@ class SeuilDuHarnaisTest(_RotationBase):
             self.assertTrue(self.tour(1_200_000))
         self.assertEqual(self.worker.session_tokens, 1_200_000)
 
-    def test_au_dela_du_seuil_du_harnais_la_rotation_est_due(self):
+    def test_au_dela_du_seuil_du_harnais_codex_ne_tourne_plus_sur_le_cumul(self):
         with mock.patch.object(mechanics, "configured", return_value=document(BLOC)):
             for usage in (800_000, 1_600_000, 2_400_000):
                 self.assertTrue(self.tour(usage))
             self.assertGreaterEqual(self.worker.session_max_tokens(), SEUIL_CODEX)
-            self.assertTrue(self.worker.rotation_due())
+            self.assertFalse(self.worker.rotation_due(), "#10958")
 
 
-class AlerteEtRotationDAccordTest(_RotationBase):
-    def test_accord_sur_la_meme_session_et_le_meme_seuil(self):
+class AlerteSessionTropGrosseTest(_RotationBase):
+    def test_alerte_sur_la_meme_session_et_le_meme_seuil(self):
         with mock.patch.object(mechanics, "configured", return_value=document(BLOC)):
             for usage in (800_000, 1_600_000, 2_400_000):
                 self.assertTrue(self.tour(usage))
-            self.assertTrue(self.worker.rotation_due())
+            self.assertFalse(self.worker.rotation_due(), "#10958")
         alertes = self.alertes()
         self.assertEqual(len(alertes), 1)
         alerte = alertes[0]
@@ -222,7 +224,8 @@ class AlerteEtRotationDAccordTest(_RotationBase):
         self.assertEqual(self.alertes(), [])
 
     def test_worker_relance_reprend_la_mesure_du_grand_livre(self):
-        """La session survit au worker : la rotation reprend sa mesure."""
+        """La session survit au worker : compteurs et alerte reprennent leur
+        mesure ; Codex ne rote plus sur le cumul (#10958)."""
         with mock.patch.object(mechanics, "configured", return_value=document(BLOC)):
             for usage in (800_000, 1_600_000, 2_400_000):
                 self.assertTrue(self.tour(usage))
@@ -230,7 +233,7 @@ class AlerteEtRotationDAccordTest(_RotationBase):
                                   {"lease_epoch": self.worker.epoch})
             self.addCleanup(suivant.watchdog_stop.set)
             self.assertEqual((suivant.session_turns, suivant.session_tokens), (0, 0.0))
-            self.assertTrue(suivant.rotation_due())
+            self.assertFalse(suivant.rotation_due())
         self.assertEqual(suivant.session_turns, 3)
         self.assertEqual(suivant.session_tokens, 2_400_000)
         self.assertEqual(len(self.alertes()), 1)
@@ -249,26 +252,26 @@ class AlerteEtRotationDAccordTest(_RotationBase):
 class ToursEchouesTest(_RotationBase):
     """#4448 B cx3 : un tour échoué est compté au grand livre, donc il compte.
 
-    L'alerte et la rotation doivent lire le même nombre de tours avant comme
-    après la recréation du worker : plus de rotation qui n'apparaît qu'après un
-    redémarrage, plus d'alerte sans geste.
+    L'alerte et la reprise doivent lire le même nombre de tours avant comme
+    après la recréation du worker : plus d'alerte sans geste ni de compteurs
+    perdus. Depuis #10958, le cumul Codex ne déclenche plus la rotation.
     """
 
-    def test_tours_echoues_accord_alerte_rotation_et_reprise(self):
+    def test_tours_echoues_alerte_et_reprise(self):
         with mock.patch.object(mechanics, "configured", return_value=document(BLOC)):
             for usage in (800_000, 1_600_000, 2_400_000):
                 self.assertFalse(self.tour(usage, exit_code=1),
                                  "le harnais échoue après avoir publié son usage")
             self.assertEqual(self.worker.session_turns, 3)
             self.assertEqual(self.worker.session_tokens, 2_400_000)
-            self.assertTrue(self.worker.rotation_due())
+            self.assertFalse(self.worker.rotation_due(), "#10958")
             # la même session reprise par un worker neuf : mêmes compteurs,
             # même décision, même alerte.
             suivant = AgentWorker(self.executeur, registry.get(self.db, "cx-4448"),
                                   {"lease_epoch": self.worker.epoch})
             self.addCleanup(suivant.watchdog_stop.set)
             self.assertEqual((suivant.session_turns, suivant.session_tokens), (0, 0.0))
-            self.assertTrue(suivant.rotation_due())
+            self.assertFalse(suivant.rotation_due())
             self.assertEqual((suivant.session_turns, suivant.session_tokens),
                              (3, 2_400_000))
         alertes = self.alertes()
