@@ -1832,6 +1832,53 @@ def _signed_sums_mismatch(identifier, signed, accepted, *, legacy=False):
             % (int(identifier), ", ".join(signed), ", ".join(accepted)))
 
 
+def _other_lot_refusal(identifier, lot, view, accepted, *, approved=(),
+                       invalid=(), legacy_sums=(), issue=None):
+    """Refusal detail for a decision opened on another lot (#10967).
+
+    Always names the decision's lot and the declared carrier lot, and the
+    decision's sum(s) and the file sum(s) when they exist.
+    """
+    identifier = int(identifier)
+    decision_lot = (view or {}).get("lot")
+    parts = [
+        "signed owner agreement attached to carrier lot required: "
+        "decision #%d is attached to lot %s, not carrier lot %s"
+        % (identifier, decision_lot, lot),
+    ]
+    if issue:
+        parts.append(issue)
+    if not accepted:
+        parts.append("exact file sha256 required to bind a decision opened on "
+                     "another lot")
+        file_sums = "an exact file sha256"
+    else:
+        file_sums = ", ".join(accepted)
+    if invalid:
+        parts.append("decision #%d carries an invalid approved sha256 field, "
+                     "not file sha256 %s" % (identifier, file_sums))
+    elif approved:
+        if accepted and any(item in accepted for item in approved):
+            parts.append("decision #%d signs sha256 %s (file sha256 %s)"
+                         % (identifier, ", ".join(approved), file_sums))
+        elif accepted:
+            parts.append(_signed_sums_mismatch(identifier, approved, accepted))
+        else:
+            parts.append("decision #%d signs sha256 %s"
+                         % (identifier, ", ".join(approved)))
+    elif legacy_sums:
+        signed = ("text cites sha256 %s" % legacy_sums[0] if len(legacy_sums) == 1
+                  else "text cites sha256 sums (%s)" % ", ".join(legacy_sums))
+        parts.append("decision #%d signs no full sha256 checksum in an explicit "
+                     "approved field (free text is not proof; %s), not file sha256 %s"
+                     % (identifier, signed, file_sums))
+    else:
+        parts.append("decision #%d signs no full sha256 checksum in an explicit "
+                     "approved field (free text is not proof), not file sha256 %s"
+                     % (identifier, file_sums))
+    return _SignedDecisionRefusal("; ".join(parts))
+
+
 def decision_verifier(db, project, *, public_only=False):
     """Use full authority before migrations, or public consumed proofs for bureau.
 
@@ -1853,6 +1900,11 @@ def decision_verifier(db, project, *, public_only=False):
       accepted with the warning `décision héritée sans somme, liaison non
       vérifiée`; when none of the signed sums matches the file the decision is
       refused naming both sets of sums.
+    Since #10967 an answered decision opened on another lot of the same project
+    is also accepted, but only when its owner signature is verified and the
+    selected option carries the file's exact sum in an explicit structured
+    approved-checksum field; otherwise it is refused with a message naming
+    both lots and both sums. The same-lot rules are unchanged.
     For a proven renumbering the carrier lot's frozen file sum is accepted as
     well as the renumbered file's current sum. A partial or prefix sum never
     counts; an invalid approved field is refused; mismatch names the file
@@ -1864,7 +1916,55 @@ def decision_verifier(db, project, *, public_only=False):
         answer = (view or {}).get("answer") or {}
         if not isinstance(answer, dict):
             return False
-        if (not view or view.get("state") != "answered" or view.get("lot") != lot
+        if not view:
+            return False
+        if view.get("lot") != lot:
+            # #10967: a decision opened on another lot of the same project is
+            # accepted only with a verified owner signature and the file's
+            # exact sum in an explicit structured approved field.
+            accepted = list(dict.fromkeys(
+                value for value in (checksum, frozen_checksum)
+                if isinstance(value, str) and value))
+            approved, invalid = _approved_decision_checksums(view)
+            legacy_sums = _legacy_decision_checksums(view)
+
+            def refuse(issue=None):
+                return _other_lot_refusal(
+                    identifier, lot, view, accepted, approved=approved,
+                    invalid=invalid, legacy_sums=legacy_sums, issue=issue)
+
+            decision_lot = view.get("lot")
+            if type(decision_lot) is not int or decision_lot <= 0:
+                return refuse("decision has no valid lot")
+            if view.get("state") != "answered":
+                return refuse("decision is not answered")
+            if view.get("project") != project:
+                return refuse("decision project %r is not migration project %r"
+                              % (view.get("project"), project))
+            if answer.get("option") != option:
+                return refuse("answer does not select option %s" % option)
+            if option not in {entry.get("key") for entry in (view.get("options") or [])
+                              if isinstance(entry, dict)}:
+                return refuse("option %s is not one of the decision options" % option)
+            try:
+                decisions.require_current(db, view, public_only=public_only)
+                valid, why = decisions.verify_proof(
+                    db, view, public_only=public_only)
+            except decisions.DecisionError as exc:
+                return refuse("decision proof is not verified (%s)" % exc)
+            if not valid:
+                return refuse("decision proof is not verified (%s)"
+                              % (why or "invalid proof"))
+            if not accepted:
+                return refuse()
+            if invalid:
+                return refuse()
+            if not approved:
+                return refuse()
+            if not any(item in accepted for item in approved):
+                return refuse()
+            return True
+        if (view.get("state") != "answered"
                 or view.get("project") != project or answer.get("option") != option
                 or option not in {entry.get("key") for entry in (view.get("options") or [])
                                   if isinstance(entry, dict)}):
