@@ -1212,10 +1212,31 @@ restée 4 h fusionnée sans être déployée, actualisées selon le
    renumérotée d'une migration additive, même si celle-ci n'en exige pas).
    Une autorisation de staging signée qui nomme l'ancien numéro
    (déclaration et décision owner) suit ainsi la migration
-   renumérotée ; toute autre correspondance est refusée. Le contrat historique
-   des décisions owner est préservé (lot porteur, projet, option signée et
-   preuve) : leur texte signé n'a pas à citer chemin ni checksum, les
-   décisions existantes comme #258601 ou #250472 restent valides. Après
+   renumérotée ; toute autre correspondance est refusée. Depuis #10946, la
+   décision owner citée doit lier la somme SHA-256 complète du fichier selon
+   deux voies datées (coupure 2026-12-21T00:30:00Z lue dans l'horodatage de la
+   demande signée, jamais dans le texte ; constante datée `expire: 2027-01-20`).
+   Nouvelle décision (créée à partir de la coupure) : seule une preuve
+   structurée explicite portée exclusivement par l'option affirmative retenue
+   (`approved_sha256`, `approved_checksums`, `authorized_...`) compte ; un champ
+   porté par la demande entière ou par la réponse ne compte jamais (choisir
+   l'option de refus n'approuve aucune somme). `ameesh decide ask
+   --approved-sha256 <SHA256>` l'attache à l'option affirmative
+   (`--approved-option KEY`, défaut `--recommend` ou l'option unique) et
+   l'affiche à l'owner. Le texte libre et les champs de somme génériques ne
+   sont pas une preuve ; champ absent ou invalide, plusieurs sommes approuvées
+   distinctes ou somme d'une option non retenue : refus nommant les sommes.
+   Décision héritée (créée avant la coupure, ensemble clos) : exactement une
+   somme SHA-256 complète distincte dans sa portée signée (question + option
+   retenue + réponse) doit égaler le fichier, avec l'avertissement de rapport
+   « décision héritée, liaison textuelle » ; plusieurs sommes distinctes :
+   refus ; aucune somme : acceptée avec l'avertissement « décision héritée
+   sans somme, liaison non vérifiée » (comportement 2.43.27 pour cet ensemble
+   clos), sans heuristique de négation (métadonnées de preuve et options
+   rejetées exclues).
+   Pour une migration renumérotée prouvée, la somme gelée du lot
+   porteur (ancien numéro) est acceptée comme la somme courante du fichier
+   renuméroté. Après
    promotion
    confirmée, le premier numéro atterri est enregistré (`migration_landed`,
    la correspondance complète reste dans le plan et le journal) et toutes les
