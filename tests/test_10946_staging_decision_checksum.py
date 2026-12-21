@@ -9,18 +9,21 @@ lot/projet/option.
 Arbitrage mesh-design du 2026-12-21 (#10946) : deux voies, une porte.
 
 * Nouvelles décisions (demande créée à partir de 2026-12-21T00:30:00Z, date
-  lue dans la demande signée) : seule la preuve structurée compte, portée par
-  l'option affirmative effectivement retenue (`approved_sha256` sur l'option
-  choisie, posé par `ameesh decide ask --approved-sha256`), ou par un champ
-  approuvé structuré de la réponse. Un champ porté par la demande entière ne
-  compte jamais : choisir l'option de refus n'approuve aucune somme. Le texte
-  libre et les champs de somme génériques ne sont pas une preuve.
+  lue dans la demande signée) : seule la preuve structurée compte, portée
+  exclusivement par l'option affirmative effectivement retenue
+  (`approved_sha256` sur l'option choisie, posé par
+  `ameesh decide ask --approved-sha256`). Un champ porté par la demande
+  entière ou par la réponse ne compte jamais : choisir l'option de refus
+  n'approuve aucune somme. Le texte libre et les champs de somme génériques ne
+  sont pas une preuve.
 * Décisions héritées (demande créée avant cette coupure, ensemble clos) :
-  acceptées si la portée signée (question + option retenue + réponse) contient
-  exactement UNE somme SHA-256 complète distincte, égale au fichier ; sinon
-  refus. Avertissement « décision héritée, liaison textuelle » dans le rapport.
-  Pas d'heuristique de négation ; les métadonnées de preuve et les options
-  rejetées sont exclues.
+  exactement une somme SHA-256 complète distincte dans la portée signée
+  (question + option retenue + réponse) doit égaler le fichier -> acceptée
+  avec l'avertissement « décision héritée, liaison textuelle » ; plusieurs
+  sommes distinctes -> refus ; aucune somme -> acceptée avec l'avertissement
+  « décision héritée sans somme, liaison non vérifiée » (comportement 2.43.27
+  pour cet ensemble clos). Pas d'heuristique de négation ; les métadonnées de
+  preuve et les options rejetées sont exclues.
 
 Une migration renumérotée prouvée accepte aussi la somme gelée du lot porteur
 (ancien numéro) en plus de la somme courante.
@@ -126,10 +129,6 @@ class DecisionChecksumBindingTests(unittest.TestCase):
                 options=self.options(self.checksum, field="authorized_sha256"))),
             ("selected option uppercase", self.view(
                 options=self.options(self.checksum.upper()))),
-            ("answer approved_sha256", self.view(
-                extra_answer={"approved_sha256": self.checksum})),
-            ("answer approved_checksums", self.view(
-                extra_answer={"approved_checksums": [self.checksum]})),
         )
         for label, view in cases:
             with self.subTest(label=label):
@@ -157,6 +156,10 @@ class DecisionChecksumBindingTests(unittest.TestCase):
                 options=self.options(self.checksum, field="sha256"))),
             ("generic answer checksum", self.view(
                 extra_answer={"sha256": self.checksum})),
+            ("answer approved_sha256 ignored", self.view(
+                extra_answer={"approved_sha256": self.checksum})),
+            ("answer approved_checksums ignored", self.view(
+                extra_answer={"approved_checksums": [self.checksum]})),
         )
         for label, view in cases:
             with self.subTest(label=label):
@@ -234,31 +237,35 @@ class DecisionChecksumBindingTests(unittest.TestCase):
     def test_new_decision_several_distinct_approved_sums_refused_as_ambiguous(self):
         other = hashlib.sha256(b"alternative file").hexdigest()
         cases = (
-            ("selected option", self.view(options=self.options(
+            ("selected option list", self.view(options=self.options(
                 [self.checksum, other], field="approved_checksums"))),
-            ("answer", self.view(extra_answer={
-                "approved_checksums": [self.checksum, other]})),
-            ("option and answer", self.view(
+            ("selected option and answer", self.view(
                 options=self.options(self.checksum),
                 extra_answer={"approved_sha256": other})),
         )
         for label, view in cases:
             with self.subTest(label=label):
                 report = self.run_inventory(view)
-                self.assertFalse(report["allowed"], report)
-                reason = report["files"][0]["reason"]
-                self.assertIn("decision #42", reason)
-                self.assertIn("signs several sha256 sums", reason)
-                self.assertIn("ambiguous", reason)
-                self.assertIn(self.checksum, reason)
-                self.assertIn(other, reason)
+                if label == "selected option list":
+                    self.assertFalse(report["allowed"], report)
+                    reason = report["files"][0]["reason"]
+                    self.assertIn("decision #42", reason)
+                    self.assertIn("signs several sha256 sums", reason)
+                    self.assertIn("ambiguous", reason)
+                    self.assertIn(self.checksum, reason)
+                    self.assertIn(other, reason)
+                else:
+                    # Voie 1 : seul le champ de l'option retenue compte ;
+                    # un champ de réponse différent est ignoré.
+                    self.assertTrue(report["allowed"], report)
 
-    def test_new_decision_same_sum_on_option_and_answer_is_not_ambiguous(self):
+    def test_new_decision_answer_field_alone_does_not_authorize(self):
         view = self.view(
-            options=self.options(self.checksum),
             extra_answer={"approved_sha256": self.checksum})
         report = self.run_inventory(view)
-        self.assertTrue(report["allowed"], report)
+        self.assertFalse(report["allowed"], report)
+        self.assertIn("signs no full sha256 checksum",
+                      report["files"][0]["reason"])
 
     def test_new_decision_invalid_approved_field_refused(self):
         for label, value in (
@@ -344,15 +351,17 @@ class DecisionChecksumBindingTests(unittest.TestCase):
         self.assertIn(self.checksum, reason)
         self.assertIn(other, reason)
 
-    def test_legacy_decision_no_sum_refused(self):
+    def test_legacy_decision_no_sum_accepted_with_unverified_warning(self):
+        # Complément d'arbitrage mesh-design (#263970) : l'ensemble clos des
+        # décisions héritées sans aucune somme reste accepté comme en 2.43.27,
+        # avec un avertissement explicite (861 #259159, 863/864 #261065).
         view = self.view(created_ts=LEGACY_TS,
                          question="Autoriser la migration 856 ?")
         report = self.run_inventory(view)
-        self.assertFalse(report["allowed"])
-        reason = report["files"][0]["reason"]
-        self.assertIn("decision #42", reason)
-        self.assertIn("mentions no full sha256 checksum", reason)
-        self.assertIn(self.checksum, reason)
+        self.assertTrue(report["allowed"], report)
+        expected = "décision héritée sans somme, liaison non vérifiée (decision #42)"
+        self.assertEqual(report["files"][0]["warnings"], [expected])
+        self.assertEqual(report["warnings"], [expected])
 
     def test_cutoff_is_read_from_signed_request_time_never_from_text(self):
         # Le texte qui cite une date ou la coupure ne change pas le régime ;

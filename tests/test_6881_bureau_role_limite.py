@@ -208,9 +208,9 @@ class BureauRoleLimiteTest(PgTestCase):
         fixture_checksum = hashlib.sha256(fixture_sql).hexdigest()
         view = {"id": 123, "lot": 456, "project": "ameesh", "created_ts": 1700000000,
                 "question": "fixture grant sha256 %s" % fixture_checksum,
-                "approved_checksums": [fixture_checksum],
                 "state": "answered",
-                "options": [{"key": "a", "label": "fixture", "grant": {
+                "options": [{"key": "a", "label": "fixture",
+                             "approved_sha256": fixture_checksum, "grant": {
                     "gesture": "root", "beneficiary": "bureau", "host": "server",
                     "expires": "2099-12-12"}}]}
         # Persist the real request: exercise get, supersession and signature

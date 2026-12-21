@@ -1217,21 +1217,24 @@ restée 4 h fusionnée sans être déployée, actualisées selon le
    deux voies datées (coupure 2026-12-21T00:30:00Z lue dans l'horodatage de la
    demande signée, jamais dans le texte ; constante datée `expire: 2027-01-20`).
    Nouvelle décision (créée à partir de la coupure) : seule une preuve
-   structurée explicite portée par l'option retenue ou la réponse
+   structurée explicite portée exclusivement par l'option affirmative retenue
    (`approved_sha256`, `approved_checksums`, `authorized_...`) compte ; un champ
-   porté par la demande entière ne compte jamais (choisir l'option de refus
-   n'approuve aucune somme). `ameesh decide ask --approved-sha256 <SHA256>`
-   l'attache à l'option affirmative (`--approved-option KEY`, défaut
-   `--recommend` ou l'option unique) et l'affiche à l'owner. Le texte libre et
-   les champs de somme génériques ne sont pas une preuve ; champ absent ou
-   invalide, plusieurs sommes approuvées distinctes ou somme d'une option non
-   retenue : refus nommant les sommes. Décision héritée (créée avant la
-   coupure, ensemble clos) : acceptée si sa portée signée (question + option
-   retenue + réponse) contient exactement une somme SHA-256 complète distincte
-   égale au fichier, avec l'avertissement de rapport
-   « décision héritée, liaison textuelle » ; zéro ou plusieurs sommes : refus,
-   sans heuristique de négation (métadonnées de preuve et options rejetées
-   exclues). Pour une migration renumérotée prouvée, la somme gelée du lot
+   porté par la demande entière ou par la réponse ne compte jamais (choisir
+   l'option de refus n'approuve aucune somme). `ameesh decide ask
+   --approved-sha256 <SHA256>` l'attache à l'option affirmative
+   (`--approved-option KEY`, défaut `--recommend` ou l'option unique) et
+   l'affiche à l'owner. Le texte libre et les champs de somme génériques ne
+   sont pas une preuve ; champ absent ou invalide, plusieurs sommes approuvées
+   distinctes ou somme d'une option non retenue : refus nommant les sommes.
+   Décision héritée (créée avant la coupure, ensemble clos) : exactement une
+   somme SHA-256 complète distincte dans sa portée signée (question + option
+   retenue + réponse) doit égaler le fichier, avec l'avertissement de rapport
+   « décision héritée, liaison textuelle » ; plusieurs sommes distinctes :
+   refus ; aucune somme : acceptée avec l'avertissement « décision héritée
+   sans somme, liaison non vérifiée » (comportement 2.43.27 pour cet ensemble
+   clos), sans heuristique de négation (métadonnées de preuve et options
+   rejetées exclues).
+   Pour une migration renumérotée prouvée, la somme gelée du lot
    porteur (ancien numéro) est acceptée comme la somme courante du fichier
    renuméroté. Après
    promotion

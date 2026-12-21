@@ -101,19 +101,22 @@ must bind the file's full SHA-256 by one of two dated paths. The cutoff is
 text), a dated constant (`expire: 2027-01-20`).
 
 * New decisions (created at or after the cutoff): only an explicit structured
-  approved-checksum field carried by the selected option or the answer
-  (`approved_sha256`, `approved_checksums`, `authorized_...`) is proof. A field
-  on the request as a whole never counts: choosing a refusal option must not
-  approve the migration. Free text (question, label, answer text) and generic
-  checksum fields are not proof. `ameesh decide ask --approved-sha256 <SHA256>`
-  attaches the field to the affirmative option (`--approved-option KEY`,
-  default `--recommend` or the sole option) and shows it to the owner.
-* Legacy decisions (created before the cutoff, closed set): accepted only when
-  their signed scope (question, selected option, answer) contains exactly one
-  distinct full 64-hex SHA-256 equal to the file, with the report warning
-  `décision héritée, liaison textuelle`; zero or several distinct sums are
-  refused. No negation heuristic is applied; proof metadata and rejected
-  options are excluded.
+  approved-checksum field carried exclusively by the selected option
+  (`approved_sha256`, `approved_checksums`, `authorized_...`) is proof. A
+  field on the request as a whole or on the answer never counts: choosing a
+  refusal option must not approve the migration. Free text (question, label,
+  answer text) and generic checksum fields are not proof.
+  `ameesh decide ask --approved-sha256 <SHA256>` attaches the field to the
+  affirmative option (`--approved-option KEY`, default `--recommend` or the
+  sole option) and shows it to the owner.
+* Legacy decisions (created before the cutoff, closed set): exactly one
+  distinct full 64-hex SHA-256 in their signed scope (question, selected
+  option, answer) must equal the file, with the report warning
+  `décision héritée, liaison textuelle`; several distinct sums are refused;
+  no sum is accepted with the report warning
+  `décision héritée sans somme, liaison non vérifiée` (2.43.27 behaviour for
+  this closed set). No negation heuristic is applied; proof metadata and
+  rejected options are excluded.
 
 For a new decision, a missing or invalid approved field, several distinct
 approved sums, or an approved sum in a rejected option is refused naming the
@@ -168,14 +171,16 @@ signature and reject superseded authority. The owner answer needs no special
 text format, but (#10946) the signed decision must prove the file's full
 64-hex SHA-256. New decisions (created from 2026-12-21T00:30:00Z, signed
 request timestamp) require an explicit structured approved-checksum field
-(`approved_sha256`, `approved_checksums`, `authorized_...`) carried by the
-selected option or answer -- never by the request as a whole.
-`ameesh decide ask --approved-sha256 <SHA256>` attaches it to the affirmative
-option (default `--recommend`, or `--approved-option KEY`) and shows it to the
-owner, so selecting a refusal option approves nothing. Legacy decisions
-(created before the cutoff) are accepted only when their signed scope
-(question, selected option, answer) contains exactly one distinct full SHA-256
-equal to the file; the report warns `décision héritée, liaison textuelle`. The
+(`approved_sha256`, `approved_checksums`, `authorized_...`) carried
+exclusively by the selected option -- never by the request as a whole nor by
+the answer. `ameesh decide ask --approved-sha256 <SHA256>` attaches it to the
+affirmative option (default `--recommend`, or `--approved-option KEY`) and
+shows it to the owner, so selecting a refusal option approves nothing. Legacy
+decisions (created before the cutoff): one distinct full
+SHA-256 in their signed scope (question, selected option, answer) must equal
+the file and warns `décision héritée, liaison textuelle`; several distinct
+sums are refused; no sum is accepted with the warning
+`décision héritée sans somme, liaison non vérifiée`. The
 gate requires the file's SHA-256 — or the carrier lot's frozen sum for a proven
 renumbering — to be the approved signed sum, refuses when no valid approved
 field is present, refuses an invalid approved field, refuses several distinct

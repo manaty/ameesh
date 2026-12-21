@@ -1715,13 +1715,14 @@ def _collect_approved_checksums(source, found, invalid):
 def _approved_decision_checksums(view):
     """Return (explicit approved SHA-256 sums, invalid approved field values).
 
-    #10946: an approval is read only from the selected option and the answer --
-    never from the request as a whole, so choosing a refusal option cannot
-    approve a sum merely present in the request. Only explicit structured
-    approved fields (``approved_sha256``, ``approved_checksums``,
-    ``authorized_...``) count; free text and generic checksum fields are
-    ignored because their role cannot be interpreted without ambiguity. Fields
-    of a rejected option are never read.
+    #10946: an approval is read exclusively from the selected option's
+    explicit structured approved fields -- never from the request as a whole
+    nor the answer, so choosing a refusal option cannot approve a sum merely
+    present in the request. Only explicit structured approved fields
+    (``approved_sha256``, ``approved_checksums``, ``authorized_...``) count;
+    free text and generic checksum fields are ignored because their role
+    cannot be interpreted without ambiguity. Fields of a rejected option are
+    never read.
     """
     found, invalid = set(), []
     if not isinstance(view, dict):
@@ -1732,8 +1733,6 @@ def _approved_decision_checksums(view):
         for option in view.get("options") or []:
             if isinstance(option, dict) and option.get("key") == selected:
                 _collect_approved_checksums(option, found, invalid)
-    if isinstance(answer, dict):
-        _collect_approved_checksums(answer, found, invalid)
     return tuple(sorted(found)), tuple(invalid)
 
 
@@ -1827,15 +1826,18 @@ def decision_verifier(db, project, *, public_only=False):
     decision must prove the exact file:
     * new decisions (request created at or after the dated cutoff
       `LEGACY_TEXT_BINDING_CUTOFF_TS`, 2026-12-21T00:30:00Z): the selected
-      option or the answer must carry that exact sum in an explicit structured
+      option must carry that exact sum in an explicit structured
       approved-checksum field (`approved_sha256`, `approved_checksums`,
-      `authorized_...`). A request-level field never counts: choosing a refusal
-      option must not approve the migration. Free text and generic checksum
-      fields are not proof.
+      `authorized_...`). A request-level or answer-level field never counts:
+      choosing a refusal option must not approve the migration. Free text and
+      generic checksum fields are not proof.
     * legacy decisions (created before the cutoff, closed set): the signed
-      scope (question, selected option, answer) must contain exactly one
-      distinct full SHA-256 equal to the file; accepted with the report warning
-      `décision héritée, liaison textuelle`.
+      scope (question, selected option, answer) may contain at most one
+      distinct full SHA-256; when present it must equal the file, and when
+      absent the decision is accepted with the warning
+      `décision héritée sans somme, liaison non vérifiée`; with a sum equal to
+      the file the warning is `décision héritée, liaison textuelle`. Several
+      distinct sums are refused.
     For a proven renumbering the carrier lot's frozen file sum is accepted as
     well as the renumbered file's current sum. Several distinct approved sums
     are refused as ambiguous; an invalid approved field is refused; mismatch
@@ -1899,11 +1901,9 @@ def decision_verifier(db, project, *, public_only=False):
                 return True
             sums = _legacy_decision_checksums(view)
             if not sums:
-                return _SignedDecisionRefusal(
-                    "signed owner agreement attached to carrier lot required: "
-                    "decision #%d's signed legacy scope mentions no full sha256 "
-                    "checksum, not file sha256 %s"
-                    % (int(identifier), ", ".join(accepted)))
+                return _SignedDecisionAcceptance(
+                    "décision héritée sans somme, liaison non vérifiée (decision #%d)"
+                    % int(identifier))
             if len(sums) > 1:
                 return _SignedDecisionRefusal(
                     "signed owner agreement attached to carrier lot required: "
