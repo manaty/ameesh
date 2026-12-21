@@ -4943,10 +4943,12 @@ def _archive_dirty_worktree(path: str, repo: str, base: dict, *, why: str, st: d
                                    time.gmtime(made.get("retain_until_ts") or now)),
                      "; %s" % note if note else "")
     else:
-        detail = "%s: archived to %s (%d tracked change(s), %d untracked file(s), " \
+        conflicts_note = (", %d conflicted path(s)" % made["conflicts"]
+                          if made.get("conflicts") else "")
+        detail = "%s: archived to %s (%d tracked change(s)%s, %d untracked file(s), " \
                  "%d unpushed commit(s), kept until %s), deleted (logged trash), " \
                  "git worktree prune%s" % (
-                     why, made.get("archive"), made.get("tracked", 0),
+                     why, made.get("archive"), made.get("tracked", 0), conflicts_note,
                      made.get("files", 0), made.get("commits", 0),
                      time.strftime("%Y-%m-%d",
                                    time.gmtime(made.get("retain_until_ts") or now)),
@@ -4954,6 +4956,8 @@ def _archive_dirty_worktree(path: str, repo: str, base: dict, *, why: str, st: d
     entries.append(dict(base, action="archived", bytes=freed, detail=detail, data={
         "archive": made.get("archive"), "archive_bytes": made.get("bytes"),
         "tracked": made.get("tracked"), "files": made.get("files"),
+        "conflicts": made.get("conflicts"),
+        "conflict_bytes": made.get("conflict_bytes"),
         "commits": made.get("commits"), "bundle_bytes": made.get("bundle_bytes"),
         "mode": made.get("mode") or "patches",
         "offsite": made.get("offsite"),
