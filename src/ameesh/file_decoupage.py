@@ -93,6 +93,13 @@ courrier toutes les quelques minutes, son dernier tour ne dit pas son repos.
   enfant de la sentinelle ; une création de sentinelle elle-même (titre du
   découpage ou marque de `_create`) garde toujours sa source exacte, y compris
   après la fermeture de la précédente.
+* **#10955, note d'épuisement périmée** : à chaque passe, quand la dernière
+  note `roadmap: épuisée <projet>` nomme (`#N`) un lot livré depuis elle, ou
+  quand un lot ouvert du projet a été créé après elle sans y être nommé, le
+  pilote reçoit une seule alerte `note périmée : #N` (courrier et journal du
+  lot de découpage) pour réexaminer sa note. L'état de la feuille de route
+  reste celui du pilote : l'alerte ne rouvre ni ne rendort à sa place (un
+  nouveau lot assigné mais non actionnable ne doit pas relever le sommeil).
 """
 from __future__ import annotations
 
@@ -173,6 +180,15 @@ SLEEP_REASON_RE = re.compile(r"^roadmap\s*:\s*épuisée\s+(\S+)\s+\(#3256\s+§2\
 #: #4623 : marque de la levée journalisée sur le lot de découpage, une fois
 #: par note de réouverture
 REOPEN_MARK = "sleep lifted: roadmap reopened"
+#: #10955 : préfixe de la note d'alerte « note périmée : #N » sur le lot de
+#: découpage ; la suite porte l'id de la note d'épuisement et la signature des
+#: faits nouveaux. Elle ne commence pas par `roadmap:` : elle ne change ni
+#: l'état de la feuille de route ni le hold du pilote.
+STALE_NOTE_PREFIX = "exhausted note stale:"
+#: #10955 : références de lot `#N` dans une note ; `repo#N` ou `mot#N` n'en
+#: est pas une (seul un `#` précédé d'un non-mot, hors `#`, compte) ;
+#: `#A/#B` donne bien les deux lots.
+LOT_REF_RE = re.compile(r"(?<![\w#])#(\d+)")
 #: préfixe de la note d'exemption écrite sur le lot de découpage
 SLEEP_EXEMPT_PREFIX = "sleep exempted:"
 #: #5149, #6010 : les motifs d'exemption qui tiennent un siège de relecture.
@@ -755,6 +771,183 @@ def exhausted_since(notes: list, project: str) -> float:
             since = float((row or {}).get("created_ts")
                           or (row or {}).get("at_ts") or 0.0)
     return since
+
+
+def last_exhausted_note(notes: list, project: str) -> dict | None:
+    """#10955 : la dernière note `roadmap: épuisée <projet>` du journal, ou
+    None. Même ordre (`id` du journal) et même filtre que `roadmap_state`."""
+    found = None
+    for row in _roadmap_order(notes):
+        match = EXHAUSTED_RE.match(str((row or {}).get("note") or ""))
+        if match and match.group(1).strip(".,;:") == project:
+            found = row
+    return found
+
+
+def referenced_lots(text) -> list[int]:
+    """#10955 : les numéros de lots cités `#N` dans une note, dans l'ordre
+    d'apparition et sans doublon. `repo#N` (ticket, décision collée à un mot)
+    n'est pas une référence de lot ; un numéro qui ne désigne aucun lot est
+    ignoré plus loin par la lecture du lot."""
+    out: list[int] = []
+    for match in LOT_REF_RE.finditer(str(text or "")):
+        ident = int(match.group(1))
+        if ident not in out:
+            out.append(ident)
+    return out
+
+
+def _delivered_since(db, ident: int, since: float) -> bool:
+    """#10955 : le lot `ident` est-il livré depuis `since` ?
+
+    « Livré » se lit sur l'état courant (`delivered`/`merged`/`promoted`, ou
+    `closed` avec `delivered`/`done`) puis sur ses jalons non annulés : un
+    jalon de livraison postérieur à la note. Les notes postérieures d'un lot
+    déjà livré ne comptent pas — ce sont des événements, pas un fait de
+    livraison. Une lecture en échec ne conclut pas (le doute n'accuse pas)."""
+    try:
+        item = work.get(db, int(ident))
+    except Exception:  # noqa: BLE001 - lecture en échec : pas de conclusion
+        return False
+    if item is None or lifecycle.is_follow_up(item):
+        return False
+    state = str(item.get("state") or "")
+    reason = str(item.get("close_reason") or "")
+    closed_delivered = (state == lifecycle.CLOSED
+                        and reason in ("delivered", "done"))
+    if state not in lifecycle.DELIVERED and not closed_delivered:
+        return False
+    kinds = ("closed", "delivered") if closed_delivered else ("merged", "delivered")
+    try:
+        marks = storage.of(db).work.milestones(int(ident), None) or ()
+    except Exception:  # noqa: BLE001 - lecture en échec : pas de conclusion
+        return False
+    for mark in marks:
+        if (mark or {}).get("annulled"):
+            continue
+        if str((mark or {}).get("kind") or "") not in kinds:
+            continue
+        if float((mark or {}).get("at_ts") or 0.0) > float(since):
+            return True
+    return False
+
+
+def stale_exhaustion(db, notes: list, project: str, split: dict,
+                     lots: list) -> dict | None:
+    """#10955 : la note d'épuisement de `project` est-elle périmée ?
+
+    La dernière note `roadmap: épuisée <projet>` fait foi par sa date
+    (`created_ts`/`at_ts`). Elle est périmée si un lot qu'elle nomme (`#N`)
+    a été livré depuis, ou si un lot ouvert du projet (hors découpage et hors
+    suivis) a été créé après elle sans y être nommé. Rend
+    `{event_id, since, delivered: [...], created: [...]}` ou None. Une note
+    sans date, ou une lecture en échec, ne conclut rien."""
+    from . import projects as projects_mod
+    note_row = last_exhausted_note(notes, project)
+    if note_row is None:
+        return None
+    since = float(note_row.get("created_ts")
+                  or note_row.get("at_ts") or 0.0)
+    if since <= 0.0:
+        return None
+    named = referenced_lots(note_row.get("note"))
+    named_set = set(named)
+    split_id = int(split["id"])
+    delivered = [ident for ident in named
+                 if ident != split_id and _delivered_since(db, ident, since)]
+    created = []
+    for lot in lots or ():
+        try:
+            ident = int(lot["id"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if (ident == split_id or ident in named_set
+                or lifecycle.is_follow_up(lot)
+                or projects_mod.lot_project(lot) != project
+                or float(lot.get("created_ts") or 0.0) <= since):
+            continue
+        created.append(ident)
+    if not delivered and not created:
+        return None
+    return {"event_id": int(note_row.get("id") or 0), "since": since,
+            "delivered": sorted(delivered), "created": sorted(created)}
+
+
+def _stale_signature(stale: dict) -> str:
+    """#10955 : signature stable des faits nouveaux d'une note périmée."""
+    return "d%s-c%s" % (
+        "_".join(str(int(i)) for i in stale.get("delivered") or ()),
+        "_".join(str(int(i)) for i in stale.get("created") or ()))
+
+
+def alert_stale_exhaustion(db, project: str, split: dict, stale: dict, *,
+                           listing=(), cfg=None, canons=None,
+                           actor: str = DECOUPAGE_ACTOR) -> dict | None:
+    """#10955 : alerte le pilote `note périmée : #N`, une fois par note et
+    par ensemble de faits nouveaux.
+
+    Le courrier part vers les pilotes du projet (repli : l'assigné du lot de
+    découpage) et une note préfixée `STALE_NOTE_PREFIX` garde la trace sur ce
+    lot ; la clé d'idempotence du courrier porte le lot, l'id de la note et
+    la signature. L'état `roadmap:` et le hold ne sont pas touchés : le
+    pilote réexamine et rouvre (ou lève) lui-même. Une lecture ou un envoi en
+    échec ne marque rien : la passe suivante réessaie."""
+    from . import alert_briefs, mail
+    lot = int(split["id"])
+    event_id = int(stale.get("event_id") or 0)
+    signature = _stale_signature(stale)
+    marker = "%s #%d %s" % (STALE_NOTE_PREFIX, event_id, signature)
+    try:
+        if work.events_noted(db, lot, marker):
+            return None
+    except Exception:  # noqa: BLE001 - lecture en échec : pas de double envoi
+        return None
+    reasons = []
+    for ident in stale.get("delivered") or ():
+        reasons.append("note périmée : #%d livré après la note" % int(ident))
+    for ident in stale.get("created") or ():
+        reasons.append("note périmée : #%d créé après la note" % int(ident))
+    text = "; ".join(reasons)
+    try:
+        pilots = sorted({
+            str(name).strip()
+            for name in alert_briefs.project_pilots(
+                project, listing, cfg=cfg, db=db, canons=canons)
+            if str(name or "").strip()})
+    except Exception:  # noqa: BLE001 - repli sur l'assigné du découpage
+        pilots = []
+    if not pilots:
+        assignee = str((split or {}).get("assignee") or "").strip()
+        if assignee:
+            pilots = [assignee]
+    body = (
+        "%s — la note d'épuisement de %s sur le lot de découpage #%d est "
+        "périmée. Réexaminez-la sur #%d : notez `%s %s`, levez le hold "
+        "(`unhold: <raison>`), ou écrivez une nouvelle note `%s %s` si "
+        "l'attente tient encore."
+        % (text, project, lot, lot, REOPENED_PREFIX, project,
+           EXHAUSTED_PREFIX, project))
+    alerted = []
+    for name in pilots:
+        try:
+            sent = mail.send(
+                db, actor, name, body, work_item_id=str(lot),
+                idempotency_key="file-decoupage-stale-%d-%d-%s"
+                                % (lot, event_id, signature))
+        except Exception:  # noqa: BLE001 - le journal dira l'échec du courrier
+            continue
+        if sent is not None:
+            alerted.append(name)
+    if not alerted:
+        return None
+    try:
+        work.note(db, lot, "%s %s (pilot %s alerted)"
+                  % (marker, text, ", ".join(alerted)), actor=actor)
+    except Exception:  # noqa: BLE001 - le courrier est parti, la trace ne le défait pas
+        pass
+    return {"lot": lot, "project": project, "pilots": alerted,
+            "delivered": list(stale.get("delivered") or ()),
+            "created": list(stale.get("created") or ())}
 
 
 def roadmap_transitions(notes: list, project: str) -> list:
@@ -2251,6 +2444,20 @@ def run(cfg, db, *, now: float | None = None, state: dict | None = None,
             if verdict == REOPENED_STATE and not dry_run:
                 _journal_reopen(db, int(split["id"]), project, notes, woken)
         if verdict == EXHAUSTED_STATE:
+            # #10955 : la note d'épuisement n'est pas un état final ; si un lot
+            # qu'elle nomme est livré depuis ou qu'un lot ouvert du projet est
+            # né après elle sans y être nommé, le pilote est alerté une fois
+            # pour la réexaminer. L'état roadmap reste le sien : on n'ouvre ni
+            # ne rendort ici à sa place.
+            if not dry_run:
+                try:
+                    stale = stale_exhaustion(db, notes, project, split, lots)
+                    if stale is not None:
+                        alert_stale_exhaustion(
+                            db, project, split, stale, listing=listing,
+                            cfg=cfg, canons=canons, actor=actor)
+                except Exception:  # noqa: BLE001 - une alerte ne renverse pas la passe
+                    pass
             if not item.startable and not item.baskets and item.idle and not dry_run:
                 slept = _sleep(db, project, item, by_name, now,
                                split_id=int(split["id"]), lots=lots, listing=listing,
