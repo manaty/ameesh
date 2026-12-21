@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """#3293 : le ménage libère les caches sous pression disque, pas seulement
 au-delà du quota — et le cache npm peut partir pendant un tour dès lors
-qu'aucun npm ne tourne et que rien ne le tient (les stores pnpm/yarn restent
-interdits pendant un tour)."""
+qu'aucun npm ne tourne et que rien ne le tient (hors pression disque, les
+stores pnpm/yarn restent interdits pendant un tour ; sous pression, leurs
+fichiers non ouverts et vieux d'une heure peuvent être évincés, #10975)."""
 from __future__ import annotations
 
 import os
@@ -153,15 +154,13 @@ class CachePressionTest(PgTestCase):
         self.assertTrue(os.path.exists(fichier))
         self.assertTrue(any("cache npm kept" in s for s in rapport["skipped"]))
 
-    def test_store_pnpm_reste_garde_pendant_un_tour_meme_sous_pression(self):
+    def test_store_pnpm_evince_pendant_un_tour_sous_pression(self):
+        """#10975 : sous pression, le store pnpm s'évince pendant un tour
+        (fichiers non ouverts et vieux d'une heure ; voir test_10975)."""
         pnpm = self._cache("pnpm")
         _write(os.path.join(pnpm, "v3", "f"), 8192, age_s=7200)
         self._sans_processus()
         rapport = self._rapport(busy=True, free_target=self._pression())
-        self.assertTrue(os.path.exists(os.path.join(pnpm, "v3", "f")))
-        self.assertTrue(any("turn is in progress" in s for s in rapport["skipped"]))
-        # hors tour, la pression le libère aussi
-        rapport = self._rapport(busy=False, free_target=self._pression())
         self.assertFalse(os.path.exists(os.path.join(pnpm, "v3", "f")))
         self.assertTrue(any(e.get("kind") == "cache" for e in rapport["entries"]))
 

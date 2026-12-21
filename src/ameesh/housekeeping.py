@@ -29,8 +29,10 @@ l'humain. Chaque famille a sa règle :
   ancien au plus récent, et jamais pendant un tour de l'hôte (un store pnpm
   modifié sous une installation casse l'installation) — sauf le cache npm,
   fait de copies, qui peut partir pendant un tour quand aucun npm ne tourne
-  et que rien ne le tient (#3293). Sous pression disque (espace libre sous le
-  `min_disk_free` de l'hôte), l'éviction libère en plus le déficit, même
+  et que rien ne le tient (#3293) ; sous pression disque (#10975), les
+  fichiers des autres caches qu'aucun processus ne tient et vieux de plus
+  d'une heure sont évincés aussi pendant un tour. Sous pression disque (espace libre sous
+  le `min_disk_free` de l'hôte), l'éviction libère en plus le déficit, même
   sous le quota. Une variable déjà posée dans l'environnement de l'exécuteur
   est respectée : c'est un choix de l'hôte.
 * **Worktrees** : ceux qui APPARAISSENT pendant un tour (diff de `git
@@ -2152,12 +2154,18 @@ def _removable(path: str, uid: int | None, writable: dict) -> bool:
 
 def evict_lru(directories: list[str], root: str, quota: int, *, now: float | None = None,
               min_age: float = EVICT_MIN_AGE_S, dry_run: bool = False,
-              evict_at_least: int = 0, budget: PassBudget | None = None) -> dict:
+              evict_at_least: int = 0, budget: PassBudget | None = None,
+              is_held=None) -> dict:
     """Éviction du plus ancien (mtime) au plus récent, jusqu'au quota.
 
     Un fichier modifié depuis moins de `min_age` n'est jamais évincé (il est
     peut-être en écriture) : le quota peut donc rester dépassé, et c'est dit
     (`over_quota`).
+
+    #10975 : `is_held(path)` dit, par un texte non vide, le processus qui
+    tient un fichier (ouvert ou projeté, ou ancêtre dossier/montage) ; un
+    fichier tenu est sauté comme le serait un fichier trop récent, et ses
+    octets et son nombre sont rendus (`held`, `held_files`).
 
     #3293 : `evict_at_least` évince aussi jusqu'à libérer au moins ces
     octets, même quand le total tient déjà dans le quota — une pression
@@ -2216,7 +2224,8 @@ def evict_lru(directories: list[str], root: str, quota: int, *, now: float | Non
                 "worktree_symlinks": [], "truncated": False,
                 "truncated_paths": [], "failed": [], "blocked": False,
                 "mounts_unreadable": True, "budget_reached": False,
-                "unremovable_uid": None, "unremovable_path": ""}
+                "unremovable_uid": None, "unremovable_path": "",
+                "held": 0, "held_files": 0}
     scan: dict = {}
     found = []
     for directory in directories:
@@ -2227,6 +2236,8 @@ def evict_lru(directories: list[str], root: str, quota: int, *, now: float | Non
                                 device=root_dev, mounts=mounts, budget=budget))
     before = sum(size for _p, size, _m, _st in found)
     total, evicted, files = before, 0, 0
+    held = 0
+    held_files = 0
     unremovable = 0
     blocked = False
     truncated = bool(scan.get("truncated"))
@@ -2288,6 +2299,12 @@ def evict_lru(directories: list[str], root: str, quota: int, *, now: float | Non
                 continue               # a `.git` appeared, or a mount point
             if now - mtime < min_age:
                 continue
+            if is_held is not None:
+                who = is_held(path)
+                if who:
+                    held += size
+                    held_files += 1
+                    continue
             inode = (st.st_dev, st.st_ino)
             if dry_run and inode in handled:
                 # #1190: separate cache walks yield the inode again, but its
@@ -2404,7 +2421,8 @@ def evict_lru(directories: list[str], root: str, quota: int, *, now: float | Non
             "worktrees": worktrees, "worktree_symlinks": symlinks,
             "truncated": truncated, "truncated_paths": scan.get("truncated_paths") or [],
             "failed": failed, "blocked": blocked, "mounts_unreadable": False,
-            "budget_reached": bool(scan.get("budget_reached"))}
+            "budget_reached": bool(scan.get("budget_reached")),
+            "held": held, "held_files": held_files}
 
 
 def tmp_episode(db, host: str, path: str, result: dict, *, now: float) -> dict:
@@ -3145,6 +3163,37 @@ def tmp_user_holder(path: str, procs=None) -> str:
         return ""
     found = procs.holders(_real(path))
     return "held by process %s" % found[0] if found else ""
+
+
+def snapshot_holder(snapshot, path: str, root: str) -> str:
+    """#10975 : le processus qui tient le fichier `path` de `root` d'après un
+    relevé `platform.UserPaths`, en clair ; vide si aucun.
+
+    Un fichier est tenu quand il est lui-même dans les chemins observés
+    (ouvert, projeté en mémoire), quand un de ses dossiers ancêtres DANS
+    `root` l'est (dossier courant, descripteur de dossier), ou quand un
+    montage Docker ancêtre l'expose (`mounts`). Un ancêtre hors de `root`
+    (le dossier d'accueil de tout processus) ne le tient pas : sinon rien ne
+    s'évincerait jamais. `path` et `root` sont canoniques (`_real`)."""
+    if not snapshot or not getattr(snapshot, "available", False):
+        return ""
+    who = snapshot.paths.get(path)
+    if who:
+        return who
+    boundary = _real(root).rstrip(os.sep) if root else ""
+    current = os.path.dirname(path)
+    while current and current != os.path.dirname(current):
+        if boundary and not (current == boundary or current.startswith(boundary + os.sep)):
+            break
+        who = snapshot.paths.get(current)
+        if who:
+            return who
+        current = os.path.dirname(current)
+    for source, holder in snapshot.mounts.items():
+        source = source.rstrip(os.sep)
+        if source and (path == source or path.startswith(source + os.sep)):
+            return holder
+    return ""
 
 
 def _tmp_entry_problem(path: str, base: str, ino=None, dev=None) -> str:
@@ -4532,6 +4581,13 @@ class PassProcs:
             self.reads += 1
             self.seconds += time.monotonic() - start
         return self._value
+
+    def refresh(self):
+        """#10975 : relit la table avant une décision qui ne revérifie pas
+        chaque candidat en direct (l'éviction des fichiers de cache sous
+        pression) ; un relevé pris en début de passe peut déjà être ancien."""
+        self._value = None
+        return self.get()
 
 
 def tmp_sweep(policy: Policy, *, dry_run: bool = False, now: float | None = None,
@@ -6613,6 +6669,9 @@ def run_pass(cfg, db, policy: Policy, *, host: str, actor: str, dry_run: bool = 
     #3293: `free_target` is the free space (bytes) the cache's filesystem
     should keep. Under it, the caches are evicted enough to free the deficit,
     the npm cache even during a turn when no npm runs.
+    #10975: under that same pressure, the other shared caches (pnpm store,
+    yarn, XDG) also evict files older than an hour that no process holds,
+    even during a turn; held files stay protected.
     #10371: `disk_limits` (the host's resource thresholds) raises that target
     to the early-warning level (`resources.housekeeping_free_target`): the
     cache is the first buffer, not a reserve kept until the pause floor. The
@@ -6780,7 +6839,9 @@ def _run_pass(cfg, db, policy: Policy, *, host: str, actor: str, dry_run: bool =
       tourne (`busy` faux) — sauf le cache npm pendant un tour, quand aucun
       npm ne tourne et que rien ne le tient (#3293) ; sous pression disque
       (`free_target`, ou `disk_limits` pour le seuil d'alerte, espace libre à
-      préserver), l'éviction libère en plus le déficit ;
+      préserver), l'éviction libère en plus le déficit, et les fichiers des
+      autres caches non ouverts et vieux de plus d'une heure partent même
+      pendant un tour (#10975) ;
     * worktrees suivis dont le lot est fini : retirés s'ils sont propres et
       intégrés (garde-fous de `_worktree_pass`), sinon gardés et signalés ;
       #1665 : un worktree orphelin (aucun lot nommé, ou lot fini sans
@@ -7133,6 +7194,10 @@ def _run_pass(cfg, db, policy: Policy, *, host: str, actor: str, dry_run: bool =
     # système du cache), libérer au moins le déficit — et, pour le cache npm
     # (copies, pas un store à liens durs), sans attendre qu'aucun tour ne
     # tourne : il suffit qu'aucun npm ne tourne et que rien ne le tienne.
+    # #10975 : sous cette même pression, les autres caches (store pnpm, yarn,
+    # XDG) sont aussi évincés pendant un tour, mais seulement les fichiers
+    # vieux de plus d'une heure qu'aucun processus ne tient (cf. held_by_user,
+    # même relevé des chemins tenus par les processus, fichier par fichier).
     deficit = 0
     free = None
     target = int(free_target or 0)
@@ -7152,6 +7217,14 @@ def _run_pass(cfg, db, policy: Policy, *, host: str, actor: str, dry_run: bool =
     if os.path.isdir(croot) and _managed(croot):
         managers = None
         busy_said = False
+        held_snapshot = None
+        snapshot_ok = False
+        if busy and deficit > 0:
+            value = procs.refresh()
+            if value and getattr(value, "available", False):
+                held_snapshot = value
+                snapshot_ok = True
+        real_dirs: dict[str, str] = {}
         for name, _variables in cache_names(policy):
             full = os.path.join(croot, name)
             if not os.path.isdir(full) or os.path.islink(full):
@@ -7166,17 +7239,40 @@ def _run_pass(cfg, db, policy: Policy, *, host: str, actor: str, dry_run: bool =
                 if held:
                     skipped.append("cache npm kept: %s (no eviction)" % held)
                     continue
+                real_dirs[full] = _real(full)
                 directories.append(full)
-            elif busy:
+            elif busy and deficit <= 0:
                 if not busy_said:
                     skipped.append("caches: a turn is in progress on the host, "
                                    "eviction postponed")
                     busy_said = True
+            elif busy:
+                # #10975 : sous pression disque, un tour en cours n'empêche
+                # plus l'éviction des fichiers non ouverts et vieux d'une
+                # heure ; sans relevé lisible des processus, on garde le
+                # cache (fail-closed).
+                if not snapshot_ok:
+                    skipped.append("cache %s kept: process paths unreadable "
+                                   "during a turn (no eviction)" % name)
+                    continue
+                real_dirs[full] = _real(full)
+                directories.append(full)
             else:
+                real_dirs[full] = _real(full)
                 directories.append(full)
         if directories:
-            result = evict_lru(directories, croot, policy.cache_quota, now=now,
-                               dry_run=dry_run, evict_at_least=deficit, budget=budget)
+            def is_held(path: str) -> str:
+                real = path
+                for source, target in real_dirs.items():
+                    if path == source or path.startswith(source + os.sep):
+                        real = target + path[len(source):]
+                        break
+                return snapshot_holder(held_snapshot, real, croot)
+
+            result = evict_lru(
+                directories, croot, policy.cache_quota, now=now,
+                dry_run=dry_run, evict_at_least=deficit, budget=budget,
+                is_held=is_held if (busy and deficit > 0 and snapshot_ok) else None)
             detail = "%d file(s), quota %s" % (
                 result["files"], resources_mod.fmt_value("q", policy.cache_quota))
             if deficit:
@@ -7193,6 +7289,11 @@ def _run_pass(cfg, db, policy: Policy, *, host: str, actor: str, dry_run: bool =
                                               % (resources_mod.fmt_value("q", policy.cache_quota),
                                                  result["files"],
                                                  " (disk pressure)" if deficit else "")})
+            if result.get("held_files"):
+                skipped.append("caches: %d file(s), %s held by a process kept "
+                               "from eviction" % (
+                                   result["held_files"],
+                                   resources_mod.fmt_value("q", result["held"])))
             if result.get("mounts_unreadable"):
                 skipped.append("caches: mount table unreadable (platform layer), "
                                "nothing evicted")
@@ -7204,7 +7305,10 @@ def _run_pass(cfg, db, policy: Policy, *, host: str, actor: str, dry_run: bool =
                 skipped.append("caches: quota held by %s this pass cannot remove, nothing evicted"
                                % resources_mod.fmt_value("q", result["unremovable"]))
             elif result["over_quota"]:
-                skipped.append("caches: quota still exceeded (files less than an hour old)")
+                skipped.append("caches: quota still exceeded (%s)"
+                               % ("files less than an hour old or held by a process"
+                                  if result.get("held_files")
+                                  else "files less than an hour old"))
             if deficit and not (result.get("mounts_unreadable") or result["truncated"]
                                 or result["evicted"] >= deficit):
                 # ce qui reste libre après l'éviction, pour dire l'écart
