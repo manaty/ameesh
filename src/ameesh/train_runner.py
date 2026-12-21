@@ -75,6 +75,19 @@ SERVICE_STOP_EFFECT_S = 120.0
 HEARTBEAT_JOIN_S = 5.0
 
 
+def repository_path(cfg, project, owner):
+    """#8480/#10978: the private train clone of one project and owner.
+
+    `project` names `name`, `repo` and `target` (`radar.Project` or the
+    assembly's `ProjectConfig`); the digest gives each reservation owner its
+    own clone (#8480). The housekeeping pass (#10978) reads the same path to
+    recognise the train clones a live engine still designates."""
+    target = merge_queue._remote_branch(project.target)
+    source = merge_queue.source_of(project.repo)
+    return os.path.join(cfg.state_dir, "trains", train.digest(
+        [project.name, source, target, owner]) + ".clone")
+
+
 class HostLease:
     """The exclusive service lease of one host, under the existing lock table."""
 
@@ -302,10 +315,7 @@ class Passage:
         return self.maintenance_at
 
     def repository_path(self):
-        target = merge_queue._remote_branch(self.project.target)
-        source = merge_queue.source_of(self.project.repo)
-        return os.path.join(self.cfg.state_dir, "trains", train.digest(
-            [self.project.name, source, target, self.owner]) + ".clone")
+        return repository_path(self.cfg, self.project, self.owner)
 
     def incident_facts(self, db, *, fallback=None):
         """Read past packet facts without loading current policy or runtime."""
