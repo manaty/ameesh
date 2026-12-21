@@ -66,6 +66,23 @@ only when ALL of this is proved:
 * the inventory is complete and the budget not spent (else nothing is
   removed and the reason is reported).
 
+#10978: an **orphan train clone** — a direct child of `trains/` that no live
+engine designates (`train_runner.repository_path` for the configured train
+projects and the live runner owners of this host, plus this runner's own
+owner), and never `trains/shadow/` nor the current clone — is removed after
+`TRAIN_ORPHAN_IDLE_S` (7 days), or `TRAIN_ORPHAN_PRESSURE_IDLE_S` (24 h)
+under disk pressure. The same work guards apply (clean tree, no stash, no
+submodule, no linked worktree, no nested copy, no ignored leftover, no
+process holder, clone lock free). For such an orphan the train's fetch-cache
+refs (`TRAIN_CACHE_REFS`) are not proved one by one: `refs/ameesh/seen-lease`
+or a deleted review branch would otherwise keep every old clone forever.
+Any other local ref or detached HEAD still keeps the clone unless its commit
+is reachable from the cache tips (or a live origin ref), named exactly by
+the live origin, or a mechanically derived train commit whose parents are
+proved (`_derived`). A designated train clone is never removed at all (the
+live engines' current clone, whatever its idle time or refs); the strict
+proof above is unchanged for `shadow/` and `radar/`.
+
 Everything else is reported with the reason and kept. The pass is a dry run
 by default; a removal goes through the host lock and trash journal of
 `build_artifacts`, exactly like an ad-hoc clone.
@@ -86,6 +103,10 @@ from .housekeeping_discovery import _marker
 
 #: inactivity (seconds) before a state clone is regenerated
 CLONE_IDLE_S = 24 * 3600.0
+#: #10978: inactivity before an orphan train clone is removed (7 days)
+TRAIN_ORPHAN_IDLE_S = 7 * 24 * 3600.0
+#: #10978: shorter inactivity for an orphan train clone under disk pressure
+TRAIN_ORPHAN_PRESSURE_IDLE_S = CLONE_IDLE_S
 #: bound of the state-clone inventory (same order as `housekeeping_clones`)
 CLONE_LIMIT = 2000
 #: never start a removal under this much remaining pass time
@@ -95,6 +116,16 @@ REMOVAL_MIN_S = 30.0
 ROOTS = (("train", ("trains",)),
          ("shadow", ("trains", "shadow")),
          ("radar", ("radar",)))
+
+#: #10978: fetch-cache ref namespaces of a train clone; never train work
+TRAIN_CACHE_REFS = (
+    "refs/remotes/",
+    "refs/tags/",
+    "refs/ameesh/queue/",
+    "refs/ameesh/land/",
+    "refs/ameesh/trains/",
+    "refs/ameesh/seen-lease",
+)
 
 #: bound of one origin ref listing; above it the listing is a doubt
 ORIGIN_REF_LIMIT = 50_000
@@ -108,6 +139,66 @@ _SHA = re.compile(r"\A[0-9a-f]{40,64}\Z")
 
 def _real(path: str) -> str:
     return hk._real(path)
+
+
+def live_runner_owners(cfg, agent_rows, *, host: str, now: float) -> set[str]:
+    """#10978: owners of the live train engines on `host`.
+
+    A runner proves its liveness through its own registry row
+    (`review_designation.has_live_runner`, #10506) on this host; the owner
+    of the current process (`cfg.runner`) is always included, even when its
+    row is not visible. The caller passes None to reap when the registry
+    could not be read at all: no live owner is then known and the orphan
+    rule stays off (doubt)."""
+    from . import review_designation
+    owners: set[str] = set()
+    runner = str(getattr(cfg, "runner", "") or "").strip()
+    if runner:
+        owners.add(runner)
+    try:
+        liveness = review_designation.RunnerLiveness.from_cfg(cfg, now=now)
+    except Exception:
+        return owners
+    for row in agent_rows or ():
+        try:
+            if str(row.get("host") or "").strip() != host:
+                continue
+            if not review_designation.has_live_runner(row, liveness=liveness):
+                continue
+            owner = str(row.get("runner_seen_owner") or "").strip()
+        except (AttributeError, TypeError, ValueError):
+            continue
+        if owner:
+            owners.add(owner)
+    return owners
+
+
+def designated_train_clones(cfg, *, owners=()) -> tuple[set[str], str]:
+    """#10978: `(paths, doubt)` of the train clones live engines designate.
+
+    The configured train projects (`Settings.parse(cfg.train)`) crossed with
+    the live runner owners produce the same `repository_path` as
+    `train_runner.repository_path`. An absent train block is no engine at
+    all (`set(), ""`); a present but unreadable block or repository is a
+    doubt (`set(), reason`), and the caller keeps every train clone."""
+    raw = getattr(cfg, "train", None) or {}
+    if not raw:
+        return set(), ""
+    try:
+        from . import train_assembly, train_runner
+        settings = train_assembly.Settings.parse(raw)
+    except Exception as exc:
+        return set(), "train configuration refused (%s)" % exc
+    cleaned = sorted({str(owner).strip() for owner in owners or ()
+                      if str(owner).strip()})
+    paths: set[str] = set()
+    for project in settings.projects:
+        for owner in cleaned:
+            try:
+                paths.add(train_runner.repository_path(cfg, project, owner))
+            except Exception as exc:
+                return set(), "train repository path unreadable (%s)" % exc
+    return paths, ""
 
 
 def _inventory(root: str) -> tuple[list[str], bool, str]:
@@ -435,15 +526,61 @@ def _refs_guards(path: str, *, budget, remote: dict,
     return ""
 
 
-def _saved_guards(path: str, *, rules, budget, remote: dict,
-                  forges=DEFAULT_FORGES) -> str:
+def _orphan_refs_guards(path: str, *, budget, remote: dict,
+                        forges=DEFAULT_FORGES) -> str:
+    """Why a non-cache ref of an orphan train clone is a doubt, empty if none.
+
+    #10978: the train's fetch caches (`TRAIN_CACHE_REFS`) are known
+    regenerable copies and are not proved one by one: `refs/ameesh/seen-lease`
+    or a deleted review branch would otherwise keep every old clone forever.
+    Any other ref or a detached HEAD still keeps the clone unless its commit
+    is reachable from the cache tips (or a live origin ref), named exactly by
+    the live origin, or a mechanically derived train commit whose parents are
+    proved (`_derived`). A local branch ahead of the cache, a manual train
+    edit or a resolution draft therefore remains a doubt and keeps the clone.
+    """
+    rows = _local_refs(path, budget)
+    if rows is None:
+        return "local refs unreadable"
+    if not rows:
+        return ""
+    cache_commits: set = set()
+    other: list[tuple[str, str, str]] = []
+    for ref, obj, commit in rows:
+        if any(ref.startswith(prefix) for prefix in TRAIN_CACHE_REFS):
+            if commit:
+                cache_commits.add(commit)
+            continue
+        other.append((ref, obj, commit))
+    if not other:
+        return ""
+    base = set(cache_commits)
+    origin: set = set()
+    url = _origin_url(path, budget)
+    if url is not None and _off_host(url, forges):
+        listed = _origin_refs(path, url, remote, budget)
+        if listed is not None:
+            origin = listed
+    reachable = _reachable(path, base | origin, budget)
+    if reachable is None:
+        return "commit graph not verifiable (git rev-list)"
+    memo: dict = {}
+    for ref, obj, commit in other:
+        if commit and (commit in reachable
+                       or _derived(path, commit, reachable, memo, budget)):
+            continue
+        if obj in origin:
+            continue
+        return "local ref %s (%s) is not train cache work; kept" % (ref, obj[:12])
+    return ""
+
+
+def _work_guards(path: str, *, rules, budget) -> str:
     """Why the clone still holds work or an unreadable state, empty if not.
 
-    Everything `housekeeping._git_copy_work` proves for a clone, plus the
-    refs rule of #10371 (`_refs_guards`): a local ref or a detached HEAD that
-    neither came from the forge nor is a mechanically derived train commit is
-    a doubt and keeps the clone. Cleanliness, stash, submodules, linked
-    worktrees and ignored files keep their full meaning.
+    Everything `housekeeping._git_copy_work` proves for a clone:
+    cleanliness, stash, submodules, linked worktrees, nested Git copies and
+    ignored files outside build artifacts keep their full meaning.
 
     One `git status --ignored` read proves both the clean state and the
     ignored leftovers (the #2743 guard uses the same function); the pushed /
@@ -482,12 +619,27 @@ def _saved_guards(path: str, *, rules, budget, remote: dict,
     nested = [copy for copy in copies if _real(copy) != _real(path)]
     if nested:
         return "nested Git copy (%s)" % nested[0]
-    refs = _refs_guards(path, budget=budget, remote=remote, forges=forges)
-    if refs:
-        return refs
     return ""
 
-def _removal_check(path: str, *, rules, allow, forges=DEFAULT_FORGES) -> str:
+
+def _saved_guards(path: str, *, rules, budget, remote: dict,
+                  forges=DEFAULT_FORGES) -> str:
+    """Why the clone still holds work or an unreadable state, empty if not.
+
+    Everything `housekeeping._git_copy_work` proves for a clone, plus the
+    refs rule of #10371 (`_refs_guards`): a local ref or a detached HEAD that
+    neither came from the forge nor is a mechanically derived train commit is
+    a doubt and keeps the clone. Cleanliness, stash, submodules, linked
+    worktrees and ignored files keep their full meaning.
+    """
+    work = _work_guards(path, rules=rules, budget=budget)
+    if work:
+        return work
+    return _refs_guards(path, budget=budget, remote=remote, forges=forges)
+
+
+def _removal_check(path: str, *, rules, allow, forges=DEFAULT_FORGES,
+                   orphan: bool = False) -> str:
     """Re-run the cheap proofs right before the rename (under the clone lock).
 
     The activity walk is not repeated: a clone that was idle a moment ago is
@@ -499,12 +651,18 @@ def _removal_check(path: str, *, rules, allow, forges=DEFAULT_FORGES) -> str:
         return detail
     # A fresh origin cache: the proof is re-read under the lock, never reused
     # from the plan.
-    return _saved_guards(path, rules=rules, budget=None, remote={},
-                         forges=forges)
+    work = _work_guards(path, rules=rules, budget=None)
+    if work:
+        return work
+    if orphan:
+        return _orphan_refs_guards(path, budget=None, remote={},
+                                   forges=forges)
+    return _refs_guards(path, budget=None, remote={}, forges=forges)
 
 
 def _remove(path: str, *, rules, allow, lock_path, journal_path,
-            state_dir: str, budget, forges=DEFAULT_FORGES) -> tuple[str, int, str]:
+            state_dir: str, budget, forges=DEFAULT_FORGES,
+            orphan: bool = False) -> tuple[str, int, str]:
     """Remove one clone under the host lock and trash journal."""
     if not lock_path or not journal_path:
         return "garde", 0, "neither lock nor housekeeping journal"
@@ -528,7 +686,7 @@ def _remove(path: str, *, rules, allow, lock_path, journal_path,
                 path, (real, ident), parent_id, journal=journal, avoid=avoid,
                 budget=removal_budget,
                 check=lambda: _removal_check(path, rules=rules, allow=allow,
-                                             forges=forges),
+                                             forges=forges, orphan=orphan),
                 kind="clone")
         except (OSError, ValueError) as exc:
             return "garde", 0, "removal refused: %s" % exc
@@ -545,7 +703,8 @@ def _remove(path: str, *, rules, allow, lock_path, journal_path,
 
 def reap(cfg, *, dry_run: bool, now: float, lock_path: str | None = None,
          journal_path: str | None = None, rules=(), allow=(),
-         protected=(), budget=None) -> tuple[list[dict], list[dict], list[str]]:
+         protected=(), budget=None, owners=None,
+         pressure: bool = False) -> tuple[list[dict], list[dict], list[str]]:
     """Report and remove the idle state clones: (entries, plan, skipped).
 
     `budget` is the pass slice (`housekeeping.PassBudget`): the activity
@@ -553,7 +712,19 @@ def reap(cfg, *, dry_run: bool, now: float, lock_path: str | None = None,
     for the pass) and the removals stop at its deadline, and an incomplete
     inventory or a spent budget removes nothing and says why. `protected`
     holds paths never removed (agent working directories and the managed
-    roots); a clone whose path is one of them is kept."""
+    roots); a clone whose path is one of them is kept.
+
+    #10978: `owners` is the set of live runner owners on this host
+    (`live_runner_owners`); a train clone is designated when it is the
+    `repository_path` of a configured train project and one of them. `None`
+    means the live owners could not be read (doubt: no orphan removal); the
+    orphan rule only applies when `cfg.train` is present and valid. Under
+    disk `pressure` an orphan train clone is removed after
+    `TRAIN_ORPHAN_PRESSURE_IDLE_S` instead of `TRAIN_ORPHAN_IDLE_S`. A
+    designated clone is never removed: it is a live engine's current clone,
+    whatever its idle time or refs. Never `shadow/` either; and when the
+    train configuration is present but the live owners cannot be read, every
+    direct train clone is kept (doubt)."""
     if not cfg or not getattr(cfg, "state_dir", ""):
         return [], [], ["state clones: no state directory"]
     entries: list[dict] = []
@@ -565,6 +736,26 @@ def reap(cfg, *, dry_run: bool, now: float, lock_path: str | None = None,
     # of a project share it); a failed listing is cached as a doubt
     remote: dict = {}
     forges = tuple(getattr(cfg, "forge_hosts", None) or DEFAULT_FORGES)
+    train_configured = bool(getattr(cfg, "train", None))
+    orphan_rule = False
+    designated_real: set[str] = set()
+    if train_configured:
+        if owners is None:
+            skipped.append("state clones: live train owners unreadable; "
+                           "orphan train clones kept")
+        else:
+            owner_set = {str(owner).strip() for owner in owners
+                         if str(owner).strip()}
+            runner = str(getattr(cfg, "runner", "") or "").strip()
+            if runner:
+                owner_set.add(runner)
+            designated, doubt = designated_train_clones(cfg, owners=owner_set)
+            if doubt:
+                skipped.append("state clones: %s; orphan train clones kept" % doubt)
+            else:
+                orphan_rule = True
+                designated_real = {
+                    _real(os.path.abspath(path)) for path in designated}
     inspected = 0
     for source, parts in ROOTS:
         root = os.path.join(state_dir, *parts)
@@ -582,8 +773,26 @@ def reap(cfg, *, dry_run: bool, now: float, lock_path: str | None = None,
             inspected += 1
             base = {"kind": "state-clone", "path": path, "agent": None, "lot": None,
                     "data": {"source": source}}
+            train_clone = source == "train"
+            designated = (train_clone and orphan_rule
+                          and _real(path) in designated_real)
+            orphan = train_clone and orphan_rule and not designated
+            train_doubt = train_clone and train_configured and not orphan_rule
+            if orphan:
+                base["data"]["orphan"] = True
+            if designated:
+                base["data"]["designated"] = True
             if _real(path) in protected_real:
                 detail = "protected path; kept"
+                plan.append(dict(base, action="garde", detail=detail))
+                continue
+            if designated:
+                detail = "designated train clone of a live engine; kept"
+                plan.append(dict(base, action="garde", detail=detail))
+                continue
+            if train_doubt:
+                detail = ("train clone kept (live owners or train configuration "
+                          "unreadable)")
                 plan.append(dict(base, action="garde", detail=detail))
                 continue
             if budget is not None and budget.expired():
@@ -611,8 +820,15 @@ def reap(cfg, *, dry_run: bool, now: float, lock_path: str | None = None,
                 if not dry_run:
                     entries.append(dict(base, action="signaled", detail=detail))
                 continue
-            if now - latest < CLONE_IDLE_S:
-                detail = "active %s ago; kept" % hk.fmt_idle(now - latest)
+            idle_limit = ((TRAIN_ORPHAN_PRESSURE_IDLE_S if pressure
+                           else TRAIN_ORPHAN_IDLE_S) if orphan else CLONE_IDLE_S)
+            if now - latest < idle_limit:
+                if orphan:
+                    detail = ("orphan train clone idle %s (< %s); kept"
+                              % (hk.fmt_idle(now - latest),
+                                 hk.fmt_idle(idle_limit)))
+                else:
+                    detail = "active %s ago; kept" % hk.fmt_idle(now - latest)
                 plan.append(dict(base, action="garde", detail=detail, bytes=size))
                 if not dry_run:
                     entries.append(dict(base, action="signaled", detail=detail))
@@ -624,8 +840,14 @@ def reap(cfg, *, dry_run: bool, now: float, lock_path: str | None = None,
                 if not dry_run:
                     entries.append(dict(base, action="signaled", detail=detail))
                 continue
-            saved = _saved_guards(path, rules=rules, budget=budget,
-                                  remote=remote, forges=forges)
+            if orphan:
+                saved = _work_guards(path, rules=rules, budget=budget)
+                if not saved:
+                    saved = _orphan_refs_guards(path, budget=budget,
+                                                remote=remote, forges=forges)
+            else:
+                saved = _saved_guards(path, rules=rules, budget=budget,
+                                      remote=remote, forges=forges)
             if saved:
                 detail = "%s; kept" % saved
                 plan.append(dict(base, action="garde", detail=detail, bytes=size))
@@ -646,8 +868,9 @@ def reap(cfg, *, dry_run: bool, now: float, lock_path: str | None = None,
                     entries.append(dict(base, action="signaled", detail=detail))
                 continue
             try:
-                detail = ("idle %s, clean, no holder, no dependent; %s"
-                          % (hk.fmt_idle(now - latest), source))
+                detail = ("idle %s, clean, no holder, no dependent; %s%s"
+                          % (hk.fmt_idle(now - latest), source,
+                             " (orphan)" if orphan else ""))
                 if dry_run:
                     plan.append(dict(base, action="retrait", detail=detail, bytes=size))
                     continue
@@ -662,7 +885,7 @@ def reap(cfg, *, dry_run: bool, now: float, lock_path: str | None = None,
                     journal_path=journal_path, state_dir=state_dir,
                     budget=None if remaining is None else min(remaining,
                                                               build_artifacts.PASS_BUDGET_S),
-                    forges=forges)
+                    forges=forges, orphan=orphan)
                 if outcome in ("removed", "partial"):
                     detail = "%s: %s" % (
                         detail, "removed (logged trash)" if outcome == "removed"

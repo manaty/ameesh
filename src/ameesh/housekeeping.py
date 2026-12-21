@@ -7433,15 +7433,22 @@ def _run_pass(cfg, db, policy: Policy, *, host: str, actor: str, dry_run: bool =
             skipped += cl_skipped
     # 3d. #10371: regenerable state clones of the trains and the radar, at
     #     the artifact-scan cadence (their activity walk is deep).
+    #     #10978: an orphan train clone (no live owner designates it) is
+    #     removed after 7 days, or 24 h under disk pressure; the registry
+    #     unreadable disables that rule (doubt).
     if artifact_scan:
         from . import housekeeping_state_clones
         try:
+            owners = (None if registered is None else
+                      housekeeping_state_clones.live_runner_owners(
+                          cfg, agent_rows, host=host, now=now))
             sc_entries, sc_plan, sc_skipped = housekeeping_state_clones.reap(
                 cfg, dry_run=dry_run, now=now, lock_path=lock_path,
                 journal_path=journal_path,
                 rules=build_artifacts.rules_of(policy.artifacts),
                 allow=policy.unreadable_ok,
                 protected=protected | {troot, croot, cfg.state_dir},
+                owners=owners, pressure=deficit > 0,
                 budget=budget.slice(STATE_CLONES_BUDGET_S))
         except Exception as exc:  # never fatal for the pass
             sc_entries, sc_plan, sc_skipped = [], [], [
