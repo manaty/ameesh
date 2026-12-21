@@ -3912,6 +3912,7 @@ def capacity(*, agents: Iterable[Mapping[str, Any]],
              prerequisites: Mapping[int, Iterable[int]] | None = None,
              open_lots: Iterable[Mapping[str, Any]] = (),
              packet_waits: Iterable[Mapping[str, Any]] = (),
+             lot_waits: Iterable[Mapping[str, Any]] = (),
              roadmap_notes: Iterable[Mapping[str, Any]] = (),
              roadmap_exhausted: Mapping[str, Mapping[str, Any]] | None = None,
              window_waits: Iterable[Mapping[str, Any]] = (),
@@ -4066,6 +4067,19 @@ def capacity(*, agents: Iterable[Mapping[str, Any]],
     short_packet_waits = {int(row["lot"]) for row in packet_waits
                           if row.get("packet_wait_since_ts") is not None
                           and 0 <= now - float(row["packet_wait_since_ts"]) < 7200}
+    # #10982 : l'attente d'un bloqueur se lit sur les attentes de `build`
+    # (`footprint_waits`), qui tranchent déjà `hold_undeployed`, self-hold
+    # sans décision ouverte et hold de pilote sur lot validé (gestes d'agent)
+    # comme les holds `attente owner|externe`, fenêtres datées et décisions
+    # signées (hors `--check`). Une attente d'agent l'emporte ; sans ligne,
+    # l'état `waiting_human`.
+    human_by_lot: dict[int, bool] = {}
+    for row in lot_waits or ():
+        if row.get("lot") is None:
+            continue
+        ident = int(row["lot"])
+        human_by_lot[ident] = (human_by_lot.get(ident, True)
+                               and bool(row.get("human")))
     footprint_by: dict[str, list[dict]] = {}
     for ident, blockers in sorted(footprint.items()):
         lot = lots_by_id.get(ident) or {}
@@ -4085,11 +4099,21 @@ def capacity(*, agents: Iterable[Mapping[str, Any]],
         # en vol du dépôt (tous ses occupants le retiennent alors)
         reason = ("cap" if blockers and all(b.get("reason") == "cap" for b in blockers)
                   else "overlap")
+        short_packet_wait = all(int(b["id"]) in short_packet_waits
+                                for b in blockers)
+        # #10982 : un lot que seuls retiennent des lots `waiting_human` (ou,
+        # pour les autres, un paquet attendu depuis moins de 2 h) attend un
+        # humain, pas un geste d'agent.
+        human = [human_by_lot.get(int(b["id"]),
+                                  _human_wait(b["state"])) for b in delayed]
+        human_wait = (not short_packet_wait and any(human)
+                      and all(waits or int(b["id"]) in short_packet_waits
+                              for b, waits in zip(delayed, human)))
         footprint_by.setdefault(project, []).append({
             "lot": ident, "state": lot.get("state") or "",
             "reason": reason, "blockers": delayed,
-            "short_packet_wait": all(int(b["id"]) in short_packet_waits
-                                     for b in blockers)})
+            "short_packet_wait": short_packet_wait,
+            "human_wait": human_wait})
     startable = [dict(lot) for lot in startable or ()
                  if int(lot["id"]) not in footprint]
     startable_by: dict[str, list[int]] = {}
@@ -4292,9 +4316,12 @@ def capacity(*, agents: Iterable[Mapping[str, Any]],
         # garde d'empreinte est du travail réel : l'alerte le nomme et porte
         # son geste (#4561).
         active_footprint = [row for row in entry["footprint_lots"]
-                            if not row["short_packet_wait"]]
+                            if not row["short_packet_wait"]
+                            and not row["human_wait"]]
         entry["footprint_packet_wait_lots"] = [row for row in entry["footprint_lots"]
                                                 if row["short_packet_wait"]]
+        entry["footprint_human_wait_lots"] = [row for row in entry["footprint_lots"]
+                                              if row["human_wait"]]
         pending = entry["startable_lots"] or active_footprint
         # #8199 : une fenêtre non échue tait le repli (quiet_s ne le voyait
         # pas), mais jamais la prise d'un lot qui attend.
@@ -4318,7 +4345,9 @@ def capacity(*, agents: Iterable[Mapping[str, Any]],
         if (gating_ok and repos_part is not None and entry["wakeable"]
                 and entry["idle_share"] >= float(repos_part)
                 and (entry["roadmap_exhausted"] is None or pending)
-                and (pending or fallback or not entry["footprint_packet_wait_lots"])
+                and (pending or fallback
+                     or not (entry["footprint_packet_wait_lots"]
+                             or entry["footprint_human_wait_lots"]))
                 and not fresh and not fallback_held):
             alerts.append({
                 "project": project, "idle": entry["idle"],
@@ -5138,10 +5167,25 @@ def _read(db, *, cfg, now, hours, wait_s, ci_hours, ci_slow_s, canons,
                                        roadmap_error=roadmap_error,
                                        roadmap_exhausted=roadmap_exhausted,
                                        window_waits=report.get("window_waits"),
-                                       packet_waits=report.get("qa"))
+                                       packet_waits=report.get("qa"),
+                                       lot_waits=footprint_waits(report))
     report["totals"]["capacity_alerts"] = len(report["capacity"]["alerts"])
     report["unreadable"] = list(dict.fromkeys(list(report["unreadable"]) + unreadable))
     return report
+
+
+def footprint_waits(report: Mapping[str, Any]) -> list[dict]:
+    """#10982 : les attentes de `build`, par lot, pour classer les bloqueurs
+    d'empreinte de `capacity`. `human` dit « pas un geste d'agent » : les
+    `slow_waits` ne le sont jamais ; `human_waits`, attentes externes (hold
+    `attente owner|avatar|externe`, exécutant externe), fenêtres datées non
+    échues et attentes couvertes par une décision signée le sont toutes,
+    comme pour `--check`."""
+    rows = [dict(row, human=False) for row in report.get("slow_waits") or ()]
+    for key in ("human_waits", "external_waits", "window_waits",
+                "decision_waits"):
+        rows.extend(dict(row, human=True) for row in report.get(key) or ())
+    return rows
 
 
 def annotate_candidate_causes(db, cfg, report: Mapping[str, Any],
@@ -5256,7 +5300,8 @@ def read_capacity(db, *, cfg=None, now: float, hours: int, turns: list,
                   roadmap_error: str | None = None,
                   roadmap_exhausted: Mapping[str, Mapping[str, Any]] | None = None,
                   window_waits: Iterable[Mapping[str, Any]] | None = None,
-                  packet_waits: Iterable[Mapping[str, Any]] = ()) -> dict:
+                  packet_waits: Iterable[Mapping[str, Any]] = (),
+                  lot_waits: Iterable[Mapping[str, Any]] = ()) -> dict:
     """#3256 B : lit ce que `capacity` calcule. Chaque lecture en échec est
     nommée dans `unreadable` ; si l'une de celles dont dépend l'alerte manque
     (agents, lots ouverts, démarrables, notes, tenues de budget, historique),
@@ -5398,6 +5443,7 @@ def read_capacity(db, *, cfg=None, now: float, hours: int, turns: list,
     out = capacity(agents=listing, turns=turns, startable=startable,
                    footprint=footprint, prerequisites=prerequisites,
                    open_lots=lots, packet_waits=packet_waits,
+                   lot_waits=lot_waits,
                    roadmap_notes=notes, roadmap_exhausted=roadmap_exhausted,
                    window_waits=list(window_waits or ()),
                    project_holds=project_holds,
@@ -5497,6 +5543,11 @@ def _capacity_text(cap: Mapping[str, Any] | None) -> list[str]:
         if row.get("footprint_packet_wait_lots"):
             parts.append("%d empreinte(s) : paquet attendu depuis moins de 2 h"
                          % len(row["footprint_packet_wait_lots"]))
+        for waiting in row.get("footprint_human_wait_lots") or ():
+            # #10982 : nommé, l'attente est celle d'un humain
+            parts.append("#%d en attente humaine (empreinte de %s)" % (
+                int(waiting["lot"]), ", ".join(
+                    "#%d" % int(b["id"]) for b in waiting.get("blockers") or ())))
         if row.get("idle_agent_hours_footprint"):
             parts.append("%.1f h-agent retenues par empreinte"
                          % float(row["idle_agent_hours_footprint"]))
