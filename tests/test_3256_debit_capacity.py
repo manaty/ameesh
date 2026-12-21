@@ -194,6 +194,69 @@ class TriggerTest(unittest.TestCase):
                 else:
                     self.assertIn("moins de 2 h", " ".join(debit._capacity_text(cap)))
 
+    def test_human_wait_blockers_are_not_an_agent_gesture(self):
+        # #10982, témoin nexlink #10808 retenu par #10806 (décision #264358) :
+        # un lot que seuls des lots `waiting_human` retiennent attend un
+        # humain ; `--check` ne sort pas 2 pour lui, et le texte le dit.
+        lots = [{"id": 12, "app": "ameesh", "state": "intake"},
+                {"id": 9, "app": "ameesh", "state": "waiting_human"},
+                {"id": 10, "app": "ameesh", "state": "qa"}]
+        cap = measure(team(2, 8), open_lots=lots,
+                      footprint={12: [{"id": 9}, {"id": 10}]},
+                      packet_waits=[{"lot": 10, "packet_wait_since_ts": T - H}])
+        self.assertEqual(cap["alerts"], [])
+        self.assertEqual([row["lot"] for row in
+                          cap["projects"][0]["footprint_human_wait_lots"]], [12])
+        self.assertIn("attente humaine", " ".join(debit._capacity_text(cap)))
+        # un bloqueur au travail d'agent garde le lot actionnable
+        cap = measure(team(2, 8), open_lots=lots,
+                      footprint={12: [{"id": 9}, {"id": 10}]})
+        self.assertEqual(cap["alerts"][0]["footprint_lots"][0]["lot"], 12)
+        self.assertEqual(cap["projects"][0]["footprint_human_wait_lots"], [])
+
+    def test_footprint_wait_follows_the_blocker_wait_rows(self):
+        # #10982, relecture : l'attente des bloqueurs se lit sur les lignes de
+        # `build`. Un `waiting_human` sous `hold_undeployed` (canon §11 bis)
+        # reste un geste d'agent ; un lot en build sous hold `attente owner`
+        # est une attente humaine.
+        lots = [{"id": 12, "app": "ameesh", "state": "intake"},
+                {"id": 9, "app": "ameesh", "state": "waiting_human"},
+                {"id": 10, "app": "ameesh", "state": "build"}]
+        cap = measure(team(2, 8), open_lots=lots, footprint={12: [{"id": 9}]},
+                      lot_waits=[{"lot": 9, "kind": "hold_undeployed",
+                                  "human": False}])
+        self.assertEqual(cap["alerts"][0]["footprint_lots"][0]["lot"], 12)
+        cap = measure(team(2, 8), open_lots=lots, footprint={12: [{"id": 10}]},
+                      lot_waits=[{"lot": 10, "kind": "hold", "human": True}])
+        self.assertEqual(cap["alerts"], [])
+        self.assertEqual([row["lot"] for row in
+                          cap["projects"][0]["footprint_human_wait_lots"]], [12])
+        # une ligne d'agent à côté d'une ligne humaine : geste d'agent
+        cap = measure(team(2, 8), open_lots=lots, footprint={12: [{"id": 10}]},
+                      lot_waits=[{"lot": 10, "kind": "hold", "human": True},
+                                 {"lot": 10, "kind": "qa", "human": False}])
+        self.assertEqual(cap["alerts"][0]["footprint_lots"][0]["lot"], 12)
+
+    def test_footprint_waits_wire_build_classification(self):
+        # #10982, relecture 2 : un hold `attente owner` du bloqueur sort par
+        # `external_waits` de `build`, sans clé `human` ; `footprint_waits`
+        # le porte à `capacity`. Un hold ordinaire reste un geste d'agent.
+        from .test_3498_hold_externe import event, item, run
+        lots = [{"id": 12, "app": "ameesh", "state": "intake"},
+                {"id": 9, "app": "ameesh", "state": "build"}]
+        for note, alerts in (("hold: attente owner : signer le go", 0),
+                             ("hold: attend un paquet Nexlink réel", 1)):
+            with self.subTest(note=note):
+                report = run(items=[item(9)],
+                             events=[event(9, 1, T - 3 * H, note)], now=T)
+                cap = measure(team(2, 8), open_lots=lots,
+                              footprint={12: [{"id": 9}]},
+                              lot_waits=debit.footprint_waits(report))
+                self.assertEqual(len(cap["alerts"]), alerts)
+                self.assertEqual(
+                    len(cap["projects"][0]["footprint_human_wait_lots"]),
+                    1 - alerts)
+
     def test_other_blocker_keeps_footprint_actionable(self):
         cap = measure(team(2, 8),
                       open_lots=[{"id": 12, "app": "ameesh", "state": "intake"}],

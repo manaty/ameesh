@@ -182,7 +182,17 @@ attente de plus de 2 h. Le geste dépend de l'état :
   note `hold:`/`unhold:` ordinaire ou de veille ne remet pas le compteur à
   zéro) sans lot démarrable : le **repli** de la spec §2.2, geste de niveau 1
   ci-dessous. Un lot créé depuis mais retenu par la garde d'empreinte ne
-  compte pas ; une `roadmap: rouverte` réarme le repli (#8388). Une fenêtre
+  compte pas ; une `roadmap: rouverte` réarme le repli (#8388). Un lot que
+  seuls retiennent par l'empreinte des lots en attente humaine (les autres
+  bloqueurs attendant au plus un paquet depuis moins de 2 h) se lit à part
+  (`footprint_human_wait_lots`, « en attente humaine ») et ne fait pas sortir
+  `--check` 2 (#10982). L'attente d'un bloqueur est celle de ses lignes
+  d'attente du débit (`debit.footprint_waits`) : attente humaine, externe
+  (hold `attente owner|avatar|externe`), fenêtre datée non échue ou décision
+  signée le tiennent hors geste d'agent ; `hold_undeployed`, self-hold sans
+  décision ouverte et hold de pilote sur lot validé restent des gestes
+  d'agent, et une ligne d'agent l'emporte. Sans ligne, son état
+  `waiting_human` décide. Une fenêtre
   d'observation non échue sur le lot tient ce repli jusqu'à son échéance
   (#8199) ; une alerte `capacity.alerts` qui dure au-delà de l'heure porte
   `fallback: true` et le courrier de repli part de lui-même (#8388).
