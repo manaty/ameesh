@@ -144,6 +144,12 @@ class ThreeHarnessRotationTest(PgTestCase):
                         {"kind": "prompt", "prompt": "premier tour", "ids": []}))
                     self.assertEqual(registry.get(self.db, worker.name)["session_id"],
                                      session)
+                    if harness == "codex":
+                        # #10958 : le cumul de session ne rote plus Codex ;
+                        # le garde-fou de latence déclenche sa rotation ici.
+                        worker.last_turn_seconds = max(
+                            worker.runner.session_max_turn_seconds,
+                            2 * worker.turn_max_seconds())
                     self.assertTrue(worker.maybe_rotate())
                     # la demande de résumé, dans l'ANCIENNE session
                     request = self.turns()[-1]["argv"]

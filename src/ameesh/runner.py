@@ -3332,7 +3332,12 @@ class AgentWorker(threading.Thread):
         """Rotation due ? Jamais pendant un tour, jamais avant le minimum.
 
         Politique `jamais` : aucune rotation ; `taille` et `par-lot` : la
-        rotation sur la taille (L11) reste le garde-fou."""
+        rotation sur la taille (L11) reste le garde-fou.
+
+        #10958 : pour le harnais Codex, le seuil de jetons cumulés
+        (`session_max_tokens`, qui compte les relectures de cache) ne
+        déclenche plus la rotation ; la taille se juge sur le contexte du
+        dernier appel (`context_rotation_due`). La latence reste un garde-fou."""
         if self.proc is not None:
             return False
         if self.session_policy() == "jamais":
@@ -3346,8 +3351,10 @@ class AgentWorker(threading.Thread):
         # borne du tour. Sans plafond, garder le seuil de latence configuré.
         latency_threshold = max(self.runner.session_max_turn_seconds,
                                 2 * self.turn_max_seconds())
-        return (self.session_tokens >= self.session_max_tokens()
-                or self.last_turn_seconds >= latency_threshold)
+        if (self._ledger_harness() != "codex"
+                and self.session_tokens >= self.session_max_tokens()):
+            return True
+        return self.last_turn_seconds >= latency_threshold
 
     def context_max_tokens(self, harness: str | None = None) -> int:
         """Plafond de contexte effectif (L60) : réglage de l'agent

@@ -17,7 +17,7 @@ class RotationLatencyTest(unittest.TestCase):
         self.state_dir = tempfile.mkdtemp(prefix="test-706-")
         self.addCleanup(shutil.rmtree, self.state_dir, ignore_errors=True)
 
-    def worker(self, *, latency=900.0, cap=1800.0, agent_cap=None):
+    def worker(self, *, latency=900.0, cap=1800.0, agent_cap=None, harness=None):
         # rotation_due lit l'état en mémoire et le fichier local du harnais
         # (`turn_harness`, #4448), pas le registre : la doublure fournit donc
         # un dossier d'état vide.
@@ -25,6 +25,8 @@ class RotationLatencyTest(unittest.TestCase):
         worker.cfg = dataclasses.replace(Config(), session_max_turn_seconds=latency,
                                          turn_max_seconds=cap)
         worker.agent = {} if agent_cap is None else {"turn_max_seconds": agent_cap}
+        if harness:
+            worker.agent["harness"] = harness
         worker.runner = SimpleNamespace(session_min_turns=3, session_max_tokens=150_000,
                                         session_max_turn_seconds=latency)
         worker.proc = None
@@ -77,3 +79,15 @@ class RotationLatencyTest(unittest.TestCase):
         worker.proc = None
         worker.agent["session_policy"] = "jamais"
         self.assertFalse(worker.rotation_due())
+
+    def test_codex_cumulative_tokens_do_not_rotate_but_latency_does(self):
+        """#10958 : Codex ne tourne plus sur les jetons cumulés ; la latence
+        reste un garde-fou, et les autres harnais gardent le seuil."""
+        codex = self.worker(harness="codex")
+        codex.session_tokens = 500_000
+        self.assertFalse(codex.rotation_due())
+        codex.last_turn_seconds = 3600
+        self.assertTrue(codex.rotation_due())
+        claude = self.worker(harness="claude")
+        claude.session_tokens = 500_000
+        self.assertTrue(claude.rotation_due())
