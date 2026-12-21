@@ -214,6 +214,29 @@ class TriggerTest(unittest.TestCase):
         self.assertEqual(cap["alerts"][0]["footprint_lots"][0]["lot"], 12)
         self.assertEqual(cap["projects"][0]["footprint_human_wait_lots"], [])
 
+    def test_footprint_wait_follows_the_blocker_wait_rows(self):
+        # #10982, relecture : l'attente des bloqueurs se lit sur les lignes de
+        # `build`. Un `waiting_human` sous `hold_undeployed` (canon §11 bis)
+        # reste un geste d'agent ; un lot en build sous hold `attente owner`
+        # est une attente humaine.
+        lots = [{"id": 12, "app": "ameesh", "state": "intake"},
+                {"id": 9, "app": "ameesh", "state": "waiting_human"},
+                {"id": 10, "app": "ameesh", "state": "build"}]
+        cap = measure(team(2, 8), open_lots=lots, footprint={12: [{"id": 9}]},
+                      lot_waits=[{"lot": 9, "kind": "hold_undeployed",
+                                  "human": False}])
+        self.assertEqual(cap["alerts"][0]["footprint_lots"][0]["lot"], 12)
+        cap = measure(team(2, 8), open_lots=lots, footprint={12: [{"id": 10}]},
+                      lot_waits=[{"lot": 10, "kind": "hold", "human": True}])
+        self.assertEqual(cap["alerts"], [])
+        self.assertEqual([row["lot"] for row in
+                          cap["projects"][0]["footprint_human_wait_lots"]], [12])
+        # une ligne d'agent à côté d'une ligne humaine : geste d'agent
+        cap = measure(team(2, 8), open_lots=lots, footprint={12: [{"id": 10}]},
+                      lot_waits=[{"lot": 10, "kind": "hold", "human": True},
+                                 {"lot": 10, "kind": "qa", "human": False}])
+        self.assertEqual(cap["alerts"][0]["footprint_lots"][0]["lot"], 12)
+
     def test_other_blocker_keeps_footprint_actionable(self):
         cap = measure(team(2, 8),
                       open_lots=[{"id": 12, "app": "ameesh", "state": "intake"}],

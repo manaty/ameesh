@@ -3912,6 +3912,7 @@ def capacity(*, agents: Iterable[Mapping[str, Any]],
              prerequisites: Mapping[int, Iterable[int]] | None = None,
              open_lots: Iterable[Mapping[str, Any]] = (),
              packet_waits: Iterable[Mapping[str, Any]] = (),
+             lot_waits: Iterable[Mapping[str, Any]] = (),
              roadmap_notes: Iterable[Mapping[str, Any]] = (),
              roadmap_exhausted: Mapping[str, Mapping[str, Any]] | None = None,
              window_waits: Iterable[Mapping[str, Any]] = (),
@@ -4066,6 +4067,18 @@ def capacity(*, agents: Iterable[Mapping[str, Any]],
     short_packet_waits = {int(row["lot"]) for row in packet_waits
                           if row.get("packet_wait_since_ts") is not None
                           and 0 <= now - float(row["packet_wait_since_ts"]) < 7200}
+    # #10982 : l'attente d'un bloqueur se lit sur les attentes de `build`
+    # (`slow_waits`, `human_waits`), qui tranchent déjà `hold_undeployed`,
+    # self-hold sans décision ouverte et hold de pilote sur lot validé
+    # (jamais humains) comme les holds `attente owner|externe` (humains).
+    # Une attente d'agent l'emporte ; sans ligne, l'état `waiting_human`.
+    human_by_lot: dict[int, bool] = {}
+    for row in lot_waits or ():
+        if row.get("lot") is None:
+            continue
+        ident = int(row["lot"])
+        human_by_lot[ident] = (human_by_lot.get(ident, True)
+                               and bool(row.get("human")))
     footprint_by: dict[str, list[dict]] = {}
     for ident, blockers in sorted(footprint.items()):
         lot = lots_by_id.get(ident) or {}
@@ -4090,7 +4103,8 @@ def capacity(*, agents: Iterable[Mapping[str, Any]],
         # #10982 : un lot que seuls retiennent des lots `waiting_human` (ou,
         # pour les autres, un paquet attendu depuis moins de 2 h) attend un
         # humain, pas un geste d'agent.
-        human = [_human_wait(b["state"]) for b in delayed]
+        human = [human_by_lot.get(int(b["id"]),
+                                  _human_wait(b["state"])) for b in delayed]
         human_wait = (not short_packet_wait and any(human)
                       and all(waits or int(b["id"]) in short_packet_waits
                               for b, waits in zip(delayed, human)))
@@ -5152,7 +5166,9 @@ def _read(db, *, cfg, now, hours, wait_s, ci_hours, ci_slow_s, canons,
                                        roadmap_error=roadmap_error,
                                        roadmap_exhausted=roadmap_exhausted,
                                        window_waits=report.get("window_waits"),
-                                       packet_waits=report.get("qa"))
+                                       packet_waits=report.get("qa"),
+                                       lot_waits=list(report.get("slow_waits") or ())
+                                       + list(report.get("human_waits") or ()))
     report["totals"]["capacity_alerts"] = len(report["capacity"]["alerts"])
     report["unreadable"] = list(dict.fromkeys(list(report["unreadable"]) + unreadable))
     return report
@@ -5270,7 +5286,8 @@ def read_capacity(db, *, cfg=None, now: float, hours: int, turns: list,
                   roadmap_error: str | None = None,
                   roadmap_exhausted: Mapping[str, Mapping[str, Any]] | None = None,
                   window_waits: Iterable[Mapping[str, Any]] | None = None,
-                  packet_waits: Iterable[Mapping[str, Any]] = ()) -> dict:
+                  packet_waits: Iterable[Mapping[str, Any]] = (),
+                  lot_waits: Iterable[Mapping[str, Any]] = ()) -> dict:
     """#3256 B : lit ce que `capacity` calcule. Chaque lecture en échec est
     nommée dans `unreadable` ; si l'une de celles dont dépend l'alerte manque
     (agents, lots ouverts, démarrables, notes, tenues de budget, historique),
@@ -5412,6 +5429,7 @@ def read_capacity(db, *, cfg=None, now: float, hours: int, turns: list,
     out = capacity(agents=listing, turns=turns, startable=startable,
                    footprint=footprint, prerequisites=prerequisites,
                    open_lots=lots, packet_waits=packet_waits,
+                   lot_waits=lot_waits,
                    roadmap_notes=notes, roadmap_exhausted=roadmap_exhausted,
                    window_waits=list(window_waits or ()),
                    project_holds=project_holds,
