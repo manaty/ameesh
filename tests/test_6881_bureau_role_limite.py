@@ -204,9 +204,13 @@ class BureauRoleLimiteTest(PgTestCase):
         seed = b"\x42" * 32  # public fixture, never an enrolled real key
         registry.upsert(self.db, "fixture-owner", harness="other", host=self.cfg.host)
         authority.register_key(self.db, "fixture-owner", signing.public_from_seed(seed), role="owner")
+        fixture_sql = b"DROP TABLE obsolete_fixture;"
+        fixture_checksum = hashlib.sha256(fixture_sql).hexdigest()
         view = {"id": 123, "lot": 456, "project": "ameesh", "created_ts": 1700000000,
-                "question": "fixture grant", "state": "answered",
-                "options": [{"key": "a", "label": "fixture", "grant": {
+                "question": "fixture grant sha256 %s" % fixture_checksum,
+                "state": "answered",
+                "options": [{"key": "a", "label": "fixture",
+                             "approved_sha256": fixture_checksum, "grant": {
                     "gesture": "root", "beneficiary": "bureau", "host": "server",
                     "expires": "2099-12-12"}}]}
         # Persist the real request: exercise get, supersession and signature
@@ -256,7 +260,7 @@ class BureauRoleLimiteTest(PgTestCase):
             # connection and automatic proof source selection.
             with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as directory:
                 repo = Path(directory)
-                sql = b"DROP TABLE obsolete_fixture;"
+                sql = fixture_sql
                 (repo / "migration.sql").write_bytes(sql)
                 (repo / ".ameesh").mkdir()
                 (repo / staging_migrations.POLICY_PATH).write_text(json.dumps({
