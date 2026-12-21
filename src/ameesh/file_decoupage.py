@@ -100,6 +100,9 @@ courrier toutes les quelques minutes, son dernier tour ne dit pas son repos.
   lot de découpage) pour réexaminer sa note. L'état de la feuille de route
   reste celui du pilote : l'alerte ne rouvre ni ne rendort à sa place (un
   nouveau lot assigné mais non actionnable ne doit pas relever le sommeil).
+  #10969 : les véhicules de paquet (source `paquet-horaire` #3845, branche
+  `integration/**`, titre de porteur horaire) ne sont ni des créations ni des
+  livraisons à réexaminer : ils ne rendent pas la note périmée.
 """
 from __future__ import annotations
 
@@ -797,6 +800,33 @@ def referenced_lots(text) -> list[int]:
     return out
 
 
+#: #10969 : préfixe de la source de la minuterie des paquets horaires (#3845),
+#: un véhicule de paquet même si sa branche `integration/**` manque
+HOURLY_PACKET_SOURCE_PREFIX = "paquet-horaire"
+
+
+def is_packet_vehicle(lot) -> bool:
+    """#10969 : le lot est-il un véhicule de paquet ?
+
+    La marque durable est la branche d'un paquet (`integration/**`,
+    `packet_guard.is_packet_branch`), comme pour le reste du mesh ; le titre
+    ou la branche d'un porteur (`packet_composition.is_carrier`, `Paquet
+    horaire h-…`) et la source de la minuterie horaire (#3845,
+    `paquet-horaire …`) le reconnaissent aussi. Un lot ordinaire n'en est
+    jamais un, même nommé comme condition ou déjà confié dans la note."""
+    if not isinstance(lot, dict):
+        return False
+    from . import packet_composition, packet_guard
+    branch = str(lot.get("branch") or "")
+    if packet_guard.is_packet_branch(branch):
+        return True
+    if packet_composition.is_carrier(
+            branch=branch, title=str(lot.get("title") or "")):
+        return True
+    return (str(lot.get("source") or "").strip().lower()
+            .startswith(HOURLY_PACKET_SOURCE_PREFIX))
+
+
 def _delivered_since(db, ident: int, since: float) -> bool:
     """#10955 : le lot `ident` est-il livré depuis `since` ?
 
@@ -804,12 +834,14 @@ def _delivered_since(db, ident: int, since: float) -> bool:
     `closed` avec `delivered`/`done`) puis sur ses jalons non annulés : un
     jalon de livraison postérieur à la note. Les notes postérieures d'un lot
     déjà livré ne comptent pas — ce sont des événements, pas un fait de
-    livraison. Une lecture en échec ne conclut pas (le doute n'accuse pas)."""
+    livraison. #10969 : un véhicule de paquet (livraison de paquet, pas un lot
+    de travail) ne compte pas. Une lecture en échec ne conclut pas (le doute
+    n'accuse pas)."""
     try:
         item = work.get(db, int(ident))
     except Exception:  # noqa: BLE001 - lecture en échec : pas de conclusion
         return False
-    if item is None or lifecycle.is_follow_up(item):
+    if item is None or lifecycle.is_follow_up(item) or is_packet_vehicle(item):
         return False
     state = str(item.get("state") or "")
     reason = str(item.get("close_reason") or "")
@@ -838,8 +870,9 @@ def stale_exhaustion(db, notes: list, project: str, split: dict,
 
     La dernière note `roadmap: épuisée <projet>` fait foi par sa date
     (`created_ts`/`at_ts`). Elle est périmée si un lot qu'elle nomme (`#N`)
-    a été livré depuis, ou si un lot ouvert du projet (hors découpage et hors
-    suivis) a été créé après elle sans y être nommé. Rend
+    a été livré depuis, ou si un lot ouvert du projet (hors découpage, hors
+    suivis et hors véhicules de paquet, #10969) a été créé après elle sans y
+    être nommé. Rend
     `{event_id, since, delivered: [...], created: [...]}` ou None. Une note
     sans date, ou une lecture en échec, ne conclut rien."""
     from . import projects as projects_mod
@@ -862,7 +895,7 @@ def stale_exhaustion(db, notes: list, project: str, split: dict,
         except (KeyError, TypeError, ValueError):
             continue
         if (ident == split_id or ident in named_set
-                or lifecycle.is_follow_up(lot)
+                or lifecycle.is_follow_up(lot) or is_packet_vehicle(lot)
                 or projects_mod.lot_project(lot) != project
                 or float(lot.get("created_ts") or 0.0) <= since):
             continue
