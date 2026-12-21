@@ -484,6 +484,8 @@ class HandoffPipelineTests(unittest.TestCase):
         # #10957 : release faite et staging attesté, aucun geste dû : passif.
         self.assertTrue(self.sent[-1][2]["info"])
         self.assertFalse(self.sent[-1][2]["urgent"])
+        # #10976 : la copie au bureau (`also` par défaut) reste passive aussi.
+        self.assertTrue(self.sent[-1][2]["also_info"])
         self.assertEqual(self.close.call_args.args[1], 77)
 
     def test_released_report_names_its_lots_for_the_mirrors(self):
@@ -625,6 +627,9 @@ class HandoffPipelineTests(unittest.TestCase):
             report = self.run_tick(2000)
         self.assertEqual(report["result"], "staging-unattested")
         self.assertIn("passé par mesh-design (on passe)", self.sent[-1][0])
+        # #10976 : staging non attesté reste un écart, bureau réveillé.
+        self.assertTrue(self.sent[-1][2]["urgent"])
+        self.assertFalse(self.sent[-1][2]["also_info"])
 
     def test_forged_notes_without_proof_are_refused(self):
         """B1 cx3: the reserved text through `work move --note` carries no proof."""

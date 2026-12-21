@@ -2385,7 +2385,9 @@ def _close(cfg, db, project, slot, pending, result, save):
     if pending.get("handoff"):
         _close_handoff_lot(db, pending, body)
     urgent = result == "staging-unattested"
-    _announce(cfg, db, project, body, report, urgent=urgent, info=not urgent)
+    # #10976: a released/empty close asks the bureau no gesture either.
+    _announce(cfg, db, project, body, report, urgent=urgent, info=not urgent,
+              also_info=not urgent)
     return report
 
 
