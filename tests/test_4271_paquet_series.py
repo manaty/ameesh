@@ -273,14 +273,14 @@ class HeavyRunTest(unittest.TestCase):
     def run_with(self, returncode: int):
         seen = {}
 
-        def fake(cmd, *, cwd=None, input_text=None, timeout=None, env=None):
-            seen.update(cmd=cmd, timeout=timeout, env=env)
+        def fake(cmd, *, cwd=None, wall=None, env=None):
+            seen.update(cmd=cmd, timeout=wall, env=env)
             return subprocess.CompletedProcess(cmd, returncode, b"", b"")
 
         with mock.patch.object(paquet_auto.shutil, "which", return_value="/bin/ameesh"), \
                 mock.patch.object(paquet_auto, "project_python", return_value="py"), \
                 mock.patch.object(paquet_auto, "save_test_log", side_effect=lambda run: run), \
-                mock.patch.object(paquet_auto, "run_command", side_effect=fake):
+                mock.patch.object(paquet_auto, "run_walled", side_effect=fake):
             run = paquet_auto.run_tests(pathlib.Path("."), "unité #1", ["tests.test_x"],
                                         timeout=900, heavy=True)
         return run, seen
