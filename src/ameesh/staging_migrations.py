@@ -1819,6 +1819,19 @@ def _decision_refusal_detail(verdict):
     return detail if isinstance(detail, str) and detail else None
 
 
+def _signed_sums_mismatch(identifier, signed, accepted, *, legacy=False):
+    """Refusal detail naming the signed sum(s) and the file sum(s)."""
+    if len(signed) == 1:
+        return ("decision #%d signs sha256 %s, not file sha256 %s"
+                % (int(identifier), signed[0], ", ".join(accepted)))
+    if legacy:
+        return ("decision #%d's signed legacy scope mentions sha256 sums (%s), "
+                "none matching file sha256 %s"
+                % (int(identifier), ", ".join(signed), ", ".join(accepted)))
+    return ("decision #%d signs sha256 sums (%s), none matching file sha256 %s"
+            % (int(identifier), ", ".join(signed), ", ".join(accepted)))
+
+
 def decision_verifier(db, project, *, public_only=False):
     """Use full authority before migrations, or public consumed proofs for bureau.
 
@@ -1826,22 +1839,24 @@ def decision_verifier(db, project, *, public_only=False):
     decision must prove the exact file:
     * new decisions (request created at or after the dated cutoff
       `LEGACY_TEXT_BINDING_CUTOFF_TS`, 2026-12-21T00:30:00Z): the selected
-      option must carry that exact sum in an explicit structured
-      approved-checksum field (`approved_sha256`, `approved_checksums`,
-      `authorized_...`). A request-level or answer-level field never counts:
-      choosing a refusal option must not approve the migration. Free text and
-      generic checksum fields are not proof.
+      option must carry the file's exact sum among the sums of an explicit
+      structured approved-checksum field (`approved_sha256`,
+      `approved_checksums`, `authorized_...`). A request-level or answer-level
+      field never counts: choosing a refusal option must not approve the
+      migration. Free text and generic checksum fields are not proof.
     * legacy decisions (created before the cutoff, closed set): the signed
-      scope (question, selected option, answer) may contain at most one
-      distinct full SHA-256; when present it must equal the file, and when
-      absent the decision is accepted with the warning
-      `décision héritée sans somme, liaison non vérifiée`; with a sum equal to
-      the file the warning is `décision héritée, liaison textuelle`. Several
-      distinct sums are refused.
+      scope (question, selected option, answer) may contain several full
+      SHA-256 sums; the decision is accepted when the file's sum (or the
+      carrier lot's frozen sum for a proven renumbering) is one of them, with
+      the warning `décision héritée, liaison textuelle` (naming the multiple
+      scope when there is more than one sum); when absent the decision is
+      accepted with the warning `décision héritée sans somme, liaison non
+      vérifiée`; when none of the signed sums matches the file the decision is
+      refused naming both sets of sums.
     For a proven renumbering the carrier lot's frozen file sum is accepted as
-    well as the renumbered file's current sum. Several distinct approved sums
-    are refused as ambiguous; an invalid approved field is refused; mismatch
-    names the file sum(s) and the signed sum(s).
+    well as the renumbered file's current sum. A partial or prefix sum never
+    counts; an invalid approved field is refused; mismatch names the file
+    sum(s) and the signed sum(s).
     """
     def verify(identifier, lot, option, checksum=None, frozen_checksum=None):
         from . import decisions
@@ -1887,34 +1902,24 @@ def decision_verifier(db, project, *, public_only=False):
                         "decision #%d signs no full sha256 checksum in an explicit "
                         "approved field (free text is not proof), not file sha256 %s"
                         % (int(identifier), ", ".join(accepted)))
-                if len(signed) > 1:
+                if not any(item in accepted for item in signed):
                     return _SignedDecisionRefusal(
                         "signed owner agreement attached to carrier lot required: "
-                        "decision #%d signs several sha256 sums (%s), ambiguous for "
-                        "file sha256 %s"
-                        % (int(identifier), ", ".join(signed), ", ".join(accepted)))
-                if signed[0] not in accepted:
-                    return _SignedDecisionRefusal(
-                        "signed owner agreement attached to carrier lot required: "
-                        "decision #%d signs sha256 %s, not file sha256 %s"
-                        % (int(identifier), signed[0], ", ".join(accepted)))
+                        + _signed_sums_mismatch(identifier, signed, accepted))
                 return True
             sums = _legacy_decision_checksums(view)
             if not sums:
                 return _SignedDecisionAcceptance(
                     "décision héritée sans somme, liaison non vérifiée (decision #%d)"
                     % int(identifier))
+            if not any(item in accepted for item in sums):
+                return _SignedDecisionRefusal(
+                    "signed owner agreement attached to carrier lot required: "
+                    + _signed_sums_mismatch(identifier, sums, accepted, legacy=True))
             if len(sums) > 1:
-                return _SignedDecisionRefusal(
-                    "signed owner agreement attached to carrier lot required: "
-                    "decision #%d's signed legacy scope mentions several sha256 sums (%s), "
-                    "ambiguous for file sha256 %s"
-                    % (int(identifier), ", ".join(sums), ", ".join(accepted)))
-            if sums[0] not in accepted:
-                return _SignedDecisionRefusal(
-                    "signed owner agreement attached to carrier lot required: "
-                    "decision #%d signs sha256 %s, not file sha256 %s"
-                    % (int(identifier), sums[0], ", ".join(accepted)))
+                return _SignedDecisionAcceptance(
+                    "%s, portée signée à %d sommes (decision #%d)"
+                    % (LEGACY_TEXT_BINDING_WARNING, len(sums), int(identifier)))
             return _SignedDecisionAcceptance(
                 "%s (decision #%d)"
                 % (LEGACY_TEXT_BINDING_WARNING, int(identifier)))

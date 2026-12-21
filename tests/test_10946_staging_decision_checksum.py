@@ -17,13 +17,16 @@ Arbitrage mesh-design du 2026-12-21 (#10946) : deux voies, une porte.
   n'approuve aucune somme. Le texte libre et les champs de somme génériques ne
   sont pas une preuve.
 * Décisions héritées (demande créée avant cette coupure, ensemble clos) :
-  exactement une somme SHA-256 complète distincte dans la portée signée
-  (question + option retenue + réponse) doit égaler le fichier -> acceptée
-  avec l'avertissement « décision héritée, liaison textuelle » ; plusieurs
-  sommes distinctes -> refus ; aucune somme -> acceptée avec l'avertissement
+  la portée signée (question + option retenue + réponse) peut citer plusieurs
+  sommes SHA-256 complètes ; le fichier est accepté si sa somme (ou celle du
+  porteur gelé pour une renumérotation) est l'une d'elles, avec
+  l'avertissement « décision héritée, liaison textuelle » (précisant la
+  portée multiple) ; aucune somme -> acceptée avec l'avertissement
   « décision héritée sans somme, liaison non vérifiée » (comportement 2.43.27
-  pour cet ensemble clos). Pas d'heuristique de négation ; les métadonnées de
-  preuve et les options rejetées sont exclues.
+  pour cet ensemble clos) ; aucune somme commune -> refus nommant les sommes.
+  Pas d'heuristique de négation ; les métadonnées de preuve et les options
+  rejetées sont exclues. Une somme partielle ou un préfixe ne compte jamais
+  (#10961).
 
 Une migration renumérotée prouvée accepte aussi la somme gelée du lot porteur
 (ancien numéro) en plus de la somme courante.
@@ -234,30 +237,33 @@ class DecisionChecksumBindingTests(unittest.TestCase):
             # arguments ne fait pas le liage au fichier.
             self.assertTrue(verifier(42, 10811, "a"))
 
-    def test_new_decision_several_distinct_approved_sums_refused_as_ambiguous(self):
+    def test_new_decision_several_approved_sums_membership(self):
+        # #10961 : une option affirmative qui porte plusieurs sommes approuvées
+        # autorise chaque fichier dont la somme exacte en fait partie ; une
+        # somme absente de la liste est refusée en nommant les sommes.
         other = hashlib.sha256(b"alternative file").hexdigest()
-        cases = (
-            ("selected option list", self.view(options=self.options(
-                [self.checksum, other], field="approved_checksums"))),
-            ("selected option and answer", self.view(
-                options=self.options(self.checksum),
-                extra_answer={"approved_sha256": other})),
-        )
-        for label, view in cases:
-            with self.subTest(label=label):
-                report = self.run_inventory(view)
-                if label == "selected option list":
-                    self.assertFalse(report["allowed"], report)
-                    reason = report["files"][0]["reason"]
-                    self.assertIn("decision #42", reason)
-                    self.assertIn("signs several sha256 sums", reason)
-                    self.assertIn("ambiguous", reason)
-                    self.assertIn(self.checksum, reason)
-                    self.assertIn(other, reason)
-                else:
-                    # Voie 1 : seul le champ de l'option retenue compte ;
-                    # un champ de réponse différent est ignoré.
-                    self.assertTrue(report["allowed"], report)
+        view = self.view(options=self.options(
+            [self.checksum, other], field="approved_checksums"))
+        report = self.run_inventory(view)
+        self.assertTrue(report["allowed"], report)
+        missing = hashlib.sha256(b"third file").hexdigest()
+        from ameesh import decisions
+        verifier = sm.decision_verifier(object(), "nexlink")
+        with mock.patch.object(decisions, "get", return_value=view), \
+             mock.patch.object(decisions, "require_current"), \
+             mock.patch.object(decisions, "verify_proof",
+                               return_value=(True, "verified")):
+            verdict = verifier(42, 10811, "a", missing)
+        self.assertFalse(verdict)
+        self.assertIn(self.checksum, verdict.reason)
+        self.assertIn(other, verdict.reason)
+        self.assertIn(missing, verdict.reason)
+        # Voie 1 : seul le champ de l'option retenue compte ; un champ de
+        # réponse différent est ignoré.
+        ignored = self.view(
+            options=self.options(self.checksum),
+            extra_answer={"approved_sha256": other})
+        self.assertTrue(self.run_inventory(ignored)["allowed"])
 
     def test_new_decision_answer_field_alone_does_not_authorize(self):
         view = self.view(
@@ -336,20 +342,40 @@ class DecisionChecksumBindingTests(unittest.TestCase):
         self.assertIn(signed_861, reason)
         self.assertNotIn("décision héritée", reason)
 
-    def test_legacy_decision_two_sums_refused_as_ambiguous(self):
+    def test_legacy_decision_two_sums_membership_and_missing_sum_refused(self):
+        # #10961 : décision héritée à plusieurs sommes (cas #262862) : chaque
+        # somme citée est acceptée par appartenance ; une somme absente est
+        # refusée en nommant les sommes du fichier et de la portée signée.
         other = hashlib.sha256(b"another legacy file").hexdigest()
         view = self.view(
             created_ts=LEGACY_TS,
             question="Autoriser 856 (sha256 %s) ou 861 (sha256 %s) ?"
                      % (self.checksum, other))
         report = self.run_inventory(view)
-        self.assertFalse(report["allowed"])
-        reason = report["files"][0]["reason"]
-        self.assertIn("decision #42", reason)
-        self.assertIn("several sha256 sums", reason)
-        self.assertIn("ambiguous", reason)
-        self.assertIn(self.checksum, reason)
-        self.assertIn(other, reason)
+        self.assertTrue(report["allowed"], report)
+        warnings = report["files"][0]["warnings"]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("décision héritée, liaison textuelle", warnings[0])
+        self.assertIn("portée signée à 2 sommes", warnings[0])
+        self.assertIn("decision #42", warnings[0])
+        self.assertEqual(report["warnings"], warnings)
+        from ameesh import decisions
+        third = hashlib.sha256(b"third legacy file").hexdigest()
+        verifier = sm.decision_verifier(object(), "nexlink")
+        with mock.patch.object(decisions, "get", return_value=view), \
+             mock.patch.object(decisions, "require_current"), \
+             mock.patch.object(decisions, "verify_proof",
+                               return_value=(True, "verified")):
+            accepted_other = verifier(42, 10811, "a", other)
+            refused = verifier(42, 10811, "a", third)
+        self.assertTrue(accepted_other)
+        self.assertIn("portée signée à 2 sommes", accepted_other.warning)
+        self.assertFalse(refused)
+        self.assertIn("decision #42", refused.reason)
+        self.assertIn(self.checksum, refused.reason)
+        self.assertIn(other, refused.reason)
+        self.assertIn(third, refused.reason)
+        self.assertNotIn("décision héritée", refused.reason)
 
     def test_legacy_decision_no_sum_accepted_with_unverified_warning(self):
         # Complément d'arbitrage mesh-design (#263970) : l'ensemble clos des
