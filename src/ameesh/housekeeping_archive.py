@@ -17,7 +17,14 @@ what removing it would lose, then removes it like a kept merged worktree
   that a file staged then modified again (`MM`) keeps both contents
   (cx2, B/P1 on b5195435: `git diff HEAD` lost the staged one); restored by
   `git apply --index` of the first, then `git apply` of the second, on the
-  recorded HEAD; a conflicted index (unmerged entries) is refused;
+  recorded HEAD;
+- `conflicts/` (#10954) when the index has unmerged entries: those paths are
+  left out of both patches and archived whole — `blobs/<sha>` holds the stage
+  blobs 1/2/3 listed by `git ls-files -u`, `files.tar.gz` a raw copy of the
+  conflicted working-tree files (markers included), `paths` and `index-info`
+  the unmerged entries, and `restore.sh` writes the blobs back and restores
+  the index stages (called by the restore command). Past the archive delay
+  the rule removes the worktree instead of keeping it forever;
 - `untracked.tar.gz`: the untracked files and the ignored ones, outside the
   regenerable build output (`artifacts` rules: node_modules, target) and the
   cache directories (`EXCLUDED_NAMES`; #3734: a file or a link so named is
@@ -26,8 +33,9 @@ what removing it would lose, then removes it like a kept merged worktree
   commits no remote holds survive the removal; absent when every commit of
   HEAD is on a remote (an empty bundle is refused by git). Fetched back with
   `git fetch <archive>/HEAD.bundle HEAD:refs/heads/<name>`;
-- `manifest.json`: path, branch, HEAD, lot, `git status`, the archived files,
-  sizes, the bundle and its commit count, and `retain_until_ts`
+- `manifest.json`: path, branch, HEAD, lot, `git status`, the archived files
+  and conflicts (paths, stages, raw copies), sizes, the bundle and its commit
+  count, and `retain_until_ts`
   (`policy.housekeeping.dirty_archive_retention`).
 
 Archives live under `<state>/.menage/worktree-archives/` (mode 0700: an
@@ -61,9 +69,10 @@ UNMERGED = frozenset(("DD", "AU", "UD", "UA", "DU", "AA", "UU"))
 EXCLUDED_NAMES = frozenset((
     ".cache", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
     ".gradle", ".turbo", ".next", ".parcel-cache", ".venv", ".tox", ".nox"))
-# #6605: the default ceiling bounds copied untracked/ignored files only.
-# Bundle and patches preserve large tracked trees without copying them whole.
-# An explicit max_bytes still bounds the entire archive payload.
+# #6605/#10954: the default ceiling bounds copied untracked/ignored files and
+# conflicted working copies and stage blobs only. Bundle and patches preserve
+# large tracked trees without copying them whole. An explicit max_bytes still
+# bounds the entire archive payload.
 MAX_BYTES = 512 * 1024 ** 2
 MAX_FILES = 20_000
 #: a `.partial-` directory older than this is a crashed pass: deleted
@@ -226,6 +235,136 @@ def status_entries(path: str, *, timeout: float = GIT_TIMEOUT) -> list[str]:
     return out
 
 
+def _safe_conflict_path(rel: str) -> bool:
+    """A conflicted path is a safe tar/update-index name: relative, no empty,
+    `.` or `..` component and never inside `.git`."""
+    if not rel or rel.startswith("/") or "\0" in rel:
+        return False
+    parts = rel.split("/")
+    return all(part not in ("", ".", "..", ".git") for part in parts)
+
+
+#: restores the conflicted index stages and raw copies of `conflicts/` into
+#: the worktree given as `$1`; the blob file names are their Git SHA so a
+#: differing hash refuses instead of writing a wrong stage.
+_CONFLICT_RESTORE = """#!/usr/bin/env bash
+set -euo pipefail
+target="$1"
+here="$(cd "$(dirname "$0")" && pwd)"
+for blob in "$here"/blobs/*; do
+    [ -f "$blob" ] || continue
+    sha="$(basename "$blob")"
+    got="$(git -C "$target" hash-object -w "$blob")"
+    if [ "$got" != "$sha" ]; then
+        echo "conflicted blob $sha hashes to $got" >&2
+        exit 1
+    fi
+done
+if [ -f "$here/files.tar.gz" ]; then
+    tar -xzf "$here/files.tar.gz" -C "$target"
+fi
+if [ -s "$here/paths" ]; then
+    git -C "$target" update-index --force-remove -z --stdin < "$here/paths"
+fi
+if [ -s "$here/index-info" ]; then
+    git -C "$target" update-index -z --index-info < "$here/index-info"
+fi
+"""
+
+
+def unmerged_stage_entries(path: str, *, timeout: float = GIT_TIMEOUT) -> list[dict]:
+    """`git ls-files -u -z` parsed as `path`, `mode`, `sha`, `stage` (1/2/3)
+    records; a malformed entry, an unsafe path or a gitlink refuses (#10954)."""
+    raw = _git(path, "ls-files", "-u", "-z", timeout=timeout).stdout
+    out: list[dict] = []
+    for field in raw.split(b"\0"):
+        if not field:
+            continue
+        meta, sep, name = field.partition(b"\t")
+        parts = meta.decode("ascii", "replace").split(" ") if sep else []
+        if len(parts) != 3 or not re.fullmatch(r"[0-7]{6}", parts[0]) \
+                or not re.fullmatch(r"[0-9a-f]{40,64}", parts[1]) \
+                or parts[2] not in ("1", "2", "3"):
+            raise ArchiveRefused("unmerged index entry unreadable (%r)" % field[:120])
+        rel = os.fsdecode(name)
+        if not _safe_conflict_path(rel):
+            raise ArchiveRefused("unsafe unmerged path (%r)" % rel[:120])
+        if parts[0] == "160000":
+            raise ArchiveRefused("unmerged gitlink cannot be archived (%s)" % rel)
+        out.append({"path": rel, "mode": parts[0], "sha": parts[1],
+                    "stage": int(parts[2])})
+    return out
+
+
+def _conflicts_plan(path: str, status_codes: dict[str, str], records: list[dict],
+                    *, timeout, check) -> tuple[list[dict], dict[str, int],
+                                                list[str], int]:
+    """Describes the unmerged paths to archive: their stage blobs 1/2/3, the
+    raw working-tree copy when the path exists (file or link), and the total
+    bytes to copy (unique stage blobs plus raw regular files). Refuses rather
+    than losing an unreadable or non-regular conflicted path."""
+    grouped: dict[str, list[dict]] = {}
+    seen: set[tuple[str, int]] = set()
+    for rec in records:
+        key = (rec["path"], rec["stage"])
+        if key in seen:
+            raise ArchiveRefused("duplicate unmerged stage %d (%s)" % (
+                rec["stage"], rec["path"]))
+        seen.add(key)
+        grouped.setdefault(rec["path"], []).append(rec)
+    paths = sorted(set(status_codes) | set(grouped))
+    blob_sizes: dict[str, int] = {}
+    conflicts: list[dict] = []
+    raw_files: list[str] = []
+    raw_bytes = 0
+    for rel in paths:
+        if not _safe_conflict_path(rel):
+            raise ArchiveRefused("unsafe unmerged path (%r)" % rel[:120])
+        stages = sorted(grouped.get(rel, ()), key=lambda rec: rec["stage"])
+        for rec in stages:
+            sha = rec["sha"]
+            if sha in blob_sizes:
+                continue
+            check()
+            raw_size = _git(path, "cat-file", "-s", sha, timeout=timeout()).stdout.strip()
+            try:
+                blob_sizes[sha] = int(raw_size)
+            except ValueError as exc:
+                raise ArchiveRefused("unmerged blob size unreadable (%s: %r)" % (
+                    sha[:12], raw_size[:40])) from exc
+        full = os.path.join(path, rel)
+        try:
+            present = os.lstat(full)
+        except (FileNotFoundError, NotADirectoryError):
+            kind = "missing"
+        except OSError as exc:
+            raise ArchiveRefused("%s unreadable (%s)" % (
+                rel, exc.strerror or exc)) from exc
+        else:
+            if stat.S_ISLNK(present.st_mode):
+                kind = "symlink"
+            elif stat.S_ISREG(present.st_mode):
+                kind = "file"
+                raw_bytes += present.st_size
+            elif stat.S_ISDIR(present.st_mode):
+                raise ArchiveRefused("unmerged path %s is a directory" % rel)
+            else:
+                raise ArchiveRefused("%s is neither a file nor a link" % rel)
+        if kind != "missing":
+            raw_files.append(rel)
+        conflicts.append({
+            "path": rel,
+            "status": status_codes.get(rel, ""),
+            "stages": [{
+                "stage": rec["stage"], "mode": rec["mode"], "sha": rec["sha"],
+                "blob": "conflicts/blobs/" + rec["sha"],
+            } for rec in stages],
+            "working_copy": kind,
+            "raw": rel if kind != "missing" else None,
+        })
+    return conflicts, blob_sizes, raw_files, sum(blob_sizes.values()) + raw_bytes
+
+
 def _excluded(top: str, rel: str, rules) -> bool:
     """`rel` (relative to `top`) is inside a cache or a build output dir."""
     parts = rel.rstrip("/").split("/")
@@ -379,7 +518,8 @@ def archive(path: str, root: str, *, rules=(), lot=None, state: str = "",
             deadline: float | None = None) -> dict:
     """Archives the worktree `path` under `root` (created 0700). Returns
     `archive` (its directory), `bytes` (on disk), `patch_bytes`, `files`
-    (untracked archived), `tracked` (tracked entries changed), `commits`
+    (untracked archived), `tracked` (tracked entries changed), `conflicts`
+    (#10954: unmerged index paths archived whole), `conflict_bytes`, `commits`
     (#4442: commits of HEAD absent from every remote, bundled) and
     `retain_until_ts`. `ArchiveRefused` when it cannot be whole: nothing is
     left behind (the partial directory is deleted)."""
@@ -409,15 +549,31 @@ def archive(path: str, root: str, *, rules=(), lot=None, state: str = "",
     entries = status_entries(path, timeout=_timeout())
     tracked = [e for e in entries if not e.startswith("?? ")]
     unmerged = [e for e in tracked if e[:2] in UNMERGED]
+    # #10954: a conflicted index is archived whole (stage blobs 1/2/3 and raw
+    # working copies) instead of refusing the worktree forever. Those paths
+    # are excluded from both patch layers, which cannot represent them.
+    conflicts: list[dict] = []
+    blob_sizes: dict[str, int] = {}
+    raw_files: list[str] = []
+    conflict_bytes = 0
     if unmerged:
-        raise ArchiveRefused("unmerged index entries (%s)" % unmerged[0])
+        records = unmerged_stage_entries(path, timeout=_timeout())
+        conflicts, blob_sizes, raw_files, conflict_bytes = _conflicts_plan(
+            path, {e[3:]: e[:2] for e in unmerged}, records,
+            timeout=_timeout, check=_check)
+    exclude: tuple[str, ...] = ()
+    if conflicts:
+        exclude = ("--", ".", *(":(exclude,literal)" + item["path"]
+                                for item in conflicts))
+    normal = [e for e in tracked if e[:2] not in UNMERGED]
     diff = ("diff", "--binary", "--no-ext-diff", "--no-textconv")
-    staged = _git(path, *diff, "--cached", "HEAD", timeout=_timeout()).stdout
-    unstaged = _git(path, *diff, timeout=_timeout()).stdout
+    staged = _git(path, *diff, "--cached", "HEAD", *exclude,
+                  timeout=_timeout()).stdout
+    unstaged = _git(path, *diff, *exclude, timeout=_timeout()).stdout
     # every change of a layer must show in that layer's patch: else git says
     # something we do not understand, and the worktree stays
     for layer, column, patch in (("staged", 0, staged), ("unstaged", 1, unstaged)):
-        changed = [e for e in tracked if e[column] not in " ?"]
+        changed = [e for e in normal if e[column] not in " ?"]
         if changed and not patch:
             raise ArchiveRefused("%s changes absent from their patch (%s)" % (
                 layer, changed[0]))
@@ -429,10 +585,14 @@ def archive(path: str, root: str, *, rules=(), lot=None, state: str = "",
     size = _size(path, files, check=_check)
     if size > max_bytes:
         raise ArchiveRefused("%d untracked bytes to archive (limit %d)" % (size, max_bytes))
-    # Explicit caller limits retain their whole-payload semantics.
-    if total_limit is not None and size + len(staged) + len(unstaged) > total_limit:
+    if size + conflict_bytes > max_bytes:
         raise ArchiveRefused("%d bytes to archive (limit %d)" % (
-            size + len(staged) + len(unstaged), total_limit))
+            size + conflict_bytes, max_bytes))
+    # Explicit caller limits retain their whole-payload semantics.
+    if total_limit is not None and (size + conflict_bytes + len(staged)
+                                    + len(unstaged) > total_limit):
+        raise ArchiveRefused("%d bytes to archive (limit %d)" % (
+            size + conflict_bytes + len(staged) + len(unstaged), total_limit))
     # #4442 : les commits qu'aucune branche distante ne porte partent dans
     # `HEAD.bundle`, sinon retirer le worktree perdrait ce travail. Le compte
     # est lu avant de créer le dossier partiel (un bundle vide est refusé par
@@ -469,6 +629,38 @@ def archive(path: str, root: str, *, rules=(), lot=None, state: str = "",
                 if sorted(m.name for m in tar.getmembers()) != sorted(
                         os.path.normpath(rel) for rel in files):
                     raise ArchiveRefused("untracked.tar.gz does not hold every file")
+        if conflicts:
+            cdir = os.path.join(partial, "conflicts")
+            bdir = os.path.join(cdir, "blobs")
+            os.makedirs(bdir, mode=0o700)
+            for sha in sorted(blob_sizes):
+                _check()
+                data = _git(path, "cat-file", "blob", sha, timeout=_timeout()).stdout
+                if len(data) != blob_sizes[sha]:
+                    raise ArchiveRefused("unmerged blob %s changed size" % sha[:12])
+                _write(os.path.join(bdir, sha), data)
+            if raw_files:
+                tar_path = os.path.join(cdir, "files.tar.gz")
+                with tarfile.open(tar_path, "w:gz") as tar:
+                    for rel in raw_files:
+                        _check()
+                        tar.add(os.path.join(path, rel), arcname=rel, recursive=False)
+                with open(tar_path, "rb") as fh:
+                    os.fsync(fh.fileno())
+                with tarfile.open(tar_path, "r:gz") as tar:
+                    if sorted(m.name for m in tar.getmembers()) != sorted(
+                            os.path.normpath(rel) for rel in raw_files):
+                        raise ArchiveRefused(
+                            "conflicts/files.tar.gz does not hold every conflicted file")
+            index_info = b"".join(
+                ("%s %s %d\t" % (stage["mode"], stage["sha"], stage["stage"])).encode("ascii")
+                + os.fsencode(item["path"]) + b"\0"
+                for item in conflicts for stage in item["stages"])
+            paths_file = b"".join(os.fsencode(item["path"]) + b"\0"
+                                  for item in conflicts)
+            _write(os.path.join(cdir, "index-info"), index_info)
+            _write(os.path.join(cdir, "paths"), paths_file)
+            _write(os.path.join(cdir, "restore.sh"), _CONFLICT_RESTORE.encode())
         if commits:
             bundle_path = os.path.join(partial, "HEAD.bundle")
             _check()
@@ -480,31 +672,38 @@ def archive(path: str, root: str, *, rules=(), lot=None, state: str = "",
                 raise ArchiveRefused("HEAD.bundle not written (%s)" % exc) from exc
             _check()
             _git(path, "bundle", "verify", bundle_path, timeout=_timeout())
-            if total_limit is not None and size + len(staged) + len(unstaged) + bundle_bytes > total_limit:
+            if total_limit is not None and (
+                    size + conflict_bytes + len(staged) + len(unstaged)
+                    + bundle_bytes > total_limit):
                 raise ArchiveRefused("%d bytes to archive (limit %d)" % (
-                    size + len(staged) + len(unstaged) + bundle_bytes, total_limit))
+                    size + conflict_bytes + len(staged) + len(unstaged) + bundle_bytes,
+                    total_limit))
         ref = _restore_ref(name)
         restore = (["git -C %s fetch %s/HEAD.bundle HEAD:refs/heads/%s"
                     % (repo or "<repo>", final, ref)]
                    if commits else []) + [
             "git worktree add --detach <path> %s" % (ref if commits else head or "<HEAD>")]
+        restore_parts = restore \
+            + (["git -C <path> apply --index --binary %s/staged.patch" % final]
+               if staged else []) \
+            + (["git -C <path> apply --binary %s/unstaged.patch" % final]
+               if unstaged else []) \
+            + (["tar -xzf %s/untracked.tar.gz -C <path>" % final] if files else [])
+        if conflicts:
+            restore_parts.append("bash %s/conflicts/restore.sh <path>" % final)
         manifest = {
             "schema": "ameesh-worktree-archive/1", "path": path, "branch": branch,
             "head": head, "repo": repo, "lot": lot, "lot_state": state,
             "archived_ts": now, "retain_until_ts": now + float(retention_s),
             "status": entries, "untracked": files, "untracked_bytes": size,
             "patch_bytes": len(staged) + len(unstaged),
+            "conflicts": conflicts, "conflict_files": raw_files,
+            "conflict_blobs": sorted(blob_sizes), "conflict_bytes": conflict_bytes,
             "commits": commits, "bundle": "HEAD.bundle" if commits else None,
             "bundle_bytes": bundle_bytes, "restore_ref": ref if commits else None,
             # dev3 B2: `git apply` refuses an empty patch (exit 128): only
             # the layers that hold something are in the command
-            "restore": " && ".join(
-                restore
-                + (["git -C <path> apply --index --binary %s/staged.patch" % final]
-                   if staged else [])
-                + (["git -C <path> apply --binary %s/unstaged.patch" % final]
-                   if unstaged else [])
-                + (["tar -xzf %s/untracked.tar.gz -C <path>" % final] if files else []))}
+            "restore": " && ".join(restore_parts)}
         _write(os.path.join(partial, "manifest.json"),
                (json.dumps(manifest, indent=1, sort_keys=True) + "\n").encode())
         _fsync_dir(partial)
@@ -519,6 +718,7 @@ def archive(path: str, root: str, *, rules=(), lot=None, state: str = "",
         raise
     return {"archive": final, "bytes": disk_bytes(final),
             "patch_bytes": len(staged) + len(unstaged),
+            "conflicts": len(conflicts), "conflict_bytes": conflict_bytes,
             "files": len(files), "tracked": len(tracked),
             "commits": commits, "bundle_bytes": bundle_bytes,
             "retain_until_ts": manifest["retain_until_ts"]}
