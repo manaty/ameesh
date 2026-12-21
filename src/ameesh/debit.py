@@ -4085,11 +4085,20 @@ def capacity(*, agents: Iterable[Mapping[str, Any]],
         # en vol du dépôt (tous ses occupants le retiennent alors)
         reason = ("cap" if blockers and all(b.get("reason") == "cap" for b in blockers)
                   else "overlap")
+        short_packet_wait = all(int(b["id"]) in short_packet_waits
+                                for b in blockers)
+        # #10982 : un lot que seuls retiennent des lots `waiting_human` (ou,
+        # pour les autres, un paquet attendu depuis moins de 2 h) attend un
+        # humain, pas un geste d'agent.
+        human = [_human_wait(b["state"]) for b in delayed]
+        human_wait = (not short_packet_wait and any(human)
+                      and all(waits or int(b["id"]) in short_packet_waits
+                              for b, waits in zip(delayed, human)))
         footprint_by.setdefault(project, []).append({
             "lot": ident, "state": lot.get("state") or "",
             "reason": reason, "blockers": delayed,
-            "short_packet_wait": all(int(b["id"]) in short_packet_waits
-                                     for b in blockers)})
+            "short_packet_wait": short_packet_wait,
+            "human_wait": human_wait})
     startable = [dict(lot) for lot in startable or ()
                  if int(lot["id"]) not in footprint]
     startable_by: dict[str, list[int]] = {}
@@ -4292,9 +4301,12 @@ def capacity(*, agents: Iterable[Mapping[str, Any]],
         # garde d'empreinte est du travail réel : l'alerte le nomme et porte
         # son geste (#4561).
         active_footprint = [row for row in entry["footprint_lots"]
-                            if not row["short_packet_wait"]]
+                            if not row["short_packet_wait"]
+                            and not row["human_wait"]]
         entry["footprint_packet_wait_lots"] = [row for row in entry["footprint_lots"]
                                                 if row["short_packet_wait"]]
+        entry["footprint_human_wait_lots"] = [row for row in entry["footprint_lots"]
+                                              if row["human_wait"]]
         pending = entry["startable_lots"] or active_footprint
         # #8199 : une fenêtre non échue tait le repli (quiet_s ne le voyait
         # pas), mais jamais la prise d'un lot qui attend.
@@ -4318,7 +4330,9 @@ def capacity(*, agents: Iterable[Mapping[str, Any]],
         if (gating_ok and repos_part is not None and entry["wakeable"]
                 and entry["idle_share"] >= float(repos_part)
                 and (entry["roadmap_exhausted"] is None or pending)
-                and (pending or fallback or not entry["footprint_packet_wait_lots"])
+                and (pending or fallback
+                     or not (entry["footprint_packet_wait_lots"]
+                             or entry["footprint_human_wait_lots"]))
                 and not fresh and not fallback_held):
             alerts.append({
                 "project": project, "idle": entry["idle"],
@@ -5497,6 +5511,11 @@ def _capacity_text(cap: Mapping[str, Any] | None) -> list[str]:
         if row.get("footprint_packet_wait_lots"):
             parts.append("%d empreinte(s) : paquet attendu depuis moins de 2 h"
                          % len(row["footprint_packet_wait_lots"]))
+        for waiting in row.get("footprint_human_wait_lots") or ():
+            # #10982 : nommé, l'attente est celle d'un humain
+            parts.append("#%d en attente humaine (empreinte de %s)" % (
+                int(waiting["lot"]), ", ".join(
+                    "#%d" % int(b["id"]) for b in waiting.get("blockers") or ())))
         if row.get("idle_agent_hours_footprint"):
             parts.append("%.1f h-agent retenues par empreinte"
                          % float(row["idle_agent_hours_footprint"]))

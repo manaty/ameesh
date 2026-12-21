@@ -194,6 +194,26 @@ class TriggerTest(unittest.TestCase):
                 else:
                     self.assertIn("moins de 2 h", " ".join(debit._capacity_text(cap)))
 
+    def test_human_wait_blockers_are_not_an_agent_gesture(self):
+        # #10982, témoin nexlink #10808 retenu par #10806 (décision #264358) :
+        # un lot que seuls des lots `waiting_human` retiennent attend un
+        # humain ; `--check` ne sort pas 2 pour lui, et le texte le dit.
+        lots = [{"id": 12, "app": "ameesh", "state": "intake"},
+                {"id": 9, "app": "ameesh", "state": "waiting_human"},
+                {"id": 10, "app": "ameesh", "state": "qa"}]
+        cap = measure(team(2, 8), open_lots=lots,
+                      footprint={12: [{"id": 9}, {"id": 10}]},
+                      packet_waits=[{"lot": 10, "packet_wait_since_ts": T - H}])
+        self.assertEqual(cap["alerts"], [])
+        self.assertEqual([row["lot"] for row in
+                          cap["projects"][0]["footprint_human_wait_lots"]], [12])
+        self.assertIn("attente humaine", " ".join(debit._capacity_text(cap)))
+        # un bloqueur au travail d'agent garde le lot actionnable
+        cap = measure(team(2, 8), open_lots=lots,
+                      footprint={12: [{"id": 9}, {"id": 10}]})
+        self.assertEqual(cap["alerts"][0]["footprint_lots"][0]["lot"], 12)
+        self.assertEqual(cap["projects"][0]["footprint_human_wait_lots"], [])
+
     def test_other_blocker_keeps_footprint_actionable(self):
         cap = measure(team(2, 8),
                       open_lots=[{"id": 12, "app": "ameesh", "state": "intake"}],
