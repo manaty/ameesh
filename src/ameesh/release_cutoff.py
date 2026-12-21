@@ -4344,7 +4344,7 @@ def report_recipients(cfg, db, project: ProjectRelease) -> list[str]:
 
 def send_report(cfg, db, project: ProjectRelease, body: str, payload: dict,
                 *, urgent: bool = False, info: bool = False,
-                also: tuple = ()) -> dict[str, bool]:
+                also: tuple = (), also_info: bool = False) -> dict[str, bool]:
     """Mail a release report and write it in the project's own thread.
 
     #6014: the mailbox alone left a missed cutoff invisible in the project's
@@ -4362,19 +4362,29 @@ def send_report(cfg, db, project: ProjectRelease, body: str, payload: dict,
     #10453: `info` marks a report that asks no gesture (release done, staging
     queued, nothing new, retried next tick): the recipient reads it at its
     next turn without being woken. An urgent report is never passive.
+    #10957: `info` applies to the project's report recipients (report + pilot);
+    # a recipient in `also` is woken (the staging handoff asks that agent a
+    # gesture) unless `also_info=True` keeps that copy passive too.
     """
     from . import fil
-    payload = {**(payload or {}), **({"urgent": True} if urgent else
-                                     {"info": True} if info else {})}
-    recipients = report_recipients(cfg, db, project)
-    recipients += [name for name in also if name and name not in recipients]
+    payload = dict(payload or {})
+    normal = report_recipients(cfg, db, project)
+    also_set = {name for name in also if name}
+    extra = [name for name in also_set if name not in normal]
     delivered: dict[str, bool] = {}
-    for recipient in recipients:
+    for recipient in normal + extra:
+        # #10957 (relecture ameesh-cx2) : le rôle actif de `also` prime sur le
+        # rapport quand les deux listes se recouvrent (bureau aussi pilote ou
+        # rapport configuré) ; `also_info=True` rend la copie passive à part.
+        flags = ({"urgent": True} if urgent else
+                 {"info": True} if info and (recipient not in also_set or also_info)
+                 else {})
+        message_payload = {**payload, **flags}
         try:
             # The thread write is explicit below, in the release project:
             # `mail.send` would otherwise derive the sender's project.
             message_id = mail.send(db, work.SYSTEM_SENDER, recipient, body, kind="event",
-                                   payload=payload, thread=False)
+                                   payload=message_payload, thread=False)
         except Exception as exc:  # a report failure never undoes a release
             delivered[recipient] = False
             print("release: report not delivered to %s: %s" % (recipient, exc),

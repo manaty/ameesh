@@ -244,11 +244,14 @@ class TransferTest(PgTestCase):
         for lot in (self.holder, self.member):
             self.assertIn("frozen " + "f" * 40, self.events(lot)[-1])
         self.assertEqual(self.notices, [(self.holder["id"], self.member["id"])])
-        mails = self.db.query("SELECT recipient, body FROM agent_mailbox"
+        mails = self.db.query("SELECT recipient, body, payload FROM agent_mailbox"
                               " WHERE work_item_id = %s ORDER BY id", (str(self.holder["id"]),))
         self.assertEqual([row["recipient"] for row in mails], ["dev-holder", "pilot"])
         self.assertIn("cédée au lot prêt #%s (P2, gel %s)" % (self.member["id"], "f" * 40),
                       mails[0]["body"])
+        # #10957 : « aucun geste n'est requis » → avis passif pour les deux.
+        for row in mails:
+            self.assertIs(row["payload"].get("info"), True)
 
     def assertRefused(self, why):
         with self.assertRaisesRegex(work.WorkError,

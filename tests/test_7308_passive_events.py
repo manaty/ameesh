@@ -89,6 +89,13 @@ class VerdictTest(unittest.TestCase):
                 ("success", armed, "lot/1-test")):
             self.assertNotIn("info", self.verdict(status, pub, branch))
 
+    def test_10957_green_train_head_is_info_but_red_keeps_the_wake(self):
+        # #10957 : le train mène sa CI et sa fusion ; le vert est lu au tour
+        # suivant, sans réveiller le porteur du lot. Un rouge reste actif.
+        train = "integration/train-20261220-0600-abc"
+        self.assertTrue(self.verdict("success", {}, train)["info"])
+        self.assertNotIn("info", self.verdict("failure", {}, train))
+
     def test_green_packet_already_merged_at_its_head_is_info(self):
         # #10453: the pass merged the head before the CI watcher read the
         # verdict; the merge mark closed the arming, nothing is left to carry.

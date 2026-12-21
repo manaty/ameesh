@@ -1474,12 +1474,13 @@ def verify_attestation(project, pending, data):
     return "ok", {"runs": evidence, "migrations": data.get("migrations") or []}
 
 
-def _announce(cfg, db, project, body, report, *, urgent=True, also=None):
+def _announce(cfg, db, project, body, report, *, urgent=True, also=None,
+              info=False, also_info=False):
     if db is None:
         return {}
     recipients = (project.staging_handoff,) if also is None else tuple(also)
     return rc.send_report(cfg, db, project, body, report, urgent=urgent,
-                          also=recipients)
+                          info=info, also=recipients, also_info=also_info)
 
 
 def _handoff_delivered(delivery, recipient) -> bool:
@@ -2210,9 +2211,11 @@ def _handoff_open(cfg, db, project, pending, now, save):
             # The tag is out: the wait still runs and the next tick retries.
             pending["handoff"]["lot_error"] = str(exc)
         save()
+    # #10957 : le pilote reçoit l'avis pour information (passif) ; le bureau,
+    # qui applique le staging et atteste, reste réveillé.
     delivery = _announce(cfg, db, project, _handoff_body(pending),
                          dict(pending, result="waiting-attestation"), urgent=False,
-                         also=(pending["handoff"]["to"],))
+                         info=True, also=(pending["handoff"]["to"],))
     if _handoff_delivered(delivery, pending["handoff"]["to"]):
         pending["handoff"]["reported"] = True
         save()
@@ -2233,7 +2236,7 @@ def _handoff_reannounce(cfg, db, project, pending, save):
     recipient = handoff.get("to") or project.staging_handoff
     delivery = _announce(cfg, db, project, _handoff_body(pending),
                          dict(pending, result="waiting-attestation"), urgent=False,
-                         also=(recipient,))
+                         info=True, also=(recipient,))
     if _handoff_delivered(delivery, recipient):
         handoff["reported"] = True
         save()
@@ -2381,7 +2384,8 @@ def _close(cfg, db, project, slot, pending, result, save):
             skipped["actor"], skipped["reason"] or "sans raison")
     if pending.get("handoff"):
         _close_handoff_lot(db, pending, body)
-    _announce(cfg, db, project, body, report, urgent=result == "staging-unattested")
+    urgent = result == "staging-unattested"
+    _announce(cfg, db, project, body, report, urgent=urgent, info=not urgent)
     return report
 
 

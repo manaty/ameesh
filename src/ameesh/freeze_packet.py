@@ -248,7 +248,9 @@ def notify_pilots(db, item: dict, head: str, matches, *, actor: str = "") -> lis
         try:
             mail.send(db, work.SYSTEM_SENDER, recipient, body, kind="event",
                       work_item_id=str(lot),
-                      payload={"freeze_packet_pushed": {
+                      # #10957 : « Aucun geste n'est demandé de plus au
+                      # pilote » — avis passif, sans réveil.
+                      payload={"info": True, "freeze_packet_pushed": {
                           "lot": lot, "head": head,
                           "carriers": [
                               {"package_id": int(m["package_id"]),
