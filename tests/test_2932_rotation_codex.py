@@ -112,12 +112,32 @@ class RotationCodexTest(PgTestCase):
         self.assertEqual(worker.last_turn_context_reread(), (60_000, FIL))
         self.assertFalse(worker.context_rotation_due())
 
+    def test_cumul_au_dela_du_seuil_ne_tourne_pas(self):
+        """#10958 : 600 k cumulés > seuil de session (150 k) mais contexte
+        à 60 k sous le plafond (400 k) : pas de rotation."""
+        _journal(self.sessions, FIL, [60_000] * 10)
+        worker = self._worker("cx-cumul")
+        for _ in range(3):
+            self.assertTrue(self._tour(worker))
+        self.assertGreaterEqual(worker.session_tokens, worker.session_max_tokens())
+        self.assertGreaterEqual(worker.session_turns, 3)
+        self.assertFalse(worker.context_rotation_due())
+        self.assertFalse(worker.rotation_due())
+        with mock.patch.object(worker, "_rotate") as rotation:
+            self.assertFalse(worker.maybe_rotate())
+            rotation.assert_not_called()
+
     def test_un_dernier_appel_au_dela_du_plafond_tourne(self):
         _journal(self.sessions, FIL, [60_000] * 9 + [450_000])
         worker = self._worker("cx-gros")
         self.assertTrue(self._tour(worker))
         self.assertEqual(worker.last_turn_context_reread(), (450_000, FIL))
         self.assertTrue(worker.context_rotation_due())
+        with mock.patch.object(worker, "_rotate", return_value=True) as rotation, \
+                mock.patch.object(worker, "_rotation_allowed", return_value=True):
+            self.assertTrue(worker.maybe_rotate())
+            rotation.assert_called_once()
+            self.assertIn("context cap", rotation.call_args[0][0])
 
     def test_journal_illisible_ne_tourne_pas_sur_la_somme(self):
         """Sans journal, le grand livre garde la somme (alerte), mais la

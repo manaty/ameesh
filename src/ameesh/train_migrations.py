@@ -749,7 +749,10 @@ class Allocator:
                    member["id"],
                    member["priority"], frozen or "inconnu", holder["id"]))
         for recipient in recipients:
+            # #10957 : le corps dit « aucun geste n'est requis » — avis passif,
+            # lu au tour suivant sans réveiller un agent endormi.
             mail.send(tx, "ameesh", recipient, body, work_item_id=str(holder["id"]),
+                      payload={"info": True},
                       after_commit=after,
                       idempotency_key="train-migration-transfer:%s:%s:%s:%s" % (
                           label, holder["id"], member["id"], recipient))

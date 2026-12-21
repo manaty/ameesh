@@ -266,19 +266,106 @@ class ArchiveThenRemoveTest(_ArchiveRepo):
                     _git("status", "--porcelain", cwd=target),
                     _git("status", "--porcelain", cwd=wt))
 
-    def test_conflicted_index_refused(self):
-        wt = self.add_worktree("lot-12")
-        _write(os.path.join(self.main, "f.txt"), text="main side\n")
+    def test_conflicted_payload_over_the_limit_keeps_without_archive(self):
+        """#10954 : les étapes et la copie brute comptent dans la limite ;
+        au-delà, le worktree reste gardé et aucune archive partielle ne reste."""
+        _write(os.path.join(self.main, "f.txt"), text="base\n")
         _git("add", "f.txt", cwd=self.main)
-        _git("commit", "-q", "-m", "main side", cwd=self.main)
+        _git("commit", "-q", "-m", "base f.txt", cwd=self.main)
+        wt = self.add_worktree("lot-14")
+        _write(os.path.join(self.main, "f.txt"), text="main side\n")
+        _git("commit", "-q", "-am", "main side", cwd=self.main)
         _write(os.path.join(wt, "f.txt"), text="lot side\n")
         _git("commit", "-q", "-am", "lot side", cwd=wt)
         subprocess.run(["git", "-C", wt, "merge", "-q", "main"], capture_output=True,
                        env=dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
                                 GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t"))
-        with self.assertRaisesRegex(ha.ArchiveRefused, "unmerged"):
-            ha.archive(wt, self.archives, retention_s=RETENTION)
+        with mock.patch.object(ha, "MAX_BYTES", 4):
+            with self.assertRaisesRegex(ha.ArchiveRefused, "bytes to archive"):
+                ha.archive(wt, self.archives, retention_s=RETENTION)
+        self.assertTrue(os.path.isdir(wt))
         self.assertFalse(os.path.exists(self.archives) and os.listdir(self.archives))
+
+    def test_conflicted_index_archived_and_restored(self):
+        """#10954 : un index en conflit n'est plus refusé à vie : les étapes
+        1/2/3 et la copie brute du fichier en conflit sont archivées, les
+        autres couches restent dans leurs patchs, et la restauration
+        reproduit l'index non fusionné."""
+        # a common base for f.txt makes the merge a UU conflict, not add/add
+        _write(os.path.join(self.main, "f.txt"), text="base\n")
+        _git("add", "f.txt", cwd=self.main)
+        _git("commit", "-q", "-m", "base f.txt", cwd=self.main)
+        wt = self.add_worktree("lot-12")
+        _write(os.path.join(wt, "tracked.txt"), text="tracked base\n")
+        _git("add", "tracked.txt", cwd=wt)
+        _git("commit", "-q", "-m", "tracked base", cwd=wt)
+        _write(os.path.join(self.main, "f.txt"), text="main side\n")
+        _git("add", "f.txt", cwd=self.main)
+        _git("commit", "-q", "-m", "main side", cwd=self.main)
+        _write(os.path.join(wt, "f.txt"), text="lot side\n")
+        _git("commit", "-q", "-am", "lot side", cwd=wt)
+        merge = subprocess.run(
+            ["git", "-C", wt, "merge", "-q", "main"], capture_output=True,
+            env=dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+                     GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t"))
+        self.assertNotEqual(merge.returncode, 0)
+        # other layers alongside the conflict: staged, unstaged and untracked
+        _write(os.path.join(wt, "staged.txt"), text="staged new\n")
+        _git("add", "staged.txt", cwd=wt)
+        _write(os.path.join(wt, "tracked.txt"), text="working copy\n")
+        _write(os.path.join(wt, "untracked.txt"), text="draft\n")
+        status = _git("status", "--porcelain", cwd=wt)
+        self.assertIn("UU f.txt", status)
+        head = _git("rev-parse", "HEAD", cwd=wt).strip()
+        made = ha.archive(wt, self.archives, retention_s=RETENTION, head=head,
+                          repo=self.main)
+        self.assertEqual(made["conflicts"], 1)
+        folder = made["archive"]
+        with open(os.path.join(folder, "manifest.json")) as fh:
+            manifest = json.load(fh)
+        conflict, = manifest["conflicts"]
+        self.assertEqual((conflict["path"], conflict["status"],
+                          conflict["working_copy"], conflict["raw"]),
+                         ("f.txt", "UU", "file", "f.txt"))
+        self.assertEqual([stage["stage"] for stage in conflict["stages"]], [1, 2, 3])
+        for stage in (1, 2, 3):
+            entry = conflict["stages"][stage - 1]
+            self.assertEqual(entry["mode"], "100644")
+            self.assertEqual(entry["sha"],
+                             _git("rev-parse", ":%d:f.txt" % stage, cwd=wt).strip())
+            with open(os.path.join(folder, entry["blob"])) as fh:
+                self.assertEqual(fh.read(), _git("show", ":%d:f.txt" % stage, cwd=wt))
+        self.assertEqual(manifest["conflict_files"], ["f.txt"])
+        self.assertEqual(len(manifest["conflict_blobs"]), 3)
+        self.assertGreater(manifest["conflict_bytes"], 0)
+        with tarfile.open(os.path.join(folder, "conflicts", "files.tar.gz")) as tar:
+            self.assertEqual(tar.getnames(), ["f.txt"])
+            self.assertIn(b"<<<<<<<", tar.extractfile("f.txt").read())
+        with open(os.path.join(folder, "staged.patch")) as fh:
+            staged = fh.read()
+        self.assertIn("+staged new", staged)
+        self.assertNotIn("Unmerged path", staged)
+        self.assertNotIn("f.txt", staged)
+        with open(os.path.join(folder, "unstaged.patch")) as fh:
+            unstaged = fh.read()
+        self.assertIn("+working copy", unstaged)
+        self.assertNotIn("diff --cc", unstaged)
+        # the restore command reproduces the unmerged index and every layer
+        command = manifest["restore"]
+        self.assertIn("conflicts/restore.sh", command)
+        target = os.path.join(self.base, "restored-conflict")
+        proc = subprocess.run(["bash", "-c", command.replace("<path>", target)],
+                              cwd=self.main, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, (command, proc.stderr))
+        self.assertEqual(_git("status", "--porcelain", cwd=target), status)
+        self.assertEqual(_git("ls-files", "-u", cwd=target),
+                         _git("ls-files", "-u", cwd=wt))
+        with open(os.path.join(target, "f.txt")) as fh:
+            self.assertIn("<<<<<<<", fh.read())
+        with open(os.path.join(target, "tracked.txt")) as fh:
+            self.assertEqual(fh.read(), "working copy\n")
+        with open(os.path.join(target, "untracked.txt")) as fh:
+            self.assertEqual(fh.read(), "draft\n")
 
 
 class PanierTest(_ArchiveRepo):

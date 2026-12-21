@@ -1059,6 +1059,12 @@ class FollowTest(Base):
         self.assertEqual(len(cancel), 1, self.shell.calls)
         auto = [c for c in self.shell.calls if "paquet-auto.py" in " ".join(c)][0]
         self.assertIn("--force", auto)
+        # #10957 : la recomposition part au même tic, le pilote est informé
+        # sans réveil (--info).
+        mails = list(zip([x for x in self.shell.calls
+                          if x[0] == "agent-mail"], self.shell.mails))
+        self.assertTrue(any("--info" in argv and "membre(s) revalidé(s)" in body
+                            for argv, (_to, body) in mails), mails)
         self.assertEqual(auto[auto.index("--keep-composition") + 1], HEAD)
         self.assertEqual(auto[auto.index("--refresh") + 1], "3801")
         self.assertNotIn("--exclude", auto)

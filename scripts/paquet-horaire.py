@@ -2989,12 +2989,13 @@ def refresh_recompose(ctx: Context, item: dict, sha: str,
         ctx.say("#%d : ci-full %s annulée, membre(s) revalidé(s) %s"
                 % (carrier, str(run.get("run_id") or "?"),
                    ", ".join("#%d" % lot for lot in lots)))
+    # #10957 : la recomposition part au même tic, aucun geste du pilote n'est dû.
     ctx.mail(ctx.pilot, carrier,
              "#%d %s : membre(s) revalidé(s) %s (nouvelle tête %s) ; la source "
              "composée ne porte plus leur tête gelée, recomposition au même tic."
              % (carrier, name, ", ".join("#%d" % lot for lot in lots),
                 ", ".join("#%d@%s" % (lot, members[lot]["frozen"][:12])
-                          for lot in lots)))
+                          for lot in lots)), info=True)
     return attempt(ctx, carrier, name, Attempt(
         RECOMPOSITION, 1, sha, run_id=REFRESH_RUN,
         only=carrier_group(item), force=True, refresh=lots))

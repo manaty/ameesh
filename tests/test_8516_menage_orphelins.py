@@ -59,8 +59,8 @@ class OrphelinsArchiveTest(PgTestCase):
         storage.of(self.db).housekeeping.set_worktree_status(row["id"], "active", "")
         return wt
 
-    def _pass(self, now: float, *, dry_run: bool = False) -> dict:
-        return menage.run_pass(self.cfgl, self.db, self.policy, host="pc",
+    def _pass(self, now: float, *, dry_run: bool = False, policy=None) -> dict:
+        return menage.run_pass(self.cfgl, self.db, policy or self.policy, host="pc",
                                actor="t", dry_run=dry_run, now=now)
 
     @staticmethod
@@ -104,6 +104,57 @@ class OrphelinsArchiveTest(PgTestCase):
         with open(os.path.join(target, "notes", "brouillon.md")) as fh:
             self.assertEqual(fh.read(), "travail local\n")
         self.assertTrue(os.path.isdir(folder))
+        self.assertEqual(storage.of(self.db).housekeeping.worktrees("pc")[0]["status"],
+                         "removed")
+
+    def test_orphelin_conflit_uu_plus_48h_archive_puis_retire(self):
+        """#10954 : un orphelin à index en conflit (UU) âgé de plus de 48 h
+        est archivé (étapes 1/2/3 + copie brute) puis retiré ; la
+        restauration reproduit l'index non fusionné."""
+        main = _repo(self.tmp)
+        _write_text(os.path.join(main, "f.txt"), text="base\n")
+        _git("add", "f.txt", cwd=main)
+        _git("commit", "-q", "-m", "base", cwd=main)
+        _git("push", "-q", "origin", "main", cwd=main)
+        wt = self._suivi(main, "orphelin-conflit", branch="brouillon-conflit")
+        _write_text(os.path.join(wt, "f.txt"), text="côté lot\n")
+        _git("add", "f.txt", cwd=wt)
+        _git("commit", "-q", "-m", "côté lot", cwd=wt)
+        _git("push", "-q", "origin", "brouillon-conflit", cwd=wt)
+        _write_text(os.path.join(main, "f.txt"), text="côté main\n")
+        _git("add", "f.txt", cwd=main)
+        _git("commit", "-q", "-m", "côté main", cwd=main)
+        merge = subprocess.run(
+            ["git", "-C", wt, "merge", "main"], capture_output=True,
+            env=dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+                     GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t"))
+        self.assertNotEqual(merge.returncode, 0)
+        self.assertIn("UU f.txt", _git("status", "--porcelain", cwd=wt))
+        now = time.time() + LATER
+        _age_tree(wt, LATER - 3600)
+        policy = menage.Policy(dirty_worktree_after=48 * 3600.0,
+                               dirty_archive_retention=RETENTION)
+
+        essai = self._pass(now, dry_run=True, policy=policy)
+        self.assertEqual(self._plan(essai)[wt]["action"], "archivage")
+        self.assertTrue(os.path.isdir(wt))
+        self.assertFalse(os.path.exists(self.archives) and os.listdir(self.archives))
+
+        report = self._pass(now, policy=policy)
+        self.assertEqual(self._plan(report)[wt]["action"], "retrait")
+        self.assertFalse(os.path.exists(wt))
+        manifest, folder = self._manifest(report)
+        conflict, = manifest["conflicts"]
+        self.assertEqual((conflict["path"], conflict["status"]), ("f.txt", "UU"))
+        self.assertEqual([stage["stage"] for stage in conflict["stages"]], [1, 2, 3])
+        target = os.path.join(self.tmp, "restaure-conflit")
+        proc = subprocess.run(
+            ["bash", "-c", manifest["restore"].replace("<path>", target)],
+            cwd=main, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(_git("status", "--porcelain", cwd=target), "UU f.txt\n")
+        with open(os.path.join(target, "f.txt")) as fh:
+            self.assertIn("<<<<<<<", fh.read())
         self.assertEqual(storage.of(self.db).housekeeping.worktrees("pc")[0]["status"],
                          "removed")
 
