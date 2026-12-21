@@ -84,8 +84,12 @@ def _norm_text(text: str) -> str:
 
 def _common_word(title: str) -> bool:
     """#10971 : un titre fait d'un seul mot courant (« Login », « refactoring »,
-    « TODO »), jamais un identifiant (`env_x`, `v2`, « OpenAI »)."""
-    word = (title or "").strip()
+    « TODO: », « Login? »), ponctuation retirée ; jamais un identifiant
+    (`env_x`, `v2`, « OpenAI »)."""
+    words = re.sub(r"[^\w]+", " ", title or "").split()
+    if len(words) != 1:
+        return False
+    word = words[0]
     return word.isalpha() and (word[1:].islower() or word.isupper() or len(word) == 1)
 
 
@@ -633,8 +637,7 @@ class Index:
         return rows
 
     def _private_keys(self):
-        """#10259 : `(repo, numéro, titre normalisé, nom du dépôt normalisé ou
-        None)` des titres privés.
+        """#10259 : `(repo, numéro, titre normalisé)` des titres privés.
 
         La projection d'un dépôt public passe ~19 000 textes à `findings` ;
         renormaliser chaque titre privé à chaque texte coûtait 6,9 M appels et
@@ -642,15 +645,14 @@ class Index:
         `private_titles` : si elle est relue, les clés le sont aussi.
 
         #10971 : un titre d'un seul mot courant (lettres seules, sans majuscule
-        intérieure : « Login », « Refactoring ») porte le nom de son dépôt, qui
-        doit être cité aussi pour que le titre compte."""
+        intérieure : « Login », « Refactoring. ») est ignoré ; seule sa
+        référence `repo#N`, vue par la boucle des références, le fait refuser."""
         titles = self.private_titles()
         cached = self._title_keys
         if cached is None or cached[0] is not titles:
             cached = self._title_keys = (titles, [
-                (repo, number, _norm_text(title),
-                 _norm_text(repo.split("/", 1)[-1]) if _common_word(title) else None)
-                for repo, number, title in titles])
+                (repo, number, _norm_text(title))
+                for repo, number, title in titles if not _common_word(title)])
         return cached[1]
 
     # -- ce qu'un texte cite ----------------------------------------------------
@@ -675,14 +677,13 @@ class Index:
                 if ref not in found:
                     found.append(ref)
         norm = " %s " % _norm_text(text)
-        for repo, number, key, repo_key in self._private_keys():
+        for repo, number, key in self._private_keys():
             # tout titre privé de plusieurs mots ou d'un identifiant
             # (« env_mycontoso ») : le texte qui le cite est refusé, la référence
-            # dit quoi reformuler ; un mot courant seul ne compte qu'avec le nom
-            # de son dépôt (#10971)
+            # dit quoi reformuler ; un mot courant seul est ignoré (#10971)
             if repo == target or not key:
                 continue
-            if " %s " % key in norm and (repo_key is None or " %s " % repo_key in norm):
+            if " %s " % key in norm:
                 ref = "%s#%d (title)" % (repo, number)
                 if ref not in found:
                     found.append(ref)
