@@ -96,18 +96,29 @@ renumbered declaration, although an additive migration still needs no
 declaration. Any other modified SQL or correspondence is refused. A signed
 staging authorization naming the old number (declaration and owner decision)
 thus follows the renumbered migration. Since #10946, the cited owner decision
-must carry the file's full SHA-256 in an explicit structured approved-checksum
-field of its signed approved scope (request, selected option or answer:
-`approved_checksums`, `approved_sha256`, `authorized_...`). Free text
-(question, label, answer text) and generic checksum fields are not proof:
-their role is ambiguous ("ne pas autoriser … H", "oui, sauf H", "hors H").
-Without a full approved field the gate refuses and names the file checksum; an
-invalid approved field is refused; approved checksums in a rejected option do
-not count; several distinct approved sums are refused as ambiguous, naming the
-sums. `ameesh decide ask --approved-sha256 <SHA256>` records the structured
-field in the signed request and shows it to the owner. For a proven
-renumbering, the carrier lot's frozen file sum (old number) is accepted as
-well as the renumbered file's current sum.
+must bind the file's full SHA-256 by one of two dated paths. The cutoff is
+2026-12-21T00:30:00Z, read from the signed request creation time (never from
+text), a dated constant (`expire: 2027-01-20`).
+
+* New decisions (created at or after the cutoff): only an explicit structured
+  approved-checksum field carried by the selected option or the answer
+  (`approved_sha256`, `approved_checksums`, `authorized_...`) is proof. A field
+  on the request as a whole never counts: choosing a refusal option must not
+  approve the migration. Free text (question, label, answer text) and generic
+  checksum fields are not proof. `ameesh decide ask --approved-sha256 <SHA256>`
+  attaches the field to the affirmative option (`--approved-option KEY`,
+  default `--recommend` or the sole option) and shows it to the owner.
+* Legacy decisions (created before the cutoff, closed set): accepted only when
+  their signed scope (question, selected option, answer) contains exactly one
+  distinct full 64-hex SHA-256 equal to the file, with the report warning
+  `décision héritée, liaison textuelle`; zero or several distinct sums are
+  refused. No negation heuristic is applied; proof metadata and rejected
+  options are excluded.
+
+For a new decision, a missing or invalid approved field, several distinct
+approved sums, or an approved sum in a rejected option is refused naming the
+sums. For a proven renumbering, the carrier lot's frozen file sum (old number)
+is accepted as well as the renumbered file's current sum.
 
 The frozen entry itself is the declaration reviewed with the migration's lot.
 No extra note is required. The restore path must be a regular nonempty file in
@@ -154,21 +165,24 @@ channel only when it encounters a destructive or doubtful file. The decision mus
 answered on that carrier lot and project, with the specified agreement option.
 The existing `verify_proof` and `require_current` checks re-verify the owner
 signature and reject superseded authority. The owner answer needs no special
-text format, but (#10946) the signed decision must carry a full 64-hex SHA-256
-in an explicit structured approved-checksum field (`approved_checksums`,
-`approved_sha256`, `authorized_...`) of its approved scope (request, selected
-option or answer). That signed field is the proof that binds the decision to
-the exact migration file; free text mentions and generic checksum fields are
-ignored. The gate requires the file's SHA-256 — or the carrier lot's frozen sum
-for a proven renumbering — to be the approved signed sum, refuses when no such
-approved field is present, refuses an invalid approved field, refuses several
-distinct approved sums as ambiguous, and names the file sum and the approved
-signed sum(s) on a mismatch. Use `ameesh decide ask --approved-sha256 <SHA256>`
-so the request carries and displays the signed field. The reviewed policy
-entry binds the
-file digest to this decision, and when the train renumbered the migration
-(#10710, see above) the gate also proves the SQL bytes and declaration match
-the carrier lot's frozen ones.
+text format, but (#10946) the signed decision must prove the file's full
+64-hex SHA-256. New decisions (created from 2026-12-21T00:30:00Z, signed
+request timestamp) require an explicit structured approved-checksum field
+(`approved_sha256`, `approved_checksums`, `authorized_...`) carried by the
+selected option or answer -- never by the request as a whole.
+`ameesh decide ask --approved-sha256 <SHA256>` attaches it to the affirmative
+option (default `--recommend`, or `--approved-option KEY`) and shows it to the
+owner, so selecting a refusal option approves nothing. Legacy decisions
+(created before the cutoff) are accepted only when their signed scope
+(question, selected option, answer) contains exactly one distinct full SHA-256
+equal to the file; the report warns `décision héritée, liaison textuelle`. The
+gate requires the file's SHA-256 — or the carrier lot's frozen sum for a proven
+renumbering — to be the approved signed sum, refuses when no valid approved
+field is present, refuses an invalid approved field, refuses several distinct
+approved sums as ambiguous, and names the file sum and the signed sum(s) on a
+mismatch. The reviewed policy entry binds the file digest to this decision, and
+when the train renumbered the migration (#10710, see above) the gate also
+proves the SQL bytes and declaration match the carrier lot's frozen ones.
 
 The release handoff's Git delta is only advisory: it can include files already
 applied in staging. Its `migration_safety` report and handoff message warn about

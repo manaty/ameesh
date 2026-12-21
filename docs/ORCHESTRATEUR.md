@@ -1213,20 +1213,27 @@ restée 4 h fusionnée sans être déployée, actualisées selon le
    Une autorisation de staging signée qui nomme l'ancien numéro
    (déclaration et décision owner) suit ainsi la migration
    renumérotée ; toute autre correspondance est refusée. Depuis #10946, la
-   décision owner citée doit porter la somme SHA-256 complète du fichier dans
-   un champ structuré explicitement approuvé de sa portée signée (demande,
-   option retenue ou réponse : `approved_checksums`, `approved_sha256`,
-   `authorized_...`) ; `ameesh decide ask --approved-sha256 <SHA256>` le pose
-   dans la demande signée et l'affiche à l'owner. Le texte libre (question,
-   libellé, réponse) et les champs de somme génériques ne sont pas une preuve,
-   leur rôle étant ambigu (« ne pas autoriser … H », « oui, sauf H », « hors
-   H ») ; sans champ approuvé complet la porte refuse en citant la somme du
-   fichier, un champ approuvé invalide est refusé, et plusieurs sommes
-   approuvées distinctes sont refusées comme ambiguës en nommant les sommes.
-   Les champs d'une option non retenue ne comptent pas. Pour une
-   migration renumérotée
-   prouvée, la somme gelée du lot porteur (ancien numéro) est acceptée comme la
-   somme courante du fichier renuméroté. Après
+   décision owner citée doit lier la somme SHA-256 complète du fichier selon
+   deux voies datées (coupure 2026-12-21T00:30:00Z lue dans l'horodatage de la
+   demande signée, jamais dans le texte ; constante datée `expire: 2027-01-20`).
+   Nouvelle décision (créée à partir de la coupure) : seule une preuve
+   structurée explicite portée par l'option retenue ou la réponse
+   (`approved_sha256`, `approved_checksums`, `authorized_...`) compte ; un champ
+   porté par la demande entière ne compte jamais (choisir l'option de refus
+   n'approuve aucune somme). `ameesh decide ask --approved-sha256 <SHA256>`
+   l'attache à l'option affirmative (`--approved-option KEY`, défaut
+   `--recommend` ou l'option unique) et l'affiche à l'owner. Le texte libre et
+   les champs de somme génériques ne sont pas une preuve ; champ absent ou
+   invalide, plusieurs sommes approuvées distinctes ou somme d'une option non
+   retenue : refus nommant les sommes. Décision héritée (créée avant la
+   coupure, ensemble clos) : acceptée si sa portée signée (question + option
+   retenue + réponse) contient exactement une somme SHA-256 complète distincte
+   égale au fichier, avec l'avertissement de rapport
+   « décision héritée, liaison textuelle » ; zéro ou plusieurs sommes : refus,
+   sans heuristique de négation (métadonnées de preuve et options rejetées
+   exclues). Pour une migration renumérotée prouvée, la somme gelée du lot
+   porteur (ancien numéro) est acceptée comme la somme courante du fichier
+   renuméroté. Après
    promotion
    confirmée, le premier numéro atterri est enregistré (`migration_landed`,
    la correspondance complète reste dans le plan et le journal) et toutes les

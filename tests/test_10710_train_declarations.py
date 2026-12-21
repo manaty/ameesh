@@ -218,10 +218,11 @@ class RewriteDeclarationsTest(unittest.TestCase):
         # and accepts the frozen sum as well as the renumbered file's sum
         # (#10946).
         view = {"state": "answered", "project": "p", "lot": 1,
+                "created_ts": sm.LEGACY_TEXT_BINDING_CUTOFF_TS + 600,
                 "question": "Autoriser les migrations 0848_drop (sha256 %s) "
                             "au staging puis en prod ?" % _sha(sql),
-                "approved_checksums": [_sha(sql)],
-                "options": [{"key": "a", "label": "oui : staging puis prod"},
+                "options": [{"key": "a", "label": "oui : staging puis prod",
+                             "approved_sha256": _sha(sql)},
                             {"key": "b", "label": "staging seulement"},
                             {"key": "c", "label": "non"}],
                 "answer": {"option": "a", "text": "a"}}
@@ -236,9 +237,12 @@ class RewriteDeclarationsTest(unittest.TestCase):
         self.assertEqual(report["files"][0]["renumbered_from"], old_sql)
         # Without a full signed SHA-256 the gate refuses: no proof binds the
         # agreement to the exact file.
+        no_sum_options = [dict(option) for option in view["options"]]
+        for option in no_sum_options:
+            option.pop("approved_sha256", None)
         no_sum = dict(view, question=(
-            "Autoriser les migrations 0848_drop au staging puis en prod ?"))
-        no_sum.pop("approved_checksums", None)
+            "Autoriser les migrations 0848_drop au staging puis en prod ?"),
+            options=no_sum_options)
         with mock.patch.object(decisions, "get", return_value=no_sum), \
              mock.patch.object(decisions, "require_current"), \
              mock.patch.object(decisions, "verify_proof",

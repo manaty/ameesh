@@ -1659,6 +1659,24 @@ class _SignedDecisionRefusal:
 
 
 _APPROVED_SHA256 = re.compile(r"[0-9a-f]{64}")
+_FULL_SHA256_TEXT = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])")
+
+#: #10946: dated cutoff (2026-12-21T00:30:00Z) between the closed set of
+#: legacy decisions -- accepted with exactly one full SHA-256 in their signed
+#: textual scope, with a report warning -- and new decisions, which require an
+#: explicit structured approved field bound to the selected option (or answer).
+#: Dated constant, never a client parameter. expire: 2027-01-20.
+LEGACY_TEXT_BINDING_CUTOFF_TS = 1797813000.0
+LEGACY_TEXT_BINDING_WARNING = "décision héritée, liaison textuelle"
+
+
+class _SignedDecisionAcceptance:
+    """Truthy accepted verdict carrying an optional report warning."""
+    def __init__(self, warning=None):
+        self.warning = warning
+
+    def __bool__(self):
+        return True
 
 
 def _collect_approved_checksums(source, found, invalid):
@@ -1697,17 +1715,17 @@ def _collect_approved_checksums(source, found, invalid):
 def _approved_decision_checksums(view):
     """Return (explicit approved SHA-256 sums, invalid approved field values).
 
-    Only the approved scope counts: the signed request, the selected option
-    (the answer's option; approved fields in a rejected option never count)
-    and the answer. Only explicit approved-checksum fields
-    (``approved_checksums``, ``approved_sha256``, ``authorized_...``) are
-    proof; free text and generic checksum fields are ignored because their
-    role cannot be interpreted without ambiguity.
+    #10946: an approval is read only from the selected option and the answer --
+    never from the request as a whole, so choosing a refusal option cannot
+    approve a sum merely present in the request. Only explicit structured
+    approved fields (``approved_sha256``, ``approved_checksums``,
+    ``authorized_...``) count; free text and generic checksum fields are
+    ignored because their role cannot be interpreted without ambiguity. Fields
+    of a rejected option are never read.
     """
     found, invalid = set(), []
     if not isinstance(view, dict):
         return (), tuple(invalid)
-    _collect_approved_checksums(view, found, invalid)
     answer = view.get("answer")
     selected = answer.get("option") if isinstance(answer, dict) else None
     if selected is not None:
@@ -1717,6 +1735,45 @@ def _approved_decision_checksums(view):
     if isinstance(answer, dict):
         _collect_approved_checksums(answer, found, invalid)
     return tuple(sorted(found)), tuple(invalid)
+
+
+def _sha256_sums_in_value(value, found):
+    if isinstance(value, str):
+        for match in _FULL_SHA256_TEXT.finditer(value):
+            found.add(match.group(0).lower())
+    elif isinstance(value, dict):
+        for item in value.values():
+            _sha256_sums_in_value(item, found)
+    elif isinstance(value, (list, tuple, set)):
+        for item in value:
+            _sha256_sums_in_value(item, found)
+
+
+def _legacy_decision_checksums(view):
+    """Distinct full SHA-256 sums in a legacy decision's signed scope.
+
+    #10946: the closed historical set (requests created before the dated
+    cutoff) is accepted when the signed scope -- question, selected option and
+    answer -- contains exactly one distinct full SHA-256 equal to the file.
+    No negation heuristic: rejected options and proof metadata are excluded.
+    """
+    found = set()
+    if not isinstance(view, dict):
+        return ()
+    _sha256_sums_in_value(view.get("question"), found)
+    answer = view.get("answer") if isinstance(view.get("answer"), dict) else {}
+    selected = answer.get("option")
+    if selected is not None:
+        for option in view.get("options") or []:
+            if isinstance(option, dict) and option.get("key") == selected:
+                _sha256_sums_in_value(option, found)
+    _sha256_sums_in_value(answer.get("text"), found)
+    _sha256_sums_in_value(answer.get("option_label"), found)
+    from . import decisions
+    for key, value in answer.items():
+        if isinstance(key, str) and key.lower() in decisions.SIGNED_CHECKSUM_FIELDS:
+            _sha256_sums_in_value(value, found)
+    return tuple(sorted(found))
 
 
 def signed_decision_checksums(view):
@@ -1767,15 +1824,22 @@ def decision_verifier(db, project, *, public_only=False):
     """Use full authority before migrations, or public consumed proofs for bureau.
 
     When the caller supplies the file's SHA-256 (`checksum`), the cited
-    decision's approved signed scope (request, selected option or answer) must
-    carry that exact sum in an explicit structured approved-checksum field
-    (`approved_checksums`, `approved_sha256`, `authorized_...`) — or, for a
-    proven renumbering, the carrier lot's frozen file sum (`frozen_checksum`).
-    Free-text mentions and generic checksum fields are not proof: their role
-    cannot be interpreted unambiguously. A decision with no such approved
-    field is refused; several distinct approved sums are refused as ambiguous;
-    an invalid approved field is refused; a mismatch names the file sum(s)
-    and the approved signed sum(s).
+    decision must prove the exact file:
+    * new decisions (request created at or after the dated cutoff
+      `LEGACY_TEXT_BINDING_CUTOFF_TS`, 2026-12-21T00:30:00Z): the selected
+      option or the answer must carry that exact sum in an explicit structured
+      approved-checksum field (`approved_sha256`, `approved_checksums`,
+      `authorized_...`). A request-level field never counts: choosing a refusal
+      option must not approve the migration. Free text and generic checksum
+      fields are not proof.
+    * legacy decisions (created before the cutoff, closed set): the signed
+      scope (question, selected option, answer) must contain exactly one
+      distinct full SHA-256 equal to the file; accepted with the report warning
+      `décision héritée, liaison textuelle`.
+    For a proven renumbering the carrier lot's frozen file sum is accepted as
+    well as the renumbered file's current sum. Several distinct approved sums
+    are refused as ambiguous; an invalid approved field is refused; mismatch
+    names the file sum(s) and the signed sum(s).
     """
     def verify(identifier, lot, option, checksum=None, frozen_checksum=None):
         from . import decisions
@@ -1799,32 +1863,61 @@ def decision_verifier(db, project, *, public_only=False):
             accepted = list(dict.fromkeys(
                 value for value in (checksum, frozen_checksum)
                 if isinstance(value, str) and value))
-            signed, invalid = _approved_decision_checksums(view)
             if not accepted:
                 return False
-            if invalid:
+            created = view.get("created_ts")
+            try:
+                created_ts = float(created or 0.0)
+            except (TypeError, ValueError):
+                created_ts = 0.0
+            legacy = created_ts < LEGACY_TEXT_BINDING_CUTOFF_TS
+            if not legacy:
+                signed, invalid = _approved_decision_checksums(view)
+                if invalid:
+                    return _SignedDecisionRefusal(
+                        "signed owner agreement attached to carrier lot required: "
+                        "decision #%d carries an invalid approved sha256 field, not "
+                        "file sha256 %s"
+                        % (int(identifier), ", ".join(accepted)))
+                if not signed:
+                    return _SignedDecisionRefusal(
+                        "signed owner agreement attached to carrier lot required: "
+                        "decision #%d signs no full sha256 checksum in an explicit "
+                        "approved field (free text is not proof), not file sha256 %s"
+                        % (int(identifier), ", ".join(accepted)))
+                if len(signed) > 1:
+                    return _SignedDecisionRefusal(
+                        "signed owner agreement attached to carrier lot required: "
+                        "decision #%d signs several sha256 sums (%s), ambiguous for "
+                        "file sha256 %s"
+                        % (int(identifier), ", ".join(signed), ", ".join(accepted)))
+                if signed[0] not in accepted:
+                    return _SignedDecisionRefusal(
+                        "signed owner agreement attached to carrier lot required: "
+                        "decision #%d signs sha256 %s, not file sha256 %s"
+                        % (int(identifier), signed[0], ", ".join(accepted)))
+                return True
+            sums = _legacy_decision_checksums(view)
+            if not sums:
                 return _SignedDecisionRefusal(
                     "signed owner agreement attached to carrier lot required: "
-                    "decision #%d carries an invalid approved sha256 field, not "
-                    "file sha256 %s"
+                    "decision #%d's signed legacy scope mentions no full sha256 "
+                    "checksum, not file sha256 %s"
                     % (int(identifier), ", ".join(accepted)))
-            if not signed:
+            if len(sums) > 1:
                 return _SignedDecisionRefusal(
                     "signed owner agreement attached to carrier lot required: "
-                    "decision #%d signs no full sha256 checksum in an explicit "
-                    "approved field (free text is not proof), not file sha256 %s"
-                    % (int(identifier), ", ".join(accepted)))
-            if len(signed) > 1:
-                return _SignedDecisionRefusal(
-                    "signed owner agreement attached to carrier lot required: "
-                    "decision #%d signs several sha256 sums (%s), ambiguous for "
-                    "file sha256 %s"
-                    % (int(identifier), ", ".join(signed), ", ".join(accepted)))
-            if signed[0] not in accepted:
+                    "decision #%d's signed legacy scope mentions several sha256 sums (%s), "
+                    "ambiguous for file sha256 %s"
+                    % (int(identifier), ", ".join(sums), ", ".join(accepted)))
+            if sums[0] not in accepted:
                 return _SignedDecisionRefusal(
                     "signed owner agreement attached to carrier lot required: "
                     "decision #%d signs sha256 %s, not file sha256 %s"
-                    % (int(identifier), signed[0], ", ".join(accepted)))
+                    % (int(identifier), sums[0], ", ".join(accepted)))
+            return _SignedDecisionAcceptance(
+                "%s (decision #%d)"
+                % (LEGACY_TEXT_BINDING_WARNING, int(identifier)))
         return True
     return verify
 
@@ -2086,6 +2179,7 @@ def inventory(tree, paths, *, signed_decision):
     renumberings = tree.renumberings()
     renumbered = [(item.old, item.new) for item in renumberings]
     verified = {}
+    path_warnings = set()
 
     def decision(identifier, lot, option, checksum=None, frozen_checksum=None):
         # #10925: a decision proven for the renumbered binding is not proven
@@ -2095,7 +2189,11 @@ def inventory(tree, paths, *, signed_decision):
             verified[key] = _call_signed_decision(
                 signed_decision, identifier, lot, option, checksum,
                 frozen_checksum)
-        return verified[key]
+        verdict = verified[key]
+        warning = getattr(verdict, "warning", None)
+        if warning:
+            path_warnings.add(warning)
+        return verdict
 
     def bind(path, declaration_path, declaration, data):
         return _bind_renumbered_declaration(
@@ -2104,6 +2202,7 @@ def inventory(tree, paths, *, signed_decision):
 
     for path in dict.fromkeys(paths):
         verified.clear()
+        path_warnings.clear()
         try:
             data = tree.read(path)
             proves_new, proves_revoke = _history_prover(tree, path)
@@ -2118,12 +2217,19 @@ def inventory(tree, paths, *, signed_decision):
                        reasons=list(classification.reasons), allowed=True)
             if classification.declaration_path:
                 row["renumbered_from"] = classification.declaration_path
+            if path_warnings:
+                row["warnings"] = sorted(path_warnings)
             rows.append(row)
         except Refused as exc:
             refused = True
             rows.append(dict(path=path, allowed=False, reason=str(exc)))
-    return {"schema": "ameesh-staging-migration-check/1", "sha": tree.sha,
-            "allowed": not refused, "files": rows}
+    report = {"schema": "ameesh-staging-migration-check/1", "sha": tree.sha,
+              "allowed": not refused, "files": rows}
+    warnings = sorted({warning for row in rows
+                       for warning in (row.get("warnings") or ())})
+    if warnings:
+        report["warnings"] = warnings
+    return report
 
 
 def check_inventory(repo, sha, project, paths, *, cfg=None):

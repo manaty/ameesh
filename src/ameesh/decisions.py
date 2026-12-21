@@ -422,8 +422,6 @@ def view_of(row: dict, now: float | None = None) -> dict:
         "validation": d.get("validation"),
         "external": d.get("external"),
         "repair_plan": d.get("repair_plan"),
-        **({"approved_checksums": d["approved_checksums"]}
-           if d.get("approved_checksums") else {}),
     }
 
 
@@ -757,6 +755,36 @@ def parse_options(values) -> list[dict]:
     return out
 
 
+def bind_approved_checksums(opts: list[dict], approved, *, recommend: str | None = None,
+                            approved_option: str | None = None) -> None:
+    """#10946: attach explicit approved SHA-256 sums to one affirmative option.
+
+    The structured field lives on the option the owner selects (`approved_sha256`),
+    never on the request as a whole: choosing a refusal option must not approve
+    the migration. The target option is `approved_option`, else `recommend`, else
+    the sole option; ambiguity is refused."""
+    values = list(approved or ())
+    if not values:
+        return
+    target = str(approved_option or recommend or "").strip()
+    if not target:
+        if len(opts) == 1:
+            target = opts[0]["key"]
+        else:
+            raise DecisionError(
+                "--approved-sha256 requires --recommend or --approved-option KEY "
+                "naming the exact approved option")
+    match = [option["key"] for option in opts
+             if option["key"].lower() == target.lower()]
+    if not match:
+        raise DecisionError("--approved-option %s: not one of the options (%s)"
+                            % (target, ", ".join(o["key"] for o in opts) or "none"))
+    for option in opts:
+        if option["key"] == match[0]:
+            option["approved_sha256"] = values[0] if len(values) == 1 else values
+            return
+
+
 def parse_due(text: str, now: float | None = None) -> float:
     """`--by` : une durée (« 30m », « 2h », « 1d »), une heure du jour
     (« 18:00 », le lendemain si elle est passée) ou une date (« 2026-10-12
@@ -802,15 +830,18 @@ def request_text(decision: dict, *, requester: str, owner: str | None,
         lot, decision.get("lot_title") or "",
         " (project %s)" % decision["project"] if decision.get("project") else "")
     lines = [head, decision.get("question") or ""]
-    approved = decision.get("approved_checksums")
-    if approved:
-        lines.append("Approved SHA-256 checksum(s): %s" % (
-            ", ".join(approved) if isinstance(approved, (list, tuple))
-            else str(approved)))
     for option in decision.get("options") or ():
-        lines.append("  %s) %s%s" % (option["key"], option["label"],
-                                     "   ← recommended" if option["key"] == decision.get("recommend")
-                                     else ""))
+        approved = []
+        for key, value in option.items():
+            if isinstance(key, str) and key.lower() in APPROVED_CHECKSUM_FIELDS:
+                values = value if isinstance(value, (list, tuple)) else [value]
+                approved.extend(str(item) for item in values if item not in (None, ""))
+        suffix = ""
+        if approved:
+            suffix = "   [approved SHA-256: %s]" % ", ".join(approved)
+        lines.append("  %s) %s%s%s" % (option["key"], option["label"],
+                                       "   ← recommended" if option["key"] == decision.get("recommend")
+                                       else "", suffix))
     if decision.get("recommend"):
         lines.append("Recommendation: %s%s" % (
             decision["recommend"], " — %s" % decision["why"] if decision.get("why") else ""))
@@ -881,7 +912,8 @@ def ask(cfg: Config, db, *, requester: str, question: str, options=(), lot: str 
         now: float | None = None, domain: str = "decision", issue_links=(),
         supersedes: int | None = None, supersedes_option: str | None = None,
         repair_plan: dict | None = None, key_provenance: bool = False,
-        external: dict | None = None, approved_checksums=()) -> dict:
+        external: dict | None = None, approved_checksums=(),
+        approved_option: str | None = None) -> dict:
     """Dépose une demande de décision de `requester` (un agent) ; rend la
     demande (`ameesh-decision/1`) avec `lot_state`. DecisionError si refusée
     (rien n'est déposé).
@@ -903,10 +935,11 @@ def ask(cfg: Config, db, *, requester: str, question: str, options=(), lot: str 
     ``validation_deadlines.parse_external``.
 
     `approved_checksums` (#10946): full SHA-256 checksum(s) explicitly
-    approved by the answer, stored in the signed decision document as
-    `approved_checksums`. Free text is not a proof for the staging migration
-    gate; only this structured approval field (or a selected option/answer
-    approved field) binds the owner's agreement to an exact file."""
+    approved by the answer. They are attached to the affirmative option named
+    by `approved_option` (default: the `recommend` option, or the sole option)
+    as `approved_sha256`, so the signed field binds the sum to the selected
+    option and never to the request as a whole. Free text is not a proof for
+    the staging migration gate."""
     now = time.time() if now is None else float(now)
     if supersedes is not None:
         if type(supersedes) is not int or supersedes <= 0:
@@ -968,6 +1001,8 @@ def ask(cfg: Config, db, *, requester: str, question: str, options=(), lot: str 
         recommend = match[0]
     if why and recommend is None:
         raise DecisionError("--why goes with --recommend")
+    bind_approved_checksums(opts, approved, recommend=recommend,
+                            approved_option=approved_option)
     if (lot is None) == (new_lot is None):
         raise DecisionError("--lot <id|ref> OR --new-lot \"title\" (exactly one): a "
                             "request is attached to a work item")
@@ -1138,8 +1173,6 @@ def ask(cfg: Config, db, *, requester: str, question: str, options=(), lot: str 
             decision["repair_plan"] = repair_plan
         if external_spec is not None:
             decision["external"] = external_spec
-        if approved:
-            decision["approved_checksums"] = approved
 
         def write(tx):
             row = storage.of(tx).decisions.create(
@@ -2934,7 +2967,7 @@ def queue(db, *, human: str | None = None, include_closed: bool = False,
 
 USAGE = ("usage: ameesh decide ask (--lot <id|ref> | --new-lot \"title\") --question (\"…\" | -) "
          "--option a=\"…\" [--option b=\"…\"] [--recommend a [--why \"…\"]] "
-         "[--approved-sha256 SHA256] [--urgent] "
+         "[--approved-sha256 SHA256 [--approved-option KEY]] [--urgent] "
          "[--by 2h] [--needs-signature] [--from-mail <id>] [--json]\n"
          "        ameesh decide <id> <option | \"free text\"> "
          "[--key FILE [--as NAME] [--accord AGENT#SEQ|grant:ID] | --signed] [--json]\n"
@@ -2983,8 +3016,12 @@ def cmd_ask(cfg: Config, argv: list[str]) -> int:
                         dest="approved_sha256", action="append", default=[],
                         metavar="SHA256",
                         help="#10946: full SHA-256 checksum explicitly approved by the "
-                             "owner's answer; signed with the decision and required by "
-                             "the staging migration gate as the exact file proof")
+                             "owner's answer. Attached to the affirmative option named by "
+                             "--approved-option (default: --recommend, or the sole option) "
+                             "as signed approved_sha256, never to the request as a whole")
+    parser.add_argument("--approved-option", default=None, metavar="KEY",
+                        help="#10946: option that carries --approved-sha256 (default: "
+                             "--recommend, or the sole option)")
     parser.add_argument("--recommend", default=None, metavar="KEY")
     parser.add_argument("--why", default=None, help="why this recommendation")
     parser.add_argument("--urgent", action="store_true")
@@ -3043,7 +3080,8 @@ def cmd_ask(cfg: Config, argv: list[str]) -> int:
                    key_provenance=args.key_provenance, external=external,
                    parent_lot=args.parent_lot, domain=args.domain, issue_links=args.issue,
                    supersedes=args.supersedes, supersedes_option=args.supersedes_option,
-                   approved_checksums=args.approved_sha256)
+                   approved_checksums=args.approved_sha256,
+                   approved_option=args.approved_option)
     finally:
         db.close()
     if args.json:
