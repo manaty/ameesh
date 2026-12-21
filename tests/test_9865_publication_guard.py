@@ -207,6 +207,64 @@ class RefusalTest(unittest.TestCase):
             self.assertEqual(gp.declared_private(env), ("x/y", "acme/*", "other/repo"))
 
 
+class FalsePositiveTest(unittest.TestCase):
+    """#10971 (manaty/ameesh#8059) : cible privée d'organisation lue « inconnue »,
+    titres privés d'un seul mot courant."""
+
+    def test_common_one_word_title_counts_only_by_its_reference(self):
+        for title in ("Login", "refactoring", "TODO", "Login?", "Refactoring.", "TODO:"):
+            word = re.sub(r"\W", "", title).lower()
+            # ni seul, ni avec le nom de son dépôt (acme/app, « Login »)
+            for text in ("the %s step is done" % word, "the %s page of the secret app" % word):
+                idx = index(titles={PRIVATE: [(6, title)]}, declared=[PRIVATE])
+                self.assertIsNone(gp.refusal(comment(text), index=idx), (title, text))
+            # sa référence repo#N reste refusée
+            idx = index(titles={PRIVATE: [(6, title)]}, declared=[PRIVATE])
+            self.assertIn("acme/secret-app#6", gp.refusal(
+                comment("%s, see acme/secret-app#6" % word), index=idx), title)
+        # identifiants et phrases de plusieurs mots : toujours stricts
+        for title in ("env_mycontoso", "OpenAI", "v2", "Key leak", "env_x:", "v2?"):
+            idx = index(titles={PRIVATE: [(5, title)]}, declared=[PRIVATE])
+            self.assertIn("acme/secret-app#5 (title)",
+                          gp.refusal(comment("see %s." % title.lower()), index=idx), title)
+
+    def test_private_target_is_read_first_and_out_of_budget(self):
+        calls = []
+        other = "acme/other-private"
+        idx = index({PUBLIC: "public", other: "private"},
+                    titles={PRIVATE: [(527, TITLE)]}, declared=[PRIVATE], calls=calls)
+        idx._started -= gp.REFRESH_BUDGET_S + 1
+        self.assertIsNone(gp.refusal(comment(TITLE, repo=other), index=idx))
+        # l'index des titres n'est pas lu pour une cible privée
+        self.assertFalse(any("--paginate" in c for c in calls))
+
+    def test_cached_unknown_target_is_read_again(self):
+        other = "acme/other-private"
+        idx = index({PUBLIC: "public", other: "private"},
+                    titles={PRIVATE: [(527, TITLE)]}, declared=[PRIVATE])
+        idx._load()["visibility"][other] = ["unknown", idx.now + gp.VISIBILITY_RETRY]
+        self.assertIsNone(gp.refusal(comment(TITLE, repo=other), index=idx))
+        self.assertEqual(idx._load()["visibility"][other][0], "private")
+
+    def test_failed_target_read_is_retried_once(self):
+        other = "acme/other-private"
+        base, failed = fake_read({other: "private"}), []
+
+        def read(argv):
+            if argv[1] == "repos/" + other and not failed:
+                failed.append(argv)
+                return 1, "", "HTTP 502"
+            return base(argv)
+        idx = gp.Index(env={}, read=read, declared=[PRIVATE])
+        self.assertIsNone(gp.refusal(comment(TITLE, repo=other), index=idx))
+        self.assertEqual(len(failed), 1)
+        # une référence citée n'est lue qu'une fois : la borne reste
+        calls = []
+        idx = gp.Index(env={}, read=fake_read({PUBLIC: "public"}, calls=calls), declared=[])
+        gp.refusal(comment("see acme/secret-app#3"), index=idx)
+        self.assertEqual([c[1] for c in calls].count("repos/acme/secret-app"), 1)
+
+
 class EdgeCaseTest(unittest.TestCase):
     """#9878 : cas limites relevés à la relecture de #9865."""
 

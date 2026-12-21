@@ -21,7 +21,8 @@ drapeau de l'API, gardé en cache. Dans un canon fédéré borné par
 `federation.yaml`), la carte est lue sous chaque dossier du périmètre
 (`<dossier>/processus/demandes-github.md`) et jamais hors de celui-ci ; sans
 périmètre déclaré, elle reste à la racine (`processus/demandes-github.md`).
-Une cible de visibilité inconnue est traitée comme publique. Le refus est
+Une cible de visibilité inconnue est traitée comme publique ; la cible est lue
+d'abord, hors borne et sans se fier à un « inconnu » en cache (#10971). Le refus est
 bruyant : il nomme la référence fautive, ne publie rien et ne tronque jamais le
 texte en silence.
 """
@@ -79,6 +80,17 @@ def _norm_repo(owner: str, name: str) -> str:
 
 def _norm_text(text: str) -> str:
     return " ".join(re.sub(r"[^\w]+", " ", (text or "").casefold()).split())
+
+
+def _common_word(title: str) -> bool:
+    """#10971 : un titre fait d'un seul mot courant (« Login », « refactoring »,
+    « TODO: », « Login? »), ponctuation retirée ; jamais un identifiant
+    (`env_x`, `v2`, « OpenAI »)."""
+    words = re.sub(r"[^\w]+", " ", title or "").split()
+    if len(words) != 1:
+        return False
+    word = words[0]
+    return word.isalpha() and (word[1:].islower() or word.isupper() or len(word) == 1)
 
 
 # -- ce que publie une commande gh ------------------------------------------
@@ -474,8 +486,8 @@ class Index:
         except OSError:
             pass
 
-    def _api(self, argv):
-        if time.monotonic() - self._started > REFRESH_BUDGET_S:
+    def _api(self, argv, *, budget=True):
+        if budget and time.monotonic() - self._started > REFRESH_BUDGET_S:
             self._out_of_budget = True
             return None
         try:
@@ -493,7 +505,9 @@ class Index:
 
         Une référence citée que la borne (`MAX_LOOKUPS`, `REFRESH_BUDGET_S`)
         empêche de lire est un doute ; la cible (`bounded=False`) est lue
-        hors borne."""
+        hors borne, budget de temps compris, et un « inconnu » en cache y est
+        relu (#10971 : un dépôt privé d'organisation lu « inconnu » après un
+        index de titres long ou une lecture ratée était refusé)."""
         repo = (repo or "").casefold()
         if not _REPO_RE.fullmatch(repo):
             return "unknown"
@@ -501,7 +515,8 @@ class Index:
             return "private"
         cache = self._load()["visibility"]
         hit = cache.get(repo)
-        if isinstance(hit, list) and len(hit) == 2 and self.now < float(hit[1]):
+        if isinstance(hit, list) and len(hit) == 2 and self.now < float(hit[1]) \
+                and (bounded or hit[0] != "unknown"):
             return hit[0]
         if not lookup:
             return "unknown"
@@ -511,7 +526,12 @@ class Index:
             return "unknown"
         if bounded:
             self._lookups += 1
-        out = self._api(["api", "repos/%s" % repo, "--jq", ".visibility // .private"])
+        out = self._api(["api", "repos/%s" % repo, "--jq", ".visibility // .private"],
+                        budget=bounded)
+        if out is None and not bounded:
+            # la cible : une seconde lecture avant de la juger publique
+            out = self._api(["api", "repos/%s" % repo, "--jq", ".visibility // .private"],
+                            budget=False)
         if out is None and self._out_of_budget:
             if bounded:
                 self._doubt("visibility of %s (refresh budget spent)" % repo)
@@ -622,13 +642,17 @@ class Index:
         La projection d'un dépôt public passe ~19 000 textes à `findings` ;
         renormaliser chaque titre privé à chaque texte coûtait 6,9 M appels et
         ~90 s de CPU par passe (mesure du 11/12). La liste suit celle de
-        `private_titles` : si elle est relue, les clés le sont aussi."""
+        `private_titles` : si elle est relue, les clés le sont aussi.
+
+        #10971 : un titre d'un seul mot courant (lettres seules, sans majuscule
+        intérieure : « Login », « Refactoring. ») est ignoré ; seule sa
+        référence `repo#N`, vue par la boucle des références, le fait refuser."""
         titles = self.private_titles()
         cached = self._title_keys
         if cached is None or cached[0] is not titles:
             cached = self._title_keys = (titles, [
                 (repo, number, _norm_text(title))
-                for repo, number, title in titles])
+                for repo, number, title in titles if not _common_word(title)])
         return cached[1]
 
     # -- ce qu'un texte cite ----------------------------------------------------
@@ -654,8 +678,9 @@ class Index:
                     found.append(ref)
         norm = " %s " % _norm_text(text)
         for repo, number, key in self._private_keys():
-            # tout titre privé, même d'un seul mot (« env_mycontoso ») : le texte
-            # qui le cite est refusé, la référence dit quoi reformuler
+            # tout titre privé de plusieurs mots ou d'un identifiant
+            # (« env_mycontoso ») : le texte qui le cite est refusé, la référence
+            # dit quoi reformuler ; un mot courant seul est ignoré (#10971)
             if repo == target or not key:
                 continue
             if " %s " % key in norm:
@@ -674,6 +699,10 @@ def refusal(argv, stdin=None, *, env=None, read=None, index=None, cwd=None):
         return None
     index = index or Index(env=env, read=read)
     target = pub.repo or _cwd_repo(cwd)
+    # #10971 : la cible d'abord, hors borne : une cible privée publie sans
+    # attendre l'index des titres (qui pouvait épuiser le budget de la lecture)
+    if target and index.visibility(target, bounded=False) == "private":
+        return None
     found = []
     for text in pub.texts:
         for ref in index.findings(text, target=target):
@@ -684,10 +713,8 @@ def refusal(argv, stdin=None, *, env=None, read=None, index=None, cwd=None):
             sys.stderr.write("ameesh #9865: publication guard: %s\n" % warning)
         except Exception:  # noqa: BLE001
             pass
-    # la cible n'est lue qu'au besoin, hors borne ; inconnue = publique
+    # inconnue = publique
     if not found and not index.incomplete and not pub.unchecked:
-        return None
-    if target and index.visibility(target, bounded=False) == "private":
         return None
     where = target or "an unresolved repository"
     if found:
