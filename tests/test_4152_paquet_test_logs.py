@@ -18,7 +18,7 @@ class SeriesLogsTest(unittest.TestCase):
             output = 'ERROR: test_db\n' + 'contexte\n' * 100 + 'psql: error: no password supplied\n'
             with mock.patch('ameesh.config.load', return_value=types.SimpleNamespace(state_dir=state)), \
                     mock.patch.object(paquet_auto, 'project_python', return_value='python'), \
-                    mock.patch.object(paquet_auto, 'run_command', return_value=subprocess.CompletedProcess([], 1, b'', output.encode())):
+                    mock.patch.object(paquet_auto, 'run_walled', return_value=subprocess.CompletedProcess([], 1, b'', output.encode())):
                 run = paquet_auto.run_tests(pathlib.Path(tree), 'unité #4097', ['tests.test_db'], timeout=30)
             shutil.rmtree(tree)
             path = pathlib.Path(run.log_path)
@@ -45,7 +45,7 @@ class SeriesLogsTest(unittest.TestCase):
     def test_log_failure_never_breaks_series(self):
         with mock.patch.object(paquet_auto, '_state_dir', side_effect=ImportError('ameesh')), \
                 mock.patch.object(paquet_auto, 'project_python', return_value='python'), \
-                mock.patch.object(paquet_auto, 'run_command', return_value=subprocess.CompletedProcess([], 0, b'', b'OK')):
+                mock.patch.object(paquet_auto, 'run_walled', return_value=subprocess.CompletedProcess([], 0, b'', b'OK')):
             run = paquet_auto.run_tests(pathlib.Path('.'), 'contrats', ['tests.x'], timeout=30)
         self.assertEqual(run.returncode, 0)
         self.assertEqual(run.log_path, '')

@@ -4749,6 +4749,82 @@ def tmp_sweep(policy: Policy, *, dry_run: bool = False, now: float | None = None
     return out
 
 
+def paquet_cache_sweep(policy: Policy, *, dry_run: bool, now: float,
+                       budget=None, procs=None, root: str | None = None) -> dict:
+    """Retire les entrées abandonnées du cache des compositions (#10979).
+
+    Une copie Git (y compris un worktree enregistré) et toute inspection
+    incomplète sont conservées. Les contrôles de détenteur sont refaits juste
+    avant chaque suppression ; aucun lien ni montage n'est suivi.
+    """
+    root = root or os.environ.get("AMEESH_PAQUET_CACHE_ROOT") or os.path.expanduser("~/.cache/ameesh/paquet-auto")
+    out = {"entries": [], "plan": [], "skipped": [], "bytes": 0}
+    if not os.path.isdir(root) or os.path.islink(root):
+        return out
+    lazy = procs or PassProcs(policy.unreadable_ok)
+    table = None
+    try:
+        names = sorted(os.listdir(root))
+    except OSError as exc:
+        out["skipped"].append("paquet cache unreadable: %s" % exc)
+        return out
+    for name in names:
+        if budget is not None and budget.expired():
+            out["skipped"].append("paquet cache: pass budget reached")
+            break
+        path = os.path.join(root, name)
+        try:
+            st = os.lstat(path)
+        except OSError:
+            continue
+        if (st.st_uid != os.getuid() or stat.S_ISLNK(st.st_mode) or
+                not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode))):
+            continue
+        # Filtre bon marché pour les nombreuses entrées récentes.
+        if now - max(st.st_mtime, st.st_ctime) < 86400:
+            continue
+        scan = scan_activity(path, budget=budget, now=now)
+        if not scan["complete"] or now - float(scan["latest"] or 0) < 86400:
+            continue
+        item = {"kind": "paquet_cache", "path": path, "bytes": scan["bytes"],
+                "agent": None, "lot": None}
+        # Sans marqueur .git, un worktree peut encore être inscrit dans le
+        # dépôt qui l'a créé. Garder ces chemins ambigus, même cassés.
+        if (stat.S_ISDIR(st.st_mode) and name.startswith("paquet-auto-") and
+                not os.path.lexists(os.path.join(path, ".git"))):
+            out["plan"].append(dict(item, action="garde", detail="worktree possible sans marqueur Git"))
+            continue
+        # Ne jamais détruire une copie Git dans ce cache.
+        copies, doubt = _git_copies_report(path)
+        if copies or doubt:
+            out["plan"].append(dict(item, action="garde", detail="copie Git ou inspection incomplète"))
+            continue
+        if table is None:
+            table = lazy.get()
+            if not table or not getattr(table, "available", False) or table.doubt():
+                out["skipped"].append("paquet cache: process table unreadable or incomplete")
+                break
+        held = table.holders(_real(path))
+        if held or tmp_holder(path, allow=policy.unreadable_ok):
+            out["plan"].append(dict(item, action="garde", detail="tenu par un processus ou inspection incomplète"))
+            continue
+        detail = "paquet cache unused for at least 24 h"
+        out["plan"].append(dict(item, action="suppression", detail=detail))
+        if dry_run:
+            continue
+        try:
+            freed = _remove_tmp_entry(path, root, st.st_ino, st.st_dev)
+        except (OSError, RefusedDeletion) as exc:
+            out["skipped"].append("paquet cache %s kept: %s" % (path, exc))
+            continue
+        if os.path.lexists(path):
+            out["skipped"].append("paquet cache %s: deletion incomplete" % path)
+            continue
+        out["bytes"] += freed
+        out["entries"].append(dict(item, action="deleted", bytes=freed, detail=detail))
+    return out
+
+
 # --------------------------------------------------------------------------
 # un passage (exécuteur périodique, ou `ameesh menage`)
 # --------------------------------------------------------------------------
@@ -7560,6 +7636,14 @@ def _run_pass(cfg, db, policy: Policy, *, host: str, actor: str, dry_run: bool =
     entries += swept["entries"]
     plan += swept["plan"]
     skipped += swept["skipped"]
+    try:
+        paquet_swept = paquet_cache_sweep(policy, dry_run=dry_run, now=now,
+                                          budget=budget.window(reserve), procs=procs)
+        entries += paquet_swept["entries"]
+        plan += paquet_swept["plan"]
+        skipped += paquet_swept["skipped"]
+    except Exception as exc:
+        skipped.append("paquet cache: pass failed (%s)" % type(exc).__name__)
     budget.check("measure")
     report_measure = measure(cfg, policy, budget=budget)
     report_measure["tmp_sweep"] = {

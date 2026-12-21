@@ -543,6 +543,10 @@ os.environ["AMEESH_PRICES"] = EMPTY_PRICES
 #: vrai /tmp de la machine n'est ni mesuré ni balayé par les tests)
 EMPTY_SYSTEM_TMP = _mkdtemp(prefix="ameesh-test-system-tmp-")
 os.environ["AMEESH_SYSTEM_TMP"] = EMPTY_SYSTEM_TMP
+# Le filtre de variables ci-dessus retire celles du poste ; rétablir aussi
+# le cache de composition isolé pour les tests qui importent ce module.
+EMPTY_PAQUET_CACHE = _mkdtemp(prefix="ameesh-test-paquet-cache-")
+os.environ["AMEESH_PAQUET_CACHE_ROOT"] = EMPTY_PAQUET_CACHE
 #: #8020 : même isolement pour /dev/shm — le balayage du passage ne doit ni
 #: mesurer ni parcourir le vrai /dev/shm de la machine ; le dossier du banc
 #: suffit (sa part n'est lue que si son support est un tmpfs, comme /tmp)
