@@ -5000,13 +5000,19 @@ def close_merged(db: Db, item_id: int, *, sha: str = "", actor: str = "", source
 
 
 def _declared_merge_commit(item: dict, sha: str, *, repo: str | None = None,
-                           cfg=None, announce=None) -> str:
+                           cfg=None, announce=None, db=None) -> str:
     """#1286 : preuve locale, dans le dépôt du lot, avant toute fermeture.
 
     `announce` (facultatif, #1400) : appelé avec le constat `{id, app, title,
     sha, subject, how}` une fois la preuve lue et acceptée, AVANT que
     l'appelant n'écrive quoi que ce soit ; un refus de preuve ne l'appelle
     pas.
+
+    #11021 : à défaut de trailer ou de fusion de la branche enregistrée, un
+    SHA de fusion de paquet (`squash`) est accepté s'il est le jalon `merged`
+    effectif d'un porteur dont le reçu exact de composition contient ce lot,
+    et que le contenu gelé du lot y est présent (`packet_close`). Sans base
+    lisible, le refus générique reste inchangé.
     """
     from . import plan_git
     from .canon import GitError
@@ -5050,8 +5056,23 @@ def _declared_merge_commit(item: dict, sha: str, *, repo: str | None = None,
                         title, item["branch"], owner=slug.split("/", 1)[0])):
                 how = "recorded branch"
         if not how:
-            raise WorkError("commit does not designate this lot: use ameesh-work: %s "
-                            "in the commit message (a PR number alone is not a lot)" % lot)
+            packet = None
+            if db is not None and target:
+                try:
+                    from . import packet_close
+                    packet = packet_close.squash_merge_for_lot(
+                        db, checkout, target, commit, lot)
+                except Exception:  # noqa: BLE001 - preuve optionnelle : refus générique
+                    packet = None
+            if packet is None:
+                raise WorkError("commit does not designate this lot: use ameesh-work: %s "
+                                "in the commit message (a PR number alone is not a lot)"
+                                % lot)
+            if not packet.get("merged"):
+                raise WorkError("packet squash merge %s does not deliver this lot: %s"
+                                % (commit[:12],
+                                   packet.get("detail") or "proof refused"))
+            how = "packet squash merge"
         if announce is not None:
             announce({"id": lot, "app": item.get("app") or "",
                       "title": item.get("title") or "", "sha": commit,
@@ -5335,7 +5356,8 @@ def record_merge(db: Db, item_id: int, *, sha: str = "", note: str = "", actor: 
             proof_guard = {"frozen_id": frozen_id, "unfrozen": frozen_id is None}
             proof_repo = _merge_proof_repo(item, repo, cfg, pr_ref=pr_ref)
         else:
-            text = _declared_merge_commit(item, text, repo=repo, cfg=cfg, announce=announce)
+            text = _declared_merge_commit(item, text, repo=repo, cfg=cfg,
+                                           announce=announce, db=db)
             proof_repo = _merge_proof_repo(item, repo, cfg)
     else:
         # #6826 : le ticket peut vivre dans un autre dépôt que le code.
