@@ -16,10 +16,34 @@ def suspects(db, now):
     anonymous sources and stale measurements cannot establish a comparison.
     """
     operations = storage.of(db).operations
-    hosts = {r.get("name"): r.get("host") for r in operations.listing()
-             if r.get("name") and r.get("host")}
+    # Missing migrations or unreadable provider observations leave the heuristic
+    # available. No identity or underlying provider identifier leaves this module.
+    try:
+        identities = storage.of(db).accounts.provider_identities(now - MAX_AGE_S)
+    except Exception:
+        identities = []
+    by_host = {}
+    for item in identities:
+        key = (item.get("harness"), item.get("account"), item.get("host"))
+        if all(key) and item.get("identity"):
+            by_host.setdefault(key, set()).add(item["identity"])
+    found = {}
+    keys = {(h, a) for h, a, _ in by_host}
+    for h, a in keys:
+        host_names = sorted(host for hh, aa, host in by_host if (hh, aa) == (h, a))
+        for i, host in enumerate(host_names):
+            for other in host_names[i + 1:]:
+                left, right = by_host[h, a, host], by_host[h, a, other]
+                if left.isdisjoint(right):
+                    found.setdefault((h, a), set()).update((host, other))
+    try:
+        hosts = {r.get("name"): r.get("host") for r in operations.listing()
+                 if r.get("name") and r.get("host")}
+        readings = operations.latest_gauges(since_s=MAX_AGE_S, by_source=True)
+    except Exception:
+        readings, hosts = [], {}
     groups = {}
-    for row in operations.latest_gauges(since_s=MAX_AGE_S, by_source=True):
+    for row in readings:
         host = hosts.get(row.get("source"))
         stamp = row.get("produced_ts")
         if stamp is None:
@@ -31,12 +55,15 @@ def suspects(db, now):
         if not 0 <= now - stamp <= MAX_AGE_S:
             continue
         groups.setdefault(key, []).append((host, stamp, row))
-    found = {}
     for (harness, account, _key), rows in groups.items():
         for i, (host, stamp, row) in enumerate(rows):
             for other, other_stamp, other_row in rows[i + 1:]:
                 if host == other or abs(stamp - other_stamp) > MAX_SEPARATION_S:
                     continue
+                left = by_host.get((harness, account, host), set())
+                right = by_host.get((harness, account, other), set())
+                if left and right:
+                    continue  # equal or different identities already settle this pair
                 a, b = row.get("used"), other_row.get("used")
                 ra, rb = row.get("resets_at_ts"), other_row.get("resets_at_ts")
                 if ((a is not None and b is not None and
@@ -49,7 +76,7 @@ def suspects(db, now):
 
 def describe(harness, account, hosts):
     return ("%s account %s: possibly different subscriptions on hosts %s "
-            "(divergent quota readings); consider naming each account after its owner"
+            "(provider identities or divergent quota readings); consider naming each account after its owner"
             % (harness, account, ", ".join(hosts)))
 
 

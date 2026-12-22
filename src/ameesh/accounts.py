@@ -31,8 +31,9 @@ Types de profil :
   (L1078), sans quoi deux profils pouvaient se disputer le même dossier et
   les mêmes jauges. Ses jauges y sont lues. Un dossier
   déclaré doit appartenir à l'utilisateur et être privé (0700) ; ses
-  identifiants doivent être présents (présence seulement : ameesh ne lit
-  jamais leur contenu). Un profil synthétique (hors configuration, nom
+  identifiants doivent être présents. Pour Codex, ameesh lit aussi le seul
+  identifiant de compte fournisseur afin de publier son empreinte ; ni cet
+  identifiant ni les jetons ne sont publiés. Un profil synthétique (hors configuration, nom
   `(default)` : session d'avant L30, hôte sans comptes déclarés) garde, lui,
   le dossier de l'environnement de l'exécuteur.
 * `api_key_env` : une clé d'API passée au harnais par une variable
@@ -3081,6 +3082,25 @@ def identity_of(profile: Profile) -> str | None:
     return hashlib.sha256(os.path.realpath(profile.home()).encode("utf-8")).hexdigest()
 
 
+def provider_identity_of(harness: str, profile: Profile) -> str | None:
+    """Fingerprint the live Codex provider account, never the credential itself.
+
+    Other harnesses and missing or unreadable account identifiers remain unknown.
+    """
+    if harness != "codex" or profile.kind != "config_dir":
+        return None
+    try:
+        with open(os.path.join(profile.home(), "auth.json"), "rb") as stream:
+            data = json.loads(stream.read(1024 * 1024))
+        tokens = data.get("tokens") if isinstance(data, dict) else None
+        identifier = tokens.get("account_id") if isinstance(tokens, dict) else None
+        if not isinstance(identifier, str) or not identifier.strip():
+            return None
+        return hashlib.sha256(("ameesh/provider-account/v1/codex/" + identifier).encode("utf-8")).hexdigest()
+    except (OSError, ValueError, UnicodeError, TypeError):
+        return None
+
+
 def _publish_identities(store, host: str, harness: str, items: list[Profile],
                         *, cfg=None, environ=None) -> None:
     """#1883 (R3 auditeur, B2) : publie l'empreinte du dossier résolu de chaque
@@ -3101,6 +3121,12 @@ def _publish_identities(store, host: str, harness: str, items: list[Profile],
         empreinte = identity_of(profile)
         if empreinte is not None:
             store.publish_identity(host, harness, profile.name, empreinte)
+        # Optional observation must never interfere with account placement.
+        try:
+            provider = provider_identity_of(harness, profile)
+            store.publish_provider_identity(host, harness, profile.name, provider)
+        except Exception:
+            pass
     if cfg is None:
         return
     from . import account_claims
