@@ -266,6 +266,47 @@ class CommitPreservationTest(unittest.TestCase):
                 self.assertTrue(archive.head_on_origin(tree, head))
                 self.assertFalse(archive.head_on_origin(tree, unpushed))
 
+    def test_remote_proof_lets_ancestry_scan_use_remaining_budget(self):
+        """#11028: without a commit-graph, `for-each-ref --contains` on ~5000
+        tracking refs takes more than 3 s (4.2 s measured on AG3); the
+        ancestry proof must give it the rest of its budget, not kill it at
+        the 3 s per-call cap, while still respecting a shorter budget."""
+        from ameesh import housekeeping_archive as archive
+        with tempfile.TemporaryDirectory() as root:
+            remote = os.path.join(root, "remote.git")
+            tree = os.path.join(root, "tree")
+            subprocess.run(["git", "init", "--bare", "-q", remote], check=True)
+            subprocess.run(["git", "clone", "-q", remote, tree], check=True,
+                           capture_output=True)
+            def git(*args):
+                return subprocess.run(["git", "-C", tree, *args], check=True,
+                                      capture_output=True, text=True).stdout.strip()
+            git("-c", "user.name=Test", "-c", "user.email=test@example.com",
+                "commit", "--allow-empty", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            git("push", "-q", "origin", "HEAD:refs/heads/main")
+            git("-c", "user.name=Test", "-c", "user.email=test@example.com",
+                "commit", "--allow-empty", "-qm", "next")
+            git("push", "-q", "origin", "HEAD:refs/heads/main")
+            git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main")
+            real_git = archive._git
+            seen = {}
+            def simulated_github(path, *args, **kwargs):
+                if args == ("remote", "get-url", "origin"):
+                    return SimpleNamespace(stdout=b"https://github.com/org/repo.git\n")
+                if args[0] == "for-each-ref":
+                    seen["timeout"] = kwargs.get("timeout")
+                    if (kwargs.get("timeout") or 0.0) <= 3.0:
+                        raise archive.ArchiveRefused(
+                            "git for-each-ref failed (timed out)")
+                return real_git(path, *args, **kwargs)
+            with mock.patch.object(archive, "_git", side_effect=simulated_github):
+                self.assertTrue(archive.head_on_origin(tree, base, timeout=10.0))
+                self.assertGreater(seen["timeout"], 3.0)
+                self.assertLessEqual(seen["timeout"], 10.0)
+                self.assertFalse(archive.head_on_origin(tree, base, timeout=2.0))
+                self.assertLessEqual(seen["timeout"], 2.0)
+
     def test_linked_worktree_archives_head_without_blocking_on_sibling(self):
         from ameesh import housekeeping_archive as archive
         with tempfile.TemporaryDirectory() as root:
