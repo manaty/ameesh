@@ -100,11 +100,11 @@ def head_on_origin(path: str, head: str, *, timeout: float = 10.0) -> bool:
     if not re.fullmatch(r"[0-9a-f]{40,64}", head or ""):
         return False
     deadline = time.monotonic() + max(0.0, timeout)
-    def read_git(*args):
+    def read_git(*args, cap: float | None = 3.0):
         left = deadline - time.monotonic()
         if left <= 0:
             raise ArchiveRefused("origin proof budget exhausted")
-        return _git(path, *args, timeout=min(3.0, left))
+        return _git(path, *args, timeout=left if cap is None else min(cap, left))
     try:
         url = read_git("remote", "get-url", "origin").stdout.decode("utf-8", "strict").strip()
         if not re.fullmatch(r"(?:https://github\.com/|git@github\.com:)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?", url):
@@ -124,8 +124,11 @@ def head_on_origin(path: str, head: str, *, timeout: float = 10.0) -> bool:
         # on ameesh on 22/12/2026): never enumerate one merge-base per ref.
         # Ask locally which remote-tracking branches already contain HEAD,
         # then prove one of them still has the same live tip on origin.
+        # #11028: without a commit-graph, that containment scan takes more
+        # than 3 s on ~5000 tracking refs (4.2 s measured on AG3): it gets
+        # the rest of the proof budget instead of the per-call 3 s cap.
         tracking = read_git("for-each-ref", "--format=%(refname)%00%(objectname)",
-                            "--contains", head, "refs/remotes/origin")
+                            "--contains", head, "refs/remotes/origin", cap=None)
         prefix = "refs/remotes/origin/"
         for line in tracking.stdout.decode("utf-8", "strict").splitlines():
             parts = line.split("\0")
