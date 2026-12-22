@@ -32,6 +32,7 @@ que personne ne fetch ne fermait jamais les unités d'un paquet fusionné.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 
 from . import plan_git, storage, work
 
@@ -227,6 +228,213 @@ def _snapshot_target(repo: str, target: str) -> str | None:
     return packet_snapshot.target_name(resolved)
 
 
+#: #11021 : seuls les porteurs de paquet `integration/paquet*` portent des reçus
+#: de composition ; une branche d'un autre type n'est jamais un porteur de paquet.
+PACKET_CARRIER_PREFIX = "integration/paquet"
+
+
+def _short_branch(value) -> str:
+    name = plan_git.short_branch(value or "")
+    return name or str(value or "").strip()
+
+
+def _carrier_branch_ok(carrier_branch, receipt_branch) -> bool:
+    carrier = _short_branch(carrier_branch)
+    receipt = _short_branch(receipt_branch)
+    return bool(carrier and carrier.startswith(PACKET_CARRIER_PREFIX)
+                and (not receipt or carrier == receipt))
+
+
+def _carrier_squash_merge(st, package_id, receipt_branch: str,
+                          repo: str, target_head: str) -> str | None:
+    """#11021 : SHA de fusion EFFECTIF du porteur d'un reçu de composition.
+
+    Le porteur est la fiche `work_items` du paquet (branche
+    `integration/paquet*`, même branche que le reçu) ; sa fusion est le SHA du
+    jalon `merged` le plus récent, non annulé, commit complet présent dans le
+    dépôt et ancêtre de `target_head`. Un porteur absent, une branche qui n'est
+    pas celle du reçu ou un jalon sans preuve rendent None : jamais de preuve
+    par le seul sujet d'un commit. Les doublures de test (fiche non-dict,
+    journal non-liste) rendent aussi None."""
+    if not isinstance(package_id, int) or isinstance(package_id, bool) \
+            or package_id <= 0:
+        return None
+    try:
+        carrier = st.work.get(int(package_id))
+    except Exception:  # noqa: BLE001 - doublure ou base illisible : pas de preuve
+        return None
+    if not isinstance(carrier, Mapping):
+        return None
+    if not _carrier_branch_ok(carrier.get("branch"), receipt_branch):
+        return None
+    try:
+        marks = st.work.milestones(int(package_id), limit=None)
+    except TypeError:
+        try:
+            marks = st.work.milestones(int(package_id), None)
+        except Exception:  # noqa: BLE001
+            return None
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(marks, list):
+        return None
+    merged = [mark for mark in marks if isinstance(mark, Mapping)
+              and mark.get("kind") == "merged" and not mark.get("annulled")]
+    if not merged:
+        return None
+
+    def order(mark: Mapping) -> tuple[float, int]:
+        try:
+            return (float(mark.get("at_ts") or 0), int(mark.get("id") or 0))
+        except (TypeError, ValueError):
+            return (0.0, 0)
+
+    sha = plan_git.full_commit_id(max(merged, key=order).get("sha"))
+    if not sha:
+        return None
+    try:
+        if plan_git._commit(repo, sha) is None:
+            return None
+        if not plan_git._is_ancestor(repo, sha, target_head):
+            return None
+    except (plan_git.GitError, plan_git.MergeProbeError):
+        return None
+    return sha
+
+
+def _resolved_commit(repo: str, value) -> str:
+    """#11021 : un identifiant de commit exploitable, résolu en SHA complet."""
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return ""
+    full = plan_git.full_commit_id(raw)
+    if full:
+        return full
+    if not plan_git.commit_id(raw):
+        return ""
+    try:
+        return plan_git._commit(repo, raw) or ""
+    except (plan_git.GitError, plan_git.MergeProbeError):
+        return ""
+
+
+def _latest_freeze_sha(st, lot: int, repo: str) -> tuple[bool, str]:
+    """`(freeze_déclaré, sha_complet)` du dernier gel du lot.
+
+    `freeze_déclaré` est vrai dès qu'un jalon `frozen` existe, même sans SHA
+    lisible : le repli sur le reçu de composition n'est alors pas autorisé."""
+    try:
+        marks = st.work.milestones(int(lot), limit=None)
+    except Exception:  # noqa: BLE001 - gel illisible : pas de repli sûr
+        return False, ""
+    if not isinstance(marks, list):
+        return False, ""
+    freeze = plan_git.latest_freeze(marks)
+    if freeze is None:
+        return False, ""
+    return True, _resolved_commit(repo, freeze.get("sha"))
+
+
+def squash_merge_for_lot(db, repo: str, target: str, merge_sha: str, lot: int
+                         ) -> dict | None:
+    """#11021 : `merge_sha` est-il le squash d'un paquet de composition de `lot` ?
+
+    Preuve : un reçu exact de composition (`work_packet_snapshots`) du même
+    dépôt et de la cible contient `lot` ; le porteur du reçu est un paquet
+    `integration/paquet*` de la branche du reçu ; son jalon `merged` effectif
+    vaut `merge_sha`, commit présent et ancêtre de la cible ; le contenu gelé
+    du lot (dernier gel, ou le reçu seulement si aucun gel n'existe) est
+    présent dans ce commit de fusion (comparaison mode+objet, `content_present`)
+    et un revert ne l'a pas annulé depuis.
+
+    Rend None si `merge_sha` n'est la fusion d'aucun paquet de `lot` (le refus
+    générique « does not designate » garde son texte) ; sinon un constat
+    `{merged, sha, package, branch, detail}` — `merged` faux quand la fusion
+    est connue mais que le contenu manque ou a été annulé."""
+    if db is None or not repo or not merge_sha:
+        return None
+    merge = plan_git.full_commit_id(merge_sha)
+    if not merge:
+        return None
+    try:
+        from . import packet_snapshot, storage as storage_mod
+        repository = packet_snapshot.repository_name(repo)
+        if not repository:
+            return None
+        st = storage_mod.of(db)
+        receipts = st.work.packet_snapshots(
+            repository=repository, target=packet_snapshot.target_name(target))
+    except Exception:  # noqa: BLE001 - base ou reçus illisibles : pas de preuve
+        return None
+    if not isinstance(receipts, list):
+        return None
+    try:
+        target_head = plan_git._commit(repo, plan_git._target_ref(repo, target))
+    except (plan_git.GitError, plan_git.MergeProbeError):
+        target_head = None
+    if not target_head:
+        return None
+    freeze_declared, freeze_sha = _latest_freeze_sha(st, lot, repo)
+    matches: list[tuple[dict, dict]] = []
+    for receipt in receipts:
+        if not isinstance(receipt, Mapping):
+            continue
+        try:
+            exact = packet_snapshot.validate(dict(receipt))
+        except Exception:  # noqa: BLE001 - un reçu invalide ne prouve rien
+            continue
+        unit = next((row for row in exact["payload"]["units"]
+                     if isinstance(row, Mapping)
+                     and int(row.get("work_item_id") or 0) == int(lot)), None)
+        if unit is None:
+            continue
+        carrier_sha = _carrier_squash_merge(
+            st, exact.get("package_id"), exact.get("branch") or "",
+            repo, target_head)
+        if carrier_sha != merge:
+            continue
+        matches.append((exact, unit))
+    if not matches:
+        return None
+    last_why = ""
+    for exact, unit in matches:
+        content_sha = freeze_sha
+        if freeze_declared:
+            if not content_sha:
+                last_why = ("the latest freeze of lot #%s has no readable commit: "
+                            "content cannot be proven in %s" % (lot, merge[:12]))
+                continue
+        else:
+            content_sha = (_resolved_commit(repo, unit.get("frozen_sha"))
+                           or _resolved_commit(repo, unit.get("source_sha")))
+            if not content_sha:
+                last_why = ("no freeze commit and no composed unit commit for lot "
+                            "#%s: content cannot be proven in %s" % (lot, merge[:12]))
+                continue
+        reverted = plan_git._merge_reverted(repo, merge, target_head)
+        if reverted is not None:
+            last_why = ("packet merge %s was reverted by %s: content of lot #%s is "
+                        "not delivered" % (merge[:12], reverted["ref"][:12], lot))
+            continue
+        present = plan_git.content_present(repo, content_sha, merge)
+        if not present["present"]:
+            last_why = ("frozen content %s of lot #%s is not present in packet merge "
+                        "%s (%s)" % (content_sha[:12], lot, merge[:12],
+                                     present.get("detail") or "missing"))
+            continue
+        return {"merged": True, "sha": merge,
+                "package": int(exact.get("package_id") or 0),
+                "branch": exact.get("branch") or "",
+                "detail": ("%s is the squash merge of packet #%s (%s) carrying the "
+                           "frozen content of lot #%s (%s)"
+                           % (merge[:12], exact.get("package_id"),
+                              exact.get("branch") or "?", lot, content_sha[:12]))}
+    return {"merged": False, "sha": merge,
+            "package": int(matches[0][0].get("package_id") or 0),
+            "branch": matches[0][0].get("branch") or "",
+            "detail": last_why or "packet merge proof refused"}
+
+
 def units(repo: str, target: str, gaps: list | None = None, *, db=None
           ) -> tuple[dict[int, list[dict]], int]:
     """{lot: [{manifest, sources, commits}…]} des unités livrées, et le nombre
@@ -265,7 +473,8 @@ def units(repo: str, target: str, gaps: list | None = None, *, db=None
             # absent for a cut revision (SHA/tag) whose spelling names no
             # receipt; ancestry below still proves landing from the exact
             # cutoff revision.
-            receipts = storage.of(db).work.packet_snapshots(
+            st = storage.of(db)
+            receipts = st.work.packet_snapshots(
                 repository=repository, target=_snapshot_target(repo, target))
             landed = set()
             if receipts:
@@ -275,11 +484,34 @@ def units(repo: str, target: str, gaps: list | None = None, *, db=None
                 except plan_git.GitError:
                     landed = set()
             seen: set[tuple[str, int, str]] = set()
+            target_head = None
+            if receipts:
+                try:
+                    target_head = plan_git._commit(
+                        repo, plan_git._target_ref(repo, target))
+                except (plan_git.GitError, plan_git.MergeProbeError):
+                    target_head = None
+            carrier_cache: dict[tuple[int, str], str | None] = {}
             for receipt in receipts:
-                # Membership alone proves no landing. Only receipts whose exact
-                # heads are ancestors of this cutoff can nominate units.
+                # Membership alone proves no landing. Receipts whose exact head
+                # is an ancestor of this cutoff nominate their units; #11021 a
+                # packet squash merge is proven by its carrier merge SHA and the
+                # units are nominated for the content check in `sync` (or by
+                # the merge declaration helper).
+                squash = None
                 if receipt["head_sha"] not in landed:
-                    continue
+                    if not target_head:
+                        continue
+                    package_id = receipt.get("package_id")
+                    carrier_branch = receipt.get("branch") or ""
+                    cache_key = (package_id if isinstance(package_id, int) else 0,
+                                 carrier_branch)
+                    if cache_key not in carrier_cache:
+                        carrier_cache[cache_key] = _carrier_squash_merge(
+                            st, package_id, carrier_branch, repo, target_head)
+                    squash = carrier_cache[cache_key]
+                    if not squash:
+                        continue
                 exact = packet_snapshot.validate(receipt)
                 for unit in exact["payload"]["units"]:
                     # A head registered for two targets is still one
@@ -289,10 +521,14 @@ def units(repo: str, target: str, gaps: list | None = None, *, db=None
                     if key in seen:
                         continue
                     seen.add(key)
-                    lots.setdefault(int(unit["work_item_id"]), []).append({
+                    row = {
                         "manifest": "packet-snapshot:%d" % exact["id"],
                         "sources": [unit["source_sha"]] if unit.get("source_sha") else [],
-                        "commits": [unit["unit_sha"]]})
+                        "commits": [unit["unit_sha"]]}
+                    if squash:
+                        row.update(squash_merge=squash,
+                                   package_id=int(receipt.get("package_id") or 0))
+                    lots.setdefault(int(unit["work_item_id"]), []).append(row)
     return lots, len(paths)
 
 
@@ -305,18 +541,27 @@ def _delivering_unit(repo: str, target: str, units_rows: list[dict], lot: int) -
     cible, et un revert de ce commit l'annule (#1825). Un lot qui a un gel
     n'utilise pas cette voie : le gel courant fait seul autorité."""
     for unit in units_rows:
+        squash = plan_git.full_commit_id(unit.get("squash_merge"))
         for candidate in unit["commits"]:
             resolved = plan_git._commit(repo, candidate)
             if resolved is None:
                 continue
-            if plan_git._git(repo, "merge-base", "--is-ancestor", resolved,
-                             target).returncode != 0:
-                continue
-            if plan_git._merge_reverted(repo, resolved, target) is not None:
-                continue
             message = plan_git._out(repo, "log", "-1", "--format=%B", resolved) or ""
-            if lot in plan_git.cited_lots(message):
+            if lot not in plan_git.cited_lots(message):
+                continue
+            if plan_git._git(repo, "merge-base", "--is-ancestor", resolved,
+                             target).returncode == 0:
+                if plan_git._merge_reverted(repo, resolved, target) is not None:
+                    continue
                 return resolved
+            # #11021 : composition fusionnée en squash : le commit de
+            # composition n'est pas ancêtre, mais son contenu est dans le SHA
+            # de fusion du porteur et le trailer nomme le lot.
+            if squash and plan_git._is_ancestor(repo, squash, target):
+                if plan_git._merge_reverted(repo, squash, target) is not None:
+                    continue
+                if plan_git.content_present(repo, resolved, squash)["present"]:
+                    return squash
     return None
 
 
@@ -418,6 +663,45 @@ def sync(db, repo_dir: str, *, target: str | None = None, dry_run: bool = False,
             entry.update(result="error", detail=str(exc))
             results.append(entry)
             continue
+        if not found["merged"]:
+            # #11021 : une unité dont le paquet a été fusionné en squash n'a
+            # pas de commit de fusion ancêtre ; la preuve est le SHA de fusion
+            # du porteur, après vérification du contenu gelé et du revert.
+            squash_merges = sorted({plan_git.full_commit_id(unit.get("squash_merge"))
+                                    for unit in lots[lot]
+                                    if unit.get("squash_merge")})
+            reverted_squash = None
+            notes: list[str] = []
+            for merge in (sha for sha in squash_merges if sha):
+                try:
+                    reverted = plan_git._merge_reverted(repo_dir, merge, target)
+                    if reverted is not None:
+                        reverted_squash = (
+                            {"merged": False, "how": "reverted", "ref": None,
+                             "detail": "packet squash merge %s of %s reverts the "
+                                       "frozen content" % (merge[:12], target)})
+                        notes.append(reverted["detail"])
+                        continue
+                    present = plan_git.content_present(repo_dir, sha, merge)
+                except (plan_git.MergeProbeError, plan_git.GitError) as exc:
+                    notes.append(str(exc))
+                    continue
+                if present["present"]:
+                    found = {
+                        "merged": True, "how": "squash-packet", "ref": merge,
+                        "detail": ("frozen content %s is present in packet squash "
+                                   "merge %s of %s"
+                                   % (sha[:12], merge[:12], target))}
+                    break
+                notes.append("packet squash merge %s does not contain frozen "
+                             "content %s (%s)" % (merge[:12], sha[:12],
+                                                  present.get("detail") or "missing"))
+            if not found["merged"]:
+                if reverted_squash is not None:
+                    found = reverted_squash
+                elif notes:
+                    found = dict(found, detail="%s; %s" % (
+                        found.get("detail") or "", "; ".join(notes)))
         entry.update(how=found["how"], ref=found["ref"], detail=found["detail"])
         if not found["merged"]:
             entry["result"] = "reverted" if found["how"] == "reverted" else "open"
