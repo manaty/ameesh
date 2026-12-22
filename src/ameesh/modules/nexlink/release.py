@@ -1622,6 +1622,26 @@ def landing_delta(repo, old, sha):
     return paths
 
 
+def same_release_content(repo, old, candidate):
+    """Compare release candidates after excluding proven landing-only changes.
+
+    Compare trees first, so different merge commits with the same tree are
+    identical. A version pair is ignored only after field-level validation by
+    landing_delta; malformed or substantive version changes remain content.
+    Git failures propagate rather than inventing equality.
+    """
+    if rc.same_tree(repo, old, candidate):
+        return True
+    try:
+        return bool(landing_delta(repo, old, candidate))
+    except rc.ReleaseError as exc:
+        # Only a failed version-pair validation is a substantive change. A Git
+        # error must still fail closed and remain visible to the caller.
+        if str(exc).startswith("retag landing:"):
+            return False
+        raise
+
+
 def frozen_ci_evidence(pending, sha):
     """The frozen candidate's final-tree runs, from the durable dispatch ledger.
 

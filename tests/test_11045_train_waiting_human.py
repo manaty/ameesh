@@ -69,3 +69,33 @@ class ReleaseReportTest(unittest.TestCase):
         self.assertIn('décision #123 non signée', message)
         self.assertIn('décision #124 non signée', message)
         self.assertNotIn('#46', message)
+
+
+class ReleaseContentTest(unittest.TestCase):
+    def test_equal_trees_ignore_merge_commit_identity(self):
+        from ameesh.modules.nexlink import release
+        with mock.patch.object(release.rc, 'same_tree', return_value=True), \
+             mock.patch.object(release, 'landing_delta') as landing:
+            self.assertTrue(release.same_release_content('/repo', 'old', 'new'))
+            landing.assert_not_called()
+
+    def test_only_proven_landing_changes_are_ignored(self):
+        from ameesh.modules.nexlink import release
+        with mock.patch.object(release.rc, 'same_tree', return_value=False), \
+             mock.patch.object(release, 'landing_delta', return_value=['docs/releases/a.md']):
+            self.assertTrue(release.same_release_content('/repo', 'old', 'new'))
+        with mock.patch.object(release.rc, 'same_tree', return_value=False), \
+             mock.patch.object(release, 'landing_delta', return_value=None):
+            self.assertFalse(release.same_release_content('/repo', 'old', 'new'))
+
+    def test_invalid_version_is_content_git_failure_is_visible(self):
+        from ameesh.modules.nexlink import release
+        with mock.patch.object(release.rc, 'same_tree', return_value=False), \
+             mock.patch.object(release, 'landing_delta', side_effect=release.rc.ReleaseError(
+                 'retag landing: version mismatch')):
+            self.assertFalse(release.same_release_content('/repo', 'old', 'new'))
+        with mock.patch.object(release.rc, 'same_tree', return_value=False), \
+             mock.patch.object(release, 'landing_delta', side_effect=release.rc.ReleaseError(
+                 'git failed')):
+            with self.assertRaisesRegex(release.rc.ReleaseError, 'git failed'):
+                release.same_release_content('/repo', 'old', 'new')
