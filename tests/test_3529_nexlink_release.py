@@ -267,6 +267,9 @@ class PipelineTests(unittest.TestCase):
         self.pending = dict(sha="a" * 40, main="b" * 40, base="c" * 40,
                             tag="nexlink-11w", version="11w", cutoff_at=100, label="11:00",
                             integration="integration/release-11w", empty=False,
+                            handoff_preflight={"migrations": [], "migration_safety": [],
+                                               "staging_migration_guard": True,
+                                               "migration_inventory": "live-ledger"},
                             ci_max_inflight=3, ci_parts=[{"workflow": "backend-suite.yml"}])
         state = {"schema": rc.SCHEMA, "projects": {"nexlink": {"pending_nexlink": self.pending}}}
         rc.save_state(self.cfg, state)

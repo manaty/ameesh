@@ -37,6 +37,7 @@ class RetagTests(unittest.TestCase):
         self.run = {'headSha': NEW, 'headBranch': self.pending['integration'], 'event': 'workflow_dispatch',
                     'status': 'completed', 'conclusion': 'success', 'createdAt': '2026-01-01', 'databaseId': 1}
         self.runs = self.stack.enter_context(mock.patch.object(nx, 'runs', return_value=[self.run]))
+        self.stack.enter_context(mock.patch.object(nx, 'attested_staging_anchor', return_value=self.pending['main']))
         self.migrations = self.stack.enter_context(mock.patch.object(nx, 'migration_requirements', return_value={'hub': []}))
         self.preflight = {'migrations': [{'target': 'hub', 'version': 541, 'name': '541_new',
                                           'checksum': NEW_CHECKSUM}],
@@ -141,7 +142,8 @@ class StaleIntegrationTests(unittest.TestCase):
             git(author, 'tag', 'release-11ck')
             git(author, 'push', 'origin', 'HEAD:refs/heads/' + ref, 'refs/tags/release-11ck')
             self.assertEqual(git(clone, 'rev-parse', 'refs/remotes/origin/' + ref), old)
-            project = rc.ProjectRelease('nexlink', str(clone), model='nexlink')
+            project = rc.ProjectRelease('nexlink', str(clone), model='nexlink',
+                                        staging_handoff='agent')
             cfg = types.SimpleNamespace(state_dir=str(root / 'state'))
             pending = dict(version='11ck', sha=old, main=old, integration=ref,
                            tag='release-11ck',
@@ -156,6 +158,7 @@ class StaleIntegrationTests(unittest.TestCase):
                 return {'parts': [{'workflow': 'sql.yml'}]}
             with mock.patch.object(nx, 'ci_plan', side_effect=plan), \
                  mock.patch.object(nx, 'runs', return_value=[run]), \
+                 mock.patch.object(nx, 'attested_staging_anchor', return_value=old), \
                  mock.patch.object(nx, 'migration_requirements', return_value={}), \
                  mock.patch.object(nx, 'handoff_preflight', return_value={'migrations': []}), \
                  mock.patch.object(nx, '_announce'):

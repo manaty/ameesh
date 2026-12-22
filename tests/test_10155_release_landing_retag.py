@@ -136,7 +136,8 @@ class LandingRetagTests(unittest.TestCase):
     def retag(self):
         preflight = {"migrations": [], "migration_safety": []}
         self.announce = mock.MagicMock(return_value={"bureau": True})
-        with mock.patch.object(nx, "handoff_preflight", return_value=preflight), \
+        with mock.patch.object(nx, "attested_staging_anchor", return_value=self.old), \
+             mock.patch.object(nx, "handoff_preflight", return_value=preflight), \
              mock.patch.object(nx, "_announce", self.announce), \
              mock.patch.object(nx, "ci_plan",
                                side_effect=AssertionError("no full CI for a landing")), \

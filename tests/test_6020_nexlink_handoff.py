@@ -336,6 +336,7 @@ class HandoffPipelineTests(unittest.TestCase):
                    mock.patch.object(nx, "staging_migration_preflight", return_value=[]),
                    mock.patch.object(work, "events_noted",
                                      side_effect=lambda db, lot, prefix: list(self.notes)),
+                   mock.patch.object(nx, "attested_staging_anchor", return_value="b" * 40),
                    mock.patch.object(nx, "migration_requirements", return_value={
                        "hub": [{"version": 540, "name": "540_x", "checksum": CHECKSUM}]})]
         for patcher in patches:

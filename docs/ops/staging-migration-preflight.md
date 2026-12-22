@@ -213,15 +213,19 @@ with `approved_sha256` are checked exactly as at application; a decision still
 waiting for signature counts as a refusal. A refusal leaves no tag, no staging
 handoff, names each refused migration and what is missing, and returns the
 cutoff to the pilot. For the generic semver cutoff the inventory is the
-release's migration delta. For Nexlink with `staging_handoff`, the release
+release's migration delta. For Nexlink without `staging_handoff`, the cutoff
+reads the live staging ledger: the inventory is every candidate migration
+not yet applied on staging, so a migration already in `main` and absent
+from staging is included. For Nexlink with `staging_handoff`, the release
 host reads no staging credential: the inventory is the candidate delta from
 the newest release whose authentic staging attestation was accepted (closed
 attestation lot, not a pilot skip), so a migration already in `main` but not
-applied on staging remains in the inventory; without such an attestation the
-pinned `main` delta is the fallback. The staging attestation check uses the
-same inventory, so an attestation omitting a pending migration is refused.
-The live staging ledger remains the applicator's own inventory: the guard's
-Git inventory can include files already applied.
+applied on staging remains in the inventory; without such an accepted
+attestation the cutoff refuses before tag, because `main` does not prove
+staging state. The staging attestation check uses the same inventory, so an
+attestation omitting a pending migration is refused. The live staging ledger
+remains the applicator's own inventory: the guard's Git inventory can include
+files already applied.
 
 Project application is separate: Nexlink's applicator integration is #7374.
 ameesh's staging sequence is integrated (#7368): before its migrations step,

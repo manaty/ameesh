@@ -383,13 +383,114 @@ class NexlinkPendingInventoryTests(GitFixture):
         self.anchor_mocks(
             {"11ab": self.anchor},
             lots_for=lambda source: [{"id": 42, "state": "intake"}])
-        # No accepted proof: the conservative fallback is the pinned-main
-        # delta, which here contains only the additive migration.
-        payload = nx.handoff_preflight(self.project, pending,
-                                       cfg=object(), db=object())
-        self.assertEqual(payload["migration_base"], main)
-        self.assertEqual({row["name"] for row in payload["migrations"]},
-                         {"798_new"})
+        # No accepted proof: main does not prove staging state, so the cutoff
+        # refuses before tag instead of falling back to the pinned-main delta.
+        with self.assertRaises(rc.ReleaseError) as caught:
+            nx.handoff_preflight(self.project, pending,
+                                 cfg=object(), db=object())
+        self.assertIn("no verified staging inventory anchor",
+                      str(caught.exception))
+
+    def test_no_anchor_refuses_before_tag_even_with_refused_migration_in_main(self):
+        self.put("supabase/migrations/796_relax.sql", RELAXATION)
+        main = self.commit("main brings an undeclared relaxation")
+        self.put("supabase/migrations/798_new.sql", ADDITIVE)
+        sha = self.commit("candidate")
+        pending = {"sha": sha, "main": main, "version": "11ac"}
+        self.anchor_mocks({}, lots_for=lambda source: [])
+        with self.assertRaises(rc.ReleaseError) as caught:
+            nx.handoff_preflight(self.project, pending,
+                                 cfg=object(), db=object())
+        self.assertIn("no verified staging inventory anchor",
+                      str(caught.exception))
+
+    def test_without_handoff_the_live_ledger_is_the_pending_proof(self):
+        project = rc.ProjectRelease(
+            "nexlink", str(self.repo), target="develop", model="nexlink",
+            github="acme/nexlink")
+        self.put("supabase/migrations/796_relax.sql", RELAXATION)
+        main = self.commit("main brings an undeclared relaxation")
+        self.put("supabase/migrations/798_new.sql", ADDITIVE)
+        sha = self.commit("candidate adds another migration")
+        pending = {"sha": sha, "main": main}
+        # The pinned-main delta contains only the additive 798; the live
+        # staging ledger says nothing is applied, so 796 is pending too.
+        self.assertEqual(
+            {row["name"] for rows in nx.migration_requirements(
+                project, sha, main).values() for row in rows},
+            {"798_new"})
+        calls = []
+        def applied(where, target):
+            calls.append(target)
+            return set()
+        with mock.patch.object(nx, "staging_jobs", return_value=["deploy"]), \
+                mock.patch.object(nx, "ledger_versions", side_effect=applied):
+            with self.assertRaises(rc.ReleaseError) as caught:
+                nx.handoff_preflight(project, pending,
+                                     cfg=object(), db=object())
+        self.assertIn("supabase/migrations/796_relax.sql", str(caught.exception))
+        self.assertIn("missing declaration", str(caught.exception))
+        self.assertEqual(sorted(calls), ["content", "hub"])
+
+    def test_legacy_pinned_main_payload_is_not_a_staging_proof(self):
+        self.put("supabase/migrations/796_relax.sql", RELAXATION)
+        main = self.commit("main brings an undeclared relaxation")
+        self.put("supabase/migrations/798_new.sql", ADDITIVE)
+        sha = self.commit("candidate adds another migration")
+        pending = {"sha": sha, "main": main, "version": "11ac",
+                   "handoff_preflight": {
+                       "migration_base": main, "migrations": [],
+                       "migration_safety": [],
+                       "staging_migration_guard": True}}
+        self.anchor_mocks({}, lots_for=lambda source: [])
+        verdict, why = nx.verify_attestation(
+            self.project, pending, {"sha": sha, "runs": {}, "migrations": []},
+            db=object())
+        self.assertEqual(verdict, "reject")
+        self.assertIn("no verified staging inventory anchor", why)
+
+    def test_attested_anchor_fetches_a_tag_commit_missing_locally(self):
+        pending = {"sha": self.base, "main": self.base, "version": "11ac"}
+        calls = []
+
+        def git(repo, *args, **kwargs):
+            calls.append(args)
+            if args[0] == "cat-file":
+                missing = sum(1 for row in calls if row[0] == "cat-file") == 1
+                return types.SimpleNamespace(returncode=1 if missing else 0,
+                                             stdout="", stderr="")
+            if args[0] == "fetch":
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            raise AssertionError(args)
+
+        with mock.patch.object(nx, "release_tags",
+                               return_value={"11ab": "a" * 40}), \
+             mock.patch.object(nx, "_authentic_attested_release",
+                               return_value=True), \
+             mock.patch.object(rc, "_git", side_effect=git):
+            self.assertEqual(
+                nx.attested_staging_anchor(self.project, pending, db=object()),
+                "a" * 40)
+        self.assertIn(("fetch", "--no-tags", "origin",
+                       "refs/tags/release-11ab"), calls)
+
+    def test_attested_anchor_fetch_failure_stays_transient(self):
+        pending = {"sha": self.base, "main": self.base, "version": "11ac"}
+
+        def git(repo, *args, **kwargs):
+            if args[0] == "cat-file":
+                return types.SimpleNamespace(returncode=1, stdout="", stderr="")
+            if args[0] == "fetch":
+                return types.SimpleNamespace(returncode=1, stdout="",
+                                             stderr="network down")
+            raise AssertionError(args)
+
+        with mock.patch.object(nx, "release_tags",
+                               return_value={"11ab": "a" * 40}), \
+             mock.patch.object(rc, "_git", side_effect=git):
+            with self.assertRaises(rc.TransientReleaseError) as caught:
+                nx.attested_staging_anchor(self.project, pending, db=object())
+        self.assertIn("network down", str(caught.exception))
 
 
 class NexlinkHandoffGuardTests(unittest.TestCase):
@@ -398,6 +499,10 @@ class NexlinkHandoffGuardTests(unittest.TestCase):
                                          github="acme/nexlink", model="nexlink",
                                          staging_handoff="bureau")
         self.pending = {"sha": "a" * 40, "main": "b" * 40}
+        anchor = mock.patch.object(nx, "attested_staging_anchor",
+                                   return_value=self.pending["main"])
+        anchor.start()
+        self.addCleanup(anchor.stop)
         self.required = {"hub": [{"version": 796, "name": "796_relax",
                                   "checksum": "c" * 64}]}
         self.report = {"allowed": True, "files": [
@@ -461,6 +566,7 @@ class NexlinkExecuteGuardTests(unittest.TestCase):
             mock.patch.object(nx, "ensure_ref"),
             mock.patch.object(nx, "release_tags", return_value={}),
             mock.patch.object(nx, "staging_jobs", return_value=["deploy"]),
+            mock.patch.object(nx, "attested_staging_anchor", return_value="b" * 40),
             mock.patch.object(nx, "drop_abandoned"),
             mock.patch.object(nx, "migration_requirements", return_value={
                 "hub": [{"version": 796, "name": "796_relax",
@@ -479,6 +585,28 @@ class NexlinkExecuteGuardTests(unittest.TestCase):
             pending.update(extra)
         rc.save_state(self.cfg, {"schema": rc.SCHEMA, "projects": {
             "nexlink": {"pending_nexlink": pending}}})
+
+    def test_missing_anchor_refuses_before_publish_even_with_legacy_payload(self):
+        for stored in (None, {"migrations": [], "migration_safety": [],
+                              "staging_migration_guard": True,
+                              "migration_base": "b" * 40}):
+            with self.subTest(legacy=stored is not None):
+                self.save_pending({"handoff_preflight": stored} if stored else None)
+                self.announcements.clear()
+                with mock.patch.object(nx, "workflow_step", return_value=True), \
+                     mock.patch.object(nx, "attested_staging_anchor",
+                                       return_value=None), \
+                     mock.patch.object(nx, "publish") as publish, \
+                     mock.patch.object(rc, "staging_migration_guard") as guard:
+                    with self.assertRaisesRegex(
+                            rc.ReleaseError,
+                            "no verified staging inventory anchor"):
+                        nx.execute(self.cfg, self.db, self.project, now=1000)
+                publish.assert_not_called()
+                guard.assert_not_called()
+                slot = rc.load_state(self.cfg)["projects"]["nexlink"]
+                self.assertNotIn("pending_nexlink", slot)
+                self.assertEqual(slot["last_result"], "refused-preflight")
 
     def test_refused_migration_closes_before_publish_and_names_the_refusal(self):
         refusal = rc.ReleaseError(

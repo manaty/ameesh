@@ -1102,14 +1102,7 @@ def workflow_step(project, pending, workflow, *, staging, save, now):
     return True
 
 
-def migration_requirements(project, sha, base):
-    """Only migrations in this release delta; old holes are outside this gate.
-
-    Nexlink migrate.sh: hub skips content-only files; content applies every
-    migration except its explicit skips (147, 178, 333). Source: #3528 releaser.
-    """
-    names = rc._out(project.repo, "diff", "--no-renames", "--name-only", "--diff-filter=AM", base, sha,
-                    "--", "supabase/migrations").splitlines()
+def _migration_requirements_from_names(project, sha, names):
     required = {"hub": [], "content": []}
     for name in names:
         match = re.search(r"/([0-9]+)[^/]*\.sql$", name)
@@ -1128,11 +1121,50 @@ def migration_requirements(project, sha, base):
     return {target: rows for target, rows in required.items() if rows}
 
 
+def migration_requirements(project, sha, base):
+    """Only migrations in this release delta; old holes are outside this gate.
+
+    Nexlink migrate.sh: hub skips content-only files; content applies every
+    migration except its explicit skips (147, 178, 333). Source: #3528 releaser.
+    """
+    names = rc._git(project.repo, "diff", "--no-renames", "--name-only",
+                    "--diff-filter=AM", base, sha, "--", "supabase/migrations",
+                    check=True).stdout.splitlines()
+    return _migration_requirements_from_names(project, sha, names)
+
+
+def candidate_migration_requirements(project, sha):
+    """Every migration file in the candidate tree, per staging target.
+
+    Used with the live staging ledger to find the real pending inventory of a
+    project without ``staging_handoff`` (#11044): ``main`` does not prove
+    what staging applied.
+    """
+    names = rc._git(project.repo, "ls-tree", "-r", "--name-only", sha,
+                    "--", "supabase/migrations", check=True).stdout.splitlines()
+    return _migration_requirements_from_names(project, sha, names)
+
+
 # Read-only staging migration ledger access, granted only to this release model.
 CHILD_CREDENTIALS = frozenset({"SUPABASE_ACCESS_TOKEN"})
+# #11044: how the pre-tag inventory was proven. A snapshot from before this
+# proof requirement carries no marker and is never trusted as already guarded.
+INVENTORY_ANCHOR = "attested-anchor"
+INVENTORY_LEDGER = "live-ledger"
 
 
-def _authentic_attested_release(project, version, sha, *, db):
+def _handoff_expected(project, pending):
+    """The handoff recipient of this cutoff: frozen `to`, else configuration.
+
+    A removed configuration leaves a frozen handoff's recipient in force.
+    """
+    handoff = pending.get("handoff") if isinstance(pending, dict) else None
+    if isinstance(handoff, dict) and handoff.get("to"):
+        return str(handoff["to"])
+    return str(getattr(project, "staging_handoff", "") or "")
+
+
+def _authentic_attested_release(project, version, sha, *, db, expected=None):
     """Whether this release has an accepted authentic staging attestation.
 
     The cutoff opens one attestation lot per release and closes it only when
@@ -1140,7 +1172,8 @@ def _authentic_attested_release(project, version, sha, *, db):
     staging proof); a rejected note leaves the lot open. #11044.
     """
     from ... import work
-    expected = str(getattr(project, "staging_handoff", "") or "")
+    expected = str(expected if expected is not None
+                   else (getattr(project, "staging_handoff", "") or ""))
     if not expected:
         return False
     for item in work.with_source(db, handoff_source(project.name, version)):
@@ -1183,11 +1216,11 @@ def attested_staging_anchor(project, pending, *, db=None):
     accepted proves staging has applied every migration in that tree. A
     migration already present in ``main`` but not yet on staging is then in
     the candidate delta from this anchor, not only in the delta from
-    ``main`` (#11044). No anchor (first release, no database, no accepted
-    attestation) leaves the pinned-``main`` delta as the conservative
-    fallback.
+    ``main`` (#11044). No anchor means staging state is unknown: the caller
+    refuses rather than assuming ``main`` proves staging.
     """
-    if db is None or not getattr(project, "staging_handoff", ""):
+    expected = _handoff_expected(project, pending)
+    if db is None or not expected:
         return None
     version = str(pending.get("version") or "")
     if not version:
@@ -1209,7 +1242,23 @@ def attested_staging_anchor(project, pending, *, db=None):
             sha = str(tags[value] or "")
             if not _SHA.fullmatch(sha):
                 continue
-            if _authentic_attested_release(project, value, sha, db=db):
+            if rc._git(project.repo, "cat-file", "-e", sha + "^{commit}",
+                       check=False).returncode:
+                fetched = rc._git(project.repo, "fetch", "--no-tags", project.remote,
+                                  "refs/tags/" + TAG_PREFIX + value)
+                if fetched.returncode:
+                    detail = " ".join(
+                        (fetched.stderr or fetched.stdout or "").split())[-300:]
+                    raise rc.TransientReleaseError(
+                        "staging attestation tag %s unreadable: %s"
+                        % (value, detail or "fetch failed"))
+                if rc._git(project.repo, "cat-file", "-e", sha + "^{commit}",
+                           check=False).returncode:
+                    raise rc.TransientReleaseError(
+                        "staging attestation tag %s commit %s unavailable locally"
+                        % (value, sha))
+            if _authentic_attested_release(project, value, sha, db=db,
+                                           expected=expected):
                 return sha
     except (DbError, work.WorkError) as exc:
         raise rc.TransientReleaseError(
@@ -1218,18 +1267,34 @@ def attested_staging_anchor(project, pending, *, db=None):
 
 
 def pending_migration_base(project, pending, *, db=None):
-    """Base commit of the staging pending migration inventory (#11044)."""
+    """Base commit of the staging pending migration inventory (#11044).
+
+    Only a project with ``staging_handoff`` has a Git anchor: its release
+    host reads no staging credential, so an accepted staging attestation is
+    the proof. Without one, or for a project without ``staging_handoff``
+    (its live ledger is the proof, see `live_pending_requirements`), there
+    is no Git base and ``None`` is returned for the latter."""
+    if not _handoff_expected(project, pending):
+        return None
     anchor = attested_staging_anchor(project, pending, db=db)
-    return anchor or pending["main"]
+    if anchor is None:
+        raise rc.ReleaseError(
+            "no verified staging inventory anchor for %s %s: no earlier "
+            "release has an accepted authentic staging attestation"
+            % (project.name, pending.get("version") or "?"))
+    return anchor
 
 
 def pending_migration_requirements(project, pending, *, db=None):
     """Migrations pending on staging for the frozen candidate (#11044)."""
-    return migration_requirements(
-        project, pending["sha"], pending_migration_base(project, pending, db=db))
+    if _handoff_expected(project, pending):
+        return migration_requirements(
+            project, pending["sha"],
+            pending_migration_base(project, pending, db=db))
+    return live_pending_requirements(project, pending["sha"])
 
 
-def migration_rows(project, target, required):
+def _ledger_query(project, target, sql):
     """Read-only query to the literal staging project, no caller-selected URL."""
     token = os.environ.get("SUPABASE_ACCESS_TOKEN", "")
     if not token:
@@ -1243,8 +1308,6 @@ def migration_rows(project, target, required):
             pass
     if not token:
         raise rc.ReleaseError("staging migration ledger credential unavailable; API dispatch refused")
-    sql = ("select version,name,applied_by,checksum,applied_at from public.schema_migrations "
-           "where version in (%s)" % ",".join(str(row["version"]) for row in required))
     request = urllib.request.Request(
         "https://api.supabase.com/v1/projects/" + STAGING_DATABASES[target] + "/database/query",
         data=json.dumps({"query": sql}).encode(),
@@ -1256,10 +1319,54 @@ def migration_rows(project, target, required):
         raise rc.ReleaseError("staging migration ledger unreadable; API dispatch refused") from exc
 
 
-def migration_gate(cfg, project, pending, *, db=None):
+def migration_rows(project, target, required):
+    if not required:
+        return []
+    sql = ("select version,name,applied_by,checksum,applied_at from public.schema_migrations "
+           "where version in (%s)" % ",".join(str(row["version"]) for row in required))
+    return _ledger_query(project, target, sql)
+
+
+def ledger_versions(project, target):
+    """Versions applied on the live staging ledger (proof without handoff)."""
+    rows = _ledger_query(project, target,
+                         "select version from public.schema_migrations")
+    if not isinstance(rows, list):
+        raise rc.ReleaseError("staging migration ledger malformed: " + target)
+    versions = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            raise rc.ReleaseError("staging migration ledger malformed: " + target)
+        try:
+            versions.add(int(row.get("version")))
+        except (TypeError, ValueError) as exc:
+            raise rc.ReleaseError(
+                "staging migration ledger malformed: " + target) from exc
+    return versions
+
+
+def live_pending_requirements(project, sha):
+    """Candidate migrations not on the live staging ledger, per target.
+
+    Without ``staging_handoff`` the release host reads the staging ledger
+    itself: that ledger, not the pinned ``main``, proves which candidate
+    migrations are pending (#11044).
+    """
+    candidates = candidate_migration_requirements(project, sha)
+    required = {}
+    for target in sorted(candidates):
+        applied = ledger_versions(project, target)
+        pending = [row for row in candidates[target]
+                   if row["version"] not in applied]
+        if pending:
+            required[target] = pending
+    return required
+
+
+def migration_gate(cfg, project, pending):
     evidence = {}
-    for target, requirements in pending_migration_requirements(
-            project, pending, db=db).items():
+    for target, requirements in migration_requirements(
+            project, pending["sha"], pending["main"]).items():
         rows = migration_rows(project, target, requirements)
         if not isinstance(rows, list):
             raise rc.ReleaseError("staging migration ledger malformed: " + target)
@@ -1510,15 +1617,21 @@ def verify_attestation(project, pending, data, *, cfg=None, db=None, base=None):
             data["sha"][:12], sha[:12])
     if base is None:
         stored = pending.get("handoff_preflight")
-        if isinstance(stored, dict):
-            # A preflight built before #11044 recorded the pinned-main delta;
-            # keep that base rather than re-reading the anchor under it.
+        if (isinstance(stored, dict)
+                and stored.get("migration_inventory") == INVENTORY_ANCHOR):
             candidate_base = stored.get("migration_base")
-            base = (candidate_base
-                    if isinstance(candidate_base, str) and _SHA.fullmatch(candidate_base)
-                    else pending["main"])
+            if isinstance(candidate_base, str) and _SHA.fullmatch(candidate_base):
+                base = candidate_base
     if base is None:
-        base = pending_migration_base(project, pending, db=db)
+        try:
+            base = pending_migration_base(project, pending, db=db)
+        except rc.TransientReleaseError:
+            raise
+        except rc.ReleaseError as exc:
+            return "reject", str(exc)
+    if base is None:
+        return "reject", "no verified staging inventory base for %s %s" % (
+            project.name, version)
     attested = {(row["target"], int(row["version"])): row.get("checksum") or ""
                 for row in data.get("migrations") or ()}
     for target, rows in migration_requirements(project, sha, base).items():
@@ -1628,13 +1741,15 @@ def staging_migration_preflight(project, pending, required, *, cfg=None, db=None
     return found
 
 
-def _preflight_payload(required, classified, *, base=None):
+def _preflight_payload(required, classified, *, base=None, inventory=None):
     payload = {"migration_safety": classified,
                "migrations": [{"target": target, "version": row["version"],
                                "name": row["name"], "checksum": row["checksum"]}
                               for target, entries in sorted(required.items())
                               for row in entries],
                "staging_migration_guard": True}
+    if inventory in (INVENTORY_ANCHOR, INVENTORY_LEDGER):
+        payload["migration_inventory"] = inventory
     if isinstance(base, str) and _SHA.fullmatch(base):
         payload["migration_base"] = base
     return payload
@@ -1648,12 +1763,18 @@ def handoff_preflight(project, pending, *, cfg=None, db=None, base=None):
     leaves no tag, no handoff and no orphan cutoff."""
     for workflow in STAGING_WORKFLOWS:
         staging_jobs(project, pending["sha"], workflow)
-    if base is None:
-        base = pending_migration_base(project, pending, db=db)
-    required = migration_requirements(project, pending["sha"], base)
+    if _handoff_expected(project, pending) or base is not None:
+        if base is None:
+            base = pending_migration_base(project, pending, db=db)
+        required = migration_requirements(project, pending["sha"], base)
+        inventory = INVENTORY_ANCHOR
+    else:
+        required = live_pending_requirements(project, pending["sha"])
+        inventory = INVENTORY_LEDGER
     classified = staging_migration_preflight(project, pending, required,
                                              cfg=cfg, db=db)
-    return _preflight_payload(required, classified, base=base)
+    return _preflight_payload(required, classified, base=base,
+                              inventory=inventory)
 
 
 def _json_object(repo, rev, path):
@@ -2879,21 +3000,28 @@ def execute(cfg, db, project, *, now, force=False, no_staging=False, version=Non
             return dict(pending, result="waiting-ci")
         if not pending["empty"]:
             stored = pending.get("handoff_preflight")
+            handoff_mode = bool(getattr(project, "staging_handoff", "")
+                                or pending.get("handoff"))
+            inventory = INVENTORY_ANCHOR if handoff_mode else INVENTORY_LEDGER
             guarded = (isinstance(stored, dict)
-                       and stored.get("staging_migration_guard") is True)
+                       and stored.get("staging_migration_guard") is True
+                       and stored.get("migration_inventory") == inventory
+                       and (not handoff_mode
+                            or (isinstance(stored.get("migration_base"), str)
+                                and bool(_SHA.fullmatch(
+                                    stored["migration_base"])))))
             if not guarded:
                 try:
-                    if project.staging_handoff:
+                    if handoff_mode:
                         pending["handoff_preflight"] = handoff_preflight(
                             project, pending, cfg=cfg, db=db)
                     else:
-                        base = pending_migration_base(project, pending, db=db)
-                        required = migration_requirements(
-                            project, pending["sha"], base)
+                        required = live_pending_requirements(
+                            project, pending["sha"])
                         classified = staging_migration_preflight(
                             project, pending, required, cfg=cfg, db=db)
                         pending["handoff_preflight"] = _preflight_payload(
-                            required, classified, base=base)
+                            required, classified, inventory=INVENTORY_LEDGER)
                 except rc.TransientReleaseError:
                     # #6039 N9: a git timeout or a transient read keeps the
                     # pending for the next tick; it must not close the cutoff in
@@ -2910,8 +3038,7 @@ def execute(cfg, db, project, *, now, force=False, no_staging=False, version=Non
         if not pending["empty"] and project.staging_handoff:
             return _handoff_open(cfg, db, project, pending, now, save)
         if not pending["empty"]:
-            pending["migration_attestation"] = migration_gate(cfg, project, pending,
-                                                              db=db)
+            pending["migration_attestation"] = migration_gate(cfg, project, pending)
             save()
             for workflow in STAGING_WORKFLOWS:
                 if not workflow_step(project, pending, workflow, staging=True, save=save, now=now):
