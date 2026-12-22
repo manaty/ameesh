@@ -254,7 +254,7 @@ def _dry_run(cfg, project, *, now, version, as_json: bool) -> int:
             # #9867: under packet-merge, no packet merge in reach is not due;
             # never a plan for the empty slot (0.0, "")
             rules, _ = release_cutoff.compiled_rules(cfg, project.name)
-            slot = release_cutoff.release_slot(project, rules, now)
+            slot = release_cutoff.release_slot(project, rules, now, db=db)
             if release_cutoff.packet_trigger(rules) and not slot[1]:
                 report = {"schema": release_cutoff.SCHEMA, "mode": "dry-run",
                           "project": project.name, "trigger": "packet-merge",
@@ -812,7 +812,7 @@ def _report_error(cfg, db, project, exc, now: float) -> bool:
             # #9861: under packet-merge, the slot of the failure is the
             # newest packet merge, read in the local clone (no fetch here).
             cutoff_at, _label = release_cutoff.release_slot(project, rules, now,
-                                                            fetched=True)
+                                                            fetched=True, db=db)
         except release_cutoff.ReleaseError:
             # A missing calendar can itself be the failure being reported.
             # Keep the previous once-per-error behavior until it is readable.

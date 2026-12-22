@@ -2583,7 +2583,7 @@ def _cut(cfg, db, project, slot, state, rules, source, *, now, at, label, force,
             if not lease["held"] and not beside:
                 return {"trigger": "packet-merge", "result": "waiting-packet",
                         "cutoff_at": at, "label": label, "holder": lease["holder"]}
-            at, label = rc.release_slot(project, rules, now)
+            at, label = rc.release_slot(project, rules, now, db=db)
             if rc.due(rules, now, slot, project.window_s, slot=(at, label)) is None:
                 debounce = float(getattr(rules, "release_debounce_seconds", 0) or 0)
                 return {"trigger": "packet-merge", "result": "debounce",
@@ -2593,7 +2593,8 @@ def _cut(cfg, db, project, slot, state, rules, source, *, now, at, label, force,
             # #10267 (reviews #53788, #53792): without the lease the train may
             # land between `release_slot` and `snapshot`. The slot is the one
             # of the selected head; a newer landing waits for its own debounce.
-            merge = rc.last_packet_merge(project.repo, head, PACKET_MERGE_PATTERNS)
+            merge = rc.last_packet_merge(project.repo, head, PACKET_MERGE_PATTERNS,
+                                         db=db, repository=getattr(project, "github", ""))
             moved = (merge["at"], rc.packet_label(merge)) if merge else (0.0, "")
             if moved != (at, label):
                 debounce = float(getattr(rules, "release_debounce_seconds", 0) or 0)
@@ -2650,7 +2651,7 @@ def execute(cfg, db, project, *, now, force=False, no_staging=False, version=Non
         state = rc.load_state(cfg)
         slot = rc.project_state(state, project.name)
         rules, source = rc.compiled_rules(cfg, project.name)
-        at, label = rc.release_slot(project, rules, now)
+        at, label = rc.release_slot(project, rules, now, db=db)
         save = lambda: rc.save_state(cfg, state)
         # #6039 N4: the handoff name is part of the release configuration;
         # resolve its alias and refuse an unknown agent before any tag, so
