@@ -205,10 +205,15 @@ decision, and
 when the train renumbered the migration (#10710, see above) the gate also
 proves the SQL bytes and declaration match the carrier lot's frozen ones.
 
-The release handoff's Git delta is only advisory: it can include files already
-applied in staging. Its `migration_safety` report and handoff message warn about
-non-additive or doubtful files but do not block the release or read the live
-staging ledger. Only the explicit applicator inventory is a blocking check.
+Before a release tag, the cutoff runs the same blocking guard on the frozen
+candidate tree (`staging_migrations.check_inventory`, the function the
+applicator uses) for the migrations its release delta adds. Declarations,
+checksums, restores, trigger fields and signed owner decisions with
+`approved_sha256` are checked exactly as at application; a decision still
+waiting for signature counts as a refusal. A refusal leaves no tag, no staging
+handoff, names each refused migration and what is missing, and returns the
+cutoff to the pilot. The live staging ledger is still the applicator's own
+pending inventory: the cutoff's Git delta can include files already applied.
 
 Project application is separate: Nexlink's applicator integration is #7374.
 ameesh's staging sequence is integrated (#7368): before its migrations step,

@@ -1488,48 +1488,58 @@ def _handoff_delivered(delivery, recipient) -> bool:
     return bool(recipient and isinstance(delivery, dict) and delivery.get(recipient))
 
 
-def staging_migration_preflight(project, pending, required):
-    """Advisory only: the Git delta is not the applicator's pending inventory.
+def staging_migration_preflight(project, pending, required, *, cfg=None, db=None):
+    """The applicator's blocking staging-migration guard before the tag (#11044).
 
-    No staging or ameesh proof-store access is made from this handoff reader.
-    The applicator uses `ameesh staging-migrations` for the blocking check.
+    Calls the single guard shared with the applicator,
+    `release_cutoff.staging_migration_guard` (which evaluates
+    `staging_migrations.check_inventory` on the frozen candidate tree):
+    declarations in `.ameesh/staging-migrations.json`, checksums, restores,
+    trigger fields and signed owner decisions incl. `approved_sha256`. A
+    refused migration raises `rc.ReleaseError` naming it and what is missing;
+    a decision still pending is a refusal. The Git delta supplies the paths
+    the release adds; the live staging ledger is still read by the applicator.
     """
-    from ... import staging_migrations as sm
     if not required:
         return []
-    try:
-        tree = sm.GitTree(project.repo, pending["sha"])
-        policy = tree.policy()
-        found = {}
-        for rows in required.values():
-            for row in rows:
-                path = "supabase/migrations/" + row["name"] + ".sql"
-                if path in found:
-                    continue
-                result = sm.classify(tree.read(path).decode("utf-8"), policy)
-                found[path] = dict(path=path, checksum=row["checksum"],
-                                   classification=result.kind, reasons=list(result.reasons),
-                                   warning=("" if result.kind == "additive" else
-                                            "applicator must verify declaration/proof if pending"))
-        return list(found.values())
-    except (sm.Refused, UnicodeError) as exc:
-        return [dict(classification="unknown", warning=str(exc))]
+    paths = sorted({"supabase/migrations/" + row["name"] + ".sql"
+                    for rows in required.values() for row in rows})
+    report = rc.staging_migration_guard(
+        project.name, project.repo, pending["sha"], paths, cfg=cfg, db=db)
+    found = []
+    for row in report.get("files") or []:
+        if not isinstance(row, dict) or not row.get("path"):
+            continue
+        item = dict(path=row["path"], checksum=row.get("checksum", ""),
+                    classification=row.get("classification", "unknown"),
+                    reasons=list(row.get("reasons") or []), warning="")
+        if row.get("warnings"):
+            item["warnings"] = list(row["warnings"])
+        found.append(item)
+    return found
 
 
-def handoff_preflight(project, pending):
-    """B1 dev3: every check that can refuse a handoff, run before the tag.
-
-    The frozen staging workflows (closed list, deploy jobs) and the delta's
-    migrations; a refusal here leaves no tag and no orphan cutoff."""
-    for workflow in STAGING_WORKFLOWS:
-        staging_jobs(project, pending["sha"], workflow)
-    required = migration_requirements(project, pending["sha"], pending["main"])
-    classified = staging_migration_preflight(project, pending, required)
+def _preflight_payload(required, classified):
     return {"migration_safety": classified,
             "migrations": [{"target": target, "version": row["version"],
                             "name": row["name"], "checksum": row["checksum"]}
                            for target, entries in sorted(required.items())
-                           for row in entries]}
+                           for row in entries],
+            "staging_migration_guard": True}
+
+
+def handoff_preflight(project, pending, *, cfg=None, db=None):
+    """B1 dev3 / #11044: every check that can refuse a handoff, run before the tag.
+
+    The frozen staging workflows (closed list, deploy jobs) and the delta's
+    migrations through the blocking staging guard; a refusal here leaves no
+    tag, no handoff and no orphan cutoff."""
+    for workflow in STAGING_WORKFLOWS:
+        staging_jobs(project, pending["sha"], workflow)
+    required = migration_requirements(project, pending["sha"], pending["main"])
+    classified = staging_migration_preflight(project, pending, required,
+                                             cfg=cfg, db=db)
+    return _preflight_payload(required, classified)
 
 
 def _json_object(repo, rev, path):
@@ -1743,7 +1753,7 @@ def retag(cfg, db, project, *, version, sha, reason, actor, now):
                         "retag CI has no successful final run for " + workflow)
                 evidence.append(rows[0])
         requirements = migration_requirements(project, sha, pending["main"])
-        preflight = handoff_preflight(project, candidate)
+        preflight = handoff_preflight(project, candidate, cfg=cfg, db=db)
         trace = dict(old_sha=old, new_sha=sha, reason=reason, actor=actor, at=now,
                      ci=evidence, landing=landing, integration_tip=remote_tip,
                      migration_requirements=requirements)
@@ -2750,21 +2760,33 @@ def execute(cfg, db, project, *, now, force=False, no_staging=False, version=Non
                 active += 1
         if not ready:
             return dict(pending, result="waiting-ci")
-        if (not pending["empty"] and project.staging_handoff
-                and "migration_safety" not in pending.get("handoff_preflight", {})):
-            try:
-                pending["handoff_preflight"] = handoff_preflight(project, pending)
-            except rc.TransientReleaseError:
-                # #6039 N9: a git timeout or a transient read keeps the
-                # pending for the next tick; it must not close the cutoff in
-                # `refused-preflight` (which would require `--force`).
-                raise
-            except subprocess.TimeoutExpired as exc:
-                raise rc.TransientReleaseError(
-                    "Nexlink staging handoff preflight unavailable: %s" % exc) from exc
-            except (rc.ReleaseError, subprocess.SubprocessError, OSError) as exc:
-                _preflight_refused(cfg, db, project, slot, pending, exc, save, now)
-            save()
+        if not pending["empty"]:
+            stored = pending.get("handoff_preflight")
+            guarded = (isinstance(stored, dict)
+                       and stored.get("staging_migration_guard") is True)
+            if not guarded:
+                try:
+                    if project.staging_handoff:
+                        pending["handoff_preflight"] = handoff_preflight(
+                            project, pending, cfg=cfg, db=db)
+                    else:
+                        required = migration_requirements(
+                            project, pending["sha"], pending["main"])
+                        classified = staging_migration_preflight(
+                            project, pending, required, cfg=cfg, db=db)
+                        pending["handoff_preflight"] = _preflight_payload(
+                            required, classified)
+                except rc.TransientReleaseError:
+                    # #6039 N9: a git timeout or a transient read keeps the
+                    # pending for the next tick; it must not close the cutoff in
+                    # `refused-preflight` (which would require `--force`).
+                    raise
+                except subprocess.TimeoutExpired as exc:
+                    raise rc.TransientReleaseError(
+                        "Nexlink staging handoff preflight unavailable: %s" % exc) from exc
+                except (rc.ReleaseError, subprocess.SubprocessError, OSError) as exc:
+                    _preflight_refused(cfg, db, project, slot, pending, exc, save, now)
+                save()
         pending["pr"] = publish(project, pending)
         save()
         if not pending["empty"] and project.staging_handoff:

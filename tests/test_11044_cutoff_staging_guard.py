@@ -1,0 +1,421 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""#11044: the release cutoff evaluates the staging-migration guard before tagging.
+
+The guard is the applicator's single `staging_migrations.check_inventory` on
+the frozen candidate tree: declarations, checksums, restores, trigger fields
+and signed decisions (including `approved_sha256`). A pending decision is a
+refusal. Both the generic semver cutoff and the Nexlink preflight/retag path
+refuse before any tag, naming the refused migration and what is missing.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import types
+import unittest
+from unittest import mock
+
+from ameesh import decisions
+from ameesh import release_cutoff as rc
+from ameesh import staging_migrations as sm
+from ameesh.db import DbError
+from ameesh.modules.nexlink import release as nx
+from tests.test_2448_release_cutoff import ReleaseFixtureMixin, _paris
+
+
+RELAXATION = "ALTER TABLE public.commands DROP CONSTRAINT fk;\n"
+DESTRUCTIVE = "DROP TABLE legacy;\n"
+ADDITIVE = "CREATE TABLE fresh (id integer);\n"
+
+
+class FakeConnection:
+    def __init__(self):
+        self.queries = []
+        self.closed = False
+
+    def query(self, sql, params=None):
+        self.queries.append(sql)
+        if "to_regclass" in sql:
+            return [{"present": True}]
+        raise AssertionError(sql)
+
+    def close(self):
+        self.closed = True
+
+
+class GitFixture(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR"))
+        self.addCleanup(self.temp.cleanup)
+        self.repo = Path(self.temp.name)
+        self.git("init", "-q")
+        self.git("config", "user.name", "test")
+        self.git("config", "user.email", "test@localhost")
+        self.put("README", "fixture\n")
+        self.base = self.commit("base")
+
+    def git(self, *args):
+        return subprocess.check_output(
+            ["git", "-C", str(self.repo), *args],
+            stderr=subprocess.STDOUT).decode().strip()
+
+    def put(self, path, text):
+        target = self.repo / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+
+    def commit(self, message="fixture"):
+        self.git("add", ".")
+        self.git("commit", "-qm", message)
+        return self.git("rev-parse", "HEAD")
+
+    def policy(self, declarations):
+        self.put(sm.POLICY_PATH, json.dumps({
+            "schema": "ameesh-staging-migrations/1",
+            "declarations": declarations,
+        }))
+        return self.commit("policy")
+
+
+class SharedGuardTests(GitFixture):
+    PATH = "src/ameesh/migrations/9001_relax.sql"
+    RESTORE = "src/ameesh/migrations/rollback/9001_restore.sql"
+
+    def test_guard_calls_the_applicator_inventory_and_maps_refusals(self):
+        paths = [self.PATH]
+        cfg, db = object(), object()
+        report = {"schema": "ameesh-staging-migration-check/1",
+                  "allowed": True, "files": [{"path": self.PATH, "allowed": True}]}
+        with mock.patch.object(sm, "check_inventory", return_value=report) as check:
+            self.assertEqual(rc.staging_migration_guard(
+                "ameesh", str(self.repo), "a" * 40, paths, cfg=cfg, db=db), report)
+        check.assert_called_once_with(
+            str(self.repo), "a" * 40, "ameesh", paths, cfg=cfg, connection=db)
+
+        with mock.patch.object(sm, "check_inventory",
+                               side_effect=sm.Refused("boom refusal")):
+            with self.assertRaisesRegex(rc.ReleaseError,
+                                        "staging migrations refused before tag: boom refusal"):
+                rc.staging_migration_guard("ameesh", str(self.repo), "a" * 40, paths)
+        with mock.patch.object(sm, "check_inventory", side_effect=DbError("proof store down")):
+            with self.assertRaisesRegex(rc.TransientReleaseError,
+                                        "proof store unreadable: proof store down"):
+                rc.staging_migration_guard("ameesh", str(self.repo), "a" * 40, paths)
+        refused = {"allowed": False, "files": [
+            {"path": self.PATH, "allowed": False, "reason": "missing carrier lot"}]}
+        with mock.patch.object(sm, "check_inventory", return_value=refused):
+            with self.assertRaises(rc.ReleaseError) as caught:
+                rc.staging_migration_guard("ameesh", str(self.repo), "a" * 40, paths)
+        self.assertIn(self.PATH + ": missing carrier lot", str(caught.exception))
+
+    def test_frozen_relaxation_requires_declaration_checksum_and_restore(self):
+        self.put(self.PATH, RELAXATION)
+        sha = self.commit("relaxation")
+        with self.assertRaises(rc.ReleaseError) as caught:
+            rc.staging_migration_guard("ameesh", str(self.repo), sha, [self.PATH])
+        message = str(caught.exception)
+        self.assertIn(self.PATH, message)
+        self.assertIn("relaxation", message)
+        self.assertIn("missing declaration for this checksum", message)
+
+        checksum = hashlib.sha256(RELAXATION.encode()).hexdigest()
+        self.put(self.RESTORE, "-- restore\n")
+        self.policy({self.PATH: {"checksum": "0" * 64, "lot": 11044,
+                                 "restore": self.RESTORE}})
+        sha = self.git("rev-parse", "HEAD").strip()
+        with self.assertRaises(rc.ReleaseError) as caught:
+            rc.staging_migration_guard("ameesh", str(self.repo), sha, [self.PATH])
+        self.assertIn("missing declaration for this checksum", str(caught.exception))
+
+        self.policy({self.PATH: {"checksum": checksum, "lot": 11044,
+                                 "restore": self.RESTORE}})
+        sha = self.git("rev-parse", "HEAD").strip()
+        allowed = rc.staging_migration_guard(
+            "ameesh", str(self.repo), sha, [self.PATH])
+        self.assertTrue(allowed["allowed"])
+        self.assertEqual(allowed["files"][0]["classification"], "relaxation")
+
+    def test_frozen_relaxation_with_declaration_needs_restore_file(self):
+        self.put(self.PATH, RELAXATION)
+        checksum = hashlib.sha256(RELAXATION.encode()).hexdigest()
+        self.policy({self.PATH: {"checksum": checksum, "lot": 11044,
+                                 "restore": self.RESTORE}})
+        sha = self.git("rev-parse", "HEAD").strip()
+        with self.assertRaises(rc.ReleaseError) as caught:
+            rc.staging_migration_guard("ameesh", str(self.repo), sha, [self.PATH])
+        self.assertIn("regular frozen file required", str(caught.exception))
+
+        self.put(self.RESTORE, "  \n")
+        sha = self.commit("empty restore")
+        with self.assertRaises(rc.ReleaseError) as caught:
+            rc.staging_migration_guard("ameesh", str(self.repo), sha, [self.PATH])
+        self.assertIn("nonempty frozen *_restore.sql required", str(caught.exception))
+
+    def test_pending_decision_counts_as_refusal_and_approved_sha256_is_bound(self):
+        path = "src/ameesh/migrations/9001_drop.sql"
+        self.put(path, DESTRUCTIVE)
+        checksum = hashlib.sha256(DESTRUCTIVE.encode()).hexdigest()
+        self.policy({path: {"checksum": checksum, "lot": 11044, "decision": 42,
+                            "approval_option": "a"}})
+        sha = self.git("rev-parse", "HEAD").strip()
+        view = {"id": 42, "state": "waiting_human", "project": "nexlink",
+                "lot": 11044, "options": [{"key": "a", "label": "oui"}],
+                "answer": {"option": "a", "text": "a"}}
+        connection = FakeConnection()
+        with mock.patch.object(decisions, "get", return_value=view):
+            with self.assertRaises(rc.ReleaseError) as caught:
+                rc.staging_migration_guard("nexlink", str(self.repo), sha, [path],
+                                           cfg=object(), db=connection)
+        message = str(caught.exception)
+        self.assertIn(path, message)
+        self.assertIn("decision #42 is not answered", message)
+        self.assertIn("waiting_human", message)
+        self.assertFalse(connection.closed)
+
+        answered = dict(view, state="answered", created_ts=sm.LEGACY_TEXT_BINDING_CUTOFF_TS + 60,
+                        options=[{"key": "a", "label": "oui", "approved_sha256": checksum}])
+        with mock.patch.object(decisions, "get", return_value=answered), \
+             mock.patch.object(decisions, "require_current"), \
+             mock.patch.object(decisions, "verify_proof", return_value=(True, "verified")):
+            report = rc.staging_migration_guard(
+                "nexlink", str(self.repo), sha, [path], cfg=object(), db=connection)
+        self.assertTrue(report["allowed"])
+        self.assertEqual(report["files"][0]["classification"], "destructive")
+        self.assertEqual(report["files"][0]["checksum"], checksum)
+        self.assertFalse(connection.closed)
+
+        wrong = dict(answered, options=[
+            {"key": "a", "label": "oui", "approved_sha256": "0" * 64}])
+        with mock.patch.object(decisions, "get", return_value=wrong), \
+             mock.patch.object(decisions, "require_current"), \
+             mock.patch.object(decisions, "verify_proof", return_value=(True, "verified")):
+            with self.assertRaises(rc.ReleaseError) as caught:
+                rc.staging_migration_guard("nexlink", str(self.repo), sha, [path],
+                                           cfg=object(), db=connection)
+        self.assertIn(path, str(caught.exception))
+        self.assertIn("0" * 64, str(caught.exception))
+        self.assertIn(checksum, str(caught.exception))
+
+
+class StagingPreflightSharedTests(unittest.TestCase):
+    def setUp(self):
+        self.project = rc.ProjectRelease("nexlink", "/repo", target="develop",
+                                         model="nexlink")
+
+    def test_preflight_delegates_to_the_shared_guard_once(self):
+        required = {"hub": [{"version": 540, "name": "540_x", "checksum": "c" * 64}],
+                    "content": [{"version": 540, "name": "540_x", "checksum": "c" * 64}]}
+        report = {"allowed": True, "files": [
+            {"path": "supabase/migrations/540_x.sql", "checksum": "c" * 64,
+             "classification": "additive", "reasons": ["additive"]}]}
+        cfg, db = object(), object()
+        with mock.patch.object(rc, "staging_migration_guard", return_value=report) as guard:
+            rows = nx.staging_migration_preflight(
+                self.project, {"sha": "a" * 40}, required, cfg=cfg, db=db)
+        guard.assert_called_once_with(
+            "nexlink", "/repo", "a" * 40, ["supabase/migrations/540_x.sql"],
+            cfg=cfg, db=db)
+        self.assertEqual(rows, [{"path": "supabase/migrations/540_x.sql",
+                                 "checksum": "c" * 64, "classification": "additive",
+                                 "reasons": ["additive"], "warning": ""}])
+
+    def test_empty_requirements_never_touch_the_guard(self):
+        with mock.patch.object(rc, "staging_migration_guard") as guard:
+            self.assertEqual(nx.staging_migration_preflight(
+                self.project, {"sha": "a" * 40}, {}), [])
+        guard.assert_not_called()
+
+
+class NexlinkPreflightTests(GitFixture):
+    def setUp(self):
+        super().setUp()
+        self.project = rc.ProjectRelease("nexlink", str(self.repo), target="develop",
+                                         model="nexlink")
+
+    def test_refused_relaxation_raises_and_additive_passes(self):
+        name = "supabase/migrations/796_relax.sql"
+        self.put(name, RELAXATION)
+        sha = self.commit("relaxation")
+        pending = {"sha": sha, "main": self.base}
+        required = nx.migration_requirements(self.project, sha, self.base)
+        with self.assertRaises(rc.ReleaseError) as caught:
+            nx.staging_migration_preflight(self.project, pending, required)
+        self.assertIn(name, str(caught.exception))
+        self.assertIn("missing declaration", str(caught.exception))
+
+        # The frozen tree is read, not a working copy.
+        (self.repo / name).write_text(ADDITIVE)
+        with self.assertRaises(rc.ReleaseError) as caught:
+            nx.staging_migration_preflight(self.project, pending, required)
+        self.assertIn(name, str(caught.exception))
+
+        self.put("supabase/migrations/798_new.sql", ADDITIVE)
+        sha = self.commit("additive tree")
+        pending["sha"] = sha
+        required = nx.migration_requirements(self.project, sha, self.base)
+        rows = nx.staging_migration_preflight(self.project, pending, required)
+        self.assertEqual({row["path"] for row in rows}, {name,
+                         "supabase/migrations/798_new.sql"})
+        self.assertTrue(all(row["classification"] == "additive" for row in rows))
+        self.assertTrue(all(row["warning"] == "" for row in rows))
+
+
+class NexlinkHandoffGuardTests(unittest.TestCase):
+    def setUp(self):
+        self.project = rc.ProjectRelease("nexlink", "/repo", target="develop",
+                                         github="acme/nexlink", model="nexlink",
+                                         staging_handoff="bureau")
+        self.pending = {"sha": "a" * 40, "main": "b" * 40}
+        self.required = {"hub": [{"version": 796, "name": "796_relax",
+                                  "checksum": "c" * 64}]}
+        self.report = {"allowed": True, "files": [
+            {"path": "supabase/migrations/796_relax.sql", "checksum": "c" * 64,
+             "classification": "additive", "reasons": ["additive"]}]}
+
+    def test_handoff_preflight_guards_and_marks_the_payload(self):
+        with mock.patch.object(nx, "staging_jobs", return_value=["deploy"]), \
+             mock.patch.object(nx, "migration_requirements", return_value=self.required), \
+             mock.patch.object(rc, "staging_migration_guard",
+                               return_value=self.report) as guard:
+            payload = nx.handoff_preflight(self.project, self.pending,
+                                           cfg="cfg", db="db")
+        guard.assert_called_once_with(
+            "nexlink", "/repo", "a" * 40, ["supabase/migrations/796_relax.sql"],
+            cfg="cfg", db="db")
+        self.assertTrue(payload["staging_migration_guard"])
+        self.assertEqual(payload["migrations"], [
+            {"target": "hub", "version": 796, "name": "796_relax",
+             "checksum": "c" * 64}])
+        self.assertEqual(payload["migration_safety"][0]["warning"], "")
+        self.assertEqual(payload["migration_safety"][0]["classification"], "additive")
+
+    def test_handoff_preflight_propagates_refusal_before_tag(self):
+        refusal = rc.ReleaseError(
+            "staging migrations refused before tag: supabase/migrations/796_relax.sql: "
+            "relaxation (x); missing declaration for this checksum")
+        with mock.patch.object(nx, "staging_jobs", return_value=["deploy"]), \
+             mock.patch.object(nx, "migration_requirements", return_value=self.required), \
+             mock.patch.object(rc, "staging_migration_guard", side_effect=refusal):
+            with self.assertRaises(rc.ReleaseError) as caught:
+                nx.handoff_preflight(self.project, self.pending, cfg="cfg", db="db")
+        self.assertIn("796_relax.sql", str(caught.exception))
+        self.assertIn("missing declaration", str(caught.exception))
+
+
+class NexlinkExecuteGuardTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR"))
+        self.addCleanup(temp.cleanup)
+        self.cfg = types.SimpleNamespace(state_dir=temp.name)
+        self.db = object()
+        self.project = rc.ProjectRelease(
+            "nexlink", "/unused", target="develop", github="acme/nexlink",
+            model="nexlink", staging_handoff="bureau", attestation_timeout_s=3600)
+        self.pending = dict(
+            sha="a" * 40, main="b" * 40, base="c" * 40, tag="release-11at",
+            version="11at", cutoff_at=100, label="11:00",
+            integration="integration/release-11at", empty=False,
+            ci_max_inflight=3, ci_parts=[{"workflow": "backend-suite.yml"}])
+        self.announcements = []
+        patches = [
+            mock.patch.object(rc, "compiled_rules",
+                              return_value=(object(), types.SimpleNamespace(commit="d" * 40))),
+            mock.patch.object(rc, "cutoff_slot",
+                              side_effect=lambda rules, now: (100, "23:00")),
+            mock.patch.object(rc, "fetch"),
+            mock.patch.object(rc, "write_report", return_value="report.json"),
+            mock.patch.object(rc, "canonical_handoff",
+                              side_effect=lambda cfg, db, name: name),
+            mock.patch.object(nx, "ensure_ref"),
+            mock.patch.object(nx, "release_tags", return_value={}),
+            mock.patch.object(nx, "staging_jobs", return_value=["deploy"]),
+            mock.patch.object(nx, "drop_abandoned"),
+            mock.patch.object(nx, "migration_requirements", return_value={
+                "hub": [{"version": 796, "name": "796_relax",
+                         "checksum": "c" * 64}]}),
+            mock.patch.object(nx, "_announce",
+                              side_effect=lambda cfg, db, project, body, report, **kw:
+                              self.announcements.append((body, report))),
+        ]
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def save_pending(self, extra=None):
+        pending = dict(self.pending)
+        if extra:
+            pending.update(extra)
+        rc.save_state(self.cfg, {"schema": rc.SCHEMA, "projects": {
+            "nexlink": {"pending_nexlink": pending}}})
+
+    def test_refused_migration_closes_before_publish_and_names_the_refusal(self):
+        refusal = rc.ReleaseError(
+            "staging migrations refused before tag: supabase/migrations/796_relax.sql: "
+            "relaxation (x); missing declaration for this checksum")
+        for stored in (None, {"migrations": [], "migration_safety": []}):
+            with self.subTest(stored=stored is not None):
+                self.save_pending({"handoff_preflight": stored} if stored else None)
+                self.announcements.clear()
+                with mock.patch.object(nx, "workflow_step", return_value=True), \
+                     mock.patch.object(nx, "publish") as publish, \
+                     mock.patch.object(rc, "staging_migration_guard",
+                                       side_effect=refusal) as guard:
+                    with self.assertRaisesRegex(rc.ReleaseError,
+                                                "staging migrations refused before tag"):
+                        nx.execute(self.cfg, self.db, self.project, now=1000)
+                publish.assert_not_called()
+                guard.assert_called_once()
+                args, kwargs = guard.call_args
+                self.assertEqual(args, (
+                    "nexlink", "/unused", "a" * 40,
+                    ["supabase/migrations/796_relax.sql"]))
+                self.assertIs(kwargs["cfg"], self.cfg)
+                self.assertIs(kwargs["db"], self.db)
+                slot = rc.load_state(self.cfg)["projects"]["nexlink"]
+                self.assertNotIn("pending_nexlink", slot)
+                self.assertEqual((slot["last_result"], slot["last_cutoff"]),
+                                 ("refused-preflight", 100))
+                self.assertEqual(len(self.announcements), 1)
+                body = self.announcements[0][0]
+                self.assertIn("refusée avant le tag", body)
+                self.assertIn("796_relax", body)
+                self.assertIn("missing declaration", body)
+                self.assertIn("--force", body)
+
+
+class CoreCutoffStagingGuardTests(ReleaseFixtureMixin, unittest.TestCase):
+    def advance(self, path, text, message):
+        self.write(path, text)
+        self.head = self.commit(message)
+        self.git(self.seed, "push", "-q", "origin", "main")
+
+    def test_refused_migration_prevents_tag_staging_and_returns_main(self):
+        self.advance("src/ameesh/migrations/0499_relax.sql", RELAXATION,
+                     "undeclared relaxation")
+        report = self.execute()
+        self.assertEqual(report["result"], "refused-staging-migrations", report)
+        deviations = " ".join(report["deviations"])
+        self.assertIn("0499_relax.sql", deviations)
+        self.assertIn("missing declaration", deviations)
+        self.assertEqual(self.git(self.clone, "tag", "--list"), "v1.11.7")
+        self.assertEqual(self.git(self.clone, "rev-parse", "origin/main"), self.head)
+        self.assertTrue(Path(report["report_path"]).exists())
+        state = rc.load_state(self.cfg)["projects"]["ameesh"]
+        self.assertEqual(state["last_result"], "refused-staging-migrations")
+        self.assertEqual(state["last_cutoff"], _paris(11))
+
+    def test_additive_migration_still_releases_normally(self):
+        self.advance("src/ameesh/migrations/0499_new.sql", ADDITIVE,
+                     "additive migration")
+        report = self.execute()
+        self.assertEqual(report["result"], "released", report)
+        self.assertEqual(self.git(self.clone, "rev-parse", "origin/main"),
+                         report["release_sha"])
+        self.assertIn(report["tag"], self.git(self.clone, "tag", "--list").split())
+
+if __name__ == "__main__":
+    unittest.main()

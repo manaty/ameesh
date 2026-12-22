@@ -1974,11 +1974,29 @@ def decision_verifier(db, project, *, public_only=False):
             if not any(item in accepted for item in approved):
                 return refuse()
             return True
-        if (view.get("state") != "answered"
-                or view.get("project") != project or answer.get("option") != option
-                or option not in {entry.get("key") for entry in (view.get("options") or [])
-                                  if isinstance(entry, dict)}):
-            return False
+        if view.get("state") != "answered":
+            # #11044 : une décision seulement en attente de signature est un
+            # refus, nommé avec son état et son numéro.
+            return _SignedDecisionRefusal(
+                "signed owner agreement attached to carrier lot required: "
+                "decision #%d is not answered (state %s)"
+                % (int(identifier), view.get("state") or "unknown"))
+        if view.get("project") != project:
+            return _SignedDecisionRefusal(
+                "signed owner agreement attached to carrier lot required: "
+                "decision #%d belongs to project %r, not %r"
+                % (int(identifier), view.get("project"), project))
+        if answer.get("option") != option:
+            return _SignedDecisionRefusal(
+                "signed owner agreement attached to carrier lot required: "
+                "decision #%d answer selects option %r, not %r"
+                % (int(identifier), answer.get("option"), option))
+        if option not in {entry.get("key") for entry in (view.get("options") or [])
+                          if isinstance(entry, dict)}:
+            return _SignedDecisionRefusal(
+                "signed owner agreement attached to carrier lot required: "
+                "decision #%d option %r is not one of the decision options"
+                % (int(identifier), option))
         try:
             decisions.require_current(db, view, public_only=public_only)
             valid = decisions.verify_proof(db, view, public_only=public_only)[0]
@@ -2347,30 +2365,35 @@ def inventory(tree, paths, *, signed_decision):
     return report
 
 
-def check_inventory(repo, sha, project, paths, *, cfg=None):
+def check_inventory(repo, sha, project, paths, *, cfg=None, connection=None):
     """Classify one explicit frozen inventory, opening the proof reader lazily.
 
     `cfg` is the ordinary ameesh configuration used for signed decisions; it is
     optional so a caller that already has one (the staging applicator, #7368)
-    does not reload the environment. No staging credential is read.
+    does not reload the environment. `connection` (#11044) lets a caller that
+    already holds the proof database connection (the release cutoff pre-tag
+    guard) share the exact same guard without opening another connection; it
+    is never closed here. No staging credential is read.
     """
-    connection = None
-    public_only = False
+    owned = connection is None
+    public_only = None
 
     def signed_decision(identifier, lot, option, checksum=None,
                         frozen_checksum=None):
-        nonlocal connection, public_only
+        nonlocal connection, owned, public_only
         # The usual ameesh proof reader is opened only for destructive SQL.
         # No staging credential, SQL execution, or credential CLI option.
         from . import config, db
         if connection is None:
             connection = db.connect(
                 cfg or config.load(register_credentials=False), writer=False)
+            owned = True
+        if public_only is None:
             # Before 0583 the public view does not exist; after installation
             # consumed proofs support both full and limited bureau connections.
-            public_only = connection.query(
+            public_only = bool(connection.query(
                 "SELECT to_regclass('ameesh_decision_proofs') IS NOT NULL AS present"
-            )[0]["present"]
+            )[0]["present"])
         return decision_verifier(connection, project, public_only=public_only)(
             identifier, lot, option, checksum=checksum,
             frozen_checksum=frozen_checksum)
@@ -2378,7 +2401,7 @@ def check_inventory(repo, sha, project, paths, *, cfg=None):
     try:
         return inventory(GitTree(repo, sha), paths, signed_decision=signed_decision)
     finally:
-        if connection is not None:
+        if owned and connection is not None:
             connection.close()
 
 
