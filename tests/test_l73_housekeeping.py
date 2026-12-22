@@ -456,6 +456,42 @@ class WorktreeEtatTest(_Tmp):
         # cited_lot keeps its single-candidate role: the first candidate.
         self.assertEqual(menage.cited_lot("review/claude2-t3-unit-459-460-r2"), 460)
 
+    def test_basket_branch_compact_date_is_not_a_lot(self):
+        get = mock.Mock(return_value=None)
+        with mock.patch.object(menage.storage, "of") as store:
+            store.return_value.work.get = get
+            lots = menage._cleanup_branch_lots
+            self.assertEqual(lots(None, "lot/5055-panier-ameesh-20261031"), [5055])
+            self.assertEqual(lots(None, "lot/431-432-panier-projet-20261219"), [431, 432])
+            self.assertEqual(lots(None, "lot/431-fix-20261219"), [431, 20261219])
+            self.assertEqual(lots(None, "lot/431-panier-projet-20261340"), [431, 20261340])
+            self.assertEqual(lots(None, "lot/20261031-panier-projet-20261031"), [20261031])
+            get.return_value = {"state": "build"}
+            self.assertEqual(lots(None, "lot/5055-panier-ameesh-20261031"), [5055, 20261031])
+            get.side_effect = RuntimeError("registry unavailable")
+            self.assertEqual(lots(None, "lot/5055-panier-ameesh-20261031"), [5055, 20261031])
+
+    def test_basket_date_in_worktree_pass_preserves_open_lot(self):
+        branch = "lot/5055-panier-ameesh-20261031"
+        row = dict(id=1, path=self.base, agent="a1", lot="5055", branch=branch,
+                   repo=self.base, status="active", created_ts=1)
+        store = mock.Mock()
+        store.housekeeping.worktrees.return_value = [row]
+        store.work.get.side_effect = lambda ident: (
+            {"state": "delivered"} if int(ident) == 5055 else None)
+        with mock.patch.object(menage.storage, "of", return_value=store), \
+             mock.patch.object(menage, "_worktree_agent_resolver"), \
+             mock.patch.object(menage, "worktree_holders", return_value=(False, "")), \
+             mock.patch.object(menage, "current_branch", return_value=(True, branch)), \
+             mock.patch("ameesh.housekeeping_discovery._marker", return_value="plain"):
+            def run():
+                return menage._worktree_pass(None, "pc", dry_run=True, protected=set(),
+                                             running=set(), now=time.time() + 90000)[1][0]
+            self.assertIn("no longer matches", run()["detail"])
+            store.work.get.side_effect = lambda ident: {
+                "state": "delivered" if int(ident) == 5055 else "build"}
+            self.assertIn("#20261031 build", run()["detail"])
+
     def test_le_chiffre_du_nom_d_agent_n_est_pas_un_lot(self):
         """#2182 N2: under `agent/`/`review/`, the number an agent name carries
         (`mty-amh-impl-02`) is not a cited lot — dropped with the agent name
