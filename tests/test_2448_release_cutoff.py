@@ -1906,13 +1906,14 @@ class _VehicleDb:
 
 
 def _vehicle_row(pr, branch, head, *, repo="manaty/ameesh", note=None,
-                 issue_ref=None, carrier_id=None, event_id=1):
+                 issue_ref=None, carrier_id=None, event_id=1, merged_sha=""):
     if note is None:
         note = ("auto-merge armed repo=%s pr=%d sha=%s base=main "
                 "method=merge" % (repo, pr, head))
     return {"carrier_id": carrier_id or 20000 + pr,
             "branch": branch, "branch_head": head,
-            "issue_ref": issue_ref, "event_id": event_id, "note": note}
+            "issue_ref": issue_ref, "event_id": event_id, "note": note,
+            "merged_sha": merged_sha}
 
 
 class SquashPacketTest(ReleaseFixtureMixin, unittest.TestCase):
@@ -1920,9 +1921,10 @@ class SquashPacketTest(ReleaseFixtureMixin, unittest.TestCase):
 
     The registry knows the packet carriers (`integration/paquet*` work items)
     and the PR number pinned by their journal marks. A subject ending `(#N)`
-    is a packet only when N is such a carrier of this repository; a subject
-    that merely mentions a packet (or a PR of another repository) is never
-    counted."""
+    is a packet only when N is such a carrier of this repository AND the
+    detected commit SHA equals the carrier's recorded merge SHA (proof of
+    merge of that PR); a later ordinary commit that merely cites `(#N)` or a
+    PR of another repository is never counted (B cx2, gel 57774)."""
 
     def setUp(self):
         super().setUp()
@@ -1945,9 +1947,12 @@ class SquashPacketTest(ReleaseFixtureMixin, unittest.TestCase):
         sha, at = self.squash(
             "Fix dated basket branch cleanup attribution (#8085)",
             filename="squash-8085.txt")
+        # a real squash is a single-parent commit, not a merge commit
+        self.assertEqual(
+            len(self.git(self.seed, "rev-list", "--parents", "-n", "1", sha).split()), 2)
         head = "b9ab57bd8faf1b2f6f0f88f1c278f617a7b36787"
         db = _VehicleDb([_vehicle_row(
-            8085, "integration/paquet-h-20261222-03", head)])
+            8085, "integration/paquet-h-20261222-03", head, merged_sha=sha)])
         merge = release_cutoff.last_packet_merge(
             str(self.clone), "origin/main", db=db, repository="manaty/ameesh")
         self.assertEqual(merge, {"sha": sha, "at": at, "pr": 8085})
@@ -1961,7 +1966,7 @@ class SquashPacketTest(ReleaseFixtureMixin, unittest.TestCase):
             filename="squash-8089.txt")
         head = "d39e2b3c46dd47b9277c08334cbfae493dfba18a"
         db = _VehicleDb([_vehicle_row(
-            8089, "integration/paquet-h-20261222-04", head)])
+            8089, "integration/paquet-h-20261222-04", head, merged_sha=sha)])
         merge = release_cutoff.last_packet_merge(
             str(self.clone), "origin/main", db=db, repository="manaty/ameesh")
         self.assertEqual(merge, {"sha": sha, "at": at, "pr": 8089})
@@ -1991,6 +1996,64 @@ class SquashPacketTest(ReleaseFixtureMixin, unittest.TestCase):
         self.assertIsNone(release_cutoff.last_packet_merge(
             str(self.seed), "mismatch", db=mismatch,
             repository="manaty/ameesh"))
+        # a known packet PR is not enough: the SHA must match its recorded merge
+        self.git(self.seed, "checkout", "-q", "-b", "noproof", base)
+        with mock.patch.dict(os.environ,
+                             {"GIT_COMMITTER_DATE": "2026-10-18T14:00:00+0200"}):
+            self.write("squash-noproof.txt", "x\n")
+            self.commit("Fix citing packet (#8085)")
+        for merged_sha in ("", "b" * 40):
+            with self.subTest(merged_sha=merged_sha):
+                noproof = _VehicleDb([_vehicle_row(
+                    8085, "integration/paquet-h-20261222-03", "a" * 40,
+                    merged_sha=merged_sha)])
+                self.assertIsNone(release_cutoff.last_packet_merge(
+                    str(self.seed), "noproof", db=noproof,
+                    repository="manaty/ameesh"))
+
+    def test_a_later_ordinary_commit_citing_the_pr_is_not_a_new_packet(self):
+        sha, at = self.squash(
+            "Fix dated basket branch cleanup attribution (#8085)",
+            filename="squash-real-8085.txt")
+        ordinary, at2 = self.squash(
+            "Follow-up docs citing #8085 (#8085)",
+            at="2026-10-18T13:00:00+0200", filename="squash-later-8085.txt")
+        head = "b9ab57bd8faf1b2f6f0f88f1c278f617a7b36787"
+        db = _VehicleDb([_vehicle_row(
+            8085, "integration/paquet-h-20261222-03", head, merged_sha=sha)])
+        merge = release_cutoff.last_packet_merge(
+            str(self.clone), "origin/main", db=db, repository="manaty/ameesh")
+        self.assertEqual(merge, {"sha": sha, "at": at, "pr": 8085})
+        slot = release_cutoff.release_slot(
+            self.project, self.packet_rules(), at2 + 301, fetched=True, db=db)
+        self.assertEqual(slot, (at, "paquet #8085"))
+        gate = release_cutoff._packet_gate(
+            self.cfg, db, self.project, self.packet_rules(), now=at2 + 301,
+            force=False, state={}, state_slot={"last_cutoff": at}, leased=True)
+        self.assertEqual(gate["result"], "already-recorded")
+        self.assertEqual(gate["packet_merge"], sha)
+        self.assertEqual(gate["cutoff_at"], at)
+        # the later ordinary commit gets no packet and no manifest
+        with mock.patch("ameesh.packet_snapshot.lookup", return_value=None):
+            packets, direct = release_cutoff.packets_between(
+                str(self.clone), sha, ordinary, db=db, target_branch="main",
+                repository="manaty/ameesh")
+        self.assertEqual(packets, [])
+        self.assertEqual(direct, [])
+
+    def test_auto_merge_merged_commit_mark_is_a_merge_proof(self):
+        sha, at = self.squash(
+            "Fix dated basket branch cleanup attribution (#8085)",
+            filename="squash-marker-8085.txt")
+        head = "b9ab57bd8faf1b2f6f0f88f1c278f617a7b36787"
+        note = ("auto-merge merged repo=manaty/ameesh pr=8085 sha=%s base=main "
+                "commit=%s — merged by ameesh into main at its published head, "
+                "gates green" % (head, sha))
+        db = _VehicleDb([_vehicle_row(
+            8085, "integration/paquet-h-20261222-03", head, note=note)])
+        merge = release_cutoff.last_packet_merge(
+            str(self.clone), "origin/main", db=db, repository="manaty/ameesh")
+        self.assertEqual(merge, {"sha": sha, "at": at, "pr": 8085})
 
     def test_packets_between_reads_a_squash_packet_receipt_and_units(self):
         sha, _at = self.squash(
@@ -2001,7 +2064,7 @@ class SquashPacketTest(ReleaseFixtureMixin, unittest.TestCase):
             at="2026-10-18T13:00:00+0200", filename="squash-unknown2.txt")
         head = "b9ab57bd8faf1b2f6f0f88f1c278f617a7b36787"
         db = _VehicleDb([_vehicle_row(
-            8085, "integration/paquet-h-20261222-03", head)])
+            8085, "integration/paquet-h-20261222-03", head, merged_sha=sha)])
         receipt = {
             "id": 1708, "head_sha": head, "base_sha": "c" * 40,
             "payload": {
@@ -2042,7 +2105,7 @@ class SquashPacketTest(ReleaseFixtureMixin, unittest.TestCase):
             filename="squash-gate.txt")
         head = "d39e2b3c46dd47b9277c08334cbfae493dfba18a"
         db = _VehicleDb([_vehicle_row(
-            8089, "integration/paquet-h-20261222-04", head)])
+            8089, "integration/paquet-h-20261222-04", head, merged_sha=sha)])
         gate = release_cutoff._packet_gate(
             self.cfg, db, self.project, self.packet_rules(), now=at + 301,
             force=False, state={}, state_slot={}, leased=True)
@@ -2064,6 +2127,7 @@ class SquashPacketTest(ReleaseFixtureMixin, unittest.TestCase):
         self.assertEqual(vehicles[8089]["branch"],
                          "integration/paquet-h-20261222-04")
         self.assertEqual(vehicles[8089]["head"], head)
+        self.assertEqual(vehicles[8089]["merged_shas"], frozenset())
         self.assertEqual(
             release_cutoff._packet_vehicles(db, "manaty/nexlink"), {})
 

@@ -311,7 +311,16 @@ def packet_trigger(rules) -> bool:
 #: before a PR number is trusted.
 _PACKET_VEHICLE_SQL = """
     SELECT w.id AS carrier_id, w.branch, w.branch_head, w.issue_ref,
-           e.id AS event_id, e.note
+           e.id AS event_id, e.note,
+           coalesce((SELECT m.sha
+                       FROM work_item_milestones m
+                      WHERE m.work_item_id = w.id
+                        AND m.kind = 'merged'
+                        AND m.sha <> ''
+                        AND NOT m.annulled
+                        AND NOT agent_mesh_merged_annulled(m.work_item_id, m.at)
+                      ORDER BY m.at DESC, m.id DESC
+                      LIMIT 1), '') AS merged_sha
       FROM work_items w
       JOIN work_item_events e ON e.work_item_id = w.id
      WHERE w.branch LIKE %s
@@ -334,14 +343,18 @@ _PACKET_NOTE_PR = re.compile(r"(?:^|\s)pr=(\d+)\b")
 _PACKET_NOTE_REPO = re.compile(
     r"(?:^|\s)repo=([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\b")
 _PACKET_NOTE_SHA = re.compile(r"(?:^|\s)sha=([0-9a-f]{40})\b")
+_PACKET_NOTE_COMMIT = re.compile(r"(?:^|\s)commit=([0-9a-f]{40})\b")
+_PACKET_MERGED_PREFIX = re.compile(r"^auto-merge merged\s")
+_FULL_GIT_SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 _ISSUE_REPO = re.compile(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#\d+$")
 
 
-def _packet_note_marker(note: str) -> tuple[int, str, str] | None:
-    """#11019: `(pr, repo, sha)` of a packet carrier journal mark, if any.
+def _packet_note_marker(note: str) -> tuple[int, str, str, str] | None:
+    """#11019: `(pr, repo, sha, commit)` of a packet carrier journal mark, if any.
 
     Only the fixed marker prefix is read: free prose after `: ` or ` — ` can
-    never make a note look like a packet vehicle."""
+    never make a note look like a packet vehicle. `commit` is the merge
+    commit on the target, present only on `auto-merge merged …` marks."""
     text = str(note or "").strip()
     if not text or not _PACKET_NOTE_PREFIX.match(text):
         return None
@@ -351,19 +364,28 @@ def _packet_note_marker(note: str) -> tuple[int, str, str] | None:
         return None
     repo = _PACKET_NOTE_REPO.search(marker)
     sha = _PACKET_NOTE_SHA.search(marker)
+    commit = (_PACKET_NOTE_COMMIT.search(marker)
+              if _PACKET_MERGED_PREFIX.match(text) else None)
     return (int(pr.group(1)), (repo.group(1) if repo else "").lower(),
-            (sha.group(1) if sha else "").lower())
+            (sha.group(1) if sha else "").lower(),
+            (commit.group(1) if commit else "").lower())
 
 
 def _packet_vehicles(db, repository: str) -> dict[int, dict]:
-    """#11019: packet PR number -> `{pr, branch, head}` known in the registry.
+    """#11019: packet PR number -> `{pr, branch, head, merged_shas}` in the registry.
 
     The carrier is a work item whose branch is `integration/paquet*`; its PR
     is the one pinned by its merge/CI marks (`auto-merge … pr=N`,
     `ci-label … pr=N`). A mark without `repo=` (older `ci-label` notes) is
     attributed by its mirror ticket `issue_ref` (`owner/repo#N`), never
     guessed from the PR number alone. The repository filter is mandatory: the
-    same PR number in another repository is not this project's packet."""
+    same PR number in another repository is not this project's packet.
+
+    `merged_shas` is the proof of merge: the effective `merged` milestone SHA
+    of the carrier (the commit where its branch landed in the target), plus
+    the `commit=` of an `auto-merge merged` mark when present. B (cx2, gel
+    57774): a subject `(#N)` alone is never proof — the detected commit SHA
+    must equal one of these merge SHAs."""
     from .db import DbError
     repository = str(repository or "").strip().lower()
     if db is None or not repository:
@@ -379,7 +401,7 @@ def _packet_vehicles(db, repository: str) -> dict[int, dict]:
             continue
         entry = carriers.setdefault(carrier_id, {
             "branch": "", "branch_head": "", "repo": "", "issue_repo": "",
-            "events": [],
+            "events": [], "merged_shas": set(),
         })
         branch = str(row.get("branch") or "").strip()
         if branch and not entry["branch"]:
@@ -387,15 +409,20 @@ def _packet_vehicles(db, repository: str) -> dict[int, dict]:
         head = str(row.get("branch_head") or "").strip().lower()
         if head and not entry["branch_head"]:
             entry["branch_head"] = head
+        merged_sha = str(row.get("merged_sha") or "").strip().lower()
+        if _FULL_GIT_SHA.fullmatch(merged_sha):
+            entry["merged_shas"].add(merged_sha)
         issue = _ISSUE_REPO.match(str(row.get("issue_ref") or "").strip())
         if issue and not entry["issue_repo"]:
             entry["issue_repo"] = issue.group(1).lower()
         parsed = _packet_note_marker(row.get("note"))
         if not parsed:
             continue
-        pr, repo, sha = parsed
+        pr, repo, sha, commit = parsed
         if repo and not entry["repo"]:
             entry["repo"] = repo
+        if commit:
+            entry["merged_shas"].add(commit)
         entry["events"].append((int(row.get("event_id") or 0), pr, sha))
     out: dict[int, dict] = {}
     for entry in carriers.values():
@@ -408,8 +435,10 @@ def _packet_vehicles(db, repository: str) -> dict[int, dict]:
             shas = sorted((event_id, sha) for event_id, _pr, sha in entry["events"]
                           if re.fullmatch(r"[0-9a-f]{40}", sha))
             head = shas[-1][1] if shas else ""
+        merged_shas = frozenset(entry["merged_shas"])
         for event_id, pr, _sha in sorted(entry["events"]):
-            out[pr] = {"pr": pr, "branch": branch, "head": head}
+            out[pr] = {"pr": pr, "branch": branch, "head": head,
+                       "merged_shas": merged_shas}
     return out
 
 
@@ -426,8 +455,11 @@ def last_packet_merge(repo: str, ref: str, patterns=(), *, db=None,
 
     #11019: a squash- or rebase-merged packet is `<title> (#N)`. Its PR number
     is trusted only when the registry knows N as a packet carrier of this
-    repository (`repository` or the clone's GitHub origin); a subject that
-    merely mentions a packet or a PR is never enough."""
+    repository (`repository` or the clone's GitHub origin) AND the candidate
+    commit SHA equals that carrier's recorded merge SHA (its effective
+    `merged` milestone, or an `auto-merge merged … commit=` proof): a later
+    ordinary commit whose subject happens to cite `(#N)` has another SHA and
+    is skipped, never taken for a new packet merge."""
     listing = _out(repo, "log", "--first-parent", "-n", str(PACKET_SCAN),
                    "--format=%H %ct %s", ref)
     vehicles: dict[int, dict] | None = None
@@ -456,7 +488,8 @@ def last_packet_merge(repo: str, ref: str, patterns=(), *, db=None,
         match = _SQUASH_MERGE.search(subject)
         if match and db is not None:
             pr = int(match.group(1))
-            if pr in known_vehicles():
+            vehicle = known_vehicles().get(pr)
+            if vehicle and sha in (vehicle.get("merged_shas") or ()):
                 return {"sha": sha, "at": float(stamp), "pr": pr}
     return None
 
@@ -1842,8 +1875,10 @@ def packets_between(repo: str, since: str, target: str, *, db=None,
                         vehicles = _packet_vehicles(db, slug)
                     number = int(squash.group(1))
                     vehicle = vehicles.get(number)
-                    if vehicle:
+                    if vehicle and sha in (vehicle.get("merged_shas") or ()):
                         pr, branch = number, vehicle["branch"]
+                    else:
+                        vehicle = None
         if match or vehicle:
             if vehicle:
                 key = (pr, branch)
