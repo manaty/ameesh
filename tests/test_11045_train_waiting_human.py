@@ -35,7 +35,7 @@ class WaitingHumanInventoryTest(unittest.TestCase):
             candidate.return_value['causes'] = ['blocked-verdict']
             self.assertEqual(inventory.read()['candidates'], [])
 
-    def test_answered_intake_wait_returns_to_qa_only_with_review_gate(self):
+    def test_answered_active_wait_returns_to_qa_only_with_review_gate(self):
         from ameesh import decisions, merge_queue, work
         view = {'lot': '45', 'id': 123, 'state': 'answered',
                 'previous_state': 'intake', 'needs_signature': True,
@@ -43,19 +43,36 @@ class WaitingHumanInventoryTest(unittest.TestCase):
         item = {'id': 45, 'state': 'waiting_human'}
         stores = types.SimpleNamespace(decisions=types.SimpleNamespace(
             pending_for_lot=lambda lot: []))
-        for gate, expected in (({'ok': True}, 'qa'), ({'ok': False}, 'intake'),
-                               (None, 'intake')):
-            with self.subTest(gate=gate), \
+        for previous, gate, expected in (
+                ('intake', {'ok': True}, 'qa'), ('build', {'ok': True}, 'qa'),
+                ('intake', {'ok': False}, 'intake'), ('build', None, 'build')):
+            view['previous_state'] = previous
+            with self.subTest(previous=previous, gate=gate), \
                  mock.patch.object(storage, 'of', return_value=stores), \
                  mock.patch.object(work, 'get', return_value=item), \
                  mock.patch.object(work, 'milestones', return_value=[]), \
                  mock.patch.object(work, 'development_transitions', return_value={
-                     'waiting_human': ('qa', 'intake')}), \
+                     'waiting_human': ('qa', 'intake', 'build')}), \
                  mock.patch.object(work, 'move') as move, \
                  mock.patch.object(merge_queue, 'review_gate_for_item', return_value=gate):
                 result = decisions._release_lot(object(), view, actor='human:owner', note='answered')
                 self.assertEqual(result['state'], expected)
                 self.assertEqual(move.call_args.args[2], expected)
+                if expected == 'qa':
+                    ops = mock.Mock()
+                    ready = dict(id=45, app='example', state=result['state'],
+                                 branch='lot/45', branch_target='main',
+                                 type='evolution', title='change')
+                    ops.items.side_effect = lambda **kw: [ready] if kw['state'] == 'qa' else []
+                    ops.milestones.return_value = []
+                    ops.packet_members.return_value = []
+                    stores.work = ops
+                    stores.progress = types.SimpleNamespace(lot_hold_events=lambda ids, patterns: [])
+                    project = types.SimpleNamespace(name='example', repo='/unused', target='main')
+                    candidate = lambda *a, **k: dict(sha='a' * 40, origin='frozen', causes=[])
+                    with mock.patch.object(train_candidates.merge_queue, 'source_of', return_value='example'):
+                        rows = train_candidates.Inventory(None, project, candidate=candidate).read()['candidates']
+                    self.assertEqual(rows[0]['causes'], [])
 
     def test_unrelated_wait_is_not_candidate(self):
         item = dict(id=45, app='example', state='waiting_human')

@@ -1981,11 +1981,11 @@ def _release_lot(db, view: dict, *, actor: str, note: str, replay: bool = False)
     if replay and (item["state"] != "waiting_human" or others):
         return {"lot": int(lot), "state": item["state"], "moved": False, "others": len(others)}
     target = view.get("previous_state")
-    # A decision may have been requested in intake before the work was frozen
+    # A decision may have been requested while active before work was frozen
     # and reviewed during the wait. Restore that ready work to QA only when
     # the actual review gate proves it; an inconclusive gate keeps the usual
     # return to the recorded state.
-    if (target == "intake" and item["state"] == "waiting_human" and not others
+    if (target in work_lifecycle.ACTIVE and item["state"] == "waiting_human" and not others
             and view.get("state") == "answered" and view.get("needs_signature")
             and (view.get("answer") or {}).get("proof")):
         from . import merge_queue
