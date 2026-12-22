@@ -1105,10 +1105,18 @@ def _release_tick(cfg, args, declared) -> int:
         for name in names:
             project = declared[name]
             try:
+                reason = getattr(args, "reason", None)
+                if reason and not getattr(args, "force", False):
+                    raise release_cutoff.ReleaseError("--reason requires --force")
+                options = {}
+                if reason is not None:
+                    options = dict(force_reason=reason, force_authorize=lambda: work.corrector(
+                        cfg, db, getattr(args, "actor", None),
+                        what="release cutoff --force", history=False))
                 report = release_cutoff.execute(
                     cfg, db, project, now=now, force=getattr(args, "force", False),
                     no_staging=getattr(args, "no_staging", False),
-                    version=getattr(args, "version", None))
+                    version=getattr(args, "version", None), **options)
                 if args.release_command == "tick":
                     from . import release_progress
                     try:
@@ -1816,6 +1824,10 @@ def add_parser(sub, func) -> None:
                           help="epoch seconds (default: now)")
     cutoff_p.add_argument("--force", action="store_true",
                           help="ignore the recorded cutoff and the recent-tag guard")
+    cutoff_p.add_argument("--reason", default=None,
+                          help="pilot's reason to override an identical cutoff")
+    cutoff_p.add_argument("--actor", default=None,
+                          help="human pilot at the terminal for a reasoned override")
     cutoff_p.add_argument("--dry-run", action="store_true",
                           help="read and print the plan; no tag, no push, no staging")
     cutoff_p.add_argument("--no-staging", action="store_true")

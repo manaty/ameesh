@@ -324,7 +324,8 @@ class HandoffPipelineTests(unittest.TestCase):
         self.slot_at = 100
         self.notes = []
         from ameesh import work
-        patches = [mock.patch.object(rc, "compiled_rules",
+        patches = [mock.patch.object(nx, "_signature_held_candidates", return_value=[]),
+                   mock.patch.object(rc, "compiled_rules",
                                      return_value=(object(), types.SimpleNamespace(commit="d" * 40))),
                    mock.patch.object(rc, "cutoff_slot",
                                      side_effect=lambda rules, now: (self.slot_at, "23:00")),

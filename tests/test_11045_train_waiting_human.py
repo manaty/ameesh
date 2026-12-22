@@ -99,3 +99,77 @@ class ReleaseContentTest(unittest.TestCase):
                  'git failed')):
             with self.assertRaisesRegex(release.rc.ReleaseError, 'git failed'):
                 release.same_release_content('/repo', 'old', 'new')
+
+
+class RepeatCutTest(unittest.TestCase):
+    def run_cut(self, last, *, equal=True, resolved=False, force=False, reason=None, authorize=None):
+        import contextlib
+        from ameesh.modules.nexlink import release as nx
+        project = types.SimpleNamespace(name='nexlink', repo='/unused', target='develop')
+        slot = {} if last is None else {'last_candidate': last}
+        source = types.SimpleNamespace(commit='canon')
+        held = [{'lot': 45, 'decisions': ['retenu : décision #123 non signée']}]
+        stack = contextlib.ExitStack()
+        with stack:
+            for name, value in [('snapshot', ('head', 'base', 'main', {}, None)),
+                                ('previous_release', 'previous'), ('already_cut', None),
+                                ('_signature_held_candidates', held), ('choose_version', '11xy'),
+                                ('merge_candidate', 'candidate'), ('same_release_content', equal),
+                                ('_signed_wait_resolved', resolved)]:
+                stack.enter_context(mock.patch.object(nx, name, return_value=value))
+            stack.enter_context(mock.patch.object(nx.rc, 'packet_trigger', return_value=False))
+            stack.enter_context(mock.patch.object(nx.rc, 'same_tree', return_value=False))
+            report = stack.enter_context(mock.patch.object(nx.rc, 'write_report'))
+            stack.enter_context(mock.patch.object(nx, '_announce'))
+            result = nx._cut(types.SimpleNamespace(), None, project, slot, {}, object(), source,
+                             now=1000, at=1000, label='slot', force=force, version=None,
+                             save=lambda: None, force_reason=reason, force_authorize=authorize)
+        return result, slot, report
+
+    def test_same_content_refuses_before_pending_and_reports_previous_and_held(self):
+        previous = {'sha': 'old', 'version': '11xx', 'result': 'released',
+                    'reason': 'décision #123 non signée', 'signature_held': []}
+        result, slot, report = self.run_cut(previous)
+        self.assertEqual(result['result'], 'skipped')
+        self.assertEqual(result['previous_cut'], previous)
+        self.assertEqual(result['signature_held'][0]['lot'], 45)
+        self.assertNotIn('pending_nexlink', slot)
+        report.assert_called_once()
+
+    def test_signature_or_new_content_or_nonconclusive_allows_cut(self):
+        previous = {'sha': 'old', 'version': '11xx', 'result': 'released'}
+        for options in ({'equal': False}, {'resolved': True}):
+            with self.subTest(options=options):
+                result, slot, _ = self.run_cut(previous, **options)
+                self.assertEqual(result['pending']['version'], '11xy')
+                self.assertEqual(slot['last_candidate']['sha'], 'candidate')
+        result, _, _ = self.run_cut(dict(previous, result='inconclusive'))
+        self.assertIn('pending', result)
+        result, _, _ = self.run_cut(None)
+        self.assertIn('pending', result)
+
+    def test_force_requires_reason_and_verified_actor(self):
+        previous = {'sha': 'old', 'version': '11xx', 'result': 'released'}
+        auth = mock.Mock(return_value='pilot')
+        result, _, _ = self.run_cut(previous, force=True, authorize=auth)
+        self.assertEqual(result['result'], 'skipped')
+        auth.assert_not_called()
+        result, slot, _ = self.run_cut(previous, force=True, reason='réparer', authorize=auth)
+        self.assertEqual(result['pending']['repeat_override'],
+                         {'actor': 'pilot', 'reason': 'réparer'})
+        self.assertEqual(slot['last_candidate']['override'], result['pending']['repeat_override'])
+
+    def test_only_a_proven_answer_counts_as_resolved(self):
+        from ameesh import decisions
+        from ameesh.modules.nexlink import release
+        previous = {'signature_held': [{'decisions': ['retenu : décision #123 non signée']}]}
+        with mock.patch.object(decisions, 'get', return_value={'id': 123, 'state': 'answered'}), \
+             mock.patch.object(decisions, 'verify_proof', return_value=(False, 'unsigned')):
+            self.assertFalse(release._signed_wait_resolved(object(), previous))
+        with mock.patch.object(decisions, 'get', return_value={'id': 123, 'state': 'answered'}), \
+             mock.patch.object(decisions, 'verify_proof', return_value=(True, 'valid')):
+            self.assertTrue(release._signed_wait_resolved(object(), previous))
+        with mock.patch.object(decisions, 'get', return_value={'id': 123, 'state': 'withdrawn'}), \
+             mock.patch.object(decisions, 'verify_proof') as verify:
+            self.assertFalse(release._signed_wait_resolved(object(), previous))
+            verify.assert_not_called()
