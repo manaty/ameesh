@@ -3361,6 +3361,12 @@ def cmd_doctor(cfg: Config, notify_test: bool, probe: bool = False,
                         % (" ".join(str(exc).split())[:120],)]
     for line in window_lines:
         print("accounts   : %s" % line)
+    try:
+        from . import account_collision
+        for line in account_collision.doctor_lines(cfg, db, time.time()):
+            print("accounts   : %s" % line)
+    except Exception:  # warning only, and do not expose database errors
+        print("accounts   : account name collisions not checked")
     # L98 T2a (#4407): active project modules against the readable canon — an
     # active module that is not installed (or is refused) is an error; a
     # descriptor drift or a refused, inactive entry point is a warning.

@@ -430,6 +430,18 @@ class Accounts(interface.Accounts):
             " on conflict (host, harness, account, identity) do update"
             " set last_seen = now()", (host, harness, account, identity))
 
+    def publish_provider_identity(self, host, harness, account, identity) -> None:
+        self.db.execute(
+            "insert into account_provider_identities (host, harness, account, identity)"
+            " values (%s, %s, %s, %s)"
+            " on conflict (host, harness, account) do update set identity = excluded.identity, last_seen = now()",
+            (host, harness, account, identity))
+
+    def provider_identities(self, since) -> list:
+        return self.db.query(
+            "select host, harness, account, identity from account_provider_identities"
+            " where identity is not null and last_seen >= to_timestamp(%s)", (since,))
+
     def placement_state(self, host, harness, since) -> dict:
         """#1883 (R3 auditeur, B1) : retenues et identités, en UNE transaction
         sous le verrou de placement.
