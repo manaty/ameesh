@@ -102,7 +102,8 @@ class ReleaseContentTest(unittest.TestCase):
 
 
 class RepeatCutTest(unittest.TestCase):
-    def run_cut(self, last, *, equal=True, resolved=False, force=False, reason=None, authorize=None):
+    def run_cut(self, last, *, equal=True, resolved=False, force=False, reason=None, authorize=None,
+                inventory_error=False):
         import contextlib
         from ameesh.modules.nexlink import release as nx
         project = types.SimpleNamespace(name='nexlink', repo='/unused', target='develop')
@@ -117,6 +118,8 @@ class RepeatCutTest(unittest.TestCase):
                                 ('merge_candidate', 'candidate'), ('same_release_content', equal),
                                 ('_signed_wait_resolved', resolved)]:
                 stack.enter_context(mock.patch.object(nx, name, return_value=value))
+            if inventory_error:
+                nx._signature_held_candidates.side_effect = RuntimeError('unreadable')
             stack.enter_context(mock.patch.object(nx.rc, 'packet_trigger', return_value=False))
             stack.enter_context(mock.patch.object(nx.rc, 'same_tree', return_value=False))
             report = stack.enter_context(mock.patch.object(nx.rc, 'write_report'))
@@ -158,6 +161,18 @@ class RepeatCutTest(unittest.TestCase):
         self.assertEqual(result['pending']['repeat_override'],
                          {'actor': 'pilot', 'reason': 'réparer'})
         self.assertEqual(slot['last_candidate']['override'], result['pending']['repeat_override'])
+
+    def test_refused_preflight_can_retry_same_tree_with_force(self):
+        previous = {'sha': 'old', 'version': '11xx', 'result': 'refused-preflight'}
+        result, _, _ = self.run_cut(previous, force=True)
+        self.assertIn('pending', result)
+        self.assertIsNone(result['pending']['repeat_override'])
+
+    def test_unreadable_inventory_is_reported_without_blocking_cut(self):
+        from ameesh.modules.nexlink import release
+        result, _, _ = self.run_cut(None, inventory_error=True)
+        self.assertTrue(result['pending']['signature_inventory_error'])
+        self.assertIn('illisible', release._signature_held_text(result['pending']))
 
     def test_only_a_proven_answer_counts_as_resolved(self):
         from ameesh import decisions

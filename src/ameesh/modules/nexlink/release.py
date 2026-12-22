@@ -2608,10 +2608,11 @@ def _signature_held_candidates(db, project):
 
 def _signature_held_text(pending):
     rows = pending.get("signature_held") or []
-    if not rows:
-        return ""
-    return "\nLots retenus hors de cette coupe : " + "; ".join(
-        "#%s (%s)" % (row["lot"], ", ".join(row["decisions"])) for row in rows) + "."
+    text = ("\nLots retenus hors de cette coupe : " + "; ".join(
+        "#%s (%s)" % (row["lot"], ", ".join(row["decisions"])) for row in rows) + ".") if rows else ""
+    if pending.get("signature_inventory_error"):
+        text += "\nInventaire des décisions en attente illisible."
+    return text
 
 
 def _signed_wait_resolved(db, previous):
@@ -2631,13 +2632,14 @@ def _signed_wait_resolved(db, previous):
 
 
 def _repeat_refusal(cfg, db, project, slot, previous, held, *, at, label,
-                    source, now, save):
+                    source, now, save, inventory_error=False):
     message = "coupe identique à %s : motif toujours présent (%s)" % (
         previous.get("version") or "?", previous.get("reason") or "aucun contenu nouveau")
     report = dict(schema=rc.SCHEMA, result="skipped", project=project.name,
                   version=previous.get("version") or "unknown", cutoff_at=at,
                   label=label, completed_at=now, canon_commit=source.commit,
                   previous_cut=previous, signature_held=held or previous.get("signature_held") or [],
+                  signature_inventory_error=inventory_error,
                   message=message)
     _record_cutoff(slot, at, label, "skipped")
     save()
@@ -2706,13 +2708,19 @@ def _cut(cfg, db, project, slot, state, rules, source, *, now, at, label, force,
             # tagged; the slot is skipped, not missed, before any tag.
             return _skip_cutoff(cfg, db, project, slot, at, label, source,
                                 now, save, version=skipped, head=head, base=base)
-        signature_held = _signature_held_candidates(db, project)
+        try:
+            signature_held = _signature_held_candidates(db, project)
+            inventory_error = False
+        except Exception:
+            # This inventory is informational; an unreadable snapshot must not
+            # prevent the independently checked release from proceeding.
+            signature_held, inventory_error = [], True
         value = choose_version(project, version)
         sha = merge_candidate(project, base, main, version=value, cutoff_at=at)
         last = slot.get("last_candidate")
         override = None
         if last and same_release_content(project.repo, last["sha"], sha):
-            resolved = (last.get("result") == "inconclusive" or
+            resolved = (last.get("result") in ("inconclusive", "refused-preflight") or
                         _signed_wait_resolved(db, last))
             if not resolved:
                 if force and (force_reason or "").strip() and callable(force_authorize):
@@ -2726,7 +2734,8 @@ def _cut(cfg, db, project, slot, state, rules, source, *, now, at, label, force,
                 else:
                     return _repeat_refusal(cfg, db, project, slot, last,
                                            signature_held, at=at, label=label,
-                                           source=source, now=now, save=save)
+                                           source=source, now=now, save=save,
+                                           inventory_error=inventory_error)
         if rc.same_tree(project.repo, previous, sha):
             # #10051: an empty candidate is skipped here, before its
             # integration branch is pushed or any CI part dispatched. Frozen,
@@ -2744,6 +2753,7 @@ def _cut(cfg, db, project, slot, state, rules, source, *, now, at, label, force,
             head=head, base=base, main=main, sha=sha, cutoff_at=at, label=label,
             previous=previous, empty=rc.same_tree(project.repo, previous, sha),
             canon_commit=source.commit, tree_green=proof, signature_held=signature_held,
+            signature_inventory_error=inventory_error,
             repeat_override=override)
         slot["last_candidate"] = dict(sha=sha, version=value, result="pending",
                                       reason="décisions non signées" if signature_held else "aucun contenu nouveau",
