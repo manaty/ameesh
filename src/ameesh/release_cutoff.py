@@ -134,6 +134,8 @@ _TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 _PACKAGE_MERGE = re.compile(
     r"^Merge pull request #(\d+) from [^/\s]+/(integration/[^\s]+)\s*$")
 _PR_MERGE = re.compile(r"^Merge pull request #(\d+) from [^/\s]+/([^\s]+)\s*$")
+#: #11019: GitHub writes a squash- or rebase-merged PR as `<title> (#N)`
+_SQUASH_MERGE = re.compile(r"\(#(\d+)\)\s*$")
 _LOT_BRANCH = re.compile(r"^lot/(\d+)(?:-|$)")
 _LOT_REF = re.compile(r"(?<![\w/])#(\d{1,7})(?![\w])")
 _TRAILER = re.compile(r"(?im)^[ \t>*-]*ameesh-work[ \t]*:[ \t]*#?(\d+)[ \t]*$")
@@ -303,7 +305,116 @@ def packet_trigger(rules) -> bool:
     return bool(getattr(rules, "on_packet_merge", False))
 
 
-def last_packet_merge(repo: str, ref: str, patterns=()) -> dict | None:
+#: #11019: the journal marks that tie a packet carrier (work item) to its PR.
+#: Only `integration/paquet*` branches are packet vehicles: an integration
+#: release branch or a lot branch is never one, and the repository is checked
+#: before a PR number is trusted.
+_PACKET_VEHICLE_SQL = """
+    SELECT w.id AS carrier_id, w.branch, w.branch_head, w.issue_ref,
+           e.id AS event_id, e.note
+      FROM work_items w
+      JOIN work_item_events e ON e.work_item_id = w.id
+     WHERE w.branch LIKE %s
+       AND (e.note LIKE %s OR e.note LIKE %s OR e.note LIKE %s
+            OR e.note LIKE %s OR e.note LIKE %s OR e.note LIKE %s)
+     ORDER BY e.id
+"""
+_PACKET_VEHICLE_PARAMS = (
+    "integration/paquet%",
+    "auto-merge armed %pr=%",
+    "auto-merge merged %pr=%",
+    "auto-merge not-armed %pr=%",
+    "ci-label reserve %pr=%",
+    "ci-label applied %pr=%",
+    "ci-label released %pr=%",
+)
+_PACKET_NOTE_PREFIX = re.compile(
+    r"^(?:auto-merge\s+[a-z-]+|ci-label\s+[a-z]+)\s")
+_PACKET_NOTE_PR = re.compile(r"(?:^|\s)pr=(\d+)\b")
+_PACKET_NOTE_REPO = re.compile(
+    r"(?:^|\s)repo=([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\b")
+_PACKET_NOTE_SHA = re.compile(r"(?:^|\s)sha=([0-9a-f]{40})\b")
+_ISSUE_REPO = re.compile(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#\d+$")
+
+
+def _packet_note_marker(note: str) -> tuple[int, str, str] | None:
+    """#11019: `(pr, repo, sha)` of a packet carrier journal mark, if any.
+
+    Only the fixed marker prefix is read: free prose after `: ` or ` — ` can
+    never make a note look like a packet vehicle."""
+    text = str(note or "").strip()
+    if not text or not _PACKET_NOTE_PREFIX.match(text):
+        return None
+    marker = re.split(r"\s+—\s+|:\s", text, maxsplit=1)[0]
+    pr = _PACKET_NOTE_PR.search(marker)
+    if not pr:
+        return None
+    repo = _PACKET_NOTE_REPO.search(marker)
+    sha = _PACKET_NOTE_SHA.search(marker)
+    return (int(pr.group(1)), (repo.group(1) if repo else "").lower(),
+            (sha.group(1) if sha else "").lower())
+
+
+def _packet_vehicles(db, repository: str) -> dict[int, dict]:
+    """#11019: packet PR number -> `{pr, branch, head}` known in the registry.
+
+    The carrier is a work item whose branch is `integration/paquet*`; its PR
+    is the one pinned by its merge/CI marks (`auto-merge … pr=N`,
+    `ci-label … pr=N`). A mark without `repo=` (older `ci-label` notes) is
+    attributed by its mirror ticket `issue_ref` (`owner/repo#N`), never
+    guessed from the PR number alone. The repository filter is mandatory: the
+    same PR number in another repository is not this project's packet."""
+    from .db import DbError
+    repository = str(repository or "").strip().lower()
+    if db is None or not repository:
+        return {}
+    try:
+        rows = db.query(_PACKET_VEHICLE_SQL, _PACKET_VEHICLE_PARAMS)
+    except DbError as exc:
+        raise TransientReleaseError("packet vehicles unreadable: %s" % exc) from exc
+    carriers: dict[int, dict] = {}
+    for row in rows or ():
+        carrier_id = int(row.get("carrier_id") or 0)
+        if not carrier_id:
+            continue
+        entry = carriers.setdefault(carrier_id, {
+            "branch": "", "branch_head": "", "repo": "", "issue_repo": "",
+            "events": [],
+        })
+        branch = str(row.get("branch") or "").strip()
+        if branch and not entry["branch"]:
+            entry["branch"] = branch
+        head = str(row.get("branch_head") or "").strip().lower()
+        if head and not entry["branch_head"]:
+            entry["branch_head"] = head
+        issue = _ISSUE_REPO.match(str(row.get("issue_ref") or "").strip())
+        if issue and not entry["issue_repo"]:
+            entry["issue_repo"] = issue.group(1).lower()
+        parsed = _packet_note_marker(row.get("note"))
+        if not parsed:
+            continue
+        pr, repo, sha = parsed
+        if repo and not entry["repo"]:
+            entry["repo"] = repo
+        entry["events"].append((int(row.get("event_id") or 0), pr, sha))
+    out: dict[int, dict] = {}
+    for entry in carriers.values():
+        repo = entry["repo"] or entry["issue_repo"]
+        branch = entry["branch"]
+        if repo != repository or not branch:
+            continue
+        head = entry["branch_head"]
+        if not re.fullmatch(r"[0-9a-f]{40}", head):
+            shas = sorted((event_id, sha) for event_id, _pr, sha in entry["events"]
+                          if re.fullmatch(r"[0-9a-f]{40}", sha))
+            head = shas[-1][1] if shas else ""
+        for event_id, pr, _sha in sorted(entry["events"]):
+            out[pr] = {"pr": pr, "branch": branch, "head": head}
+    return out
+
+
+def last_packet_merge(repo: str, ref: str, patterns=(), *, db=None,
+                      repository: str = "") -> dict | None:
     """#9861: `{sha, at, pr}` of the newest packet merge on `ref`'s first parent.
 
     `at` is the merge commit's committer time: GitHub writes the merge instant
@@ -312,9 +423,25 @@ def last_packet_merge(repo: str, ref: str, patterns=()) -> dict | None:
     packet merge subjects (group 1: the PR number), besides GitHub's. #9969:
     a train commit (`TRAIN_SUBJECT`, promoted as is by `train_git`) is the
     packet merge of a project whose packets land as trains: no PR, `pr` None.
-    """
+
+    #11019: a squash- or rebase-merged packet is `<title> (#N)`. Its PR number
+    is trusted only when the registry knows N as a packet carrier of this
+    repository (`repository` or the clone's GitHub origin); a subject that
+    merely mentions a packet or a PR is never enough."""
     listing = _out(repo, "log", "--first-parent", "-n", str(PACKET_SCAN),
                    "--format=%H %ct %s", ref)
+    vehicles: dict[int, dict] | None = None
+
+    def known_vehicles() -> dict[int, dict]:
+        nonlocal vehicles
+        if vehicles is None:
+            slug = str(repository or "").strip()
+            if not slug:
+                from . import packet_snapshot
+                slug = packet_snapshot.repository_name(repo)
+            vehicles = _packet_vehicles(db, slug)
+        return vehicles
+
     for line in listing.splitlines():
         sha, _, rest = line.partition(" ")
         stamp, _, subject = rest.partition(" ")
@@ -326,6 +453,11 @@ def last_packet_merge(repo: str, ref: str, patterns=()) -> dict | None:
             match = pattern.match(subject)
             if match:
                 return {"sha": sha, "at": float(stamp), "pr": int(match.group(1))}
+        match = _SQUASH_MERGE.search(subject)
+        if match and db is not None:
+            pr = int(match.group(1))
+            if pr in known_vehicles():
+                return {"sha": sha, "at": float(stamp), "pr": pr}
     return None
 
 
@@ -344,7 +476,7 @@ def _merge_patterns(project: "ProjectRelease") -> tuple:
 
 
 def release_slot(project: "ProjectRelease", rules, now: float, *,
-                 fetched: bool = False) -> tuple[float, str]:
+                 fetched: bool = False, db=None) -> tuple[float, str]:
     """The slot a release is cut for: a compiled cutoff, or the newest packet
     merge under `release.trigger: packet-merge` (#9861). No packet merge in
     reach gives `(0.0, "")`, never a guessed instant."""
@@ -353,7 +485,8 @@ def release_slot(project: "ProjectRelease", rules, now: float, *,
     ref = "%s/%s" % (project.remote, project.target)
     if not fetched:
         fetch(project.repo, project.remote, project.target)
-    merge = last_packet_merge(project.repo, ref, _merge_patterns(project))
+    merge = last_packet_merge(project.repo, ref, _merge_patterns(project),
+                              db=db, repository=getattr(project, "github", ""))
     if merge is None:
         return 0.0, ""
     return merge["at"], packet_label(merge)
@@ -1664,18 +1797,26 @@ def _inherited_receipt(repo: str, head: str,
 
 
 def packets_between(repo: str, since: str, target: str, *, db=None,
-                    target_branch: str | None = None) -> tuple[list[Packet], list[dict]]:
+                    target_branch: str | None = None,
+                    repository: str = "") -> tuple[list[Packet], list[dict]]:
     """Packets and direct lot merges merged on the first-parent chain.
 
     ``target`` is the revision the range ends at (often a release commit);
     ``target_branch`` is the carrier's target as recorded in packet receipts.
     Passing a caller connection (``db``) reuses it for every packet instead of
-    opening one per merge.
-    """
+    opening one per merge. #11019: a squash-merged packet is recognized by its
+    PR number matched against the packet carriers known in the registry."""
+    from . import packet_snapshot
+    explicit_repository = str(repository or "").strip()
+    slug = explicit_repository or packet_snapshot.repository_name(repo)
+    snapshot_kwargs = ({"repository": explicit_repository}
+                       if explicit_repository and db is not None else {})
     log = _out(repo, "log", "--first-parent", "--reverse", "--format=%H%x1f%s%x1f%b%x1e",
                "%s..%s" % (since, target))
     packets: list[Packet] = []
     direct: list[dict] = []
+    vehicles: dict[int, dict] | None = None
+    seen_packets: set = set()
     for record in log.split("\x1e"):
         record = record.strip("\n")
         if not record:
@@ -1685,6 +1826,7 @@ def packets_between(repo: str, since: str, target: str, *, db=None,
             continue
         sha, subject, body = parts
         match = _PACKAGE_MERGE.match(subject)
+        vehicle = None
         if not match:
             # A package merged outside the GitHub API still names its branch
             # in the merge subject (work merge-pr, incident vehicle).
@@ -1694,17 +1836,36 @@ def packets_between(repo: str, since: str, target: str, *, db=None,
                 pr, branch = 0, local.group(1)
             else:
                 match = None
-        if match:
-            if isinstance(match, types.SimpleNamespace):
-                pr, branch = 0, match.group(1)
+                squash = _SQUASH_MERGE.search(subject)
+                if squash and db is not None:
+                    if vehicles is None:
+                        vehicles = _packet_vehicles(db, slug)
+                    number = int(squash.group(1))
+                    vehicle = vehicles.get(number)
+                    if vehicle:
+                        pr, branch = number, vehicle["branch"]
+        if match or vehicle:
+            if vehicle:
+                key = (pr, branch)
+                if key in seen_packets:
+                    continue
+                seen_packets.add(key)
+                carrier_head = vehicle.get("head") or ""
             else:
-                pr, branch = int(match.group(1)), match.group(2)
-            from . import packet_snapshot
-            # A merge's second parent is the carrier head actually delivered.
-            parent = _git(repo, "rev-parse", "--verify", sha + "^2")
-            carrier_head = parent.stdout.strip() if parent.returncode == 0 else ""
-            receipt = packet_snapshot.lookup(db=db, checkout=repo, head=carrier_head,
-                                             branch=branch, target=target_branch) \
+                if isinstance(match, types.SimpleNamespace):
+                    pr, branch = 0, match.group(1)
+                else:
+                    pr, branch = int(match.group(1)), match.group(2)
+                key = (pr, branch) if pr else branch
+                if key in seen_packets:
+                    continue
+                seen_packets.add(key)
+                # A merge's second parent is the carrier head actually delivered.
+                parent = _git(repo, "rev-parse", "--verify", sha + "^2")
+                carrier_head = parent.stdout.strip() if parent.returncode == 0 else ""
+            receipt = packet_snapshot.lookup(
+                db=db, checkout=repo, head=carrier_head, branch=branch,
+                target=target_branch, **snapshot_kwargs) \
                 if carrier_head else None
             ancestors: list[tuple[int, int, dict]] = []
             if receipt is None and carrier_head:
@@ -1713,7 +1874,8 @@ def packets_between(repo: str, since: str, target: str, *, db=None,
                 # corrected head. A receipt at the ancestor head proves it; an
                 # exact receipt or manifest is still required, never merge prose.
                 receipts = packet_snapshot.branch_receipts(
-                    db=db, checkout=repo, branch=branch, target=target_branch)
+                    db=db, checkout=repo, branch=branch, target=target_branch,
+                    **snapshot_kwargs)
                 ancestors = _ancestral_receipts(repo, carrier_head, receipts)
                 receipt = _inherited_receipt(repo, carrier_head, ancestors)
             note = ""
@@ -1747,7 +1909,7 @@ def packets_between(repo: str, since: str, target: str, *, db=None,
                     units = []
                     note = ("exact composition missing at head %s"
                             % carrier_head[:12] if carrier_head else
-                            "exact composition missing (merge parent unreadable)")
+                            "exact composition missing (carrier head unreadable)")
             packets.append(Packet(pr=pr, branch=branch, package=branch.split("/", 1)[-1],
                                   units=units, manifest=manifest,
                                   excluded=parsed["excluded"], note=note))
@@ -1765,7 +1927,8 @@ def packets_between(repo: str, since: str, target: str, *, db=None,
 
 
 def lots_between(repo: str, since: str, target: str, *, db=None,
-                 target_branch: str | None = None) -> list[int]:
+                 target_branch: str | None = None,
+                 repository: str = "") -> list[int]:
     """#9699: the lots a release carries, read from the first-parent chain.
 
     Packets and direct merges as in the notes, plus the lots of the commits
@@ -1774,8 +1937,10 @@ def lots_between(repo: str, since: str, target: str, *, db=None,
     land as train commits, not as GitHub PR merges, would otherwise carry
     no lot at all.
     """
-    packets, direct = packets_between(repo, since, target, db=db,
-                                      target_branch=target_branch)
+    kwargs = {"db": db, "target_branch": target_branch}
+    if repository:
+        kwargs["repository"] = repository
+    packets, direct = packets_between(repo, since, target, **kwargs)
     lots = {lot for packet in packets for lot in packet.units}
     lots.update(lot for row in direct for lot in row["lots"])
     log = _out(repo, "log", "--first-parent", "--format=%s%x1f%b%x1e",
@@ -2763,7 +2928,7 @@ def build_plan(cfg, project: ProjectRelease, *, now: float,
     if provider is not None:
         return provider.plan(cfg, project, now=now, version=version, state=state)
     rules, source = compiled_rules(cfg, project.name)
-    cutoff_at, cutoff_label = slot or release_slot(project, rules, now)
+    cutoff_at, cutoff_label = slot or release_slot(project, rules, now, db=db)
     fetch(project.repo, project.remote, project.target)
     head = commit_of(project.repo, "%s/%s" % (project.remote, project.target))
     reading = ci_reading(project, head)
@@ -4562,7 +4727,8 @@ def _packet_gate(cfg, db, project: ProjectRelease, rules, *, now: float, force: 
     """
     fetch(project.repo, project.remote, project.target)
     ref = "%s/%s" % (project.remote, project.target)
-    merge = last_packet_merge(project.repo, ref, _merge_patterns(project))
+    merge = last_packet_merge(project.repo, ref, _merge_patterns(project),
+                              db=db, repository=getattr(project, "github", ""))
     if merge is None:
         return {"result": "not-due", "trigger": "packet-merge",
                 "reason": "no packet merge on %s" % project.target}

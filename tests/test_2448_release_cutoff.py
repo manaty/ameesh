@@ -1891,5 +1891,182 @@ class ManualReturnRecipientTest(unittest.TestCase):
         self.assertIn("marche manuelle non remise", err.getvalue())
 
 
+class _VehicleDb:
+    """Read-only DB double for #11019: packet vehicle marks, empty elsewhere."""
+
+    def __init__(self, rows=()):
+        self.rows = list(rows)
+        self.calls = []
+
+    def query(self, sql, params=()):
+        self.calls.append((sql, params))
+        if "work_items w" in sql and "work_item_events" in sql:
+            return list(self.rows)
+        return []
+
+
+def _vehicle_row(pr, branch, head, *, repo="manaty/ameesh", note=None,
+                 issue_ref=None, carrier_id=None, event_id=1):
+    if note is None:
+        note = ("auto-merge armed repo=%s pr=%d sha=%s base=main "
+                "method=merge" % (repo, pr, head))
+    return {"carrier_id": carrier_id or 20000 + pr,
+            "branch": branch, "branch_head": head,
+            "issue_ref": issue_ref, "event_id": event_id, "note": note}
+
+
+class SquashPacketTest(ReleaseFixtureMixin, unittest.TestCase):
+    """#11019: a packet squash-merged on the target is seen by its PR number.
+
+    The registry knows the packet carriers (`integration/paquet*` work items)
+    and the PR number pinned by their journal marks. A subject ending `(#N)`
+    is a packet only when N is such a carrier of this repository; a subject
+    that merely mentions a packet (or a PR of another repository) is never
+    counted."""
+
+    def setUp(self):
+        super().setUp()
+        self.base_sha = self.git(self.seed, "rev-parse", "v1.11.7^{commit}")
+
+    def packet_rules(self):
+        return types.SimpleNamespace(
+            on_packet_merge=True, release_debounce_seconds=300, cutoffs=(),
+            zone=lambda: ZoneInfo("Europe/Paris"))
+
+    def squash(self, subject, *, at="2026-10-18T12:00:00+0200", filename=None):
+        with mock.patch.dict(os.environ, {"GIT_COMMITTER_DATE": at}):
+            self.write(filename or "squash-change.txt", subject + "\n")
+            sha = self.commit(subject)
+        self.git(self.seed, "push", "-q", "origin", "main")
+        self.git(self.clone, "fetch", "-q", "origin")
+        return sha, datetime.fromisoformat(at).timestamp()
+
+    def test_squash_without_packet_in_subject_is_recognized_from_registry(self):
+        sha, at = self.squash(
+            "Fix dated basket branch cleanup attribution (#8085)",
+            filename="squash-8085.txt")
+        head = "b9ab57bd8faf1b2f6f0f88f1c278f617a7b36787"
+        db = _VehicleDb([_vehicle_row(
+            8085, "integration/paquet-h-20261222-03", head)])
+        merge = release_cutoff.last_packet_merge(
+            str(self.clone), "origin/main", db=db, repository="manaty/ameesh")
+        self.assertEqual(merge, {"sha": sha, "at": at, "pr": 8085})
+        slot = release_cutoff.release_slot(
+            self.project, self.packet_rules(), at + 301, fetched=True, db=db)
+        self.assertEqual(slot, (at, "paquet #8085"))
+
+    def test_squash_with_packet_title_is_recognized_from_registry(self):
+        sha, at = self.squash(
+            "Paquet h-20261222-04 — 4 unités sur main 3b10e8b5cfc7 (#8089)",
+            filename="squash-8089.txt")
+        head = "d39e2b3c46dd47b9277c08334cbfae493dfba18a"
+        db = _VehicleDb([_vehicle_row(
+            8089, "integration/paquet-h-20261222-04", head)])
+        merge = release_cutoff.last_packet_merge(
+            str(self.clone), "origin/main", db=db, repository="manaty/ameesh")
+        self.assertEqual(merge, {"sha": sha, "at": at, "pr": 8089})
+        slot = release_cutoff.release_slot(
+            self.project, self.packet_rules(), at + 301, fetched=True, db=db)
+        self.assertEqual(slot, (at, "paquet #8089"))
+
+    def test_a_non_packet_squash_is_never_counted(self):
+        base = self.base_sha
+        self.git(self.seed, "checkout", "-q", "-b", "only-squash", base)
+        with mock.patch.dict(os.environ,
+                             {"GIT_COMMITTER_DATE": "2026-10-18T12:00:00+0200"}):
+            self.write("squash-unknown.txt", "x\n")
+            self.commit("Paquet h-inconnu — 2 unités (#9999)")
+        db = _VehicleDb([_vehicle_row(
+            8085, "integration/paquet-h-20261222-03", "a" * 40)])
+        self.assertIsNone(release_cutoff.last_packet_merge(
+            str(self.seed), "only-squash", db=db, repository="manaty/ameesh"))
+        self.git(self.seed, "checkout", "-q", "-b", "mismatch", base)
+        with mock.patch.dict(os.environ,
+                             {"GIT_COMMITTER_DATE": "2026-10-18T13:00:00+0200"}):
+            self.write("squash-mismatch.txt", "x\n")
+            self.commit("Fix something (#8085)")
+        mismatch = _VehicleDb([_vehicle_row(
+            8085, "integration/paquet-h-20261222-03", "a" * 40,
+            repo="manaty/other")])
+        self.assertIsNone(release_cutoff.last_packet_merge(
+            str(self.seed), "mismatch", db=mismatch,
+            repository="manaty/ameesh"))
+
+    def test_packets_between_reads_a_squash_packet_receipt_and_units(self):
+        sha, _at = self.squash(
+            "Fix dated basket branch cleanup attribution (#8085)",
+            filename="squash-receipt.txt")
+        latest, _at2 = self.squash(
+            "Paquet h-inconnu — 1 unité (#9999)",
+            at="2026-10-18T13:00:00+0200", filename="squash-unknown2.txt")
+        head = "b9ab57bd8faf1b2f6f0f88f1c278f617a7b36787"
+        db = _VehicleDb([_vehicle_row(
+            8085, "integration/paquet-h-20261222-03", head)])
+        receipt = {
+            "id": 1708, "head_sha": head, "base_sha": "c" * 40,
+            "payload": {
+                "version": 1, "manifest": MANIFEST,
+                "units": [{"work_item_id": 2000, "unit_sha": "d" * 40},
+                          {"work_item_id": 2002, "unit_sha": "e" * 40}],
+            },
+        }
+        calls = []
+
+        def lookup(**kwargs):
+            calls.append(kwargs)
+            return receipt if kwargs.get("head") == head else None
+
+        with mock.patch("ameesh.packet_snapshot.lookup", side_effect=lookup):
+            packets, direct = release_cutoff.packets_between(
+                str(self.clone), self.base_sha, latest, db=db,
+                target_branch="main", repository="manaty/ameesh")
+        by_pr = {packet.pr: packet for packet in packets}
+        self.assertIn(8085, by_pr)
+        packet = by_pr[8085]
+        self.assertEqual(packet.branch, "integration/paquet-h-20261222-03")
+        self.assertEqual(packet.units, [2000, 2002])
+        self.assertEqual(packet.manifest, "packet-snapshot:1708")
+        self.assertNotIn(9999, by_pr)
+        self.assertEqual(by_pr[100].branch, "integration/paquet-h-test")
+        called = [kwargs for kwargs in calls if kwargs.get("head") == head]
+        self.assertEqual(len(called), 1)
+        self.assertEqual(called[0]["db"], db)
+        self.assertEqual(called[0]["repository"], "manaty/ameesh")
+        self.assertEqual(called[0]["branch"],
+                         "integration/paquet-h-20261222-03")
+        self.assertEqual(called[0]["target"], "main")
+
+    def test_packet_gate_opens_a_slot_on_a_known_squash_packet(self):
+        sha, at = self.squash(
+            "Paquet h-20261222-04 — 4 unités sur main 3b10e8b5cfc7 (#8089)",
+            filename="squash-gate.txt")
+        head = "d39e2b3c46dd47b9277c08334cbfae493dfba18a"
+        db = _VehicleDb([_vehicle_row(
+            8089, "integration/paquet-h-20261222-04", head)])
+        gate = release_cutoff._packet_gate(
+            self.cfg, db, self.project, self.packet_rules(), now=at + 301,
+            force=False, state={}, state_slot={}, leased=True)
+        self.assertEqual(gate["at"], at)
+        self.assertEqual(gate["label"], "paquet #8089")
+        self.assertEqual(gate["merge"], sha)
+        self.assertEqual(gate["head"], sha)
+
+    def test_ci_label_mark_without_repo_is_attributed_by_issue_ref(self):
+        head = "a" * 40
+        row = _vehicle_row(
+            8089, "integration/paquet-h-20261222-04", head,
+            note=("ci-label reserve pr=8089 label=ci-full-%s sha=%s base=%s "
+                  "mode=full" % (head, head, "0" * 40)),
+            issue_ref="manaty/ameesh#8090", event_id=5)
+        db = _VehicleDb([row])
+        vehicles = release_cutoff._packet_vehicles(db, "manaty/ameesh")
+        self.assertEqual(set(vehicles), {8089})
+        self.assertEqual(vehicles[8089]["branch"],
+                         "integration/paquet-h-20261222-04")
+        self.assertEqual(vehicles[8089]["head"], head)
+        self.assertEqual(
+            release_cutoff._packet_vehicles(db, "manaty/nexlink"), {})
+
+
 if __name__ == "__main__":
     unittest.main()
