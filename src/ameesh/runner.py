@@ -21914,15 +21914,18 @@ def _run_attach(cfg: Config, db: db_mod.Db, name: str, *, wait: bool,
         bornée par l'échéance, comme le veilleur d'`AgentWorker`.
         """
         while not stop.is_set():
+            # #11018 : l'installation (hook, Popen, préparation) peut à elle
+            # seule dépasser max_seconds ; l'avis d'échéance part alors avant
+            # l'expiration au lieu de sauter.
+            remaining = limit.notice()
+            if remaining is not None:
+                log_async("[%s] attach ends in %.0fs; close the session to return to the runner"
+                          % (name, remaining))
             if limit.expired():
                 expired.set()
                 perdu.set()
                 log_async("[%s] attach: maximum duration reached; returning to runner" % name)
                 return
-            remaining = limit.notice()
-            if remaining is not None:
-                log_async("[%s] attach ends in %.0fs; close the session to return to the runner"
-                          % (name, remaining))
             if etat["deadline"] <= 0:
                 stop.wait(0.5)
                 continue
