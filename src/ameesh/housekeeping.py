@@ -4899,6 +4899,30 @@ def _lot_state(db, lot) -> str | None:
     return row.get("state") if row else None
 
 
+def _cleanup_branch_lots(db, branch: str, agent: str = "") -> list[int]:
+    """Recognise the dated basket convention without hiding a real lot.
+
+    An unavailable registry retains the candidate, as does any existing lot.
+    Only a valid compact date in the exact basket suffix may be disregarded.
+    """
+    from datetime import datetime
+
+    lots = cited_lots(branch, agent=agent)
+    match = re.fullmatch(r"lot/\d+(?:-\d+)*-panier-[a-z][a-z0-9]*-(\d{8})", branch)
+    if not match:
+        return lots
+    date = match.group(1)
+    try:
+        datetime.strptime(date, "%Y%m%d")
+        if storage.of(db).work.get(int(date)) is not None:
+            return lots
+    except Exception:  # noqa: BLE001 - registry uncertainty must retain the candidate
+        return lots
+    if lots and lots[-1] == int(date):
+        return lots[:-1]
+    return lots
+
+
 def _worktree_lot_evidence(db, idents, branch: str, path: str,
                            budget: PassBudget | None = None) -> tuple[str | None, str]:
     """#6605: target and frozen source HEAD of an actually landed lot.
@@ -5320,7 +5344,7 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
         # fini ne prouve rien des autres encore servis (`wt-432-433` avec #432
         # ouvert, `wt-999999-433` avec #999999 absent). Le ménage des clones
         # applique déjà cette règle (#2743).
-        idents = cited_lots(branch, agent=branch_owner)
+        idents = _cleanup_branch_lots(db, branch, agent=branch_owner)
         _owner, folder_idents = worktree_named_lots(
             path, known_agents or (row.get("agent") or "",))
         idents = list(dict.fromkeys(idents + folder_idents))
@@ -5399,7 +5423,7 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
             if not readable:   # #8516 : même doute, même voie opaque qu'au-dessus
                 branch, branch_unreadable = "", True
             branch_owner = branch_agent(branch, known_agents) or (row.get("agent") or "")
-        branch_idents = cited_lots(branch, agent=branch_owner)
+        branch_idents = _cleanup_branch_lots(db, branch, agent=branch_owner)
         _named_owner, folder_idents = worktree_named_lots(
             path, known_agents or (row.get("agent") or "",))
         idents = list(dict.fromkeys(branch_idents + folder_idents + (
