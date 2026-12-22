@@ -1981,6 +1981,22 @@ def _release_lot(db, view: dict, *, actor: str, note: str, replay: bool = False)
     if replay and (item["state"] != "waiting_human" or others):
         return {"lot": int(lot), "state": item["state"], "moved": False, "others": len(others)}
     target = view.get("previous_state")
+    # A decision may have been requested in intake before the work was frozen
+    # and reviewed during the wait. Restore that ready work to QA only when
+    # the actual review gate proves it; an inconclusive gate keeps the usual
+    # return to the recorded state.
+    if (target == "intake" and item["state"] == "waiting_human" and not others
+            and view.get("state") == "answered" and view.get("needs_signature")
+            and (view.get("answer") or {}).get("proof")):
+        from . import merge_queue
+        try:
+            gate = merge_queue.review_gate_for_item(
+                db, getattr(db, "cfg", None), item, work.milestones(db, int(lot)),
+                refresh_target=False)
+        except Exception:  # noqa: BLE001 - inconclusive review preserves the original state
+            gate = None
+        if gate and gate.get("ok"):
+            target = "qa"
     if target == "validated":
         from . import review_floor, merge_queue
         if review_floor.production_decision_floor(db, int(lot)):

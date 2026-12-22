@@ -96,11 +96,7 @@ class Inventory:
             if item.get("state") == lifecycle.WAITING_HUMAN:
                 waiting = [decisions.view_of(row) for row in
                            storage.of(self.db).decisions.pending_for_lot(str(item["id"]))]
-                # A human wait unrelated to a previously ready lot does not
-                # belong to this inventory.
-                if not waiting or any(not row.get("needs_signature") for row in waiting) \
-                        or not any(row.get("previous_state") in lifecycle.TO_VALIDATE
-                                   for row in waiting):
+                if not waiting or any(not row.get("needs_signature") for row in waiting):
                     continue
             target = merge_queue._remote_branch(item.get("branch_target") or self.target)
             marks = self.ops.milestones(item["id"], None)
@@ -108,6 +104,9 @@ class Inventory:
             if not isinstance(candidate, dict) or not isinstance(candidate.get("sha"), str) \
                     or not isinstance(candidate.get("causes"), list):
                 raise TrainError("candidate reader returned no diagnostic for lot #%s" % item["id"])
+            if waiting and (candidate.get("origin") != "frozen" or not candidate["sha"]
+                            or candidate["causes"]):
+                continue
             candidate = copy.deepcopy(candidate)
             causes = list(candidate["causes"])
             causes.extend("retenu : décision #%s non signée" % row["id"]
