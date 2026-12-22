@@ -228,7 +228,7 @@ DEFAULT_TYPES = ("stopped_with_mail", "avatar_failover", "orphan_lot",
                  "account_pace_local",
                  # #5568 : un profil connu d'un hôte, utilisable sur aucun
                  # hôte qui fait tourner son harnais — capacité perdue
-                 "account_profile_confined",
+                 "account_profile_confined", "account_name_collision",
                  # #313 : un autre mesh de l'hôte déclare le même identifiant de
                  # compte — quota et sessions partagés, contraire à 0033
                  "account_shared",
@@ -573,6 +573,7 @@ TYPE_LABELS = {
     "account_wave_coordination": "critical agent blocked by account wave coordination",
     "account_config_invalid": "no valid harness account on the host",
     "account_profile_confined": "harness account usable on no agent host",
+    "account_name_collision": "possible account name collision across hosts",
     # #1268 : deux échecs de tour réels d'affilée sur un agent critique
     "critical_turn_failures": "critical agent failing turns",
     # #2729 : plus aucun tour n'aboutit — la préemption prioritaire se répète ;
