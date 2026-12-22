@@ -230,6 +230,42 @@ class CommitPreservationTest(unittest.TestCase):
                 self.assertEqual(git("rev-parse", "refs/remotes/origin/saved"), head)
                 self.assertFalse(archive.head_on_origin(tree, head))
 
+    def test_remote_proof_accepts_origin_with_more_than_5000_heads(self):
+        from ameesh import housekeeping_archive as archive
+        with tempfile.TemporaryDirectory() as root:
+            remote = os.path.join(root, "remote.git")
+            tree = os.path.join(root, "tree")
+            subprocess.run(["git", "init", "--bare", "-q", remote], check=True)
+            subprocess.run(["git", "clone", "-q", remote, tree], check=True,
+                           capture_output=True)
+            def git(*args):
+                return subprocess.run(["git", "-C", tree, *args], check=True,
+                                      capture_output=True, text=True).stdout.strip()
+            git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit",
+                "--allow-empty", "-qm", "base")
+            head = git("rev-parse", "HEAD")
+            git("push", "-q", "origin", "HEAD:refs/heads/main")
+            git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit",
+                "--allow-empty", "-qm", "next")
+            next_head = git("rev-parse", "HEAD")
+            git("push", "-q", "origin", "HEAD:refs/heads/main")
+            git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main")
+            lines = "".join("create refs/heads/extra/%04d %s\n" % (i, next_head)
+                            for i in range(5000))
+            subprocess.run(["git", "--git-dir", remote, "update-ref", "--stdin"],
+                           input=lines, check=True, text=True, capture_output=True)
+            git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit",
+                "--allow-empty", "-qm", "unpushed")
+            unpushed = git("rev-parse", "HEAD")
+            real_git = archive._git
+            def simulated_github(path, *args, **kwargs):
+                if args == ("remote", "get-url", "origin"):
+                    return SimpleNamespace(stdout=b"https://github.com/org/repo.git\n")
+                return real_git(path, *args, **kwargs)
+            with mock.patch.object(archive, "_git", side_effect=simulated_github):
+                self.assertTrue(archive.head_on_origin(tree, head))
+                self.assertFalse(archive.head_on_origin(tree, unpushed))
+
     def test_linked_worktree_archives_head_without_blocking_on_sibling(self):
         from ameesh import housekeeping_archive as archive
         with tempfile.TemporaryDirectory() as root:
