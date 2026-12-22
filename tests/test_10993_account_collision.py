@@ -34,6 +34,10 @@ class CollisionTests(unittest.TestCase):
         self.assertEqual(self.find([reading("one", .4), reading("two", .55)]), expected)
         self.assertEqual(self.find([reading("one", .4), reading("two", .4, reset=2400)]), expected)
 
+    def test_codex_host_sources_and_missing_provider_identity(self):
+        self.assertEqual(self.find([reading("alpha", .4), reading("beta", .8)]),
+                         [("codex", "primary", ["alpha", "beta"])])
+
     def test_no_evidence_for_jitter_stale_or_unknown_source(self):
         for second in (reading("two", .45, reset=2100), reading("two", .9, stamp=1),
                        reading("unknown", .9)):

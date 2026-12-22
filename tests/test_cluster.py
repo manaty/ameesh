@@ -344,6 +344,7 @@ FERMEES = {
     # (arbitrage pilote du 16/10) : la table reste fermée, aucun GRANT modifié.
     "account_identities": {"host", "harness", "account", "identity",
                            "first_seen", "last_seen"},
+    "account_provider_identities": {"host", "harness", "account", "identity", "last_seen"},
     # #6961 (0569) : la pause partagée d'un compte (plafond dur observé sur
     # un hôte, lue par tous les agents) est un état interne de l'exécuteur ;
     # aucun rôle superviseur ne la lit, aucun GRANT modifié.

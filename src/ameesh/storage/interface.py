@@ -1764,6 +1764,15 @@ class Accounts(Domain):
         détectent un même nom déclaré vers deux dossiers différents."""
 
     @abc.abstractmethod
+    def publish_provider_identity(self, host: str, harness: str, account: str,
+                                  identity: str | None) -> None:
+        """Publish the provider fingerprint, or clear it when unavailable."""
+
+    @abc.abstractmethod
+    def provider_identities(self, since: float) -> list:
+        """Read recent provider fingerprints across hosts."""
+
+    @abc.abstractmethod
     def placement_state(self, host: str, harness: str, since: float) -> dict:
         """#1883 (R3 auditeur, B1) : retenues ET identités d'un couple (hôte,
         harnais), lues en UNE transaction sous le verrou de placement.

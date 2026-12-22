@@ -43,8 +43,10 @@ def suspects(db, now):
     except Exception:
         readings, hosts = [], {}
     groups = {}
+    registered_hosts = set(hosts.values())
     for row in readings:
-        host = hosts.get(row.get("source"))
+        source = row.get("source")
+        host = hosts.get(source) or (source if source in registered_hosts else None)
         stamp = row.get("produced_ts")
         if stamp is None:
             stamp = row.get("observed_ts")
