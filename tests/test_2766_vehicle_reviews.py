@@ -467,6 +467,72 @@ class NeedTest(_Base):
         self.assertFalse(out["ok"])
         self.assertIn("does not carry its frozen head", out["why"])
 
+    def composed_after_squash_merge(self, *, extra=False):
+        """Membre déjà fusionné sur la cible en squash, recomposé en unité vide.
+
+        Cas du paquet h-05 (#8094) : la tête gelée du membre (verdict favorable)
+        est le commit de squash sur `main`, ancêtre de la base du paquet, tandis
+        que la source composée est l'ancienne tête de branche, ni ancêtre ni
+        descendante de ce commit ; la composition rejoue une unité vide.
+        """
+        _git(self.repo, "checkout", "-q", "-b", "squashed", "main")
+        _write(self.repo, "src/app.py", "print(1)\n")
+        if extra:
+            _write(self.repo, "src/extra.py", "print(2)\n")
+        source = _commit_all(self.repo, "member before squash")
+        _git(self.repo, "checkout", "-q", "main")
+        _write(self.repo, "src/app.py", "print(1)\n")
+        frozen = _commit_all(self.repo, "packet squash merge on main")
+        _git(self.repo, "checkout", "-q", "-b", "packet", frozen)
+        _merge(self.repo, "squashed", 101, source=source)
+        head = _git(self.repo, "rev-parse", "HEAD")
+        marks = {101: [
+            {"id": 1, "kind": "frozen", "sha": source, "at_ts": 1.0},
+            {"id": 2, "kind": "verdict", "verdict": "ok", "sha": frozen,
+             "actor": "rev1", "at_ts": 2.0},
+        ]}
+        return head, frozen, source, marks
+
+    def test_a_constituent_already_merged_on_the_base_is_accepted(self):
+        head, frozen, source, marks = self.composed_after_squash_merge()
+        out = self.need([], marks, head, base=frozen)
+        self.assertTrue(out["ok"], out.get("why"))
+        self.assertEqual(out["required"], 0)
+        self.assertEqual(out["own_paths"], [])
+        self.assertEqual(out["members"], [{"lot": 101, "source": source}])
+
+    def test_an_already_merged_constituent_adding_content_is_refused(self):
+        head, frozen, _source, marks = self.composed_after_squash_merge(extra=True)
+        out = self.need([], marks, head, base=frozen)
+        self.assertFalse(out["ok"])
+        self.assertIn("does not carry its frozen head", out["why"])
+
+    def test_a_constituent_already_merged_in_the_composed_tree_is_accepted(self):
+        # La tête gelée n'est pas dans la base mais dans l'arbre composé (un
+        # autre membre l'y a apportée) ; la source composée n'ajoute rien.
+        _git(self.repo, "checkout", "-q", "-b", "frozen", "main")
+        _write(self.repo, "src/app.py", "print(1)\n")
+        frozen = _commit_all(self.repo, "frozen member branch")
+        _git(self.repo, "checkout", "-q", "-b", "source", "main")
+        _write(self.repo, "src/app.py", "print(1)\n")
+        source = _commit_all(self.repo, "same content other branch")
+        _git(self.repo, "checkout", "-q", "-b", "packet", "main")
+        _merge(self.repo, "frozen", 102, source=frozen)
+        _merge(self.repo, "source", 101, source=source)
+        head = _git(self.repo, "rev-parse", "HEAD")
+        marks = {
+            101: [
+                {"id": 1, "kind": "frozen", "sha": source, "at_ts": 1.0},
+                {"id": 2, "kind": "verdict", "verdict": "ok", "sha": frozen,
+                 "actor": "rev1", "at_ts": 2.0},
+            ],
+            102: [{"id": 3, "kind": "frozen", "sha": frozen, "at_ts": 3.0}],
+        }
+        out = self.need([], marks, head)
+        self.assertTrue(out["ok"], out.get("why"))
+        self.assertEqual(out["required"], 0)
+        self.assertEqual(out["own_paths"], [])
+
     def setUpResolution(self):
         # même composition conflictuelle que ResolutionDeltaTest, sur ce banc.
         _git(self.repo, "checkout", "-q", "-b", "r1", "main")
