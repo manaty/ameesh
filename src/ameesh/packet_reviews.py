@@ -27,7 +27,10 @@ lecture propre au véhicule :
 
 Tout doute (dépôt illisible, membre non gelé, source de composition qui ne
 contient pas sa tête gelée) refuse : la lecture ne suppose jamais qu'un avis
-acquis couvre un contenu qu'elle ne sait pas nommer.
+acquis couvre un contenu qu'elle ne sait pas nommer. Une tête gelée déjà
+fusionnée sur la cible (ancêtre de la base du paquet ou de l'arbre composé,
+cas d'un paquet fusionné en squash) accepte sa source composée dès lors que
+celle-ci n'ajoute rien au-delà de cette tête (#11024).
 """
 from __future__ import annotations
 
@@ -440,6 +443,29 @@ def _ancestor(repo: str, tip: str, base: str) -> bool:
     return proc.returncode == 0
 
 
+def _source_within_frozen(repo: str, frozen: str, source: str) -> bool:
+    """La source déjà fusionnée n'ajoute-t-elle rien au-delà de la tête gelée ?
+
+    #11024 : un paquet fusionné en squash sur la cible laisse la tête gelée du
+    constituant sur un commit de la cible (ancêtre de la base du paquet ou de
+    l'arbre composé) et sa source composée sur l'ancien commit de branche, qui
+    n'en est ni ancêtre ni descendant. La fusion de la source dans la tête
+    gelée doit rendre exactement l'arbre de la tête gelée : toute divergence,
+    conflit ou lecture impossible refuse (un contenu non relu ne se cache pas
+    derrière une source écartée du delta propre).
+    """
+    from . import packet_candidates
+
+    try:
+        tree = plan_git._out(repo, "rev-parse", "--verify", "-q",
+                             "%s^{tree}" % frozen)
+        merged = packet_candidates.merge_tree(repo, frozen, source)
+    except Exception:  # noqa: BLE001 - lecture git illisible : refus
+        return False
+    return bool(tree) and merged.get("state") == "clean" \
+        and merged.get("tree") == tree
+
+
 def _stack_order(repo: str, prepared: list) -> list:
     """Les membres préparés, chaque prédécesseur empilé avant ses successeurs.
 
@@ -605,11 +631,16 @@ def need(db, vehicle: int, row, marks, repo: str, base: str, head: str,
             in_vehicle = resolved == head or _ancestor(repo, resolved, head)
             contains = in_vehicle and (resolved == frozen
                                        or _ancestor(repo, frozen, resolved))
+            # #11024 : tête gelée déjà portée par la cible (paquet fusionné en
+            # squash) ou par l'arbre composé. La source composée d'origine,
+            # elle, n'en est ni ancêtre ni descendante.
+            merged_on_target = (_ancestor(repo, frozen, anchor)
+                                or _ancestor(repo, frozen, head))
         except VehicleError as exc:
             return {"ok": False, "required": None, "klass": None,
                     "why": str(exc), "members": found, "own_paths": []}
         if not in_vehicle:
-            if not composed:
+            if not composed or merged_on_target:
                 # Une déclaration d'atterrissage peut précéder la composition :
                 # ce lot n'est simplement pas encore dans CE véhicule.
                 continue
@@ -617,13 +648,18 @@ def need(db, vehicle: int, row, marks, repo: str, base: str, head: str,
                     "why": "constituent #%d: composed source %s is not in the vehicle "
                            "head %s" % (lot, resolved[:12], head[:12]),
                     "members": found, "own_paths": []}
+        already_merged = False
         if not contains:
-            return {"ok": False, "required": None, "klass": None,
-                    "why": "constituent #%d: composed source %s does not carry its "
-                           "frozen head %s" % (lot, resolved[:12], frozen[:12]),
-                    "members": found, "own_paths": []}
+            if not (merged_on_target
+                    and _source_within_frozen(repo, frozen, resolved)):
+                return {"ok": False, "required": None, "klass": None,
+                        "why": "constituent #%d: composed source %s does not carry its "
+                               "frozen head %s" % (lot, resolved[:12], frozen[:12]),
+                        "members": found, "own_paths": []}
+            already_merged = True
         prepared.append({"entry": entry, "lot": lot, "row": member_row,
-                         "marks": member_marks, "frozen": frozen})
+                         "marks": member_marks, "frozen": frozen,
+                         "covered_source": resolved if already_merged else ""})
     # #3516 : les portes se lisent dans l'ordre de l'empilement, pas des
     # numéros. Un prédécesseur de numéro supérieur, lu trop tard, ne couvrait
     # pas encore les commits que son successeur hérite de lui.
@@ -682,6 +718,11 @@ def need(db, vehicle: int, row, marks, repo: str, base: str, head: str,
         if gate.get("attribution_read"):
             admitted_sources.append(frozen)
         frozen_sources.append(frozen)
+        # #11024 : la source d'un constituant déjà fusionné sur la cible est
+        # l'ancien commit de branche (squash) ; prouvée sans apport au-delà de
+        # la tête gelée, elle ne doit pas réapparaître comme delta du véhicule.
+        if item.get("covered_source"):
+            frozen_sources.append(item["covered_source"])
         constituents.append(entry)
     total = len(constituents)
     if not total:

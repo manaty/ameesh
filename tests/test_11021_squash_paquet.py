@@ -17,9 +17,10 @@ import types
 import unittest
 from unittest import mock
 
-from ameesh import (merge_queue, packet_candidates, packet_close,
-                    packet_snapshot, plan_git, storage, work)
+from ameesh import (lot_class, merge_queue, packet_candidates, packet_close,
+                    packet_reviews, packet_snapshot, plan_git, storage, work)
 
+from .support import patch_families
 from .test_canon import git, write
 from .test_plan import _PlanDb
 
@@ -230,6 +231,102 @@ class SquashPacketFixture(_PlanDb):
     @staticmethod
     def by_lot(report: dict) -> dict:
         return {row["work_item"]: row for row in report["results"]}
+
+
+class VehicleAlreadyMergedConstituentTest(unittest.TestCase):
+    """#11021 (B de ameesh-cx2) : la porte du paquet accepte un constituant
+    dont la tête gelée est déjà ancêtre de la base du paquet (squash), et un
+    jalon `merged` ne devient jamais un gel."""
+
+    class _Landings:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def query(self, _sql, _args=()):
+            return self.rows
+
+    def setUp(self) -> None:
+        import shutil
+        import tempfile
+        self.tmp = tempfile.mkdtemp(prefix="ameesh-11021-vehicle-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        patch_families(self)
+        self.repo = os.path.join(self.tmp, "depot")
+        os.makedirs(self.repo)
+        git(self.repo, "init", "-q", "-b", "main")
+        self.commit({"README.md": "base\n"}, "base")
+
+    def commit(self, changes: dict, message: str) -> str:
+        for path, text in changes.items():
+            write(self.repo, path, text)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", message)
+        return git(self.repo, "rev-parse", "HEAD")
+
+    def composition(self, *, extra: bool = False):
+        git(self.repo, "checkout", "-q", "-b", "squashed", "main")
+        changes = {"src/app.py": "print(1)\n"}
+        if extra:
+            changes["src/extra.py"] = "print(2)\n"
+        source = self.commit(changes, "member before squash")
+        git(self.repo, "checkout", "-q", "main")
+        frozen = self.commit({"src/app.py": "print(1)\n"},
+                             "packet squash merge on main")
+        git(self.repo, "checkout", "-q", "-b", "packet", frozen)
+        git(self.repo, "merge", "-q", "--no-ff", "-m",
+            "Merge #101 — %s\n\nameesh-work: 101" % source[:12], "squashed")
+        head = git(self.repo, "rev-parse", "HEAD")
+        rows = [{"work_item_id": 101, "pinned_sha": source}]
+        marks = {101: [
+            {"id": 1, "kind": "frozen", "sha": source, "at_ts": 1.0},
+            {"id": 2, "kind": "verdict", "verdict": "ok", "sha": frozen,
+             "actor": "rev1", "at_ts": 2.0},
+        ]}
+        return head, frozen, source, rows, marks
+
+    def need(self, head: str, base: str, rows: list[dict], marks: dict):
+        db = self._Landings(rows)
+        with mock.patch("ameesh.review_floor.production_decision_floor",
+                        return_value=""), \
+                mock.patch.object(packet_reviews.work, "get",
+                                  side_effect=lambda _db, lot: {
+                                      "id": lot, "app": "ameesh"}), \
+                mock.patch.object(
+                    packet_reviews.work, "milestones",
+                    side_effect=lambda _db, lot: marks[lot]), \
+                mock.patch.object(
+                    lot_class, "of_lot",
+                    return_value={"class": "light", "files": [],
+                                  "doubt": False}), \
+                mock.patch.object(
+                    merge_queue, "review_gate",
+                    return_value={"ok": True}):
+            return packet_reviews.need(
+                db, 999, {"id": 999, "app": "ameesh",
+                          "branch": "integration/paquet"},
+                marks[101], self.repo, base, head, cfg=None)
+
+    def test_constituent_whose_frozen_head_is_on_squashed_base_is_accepted(self):
+        head, frozen, source, rows, marks = self.composition()
+        out = self.need(head, frozen, rows, marks)
+        self.assertTrue(out["ok"], out.get("why"))
+        self.assertEqual(out["required"], 0)
+        self.assertEqual(out["own_paths"], [])
+        self.assertEqual(out["members"], [{"lot": 101, "source": source}])
+
+    def test_constituent_source_adding_content_beyond_frozen_head_is_refused(self):
+        head, frozen, _source, rows, marks = self.composition(extra=True)
+        out = self.need(head, frozen, rows, marks)
+        self.assertFalse(out["ok"], out)
+        self.assertIn("does not carry its frozen head", out["why"])
+
+    def test_merged_milestone_does_not_become_a_member_freeze(self):
+        head, frozen, _source, rows, _marks = self.composition()
+        marks = {101: [{"id": 1, "kind": "merged", "sha": frozen,
+                        "at_ts": 3.0}]}
+        out = self.need(head, frozen, rows, marks)
+        self.assertFalse(out["ok"], out)
+        self.assertIn("no frozen head", out["why"])
 
 
 class PacketCloseSquashTest(SquashPacketFixture):
