@@ -292,6 +292,27 @@ class OtherLotDecisionGuardTests(unittest.TestCase):
         self.assertIn("carrier lot 10811", refused.reason)
         self.assertIn(self.checksum, refused.reason)
 
+    def test_other_lot_unanswered_decision_names_unanswered_cause(self):
+        # #11036: the pending decision's option already carries
+        # approved_sha256; the refusal must name the unanswered decision and
+        # the lot attachment, not claim no approved field is signed yet.
+        pending = self.view(options=self.options(self.checksum))
+        pending["state"] = "pending"
+        pending["answer"] = None
+        self.assertEqual(pending["options"][0]["approved_sha256"],
+                         self.checksum)
+        verdict = self.run_verifier(pending, self.checksum)
+        self.assertFalse(verdict)
+        report = self.run_inventory(pending)
+        self.assertFalse(report["allowed"], report)
+        for reason in (verdict.reason, report["files"][0]["reason"]):
+            self.assertIn("decision #42 is attached to lot 10945, "
+                          "not carrier lot 10811", reason)
+            self.assertIn("decision is not answered", reason)
+            self.assertIn("file sha256 " + self.checksum, reason)
+            self.assertNotIn("signs no full sha256 checksum", reason)
+            self.assertNotIn("explicit approved field", reason)
+
 
 if __name__ == "__main__":
     unittest.main()
