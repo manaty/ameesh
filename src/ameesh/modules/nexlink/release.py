@@ -2145,7 +2145,7 @@ def _handoff_body(pending):
     if handoff.get("lot_error"):
         body += ("\nLot d'attestation NON ouvert : %s. Corriger staging_handoff ; "
                  "le tic suivant réessaie." % handoff["lot_error"])
-    return body
+    return body + _signature_held_text(pending)
 
 
 def _handoff_instructions(project, pending, *, landing=False):
@@ -2374,6 +2374,7 @@ def _close(cfg, db, project, slot, pending, result, save):
     save()
     rc.write_report(cfg, project, report)
     body = "Nexlink %s : %s ; %s" % (pending["version"], result, pending.get("pr"))
+    body += _signature_held_text(pending)
     attestation = pending.get("staging_attestation")
     if attestation:
         body += " ; staging attesté par %s : %s" % (attestation["actor"], ", ".join(
@@ -2554,6 +2555,32 @@ def train_holder(holder) -> bool:
     return isinstance(holder, str) and holder.startswith("train:")
 
 
+def _signature_held_candidates(db, project):
+    """Snapshot the train's refused signature waits in the release report."""
+    if db is None:
+        return []
+    from functools import partial
+    from ... import plan_git, train_candidates
+    inventory = train_candidates.Inventory(
+        db, project, candidate=partial(plan_git.freeze_candidate,
+                                       repo=project.repo, target=project.target))
+    rows = inventory.read()["candidates"]
+    return [dict(lot=row["work_item_id"], branch=row["branch"],
+                 frozen_sha=row["candidate"].get("sha") or "",
+                 decisions=[cause for cause in row["causes"]
+                            if cause.startswith("retenu : décision #")])
+            for row in rows if any(cause.startswith("retenu : décision #")
+                                   for cause in row["causes"])]
+
+
+def _signature_held_text(pending):
+    rows = pending.get("signature_held") or []
+    if not rows:
+        return ""
+    return "\nLots retenus hors de cette coupe : " + "; ".join(
+        "#%s (%s)" % (row["lot"], ", ".join(row["decisions"])) for row in rows) + "."
+
+
 def _cut(cfg, db, project, slot, state, rules, source, *, now, at, label, force,
          version, save):
     """Select the base and freeze the candidate of a due slot: `{pending}`,
@@ -2613,6 +2640,7 @@ def _cut(cfg, db, project, slot, state, rules, source, *, now, at, label, force,
             # tagged; the slot is skipped, not missed, before any tag.
             return _skip_cutoff(cfg, db, project, slot, at, label, source,
                                 now, save, version=skipped, head=head, base=base)
+        signature_held = _signature_held_candidates(db, project)
         value = choose_version(project, version)
         sha = merge_candidate(project, base, main, version=value, cutoff_at=at)
         if rc.same_tree(project.repo, previous, sha):
@@ -2631,7 +2659,7 @@ def _cut(cfg, db, project, slot, state, rules, source, *, now, at, label, force,
             version=value, tag=TAG_PREFIX + value, integration="integration/release-" + value,
             head=head, base=base, main=main, sha=sha, cutoff_at=at, label=label,
             previous=previous, empty=rc.same_tree(project.repo, previous, sha),
-            canon_commit=source.commit, tree_green=proof)
+            canon_commit=source.commit, tree_green=proof, signature_held=signature_held)
         save()
         if previous_pending is not None and slot.get("abandoned_integration"):
             try:

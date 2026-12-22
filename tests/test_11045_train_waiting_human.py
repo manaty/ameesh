@@ -46,3 +46,26 @@ class WaitingHumanInventoryTest(unittest.TestCase):
              mock.patch.object(train_candidates.merge_queue, 'source_of', return_value='example'):
             self.assertEqual(train_candidates.Inventory(None, project, candidate=lambda *a, **k: None)
                              .read()['candidates'], [])
+
+
+class ReleaseReportTest(unittest.TestCase):
+    def test_release_snapshots_refused_decisions_and_names_them_in_handoff(self):
+        from ameesh.modules.nexlink import release
+        project = types.SimpleNamespace(repo='/unused', target='develop')
+        rows = [dict(work_item_id=45, branch='lot/45',
+                     candidate=dict(sha='a' * 40),
+                     causes=['retenu : décision #123 non signée',
+                             'retenu : décision #124 non signée']),
+                dict(work_item_id=46, branch='lot/46', candidate=dict(sha='b' * 40),
+                     causes=[])]
+        inventory = mock.Mock()
+        inventory.read.return_value = {'candidates': rows}
+        with mock.patch.object(train_candidates, 'Inventory', return_value=inventory):
+            held = release._signature_held_candidates(object(), project)
+        self.assertEqual(len(held), 1)
+        pending = {'signature_held': held, 'handoff': {'instructions': 'staging'}}
+        message = release._handoff_body(pending)
+        self.assertIn('#45', message)
+        self.assertIn('décision #123 non signée', message)
+        self.assertIn('décision #124 non signée', message)
+        self.assertNotIn('#46', message)
