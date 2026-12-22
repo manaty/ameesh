@@ -110,18 +110,36 @@ def head_on_origin(path: str, head: str, *, timeout: float = 10.0) -> bool:
         if not re.fullmatch(r"(?:https://github\.com/|git@github\.com:)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?", url):
             return False
         raw = read_git("ls-remote", "--heads", "origin").stdout.decode("ascii", "strict")
-        refs = raw.splitlines()
-        if len(refs) > 5000:
-            return False
-        for line in refs:
+        remote = {}
+        for line in raw.splitlines():
             parts = line.split("\t")
             if len(parts) != 2 or not re.fullmatch(r"[0-9a-f]{40,64}", parts[0]):
                 return False
-            remote_head = parts[0]
-            if remote_head == head:
+            if parts[0] == head:
                 return True
+            remote[parts[1]] = parts[0]
+        if not remote:
+            return False
+        # The origin may carry thousands of lot/integration branches (5140
+        # on ameesh on 22/12/2026): never enumerate one merge-base per ref.
+        # Ask locally which remote-tracking branches already contain HEAD,
+        # then prove one of them still has the same live tip on origin.
+        tracking = read_git("for-each-ref", "--format=%(refname)%00%(objectname)",
+                            "--contains", head, "refs/remotes/origin")
+        prefix = "refs/remotes/origin/"
+        for line in tracking.stdout.decode("utf-8", "strict").splitlines():
+            parts = line.split("\0")
+            if len(parts) != 2 or not parts[0].startswith(prefix):
+                continue
+            live = remote.get("refs/heads/" + parts[0][len(prefix):])
+            if live is None:
+                continue
+            if live == parts[1]:
+                return True
+            # The live branch moved past the local tracking ref: its new
+            # tip may still contain HEAD when that commit is available.
             try:
-                read_git("merge-base", "--is-ancestor", head, remote_head)
+                read_git("merge-base", "--is-ancestor", head, live)
             except ArchiveRefused:
                 continue
             return True
