@@ -264,6 +264,134 @@ class NexlinkPreflightTests(GitFixture):
         self.assertTrue(all(row["warning"] == "" for row in rows))
 
 
+class NexlinkPendingInventoryTests(GitFixture):
+    """#11044 B cx2: the guard sees migrations pending on staging even when
+    they already sit in `main` (outside the pinned-main Git delta)."""
+
+    def setUp(self):
+        super().setUp()
+        self.project = rc.ProjectRelease(
+            "nexlink", str(self.repo), target="develop", model="nexlink",
+            github="acme/nexlink", staging_handoff="bureau")
+        self.anchor = self.base
+        self.note = {
+            "id": 7, "actor": "bureau",
+            "note": nx.attestation_text(
+                "nexlink", "11ab", sha=self.anchor,
+                runs={workflow: index + 1 for index, workflow
+                      in enumerate(nx.STAGING_WORKFLOWS)},
+                migrations=[]),
+            "evidence": {"schema": nx.DECISION_SCHEMA, "kind": "attested",
+                         "project": "nexlink", "version": "11ab",
+                         "actor": "bureau"}}
+
+    def anchor_mocks(self, tags, lots_for=None, note=None):
+        from ameesh import work
+        lots_for = lots_for or (lambda source: [{"id": 42, "state": "closed"}])
+        stack = [
+            mock.patch.object(nx, "staging_jobs", return_value=["deploy"]),
+            mock.patch.object(nx, "release_tags", return_value=tags),
+            mock.patch.object(work, "with_source",
+                              side_effect=lambda db, source: lots_for(source)),
+            mock.patch.object(work, "events_noted",
+                              return_value=[note or self.note]),
+        ]
+        for patcher in stack:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_refused_migration_already_in_main_is_guarded_before_tag(self):
+        self.put("supabase/migrations/796_relax.sql", RELAXATION)
+        main = self.commit("main brings an undeclared relaxation")
+        self.put("supabase/migrations/798_new.sql", ADDITIVE)
+        sha = self.commit("candidate adds another migration")
+        pending = {"sha": sha, "main": main, "version": "11ac"}
+        self.assertEqual(
+            set(nx.migration_requirements(self.project, sha, main)),
+            {"hub", "content"})
+        self.assertEqual(
+            [row["name"] for rows in nx.migration_requirements(
+                self.project, sha, main).values() for row in rows],
+            ["798_new", "798_new"])
+        self.anchor_mocks({"11ab": self.anchor})
+        with self.assertRaises(rc.ReleaseError) as caught:
+            nx.handoff_preflight(self.project, pending, cfg=object(), db=object())
+        message = str(caught.exception)
+        self.assertIn("supabase/migrations/796_relax.sql", message)
+        self.assertIn("missing declaration", message)
+
+    def test_payload_and_attestation_use_the_same_pending_inventory(self):
+        checksum = hashlib.sha256(RELAXATION.encode()).hexdigest()
+        self.put("supabase/migrations/rollback/796_restore.sql", "-- restore\n")
+        self.policy({"supabase/migrations/796_relax.sql": {
+            "checksum": checksum, "lot": 11044,
+            "restore": "supabase/migrations/rollback/796_restore.sql"}})
+        anchor = self.git("rev-parse", "HEAD").strip()
+        self.note = dict(self.note, note=nx.attestation_text(
+            "nexlink", "11ab", sha=anchor,
+            runs={workflow: index + 1 for index, workflow
+                  in enumerate(nx.STAGING_WORKFLOWS)},
+            migrations=[]))
+        self.put("supabase/migrations/796_relax.sql", RELAXATION)
+        main = self.commit("main brings the declared relaxation")
+        self.put("supabase/migrations/798_new.sql", ADDITIVE)
+        sha = self.commit("candidate adds another migration")
+        pending = {"sha": sha, "main": main, "version": "11ac"}
+        self.anchor_mocks({"11ab": anchor})
+        payload = nx.handoff_preflight(self.project, pending,
+                                       cfg=object(), db=object())
+        self.assertEqual(payload["migration_base"], anchor)
+        self.assertEqual({row["name"] for row in payload["migrations"]},
+                         {"796_relax", "798_new"})
+        self.assertEqual({row["path"] for row in payload["migration_safety"]},
+                         {"supabase/migrations/796_relax.sql",
+                          "supabase/migrations/798_new.sql"})
+        # An attestation that only lists the main-delta migration omits the
+        # pending one and is refused before any run lookup.
+        data = {"sha": sha,
+                "runs": {workflow: index + 1 for index, workflow
+                         in enumerate(nx.STAGING_WORKFLOWS)},
+                "migrations": [{"target": target, "version": 798,
+                                "checksum": hashlib.sha256(
+                                    ADDITIVE.encode()).hexdigest()}
+                               for target in ("hub", "content")]}
+        verdict, why = nx.verify_attestation(
+            self.project, dict(pending, handoff_preflight=payload), data)
+        self.assertEqual(verdict, "reject")
+        self.assertIn("migration 796_relax on hub not attested", why)
+
+    def test_newest_tag_without_accepted_attestation_is_skipped(self):
+        self.put("supabase/migrations/796_relax.sql", RELAXATION)
+        main = self.commit("unattested release candidate")
+        self.put("supabase/migrations/798_new.sql", ADDITIVE)
+        sha = self.commit("candidate")
+        pending = {"sha": sha, "main": main, "version": "11ad"}
+        self.anchor_mocks(
+            {"11ac": main, "11ab": self.anchor},
+            lots_for=lambda source: ([{"id": 42, "state": "closed"}]
+                                     if source.endswith(":11ab") else []))
+        with self.assertRaises(rc.ReleaseError) as caught:
+            nx.handoff_preflight(self.project, pending, cfg=object(), db=object())
+        self.assertIn("supabase/migrations/796_relax.sql", str(caught.exception))
+
+    def test_open_attestation_lot_is_not_a_staging_proof(self):
+        self.put("supabase/migrations/796_relax.sql", RELAXATION)
+        main = self.commit("main brings an undeclared relaxation")
+        self.put("supabase/migrations/798_new.sql", ADDITIVE)
+        sha = self.commit("candidate")
+        pending = {"sha": sha, "main": main, "version": "11ac"}
+        self.anchor_mocks(
+            {"11ab": self.anchor},
+            lots_for=lambda source: [{"id": 42, "state": "intake"}])
+        # No accepted proof: the conservative fallback is the pinned-main
+        # delta, which here contains only the additive migration.
+        payload = nx.handoff_preflight(self.project, pending,
+                                       cfg=object(), db=object())
+        self.assertEqual(payload["migration_base"], main)
+        self.assertEqual({row["name"] for row in payload["migrations"]},
+                         {"798_new"})
+
+
 class NexlinkHandoffGuardTests(unittest.TestCase):
     def setUp(self):
         self.project = rc.ProjectRelease("nexlink", "/repo", target="develop",

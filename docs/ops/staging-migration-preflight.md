@@ -207,13 +207,21 @@ proves the SQL bytes and declaration match the carrier lot's frozen ones.
 
 Before a release tag, the cutoff runs the same blocking guard on the frozen
 candidate tree (`staging_migrations.check_inventory`, the function the
-applicator uses) for the migrations its release delta adds. Declarations,
-checksums, restores, trigger fields and signed owner decisions with
-`approved_sha256` are checked exactly as at application; a decision still
+applicator uses) over the migrations pending on staging for that candidate.
+Declarations, checksums, restores, trigger fields and signed owner decisions
+with `approved_sha256` are checked exactly as at application; a decision still
 waiting for signature counts as a refusal. A refusal leaves no tag, no staging
 handoff, names each refused migration and what is missing, and returns the
-cutoff to the pilot. The live staging ledger is still the applicator's own
-pending inventory: the cutoff's Git delta can include files already applied.
+cutoff to the pilot. For the generic semver cutoff the inventory is the
+release's migration delta. For Nexlink with `staging_handoff`, the release
+host reads no staging credential: the inventory is the candidate delta from
+the newest release whose authentic staging attestation was accepted (closed
+attestation lot, not a pilot skip), so a migration already in `main` but not
+applied on staging remains in the inventory; without such an attestation the
+pinned `main` delta is the fallback. The staging attestation check uses the
+same inventory, so an attestation omitting a pending migration is refused.
+The live staging ledger remains the applicator's own inventory: the guard's
+Git inventory can include files already applied.
 
 Project application is separate: Nexlink's applicator integration is #7374.
 ameesh's staging sequence is integrated (#7368): before its migrations step,
