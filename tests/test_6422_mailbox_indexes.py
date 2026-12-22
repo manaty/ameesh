@@ -86,6 +86,33 @@ class IndexDefinitionTest(PgTestCase):
 class PlanTest(PgTestCase):
     """Le plan des deux requêtes vise les index de 0558, sur 100 k lignes."""
 
+    FIXTURE_ROWS = 100000
+
+    def setUp(self):
+        # #11011 : `PgTestCase.setUp` vide toutes les tables du schéma
+        # (`TRUNCATE ... RESTART IDENTITY CASCADE`). Il effaçait la fixture de
+        # 100 000 lignes posée par `setUpClass` : le plan était calculé sur une
+        # table vide, et le choix de l'index dépendait alors des estimations
+        # par défaut du serveur (Seq Scan avec Plan Rows 1 et coût 0 quand
+        # l'ANALYZE d'une table vide a laissé reltuples = 0). Ces deux tests ne
+        # font que lire le plan de la fixture : on ne la vide pas, on vérifie
+        # qu'elle est là et on refait son ANALYZE dans cette session.
+        rows = self.db.query("SELECT count(*) AS n FROM agent_mailbox")[0]
+        self.assertEqual(int(rows["n"]), self.FIXTURE_ROWS,
+                         "#11011 : fixture de classe absente (%s lignes)"
+                         % (rows["n"],))
+        fill_fixture(self.db, "ANALYZE agent_mailbox")
+        stats = self.db.query(
+            "SELECT reltuples, relpages FROM pg_class"
+            " WHERE oid = 'agent_mailbox'::regclass")[0]
+        self.assertGreater(float(stats["reltuples"]),
+                           self.FIXTURE_ROWS * 0.9,
+                           "#11011 : ANALYZE sans statistiques (reltuples=%r)"
+                           % (stats["reltuples"],))
+        self.assertGreater(int(stats["relpages"]), 0,
+                           "#11011 : ANALYZE sans pages (relpages=%r)"
+                           % (stats["relpages"],))
+
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
