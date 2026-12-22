@@ -15,7 +15,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from unittest import mock
 
@@ -162,24 +161,19 @@ class WarmTest(unittest.TestCase):
         self.assertFalse(os.path.exists(launched[1][-1]))
 
     def test_the_real_detached_warm_fills_the_cache(self):
+        """#11010 : synchronisé sur la fin de la chauffe lancée, pas sur une
+        échéance murale ; sondé en boucle, chaque passage refusé relançait
+        une chauffe et, sous charge (CI en 12 tranches), les 60 s passaient."""
         with self.over_budget():
             with self.assertRaises(review_authors.SweepDeadline):
                 self.passage()
-        deadline = time.monotonic() + 60
-        while time.monotonic() < deadline:
-            canon._content_cache_clear()
-            grep_cache._reset_process_state()
-            with self.over_budget():
-                try:
-                    found, _sweep = self.passage()
-                except review_authors.SweepDeadline:
-                    time.sleep(0.2)
-                    continue
-            self.assertEqual(found, {"un = 1"})
-            for proc in getattr(review_authors, "_WARM_PROCS", ()):
-                proc.wait(timeout=60)
-            return
-        self.fail("the detached warm never filled the host cache")
+        self.assertEqual(len(review_authors._WARM_PROCS), 1)
+        self.assertEqual(review_authors._WARM_PROCS[0].wait(timeout=900), 0)
+        with self.over_budget():
+            found, sweep = self.passage()      # toujours « sous charge »
+        self.assertEqual(found, {"un = 1"})
+        self.assertEqual(sweep.tripped, "")
+        self.assertEqual(len(review_authors._WARM_PROCS), 1)
 
     def test_an_oversized_entry_warmed_in_another_process_is_served(self):
         """B/P1 cx2, ds : au-delà de MAX_ENTRY_BYTES, l'entrée chauffée est
