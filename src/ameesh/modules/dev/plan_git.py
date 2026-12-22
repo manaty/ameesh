@@ -859,6 +859,141 @@ def _by_patch_id(repo: str, frozen: str, head: str, base: str, target: str) -> d
             "detail": "%d/%d frozen commit(s) missing from %s" % (missing, len(mine), target)}
 
 
+#: #11021 : chemins passés à un seul `git ls-tree` (borne de ligne de commande)
+_CONTENT_PRESENT_CHUNK = 200
+
+
+def _raw_diff_entries(repo: str, base: str, sha: str):
+    """Les changements bruts de `base` à `sha` (sans renommage), ou None.
+
+    Format `git diff --raw -z` : chaque entrée est
+    `:oldmode newmode oldsha newsha status\0path\0`. Un diff vide rend une
+    liste vide ; une lecture impossible rend None (jamais une preuve)."""
+    proc = _git(repo, "diff", "--raw", "--no-renames", "--no-abbrev",
+                "--no-color", "--no-ext-diff", "-z", base, sha)
+    if proc.returncode != 0:
+        return None
+    entries = []
+    fields = proc.stdout.split(b"\0")
+    index = 0
+    while index < len(fields):
+        meta = fields[index]
+        index += 1
+        if not meta:
+            continue
+        if not meta.startswith(b":") or index >= len(fields):
+            return None
+        path = fields[index].decode("utf-8", "surrogateescape")
+        index += 1
+        parts = meta[1:].decode("ascii", "replace").split(" ")
+        if len(parts) < 5:
+            return None
+        old_mode, new_mode, _old_sha, new_sha, status = parts[:5]
+        entries.append((path, old_mode, new_mode, new_sha, status))
+    return entries
+
+
+def _tree_entries(repo: str, rev: str, paths: list[str]):
+    """`{chemin: (mode, objet)}` des chemins demandés dans l'arbre de `rev`, ou None."""
+    found: dict = {}
+    for start in range(0, len(paths), _CONTENT_PRESENT_CHUNK):
+        chunk = paths[start:start + _CONTENT_PRESENT_CHUNK]
+        proc = _git(repo, "ls-tree", "-r", "-z", rev, "--", *chunk)
+        if proc.returncode != 0:
+            return None
+        for record in proc.stdout.split(b"\0"):
+            if not record:
+                continue
+            meta, sep, raw_path = record.partition(b"\t")
+            if not sep:
+                return None
+            parts = meta.decode("ascii", "replace").split()
+            if len(parts) != 3:
+                return None
+            mode, _kind, obj = parts
+            found[raw_path.decode("utf-8", "surrogateescape")] = (mode, obj)
+    return found
+
+
+def content_present(repo: str, sha: str, target: str, *,
+                    base: str | None = None) -> dict:
+    """#11021 : le diff du commit `sha` est-il déjà présent dans `target` ?
+
+    Lecture seule et positive : pour chaque chemin changé depuis `base` (par
+    défaut la base de fusion de `sha` et `target`), le mode et l'objet de
+    l'arbre de `target` doivent être ceux de `sha` (un chemin supprimé doit
+    être absent). Sans fichier changé — diff vide — rien n'est prouvé : une
+    plage vide n'est pas une livraison (#11021). Un chemin ajouté/modifié
+    puis modifié différemment dans la cible est absent de la preuve.
+
+    Rend `{present, files, missing, detail, base, target}` ; jamais
+    d'exception pour un dépôt ou des commits illisibles : la preuve manque,
+    c'est tout (`present` faux)."""
+    out = {"present": False, "files": [], "missing": [], "detail": "",
+           "base": base or "", "target": target}
+    try:
+        head = _commit(repo, target)
+        frozen = _commit(repo, sha)
+        if head is None:
+            out["detail"] = "target %r not found in %s" % (target, repo)
+            return out
+        if frozen is None:
+            out["detail"] = "commit %s not in the repository" % str(sha)[:12]
+            return out
+        base_commit = None
+        if base:
+            base_commit = _commit(repo, base)
+            if base_commit is None:
+                out["detail"] = "base %s not in the repository" % str(base)[:12]
+                return out
+        else:
+            base_commit = _out(repo, "merge-base", frozen, head)
+            if not base_commit:
+                out["detail"] = "no common base between %s and %s" % (
+                    frozen[:12], head[:12])
+                return out
+        out["base"] = base_commit
+        entries = _raw_diff_entries(repo, base_commit, frozen)
+        if entries is None:
+            out["detail"] = "diff %s..%s unreadable" % (base_commit[:12],
+                                                        frozen[:12])
+            return out
+        if not entries:
+            out["detail"] = "empty diff: nothing to prove"
+            return out
+        paths = sorted({path for path, *_ in entries})
+        out["files"] = paths
+        tree = _tree_entries(repo, head, paths)
+        if tree is None:
+            out["detail"] = "tree of %s unreadable" % head[:12]
+            return out
+        missing: list[str] = []
+        for path, _old_mode, new_mode, new_sha, status in entries:
+            actually = tree.get(path)
+            if new_mode == "000000" or status.startswith("D"):
+                if actually is not None:
+                    missing.append(path)
+                continue
+            if actually != (new_mode, new_sha):
+                missing.append(path)
+        out["missing"] = sorted(set(missing))
+        if out["missing"]:
+            shown = ", ".join(out["missing"][:5])
+            if len(out["missing"]) > 5:
+                shown += " (+%d)" % (len(out["missing"]) - 5)
+            out["detail"] = ("%d/%d changed path(s) absent from %s: %s"
+                             % (len(out["missing"]), len(paths), head[:12],
+                                shown))
+            return out
+        out["present"] = True
+        out["detail"] = ("all %d changed path(s) present in %s"
+                         % (len(paths), head[:12]))
+        return out
+    except (GitError, OSError, ValueError) as exc:
+        out["detail"] = "content presence unreadable: %s" % exc
+        return out
+
+
 def branch_lot(branch: str | None) -> int | None:
     """L'id du lot d'une branche `lot/<id>` ou `lot/<id>-…`, sinon None."""
     match = re.match(r"^lot/(?P<lot>\d+)(?:-|$)", short_branch(branch))
@@ -1423,6 +1558,16 @@ def _packet_delivery(repo: str, lot: int, members: list[dict], refs: list[tuple]
             continue                     # le gel enregistré a disparu : ne pas conclure
         elif undecided:
             continue                     # une déclaration existe, sans gel lisible
+        # #11021 : un paquet fusionné en squash n'a pas de commit de fusion :
+        # la preuve est le SHA de fusion du porteur (jalon `merged` effectif,
+        # `package_merged_sha`), l'unité composée y est déjà contenue.
+        carrier_branch = short_branch(member.get("carrier_branch") or "")
+        package_branch = short_branch(member.get("package_branch") or "")
+        squash_ok = (not carrier_branch
+                     or (carrier_branch.startswith("integration/paquet")
+                         and (not package_branch or carrier_branch == package_branch)))
+        content_sha = source or current
+        merged_sha = full_commit_id(member.get("package_merged_sha"))
         for ref, off, closes in refs:
             if not closes:
                 continue
@@ -1430,6 +1575,20 @@ def _packet_delivery(repo: str, lot: int, members: list[dict], refs: list[tuple]
                 proof = probe(repo, unit, ref, lot=lot)
             except (MergeProbeError, GitError):
                 continue
+            if not proof["merged"] and squash_ok and merged_sha and content_sha:
+                try:
+                    if (_commit(repo, merged_sha) is not None
+                            and _is_ancestor(repo, merged_sha, ref)
+                            and content_present(repo, content_sha, merged_sha)["present"]
+                            and _merge_reverted(repo, merged_sha, ref) is None):
+                        proof = {
+                            "merged": True, "how": "squash-packet",
+                            "ref": merged_sha,
+                            "detail": ("frozen content %s is in packet squash merge %s "
+                                       "of %s" % (content_sha[:12], merged_sha[:12],
+                                                  ref))}
+                except (MergeProbeError, GitError):
+                    proof = {"merged": False}
             if not proof["merged"]:
                 continue
             return {"ref": ref, "proof": proof, "member": member, "target": ref,

@@ -871,7 +871,8 @@ def _review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
                  target=None, vehicle=None, exclude_author_family=None,
                  distinct_families=None, admitted_heads=(), production_cache=None,
                  record: bool = False, packet: bool | None = None,
-                 now: float | None = None, stacked=()) -> dict:
+                 now: float | None = None, stacked=(),
+                 content_target: str | None = None) -> dict:
     """Les avis requis sur la tête gelée `frozen`, et eux seuls (#1374).
 
     `admitted_heads` ne vient que de la porte du véhicule : les gels de ses
@@ -1750,6 +1751,31 @@ def _review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
         # Aucun auteur connu (assigné absent, ni `authors`) : l'indépendance
         # ne se suppose pas, comme avant #2681.
         if attribution is not None and author and not reference_is_author:
+            # #11021 : une plage gelée déjà contenue dans la cible (paquet
+            # fusionné en squash) n'a plus d'auteur à lire — le commit a été
+            # retiré par `_not_in_target` parce que son contenu y est. Le dire
+            # « déjà fusionné » plutôt que « no author », qui fait chercher un
+            # défaut de provenance.
+            if repo:
+                candidates = []
+                for value in (content_target, target,
+                              (klass or {}).get("base_sha")
+                              if isinstance(klass, Mapping) else ""):
+                    ref = str(value or "").strip()
+                    if ref and ref not in candidates:
+                        candidates.append(ref)
+                for ref in candidates:
+                    contained = plan_git.content_present(repo, frozen, ref)
+                    if contained.get("present"):
+                        out["already_merged"] = True
+                        out["why"] = (
+                            "no review verdict ok on the freeze %s (class: %s): the "
+                            "frozen content is already contained in target %s "
+                            "(%s; already merged — déjà fusionné; sync-merges/"
+                            "sync-packets should close this lot)"
+                            % (frozen[:12], cls, ref,
+                               contained.get("detail") or "content present"))
+                        return out
             # #5880 : la plage lue ne nomme aucun auteur. Dire « famille
             # inconnue » de l'assigné, dont la famille est connue, faisait
             # chercher un défaut de registre.

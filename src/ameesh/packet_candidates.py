@@ -1610,6 +1610,12 @@ def _candidate(db, row: dict, *, target_branch: str, tips: dict, where: str,
             "freeze-not-head",
             "freeze %s is not the published head %s: freeze again, then review"
             % (frozen[:12], tip[:12])))
+    already_frozen = None
+    if frozen:
+        try:
+            already_frozen = plan_git.content_present(where, frozen, package_base)
+        except Exception:  # noqa: BLE001 - preuve de contenu optionnelle
+            already_frozen = None
     if frozen:
         # #6893 : le lot a déclaré une exception de paquet sur cette tête
         # exacte (`packet-exception incident|unblock sha=…`) : il fusionne
@@ -1644,14 +1650,17 @@ def _candidate(db, row: dict, *, target_branch: str, tips: dict, where: str,
         if frozen:
             gate = merge_queue.review_gate(db, marks, frozen, repo=where,
                                            klass=klass, item=row,
-                                           cfg=cfg, target=target)
+                                           cfg=cfg, target=target,
+                                           content_target=package_base)
             entry["gate"] = gate
             if gate.get("error"):
                 # #2521 : une lecture impossible n'est pas un verdict manquant ;
                 # la liste est incomplète et ne doit pas servir de base.
                 entry["error"] = "cannot read the review gate: %s" % gate["error"]
                 return entry
-            if not gate.get("ok"):
+            # #11021 : un contenu déjà fusionné n'est pas « avis manquant » ;
+            # la cause `already-in-target` plus bas le nommera.
+            if not gate.get("ok") and not gate.get("already_merged"):
                 entry["causes"].append(_cause(
                     "verdicts-missing", gate.get("why") or "required verdicts missing"))
     except Exception as exc:  # noqa: BLE001 - porte illisible
@@ -1671,15 +1680,30 @@ def _candidate(db, row: dict, *, target_branch: str, tips: dict, where: str,
             "conflict", "conflict with %s: %s"
             % (target_branch, ", ".join(merged["files"]) or "files unreadable"),
             files=merged["files"]))
+    already_cause = False
     try:
         if _ancestor(where, tip, package_base):
             entry["causes"].append(_cause(
                 "already-in-target",
-                "the frozen head is an ancestor of %s: sync-merges should close it"
-                % target_branch))
+                "the frozen head is an ancestor of %s: sync-merges/sync-packets "
+                "should close it" % target_branch))
+            already_cause = True
     except CandidateError as exc:
         entry["error"] = str(exc)
         return entry
+    gate = entry.get("gate") or {}
+    if not already_cause and frozen and (
+            (already_frozen or {}).get("present") or gate.get("already_merged")):
+        if (already_frozen or {}).get("present"):
+            detail = ("the frozen content is already in %s (%s): already merged; "
+                      "sync-merges/sync-packets should close it"
+                      % (target_branch,
+                         (already_frozen or {}).get("detail") or "content present"))
+        else:
+            detail = gate.get("why") or (
+                "the frozen content is already in %s: already merged; "
+                "sync-merges/sync-packets should close it" % target_branch)
+        entry["causes"].append(_cause("already-in-target", detail))
     entry["ready"] = not entry["causes"] and not entry["error"]
     return entry
 
@@ -1767,8 +1791,8 @@ WAITING_GESTURES = {
     "release":
         "classe release : la procédure de release le porte, pas un paquet",
     "already-in-target":
-        "la tête est déjà dans la cible : `ameesh work sync-merges` doit clore "
-        "le lot",
+        "la tête est déjà dans la cible : `ameesh work sync-merges` ou "
+        "`ameesh work sync-packets` doit clore le lot",
     "unit-tests-red":
         "corriger le test rouge, puis regeler",
     "withdrawn-red":
