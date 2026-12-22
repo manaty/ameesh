@@ -1,0 +1,29 @@
+test_disarm_rechecks_sessions (test_source3392.OperationTests.test_disarm_rechecks_sessions) ... ok
+test_early_boot_is_no_effect (test_source3392.OperationTests.test_early_boot_is_no_effect) ... ok
+test_expired_pose_cannot_alter (test_source3392.OperationTests.test_expired_pose_cannot_alter) ... ok
+test_hba_divergence_still_revokes_password_but_no_success (test_source3392.OperationTests.test_hba_divergence_still_revokes_password_but_no_success) ... ok
+test_lost_pose_commit_reply_reads_and_closes_without_replaying (test_source3392.OperationTests.test_lost_pose_commit_reply_reads_and_closes_without_replaying) ... ok
+test_password_restored_and_marker_kept_until_disarm (test_source3392.OperationTests.test_password_restored_and_marker_kept_until_disarm) ... ok
+test_recovery_tombstone_blocks_pose_even_after_clock_rollback (test_source3392.OperationTests.test_recovery_tombstone_blocks_pose_even_after_clock_rollback) ... ok
+test_repeat_recovery_is_idempotent (test_source3392.OperationTests.test_repeat_recovery_is_idempotent) ... ok
+test_residual_sessions_block_success_then_retry (test_source3392.OperationTests.test_residual_sessions_block_success_then_retry) ... ok
+test_role_divergence_revokes_but_does_not_claim_role_restored (test_source3392.OperationTests.test_role_divergence_revokes_but_does_not_claim_role_restored) ... ok
+test_trace_failure_revokes_but_does_not_claim_clean_closure (test_source3392.OperationTests.test_trace_failure_revokes_but_does_not_claim_clean_closure) ... ok
+test_unknown_password_never_overwritten (test_source3392.OperationTests.test_unknown_password_never_overwritten) ... ok
+test_disabled_boot_service_blocks_pose (test_source3392.PrimitivesTests.test_disabled_boot_service_blocks_pose) ... ok
+test_global_transaction_sampling_refused_before_any_sql (test_source3392.PrimitivesTests.test_global_transaction_sampling_refused_before_any_sql) ... ok
+test_log_scan_detects_boundary_spanning_value (test_source3392.PrimitivesTests.test_log_scan_detects_boundary_spanning_value) ... ok
+test_log_symlink_rejected (test_source3392.PrimitivesTests.test_log_symlink_rejected) ... ok
+test_missing_confidentiality_setting_fails_before_sql (test_source3392.PrimitivesTests.test_missing_confidentiality_setting_fails_before_sql) ... ok
+test_peer_timeout_kills_entire_child_group (test_source3392.PrimitivesTests.test_peer_timeout_kills_entire_child_group) ... ok
+test_permanent_lock_inode_survives_and_contention_is_bounded (test_source3392.PrimitivesTests.test_permanent_lock_inode_survives_and_contention_is_bounded) ... ok
+test_recovery_sql_checks_role_and_password_under_catalog_lock (test_source3392.PrimitivesTests.test_recovery_sql_checks_role_and_password_under_catalog_lock) ... ok
+test_rotated_compressed_log_is_included (test_source3392.PrimitivesTests.test_rotated_compressed_log_is_included) ... ok
+test_scram_validates_encoding_and_lengths (test_source3392.PrimitivesTests.test_scram_validates_encoding_and_lengths) ... ok
+test_sql_prologue_precedes_secret_and_hides_audit (test_source3392.PrimitivesTests.test_sql_prologue_precedes_secret_and_hides_audit) ... ok
+test_timer_deadline_must_equal_configuration (test_source3392.PrimitivesTests.test_timer_deadline_must_equal_configuration) ... ok
+
+----------------------------------------------------------------------
+Ran 24 tests in 0.502s
+
+OK

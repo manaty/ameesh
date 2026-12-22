@@ -1,0 +1,7 @@
+enroller_source_cluster=7722045788474720387
+test_real_identity_contract_idempotency_and_no_output_credentials (__main__.Joint.test_real_identity_contract_idempotency_and_no_output_credentials) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 69.931s
+
+OK

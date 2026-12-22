@@ -1,0 +1,36 @@
+2026-12-22T08:36:07+00:00
+Result=success
+NRestarts=1
+ActiveState=inactive
+2026-12-22T08:35:59+00:00 e7dcbee47899 systemd[1]: Starting identities3392-source-secours.service - #3392 source recovery (reviewed specialization PASSWORD NULL, HBA unchanged)...
+2026-12-22T08:35:59+00:00 e7dcbee47899 runuser[71]: pam_unix(runuser:session): session opened for user postgres(uid=999) by root(uid=0)
+2026-12-22T08:35:59+00:00 e7dcbee47899 runuser[71]: pam_unix(runuser:session): session closed for user postgres
+2026-12-22T08:35:59+00:00 e7dcbee47899 python3[63]: SOURCE3392 peer_sql_failure_retry
+2026-12-22T08:35:59+00:00 e7dcbee47899 systemd[1]: identities3392-source-secours.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-22T08:35:59+00:00 e7dcbee47899 systemd[1]: identities3392-source-secours.service: Failed with result 'exit-code'.
+2026-12-22T08:35:59+00:00 e7dcbee47899 systemd[1]: Failed to start identities3392-source-secours.service - #3392 source recovery (reviewed specialization PASSWORD NULL, HBA unchanged).
+2026-12-22T08:36:04+00:00 e7dcbee47899 systemd[1]: identities3392-source-secours.service: Scheduled restart job, restart counter is at 1.
+2026-12-22T08:36:04+00:00 e7dcbee47899 systemd[1]: Starting identities3392-source-secours.service - #3392 source recovery (reviewed specialization PASSWORD NULL, HBA unchanged)...
+2026-12-22T08:36:04+00:00 e7dcbee47899 runuser[110]: pam_unix(runuser:session): session opened for user postgres(uid=999) by root(uid=0)
+2026-12-22T08:36:04+00:00 e7dcbee47899 runuser[110]: pam_unix(runuser:session): session closed for user postgres
+2026-12-22T08:36:04+00:00 e7dcbee47899 runuser[113]: pam_unix(runuser:session): session opened for user postgres(uid=999) by root(uid=0)
+2026-12-22T08:36:05+00:00 e7dcbee47899 runuser[113]: pam_unix(runuser:session): session closed for user postgres
+2026-12-22T08:36:05+00:00 e7dcbee47899 runuser[116]: pam_unix(runuser:session): session opened for user postgres(uid=999) by root(uid=0)
+2026-12-22T08:36:05+00:00 e7dcbee47899 runuser[116]: pam_unix(runuser:session): session closed for user postgres
+2026-12-22T08:36:05+00:00 e7dcbee47899 runuser[119]: pam_unix(runuser:session): session opened for user postgres(uid=999) by root(uid=0)
+2026-12-22T08:36:05+00:00 e7dcbee47899 runuser[119]: pam_unix(runuser:session): session closed for user postgres
+2026-12-22T08:36:05+00:00 e7dcbee47899 runuser[122]: pam_unix(runuser:session): session opened for user postgres(uid=999) by root(uid=0)
+2026-12-22T08:36:05+00:00 e7dcbee47899 runuser[122]: pam_unix(runuser:session): session closed for user postgres
+2026-12-22T08:36:05+00:00 e7dcbee47899 runuser[125]: pam_unix(runuser:session): session opened for user postgres(uid=999) by root(uid=0)
+2026-12-22T08:36:05+00:00 e7dcbee47899 runuser[125]: pam_unix(runuser:session): session closed for user postgres
+2026-12-22T08:36:05+00:00 e7dcbee47899 runuser[128]: pam_unix(runuser:session): session opened for user postgres(uid=999) by root(uid=0)
+2026-12-22T08:36:05+00:00 e7dcbee47899 runuser[128]: pam_unix(runuser:session): session closed for user postgres
+2026-12-22T08:36:05+00:00 e7dcbee47899 runuser[131]: pam_unix(runuser:session): session opened for user postgres(uid=999) by root(uid=0)
+2026-12-22T08:36:05+00:00 e7dcbee47899 runuser[131]: pam_unix(runuser:session): session closed for user postgres
+2026-12-22T08:36:05+00:00 e7dcbee47899 python3[109]: closed_verified_still_armed
+2026-12-22T08:36:05+00:00 e7dcbee47899 systemd[1]: identities3392-source-secours.service: Deactivated successfully.
+2026-12-22T08:36:05+00:00 e7dcbee47899 systemd[1]: Finished identities3392-source-secours.service - #3392 source recovery (reviewed specialization PASSWORD NULL, HBA unchanged).
+2bfaef6c88c323eece03bccfec390283e6c3ecd1aa19f71a172db43392af1aa3  /etc/postgresql/17/main/pg_hba.conf
+t
+armed_present=yes
+{"closed_at": 1797928565.285562, "hba_unchanged": true, "p1_sessions": 0, "password_restored": true, "role_restored": true, "temporary_verifier_trace_absent": true}

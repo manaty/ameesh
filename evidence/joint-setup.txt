@@ -1,0 +1,5 @@
+Created symlink '/etc/systemd/system/multi-user.target.wants/postgresql@17-main.service' → '/etc/systemd/system/postgresql@17-main.service'.
+machine 3b28d8745509493d90fcd31d151b523c cluster 7722045788474720387 hba 2bd831b409c550d0b164400dcf1b6c7824cab77ef6d4a2978e1b0e522fcb3b68 uid 999 gid 999 deadline 1797929996
+Created symlink '/etc/systemd/system/multi-user.target.wants/identities3392-source-secours.service' → '/etc/systemd/system/identities3392-source-secours.service'.
+Created symlink '/etc/systemd/system/timers.target.wants/identities3392-source-secours.timer' → '/etc/systemd/system/identities3392-source-secours.timer'.
+NextElapseUSecRealtime=Tue 2026-12-22 08:59:56 UTC

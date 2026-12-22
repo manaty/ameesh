@@ -1,0 +1,29 @@
+2026-12-22T09:00:39+00:00
+Result=success
+NRestarts=0
+ActiveState=inactive
+2026-12-22T09:00:30+00:00 dda2b36111b9 systemd[1]: Starting identities3392-source-secours.service - #3392 source recovery (reviewed specialization PASSWORD NULL, HBA unchanged)...
+2026-12-22T09:00:30+00:00 dda2b36111b9 runuser[81]: pam_unix(runuser:session): session opened for user postgres(uid=999) by root(uid=0)
+2026-12-22T09:00:30+00:00 dda2b36111b9 runuser[81]: pam_unix(runuser:session): session closed for user postgres
+2026-12-22T09:00:30+00:00 dda2b36111b9 runuser[84]: pam_unix(runuser:session): session opened for user postgres(uid=999) by root(uid=0)
+2026-12-22T09:00:30+00:00 dda2b36111b9 runuser[84]: pam_unix(runuser:session): session closed for user postgres
+2026-12-22T09:00:30+00:00 dda2b36111b9 runuser[87]: pam_unix(runuser:session): session opened for user postgres(uid=999) by root(uid=0)
+2026-12-22T09:00:30+00:00 dda2b36111b9 runuser[87]: pam_unix(runuser:session): session closed for user postgres
+2026-12-22T09:00:30+00:00 dda2b36111b9 runuser[90]: pam_unix(runuser:session): session opened for user postgres(uid=999) by root(uid=0)
+2026-12-22T09:00:30+00:00 dda2b36111b9 runuser[90]: pam_unix(runuser:session): session closed for user postgres
+2026-12-22T09:00:30+00:00 dda2b36111b9 runuser[93]: pam_unix(runuser:session): session opened for user postgres(uid=999) by root(uid=0)
+2026-12-22T09:00:30+00:00 dda2b36111b9 runuser[93]: pam_unix(runuser:session): session closed for user postgres
+2026-12-22T09:00:30+00:00 dda2b36111b9 runuser[96]: pam_unix(runuser:session): session opened for user postgres(uid=999) by root(uid=0)
+2026-12-22T09:00:30+00:00 dda2b36111b9 runuser[96]: pam_unix(runuser:session): session closed for user postgres
+2026-12-22T09:00:30+00:00 dda2b36111b9 runuser[99]: pam_unix(runuser:session): session opened for user postgres(uid=999) by root(uid=0)
+2026-12-22T09:00:30+00:00 dda2b36111b9 runuser[99]: pam_unix(runuser:session): session closed for user postgres
+2026-12-22T09:00:30+00:00 dda2b36111b9 runuser[102]: pam_unix(runuser:session): session opened for user postgres(uid=999) by root(uid=0)
+2026-12-22T09:00:31+00:00 dda2b36111b9 runuser[102]: pam_unix(runuser:session): session closed for user postgres
+2026-12-22T09:00:31+00:00 dda2b36111b9 python3[63]: closed_verified_still_armed
+2026-12-22T09:00:31+00:00 dda2b36111b9 systemd[1]: identities3392-source-secours.service: Deactivated successfully.
+2026-12-22T09:00:31+00:00 dda2b36111b9 systemd[1]: Finished identities3392-source-secours.service - #3392 source recovery (reviewed specialization PASSWORD NULL, HBA unchanged).
+2bd831b409c550d0b164400dcf1b6c7824cab77ef6d4a2978e1b0e522fcb3b68  /etc/postgresql/17/main/pg_hba.conf
+t
+7722045788474720387
+armed_present=yes
+{"closed_at": 1797930030.734531, "hba_unchanged": true, "p1_sessions": 0, "password_restored": true, "role_restored": true, "temporary_verifier_trace_absent": true}

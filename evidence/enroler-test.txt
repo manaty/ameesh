@@ -1,0 +1,5 @@
+2026-12-22, conteneur lot11006-enrol, réseau Docker none ; PostgreSQL 17.11, psycopg 3.2.6. Arbre 493abdc9d01ef2b33260113af39da39aa12630b1 ; blob enroler-identites.py 244d1973f768b9b23f4366607e75caf8b304e51f. Copie du test test_5162_controller_identities.py adaptée uniquement pour employer /usr/lib/postgresql/17/bin au lieu de /usr/lib/postgresql/16/bin ; outil inchangé.
+test_real_identity_contract_idempotency_and_no_output_credentials (tests.test_5162_controller_identities.RealIdentityTest.test_real_identity_contract_idempotency_and_no_output_credentials) ... ok
+Ran 1 test in 42.068s
+OK
+Le test exécute enroll et audit sur deux clusters jetables. Il ne fait pas intervenir les secours SOURCE ou AG3 ; il ne constitue donc pas leur rejeu intégré.

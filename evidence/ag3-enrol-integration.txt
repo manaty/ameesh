@@ -1,0 +1,11 @@
+Started identities3392-a16f-enroll.service - [systemd-run] /usr/bin/python3 -m unittest -v tests.test_5162_controller_identities.RealIdentityTest.test_real_identity_contract_idempotency_and_no_output_credentials.
+TasksCurrent=2
+ActiveState=active
+secours_rc=0
+TasksCurrent=[not set]
+ActiveState=inactive
+2026-12-22T08:20:59Z debut secours identities3392_a16f_v1
+2026-12-22T08:20:59Z identities3392-a16f-enroll.service active : TERM du groupe
+2026-12-22T08:21:10Z identities3392-a16f-enroll.service etat inactive taches [not set] procs_cgroup 0
+2026-12-22T08:21:10Z identities3392-a16f-audit.service etat inactive taches [not set] procs_cgroup 0
+2026-12-22T08:21:10Z ferme : aucune unite ni tache P1

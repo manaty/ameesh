@@ -1,0 +1,30 @@
+ab20a2ac142b4c6299ad85749f8006a6d122d190b0be13ecae571203b411ed70  /opt/deploy/postgres/enroler-identites.py
+6508dfbef788983cb86ae8f8737afc1348fa95cc8882ffab3f60c002d0f77ca3  /opt/source/source3392.py
+101e1e3832ec793a8d121598fa323c8ebb302659e98e08ba49a9c84c605fd294  /usr/local/libexec/ameesh-p1-3392-source/source3392.py
+--- /opt/source/source3392.py	2026-11-01 11:27:46.000000000 +0000
++++ /usr/local/libexec/ameesh-p1-3392-source/source3392.py	2026-12-22 08:41:56.674180268 +0000
+@@ -22,10 +22,10 @@
+ import time
+ 
+ ROOT = Path('/var/lib/ameesh-p1-3392-source')
+-MACHINE = 'SOURCE_MACHINE_ID'
+-CLUSTER = 'SOURCE_CLUSTER_ID'
++MACHINE = '3b28d8745509493d90fcd31d151b523c'
++CLUSTER = '7722045788474720387'
+ HBA = Path('/etc/postgresql/17/main/pg_hba.conf')
+-HBA_SHA = 'SOURCE_HBA_SHA256'
++HBA_SHA = '2bd831b409c550d0b164400dcf1b6c7824cab77ef6d4a2978e1b0e522fcb3b68'
+ PSQL = ['/usr/sbin/runuser', '-u', 'postgres', '--', '/usr/bin/psql',
+         '-X', '-q', '-A', '-t', '-v', 'ON_ERROR_STOP=1',
+         '-h', '/var/run/postgresql', '-p', '5432', '-U', 'postgres', '-d', 'ameesh']
+@@ -309,7 +309,7 @@
+         c = json.loads(private_read(self.root, 'config.json'))
+         require(c.get('operation') == 'identities3392_a16f_v1', 'wrong_operation')
+         require('initial_password' in c and c['initial_password'] is None, 'non_null_initial_not_supported')
+-        require(c.get('hba') == {'sha256': HBA_SHA, 'uid': 104, 'gid': 111, 'mode': 0o640}, 'hba_scope')
++        require(c.get('hba') == {'sha256': HBA_SHA, 'uid': 999, 'gid': 999, 'mode': 0o640}, 'hba_scope')
+         require(type(c.get('start')) is int and type(c.get('deadline')) is int
+                 and 0 < c['deadline'] - c['start'] <= 1200, 'invalid_window')
+         require(c.get('machine_id') == MACHINE and c.get('cluster') == CLUSTER, 'wrong_target')
+2bd831b409c550d0b164400dcf1b6c7824cab77ef6d4a2978e1b0e522fcb3b68  /etc/postgresql/17/main/pg_hba.conf
+NextElapseUSecRealtime=Tue 2026-12-22 08:59:56 UTC

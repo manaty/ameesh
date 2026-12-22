@@ -1,0 +1,5 @@
+2026-12-22T08:42:09+00:00
+2bd831b409c550d0b164400dcf1b6c7824cab77ef6d4a2978e1b0e522fcb3b68  /etc/postgresql/17/main/pg_hba.conf
+t
+opened_verified
+pose_rc=0

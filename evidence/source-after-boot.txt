@@ -1,0 +1,33 @@
+Result=success
+NRestarts=1
+ActiveState=inactive
+InvocationID=ba142108a8f244dc83119deb15ba6dd2
+2026-12-22T08:17:57+00:00 e7dcbee47899 systemd[1]: Starting identities3392-source-secours.service - #3392 source recovery (reviewed specialization PASSWORD NULL, HBA unchanged)...
+2026-12-22T08:18:02+00:00 e7dcbee47899 python3[325]: SOURCE3392 lock_busy_retry
+2026-12-22T08:18:02+00:00 e7dcbee47899 systemd[1]: identities3392-source-secours.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-22T08:18:02+00:00 e7dcbee47899 systemd[1]: identities3392-source-secours.service: Failed with result 'exit-code'.
+2026-12-22T08:18:02+00:00 e7dcbee47899 systemd[1]: Failed to start identities3392-source-secours.service - #3392 source recovery (reviewed specialization PASSWORD NULL, HBA unchanged).
+2026-12-22T08:18:07+00:00 e7dcbee47899 systemd[1]: identities3392-source-secours.service: Scheduled restart job, restart counter is at 1.
+2026-12-22T08:18:07+00:00 e7dcbee47899 systemd[1]: Starting identities3392-source-secours.service - #3392 source recovery (reviewed specialization PASSWORD NULL, HBA unchanged)...
+2026-12-22T08:18:09+00:00 e7dcbee47899 systemd[1]: identities3392-source-secours.service: Main process exited, code=killed, status=15/TERM
+2026-12-22T08:18:09+00:00 e7dcbee47899 systemd[1]: identities3392-source-secours.service: Failed with result 'signal'.
+2026-12-22T08:18:09+00:00 e7dcbee47899 systemd[1]: Stopped identities3392-source-secours.service - #3392 source recovery (reviewed specialization PASSWORD NULL, HBA unchanged).
+2026-12-22T08:18:23+00:00 e7dcbee47899 systemd[1]: Starting identities3392-source-secours.service - #3392 source recovery (reviewed specialization PASSWORD NULL, HBA unchanged)...
+2026-12-22T08:18:23+00:00 e7dcbee47899 runuser[73]: pam_unix(runuser:session): session opened for user postgres(uid=999) by root(uid=0)
+2026-12-22T08:18:23+00:00 e7dcbee47899 runuser[73]: pam_unix(runuser:session): session closed for user postgres
+2026-12-22T08:18:23+00:00 e7dcbee47899 python3[63]: SOURCE3392 peer_sql_failure_retry
+2026-12-22T08:18:23+00:00 e7dcbee47899 systemd[1]: identities3392-source-secours.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-22T08:18:23+00:00 e7dcbee47899 systemd[1]: identities3392-source-secours.service: Failed with result 'exit-code'.
+2026-12-22T08:18:23+00:00 e7dcbee47899 systemd[1]: Failed to start identities3392-source-secours.service - #3392 source recovery (reviewed specialization PASSWORD NULL, HBA unchanged).
+2026-12-22T08:18:29+00:00 e7dcbee47899 systemd[1]: identities3392-source-secours.service: Scheduled restart job, restart counter is at 1.
+2026-12-22T08:18:29+00:00 e7dcbee47899 systemd[1]: Starting identities3392-source-secours.service - #3392 source recovery (reviewed specialization PASSWORD NULL, HBA unchanged)...
+2026-12-22T08:18:29+00:00 e7dcbee47899 runuser[110]: pam_unix(runuser:session): session opened for user postgres(uid=999) by root(uid=0)
+2026-12-22T08:18:29+00:00 e7dcbee47899 runuser[110]: pam_unix(runuser:session): session closed for user postgres
+2026-12-22T08:18:29+00:00 e7dcbee47899 runuser[113]: pam_unix(runuser:session): session opened for user postgres(uid=999) by root(uid=0)
+2026-12-22T08:18:29+00:00 e7dcbee47899 runuser[113]: pam_unix(runuser:session): session closed for user postgres
+2026-12-22T08:18:29+00:00 e7dcbee47899 python3[109]: deadline_not_reached_no_effect
+2026-12-22T08:18:29+00:00 e7dcbee47899 systemd[1]: identities3392-source-secours.service: Deactivated successfully.
+2026-12-22T08:18:29+00:00 e7dcbee47899 systemd[1]: Finished identities3392-source-secours.service - #3392 source recovery (reviewed specialization PASSWORD NULL, HBA unchanged).
+2bfaef6c88c323eece03bccfec390283e6c3ecd1aa19f71a172db43392af1aa3  /etc/postgresql/17/main/pg_hba.conf
+t
+48421f54-e176-44af-8946-18374b58fa21
