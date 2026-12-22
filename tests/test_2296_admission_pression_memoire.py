@@ -18,6 +18,7 @@ qui ne le déclare pas ne retire pas la garde (`resources.thresholds`).
 from __future__ import annotations
 
 import unittest
+from unittest import mock
 
 from ameesh import canon, exploitation, resources, storage
 
@@ -37,6 +38,14 @@ def limits(**declared):
 # ==========================================================================
 
 class SwapStockTest(unittest.TestCase):
+    def setUp(self):
+        # #10991 : le défaut de max_load vaut 2 × cpu_count ; ces relevés
+        # portent load1 = 8, qui bloquait sur un runner à 3 cœurs (macOS).
+        # Le sujet est le swap, pas la charge : le nombre de CPU est figé.
+        patcher = mock.patch.object(resources, "cpu_count", return_value=8)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_l_incident_pc_smichea_n_est_plus_une_pression(self):
         # le relevé du constat : swap au-dessus du plafond, pression réelle
         # basse (mémoire disponible et PSI)
