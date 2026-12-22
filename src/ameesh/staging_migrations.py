@@ -1833,11 +1833,15 @@ def _signed_sums_mismatch(identifier, signed, accepted, *, legacy=False):
 
 
 def _other_lot_refusal(identifier, lot, view, accepted, *, approved=(),
-                       invalid=(), legacy_sums=(), issue=None):
+                       invalid=(), legacy_sums=(), issue=None,
+                       checksum_diagnostics=True):
     """Refusal detail for a decision opened on another lot (#10967).
 
     Always names the decision's lot and the declared carrier lot, and the
-    decision's sum(s) and the file sum(s) when they exist.
+    decision's sum(s) and the file sum(s) when they exist. When a structural
+    issue already explains the refusal (for example a decision not answered
+    yet, #11036), `checksum_diagnostics=False` omits the approved-sum verdict,
+    which would wrongly claim the option carries no approved field.
     """
     identifier = int(identifier)
     decision_lot = (view or {}).get("lot")
@@ -1854,6 +1858,10 @@ def _other_lot_refusal(identifier, lot, view, accepted, *, approved=(),
         file_sums = "an exact file sha256"
     else:
         file_sums = ", ".join(accepted)
+    if not checksum_diagnostics:
+        if accepted:
+            parts.append("file sha256 %s" % file_sums)
+        return _SignedDecisionRefusal("; ".join(parts))
     if invalid:
         parts.append("decision #%d carries an invalid approved sha256 field, "
                      "not file sha256 %s" % (identifier, file_sums))
@@ -1928,16 +1936,18 @@ def decision_verifier(db, project, *, public_only=False):
             approved, invalid = _approved_decision_checksums(view)
             legacy_sums = _legacy_decision_checksums(view)
 
-            def refuse(issue=None):
+            def refuse(issue=None, **kwargs):
                 return _other_lot_refusal(
                     identifier, lot, view, accepted, approved=approved,
-                    invalid=invalid, legacy_sums=legacy_sums, issue=issue)
+                    invalid=invalid, legacy_sums=legacy_sums, issue=issue,
+                    **kwargs)
 
             decision_lot = view.get("lot")
             if type(decision_lot) is not int or decision_lot <= 0:
                 return refuse("decision has no valid lot")
             if view.get("state") != "answered":
-                return refuse("decision is not answered")
+                return refuse("decision is not answered",
+                              checksum_diagnostics=False)
             if view.get("project") != project:
                 return refuse("decision project %r is not migration project %r"
                               % (view.get("project"), project))
