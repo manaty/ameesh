@@ -1789,6 +1789,10 @@ def open_after_merge(db, *, lot: int, klass: dict, item: Optional[dict] = None,
             body=body_of(item, lot, klass=klass, merged_sha=merged_sha, pr=pr,
                          target=target, author=author, family=family,
                          families=families, fallback=fallback),
+            # #11034 : une REVUE après fusion ne modifie pas le dépôt ; son
+            # empreinte est explicite et vide, jamais celle inférée du texte
+            # du gabarit (qui faisait se bloquer les REVUE entre elles).
+            footprint=[],
             issue_ref=ref, actor=actor, mark_item_id=lot,
             mark_note="%s lot #{lot} ouvert (classe %s, %d avis, relecture due %s) — %s"
                       % (ref, review_class, reviews, deadline(), mark))
