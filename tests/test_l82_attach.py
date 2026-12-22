@@ -17,7 +17,7 @@ import uuid
 from types import SimpleNamespace
 from unittest import mock
 
-from ameesh import adapters, attach, harnesses, mail, registry, reprise, resident_runner
+from ameesh import adapters, attach, harnesses, mail, registry, reprise, resident_runner, runner
 from ameesh.platform import session_lock
 from ameesh.runner import AgentWorker, Runner, attach_main, run_attach
 
@@ -116,8 +116,22 @@ class AttachTest(PgTestCase):
         self.assertIsNone(registry.get(self.db, "dsh82")["lease_owner"])
 
     def test_max_stops_the_harness_warns_and_returns_the_lease(self):
+        # #11018 : l'installation (ici l'enregistrement de la preuve d'outils)
+        # peut dépasser max_seconds avant le départ du veilleur ; l'avis
+        # « attach ends in » ne doit pas sauter pour autant.
+        clock = {"t": 1000.0}
+        original_record = runner.avatar_tools.record
+
+        def slow_install(*args, **kwargs):
+            clock["t"] += 2.0  # plus que max_seconds : la borne est déjà expirée
+            return original_record(*args, **kwargs)
+
         with mock.patch.dict(os.environ, {"AMEESH_TEST_SLEEP": "20"}), \
-                mock.patch("ameesh.runner.log_async") as log:
+                mock.patch("ameesh.runner.log_async") as log, \
+                mock.patch("ameesh.runner.time.monotonic",
+                           side_effect=lambda: clock["t"]), \
+                mock.patch("ameesh.runner.avatar_tools.record",
+                           side_effect=slow_install):
             code = run_attach(self.cfg, self.db, "att82", ttl=30, max_seconds=1)
         self.assertEqual(code, 124)
         self.assertIsNone(registry.get(self.db, "att82")["lease_owner"])
