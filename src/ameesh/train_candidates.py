@@ -19,7 +19,7 @@ from ameesh import work_lifecycle as lifecycle
 import copy
 from dataclasses import asdict
 
-from . import lot_class, merge_queue, packet_guard, storage
+from . import decisions, lot_class, merge_queue, packet_guard, storage
 from .train import TrainError
 from .train_admissions import hold_refusal, pilot_holds, refuse_held, requirement_of
 
@@ -88,10 +88,20 @@ class Inventory:
         # par la même fonction que la porte ; il ne recopie pas la règle.
         candidates = []
         # A UI page limit would silently omit ready lots at the cutoff.
-        for item in (row for state in lifecycle.TO_VALIDATE
+        for item in (row for state in (*lifecycle.TO_VALIDATE, lifecycle.WAITING_HUMAN)
                      for row in self.ops.items(state=state, assignee=None, limit=None)):
             if item["app"] != self.project.name:
                 continue
+            waiting = []
+            if item.get("state") == lifecycle.WAITING_HUMAN:
+                waiting = [decisions.view_of(row) for row in
+                           storage.of(self.db).decisions.pending_for_lot(str(item["id"]))]
+                # A human wait unrelated to a previously ready lot does not
+                # belong to this inventory.
+                if not waiting or any(not row.get("needs_signature") for row in waiting) \
+                        or not any(row.get("previous_state") in lifecycle.TO_VALIDATE
+                                   for row in waiting):
+                    continue
             target = merge_queue._remote_branch(item.get("branch_target") or self.target)
             marks = self.ops.milestones(item["id"], None)
             candidate = self.candidate(marks, waived=merge_queue.is_waived(item))
@@ -100,6 +110,8 @@ class Inventory:
                 raise TrainError("candidate reader returned no diagnostic for lot #%s" % item["id"])
             candidate = copy.deepcopy(candidate)
             causes = list(candidate["causes"])
+            causes.extend("retenu : décision #%s non signée" % row["id"]
+                          for row in waiting)
             if not item.get("branch"):
                 causes.append("missing-branch")
             elif packet_guard.is_packet_branch(item["branch"]):

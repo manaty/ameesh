@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Human-held candidates are visible but cannot be enrolled."""
+import types
+import unittest
+from unittest import mock
+
+from ameesh import storage, train_candidates
+
+
+class WaitingHumanInventoryTest(unittest.TestCase):
+    def test_signed_request_wait_is_reported_and_clears_after_return_to_qa(self):
+        item = dict(id=45, app='example', state='waiting_human', branch='lot/45',
+                    branch_target='main', type='evolution', title='change')
+        ops = mock.Mock()
+        ops.items.side_effect = lambda **kw: [item] if kw['state'] == item['state'] else []
+        ops.milestones.return_value = []
+        ops.packet_members.return_value = []
+        decisions = mock.Mock()
+        decisions.pending_for_lot.return_value = [dict(id=123)]
+        stores = types.SimpleNamespace(work=ops, decisions=decisions,
+            progress=types.SimpleNamespace(lot_hold_events=lambda ids, patterns: []))
+        candidate = mock.Mock(return_value=dict(sha='a' * 40, origin='frozen',
+                                                declared={'sha': 'a' * 40}, causes=[]))
+        project = types.SimpleNamespace(name='example', repo='/unused', target='main')
+        with mock.patch.object(storage, 'of', return_value=stores), \
+             mock.patch.object(train_candidates.decisions, 'view_of', return_value={
+                 'id': 123, 'needs_signature': True, 'previous_state': 'qa'}), \
+             mock.patch.object(train_candidates.merge_queue, 'source_of', return_value='example'):
+            inventory = train_candidates.Inventory(None, project, candidate=candidate)
+            row = inventory.read()['candidates'][0]
+            self.assertIn('retenu : décision #123 non signée', row['causes'])
+            item['state'] = 'qa'
+            self.assertEqual(inventory.read()['candidates'][0]['causes'], [])
+
+    def test_unrelated_wait_is_not_candidate(self):
+        item = dict(id=45, app='example', state='waiting_human')
+        ops = mock.Mock()
+        ops.items.side_effect = lambda **kw: [item] if kw['state'] == item['state'] else []
+        ops.packet_members.return_value = []
+        decisions = mock.Mock()
+        decisions.pending_for_lot.return_value = []
+        stores = types.SimpleNamespace(work=ops, decisions=decisions,
+            progress=types.SimpleNamespace(lot_hold_events=lambda ids, patterns: []))
+        project = types.SimpleNamespace(name='example', repo='/unused', target='main')
+        with mock.patch.object(storage, 'of', return_value=stores), \
+             mock.patch.object(train_candidates.merge_queue, 'source_of', return_value='example'):
+            self.assertEqual(train_candidates.Inventory(None, project, candidate=lambda *a, **k: None)
+                             .read()['candidates'], [])
