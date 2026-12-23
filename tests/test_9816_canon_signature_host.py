@@ -14,6 +14,11 @@ gate with no lease for 24 h (the incident had every lease held). The runner
 records the episode in the event log; the host-canon pass raises
 `host_canon_diverged` after the grace period.
 
+#11061: an episode is published only after 60 s (`EPISODE_SETTLE_S`) of
+continuous incompleteness, keeping its first-pass `since`: the burst of
+`shared-sync-too-old` episodes raised then resolved 30 s later at every burst
+host wake leaves no event.
+
 Sensitive class (canon, host gate): review by another family.
 """
 from __future__ import annotations
@@ -149,12 +154,14 @@ class _Events:
                 and (object is None or r["object"] == object)][:limit]
 
 
-def _runner():
-    return types.SimpleNamespace(host="mac", cfg=types.SimpleNamespace(runner="r1"))
+def _runner(runner_id="r1"):
+    return types.SimpleNamespace(host="mac", cfg=types.SimpleNamespace(runner=runner_id))
 
 
 class EpisodePublicationTest(unittest.TestCase):
     """The runner publishes the episode: opened, renewed, resolved."""
+
+    SETTLE = runner_mod.EPISODE_SETTLE_S
 
     def setUp(self):
         self.log = _Events()
@@ -177,23 +184,52 @@ class EpisodePublicationTest(unittest.TestCase):
 
     def test_open_once_renewed_then_resolved(self):
         runner = _runner()
+        self.call(runner, MISMATCH, NOW)
         for i in range(5):                      # every 30 s: one record
-            self.call(runner, MISMATCH, NOW + 30 * i)
+            self.call(runner, MISMATCH, NOW + self.SETTLE + 30 * i)
         self.assertEqual(self.states(), [("open", "snapshot-mismatch", NOW)])
-        self.call(runner, MISMATCH, NOW + hca.RENEW_S + 1)
+        renewed_at = NOW + self.SETTLE + hca.RENEW_S + 1
+        self.call(runner, MISMATCH, renewed_at)
         self.assertEqual(len(self.log.rows), 2)
-        self.call(runner, None, NOW + hca.RENEW_S + 31)
+        self.call(runner, None, renewed_at + 30)
         self.assertEqual(self.states()[-1], ("resolved", "snapshot-mismatch", NOW))
         self.assertEqual(self.log.rows[0]["object"], hca.object_key("mac", "team", "r1"))
-        self.assertEqual(hca.open_divergences(self.log.rows, NOW + hca.RENEW_S + 60), [])
+        self.assertEqual(hca.open_divergences(self.log.rows, renewed_at + 60), [])
+
+    def test_a_burst_wake_leaves_no_episode(self):
+        # #11061: at a burst host wake every runner starts unsettled; one takes
+        # the shared sync and the others see the stale result until their next
+        # 30 s retry. None of those 30 s blips is published, open or resolved.
+        too_old = ("canon team at /c: completed shared sync too old to settle "
+                   "the host gate (age 4000.0s, max 900.0s)")
+        runners = [_runner("r%d" % i) for i in range(10)]
+        for runner in runners:
+            self.call(runner, too_old, NOW)
+        self.assertEqual(self.log.rows, [])
+        for runner in runners:
+            self.call(runner, None, NOW + 30)
+        self.assertEqual(self.log.rows, [])
+
+    def test_a_lasting_incomplete_is_published_with_its_start(self):
+        runner = _runner()
+        too_old = "canon team at /c: completed shared sync too old to settle the host gate"
+        self.call(runner, too_old, NOW)
+        self.call(runner, too_old, NOW + self.SETTLE)
+        self.assertEqual(self.states(), [("open", "shared-sync-too-old", NOW)])
+        self.call(runner, None, NOW + self.SETTLE + 30)
+        self.assertEqual(self.states()[-1], ("resolved", "shared-sync-too-old", NOW))
 
     def test_a_restarted_runner_keeps_the_episode_start(self):
-        self.call(_runner(), MISMATCH, NOW)
+        runner = _runner()
+        self.call(runner, MISMATCH, NOW)
+        self.call(runner, MISMATCH, NOW + self.SETTLE)
         self.call(_runner(), MISMATCH, NOW + 600)  # a new process, same episode
         self.assertEqual([s[2] for s in self.states()], [NOW, NOW])
 
     def test_a_runner_restarted_after_the_divergence_closes_it(self):
-        self.call(_runner(), MISMATCH, NOW)
+        runner = _runner()
+        self.call(runner, MISMATCH, NOW)
+        self.call(runner, MISMATCH, NOW + self.SETTLE)
         restarted = _runner()
         self.call(restarted, None, NOW + 600)
         self.assertEqual(self.states()[-1][0], "resolved")
@@ -202,10 +238,11 @@ class EpisodePublicationTest(unittest.TestCase):
 
     def test_a_refused_record_is_retried_and_never_raises(self):
         runner = _runner()
+        self.call(runner, MISMATCH, NOW)
         with mock.patch.object(self.log, "record", side_effect=RuntimeError("denied")):
-            self.call(runner, MISMATCH, NOW)
+            self.call(runner, MISMATCH, NOW + self.SETTLE)
         self.assertEqual(self.log.rows, [])
-        self.call(runner, MISMATCH, NOW + 30)
+        self.call(runner, MISMATCH, NOW + self.SETTLE + 30)
         self.assertEqual(self.states(), [("open", "snapshot-mismatch", NOW)])
 
 
@@ -283,6 +320,9 @@ class DivergedDbTest(PgTestCase):
         with mock.patch.object(runner_mod, "log_async"):
             runner_mod.Runner._canon_incomplete(runner, "team", MISMATCH, db=self.db,
                                                 now=now - 3600)
+            runner_mod.Runner._canon_incomplete(
+                runner, "team", MISMATCH, db=self.db,
+                now=now - 3600 + runner_mod.EPISODE_SETTLE_S)
         listing = [_agent(host="mac-9816", lease_expires_ts=now - 60, last_turn_ts=now)]
         readings = {"mac-9816": {"sampled_ts": now - 10}}
         alerts = [a for a in hca.alerts(self.cfg, self.db, listing, now, canons=[],
