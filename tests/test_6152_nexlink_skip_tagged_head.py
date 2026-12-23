@@ -414,7 +414,10 @@ class ExecuteTests(unittest.TestCase):
         self.assertNotIn("pending_nexlink", slot)
 
     def test_untagged_base_still_cuts_normally(self):
-        with mock.patch.object(nx, "previous_release", return_value="a" * 40), \
+        held = [dict(lot=45, branch="lot/45", frozen_sha="f" * 40,
+                     decisions=["retenu : décision #123 non signée"])]
+        with mock.patch.object(nx, "_signature_held_candidates", return_value=held), \
+                mock.patch.object(nx, "previous_release", return_value="a" * 40), \
                 mock.patch.object(nx, "tagged_at", return_value=set()), \
                 mock.patch.object(nx, "choose_version", return_value="11av"), \
                 mock.patch.object(nx, "merge_candidate", return_value="e" * 40) as merge, \
@@ -430,6 +433,7 @@ class ExecuteTests(unittest.TestCase):
             report = nx.execute(self.cfg, object(), self.project, now=1000)
         self.assertEqual(report["result"], "released")
         self.assertEqual(report["version"], "11av")
+        self.assertEqual(report["signature_held"], held)
         merge.assert_called_once()
         ensure.assert_called_once()
         publish.assert_called_once()

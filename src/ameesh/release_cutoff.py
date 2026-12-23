@@ -4703,7 +4703,7 @@ def packet_lease(db, project: ProjectRelease):
 
 def execute(cfg, db, project: ProjectRelease, *, now: float | None = None,
             force: bool = False, no_staging: bool = False,
-            version: str | None = None) -> dict:
+            version: str | None = None, force_reason=None, force_authorize=None) -> dict:
     """One release attempt; the report is the durable answer."""
     now = time.time() if now is None else float(now)
     state = load_state(cfg)
@@ -4717,8 +4717,10 @@ def execute(cfg, db, project: ProjectRelease, *, now: float | None = None,
                 "completed_at": now}
     provider = release_provider(project.model)
     if provider is not None:
-        return provider.execute(cfg, db, project, now=now, force=force,
-                                no_staging=no_staging, version=version)
+        options = dict(now=now, force=force, no_staging=no_staging, version=version)
+        if force_reason is not None:
+            options.update(force_reason=force_reason, force_authorize=force_authorize)
+        return provider.execute(cfg, db, project, **options)
     rules, source = compiled_rules(cfg, project.name)
     project = with_staging_topology(cfg, project)
     if packet_trigger(rules):

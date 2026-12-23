@@ -46,7 +46,8 @@ class CutBesideTrainTests(unittest.TestCase):
     def cut(self, holder, *, state=None, head_merge=None):
         slot = dict(state or {})
         head_merge = head_merge or {"sha": LANDING, "at": AT, "pr": None}
-        with mock.patch.object(rc, "packet_trigger", return_value=True), \
+        with mock.patch.object(nx, "_signature_held_candidates", return_value=[]), \
+                mock.patch.object(rc, "packet_trigger", return_value=True), \
                 mock.patch.object(rc, "packet_lease", _lease(holder)), \
                 mock.patch.object(rc, "release_slot",
                                   return_value=(AT, "train 80a86bbf9")), \
