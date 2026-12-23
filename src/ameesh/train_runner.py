@@ -479,6 +479,12 @@ class Passage:
             # #8541 : un plan sans run dû n'a aucun événement `ci-terminal`
             # pour le réveiller ; une erreur passagère se relit vite.
             deadline = min(deadline, now + PASSAGE_RETRY_S)
+        incident = result.get("incident") if isinstance(result, dict) else None
+        if isinstance(incident, dict) and incident.get("kind") == "train-object-missing" \
+                and result.get("result") != "invalidated":
+            # #11051 : aucun événement ne réveille un objet manquant ; relu
+            # assez souvent pour que la borne du moteur soit atteinte à temps.
+            deadline = min(deadline, now + train.OBJECT_MISSING_S / train.OBJECT_MISSING_PASSES)
         return result, deadline
 
     def _notify_paused(self, db, runtime, result):
@@ -670,9 +676,19 @@ class Passage:
                 "(python -m ameesh.train_cli --project %s show)."
                 % (self.project.name, self.project.target, incident.get("plan") or "?",
                    result.get("error"), self.owner, self.project.name))
-        mail.send(db, "ameesh", recipient, body,
-                  idempotency_key="train-object-missing:%s:%s:%s"
-                  % (incident.get("plan"), incident.get("sha"), recipient))
+        key = "train-object-missing:%s:%s:%s" % (
+            incident.get("plan"), incident.get("sha"), recipient)
+        if incident.get("bounded"):
+            # #11051 : la borne est atteinte, le plan est terminé ; un second
+            # courrier distinct, le premier annonçait une cible tenue.
+            body = ("Train %s (%s) : plan %s invalidé, réservation rendue (#11051).\n%s\n"
+                    "La tête %s n'a jamais été poussée ; la passe suivante recompose "
+                    "sans lui (python -m ameesh.train_cli --project %s show)."
+                    % (self.project.name, self.project.target, incident.get("plan") or "?",
+                       result.get("error"), (incident.get("sha") or "?")[:12],
+                       self.project.name))
+            key += ":bounded"
+        mail.send(db, "ameesh", recipient, body, idempotency_key=key)
 
     def canon_refusal(self, db, runtime):
         """#2914: refuse by name to compose while the pin differs from the gate.
