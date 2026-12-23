@@ -307,6 +307,29 @@ def fake_gh(runs, jobs=None):
 
 
 class HandoffPipelineTests(unittest.TestCase):
+    def handoff_proof(self, sha=SHA, version="11at", cutoff_at=100, taken_at=950):
+        return {
+            "schema": nx.INVENTORY_SCHEMA, "project": "nexlink",
+            "version": version, "sha": sha, "cutoff_at": float(cutoff_at),
+            "request_event": 1, "snapshot_event": 2,
+            "requested_at": 900.0, "taken_at": float(taken_at),
+            "targets": {target: nx.STAGING_DATABASES[target]
+                        for target in sorted(nx.STAGING_DATABASES)},
+            "digest": "f" * 64,
+            "rows": {"hub": [], "content": []},
+        }
+
+    def stored_preflight(self, sha=SHA):
+        return {
+            "migration_safety": [],
+            "migrations": [{"target": "hub", "version": 540,
+                            "name": "540_x", "checksum": CHECKSUM}],
+            "staging_migration_guard": True,
+            "migration_inventory": nx.INVENTORY_PROOF,
+            "migration_sha": sha,
+            "inventory_proof": nx._proof_metadata(self.handoff_proof(sha)),
+        }
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR"))
         self.addCleanup(temp.cleanup)
@@ -318,7 +341,9 @@ class HandoffPipelineTests(unittest.TestCase):
         self.pending = dict(sha=SHA, main="b" * 40, base="c" * 40, tag="release-11at",
                             version="11at", cutoff_at=100, label="11:00",
                             integration="integration/release-11at", empty=False,
-                            ci_max_inflight=3, ci_parts=[{"workflow": "backend-suite.yml"}])
+                            ci_max_inflight=3, ci_parts=[{"workflow": "backend-suite.yml"}],
+                            inventory_proof_sha=SHA,
+                            handoff_preflight=self.stored_preflight())
         rc.save_state(self.cfg, {"schema": rc.SCHEMA,
                                  "projects": {"nexlink": {"pending_nexlink": self.pending}}})
         self.slot_at = 100
@@ -336,8 +361,7 @@ class HandoffPipelineTests(unittest.TestCase):
                    mock.patch.object(nx, "staging_migration_preflight", return_value=[]),
                    mock.patch.object(work, "events_noted",
                                      side_effect=lambda db, lot, prefix: list(self.notes)),
-                   mock.patch.object(nx, "attested_staging_anchor", return_value="b" * 40),
-                   mock.patch.object(nx, "migration_requirements", return_value={
+                   mock.patch.object(nx, "candidate_migration_requirements", return_value={
                        "hub": [{"version": 540, "name": "540_x", "checksum": CHECKSUM}]})]
         for patcher in patches:
             patcher.start()
@@ -712,22 +736,30 @@ class HandoffPipelineTests(unittest.TestCase):
                 with self.gh_runs():
                     self.assertEqual(self.run_tick(2000)["result"], "released")
 
+    def without_preflight(self):
+        pending = json.loads(json.dumps(self.pending))
+        pending.pop("handoff_preflight", None)
+        pending.pop("inventory_proof_sha", None)
+        return pending
+
     def test_preflight_refusal_leaves_no_tag(self):
         """B1/B2 dev3: an invalid staging workflow or a git failure (error,
         OSError) is refused before publish: no tag, and the cutoff closes as
         refused-preflight instead of holding the next one."""
         import subprocess as sp
-        staging, migrations = "staging_jobs", "migration_requirements"
+        staging, candidates = "staging_jobs", "candidate_migration_requirements"
         for target, error, expected in (
                 (staging, rc.ReleaseError("Deployment environment must be literal staging"),
                  "literal staging"),
                 (staging, sp.CalledProcessError(128, ["git", "show", "x:.github/workflows/deploy-api.yml"]),
                  "preflight: git show"),
-                (migrations, OSError("no git"), "no git")):
-            rc.save_state(self.cfg, {"schema": rc.SCHEMA,
-                                     "projects": {"nexlink": {"pending_nexlink": dict(self.pending)}}})
+                (candidates, OSError("no git"), "no git")):
+            rc.save_state(self.cfg, {"schema": rc.SCHEMA, "projects": {
+                "nexlink": {"pending_nexlink": self.without_preflight()}}})
             before = len(self.sent)
             with self.subTest(error=type(error).__name__), \
+                    mock.patch.object(nx, "acquire_inventory_proof",
+                                      return_value={"proof": self.handoff_proof()}), \
                     mock.patch.object(nx, target, side_effect=error), \
                     mock.patch.object(nx, "drop_abandoned") as drop, \
                     mock.patch.object(nx, "workflow_step", return_value=True), \
@@ -745,12 +777,16 @@ class HandoffPipelineTests(unittest.TestCase):
                 self.assertIn("--force", self.sent[-1][0])
 
     def test_historical_preflight_gains_advisory_without_blocking_handoff(self):
-        self.pending["handoff_preflight"] = {"migrations": []}
+        pending = self.without_preflight()
+        pending["handoff_preflight"] = {"migrations": []}
         rc.save_state(self.cfg, {"schema": rc.SCHEMA, "projects": {
-            "nexlink": {"pending_nexlink": self.pending}}})
+            "nexlink": {"pending_nexlink": pending}}})
         warnings = [{"path": "796.sql", "classification": "unknown",
                      "warning": "check explicit applicator inventory"}]
-        with mock.patch.object(nx, "staging_migration_preflight", return_value=warnings) as advisory:
+        with mock.patch.object(nx, "acquire_inventory_proof",
+                               return_value={"proof": self.handoff_proof()}), \
+                mock.patch.object(nx, "staging_migration_preflight",
+                                  return_value=warnings) as advisory:
             self.assertEqual(self.handed_over()["result"], "waiting-attestation")
         advisory.assert_called_once()
         self.assertIn("796.sql", self.sent[-1][0])
@@ -759,11 +795,12 @@ class HandoffPipelineTests(unittest.TestCase):
     def test_preflight_refusal_is_not_reported_twice(self):
         """#6039 N8: `_report_error` must not claim a closed pending is kept."""
         from ameesh import release
-        rc.save_state(self.cfg, {"schema": rc.SCHEMA,
-                                 "projects": {"nexlink": {"pending_nexlink":
-                                                          dict(self.pending)}}})
-        with mock.patch.object(nx, "staging_jobs",
-                               side_effect=rc.ReleaseError("bad workflow")), \
+        rc.save_state(self.cfg, {"schema": rc.SCHEMA, "projects": {
+            "nexlink": {"pending_nexlink": self.without_preflight()}}})
+        with mock.patch.object(nx, "acquire_inventory_proof",
+                               return_value={"proof": self.handoff_proof()}), \
+                mock.patch.object(nx, "staging_jobs",
+                                  side_effect=rc.ReleaseError("bad workflow")), \
                 mock.patch.object(nx, "workflow_step", return_value=True), \
                 mock.patch.object(nx, "publish"):
             with self.assertRaises(rc.ReleaseError) as caught:
@@ -780,8 +817,11 @@ class HandoffPipelineTests(unittest.TestCase):
                       rc.TransientReleaseError("git show timed out")):
             with self.subTest(error=type(error).__name__):
                 rc.save_state(self.cfg, {"schema": rc.SCHEMA, "projects": {
-                    "nexlink": {"pending_nexlink": json.loads(json.dumps(self.pending))}}})
-                with mock.patch.object(nx, "migration_requirements", side_effect=error), \
+                    "nexlink": {"pending_nexlink": self.without_preflight()}}})
+                with mock.patch.object(nx, "acquire_inventory_proof",
+                                       return_value={"proof": self.handoff_proof()}), \
+                        mock.patch.object(nx, "candidate_migration_requirements",
+                                          side_effect=error), \
                         mock.patch.object(nx, "workflow_step", return_value=True), \
                         mock.patch.object(nx, "publish") as publish:
                     with self.assertRaises(rc.TransientReleaseError):
@@ -794,8 +834,12 @@ class HandoffPipelineTests(unittest.TestCase):
     def test_next_cutoff_runs_after_a_refused_preflight(self):
         """The ref deletion failed at refusal: kept in the slot, retried
         before the next candidate (real deletion: PublishedVersionTests)."""
-        with mock.patch.object(nx, "migration_requirements",
-                               side_effect=OSError("no git")), \
+        rc.save_state(self.cfg, {"schema": rc.SCHEMA, "projects": {
+            "nexlink": {"pending_nexlink": self.without_preflight()}}})
+        with mock.patch.object(nx, "acquire_inventory_proof",
+                               return_value={"proof": self.handoff_proof()}), \
+                mock.patch.object(nx, "candidate_migration_requirements",
+                                  side_effect=OSError("no git")), \
                 mock.patch.object(rc, "_git", side_effect=rc.ReleaseError("offline")), \
                 mock.patch.object(nx, "workflow_step", return_value=True), \
                 mock.patch.object(nx, "publish"):
@@ -966,6 +1010,24 @@ class HandoffLotStorageTests(unittest.TestCase):
             with self.assertRaisesRegex(self.work.WorkError, "not an external"):
                 nx.open_handoff_lot(self.db, self.project, self.pending())
         self.assertEqual(self.store.added, [])
+
+    def test_preflight_lot_is_reserved_and_created_once(self):
+        row = {"name": "bureau", "mode": "externe",
+               "responsible": "human:smichea"}
+        pending = {"version": "11at", "sha": "a" * 40, "cutoff_at": 100,
+                   "label": "11:00"}
+        with mock.patch("ameesh.registry.get", return_value=row):
+            lot = nx.open_preflight_lot(self.db, self.project, pending)
+            again = nx.open_preflight_lot(self.db, self.project, pending)
+        self.assertEqual((lot, again), (101, 101))
+        self.assertEqual(len(self.store.added), 1)
+        added = self.store.added[0]
+        self.assertEqual((added["source"], added["app"], added["actor"],
+                          added["external_executor"]),
+                         ("release-preflight:nexlink:11at", "nexlink",
+                          self.work.SYSTEM_SENDER, "bureau"))
+        self.assertIn("ameesh release inventory", added["body"])
+        self.assertIn("préflight", added["title"])
 
     def test_write_decision_carries_its_proof(self):
         source = nx.handoff_source("nexlink", "11at")

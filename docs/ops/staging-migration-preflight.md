@@ -217,15 +217,24 @@ release's migration delta. For Nexlink without `staging_handoff`, the cutoff
 reads the live staging ledger: the inventory is every candidate migration
 not yet applied on staging, so a migration already in `main` and absent
 from staging is included. For Nexlink with `staging_handoff`, the release
-host reads no staging credential: the inventory is the candidate delta from
-the newest release whose authentic staging attestation was accepted (closed
-attestation lot, not a pilot skip), so a migration already in `main` but not
-applied on staging remains in the inventory; without such an accepted
-attestation the cutoff refuses before tag, because `main` does not prove
-staging state. The staging attestation check uses the same inventory, so an
-attestation omitting a pending migration is refused. The live staging ledger
-remains the applicator's own inventory: the guard's Git inventory can include
-files already applied.
+host reads no staging credential. The cutoff opens a durable preflight lot per
+cutoff and asks the staging agent for a complete inventory proof. The agent
+reads both staging ledgers (`public.schema_migrations` on hub and content,
+read-only) and records `ameesh release inventory --project … --version … --sha …`
+as a signed structured event on that lot, bound to the project, both explicit
+target identifiers, the frozen candidate SHA, the cutoff and the request event,
+with a canonical digest over the complete rows. The cutoff verifies the
+authorized author, both targets explicitly complete with their exact project
+refs, the rows and digest, and the candidate/cutoff/request binding; it computes
+the candidate migrations absent from that snapshot and runs the blocking guard
+on them before the tag. An absent, stale (more than one hour after its read),
+unreadable, incomplete or superseded proof refuses without tag; no migration may
+change on staging between the proof read and the tag, and each cutoff uses its
+own snapshot — an earlier delta attestation is never an initial proof. The
+staging attestation and retag checks use the same proven pending inventory, so
+an attestation omitting a pending migration is refused. The live staging ledger
+remains the applicator's own inventory; the pre-tag guard uses the candidate's
+complete snapshot, and any staging change after that snapshot is outside it.
 
 Project application is separate: Nexlink's applicator integration is #7374.
 ameesh's staging sequence is integrated (#7368): before its migrations step,

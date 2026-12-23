@@ -269,7 +269,8 @@ class PipelineTests(unittest.TestCase):
                             integration="integration/release-11w", empty=False,
                             handoff_preflight={"migrations": [], "migration_safety": [],
                                                "staging_migration_guard": True,
-                                               "migration_inventory": "live-ledger"},
+                                               "migration_inventory": "live-ledger",
+                                               "migration_sha": "a" * 40},
                             ci_max_inflight=3, ci_parts=[{"workflow": "backend-suite.yml"}])
         state = {"schema": rc.SCHEMA, "projects": {"nexlink": {"pending_nexlink": self.pending}}}
         rc.save_state(self.cfg, state)

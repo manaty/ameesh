@@ -23,6 +23,7 @@ relisent par `ameesh work show` et par les relecteurs.
 """
 from __future__ import annotations
 
+import dataclasses
 import datetime as _dt
 import json
 import os
@@ -1550,6 +1551,66 @@ def _attest(cfg, args) -> int:
         db.close()
 
 
+def _inventory(cfg, args) -> int:
+    """`ameesh release inventory` (#11044): the staging agent's complete
+    staging inventory proof for a cutoff's pre-tag guard.
+
+    The proof is signed by the session's bound identity (never an `--actor`),
+    bound to the open request on the durable preflight lot, read read-only on
+    both staging targets (`public.schema_migrations` hub and content), and
+    written as structured evidence the cutoff verifies before tagging.
+    """
+    from . import identity, release_cutoff
+    from .db import open_db
+    db = open_db(cfg)
+    try:
+        name = _project_name(cfg, args)
+        declared = release_cutoff.projects(cfg) if cfg is not None else {}
+        project = declared.get(name)
+        model = project.model if project is not None else name
+        provider = release_cutoff.release_provider(model)
+        if provider is None or not callable(getattr(provider, "inventory", None)):
+            raise release_cutoff.ReleaseError(
+                "release inventory is not provided by release model %r" % model)
+        provider.version_key(args.version)
+        if not re.fullmatch(r"[0-9a-f]{40}", args.sha or ""):
+            raise release_cutoff.ReleaseError(
+                "--sha: the full frozen candidate commit is required")
+        if project is None or not getattr(project, "staging_handoff", ""):
+            raise release_cutoff.ReleaseError(
+                "release inventory requires a staging_handoff project")
+        binding = identity.resolve_binding(cfg, db)
+        if not (binding.ok and binding.name):
+            raise release_cutoff.ReleaseError(
+                "inventory refused: no bound session identity (%s)"
+                % (binding.reason or "unbound"))
+        actor = binding.name
+        expected = release_cutoff.canonical_handoff(
+            cfg, db, project.staging_handoff)
+        if actor != expected:
+            raise release_cutoff.ReleaseError(
+                "staging inventory is signed by the staging agent %s, not %s"
+                % (expected, actor))
+        project = dataclasses.replace(project, staging_handoff=expected)
+        result = provider.inventory(db, project, version=args.version,
+                                    sha=args.sha, actor=actor)
+        counts = {target: len((entry or {}).get("rows") or [])
+                  for target, entry in sorted((result.get("targets") or {}).items())}
+        print("release inventory %s %s at %s: complete staging inventory proof "
+              "noted on preflight lot #%s (event #%s; %s)"
+              % (name, args.version, args.sha[:12], result.get("lot"),
+                 result.get("id"),
+                 ", ".join("%s %d rows" % item for item in counts.items())
+                 or "no target rows"))
+        return 0
+    except (work.WorkError, release_cutoff.ReleaseError) as exc:
+        print("error: %s" % exc, file=sys.stderr)
+        return 1
+    finally:
+        db.close()
+
+
+
 #: #7584: the abandon trace carries the hour of the gesture. A caller may
 #: repeat the clock, never forge it: an explicit --now farther from the real
 #: clock than this window is refused, and the trace keeps the real hour.
@@ -1689,7 +1750,7 @@ def _retag(cfg, args) -> int:
             db.close()
 
 def run(cfg, args) -> int:
-    """`ameesh release open|check|reason|cutoff|tick|calendar|packet-watch|attest|abandon`."""
+    """`ameesh release open|check|reason|cutoff|tick|calendar|packet-watch|attest|inventory|abandon`."""
     from . import release_cutoff
     command = args.release_command
     if command == "stable":
@@ -1698,6 +1759,8 @@ def run(cfg, args) -> int:
         return _catchup(cfg, args)
     if command == "attest":
         return _attest(cfg, args)
+    if command == "inventory":
+        return _inventory(cfg, args)
     if command == "retag":
         return _retag(cfg, args)
     if command == "abandon":
@@ -1900,6 +1963,17 @@ def add_parser(sub, func) -> None:
     attest_p.add_argument("--actor", default=None,
                           help="--skip at a human terminal: human:<id>")
     attest_p.set_defaults(func=func)
+    inventory_p = rel.add_parser(
+        "inventory", help="#11044: the staging agent records the complete "
+                          "staging migration inventory proof a staging_handoff "
+                          "cutoff requires before its tag")
+    inventory_p.add_argument("--project", default=None,
+                             help="release project; default: release.default_project, "
+                                  "else required")
+    inventory_p.add_argument("--version", required=True)
+    inventory_p.add_argument("--sha", required=True,
+                             help="the frozen candidate commit")
+    inventory_p.set_defaults(func=func)
     retag_p = rel.add_parser("retag", help="declare a verified retagged release cutoff")
     retag_p.add_argument("--project", default=None)
     retag_p.add_argument("--version", required=True)

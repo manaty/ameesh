@@ -1546,6 +1546,7 @@ ameesh release packet-watch [--project P] [--dry-run] [--json]
 ameesh release staging-needed [--apply]        # merged fixes holding lots before staging; --apply runs staging without a tag
 ameesh release attest --version V [--sha SHA] [--run WORKFLOW=ID]… [--migration TARGET:VERSION:SHA256]… [--skip --reason R]
                                                # the staging agent attests a handed-over staging
+ameesh release inventory --version V --sha SHA # the staging agent records the complete staging inventory proof before a tag
 ameesh release catchup --sha SHA [--host H] [--result ok|failed] [--note N]
                                                # declare a manual catch-up of a postponed staging host
 ameesh release retag --version V --sha SHA --reason R    # declare a verified retagged release

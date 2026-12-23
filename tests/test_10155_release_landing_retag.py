@@ -42,6 +42,24 @@ LOCK = {
 }
 
 
+def stored_preflight(project, sha):
+    return {
+        "migration_safety": [], "migrations": [],
+        "staging_migration_guard": True,
+        "migration_inventory": nx.INVENTORY_PROOF,
+        "migration_sha": sha,
+        "inventory_proof": {
+            "schema": nx.INVENTORY_SCHEMA, "project": "nexlink",
+            "version": "11dk", "sha": sha, "cutoff_at": 100.0,
+            "request_event": 1, "snapshot_event": 2,
+            "requested_at": 900.0, "taken_at": 950.0,
+            "targets": {target: nx.STAGING_DATABASES[target]
+                        for target in sorted(nx.STAGING_DATABASES)},
+            "digest": "f" * 64,
+        },
+    }
+
+
 class LandingRetagTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -121,7 +139,8 @@ class LandingRetagTests(unittest.TestCase):
                         str(self.project.repo)], check=True, capture_output=True)
         self.pending = dict(
             version="11dk", sha=self.old, main=self.old, integration=self.ref,
-            tag="release-11dk",
+            tag="release-11dk", cutoff_at=100, inventory_proof_sha=self.old,
+            handoff_preflight=stored_preflight(self.project, self.old),
             handoff=dict(to="bureau", at=1, deadline=4102444800, reported=True,
                          rejected={}, migrations=[], instructions="old"),
             ci_parts=[{"workflow": "sql-invariant.yml"}],
@@ -134,10 +153,9 @@ class LandingRetagTests(unittest.TestCase):
                                  "projects": {"nexlink": {"pending_nexlink": self.pending}}})
 
     def retag(self):
-        preflight = {"migrations": [], "migration_safety": []}
         self.announce = mock.MagicMock(return_value={"bureau": True})
-        with mock.patch.object(nx, "attested_staging_anchor", return_value=self.old), \
-             mock.patch.object(nx, "handoff_preflight", return_value=preflight), \
+        with mock.patch.object(nx, "staging_jobs", return_value=["deploy"]), \
+             mock.patch.object(nx, "staging_migration_preflight", return_value=[]), \
              mock.patch.object(nx, "_announce", self.announce), \
              mock.patch.object(nx, "ci_plan",
                                side_effect=AssertionError("no full CI for a landing")), \
