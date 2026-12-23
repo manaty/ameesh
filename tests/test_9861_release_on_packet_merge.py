@@ -536,6 +536,7 @@ class NexlinkPacketCutTest(unittest.TestCase):
         self.enterContext(mock.patch.object(release_cutoff.storage, "of",
                                             return_value=self.store))
         self.enterContext(mock.patch.object(nx, "drop_abandoned"))
+        self.enterContext(mock.patch.object(nx, "_signature_held_candidates", return_value=[]))
         self.merge = self.enterContext(mock.patch.object(nx, "merge_candidate",
                                                          return_value="e" * 40))
 

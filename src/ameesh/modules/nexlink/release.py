@@ -2493,6 +2493,26 @@ def landing_delta(repo, old, sha):
     return paths
 
 
+def same_release_content(repo, old, candidate):
+    """Compare release candidates after excluding proven landing-only changes.
+
+    Compare trees first, so different merge commits with the same tree are
+    identical. A version pair is ignored only after field-level validation by
+    landing_delta; malformed or substantive version changes remain content.
+    Git failures propagate rather than inventing equality.
+    """
+    if rc.same_tree(repo, old, candidate):
+        return True
+    try:
+        return bool(landing_delta(repo, old, candidate))
+    except rc.ReleaseError as exc:
+        # Only a failed version-pair validation is a substantive change. A Git
+        # error must still fail closed and remain visible to the caller.
+        if str(exc).startswith("retag landing:"):
+            return False
+        raise
+
+
 def frozen_ci_evidence(pending, sha):
     """The frozen candidate's final-tree runs, from the durable dispatch ledger.
 
@@ -2767,6 +2787,10 @@ def _preflight_refused(cfg, db, project, slot, pending, exc, save, now):
     _remember_abandoned_integration(project, slot, save, pending)
     _record_cutoff(slot, pending["cutoff_at"], pending.get("label"),
                    "refused-preflight")
+    if slot.get("last_candidate", {}).get("sha") == pending.get("sha"):
+        inconclusive = isinstance(exc, (subprocess.TimeoutExpired, rc.TransientReleaseError))
+        slot["last_candidate"].update(
+            result="inconclusive" if inconclusive else "refused-preflight", reason=reason)
     slot.pop("pending_nexlink")
     save()
     try:
@@ -2929,6 +2953,8 @@ def abandon(cfg, db, project, *, now, reason, actor):
         _record_cutoff(slot, pending["cutoff_at"], pending.get("label"),
                        "refused-ci")
         slot["abandoned_pending"] = trace
+        if slot.get("last_candidate", {}).get("sha") == pending.get("sha"):
+            slot["last_candidate"].update(result="refused-ci", reason=red)
         slot.pop("pending_nexlink")
         save()
         dropped = ""
@@ -3038,6 +3064,9 @@ def _handoff_body(pending):
     if handoff.get("lot_error"):
         body += ("\nLot d'attestation NON ouvert : %s. Corriger staging_handoff ; "
                  "le tic suivant réessaie." % handoff["lot_error"])
+    body += _signature_held_text(pending)
+    if pending.get("repeat_override"):
+        body += "\nRecoupe forcée par %(actor)s : %(reason)s." % pending["repeat_override"]
     return body
 
 
@@ -3278,10 +3307,15 @@ def _close(cfg, db, project, slot, pending, result, save):
         if included is not None:
             report["included"] = included
     _record_cutoff(slot, pending["cutoff_at"], pending.get("label"), result)
+    if slot.get("last_candidate", {}).get("sha") == pending.get("sha"):
+        slot["last_candidate"]["result"] = result
     slot.pop("pending_nexlink")
     save()
     rc.write_report(cfg, project, report)
     body = "Nexlink %s : %s ; %s" % (pending["version"], result, pending.get("pr"))
+    body += _signature_held_text(pending)
+    if pending.get("repeat_override"):
+        body += " ; recoupe forcée par %(actor)s : %(reason)s" % pending["repeat_override"]
     attestation = pending.get("staging_attestation")
     if attestation:
         body += " ; staging attesté par %s : %s" % (attestation["actor"], ", ".join(
@@ -3464,8 +3498,69 @@ def train_holder(holder) -> bool:
     return isinstance(holder, str) and holder.startswith("train:")
 
 
+def _signature_held_candidates(db, project):
+    """Snapshot the train's refused signature waits in the release report."""
+    if db is None:
+        return []
+    from functools import partial
+    from ... import plan_git, train_candidates
+    inventory = train_candidates.Inventory(
+        db, project, candidate=partial(plan_git.freeze_candidate,
+                                       repo=project.repo, target=project.target))
+    rows = inventory.read()["candidates"]
+    return [dict(lot=row["work_item_id"], branch=row["branch"],
+                 frozen_sha=row["candidate"].get("sha") or "",
+                 decisions=[cause for cause in row["causes"]
+                            if cause.startswith("retenu : décision #")])
+            for row in rows if any(cause.startswith("retenu : décision #")
+                                   for cause in row["causes"])]
+
+
+def _signature_held_text(pending):
+    rows = pending.get("signature_held") or []
+    text = ("\nLots retenus hors de cette coupe : " + "; ".join(
+        "#%s (%s)" % (row["lot"], ", ".join(row["decisions"])) for row in rows) + ".") if rows else ""
+    if pending.get("signature_inventory_error"):
+        text += "\nInventaire des décisions en attente illisible."
+    return text
+
+
+def _signed_wait_resolved(db, previous):
+    """Only a verified owner signature releases an earlier decision wait."""
+    from ... import decisions
+    for row in previous.get("signature_held") or []:
+        for cause in row.get("decisions") or []:
+            match = re.search(r"décision #(\d+)", cause)
+            if not match:
+                continue
+            view = decisions.get(db, int(match.group(1)))
+            if view and view.get("state") == "answered":
+                ok, _ = decisions.verify_proof(db, view)
+                if ok:
+                    return True
+    return False
+
+
+def _repeat_refusal(cfg, db, project, slot, previous, held, *, at, label,
+                    source, now, save, inventory_error=False):
+    message = "coupe identique à %s : motif toujours présent (%s)" % (
+        previous.get("version") or "?", previous.get("reason") or "aucun contenu nouveau")
+    report = dict(schema=rc.SCHEMA, result="skipped", project=project.name,
+                  version=previous.get("version") or "unknown", cutoff_at=at,
+                  label=label, completed_at=now, canon_commit=source.commit,
+                  previous_cut=previous, signature_held=held or previous.get("signature_held") or [],
+                  signature_inventory_error=inventory_error,
+                  message=message)
+    _record_cutoff(slot, at, label, "skipped")
+    save()
+    rc.write_report(cfg, project, report)
+    _announce(cfg, db, project, message + _signature_held_text(report), report,
+              urgent=False, info=True, also_info=True)
+    return report
+
+
 def _cut(cfg, db, project, slot, state, rules, source, *, now, at, label, force,
-         version, save):
+         version, save, force_reason=None, force_authorize=None):
     """Select the base and freeze the candidate of a due slot: `{pending}`,
     or the report of why this tick does not cut.
 
@@ -3523,8 +3618,34 @@ def _cut(cfg, db, project, slot, state, rules, source, *, now, at, label, force,
             # tagged; the slot is skipped, not missed, before any tag.
             return _skip_cutoff(cfg, db, project, slot, at, label, source,
                                 now, save, version=skipped, head=head, base=base)
+        try:
+            signature_held = _signature_held_candidates(db, project)
+            inventory_error = False
+        except Exception:
+            # This inventory is informational; an unreadable snapshot must not
+            # prevent the independently checked release from proceeding.
+            signature_held, inventory_error = [], True
         value = choose_version(project, version)
         sha = merge_candidate(project, base, main, version=value, cutoff_at=at)
+        last = slot.get("last_candidate")
+        override = None
+        if last and same_release_content(project.repo, last["sha"], sha):
+            resolved = (last.get("result") in ("inconclusive", "refused-preflight") or
+                        _signed_wait_resolved(db, last))
+            if not resolved:
+                if force and (force_reason or "").strip() and callable(force_authorize):
+                    try:
+                        actor = force_authorize()
+                    except Exception as exc:
+                        raise rc.ReleaseError("recoupe forcée refusée : %s" % exc) from exc
+                    if not actor:
+                        raise rc.ReleaseError("recoupe forcée : identité pilote absente")
+                    override = dict(actor=actor, reason=force_reason.strip())
+                else:
+                    return _repeat_refusal(cfg, db, project, slot, last,
+                                           signature_held, at=at, label=label,
+                                           source=source, now=now, save=save,
+                                           inventory_error=inventory_error)
         if rc.same_tree(project.repo, previous, sha):
             # #10051: an empty candidate is skipped here, before its
             # integration branch is pushed or any CI part dispatched. Frozen,
@@ -3544,7 +3665,12 @@ def _cut(cfg, db, project, slot, state, rules, source, *, now, at, label, force,
             version=value, tag=TAG_PREFIX + value, integration="integration/release-" + value,
             head=head, base=base, main=main, sha=sha, cutoff_at=at, label=label,
             previous=previous, empty=rc.same_tree(project.repo, previous, sha),
-            canon_commit=source.commit, tree_green=proof)
+            canon_commit=source.commit, tree_green=proof, signature_held=signature_held,
+            signature_inventory_error=inventory_error,
+            repeat_override=override)
+        slot["last_candidate"] = dict(sha=sha, version=value, result="pending",
+                                      reason="décisions non signées" if signature_held else "aucun contenu nouveau",
+                                      signature_held=signature_held, override=override)
         save()
         if previous_pending is not None and slot.get("abandoned_integration"):
             try:
@@ -3554,7 +3680,8 @@ def _cut(cfg, db, project, slot, state, rules, source, *, now, at, label, force,
         return {"pending": pending}
 
 
-def execute(cfg, db, project, *, now, force=False, no_staging=False, version=None):
+def execute(cfg, db, project, *, now, force=False, no_staging=False, version=None,
+            force_reason=None, force_authorize=None):
     # #6014: `--no-staging` selects the semver local staging script. The
     # Nexlink model stages only through its closed workflow list, so the flag
     # is ignored here instead of refusing: a host whose elected generic tick
@@ -3634,7 +3761,8 @@ def execute(cfg, db, project, *, now, force=False, no_staging=False, version=Non
                                       now, save)
             drop_abandoned(project, slot, save)
             cut = _cut(cfg, db, project, slot, state, rules, source, now=now,
-                       at=at, label=label, force=force, version=version, save=save)
+                       at=at, label=label, force=force, version=version, save=save,
+                       force_reason=force_reason, force_authorize=force_authorize)
             if "pending" not in cut:
                 return cut
             pending = cut["pending"]

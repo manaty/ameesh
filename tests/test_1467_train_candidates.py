@@ -47,10 +47,11 @@ class InventoryTest(unittest.TestCase):
         self.assertEqual(result["candidates"][0]["target"], "develop")
         self.assertEqual(result["candidates"][0]["causes"], [])
         self.assertEqual([call[0] for call in self.ops.mock_calls],
-                         ["items", "milestones", "items", "packet_members"])
+                         ["items", "milestones", "items", "items", "packet_members"])
         self.assertEqual(self.ops.items.call_args_list, [
             mock.call(state="qa", assignee=None, limit=None),
-            mock.call(state="validated", assignee=None, limit=None)])
+            mock.call(state="validated", assignee=None, limit=None),
+            mock.call(state="waiting_human", assignee=None, limit=None)])
         self.ops.milestones.assert_called_once_with(2005, None)
         self.ops.packet_members.assert_called_once_with(item_ids=[2005])
         self.reader.assert_called_once_with(self.marks, waived=False)
