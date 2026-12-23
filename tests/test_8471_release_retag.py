@@ -9,6 +9,30 @@ from ameesh.modules.nexlink import release as nx
 
 OLD, NEW = 'a' * 40, 'b' * 40
 OLD_CHECKSUM, NEW_CHECKSUM = 'd' * 64, 'e' * 64
+PROOF_VERSION = '11ck'
+
+
+def proof_metadata(sha):
+    return {
+        'schema': nx.INVENTORY_SCHEMA, 'project': 'nexlink',
+        'version': PROOF_VERSION, 'sha': sha, 'cutoff_at': 100.0,
+        'request_event': 1, 'snapshot_event': 2,
+        'requested_at': 900.0, 'taken_at': 950.0,
+        'targets': {target: nx.STAGING_DATABASES[target]
+                    for target in sorted(nx.STAGING_DATABASES)},
+        'digest': 'f' * 64,
+    }
+
+
+def stored_preflight(sha, migrations):
+    return {
+        'migration_safety': [],
+        'migrations': migrations,
+        'staging_migration_guard': True,
+        'migration_inventory': nx.INVENTORY_PROOF,
+        'migration_sha': sha,
+        'inventory_proof': proof_metadata(sha),
+    }
 
 
 class RetagTests(unittest.TestCase):
@@ -18,15 +42,18 @@ class RetagTests(unittest.TestCase):
         self.cfg = types.SimpleNamespace(state_dir=self.tmp.name)
         self.project = rc.ProjectRelease('nexlink', '/unused', model='nexlink',
                                          staging_handoff='bureau')
+        migrations = [{'target': 'hub', 'version': 541, 'name': '541_new',
+                       'checksum': NEW_CHECKSUM}]
         self.handoff = dict(
             to='bureau', at=1, deadline=3600, reported=True,
             rejected={'5': 'attested commit aaaa is not the frozen candidate aaaa'},
-            migrations=[{'target': 'hub', 'version': 540, 'name': '540_old',
-                         'checksum': OLD_CHECKSUM}],
-            instructions='old handoff on %s --migration hub:540:%s'
-                         % (OLD, OLD_CHECKSUM))
+            migrations=migrations,
+            instructions='old handoff on %s --migration hub:541:%s'
+                         % (OLD, NEW_CHECKSUM))
         self.pending = dict(version='11ck', sha=OLD, main='c' * 40, tag='release-11ck',
-                            integration='integration/release-11ck', handoff=self.handoff)
+                            integration='integration/release-11ck', handoff=self.handoff,
+                            cutoff_at=100, inventory_proof_sha=OLD,
+                            handoff_preflight=stored_preflight(OLD, migrations))
         rc.save_state(self.cfg, {'schema': rc.SCHEMA, 'projects': {'nexlink': {'pending_nexlink': self.pending}}})
         self.stack = contextlib.ExitStack()
         self.addCleanup(self.stack.close)
@@ -37,12 +64,9 @@ class RetagTests(unittest.TestCase):
         self.run = {'headSha': NEW, 'headBranch': self.pending['integration'], 'event': 'workflow_dispatch',
                     'status': 'completed', 'conclusion': 'success', 'createdAt': '2026-01-01', 'databaseId': 1}
         self.runs = self.stack.enter_context(mock.patch.object(nx, 'runs', return_value=[self.run]))
-        self.migrations = self.stack.enter_context(mock.patch.object(nx, 'migration_requirements', return_value={'hub': []}))
-        self.preflight = {'migrations': [{'target': 'hub', 'version': 541, 'name': '541_new',
-                                          'checksum': NEW_CHECKSUM}],
-                          'migration_safety': []}
-        self.stack.enter_context(mock.patch.object(nx, 'handoff_preflight',
-                                                   return_value=self.preflight))
+        self.stack.enter_context(mock.patch.object(nx, 'staging_jobs', return_value=['deploy']))
+        self.stack.enter_context(mock.patch.object(nx, 'staging_migration_preflight',
+                                                   return_value=[]))
         self.announce = self.stack.enter_context(
             mock.patch.object(nx, '_announce', return_value={'bureau': True}))
         self.paths = '.ameesh/staging-migrations.json\0'
@@ -62,8 +86,19 @@ class RetagTests(unittest.TestCase):
         pending = self.saved()
         self.assertEqual(pending['sha'], NEW)
         self.assertEqual(pending['retags'][0]['old_sha'], OLD)
-        self.migrations.assert_called_with(self.project, NEW, self.pending['main'])
+        self.assertEqual(pending['inventory_proof_sha'], OLD)
+        self.assertEqual(pending['handoff_preflight']['migration_sha'], NEW)
         self.assertEqual(nx.verify_attestation(self.project, pending, {'sha': OLD})[0], 'reject')
+
+    def test_retag_refuses_without_complete_inventory_proof(self):
+        pending = dict(self.pending, handoff_preflight={
+            'migrations': [], 'migration_safety': [],
+            'staging_migration_guard': True, 'migration_base': 'c' * 40})
+        rc.save_state(self.cfg, {'schema': rc.SCHEMA, 'projects': {
+            'nexlink': {'pending_nexlink': pending}}})
+        with self.assertRaisesRegex(rc.ReleaseError, 'complete staging inventory proof'):
+            self.retag()
+        self.assertEqual(self.saved()['sha'], OLD)
 
     def test_retag_refreshes_the_handoff_and_reannounces_it(self):
         """#8477: the bureau gets the new head's migrations and command, and
@@ -71,7 +106,7 @@ class RetagTests(unittest.TestCase):
         self.retag()
         handoff = self.saved()['handoff']
         self.assertEqual(handoff['rejected'], {})
-        self.assertEqual(handoff['migrations'], self.preflight['migrations'])
+        self.assertEqual(handoff['migrations'], self.handoff['migrations'])
         self.assertNotIn('waiting', handoff)
         self.assertIn(NEW, handoff['instructions'])
         self.assertIn('--migration hub:541:' + NEW_CHECKSUM, handoff['instructions'])
@@ -141,10 +176,13 @@ class StaleIntegrationTests(unittest.TestCase):
             git(author, 'tag', 'release-11ck')
             git(author, 'push', 'origin', 'HEAD:refs/heads/' + ref, 'refs/tags/release-11ck')
             self.assertEqual(git(clone, 'rev-parse', 'refs/remotes/origin/' + ref), old)
-            project = rc.ProjectRelease('nexlink', str(clone), model='nexlink')
+            project = rc.ProjectRelease('nexlink', str(clone), model='nexlink',
+                                        staging_handoff='agent')
             cfg = types.SimpleNamespace(state_dir=str(root / 'state'))
             pending = dict(version='11ck', sha=old, main=old, integration=ref,
-                           tag='release-11ck',
+                           tag='release-11ck', cutoff_at=100,
+                           inventory_proof_sha=old,
+                           handoff_preflight=stored_preflight(old, []),
                            handoff={'to': 'agent', 'at': 1, 'deadline': 3600,
                                     'reported': True, 'rejected': {},
                                     'migrations': [], 'instructions': 'old'})
@@ -156,8 +194,8 @@ class StaleIntegrationTests(unittest.TestCase):
                 return {'parts': [{'workflow': 'sql.yml'}]}
             with mock.patch.object(nx, 'ci_plan', side_effect=plan), \
                  mock.patch.object(nx, 'runs', return_value=[run]), \
-                 mock.patch.object(nx, 'migration_requirements', return_value={}), \
-                 mock.patch.object(nx, 'handoff_preflight', return_value={'migrations': []}), \
+                 mock.patch.object(nx, 'staging_jobs', return_value=['deploy']), \
+                 mock.patch.object(nx, 'staging_migration_preflight', return_value=[]), \
                  mock.patch.object(nx, '_announce'):
                 nx.retag(cfg, None, project, version='11ck', sha=new,
                          reason='fix declaration', actor='pilot', now=1)

@@ -120,6 +120,13 @@ class NoStagingTest(unittest.TestCase):
         patcher = mock.patch.object(nx, "release_tags", return_value={})
         patcher.start()
         self.addCleanup(patcher.stop)
+        # #11044: the pre-tag guard reads the candidate tree (git) and the
+        # live staging ledger; this fixture has neither, so it declares no
+        # candidate migration and keeps testing the no-staging workflows.
+        patcher = mock.patch.object(nx, "candidate_migration_requirements",
+                                    return_value={})
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_no_staging_does_not_refuse_the_nexlink_model(self):
         with mock.patch.object(nx, "workflow_step", return_value=False):

@@ -423,6 +423,7 @@ class ExecuteTests(unittest.TestCase):
                                   return_value={"parts": [{"workflow": "backend-suite.yml"}],
                                                 "max_inflight": 2}), \
                 mock.patch.object(nx, "workflow_step", return_value=True), \
+                mock.patch.object(nx, "live_pending_requirements", return_value={}), \
                 mock.patch.object(nx, "migration_gate", return_value={}), \
                 mock.patch.object(nx, "publish", return_value="https://example/pr/1") as publish, \
                 mock.patch.object(rc, "same_tree", return_value=False):

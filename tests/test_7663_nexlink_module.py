@@ -63,7 +63,8 @@ class DiscoveryTest(unittest.TestCase):
         self.assertIs(registry.release_model("nexlink"), engine)
         self.assertIsNone(registry.release_model("unknown"))
         self.assertEqual(registry.release_reserved_prefixes(),
-                         ("release-attest:", "release-skip:"))
+                         ("release-attest:", "release-inventory:",
+                          "release-skip:"))
 
     def test_the_module_declares_no_work_item_type(self):
         module = modules.installed()["nexlink"]

@@ -1995,6 +1995,47 @@ def migrations_between(repo: str, since: str, target: str) -> list[str]:
                    and os.path.dirname(name) == "src/ameesh/migrations"})
 
 
+def staging_migration_guard(project_name: str, repo: str, sha: str, paths,
+                            *, cfg=None, db=None) -> dict:
+    """Blocking staging-migration guard on a frozen candidate tree (#11044).
+
+    Evaluates the single applicator guard, `staging_migrations
+    .check_inventory` (the function `ameesh staging-migrations` and the
+    ameesh staging preflight call), on the exact frozen paths: declarations
+    in `.ameesh/staging-migrations.json`, file sums, frozen restores, trigger
+    fields and signed owner decisions (`approved_sha256` included). A decision
+    still pending is not answered and therefore refused by the same guard.
+    A refusal raises `ReleaseError` naming every refused migration and the
+    missing declaration, restore, proof or decision; a proof-store outage
+    raises `TransientReleaseError` so nothing is tagged without a verdict.
+    """
+    if not paths:
+        return {"schema": "ameesh-staging-migration-check/1", "sha": sha,
+                "allowed": True, "files": []}
+    from . import staging_migrations
+    from .db import DbError
+    try:
+        report = staging_migrations.check_inventory(
+            repo, sha, project_name, list(paths), cfg=cfg, connection=db)
+    except (staging_migrations.Refused, UnicodeError) as exc:
+        raise ReleaseError("staging migrations refused before tag: %s" % exc) from exc
+    except DbError as exc:
+        raise TransientReleaseError(
+            "staging migration proof store unreadable: %s" % exc) from exc
+    if not report.get("allowed"):
+        details = []
+        for row in report.get("files") or []:
+            if isinstance(row, dict) and row.get("allowed") is False:
+                path = row.get("path") or "migration"
+                reason = row.get("reason") or row.get("classification") or "refused"
+                reason = str(reason)
+                details.append(reason if reason.startswith(path) or path == "migration"
+                               else "%s: %s" % (path, reason))
+        raise ReleaseError("staging migrations refused before tag: "
+                           + ("; ".join(details) or "inventory refused"))
+    return report
+
+
 def generate_notes(*, project: "ProjectRelease", repo: str, since: str, target: str,
                    version: str, cutoff_label: str, cutoff_at: float, rules,
                    previous: dict | None, floor: str, floor_reason: str,
@@ -4996,6 +5037,40 @@ def _execute_locked(cfg, db, project: ProjectRelease, *, now: float, force: bool
     elif not plan.green:
         deviations.append("tête %s non verte: release sur le dernier commit vert %s"
                           % (plan.head[:12], plan.base[:12]))
+    migration_paths = ["src/ameesh/migrations/" + name for name in plan.migrations]
+    if migration_paths:
+        try:
+            staging_migration_guard(project.name, project.repo, plan.base,
+                                    migration_paths, cfg=cfg, db=db)
+        except TransientReleaseError:
+            raise
+        except ReleaseError as exc:
+            state_slot["last_cutoff"] = at
+            state_slot["last_result"] = "refused-staging-migrations"
+            state_slot["last_label"] = label
+            state_slot["last_error"] = str(exc)
+            state_slot["last_error_cutoff"] = at
+            state_slot["last_error_at"] = time.time()
+            report = {"schema": SCHEMA, "result": "refused-staging-migrations",
+                      "project": project.name, "version": plan.version,
+                      "target_head": plan.head, "base": plan.base,
+                      "cutoff_at": at, "label": label,
+                      "migrations": plan.migrations,
+                      "canon_commit": plan.canon_commit, "ci": plan.ci,
+                      "started_at": started, "deviations": [str(exc)]}
+            report["completed_at"] = time.time()
+            report["duration_s"] = round(report["completed_at"] - started, 1)
+            report["report_path"] = write_report(cfg, project, report)
+            save_state(cfg, state)
+            if db is not None:
+                send_report(cfg, db, project,
+                            "Release %s NON faite : la garde staging-migrations refuse "
+                            "l'arbre candidat %s sur %s à la coupure %s. %s Aucun tag "
+                            "publié, aucune remise au staging ; corriger les déclarations "
+                            "ou décisions manquantes puis relancer le pilote."
+                            % (plan.version, plan.base[:12], project.target, label, exc),
+                            report, urgent=True)
+            return report
     version_sha = create_version_commit(project, plan, cfg=cfg, db=db)
     push_error = None
     landed = None

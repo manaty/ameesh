@@ -61,7 +61,10 @@ RESERVED_HOSTS = ("ameesh.nexlink.ph",)
 #: the core: ``work.note`` reads the list through ``registry``.
 ATTEST_PREFIX = "release-attest:"
 SKIP_PREFIX = "release-skip:"
-RESERVED_PREFIXES = (ATTEST_PREFIX, SKIP_PREFIX)
+#: #11044: complete staging inventory requests/snapshots on the durable
+#: preflight lot, written only by `ameesh release inventory` and the cutoff.
+INVENTORY_PREFIX = "release-inventory:"
+RESERVED_PREFIXES = (ATTEST_PREFIX, INVENTORY_PREFIX, SKIP_PREFIX)
 
 
 def descriptor(options=None):
