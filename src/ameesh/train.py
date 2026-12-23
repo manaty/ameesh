@@ -36,6 +36,13 @@ DISPATCH_UNSENT_GRACE_S = 15 * 60.0
 #: apparu est annulé (au mieux) et signalé, jamais compté.
 LATE_RUN_WATCH_S = 24 * 3600.0
 LATE_RUN_RECHECK_S = 5 * 60.0
+#: #11051 : un plan en `publishing` sous TrainObjectMissing garde #8480 (tête
+#: d'un autre runner, récupérable) tant que la borne n'est pas atteinte : ces
+#: passes ET cette durée depuis le premier constat. Au-delà, un plan sans feu
+#: dont la référence distante est lue absente n'est jamais poussé : invalidé,
+#: réservation rendue. Le service relit l'incident à cet intervalle.
+OBJECT_MISSING_S = 30 * 60.0
+OBJECT_MISSING_PASSES = 3
 
 
 class TrainError(RuntimeError):
@@ -85,7 +92,11 @@ class TrainObjectMissing(TrainError):
     et publié par un autre runner n'y existe pas tant qu'il n'est pas
     récupéré. Absent après ce fetch, c'est un incident nommé : le plan reste
     dans sa phase de reprise (`draining` ou `publishing`), sa réservation reste
-    tenue et le pilote est prévenu une fois par commit manquant."""
+    tenue et le pilote est prévenu une fois par commit manquant.
+
+    #11051 : en `publishing`, cette attente est bornée (`OBJECT_MISSING_S`,
+    `OBJECT_MISSING_PASSES`) ; au-delà, une tête jamais poussée (ni feu, ni
+    référence distante) termine le plan et rend la réservation."""
     def __init__(self, plan_id, sha, why):
         super().__init__(why)
         self.incident = dict(kind="train-object-missing", plan=plan_id, sha=sha)
@@ -282,6 +293,7 @@ class Ports(Protocol):
     def validate_transports(self, plan: dict) -> list[dict]: ...
     def publish(self, plan: dict, epoch: int) -> None: ...
     def published(self, plan: dict) -> str: ...
+    def remote_head(self, plan: dict) -> str: ...
     def delivered(self, plan: dict) -> bool: ...
     def start_ci(self, plan: dict) -> None: ...
     def ci(self, plan: dict) -> dict: ...
@@ -970,8 +982,24 @@ class Engine:
                         state["draining_from"] = previous_phase
                     if isinstance(exc, TrainObjectMissing) and previous_phase == "publishing":
                         state["phase"] = "publishing"
+                        self._count_missing(state, exc, now)
                     state["error"] = str(exc)
                     state = self._save(state)
+                    if isinstance(exc, TrainObjectMissing) and state["phase"] == "publishing" \
+                            and self._missing_beyond_bound(state, now) \
+                            and self._never_pushed(state):
+                        # #11051 : la tête n'existe que dans le clone d'un
+                        # runner qui ne tient plus la réservation ; aucune
+                        # passe ne la poussera. Le nouveau composera.
+                        seen = state["object_missing"]
+                        result = self._drained_terminal(
+                            state, "%s; head never pushed after %d pass(es) over "
+                            "%d s (no fire, no remote train reference): plan "
+                            "invalidated without promotion (#11051)"
+                            % (exc, seen["passes"], now - seen["since_ts"]),
+                            stage="publication")
+                        result["incident"] = dict(exc.incident, bounded=True)
+                        return result
                     if previous_phase == "publishing" and state["phase"] == "draining" \
                             and self._never_published(state):
                         # #10143 : un refus avant tout effet distant. Ni feu,
@@ -1129,6 +1157,41 @@ class Engine:
         try:
             return self._unpublished(state)
         except TrainError:
+            return False
+
+    @staticmethod
+    def _count_missing(state, exc, now):
+        """#11051 : le premier constat et le nombre de passes sous
+        TrainObjectMissing, pour ce plan (un autre plan repart de zéro)."""
+        plan_id = (state.get("plan") or {}).get("id")
+        seen = state.get("object_missing")
+        if not isinstance(seen, dict) or seen.get("plan") != plan_id:
+            seen = dict(plan=plan_id, since_ts=now, passes=0)
+        seen["passes"] = int(seen.get("passes") or 0) + 1
+        seen["sha"] = exc.incident.get("sha")
+        state["object_missing"] = seen
+
+    @staticmethod
+    def _missing_beyond_bound(state, now):
+        seen = state.get("object_missing") or {}
+        return (int(seen.get("passes") or 0) >= OBJECT_MISSING_PASSES
+                and now - float(seen.get("since_ts", now)) >= OBJECT_MISSING_S)
+
+    def _never_pushed(self, state):
+        """#11051 : ni feu ni référence distante du plan, lue sans matérialiser.
+
+        `published` ne peut rien prouver ici : il valide la tête absente et
+        relève TrainObjectMissing. La référence immuable du train est poussée
+        avec la tête (#6978) : lue absente, aucune passe ne l'a publiée. Port
+        absent, lecture impossible ou référence présente : rien n'est prouvé."""
+        if state.get("fire"):
+            return False
+        remote_head = getattr(self.ports, "remote_head", None)
+        if not callable(remote_head):
+            return False
+        try:
+            return remote_head(state["plan"]) == ""
+        except Exception:  # noqa: BLE001 — sous le `except` de `step` : ne rien prouver
             return False
 
     def _defer_unpublished(self, state, exc, now):

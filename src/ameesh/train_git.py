@@ -503,6 +503,21 @@ class Repository:
             _branch, ref = self._validate(plan)
             return self._read(land._origin(self.project) or self.project.repo, ref)
 
+    def remote_head(self, plan):
+        """#11051 : la référence distante du plan comme `published`, sans
+        `materialize` ni `_validate` : une tête absente du clone n'empêche pas
+        de prouver qu'elle n'a jamais été poussée. `TrainError` si illisible."""
+        self._guard(plan["target"])
+        if plan["source"] != self.source:
+            raise TrainError("plan source does not match repository")
+        if not (plan.get("branch") or "").startswith("integration/train-"):
+            raise TrainError("plan branch outside the train namespace")
+        ref = "refs/heads/" + plan["branch"]
+        plan_git.check_ref(ref, "train branch")
+        with self.clone.locked():
+            self.clone.ensure()
+            return self._read(land._origin(self.project) or self.project.repo, ref)
+
     def publish(self, plan, *, key, epoch, owner, workflows):
         # Publication itself triggers push workflows. Reject a known stale
         # contract locally, before even updating the remote lease reference.

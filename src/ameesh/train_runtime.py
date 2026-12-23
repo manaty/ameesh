@@ -384,6 +384,11 @@ class Runtime:
         """#6978 : la tête que nomme la référence distante du plan ("" : absente)."""
         return self.repository.published(plan)
 
+    def remote_head(self, plan):
+        """#11051 : la même référence distante, lue sans matérialiser la tête."""
+        self._belongs(plan)
+        return self.repository.remote_head(plan)
+
     def delivered(self, plan):
         """#7885 : chaque membre a-t-il déjà une livraison terminale hors train ?
 
