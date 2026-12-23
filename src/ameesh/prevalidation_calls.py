@@ -634,7 +634,10 @@ def map_for(repo_slug: str, repo: str = "", *, explicit: str = "",
                 continue
             if deadline is not None and deadline.expired():
                 return "", ""
-            tmp = tempfile.mkdtemp(prefix="ameesh-carte-")
+            #: #11052 : le TMPDIR de l'unité release, même après mise en cache
+            #: de `tempfile`.
+            tmp = tempfile.mkdtemp(prefix="ameesh-carte-",
+                                   dir=os.environ.get("TMPDIR") or None)
             got = runner(["gh", "run", "download", str(ident), "--repo", slug, "-n",
                           CARTE_ARTIFACT, "-D", tmp], capture_output=True, text=True,
                          timeout=deadline.timeout(120) if deadline is not None else 120)
@@ -811,7 +814,10 @@ def prepare(repo: str, head: str, base: str, *, map_path: str = "",
         raise prevalidation.PrevalidationError(
             "selection-unsafe", "base de fusion inconnue de %s entre %s et %s"
             % (repo, base[:12], full[:12]))
-    root = tempfile.mkdtemp(prefix="ameesh-prevalidation-")
+    #: #11052 : l'arbre jetable va dans le TMPDIR courant, jamais en dur
+    #: sous /tmp quand l'unité release en pose un.
+    root = tempfile.mkdtemp(prefix="ameesh-prevalidation-",
+                            dir=os.environ.get("TMPDIR") or None)
     tree = os.path.join(root, "tree")
     try:
         proc = _run_git(repo, "worktree", "add", "--detach", tree, full,

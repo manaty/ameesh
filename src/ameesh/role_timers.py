@@ -1096,6 +1096,10 @@ def render_release_service(*, bin_path: str = DEFAULT_BIN) -> str:
     The command fences itself: with ``release.role`` (or ``packet_watch.role``)
     declared, ``ameesh release tick`` runs under ``role run --pass release``
     and a standby candidate exits 0 without a host operation (#5015).
+
+    #11052: the release pass runs ci_parts, prevalidation and train checks
+    that write large temporary trees. They belong in the unit's own on-disk
+    cache directory, cleaned around each pass, never in the shared /tmp.
     """
     binary = _check_bin(bin_path)
     return "\n".join((
@@ -1109,11 +1113,16 @@ def render_release_service(*, bin_path: str = DEFAULT_BIN) -> str:
         "",
         "[Service]",
         "Type=oneshot",
+        "CacheDirectory=ameesh/release",
+        "CacheDirectoryMode=0700",
+        "Environment=TMPDIR=%C/ameesh/release",
         "Environment=PATH=%h/.local/bin:/opt/node/bin:/usr/local/bin:/usr/bin:/bin",
         "EnvironmentFile=%h/.config/ameesh/env",
         "EnvironmentFile=-%h/.config/ameesh/release.env",
         "UnsetEnvironment=PYTHONPATH",
+        "ExecStartPre=-/usr/bin/find %C/ameesh/release -mindepth 1 -delete",
         "ExecStart=%s release tick" % binary,
+        "ExecStopPost=-/usr/bin/find %C/ameesh/release -mindepth 1 -delete",
         # #5450: room for the staging fallback and its rollback, below 12 h
         "TimeoutStartSec=11h30min",
         "TimeoutStopSec=5min",

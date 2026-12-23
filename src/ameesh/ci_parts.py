@@ -655,7 +655,10 @@ def due(project, sha: str, base_sha: str, repo: str, *, cache: str | None = None
     except GitError as exc:
         raise PartsError("cannot read the change set of %s in %s: %s"
                          % (frozen[:12], repo, exc)) from exc
-    tmp = tempfile.mkdtemp(prefix="ameesh-ci-parts-")
+    #: #11052 : suivre le TMPDIR courant, même si `tempfile` l'a déjà mis en
+    #: cache sur /tmp (passage hors tour, tests qui le déplacent).
+    tmp = tempfile.mkdtemp(prefix="ameesh-ci-parts-",
+                           dir=os.environ.get("TMPDIR") or None)
     try:
         root = os.path.join(tmp, "tree")
         #: #2503 : le sélecteur est celui de la base, les déclarations qu'il
