@@ -139,6 +139,7 @@ What the run takes care of:
 ```
 ameesh release staging-needed [--apply]   # merged fixes that hold lots before staging; --apply runs staging without a tag
 ameesh release attest --version V …       # the staging agent attests a handed-over staging
+ameesh release inventory --version V --sha SHA   # the staging agent records the complete staging inventory proof before a tag
 ameesh staging-migrations --repo DIR --sha SHA --project P --file PATH
 ameesh staging-vm-reread --reason TEXT [--json]
 ameesh staging-components [--json] [--no-local] [--reconcile [--dry-run]]

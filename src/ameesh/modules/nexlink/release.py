@@ -20,7 +20,7 @@ import os
 import re
 
 from ... import release_cutoff as rc
-from . import ATTEST_PREFIX, RESERVED_PREFIXES, SKIP_PREFIX
+from . import ATTEST_PREFIX, INVENTORY_PREFIX, RESERVED_PREFIXES, SKIP_PREFIX
 
 #: #7663: the Module provider contract read by the core through the registry.
 #: A module release model may use the durable preview state (a frozen candidate
@@ -1102,17 +1102,12 @@ def workflow_step(project, pending, workflow, *, staging, save, now):
     return True
 
 
-def migration_requirements(project, sha, base):
-    """Only migrations in this release delta; old holes are outside this gate.
-
-    Nexlink migrate.sh: hub skips content-only files; content applies every
-    migration except its explicit skips (147, 178, 333). Source: #3528 releaser.
-    """
-    names = rc._out(project.repo, "diff", "--no-renames", "--name-only", "--diff-filter=AM", base, sha,
-                    "--", "supabase/migrations").splitlines()
+def _migration_requirements_from_names(project, sha, names):
     required = {"hub": [], "content": []}
     for name in names:
-        match = re.search(r"/([0-9]+)[^/]*\.sql$", name)
+        # Only direct migration files are applied by the staging migrator;
+        # rollback helpers and other nested SQL files are not migrations.
+        match = re.fullmatch(r"supabase/migrations/([0-9]+)[^/]*\.sql", name)
         if not match:
             continue
         version = int(match[1])
@@ -1128,11 +1123,763 @@ def migration_requirements(project, sha, base):
     return {target: rows for target, rows in required.items() if rows}
 
 
+def migration_requirements(project, sha, base):
+    """Only migrations in this release delta; old holes are outside this gate.
+
+    Nexlink migrate.sh: hub skips content-only files; content applies every
+    migration except its explicit skips (147, 178, 333). Source: #3528 releaser.
+    """
+    names = rc._git(project.repo, "diff", "--no-renames", "--name-only",
+                    "--diff-filter=AM", base, sha, "--", "supabase/migrations",
+                    check=True).stdout.splitlines()
+    return _migration_requirements_from_names(project, sha, names)
+
+
+def candidate_migration_requirements(project, sha):
+    """Every migration file in the candidate tree, per staging target.
+
+    Used with the live staging ledger to find the real pending inventory of a
+    project without ``staging_handoff`` (#11044): ``main`` does not prove
+    what staging applied.
+    """
+    names = rc._git(project.repo, "ls-tree", "-r", "--name-only", sha,
+                    "--", "supabase/migrations", check=True).stdout.splitlines()
+    return _migration_requirements_from_names(project, sha, names)
+
+
 # Read-only staging migration ledger access, granted only to this release model.
 CHILD_CREDENTIALS = frozenset({"SUPABASE_ACCESS_TOKEN"})
+# #11044: how the pre-tag inventory was proven. A snapshot from before this
+# proof requirement carries no marker and is never trusted as already guarded.
+INVENTORY_LEDGER = "live-ledger"
+INVENTORY_PROOF = "complete-inventory"
+#: Structured evidence schema of the durable preflight journal (#11044).
+INVENTORY_SCHEMA = "ameesh-release-inventory/1"
+#: A complete inventory snapshot is valid at most this long before the tag:
+#: staging must not change between its read and the tag (#11044).
+INVENTORY_MAX_AGE_S = 3600.0
+INVENTORY_CLOCK_SKEW_S = 300.0
+#: Once requested, the pilot is warned after this long without the proof.
+INVENTORY_TIMEOUT_S = 3600.0
 
 
-def migration_rows(project, target, required):
+def _handoff_expected(project, pending):
+    """The handoff recipient of this cutoff: frozen `to`, else configuration.
+
+    A removed configuration leaves a frozen handoff's recipient in force.
+    """
+    handoff = pending.get("handoff") if isinstance(pending, dict) else None
+    if isinstance(handoff, dict) and handoff.get("to"):
+        return str(handoff["to"])
+    return str(getattr(project, "staging_handoff", "") or "")
+
+
+def preflight_source(project_name, version):
+    """The `source` of the durable preflight lot of one cutoff (#11044)."""
+    return "release-preflight:%s:%s" % (project_name, version)
+
+
+def open_preflight_lot(db, project, pending):
+    """The cutoff's durable preflight lot, created once and reserved (#11044).
+
+    It is reserved to the staging agent that reads the staging ledgers and
+    signs the complete inventory proof; the cutoff closes it with the cutoff.
+    """
+    from ... import storage, work
+    expected = _handoff_expected(project, pending)
+    if not expected:
+        raise rc.ReleaseError(
+            "no staging handoff agent to reserve the preflight lot of %s %s"
+            % (project.name, pending.get("version") or "?"))
+    source = preflight_source(project.name, pending["version"])
+    executor = work.check_external_executor(db, expected)
+    with db.transaction() as tx:
+        tx.query("SELECT pg_advisory_xact_lock(hashtextextended(lower(%s), 0))",
+                 (source,))
+        existing = work.open_with_source(tx, source)
+        if existing is not None:
+            return int(existing["id"])
+        created = storage.of(tx).work.add(
+            type="evolution", source=source, app=project.name,
+            title="staging %s %s : préflight d'inventaire staging" % (
+                project.name, pending["version"]),
+            body=("Journal durable de la preuve complète d'inventaire staging "
+                  "exigée avant le tag. Demande écrite par la coupure ; preuve "
+                  "écrite par %s avec `ameesh release inventory`."
+                  % expected),
+            issue_ref=None, workstream=None, assignee=None, budget_usd=None,
+            priority=1, actor=work.SYSTEM_SENDER,
+            note="created by the %s cutoff %s; durable preflight lot reserved "
+                 "to external executor %s" % (
+                     project.name, pending["version"], executor),
+            external_executor=executor, footprint=[])
+    return int(created["id"])
+
+
+def _append_preflight_event(db, lot_id, note, actor, evidence):
+    """Append one structured journal event to the durable preflight lot."""
+    from ... import work, work_lifecycle
+    item = work.get(db, int(lot_id))
+    if item is None:
+        raise rc.ReleaseError("staging preflight lot #%s not found" % lot_id)
+    with db.transaction() as tx:
+        tx.execute("SELECT id FROM work_items WHERE id = %s FOR NO KEY UPDATE",
+                   (int(lot_id),))
+        rows = tx.query(
+            "INSERT INTO work_item_events"
+            " (work_item_id, state, note, actor, evidence)"
+            " VALUES (%s, %s, %s, %s, %s::jsonb)"
+            " RETURNING id, extract(epoch from created_at)::float8 AS created_ts",
+            (int(lot_id), work_lifecycle.phase(item), note, actor,
+             json.dumps(evidence)))
+        tx.execute("UPDATE work_items SET updated_at = now() WHERE id = %s",
+                   (int(lot_id),))
+    row = rows[0] if isinstance(rows, list) and rows else {}
+    return {"id": int(row.get("id") or 0),
+            "created_ts": float(row.get("created_ts") or 0)}
+
+
+def inventory_request_text(project_name, version, pending):
+    """The reserved-note text of one inventory request event (#11044)."""
+    return "%s%s:%s %s" % (
+        INVENTORY_PREFIX, project_name, version,
+        json.dumps({"kind": "request", "sha": pending["sha"],
+                    "cutoff_at": float(pending["cutoff_at"]),
+                    "label": pending.get("label") or ""},
+                   sort_keys=True, separators=(",", ":")))
+
+
+def inventory_text(project_name, version, *, sha, cutoff_at, request_event,
+                   targets):
+    """The reserved-note text of one complete inventory proof (#11044)."""
+    return "%s%s:%s %s" % (
+        INVENTORY_PREFIX, project_name, version,
+        json.dumps({"kind": "inventory", "sha": sha,
+                    "cutoff_at": float(cutoff_at),
+                    "request_event": int(request_event),
+                    "targets": {target: len(targets[target]["rows"])
+                                for target in sorted(targets)}},
+                   sort_keys=True, separators=(",", ":")))
+
+
+def write_inventory_request(db, project, pending, *, lot_id=None):
+    """Write the cutoff's inventory request on its durable preflight lot."""
+    from ... import work
+    if lot_id is None:
+        lot_id = open_preflight_lot(db, project, pending)
+    evidence = {"schema": INVENTORY_SCHEMA, "kind": "request",
+                "project": project.name, "version": pending["version"],
+                "sha": pending["sha"], "cutoff_at": float(pending["cutoff_at"]),
+                "label": pending.get("label") or "",
+                "actor": work.SYSTEM_SENDER}
+    written = _append_preflight_event(
+        db, int(lot_id),
+        inventory_request_text(project.name, pending["version"], pending),
+        work.SYSTEM_SENDER, evidence)
+    return dict(written, evidence=evidence, actor=work.SYSTEM_SENDER)
+
+
+def _clean_ledger_rows(rows, target):
+    """Validate the complete `schema_migrations` read of one staging target."""
+    if not isinstance(rows, list):
+        raise rc.ReleaseError("staging migration ledger malformed: " + target)
+    cleaned = []
+    seen = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            raise rc.ReleaseError("staging migration ledger malformed: " + target)
+        version = row.get("version")
+        if isinstance(version, bool) or not isinstance(version, int):
+            if isinstance(version, float):
+                if not version.is_integer():
+                    raise rc.ReleaseError(
+                        "staging migration ledger malformed: " + target)
+            try:
+                version = int(version)
+            except (TypeError, ValueError) as exc:
+                raise rc.ReleaseError(
+                    "staging migration ledger malformed: " + target) from exc
+        if version in seen:
+            raise rc.ReleaseError(
+                "staging migration ledger malformed: duplicate version %s on %s"
+                % (version, target))
+        seen.add(version)
+        name = row.get("name")
+        checksum = row.get("checksum")
+        if name is None:
+            name = ""
+        if checksum is None:
+            checksum = ""
+        if not isinstance(name, str) or not isinstance(checksum, str):
+            raise rc.ReleaseError("staging migration ledger malformed: " + target)
+        cleaned.append({"version": version, "name": name, "checksum": checksum})
+    cleaned.sort(key=lambda row: row["version"])
+    return cleaned
+
+
+def _inventory_digest(targets):
+    normalized = {
+        target: {"project_ref": targets[target]["project_ref"],
+                 "complete": targets[target]["complete"],
+                 "rows": targets[target]["rows"]}
+        for target in sorted(targets)}
+    return hashlib.sha256(_canonical(normalized).encode()).hexdigest()
+
+
+def inventory(db, project, *, version, sha, actor):
+    """Read the complete staging ledgers and sign the pre-tag proof (#11044).
+
+    The staging agent (`staging_handoff`) runs it in answer to a cutoff's
+    request on the durable preflight lot. It reads `public.schema_migrations`
+    on both staging targets (read-only), records the complete inventories
+    bound to project, target identifiers, candidate SHA, cutoff and request,
+    and returns the event written. It never modifies staging.
+    """
+    from ... import work
+    from ...db import DbError
+    version_key(version)
+    if not isinstance(sha, str) or not _SHA.fullmatch(sha):
+        raise rc.ReleaseError(
+            "inventory --sha: the full frozen candidate commit is required")
+    expected = str(getattr(project, "staging_handoff", "") or "")
+    if not expected:
+        raise rc.ReleaseError(
+            "%s has no staging_handoff: its cutoff reads the live staging ledger "
+            "and needs no inventory proof" % project.name)
+    if actor != expected:
+        raise rc.ReleaseError(
+            "staging inventory is signed by the staging agent %s, not %s"
+            % (expected, actor or "?"))
+    try:
+        lot = work.open_with_source(db, preflight_source(project.name, version))
+        if lot is None:
+            raise rc.ReleaseError(
+                "no open staging inventory request for %s %s at %s; the cutoff "
+                "requests it before the tag"
+                % (project.name, version, sha[:12]))
+        lot_id = int(lot["id"])
+        events = work.events_noted(db, lot_id, INVENTORY_PREFIX)
+    except (DbError, work.WorkError) as exc:
+        raise rc.ReleaseError(
+            "staging preflight journal unreadable: %s" % exc) from exc
+    requests = []
+    latest_request = None
+    for row in events:
+        parsed = _inventory_event(row, project.name, version)
+        if not parsed:
+            continue
+        kind, evidence, event_actor = parsed
+        if kind != "request" or event_actor != work.SYSTEM_SENDER:
+            continue
+        item = (int(row["id"]), evidence)
+        latest_request = item if latest_request is None or item[0] > latest_request[0] else latest_request
+        if evidence.get("sha") == sha:
+            requests.append(item)
+    if not requests:
+        raise rc.ReleaseError(
+            "no staging inventory request for %s %s at %s on preflight lot #%d"
+            % (project.name, version, sha[:12], lot_id))
+    request_id, request = max(requests, key=lambda item: item[0])
+    if latest_request is not None and latest_request[0] != request_id:
+        raise rc.ReleaseError(
+            "the latest staging inventory request names %s, not %s"
+            % (str(latest_request[1].get("sha") or "?")[:12], sha[:12]))
+    cutoff_at = request.get("cutoff_at")
+    if (isinstance(cutoff_at, bool)
+            or not isinstance(cutoff_at, (int, float))):
+        raise rc.ReleaseError(
+            "staging inventory request cutoff is unreadable on lot #%d" % lot_id)
+    targets = {}
+    for target in sorted(STAGING_DATABASES):
+        rows = _ledger_query(
+            project, target,
+            "select version,name,checksum from public.schema_migrations order by version")
+        targets[target] = {
+            "project_ref": STAGING_DATABASES[target],
+            "complete": True,
+            "rows": _clean_ledger_rows(rows, target)}
+    evidence = {
+        "schema": INVENTORY_SCHEMA, "kind": "inventory",
+        "project": project.name, "version": version, "sha": sha,
+        "cutoff_at": float(cutoff_at), "request_event": int(request_id),
+        "actor": actor, "targets": targets, "digest": _inventory_digest(targets)}
+    try:
+        written = _append_preflight_event(
+            db, lot_id,
+            inventory_text(project.name, version, sha=sha, cutoff_at=cutoff_at,
+                           request_event=request_id, targets=targets),
+            actor, evidence)
+    except DbError as exc:
+        raise rc.ReleaseError(
+            "staging preflight journal unavailable: %s" % exc) from exc
+    return dict(written, lot=lot_id, evidence=evidence, targets=targets)
+
+
+def _event_evidence(row):
+    evidence = row.get("evidence")
+    if isinstance(evidence, str):
+        try:
+            evidence = json.loads(evidence)
+        except ValueError:
+            return None
+    return evidence if isinstance(evidence, dict) else None
+
+
+def _inventory_event(row, project_name, version):
+    """(kind, evidence, actor) of a well-formed inventory journal event, else None."""
+    evidence = _event_evidence(row)
+    if not evidence:
+        return None
+    if (evidence.get("schema") != INVENTORY_SCHEMA
+            or evidence.get("project") != project_name
+            or evidence.get("version") != version
+            or evidence.get("kind") not in ("request", "inventory")):
+        return None
+    actor = str(row.get("actor") or "")
+    if not actor or evidence.get("actor") != actor:
+        return None
+    return str(evidence["kind"]), evidence, actor
+
+
+def _event_moment(row):
+    try:
+        return float(row.get("created_ts"))
+    except (TypeError, ValueError):
+        return None
+
+
+def _same_moment(left, right):
+    if isinstance(left, bool) or isinstance(right, bool):
+        return False
+    if not isinstance(left, (int, float)) or not isinstance(right, (int, float)):
+        return False
+    return abs(float(left) - float(right)) <= 1e-6
+
+
+def _validated_inventory_targets(evidence):
+    targets = evidence.get("targets")
+    if not isinstance(targets, dict) or set(targets) != set(STAGING_DATABASES):
+        raise rc.ReleaseError(
+            "staging inventory proof must declare both staging targets %s explicitly"
+            % ", ".join(sorted(STAGING_DATABASES)))
+    normalized = {}
+    rows = {}
+    for target in sorted(STAGING_DATABASES):
+        entry = targets[target]
+        if not isinstance(entry, dict):
+            raise rc.ReleaseError(
+                "staging inventory proof target %s is malformed" % target)
+        if entry.get("complete") is not True:
+            raise rc.ReleaseError(
+                "staging inventory proof target %s is not marked complete" % target)
+        if entry.get("project_ref") != STAGING_DATABASES[target]:
+            raise rc.ReleaseError(
+                "staging inventory proof target %s identifies project_ref %r, "
+                "not the staging project %s"
+                % (target, entry.get("project_ref"), STAGING_DATABASES[target]))
+        try:
+            clean = _clean_ledger_rows(entry.get("rows"), target)
+        except rc.ReleaseError as exc:
+            raise rc.ReleaseError(
+                "staging inventory proof target %s rows unreadable: %s"
+                % (target, exc)) from exc
+        normalized[target] = {"project_ref": STAGING_DATABASES[target],
+                              "complete": True, "rows": clean}
+        rows[target] = clean
+    digest = evidence.get("digest")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise rc.ReleaseError(
+            "staging inventory proof digest missing or malformed")
+    if digest != _inventory_digest(normalized):
+        raise rc.ReleaseError(
+            "staging inventory proof digest does not match its rows")
+    return rows, digest
+
+
+def _preflight_lot_events(db, project, version):
+    from ... import work
+    lot = work.open_with_source(db, preflight_source(project.name, version))
+    if lot is None:
+        return None, []
+    lot_id = int(lot["id"])
+    return lot_id, work.events_noted(db, lot_id, INVENTORY_PREFIX)
+
+
+def _proof_metadata(proof):
+    return {key: proof[key] for key in (
+        "schema", "project", "version", "sha", "cutoff_at", "request_event",
+        "snapshot_event", "requested_at", "taken_at", "targets", "digest")
+        if key in proof}
+
+
+def _latest_inventory_request(project, version, events):
+    """The latest well-formed cutoff request on the preflight journal (#11044)."""
+    from ... import work
+    requests = []
+    for row in events or ():
+        parsed = _inventory_event(row, project.name, version)
+        if not parsed:
+            continue
+        kind, evidence, actor = parsed
+        if kind != "request" or actor != work.SYSTEM_SENDER:
+            continue
+        requests.append((int(row.get("id") or 0), row, evidence))
+    if not requests:
+        return None
+    return max(requests, key=lambda item: item[0])
+
+
+def _proof_from_events(project, pending, events, *, now):
+    """The valid complete inventory proof of `pending` on these events, or None.
+
+    A proof is bound to the latest request for this exact candidate and cutoff;
+    the latest proof attempt of the authorized staging agent is the snapshot.
+    An authorized attempt that is unreadable, incomplete, stale or superseded
+    by a later request raises `ReleaseError` so the cutoff refuses before any
+    tag. A proof from another author is never trusted.
+    """
+    from ... import work
+    version = pending["version"]
+    expected = _handoff_expected(project, pending)
+    if not expected:
+        raise rc.ReleaseError("no staging handoff agent for %s %s"
+                              % (project.name, version))
+    events = sorted(events or (), key=lambda row: int(row.get("id") or 0))
+    request = _latest_inventory_request(project, version, events)
+    if request is None:
+        return None
+    request_id, request_row, request_evidence = request
+    if (request_evidence.get("sha") != pending["sha"]
+            or not _same_moment(request_evidence.get("cutoff_at"),
+                                pending["cutoff_at"])):
+        # The latest request serves another candidate/cutoff; the caller
+        # writes this cutoff's own request before waiting for its proof.
+        return None
+    request_ts = _event_moment(request_row)
+    if request_ts is None:
+        raise rc.ReleaseError("staging inventory request event has no timestamp")
+    # Every event of the staging agent under the reserved prefix is an answer
+    # attempt: an unreadable one is a refusal, never silently ignored.
+    attempts = [row for row in events
+                if str(row.get("actor") or "") == expected]
+    if not attempts:
+        return None
+    after = [row for row in attempts if int(row.get("id") or 0) > request_id]
+    if not after:
+        raise rc.ReleaseError(
+            "staging inventory proof (event #%d) predates its request (stale)"
+            % int(attempts[-1].get("id") or 0))
+    snapshot_row = after[-1]
+    snapshot_id = int(snapshot_row.get("id") or 0)
+    parsed = _inventory_event(snapshot_row, project.name, version)
+    if not parsed or parsed[0] != "inventory":
+        raise rc.ReleaseError(
+            "staging inventory proof (event #%d) is unreadable" % snapshot_id)
+    _kind, evidence, _actor = parsed
+    if int(evidence.get("request_event") or 0) != request_id:
+        raise rc.ReleaseError(
+            "staging inventory proof (event #%d) answers request #%s, not the "
+            "cutoff's request #%d"
+            % (snapshot_id, evidence.get("request_event"), request_id))
+    if evidence.get("sha") != pending["sha"]:
+        raise rc.ReleaseError(
+            "staging inventory proof (event #%d) names candidate %s, not %s"
+            % (snapshot_id, str(evidence.get("sha") or "?")[:12],
+               pending["sha"][:12]))
+    if not _same_moment(evidence.get("cutoff_at"), pending["cutoff_at"]):
+        raise rc.ReleaseError(
+            "staging inventory proof (event #%d) names another cutoff than %s"
+            % (snapshot_id, pending.get("label") or pending["cutoff_at"]))
+    rows, digest = _validated_inventory_targets(evidence)
+    taken = _event_moment(snapshot_row)
+    if taken is None:
+        raise rc.ReleaseError("staging inventory proof event has no timestamp")
+    if taken + 1e-6 < request_ts:
+        raise rc.ReleaseError("staging inventory proof predates its request (stale)")
+    if now is not None:
+        if taken - float(now) > INVENTORY_CLOCK_SKEW_S:
+            raise rc.ReleaseError("staging inventory proof is dated in the future")
+        if float(now) - taken > INVENTORY_MAX_AGE_S:
+            raise rc.ReleaseError(
+                "staging inventory proof is stale: read %.0f s before the tag "
+                "(max %.0f s)" % (float(now) - taken, INVENTORY_MAX_AGE_S))
+    later = []
+    for row in events:
+        row_id = int(row.get("id") or 0)
+        if row_id <= snapshot_id:
+            continue
+        actor = str(row.get("actor") or "")
+        if actor == expected:
+            later.append(row_id)
+            continue
+        parsed_other = _inventory_event(row, project.name, version)
+        if (actor == work.SYSTEM_SENDER and parsed_other
+                and parsed_other[0] == "request"):
+            later.append(row_id)
+    if later:
+        raise rc.ReleaseError(
+            "staging inventory proof (event #%d) is superseded by a later "
+            "preflight event #%d" % (snapshot_id, max(later)))
+    return {
+        "schema": INVENTORY_SCHEMA, "project": project.name, "version": version,
+        "sha": pending["sha"], "cutoff_at": float(pending["cutoff_at"]),
+        "request_event": request_id, "snapshot_event": snapshot_id,
+        "requested_at": request_ts, "taken_at": taken,
+        "targets": {target: STAGING_DATABASES[target]
+                    for target in sorted(STAGING_DATABASES)},
+        "digest": digest, "rows": rows}
+
+
+def read_inventory_proof(project, pending, *, db, now=None):
+    """The cutoff's validated complete inventory proof, or None if not yet written."""
+    from ... import work
+    from ...db import DbError
+    if db is None:
+        raise rc.ReleaseError("staging inventory proof requires the journal database")
+    try:
+        _lot, events = _preflight_lot_events(db, project, pending["version"])
+    except (DbError, work.WorkError) as exc:
+        raise rc.TransientReleaseError(
+            "staging preflight journal unreadable: %s" % exc) from exc
+    return _proof_from_events(project, pending, events, now=now)
+
+
+def complete_inventory_requirements(project, sha, inventory_rows):
+    """Candidate migrations absent from a complete staging inventory (#11044).
+
+    `inventory_rows` maps each staging target to its ledger rows (version,
+    name, checksum). A candidate version already applied with another name or
+    checksum is a divergence refused before tag, never silently skipped.
+    """
+    candidates = candidate_migration_requirements(project, sha)
+    required = {}
+    for target in candidates:
+        ledger = {row["version"]: row
+                  for row in (inventory_rows.get(target) or ())}
+        pending = []
+        for row in candidates[target]:
+            applied = ledger.get(row["version"])
+            if applied is None:
+                pending.append(row)
+                continue
+            if (applied.get("name") != row["name"]
+                    or applied.get("checksum") != row["checksum"]):
+                raise rc.ReleaseError(
+                    "staging migration ledger divergence on %s: version %s is "
+                    "applied as %s (%s…), candidate has %s (%s…)"
+                    % (target, row["version"], applied.get("name"),
+                       str(applied.get("checksum") or "")[:12], row["name"],
+                       row["checksum"][:12]))
+        if pending:
+            required[target] = pending
+    return required
+
+
+def _required_from_payload(migrations):
+    """Group the stored pending migration rows by target, or None if malformed."""
+    if not isinstance(migrations, list):
+        return None
+    required = {}
+    seen = set()
+    for row in migrations:
+        if not isinstance(row, dict):
+            return None
+        target = row.get("target")
+        version = row.get("version")
+        name = row.get("name")
+        checksum = row.get("checksum")
+        if (target not in STAGING_DATABASES or isinstance(version, bool)
+                or not isinstance(version, int)
+                or not isinstance(name, str) or not isinstance(checksum, str)):
+            return None
+        key = (target, version)
+        if key in seen:
+            return None
+        seen.add(key)
+        required.setdefault(target, []).append(
+            {"version": version, "name": name, "checksum": checksum})
+    return required
+
+
+def _preflight_valid(project, pending, stored, *, handoff_mode, now=None,
+                     enforce_freshness=False):
+    """Whether the stored preflight payload is this candidate's complete guard."""
+    if not isinstance(stored, dict) or stored.get("staging_migration_guard") is not True:
+        return False
+    if stored.get("migration_sha") != pending.get("sha"):
+        return False
+    if _required_from_payload(stored.get("migrations")) is None:
+        return False
+    if not handoff_mode:
+        return stored.get("migration_inventory") == INVENTORY_LEDGER
+    if stored.get("migration_inventory") != INVENTORY_PROOF:
+        return False
+    proof = stored.get("inventory_proof")
+    if not isinstance(proof, dict):
+        return False
+    if (proof.get("schema") != INVENTORY_SCHEMA
+            or proof.get("project") != project.name
+            or proof.get("version") != pending.get("version")):
+        return False
+    if not _same_moment(proof.get("cutoff_at"), pending.get("cutoff_at")):
+        return False
+    sha = proof.get("sha")
+    if not isinstance(sha, str) or not _SHA.fullmatch(sha):
+        return False
+    expected_sha = pending.get("inventory_proof_sha") or pending.get("sha")
+    if sha != expected_sha:
+        return False
+    request_event = proof.get("request_event")
+    snapshot_event = proof.get("snapshot_event")
+    for value in (request_event, snapshot_event):
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            return False
+    if snapshot_event <= request_event:
+        return False
+    taken = proof.get("taken_at")
+    if isinstance(taken, bool) or not isinstance(taken, (int, float)):
+        return False
+    targets = proof.get("targets")
+    if (not isinstance(targets, dict)
+            or set(targets) != set(STAGING_DATABASES)
+            or any(targets[target] != STAGING_DATABASES[target]
+                   for target in STAGING_DATABASES)):
+        return False
+    digest = proof.get("digest")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        return False
+    if enforce_freshness and now is not None:
+        if float(now) - float(taken) > INVENTORY_MAX_AGE_S:
+            return False
+        if float(taken) - float(now) > INVENTORY_CLOCK_SKEW_S:
+            return False
+    return True
+
+
+def _inventory_request_body(project, pending, lot_id, request_id):
+    expected = _handoff_expected(project, pending)
+    command = ("ameesh release inventory --project %s --version %s --sha %s"
+               % (project.name, pending["version"], pending["sha"]))
+    return (
+        "Nexlink %s : inventaire staging complet requis avant le tag de %s "
+        "(coupure %s, lot de préflight #%d, demande #%d).\n"
+        "Depuis la session de %s : lire les journaux staging hub et content "
+        "(lecture seule, sans modifier le staging) puis enregistrer la preuve "
+        "complète :\n%s\n"
+        "La preuve doit lier le projet, les identifiants des deux cibles, le SHA "
+        "candidat et la coupure ; elle n'est valable que %d min après sa lecture "
+        "et aucune migration staging ne doit changer entre la lecture et le tag. "
+        "Sans preuve fraîche et complète, la coupure refuse de taguer."
+        % (pending["version"], str(pending["sha"])[:12],
+           pending.get("label") or "?", lot_id, request_id, expected,
+           command, int(INVENTORY_MAX_AGE_S // 60)))
+
+
+def acquire_inventory_proof(cfg, db, project, pending, *, now, save):
+    """Request or read the cutoff's complete staging inventory proof (#11044).
+
+    Returns {"waiting": True} while the staging agent has not produced a valid
+    proof (the request is durable on the preflight lot and announced to it),
+    else {"proof": <validated snapshot with rows>}. An unreadable, incomplete
+    or stale proof raises `ReleaseError` so no tag is published.
+    """
+    from ... import work
+    from ...db import DbError
+    if db is None:
+        raise rc.ReleaseError(
+            "staging inventory proof requires the journal database")
+    expected = _handoff_expected(project, pending)
+    if not expected:
+        raise rc.ReleaseError(
+            "no staging handoff agent for the staging inventory proof of %s %s"
+            % (project.name, pending["version"]))
+    try:
+        lot_id, events = _preflight_lot_events(db, project, pending["version"])
+    except (DbError, work.WorkError) as exc:
+        raise rc.TransientReleaseError(
+            "staging preflight journal unreadable: %s" % exc) from exc
+    proof = _proof_from_events(project, pending, events, now=now)
+    if proof is not None:
+        pending["preflight_lot"] = int(lot_id)
+        pending["inventory_proof_sha"] = proof["sha"]
+        if isinstance(pending.get("inventory_request"), dict):
+            pending["inventory_request"]["proof_event"] = int(proof["snapshot_event"])
+        save()
+        return {"proof": proof}
+    latest = _latest_inventory_request(project, pending["version"], events)
+    request_row = None
+    if latest is not None:
+        _request_id, candidate_row, request_evidence = latest
+        if (request_evidence.get("sha") == pending["sha"]
+                and _same_moment(request_evidence.get("cutoff_at"),
+                                 pending["cutoff_at"])):
+            request_row = candidate_row
+    state = pending.get("inventory_request")
+    if (request_row is None or not isinstance(state, dict)
+            or state.get("event") != int(request_row.get("id") or 0)
+            or state.get("sha") != pending["sha"]
+            or state.get("lot") != lot_id):
+        if request_row is not None:
+            pending["inventory_request"] = state = {
+                "event": int(request_row["id"]), "lot": int(lot_id),
+                "version": pending["version"], "sha": pending["sha"],
+                "cutoff_at": float(pending["cutoff_at"]),
+                "requested_at": _event_moment(request_row) or float(now),
+                "reported": False, "overdue_at": None}
+        else:
+            if lot_id is None:
+                try:
+                    lot_id = open_preflight_lot(db, project, pending)
+                except DbError as exc:
+                    raise rc.TransientReleaseError(
+                        "staging preflight journal unreadable: %s" % exc) from exc
+                except work.WorkError as exc:
+                    raise rc.ReleaseError(
+                        "staging preflight journal unavailable: %s" % exc) from exc
+            try:
+                created = write_inventory_request(db, project, pending,
+                                                  lot_id=lot_id)
+            except DbError as exc:
+                raise rc.TransientReleaseError(
+                    "staging preflight journal unreadable: %s" % exc) from exc
+            pending["inventory_request"] = state = {
+                "event": int(created["id"]), "lot": int(lot_id),
+                "version": pending["version"], "sha": pending["sha"],
+                "cutoff_at": float(pending["cutoff_at"]),
+                "requested_at": float(created.get("created_ts") or now),
+                "reported": False, "overdue_at": None}
+        pending["preflight_lot"] = int(lot_id)
+        save()
+    elif pending.get("preflight_lot") != lot_id:
+        pending["preflight_lot"] = int(lot_id)
+        save()
+    if not state.get("reported"):
+        delivery = _announce(
+            cfg, db, project,
+            _inventory_request_body(project, pending, int(lot_id),
+                                    int(state["event"])),
+            dict(pending, result="waiting-inventory", inventory_request=state),
+            urgent=False, info=True, also=(expected,))
+        if _handoff_delivered(delivery, expected):
+            state["reported"] = True
+            save()
+    if (float(now) >= float(state.get("requested_at") or 0) + INVENTORY_TIMEOUT_S
+            and not state.get("overdue_at")):
+        state["overdue_at"] = float(now)
+        save()
+        _announce(
+            cfg, db, project,
+            "Nexlink %s : preuve d'inventaire staging toujours absente après %d "
+            "min (demande #%d, lot #%d, SHA %s). Commande : ameesh release "
+            "inventory --project %s --version %s --sha %s"
+            % (pending["version"], int(INVENTORY_TIMEOUT_S // 60),
+               int(state["event"]), int(lot_id), str(pending["sha"])[:12],
+               project.name, pending["version"], pending["sha"]),
+            dict(pending, result="inventory-overdue"), urgent=True)
+    return {"waiting": True}
+
+
+def _ledger_query(project, target, sql):
     """Read-only query to the literal staging project, no caller-selected URL."""
     token = os.environ.get("SUPABASE_ACCESS_TOKEN", "")
     if not token:
@@ -1146,8 +1893,6 @@ def migration_rows(project, target, required):
             pass
     if not token:
         raise rc.ReleaseError("staging migration ledger credential unavailable; API dispatch refused")
-    sql = ("select version,name,applied_by,checksum,applied_at from public.schema_migrations "
-           "where version in (%s)" % ",".join(str(row["version"]) for row in required))
     request = urllib.request.Request(
         "https://api.supabase.com/v1/projects/" + STAGING_DATABASES[target] + "/database/query",
         data=json.dumps({"query": sql}).encode(),
@@ -1157,6 +1902,50 @@ def migration_rows(project, target, required):
             return json.load(response)
     except (OSError, ValueError) as exc:
         raise rc.ReleaseError("staging migration ledger unreadable; API dispatch refused") from exc
+
+
+def migration_rows(project, target, required):
+    if not required:
+        return []
+    sql = ("select version,name,applied_by,checksum,applied_at from public.schema_migrations "
+           "where version in (%s)" % ",".join(str(row["version"]) for row in required))
+    return _ledger_query(project, target, sql)
+
+
+def ledger_versions(project, target):
+    """Versions applied on the live staging ledger (proof without handoff)."""
+    rows = _ledger_query(project, target,
+                         "select version from public.schema_migrations")
+    if not isinstance(rows, list):
+        raise rc.ReleaseError("staging migration ledger malformed: " + target)
+    versions = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            raise rc.ReleaseError("staging migration ledger malformed: " + target)
+        try:
+            versions.add(int(row.get("version")))
+        except (TypeError, ValueError) as exc:
+            raise rc.ReleaseError(
+                "staging migration ledger malformed: " + target) from exc
+    return versions
+
+
+def live_pending_requirements(project, sha):
+    """Candidate migrations not on the live staging ledger, per target.
+
+    Without ``staging_handoff`` the release host reads the staging ledger
+    itself: that ledger, not the pinned ``main``, proves which candidate
+    migrations are pending (#11044).
+    """
+    candidates = candidate_migration_requirements(project, sha)
+    required = {}
+    for target in candidates:
+        applied = ledger_versions(project, target)
+        pending = [row for row in candidates[target]
+                   if row["version"] not in applied]
+        if pending:
+            required[target] = pending
+    return required
 
 
 def migration_gate(cfg, project, pending):
@@ -1405,15 +2194,38 @@ def decision_authentic(row, project_name, version, kind):
             and evidence.get("actor") == (row.get("actor") or "") and bool(row.get("actor")))
 
 
-def verify_attestation(project, pending, data):
-    """("ok", evidence) | ("wait", why) | ("reject", why), without credential."""
+def verify_attestation(project, pending, data, *, cfg=None, db=None):
+    """("ok", evidence) | ("wait", why) | ("reject", why), without credential.
+
+    The migrations due are the pending staging inventory proven before the tag
+    from a complete inventory snapshot (#11044); an old delta attestation is
+    never an initial proof, and a candidate whose stored preflight carries no
+    complete inventory proof is refused.
+    """
     sha, version = pending["sha"], pending["version"]
     if data["sha"] != sha:
         return "reject", "attested commit %s is not the frozen candidate %s" % (
             data["sha"][:12], sha[:12])
+    stored = pending.get("handoff_preflight")
+    if not _preflight_valid(project, pending, stored, handoff_mode=True):
+        return "reject", ("no verified complete staging inventory proof for %s %s; "
+                          "the cutoff must run its inventory preflight before "
+                          "tagging" % (project.name, version))
+    required = _required_from_payload(stored.get("migrations"))
+    if required is None:
+        return "reject", "staging inventory preflight payload unreadable"
+    candidates = candidate_migration_requirements(project, sha)
+    for target, rows in required.items():
+        frozen = {row["version"]: row for row in candidates.get(target) or ()}
+        for row in rows:
+            match = frozen.get(row["version"])
+            if (match is None or match.get("name") != row["name"]
+                    or match.get("checksum") != row["checksum"]):
+                return "reject", ("pending migration %s on %s is not the frozen "
+                                  "candidate file" % (row["name"], target))
     attested = {(row["target"], int(row["version"])): row.get("checksum") or ""
                 for row in data.get("migrations") or ()}
-    for target, rows in migration_requirements(project, sha, pending["main"]).items():
+    for target, rows in required.items():
         for row in rows:
             checksum = attested.get((target, row["version"]))
             if checksum is None:
@@ -1488,48 +2300,107 @@ def _handoff_delivered(delivery, recipient) -> bool:
     return bool(recipient and isinstance(delivery, dict) and delivery.get(recipient))
 
 
-def staging_migration_preflight(project, pending, required):
-    """Advisory only: the Git delta is not the applicator's pending inventory.
+def staging_migration_preflight(project, pending, required, *, cfg=None, db=None):
+    """The applicator's blocking staging-migration guard before the tag (#11044).
 
-    No staging or ameesh proof-store access is made from this handoff reader.
-    The applicator uses `ameesh staging-migrations` for the blocking check.
+    Calls the single guard shared with the applicator,
+    `release_cutoff.staging_migration_guard` (which evaluates
+    `staging_migrations.check_inventory` on the frozen candidate tree):
+    declarations in `.ameesh/staging-migrations.json`, checksums, restores,
+    trigger fields and signed owner decisions incl. `approved_sha256`. A
+    refused migration raises `rc.ReleaseError` naming it and what is missing;
+    a decision still pending is a refusal. `required` is the pending staging
+    inventory (from the complete staging inventory proof, #11044), not only
+    the delta from `main`; the live staging ledger is still read by the
+    applicator.
     """
-    from ... import staging_migrations as sm
     if not required:
         return []
-    try:
-        tree = sm.GitTree(project.repo, pending["sha"])
-        policy = tree.policy()
-        found = {}
-        for rows in required.values():
-            for row in rows:
-                path = "supabase/migrations/" + row["name"] + ".sql"
-                if path in found:
-                    continue
-                result = sm.classify(tree.read(path).decode("utf-8"), policy)
-                found[path] = dict(path=path, checksum=row["checksum"],
-                                   classification=result.kind, reasons=list(result.reasons),
-                                   warning=("" if result.kind == "additive" else
-                                            "applicator must verify declaration/proof if pending"))
-        return list(found.values())
-    except (sm.Refused, UnicodeError) as exc:
-        return [dict(classification="unknown", warning=str(exc))]
+    paths = sorted({"supabase/migrations/" + row["name"] + ".sql"
+                    for rows in required.values() for row in rows})
+    report = rc.staging_migration_guard(
+        project.name, project.repo, pending["sha"], paths, cfg=cfg, db=db)
+    found = []
+    for row in report.get("files") or []:
+        if not isinstance(row, dict) or not row.get("path"):
+            continue
+        item = dict(path=row["path"], checksum=row.get("checksum", ""),
+                    classification=row.get("classification", "unknown"),
+                    reasons=list(row.get("reasons") or []), warning="")
+        if row.get("warnings"):
+            item["warnings"] = list(row["warnings"])
+        found.append(item)
+    return found
 
 
-def handoff_preflight(project, pending):
-    """B1 dev3: every check that can refuse a handoff, run before the tag.
+def _preflight_payload(required, classified, *, inventory=None, proof=None,
+                       migration_sha=None):
+    payload = {"migration_safety": classified,
+               "migrations": [{"target": target, "version": row["version"],
+                               "name": row["name"], "checksum": row["checksum"]}
+                              for target, entries in sorted(required.items())
+                              for row in entries],
+               "staging_migration_guard": True}
+    if inventory in (INVENTORY_PROOF, INVENTORY_LEDGER):
+        payload["migration_inventory"] = inventory
+    if isinstance(migration_sha, str) and _SHA.fullmatch(migration_sha):
+        payload["migration_sha"] = migration_sha
+    if inventory == INVENTORY_PROOF and isinstance(proof, dict):
+        payload["inventory_proof"] = _proof_metadata(proof)
+    return payload
 
-    The frozen staging workflows (closed list, deploy jobs) and the delta's
-    migrations; a refusal here leaves no tag and no orphan cutoff."""
+
+def handoff_preflight(project, pending, *, cfg=None, db=None, proof=None,
+                      now=None):
+    """B1 dev3 / #11044: every check that can refuse a handoff, run before the tag.
+
+    The frozen staging workflows (closed list, deploy jobs) and the pending
+    staging migrations through the blocking staging guard; a refusal here
+    leaves no tag, no handoff and no orphan cutoff. With `staging_handoff`,
+    the pending inventory comes from the staging agent's complete inventory
+    proof bound to this candidate and cutoff (never from a Git anchor or an
+    old delta attestation). Without handoff, the live staging ledger is read.
+    """
     for workflow in STAGING_WORKFLOWS:
         staging_jobs(project, pending["sha"], workflow)
-    required = migration_requirements(project, pending["sha"], pending["main"])
-    classified = staging_migration_preflight(project, pending, required)
-    return {"migration_safety": classified,
-            "migrations": [{"target": target, "version": row["version"],
-                            "name": row["name"], "checksum": row["checksum"]}
-                           for target, entries in sorted(required.items())
-                           for row in entries]}
+    if _handoff_expected(project, pending):
+        if proof is None:
+            proof = read_inventory_proof(project, pending, db=db, now=now)
+            if proof is None:
+                raise rc.ReleaseError(
+                    "no complete staging inventory proof for %s %s at %s; the "
+                    "cutoff must request `ameesh release inventory` before tagging"
+                    % (project.name, pending.get("version") or "?",
+                       str(pending.get("sha") or "?")[:12]))
+        if not isinstance(proof, dict):
+            raise rc.ReleaseError(
+                "staging inventory proof unreadable for %s %s"
+                % (project.name, pending.get("version") or "?"))
+        if (proof.get("schema") != INVENTORY_SCHEMA
+                or proof.get("project") != project.name
+                or proof.get("version") != pending.get("version")
+                or proof.get("sha") != pending.get("sha")
+                or not _same_moment(proof.get("cutoff_at"),
+                                    pending.get("cutoff_at"))):
+            raise rc.ReleaseError(
+                "staging inventory proof does not bind %s %s candidate %s at "
+                "cutoff %s" % (project.name, pending.get("version") or "?",
+                               str(pending.get("sha") or "?")[:12],
+                               pending.get("label") or pending.get("cutoff_at")))
+        rows = proof.get("rows")
+        if not isinstance(rows, dict):
+            raise rc.ReleaseError("staging inventory proof has no target rows")
+        required = complete_inventory_requirements(project, pending["sha"], rows)
+        classified = staging_migration_preflight(project, pending, required,
+                                                 cfg=cfg, db=db)
+        return _preflight_payload(required, classified,
+                                  inventory=INVENTORY_PROOF, proof=proof,
+                                  migration_sha=pending["sha"])
+    required = live_pending_requirements(project, pending["sha"])
+    classified = staging_migration_preflight(project, pending, required,
+                                             cfg=cfg, db=db)
+    return _preflight_payload(required, classified, inventory=INVENTORY_LEDGER,
+                              migration_sha=pending["sha"])
 
 
 def _json_object(repo, rev, path):
@@ -1742,12 +2613,32 @@ def retag(cfg, db, project, *, version, sha, reason, actor, now):
                     raise rc.ReleaseError(
                         "retag CI has no successful final run for " + workflow)
                 evidence.append(rows[0])
-        requirements = migration_requirements(project, sha, pending["main"])
-        preflight = handoff_preflight(project, candidate)
+        stored = pending.get("handoff_preflight")
+        if not _preflight_valid(project, pending, stored, handoff_mode=True):
+            raise rc.ReleaseError(
+                "retag requires the cutoff's complete staging inventory proof")
+        requirements = _required_from_payload(stored.get("migrations"))
+        if requirements is None:
+            raise rc.ReleaseError(
+                "retag: staging inventory preflight payload unreadable")
+        proof = stored["inventory_proof"]
+        # A re-tag never changes the frozen migration tree (the allowed delta
+        # paths exclude supabase/migrations): the cutoff's complete inventory
+        # snapshot still proves the pending inventory, and the guard is
+        # evaluated again on the new frozen tree (a declaration may change).
+        for workflow in STAGING_WORKFLOWS:
+            staging_jobs(project, sha, workflow)
+        classified = staging_migration_preflight(project, candidate, requirements,
+                                                 cfg=cfg, db=db)
+        preflight = _preflight_payload(requirements, classified,
+                                       inventory=INVENTORY_PROOF, proof=proof,
+                                       migration_sha=sha)
         trace = dict(old_sha=old, new_sha=sha, reason=reason, actor=actor, at=now,
                      ci=evidence, landing=landing, integration_tip=remote_tip,
-                     migration_requirements=requirements)
+                     migration_requirements=requirements,
+                     inventory_proof=_proof_metadata(proof))
         pending["sha"] = sha
+        pending["inventory_proof_sha"] = proof["sha"]
         pending["handoff_preflight"] = preflight
         pending.pop("migration_attestation", None)
         # #8477: the handoff was built on the old candidate. A declared re-tag
@@ -1872,6 +2763,7 @@ def _preflight_refused(cfg, db, project, slot, pending, exc, save, now):
     # #10943 (B cx2): an earlier trace still unresolved is retired before this
     # refusal records its own ref; if that retry fails the trace is preserved
     # and the pending stays in place for the next tick.
+    _close_preflight_lot(db, pending, "préflight refusé avant le tag: %s" % reason)
     _remember_abandoned_integration(project, slot, save, pending)
     _record_cutoff(slot, pending["cutoff_at"], pending.get("label"),
                    "refused-preflight")
@@ -2030,6 +2922,7 @@ def abandon(cfg, db, project, *, now, reason, actor):
         # #10943 (B cx2): an earlier trace still unresolved is retired first;
         # if that retry fails the gesture refuses, leaving the pending and the
         # earlier trace intact rather than overwriting it.
+        _close_preflight_lot(db, pending, "coupure abandonnée: %s" % text)
         _remember_abandoned_integration(project, slot, save, pending)
         # An older candidate leaves a later recorded slot intact; its own
         # cutoff and label are kept in the trace below.
@@ -2276,7 +3169,8 @@ def _handoff_resolution(cfg, db, project, pending, save):
         if not why and actor != expected_actor:
             why = "%s is not the staging agent %s" % (actor or "?", expected_actor)
         if not why:
-            verdict, detail = verify_attestation(project, pending, data)
+            verdict, detail = verify_attestation(project, pending, data,
+                                                 cfg=cfg, db=db)
             if verdict == "ok":
                 return "attested", dict(detail, event=int(row["id"]), actor=actor)
             if verdict == "wait":
@@ -2359,6 +3253,20 @@ def _close_handoff_lot(db, pending, note):
         print("release: attestation lot #%s not closed: %s" % (lot, exc))
 
 
+def _close_preflight_lot(db, pending, note):
+    """Close the cutoff's durable preflight lot with the cutoff (#11044)."""
+    from ... import work
+    pending = pending if isinstance(pending, dict) else {}
+    lot = pending.get("preflight_lot") or (
+        pending.get("inventory_request") or {}).get("lot")
+    if db is None or not lot:
+        return
+    try:
+        work.close(db, int(lot), done=True, note=note, actor=work.SYSTEM_SENDER)
+    except work.WorkError as exc:  # already closed by hand: the cutoff still closes
+        print("release: preflight lot #%s not closed: %s" % (lot, exc))
+
+
 def _close(cfg, db, project, slot, pending, result, save):
     report = dict(pending, result=result, project=project.name,
                   staging_ok=result == "released", release_sha=pending["sha"],
@@ -2384,6 +3292,7 @@ def _close(cfg, db, project, slot, pending, result, save):
             skipped["actor"], skipped["reason"] or "sans raison")
     if pending.get("handoff"):
         _close_handoff_lot(db, pending, body)
+    _close_preflight_lot(db, pending, body)
     urgent = result == "staging-unattested"
     # #10976: a released/empty close asks the bureau no gesture either.
     _announce(cfg, db, project, body, report, urgent=urgent, info=not urgent,
@@ -2429,6 +3338,7 @@ def _skip_cutoff(cfg, db, project, slot, at, label, source, now, save, *,
     # keeps that ref recorded (`abandoned_integration`) and drops it under its
     # exact lease; a failed drop leaves the record for the next tick.
     pending = slot.get("pending_nexlink")
+    _close_preflight_lot(db, pending, "créneau sauté : release déjà coupée")
     _remember_abandoned_integration(project, slot, save, pending)
     _record_cutoff(slot, at, label, "skipped")
     slot.pop("pending_nexlink", None)
@@ -2625,6 +3535,9 @@ def _cut(cfg, db, project, slot, state, rules, source, *, now, at, label, force,
                                 now, save, version=value, head=head, base=base,
                                 empty=True)
         previous_pending = slot.get("pending_nexlink")
+        if previous_pending is not None:
+            _close_preflight_lot(db, previous_pending,
+                                 "coupure remplacée par %s" % value)
         _remember_abandoned_integration(project, slot, save, previous_pending)
         pending = slot["pending_nexlink"] = dict(
             schema=rc.SCHEMA, project=project.name,
@@ -2750,21 +3663,45 @@ def execute(cfg, db, project, *, now, force=False, no_staging=False, version=Non
                 active += 1
         if not ready:
             return dict(pending, result="waiting-ci")
-        if (not pending["empty"] and project.staging_handoff
-                and "migration_safety" not in pending.get("handoff_preflight", {})):
-            try:
-                pending["handoff_preflight"] = handoff_preflight(project, pending)
-            except rc.TransientReleaseError:
-                # #6039 N9: a git timeout or a transient read keeps the
-                # pending for the next tick; it must not close the cutoff in
-                # `refused-preflight` (which would require `--force`).
-                raise
-            except subprocess.TimeoutExpired as exc:
-                raise rc.TransientReleaseError(
-                    "Nexlink staging handoff preflight unavailable: %s" % exc) from exc
-            except (rc.ReleaseError, subprocess.SubprocessError, OSError) as exc:
-                _preflight_refused(cfg, db, project, slot, pending, exc, save, now)
-            save()
+        if not pending["empty"]:
+            stored = pending.get("handoff_preflight")
+            handoff_mode = bool(getattr(project, "staging_handoff", "")
+                                or pending.get("handoff"))
+            guarded = _preflight_valid(project, pending, stored,
+                                       handoff_mode=handoff_mode, now=now,
+                                       enforce_freshness=True)
+            if not guarded:
+                try:
+                    if handoff_mode:
+                        outcome = acquire_inventory_proof(
+                            cfg, db, project, pending, now=now, save=save)
+                        if outcome.get("waiting"):
+                            save()
+                            return dict(pending, result="waiting-inventory")
+                        proof = outcome["proof"]
+                        pending["inventory_proof_sha"] = proof["sha"]
+                        pending["handoff_preflight"] = handoff_preflight(
+                            project, pending, cfg=cfg, db=db, proof=proof,
+                            now=now)
+                    else:
+                        required = live_pending_requirements(
+                            project, pending["sha"])
+                        classified = staging_migration_preflight(
+                            project, pending, required, cfg=cfg, db=db)
+                        pending["handoff_preflight"] = _preflight_payload(
+                            required, classified, inventory=INVENTORY_LEDGER,
+                            migration_sha=pending["sha"])
+                except rc.TransientReleaseError:
+                    # #6039 N9: a git timeout or a transient read keeps the
+                    # pending for the next tick; it must not close the cutoff in
+                    # `refused-preflight` (which would require `--force`).
+                    raise
+                except subprocess.TimeoutExpired as exc:
+                    raise rc.TransientReleaseError(
+                        "Nexlink staging handoff preflight unavailable: %s" % exc) from exc
+                except (rc.ReleaseError, subprocess.SubprocessError, OSError) as exc:
+                    _preflight_refused(cfg, db, project, slot, pending, exc, save, now)
+                save()
         pending["pr"] = publish(project, pending)
         save()
         if not pending["empty"] and project.staging_handoff:

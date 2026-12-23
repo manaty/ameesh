@@ -83,6 +83,8 @@ class GitTests(unittest.TestCase):
         self.assertEqual(len(self.git("worktree", "list", "--porcelain").split("worktree ")) - 1, 1)
 
     def test_staging_safety_reads_frozen_policy_and_sql(self):
+        # #11044: the pre-tag guard now blocks, using the applicator's guard on
+        # the frozen tree; an undeclared relaxation is refused before any tag.
         policy = (Path(__file__).parents[1] / "deploy" /
                   "staging-migrations-policy.example.json").read_text()
         self.commit(".ameesh/staging-migrations.json", policy)
@@ -90,11 +92,16 @@ class GitTests(unittest.TestCase):
         sha = self.commit(name, "ALTER TABLE public.commands DROP CONSTRAINT fk;")
         pending = {"sha": sha, "main": self.base}
         required = nx.migration_requirements(self.project, sha, self.base)
+        with self.assertRaises(rc.ReleaseError) as caught:
+            nx.staging_migration_preflight(self.project, pending, required)
+        self.assertIn("796_relax.sql", str(caught.exception))
+        self.assertIn("relaxation", str(caught.exception))
+        self.assertIn("missing declaration", str(caught.exception))
         # An additive working copy cannot hide the frozen relaxation.
         (self.repo / name).write_text("CREATE TABLE innocent (id int);")
-        report = nx.staging_migration_preflight(self.project, pending, required)
-        self.assertEqual(report[0]["classification"], "relaxation")
-        self.assertIn("applicator", report[0]["warning"])
+        with self.assertRaises(rc.ReleaseError) as caught:
+            nx.staging_migration_preflight(self.project, pending, required)
+        self.assertIn("796_relax.sql", str(caught.exception))
         # No project policy is needed for additive defaults.
         self.commit("supabase/migrations/798_new.sql", "CREATE TABLE x (id int);")
         self.git("rm", ".ameesh/staging-migrations.json")
@@ -102,7 +109,11 @@ class GitTests(unittest.TestCase):
         pending["sha"] = self.git("rev-parse", "HEAD").strip()
         report = nx.staging_migration_preflight(self.project, pending,
                     nx.migration_requirements(self.project, pending["sha"], self.base))
+        self.assertEqual({row["path"] for row in report},
+                         {"supabase/migrations/796_relax.sql",
+                          "supabase/migrations/798_new.sql"})
         self.assertTrue(all(row["classification"] == "additive" for row in report))
+        self.assertTrue(all(row["warning"] == "" for row in report))
 
     def test_migration_checksum_and_ledger_gate(self):
         sha = self.commit("supabase/migrations/540_expiry.sql", "select 1;\n")
@@ -256,6 +267,10 @@ class PipelineTests(unittest.TestCase):
         self.pending = dict(sha="a" * 40, main="b" * 40, base="c" * 40,
                             tag="nexlink-11w", version="11w", cutoff_at=100, label="11:00",
                             integration="integration/release-11w", empty=False,
+                            handoff_preflight={"migrations": [], "migration_safety": [],
+                                               "staging_migration_guard": True,
+                                               "migration_inventory": "live-ledger",
+                                               "migration_sha": "a" * 40},
                             ci_max_inflight=3, ci_parts=[{"workflow": "backend-suite.yml"}])
         state = {"schema": rc.SCHEMA, "projects": {"nexlink": {"pending_nexlink": self.pending}}}
         rc.save_state(self.cfg, state)
