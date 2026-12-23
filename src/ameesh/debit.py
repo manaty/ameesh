@@ -61,7 +61,10 @@ enregistrée (`merged`, `delivered` ou `promoted`) n'est jamais une attente
 d'agent : son objet est passé. Il est listé à part (`residual_holds`, « le
 lever »), hors `slow_waits` et hors `--check` ; seul un hold de déploiement
 (`hold_undeployed`) garde son signal, le contenu livré n'étant pas encore en
-staging (canon §11 bis).
+staging (canon §11 bis). #11053 : un hold n'est actif que s'il n'est suivi ni
+d'une levée, ni d'un rendu à la file, ni d'un changement d'assigné ; le débit
+relit le journal complet du lot, le flux ciblé des holds ne voyant que les
+transitions et les notes hold/levée.
 
 Un lot relu (tous ses avis rendus) dont `branch_target` est la branche d'un
 autre lot **ouvert** n'est pas une attente de paquet : il ne peut entrer
@@ -1674,6 +1677,109 @@ def _holds_from_events(events: list[dict], allowed=None) -> dict[str, dict]:
     return held
 
 
+def _return_note(text: Any) -> bool:
+    """#11053 : note de rendu à la file d'équipe (l'assigné est retiré)."""
+    from .handoff import RETURN_NOTE as HANDOFF_RETURN_NOTE
+    from .storage.interface import RETURNED_NOTE
+    value = str(text or "").strip()
+    return (value.startswith(RETURNED_NOTE)
+            or value.startswith(HANDOFF_RETURN_NOTE))
+
+
+def _assignee_change_note(text: Any) -> bool:
+    """#11053 : cette note de journal change-t-elle l'assigné du lot ?
+
+    Les débuts d'attribution sont ceux du stockage (`ASSIGN_NOTE_PREFIXES`) ;
+    le retour d'une délégation échue (`delegation expired: back to …`) en est
+    un aussi. Une exception §4 réécrite pour le même porteur (`assigned to X
+    (before: X)`) ne change pas l'assigné."""
+    from .storage.interface import ASSIGN_NOTE_PREFIXES
+    value = str(text or "").strip()
+    if value.startswith("delegation expired:"):
+        return True
+    if not value.startswith(ASSIGN_NOTE_PREFIXES):
+        return False
+    match = re.match(
+        r"^(?:created and )?(?:assigned to|assigné à)\s+([^\s,;()]+)",
+        value, re.I)
+    before = re.search(r"\(before:\s*([^\s,;()]+)", value, re.I)
+    if match and before and match.group(1) == before.group(1):
+        return False
+    return True
+
+
+def _hold_ended(hold: Mapping[str, Any],
+                events: Iterable[Mapping[str, Any]], *, allowed=None) -> bool:
+    """#11053 : ce hold est-il suivi d'une levée, d'un rendu ou d'un
+    changement d'assigné ?
+
+    `active_holds` lit le flux ciblé (transitions + notes hold/levée) et ne
+    voit donc ni le rendu à la file ni l'attribution, qui ne changent pas
+    toujours l'état du lot. Le débit relit ici le journal complet. La pose
+    est repérée par son auteur, son instant et sa note quand elle s'y trouve ;
+    sinon les événements strictement postérieurs à `since` font foi. Une
+    levée suit l'autorité #3219 : l'auteur de la retenue, ou un pilote."""
+    from . import planned_waits
+    ordered = list(events or ())
+    since = float(hold.get("since") or 0.0)
+    by = str(hold.get("by") or "")
+    note = str(hold.get("note") or "").strip()
+    pose = None
+    for index, event in enumerate(ordered):
+        at = float(event.get("at_ts") or 0.0)
+        text = str(event.get("note") or "").strip()
+        if (at == since and str(event.get("actor") or "") == by
+                and planned_waits.is_hold_note(text) and text == note):
+            pose = index
+    after = (ordered[pose + 1:] if pose is not None
+             else [event for event in ordered
+                   if float(event.get("at_ts") or 0.0) > since])
+    for event in after:
+        text = str(event.get("note") or "").strip()
+        if not text:
+            continue
+        actor = str(event.get("actor") or "")
+        if planned_waits.is_lift_note(text):
+            if actor == by:
+                return True
+            if allowed is not None:
+                try:
+                    if allowed(actor):
+                        return True
+                except Exception:  # noqa: BLE001 - autorité illisible : non
+                    pass
+            continue
+        if _return_note(text) or _assignee_change_note(text):
+            return True
+    return False
+
+
+def _self_hold_series_since(events: list[dict], lot: int, by,
+                            *, hold: Mapping[str, Any], allowed=None,
+                            milestones=()) -> float | None:
+    """#11053 : la série de l'assigné s'arrête aussi au rendu ou au
+    changement d'assigné, comme à un changement d'état (#9888)."""
+    from . import planned_waits
+    series = planned_waits.hold_series_since(
+        events, lot, by, allowed=allowed, milestones=milestones)
+    if series is None:
+        return None
+    pose = float(hold.get("since") or 0.0)
+    cut = None
+    for index, event in enumerate(events or ()):
+        at = float(event.get("at_ts") or 0.0)
+        if at < series or at > pose:
+            continue
+        text = str(event.get("note") or "").strip()
+        if _return_note(text) or _assignee_change_note(text):
+            cut = index
+    if cut is None:
+        return series
+    return planned_waits.hold_series_since(
+        list(events)[cut + 1:], lot, by, allowed=allowed,
+        milestones=milestones)
+
+
 # -- report ------------------------------------------------------------------
 
 def _hours(now: float, hours: int) -> list[int]:
@@ -2112,6 +2218,17 @@ def build(*, items: Iterable[Mapping[str, Any]],
             if current is None or float(entry["since"]) > float(
                     current.get("since") or 0.0):
                 entries[who] = entry
+    # #11053 : un hold n'est actif que s'il n'est suivi ni d'une levée, ni
+    # d'un rendu à la file, ni d'un changement d'assigné. Le journal complet
+    # du lot le dit, seul.
+    for ident, entries in list(hold_by_lot.items()):
+        kept = {who: entry for who, entry in entries.items()
+                if not _hold_ended(entry, events_by_lot.get(ident, ()),
+                                   allowed=closure_allowed)}
+        if kept:
+            hold_by_lot[ident] = kept
+        else:
+            hold_by_lot.pop(ident, None)
     held_lots = {ident for ident, entries in hold_by_lot.items() if entries}
 
     def author_review_notes(ident: int, since: float | None) -> list[str]:
@@ -2467,9 +2584,9 @@ def build(*, items: Iterable[Mapping[str, Any]],
             # #9888 : l'âge d'un hold de l'assigné part du premier hold de sa
             # série ; reposer le hold ne remet pas le seuil à zéro.
             # #10725 : un nouveau gel coupe la série, l'âge repart du dernier
-            # gel.
-            series_since = (planned_waits.hold_series_since(
-                lot_events, ident, by, allowed=closure_allowed,
+            # gel. #11053 : un rendu ou un changement d'assigné aussi.
+            series_since = (_self_hold_series_since(
+                lot_events, ident, by, hold=hold, allowed=closure_allowed,
                 milestones=lot_milestones)
                 if self_hold else None)
             since_ts = series_since if series_since is not None else hold.get("since")
