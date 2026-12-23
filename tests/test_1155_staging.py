@@ -515,10 +515,8 @@ SHA=1234567890123456789012345678901234567890
 
 class StagingTest(unittest.TestCase):
     maxDiff = None
-    #: #10963 : budget du lanceur staging.sh (run_staging). L'attente de
-    #: l'evenement de demarrage d'une etape attend l'evenement lui-meme et
-    #: borne son absence par ce budget, jamais par un delai fixe plus court
-    #: sous la charge des runners (rouge CI seul, vert local).
+    #: Budget sans progression, et non pour toute la sequence multi-hotes.
+    #: Les appels des stubs et les sorties prouvent une progression observable.
     STAGING_TIMEOUT_S = 180
 
     def setUp(self):
@@ -657,11 +655,52 @@ class StagingTest(unittest.TestCase):
                     'AGENT_MAIL_STATE', 'AGENT_MAIL_CONFIG'):
             self.assertTrue(str(env.get(nom, '')).startswith(str(self.root)), nom)
         self.assertEqual(env.get('AMEESH_DSN'), DSN_REFUSE)
-        p = subprocess.run(['bash', str(self.script_dir / 'staging.sh'), *args],
-                           env=env, capture_output=True, text=True,
-                           timeout=self.STAGING_TIMEOUT_S)
+        command = ['bash', str(self.script_dir / 'staging.sh'), *args]
+        # Des fichiers evitent de remplir les pipes pendant la surveillance.
+        # Chaque appel de stub ou sortie renouvelle le budget : une sequence
+        # longue mais active ne doit pas echouer sur un delai global.
+        with tempfile.TemporaryFile(mode='w+t') as out, tempfile.TemporaryFile(mode='w+t') as err:
+            proc = subprocess.Popen(command, env=env, stdout=out, stderr=err,
+                                    start_new_session=True)
+            deadline = time.monotonic() + self.STAGING_TIMEOUT_S
+            progress = None
+            while proc.poll() is None:
+                current = (os.fstat(out.fileno()).st_size,
+                           os.fstat(err.fileno()).st_size,
+                           (self.state / 'calls.log').stat().st_size)
+                if current != progress:
+                    progress = current
+                    deadline = time.monotonic() + self.STAGING_TIMEOUT_S
+                if time.monotonic() >= deadline:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait()
+                    out.seek(0); err.seek(0)
+                    raise subprocess.TimeoutExpired(command, self.STAGING_TIMEOUT_S,
+                                                    output=out.read(), stderr=err.read())
+                time.sleep(0.1)
+            out.seek(0); err.seek(0)
+            p = subprocess.CompletedProcess(command, proc.returncode, out.read(), err.read())
         self.assert_no_escape()
         return p
+
+    def test_run_staging_renouvelle_budget_sur_progression(self):
+        script = self.script_dir / 'staging.sh'
+        script.write_text('for i in 1 2 3 4; do echo step; sleep 0.15; done\n')
+        self.STAGING_TIMEOUT_S = 0.4
+        p = self.run_staging()
+        self.assertEqual(p.returncode, 0)
+        self.assertEqual(p.stdout.splitlines(), ['step'] * 4)
+
+    def test_run_staging_arrete_etape_sans_progression(self):
+        script = self.script_dir / 'staging.sh'
+        script.write_text('echo started; sleep 5\n')
+        self.STAGING_TIMEOUT_S = 0.4
+        with self.assertRaises(subprocess.TimeoutExpired) as caught:
+            self.run_staging()
+        self.assertIn('started', caught.exception.output)
 
     def assert_no_escape(self):
         """Tout executable trace doit etre un stub du bac a sable : le banc
