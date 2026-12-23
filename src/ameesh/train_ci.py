@@ -1128,7 +1128,9 @@ def _privacy_verdict_once(repo, plan, workflows, rows, *, check=None, log=None):
     # Chemins réels : la garde Node compare `process.argv[1]` à
     # `import.meta.url` (chemin résolu) ; un TMPDIR symbolique ferait sauter
     # son `main` en silence avec un code 0.
-    tmp = os.path.realpath(tempfile.mkdtemp(prefix="ameesh-train-check-"))
+    #: #11052 : suivre le TMPDIR courant (unité release), pas le /tmp en dur.
+    tmp = os.path.realpath(tempfile.mkdtemp(
+        prefix="ameesh-train-check-", dir=os.environ.get("TMPDIR") or None))
     worktrees = []
     head_root = base_root = None
     try:
