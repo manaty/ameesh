@@ -353,6 +353,15 @@ EXIT_RESTART = 75
 #: L159f : tant que la porte d'hôte n'est pas fixée (canon pas encore lu en
 #: entier), le sync du canon est réessayé à ce pas (secondes)
 GATE_SETTLE_RETRY_S = 30
+#: #11061 : un épisode `host.canon_sync_incomplete` n'est publié qu'après
+#: avoir duré au moins ce délai (deux pas de réessai de la porte). Au réveil
+#: d'un hôte burst, tous ses exécuteurs redémarrent ensemble : l'un prend la
+#: passe partagée, les autres voient sa synchronisation en cours (résultat
+#: partagé trop ancien ou absent) et la porte se fixe au réessai suivant.
+#: Sans ce délai, chaque exécuteur ouvrait un épisode puis le résolvait en
+#: 30 s. L'épisode garde son `since` d'origine : le délai de grâce de
+#: `host_canon_diverged` reste compté depuis la première passe incomplète.
+EPISODE_SETTLE_S = 2 * GATE_SETTLE_RETRY_S
 #: #8231 : au plus une reprise des désignations en attente par minute
 RESUME_WAITING_S = 60.0
 
@@ -18019,9 +18028,12 @@ class Runner:
         (`host_canon_alerts.EVENT`) : ouvert, renouvelé toutes les `RENEW_S`,
         résolu à la première passe complète ; `notify` en fait
         `host_canon_diverged` après le délai de grâce (B cx2 #9816 : la
-        divergence elle-même, pas la seule porte fermée sans bail). Une
-        publication refusée est retentée à la passe suivante ; elle ne fait
-        jamais échouer la passe."""
+        divergence elle-même, pas la seule porte fermée sans bail). #11061 :
+        aucune publication (ni `open` ni `resolved`) avant `EPISODE_SETTLE_S`
+        de durée : le réveil d'un hôte burst ne laisse plus une rafale
+        d'épisodes de 30 s, et l'épisode durable garde son `since` d'origine.
+        Une publication refusée est retentée à la passe suivante ; elle ne
+        fait jamais échouer la passe."""
         from . import host_canon_alerts as hca
         now = time.time() if now is None else float(now)
         seen = getattr(self, "_canon_incomplete_seen", None)
@@ -18034,8 +18046,9 @@ class Runner:
         if why is None:
             if episode is not None:
                 seen.pop(ident, None)
-                # toujours : l'épisode a pu être ouvert par un processus précédent
-                Runner._canon_episode_publish(self, db, ident, "resolved", episode)
+                # rien à résoudre si l'épisode n'a jamais été publié
+                if episode.get("opened"):
+                    Runner._canon_episode_publish(self, db, ident, "resolved", episode)
             elif ident not in checked and db is not None:
                 # un exécuteur redémarré après la fin d'une divergence clôt
                 # l'épisode qu'un processus précédent a laissé ouvert
@@ -18049,7 +18062,8 @@ class Runner:
         # l'âge d'un résultat trop ancien change à chaque passe, pas la raison
         key = re.sub(r"age [0-9.]+s", "age", why)
         if episode is None:
-            episode = {"since": Runner._canon_episode_since(self, db, ident, why, now)}
+            since, opened = Runner._canon_episode_start(self, db, ident, why, now)
+            episode = {"since": since, "opened": opened}
             seen[ident] = episode
         if episode.get("key") != key:
             episode["key"] = key
@@ -18057,19 +18071,27 @@ class Runner:
             log_async("host gate: canon sync incomplete: %s" % why)
         episode["kind"] = hca.incomplete_kind(why)
         episode["detail"] = " ".join(why.split())[:600]
+        if now - episode["since"] < EPISODE_SETTLE_S:
+            return                  # échec bref (course d'un sync en cours)
         published = episode.get("published")
         if published is None or now - published >= hca.RENEW_S:
             if Runner._canon_episode_publish(self, db, ident, "open", episode):
                 episode["published"] = now
+                episode["opened"] = True
 
-    def _canon_episode_since(self, db, ident: str, why: str, now: float) -> float:
-        """Début d'un épisode : celui encore ouvert dans le journal (un
-        exécuteur redémarré ne refait pas un courrier), sinon maintenant."""
+    def _canon_episode_start(self, db, ident: str, why: str,
+                             now: float) -> tuple[float, bool]:
+        """Début et existence d'un épisode : l'épisode encore ouvert dans le
+        journal (un exécuteur redémarré ne refait pas un courrier) garde son
+        `since` s'il a la même raison ; un épisode d'une autre raison repart
+        de maintenant mais l'événement ouvert existe déjà et sera clôturé."""
         from . import host_canon_alerts as hca
         item = Runner._canon_episode_open(self, db, ident, now)
-        if item is not None and item.get("kind") == hca.incomplete_kind(why):
-            return min(float(item["since"]), now)
-        return now
+        if item is None:
+            return now, False
+        if item.get("kind") == hca.incomplete_kind(why):
+            return min(float(item["since"]), now), True
+        return now, True
 
     def _canon_episode_open(self, db, ident: str, now: float) -> dict | None:
         """L'épisode encore ouvert de ce canon dans le journal, sinon None."""
