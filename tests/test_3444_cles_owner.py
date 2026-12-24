@@ -74,8 +74,13 @@ class GabaritTest(unittest.TestCase):
     def test_le_gabarit_n_exige_ni_temoin_ni_inaccessible_paths(self):
         # agents-1/2 n'ont pas le binaire du poste : le gabarit doit rester
         # installable partout. Le drop-in est OPT-IN, sous deploy/poste/.
+        # Seul le témoin est visé : d'autres ExecStartPre portables (cache
+        # TMPDIR privé, #11072) restent permis dans le gabarit.
         service = _service(UNITE)
-        self.assertIsNone(service.get("ExecStartPre"))
+        with open(UNITE, encoding="utf-8") as fh:
+            pre = [ligne for ligne in fh.read().splitlines()
+                   if ligne.strip().startswith("ExecStartPre=")]
+        self.assertFalse([ligne for ligne in pre if "verifie-cles-owner" in ligne])
         self.assertIsNone(service.get("InaccessiblePaths"))
 
     def test_le_dropin_n_est_pas_dans_le_gabarit(self):
