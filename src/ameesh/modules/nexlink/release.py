@@ -16,6 +16,7 @@ import time
 import urllib.request
 import urllib.error
 import json
+import math
 import os
 import re
 
@@ -2194,7 +2195,7 @@ def decision_authentic(row, project_name, version, kind):
             and evidence.get("actor") == (row.get("actor") or "") and bool(row.get("actor")))
 
 
-def verify_attestation(project, pending, data, *, cfg=None, db=None):
+def verify_attestation(project, pending, data, *, cfg=None, db=None, attested_at=None):
     """("ok", evidence) | ("wait", why) | ("reject", why), without credential.
 
     The migrations due are the pending staging inventory proven before the tag
@@ -2228,9 +2229,12 @@ def verify_attestation(project, pending, data, *, cfg=None, db=None):
                                   "candidate file" % (row["name"], target))
     post_proof = None
     if deferred:
+        if (isinstance(attested_at, bool) or not isinstance(attested_at, (int, float))
+                or not math.isfinite(attested_at)):
+            return "reject", "attestation note has no valid timestamp"
         proof_pending = dict(pending, sha=pending.get("inventory_proof_sha") or sha)
         try:
-            post_proof = read_inventory_proof(project, proof_pending, db=db, now=time.time())
+            post_proof = read_inventory_proof(project, proof_pending, db=db, now=attested_at)
         except rc.ReleaseError as exc:
             detail = str(exc)
             if detail.startswith("staging inventory proof is stale:"):
@@ -2241,7 +2245,8 @@ def verify_attestation(project, pending, data, *, cfg=None, db=None):
         initial = stored.get("inventory_proof") or {}
         handoff = pending.get("handoff") or {}
         if (not post_proof or post_proof.get("snapshot_event", 0) <= initial.get("snapshot_event", 0)
-                or post_proof.get("taken_at", 0) <= handoff.get("at", float("inf"))):
+                or post_proof.get("taken_at", 0) <= handoff.get("at", float("inf"))
+                or post_proof.get("taken_at", float("inf")) > attested_at):
             return "wait", "ALERT: a fresh inventory proof after staging handoff is required"
         for target, rows in deferred.items():
             applied = {item["version"] for item in post_proof["rows"][target]}
@@ -3260,7 +3265,8 @@ def _handoff_resolution(cfg, db, project, pending, save):
             why = "%s is not the staging agent %s" % (actor or "?", expected_actor)
         if not why:
             verdict, detail = verify_attestation(project, pending, data,
-                                                 cfg=cfg, db=db)
+                                                 cfg=cfg, db=db,
+                                                 attested_at=_event_moment(row))
             if verdict == "ok":
                 return "attested", dict(detail, event=int(row["id"]), actor=actor)
             if verdict == "wait":
