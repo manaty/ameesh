@@ -1746,10 +1746,19 @@ def weights(modules: list[str], driver: str, card: dict | None) -> dict[str, flo
         complete = {d: {m: (float(v) if isinstance(v, (int, float)) else v)
                         for m, v in valeurs.items()}
                     for d, valeurs in statique.items()}
+        # #11077 : la table est à l'échelle du job (durées de flux) ; une
+        # durée de carte qui comble un trou est sous couverture, donc à
+        # l'échelle de la carte : on la convertit par l'inverse du surcoût
+        # relevé, jamais l'inverse (la table ne subit plus le surcoût).
         for d, valeurs in (table or {}).items():
             cible = complete.setdefault(d, {})
+            facteur = _overhead(card, d)
             for module, duree in valeurs.items():
-                cible.setdefault(module, duree)
+                if module not in cible and isinstance(duree, (int, float)) \
+                        and not isinstance(duree, bool):
+                    cible[module] = float(duree) / facteur if facteur > 0 else float(duree)
+                else:
+                    cible.setdefault(module, duree)
         table = complete
     elif table is not None and statique:
         complete = {}
@@ -1765,26 +1774,19 @@ def weights(modules: list[str], driver: str, card: dict | None) -> dict[str, flo
 
 
 def split_weights(modules: list[str], driver: str, card: dict | None) -> dict[str, float]:
-    """#7590 : poids de découpage mesurés SANS couverture.
+    """#7590/#11077 : poids de découpage mesurés par module, sans couverture.
 
-    La carte est mesurée sous couverture : son surcoût varie de 1,2x à 9,3x
-    selon le module (#1341 A), donc ses durées brutes ne décrivent pas le
-    temps d'une part ordinaire. Pour découper les parts, la table
-    `tests/parts/durees.json` (mesurée sans couverture) est la référence,
-    convertie à l'échelle de la carte par le `surcout` du pilote ; la carte ne
-    comble que les modules que la table ne connaît pas. `weights()` garde son
-    contrat L148/#2397 pour les estimations et la sélection d'un lot ; ce
-    découpage-ci ne s'applique qu'aux parts d'une suite déjà complète
-    (paquet, main, release), où aucune sélection ne dépend des poids et où la
-    table a été mesurée sur la même suite sans couverture : la suite entière
-    sous psycopg, la liste pilote et le contrat sous psql (#8436).
-
-    #3754/#8208 : la conversion n'a de sens que si la table ne couvre pas
-    tous les modules découpés et que la carte en comble les trous. Quand
-    elle les couvre tous, il n'y a plus deux échelles à raccorder : la table
-    est déjà à l'échelle du job (relevé de flux de ci-full), et le `surcout`
-    de la carte ne faisait que gonfler uniformément toutes les parts (3,45x
-    sur le paquet h-03) sans changer leur affectation ni leur équilibre.
+    La table `tests/parts/durees.json` est la référence : elle est régénérée
+    depuis des runs de paquet réels (somme des durées de flux par module,
+    #11077), donc déjà à l'échelle du job et de ses parts. Elle n'est plus
+    convertie par le `surcout` de la carte (#2397) : ce rapport mélangeait le
+    surcoût de couverture et la charge de la CI, et le moindre module absent
+    faisait multiplier TOUTE la table par un facteur arbitraire (0,26 pour
+    psycopg le 23/12, soit des parts estimées 4 à 5 fois trop légères).
+    La carte ne comble que les modules que la table ne connaît pas ; sa durée
+    est mesurée sous couverture, à l'échelle de la carte : on la divise par
+    le `surcout` du pilote pour la ramener à l'échelle du job. Sans carte ou
+    sans relevé de surcoût, la valeur de carte reste telle quelle.
     """
     mesurees = (json.loads(parts.TABLE.read_text(encoding="utf-8"))
                 if parts.TABLE.exists() else {})
@@ -1792,17 +1794,20 @@ def split_weights(modules: list[str], driver: str, card: dict | None) -> dict[st
                 if isinstance(v, dict) and d != "tests"}
     complete: dict[str, dict[str, float]] = {}
     for d, valeurs in statique.items():
-        # La conversion n'est due que si cette table-là doit être mêlée aux
-        # durées de carte, c'est-à-dire s'il lui manque un module découpé.
-        facteur = _overhead(card, d) if any(m not in valeurs for m in modules) else 1.0
-        complete[d] = {m: (float(v) * facteur if isinstance(v, (int, float)) else v)
+        complete[d] = {m: (float(v) if isinstance(v, (int, float)) else v)
                        for m, v in valeurs.items()}
     for module, info in (card or {}).get("modules", {}).items():
         par_pilote = info.get("durations")
         if par_pilote is None:
             par_pilote = info.get("durees", {})
         for d, duree in par_pilote.items():
-            complete.setdefault(d, {}).setdefault(module, duree)
+            if not isinstance(duree, (int, float)) or isinstance(duree, bool):
+                continue
+            cible = complete.setdefault(d, {})
+            if module in cible:
+                continue
+            facteur = _overhead(card, d)
+            cible[module] = float(duree) / facteur if facteur > 0 else float(duree)
     weighed, _ = parts.weight(modules, driver, complete)
     return weighed
 
@@ -3105,12 +3110,12 @@ def make_plan(event: str, card: dict | None, now: datetime.datetime | None = Non
         routing_why = ("priority pool off (AMEESH_CI_PRIO): "
                        "equal parts, no host label")
     branches = (_branch(ref), base_ref or "", head_ref or "")
-    #: #9847 — la poussée sur main qui refait la suite complète (arbre non
-    #: qualifié) prend le pool prioritaire de 24 runners, comme un paquet :
-    #: sans cela, 24 parts attendent sur les 21 runners généraux et le mur
-    #: dépasse 30 min. Le routage ne s'active que si `AMEESH_CI_PRIO` est on,
-    #: puisque l'étiquette d'hôte n'est lue que dans ce pool.
-    prio_main = prio and event == "push" and _branch(ref) == "main"
+    #: #11077 : la poussée sur main qui refait la suite complète (arbre non
+    #: qualifié) tourne hébergée (`ubuntu-latest`, hors flotte de 24 runners)
+    #: : elle ne retient plus les parts d'un paquet ni les places de
+    #: conclusion. Elle n'est donc ni routée par hôte ni classée run
+    #: prioritaire du pool ; le plan garde ses 12 + 12 parts égales.
+    prio_main = False
     calibration_info = None
     configured_speeds = {h: speed for h, speed in slots}
     if (slots and prio and not lot and chosen_set is None
@@ -3118,7 +3123,7 @@ def make_plan(event: str, card: dict | None, now: datetime.datetime | None = Non
         counts = {d: n for d, (_, n, _) in pending.items()}
         eligible = True
         if not any(b.startswith(RELEASE_PREFIXES) for b in branches) and not prio_main:
-            routing_why = ("not a package, release or priority main push: "
+            routing_why = ("not a package or release push: "
                            "equal parts, no host label")
             eligible = False
         elif len(slots) < sum(counts.values()):
@@ -3214,10 +3219,12 @@ def make_plan(event: str, card: dict | None, now: datetime.datetime | None = Non
     #: #10682 : réservation de places pour la conclusion du run précédent.
     #: Le pool prioritaire de 24 runners est pris par la même expression
     #: `runs-on` que les jobs : `AMEESH_CI_PRIO` vaut on et le run est une
-    #: poussée/appel sur integration/** ou release/**, une poussée main, ou une
-    #: PR dont la source/cible est sous ces branches ou marquée prioritaire.
-    #: Un run complet (12 psycopg + 12 psql) y laisse 2 places libres pour
-    #: `tests` et `bilan` du run précédent pendant le recouvrement.
+    #: poussée/appel sur integration/** ou release/**, ou une PR dont la
+    #: source/cible est sous ces branches ou marquée prioritaire. La poussée
+    #: main est hébergée hors pool (#11077) et ne réserve rien.
+    #: Un run complet (12 psycopg + 12 psql, vagues séquentielles depuis
+    #: #11077) laisse 2 places libres pour `tests` et `bilan` du run précédent
+    #: pendant le recouvrement.
     pool_prio = bool(
         prio and (
             prio_main

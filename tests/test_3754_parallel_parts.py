@@ -69,24 +69,31 @@ class UnitesTest(unittest.TestCase):
         ids = {test_id for valeurs in unites.values() for test_id in valeurs}
         self.assertTrue(any(test_id.endswith("test_version_is_semver") for test_id in ids))
 
-    def test_un_test_lent_pese_sur_sa_classe(self):
-        """La durée par test de `durees.json` prime sur le prorata du module."""
-        ancien = parts.TABLE
-        with tempfile.TemporaryDirectory() as tmp:
-            table = pathlib.Path(tmp) / "durees.json"
-            table.write_text(json.dumps({
-                "psql": {"test_version": 10.0},
-                "tests": {"psql": {
-                    "tests.test_version.VersionTest.test_version_is_semver": 60.0,
-                }},
-            }), encoding="utf-8")
-            parts.TABLE = table
-            try:
-                unites = parts._unites_de(["test_version"])
-                pesees = parts._pesees_unites(unites, "psql", ["test_version"])
-            finally:
-                parts.TABLE = ancien
-        self.assertGreaterEqual(pesees["tests.test_version.VersionTest"], 60.0)
+    def test_la_duree_mesuree_du_module_prime_sur_le_nombre_de_tests(self):
+        """#11077 : la masse d'un module est sa durée mesurée ; les durées par
+        test ne donnent que la répartition relative, et un test lent pèse plus
+        que ses voisins sans faire déborder le module."""
+        unites = {
+            "tests.test_version.VersionTest": [
+                "tests.test_version.VersionTest.test_lent"],
+            "tests.test_version.Autre": [
+                "tests.test_version.Autre.test_vite",
+                "tests.test_version.Autre.test_inconnu"],
+        }
+        par_test = {"tests.test_version.VersionTest.test_lent": 60.0,
+                    "tests.test_version.Autre.test_vite": 10.0}
+        with mock.patch.object(parts, "weight",
+                               return_value=({"test_version": 1000.0}, [])):
+            poids = parts._poids_test_normalises(unites, "psql",
+                                                 ["test_version"], par_test)
+        self.assertAlmostEqual(sum(poids.values()), 1000.0)
+        self.assertGreater(poids["tests.test_version.VersionTest.test_lent"],
+                           poids["tests.test_version.Autre.test_vite"])
+        # Test sans mesure : moyenne des tests connus du module, pas le nombre
+        # de tests ni un poids arbitraire.
+        self.assertAlmostEqual(
+            poids["tests.test_version.Autre.test_inconnu"],
+            1000.0 * 35.0 / (60.0 + 10.0 + 35.0))
 
 
 class PoidsDuPlanTest(unittest.TestCase):
