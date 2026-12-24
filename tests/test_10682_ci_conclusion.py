@@ -107,7 +107,7 @@ class PlanSplitTest(unittest.TestCase):
             return plan.make_plan(event, {}, self.NOW, contract_policy=None, **kw)
 
     def test_full_priority_run_defers_the_five_lightest_psycopg_parts(self):
-        p = self._plan(ref="refs/heads/main")
+        p = self._plan(ref="refs/heads/integration/paquet-h-1")
         out = plan.outputs(p)
         avant = json.loads(out["psycopg_avant"])
         apres = json.loads(out["psycopg_apres"])
@@ -148,9 +148,18 @@ class PlanSplitTest(unittest.TestCase):
         out = plan.outputs(doc)
         self.assertEqual(json.loads(out["psycopg_apres"]), [4, 5])
 
+    def test_main_push_is_hosted_and_reserves_nothing(self):
+        # #11077 : la poussée main est hébergée hors pool ; elle ne diffère
+        # aucune part et ne retient pas les paquets.
+        p = self._plan(ref="refs/heads/main")
+        out = plan.outputs(p)
+        self.assertEqual(out["psycopg_apres"], "[]")
+        self.assertEqual(out["psycopg_avant"], out["psycopg"])
+        self.assertEqual(p["conclusion"]["reserve"], 0)
+        self.assertFalse(p["conclusion"]["priority_pool"])
+
     def test_every_priority_full_shape_reserves_even_without_host_routing(self):
         cases = {
-            "poussée main": dict(event="push", ref="refs/heads/main"),
             "appel paquet": dict(event="workflow_call",
                                  ref="refs/heads/integration/paquet-h-1"),
             "poussée release": dict(event="push", ref="refs/heads/release/2.37"),
@@ -256,7 +265,8 @@ class GateLogicTest(unittest.TestCase):
                        "display_title": "t", "status": "in_progress"}
             payload.update(extra)
             return payload
-        self.assertTrue(gate.is_priority_full_run(run()))
+        # #11077 : la poussée main est hébergée, jamais prioritaire du pool.
+        self.assertFalse(gate.is_priority_full_run(run()))
         self.assertTrue(gate.is_priority_full_run(run(branch="release/2.37")))
         self.assertTrue(gate.is_priority_full_run(
             run(path="paquet.yml", branch="integration/paquet-h-1")))
@@ -278,6 +288,7 @@ class GateLogicTest(unittest.TestCase):
                 run(event="pull_request", branch="lot/2-x",
                     pull_requests=[{"number": 2, "base": {"ref": "main"},
                                     "head": {"repo": {"full_name": "manaty/ameesh"}}}]),
+                run(event="push", branch="main"),
                 run(event="workflow_dispatch", branch="main"),
                 run(path="psql-nocturne.yml", event="schedule", branch="main"),
                 run(path="macos.yml", event="push", branch="release/2.37"),
@@ -297,16 +308,18 @@ class GateLogicTest(unittest.TestCase):
     def test_blockers_only_older_active_priority_runs_sorted_and_deduped(self):
         runs = [
             {"id": 450, "path": ".github/workflows/tests.yml", "event": "push",
-             "head_branch": "main", "status": "completed"},
+             "head_branch": "release/2.37", "status": "completed"},
             {"id": 400, "path": ".github/workflows/tests.yml", "event": "push",
-             "head_branch": "main", "status": "in_progress"},
+             "head_branch": "release/2.37", "status": "in_progress"},
             {"id": 400, "path": ".github/workflows/tests.yml", "event": "push",
-             "head_branch": "main", "status": "queued"},
+             "head_branch": "release/2.37", "status": "queued"},
             {"id": 350, "path": ".github/workflows/paquet.yml", "event": "push",
              "head_branch": "integration/paquet-h-1", "status": "queued"},
             {"id": 300, "path": ".github/workflows/tests.yml",
              "event": "request", "head_branch": "lot/x",
              "status": "in_progress"},
+            {"id": 420, "path": ".github/workflows/tests.yml", "event": "push",
+             "head_branch": "main", "status": "in_progress"},
             {"id": 600, "path": ".github/workflows/tests.yml", "event": "push",
              "head_branch": "main", "status": "in_progress"},
         ]
@@ -324,8 +337,8 @@ class GateLogicTest(unittest.TestCase):
 
     def test_wait_releases_once_older_run_completes(self):
         older = {"id": 400, "path": ".github/workflows/tests.yml",
-                 "event": "push", "head_branch": "main",
-                 "display_title": "tests [main]", "status": "in_progress"}
+                 "event": "push", "head_branch": "release/2.37",
+                 "display_title": "tests [release/2.37]", "status": "in_progress"}
         sequence = [[older], [older], []]
         now = [0.0]
         slept = []

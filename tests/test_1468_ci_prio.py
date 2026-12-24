@@ -313,24 +313,41 @@ class RunsOnTest(unittest.TestCase):
         for vars_ in ({}, {"AMEESH_CI_PRIO": "off"}, {"AMEESH_CI_PRIO": ""},
                       {"AMEESH_CI_PRIO_PRS": "[1500]"}):
             for ctx in (push("integration/paquet-2", vars_), push("release/1.12", vars_),
-                        push("main", vars_), dispatch("main", vars_),
+                        dispatch("main", vars_),
                         pr("integration/paquet-2", vars_=vars_), pr("lot/1500-x", vars_=vars_)):
                 with self.subTest(vars=vars_, ctx=ctx["github"]["ref"]):
                     self.assertEqual(self.route(ctx), ORDINARY)
             self.assertEqual(self.route(pr("lot/x", fork=True, vars_=vars_)), HOSTED)
+            # #11077 : la poussée main reste hébergée, interrupteur éteint compris.
+            self.assertEqual(self.route(push("main", vars_)), HOSTED)
 
     def test_package_and_release_runs_take_the_pool(self):
         for ctx in (push("integration/paquet-2", ON), push("release/1.12", ON),
-                    push("main", ON), dispatch("release/1.12", ON),
+                    dispatch("release/1.12", ON),
                     pr("integration/paquet-2", vars_=ON), pr("release/1.12", vars_=ON),
                     pr("lot/1500-x", base="integration/paquet-2", vars_=ON),
                     pr("hotfix", base="release/1.12", vars_=ON)):
             with self.subTest(ref=ctx["github"]["ref"], head=ctx["github"]["head_ref"]):
                 self.assertEqual(self.route(ctx), POOL)
 
+    def test_main_push_is_hosted_off_the_pool(self):
+        # #11077 : la suite complète de repli sur main ne prend aucun des 24
+        # runners ; un paquet lancé pendant ce run garde ses parts.
+        for vars_ in (ON, {}, {"AMEESH_CI_PRIO": "off"}):
+            for ctx in (push("main", vars_), dispatch("main", vars_)):
+                if ctx["github"]["event_name"] == "workflow_dispatch":
+                    continue
+                with self.subTest(vars=vars_):
+                    self.assertEqual(self.route(ctx), HOSTED)
+        for driver in ("psql", "psycopg"):
+            self.assertEqual(
+                evaluate(self.linux[driver], part(push("main", ON), driver, 1,
+                                                   {"1": "ameesh-ci-1"})),
+                HOSTED)
+
     def test_ordinary_runs_never_take_the_pool(self):
-        # #9847 : une poussée main est prioritaire ; un lancement à la main
-        # sur main reste ordinaire (aucune part de paquet à protéger).
+        # #11077 : la poussée main est hébergée ; un lancement à la main sur
+        # main reste ordinaire (aucune part de paquet à protéger).
         for ctx in (dispatch("main", ON), pr("lot/1500-x", vars_=ON),
                     pr("lot/integration-fix", vars_=ON),
                     pr("lot/1500-x", vars_=dict(ON, AMEESH_CI_PRIO_PRS="[1460, 1462]"))):
@@ -361,11 +378,12 @@ class RunsOnTest(unittest.TestCase):
     def test_no_other_destination(self):
         """Only the known destinations: no paid hosted fallback.
 
-        #10180 : `ubuntu-latest` apparaît deux fois — le repli d'une PR de
-        fourche, et la voie `psql-full` du nocturne (dépôt public, runners
-        standard gratuits, hors de la flotte). Aucune autre destination.
+        #10180 : `ubuntu-latest` pour le repli d'une PR de fourche et la voie
+        `psql-full` du nocturne (dépôt public, runners standard gratuits, hors
+        de la flotte). #11077 : il porte aussi la poussée main de repli, qui ne
+        doit jamais retenir les parts d'un paquet. Aucune autre destination.
         """
-        self.assertEqual(self.expr.count("ubuntu-latest"), 2)
+        self.assertEqual(self.expr.count("ubuntu-latest"), 3)
         self.assertNotRegex(self.expr, r"macos|windows|ubuntu-\d|large|xl")
 
     def test_nightly_psql_is_hosted_off_the_fleet(self):
@@ -380,9 +398,10 @@ class RunsOnTest(unittest.TestCase):
         for job, expr in self.linux.items():
             with self.subTest(job=job):
                 self.assertEqual(evaluate(expr, night), HOSTED)
-        # sans l'entrée du nocturne, le même contexte reste sur la flotte
+        # sans l'entrée du nocturne, le paquet reste sur la flotte, la
+        # poussée main hébergée (#11077), le dispatch main ordinaire.
         self.assertEqual(self.route(push("integration/paquet-2", ON)), POOL)
-        self.assertEqual(self.route(push("main", ON)), POOL)
+        self.assertEqual(self.route(push("main", ON)), HOSTED)
         self.assertEqual(self.route(dispatch("main", ON)), ORDINARY)
 
     def test_package_part_takes_its_host_label(self):
@@ -410,7 +429,7 @@ class RunsOnTest(unittest.TestCase):
             self.assertEqual(evaluate(expr, part(push("integration/p", {}), driver, 1, hosts)),
                              ORDINARY)
             self.assertEqual(evaluate(expr, part(push("main", ON), driver, 1, hosts)),
-                             POOL + ["ameesh-ci-1"])
+                             HOSTED)
             self.assertEqual(evaluate(expr, part(pr("lot/x", vars_=ON), driver, 1, hosts)),
                              ORDINARY)
             self.assertEqual(evaluate(expr, part(pr("release/1", fork=True, vars_=ON),
@@ -420,9 +439,10 @@ class RunsOnTest(unittest.TestCase):
         text = WORKFLOW.read_text(encoding="utf-8")
         for line in text.splitlines():
             if "AMEESH_CI_PRIO" in line and not line.lstrip().startswith("#"):
-                # #9847 : le job `plan` lit aussi la variable (env), pour
-                # savoir que la poussée main est prioritaire ; aucun `if:` ne
-                # la lit, le routage ne décide ni d'un saut ni d'un check.
+                # #9847/#11077 : le job `plan` lit la variable (env) pour
+                # savoir si un paquet ou une release prend le pool
+                # prioritaire ; aucun `if:` ne la lit, le routage ne décide
+                # ni d'un saut ni d'un check.
                 self.assertNotRegex(line, r"^\s+if:", line)
 
 
@@ -446,7 +466,7 @@ class QueueWaitTest(unittest.TestCase):
         c = self.q.run_class
         self.assertEqual(c({"event": "push", "head_branch": "integration/p2"}), "prio")
         self.assertEqual(c({"event": "push", "head_branch": "release/1.12"}), "prio")
-        self.assertEqual(c({"event": "push", "head_branch": "main"}), "prio")
+        self.assertEqual(c({"event": "push", "head_branch": "main"}), "ordinary")
         self.assertEqual(c({"event": "workflow_dispatch", "head_branch": "main"}),
                          "ordinary")
         self.assertEqual(c({"event": "pull_request", "head_branch": "release/1.12"}), "prio")

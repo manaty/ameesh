@@ -193,16 +193,17 @@ class MakePlanTest(unittest.TestCase):
             with self.subTest(driver=driver):
                 self.assertFalse(any("host" in part for part in ps))
 
-    def test_main_push_is_routed_only_with_the_priority_switch(self):
+    def test_main_push_is_never_routed_off_the_fleet(self):
+        # #11077 : la poussée main est hébergée hors pool ; elle ne prend ni
+        # étiquette d'hôte ni place de paquet, même interrupteur allumé.
         ref = "refs/heads/main"
-        on = self._plan("push", ref=ref, hosts=HOSTS, priority=True)
-        self.assertTrue(on["routing"]["routed"])
-        off = self._plan("push", ref=ref, hosts=HOSTS, priority=False)
-        self.assertFalse(off["routing"]["routed"])
-        self.assertIn("priority pool off", off["routing"]["why"])
-        for driver, ps in on["parts"].items():
-            with self.subTest(driver=driver):
-                self.assertTrue(any("host" in part for part in ps))
+        for priority in (True, False):
+            p = self._plan("push", ref=ref, hosts=HOSTS, priority=priority)
+            self.assertFalse(p["routing"]["routed"])
+            self.assertNotIn("calibration", p["routing"])
+            for driver, ps in p["parts"].items():
+                with self.subTest(driver=driver, priority=priority):
+                    self.assertFalse(any("host" in part for part in ps))
 
     def test_too_few_runners_keep_equal_parts(self):
         few = json.dumps({"ameesh-ci-1": {"runners": 8, "speed": 1.0}})

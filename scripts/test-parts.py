@@ -1157,28 +1157,57 @@ def _poids_par_test(driver: str) -> dict[str, float]:
     return par_test if isinstance(par_test, dict) else {}
 
 
-def _pesees_unites(unites: dict[str, list[str]], driver: str,
-                   part: list[str]) -> dict[str, float]:
-    """Poids de chaque unité : durée mesurée du test quand la table la porte
-    (`tests.<pilote>` de `durees.json`), sinon part du module au prorata de ses
-    tests. Somme les tests d'une classe pour qu'un test lent pèse son coût."""
-    par_test = _poids_par_test(driver)
-    poids_modules, _ = weight(part, driver)
-    comptes: collections.Counter = collections.Counter()
+def _poids_test_normalises(unites: dict[str, list[str]], driver: str,
+                           part: list[str] | None = None,
+                           par_test: dict[str, float] | None = None) -> dict[str, float]:
+    """Poids de chaque test à l'échelle mesurée du module (#11077).
+
+    La durée mesurée du module (`weight(part, driver)` : table de flux par
+    module) est la masse totale ; les durées par test de `durees.json`
+    (`tests.<pilote>`) ne donnent que la répartition relative à l'intérieur
+    du module, et les tests sans mesure reçoivent la moyenne des tests connus
+    (ou un poids égal à défaut). La somme des poids des tests d'un module vaut
+    donc exactement la durée mesurée du module : un module lourd n'est plus
+    sous-pesé par le nombre de tests ni par des durées par test périmées.
+    """
+    if par_test is None:
+        par_test = _poids_par_test(driver)
+    modules = part if part is not None else sorted({
+        _module_of_test_id(t) for ids in unites.values() for t in ids})
+    poids_modules, _ = weight(modules, driver)
+    par_module: dict[str, list[str]] = collections.defaultdict(list)
     for test_ids in unites.values():
         for test_id in test_ids:
-            comptes[_module_of_test_id(test_id)] += 1
+            par_module[_module_of_test_id(test_id)].append(test_id)
+    poids_test: dict[str, float] = {}
+    for module, test_ids in par_module.items():
+        n = max(len(test_ids), 1)
+        masse = float(poids_modules.get(module, MIN_WEIGHT * n))
+        connus = {t: float(par_test[t]) for t in test_ids
+                  if isinstance(par_test.get(t), (int, float))
+                  and not isinstance(par_test.get(t), bool) and par_test[t] > 0}
+        if connus:
+            moyenne = sum(connus.values()) / len(connus)
+            bruts = {t: connus.get(t, moyenne) for t in test_ids}
+        else:
+            bruts = {t: 1.0 for t in test_ids}
+        total = sum(bruts.values()) or 1.0
+        for test_id, brut in bruts.items():
+            poids_test[test_id] = masse * brut / total
+    return poids_test
+
+
+def _pesees_unites(unites: dict[str, list[str]], driver: str, part: list[str],
+                   normalises: dict[str, float] | None = None) -> dict[str, float]:
+    """Poids de chaque unité : somme des poids normalisés de ses tests (#11077).
+
+    La somme des unités d'un module vaut la durée mesurée du module (table
+    de flux), répartie selon les durées par test quand elles existent."""
+    if normalises is None:
+        normalises = _poids_test_normalises(unites, driver, part)
     pesees: dict[str, float] = {}
     for unite, test_ids in unites.items():
-        total = 0.0
-        for test_id in test_ids:
-            mesure = par_test.get(test_id)
-            if isinstance(mesure, (int, float)) and not isinstance(mesure, bool) and mesure > 0:
-                total += float(mesure)
-            else:
-                module = _module_of_test_id(test_id)
-                n = max(comptes[module], 1)
-                total += poids_modules.get(module, MIN_WEIGHT * n) / n
+        total = sum(normalises.get(test_id, 0.0) for test_id in test_ids)
         pesees[unite] = max(total, MIN_WEIGHT)
     return pesees
 
@@ -1516,8 +1545,9 @@ def run_parallel(args) -> int | None:
     for ids in unites.values():
         for test_id in ids:
             attendus.setdefault(_module_of_test_id(test_id), set()).add(test_id)
-    pesees = _pesees_unites(unites, args.driver, part)
-    unites, pesees = _affiner_unites(unites, pesees, _poids_par_test(args.driver))
+    normalises = _poids_test_normalises(unites, args.driver, part)
+    pesees = _pesees_unites(unites, args.driver, part, normalises=normalises)
+    unites, pesees = _affiner_unites(unites, pesees, normalises)
     charge = sum(pesees.values())
     processus = min(parallel_count(charge, max(1, args.parallel)), max(1, len(pesees)))
     if args.parallel <= 1:
