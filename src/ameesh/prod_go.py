@@ -84,6 +84,8 @@ def validate_request(cfg, question, options, project, *, now=None):
     rule = parse(question, options)
     if rule is None:
         return None
+    if not re.search(r"(?:^|\s)rollback=([^\s.,;][^\s]*)", str(question), re.I):
+        raise ProdGoError("add rollback=<service>:<revision>,... to the prod-go/1 request")
     now = time.time() if now is None else now
     if rule["project"] != project:
         raise ProdGoError("prod-go/1 project differs from the decision's project")

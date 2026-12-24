@@ -5776,6 +5776,10 @@ class Decisions(Domain):
         repair."""
         raise NotImplementedError
 
+    def lock_and_find_prod_go(self, project: str, sha: str) -> list[dict]:
+        """Lock the project and SHA until transaction end and return pending candidates."""
+        raise NotImplementedError
+
     @abc.abstractmethod
     def pending(self, *, limit: int) -> list[dict]:
         """Les demandes en attente, les plus anciennes d'abord."""
