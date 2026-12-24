@@ -25,11 +25,13 @@ Sans base : lecture des fichiers du dépôt et exécution du témoin.
 from __future__ import annotations
 
 import configparser
+import functools
 import os
 import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from .support import REPO
 
@@ -109,6 +111,13 @@ class DropInTest(unittest.TestCase):
         self.assertFalse(lignes[0].lstrip().startswith("-"))
 
 
+@functools.lru_cache(maxsize=1)
+def _sonde_bwrap(bwrap: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [bwrap, "--dev-bind", "/", "/", "true"],
+        capture_output=True, text=True)
+
+
 class TemoinTest(unittest.TestCase):
     def _run(self, *chemins: str) -> subprocess.CompletedProcess:
         return subprocess.run([TEMOIN, *chemins], capture_output=True, text=True)
@@ -117,9 +126,26 @@ class TemoinTest(unittest.TestCase):
         bwrap = shutil.which("bwrap")
         if not bwrap:
             self.skipTest("bwrap absent")
+        sonde = _sonde_bwrap(bwrap)
+        if sonde.returncode:
+            self.skipTest(f"bwrap sans userns sur ce banc : {sonde.stderr.strip()}")
         return subprocess.run(
             [bwrap, "--dev-bind", "/", "/", "--bind", source, cible,
              "/bin/sh", "-c", script, "sh", cible, TEMOIN],
+            capture_output=True, text=True)
+
+    def test_sonde_bwrap_en_echec_saute_le_test(self):
+        _sonde_bwrap.cache_clear()
+        self.addCleanup(_sonde_bwrap.cache_clear)
+        echec = subprocess.CompletedProcess([], 1, "", "userns indisponible\n")
+        with mock.patch.object(shutil, "which", return_value="/usr/bin/bwrap"), \
+             mock.patch.object(subprocess, "run", return_value=echec) as run:
+            with self.assertRaisesRegex(unittest.SkipTest, "userns indisponible"):
+                self._dans_bwrap("source", "cible", "true")
+            with self.assertRaises(unittest.SkipTest):
+                self._dans_bwrap("source", "cible", "true")
+        run.assert_called_once_with(
+            ["/usr/bin/bwrap", "--dev-bind", "/", "/", "true"],
             capture_output=True, text=True)
 
     def test_repertoire_vide_sans_montage_refuse(self):
