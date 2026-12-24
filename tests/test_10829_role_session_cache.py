@@ -3,7 +3,8 @@
 de silence pour du courrier non urgent : son cache de prompt (TTL d'une heure)
 a expiré, la reprendre le réécrirait en entier. Le tour ouvre une session
 neuve sur le brief déterministe ; le seuil est `session.role_resume_idle_seconds`
-du canon. Une session de lot n'est pas concernée."""
+du canon (#11073 : 59 min). Une session de lot n'est concernée que pour
+le lot de découpage permanent d'un projet (#11073)."""
 from __future__ import annotations
 
 import unittest
@@ -18,15 +19,16 @@ SESSION = "session:\n  max_tokens: 150000\n"
 
 
 class LecteurTest(unittest.TestCase):
-    def test_cle_absente_defaut_55_min(self):
+    def test_cle_absente_defaut_59_min(self):
+        """#11073 : 59 min, la passe horaire arrivant après 56 à 58 min."""
         bloc = document(SESSION).session
         self.assertIsNone(bloc.role_resume_idle_seconds)
         self.assertNotIn("role_resume_idle_seconds", bloc.to_dict())
-        self.assertEqual(mechanics.ROLE_RESUME_IDLE_SECONDS, 3300)
+        self.assertEqual(mechanics.ROLE_RESUME_IDLE_SECONDS, 3540)
         with mock.patch.object(mechanics, "session_block", return_value=bloc):
-            self.assertEqual(mechanics.role_resume_idle_seconds(None), 3300)
+            self.assertEqual(mechanics.role_resume_idle_seconds(None), 3540)
         with mock.patch.object(mechanics, "session_block", return_value=None):
-            self.assertEqual(mechanics.role_resume_idle_seconds(None), 3300)
+            self.assertEqual(mechanics.role_resume_idle_seconds(None), 3540)
 
     def test_cle_lue(self):
         for valeur in (0, 1800):
@@ -80,7 +82,7 @@ class RepriseOuBriefTest(l165c._Base):
             worker.watchdog_stop.set()
 
     def test_session_de_role_active_selon_le_silence(self):
-        for minutes, reprise in ((50, True), (56, False)):
+        for minutes, reprise in ((50, True), (57, True), (61, False)):
             with self.subTest(minutes=minutes):
                 name = "w10829b%d" % minutes
                 worker = self._worker(name)
@@ -161,6 +163,79 @@ class RepriseOuBriefTest(l165c._Base):
                 self.assertEqual(worker._role_session_idle({"kind": "mail"}, "s"), "")
         finally:
             worker.watchdog_stop.set()
+
+
+class SessionDeDecoupageTest(RepriseOuBriefTest):
+    """#11073 : la session d'un lot de découpage permanent suit le même seuil :
+    froide, elle n'est pas reprise pour un courrier non urgent (une alerte
+    « note périmée ») et le tour ouvre une session neuve sur le brief du lot ;
+    un lot ordinaire garde sa session."""
+
+    def _lot(self, name: str, *, decoupage: bool) -> int:
+        from ameesh import file_decoupage
+        if decoupage:
+            ident = work.add(self.db, title=file_decoupage.title_of("ameesh", 3),
+                             assignee=name, source=file_decoupage.source_of("ameesh"),
+                             force=l165c._FORCE)["id"]
+        else:
+            ident = work.add(self.db, title="A", assignee=name, force=l165c._FORCE)["id"]
+        work.move(self.db, ident, "build")
+        return ident
+
+    def test_active_froide_brief_du_lot(self):
+        for decoupage, minutes, reprise in ((True, 57, True), (True, 180, False),
+                                            (False, 180, True)):
+            with self.subTest(decoupage=decoupage, minutes=minutes):
+                name = "w11073a%d%d" % (decoupage, minutes)
+                worker = self._worker(name)
+                try:
+                    lot = self._lot(name, decoupage=decoupage)
+                    self.tour(worker, lot, "commence", session="sess-1")
+                    self._silence(name, "sess-1", minutes)
+                    argv = self.tour(worker, lot, "note périmée", session="sess-2")
+                    if reprise:
+                        self.assertEqual(argv[argv.index("--resume") + 1], "sess-1")
+                    else:
+                        self.assertNotIn("--resume", argv)
+                        self.assertIn("dedicated to lot #%d" % lot, " ".join(argv))
+                        agent = registry.get(self.db, name)
+                        self.assertEqual((agent["session_id"], agent["session_work_item"]),
+                                         ("sess-2", str(lot)))
+                finally:
+                    worker.watchdog_stop.set()
+
+    def test_mise_de_cote_froide_brief_du_lot(self):
+        """La session du lot de découpage mise de côté par un passage horaire,
+        reprise par la bascule, est oubliée si elle est froide."""
+        name = "w11073b"
+        worker = self._worker(name)
+        try:
+            lot = self._lot(name, decoupage=True)
+            self.tour(worker, lot, "commence", session="sess-lot")
+            self._tour_sans_lot(worker, "sess-role")
+            self._silence(name, "sess-lot", 180)
+            argv = self.tour(worker, lot, "note périmée", session="sess-neuve")
+            self.assertNotIn("--resume", argv)
+            self.assertIn("dedicated to lot #%d" % lot, " ".join(argv))
+            self.assertEqual(registry.get(self.db, name)["session_id"], "sess-neuve")
+        finally:
+            worker.watchdog_stop.set()
+
+    def test_urgent_reprend(self):
+        name = "w11073c"
+        worker = self._worker(name)
+        try:
+            lot = self._lot(name, decoupage=True)
+            self.tour(worker, lot, "commence", session="sess-1")
+            self._silence(name, "sess-1", 180)
+            with mock.patch.object(worker, "_role_session_idle", return_value="") as idle:
+                self.assertFalse(worker._expire_idle_split_session(
+                    {"kind": "urgent"}, str(lot)))
+                idle.assert_called_once()
+            self.assertEqual(registry.get(self.db, name)["session_id"], "sess-1")
+        finally:
+            worker.watchdog_stop.set()
+
 
 if __name__ == "__main__":
     unittest.main()
