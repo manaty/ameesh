@@ -2,8 +2,9 @@
 """#11076: a burst host released by the VM adapter (`idle-drained`) or drained
 with its claims closed delivers its agents' mail when it powers on again.
 `idle_with_mail` and `host_not_ready` stay quiet for its agents while the
-mail is younger than the ordinary threshold plus the wake delay (measured,
-else the adapter's default); past it they speak again. A live host alerts as
+mail is younger than the wake delay (measured, else the adapter's default,
+never below the ordinary threshold); past it they speak again, and
+`host_not_ready` speaks again on a fresh reading of the host. A live host alerts as
 before, and an agent admitted on a host still open keeps its alerts."""
 from __future__ import annotations
 
@@ -59,11 +60,12 @@ class ReleasedHostAlertsTest(_Base):
         self.assertEqual(self.seen(), {("idle_with_mail", "vivant")})
 
     def test_mail_past_the_wake_delay_speaks_again(self):
-        self.waiting("impl-01", "burst-1", minutes=10)
+        self.waiting("impl-01", "burst-1", minutes=14)
         self.release("burst-1")
         self.assertEqual(self.seen(), set())
-        # default wake delay (900 s) + ordinary threshold passed
-        self.db.execute("UPDATE agent_mailbox SET created_at = now() - interval '40 minutes'")
+        # just past the default wake delay (900 s), without adding the
+        # ordinary threshold on top (review B #58088)
+        self.db.execute("UPDATE agent_mailbox SET created_at = now() - interval '901 seconds'")
         [alert] = _types(self.alerts(), "idle_with_mail")
         self.assertEqual(alert["agent"], "impl-01")
         self.assertIn("wake delay", alert["detail"])
