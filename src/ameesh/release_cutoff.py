@@ -1996,7 +1996,7 @@ def migrations_between(repo: str, since: str, target: str) -> list[str]:
 
 
 def staging_migration_guard(project_name: str, repo: str, sha: str, paths,
-                            *, cfg=None, db=None) -> dict:
+                            *, cfg=None, db=None, allow_deferrals=False) -> dict:
     """Blocking staging-migration guard on a frozen candidate tree (#11044).
 
     Evaluates the single applicator guard, `staging_migrations
@@ -2016,7 +2016,8 @@ def staging_migration_guard(project_name: str, repo: str, sha: str, paths,
     from .db import DbError
     try:
         report = staging_migrations.check_inventory(
-            repo, sha, project_name, list(paths), cfg=cfg, connection=db)
+            repo, sha, project_name, list(paths), cfg=cfg, connection=db,
+            **({"allow_deferrals": True} if allow_deferrals else {}))
     except (staging_migrations.Refused, UnicodeError) as exc:
         raise ReleaseError("staging migrations refused before tag: %s" % exc) from exc
     except DbError as exc:
