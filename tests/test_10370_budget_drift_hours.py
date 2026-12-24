@@ -3,7 +3,11 @@ tenu dans une minorité d'heures, les autres concordant au cent (#10166),
 désigne un consommateur hors du grand livre et nomme ces heures ; un écart
 réparti sur toutes les heures garde la piste du barème. La baisse entre deux
 relevés n'est rangée dans une heure que si l'intervalle y tient entier ;
-sinon elle est citée comme plage incertaine, entière, jamais répartie."""
+sinon elle est citée comme plage incertaine, entière, jamais répartie.
+#11075 : un débit hors grand livre continu, réparti sur heures avec et sans
+tours, est reconnu dès que des unités sans dépense comptée montrent une
+baisse de solde : un barème faux n'en crée pas là où le grand livre ne compte
+rien."""
 
 import unittest
 from types import SimpleNamespace
@@ -37,6 +41,35 @@ def scenario(counted_per_step, real_per_step, bursts=(), skip=()):
         rows.append(dict(provider="deepseek", currency="USD", total=total,
                          observed_ts=at, account=None))
         prev = at
+    return rows, costs
+
+
+def diffuse_scenario(active_hours=(5, 6, 7), counted_per_step=0.25,
+                     leak_per_hour=0.08, factor=1.0, skip=()):
+    """24 h de relevés avec des tours seulement dans `active_hours`
+    (`counted_per_step` par quart d'heure), un barème appliqué à `factor`,
+    et une baisse hors grand livre continue de `leak_per_hour` sur toutes
+    les heures. `skip` : décalages des relevés absents (plages)."""
+    skip = set(skip)
+    total, rows, costs = 500.0, [], []
+    rows.append(dict(provider="deepseek", currency="USD", total=total,
+                     observed_ts=START, account=None))
+    offset = 0.0
+    pending = 0.0
+    while offset < 86400.0:
+        offset += STEP
+        at = START + offset
+        hour = int((at - STEP / 2 - START) // H)
+        counted = counted_per_step if hour in active_hours else 0.0
+        if counted:
+            costs.append((at - STEP / 2, counted))
+        pending += counted * factor + leak_per_hour * STEP / H
+        if offset in skip:
+            continue
+        total = round(total - pending, 2)
+        pending = 0.0
+        rows.append(dict(provider="deepseek", currency="USD", total=total,
+                         observed_ts=at, account=None))
     return rows, costs
 
 
@@ -145,6 +178,39 @@ class DriftHoursTest(unittest.TestCase):
         with mock.patch.object(exploitation, "_drift_hours", side_effect=RuntimeError):
             [alert] = drift(rows, costs)
         self.assertTrue(alert["detail"].endswith("check the price list"))
+
+    def test_11075_debit_continu_hors_grand_livre(self):
+        # 23/12 réel : 3 heures avec tours (3 $ comptés) et 21 heures sans
+        # tour, une baisse continue de 0,08 $/h (1,92 $ hors grand livre).
+        # Un relevé manquant forme une plage sans compté.
+        rows, costs = diffuse_scenario(skip={13 * H})
+        [alert] = drift(rows, costs)
+        self.assertAlmostEqual(alert["gap_usd"], -1.92, places=4)
+        self.assertIn("spend outside the ledger", alert["detail"])
+        self.assertNotIn("check the price list", alert["detail"])
+        self.assertIn("no counted turn_costs spend", alert["detail"])
+        self.assertIn("22 unit(s)", alert["detail"])
+        self.assertIn("1.68 $ of real balance drop", alert["detail"])
+        self.assertIn("dsh outside the runner", alert["detail"])
+        [span] = [h for h in alert["off_ledger_hours"] if h["kind"] == "span"]
+        self.assertEqual(span["counted_usd"], 0.0)
+        self.assertAlmostEqual(span["excess_usd"], 0.04, places=6)
+        self.assertEqual(len(alert["off_ledger_hours"]), 22)
+        self.assertTrue(all(h["counted_usd"] == 0.0 for h in alert["off_ledger_hours"]))
+        self.assertAlmostEqual(sum(h["excess_usd"] for h in alert["off_ledger_hours"]),
+                               1.68, places=6)
+        active = {h["start_ts"] for h in alert["off_ledger_hours"]}
+        for hour in (5, 6, 7):
+            self.assertNotIn(START + hour * H, active)
+
+    def test_11075_heures_sans_tour_sans_baisse_reste_le_bareme(self):
+        # Barème sous-évalué sur treize heures avec tours, onze heures sans
+        # tour sans aucune baisse : rien hors grand livre, piste du barème.
+        rows, costs = diffuse_scenario(active_hours=tuple(range(2, 15)),
+                                       leak_per_hour=0.0, factor=1.5)
+        [alert] = drift(rows, costs)
+        self.assertTrue(alert["detail"].endswith("check the price list"))
+        self.assertNotIn("off_ledger_hours", alert)
 
 
 if __name__ == "__main__":

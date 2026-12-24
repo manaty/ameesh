@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """#5182 : le barème DeepSeek relu le 2026-11-01 sur
 https://api-docs.deepseek.com/quick_start/pricing, le repli d'un modèle inconnu,
-et `budget_drift` qui nomme les séries de soldes additionnées."""
+et `budget_drift` qui nomme les séries de soldes additionnées.
+#11075 : page relue le 2026-12-24 (valeurs inchangées) et coût d'un tour
+deepseek à cache dominant (99,8 M de jetons relus) conforme à la grille."""
 from __future__ import annotations
 
 import datetime as dt
@@ -65,6 +67,28 @@ class BaremeTest(unittest.TestCase):
     def test_famille_sans_tarif_garde_le_repli_du_harnais(self):
         prices = {"default-deepseek": [1.0, 0.1, 2.0]}
         self.assertEqual(cost.price_of(prices, "deepseek", "x"), [1.0, 0.1, 2.0])
+
+    def test_11075_tour_a_cache_dominant_conforme_a_la_grille(self):
+        # 200 000 jetons manqués, 99,8 M en cache, 50 000 en sortie : le cache
+        # est facturé 0,006 $/M en pointe et 0,003 $/M hors pointe (jamais
+        # 0,03 $/M), la grille officielle relue le 2026-12-24.
+        event = {"type": "status", "phase": "step_end",
+                 "usage": {"inputTokens": 200_000, "cacheReadTokens": 99_800_000,
+                           "outputTokens": 50_000}}
+        for model, (pointe, creux) in PAGE.items():
+            with self.subTest(model=model):
+                for start, moment, triplet in ((POINTE, POINTE + 60, pointe),
+                                               (CREUX, CREUX + 60, creux)):
+                    out = cost._price_turn(
+                        [event], agent="a1", harness="deepseek", model=model,
+                        prices=self.prices, session="s1",
+                        marker_started=lambda at=start: at, moment=moment,
+                        service_tier=None, cum={}, unknown_resume=False,
+                        codex_journal=lambda: None, codex_before=lambda: None,
+                        provider_usage=lambda _: {})
+                    attendu = (200_000 * triplet[0] + 99_800_000 * triplet[1]
+                               + 50_000 * triplet[2]) / 1e6
+                    self.assertAlmostEqual(out.usd, attendu, places=9)
 
 
 def reading(total, at, account=None):
