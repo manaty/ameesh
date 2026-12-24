@@ -606,9 +606,193 @@ def _fresh_reading(cfg, db, host, *, now, after=None):
 GOVERNANCE_BLOCKED_PREFIX = "governance: "
 
 
-def governance_drain_blocker(db, host):
-    """#10935: why draining `host` would leave a governance role without a
-    ready successor, or None.
+def _reading_is_fresh(cfg, reading, now):
+    """Whether `reading` is a fresh host sample for `cfg` at `now`."""
+    if not isinstance(reading, dict):
+        return False
+    sampled = resources.finite_float(reading.get("sampled_ts"))
+    if sampled is None or sampled > now + 5:
+        return False
+    try:
+        staleness = host_lifecycle.staleness_s(getattr(cfg, "resource_interval", None))
+    except Exception:  # noqa: BLE001 - unreadable interval is no proof
+        return False
+    return now - sampled <= staleness
+
+
+def _idle_drained(control):
+    """Whether the host control carries the adapter's `idle-drained` mark."""
+    if not isinstance(control, dict):
+        return False
+    return any(str(control.get(key) or "") == "idle-drained"
+               for key in ("release_state", "hook_state", "hook_wait_state"))
+
+
+def _has_lifecycle_hook(host, *, cfg, canons):
+    """Whether `host` declares an active lifecycle hook, or False on doubt."""
+    try:
+        return bool(_scanner_hook(cfg, canons, host))
+    except Exception:  # noqa: BLE001 - ambiguous hook or unreadable canon: no proof
+        return False
+
+
+def _burst_with_hook(host, *, cfg, canons):
+    """Whether `host` is a burst host with an active lifecycle hook (#11098)."""
+    try:
+        classes, _costs = host_idle.capacities(canons, [host])
+        if classes.get(host) != "burst":
+            return False
+        return _has_lifecycle_hook(host, cfg=cfg, canons=canons)
+    except Exception:  # noqa: BLE001 - ambiguous hook or unreadable canon: no proof
+        return False
+
+
+def _intermittent_host(canons, host):
+    """Whether every Host card of `host` declares it intermittent (#5207)."""
+    cards = [card for canon in canons or ()
+             for card in getattr(canon, "hosts", ()) or ()
+             if getattr(card, "title", None) == host]
+    return bool(cards) and all(
+        getattr(getattr(card, "policy", None), "intermittent", False) is True
+        for card in cards)
+
+
+def _candidate_sleeping(host, reading, *, cfg, canons, controls, now):
+    """Whether `host` is stopped or idle-drained and can be woken (#11098)."""
+    if not _burst_with_hook(host, cfg=cfg, canons=canons):
+        return False
+    control = (controls or {}).get(host)
+    if isinstance(control, dict) and control.get("mode") == "lost":
+        return False
+    if _idle_drained(control):
+        return True
+    if _reading_is_fresh(cfg, reading, now):
+        return False
+    if (isinstance(control, dict) and control.get("mode") == "returning"
+            and control.get("claims_open")):
+        return False
+    return True
+
+
+def _mesh_rest_blocker(cfg, db, canons, *, listing, readings, controls, now):
+    """Why the mesh is not provably at rest, or None (#11098).
+
+    Same reading as `host_idle`: no ready lot (unassigned startable or ready
+    basket) and, on every host with a fresh reading, no active turn, lease,
+    actionable lot, unread mail, pending prompt or wake hold, and no declared
+    run in progress. A host without a fresh reading is accepted only when it
+    is provably dormant: its lifecycle control proves it `idle-drained`, it is
+    an intermittent host (owner workstation switched off), it cannot host
+    agents (`capacity: none|services`), or it is a burst host with a lifecycle
+    hook (a sleeping adapter target). A running, leased or turn-marked agent on
+    any host still refuses, as does an unexplained lost host. Any unreadable
+    source is doubt and returns a refusal reason.
+    """
+    if canons is None:
+        return "rest unreadable: canon unavailable"
+    if listing is None:
+        return "rest unreadable: agent activity unreadable"
+    try:
+        startable = host_idle.view_startable(db, now)()
+    except Exception as exc:  # noqa: BLE001 - doubt refuses the drain
+        return "rest unreadable: ready lots: %s" % exc
+    if startable is None:
+        return "rest unreadable: ready lots unreadable"
+    if startable:
+        return "mesh not at rest: %d ready lot(s) waiting" % len(startable)
+    controls = controls or {}
+    readings = readings or {}
+    names = set(readings) | set(controls)
+    for canon in canons or ():
+        for card in getattr(canon, "hosts", ()) or ():
+            title = getattr(card, "title", None)
+            if title:
+                names.add(str(title))
+    active = {}
+    for agent in listing or ():
+        host = agent.get("host")
+        if not host:
+            continue
+        host = str(host)
+        names.add(host)
+        if (agent.get("status") in ("running", "working")
+                or host_idle._turn_open(agent)
+                or (agent.get("lease_live") is True
+                    and agent.get("session_lot_state") in lifecycle.ACTIVE)):
+            active.setdefault(host, []).append(str(agent.get("name") or "?"))
+    try:
+        classes, _costs = host_idle.capacities(canons, sorted(names))
+    except Exception as exc:  # noqa: BLE001 - unreadable class is doubt
+        return "rest unreadable: host capacity: %s" % exc
+    fresh = {}
+    for name in sorted(names):
+        if active.get(name):
+            return "mesh not at rest: host %s has active agent(s) %s" % (
+                name, ", ".join(sorted(active[name])))
+        reading = readings.get(name)
+        control = controls.get(name)
+        mode = control.get("mode") if isinstance(control, dict) else None
+        if mode == "lost":
+            # `lost` is never a release (exploitation #9981): an intermittent
+            # workstation switched off is the one expected lost silence.
+            if not _reading_is_fresh(cfg, reading, now) \
+                    and _intermittent_host(canons, name):
+                continue
+            return "rest unreadable: host %s is lost" % name
+        if _reading_is_fresh(cfg, reading, now):
+            fresh[name] = reading
+            continue
+        if _idle_drained(control):
+            continue
+        if mode == "returning" and control.get("claims_open"):
+            return "mesh not at rest: host %s is returning" % name
+        if _intermittent_host(canons, name):
+            continue
+        if mode in ("draining", "returning"):
+            return "mesh not at rest: host %s is %s" % (name, mode)
+        if classes.get(name) in ("none", "services"):
+            continue
+        if classes.get(name) == "burst" and _has_lifecycle_hook(
+                name, cfg=cfg, canons=canons):
+            continue
+        return "rest unreadable: host %s has no fresh reading" % name
+    try:
+        footprints = host_idle.snapshot(cfg, db, canons, fresh, now=now,
+                                        listing=listing, controls=controls)
+    except Exception as exc:  # noqa: BLE001 - doubt refuses the drain
+        return "rest unreadable: host idle projection: %s" % exc
+    if not isinstance(footprints, dict):
+        return "rest unreadable: host idle projection missing"
+    for name, footprint in footprints.items():
+        if not isinstance(footprint, dict):
+            return "rest unreadable: host %s projection missing" % name
+        if footprint.get("unknown"):
+            return "rest unreadable: host %s: %s" % (
+                name, "; ".join(str(item) for item in footprint["unknown"]))
+        state = footprint.get("state")
+        if state not in ("idle", "idle-drained"):
+            return "mesh not at rest: host %s is %s" % (name, state)
+        if state == "idle-drained":
+            if footprint.get("active_turns") or footprint.get("leases"):
+                return ("mesh not at rest: host %s is idle-drained with"
+                        " activity" % name)
+            continue
+        known, runs, source = runs_evidence(footprint)
+        if known:
+            if runs > 0:
+                return "mesh not at rest: host %s has %d run(s) (%s)" % (
+                    name, runs, source)
+        elif footprint.get("capacity") == "burst":
+            return "rest unreadable: host %s declared runs unknown: %s" % (
+                name, source)
+    return None
+
+
+def governance_drain_blocker(db, host, *, cfg=None, canons=None, listing=None,
+                             controls=None, readings=None, holds=None,
+                             now=None):
+    """#10935/#11098: why draining `host` would leave a governance role
+    without a successor, or None.
 
     Canon §11: a mesh never stops with a host; each governance role has
     several candidate hosts and relief takes less than 5 min. Governance
@@ -616,17 +800,33 @@ def governance_drain_blocker(db, host):
     a `preference` avatar is not one. A role blocks only while its live lease
     is on `host`, the role is not stopped, and no candidate on another host
     is `ready` in `election.status` (fresh standing, placement, canon, open
-    gate and fresh reading). Unreadable election state is doubt and refuses
+    gate and fresh reading). #11098: when the mesh is at rest (same reading
+    as `host_idle`: no ready lot, no turn or job in progress), a candidate on
+    a stopped or idle-drained burst host with an active lifecycle hook is
+    accepted too: the drain releases the lease cleanly (epoch incremented) and
+    the existing #8028 wake path restarts that candidate on the first mail or
+    governance lot. Off rest, the ready-candidate guard of #10935 is
+    unchanged. Unreadable election, rest or hook evidence is doubt and refuses
     the drain.
 
     Returns a readable reason naming the role(s) and candidate diagnostics,
     or None when every held role has a successor elsewhere.
     """
     from . import election
+    now = time.time() if now is None else float(now)
     try:
         names = election.governance_names(db)
     except Exception as exc:  # noqa: BLE001 - doubt refuses the drain
         return GOVERNANCE_BLOCKED_PREFIX + "roles unreadable: %s" % exc
+    rest_checked = False
+    rest_reason = None
+    if cfg is not None and canons is None:
+        try:
+            canons, canon_unknown = _canon_read(cfg)
+        except Exception:  # noqa: BLE001 - doubt refuses the drain
+            canons, canon_unknown = None, True
+        if canon_unknown:
+            canons = None
     blocked = []
     for name in names:
         try:
@@ -640,12 +840,55 @@ def governance_drain_blocker(db, host):
                   if item.get("host") != host]
         if any(item.get("ready") for item in others):
             continue
+        if cfg is not None and not rest_checked:
+            rest_checked = True
+            try:
+                store = storage.of(db)
+                if listing is None:
+                    listing = store.operations.listing()
+                if controls is None:
+                    controls = {str(row.get("host")): row
+                                for row in store.host_lifecycle.listing() or ()
+                                if row.get("host")}
+                elif not isinstance(controls, dict):
+                    controls = {str(row.get("host")): row
+                                for row in controls or () if row.get("host")}
+                if readings is None:
+                    readings = {str(row.get("host")): row
+                                for row in store.hosts.current(None, now=now) or ()
+                                if row.get("host")}
+                elif not isinstance(readings, dict):
+                    readings = {str(row.get("host")): row
+                                for row in readings or () if row.get("host")}
+            except Exception as exc:  # noqa: BLE001 - doubt refuses the drain
+                rest_reason = "rest unreadable: %s" % exc
+            else:
+                rest_reason = _mesh_rest_blocker(
+                    cfg, db, canons, listing=listing, readings=readings,
+                    controls=controls, now=now)
+        if rest_checked and rest_reason is None:
+            wakeable = [item for item in others
+                        if item.get("declared") is not False
+                        and item.get("admitted") is not False
+                        and item.get("host") not in (holds or {})
+                        and _candidate_sleeping(
+                            item.get("host"), (readings or {}).get(item.get("host")),
+                            cfg=cfg, canons=canons, controls=controls, now=now)]
+            if wakeable:
+                continue
         seen = "; ".join(
             "%s: %s" % (item.get("host") or "?",
                         item.get("diagnostic") or "not ready")
             for item in others) or "no candidate declared"
-        blocked.append("%s (epoch %s; %s)" % (
-            name, status.get("epoch"), seen))
+        note = ""
+        if rest_checked:
+            if rest_reason is not None:
+                note = "; %s" % rest_reason
+            else:
+                note = ("; no wakeable candidate (need a stopped or"
+                        " idle-drained burst host with a lifecycle hook)")
+        blocked.append("%s (epoch %s; %s%s)" % (
+            name, status.get("epoch"), seen, note))
     if not blocked:
         return None
     return (GOVERNANCE_BLOCKED_PREFIX
@@ -1710,9 +1953,13 @@ def _auto_drain_due(cfg, db, canons, host, *, hook, control, listing, holds,
     if auto_drain_blocker(dict(footprint, state="idle"), control,
                           hook=hook, held=(holds or {}).get(host)) is not None:
         return False
-    # #10935: a held governance role without a ready successor elsewhere is no
-    # automatic withdrawal due either: the scanner would refuse it too.
-    return governance_drain_blocker(db, host) is None
+    # #10935/#11098: a held governance role without a successor elsewhere (or,
+    # at mesh rest, a stopped/idle-drained burst candidate with a lifecycle
+    # hook) is no automatic withdrawal due either: the scanner would refuse it
+    # too.
+    return governance_drain_blocker(
+        db, host, cfg=cfg, canons=canons, listing=listing, holds=holds,
+        now=now) is None
 
 
 def adapter_lot_hosts(cfg, db, listing, *, canons, now=None):
@@ -2156,8 +2403,11 @@ def _auto_drain(cfg, api, db, host, *, owner, listing, canons, holds, controls,
         else:
             api.note_release_blocked(host, owner=owner)
         return None
-    # #10935: never withdraw the last ready candidate of a governance role.
-    governance = governance_drain_blocker(db, host)
+    # #10935/#11098: never withdraw the last candidate of a governance role;
+    # at mesh rest a wakeable stopped/idle-drained burst candidate suffices.
+    governance = governance_drain_blocker(
+        db, host, cfg=cfg, canons=canons, listing=listing, controls=controls,
+        holds=holds, now=now)
     if governance is not None:
         api.note_release_blocked(host, owner=owner, reason=governance,
                                  source="governance")

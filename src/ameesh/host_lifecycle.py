@@ -200,22 +200,28 @@ def drain(cfg, db, host, *, duration=None, critical=(), actor=None,
         from . import planned_waits
         listing = store.operations.listing()
         lots = store.operations.open_lots_activity(None)
+        holds = {str(row["host"]): row for row in store.hosts.holds()}
+        now = time.time()
         frozen = planned_waits.frozen_wakes(
-            db, lots, host=host, cfg=cfg, now=time.time(), agents=listing)
+            db, lots, host=host, cfg=cfg, now=now, agents=listing)
         check = host_release.release_check(
             host, listing, lots,
             controls=controls,
-            holds={str(row["host"]): row for row in store.hosts.holds()},
+            holds=holds,
             due=host_release.author_due_lots(store, listing, host),
             wake_until=host_release.drain_wake_until(
-                time.time(), duration, getattr(cfg, "idle_after_s", 1800.0)),
+                now, duration, getattr(cfg, "idle_after_s", 1800.0)),
             frozen=frozen, held_lots=host_idle.held_lots(db, lots, cfg=cfg))
         if not check["ok"]:
             raise ValueError(host_release.release_check_text(check))
-        # #10935: a drain releases the elected leases held on this host, so
-        # it must not leave a governance role without a ready successor on
-        # another host (canon §11). `force_reason` overrides and is journaled.
-        governance = host_release.governance_drain_blocker(db, host)
+        # #10935/#11098: a drain releases the elected leases held on this
+        # host, so it must not leave a governance role without a successor on
+        # another host (canon §11). At mesh rest a stopped or idle-drained
+        # burst candidate with a lifecycle hook is a valid successor.
+        # `force_reason` overrides and is journaled.
+        governance = host_release.governance_drain_blocker(
+            db, host, cfg=cfg, canons=canons, listing=listing,
+            controls=controls, holds=holds, now=now)
         if governance is not None:
             raise ValueError("drain refused: " + governance)
     try:
