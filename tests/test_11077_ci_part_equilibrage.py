@@ -7,9 +7,9 @@ et `split_weights()` multipliait toute la table par le `surcout` de la carte
 dès qu'un module manquait ; la poussée main de repli prenait en plus le pool
 de 24 runners et retenait les parts d'un paquet. Ici : la table est remesurée
 par module depuis les flux de paquets, les poids des classes d'une part
-conservent la masse mesurée de leur module, psql ne démarre qu'après psycopg
-(deux vagues sur la moitié du pool, parts sous 25 min), et la poussée main
-tourne hébergée hors pool sans réserver ni bloquer de parts.
+conservent la masse mesurée de leur module, psql ne dépend que du plan et
+tourne en parallèle de psycopg sur le pool, et la poussée main tourne
+hébergée hors pool sans réserver ni bloquer de parts.
 """
 from __future__ import annotations
 
@@ -148,19 +148,19 @@ class PoidsParTest11077Test(unittest.TestCase):
         self.assertAlmostEqual(sum(poids.values()), 1010.0)
 
 
-class WorkflowVaguesTest(unittest.TestCase):
-    """psql attend psycopg et sa queue différée ; la poussée main est hébergée."""
+class WorkflowPartsTest(unittest.TestCase):
+    """psql ne dépend que du plan, en parallèle de psycopg ; main est hébergée."""
 
     @classmethod
     def setUpClass(cls):
         cls.text = WORKFLOW.read_text(encoding="utf-8")
         cls.jobs = canon.load_yaml(cls.text)["jobs"]
 
-    def test_psql_serialise_les_deux_pilotes(self):
+    def test_psql_ne_depend_que_du_plan(self):
         needs = self.jobs["psql"]["needs"]
         needs = set(needs if isinstance(needs, list) else [needs])
-        self.assertTrue({"plan", "psycopg", "psycopg-apres"} <= needs, needs)
-        # `always()` garde le fail-open : un psycopg en échec ne saute pas psql.
+        self.assertEqual(needs, {"plan"})
+        # `always()` garde le fail-open : un plan en échec ne saute pas psql.
         self.assertIn("always()", self.jobs["psql"]["if"])
         apres_needs = self.jobs["psycopg-apres"]["needs"]
         apres_needs = set(apres_needs if isinstance(apres_needs, list)

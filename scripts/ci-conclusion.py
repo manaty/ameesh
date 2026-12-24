@@ -11,19 +11,17 @@ runner.
 Le plan réserve deux places (`scripts/test-plan.py`, `CONCLUSION_RESERVE`) :
 pour un run complet du pool prioritaire (paquet, release, PR marquée), cinq
 parts psycopg, les plus légères estimées, sont différées (`psycopg_apres`)
-derrière ce job ; depuis #11077 les pilotes sont séquentiels (7 parts psycopg
-immédiates, puis les 5 différées, puis 12 psql), donc la conclusion du run
-précédent garde au moins 12 runners libres pendant la première vague et les
-trois petits jobs au plus qui peuvent aussi prendre le pool après le plan
-(`version` sur PR, `profil nu`, `préflight N-1`) laissent encore de la place
-à l'agrégat requis `tests` et au bilan. Pendant ce temps, ce job — hébergé,
-comme `arret-anticipe` (#10451), pour ne prendre aucun des 24 runners qu'il
+derrière ce job ; les 19 autres (12 psql + 7 psycopg) démarrent tout de suite,
+et avec les trois petits jobs au plus qui peuvent aussi prendre le pool après
+le plan (`version` sur PR, `profil nu`, `préflight N-1`), 22 places sont
+occupées au plus : deux restent libres pour l'agrégat requis `tests` et le
+bilan du run précédent. Pendant ce temps, ce job — hébergé, comme
+`arret-anticipe` (#10451), pour ne prendre aucun des 24 runners qu'il
 coordonne — attend que les runs complets plus anciens qui partagent le pool
 soient terminés avant de libérer les parts différées. Sans recouvrement, la
-porte passe en quelques secondes et les parts prévues par le plan tournent :
-aucune VM supplémentaire, aucune baisse permanente du parallélisme. La
-poussée main est hébergée hors pool (#11077) : elle ne bloque jamais la
-porte.
+porte passe en quelques secondes et les 24 parts tournent : aucune VM
+supplémentaire, aucune baisse permanente du parallélisme. La poussée main est
+hébergée hors pool (#11077) : elle ne bloque jamais la porte.
 
 Le job ne juge aucun test, ne conclut aucun check et ne peut pas verdir un
 run : il ne fait que retarder des parts prévues par le plan. Lecture seule

@@ -3111,18 +3111,17 @@ def make_plan(event: str, card: dict | None, now: datetime.datetime | None = Non
                        "equal parts, no host label")
     branches = (_branch(ref), base_ref or "", head_ref or "")
     #: #11077 : la poussée sur main qui refait la suite complète (arbre non
-    #: qualifié) tourne hébergée (`ubuntu-latest`, hors flotte de 24 runners)
-    #: : elle ne retient plus les parts d'un paquet ni les places de
-    #: conclusion. Elle n'est donc ni routée par hôte ni classée run
-    #: prioritaire du pool ; le plan garde ses 12 + 12 parts égales.
-    prio_main = False
+    #: qualifié) tourne hébergée (`ubuntu-latest`, hors flotte de 24 runners) :
+    #: elle ne retient plus les parts d'un paquet ni les places de conclusion,
+    #: n'est ni routée par hôte ni classée prioritaire du pool ; le plan garde
+    #: ses 12 + 12 parts égales.
     calibration_info = None
     configured_speeds = {h: speed for h, speed in slots}
     if (slots and prio and not lot and chosen_set is None
             and not psql_full and pending):
         counts = {d: n for d, (_, n, _) in pending.items()}
         eligible = True
-        if not any(b.startswith(RELEASE_PREFIXES) for b in branches) and not prio_main:
+        if not any(b.startswith(RELEASE_PREFIXES) for b in branches):
             routing_why = ("not a package or release push: "
                            "equal parts, no host label")
             eligible = False
@@ -3222,14 +3221,12 @@ def make_plan(event: str, card: dict | None, now: datetime.datetime | None = Non
     #: poussée/appel sur integration/** ou release/**, ou une PR dont la
     #: source/cible est sous ces branches ou marquée prioritaire. La poussée
     #: main est hébergée hors pool (#11077) et ne réserve rien.
-    #: Un run complet (12 psycopg + 12 psql, vagues séquentielles depuis
-    #: #11077) laisse 2 places libres pour `tests` et `bilan` du run précédent
-    #: pendant le recouvrement.
+    #: Un run complet (12 psycopg + 12 psql) laisse 2 places libres pour
+    #: `tests` et `bilan` du run précédent pendant le recouvrement.
     pool_prio = bool(
         prio and (
-            prio_main
-            or any(_branch(b).startswith(RELEASE_PREFIXES)
-                   for b in (ref, base_ref or "", head_ref or ""))
+            any(_branch(b).startswith(RELEASE_PREFIXES)
+                for b in (ref, base_ref or "", head_ref or ""))
             or (event == "pull_request"
                 and _pull_number(ref) in _parse_prio_prs(
                     os.environ.get("AMEESH_CI_PRIO_PRS", "")

@@ -439,9 +439,10 @@ class RunsOnTest(unittest.TestCase):
         text = WORKFLOW.read_text(encoding="utf-8")
         for line in text.splitlines():
             if "AMEESH_CI_PRIO" in line and not line.lstrip().startswith("#"):
-                # #9847 : le job `plan` lit aussi la variable (env), pour
-                # savoir que la poussée main est prioritaire ; aucun `if:` ne
-                # la lit, le routage ne décide ni d'un saut ni d'un check.
+                # #9847/#11077 : le job `plan` lit la variable (env) pour
+                # savoir si un paquet ou une release prend le pool
+                # prioritaire ; aucun `if:` ne la lit, le routage ne décide
+                # ni d'un saut ni d'un check.
                 self.assertNotRegex(line, r"^\s+if:", line)
 
 

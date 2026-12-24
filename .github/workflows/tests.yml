@@ -1231,14 +1231,11 @@ jobs:
 
   psql:
     name: psql ${{ matrix.part }}/${{ needs.plan.outputs.psql_parts }}
-    # #11077 : deux vagues séquentielles (psycopg puis psql). Les 12 parts
-    # psycopg tiennent sur la moitié des 24 runners (4 par hôte, 16 processus
-    # par hôte) et saturent déjà les 24 vCPU ; lancer psql en même temps
-    # doublait la pression (32 processus par hôte) et allongeait chaque part
-    # à 50-59 min. En séquence, chaque part reste sous ~25 min à charge égale,
-    # le pool garde 12 places libres pour la conclusion du run précédent, et
-    # le mur du run ne dépend plus que du travail total.
-    needs: [plan, psycopg, psycopg-apres]
+    # #11077 : psql ne dépend que du plan et tourne en parallèle de psycopg
+    # sur les 24 runners du pool prioritaire ; la conclusion du run précédent
+    # réserve 5 parts psycopg différées (#10682), et la poussée main de repli
+    # est hébergée hors pool : elle ne retient ni ces parts ni cette porte.
+    needs: plan
     if: always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.psql != '[]' && github.event.label.name != 'ci-macos'
     runs-on: ${{ inputs.psql-full && 'ubuntu-latest' || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && ((github.event_name == 'push' && github.ref == 'refs/heads/main') && 'ubuntu-latest' || fromJSON(vars.AMEESH_CI_PRIO == 'on' && (startsWith(github.ref, 'refs/heads/integration/') || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.base_ref, 'integration/') || startsWith(github.base_ref, 'release/') || startsWith(github.head_ref, 'integration/') || startsWith(github.head_ref, 'release/') || (github.event_name == 'pull_request' && contains(fromJSON(vars.AMEESH_CI_PRIO_PRS || '[]'), github.event.pull_request.number))) && (fromJSON(needs.plan.outputs.psql_hosts || '{}')[format('{0}', matrix.part)] && format('["self-hosted", "linux", "ameesh-ci-pool", "{0}"]', fromJSON(needs.plan.outputs.psql_hosts || '{}')[format('{0}', matrix.part)]) || '["self-hosted", "linux", "ameesh-ci-pool"]') || '["self-hosted", "linux", "ameesh-ci"]')) || 'ubuntu-latest') }}
     # #880 : sur une PR, la part psql est une seule part « pilote » ; mesurée
