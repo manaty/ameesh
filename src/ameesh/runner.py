@@ -4883,9 +4883,11 @@ class AgentWorker(threading.Thread):
             return spec
         if courant:
             if courant == str(lot):
+                self._expire_idle_split_session(spec, str(lot))  # #11073
                 return spec
             if not self._switch_lot(courant, str(lot)):
                 return dict(spec, lot_switch_failed=True)
+            self._expire_idle_split_session(spec, str(lot))  # #11073
             return spec
         # aucun lot noté : une session qui a déjà tourné ne sera jamais
         # partagée avec un lot ; celle qui va s'ouvrir est celle du lot. Elle
@@ -4908,6 +4910,7 @@ class AgentWorker(threading.Thread):
         if parked:
             if not self._switch_lot("", str(lot)):
                 return dict(spec, lot_switch_failed=True)
+            self._expire_idle_split_session(spec, str(lot))  # #11073
             return spec
         self._open_lot_session(lot)
         return spec
@@ -5160,13 +5163,15 @@ class AgentWorker(threading.Thread):
             self._role_session_brief(session, motif)
         return True
 
-    def _role_session_idle(self, spec: dict | None, session: str) -> str:
+    def _role_session_idle(self, spec: dict | None, session: str, *,
+                           label: str = "role session") -> str:
         """#10829 : le motif d'ouvrir un brief neuf au lieu de reprendre la
         session de rôle `session`, ou '' pour la reprendre. Le choix et son
         motif sont journalisés pour une session Claude. Reprise : courrier
         urgent (humain compris), harnais autre que Claude, session d'avatar (lien
         avec son humain), seuil `0`, ou silence inconnu (aucun tour inscrit,
-        grand livre illisible) — jamais un silence supposé."""
+        grand livre illisible) — jamais un silence supposé. #11073 : `label`
+        nomme la session au journal (la session d'un lot de découpage)."""
         spec = spec or {}
         if self.turn_harness() != "claude":
             return ""
@@ -5174,8 +5179,8 @@ class AgentWorker(threading.Thread):
         # le courrier humain ordinaire suit la règle : le brief garde les
         # derniers échanges du fil et le message est remis avec le tour
         if spec.get("kind") == "urgent":
-            log_async("[%s] role session %s resumed: urgent mail"
-                      % (self.name, session))
+            log_async("[%s] %s %s resumed: urgent mail"
+                      % (self.name, label, session))
             return ""
         if self._attached_human():
             return ""
@@ -5186,19 +5191,75 @@ class AgentWorker(threading.Thread):
         try:
             total = storage.of(self.db).turn_costs.session_total(self.name, session)
         except Exception as exc:  # noqa: BLE001 — sans mesure, la session est reprise
-            log_async("[%s] role session %s resumed: last turn unreadable (%s)"
-                      % (self.name, session, " ".join(str(exc).split())[:160]))
+            log_async("[%s] %s %s resumed: last turn unreadable (%s)"
+                      % (self.name, label, session, " ".join(str(exc).split())[:160]))
             return ""
         if not total or total.get("last_ts") is None or total.get("harness") != "claude":
             return ""
         silence = time.time() - float(total["last_ts"])
         if silence <= seuil:
-            log_async("[%s] role session %s resumed: last turn %d min ago "
-                      "(threshold %d min)" % (self.name, session, silence // 60,
+            log_async("[%s] %s %s resumed: last turn %d min ago "
+                      "(threshold %d min)" % (self.name, label, session, silence // 60,
                                               seuil // 60))
             return ""
         return ("last turn %d min ago (threshold %d min): the prompt cache has "
                 "expired and the mail is not urgent" % (silence // 60, seuil // 60))
+
+    def _expire_idle_split_session(self, spec: dict | None, lot: str) -> bool:
+        """#11073 : la session active du lot `lot`, s'il est le lot de
+        découpage permanent d'un projet (`file_decoupage.is_sentinel_lot`),
+        n'est pas reprise quand son cache a expiré pour un courrier non urgent
+        (même règle et même seuil que la session de rôle, `_role_session_idle`) :
+        une alerte « note périmée » la réveillait après des heures, en
+        réécrivant tout son cache pour une réponse d'une ligne. Elle est
+        oubliée (fencé par le bail) et le tour ouvre une session neuve sur le
+        brief du lot (`_open_lot_session`). Les autres lots gardent leur
+        session. Rend True si la session a été oubliée ; ne lève jamais."""
+        session = self.current_session()
+        if not session or self.turn_harness() != "claude":
+            return False
+        try:
+            from . import file_decoupage, work as work_mod
+            item = work_mod.get(self.db, int(lot)) if str(lot).isdigit() else None
+            if not file_decoupage.is_sentinel_lot(self.db, item):
+                return False
+        except Exception as exc:  # noqa: BLE001 — sans lecture, la session est reprise
+            log_async("[%s] lot #%s not checked for a split session (%s)"
+                      % (self.name, lot, exc))
+            return False
+        label = "split lot #%s session" % lot
+        motif = self._role_session_idle(spec, session, label=label)
+        if not motif:
+            return False
+        try:
+            oubliee = registry.clear_session(self.db, self.name, self.runner.runner_id,
+                                             self.epoch)
+        except db_mod.DbError as exc:
+            log_async("[%s] %s %s resumed: not forgotten (%s)"
+                      % (self.name, label, session, exc))
+            return False
+        if not oubliee:
+            log_async("[%s] %s %s resumed: not forgotten, lease lost"
+                      % (self.name, label, session))
+            return False
+        try:
+            os.unlink(self._path("session"))
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            # même oubli durable que `_role_session_brief`
+            log_async("[%s] local session file not removed (%s): already stale "
+                      "after the reset" % (self.name, exc))
+        self.agent = registry.get(self.db, self.name) or self.agent
+        self._state_note("session_harness", "")
+        self._open_lot_session(lot)
+        log_async("[%s] %s %s not resumed: %s; new session on the lot brief"
+                  % (self.name, label, session, motif))
+        self._fil_note("Session %s of split lot #%s not resumed: %s; a new "
+                       "session opens on the lot brief (#11073)." % (session, lot, motif),
+                       meta={"action": "session-lot-brief", "session": session,
+                             "lot": lot, "motif": motif})
+        return True
 
     def _role_session_brief(self, session: str, motif: str) -> bool:
         """#10829 : oublie la session de rôle `session`, dont le cache a
