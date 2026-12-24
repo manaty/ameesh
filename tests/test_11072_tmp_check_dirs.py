@@ -61,9 +61,28 @@ def _commit(repo: Path, message: str) -> str:
     return _git(repo, "rev-parse", "HEAD")
 
 
+def _test_parent() -> str:
+    """Bac de test hors du /tmp partagé, même si le TMPDIR du runner y pointe.
+
+    Les tests simulent l'état et le home sous ce bac ; s'il tombait sous
+    /tmp, `_tmp_parent` le refuserait à juste titre et ne testerait plus le
+    chemin visé (#11072)."""
+    for candidate in (
+            os.environ.get("TMPDIR"),
+            os.path.join(os.path.expanduser("~"), ".local", "state", "ameesh",
+                         "tmp"),
+            "/var/tmp"):
+        safe = freeze_checks._safe_tmpdir(candidate)
+        if safe:
+            os.makedirs(safe, mode=0o700, exist_ok=True)
+            return safe
+    raise RuntimeError("aucun bac de test hors de /tmp")
+
+
 class WithoutTmpdirTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="ameesh-11072-")
+        self.tmp = tempfile.TemporaryDirectory(prefix="ameesh-11072-",
+                                              dir=_test_parent())
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
         self.state = self.root / "state"
