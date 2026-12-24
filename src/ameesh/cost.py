@@ -83,6 +83,10 @@ DEFAULT_PRICES = {
     # the two retired `deepseek-v4-flash*` names are "billed at the Flash price".
     # `deepseek-pro` is on no official page: it keeps V4-Pro's peak price and no
     # off-peak hours (upper bound).
+    # #11075: reread on 2026-12-24 at the same URL. Values unchanged: the Flash
+    # cache-hit price is $0.006/M at peak (half off-peak), not $0.03/M;
+    # `deepseek-flash` now serves V4.1-Flash and the retired legacy names are
+    # still billed at the Flash price; V4-Pro unchanged.
     "deepseek-flash": [0.30, 0.006, 1.20],
     "deepseek-v4-flash": [0.30, 0.006, 1.20],
     "deepseek-v4-flash-vision-exp": [0.30, 0.006, 1.20],
@@ -136,7 +140,8 @@ PROMPT_TIERS = {
 
 #: #513 : heures de pointe DeepSeek, relues le 2026-10-12 sur
 #: https://api-docs.deepseek.com/quick_start/pricing (relues inchangées le
-#: 2026-11-01, #5182) : 01:00-04:00 et 06:00-10:00 UTC, du lundi au vendredi ;
+#: 2026-11-01, #5182, et le 2026-12-24, #11075) : 01:00-04:00 et 06:00-10:00
+#: UTC, du lundi au vendredi ;
 #: toute autre heure est creuse, week-ends compris. Les jours fériés chinois,
 #: creux eux aussi, ne sont pas connus ici : ils restent au prix de pointe
 #: (majorant).
