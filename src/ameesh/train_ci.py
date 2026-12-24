@@ -1099,6 +1099,36 @@ def _privacy_incomplete(why, *, retryable=False):
             "retryable": retryable}
 
 
+def _safe_tmpdir(value: str | None) -> str:
+    """Le dossier désigné s'il est hors du /tmp partagé, sinon "" (#11072)."""
+    configured = (value or "").strip()
+    if not configured:
+        return ""
+    parent = os.path.realpath(configured)
+    shared = os.path.realpath("/tmp")
+    if parent == shared or parent.startswith(shared + os.sep):
+        return ""
+    return parent
+
+
+def _tmp_parent() -> str:
+    """#11072 : parent des contrôles temporaires du train, jamais /tmp.
+
+    Suit `TMPDIR` quand il désigne un dossier sur disque hors de `/tmp` (le
+    TMPDIR d'un tour ou de l'unité de l'exécuteur) ; sans lui, écrit sous
+    l'état ameesh (`<état>/tmp`) plutôt que de retomber sur le /tmp par
+    défaut de `tempfile`."""
+    parent = _safe_tmpdir(os.environ.get("TMPDIR"))
+    if not parent:
+        state = (os.environ.get("AMEESH_STATE")
+                 or os.environ.get("AGENT_MESH_STATE")
+                 or os.path.join(os.path.expanduser("~"), ".local", "state",
+                                 "ameesh"))
+        parent = os.path.realpath(os.path.join(os.path.expanduser(state), "tmp"))
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    return parent
+
+
 def _privacy_verdict_once(repo, plan, workflows, rows, *, check=None, log=None):
     """#10599 : attribue les findings de confidentialité aux membres du train.
 
@@ -1129,8 +1159,9 @@ def _privacy_verdict_once(repo, plan, workflows, rows, *, check=None, log=None):
     # `import.meta.url` (chemin résolu) ; un TMPDIR symbolique ferait sauter
     # son `main` en silence avec un code 0.
     #: #11052 : suivre le TMPDIR courant (unité release), pas le /tmp en dur.
+    #: #11072 : sans TMPDIR utilisable, écrire sous l'état ameesh, jamais /tmp.
     tmp = os.path.realpath(tempfile.mkdtemp(
-        prefix="ameesh-train-check-", dir=os.environ.get("TMPDIR") or None))
+        prefix="ameesh-train-check-", dir=_tmp_parent()))
     worktrees = []
     head_root = base_root = None
     try:

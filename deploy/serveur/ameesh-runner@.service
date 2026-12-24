@@ -20,6 +20,11 @@ WorkingDirectory=/home/ameesh
 # PATH posé ici comme pour l'unité du poste (L106) : harnais installés par
 # mise ou dans ~/.local/bin de l'utilisateur ameesh.
 Environment=PATH=/home/ameesh/.local/share/mise/shims:/home/ameesh/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/bin:/bin
+# #11072 : arbres temporaires des services de fond (train, …) dans un cache
+# privé par instance, hors du /tmp partagé.
+ExecStartPre=/usr/bin/install -d -m 0700 /home/ameesh/.cache/ameesh/runner-%i
+ExecStartPre=-/usr/bin/find /home/ameesh/.cache/ameesh/runner-%i -mindepth 1 -delete
+Environment=TMPDIR=/home/ameesh/.cache/ameesh/runner-%i
 EnvironmentFile=-/etc/ameesh/harnais.env
 ExecStart=/opt/ameesh/venv/bin/ameesh run --agents %i --runner-id runner-%i@%H
 Restart=on-failure
@@ -29,6 +34,7 @@ RestartSec=30
 # par défaut) avant de sortir ; `systemctl restart` attend donc la fin du tour.
 KillMode=mixed
 TimeoutStopSec=35min
+ExecStopPost=-/usr/bin/find /home/ameesh/.cache/ameesh/runner-%i -mindepth 1 -delete
 NoNewPrivileges=yes
 
 [Install]
