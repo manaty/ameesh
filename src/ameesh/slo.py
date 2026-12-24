@@ -491,7 +491,8 @@ def external_done_evidence(periods: Iterable[dict],
             "released_ts": released}
 
 
-def assigned_ts(item: dict, events: Iterable[dict]) -> float | None:
+def assigned_ts(item: dict, events: Iterable[dict], *,
+                frozen: float | None = None) -> float | None:
     """L'instant où le lot a un exécutant.
 
     L'attribution gardée (`assigned to X (before: nobody)`) est un événement ;
@@ -523,7 +524,16 @@ def assigned_ts(item: dict, events: Iterable[dict]) -> float | None:
     #6255 A4 : sans aucune note d'attribution, un lot qui a commencé
     (`start_ts` : passage en build, début mesuré, composition d'un porteur de
     paquet) a un exécutant à cet instant. C'est la première preuve datable ;
-    la création ne la précède pas en tant qu'attribution."""
+    la création ne la précède pas en tant qu'attribution.
+
+    #11102 : un lot gelé (ou entré en `qa`) sans note d'attribution ni
+    `assignee` a forcément eu un exécutant : le gel, lu par l'appelant dans
+    les jalons (`jalons["frozen"]`, premier gel ou première entrée en `qa`),
+    date l'attribution quand aucune preuve plus ancienne n'existe. Sans ce
+    repli, `signal_assigned` courait depuis la création et alertait
+    « unassigned, reassign it » sur un lot gelé, relu et validé (#11094).
+    La plus ancienne preuve gagne : un gel postérieur à une attribution, un
+    début ou une réservation ne réécrit pas la date."""
     from . import backlog, estimates, handoff, work
 
     events = list(events)
@@ -572,10 +582,17 @@ def assigned_ts(item: dict, events: Iterable[dict]) -> float | None:
     external = _external_executor_ts(item, events)
     if external is not None:
         stamps.append(external)
+    # #11102 : le premier gel (ou la première entrée en qa) prouve lui aussi
+    # un exécutant ; il ne date l'attribution que s'il est la preuve la plus
+    # ancienne.
     if stamps:
+        if frozen is not None:
+            stamps.append(float(frozen))
         return min(stamps)
     if item.get("assignee") or held:
-        return float(item["created_ts"]) if item.get("created_ts") is not None else None
+        if item.get("created_ts") is not None:
+            return float(item["created_ts"])
+        return None if frozen is None else float(frozen)
     # #6255 A4 : un porteur de paquet `integration/**` n'a pas d'`assignee` ;
     # sa composition enregistrée est son début (`start_ts`), donc la preuve
     # d'un exécutant. Sans ce repli, `signal_assigned` courait après la fusion
@@ -583,9 +600,9 @@ def assigned_ts(item: dict, events: Iterable[dict]) -> float | None:
     # sans note d'attribution a de même un exécutant : le début mesuré date la
     # première prise, jamais la création (le temps d'avant n'est pas mesuré).
     started = start_ts(events)
-    if started is not None:
-        return float(started)
-    return None
+    candidates = [float(stamp) for stamp in (started, frozen)
+                  if stamp is not None]
+    return min(candidates) if candidates else None
 
 
 def handover_prefixes() -> tuple:
@@ -1465,7 +1482,9 @@ def lot_steps(item: dict, jalons: dict, events: Iterable[dict], *,
         return value, extra
 
     requested = jalons.get("requested") or item.get("created_ts")
-    assigned = assigned_ts(item, events)
+    # #11102 : le premier gel (ou la première entrée en qa) est une preuve
+    # d'exécutant, lue dans les jalons comme `begun`.
+    assigned = assigned_ts(item, events, frozen=jalons.get("frozen"))
     wake_suspended, wake_resume = _intake_wake_pause(
         item, events, now, hold_releases)
     if requested is not None:
