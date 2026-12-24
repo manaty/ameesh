@@ -202,7 +202,10 @@ def evidence_drift(before, after, *, limit: int = 3) -> str:
         elif a != b:
             paths.append(".".join(path) or "proof")
 
-    old, new = evidence(before), evidence(after)
+    # La preuve persistée est relue du JSON (listes), la fraîche porte des
+    # tuples (`identity`) : comparer les deux sous la même forme JSON.
+    old, new = (json.loads(json.dumps(evidence(proof), default=str))
+                for proof in (before, after))
     olds = {(m.get("admission") or [None])[0]: m for m in (old.get("members") or ())
             if isinstance(m, dict)} if isinstance(old, dict) else {}
     news = {(m.get("admission") or [None])[0]: m for m in (new.get("members") or ())

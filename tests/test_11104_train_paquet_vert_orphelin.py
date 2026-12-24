@@ -27,7 +27,7 @@ class DriftPorts(MemoryPorts):
     def qualify(self, rows, base, mode):
         proof = super().qualify(rows, base, mode)
         proof["members"] = [
-            dict(admission=list(member),
+            dict(admission=tuple(member),
                  history={"reviews": {"gate": {"ok": True,
                                                "accepted": list(self.accepted)}}})
             for member in proof["members"]]
@@ -57,7 +57,7 @@ class GreenDrainedTest(unittest.TestCase):
         self.ports.accepted = [58224, 58230]
         refused = self.engine.step(3700)
         self.assertIn("admission evidence changed", refused["error"])
-        self.assertIn("#11094 history.reviews.gate.accepted", refused["error"])
+        self.assertIn("(#11094 history.reviews.gate.accepted)", refused["error"])
 
     def test_a_green_drained_packet_recomposes_at_the_next_pass(self):
         first = self.drain_green()
@@ -85,6 +85,17 @@ class GreenDrainedTest(unittest.TestCase):
 
 
 class DriftTextTest(unittest.TestCase):
+    def test_a_persisted_list_and_a_fresh_tuple_are_the_same_admission(self):
+        # B docs-01 #266611 : relue du JSONB, l'admission est une liste ;
+        # `qualify` rend le tuple de `identity`.
+        persisted = {"members": [{"admission": [11094, 871],
+                                  "history": {"accepted": [58224]}}]}
+        fresh = {"members": [{"admission": (11094, 871),
+                              "history": {"accepted": [58224, 58230]}}]}
+        self.assertEqual(train.evidence_drift(persisted, fresh),
+                         "#11094 history.accepted")
+
+
     def test_identical_evidence_but_the_policy_commit_is_unreadable(self):
         proof = {"members": [{"admission": [1], "policy": {"policy_commit": "a"}}]}
         other = {"members": [{"admission": [1], "policy": {"policy_commit": "b"}}]}
@@ -139,6 +150,14 @@ class ReadyWaitingTest(unittest.TestCase):
         self.assertIn("no recomposition marked", detail)
         marked = self.alerts(self.document("invalidated", recompose={"at_ts": T}))
         self.assertIn("recomposition due", marked[0]["detail"])
+
+    def test_a_pilot_abandon_is_not_an_orphan(self):
+        # B docs-01 #266611 : un abandon de pilote est un arrêt voulu.
+        abandoned = self.document("invalidated", abandoned={
+            "actor": "orchestrateur", "previous_phase": "ready", "reason": "r"})
+        alerts = self.alerts(abandoned)
+        self.assertEqual(len(alerts), 1, alerts)
+        self.assertNotIn(BRANCH, alerts[0]["detail"])
 
     def test_a_red_or_landed_train_keeps_the_ordinary_alert(self):
         for document in (self.document("invalidated", "red"), self.document("landed")):
