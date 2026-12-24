@@ -5,9 +5,10 @@ réparti sur toutes les heures garde la piste du barème. La baisse entre deux
 relevés n'est rangée dans une heure que si l'intervalle y tient entier ;
 sinon elle est citée comme plage incertaine, entière, jamais répartie.
 #11075 : un débit hors grand livre continu, réparti sur heures avec et sans
-tours, est reconnu dès que des unités sans dépense comptée montrent une
-baisse de solde : un barème faux n'en crée pas là où le grand livre ne compte
-rien."""
+tours, est signalé comme hypothèse dès que des unités sans dépense comptée
+montrent une baisse de solde ; une facturation différée des tours du runner,
+éventuellement sous un barème faux, donne la même signature et la sortie ne
+doit donc écarter ni le barème ni le décalage de facturation."""
 
 import unittest
 from types import SimpleNamespace
@@ -69,6 +70,37 @@ def diffuse_scenario(active_hours=(5, 6, 7), counted_per_step=0.25,
         total = round(total - pending, 2)
         pending = 0.0
         rows.append(dict(provider="deepseek", currency="USD", total=total,
+                         observed_ts=at, account=None))
+    return rows, costs
+
+
+def delayed_scenario(active_hours=(0, 1, 2), counted_per_step=0.25, factor=2.0):
+    """Facturation décalée sous un barème faux : `active_hours` porte les
+    tours et leur part de débit (`counted_per_step` par quart d'heure), le
+    reste du débit réel (facteur `factor`) n'apparaît que dans les heures
+    sans tour, plus tard."""
+    active = set(active_hours)
+    counted_total = counted_per_step * 4 * len(active)
+    real_total = counted_total * factor
+    real_active = counted_total
+    delayed = real_total - real_active
+    idle_hours = 24 - len(active)
+    active_rate = real_active / len(active)
+    delayed_rate = delayed / idle_hours
+    spent, rows, costs = 0.0, [], []
+    rows.append(dict(provider="deepseek", currency="USD", total=500.0,
+                     observed_ts=START, account=None))
+    offset = 0.0
+    while offset < 86400.0:
+        offset += STEP
+        at = START + offset
+        hour = int((at - STEP / 2 - START) // H)
+        counted = counted_per_step if hour in active else 0.0
+        if counted:
+            costs.append((at - STEP / 2, counted))
+        spent += (active_rate if hour in active else delayed_rate) * STEP / H
+        rows.append(dict(provider="deepseek", currency="USD",
+                         total=round(500.0 - spent, 2),
                          observed_ts=at, account=None))
     return rows, costs
 
@@ -186,8 +218,10 @@ class DriftHoursTest(unittest.TestCase):
         rows, costs = diffuse_scenario(skip={13 * H})
         [alert] = drift(rows, costs)
         self.assertAlmostEqual(alert["gap_usd"], -1.92, places=4)
-        self.assertIn("spend outside the ledger", alert["detail"])
-        self.assertNotIn("check the price list", alert["detail"])
+        self.assertIn("possible spend outside the ledger (hypothesis", alert["detail"])
+        self.assertNotIn("not the price list", alert["detail"])
+        self.assertIn("check the price list", alert["detail"])
+        self.assertIn("delayed billing of runner turns", alert["detail"])
         self.assertIn("no counted turn_costs spend", alert["detail"])
         self.assertIn("22 unit(s)", alert["detail"])
         self.assertIn("1.68 $ of real balance drop", alert["detail"])
@@ -211,6 +245,22 @@ class DriftHoursTest(unittest.TestCase):
         [alert] = drift(rows, costs)
         self.assertTrue(alert["detail"].endswith("check the price list"))
         self.assertNotIn("off_ledger_hours", alert)
+
+    def test_11075_facturation_decalee_reste_hypothese(self):
+        # Barème sous-évalué (6 $ réels pour 3 $ comptés) et débit différé :
+        # la moitié du réel n'apparaît que dans les 21 heures sans dépense
+        # comptée. Même signature que la piste hors grand livre ; la sortie
+        # reste une hypothèse qui nomme le barème et la facturation décalée,
+        # sans écarter le barème.
+        rows, costs = delayed_scenario()
+        [alert] = drift(rows, costs)
+        self.assertAlmostEqual(alert["gap_usd"], -3.0, places=4)
+        self.assertIn("possible spend outside the ledger (hypothesis", alert["detail"])
+        self.assertNotIn("not the price list", alert["detail"])
+        self.assertIn("delayed billing of runner turns", alert["detail"])
+        self.assertIn("check the price list", alert["detail"])
+        self.assertIn("billing lag", alert["detail"])
+        self.assertEqual(len(alert["off_ledger_hours"]), 21)
 
 
 if __name__ == "__main__":
