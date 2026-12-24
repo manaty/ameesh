@@ -421,6 +421,28 @@ class NamedSlotTest(PgTestCase):
         self.assertEqual((item["state"], item["migration_landed"]), ("delivered", 517))
         self.assertEqual({status for _slot, _n, status, _sha in self.records()}, {"released"})
 
+    def test_mixed_legacy_and_named_slots_compose_without_self_collision(self):
+        lot = work.add(self.db, title="mixed", issue_ref="manaty/nexlink#11101",
+                       app="nexlink", actor="test", branch="lot/mixed",
+                       branch_target="develop")
+        self.slots.update(self.db, self.lot["id"], ["oauth-clients", "oauth-codes"],
+                          target_branch="develop", target_sha=self.reserved_at,
+                          repo=self.repo, actor="test", cfg=self.cfg, action="release")
+        work.reserve_migration(self.db, lot["id"], 517, repo=self.repo, cfg=self.cfg)
+        self.reserve(lot, ["content"], sha=self.base)
+        _git(self.repo, "checkout", "-q", "-b", "lot/mixed", self.base)
+        _commit(self.repo, NEXLINK.directory, "517_first.sql", "518_second.sql")
+        head = _git(self.repo, "rev-parse", "HEAD")
+        row = dict(self.row, work_item_id=lot["id"], branch="lot/mixed")
+        before = self.records(lot)
+        events = len(work.events(self.db, lot["id"]))
+        out = train_migrations.rewrite(self.repo, self.base, head, self.layout, row,
+                                       allocator=train_migrations.Allocator(self.db, self.cfg))
+        self.assertEqual([(m["reserved"], m["landed"]) for m in out["migrations"]],
+                         [(517, 517), (518, 518)])
+        self.assertEqual(self.records(lot), before)
+        self.assertEqual(len(work.events(self.db, lot["id"])), events)
+
     def test_renumbering_a_named_slot_carries_the_composition_number(self):
         """#10845 : the slot follows the train's renumbering (was deferred)."""
         _commit(self.repo, NEXLINK.directory, "517_landed_elsewhere.sql")
