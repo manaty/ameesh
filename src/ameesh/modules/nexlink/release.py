@@ -16,6 +16,7 @@ import time
 import urllib.request
 import urllib.error
 import json
+import math
 import os
 import re
 
@@ -2194,7 +2195,7 @@ def decision_authentic(row, project_name, version, kind):
             and evidence.get("actor") == (row.get("actor") or "") and bool(row.get("actor")))
 
 
-def verify_attestation(project, pending, data, *, cfg=None, db=None):
+def verify_attestation(project, pending, data, *, cfg=None, db=None, attested_at=None):
     """("ok", evidence) | ("wait", why) | ("reject", why), without credential.
 
     The migrations due are the pending staging inventory proven before the tag
@@ -2214,8 +2215,11 @@ def verify_attestation(project, pending, data, *, cfg=None, db=None):
     required = _required_from_payload(stored.get("migrations"))
     if required is None:
         return "reject", "staging inventory preflight payload unreadable"
+    deferred = _required_from_payload(stored.get("deferred_migrations", []))
+    if deferred is None:
+        return "reject", "deferred staging inventory payload unreadable"
     candidates = candidate_migration_requirements(project, sha)
-    for target, rows in required.items():
+    for target, rows in list(required.items()) + list(deferred.items()):
         frozen = {row["version"]: row for row in candidates.get(target) or ()}
         for row in rows:
             match = frozen.get(row["version"])
@@ -2223,6 +2227,40 @@ def verify_attestation(project, pending, data, *, cfg=None, db=None):
                     or match.get("checksum") != row["checksum"]):
                 return "reject", ("pending migration %s on %s is not the frozen "
                                   "candidate file" % (row["name"], target))
+    post_proof = None
+    if deferred:
+        if (isinstance(attested_at, bool) or not isinstance(attested_at, (int, float))
+                or not math.isfinite(attested_at)):
+            return "reject", "attestation note has no valid timestamp"
+        proof_pending = dict(pending, sha=pending.get("inventory_proof_sha") or sha)
+        try:
+            post_proof = read_inventory_proof(project, proof_pending, db=db, now=attested_at)
+        except rc.ReleaseError as exc:
+            detail = str(exc)
+            if detail.startswith("staging inventory proof is stale:"):
+                # Its age changes on every pass; a stable cause avoids waking
+                # the pilot repeatedly until a new inventory is supplied.
+                detail = "staging inventory proof is stale; a fresh inventory is required"
+            return "wait", "ALERT: post-staging inventory proof unavailable: %s" % detail
+        initial = stored.get("inventory_proof") or {}
+        handoff = pending.get("handoff") or {}
+        if (not post_proof or post_proof.get("snapshot_event", 0) <= initial.get("snapshot_event", 0)
+                or post_proof.get("taken_at", 0) <= handoff.get("at", float("inf"))
+                or post_proof.get("taken_at", float("inf")) > attested_at):
+            return "wait", "ALERT: a fresh inventory proof after staging handoff is required"
+        for target, rows in deferred.items():
+            applied = {item["version"] for item in post_proof["rows"][target]}
+            for row in rows:
+                if row["version"] in applied:
+                    return "reject", ("ALERT: deferred migration %s appeared on staging %s"
+                                      % (row["name"], target))
+        for target, rows in required.items():
+            applied = {item["version"]: item for item in post_proof["rows"][target]}
+            for row in rows:
+                actual = applied.get(row["version"])
+                if (not actual or actual.get("name") != row["name"]
+                        or actual.get("checksum") != row["checksum"]):
+                    return "wait", "ALERT: post-staging inventory does not prove %s on %s" % (row["name"], target)
     attested = {(row["target"], int(row["version"])): row.get("checksum") or ""
                 for row in data.get("migrations") or ()}
     for target, rows in required.items():
@@ -2283,7 +2321,11 @@ def verify_attestation(project, pending, data, *, cfg=None, db=None):
                         str(job.get("conclusion")) for job in done) or "absent")
         evidence.append({"workflow": workflow, "id": run_id, "url": run.get("html_url"),
                          "jobs": jobs})
-    return "ok", {"runs": evidence, "migrations": data.get("migrations") or []}
+    result = {"runs": evidence, "migrations": data.get("migrations") or []}
+    if post_proof:
+        result["post_staging_inventory"] = _proof_metadata(post_proof)
+        result["deferred_migrations"] = stored.get("deferred_migrations", [])
+    return "ok", result
 
 
 def _announce(cfg, db, project, body, report, *, urgent=True, also=None,
@@ -2319,7 +2361,8 @@ def staging_migration_preflight(project, pending, required, *, cfg=None, db=None
     paths = sorted({"supabase/migrations/" + row["name"] + ".sql"
                     for rows in required.values() for row in rows})
     report = rc.staging_migration_guard(
-        project.name, project.repo, pending["sha"], paths, cfg=cfg, db=db)
+        project.name, project.repo, pending["sha"], paths, cfg=cfg, db=db,
+        allow_deferrals=True)
     found = []
     for row in report.get("files") or []:
         if not isinstance(row, dict) or not row.get("path"):
@@ -2329,17 +2372,27 @@ def staging_migration_preflight(project, pending, required, *, cfg=None, db=None
                     reasons=list(row.get("reasons") or []), warning="")
         if row.get("warnings"):
             item["warnings"] = list(row["warnings"])
+        if row.get("deferral") is not None:
+            item["deferral"] = row["deferral"]
         found.append(item)
     return found
 
 
 def _preflight_payload(required, classified, *, inventory=None, proof=None,
                        migration_sha=None):
+    deferred = {row["path"]: row for row in classified if row.get("deferral")}
+    if deferred and inventory != INVENTORY_PROOF:
+        raise rc.ReleaseError("staging deferrals require the complete handoff inventory proof")
+    pending_rows = [{"target": target, "version": row["version"],
+                     "name": row["name"], "checksum": row["checksum"]}
+                    for target, entries in sorted(required.items()) for row in entries]
     payload = {"migration_safety": classified,
-               "migrations": [{"target": target, "version": row["version"],
-                               "name": row["name"], "checksum": row["checksum"]}
-                              for target, entries in sorted(required.items())
-                              for row in entries],
+               "migrations": [row for row in pending_rows
+                              if "supabase/migrations/" + row["name"] + ".sql" not in deferred],
+               "deferred_migrations": [dict(row, deferral=deferred[
+                   "supabase/migrations/" + row["name"] + ".sql"]["deferral"])
+                   for row in pending_rows
+                   if "supabase/migrations/" + row["name"] + ".sql" in deferred],
                "staging_migration_guard": True}
     if inventory in (INVENTORY_PROOF, INVENTORY_LEDGER):
         payload["migration_inventory"] = inventory
@@ -2637,7 +2690,8 @@ def retag(cfg, db, project, *, version, sha, reason, actor, now):
         if not _preflight_valid(project, pending, stored, handoff_mode=True):
             raise rc.ReleaseError(
                 "retag requires the cutoff's complete staging inventory proof")
-        requirements = _required_from_payload(stored.get("migrations"))
+        requirements = _required_from_payload(
+            stored.get("migrations", []) + stored.get("deferred_migrations", []))
         if requirements is None:
             raise rc.ReleaseError(
                 "retag: staging inventory preflight payload unreadable")
@@ -3088,16 +3142,28 @@ def _handoff_instructions(project, pending, *, landing=False):
                                            datetime.timezone.utc)
     proof = ("CI de la tête gelée verte ; delta d'atterrissage (version + notes) "
              "sans CI relancée" if landing else "CI de l'arbre final verte")
+    apply_commands = ["scripts/migrate.sh %s apply %03d" %
+                      ("staging" if row["target"] == "hub" else "content-staging",
+                       row["version"]) for row in rows]
+    deferred_rows = pending["handoff_preflight"].get("deferred_migrations", [])
+    migration_steps = "Appliquer individuellement, sans up :\n" + (
+        "\n".join(apply_commands) if apply_commands else "aucune migration à appliquer")
+    if deferred_rows:
+        migration_steps += "\nReports à ne pas appliquer : " + ", ".join(
+            "%s %s" % (row["target"], row["name"]) for row in deferred_rows)
+        migration_steps += ("\nAprès application, relever les deux journaux :\n"
+                            "ameesh release inventory --project %s --version %s --sha %s"
+                            % (project.name, pending["version"],
+                               pending.get("inventory_proof_sha") or pending["sha"]))
     instructions = (
         "Nexlink %s : %s, tag %s posé sur %s "
         "(branche release/%s, %s).\n"
-        "Staging remis à %s : appliquer les migrations de staging (%s), puis "
-        "lancer %s sur release/%s, puis attester (depuis la session de %s) :\n%s\n"
+        "Staging remis à %s :\n%s\n"
+        "Puis lancer %s sur release/%s et attester (depuis la session de %s) :\n%s\n"
         "Sans attestation à %s, annonce au pilote."
         % (pending["version"], proof, pending["tag"], pending["sha"],
            pending["version"],
-           pending.get("pr") or "PR à venir", project.staging_handoff,
-           ", ".join("%s %s" % (row["target"], row["name"]) for row in rows) or "aucune",
+           pending.get("pr") or "PR à venir", project.staging_handoff, migration_steps,
            ", ".join(STAGING_WORKFLOWS), pending["version"], project.staging_handoff,
            command, when.strftime("%d/%m %H:%MZ")))
     warnings = ["%s: %s %s" % (row.get("path", "migration inventory"),
@@ -3199,7 +3265,8 @@ def _handoff_resolution(cfg, db, project, pending, save):
             why = "%s is not the staging agent %s" % (actor or "?", expected_actor)
         if not why:
             verdict, detail = verify_attestation(project, pending, data,
-                                                 cfg=cfg, db=db)
+                                                 cfg=cfg, db=db,
+                                                 attested_at=_event_moment(row))
             if verdict == "ok":
                 return "attested", dict(detail, event=int(row["id"]), actor=actor)
             if verdict == "wait":
@@ -3213,6 +3280,9 @@ def _handoff_resolution(cfg, db, project, pending, save):
                   % (pending["version"], event_id, handoff["lot"], why),
                   dict(pending, result="attestation-refused", event=int(row["id"]),
                        message=why))
+    if waiting and waiting != handoff.get("waiting") and waiting.startswith("ALERT:"):
+        _announce(cfg, db, project, "Nexlink %s : %s" % (pending["version"], waiting),
+                  dict(pending, result="waiting-attestation", message=waiting), urgent=True)
     if waiting:
         handoff["waiting"] = waiting
     else:

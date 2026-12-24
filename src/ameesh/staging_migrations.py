@@ -6,6 +6,7 @@ This module only reads Git objects and proofs. It never executes SQL.
 from __future__ import annotations
 
 import hashlib
+import datetime
 import inspect
 import json
 import re
@@ -1672,8 +1673,9 @@ LEGACY_TEXT_BINDING_WARNING = "décision héritée, liaison textuelle"
 
 class _SignedDecisionAcceptance:
     """Truthy accepted verdict carrying an optional report warning."""
-    def __init__(self, warning=None):
+    def __init__(self, warning=None, signed_at=None):
         self.warning = warning
+        self.signed_at = signed_at
 
     def __bool__(self):
         return True
@@ -1887,7 +1889,7 @@ def _other_lot_refusal(identifier, lot, view, accepted, *, approved=(),
     return _SignedDecisionRefusal("; ".join(parts))
 
 
-def decision_verifier(db, project, *, public_only=False):
+def decision_verifier(db, project, *, public_only=False, include_date=False):
     """Use full authority before migrations, or public consumed proofs for bureau.
 
     When the caller supplies the file's SHA-256 (`checksum`), the cited
@@ -1926,6 +1928,28 @@ def decision_verifier(db, project, *, public_only=False):
             return False
         if not view:
             return False
+        def accepted_verdict():
+            if not include_date:
+                return True
+            from . import storage
+            proof = answer.get("proof") or {}
+            rows = storage.of(db).approvals.recent(
+                action=decisions.APPROVAL_ACTION, artifact_hash=proof.get("digest"),
+                limit=20, proof_only=public_only)
+            try:
+                row = next(r for r in rows if int(r["id"]) == int(proof["approval_id"]))
+                signed = json.loads(row["signed_payload"].split("|", 2)[2])
+                stamp = signed["ts"]
+                if type(stamp) is not int or stamp <= 0:
+                    return False
+                when = datetime.datetime.fromtimestamp(stamp / 1_000_000,
+                                                        datetime.timezone.utc)
+                if when > datetime.datetime.now(datetime.timezone.utc):
+                    return False
+                return _SignedDecisionAcceptance(signed_at=when)
+            except (IndexError, KeyError, TypeError, ValueError, OverflowError,
+                    OSError, StopIteration, AttributeError):
+                return False
         if view.get("lot") != lot:
             # #10967: a decision opened on another lot of the same project is
             # accepted only with a verified owner signature and the file's
@@ -1973,7 +1997,7 @@ def decision_verifier(db, project, *, public_only=False):
                 return refuse()
             if not any(item in accepted for item in approved):
                 return refuse()
-            return True
+            return accepted_verdict()
         if view.get("state") != "answered":
             # #11044 : une décision seulement en attente de signature est un
             # refus, nommé avec son état et son numéro.
@@ -2034,7 +2058,7 @@ def decision_verifier(db, project, *, public_only=False):
                     return _SignedDecisionRefusal(
                         "signed owner agreement attached to carrier lot required: "
                         + _signed_sums_mismatch(identifier, signed, accepted))
-                return True
+                return accepted_verdict()
             sums = _legacy_decision_checksums(view)
             if not sums:
                 return _SignedDecisionAcceptance(
@@ -2051,7 +2075,7 @@ def decision_verifier(db, project, *, public_only=False):
             return _SignedDecisionAcceptance(
                 "%s (decision #%d)"
                 % (LEGACY_TEXT_BINDING_WARNING, int(identifier)))
-        return True
+        return accepted_verdict()
     return verify
 
 
@@ -2307,7 +2331,49 @@ def _history_prover(tree, path):
 
     return proves_new, proves_revoke
 
-def inventory(tree, paths, *, signed_decision):
+def _deferral(path, data, policy, signed_decision):
+    """Validate a staging-only postponement from the frozen candidate policy.
+
+    ``deferrals`` maps exact migration paths to checksum, lot, decision,
+    approval_option, reason and expires (inclusive UTC ISO date). The owner
+    signature binds the selected option and full checksum; the frozen tree
+    binds the remaining fields. Expiry is at most 180 days after signature.
+    """
+    entries = policy.get("deferrals", {})
+    if not isinstance(entries, dict):
+        raise Refused("invalid staging deferrals")
+    if path not in entries:
+        return None
+    entry = entries[path]
+    checksum = hashlib.sha256(data).hexdigest()
+    if not isinstance(entry, dict) or entry.get("checksum") != checksum:
+        raise Refused("%s: deferral checksum differs" % path)
+    lot, identifier, option = entry.get("lot"), entry.get("decision"), entry.get("approval_option")
+    if (type(lot) is not int or lot <= 0 or type(identifier) is not int
+            or identifier <= 0 or not isinstance(option, str) or not option.strip()
+            or not isinstance(entry.get("reason"), str) or not entry["reason"].strip()):
+        raise Refused("%s: deferral needs lot, signed decision, option and reason" % path)
+    try:
+        expiry = datetime.date.fromisoformat(entry["expires"])
+        if expiry.isoformat() != entry["expires"]:
+            raise ValueError("noncanonical date")
+    except (KeyError, TypeError, ValueError):
+        raise Refused("%s: deferral needs an ISO expiry date" % path)
+    if expiry < datetime.datetime.now(datetime.timezone.utc).date():
+        raise Refused("%s: deferral expired" % path)
+    verdict = _call_signed_decision(signed_decision, identifier, lot, option, checksum)
+    if not verdict:
+        raise Refused("%s: deferral requires a signed owner decision for this checksum" % path)
+    signed_at = getattr(verdict, "signed_at", None)
+    if (not isinstance(signed_at, datetime.datetime) or signed_at.tzinfo is None
+            or expiry < signed_at.date()
+            or expiry > signed_at.date() + datetime.timedelta(days=180)):
+        raise Refused("%s: deferral expiry must be within 180 days of the signed decision" % path)
+    return dict(entry)
+
+
+def inventory(tree, paths, *, signed_decision, allow_deferrals=False,
+              signed_deferral=None):
     policy, rows, refused = tree.policy(), [], False
     renumberings = tree.renumberings()
     renumbered = [(item.old, item.new) for item in renumberings]
@@ -2338,6 +2404,13 @@ def inventory(tree, paths, *, signed_decision):
         path_warnings.clear()
         try:
             data = tree.read(path)
+            deferred = (_deferral(path, data, policy, signed_deferral or decision)
+                        if allow_deferrals else None)
+            if deferred is not None:
+                rows.append(dict(path=path, checksum=hashlib.sha256(data).hexdigest(),
+                                 classification="deferred", reasons=[], allowed=True,
+                                 deferral=deferred))
+                continue
             proves_new, proves_revoke = _history_prover(tree, path)
             classification = check(path, data, policy, read_file=tree.read,
                                    signed_decision=decision,
@@ -2365,7 +2438,7 @@ def inventory(tree, paths, *, signed_decision):
     return report
 
 
-def check_inventory(repo, sha, project, paths, *, cfg=None, connection=None):
+def check_inventory(repo, sha, project, paths, *, cfg=None, connection=None, allow_deferrals=False):
     """Classify one explicit frozen inventory, opening the proof reader lazily.
 
     `cfg` is the ordinary ameesh configuration used for signed decisions; it is
@@ -2378,8 +2451,8 @@ def check_inventory(repo, sha, project, paths, *, cfg=None, connection=None):
     owned = connection is None
     public_only = None
 
-    def signed_decision(identifier, lot, option, checksum=None,
-                        frozen_checksum=None):
+    def verify(identifier, lot, option, checksum=None, frozen_checksum=None,
+               *, include_date=False):
         nonlocal connection, owned, public_only
         # The usual ameesh proof reader is opened only for destructive SQL.
         # No staging credential, SQL execution, or credential CLI option.
@@ -2394,12 +2467,20 @@ def check_inventory(repo, sha, project, paths, *, cfg=None, connection=None):
             public_only = bool(connection.query(
                 "SELECT to_regclass('ameesh_decision_proofs') IS NOT NULL AS present"
             )[0]["present"])
-        return decision_verifier(connection, project, public_only=public_only)(
+        return decision_verifier(connection, project, public_only=public_only,
+                                 include_date=include_date)(
             identifier, lot, option, checksum=checksum,
             frozen_checksum=frozen_checksum)
 
+    def signed_decision(identifier, lot, option, checksum=None, frozen_checksum=None):
+        return verify(identifier, lot, option, checksum, frozen_checksum)
+
+    def signed_deferral(identifier, lot, option, checksum=None):
+        return verify(identifier, lot, option, checksum, include_date=True)
+
     try:
-        return inventory(GitTree(repo, sha), paths, signed_decision=signed_decision)
+        return inventory(GitTree(repo, sha), paths, signed_decision=signed_decision,
+                         allow_deferrals=allow_deferrals, signed_deferral=signed_deferral)
     finally:
         if owned and connection is not None:
             connection.close()
