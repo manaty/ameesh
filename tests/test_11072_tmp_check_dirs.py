@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -144,6 +145,97 @@ class WithoutTmpdirTest(unittest.TestCase):
         expected = os.path.realpath(self.state / "tmp")
         self.assertEqual(freeze_checks._tmp_parent(), expected)
         self.assertEqual(train_ci._tmp_parent(), expected)
+
+    def test_state_symlink_to_shared_tmp_falls_back_to_home(self):
+        self._without_tmpdir()
+        link = self.root / "state-link"
+        os.symlink("/tmp", link)
+        os.environ["AMEESH_STATE"] = str(link)
+        home = self.root / "home"
+        home.mkdir()
+        os.environ["HOME"] = str(home)
+        expected = os.path.realpath(home / ".local/state/ameesh/tmp")
+        self.assertEqual(freeze_checks._tmp_parent(), expected)
+        self.assertEqual(train_ci._tmp_parent(), expected)
+
+    def test_all_candidates_under_shared_tmp_refused(self):
+        self._without_tmpdir()
+        os.environ["AMEESH_STATE"] = "/tmp/ameesh-11072-state"
+        os.environ["HOME"] = "/tmp/ameesh-11072-home"
+        with self.assertRaises(RuntimeError):
+            freeze_checks._tmp_parent()
+        with self.assertRaises(RuntimeError):
+            train_ci._tmp_parent()
+
+    def test_freeze_checks_with_shared_state_falls_back_to_home(self):
+        self._without_tmpdir()
+        shared = "/tmp/ameesh-11072-freeze-state-%d" % os.getpid()
+        self.addCleanup(shutil.rmtree, shared, ignore_errors=True)
+        os.environ["AMEESH_STATE"] = shared
+        home = self.root / "home"
+        home.mkdir()
+        os.environ["HOME"] = str(home)
+        repo = self.root / "repo"
+        repo.mkdir()
+        _git(repo, "init", "-q", "-b", "main")
+        _write(repo, freeze_checks.SCRIPT, SCRIPT)
+        sha = _commit(repo, "lot")
+        marker = self.root / "marker.json"
+        os.environ["MARKER"] = str(marker)
+        with mock.patch.object(tempfile, "tempdir", str(self.decoy)):
+            result = freeze_checks.run(str(repo), sha, gate=[], paths=[],
+                                       renames=[])
+        self.assertEqual(result["result"], "green")
+        seen = json.loads(marker.read_text(encoding="utf-8"))
+        parent = os.path.realpath(home / ".local/state/ameesh/tmp")
+        self.assertTrue(seen["cwd"].startswith(parent + os.sep), seen)
+        self.assertEqual(os.listdir(self.decoy), [])
+        self.assertFalse(os.path.exists(shared))
+
+    def test_train_check_with_shared_state_falls_back_to_home(self):
+        self._without_tmpdir()
+        shared = "/tmp/ameesh-11072-train-state-%d" % os.getpid()
+        self.addCleanup(shutil.rmtree, shared, ignore_errors=True)
+        os.environ["AMEESH_STATE"] = shared
+        home = self.root / "home"
+        home.mkdir()
+        os.environ["HOME"] = str(home)
+        repo = self.root / "repo"
+        repo.mkdir()
+        _git(repo, "init", "-q", "-b", "main")
+        _write(repo, "scripts/check.py", "print('ok')\n")
+        base = _commit(repo, "base")
+        _git(repo, "checkout", "-q", "-b", "lot/1")
+        _write(repo, "pkg/a.txt", "a\n")
+        tip = _commit(repo, "lot")
+        check = train_ci.TrustedCheck(
+            name="controle", files=("scripts/check.py",),
+            argv=("{python}", "-c", "print('ok')"), timeout=30)
+        members = [{
+            "work_item_id": 1, "generation": 1, "target": "main",
+            "frozen_id": 1, "frozen_sha": tip, "source": "lot/1",
+        }]
+        plan = {"base": base, "head": tip, "members": members}
+        created = []
+        real_mkdtemp = tempfile.mkdtemp
+
+        def recording_mkdtemp(*args, **kwargs):
+            path = real_mkdtemp(*args, **kwargs)
+            created.append(path)
+            return path
+
+        with mock.patch.object(tempfile, "tempdir", str(self.decoy)), \
+                mock.patch.object(tempfile, "mkdtemp",
+                                  side_effect=recording_mkdtemp):
+            found, reason, status = train_ci.privacy_preflight(
+                str(repo), plan, object(), members, check=check)
+        self.assertEqual((found, reason, status), (None, "", "green"))
+        self.assertEqual(len(created), 1)
+        parent = os.path.realpath(home / ".local/state/ameesh/tmp")
+        self.assertTrue(os.path.realpath(created[0]).startswith(parent + os.sep),
+                        created)
+        self.assertEqual(os.listdir(self.decoy), [])
+        self.assertFalse(os.path.exists(shared))
 
 
 class RunnerUnitsTest(unittest.TestCase):

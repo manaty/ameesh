@@ -1111,22 +1111,36 @@ def _safe_tmpdir(value: str | None) -> str:
     return parent
 
 
+def _state_tmpdir() -> str:
+    state = (os.environ.get("AMEESH_STATE")
+             or os.environ.get("AGENT_MESH_STATE")
+             or os.path.join(os.path.expanduser("~"), ".local", "state",
+                             "ameesh"))
+    return os.path.join(os.path.expanduser(state), "tmp")
+
+
 def _tmp_parent() -> str:
     """#11072 : parent des contrôles temporaires du train, jamais /tmp.
 
     Suit `TMPDIR` quand il désigne un dossier sur disque hors de `/tmp` (le
     TMPDIR d'un tour ou de l'unité de l'exécuteur) ; sans lui, écrit sous
     l'état ameesh (`<état>/tmp`) plutôt que de retomber sur le /tmp par
-    défaut de `tempfile`."""
-    parent = _safe_tmpdir(os.environ.get("TMPDIR"))
-    if not parent:
-        state = (os.environ.get("AMEESH_STATE")
-                 or os.environ.get("AGENT_MESH_STATE")
-                 or os.path.join(os.path.expanduser("~"), ".local", "state",
-                                 "ameesh"))
-        parent = os.path.realpath(os.path.join(os.path.expanduser(state), "tmp"))
-    os.makedirs(parent, mode=0o700, exist_ok=True)
-    return parent
+    défaut de `tempfile`. Le chemin de repli est lui aussi résolu et refusé
+    s'il tombe sous `/tmp` (état pointant sur /tmp ou lien vers /tmp) :
+    repli sur `~/.local/state/ameesh/tmp`, et erreur si le home lui-même y
+    tombe."""
+    for candidate in (
+            os.environ.get("TMPDIR"),
+            _state_tmpdir(),
+            os.path.join(os.path.expanduser("~"), ".local", "state", "ameesh",
+                         "tmp")):
+        parent = _safe_tmpdir(candidate)
+        if parent:
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+            return parent
+    raise RuntimeError(
+        "#11072 : aucun dossier temporaire sûr hors de /tmp (TMPDIR, état "
+        "ameesh et home résolvent tous sous /tmp)")
 
 
 def _privacy_verdict_once(repo, plan, workflows, rows, *, check=None, log=None):
@@ -1160,8 +1174,13 @@ def _privacy_verdict_once(repo, plan, workflows, rows, *, check=None, log=None):
     # son `main` en silence avec un code 0.
     #: #11052 : suivre le TMPDIR courant (unité release), pas le /tmp en dur.
     #: #11072 : sans TMPDIR utilisable, écrire sous l'état ameesh, jamais /tmp.
+    try:
+        tmp_parent = _tmp_parent()
+    except RuntimeError as exc:
+        return _privacy_incomplete("dossier temporaire sûr indisponible : %s"
+                                   % exc)
     tmp = os.path.realpath(tempfile.mkdtemp(
-        prefix="ameesh-train-check-", dir=_tmp_parent()))
+        prefix="ameesh-train-check-", dir=tmp_parent))
     worktrees = []
     head_root = base_root = None
     try:
