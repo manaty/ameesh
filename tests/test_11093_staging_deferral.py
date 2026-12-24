@@ -131,6 +131,32 @@ class DeferralTests(unittest.TestCase):
         self.assertEqual(verdict, 'reject')
         self.assertIn('ALERT', detail)
 
+    def test_stale_post_staging_proof_alerts_only_once(self):
+        from ameesh import work
+        row = dict(version=178, name='178_example', checksum=self.entry['checksum'])
+        pending = {'sha': 'a' * 40, 'version': '11fh', 'cutoff_at': 100,
+                   'handoff': {'at': 960, 'to': 'bureau', 'lot': 42},
+                   'handoff_preflight': {'inventory_proof': {'snapshot_event': 2},
+                       'migrations': [], 'deferred_migrations': [dict(row, target='hub')]}}
+        project = types.SimpleNamespace(name='nexlink', staging_handoff='bureau')
+        events = [journal_request(1, version='11fh'),
+                  journal_proof(2, version='11fh', created_ts=950),
+                  journal_proof(3, version='11fh', created_ts=980)]
+        attestation = [{'id': 5, 'actor': 'bureau', 'note': 'release-attested'}]
+        with mock.patch.object(nx, '_preflight_valid', return_value=True), \
+             mock.patch.object(nx, 'candidate_migration_requirements', return_value={'hub': [row]}), \
+             mock.patch.object(nx, '_preflight_lot_events', return_value=(1, events)), \
+             mock.patch.object(work, 'events_noted', return_value=attestation), \
+             mock.patch.object(nx, 'read_decision', return_value=('attested', {'sha': pending['sha']})), \
+             mock.patch.object(nx, 'decision_authentic', return_value=True), \
+             mock.patch.object(nx, '_announce') as announce, \
+             mock.patch.object(nx.time, 'time', side_effect=[4640, 4700]):
+            nx._handoff_resolution(None, object(), project, pending, lambda: None)
+            nx._handoff_resolution(None, object(), project, pending, lambda: None)
+        announce.assert_called_once()
+        self.assertTrue(announce.call_args.kwargs['urgent'])
+        self.assertIn('stale', pending['handoff']['waiting'])
+
     def test_attestation_waits_for_a_fresh_post_handoff_proof(self):
         row = dict(version=178, name='178_example', checksum=self.entry['checksum'])
         pending = {'sha': 'a' * 40, 'version': '11fh', 'cutoff_at': 100,

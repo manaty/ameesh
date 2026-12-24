@@ -2232,7 +2232,12 @@ def verify_attestation(project, pending, data, *, cfg=None, db=None):
         try:
             post_proof = read_inventory_proof(project, proof_pending, db=db, now=time.time())
         except rc.ReleaseError as exc:
-            return "wait", "ALERT: post-staging inventory proof unavailable: %s" % exc
+            detail = str(exc)
+            if detail.startswith("staging inventory proof is stale:"):
+                # Its age changes on every pass; a stable cause avoids waking
+                # the pilot repeatedly until a new inventory is supplied.
+                detail = "staging inventory proof is stale; a fresh inventory is required"
+            return "wait", "ALERT: post-staging inventory proof unavailable: %s" % detail
         initial = stored.get("inventory_proof") or {}
         handoff = pending.get("handoff") or {}
         if (not post_proof or post_proof.get("snapshot_event", 0) <= initial.get("snapshot_event", 0)
