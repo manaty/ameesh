@@ -1001,9 +1001,11 @@ def _packet_show(db, args: argparse.Namespace, packet_link) -> int:
     """#2443 : les paquets d'un lot, ou les unités d'un porteur, lus en base."""
     as_unit = packet_link.for_item(db, args.id)
     as_package = packet_link.memberships(db, package_ids=[args.id])
+    in_train = _train_plans_of(db, args.id)
     if args.json:
         print(json.dumps({"lot": args.id, "as_unit": as_unit,
-                          "as_package": as_package}, ensure_ascii=False, indent=2))
+                          "as_package": as_package, "in_train": in_train},
+                         ensure_ascii=False, indent=2))
         return 0
     if as_package:
         print("package #%d: %d unit(s)%s" % (
@@ -1019,9 +1021,45 @@ def _packet_show(db, args: argparse.Namespace, packet_link) -> int:
         for member in as_unit:
             print("  package #%-5d %s" % (member["package_id"],
                                           packet_link.describe(member)))
-    if not as_package and not as_unit:
+    for plan in in_train:
+        print("train %s: %s head %s, phase %s%s" % (
+            plan["target"], plan["branch"], plan["head"][:12], plan["phase"],
+            ", CI %s" % plan["ci"] if plan["ci"] else ""))
+    if not as_package and not as_unit and not in_train:
         print("lot #%d: no recorded package composition" % args.id)
     return 0
+
+
+def _train_plans_of(db, lot: int) -> list[dict]:
+    """#11104 : le plan de train courant qui compose ce lot (le train
+    n'écrit pas `packet_link` : sa composition est son document)."""
+    from . import storage
+    try:
+        rows = storage.of(db).work.train_states()
+    except Exception:  # noqa: BLE001 - table illisible : rien à montrer
+        return []
+    out = []
+    for row in rows or ():
+        document = row.get("document")
+        if isinstance(document, str):
+            try:
+                document = json.loads(document)
+            except ValueError:
+                continue
+        plan = document.get("plan") if isinstance(document, dict) else None
+        if not isinstance(plan, dict) or lot not in {
+                m.get("work_item_id") for m in plan.get("members") or ()
+                if isinstance(m, dict)}:
+            continue
+        attempts = document.get("attempts") or [{}]
+        ci = (attempts[-1] if isinstance(attempts[-1], dict) else {}).get("ci") or {}
+        out.append(dict(target=str(row.get("target_key") or ""),
+                        branch=str(plan.get("branch") or ""),
+                        head=str(plan.get("head") or ""), id=plan.get("id"),
+                        phase=str(document.get("phase") or ""),
+                        ci=str(ci.get("status") or ""),
+                        error=document.get("error")))
+    return out
 
 
 def _sync_merges(db, args: argparse.Namespace) -> int:

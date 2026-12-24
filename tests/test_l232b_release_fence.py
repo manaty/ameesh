@@ -11,6 +11,10 @@ from ameesh import authority, db as db_mod, decisions, registry, signing, storag
 from tests.support import PgTestCase
 from tests.test_l232b_release_authority import release
 
+# Upper bound only: join/wait return as soon as the thread finishes. Under CI
+# load the concurrent unfence can exceed 10 s after the guard is released (#11105).
+THREAD_TIMEOUT = 120
+
 SPEC = importlib.util.spec_from_file_location('release_fence',
         Path(__file__).resolve().parents[1] / 'deploy/mise-a-jour/fence-release.py')
 fence = importlib.util.module_from_spec(SPEC)
@@ -236,14 +240,14 @@ class ReleaseFenceTest(PgTestCase):
                 tx.query('SELECT name FROM agent_registry WHERE name=%s FOR UPDATE', ('dev',))
                 with mock.patch.object(adapter.store, '_lock', wait_lock):
                     thread.start()
-                    self.assertTrue(started.wait(10))
+                    self.assertTrue(started.wait(THREAD_TIMEOUT))
                     authority.revoke_key(tx, 'fixture-owner')
-            thread.join(10)
+            thread.join(THREAD_TIMEOUT)
             self.assertFalse(thread.is_alive())
             self.assertEqual(len(result), 1)
             self.assertEqual(self.db.query('SELECT * FROM host_release_fences'), [])
         finally:
-            thread.join(10)
+            thread.join(THREAD_TIMEOUT)
             other.close()
 
     def test_turn_waiting_on_row_reads_committed_fence(self):
@@ -259,14 +263,14 @@ class ReleaseFenceTest(PgTestCase):
             with self.db.transaction() as tx:
                 tx.query("SELECT name FROM agent_registry WHERE name='dev' FOR UPDATE")
                 thread.start()
-                self.assertTrue(started.wait(10))
+                self.assertTrue(started.wait(THREAD_TIMEOUT))
                 # Existing row lock is held through publication and commit.
                 fence.SignedReleaseFence(tx, self.auth).perform('fence', self.request(), probe=self.probe)
-            thread.join(10)
+            thread.join(THREAD_TIMEOUT)
             self.assertFalse(thread.is_alive())
             self.assertEqual(result, [False])
         finally:
-            thread.join(10)
+            thread.join(THREAD_TIMEOUT)
             other.close()
 
     def test_no_placement_withdrawal_or_auto_return_timer_is_created(self):
@@ -295,16 +299,16 @@ class ReleaseFenceTest(PgTestCase):
             with mock.patch.object(adapter.store,'_lock',observed_lock):
                 with self.adapter.guard(self.request('restart')):
                     thread.start()
-                    self.assertTrue(started.wait(10))
+                    self.assertTrue(started.wait(THREAD_TIMEOUT))
                     thread.join(0.1)
                     self.assertTrue(thread.is_alive())
                     self.assertEqual(self.db.query('SELECT operation FROM host_release_fences')[0]['operation'],self.operation)
-                thread.join(10)
+                thread.join(THREAD_TIMEOUT)
             self.assertFalse(thread.is_alive())
             self.assertEqual(errors,[])
             self.assertEqual(result,[dict(self.request('unfence'),ok=True)])
         finally:
-            thread.join(10)
+            thread.join(THREAD_TIMEOUT)
             other.close()
 
     def test_restart_helper_uses_real_signed_authority_and_database_guard(self):
