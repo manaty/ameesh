@@ -92,9 +92,10 @@ class WeightsScaleTest(unittest.TestCase):
                          {"test_l116_parts": 30.0, "test_l161e_map": 20.0})
 
     def test_split_weights_lit_la_table_sans_couverture(self):
-        # #7590 : le découpage d'une suite complète (psycopg) prend la table
-        # mesurée sans couverture, convertie par le surcoût ; la carte ne
-        # comble que les modules qu'elle ne connaît pas.
+        # #7590/#11077 : le découpage lit la table mesurée (échelle du job)
+        # telle quelle, sans la multiplier par le surcoût ; la carte ne comble
+        # que les modules absents, sa durée sous couverture ramenée à l'échelle
+        # du job en divisant par le surcoût (40 / 2 = 20).
         card = _card({
             "test_l116_parts": {"durations": {"psycopg": 30.0}},
             "test_canon": {"durations": {"psycopg": 40.0}},
@@ -102,7 +103,11 @@ class WeightsScaleTest(unittest.TestCase):
         self.assertEqual(
             plan.split_weights(["test_l116_parts", "test_l161e_map", "test_canon"],
                                "psycopg", card),
-            {"test_l116_parts": 10.0, "test_l161e_map": 16.0, "test_canon": 40.0})
+            {"test_l116_parts": 5.0, "test_l161e_map": 8.0, "test_canon": 20.0})
+        # Un module absent de la table ne fait plus convertir toute la table.
+        self.assertEqual(
+            plan.split_weights(["test_l116_parts", "test_l161e_map"], "psycopg", card),
+            {"test_l116_parts": 5.0, "test_l161e_map": 8.0})
 
     def test_split_weights_table_complete_sans_surcout(self):
         # #3754/#8208 : quand la table couvre tous les modules découpés, elle
@@ -123,6 +128,23 @@ class WeightsScaleTest(unittest.TestCase):
             plan.split_weights(["test_l116_parts", "test_l161e_map", "test_canon"],
                                "psycopg", card),
             {"test_l116_parts": 5.0, "test_l161e_map": 8.0, "test_canon": 7.0})
+
+    def test_table_fraiche_convertit_le_trou_de_carte(self):
+        # #11077 : quand la table est plus récente que la carte, elle est à
+        # l'échelle du job ; un module que seule la carte connaît y est ramené
+        # en divisant par le surcoût (40 / 2 = 20), pas laissé brut.
+        self.chemin.write_text(json.dumps({
+            "_generated": "2026-12-24T02:00:00Z",
+            "psycopg": {"test_l116_parts": 5.0, "test_l161e_map": 8.0},
+        }), encoding="utf-8")
+        card = _card({
+            "test_l116_parts": {"durations": {"psycopg": 30.0}},
+            "test_canon": {"durations": {"psycopg": 40.0}},
+        }, surcout={"psycopg": 2.0})
+        self.assertEqual(
+            plan.weights(["test_l116_parts", "test_l161e_map", "test_canon"],
+                         "psycopg", card),
+            {"test_l116_parts": 5.0, "test_l161e_map": 8.0, "test_canon": 20.0})
 
     def test_sans_carte_table_brute(self):
         self.assertEqual(plan.weights(["test_l116_parts", "test_l161e_map"], "psql", None),

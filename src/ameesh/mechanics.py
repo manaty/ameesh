@@ -223,8 +223,10 @@ _SESSION_KEYS = ("max_tokens", "max_tokens_by_harness", "by_role",
                  "role_resume_idle_seconds", "resume_max_usd",
                  "resume_max_input_tokens")
 #: #10829 : silence (s) au-delà duquel une session de rôle Claude n'est plus
-#: reprise pour du courrier non urgent, sous le TTL d'une heure du cache
-ROLE_RESUME_IDLE_SECONDS = 55 * 60
+#: reprise pour du courrier non urgent, sous le TTL d'une heure du cache ;
+#: #11073 : 59 min, le silence se mesurant depuis la fin du tour, et la passe
+#: horaire (toutes les 60 min depuis son début) arrivant après 56 à 58 min
+ROLE_RESUME_IDLE_SECONDS = 59 * 60
 #: #6046 : réglages admis sous `session.by_role.<classe>`
 ROLE_SETTINGS = ("turn_reread_budget", "compact_tokens")
 #: #6040 : plus petit seuil de compaction native admis (jamais 0 : compaction
@@ -1857,8 +1859,8 @@ def role_resume_idle_seconds(cfg) -> int:
     """#10829 : le silence (s) au-delà duquel une session de rôle Claude n'est
     plus reprise pour du courrier non urgent. `session.role_resume_idle_seconds`
     du canon appliqué fait foi (`0` : toujours reprendre) ; canon absent ou
-    illisible, bloc ou clé absents : `ROLE_RESUME_IDLE_SECONDS` (55 min, sous
-    le TTL d'une heure du cache de prompt)."""
+    illisible, bloc ou clé absents : `ROLE_RESUME_IDLE_SECONDS` (59 min, sous
+    le TTL d'une heure du cache de prompt, #11073)."""
     block = session_block(cfg)
     if block is None or block.role_resume_idle_seconds is None:
         return ROLE_RESUME_IDLE_SECONDS

@@ -9,18 +9,19 @@ sont restés en file 23 à 26 min, le temps qu'une part du paquet libère un
 runner.
 
 Le plan réserve deux places (`scripts/test-plan.py`, `CONCLUSION_RESERVE`) :
-pour un run complet du pool prioritaire (paquet, release, poussée main, PR
-marquée), cinq parts psycopg, les plus légères estimées, sont différées
-(`psycopg_apres`) derrière ce job ; les 19 autres (12 psql + 7 psycopg)
-démarrent tout de suite, et avec les trois petits jobs au plus qui peuvent
-aussi prendre le pool après le plan (`version` sur PR, `profil nu`,
-`préflight N-1`), 22 places sont occupées au plus : deux restent libres pour
-l'agrégat requis `tests` et le bilan du run précédent. Pendant ce temps, ce
-job — hébergé, comme `arret-anticipe` (#10451), pour ne prendre aucun des 24
-runners qu'il coordonne — attend que les runs complets plus anciens qui
-partagent le pool soient terminés avant de libérer les parts différées. Sans
-recouvrement, la porte passe en quelques secondes et les 24 parts tournent :
-aucune VM supplémentaire, aucune baisse permanente du parallélisme.
+pour un run complet du pool prioritaire (paquet, release, PR marquée), cinq
+parts psycopg, les plus légères estimées, sont différées (`psycopg_apres`)
+derrière ce job ; les 19 autres (12 psql + 7 psycopg) démarrent tout de suite,
+et avec les trois petits jobs au plus qui peuvent aussi prendre le pool après
+le plan (`version` sur PR, `profil nu`, `préflight N-1`), 22 places sont
+occupées au plus : deux restent libres pour l'agrégat requis `tests` et le
+bilan du run précédent. Pendant ce temps, ce job — hébergé, comme
+`arret-anticipe` (#10451), pour ne prendre aucun des 24 runners qu'il
+coordonne — attend que les runs complets plus anciens qui partagent le pool
+soient terminés avant de libérer les parts différées. Sans recouvrement, la
+porte passe en quelques secondes et les 24 parts tournent : aucune VM
+supplémentaire, aucune baisse permanente du parallélisme. La poussée main est
+hébergée hors pool (#11077) : elle ne bloque jamais la porte.
 
 Le job ne juge aucun test, ne conclut aucun check et ne peut pas verdir un
 run : il ne fait que retarder des parts prévues par le plan. Lecture seule
@@ -93,12 +94,13 @@ def is_priority_full_run(run: dict, repo: str = "",
     `scripts/ci-queue-wait.py`), quand l'interrupteur `vars.AMEESH_CI_PRIO`
     vaut `on` — le gate n'étant lancé que lorsque la réservation est active,
     l'interrupteur n'est pas relu ici : poussée/appel sur `integration/**`
-    ou `release/**`, poussée main, PR dont la source ou la cible est sous
-    ces branches ou PR marquée dans `AMEESH_CI_PRIO_PRS` ; aucune PR de fourche
-    (hébergée). `paquet.yml` n'a que la poussée `integration/**` ; sa suite
-    appelée porte les jobs préfixés dans le même run. Un lancement à la main
-    sur main, une PR de lot ordinaire, un workflow hors tests/paquet (nuit
-    psql hébergée, macOS) ne bloquent jamais la porte.
+    ou `release/**`, PR dont la source ou la cible est sous ces branches ou
+    PR marquée dans `AMEESH_CI_PRIO_PRS` ; aucune PR de fourche (hébergée).
+    `paquet.yml` n'a que la poussée `integration/**` ; sa suite appelée porte
+    les jobs préfixés dans le même run. La poussée main (#11077, hébergée
+    hors pool), un lancement à la main sur main, une PR de lot ordinaire, un
+    workflow hors tests/paquet (nuit psql hébergée, macOS) ne bloquent jamais
+    la porte.
     """
     if repo and not _same_repo(run, repo):
         return False
@@ -111,7 +113,9 @@ def is_priority_full_run(run: dict, repo: str = "",
     if path != "tests.yml":
         return False
     if event == "push":
-        return branch == "main" or branch.startswith(PRIO_PREFIXES)
+        # #11077 : la poussée main est hébergée hors pool ; elle ne retient
+        # jamais les parts différées d'un paquet.
+        return branch.startswith(PRIO_PREFIXES)
     if event in ("workflow_call", "workflow_dispatch"):
         return branch.startswith(PRIO_PREFIXES)
     if event == "pull_request":

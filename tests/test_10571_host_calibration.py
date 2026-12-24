@@ -783,11 +783,13 @@ class MakePlanCalibrationTest(unittest.TestCase):
         fetcher.assert_not_called()
         self.assertFalse(full["routing"]["routed"])
 
-    def test_priority_main_push_is_calibrated_too(self):
+    def test_main_push_is_hosted_and_not_calibrated(self):
+        # #11077 : la poussée main est hébergée hors pool ; ni routage par
+        # hôte ni calibration de flotte pour elle.
         p = self._plan("push", ref="refs/heads/main", hosts_file=plan.HOSTS_FILE,
                        hosts_measured=_measure({h: 1.0 for h in HOSTS}))
-        self.assertTrue(p["routing"]["routed"])
-        self.assertTrue(p["routing"]["calibration"]["applied"])
+        self.assertFalse(p["routing"]["routed"])
+        self.assertNotIn("calibration", p["routing"])
 
     def test_smoothed_measurement_is_traced_and_used(self):
         latest = _measure({"ameesh-ci-1": 0.677, "ameesh-ci-2": 0.8,
