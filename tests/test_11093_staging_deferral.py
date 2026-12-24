@@ -2,6 +2,10 @@
 import datetime
 import hashlib
 import json
+import contextlib
+import io
+import os
+import tempfile
 import types
 import unittest
 from unittest import mock
@@ -44,6 +48,43 @@ class DeferralTests(unittest.TestCase):
                                                        datetime.timedelta(days=181)).isoformat()}):
             with self.assertRaises(sm.Refused):
                 self.check()
+
+    def test_inventory_default_refuses_even_a_valid_signed_deferral(self):
+        tree = mock.Mock()
+        tree.sha = 'frozen'
+        tree.policy.return_value = sm.load_policy(json.dumps(
+            {'schema': 'ameesh-staging-migrations/1', **self.policy}))
+        tree.renumberings.return_value = []
+        tree.read.return_value = self.data
+        signed = mock.Mock(return_value=sm._SignedDecisionAcceptance(
+            signed_at=datetime.datetime.now(datetime.timezone.utc)))
+        enabled = sm.inventory(tree, [self.path], signed_decision=lambda *args: False,
+                               signed_deferral=signed, allow_deferrals=True)
+        self.assertTrue(enabled['allowed'])
+        self.assertEqual(enabled['files'][0]['classification'], 'deferred')
+        signed.assert_called_once()
+        signed.reset_mock()
+        default = sm.inventory(tree, [self.path], signed_decision=lambda *args: False,
+                               signed_deferral=signed)
+        self.assertFalse(default['allowed'])
+        self.assertIn('destructive', default['files'][0]['reason'])
+        self.assertNotEqual(default['files'][0].get('classification'), 'deferred')
+        signed.assert_not_called()
+
+    def test_cli_never_enables_deferrals_for_file_or_files_from(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as tmp:
+            inventory_file = os.path.join(tmp, 'inventory.txt')
+            with open(inventory_file, 'w', encoding='utf-8') as stream:
+                stream.write(self.path + '\n')
+            for selection in (['--file', self.path], ['--files-from', inventory_file],
+                              ['--file', self.path, '--files-from', inventory_file]):
+                with self.subTest(selection=selection), \
+                     mock.patch.object(sm, 'check_inventory', return_value={'allowed': False}) as check, \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    result = sm.main(['--repo', 'repo', '--sha', 'sha',
+                                      '--project', 'nexlink'] + selection)
+                self.assertEqual(result, 1)
+                self.assertNotIn('allow_deferrals', check.call_args.kwargs)
 
     def test_payload_excludes_and_traces_deferred_migration(self):
         row = dict(version=178, name='178_example', checksum=self.entry['checksum'])
