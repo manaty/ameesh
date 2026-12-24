@@ -43,6 +43,11 @@ Wants=network-online.target
 
 [Service]
 Environment=PATH=%h/.local/share/mise/shims:%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/bin:/bin
+# #11072 : les services de fond de l'exécuteur (train, …) écrivent leurs
+# arbres temporaires dans un cache privé par instance, hors du /tmp partagé.
+ExecStartPre=/usr/bin/install -d -m 0700 %C/ameesh/runner-%i
+ExecStartPre=-/usr/bin/find %C/ameesh/runner-%i -mindepth 1 -delete
+Environment=TMPDIR=%C/ameesh/runner-%i
 # AMEESH_DSN, AMEESH_HOST, AMEESH_CANON… ; peut redéfinir PATH (facultatif)
 EnvironmentFile=-%h/.config/ameesh/env
 # #3444 (décision owner #133454 a) : GARDE-FOU — l'agent SSH de l'humain
@@ -62,6 +67,7 @@ EnvironmentFile=-%h/.config/ameesh/env
 # porte ces deux réglages.
 UnsetEnvironment=SSH_AUTH_SOCK SSH_AGENT_PID
 ExecStart=%h/.local/share/ameesh/venv/bin/ameesh run --agents %i --runner-id runner-%i@%H
+ExecStopPost=-/usr/bin/find %C/ameesh/runner-%i -mindepth 1 -delete
 # Une base pas encore là au démarrage n'est plus une sortie en échec (L106,
 # attente croissante) ; une sortie anormale relance l'exécuteur.
 Restart=on-failure

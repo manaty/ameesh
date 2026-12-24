@@ -154,6 +154,49 @@ class Refused(work.WorkError):
         self.why = why
 
 
+def _safe_tmpdir(value: str | None) -> str:
+    """Le dossier désigné s'il est hors du /tmp partagé, sinon "" (#11072)."""
+    configured = (value or "").strip()
+    if not configured:
+        return ""
+    parent = os.path.realpath(configured)
+    shared = os.path.realpath("/tmp")
+    if parent == shared or parent.startswith(shared + os.sep):
+        return ""
+    return parent
+
+
+def _state_tmpdir() -> str:
+    state = (os.environ.get("AMEESH_STATE")
+             or os.environ.get("AGENT_MESH_STATE")
+             or os.path.join(os.path.expanduser("~"), ".local", "state",
+                             "ameesh"))
+    return os.path.join(os.path.expanduser(state), "tmp")
+
+
+def _tmp_parent() -> str:
+    """#11072 : parent des arbres temporaires du gel, jamais /tmp.
+
+    Suit `TMPDIR` quand il désigne un dossier sur disque hors de `/tmp` (le
+    TMPDIR d'un tour ou d'une unité) ; sans lui, écrit sous l'état ameesh
+    (`<état>/tmp`) plutôt que de retomber sur le /tmp par défaut de
+    `tempfile`. Le chemin de repli est lui aussi résolu et refusé s'il tombe
+    sous `/tmp` (état pointant sur /tmp ou lien vers /tmp) : repli sur
+    `~/.local/state/ameesh/tmp`, et erreur si le home lui-même y tombe."""
+    for candidate in (
+            os.environ.get("TMPDIR"),
+            _state_tmpdir(),
+            os.path.join(os.path.expanduser("~"), ".local", "state", "ameesh",
+                         "tmp")):
+        parent = _safe_tmpdir(candidate)
+        if parent:
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+            return parent
+    raise RuntimeError(
+        "#11072 : aucun dossier temporaire sûr hors de /tmp (TMPDIR, état "
+        "ameesh et home résolvent tous sous /tmp)")
+
+
 def commit_in(repo: str | None, sha: str) -> str | None:
     """Le SHA complet si `sha` désigne un commit de `repo`, sinon None."""
     if not repo or not sha or not os.path.isdir(repo):
@@ -538,7 +581,20 @@ def run(repo: str, commit: str, *, timeout: float = TIMEOUT,
     if renames is not None:
         env[RENAMES_ENV] = json.dumps([list(pair) for pair in renames])
     from . import ci_parts
-    with tempfile.TemporaryDirectory(prefix="ameesh-freeze-checks-") as tree:
+    #: #11072 : arbre temporaire sous le TMPDIR courant ou l'état ameesh,
+    #: jamais dans le /tmp partagé ; le script et ses enfants reçoivent un
+    #: TMPDIR sûr quand l'appelant n'en a pas.
+    try:
+        parent = _tmp_parent()
+    except RuntimeError as exc:
+        raise Refused("tmpdir-unavailable", str(exc)) from exc
+    with tempfile.TemporaryDirectory(prefix="ameesh-freeze-checks-",
+                                     dir=parent) as work:
+        tree = os.path.join(work, "tree")
+        if not _safe_tmpdir(env.get("TMPDIR")):
+            child_tmp = os.path.join(work, "tmp")
+            os.makedirs(child_tmp, mode=0o700)
+            env["TMPDIR"] = child_tmp
         try:
             ci_parts.extract(repo, commit, tree)
         except ci_parts.PartsError as exc:
