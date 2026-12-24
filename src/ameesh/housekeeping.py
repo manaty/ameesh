@@ -149,6 +149,7 @@ Tout est journalisé (`housekeeping_log`, migration 0045) et visible dans
 """
 from __future__ import annotations
 
+import errno
 import getpass
 import hashlib
 import json
@@ -1668,11 +1669,36 @@ def cleanup_lot_dirs(cfg, policy: Policy, *, agents=None, db=None, host: str = "
                         skipped.append("lot temp %s kept: git copy removal refused — %s"
                                        % (path, error))
                         continue
-                freed = _safe_rmtree(path, troot)
+                try:
+                    freed = _safe_rmtree(path, troot)
+                except (OSError, RefusedDeletion) as exc:
+                    freed = int(getattr(exc, "freed", 0) or 0)
+                    total += freed
+                    cause = getattr(exc, "cause", exc)
+                    cause_text = _cause_text(cause)
+                    if os.path.lexists(path):
+                        left = size_of(path)
+                        detail = ("lot #%s %s: deletion failed: %s"
+                                  % (ident, reason, cause_text))
+                        if left:
+                            detail += "; %s left" % resources_mod.fmt_value("q", left)
+                        skipped.append("lot temp %s kept: deletion failed — %s"
+                                       % (path, cause_text))
+                        entries.append({"kind": "tmp", "action": "failed", "path": path,
+                                        "bytes": freed, "agent": agent,
+                                        "detail": detail})
+                        continue
+                    freed = max(freed, size)
+                if os.path.lexists(path):
+                    # #11071 : jamais « deleted » tant que le chemin est présent.
+                    skipped.append("lot temp %s kept: still present after deletion" % path)
+                    entries.append({"kind": "tmp", "action": "failed", "path": path,
+                                    "bytes": freed, "agent": agent,
+                                    "detail": "lot #%s %s: deletion failed: path "
+                                              "still present" % (ident, reason)})
+                    continue
                 total += freed
-                alias = ""
-                if not os.path.lexists(path):
-                    alias = remove_lot_tmp_link(cfg, agent, ident, target=path)
+                alias = remove_lot_tmp_link(cfg, agent, ident, target=path)
                 deleted.append({"path": path, "lot": ident, "bytes": freed})
                 entries.append({"kind": "tmp", "action": "deleted", "path": path,
                                 "bytes": freed, "agent": agent,
@@ -1891,20 +1917,146 @@ class StaleCandidate(Exception):
         self.reason = reason
 
 
+class DeletionFailed(OSError):
+    """#11071 : le chemin reste présent (au moins en partie) après une
+    tentative de suppression. `freed` est ce qui a réellement été retiré,
+    `remaining` ce qui reste ; `cause` porte l'erreur d'origine."""
+
+    def __init__(self, path: str, cause, *, freed: int = 0, remaining: int = 0):
+        super().__init__("deletion failed (%s): %s" % (_cause_text(cause), path))
+        self.path = path
+        self.cause = cause
+        self.freed = freed
+        self.remaining = remaining
+
+
+def _cause_text(cause) -> str:
+    if isinstance(cause, BaseException):
+        return (getattr(cause, "strerror", None) or str(cause)
+                or type(cause).__name__)
+    return str(cause)
+
+
+def _remove_entry_at(parent_fd: int, name: str, errors: list, *, uid: int) -> None:
+    """Retire l'entrée `name` du dossier ouvert `parent_fd`, sans jamais
+    suivre de lien : toute la descente reste ancrée sur des descripteurs de
+    dossier ouverts (`O_NOFOLLOW | O_DIRECTORY`), ce qui résiste au
+    remplacement d'un dossier par un lien pendant le retrait (#11071, revue).
+    Les entrées de ce compte sont rendues inscriptibles avant le retrait ;
+    les échecs vont dans `errors` et la marche continue pour retirer ce qui
+    peut l'être."""
+    try:
+        st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        errors.append((name, exc))
+        return
+    if stat.S_ISDIR(st.st_mode):
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                         | os.O_CLOEXEC, dir_fd=parent_fd)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                # entrée remplacée par un lien ou un fichier : retirer
+                # l'entrée elle-même, jamais sa cible.
+                try:
+                    os.unlink(name, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc2:
+                    errors.append((name, exc2))
+            else:
+                errors.append((name, exc))
+            return
+        try:
+            try:
+                fst = os.fstat(fd)
+                mode = stat.S_IMODE(fst.st_mode)
+                if fst.st_uid == uid and (mode & 0o700) != 0o700:
+                    os.fchmod(fd, mode | 0o700)
+            except OSError as exc:
+                errors.append((name, exc))
+            try:
+                names = os.listdir(fd)
+            except OSError as exc:
+                errors.append((name, exc))
+                names = []
+            for child in names:
+                _remove_entry_at(fd, child, errors, uid=uid)
+        finally:
+            os.close(fd)
+        try:
+            os.rmdir(name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            errors.append((name, exc))
+        return
+    if stat.S_ISREG(st.st_mode) and st.st_uid == uid:
+        mode = stat.S_IMODE(st.st_mode)
+        if (mode & stat.S_IWUSR) == 0:
+            try:
+                os.chmod(name, mode | stat.S_IWUSR, dir_fd=parent_fd,
+                         follow_symlinks=False)
+            except OSError:
+                pass
+    try:
+        os.unlink(name, dir_fd=parent_fd)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        errors.append((name, exc))
+
+
+def _remove_owned(path: str, *, errors: list | None = None) -> int:
+    """Retire `path` après avoir rendu inscriptibles (chmod u+w) nos entrées
+    (dossiers et fichiers), sans suivre de lien et ancré sur le descripteur
+    de son dossier parent. Rend les octets réellement libérés ; les échecs
+    vont dans `errors` (`(chemin, OSError)`). Un chemin encore présent après
+    la tentative n'est jamais compté comme supprimé."""
+    if not os.path.lexists(path):
+        return 0
+    before = size_of(path)
+    caught = [] if errors is None else errors
+    parent, name = os.path.split(os.path.normpath(path))
+    if not name:
+        caught.append((path, OSError("refusing to remove a filesystem root")))
+    else:
+        try:
+            parent_fd = os.open(parent or ".", os.O_RDONLY | os.O_DIRECTORY
+                                | os.O_CLOEXEC)
+        except OSError as exc:
+            caught.append((path, exc))
+        else:
+            try:
+                _remove_entry_at(parent_fd, name, caught, uid=os.getuid())
+            finally:
+                os.close(parent_fd)
+    left = size_of(path) if os.path.lexists(path) else 0
+    return max(0, before - left)
+
+
 def _safe_rmtree(path: str, root: str) -> int:
     """Supprime `path` s'il est DANS une racine gérée (marqueur présent) ;
-    rend les octets libérés. Un lien symbolique est retiré, jamais suivi ;
-    jamais la racine elle-même ni son marqueur, jamais un chemin hors d'elle."""
+    rend les octets réellement libérés. Un lien symbolique est retiré, jamais
+    suivi ; jamais la racine elle-même ni son marqueur, jamais un chemin hors
+    d'elle. Les entrées de ce compte sont rendues inscriptibles avant le
+    retrait (#11071). Lève `DeletionFailed` si le chemin reste présent, avec
+    la cause et les octets réellement libérés."""
     if not _managed(root):
         raise RefusedDeletion("%s is not a directory managed by ameesh" % root)
     if not _located_in(path, root):
         raise RefusedDeletion("%s is outside %s" % (path, root))
-    size = size_of(path)
-    if os.path.islink(path) or not os.path.isdir(path):
-        os.unlink(path)
-    else:
-        shutil.rmtree(path, ignore_errors=True)
-    return size
+    errors: list = []
+    freed = _remove_owned(path, errors=errors)
+    if os.path.lexists(path):
+        cause = errors[0][1] if errors else OSError("path still present after deletion")
+        raise DeletionFailed(path, cause, freed=freed,
+                             remaining=size_of(path))
+    return freed
 
 
 def _clear_dir(directory: str, root: str) -> int:
@@ -1917,6 +2069,8 @@ def _clear_dir(directory: str, root: str) -> int:
     for name in names:
         try:
             freed += _safe_rmtree(os.path.join(directory, name), root)
+        except DeletionFailed as exc:
+            freed += exc.freed
         except (OSError, RefusedDeletion):
             continue
     return freed
@@ -3218,40 +3372,100 @@ def _tmp_entry_problem(path: str, base: str, ino=None, dev=None) -> str:
     return ""
 
 
-def _remove_tmp_entry(path: str, base: str, ino=None, dev=None) -> int:
+def _remove_tmp_entry(path: str, base: str, ino=None, dev=None, *,
+                      errors: list | None = None) -> int:
     """Supprime une entrée de /tmp, revérifiée juste avant
-    (`_tmp_entry_problem`) ; rend les octets libérés."""
+    (`_tmp_entry_problem`), après avoir rendu inscriptibles nos entrées
+    (chmod u+w) ; rend les octets réellement libérés. Les échecs sont ajoutés
+    à `errors` si fourni ; le chemin peut rester présent (suppression
+    partielle) : l'appelant vérifie `os.path.lexists` avant de journaliser
+    une suppression réussie (#11071)."""
     problem = _tmp_entry_problem(path, base, ino, dev)
     if problem:
         raise RefusedDeletion("%s: %s" % (path, problem))
-    before = size_of(path)
-    if stat.S_ISDIR(os.lstat(path).st_mode):
-        _make_owned_dirs_writable(path)
-        shutil.rmtree(path, ignore_errors=True)
-    else:
-        os.unlink(path)
-    left = size_of(path) if os.path.lexists(path) else 0
-    return max(0, before - left)
+    return _remove_owned(path, errors=errors)
 
 
 def _make_owned_dirs_writable(top: str) -> None:
-    """Rend lecture, écriture et traversée à NOS dossiers sous `top` (un cache
-    de modules Go est en lecture seule) : sans cela, la suppression resterait
-    partielle. Aucun lien suivi, aucun dossier d'un autre utilisateur touché."""
+    """Rend inscriptibles NOS entrées sous `top` : dossiers en u+rwx et
+    fichiers en u+w (un venv ou un cache de modules en lecture seule
+    bloquerait le retrait ; #11071). La descente est ancrée sur des
+    descripteurs de dossier (`O_NOFOLLOW | O_DIRECTORY`) : aucun lien suivi,
+    aucune entrée d'un autre utilisateur touchée."""
     uid = os.getuid()
-
-    def open_path(full: str) -> None:
+    try:
+        st = os.lstat(top)
+    except OSError:
+        return
+    if st.st_uid != uid or stat.S_ISLNK(st.st_mode):
+        return
+    mode = stat.S_IMODE(st.st_mode)
+    if stat.S_ISDIR(st.st_mode):
+        want = mode | 0o700
+    elif stat.S_ISREG(st.st_mode):
+        want = mode | stat.S_IWUSR
+    else:
+        return
+    if want != mode:
         try:
-            st = os.lstat(full)
-            if stat.S_ISDIR(st.st_mode) and st.st_uid == uid and (st.st_mode & 0o700) != 0o700:
-                os.chmod(full, stat.S_IMODE(st.st_mode) | 0o700)
+            os.chmod(top, want, follow_symlinks=False)
         except OSError:
             pass
+    if not stat.S_ISDIR(st.st_mode):
+        return
+    try:
+        fd = os.open(top, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                     | os.O_CLOEXEC)
+    except OSError:
+        return
+    try:
+        _make_entries_writable(fd, uid)
+    finally:
+        os.close(fd)
 
-    open_path(top)
-    for current, dirs, _files in os.walk(top):   # followlinks=False
-        for name in dirs:   # avant que os.walk n'y descende
-            open_path(os.path.join(current, name))
+
+def _make_entries_writable(fd: int, uid: int) -> None:
+    """Rend inscriptibles nos entrées sous le dossier ouvert `fd`, sans
+    suivre de lien ni toucher celles d'un autre compte."""
+    try:
+        st = os.fstat(fd)
+        mode = stat.S_IMODE(st.st_mode)
+        if (st.st_uid == uid and stat.S_ISDIR(st.st_mode)
+                and (mode & 0o700) != 0o700):
+            os.fchmod(fd, mode | 0o700)
+        names = os.listdir(fd)
+    except OSError:
+        return
+    for name in names:
+        try:
+            st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        except OSError:
+            continue
+        if st.st_uid != uid or stat.S_ISLNK(st.st_mode):
+            continue
+        mode = stat.S_IMODE(st.st_mode)
+        if stat.S_ISDIR(st.st_mode):
+            if (mode & 0o700) != 0o700:
+                try:
+                    os.chmod(name, mode | 0o700, dir_fd=fd,
+                             follow_symlinks=False)
+                except OSError:
+                    continue
+            try:
+                child = os.open(name, os.O_RDONLY | os.O_DIRECTORY
+                                | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+            except OSError:
+                continue
+            try:
+                _make_entries_writable(child, uid)
+            finally:
+                os.close(child)
+        elif stat.S_ISREG(st.st_mode) and (mode & stat.S_IWUSR) == 0:
+            try:
+                os.chmod(name, mode | stat.S_IWUSR, dir_fd=fd,
+                         follow_symlinks=False)
+            except OSError:
+                pass
 
 
 def _orphan_verdict(row: dict, policy: Policy, *, base: str, registered, protected: set,
@@ -3437,24 +3651,20 @@ def orphan_pass(db, host: str, policy: Policy, *, registered, protected: set,
             continue
         worktrees = [common_dir(c) for c in copies
                      if os.path.isfile(os.path.join(c, ".git"))]
+        errors: list = []
         try:
-            freed = _remove_tmp_entry(path, base, data.get("ino"), data.get("dev"))
+            freed = _remove_tmp_entry(path, base, data.get("ino"), data.get("dev"),
+                                      errors=errors)
         except (OSError, RefusedDeletion) as exc:
             item.update(status="garde", detail="deletion refused: %s" % exc)
             present.append(item)
             continue
-        for repo in worktrees:
-            prune_worktrees(repo)
-        entries.append(dict(base_item, action="deleted", bytes=freed,
-                            detail="abandoned /tmp entry: %s" % why,
-                            data={"turn": data.get("turn"),
-                                  "command": item["command"]}))
         if os.path.lexists(path):  # suppression partielle : ce qui reste est dit
             remaining = size_of(path)
-            detail = ("partial deletion (files of another user?); %s left, "
-                      "not retried before %s" % (
-                          resources_mod.fmt_value("q", remaining),
-                          fmt_idle(UNOWNED_REFRESH_S)))
+            cause = _cause_text(errors[0][1]) if errors else "entry still present"
+            detail = ("partial deletion (%s); %s left, not retried before %s" % (
+                cause, resources_mod.fmt_value("q", remaining),
+                fmt_idle(UNOWNED_REFRESH_S)))
             entries.append(dict(base_item, action="partial", bytes=remaining,
                                 detail=detail,
                                 data=dict(data, ino=data.get("ino"),
@@ -3462,6 +3672,13 @@ def orphan_pass(db, host: str, policy: Policy, *, registered, protected: set,
                                           command=item["command"])))
             present.append(dict(item, bytes=remaining, status="garde",
                                 detail=detail))
+            continue
+        for repo in worktrees:
+            prune_worktrees(repo)
+        entries.append(dict(base_item, action="deleted", bytes=freed,
+                            detail="abandoned /tmp entry: %s" % why,
+                            data={"turn": data.get("turn"),
+                                  "command": item["command"]}))
     return entries, plan, present
 
 
@@ -4737,10 +4954,18 @@ def tmp_sweep(policy: Policy, *, dry_run: bool = False, now: float | None = None
                     skipped.append("tmp sweep %s kept: git copy removal refused — %s"
                                    % (path, error))
                     continue
+            errors: list = []
             try:
-                freed = _remove_tmp_entry(path, root, st.st_ino, st.st_dev)
+                freed = _remove_tmp_entry(path, root, st.st_ino, st.st_dev,
+                                          errors=errors)
             except (OSError, RefusedDeletion) as exc:
                 skipped.append("tmp sweep %s kept: deletion refused — %s" % (path, exc))
+                continue
+            if os.path.lexists(path):
+                cause = _cause_text(errors[0][1]) if errors else "entry still present"
+                skipped.append("tmp sweep %s kept: deletion failed — %s" % (path, cause))
+                entries.append(dict(item, action="failed", bytes=freed,
+                                    detail="%s; deletion failed: %s" % (detail, cause)))
                 continue
             total += freed
             deleted.append({"path": path, "bytes": freed})
@@ -4812,13 +5037,20 @@ def paquet_cache_sweep(policy: Policy, *, dry_run: bool, now: float,
         out["plan"].append(dict(item, action="suppression", detail=detail))
         if dry_run:
             continue
+        errors: list = []
         try:
-            freed = _remove_tmp_entry(path, root, st.st_ino, st.st_dev)
+            freed = _remove_tmp_entry(path, root, st.st_ino, st.st_dev,
+                                      errors=errors)
         except (OSError, RefusedDeletion) as exc:
             out["skipped"].append("paquet cache %s kept: %s" % (path, exc))
             continue
         if os.path.lexists(path):
-            out["skipped"].append("paquet cache %s: deletion incomplete" % path)
+            cause = _cause_text(errors[0][1]) if errors else "entry still present"
+            out["skipped"].append("paquet cache %s: deletion failed — %s"
+                                  % (path, cause))
+            out["entries"].append(dict(item, action="failed", bytes=freed,
+                                       detail="%s; deletion failed: %s"
+                                              % (detail, cause)))
             continue
         out["bytes"] += freed
         out["entries"].append(dict(item, action="deleted", bytes=freed, detail=detail))
@@ -7201,7 +7433,36 @@ def _run_pass(cfg, db, policy: Policy, *, host: str, actor: str, dry_run: bool =
                                  "action": "suppression", "bytes": size,
                                  "detail": "agent not in the registry"})
                     if not dry_run:
-                        _safe_rmtree(full, troot)
+                        try:
+                            freed = _safe_rmtree(full, troot)
+                        except (OSError, RefusedDeletion) as exc:
+                            freed = int(getattr(exc, "freed", 0) or 0)
+                            cause = getattr(exc, "cause", exc)
+                            cause_text = _cause_text(cause)
+                            if os.path.lexists(full):
+                                left = size_of(full)
+                                detail = ("agent not in the registry: deletion "
+                                          "failed: %s" % cause_text)
+                                if left:
+                                    detail += ("; %s left"
+                                               % resources_mod.fmt_value("q", left))
+                                skipped.append("tmp %s kept: deletion failed — %s"
+                                               % (full, cause_text))
+                                entries.append({"kind": "tmp", "action": "failed",
+                                                "path": full, "agent": agent,
+                                                "bytes": freed, "detail": detail})
+                                continue
+                            freed = max(freed, size)
+                        if os.path.lexists(full):
+                            skipped.append("tmp %s kept: still present after deletion"
+                                           % full)
+                            entries.append({"kind": "tmp", "action": "failed",
+                                            "path": full, "agent": agent,
+                                            "bytes": freed,
+                                            "detail": "agent not in the registry: "
+                                                      "deletion failed: path still "
+                                                      "present"})
+                            continue
                         for repo in git_repos:
                             prune_worktrees(repo)
                         for leftover in (owner_file(troot, name), lock_file(troot, name)):
@@ -7210,7 +7471,7 @@ def _run_pass(cfg, db, policy: Policy, *, host: str, actor: str, dry_run: bool =
                             except OSError:
                                 pass
                         entries.append({"kind": "tmp", "action": "deleted", "path": full,
-                                        "bytes": size, "agent": agent,
+                                        "bytes": freed, "agent": agent,
                                         "detail": "agent not in the registry"
                                         + ("; git worktrees recovered"
                                            if git_repos else "")})
