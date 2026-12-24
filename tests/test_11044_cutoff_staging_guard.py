@@ -302,7 +302,7 @@ class StagingPreflightSharedTests(unittest.TestCase):
                 self.project, {"sha": "a" * 40}, required, cfg=cfg, db=db)
         guard.assert_called_once_with(
             "nexlink", "/repo", "a" * 40, ["supabase/migrations/540_x.sql"],
-            cfg=cfg, db=db)
+            cfg=cfg, db=db, allow_deferrals=True)
         self.assertEqual(rows, [{"path": "supabase/migrations/540_x.sql",
                                  "checksum": "c" * 64, "classification": "additive",
                                  "reasons": ["additive"], "warning": ""}])
