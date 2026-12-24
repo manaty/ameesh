@@ -888,6 +888,113 @@ class AttributionAcquiseTest(unittest.TestCase):
                 self.assertEqual(signal["level"], 3)
 
 
+class GelSansAttributionTest(unittest.TestCase):
+    """#11102 : un lot gelé sans note d'attribution a eu un exécutant.
+
+    Sur #11094, `signal_assigned` a sonné « unassigned, reassign it » aux
+    niveaux 1 puis 2 alors que le lot était gelé trois fois, relu, validé et
+    inscrit à un paquet. Le premier gel (ou la première entrée en qa) date
+    l'attribution quand aucune preuve plus ancienne n'existe.
+    """
+
+    def _row(self, rows, key):
+        got = [r for r in rows if r["step"] == key]
+        self.assertEqual(len(got), 1, "%s absent de %s" % (key, rows))
+        return got[0]
+
+    def test_lot_gele_puis_valide_conclut_signal_assigned_au_premier_gel(self):
+        events = [_ev("intake", T0, "created; estimate: 20 min"),
+                  _ev("qa", T0 + 1200),
+                  _ev("validated", T0 + 2400)]
+        item = _item(state="validated", assignee="", updated_ts=T0 + 2400)
+        jalons = _jalons(item, events)
+        self.assertEqual(jalons["frozen"], T0 + 1200)
+        self.assertEqual(
+            slo.assigned_ts(item, events, frozen=jalons["frozen"]), T0 + 1200)
+        rows = slo.lot_steps(item, jalons, events, now=T0 + 2500)
+        signal = self._row(rows, "signal_assigned")
+        self.assertEqual((signal["done_ts"], signal["level"]), (T0 + 1200, 0))
+        self.assertEqual(signal["elapsed_s"], 1200)
+        self.assertEqual(slo.breaches(rows), [])
+
+    def test_premier_gel_parmi_trois_geles_declares(self):
+        # Forme #11094 : trois gels déclarés, un verdict ok, un lot P1 sans
+        # `assignee` ni note d'attribution. Le premier gel date l'attribution,
+        # aucun niveau 1-2 ne part.
+        events = [_ev("intake", T0, "created; estimate: 20 min"),
+                  _ev("waiting_human", T0 + 600),
+                  _ev("qa", T0 + 1200),
+                  _ev("validated", T0 + 4200)]
+        item = _item(state="validated", assignee="", priority=1,
+                     updated_ts=T0 + 4200)
+        declared = [
+            {"kind": "frozen", "at_ts": T0 + 1200, "sha": "1" * 40,
+             "actor": "orchestrateur"},
+            {"kind": "frozen", "at_ts": T0 + 2400, "sha": "2" * 40,
+             "actor": "orchestrateur"},
+            {"kind": "frozen", "at_ts": T0 + 3600, "sha": "3" * 40,
+             "actor": "orchestrateur"},
+            {"kind": "verdict", "verdict": "ok", "at_ts": T0 + 4200,
+             "actor": "codex3", "sha": "3" * 40},
+        ]
+        jalons = progress._work_item_milestones(item, events, [], declared)
+        self.assertEqual(jalons["frozen"], T0 + 1200)
+        rows = slo.lot_steps(item, jalons, events, now=T0 + 6 * 3600)
+        signal = self._row(rows, "signal_assigned")
+        self.assertEqual((signal["done_ts"], signal["level"]), (T0 + 1200, 0))
+        self.assertNotIn("signal_assigned",
+                         [r["step"] for r in slo.breaches(rows)])
+
+    def test_gel_posterieur_ne_reecrit_pas_une_preuve_plus_ancienne(self):
+        # Le gel ne réécrit ni une attribution datée ni un début déjà prouvé.
+        events = [_ev("intake", T0, "created"),
+                  _ev("build", T0 + 600),
+                  _ev("qa", T0 + 1800),
+                  _ev("validated", T0 + 2400)]
+        item = _item(state="validated", assignee="", updated_ts=T0 + 2400)
+        jalons = _jalons(item, events)
+        self.assertEqual(jalons["frozen"], T0 + 1800)
+        self.assertEqual(
+            slo.assigned_ts(item, events, frozen=jalons["frozen"]), T0 + 600)
+
+        events = [_ev("intake", T0, "created"),
+                  _ev("intake", T0 + 300, "assigned to a (before: nobody)"),
+                  _ev("qa", T0 + 1800)]
+        item = _item(state="qa", assignee="a")
+        jalons = _jalons(item, events)
+        self.assertEqual(
+            slo.assigned_ts(item, events, frozen=jalons["frozen"]), T0 + 300)
+
+    def test_gel_anterieur_a_une_attribution_tardive_date_l_executant(self):
+        # Le gel est la preuve la plus ancienne : une attribution tardive ne
+        # repousse pas l'étape déjà conclue.
+        events = [_ev("intake", T0, "created; estimate: 20 min"),
+                  _ev("qa", T0 + 1200),
+                  _ev("validated", T0 + 2400),
+                  _ev("validated", T0 + 3000,
+                      "assigned to orchestrateur (before: nobody)")]
+        item = _item(state="validated", assignee="orchestrateur",
+                     updated_ts=T0 + 3000)
+        jalons = _jalons(item, events)
+        self.assertEqual(jalons["frozen"], T0 + 1200)
+        self.assertEqual(
+            slo.assigned_ts(item, events, frozen=jalons["frozen"]), T0 + 1200)
+
+    def test_temoin_sans_gel_ni_assignee_alerte_inchangee(self):
+        events = [_ev("intake", T0, "created; estimate: 20 min")]
+        item = _item(state="intake", assignee="", updated_ts=T0)
+        jalons = _jalons(item, events)
+        self.assertIsNone(jalons["frozen"])
+        self.assertIsNone(
+            slo.assigned_ts(item, events, frozen=jalons["frozen"]))
+        rows = slo.lot_steps(item, jalons, events, now=T0 + 7300)
+        signal = self._row(rows, "signal_assigned")
+        self.assertEqual((signal["level"], signal["targets"]),
+                         (2, ("pilot",)))
+        self.assertIn("signal_assigned",
+                      [r["step"] for r in slo.breaches(rows)])
+
+
 class ExecuteurExterneTest(unittest.TestCase):
     """#4704 : un lot réservé à un exécutant externe (bureau, owner) n'a jamais
     d'`assignee`. La réservation est sa première attribution : `signal_assigned`
