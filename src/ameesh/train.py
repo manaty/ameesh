@@ -182,6 +182,44 @@ def evidence(proof) -> dict:
     return trimmed
 
 
+def evidence_drift(before, after, *, limit: int = 3) -> str:
+    """#11104 : les chemins où deux preuves d'admission diffèrent, bornés.
+
+    Lu sur `evidence()` (sans le commit de politique), par lot membre :
+    `#11094 history.reviews.gate.accepted`. Sert au diagnostic seulement ;
+    la décision reste la comparaison exacte des empreintes."""
+    paths: list[str] = []
+
+    def walk(a, b, path):
+        if len(paths) > limit:
+            return
+        if isinstance(a, dict) and isinstance(b, dict):
+            for key in sorted(set(a) | set(b), key=str):
+                walk(a.get(key), b.get(key), path + [str(key)])
+        elif isinstance(a, list) and isinstance(b, list) and len(a) == len(b):
+            for index, (x, y) in enumerate(zip(a, b)):
+                walk(x, y, path + [str(index)])
+        elif a != b:
+            paths.append(".".join(path) or "proof")
+
+    old, new = evidence(before), evidence(after)
+    olds = {(m.get("admission") or [None])[0]: m for m in (old.get("members") or ())
+            if isinstance(m, dict)} if isinstance(old, dict) else {}
+    news = {(m.get("admission") or [None])[0]: m for m in (new.get("members") or ())
+            if isinstance(m, dict)} if isinstance(new, dict) else {}
+    for lot in sorted(set(olds) | set(news), key=str):
+        before_paths = len(paths)
+        walk(olds.get(lot), news.get(lot), [])
+        paths[before_paths:] = ["#%s %s" % (lot, p) for p in paths[before_paths:]]
+    if isinstance(old, dict) and isinstance(new, dict):
+        walk({k: v for k, v in old.items() if k != "members"},
+             {k: v for k, v in new.items() if k != "members"}, [])
+    if not paths:
+        return "difference unreadable"
+    shown = paths[:limit]
+    return ", ".join(shown) + (" …" if len(paths) > limit else "")
+
+
 def identity(row: dict) -> tuple:
     """Requeueing the same SHA must still invalidate an old admission."""
     return tuple(row[k] for k in ("work_item_id", "generation", "target", "frozen_id",
@@ -418,7 +456,10 @@ class Engine:
                 raise TrainError("member withdrawn, refrozen or requeued")
         proof = self.ports.qualify(plan["members"], plan["base"], self.policy.ci_mode)
         if digest(evidence(proof)) != digest(evidence(plan["proof"])):
-            raise TrainError("admission evidence changed: recompose and qualify again")
+            # #11104 : nommer ce qui a bougé ; le message nu ne disait ni le
+            # membre ni le champ (nexlink 24/12, paquet vert jamais promu).
+            raise TrainError("admission evidence changed: recompose and qualify again (%s)"
+                             % evidence_drift(plan["proof"], proof))
         if plan.get("transports"):
             validate = getattr(self.ports, "validate_transports", None)
             if not callable(validate) or digest(validate(plan)) != digest(plan["transports"]):
@@ -721,6 +762,17 @@ class Engine:
                     return {"result": "draining", "plan": state["plan"]}
                 state["attempts"][-1]["ci"] = ci
                 state["phase"] = "invalidated"
+                if ci["status"] == "green":
+                    # #11104 : un paquet vert retiré de la promotion par une
+                    # preuve d'admission qui a bougé pendant sa CI. Ses lots
+                    # restent prêts : la recomposition est due tout de suite
+                    # (marqueur #8096), pas au rythme `interval_s` (nexlink
+                    # 24/12 : vert à 20:56Z, rien jusqu'au geste de 21:22Z).
+                    state["recompose"] = dict(
+                        at_ts=now, previous_phase="draining",
+                        plan=state["plan"].get("id"),
+                        reason="green packet drained without promotion: %s"
+                               % (state.get("error") or "admission withdrawn"))
                 state = self._save(state)
                 # End this passage before composing again: the caller must
                 # recheck its canon fence for the next packet (#2914).
