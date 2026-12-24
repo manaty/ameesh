@@ -1278,6 +1278,32 @@ class StagingTest(unittest.TestCase):
         self.assertIn('absent (code 127)', trace['detail'])
         journal = (self.state / 'calls.log').read_text()
         self.assertIn('absent (code 127)', journal)
+        # #11110 : outil absent, rien ne le prescrit ; la repose reste le geste.
+        demandes = [l for l in self.calls() if l.startswith('venv-python - bureau ')]
+        self.assertEqual(len(demandes), 1, self.calls())
+        corps = journal[journal.index(demandes[0]):]
+        self.assertNotIn('sudo -n /usr/local/sbin/ameesh-vm-adapter-catchup', corps)
+        self.assertNotIn('Repli (bureau)', corps)
+        self.assertIn('Geste root attendu (bureau) : reposer les fichiers', corps)
+
+    def test_controles_vm_rattrapage_pose_mais_refuse_prescrit_l_outil(self):
+        """#11110 : l'outil a repondu (pose) mais refuse : le geste prescrit
+        est l'outil avec l'etiquette et le commit, la repose en repli."""
+        self.installer_controles({'checks/health.py': 'health ancien\n'})
+        self.taguer()
+        (self.state / 'scenario').write_text('rattrapage=refus\n')
+        p = self.run_staging()
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        demandes = [l for l in self.calls() if l.startswith('venv-python - bureau ')]
+        self.assertEqual(len(demandes), 1, self.calls())
+        journal = (self.state / 'calls.log').read_text()
+        corps = journal[journal.index(demandes[0]):]
+        self.assertIn('sudo -n /usr/local/sbin/ameesh-vm-adapter-catchup v1.89.0 '
+                      + self.sha, corps)
+        self.assertIn('ameesh-agents-1 ameesh-agents-2 ameesh-agents-3', corps)
+        self.assertIn('Repli (bureau) : reposer les fichiers', corps)
+        self.assertLess(corps.index('ameesh-vm-adapter-catchup v1.89.0'),
+                        corps.index('Repli (bureau)'))
 
     def test_controles_vm_en_retard_traces_et_demande_au_bureau(self):
         self.installer_controles({'checks/health.py': 'health ancien\n'})

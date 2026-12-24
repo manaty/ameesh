@@ -97,6 +97,10 @@ RUNNING_VENV = os.path.basename(os.path.realpath(sys.prefix))
 #: root expiré.
 R3_EXPIRES = datetime(2027, 2, 1, tzinfo=timezone.utc)
 
+#: #11110 : l'outil de rattrapage root (deploy/vm-adapter/remote/
+#: adapter-catchup.py), posé une fois par le bureau (décision owner #264975 a).
+CATCHUP_HELPER = Path('/usr/local/sbin/ameesh-vm-adapter-catchup')
+
 
 def r3_reinstall_guidance(tag, *, now=None):
     """#9987/#10000 : nommer le geste de rattrapage réellement praticable.
@@ -119,6 +123,38 @@ def r3_reinstall_guidance(tag, *, now=None):
             "#221906), sur commandes préparées et vérifiées avant la séance")
 
 
+def catchup_posed(path=CATCHUP_HELPER):
+    """#11110 : sonde de la pose de l'outil de rattrapage sur l'hôte du worker.
+
+    Seules les métadonnées publiques du fichier sont lues (aucun contenu) :
+    fichier régulier root:root 0755, comme le pose le README. Absent : False ;
+    illisible : None (inconnu), jamais une pose supposée.
+    """
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+    return (stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_gid == 0
+            and stat.S_IMODE(info.st_mode) == 0o755)
+
+
+def catchup_guidance(tag, sha, *, posed, now=None):
+    """#11110 : le geste de rattrapage de l'adaptateur pour une release taguée.
+
+    Outil de rattrapage posé (sonde du worker) : le prescrire, avec l'étiquette
+    et le commit complet qu'exige sa règle sudoers ; R3 (ou son repli après
+    échéance) reste nommé en repli. Pose non prouvée : R3 seul, comme avant.
+    """
+    fallback = r3_reinstall_guidance(tag, now=now)
+    if posed is not True or not (isinstance(sha, str)
+                                 and re.fullmatch(r'[0-9a-f]{40}', sha)):
+        return fallback
+    return ('catchup : sudo -n %s %s %s (deploy/vm-adapter/README.md) ; '
+            'en repli seulement, %s' % (CATCHUP_HELPER, tag, sha, fallback))
+
+
 def publish_worker_tick(cfg, db, results, *, failure=None):
     """Record what this worker actually runs and the outcome of each tick."""
     from . import version, staging_executor
@@ -128,7 +164,7 @@ def publish_worker_tick(cfg, db, results, *, failure=None):
                 'venv': os.path.basename(venv),
                 'running_venv': RUNNING_VENV,
                 'canon_ref': staging_executor.canon_commit(cfg), 'results': results,
-                'failure': failure}
+                'failure': failure, 'catchup_helper': catchup_posed()}
         storage.of(db).events.record(WORKER_TICK_EVENT, 'vm-adapter:worker', None, data)
     except Exception as exc:
         print('VM adapter tick publication unavailable: ' + type(exc).__name__)
