@@ -46,15 +46,19 @@ What it does, in order, under a non-blocking lock:
    ``venv`` symlink (``venv-previous`` keeps the old target);
 5. starts the unprivileged ``ameesh-vm-health.service`` user unit once as
    ``ameesh`` and reads the fresh ``ameesh-vm-health/1`` receipt, requiring
-   the deployed version and commit and green verdicts;
+   the deployed version and commit and green verdicts; when the host has no
+   root ``health-producer.json`` card (#11112), health is not applicable
+   there and the verdict is ``sante-sans-objet`` (exit 0), distinct from a
+   missing or stale receipt on a host that declares a producer;
 6. writes ``/opt/ameesh-vm-adapter/catchup.json`` and prints one bounded JSON
    line on stdout.
 
 It never starts the adapter worker, never touches enrollment, secrets,
 sudoers or system units, never deletes an existing versioned tree and never
 chooses a release other than the one the staging attests.  Exit status is 0
-for an installed, healthy release; 3 when the copied files are installed but
-the health receipt is absent or stale (not a negative); 1 when refused or
+for an installed release with a healthy receipt or when health is not
+applicable (no health producer card); 3 when the copied files are installed
+but the health receipt is absent or stale (not a negative); 1 when refused or
 when a fresh health receipt is red.  The staging treats every non-zero as a
 non-conclusive observation, never as a host failure (canon §3).
 """
@@ -113,6 +117,10 @@ ENV = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'HOME': '/root',
 
 class Refused(ValueError):
     """A bounded refusal; its text is safe to print."""
+
+
+class NotApplicable(ValueError):
+    """#11112: this host declares no health producer card; health is moot."""
 
 
 def trusted(path, *, directory=False):
@@ -466,6 +474,8 @@ def health_policy():
     """Receipt path and live venv expected by the unprivileged producer."""
     try:
         card = json.loads(read_file(HEALTH_CARD, MAX_RECEIPT).decode('utf-8'))
+    except FileNotFoundError:
+        raise NotApplicable('health producer card absent') from None
     except (ValueError, UnicodeDecodeError):
         raise Refused('health producer card unreadable') from None
     if not isinstance(card, dict):
@@ -580,6 +590,10 @@ def health_stage(*, started, sha, version):
         started_ok = start_health()
         return wait_health(path, uid=uid, started=started, sha=sha,
                            version=version, live=live), started_ok
+    except NotApplicable:
+        # #11112: no root health-producer card means this host has no health
+        # producer at all; that is not a missing receipt.
+        return {'verdict': 'sans-objet', 'reason': 'health producer card absent'}, False
     except (OSError, KeyError, ValueError, subprocess.SubprocessError):
         return {'verdict': 'absent', 'reason': 'health producer unavailable'}, False
 
@@ -680,8 +694,9 @@ def catchup(tag, sha):
                 state, started_ok = health_stage(started=started, sha=resolved,
                                                  version=version)
                 verdict = {'ok': 'ok',
-                           'red': 'sante-ko'}.get(state['verdict'],
-                                                 'sante-non-concluante')
+                           'red': 'sante-ko',
+                           'sans-objet': 'sante-sans-objet'}.get(
+                               state['verdict'], 'sante-non-concluante')
                 receipt = {'schema': SCHEMA, 'verdict': verdict,
                            'anchor': 'release' if tag else 'staging',
                            'tag': tag or '', 'sha': resolved,
@@ -695,7 +710,8 @@ def catchup(tag, sha):
                     receipt['receipt'] = 'illisible'
                 print(json.dumps(receipt, ensure_ascii=False, sort_keys=True),
                       flush=True)
-                return {'ok': 0, 'sante-non-concluante': 3}.get(verdict, 1)
+                return {'ok': 0, 'sante-sans-objet': 0,
+                        'sante-non-concluante': 3}.get(verdict, 1)
             except BaseException:
                 if created and not switched and (BASE / 'venv').resolve() != venv:
                     shutil.rmtree(source, ignore_errors=True)

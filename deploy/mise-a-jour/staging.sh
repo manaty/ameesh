@@ -2253,7 +2253,8 @@ except ValueError:
 if not isinstance(data, dict):
     data = {}
 verdict = data.get("verdict")
-if verdict not in ("ok", "sante-non-concluante", "sante-ko", "refus"):
+if verdict not in ("ok", "sante-non-concluante", "sante-ko",
+                   "sante-sans-objet", "refus"):
     verdict = "non-concluant"
     if rc == 127:
         detail = "helper de rattrapage absent (code 127)"
@@ -2434,6 +2435,8 @@ print("%s\t%s\t%s" % (data.get("verdict") or "non-concluant",
     ok)
       # Les fichiers sont a jour mais le recu de sante du rattrapage ne
       # conclut pas : fait durable pour le bureau, jamais un `ko` d'hote.
+      # #11112 : `sante-sans-objet` (aucune carte producteur sur l'hote) est
+      # un verdict net, pas un recu manquant : aucune demande.
       if [ "$rattrapage_verdict" = sante-ko ] \
          || [ "$rattrapage_verdict" = sante-non-concluante ]; then
         CONTROLES_VM_SANTE+=("$nom")

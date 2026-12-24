@@ -548,7 +548,11 @@ Préparation par le **bureau**, hors de ce lot et sur feu distinct du pilote :
    égale, tout commit qui ne descend pas de la version installée, installe les
    fichiers root et le venv cible, démarre une fois l'unité de santé
    `ameesh-vm-health.service` sous `ameesh` et publie
-   `/opt/ameesh-vm-adapter/catchup.json` avec le reçu. Poser ce helper
+   `/opt/ameesh-vm-adapter/catchup.json` avec le reçu. Sur un hôte sans carte
+   root `/etc/ameesh-vm-adapter/health-producer.json` (#11112), aucun
+   producteur de santé n'est déclaré : le verdict est `sante-sans-objet`
+   (code 0), distinct d'un reçu absent ou périmé sur un hôte qui déclare un
+   producteur (`sante-non-concluante`, code 3). Poser ce helper
    root:root 0755 est le seul geste root, une fois. Sans helper, si la forge
    refuse le commit (hors `main`, version non prouvée), ou si le reçu de santé
    ne conclut pas, le retard reste un fait durable : le staging continue et le
