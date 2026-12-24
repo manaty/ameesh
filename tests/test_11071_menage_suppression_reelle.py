@@ -149,6 +149,42 @@ class MenageSuppressionReelleTest(unittest.TestCase):
         self.assertEqual(len(again), 1, second["entries"])
         self.assertIn("Permission denied", again[0]["detail"])
 
+    def test_remplacement_par_lien_pendant_retrait_ne_touche_pas_dehors(self):
+        """Un dossier remplacé par un lien vers dehors pendant le retrait ne
+        propage pas la suppression hors de l'arbre : la descente reste ancrée
+        sur les descripteurs de dossier ouverts."""
+        course = os.path.join(self.lot, "course")
+        os.makedirs(course)
+        with open(os.path.join(course, "interieur"), "w", encoding="utf-8") as fh:
+            fh.write("dans le lot")
+        dehors = os.path.join(self.base, "dehors")
+        os.makedirs(dehors)
+        with open(os.path.join(dehors, "interieur"), "w", encoding="utf-8") as fh:
+            fh.write("precieux")
+        vrai_listdir = os.listdir
+        deplace = os.path.join(self.lot, "course.vrai")
+        remplace = []
+
+        def lister(arg):
+            noms = vrai_listdir(arg)
+            if not remplace and "interieur" in noms:
+                remplace.append(1)
+                os.rename(course, deplace)
+                os.symlink(dehors, course)
+            return noms
+
+        with mock.patch.object(menage.os, "listdir", side_effect=lister):
+            report = self._cleanup()
+        self.assertTrue(remplace)
+        self.assertTrue(os.path.isfile(os.path.join(dehors, "interieur")))
+        self.assertTrue(os.path.islink(course))
+        self.assertFalse(any(e.get("action") == "deleted"
+                             and e.get("path") == self.lot
+                             for e in report["entries"]))
+        self.assertTrue(any(e.get("action") == "failed"
+                            and e.get("path") == self.lot
+                            for e in report["entries"]))
+
 
 if __name__ == "__main__":
     unittest.main()

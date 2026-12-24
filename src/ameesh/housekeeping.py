@@ -149,6 +149,7 @@ Tout est journalisé (`housekeeping_log`, migration 0045) et visible dans
 """
 from __future__ import annotations
 
+import errno
 import getpass
 import hashlib
 import json
@@ -1936,64 +1937,104 @@ def _cause_text(cause) -> str:
     return str(cause)
 
 
-def _remove_tree(path: str, errors: list) -> None:
-    """Retire `path` et son contenu sans suivre de lien ; les échecs sont
-    ajoutés à `errors` et la marche continue pour retirer ce qui peut l'être."""
-    stack = [(path, False)]
-    while stack:
-        current, post = stack.pop()
-        if post:
-            try:
-                os.rmdir(current)
-            except OSError as exc:
-                errors.append((current, exc))
-            continue
+def _remove_entry_at(parent_fd: int, name: str, errors: list, *, uid: int) -> None:
+    """Retire l'entrée `name` du dossier ouvert `parent_fd`, sans jamais
+    suivre de lien : toute la descente reste ancrée sur des descripteurs de
+    dossier ouverts (`O_NOFOLLOW | O_DIRECTORY`), ce qui résiste au
+    remplacement d'un dossier par un lien pendant le retrait (#11071, revue).
+    Les entrées de ce compte sont rendues inscriptibles avant le retrait ;
+    les échecs vont dans `errors` et la marche continue pour retirer ce qui
+    peut l'être."""
+    try:
+        st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        errors.append((name, exc))
+        return
+    if stat.S_ISDIR(st.st_mode):
         try:
-            st = os.lstat(current)
+            fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                         | os.O_CLOEXEC, dir_fd=parent_fd)
         except FileNotFoundError:
-            continue
+            return
         except OSError as exc:
-            errors.append((current, exc))
-            continue
-        if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                # entrée remplacée par un lien ou un fichier : retirer
+                # l'entrée elle-même, jamais sa cible.
+                try:
+                    os.unlink(name, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc2:
+                    errors.append((name, exc2))
+            else:
+                errors.append((name, exc))
+            return
+        try:
             try:
-                names = os.listdir(current)
+                fst = os.fstat(fd)
+                mode = stat.S_IMODE(fst.st_mode)
+                if fst.st_uid == uid and (mode & 0o700) != 0o700:
+                    os.fchmod(fd, mode | 0o700)
             except OSError as exc:
-                errors.append((current, exc))
-                continue
-            stack.append((current, True))
-            for name in names:
-                stack.append((os.path.join(current, name), False))
-        else:
+                errors.append((name, exc))
             try:
-                os.unlink(current)
+                names = os.listdir(fd)
             except OSError as exc:
-                errors.append((current, exc))
+                errors.append((name, exc))
+                names = []
+            for child in names:
+                _remove_entry_at(fd, child, errors, uid=uid)
+        finally:
+            os.close(fd)
+        try:
+            os.rmdir(name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            errors.append((name, exc))
+        return
+    if stat.S_ISREG(st.st_mode) and st.st_uid == uid:
+        mode = stat.S_IMODE(st.st_mode)
+        if (mode & stat.S_IWUSR) == 0:
+            try:
+                os.chmod(name, mode | stat.S_IWUSR, dir_fd=parent_fd,
+                         follow_symlinks=False)
+            except OSError:
+                pass
+    try:
+        os.unlink(name, dir_fd=parent_fd)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        errors.append((name, exc))
 
 
 def _remove_owned(path: str, *, errors: list | None = None) -> int:
     """Retire `path` après avoir rendu inscriptibles (chmod u+w) nos entrées
-    (dossiers et fichiers), sans suivre de lien. Rend les octets réellement
-    libérés ; les échecs vont dans `errors` (`(chemin, OSError)`). Un chemin
-    encore présent après la tentative n'est jamais compté comme supprimé."""
+    (dossiers et fichiers), sans suivre de lien et ancré sur le descripteur
+    de son dossier parent. Rend les octets réellement libérés ; les échecs
+    vont dans `errors` (`(chemin, OSError)`). Un chemin encore présent après
+    la tentative n'est jamais compté comme supprimé."""
     if not os.path.lexists(path):
         return 0
     before = size_of(path)
     caught = [] if errors is None else errors
-    if os.path.islink(path):
-        try:
-            os.unlink(path)
-        except OSError as exc:
-            caught.append((path, exc))
-    elif not os.path.isdir(path):
-        _make_owned_dirs_writable(path)
-        try:
-            os.unlink(path)
-        except OSError as exc:
-            caught.append((path, exc))
+    parent, name = os.path.split(os.path.normpath(path))
+    if not name:
+        caught.append((path, OSError("refusing to remove a filesystem root")))
     else:
-        _make_owned_dirs_writable(path)
-        _remove_tree(path, caught)
+        try:
+            parent_fd = os.open(parent or ".", os.O_RDONLY | os.O_DIRECTORY
+                                | os.O_CLOEXEC)
+        except OSError as exc:
+            caught.append((path, exc))
+        else:
+            try:
+                _remove_entry_at(parent_fd, name, caught, uid=os.getuid())
+            finally:
+                os.close(parent_fd)
     left = size_of(path) if os.path.lexists(path) else 0
     return max(0, before - left)
 
@@ -3348,53 +3389,83 @@ def _remove_tmp_entry(path: str, base: str, ino=None, dev=None, *,
 def _make_owned_dirs_writable(top: str) -> None:
     """Rend inscriptibles NOS entrées sous `top` : dossiers en u+rwx et
     fichiers en u+w (un venv ou un cache de modules en lecture seule
-    bloquerait le retrait ; #11071). Aucun lien suivi, aucune entrée d'un
-    autre utilisateur touchée."""
+    bloquerait le retrait ; #11071). La descente est ancrée sur des
+    descripteurs de dossier (`O_NOFOLLOW | O_DIRECTORY`) : aucun lien suivi,
+    aucune entrée d'un autre utilisateur touchée."""
     uid = os.getuid()
-
-    def open_path(full: str, st=None) -> None:
-        try:
-            if st is None:
-                st = os.lstat(full)
-            if st.st_uid != uid or stat.S_ISLNK(st.st_mode):
-                return
-            mode = stat.S_IMODE(st.st_mode)
-            if stat.S_ISDIR(st.st_mode):
-                want = mode | 0o700
-            elif stat.S_ISREG(st.st_mode):
-                want = mode | stat.S_IWUSR
-            else:
-                return
-            if want != mode:
-                os.chmod(full, want)
-        except OSError:
-            pass
-
-    open_path(top)
     try:
-        top_st = os.lstat(top)
+        st = os.lstat(top)
     except OSError:
         return
-    if not stat.S_ISDIR(top_st.st_mode) or stat.S_ISLNK(top_st.st_mode):
+    if st.st_uid != uid or stat.S_ISLNK(st.st_mode):
         return
-    stack = [top]
-    while stack:
-        current = stack.pop()
+    mode = stat.S_IMODE(st.st_mode)
+    if stat.S_ISDIR(st.st_mode):
+        want = mode | 0o700
+    elif stat.S_ISREG(st.st_mode):
+        want = mode | stat.S_IWUSR
+    else:
+        return
+    if want != mode:
         try:
-            names = os.listdir(current)
+            os.chmod(top, want, follow_symlinks=False)
+        except OSError:
+            pass
+    if not stat.S_ISDIR(st.st_mode):
+        return
+    try:
+        fd = os.open(top, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                     | os.O_CLOEXEC)
+    except OSError:
+        return
+    try:
+        _make_entries_writable(fd, uid)
+    finally:
+        os.close(fd)
+
+
+def _make_entries_writable(fd: int, uid: int) -> None:
+    """Rend inscriptibles nos entrées sous le dossier ouvert `fd`, sans
+    suivre de lien ni toucher celles d'un autre compte."""
+    try:
+        st = os.fstat(fd)
+        mode = stat.S_IMODE(st.st_mode)
+        if (st.st_uid == uid and stat.S_ISDIR(st.st_mode)
+                and (mode & 0o700) != 0o700):
+            os.fchmod(fd, mode | 0o700)
+        names = os.listdir(fd)
+    except OSError:
+        return
+    for name in names:
+        try:
+            st = os.stat(name, dir_fd=fd, follow_symlinks=False)
         except OSError:
             continue
-        for name in names:
-            full = os.path.join(current, name)
+        if st.st_uid != uid or stat.S_ISLNK(st.st_mode):
+            continue
+        mode = stat.S_IMODE(st.st_mode)
+        if stat.S_ISDIR(st.st_mode):
+            if (mode & 0o700) != 0o700:
+                try:
+                    os.chmod(name, mode | 0o700, dir_fd=fd,
+                             follow_symlinks=False)
+                except OSError:
+                    continue
             try:
-                st = os.lstat(full)
+                child = os.open(name, os.O_RDONLY | os.O_DIRECTORY
+                                | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
             except OSError:
                 continue
-            if stat.S_ISLNK(st.st_mode):
-                continue
-            open_path(full, st)
-            if stat.S_ISDIR(st.st_mode):
-                stack.append(full)
+            try:
+                _make_entries_writable(child, uid)
+            finally:
+                os.close(child)
+        elif stat.S_ISREG(st.st_mode) and (mode & stat.S_IWUSR) == 0:
+            try:
+                os.chmod(name, mode | stat.S_IWUSR, dir_fd=fd,
+                         follow_symlinks=False)
+            except OSError:
+                pass
 
 
 def _orphan_verdict(row: dict, policy: Policy, *, base: str, registered, protected: set,
