@@ -620,14 +620,6 @@ def _reading_is_fresh(cfg, reading, now):
     return now - sampled <= staleness
 
 
-def _idle_drained(control):
-    """Whether the host control carries the adapter's `idle-drained` mark."""
-    if not isinstance(control, dict):
-        return False
-    return any(str(control.get(key) or "") == "idle-drained"
-               for key in ("release_state", "hook_state", "hook_wait_state"))
-
-
 def _has_lifecycle_hook(host, *, cfg, canons):
     """Whether `host` declares an active lifecycle hook, or False on doubt."""
     try:
@@ -657,21 +649,39 @@ def _intermittent_host(canons, host):
         for card in cards)
 
 
-def _candidate_sleeping(host, reading, *, cfg, canons, controls, now):
-    """Whether `host` is stopped or idle-drained and can be woken (#11098)."""
+def _stopped_burst_proof(cfg, db, host, *, canons):
+    """#9984/#11098: positive proof that `host` is a stopped burst host, or
+    None.
+
+    `staging_off_reason` is the settled-stop proof already trusted by staging
+    and exploitation: canon class `burst`, lifecycle `draining` with
+    `idle-drained` release state, claims closed, no wake requested, no
+    committed power-on, and the current generation/epoch stop request settled
+    `done` (or an earlier-epoch stop held by a fresh provider `stopped`
+    observation). A lifecycle hook only proves a configuration, not that the
+    host is stopped and reachable for wake. Missing or unreadable evidence is
+    doubt, never proof.
+    """
+    try:
+        return staging_off_reason(cfg, db, host, canons=canons)
+    except Exception:  # noqa: BLE001 - unreadable evidence is doubt, not proof
+        return None
+
+
+def _candidate_sleeping(db, host, reading, *, cfg, canons, now):
+    """Whether `host` is provably stopped and can be woken (#11098).
+
+    A burst host with an active lifecycle hook is a wakeable successor only
+    when its settled stop is positively proven (`staging_off_reason`) and its
+    telemetry is no longer fresh. The hook alone proves a configuration: a
+    partitioned or silent host could still be unavailable or active. Absent or
+    stale telemetry without the settled stop proof is doubt.
+    """
     if not _burst_with_hook(host, cfg=cfg, canons=canons):
         return False
-    control = (controls or {}).get(host)
-    if isinstance(control, dict) and control.get("mode") == "lost":
-        return False
-    if _idle_drained(control):
-        return True
     if _reading_is_fresh(cfg, reading, now):
         return False
-    if (isinstance(control, dict) and control.get("mode") == "returning"
-            and control.get("claims_open")):
-        return False
-    return True
+    return _stopped_burst_proof(cfg, db, host, canons=canons) is not None
 
 
 def _mesh_rest_blocker(cfg, db, canons, *, listing, readings, controls, now):
@@ -681,12 +691,15 @@ def _mesh_rest_blocker(cfg, db, canons, *, listing, readings, controls, now):
     basket) and, on every host with a fresh reading, no active turn, lease,
     actionable lot, unread mail, pending prompt or wake hold, and no declared
     run in progress. A host without a fresh reading is accepted only when it
-    is provably dormant: its lifecycle control proves it `idle-drained`, it is
-    an intermittent host (owner workstation switched off), it cannot host
-    agents (`capacity: none|services`), or it is a burst host with a lifecycle
-    hook (a sleeping adapter target). A running, leased or turn-marked agent on
-    any host still refuses, as does an unexplained lost host. Any unreadable
-    source is doubt and returns a refusal reason.
+    is provably dormant: a burst host with its settled stop proof
+    (`staging_off_reason`, #9984: `idle-drained`, claims closed, no wake
+    requested, no committed power-on, stop request `done`), a canon-declared
+    intermittent host whose control is `lost` (owner workstation switched
+    off), or a `capacity: none|services` host that admits no agent. A
+    lifecycle hook alone or unexplained silence (including a bursting host
+    with a hook) is doubt. A running, leased or turn-marked agent on any host
+    still refuses, as does an unexplained lost host. Any unreadable source is
+    doubt and returns a refusal reason.
     """
     if canons is None:
         return "rest unreadable: canon unavailable"
@@ -742,20 +755,19 @@ def _mesh_rest_blocker(cfg, db, canons, *, listing, readings, controls, now):
         if _reading_is_fresh(cfg, reading, now):
             fresh[name] = reading
             continue
-        if _idle_drained(control):
+        if _stopped_burst_proof(cfg, db, name, canons=canons):
             continue
         if mode == "returning" and control.get("claims_open"):
             return "mesh not at rest: host %s is returning" % name
-        if _intermittent_host(canons, name):
+        if classes.get(name) in ("none", "services"):
+            # No agent is admitted on these hosts (#7727/#8030): their silence
+            # cannot hide an agent turn or a governance lease. The listing
+            # above still refuses any active agent attached to them.
             continue
         if mode in ("draining", "returning"):
             return "mesh not at rest: host %s is %s" % (name, mode)
-        if classes.get(name) in ("none", "services"):
-            continue
-        if classes.get(name) == "burst" and _has_lifecycle_hook(
-                name, cfg=cfg, canons=canons):
-            continue
-        return "rest unreadable: host %s has no fresh reading" % name
+        return ("rest unreadable: host %s has no fresh reading or settled"
+                " stop proof" % name)
     try:
         footprints = host_idle.snapshot(cfg, db, canons, fresh, now=now,
                                         listing=listing, controls=controls)
@@ -802,12 +814,15 @@ def governance_drain_blocker(db, host, *, cfg=None, canons=None, listing=None,
     is `ready` in `election.status` (fresh standing, placement, canon, open
     gate and fresh reading). #11098: when the mesh is at rest (same reading
     as `host_idle`: no ready lot, no turn or job in progress), a candidate on
-    a stopped or idle-drained burst host with an active lifecycle hook is
-    accepted too: the drain releases the lease cleanly (epoch incremented) and
-    the existing #8028 wake path restarts that candidate on the first mail or
-    governance lot. Off rest, the ready-candidate guard of #10935 is
-    unchanged. Unreadable election, rest or hook evidence is doubt and refuses
-    the drain.
+    a burst host with an active lifecycle hook and positive settled-stop
+    proof (`staging_off_reason`, #9984: `idle-drained`, claims closed, no wake
+    requested, no committed power-on, stop request `done`) and no fresh
+    telemetry is accepted too: the drain releases the lease cleanly (epoch
+    incremented) and the existing #8028 wake path restarts that candidate on
+    the first mail or governance lot. The hook alone proves a configuration,
+    never the stop or effective wakeability; unexplained silence is doubt.
+    Off rest, the ready-candidate guard of #10935 is unchanged. Unreadable
+    election, rest or stop proof evidence is doubt and refuses the drain.
 
     Returns a readable reason naming the role(s) and candidate diagnostics,
     or None when every held role has a successor elsewhere.
@@ -872,8 +887,9 @@ def governance_drain_blocker(db, host, *, cfg=None, canons=None, listing=None,
                         and item.get("admitted") is not False
                         and item.get("host") not in (holds or {})
                         and _candidate_sleeping(
-                            item.get("host"), (readings or {}).get(item.get("host")),
-                            cfg=cfg, canons=canons, controls=controls, now=now)]
+                            db, item.get("host"),
+                            (readings or {}).get(item.get("host")),
+                            cfg=cfg, canons=canons, now=now)]
             if wakeable:
                 continue
         seen = "; ".join(
@@ -885,8 +901,8 @@ def governance_drain_blocker(db, host, *, cfg=None, canons=None, listing=None,
             if rest_reason is not None:
                 note = "; %s" % rest_reason
             else:
-                note = ("; no wakeable candidate (need a stopped or"
-                        " idle-drained burst host with a lifecycle hook)")
+                note = ("; no wakeable candidate (need a burst host with a"
+                        " lifecycle hook and positive settled-stop proof)")
         blocked.append("%s (epoch %s; %s%s)" % (
             name, status.get("epoch"), seen, note))
     if not blocked:

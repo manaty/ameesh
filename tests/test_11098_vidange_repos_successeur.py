@@ -11,8 +11,10 @@ est libéré (époque incrémentée) et le réveil #8028 reprend au premier
 courrier ou lot. Hors repos, la garde #10935 reste inchangée ; toute lecture
 illisible (élection, repos, hook) refuse comme avant.
 
-Témoins : repos + candidat réveillable ⇒ vidange permise ; activité ⇒ refus ;
-aucun hook ⇒ refus.
+Témoins : repos + candidat réveillable avec preuve positive d'arrêt ⇒ vidange
+permise ; activité ⇒ refus ; aucun hook ⇒ refus ; télémetrie absente ou périmée
+sans preuve d'arrêt soldée ⇒ doute et refus (le hook seul ne prouve qu'une
+configuration, pas l'arrêt ni le réveil effectif).
 """
 from __future__ import annotations
 
@@ -67,33 +69,70 @@ def status_for(*, declared=True, admitted=True):
 
 class GovernanceRestUnitTest(unittest.TestCase):
     def blocker(self, *, cfg, canons, rest=None, controls=None, readings=None,
-                listing=None, holds=None, status=None):
+                listing=None, holds=None, status=None, stopped=()):
         db = mock.Mock()
+
+        def stop_proof(cfg, db, host, *, canons=None):
+            return "burst idle-drained: proof" if host in stopped else None
+
         with mock.patch.object(election, "governance_names",
                                return_value=["gouv"]), \
                 mock.patch.object(election, "status",
                                   return_value=status or status_for()), \
                 mock.patch.object(host_release, "_mesh_rest_blocker",
-                                  return_value=rest):
+                                  return_value=rest), \
+                mock.patch.object(host_release, "staging_off_reason",
+                                  side_effect=stop_proof):
             return host_release.governance_drain_blocker(
                 db, HOST, cfg=cfg, canons=canons, listing=listing or [],
                 controls=controls or {}, readings=readings or {},
                 holds=holds or {}, now=NOW)
 
-    def test_rest_with_wakeable_candidate_allows_the_drain(self):
+    STOPPED = {"mode": "draining", "claims_open": False,
+               "release_state": "idle-drained"}
+
+    def test_rest_with_proven_stopped_wakeable_candidate_allows_the_drain(self):
+        for readings in ({}, {OTHER: {"sampled_ts": NOW - 9999}}):
+            reason = self.blocker(
+                cfg=cfg_for({OTHER: "hook"}),
+                canons=[canon(card(HOST), card(OTHER))],
+                controls={OTHER: self.STOPPED},
+                readings=readings, stopped={OTHER})
+            self.assertIsNone(reason)
+
+    def test_rest_with_hook_but_no_settled_stop_proof_refuses(self):
+        # The hook only proves a configuration: absent or stale telemetry
+        # without the settled stop proof (`staging_off_reason`) is doubt.
+        for readings in ({}, {OTHER: {"sampled_ts": NOW - 9999}},
+                         {OTHER: {"sampled_ts": NOW, "turns_in_progress": 0}}):
+            for controls in ({}, {OTHER: self.STOPPED}):
+                reason = self.blocker(
+                    cfg=cfg_for({OTHER: "hook"}),
+                    canons=[canon(card(HOST), card(OTHER))],
+                    controls=controls, readings=readings)
+                self.assertIsNotNone(reason)
+                self.assertTrue(reason.startswith(
+                    host_release.GOVERNANCE_BLOCKED_PREFIX))
+                self.assertIn("no wakeable candidate", reason)
+                self.assertIn(OTHER, reason)
+
+    def test_a_running_or_partitioned_hook_host_is_not_a_successor(self):
+        # Fresh telemetry means the host is awake; even a stale-looking host
+        # with no positive proof must not be taken for a stopped successor.
         reason = self.blocker(
             cfg=cfg_for({OTHER: "hook"}),
             canons=[canon(card(HOST), card(OTHER))],
-            controls={OTHER: {"mode": "draining", "claims_open": False,
-                              "release_state": "idle-drained"}})
-        self.assertIsNone(reason)
+            controls={OTHER: {"mode": "returning", "claims_open": True}},
+            readings={OTHER: {"sampled_ts": NOW - 9999}},
+            stopped=())
+        self.assertIsNotNone(reason)
+        self.assertIn("no wakeable candidate", reason)
 
     def test_rest_without_a_lifecycle_hook_refuses(self):
         reason = self.blocker(
             cfg=cfg_for({}),
             canons=[canon(card(HOST), card(OTHER))],
-            controls={OTHER: {"mode": "draining", "claims_open": False,
-                              "release_state": "idle-drained"}})
+            controls={OTHER: self.STOPPED}, stopped={OTHER})
         self.assertIsNotNone(reason)
         self.assertTrue(reason.startswith(host_release.GOVERNANCE_BLOCKED_PREFIX))
         self.assertIn("no wakeable candidate", reason)
@@ -104,7 +143,8 @@ class GovernanceRestUnitTest(unittest.TestCase):
             cfg=cfg_for({OTHER: "hook"}),
             canons=[canon(card(HOST), card(OTHER))],
             controls={OTHER: {"mode": "available", "claims_open": True}},
-            readings={OTHER: {"sampled_ts": NOW, "turns_in_progress": 0}})
+            readings={OTHER: {"sampled_ts": NOW, "turns_in_progress": 0}},
+            stopped={OTHER})
         self.assertIsNotNone(reason)
         self.assertIn("no wakeable candidate", reason)
 
@@ -113,8 +153,7 @@ class GovernanceRestUnitTest(unittest.TestCase):
             reason = self.blocker(
                 cfg=cfg_for({OTHER: "hook"}),
                 canons=[canon(card(HOST), card(OTHER))],
-                controls={OTHER: {"mode": "draining", "claims_open": False,
-                                  "release_state": "idle-drained"}},
+                controls={OTHER: self.STOPPED}, stopped={OTHER},
                 status=status_for(**kwargs))
             self.assertIsNotNone(reason)
 
@@ -122,8 +161,7 @@ class GovernanceRestUnitTest(unittest.TestCase):
         reason = self.blocker(
             cfg=cfg_for({OTHER: "hook"}),
             canons=[canon(card(HOST), card(OTHER, capacity="baseline"))],
-            controls={OTHER: {"mode": "draining", "claims_open": False,
-                              "release_state": "idle-drained"}})
+            controls={OTHER: self.STOPPED}, stopped={OTHER})
         self.assertIsNotNone(reason)
         self.assertIn("no wakeable candidate", reason)
 
@@ -131,8 +169,7 @@ class GovernanceRestUnitTest(unittest.TestCase):
         reason = self.blocker(
             cfg=cfg_for({OTHER: "hook"}),
             canons=[canon(card(HOST), card(OTHER))],
-            controls={OTHER: {"mode": "draining", "claims_open": False,
-                              "release_state": "idle-drained"}},
+            controls={OTHER: self.STOPPED}, stopped={OTHER},
             rest="mesh not at rest: host vm-rest is busy")
         self.assertIsNotNone(reason)
         self.assertIn("mesh not at rest", reason)
@@ -141,8 +178,7 @@ class GovernanceRestUnitTest(unittest.TestCase):
         reason = self.blocker(
             cfg=cfg_for({OTHER: "hook"}),
             canons=[canon(card(HOST), card(OTHER))],
-            controls={OTHER: {"mode": "draining", "claims_open": False,
-                              "release_state": "idle-drained"}},
+            controls={OTHER: self.STOPPED}, stopped={OTHER},
             rest="rest unreadable: host readings unreadable")
         self.assertIsNotNone(reason)
         self.assertIn("rest unreadable", reason)
@@ -151,18 +187,23 @@ class GovernanceRestUnitTest(unittest.TestCase):
         reason = self.blocker(
             cfg=cfg_for({OTHER: "hook"}),
             canons=[canon(card(HOST), card(OTHER))],
-            controls={OTHER: {"mode": "draining", "claims_open": False,
-                              "release_state": "idle-drained"}},
+            controls={OTHER: self.STOPPED}, stopped={OTHER},
             holds={OTHER: {"reason": "maintenance"}})
         self.assertIsNotNone(reason)
 
 
 class MeshRestUnitTest(unittest.TestCase):
     def rest(self, *, readings, snapshot, startable=(), controls=None,
-             canons=(), listing=()):
+             canons=(), listing=(), stopped=()):
         db = mock.Mock()
+
+        def stop_proof(cfg, db, host, *, canons=None):
+            return "burst idle-drained: proof" if host in stopped else None
+
         with mock.patch.object(host_idle, "view_startable",
                                return_value=lambda: startable), \
+                mock.patch.object(host_release, "staging_off_reason",
+                                  side_effect=stop_proof), \
                 mock.patch.object(host_idle, "snapshot", **snapshot):
             return host_release._mesh_rest_blocker(
                 cfg_for({}), db, list(canons), listing=list(listing),
@@ -268,19 +309,57 @@ class MeshRestUnitTest(unittest.TestCase):
             self.assertIn("active agent", reason)
             self.assertIn("pc", reason)
 
-    def test_a_sleeping_burst_host_with_hook_is_dormant(self):
+    def test_a_proven_stopped_burst_host_is_dormant(self):
         footprint = dict(state="idle", capacity="burst", unknown=[], runs=0,
                          runs_source="runs_interface: none (Host card)")
-        self.assertIsNone(self.rest(
-            canons=[canon(card(HOST), card("vm-sleep", hook="hook"))],
-            readings={HOST: {"sampled_ts": NOW, "turns_in_progress": 0}},
-            snapshot={"return_value": {HOST: footprint}}))
-        reason = self.rest(
-            canons=[canon(card(HOST), card("vm-sleep"))],
-            readings={HOST: {"sampled_ts": NOW, "turns_in_progress": 0}},
-            snapshot={"return_value": {HOST: footprint}})
-        self.assertIsNotNone(reason)
-        self.assertIn("no fresh reading", reason)
+        for card_spec in (card("vm-sleep", hook="hook"), card("vm-sleep")):
+            self.assertIsNone(self.rest(
+                canons=[canon(card(HOST), card_spec)],
+                readings={HOST: {"sampled_ts": NOW, "turns_in_progress": 0}},
+                stopped={"vm-sleep"},
+                snapshot={"return_value": {HOST: footprint}}))
+
+    def test_a_burst_host_with_hook_but_no_stop_proof_is_doubt(self):
+        # The hook proves a configuration, not that a silent/partitioned host
+        # is stopped: absent or stale telemetry without the settled stop proof
+        # refuses rest.
+        footprint = dict(state="idle", capacity="burst", unknown=[], runs=0,
+                         runs_source="runs_interface: none (Host card)")
+        for reading in (None, {"sampled_ts": NOW - 9999,
+                               "turns_in_progress": 0}):
+            readings = {HOST: {"sampled_ts": NOW, "turns_in_progress": 0}}
+            if reading is not None:
+                readings["vm-sleep"] = reading
+            for control in ({}, {"vm-sleep": {"mode": "draining",
+                                               "claims_open": False,
+                                               "release_state": "idle-drained"}}):
+                reason = self.rest(
+                    canons=[canon(card(HOST),
+                                  card("vm-sleep", hook="hook"))],
+                    readings=readings, controls=control,
+                    snapshot={"return_value": {HOST: footprint}})
+                self.assertIsNotNone(reason)
+                self.assertIn("vm-sleep", reason)
+                if control:
+                    self.assertIn("not at rest", reason)
+                    self.assertIn("draining", reason)
+                else:
+                    self.assertIn("rest unreadable", reason)
+                    self.assertIn("no fresh reading", reason)
+
+    def test_an_intermittent_host_without_lost_control_is_doubt(self):
+        footprint = dict(state="idle", capacity="burst", unknown=[], runs=0,
+                         runs_source="runs_interface: none (Host card)")
+        for control in ({}, {"pc": {"mode": "available",
+                                    "claims_open": True}}):
+            reason = self.rest(
+                canons=[canon(card(HOST), card("pc", intermittent=True))],
+                readings={HOST: {"sampled_ts": NOW, "turns_in_progress": 0}},
+                controls=control,
+                snapshot={"return_value": {HOST: footprint}})
+            self.assertIsNotNone(reason)
+            self.assertIn("no fresh reading", reason)
+            self.assertIn("pc", reason)
 
     def test_a_draining_host_without_idle_drained_proof_is_not_at_rest(self):
         footprint = dict(state="idle", capacity="burst", unknown=[], runs=0,
@@ -335,17 +414,26 @@ class GovernanceRestDrainPgTest(PgTestCase):
         super().setUp()
         self.db.execute(
             "TRUNCATE host_lifecycle, host_release_locks, host_resources,"
-            " host_holds, role_handover CASCADE")
+            " host_holds, role_handover, vm_adapter_requests,"
+            " vm_adapter_observations CASCADE")
         self.cfg = dataclasses.replace(
             self.cfg, lifecycle_hooks={OTHER: "hook"},
             runs_interfaces={HOST: "none"}, idle_after_s=60,
             resource_interval=60)
 
-    def sleeping_candidate(self):
+    def sleeping_candidate(self, *, settled=True):
         self.db.execute(
             "INSERT INTO host_lifecycle(host,mode,actor,claims_open,"
             "release_state,hook_state) VALUES (%s,'draining','tester',false,"
             "'idle-drained','idle-drained')", (OTHER,))
+        if settled:
+            control = storage.of(self.db).host_lifecycle.get(OTHER)
+            self.db.execute(
+                "INSERT INTO vm_adapter_requests(host,generation,release_epoch,"
+                "state,status,result,created_at,updated_at) VALUES "
+                "(%s,%s,%s,'idle-drained','done','stopped',"
+                "clock_timestamp(),clock_timestamp())",
+                (OTHER, control["generation"], control["release_epoch"]))
 
     def add_elected(self, *, epoch=3):
         registry.upsert(self.db, "gouv-rest", harness="claude", host=HOST,
@@ -429,6 +517,23 @@ class GovernanceRestDrainPgTest(PgTestCase):
         self.assertIn("no wakeable candidate", reason)
         with self.assertRaises(ValueError):
             host_lifecycle.drain(cfg, self.db, HOST, duration=7200,
+                                 actor="human:test")
+
+    def test_drain_refused_at_rest_with_hook_but_no_settled_stop_proof(self):
+        # `idle-drained` control and active hook are not enough: without the
+        # settled stop request proof the candidate is doubt, not a successor.
+        self.sleeping_candidate(settled=False)
+        self.add_elected()
+        self.idle_host_reading()
+        reason = host_release.governance_drain_blocker(
+            self.db, HOST, cfg=self.cfg, canons=[], listing=[], controls=None,
+            now=time.time())
+        self.assertIsNotNone(reason)
+        self.assertTrue(reason.startswith(
+            host_release.GOVERNANCE_BLOCKED_PREFIX))
+        self.assertIn(OTHER, reason)
+        with self.assertRaises(ValueError):
+            host_lifecycle.drain(self.cfg, self.db, HOST, duration=7200,
                                  actor="human:test")
 
     def test_auto_drain_due_at_rest_with_wakeable_candidate(self):
