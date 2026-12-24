@@ -831,9 +831,15 @@ class Allocator:
         if present:
             raise MemberDeferred(row, "%s: %s already on the composed base (%s)" % (
                 where, target.label(number), ", ".join(sorted(present)[:3])))
-        if any(int(held["number"]) == int(number)
-               and (held["target_repo"], held["target_branch"])
-               == (slot["target_repo"], slot["target_branch"]) for held in named):
+        # A mixed lot may also hold a legacy default slot. Its unknown
+        # target covers all branches; do not collide with our own reservation.
+        if any(held["status"] == "reserved"
+               and int(held["work_item_id"]) == lot
+               and int(held["number"]) == int(number)
+               and (held["target_repo"] or "").lower().removeprefix("github.com/")
+               == composed.lower().removeprefix("github.com/")
+               and held["target_branch"] in (None, branch)
+               for held in rows):
             return True
         carried = "%s.train-%04d" % (_CARRIED.sub("", slot["slot"]), int(number))
         try:
