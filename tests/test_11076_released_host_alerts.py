@@ -17,7 +17,7 @@ from .test_l94_underuse import _Base, _seuils, _types
 class ReleasedHostAlertsTest(_Base):
     def setUp(self):
         super().setUp()
-        self.db.execute("TRUNCATE host_lifecycle, host_holds CASCADE")
+        self.db.execute("TRUNCATE host_lifecycle, host_holds, host_resources CASCADE")
         self.db.execute("DELETE FROM vm_adapter_observations")
 
     def alerts(self):
@@ -67,6 +67,17 @@ class ReleasedHostAlertsTest(_Base):
         [alert] = _types(self.alerts(), "idle_with_mail")
         self.assertEqual(alert["agent"], "impl-01")
         self.assertIn("wake delay", alert["detail"])
+
+    def test_host_not_ready_speaks_again_on_a_fresh_reading(self):
+        self.not_ready("impl-02", "burst-1")
+        self.release("burst-1")
+        self.assertEqual(self.seen(), set())
+        storage.of(self.db).hosts.record(dict(
+            host="burst-1", turns_in_progress=0, cpu_count=8,
+            mem_total_bytes=16 * 1024 ** 3, mem_available_bytes=12 * 1024 ** 3,
+            app_cpu=0.1, load1=0.1,
+            cgroup={"container": False, "limits_readable": True}))
+        self.assertEqual(self.seen(), {("host_not_ready", "impl-02")})
 
     def test_claims_closed_drain_is_quiet_too(self):
         self.waiting("impl-01", "burst-1")
