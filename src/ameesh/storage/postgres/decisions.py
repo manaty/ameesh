@@ -178,6 +178,15 @@ class Decisions(interface.Decisions):
                 result["copy_already_withdrawn"] = True
             return result
 
+    def lock_and_find_prod_go(self, project, sha):
+        """Serialize creation for this project and SHA and find pending requests."""
+        self.db.query("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                      ("prod-go/1:%s:%s" % (project, sha),))
+        return self.db.query(
+            "SELECT id, payload FROM agent_mailbox WHERE delivered_at IS NULL AND %s"
+            " AND payload -> 'decision' ->> 'project' = %%s" % _IS_DECISION,
+            (project,))
+
     def pending(self, *, limit) -> list[dict]:
         return self.db.query(
             "SELECT %s FROM agent_mailbox WHERE delivered_at IS NULL AND %s"

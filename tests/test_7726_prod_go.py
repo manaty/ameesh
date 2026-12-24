@@ -20,7 +20,7 @@ OPTIONS = [{'key': 'a', 'label': 'Full production'}, {'key': 'b', 'label': 'Refu
 def question(now, *, hours=1):
     until = datetime.fromtimestamp(now + hours * 3600, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
     return ('Production acme\nprod-go/1 project=acme sha=%s version=release-11x '
-            'deploy=a migrations=a,c merge=a until=%s' % (SHA, until))
+            'deploy=a migrations=a,c merge=a until=%s\nrollback=api:revision' % (SHA, until))
 
 
 class ContractTest(unittest.TestCase):
@@ -91,6 +91,14 @@ class SignedExportTest(fixtures._Base):
 
     def production(self):
         return self.ask(question=question(self.now), options=['%s=%s' % (o['key'], o['label']) for o in OPTIONS])
+
+    def test_ask_rejects_missing_rollback_and_pending_duplicate(self):
+        options = ['%s=%s' % (o['key'], o['label']) for o in OPTIONS]
+        with self.assertRaisesRegex(decisions.DecisionError, 'rollback='):
+            self.ask(question=question(self.now).split('\nrollback=')[0], options=options)
+        first = self.production()
+        with self.assertRaisesRegex(decisions.DecisionError, 'already pending.*#%s' % first['id']):
+            self.production()
 
     def test_ask_forces_owner_signature_and_export_binds_exact_document(self):
         view = self.production()

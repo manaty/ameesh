@@ -1079,7 +1079,13 @@ def ask(cfg: Config, db, *, requester: str, question: str, options=(), lot: str 
         project = _project(db, item, requester_row)
         from . import prod_go
         try:
-            if prod_go.validate_request(cfg, question, opts, project, now=now):
+            prod_rule = prod_go.validate_request(cfg, question, opts, project, now=now)
+            if prod_rule:
+                for pending_row in storage.of(db).decisions.lock_and_find_prod_go(project, prod_rule["sha"]):
+                    existing = (pending_row.get("payload") or {}).get("decision") or {}
+                    match = prod_go.LINE.search(str(existing.get("question") or ""))
+                    if match and match.group(1) == project and match.group(2) == prod_rule["sha"]:
+                        raise DecisionError("prod-go/1 already pending as decision #%s for this project and SHA; withdraw it before requesting another" % pending_row["id"])
                 signature_required = True
             if prod_go.validate_op_request(cfg, question, project, item["id"], now=now):
                 signature_required = True
