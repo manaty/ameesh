@@ -4974,20 +4974,141 @@ def tmp_sweep(policy: Policy, *, dry_run: bool = False, now: float | None = None
     return out
 
 
-def paquet_cache_sweep(policy: Policy, *, dry_run: bool, now: float,
-                       budget=None, procs=None, root: str | None = None) -> dict:
-    """Retire les entrées abandonnées du cache des compositions (#10979).
+def _paquet_registered_worktrees(repos, root: str, budget=None, roots=()):
+    """(#11124) (chemins réels des worktrees inscrits, doute) du cache.
 
-    Une copie Git (y compris un worktree enregistré) et toute inspection
-    incomplète sont conservées. Les contrôles de détenteur sont refaits juste
-    avant chaque suppression ; aucun lien ni montage n'est suivi.
-    """
+    Seuls les worktrees d'un dépôt dont le worktree principal vit HORS du
+    cache sont vivants : un dépôt dont le principal est dans le cache est un
+    vestige de fixture, ses worktrees ne font pas exception. `repos=None`
+    (liste des dépôts indisponible) rend un doute conservateur ; un chemin
+    qui n'est pas un dépôt Git est ignoré. `roots` (racines de worktrees de
+    l'hôte) ajoute leurs dépôts enfants, pour retrouver aussi un worktree
+    d'un clone hors du registre des agents (ex. `ameesh-packets`)."""
+    if repos is None:
+        return None, "liste des dépôts indisponible"
+    root_real = _real(root)
+    paths: set = set()
+    doubt = ""
+    candidates = set(repos)
+    for base in roots or ():
+        if not base or not os.path.isdir(base) or os.path.islink(base):
+            continue
+        try:
+            with os.scandir(base) as it:
+                for entry in it:
+                    try:
+                        is_dir = entry.is_dir(follow_symlinks=False)
+                    except OSError:
+                        # #11124 (relecture) : un clone omis ici pourrait
+                        # inscrire un worktree sous le cache ; la liste
+                        # incomplète est un doute conservateur.
+                        doubt = doubt or ("entrée illisible sous la racine "
+                                          "worktree %s : %s" % (base, entry.path))
+                        continue
+                    if not is_dir:
+                        continue
+                    if (os.path.lexists(os.path.join(entry.path, ".git"))
+                            or _bare_git_copy(entry.path)):
+                        candidates.add(entry.path)
+        except OSError:
+            doubt = doubt or "racine worktree illisible : %s" % base
+            continue
+    seen: set = set()
+    for repo in sorted(candidates):
+        if budget is not None and budget.expired():
+            return paths, "budget du passage épuisé"
+        if not repo or not os.path.isdir(repo) or os.path.islink(repo):
+            continue
+        if not (os.path.lexists(os.path.join(repo, ".git"))
+                or _bare_git_copy(repo)):
+            continue
+        common = common_dir(repo, budget=budget)
+        if not common:
+            doubt = doubt or "dépôt illisible : %s" % repo
+            continue
+        key = _real(common)
+        if key in seen:
+            continue
+        seen.add(key)
+        listed = list_worktrees(repo, budget=budget)
+        if not listed:
+            doubt = doubt or "worktrees illisibles : %s" % repo
+            continue
+        main = listed[0].get("path") or ""
+        if main and _under(_real(main), root_real):
+            continue                    # dépôt du cache : worktrees = vestiges
+        for wt in listed:
+            path = wt.get("path")
+            if path and not wt.get("bare"):
+                paths.add(_real(path))
+    return paths, doubt
+
+
+def _paquet_live_worktree(path: str, root: str, budget=None):
+    """(#11124) (vivant, dépôt principal, doute) d'un worktree lié du cache.
+
+    `path` n'est vivant que si son marqueur `.git` est un fichier régulier
+    vers un répertoire administratif existant et si `git worktree list` du
+    dépôt le désigne encore, avec un worktree principal hors du cache. Un
+    pointeur cassé est un worktree mort, pas un doute."""
+    if os.path.islink(path) or not os.path.isdir(path):
+        return False, "", ""
+    marker = os.path.join(path, ".git")
+    if os.path.islink(marker) or not os.path.isfile(marker):
+        return False, "", ""
+    pointer = gitdir_pointer(path)
+    if not pointer:
+        return False, "", ""
+    try:
+        os.stat(pointer)
+    except FileNotFoundError:
+        return False, "", ""
+    except OSError:
+        return False, "", "pointeur Git illisible : %s" % pointer
+    repo = common_dir(path, budget=budget)
+    if not repo:
+        return False, "", "dépôt du worktree illisible : %s" % path
+    listed = list_worktrees(repo, budget=budget)
+    if not listed:
+        return False, "", "worktrees du dépôt illisibles : %s" % path
+    target = _real(path)
+    if not any(_real(w.get("path") or "") == target and not w.get("bare")
+               for w in listed):
+        return False, "", ""
+    main = listed[0].get("path") or ""
+    if main and _under(_real(main), _real(root)):
+        return False, "", ""            # worktree d'un dépôt du cache (fixture)
+    return True, main, ""
+
+
+def paquet_cache_sweep(policy: Policy, *, dry_run: bool, now: float,
+                       budget=None, procs=None, root: str | None = None,
+                       repos=None) -> dict:
+    """Retire les entrées abandonnées du cache des compositions (#10979, #11124).
+
+    Un worktree vivant — inscrit dans `git worktree list` d'un dépôt dont le
+    worktree principal est hors du cache, même imbriqué dans une entrée et
+    même sans marqueur `.git` — et toute inspection incomplète (entrée
+    illisible, copies Git non inspectées, liste des worktrees inscrits
+    indisponible ou partielle) sont conservés. Les copies Git de fixtures
+    (`.git` de dépôt principal ou imbriqué) ne sont plus une garde à elles
+    seules : sans worktree inscrit, l'entrée est un vestige de série vieux
+    de plus de 24 h. Les entrées
+    illisibles sont signalées ; en passe réelle, celles qui appartiennent à
+    ce compte sont rendues lisibles avant nouvelle lecture. `repos` est la
+    liste des dépôts connus de l'hôte pour retrouver un worktree dont le
+    marqueur `.git` a disparu (`None` = liste indisponible, doute
+    conservateur). Les contrôles de détenteur sont refaits juste avant chaque
+    suppression ; aucun lien ni montage n'est suivi."""
     root = root or os.environ.get("AMEESH_PAQUET_CACHE_ROOT") or os.path.expanduser("~/.cache/ameesh/paquet-auto")
     out = {"entries": [], "plan": [], "skipped": [], "bytes": 0}
     if not os.path.isdir(root) or os.path.islink(root):
         return out
     lazy = procs or PassProcs(policy.unreadable_ok)
     table = None
+    registered = False
+    registered_paths = None
+    doubt_registered = ""
     try:
         names = sorted(os.listdir(root))
     except OSError as exc:
@@ -5002,27 +5123,112 @@ def paquet_cache_sweep(policy: Policy, *, dry_run: bool, now: float,
             st = os.lstat(path)
         except OSError:
             continue
-        if (st.st_uid != os.getuid() or stat.S_ISLNK(st.st_mode) or
+        if (stat.S_ISLNK(st.st_mode) or
                 not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode))):
             continue
         # Filtre bon marché pour les nombreuses entrées récentes.
         if now - max(st.st_mtime, st.st_ctime) < 86400:
             continue
-        scan = scan_activity(path, budget=budget, now=now)
-        if not scan["complete"] or now - float(scan["latest"] or 0) < 86400:
+        if st.st_uid != os.getuid():
+            item = {"kind": "paquet_cache", "path": path, "bytes": 0,
+                    "agent": None, "lot": None}
+            out["plan"].append(dict(
+                item, action="garde",
+                detail="propriétaire uid %d, hors du compte" % st.st_uid))
+            out["skipped"].append(
+                "paquet cache %s kept: propriétaire uid %d, hors du compte"
+                % (path, st.st_uid))
             continue
+        scan = scan_activity(path, budget=budget, now=now)
+        repaired = False
+        if (not scan["complete"] and not dry_run
+                and str(scan.get("why") or "").startswith("unreadable")):
+            # Cache jetable de ce compte : rendre nos propres entrées lisibles
+            # permet de juger et de retirer un vestige laissé en mode 0311.
+            _make_owned_dirs_writable(path)
+            scan = scan_activity(path, budget=budget, now=now)
+            repaired = True
         item = {"kind": "paquet_cache", "path": path, "bytes": scan["bytes"],
                 "agent": None, "lot": None}
-        # Sans marqueur .git, un worktree peut encore être inscrit dans le
-        # dépôt qui l'a créé. Garder ces chemins ambigus, même cassés.
-        if (stat.S_ISDIR(st.st_mode) and name.startswith("paquet-auto-") and
-                not os.path.lexists(os.path.join(path, ".git"))):
-            out["plan"].append(dict(item, action="garde", detail="worktree possible sans marqueur Git"))
+        if not scan["complete"]:
+            why = scan.get("why") or "lecture incomplète"
+            out["plan"].append(dict(item, action="garde",
+                                    detail="entrée illisible, conservée : %s" % why))
+            out["skipped"].append("paquet cache %s kept: entrée illisible (%s)"
+                                  % (path, why))
             continue
-        # Ne jamais détruire une copie Git dans ce cache.
+        if now - float(scan["latest"] or 0) < 86400:
+            continue
+        target = _real(path)
+        live = False
+        live_detail = "worktree inscrit dans git worktree list"
+        marker = os.path.join(path, ".git")
+        if os.path.isfile(marker) and not os.path.islink(marker):
+            live, main, doubt = _paquet_live_worktree(path, root, budget=budget)
+            if live:
+                live_detail = ("worktree inscrit dans git worktree list (%s)"
+                               % main)
+            elif doubt:
+                out["plan"].append(dict(item, action="garde",
+                                        detail="worktree non vérifiable : %s" % doubt))
+                continue
+        if not registered:
+            registered_paths, doubt_registered = _paquet_registered_worktrees(
+                repos, root, budget=budget,
+                roots=getattr(policy, "worktree_roots", ()))
+            registered = True
+        # #11124 (relecture) : toute inspection incomplète de la liste des
+        # worktrees inscrits est conservatrice, et une entrée qui CONTIENT un
+        # chemin inscrit (à toute profondeur, même sans marqueur `.git`) est
+        # gardée, quelle que soit la racine de l'entrée.
+        why_registered = doubt_registered
+        if registered_paths is None:
+            why_registered = why_registered or "liste des dépôts indisponible"
+        if why_registered:
+            out["plan"].append(dict(
+                item, action="garde",
+                detail="worktrees inscrits non vérifiables : %s" % why_registered))
+            out["skipped"].append(
+                "paquet cache %s kept: worktrees inscrits non vérifiables (%s)"
+                % (path, why_registered))
+            continue
+        inside = sorted(rp for rp in registered_paths if _under(rp, target))
+        if inside:
+            live = True
+            live_detail = ("worktree inscrit dans git worktree list : %s"
+                           % inside[0])
+        if live:
+            out["plan"].append(dict(item, action="garde", detail=live_detail))
+            continue
         copies, doubt = _git_copies_report(path)
-        if copies or doubt:
-            out["plan"].append(dict(item, action="garde", detail="copie Git ou inspection incomplète"))
+        if doubt:
+            out["plan"].append(dict(item, action="garde",
+                                    detail="inspection Git incomplète : %s" % doubt))
+            continue
+        nested_live = None
+        nested_doubt = ""
+        for copy in copies:
+            if _real(copy) == target:
+                continue                # racine déjà jugée (dépôt ou pointeur mort)
+            cmarker = os.path.join(copy, ".git")
+            if os.path.isfile(cmarker) and not os.path.islink(cmarker):
+                ok, _main, cdoubt = _paquet_live_worktree(copy, root,
+                                                          budget=budget)
+                if ok:
+                    nested_live = copy
+                    break
+                if cdoubt:
+                    nested_doubt = cdoubt
+                    break
+        if nested_live:
+            out["plan"].append(dict(item, action="garde",
+                                    detail="worktree vivant dans l'entrée : %s"
+                                           % nested_live))
+            continue
+        if nested_doubt:
+            out["plan"].append(dict(item, action="garde",
+                                    detail="worktree imbriqué non vérifiable : %s"
+                                           % nested_doubt))
             continue
         if table is None:
             table = lazy.get()
@@ -5034,6 +5240,8 @@ def paquet_cache_sweep(policy: Policy, *, dry_run: bool, now: float,
             out["plan"].append(dict(item, action="garde", detail="tenu par un processus ou inspection incomplète"))
             continue
         detail = "paquet cache unused for at least 24 h"
+        if repaired and scan["complete"]:
+            detail += " (droits réparés pour lecture)"
         out["plan"].append(dict(item, action="suppression", detail=detail))
         if dry_run:
             continue
@@ -7922,8 +8130,10 @@ def _run_pass(cfg, db, policy: Policy, *, host: str, actor: str, dry_run: bool =
     plan += swept["plan"]
     skipped += swept["skipped"]
     try:
-        paquet_swept = paquet_cache_sweep(policy, dry_run=dry_run, now=now,
-                                          budget=budget.window(reserve), procs=procs)
+        paquet_swept = paquet_cache_sweep(
+            policy, dry_run=dry_run, now=now, budget=budget.window(reserve),
+            procs=procs,
+            repos=(None if registered is None else tuple(sorted(protected))))
         entries += paquet_swept["entries"]
         plan += paquet_swept["plan"]
         skipped += paquet_swept["skipped"]

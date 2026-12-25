@@ -17,7 +17,14 @@ class CacheSweepTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = pathlib.Path(self.temp.name)
+        self.base = pathlib.Path(self.temp.name)
+        self.root = self.base / "cache"
+        self.root.mkdir()
+        self.repo = self.base / "repository"
+        self.repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=test",
+                        "-c", "user.email=test@example.invalid", "commit", "-qm", "init", "--allow-empty"], check=True)
         self.now = time.time() + 90000
         self.procs = mock.Mock()
         self.procs.get.return_value = platform.UserPaths(available=True)
@@ -25,14 +32,11 @@ class CacheSweepTest(unittest.TestCase):
     def sweep(self, dry_run=False):
         with mock.patch.object(hk, "tmp_holder", return_value=""):
             return hk.paquet_cache_sweep(hk.Policy(), dry_run=dry_run,
-                now=self.now, root=str(self.root), procs=self.procs)
+                now=self.now, root=str(self.root), procs=self.procs,
+                repos=[str(self.repo)])
 
     def test_dry_run_and_removal_keep_worktree_and_held_directory(self):
-        repo = self.root / "repository"
-        repo.mkdir()
-        subprocess.run(["git", "init", "-q", str(repo)], check=True)
-        subprocess.run(["git", "-C", str(repo), "-c", "user.name=test",
-                        "-c", "user.email=test@example.invalid", "commit", "-qm", "init", "--allow-empty"], check=True)
+        repo = self.repo
         tree = self.root / "paquet-auto-live"
         subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "--detach", str(tree)], check=True)
         intact = self.root / "paquet-auto-intact"
