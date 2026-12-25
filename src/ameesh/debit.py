@@ -263,6 +263,12 @@ GESTURES = {
                        "(canon §11 bis)",
     "hold": "relancer le détenteur du hold ({who}) ; s'il est sans objet, "
             "demander sa levée au pilote",
+    #: #11116 : une attente externe posée par un non-pilote est refusée
+    #: (#3498) ; son détenteur ne peut que la réécrire, le geste va au pilote.
+    "hold_external_pilot": "attente externe déclarée par {holder}, pas un "
+                           "pilote (#3498) : le pilote {who} la reprend à son "
+                           "nom (`hold: attente {executor} : {gesture}`) ou "
+                           "la lève si elle est sans objet",
     #: #10410 : le hold d'un lot livré n'a plus d'objet ; le geste est de le
     #: lever, jamais de relancer un agent sur un travail déjà livré.
     "hold_residual": "lot livré : le hold n'a plus d'objet ; le lever "
@@ -2594,6 +2600,7 @@ def build(*, items: Iterable[Mapping[str, Any]],
             # #3498 : la déclaration externe est un geste de pilote ; un hold
             # ordinaire qui la porte ne soustrait pas son lot à `--check`.
             declared = planned_waits.external_hold(note, executors=human_routes)
+            rejected_external = None
             # #10658 : la sonde de déploiement transcrit sur le lot de pose
             # l'attente owner d'un différé décidé par un pilote ; son acteur
             # mécanique n'est pas un pilote (sa levée ne lève que la sienne).
@@ -2604,6 +2611,7 @@ def build(*, items: Iterable[Mapping[str, Any]],
                     "lot %d: external wait declared by %s, not a pilot hold: "
                     "it stays an agent wait (#3498)"
                     % (ident, hold.get("by") or "?"))
+                rejected_external = declared
                 declared = None
             # #4235 : une fenêtre d'observation est un geste de pilote, comme
             # la déclaration externe ; une échéance illisible ne devine rien et
@@ -2693,6 +2701,8 @@ def build(*, items: Iterable[Mapping[str, Any]],
                     or _OWNER_DECISION_RE.search(note))
             if declared is not None:
                 entry["external"] = declared
+            if rejected_external is not None:
+                entry["external_rejected"] = rejected_external
             if window is not None:
                 entry["observation"] = window
             elif (self_hold and declared is None and not device
@@ -3326,6 +3336,20 @@ def build(*, items: Iterable[Mapping[str, Any]],
                      GESTURES["hold_validated"].format(who=row.get("by") or "?"),
                      level=2, human=False, cause=row.get("cause") or None,
                      validated=_iso(validated_ts), **dependents_of(row["lot"]))
+        elif row.get("external_rejected"):
+            # #11116 : relancer le détenteur ne fait que réécrire le hold ;
+            # le pilote du projet reprend l'attente externe ou la lève.
+            rejected = row["external_rejected"]
+            pilot = str((review_pilots or {}).get(row.get("app") or "")
+                        or "").strip()
+            add_wait("hold", row, row["since_ts"], pilot or "pilote",
+                     GESTURES["hold_external_pilot"].format(
+                         holder=row.get("by") or "?", who=pilot or "du projet",
+                         executor=rejected.get("executor") or "?",
+                         gesture=rejected.get("gesture") or "…"),
+                     level=2, human=human, flag=row.get("flag"),
+                     holder=row.get("by") or "?",
+                     **dependents_of(row["lot"]))
         else:
             unreachable = unreachable_host(row.get("by"))
             if unreachable is not None:
