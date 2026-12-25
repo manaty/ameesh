@@ -1072,8 +1072,11 @@ def corps_courrier(attestation: dict, chemin: Path, *, now=None) -> str:
         ]
     worker = attestation.get("vm_adapter")
     if worker:
-        lignes.append("- VM adapter : %s — runtime %s ; installe %s ; version %s ; %s" % (
-            worker["state"].upper(), worker.get("running") or "inconnu",
+        lignes.append("- VM adapter : %s — instantane du staging a %s ; "
+                      "etat courant : `ameesh alerts` (vm_adapter_drift) ; "
+                      "runtime %s ; installe %s ; version %s ; %s" % (
+            worker["state"].upper(), attestation.get("date") or "date inconnue",
+            worker.get("running") or "inconnu",
             worker.get("installed") or "inconnu", worker.get("version") or "inconnue",
             worker.get("detail") or "preuve runtime et canon conforme"))
         if worker["state"] != "rattrape":
