@@ -5,7 +5,7 @@ corrélation U4 (#6317).
 Témoins du lot : A1 construit ses enveloppes par
 ``repair_signals.from_alert``/``summary`` (clé ``data->>'key'`` des
 ``alert.raised``) ; A4 corrèle par ``repair_correlation.correlate`` avec les
-vues ``active_view``/``journal_view`` ; une alerte qui ne porte pas de révision
+vues ``history_view``/``journal_view`` (#11148) ; une alerte qui ne porte pas de révision
 observée reste ``inconnu``, comptée et motivée, jamais un zéro inventé ; une
 alerte sans clé est refusée sans arrêter le rapport et sans recopier son texte.
 """
@@ -232,7 +232,7 @@ class RepairReportRaccordDatabaseTest(PgTestCase):
         self.attested(SHA, END - 7200.0)
         # La vue réelle lit le dossier d'attestations du poste (#5804) : le
         # témoin injecte les deux vues, jamais l'état d'exploitation de l'hôte.
-        with mock.patch.object(repair_correlation, "active_view",
+        with mock.patch.object(repair_correlation, "history_view",
                                return_value=active(SHA)), \
                 mock.patch.object(repair_correlation, "journal_view",
                                  return_value=[]):
@@ -268,7 +268,7 @@ class RepairReportRaccordDatabaseTest(PgTestCase):
         self.raised(KEY, END - 1800.0, host="ameesh-agents-1")
         self.raised(KEY, END - 900.0, host="ameesh-agents-1", revision=SHA)
         self.attested(SHA, END - 7200.0)
-        with mock.patch.object(repair_correlation, "active_view",
+        with mock.patch.object(repair_correlation, "history_view",
                                return_value=active(SHA)), \
                 mock.patch.object(repair_correlation, "journal_view",
                                  return_value=[]):
@@ -289,7 +289,7 @@ class RepairReportRaccordDatabaseTest(PgTestCase):
     def test_borne_de_fin_exclusive(self):
         self.raised(KEY, END - 3600.0, host="ameesh-agents-1")
         self.raised(KEY2, END)
-        with mock.patch.object(repair_correlation, "active_view",
+        with mock.patch.object(repair_correlation, "history_view",
                                return_value=active(SHA)), \
                 mock.patch.object(repair_correlation, "journal_view",
                                  return_value=[]):
