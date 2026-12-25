@@ -340,13 +340,22 @@ class PauseActorTest(PgTestCase):
             self.db, "worker", paused=True, reason=fd.SLEEP_REASON % "ameesh",
             actor=fd.SLEEP_ACTOR, principal="human:alice",
             until=time.time() + 7200)
+        # #11117 : le sommeil daté se tait avant son échéance (90 min d'âge,
+        # échéance dans 2 h), puis alerte une fois l'échéance dépassée.
         self.db.execute("UPDATE agent_registry SET operator_pause_at ="
-                        " clock_timestamp() - interval '31 minutes' WHERE name = 'worker'")
+                        " clock_timestamp() - interval '90 minutes' WHERE name = 'worker'")
+        alerts = [a for a in exploitation.alerts(self.cfg, self.db)
+                  if a["type"] in ("operator_pause_long", "operator_pause_host")]
+        self.assertEqual(alerts, [])
+        self.db.execute("UPDATE agent_registry SET operator_pause_until ="
+                        " clock_timestamp() - interval '30 minutes' WHERE name = 'worker'")
         alerts = [a for a in exploitation.alerts(self.cfg, self.db)
                   if a["type"] == "operator_pause_long"]
         self.assertEqual(len(alerts), 1)
         alert = alerts[0]
         self.assertTrue(alert.get("sleep"))
+        self.assertTrue(alert.get("deadline_passed"))
+        self.assertIn("deadline has passed", alert["detail"])
         self.assertNotIn("maintenance", alert["detail"])
         text = alert_briefs._operator_pause(alert)
         self.assertIn("Automatic sleep still in place", text)
