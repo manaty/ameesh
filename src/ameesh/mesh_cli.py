@@ -4004,6 +4004,10 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                 reminder = reproduction_plan.missing_reminder(db, args.id)
                 if reminder:
                     print("warning: %s" % reminder, file=sys.stderr)
+                # #11146 (A7) : un diff gelé hors du plan le dit à l'auteur,
+                # avec la commande du dépôt à jour, sans retenir le gel.
+                from . import repair_authority
+                repair_authority.warn_scope(db, args.id, sha)
                 # #2962 : l'avertissement de publication (ou de gel distant non
                 # vérifié) est dans la note du jalon ; la sortie le dit aussi,
                 # sans en faire un refus.
