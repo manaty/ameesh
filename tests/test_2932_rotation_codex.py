@@ -79,13 +79,14 @@ class RotationCodexTest(PgTestCase):
         self.db.execute("TRUNCATE turn_costs, spend_pending CASCADE")
         self.sessions = os.path.join(self.tmp, "codex-sessions")
 
-    def _worker(self, name: str):
+    def _worker(self, name: str, *, reglage: bool = True):
         runner = Runner(self.cfg, self.db, once=True)
         cwd = os.path.join(self.tmp, "work", name)
         os.makedirs(cwd, exist_ok=True)
         self.register(name, "codex", cwd=cwd)
-        storage.of(self.db).operations.set_settings(
-            name, {"context_max_tokens": str(self.PLAFOND)})
+        if reglage:
+            storage.of(self.db).operations.set_settings(
+                name, {"context_max_tokens": str(self.PLAFOND)})
         lease = registry.claim(self.db, name, runner.runner_id, 3600)
         self.assertIsNotNone(lease)
         worker = AgentWorker(runner, registry.get(self.db, name), lease)
@@ -138,6 +139,31 @@ class RotationCodexTest(PgTestCase):
             self.assertTrue(worker.maybe_rotate())
             rotation.assert_called_once()
             self.assertIn("context cap", rotation.call_args[0][0])
+
+    def test_plafond_par_defaut_codex_100k(self):
+        """#11123 : sans réglage d'agent, Codex tourne dès 95 k (plafond par
+        défaut 100 k moins la marge de 5 %)."""
+        worker = self._worker("cx-defaut", reglage=False)
+        self.assertEqual(worker.context_max_tokens(), 100_000)
+        self.assertEqual(worker.context_rotation_threshold(), 95_000)
+        _journal(self.sessions, FIL, [60_000] * 9 + [94_999])
+        self.assertTrue(self._tour(worker))
+        self.assertEqual(worker.last_turn_context_reread(), (94_999, FIL))
+        self.assertFalse(worker.context_rotation_due())
+        _journal(self.sessions, FIL, [60_000] * 9 + [95_000])
+        self.assertTrue(self._tour(worker))
+        self.assertEqual(worker.last_turn_context_reread(), (95_000, FIL))
+        self.assertTrue(worker.context_rotation_due())
+        with mock.patch.object(worker, "_rotate", return_value=True) as rotation, \
+                mock.patch.object(worker, "_rotation_allowed", return_value=True):
+            self.assertTrue(worker.maybe_rotate())
+            rotation.assert_called_once()
+            self.assertIn("context cap: 95000 tokens in context (cap 100000, "
+                          "rotation from 95000)", rotation.call_args[0][0])
+        # un réglage d'agent (400 k ici) garde la priorité sur le défaut
+        agent = self._worker("cx-reglable")
+        self.assertEqual(agent.context_max_tokens(), 400_000)
+        self.assertEqual(agent.context_rotation_threshold(), 380_000)
 
     def test_journal_illisible_ne_tourne_pas_sur_la_somme(self):
         """Sans journal, le grand livre garde la somme (alerte), mais la

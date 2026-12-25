@@ -439,12 +439,17 @@ class PlafondDeContexteTest(_Base):
         défaut global."""
         _runner, deepseek = self._worker("ds-harnais")
         _runner, claude = self._worker("cl-harnais", harness="claude")
+        _runner, codex = self._worker("cx-harnais", harness="codex")
         now = time.time()
-        # deepseek : 250 k, le tour claude reste au défaut global (15 M)
+        # deepseek 250 k, codex 100 k (#11123), le tour claude reste au
+        # défaut global (15 M)
         self.assertEqual(deepseek.context_max_tokens(), 250_000)
+        self.assertEqual(codex.context_max_tokens(), 100_000)
         self.assertEqual(claude.context_max_tokens(), 15_000_000)
         self.assertIsNone(deepseek.turn_close_due(now, 249_999, now=now))
         self.assertIn("context cap", deepseek.turn_close_due(now, 250_000, now=now))
+        self.assertIsNone(codex.turn_close_due(now, 99_999, now=now))
+        self.assertIn("context cap", codex.turn_close_due(now, 100_000, now=now))
         self.assertIsNone(claude.turn_close_due(now, 250_000, now=now))
         self.assertIn("context cap", claude.turn_close_due(now, 15_000_000, now=now))
         # un réglage par agent l'emporte sur le défaut du harnais
@@ -457,9 +462,6 @@ class PlafondDeContexteTest(_Base):
         # un exécuteur N-1, sans table par harnais, garde le défaut global
         _runner, ancien = self._worker("ds-n1", context_max_tokens_by_harness={})
         self.assertEqual(ancien.context_max_tokens(), 15_000_000)
-        # un harnais absent de la table garde aussi le défaut global
-        _runner, inconnu = self._worker("cx-harnais", harness="codex")
-        self.assertEqual(inconnu.context_max_tokens(), 15_000_000)
 
     def test_list_json_rend_le_plafond(self):
         runner, worker = self._worker("ds-list")
@@ -512,13 +514,15 @@ class PlafondParHarnaisConfigTest(unittest.TestCase):
     def test_defaut_compile_du_harnais(self):
         cfg = config_mod.load(register_credentials=False)
         self.assertEqual(cfg.context_max_tokens_by_harness,
-                         {"deepseek": 250_000.0})
+                         {"deepseek": 250_000.0, "codex": 100_000.0})
         self.assertEqual(exploitation.effective_context_max(
             cfg, {"harness": "deepseek"}), 250_000)
         self.assertEqual(exploitation.effective_context_max(
             cfg, {"harness": "claude"}), 15_000_000)
+        self.assertEqual(exploitation.context_max_tokens_source(
+            cfg, {"harness": "codex"}), (100_000, "harness:codex"))
         self.assertEqual(exploitation.effective_context_max(
-            cfg, {"harness": "codex"}), 15_000_000)
+            cfg, {"harness": "codex"}), 100_000)
 
     def test_le_fichier_change_ou_retire_la_valeur(self):
         cfg = self._load({"context_max_tokens_by_harness": {"deepseek": 300000}})

@@ -2,13 +2,13 @@
 
 | Champ | Valeur |
 |---|---|
-| **Version** | `ameesh-context/1`, révision 9 |
-| **Statut** | révision 9 (rotation Codex à la taille du contexte, #10958) ; stable à la fusion après verdict |
-| **Date** | 2026-10-29 ; révision 2 du 2026-11-06 (`compact_tokens`) ; révision 3 du 2026-11-06 (`C_peak`, compactions Codex) ; révision 4 du 2026-11-09 (série par étape, #6433) ; révision 5 du 2026-11-15 (bloc `counts`, #7463/#7468) ; révision 6 du 2026-12-05 (revalidation au head 1.89.0 : précédence de la fiche canon #7674, marge de rotation #7825, profil publié CTX-03b, bloc `adapter` #6662, rôles #7792, modules CTX-04/05/06 livrés) ; révision 7 du 2026-12-05 (#9852 : provenance de tous les réglages et réserves publiées, cumul Codex du tour, version de harnais/partiel/sous-agents au corpus) ; révision 8 du 2026-12-06 (#9920 : la décision résidente lit la fenêtre du modèle principal effectif et n'invente ni après de compaction, ni nouvelle demande, ni rotation sur un avant non remesuré ; garde bornée d'un tour) ; révision 9 du 2026-12-21 (#10958 : pour Codex, le seuil de jetons cumulés de session ne déclenche plus la rotation ; la taille du contexte du dernier appel la juge, l'alerte `session_too_big` garde `S_hist`) |
+| **Version** | `ameesh-context/1`, révision 10 |
+| **Statut** | révision 10 (défaut de plafond de contexte Codex à 100 000, #11123) ; stable à la fusion après verdict |
+| **Date** | 2026-10-29 ; révision 2 du 2026-11-06 (`compact_tokens`) ; révision 3 du 2026-11-06 (`C_peak`, compactions Codex) ; révision 4 du 2026-11-09 (série par étape, #6433) ; révision 5 du 2026-11-15 (bloc `counts`, #7463/#7468) ; révision 6 du 2026-12-05 (revalidation au head 1.89.0 : précédence de la fiche canon #7674, marge de rotation #7825, profil publié CTX-03b, bloc `adapter` #6662, rôles #7792, modules CTX-04/05/06 livrés) ; révision 7 du 2026-12-05 (#9852 : provenance de tous les réglages et réserves publiées, cumul Codex du tour, version de harnais/partiel/sous-agents au corpus) ; révision 8 du 2026-12-06 (#9920 : la décision résidente lit la fenêtre du modèle principal effectif et n'invente ni après de compaction, ni nouvelle demande, ni rotation sur un avant non remesuré ; garde bornée d'un tour) ; révision 9 du 2026-12-21 (#10958 : pour Codex, le seuil de jetons cumulés de session ne déclenche plus la rotation ; la taille du contexte du dernier appel la juge, l'alerte `session_too_big` garde `S_hist`) ; révision 10 du 2026-12-25 (#11123 : plafond par défaut de Codex 100 000, rotation dès 95 000 ; mesure de 7 jours dans l'étude 11123) |
 | **Source** | plan `e18` (CTX-01), `conversation:smichea:2026-10-17:roadmap-gestion-contexte` ; découpage #4510 ; relance par la décision owner #244783 a du 2026-12-05 |
 | **Base de code** | `main` `a897089de` (release 1.89.0, 2026-12-05 10:01) ; canon appliqué `home @ 96217b9e9b11` |
 | **Classe** | documentation/contrat ; lots classés **sensible** (runner, reprise de session, comptabilité) : avis d'une autre famille, aucune configuration appliquée |
-| **Portée** | spécification, revalidation (r6), instrumentation de mesure (r7, #9852), requalification de la source de la fenêtre de la décision résidente (r8, #9920) et exception Codex du seuil de session (r9, #10958) : aucun seuil, aucune configuration, aucun mode résident n'est modifié |
+| **Portée** | spécification, revalidation (r6), instrumentation de mesure (r7, #9852), requalification de la source de la fenêtre de la décision résidente (r8, #9920), exception Codex du seuil de session (r9, #10958) et défaut de plafond de contexte Codex à 100 000 (r10, #11123) : r1–r9 ne modifiaient aucun seuil, r10 ne change que le défaut par harnais de `context_max_tokens`, ni schéma, ni mesure, ni décision |
 
 Ce document fixe le **sens** des mesures de contexte avant toute modification de
 seuil. Il ne remplace ni les décisions 0018 (rotation), 0025 (session par lot)
@@ -66,9 +66,11 @@ fenêtres observées sont des **faits de runtime**, pas un catalogue universel.
    d'identité → politique dédiée ; garde de sécurité → priorité absolue.
 7. **Compatibilité stricte** : les noms, valeurs, défauts et surcharges legacy
    (`context_max_tokens`, `session_max_tokens`, `session_too_big`,
-   `resident_reread_max`) gardent leur comportement. Aucun seuil n'est changé
-   ici. Les noms cibles sont des alias de télémétrie/documentation, pas une
-   migration.
+   `resident_reread_max`) gardent leur comportement. Les valeurs par défaut
+   documentées au §5 sont celles du contrat ; seul le défaut par harnais de
+   `context_max_tokens` est ajusté par lot mesuré (r10 : Codex 100 000,
+   #11123), sans changer le schéma ni la mesure. Les noms cibles sont des
+   alias de télémétrie/documentation, pas une migration.
 8. **Revalidé au head 1.89.0** : la fiche du canon passe avant le réglage de
    l'agent pour `context_max_tokens` (#7674) ; le réglage de l'agent
    `session_max_tokens` passe avant le canon (#5250) ; la rotation entre deux
@@ -353,7 +355,7 @@ document :
 
 | Clé | Précédence (head 1.89.0) |
 |---|---|
-| `context_max_tokens` | politique déclarée par la fiche du canon (#7674 : `declared_policy.context_max_tokens`), sinon réglage explicite de l'agent, sinon défaut du harnais (`context_max_tokens_by_harness`, #6677 : deepseek 250 k), sinon `AMEESH_CONTEXT_MAX_TOKENS` / défaut du paquet (15 M). `0` = plafond désactivé |
+| `context_max_tokens` | politique déclarée par la fiche du canon (#7674 : `declared_policy.context_max_tokens`), sinon réglage explicite de l'agent, sinon défaut du harnais (`context_max_tokens_by_harness`, #6677 : deepseek 250 k ; #11123 : codex 100 k), sinon `AMEESH_CONTEXT_MAX_TOKENS` / défaut du paquet (15 M). `0` = plafond désactivé |
 | `session_max_tokens` / `session.max_tokens`, `session.max_tokens_by_harness` | réglage explicite de l'agent (#5250), sinon canon compilé au commit appliqué (#4448), sinon `AMEESH_SESSION_MAX_TOKENS` (150 k). Pas de `0` extincteur documenté |
 | `session_policy` | fiche du canon (#7674 : `session_policy`, `fresh_session: true` → `jamais`), sinon avatar `releve: preference` → `jamais` (#8204), sinon réglage de l'agent, sinon défaut de l'exécuteur |
 | `turn_max_seconds`, `turn_mail_max`, `turn_grace_seconds` | réglage explicite de l'agent, sinon défaut de l'exécuteur ou de l'hôte |
@@ -467,7 +469,7 @@ l'hôte du tour, jamais une version de catalogue.
 | Id | Modèle effectif | Harnais / version | Mode | Rôles typiques | `W` observée | Source `W` | Compaction native | Contrôle Ameesh |
 |---|---|---|---|---|---|---|---|---|
 | P1 | `claude-opus-5-5` | Claude Code 2.1.296–2.1.328, `claude-stream-json` | non-résident | pilot, review, build | 1 000 000 | `modelUsage.contextWindow` (profil runtime) | oui, `--autocompact` (`auto` ou 100k–1M) ; seuil `auto` non établi | aucun appel `/compact` en non-résident ; plafond `context_max_tokens`, rotation dès 95 % du plafond (#7825) |
-| P2 | `gpt-6.1-sol` | Codex CLI 0.159.3, `codex exec --json` / app-server | non-résident et résident | review, build, audit | 475 000 | métadonnée runtime du rejeu ; `W=null` sur `exec` sans annonce | oui au protocole (`thread/compact/start`, `model_auto_compact_token_limit`) ; seuil non établi ; l'opt-in `compact_tokens` (#6040) passe le seuil au lancement, Ameesh ne le demande pas en cours de tour | plafond entre deux tours seulement ; aucun contrôle en cours de tour |
+| P2 | `gpt-6.1-sol` | Codex CLI 0.159.3, `codex exec --json` / app-server | non-résident et résident | review, build, audit | 475 000 | métadonnée runtime du rejeu ; `W=null` sur `exec` sans annonce | oui au protocole (`thread/compact/start`, `model_auto_compact_token_limit`) ; seuil non établi ; l'opt-in `compact_tokens` (#6040) passe le seuil au lancement, Ameesh ne le demande pas en cours de tour | plafond par harnais 100 k par défaut (#11123), sur `C_last` ; entre deux tours seulement ; aucun contrôle en cours de tour |
 | P3 | `deepseek-flash` | DeepSeek Harness 0.2.1-rc.4, `dsh` headless | non-résident | build, docs, watch | 1 000 000 | métadonnée runtime du rejeu ; non publiée par le chemin non résident | non établie ; aucun événement de compaction exposé | plafond par harnais 250 k par défaut (#6677), sur `C_last` ; pas de fenêtre, pas de compaction |
 
 **Depuis CTX-03b (#5146), le profil du tour publie la fenêtre runtime** : un
@@ -634,7 +636,7 @@ fixe la lecture exacte des noms existants au head `a897089de`.
 
 | Nom legacy | Défaut / portée | Mesure réelle (head `a897089de`) | Cache | Décision | Nom cible (documentation) |
 |---|---|---|---|---|---|
-| `context_max_tokens` | 15 000 000 ; **fiche du canon (#7674) puis réglage de l'agent** puis défaut du harnais (`context_max_tokens_by_harness` : deepseek 250 000, #6677) puis défaut global ; `0` = off ; vide = défaut du harnais puis défaut global | `C_last` : contexte du dernier appel du fil principal, cache lu et écrit compris ; repli sur les relectures du dernier tour inscrit au grand livre (`last_turn_reread`), **hors Codex** ; Codex sans relevé d'appel : pas de rotation sur la somme ; #7825 : rotation dès le plafond moins 5 %, mesure gardée au redémarrage | Claude : entrée + cache lu + cache écrit ; Codex : entrée ; DeepSeek/ACP : entrée + cache lu | clôture au point sûr au plafond ; rotation dès 95 % du plafond ; jamais un budget cumulé | `window.max_tokens` (plafond absolu de `C_last`) |
+| `context_max_tokens` | 15 000 000 ; **fiche du canon (#7674) puis réglage de l'agent** puis défaut du harnais (`context_max_tokens_by_harness` : deepseek 250 000, #6677 ; codex 100 000, #11123) puis défaut global ; `0` = off ; vide = défaut du harnais puis défaut global | `C_last` : contexte du dernier appel du fil principal, cache lu et écrit compris ; repli sur les relectures du dernier tour inscrit au grand livre (`last_turn_reread`), **hors Codex** ; Codex sans relevé d'appel : pas de rotation sur la somme ; #7825 : rotation dès le plafond moins 5 %, mesure gardée au redémarrage | Claude : entrée + cache lu + cache écrit ; Codex : entrée ; DeepSeek/ACP : entrée + cache lu | clôture au point sûr au plafond ; rotation dès 95 % du plafond ; jamais un budget cumulé | `window.max_tokens` (plafond absolu de `C_last`) |
 | `session_max_tokens` | 150 000 ; **réglage de l'agent (#5250)** puis canon `session.max_tokens` / `max_tokens_by_harness` (#4448) puis commun ; pas de `0` extincteur | `S_hist` = `sum(input_tokens + output_tokens)` des tours de la session ; Codex : dernier relevé cumulé du fil côté compteur vivant, somme des deltas côté grand livre ; reprise du grand livre au redémarrage | **hétérogène** : Claude/DeepSeek entrée non cachée ; Codex entrée cache inclus ; cache écrit exclu | rotation sur la taille (L11), au minimum de tours, jamais pendant un tour ; **sauf Codex depuis #10958** : le cumul ne rote plus, le contexte du dernier appel la juge (`context_rotation_due`) | `legacy.session_size_max` (garde de taille, pas fenêtre, pas coût) |
 | `session_too_big` | même mesure et même seuil que `session_max_tokens` (#4448), réglage de l'agent compris (#5250) ; `--session-tokens`/`AMEESH_ALERT_SESSION_TOKENS` = surcharge globale | `S_hist` de la session courante, minimum de tours, aucun tour en cours ; silencieuse après rotation | idem `S_hist` | alerte seulement ; pour les harnais autres que Codex, la rotation est décidée par la même mesure dans `rotation_due` ; pour Codex, elle juge le contexte du dernier appel (#10958) | `legacy.session_size_alert` |
 | `resident_reread_max` | 50 000 000 ; réglage local ; `0` = jamais | `R_session_L81` = somme des `turn_reread` résidents ; **inclut le cache écrit** ; distinct de `R_session` | Claude : entrée + cache lu + cache écrit ; autres : idem selon clés | alerte douce → rotation au moment calme (L81), pas une fenêtre | `reread.session_alert` |
@@ -644,9 +646,9 @@ fixe la lecture exacte des noms existants au head `a897089de`.
 
 * `context_max_tokens=0` : plafond désactivé (documenté), qu'il vienne de la
   fiche du canon (#7674) ou de l'agent ; vide = défaut du harnais (deepseek
-  250 k, #6677), sinon défaut global 15 M. Un `turn.context` publié par une
-  version N-1, sans valeur par harnais, garde le défaut global qu'il a publié :
-  le rejeu ne lui applique pas la valeur arrivée après lui.
+  250 k, #6677 ; codex 100 k, #11123), sinon défaut global 15 M. Un `turn.context`
+  publié par une version N-1, sans valeur par harnais, garde le défaut global
+  qu'il a publié : le rejeu ne lui applique pas la valeur arrivée après lui.
 * `session_max_tokens` : `0` n'est **pas** une extinction documentée ; le canon
   refuse `0` ; un réglage d'agent à `0` est traité comme vide et retombe sur le
   canon/global. Ne pas l'utiliser comme « off ».
@@ -852,6 +854,7 @@ devient jamais une valeur par défaut silencieuse.
 | `ameesh-context/1` r7 | 2026-12-05 | #9852 (CTX-02) : `policy.contract_revision`, `turn_max_seconds`, réserves et `policy.sources` complets ; cumul Codex du tour (`usage_total`) pour `R_turn`/`O`/cache lu sans base cumulée ; observation seule, aucun seuil ni décision changés |
 | `ameesh-context/1` r8 | 2026-12-06 | #9920 (CTX-03) : la décision résidente legacy (`_window`, L81) lit la fenêtre du modèle principal effectif — même preuve runtime que le profil — et l'invalide au changement de modèle ; une compaction sans `post_tokens` n'invente pas l'après et ne fonde ni nouvelle demande ni renouvellement avant la mesure suivante ; la rotation (résidente, legacy ou forcée) ne part pas sur l'avant et attend un tour au plus (garde bornée). Aucun seuil, aucune configuration, aucun mode résident changés |
 | `ameesh-context/1` r9 | 2026-12-21 | #10958 : pour Codex, `S_hist` (`session_max_tokens`) ne déclenche plus la rotation ; la taille du contexte du dernier appel (`context_rotation_due`) et les garde-fous existants (forcée, compte, latence) la décident ; `session_too_big` garde `S_hist` |
+| `ameesh-context/1` r10 | 2026-12-25 | #11123 : défaut du harnais `context_max_tokens_by_harness` pour Codex à 100 000 (rotation dès 95 000 avec la marge de 5 %), sur la mesure de 7 jours de l'étude 11123 ; même schéma, même mesure, même décision ; deepseek 250 k (#6677) et Claude 15 M inchangés |
 | `ameesh-context-corpus/1` r5 | 2026-12-05 | #9852 : `harness_version`, `partial`, `subagents`, `policy.sources`/`contract_revision`/`turn_max_seconds`/réserves recopiés sur liste blanche ; optionnels en lecture, jamais `0` par défaut |
 
 ---

@@ -521,11 +521,14 @@ class Config:
     #: context_max_tokens=…`, qui garde la priorité). `deepseek` vaut 250 k
     #: depuis la mesure de 24 h du 10/11 (étude #6427 : la valeur ferme tous
     #: les premiers tours au-dessus de 300 k en laissant la majorité des tours
-    #: intacts) ; Claude et Codex gardent le défaut global jusqu'à leur propre
+    #: intacts) ; `codex` vaut 100 k depuis la mesure de 7 jours du 25/12
+    #: (#11123, étude 11123 : rotation dès 95 k avec la marge de 5 %, la valeur
+    #: coupe les tours extrêmes de #11046 et #11090 en ne touchant qu'environ
+    #: 10 % des sessions) ; Claude garde le défaut global jusqu'à sa propre
     #: mesure. Un harnais absent de la table garde le défaut global ; 0 =
     #: plafond désactivé pour ce harnais.
     context_max_tokens_by_harness: dict = field(
-        default_factory=lambda: {"deepseek": 250_000.0})
+        default_factory=lambda: {"deepseek": 250_000.0, "codex": 100_000.0})
     #: CTX-04a (#4970) : budgets de relecture opt-in, en jetons, sur `R_turn`
     #: (relu du tour) et `R_session` (relu cumulé de la session). Dépassé : le
     #: tour se clôt au prochain point sûr et le travail reprend dans la MÊME
