@@ -1265,6 +1265,27 @@ class StagingTest(unittest.TestCase):
         self.assertIn('reçu de santé non concluant', corps)
         self.assertIn('canon §3', corps)
 
+    def test_controles_vm_rattrapage_sans_objet_sans_demande(self):
+        """#11112 : sans carte producteur, `sante-sans-objet` est un verdict
+        net (rc 0) : trace tel quel, aucune demande de sante au bureau."""
+        self.installer_controles({'checks/health.py': 'health ancien\n'})
+        self.taguer()
+        self.rattrapage_repose_health()
+        (self.state / 'scenario').write_text('rattrapage=sante-sans-objet\n')
+        p = self.run_staging()
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        controles = [t for t in self.traces()
+                     if t['hote'] == 'ameesh-agents-1'
+                     and t['etape'] == 'controles-vm'][0]
+        self.assertEqual(controles['verdict'], 'ok')
+        trace = [t for t in self.traces()
+                 if t['hote'] == 'ameesh-agents-1'
+                 and t['etape'] == 'adapter-rattrapage'][0]
+        self.assertEqual(trace['verdict'], 'sante-sans-objet')
+        demandes = [l for l in self.calls()
+                    if l.startswith('venv-python - bureau ')]
+        self.assertEqual(demandes, [], self.calls())
+
     def test_controles_vm_rattrapage_absent_reste_non_concluant(self):
         self.installer_controles({'checks/health.py': 'health ancien\n'})
         self.taguer()

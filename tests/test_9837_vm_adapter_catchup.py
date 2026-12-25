@@ -148,10 +148,21 @@ class BoundariesTest(unittest.TestCase):
 
     def test_health_stage_never_raises_out_of_the_install(self):
         with mock.patch.object(catchup, 'health_policy',
-                               side_effect=catchup.Refused('no card')):
+                               side_effect=catchup.Refused('unreadable card')):
             state, started = catchup.health_stage(
                 started=1.0, sha=SHA, version='1.89.0')
         self.assertEqual(state['verdict'], 'absent')
+        self.assertFalse(started)
+
+    def test_health_stage_without_producer_card_is_not_applicable(self):
+        # #11112: une carte producteur absente signifie « pas de producteur
+        # declare sur cet hote », pas un recu manquant.
+        with mock.patch.object(catchup, 'read_file',
+                               side_effect=FileNotFoundError):
+            state, started = catchup.health_stage(
+                started=1.0, sha=SHA, version='1.89.0')
+        self.assertEqual(state, {'verdict': 'sans-objet',
+                                 'reason': 'health producer card absent'})
         self.assertFalse(started)
 
 
@@ -462,6 +473,17 @@ class FakeInstallTest(unittest.TestCase):
                 return_value=({'verdict': 'absent'}, False))), 3)
         self.assertEqual((self.base / 'venv').resolve(), self.new)
         self.assertEqual(self.receipt()['verdict'], 'sante-non-concluante')
+        self.assertFalse(self.receipt()['health_started'])
+
+    def test_sans_objet_health_exits_zero_with_distinct_verdict(self):
+        # #11112: hote sans carte producteur (BG) : verdict net, rc 0.
+        state = {'verdict': 'sans-objet',
+                 'reason': 'health producer card absent'}
+        self.assertEqual(self.install(
+            health_stage=mock.Mock(return_value=(state, False))), 0)
+        self.assertEqual((self.base / 'venv').resolve(), self.new)
+        self.assertEqual(self.receipt()['verdict'], 'sante-sans-objet')
+        self.assertEqual(self.receipt()['health'], state)
         self.assertFalse(self.receipt()['health_started'])
 
     def test_receipt_write_failure_does_not_hide_the_install(self):
