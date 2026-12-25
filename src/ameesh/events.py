@@ -76,6 +76,10 @@ alike); the insertion emits `pg_notify('ameesh_events', id)`. Types:
                        the launching turn, reused by candidate takeover (#4880)
                        pending past its start deadline: expired; pending
                        cancelled by `cancel --reason`, actor kept (#6776)
+  staging.components.probe  the local component probe published by the periodic
+                       staging-components pass of a host (#10479, written by
+                       `component_report.publish_probe`; read back by the other
+                       hosts of the component report)
   git.lock_removed     an orphan git lock removed from a radar clone: path, age,
                        size (no table: written by `resolutions`, #5179)
   mail.export          a v0 mailbox export: actor, boxes, rows, decision requests
@@ -152,7 +156,8 @@ TYPES = ("incident.detached", "lot.updated", "turn.started", "turn.ended", "turn
          "cost.recorded", "thread.entry", "decision.created", "decision.closed",
          "action.updated", "receipt.attached", "approval.recorded", "alert.raised",
          "alert.resolved", "pilot.gesture", "staging.attested", "staging.wake",
-         "staging.sequence", "staging.request", "git.lock_removed",
+         "staging.sequence", "staging.request", "staging.components.probe",
+         "git.lock_removed",
          "mail.export", "packet.pause", "auditor.pass", "auditor.report",
          "auditor.report_skipped", "packet.client_types", "packet.defer",
          "repair.sweep")
@@ -164,7 +169,9 @@ PRUNE_BATCH = 10000
 #: bound of one pass of the runner's retention (the rest at the next pass)
 PRUNE_MAX_BATCHES = 10
 PRUNE_MAX_S = 5.0
-_TYPE_RE = re.compile(r"^[a-z]+\.[a-z_]+$")
+#: même forme que `ameesh_events_type_check` (migration 0672, #11132) :
+#: des segments minuscules séparés par un point, `a.b` ou `a.b.c`
+_TYPE_RE = re.compile(r"^[a-z]+(\.[a-z_]+)+$")
 #: "<tx>-<id>-<identity>": the identity is "<sysid>t<timeline>j<journal>"
 #: (0396/0448); the journal part is optional, so a position of the code before
 #: 0448 is parsed and then compared — it names another journal, hence a reset,

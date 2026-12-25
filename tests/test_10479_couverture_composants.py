@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 import re
 import unittest
+from unittest import mock
 
 from ameesh import component_probes as cp
 from ameesh import component_report as cr
@@ -250,6 +251,18 @@ class SondesPubliees(unittest.TestCase):
         item = payload["readings"]["runtime"]
         self.assertNotIn("output", item)
         self.assertLessEqual(len(item["reason"]), 160)
+
+    def test_publish_failure_is_logged_and_non_blocking(self):
+        events = FakeEvents()
+        events.now = NOW
+        payload = cr.probe_payload("vm-2", "agents", REAL, self.readings())
+        events.record = mock.Mock(side_effect=RuntimeError(
+            "violates check constraint ameesh_events_type_check"))
+        with self.assertLogs("ameesh.component_report", level="WARNING") as logs:
+            self.assertFalse(cr.publish_probe(events, payload, now=NOW))
+        output = "\n".join(logs.output)
+        self.assertIn("vm-2", output)
+        self.assertIn("ameesh_events_type_check", output)
 
     def test_only_the_periodic_pass_publishes(self):
         text = (ROOT / "src" / "ameesh" / "component_report.py").read_text()
