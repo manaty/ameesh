@@ -1155,7 +1155,22 @@ def main(argv: list[str] | None = None) -> int:
                     "hote %s en %s, prises fermees : aucun executeur ne peut "
                     "servir ce courrier avant le retour"
                     % (args.hote, ferme.get("mode")))
-        rapport["ferme"] = ({"mode": ferme.get("mode"),
+        if ferme is not None and souffrance:
+            # #11138 : prises fermees, `begin_turn` refuse tout tour sauf celui
+            # de la sonde de retour (#7799, #8552) : un bail vivant ne lit pas
+            # le courrier ordinaire avant la reouverture. Son courrier attend
+            # le retour par construction, comme celui d'un agent sans bail ;
+            # ce n'est pas une panne de la chaine de remise (staging 2.48.0
+            # revenu en arriere sur AG1 le 25/12 pour un courrier anterieur a
+            # l'installation).
+            for constat in souffrance:
+                constat["motif_agent"] = "bail vivant, aucun tour hors sonde"
+                constat["motif"] = (
+                    "hote %s en %s, prises fermees : aucun tour ordinaire ne "
+                    "peut servir ce courrier avant le retour"
+                    % (args.hote, ferme.get("mode")))
+            sans_vidange, souffrance = sans_vidange + souffrance, []
+        rapport["ferme"] =({"mode": ferme.get("mode"),
                              "generation": ferme.get("generation")}
                             if ferme is not None else None)
         sans_desactive = sans_retires(
