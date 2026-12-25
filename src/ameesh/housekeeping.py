@@ -4981,7 +4981,8 @@ def _paquet_registered_worktrees(repos, root: str, budget=None, roots=()):
     cache sont vivants : un dépôt dont le principal est dans le cache est un
     vestige de fixture, ses worktrees ne font pas exception. `repos=None`
     (liste des dépôts indisponible) rend un doute conservateur ; un chemin
-    qui n'est pas un dépôt Git est ignoré. `roots` (racines de worktrees de
+    qui n'est pas un dépôt Git ou dont le pointeur `.git` de worktree est
+    cassé (gitdir disparu) est ignoré. `roots` (racines de worktrees de
     l'hôte) ajoute leurs dépôts enfants, pour retrouver aussi un worktree
     d'un clone hors du registre des agents (ex. `ameesh-packets`)."""
     if repos is None:
@@ -5021,6 +5022,11 @@ def _paquet_registered_worktrees(repos, root: str, budget=None, roots=()):
             continue
         if not (os.path.lexists(os.path.join(repo, ".git"))
                 or _bare_git_copy(repo)):
+            continue
+        if gitdir_broken(repo):
+            # #11141 : un pointeur `.git` vers un gitdir disparu est un
+            # worktree mort, pas un dépôt illisible (même règle que
+            # `_paquet_live_worktree`) ; il ne peut plus rien inscrire.
             continue
         common = common_dir(repo, budget=budget)
         if not common:
