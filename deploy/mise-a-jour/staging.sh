@@ -278,6 +278,10 @@ CONTROLES_VM_DETAILS=()
 CONTROLES_VM_LOTS=()
 CONTROLES_VM_SANTE=()
 CONTROLES_VM_SANTE_DETAILS=()
+#: #11110 : hotes en retard dont l'outil de rattrapage a repondu (il est pose) ;
+#: le geste prescrit est alors l'outil (tag + commit), la repose manuelle en repli.
+CONTROLES_VM_CATCHUP=()
+TAG_RATTRAPAGE=""
 LOTS_VERIF=${LOTS_VERIF:-}
 RAPPORTEURS_VERIF=${RAPPORTEURS_VERIF:-}
 #: ordre canonique du staging : VM d'abord, poste en dernier
@@ -2381,6 +2385,7 @@ print("%s\t%s\t%s" % (data.get("verdict") or "non-concluant",
     # Une etiquette unique fait verifier la release ; son absence (tete verte
     # hors creneau) fait suivre le commit staging atteste sur main.
     tag_rattrapage=$(etiquette_release "$SHA") || tag_rattrapage=""
+    TAG_RATTRAPAGE=$tag_rattrapage
     rattrapage_json=$(rattrapage_vm "$nom" "$tag_rattrapage" "$SHA")
     IFS=$'\t' read -r rattrapage_verdict rattrapage_detail < <(printf '%s' "$rattrapage_json" | python3 -c '
 import json, sys
@@ -2422,6 +2427,11 @@ print("%s\t%s\t%s" % (data.get("verdict") or "non-concluant",
       fi
       CONTROLES_VM_RETARD+=("$nom")
       CONTROLES_VM_DETAILS+=("$controles_detail_mail")
+      # Un rapport normalise ok/sante/refus prouve que l'outil est pose ; un
+      # code 127 ou un rapport illisible ne prouve rien (repli R3/repose).
+      case "$rattrapage_verdict" in
+        ok|sante-ko|sante-non-concluante|refus) CONTROLES_VM_CATCHUP+=("$nom") ;;
+      esac
       if [ -n "$controles_lots" ]; then
         # Newline: `read` renvoie 1 a EOF sans fin de ligne, et `set -e`
         # arreterait la sequence juste apres l'installation.
@@ -2493,8 +2503,19 @@ if [ "${#CONTROLES_VM_RETARD[@]}" -gt 0 ] \
         | sort -u | tr '\n' ' ')
       controles_texte+=$'\n'"Lots dont le correctif reste inactif tant que la copie root n'est pas reposee (ne pas les declarer faits) : ${controles_lots_texte% }."
     fi
-    controles_texte+=$'\n\n'"Geste root attendu (bureau) : reposer les fichiers /opt/ameesh-vm-adapter/checks et /opt/ameesh-vm-adapter/remote depuis ce commit (dossier du bureau, pose-AG1-vm-operator.sh) et le venv adaptateur cible (/opt/ameesh-vm-adapter/venv -> venv-<sha12>, etape 2 du README vm-adapter), puis vérifier que le reçu de santé repart (systemctl --user status ameesh-vm-health.service) et relire sur l'hôte, en lecture seule : ameesh staging-vm-reread --reason <lot du geste> (#9845, efface l'alerte sans attendre le staging suivant). Preuve : journal $JOURNAL ; l'attestation staging porte le verdict et les lots."
-    controles_texte+=$'\n\n'"Rattrapage automatique : poser une fois l'outil deploy/vm-adapter/remote/adapter-catchup.py en /usr/local/sbin/ameesh-vm-adapter-catchup, root:root 0755 (README vm-adapter) ; il vérifie l'étiquette de release ou, à défaut, que le commit staging est un ancêtre de main sur la forge, et refuse toute descente de version. Le staging suivant rattrape alors seul."
+    if [ "${#CONTROLES_VM_CATCHUP[@]}" -gt 0 ]; then
+      if [ -n "$TAG_RATTRAPAGE" ]; then
+        commande_catchup="sudo -n /usr/local/sbin/ameesh-vm-adapter-catchup $TAG_RATTRAPAGE $SHA"
+      else
+        commande_catchup="/usr/local/sbin/ameesh-vm-adapter-catchup --staging $SHA (en root : la regle sudoers ne couvre que la forme tag + commit)"
+      fi
+      controles_texte+=$'\n\n'"Geste root attendu (bureau) : l'outil de rattrapage est posé sur ${CONTROLES_VM_CATCHUP[*]} ; lever le refus nommé ci-dessus puis rejouer : $commande_catchup. Rc 3 (reçu de santé non concluant) n'est pas un échec. La repose manuelle ci-dessous n'est qu'un repli (outil refusé)."
+    fi
+    geste_manuel="Geste root attendu (bureau)"
+    [ "${#CONTROLES_VM_CATCHUP[@]}" -eq 0 ] || geste_manuel="Repli (bureau)"
+    controles_texte+=$'\n\n'"$geste_manuel : reposer les fichiers /opt/ameesh-vm-adapter/checks et /opt/ameesh-vm-adapter/remote depuis ce commit (dossier du bureau, pose-AG1-vm-operator.sh) et le venv adaptateur cible (/opt/ameesh-vm-adapter/venv -> venv-<sha12>, etape 2 du README vm-adapter), puis vérifier que le reçu de santé repart (systemctl --user status ameesh-vm-health.service) et relire sur l'hôte, en lecture seule : ameesh staging-vm-reread --reason <lot du geste> (#9845, efface l'alerte sans attendre le staging suivant). Preuve : journal $JOURNAL ; l'attestation staging porte le verdict et les lots."
+    [ "${#CONTROLES_VM_CATCHUP[@]}" -eq "${#CONTROLES_VM_RETARD[@]}" ] \
+      || controles_texte+=$'\n\n'"Rattrapage automatique : poser une fois l'outil deploy/vm-adapter/remote/adapter-catchup.py en /usr/local/sbin/ameesh-vm-adapter-catchup, root:root 0755 (README vm-adapter) ; il vérifie l'étiquette de release ou, à défaut, que le commit staging est un ancêtre de main sur la forge, et refuse toute descente de version. Le staging suivant rattrape alors seul."
   fi
   if [ "${#CONTROLES_VM_SANTE[@]}" -gt 0 ]; then
     [ -z "$controles_texte" ] || controles_texte+=$'\n\n'

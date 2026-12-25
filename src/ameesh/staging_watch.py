@@ -1593,7 +1593,8 @@ def vm_adapter_status(tick, sha, canon_ref, *, now, descends=None, tag=None):
     return dict(state='reporte' if reasons else 'rattrape', sha=sha,
                 running=live, installed=installed, version=data.get('version'),
                 canon_ref=data.get('canon_ref'), tick_id=(tick or {}).get('id'),
-                tick_ts=(tick or {}).get('ts'), tag=tag, detail=detail)
+                tick_ts=(tick or {}).get('ts'), tag=tag, detail=detail,
+                catchup=data.get('catchup_helper') is True)
 
 
 def _newest_staging_sha(attested) -> str:
@@ -1625,10 +1626,13 @@ def vm_adapter_findings(tick, attested, canon_ref, *, now, descends=None,
         # rattrapage, absent tant que sa pose root n'est pas faite.
         # #10000 : R3 expire le 31/01/2027 (#10401) ; après, le repli est le feu root
         # de l'owner en séance, jamais un geste expiré.
+        # #11110 : l'outil de rattrapage, une fois posé (sonde du worker), est
+        # le geste ; R3 n'est plus que son repli.
         from . import vm_adapter
         following = ('taguée %s : rattrapage dû au geste root, %s. '
                      'Jamais en dessous.'
-                     % (tag, vm_adapter.r3_reinstall_guidance(tag, now=now)))
+                     % (tag, vm_adapter.catchup_guidance(
+                         tag, sha, posed=status['catchup'], now=now)))
     else:
         following = 'sans tag: en retard, attend tag. Jamais en dessous.'
     return [dict(schema='ameesh-alert/1', type='vm_adapter_drift', agent=None,

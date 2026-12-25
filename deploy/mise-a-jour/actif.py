@@ -1086,9 +1086,13 @@ def corps_courrier(attestation: dict, chemin: Path, *, now=None) -> str:
                 # #10000 : R3 expire le 01/02/2027 00:00 UTC (#10401) ; après,
                 # nommer le repli (feu root de l'owner en séance), jamais un
                 # geste expiré.
+                # #11110 : outil posé (sonde du worker) : le prescrire avec
+                # l'étiquette et le commit, R3 en repli.
                 lignes.append("  taguée %s : rattrapage dû au bureau, %s ; "
                               "jamais en dessous."
-                              % (tag, vm_adapter.r3_reinstall_guidance(tag, now=now)))
+                              % (tag, vm_adapter.catchup_guidance(
+                                  tag, worker.get("sha"),
+                                  posed=worker.get("catchup"), now=now)))
             else:
                 lignes.append("  Rattrapage au bureau par mecanisme autorise ; "
                               "sans tag : en retard, attend tag ; jamais en dessous.")

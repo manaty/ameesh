@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import unittest
 from datetime import datetime, timezone
+from pathlib import Path
 from unittest import mock
 
 from ameesh import alert_briefs, events, exploitation, notify, staging_watch, vm_adapter
@@ -155,6 +156,57 @@ class WorkerDriftTest(unittest.TestCase):
         self.assertNotIn('ameesh-vm-adapter-reinstall', after)
         self.assertNotIn('R3.md', after)
 
+    def test_posed_catchup_is_prescribed_with_tag_and_commit(self):
+        # #11110 : outil de rattrapage posé (sonde du worker) : le prescrire
+        # avec l'étiquette et le commit complet, R3 en repli seulement.
+        alert, = self.findings(tick(canon_ref='old', catchup_helper=True),
+                               tag='v2.5.1')
+        detail = alert['detail']
+        self.assertIn('sudo -n /usr/local/sbin/ameesh-vm-adapter-catchup '
+                      'v2.5.1 ' + SHA, detail)
+        self.assertIn('en repli seulement, R3', detail)
+        self.assertLess(detail.index('ameesh-vm-adapter-catchup'),
+                        detail.index('ameesh-vm-adapter-reinstall v2.5.1'))
+
+    def test_unproven_catchup_keeps_r3(self):
+        # Sonde absente (ancien worker), négative ou illisible : R3 seul.
+        for value in (None, False, 'true'):
+            evidence = tick(canon_ref='old')
+            if value is not None:
+                evidence['data']['catchup_helper'] = value
+            alert, = self.findings(evidence, tag='v2.5.1')
+            self.assertIn('ameesh-vm-adapter-reinstall v2.5.1', alert['detail'])
+            self.assertNotIn('ameesh-vm-adapter-catchup', alert['detail'])
+
+    def test_catchup_guidance_after_r3_expiry_keeps_catchup(self):
+        text = vm_adapter.catchup_guidance('v2.5.1', SHA, posed=True,
+                                           now=R3_EXPIRED)
+        self.assertIn('ameesh-vm-adapter-catchup v2.5.1 ' + SHA, text)
+        self.assertIn('R3 a expiré', text)
+        self.assertNotIn('ameesh-vm-adapter-reinstall', text)
+        # Sans commit complet, la règle sudoers refuserait : R3 seul.
+        self.assertNotIn('catchup', vm_adapter.catchup_guidance(
+            'v2.5.1', SHA[:12], posed=True, now=NOW))
+
+    def test_catchup_probe_reads_metadata_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'catchup'
+            self.assertIs(False, vm_adapter.catchup_posed(path))
+            path.write_text('#!/bin/sh\n')
+            path.chmod(0o755)
+            # Propriétaire non root dans le banc : pas une pose.
+            self.assertEqual(os.getuid() == 0 and os.getgid() == 0,
+                             vm_adapter.catchup_posed(path))
+            with mock.patch.object(vm_adapter.os, 'lstat',
+                                   side_effect=PermissionError):
+                self.assertIsNone(vm_adapter.catchup_posed(path))
+            root = os.stat_result((0o100755, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+            with mock.patch.object(vm_adapter.os, 'lstat', return_value=root):
+                self.assertIs(True, vm_adapter.catchup_posed(path))
+            loose = os.stat_result((0o100775, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+            with mock.patch.object(vm_adapter.os, 'lstat', return_value=loose):
+                self.assertIs(False, vm_adapter.catchup_posed(path))
+
     def test_untagged_staging_waits_for_a_tag(self):
         alert, = self.findings(tick(canon_ref='old'))
         self.assertIn('sans tag: en retard, attend tag', alert['detail'])
@@ -296,6 +348,21 @@ class WorkerDriftTest(unittest.TestCase):
         self.assertIn('ameesh-vm-adapter-reinstall v2.5.1', corps)
         self.assertNotIn('ameesh-vm-adapter-catchup', corps)
         self.assertNotIn('attend tag', corps)
+
+    def test_staging_mail_prescribes_posed_catchup(self):
+        # #11110 : le courrier de staging nomme catchup (tag + commit) quand
+        # le worker prouve sa pose, R3 en repli.
+        actif = charger_actif()
+        report = staging_watch.vm_adapter_status(
+            tick(catchup_helper=True), SHA, 'same', now=NOW, tag='v2.5.1')
+        self.assertIs(True, report['catchup'])
+        report['state'] = 'reporte'
+        attestation = dict(sha=SHA, hotes={}, reportes={}, lots=[], journal='journal',
+                           vm_adapter=report)
+        corps = actif.corps_courrier(attestation, 'proof', now=NOW)
+        self.assertIn('sudo -n /usr/local/sbin/ameesh-vm-adapter-catchup '
+                      'v2.5.1 ' + SHA, corps)
+        self.assertIn('en repli seulement, R3', corps)
 
     def test_staging_mail_after_r3_expiry_names_the_owner_fallback(self):
         # #10000 : le courrier de staging suit la même échéance que l'alerte.
