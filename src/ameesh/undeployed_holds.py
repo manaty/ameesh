@@ -7,7 +7,9 @@ retenue `hold_undeployed` par composant, levée automatiquement par la
 première de ces quatre issues (étude, axe 6) :
 
 1. la sonde montre, sur **tous** les hôtes requis du composant, une version
-   qui contient la release active — donc le commit de fusion du lot ;
+   qui contient le commit de fusion du lot : la release active, ou (#11143,
+   preuve ``venv-path``) un commit observé qui descend du commit de fusion,
+   même s'il précède la release active ;
 2. le composant n'a aucun hôte requis (tous reportables, §14) : le hold
    n'est pas posé ;
 3. la sonde reste **non concluante** au-delà de la borne d'âge du chemin de
@@ -303,6 +305,33 @@ def _beyond(report: cr.Report, pairs, bounds) -> tuple[bool, str]:
     return False, ""
 
 
+def _lot_posed(pair: cr.Pair, component: dc.Component, lot: Lot,
+               history) -> bool:
+    """#11143 : la paire porte-t-elle déjà le commit de fusion du lot ?
+
+    À jour sur la release active, oui. En retard sur elle, la release active
+    n'est qu'un proxy : un lot fusionné bien avant reste posé tant que le
+    commit observé (et le lien installé, ``also``) descend de son commit de
+    fusion. Seule la preuve ``venv-path`` le prouve par ascendance ; le doute
+    (histoire absente, commit inconnu, sonde non concluante) ne prouve rien.
+    """
+    if pair.state == dc.UP_TO_DATE:
+        return True
+    if (history is None or pair.state != dc.BEHIND
+            or component.proof != "venv-path" or not lot.merge_sha):
+        return False
+    merge = history.resolve(str(lot.merge_sha))
+    if not merge:
+        return False
+    for identity in (pair.observed,) + tuple(pair.also or ()):
+        full = history.resolve(str(identity or ""))
+        if not full:
+            return False
+        if full != merge and not history.descends(merge, full):
+            return False
+    return True
+
+
 def _components(lot: Lot, registry: dc.Registry) -> dict[str, dc.Component]:
     """Les composants hors staging à retenir pour ce lot.
 
@@ -327,7 +356,8 @@ def _components(lot: Lot, registry: dc.Registry) -> dict[str, dc.Component]:
 def assess(lots, *, report: cr.Report, bounds, registry: dc.Registry,
            current, now: float | None = None,
            footprint_lots=None, deferrals=None,
-           install_holds=None, install_released=None) -> tuple[Plan, ...]:
+           install_holds=None, install_released=None,
+           history=None) -> tuple[Plan, ...]:
     """Les gestes de hold, sans écrire. Fonction pure, témoin-testable.
 
     ``lots`` : les ``Lot`` candidats ; ``current`` : ``{lot: {composant:
@@ -337,6 +367,9 @@ def assess(lots, *, report: cr.Report, bounds, registry: dc.Registry,
     un pilote ; ``install_holds`` : ``{lot de pose: note}`` des attentes owner
     mécaniques encore actives (#10658) ; ``install_released`` : ``{lot de
     pose: horodatage}`` de la dernière levée « différé sans effet ».
+    ``history`` (#11143) : l'histoire git (``cr.History``) qui prouve qu'un
+    commit observé contient le commit de fusion du lot ; absente, seule la
+    release active fait foi (issue 1 historique).
 
     #10488 : le rapport et le registre en vigueur doivent décrire le même
     monde. Si ``report.registry_digest`` diffère du registre donné (registre
@@ -386,14 +419,19 @@ def assess(lots, *, report: cr.Report, bounds, registry: dc.Registry,
                              "V4 suit le décalage" % name,
                         version=_release_label(report.release)))
                 continue
-            if all(pair.state == dc.UP_TO_DATE for pair in pairs):
+            if all(_lot_posed(pair, component, lot, history)
+                   for pair in pairs):
                 if name in held:
+                    if all(pair.state == dc.UP_TO_DATE for pair in pairs):
+                        posed = _release_label(report.release)
+                    else:
+                        posed = "le commit du lot %s" % lot.merge_sha[:12]
                     plans.append(Plan(
                         int(lot.id), name, component.placement, "lift",
                         "issue 1 : sonde à jour sur tous les hôtes requis",
                         note="unhold: déploiement constaté — %s : %s est "
                              "posé sur tous les hôtes requis (%s)" % (
-                                 name, _release_label(report.release),
+                                 name, posed,
                                  _hosts_text(sorted(pair.host
                                                     for pair in pairs))),
                         version=_release_label(report.release),
@@ -1113,6 +1151,15 @@ def _registry_and_map():
     return registry, path_map
 
 
+def _history(cfg):
+    """#11143 : l'histoire des clones qui prouve l'ascendance, ou None."""
+    from . import staging_watch
+    try:
+        return cr.GitHistory(staging_watch.ancestry_repos(cfg))
+    except Exception:  # noqa: BLE001 - sans histoire, la release fait foi
+        return None
+
+
 def reconcile_from_db(db, cfg, report: cr.Report, *, dry_run: bool = False,
                       now: float | None = None) -> dict:
     """Le point d'entrée de la CLI : bornes compilées, puis pose et levées.
@@ -1160,7 +1207,7 @@ def reconcile_from_db(db, cfg, report: cr.Report, *, dry_run: bool = False,
     plans = assess(lots, report=report, bounds=bounds, registry=registry,
                    current=current, now=now, footprint_lots=footprints,
                    deferrals=deferrals, install_holds=installs,
-                   install_released=released)
+                   install_released=released, history=_history(cfg))
     actions = []
     for plan in plans:
         if plan.action not in ("pose", "lift", "defer", "release") \
