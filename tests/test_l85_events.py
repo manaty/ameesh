@@ -892,12 +892,19 @@ class StreamPgTest(ServerMixin, PgTestCase):
                 self.assertLogs("ameesh.serve", "WARNING") as logs:
             self.serve()
             resp = self.open_stream()
-            self.read_messages(resp, 1, timeout=5)              # retry
+            # #11133 : borne de sécurité, pas une mesure de la charge du
+            # runner ; sous --parallel, la réponse initiale peut attendre
+            # plusieurs secondes (shards de 40+ min le 25/12).
+            self.read_messages(resp, 1, timeout=30)             # retry
             self.db.execute(
                 "INSERT INTO ameesh_events (type, object, tx) VALUES ('alert.raised',"
                 " 'alert:r', ((pg_current_xact_id()::text::bigint + 1000000)::text)::xid8)")
             events.record(self.db, "alert.raised", "alert:wake")
-            deadline = time.monotonic() + 5
+            # #11133 : la boucle sort au premier enregistrement ; la borne
+            # reste sous le battement (HEARTBEAT_S = 60 s) pour qu'un réveil
+            # manqué échoue toujours, tout en tolérant un runner chargé
+            # (rouge CI seul du paquet h-20261225-05 : aucun WARNING en 5 s).
+            deadline = time.monotonic() + 30
             while not logs.records and time.monotonic() < deadline:
                 time.sleep(0.05)
         self.assertEqual(len(logs.records), 1)
