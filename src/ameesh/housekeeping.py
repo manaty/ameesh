@@ -4987,6 +4987,8 @@ def _paquet_registered_worktrees(repos, root: str, budget=None, roots=()):
     if repos is None:
         return None, "liste des dépôts indisponible"
     root_real = _real(root)
+    paths: set = set()
+    doubt = ""
     candidates = set(repos)
     for base in roots or ():
         if not base or not os.path.isdir(base) or os.path.islink(base):
@@ -4995,17 +4997,22 @@ def _paquet_registered_worktrees(repos, root: str, budget=None, roots=()):
             with os.scandir(base) as it:
                 for entry in it:
                     try:
-                        if not entry.is_dir(follow_symlinks=False):
-                            continue
+                        is_dir = entry.is_dir(follow_symlinks=False)
                     except OSError:
+                        # #11124 (relecture) : un clone omis ici pourrait
+                        # inscrire un worktree sous le cache ; la liste
+                        # incomplète est un doute conservateur.
+                        doubt = doubt or ("entrée illisible sous la racine "
+                                          "worktree %s : %s" % (base, entry.path))
+                        continue
+                    if not is_dir:
                         continue
                     if (os.path.lexists(os.path.join(entry.path, ".git"))
                             or _bare_git_copy(entry.path)):
                         candidates.add(entry.path)
         except OSError:
+            doubt = doubt or "racine worktree illisible : %s" % base
             continue
-    paths: set = set()
-    doubt = ""
     seen: set = set()
     for repo in sorted(candidates):
         if budget is not None and budget.expired():

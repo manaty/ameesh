@@ -39,10 +39,11 @@ class PaquetCacheGuardsTest(unittest.TestCase):
         self.procs = mock.Mock()
         self.procs.get.return_value = platform.UserPaths(available=True)
 
-    def sweep(self, dry_run=False, repos="default"):
+    def sweep(self, dry_run=False, repos="default", policy=None):
         repos = [str(self.repo)] if repos == "default" else repos
         with mock.patch.object(hk, "tmp_holder", return_value=""):
-            return hk.paquet_cache_sweep(hk.Policy(), dry_run=dry_run,
+            return hk.paquet_cache_sweep(policy or hk.Policy(),
+                                         dry_run=dry_run,
                                          now=self.now, root=str(self.root),
                                          procs=self.procs, repos=repos)
 
@@ -152,6 +153,64 @@ class PaquetCacheGuardsTest(unittest.TestCase):
         for path in (entry, plain):
             self.assertIn(str(path), garde)
             self.assertIn("non vérifiable", garde[str(path)])
+
+    def test_scandir_error_on_worktree_root_is_conservative(self):
+        roots = self.base / "roots"
+        roots.mkdir()
+        self._fixture_repo(roots / "clone")
+        entry = self._fixture_repo(self.root / "fixture-entry")
+        real_scandir = os.scandir
+
+        def scandir(path="."):
+            if os.path.abspath(str(path)) == str(roots):
+                raise PermissionError(13, "Permission denied", str(roots))
+            return real_scandir(path)
+
+        with mock.patch.object(hk.os, "scandir", side_effect=scandir):
+            result = self.sweep(policy=hk.Policy(worktree_roots=(str(roots),)))
+        self.assertTrue(entry.exists())
+        garde = {x["path"]: x["detail"] for x in result["plan"]
+                 if x["action"] == "garde"}
+        self.assertIn(str(entry), garde)
+        self.assertIn("non vérifiable", garde[str(entry)])
+        self.assertTrue(any("racine worktree illisible" in line
+                            for line in result["skipped"]))
+
+    def test_is_dir_error_on_worktree_root_entry_is_conservative(self):
+        roots = self.base / "roots"
+        roots.mkdir()
+        broken = roots / "clone"
+        broken.mkdir()
+        entry = self._fixture_repo(self.root / "fixture-entry")
+        real_scandir = os.scandir
+
+        class BrokenEntry:
+            path = str(broken)
+
+            def is_dir(self, follow_symlinks=False):
+                raise OSError(5, "Input/output error")
+
+        class BrokenScan:
+            def __enter__(self):
+                return iter([BrokenEntry()])
+
+            def __exit__(self, *exc):
+                return False
+
+        def scandir(path="."):
+            if os.path.abspath(str(path)) == str(roots):
+                return BrokenScan()
+            return real_scandir(path)
+
+        with mock.patch.object(hk.os, "scandir", side_effect=scandir):
+            result = self.sweep(policy=hk.Policy(worktree_roots=(str(roots),)))
+        self.assertTrue(entry.exists())
+        garde = {x["path"]: x["detail"] for x in result["plan"]
+                 if x["action"] == "garde"}
+        self.assertIn(str(entry), garde)
+        self.assertIn("non vérifiable", garde[str(entry)])
+        self.assertTrue(any("entrée illisible sous la racine worktree" in line
+                            for line in result["skipped"]))
 
     def test_unreadable_entry_is_reported_then_repaired_for_owner(self):
         unreadable = self.root / "unreadable-fixture"
