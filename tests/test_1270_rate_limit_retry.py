@@ -344,7 +344,9 @@ class RepriseTest(ThreadLeakMixin, _Base):
     def test_429_attend_et_reprend_sans_arret(self):
         _, worker = self._worker("rl", "claude", {})
         try:
+            avant = time.time()
             self.assertIsNotNone(self._tour(worker, **self.DEBIT))
+            apres = time.time()
             ligne = registry.get(self.db, "rl")
             self.assertEqual(ligne["status"], "blocked")
             etat = rate_limit.state(ligne["status_text"])
@@ -352,15 +354,32 @@ class RepriseTest(ThreadLeakMixin, _Base):
                              (rate_limit.RATE_LIMITED, 1, 60.0))
             # pas un échec rapide : L48 ne peut pas arrêter l'agent
             self.assertFalse(worker.fast_failure)
-            self.assertAlmostEqual(worker.failure_wait(), 60.0, delta=2.0)
+            self._attente_cadencee(worker, 60.0, avant, apres)
             # deuxième tour, même épisode : la cadence monte
+            avant = time.time()
             self.assertIsNotNone(self._tour(worker, **self.DEBIT))
+            apres = time.time()
             etat = rate_limit.state(registry.get(self.db, "rl")["status_text"])
             self.assertEqual(etat["streak"], 2)
-            self.assertAlmostEqual(worker.failure_wait(), 120.0, delta=2.0)
+            self._attente_cadencee(worker, 120.0, avant, apres)
             self.assertFalse(worker.fast_failure)
         finally:
             worker.watchdog_stop.set()
+
+    def _attente_cadencee(self, worker, delai, avant, apres):
+        """L'échéance durable vaut `delai` après l'instant du tour en échec.
+
+        #11130 : `failure_wait()` rend le temps **restant** ; comparé à
+        `delai` à ±2 s, il dépendait du temps mural écoulé depuis l'écriture
+        de l'échéance (57,3 s sur un runner chargé). On borne l'échéance par
+        les instants mesurés autour du tour, puis on lit l'attente à l'instant
+        même de l'écriture (horloge figée) : plus de dépendance au runner."""
+        echeance = worker.rate_limit_retry_at
+        self.assertGreaterEqual(echeance, avant + delai)
+        self.assertLessEqual(echeance, apres + delai)
+        self.assertLessEqual(worker.failure_wait(), delai)
+        with mock.patch("ameesh.runner.time.time", return_value=echeance - delai):
+            self.assertAlmostEqual(worker.failure_wait(), delai, places=6)
 
     FAUX_429 = ("Traceback (most recent call last):\n"
                 "  File \"runner.py\", line 429, in run\n"

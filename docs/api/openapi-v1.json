@@ -3498,6 +3498,7 @@
               "staging.wake",
               "staging.sequence",
               "staging.request",
+              "staging.components.probe",
               "git.lock_removed",
               "mail.export",
               "packet.pause",
