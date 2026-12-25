@@ -20,10 +20,12 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 from contextlib import redirect_stderr, redirect_stdout
@@ -1820,6 +1822,11 @@ class StagingSignalTest(unittest.TestCase):
     """staging.sh : le signal n'est demande qu'apres une sequence saine."""
 
     maxDiff = None
+    #: #11129 : budget sans progression, et non pour toute la sequence
+    #: multi-hotes (meme regle que #11058). Chaque appel de stub ou sortie
+    #: renouvelle le budget : une sequence longue mais active ne doit pas
+    #: echouer sur un delai global sous charge runner.
+    STAGING_TIMEOUT_S = 180
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='ameesh-1323-')
@@ -1907,9 +1914,59 @@ class StagingSignalTest(unittest.TestCase):
                     'AGENT_MAIL_STATE', 'AGENT_MAIL_CONFIG'):
             self.assertTrue(str(env.get(nom, '')).startswith(str(self.root)), nom)
         self.assertEqual(env.get('AMEESH_DSN'), DSN_REFUSE)
-        p = subprocess.run(['bash', str(self.script_dir / 'staging.sh'), *args],
-                           env=env, capture_output=True, text=True, timeout=180)
+        command = ['bash', str(self.script_dir / 'staging.sh'), *args]
+        # #11129 : des fichiers evitent de remplir les pipes pendant la
+        # surveillance ; chaque appel de stub (calls.log) ou sortie renouvelle
+        # le budget. Une sequence longue mais active ne doit pas echouer sur un
+        # delai global (6 TimeoutExpired en CI, paquet h-20261225-04).
+        with tempfile.TemporaryFile(mode='w+t') as out, \
+                tempfile.TemporaryFile(mode='w+t') as err:
+            proc = subprocess.Popen(command, env=env, stdout=out, stderr=err,
+                                    start_new_session=True)
+            deadline = time.monotonic() + self.STAGING_TIMEOUT_S
+            progress = None
+            while proc.poll() is None:
+                current = (os.fstat(out.fileno()).st_size,
+                           os.fstat(err.fileno()).st_size,
+                           (self.state / 'calls.log').stat().st_size)
+                if current != progress:
+                    progress = current
+                    deadline = time.monotonic() + self.STAGING_TIMEOUT_S
+                if time.monotonic() >= deadline:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait()
+                    out.seek(0); err.seek(0)
+                    raise subprocess.TimeoutExpired(
+                        command, self.STAGING_TIMEOUT_S,
+                        output=out.read(), stderr=err.read())
+                time.sleep(0.1)
+            out.seek(0); err.seek(0)
+            p = subprocess.CompletedProcess(command, proc.returncode,
+                                            out.read(), err.read())
         return p
+
+    def test_run_staging_renouvelle_budget_sur_progression(self):
+        """#11129 : une sequence lente mais active depasse le budget d'une
+        etape sans etre coupee."""
+        script = self.script_dir / 'staging.sh'
+        script.write_text('for i in 1 2 3 4 5 6 7 8 9 10; do '
+                          'echo step; sleep 0.15; done\n')
+        self.STAGING_TIMEOUT_S = 1.0
+        p = self.run_staging()
+        self.assertEqual(p.returncode, 0)
+        self.assertEqual(p.stdout.splitlines(), ['step'] * 10)
+
+    def test_run_staging_arrete_etape_sans_progression(self):
+        """#11129 : une etape sans sortie ni appel de stub est coupee."""
+        script = self.script_dir / 'staging.sh'
+        script.write_text('echo started; sleep 30\n')
+        self.STAGING_TIMEOUT_S = 1.0
+        with self.assertRaises(subprocess.TimeoutExpired) as caught:
+            self.run_staging()
+        self.assertIn('started', caught.exception.output)
 
     def calls(self):
         return (self.state / 'calls.log').read_text().splitlines()
