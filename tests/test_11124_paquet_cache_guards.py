@@ -1,0 +1,193 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Paquet cache guards only keep registered live worktrees (#11124).
+
+Suite de #10979 : les vestiges de tests (.git de fixture, copies imbriquées,
+dossiers paquet-auto-* sans marqueur) ne sont plus retenus par des gardes
+trop larges ; un worktree inscrit dans `git worktree list` reste conservé,
+même sans marqueur `.git`, et une entrée illisible est signalée.
+"""
+import os
+import pathlib
+import subprocess
+import tempfile
+import time
+import types
+import unittest
+from unittest import mock
+
+from ameesh import housekeeping as hk, platform
+
+
+def git(repo, *args):
+    subprocess.run(["git", "-C", str(repo), *args], check=True,
+                   capture_output=True)
+
+
+class PaquetCacheGuardsTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.base = pathlib.Path(self.temp.name)
+        self.root = self.base / "cache"
+        self.root.mkdir()
+        self.repo = self.base / "repository"
+        self.repo.mkdir()
+        git(self.repo, "init", "-q")
+        git(self.repo, "-c", "user.name=test", "-c", "user.email=test@example.invalid",
+            "commit", "-qm", "init", "--allow-empty")
+        self.now = time.time() + 90000
+        self.procs = mock.Mock()
+        self.procs.get.return_value = platform.UserPaths(available=True)
+
+    def sweep(self, dry_run=False, repos="default"):
+        repos = [str(self.repo)] if repos == "default" else repos
+        with mock.patch.object(hk, "tmp_holder", return_value=""):
+            return hk.paquet_cache_sweep(hk.Policy(), dry_run=dry_run,
+                                         now=self.now, root=str(self.root),
+                                         procs=self.procs, repos=repos)
+
+    def _fixture_repo(self, path):
+        path.mkdir(parents=True)
+        git(path, "init", "-q")
+        (path / "fixture.txt").write_text("fixture")
+        git(path, "-c", "user.name=test",
+            "-c", "user.email=test@example.invalid", "add", "fixture.txt")
+        git(path, "-c", "user.name=test",
+            "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture")
+        return path
+
+    def test_stale_fixtures_removed_and_registered_worktrees_kept(self):
+        live = self.root / "paquet-auto-live"
+        git(self.repo, "worktree", "add", "-q", "--detach", str(live))
+        missing = self.root / "paquet-auto-missing"
+        git(self.repo, "worktree", "add", "-q", "--detach", str(missing))
+        (missing / ".git").unlink()     # Git le liste encore
+        primary = self._fixture_repo(self.root / "ameesh-test-fixture")
+        nested = self.root / "nested-fixture"
+        (nested / "repo").mkdir(parents=True)
+        git(nested / "repo", "init", "-q")
+        (nested / "repo" / "file").write_text("nested")
+        nameonly = self.root / "paquet-auto-nameonly"
+        nameonly.mkdir()
+        (nameonly / "attendus.txt").write_text("x")
+        broken = self.root / "paquet-auto-broken"
+        broken.mkdir()
+        (broken / ".git").write_text("gitdir: /nonexistent/repo/.git/worktrees/x\n")
+        stale_repo = self._fixture_repo(self.root / "paquet-4217-check-fixture")
+        stale_wt = self.root / "paquet-auto-unite-stale"
+        git(stale_repo, "worktree", "add", "-q", "--detach", str(stale_wt))
+
+        planned = self.sweep(dry_run=True)
+        suppressed = {x["path"] for x in planned["plan"]
+                      if x["action"] == "suppression"}
+        for path in (primary, nested, nameonly, broken, stale_wt):
+            self.assertIn(str(path), suppressed)
+        kept = {x["path"]: x["detail"] for x in planned["plan"]
+                if x["action"] == "garde"}
+        self.assertIn(str(live), kept)
+        self.assertIn(str(missing), kept)
+        self.assertIn("git worktree list", kept[str(live)])
+        self.assertIn("git worktree list", kept[str(missing)])
+        self.assertTrue(primary.exists())
+
+        result = self.sweep()
+        for path in (primary, nested, nameonly, broken, stale_repo, stale_wt):
+            self.assertFalse(path.exists(), path)
+        self.assertTrue(live.exists())
+        self.assertTrue(missing.exists())
+        self.assertTrue(self.repo.exists())
+        deleted = {x["path"] for x in result["entries"]
+                   if x["action"] == "deleted"}
+        self.assertIn(str(primary), deleted)
+        self.assertIn(str(broken), deleted)
+
+    def test_missing_marker_kept_only_when_repos_unknown(self):
+        ambiguous = self.root / "paquet-auto-nameonly"
+        ambiguous.mkdir()
+        (ambiguous / "prets.txt").write_text("x")
+        orphan = self.root / "orphan"
+        orphan.mkdir()
+        result = self.sweep(repos=None)
+        self.assertTrue(ambiguous.exists())
+        self.assertFalse(orphan.exists())
+        garde = {x["path"]: x["detail"] for x in result["plan"]
+                 if x["action"] == "garde"}
+        self.assertIn(str(ambiguous), garde)
+        self.assertIn("non vérifiable", garde[str(ambiguous)])
+
+    def test_unreadable_entry_is_reported_then_repaired_for_owner(self):
+        unreadable = self.root / "unreadable-fixture"
+        work = unreadable / "home" / "runner" / "_work"
+        work.mkdir(parents=True)
+        (work / "hidden.txt").write_text("hidden")
+
+        def restore():
+            for dirpath, dirnames, filenames in os.walk(unreadable):
+                os.chmod(dirpath, 0o700)
+                for name in dirnames + filenames:
+                    try:
+                        os.chmod(os.path.join(dirpath, name), 0o700)
+                    except OSError:
+                        pass
+            try:
+                os.chmod(unreadable, 0o700)
+            except OSError:
+                pass
+        os.chmod(work, 0o311)
+        self.addCleanup(restore)
+
+        planned = self.sweep(dry_run=True)
+        garde = {x["path"]: x["detail"] for x in planned["plan"]
+                 if x["action"] == "garde"}
+        self.assertIn(str(unreadable), garde)
+        self.assertIn("illisible", garde[str(unreadable)])
+        self.assertTrue(any(str(unreadable) in line
+                            for line in planned["skipped"]))
+        self.assertTrue(unreadable.exists())
+
+        result = self.sweep()
+        self.assertFalse(unreadable.exists())
+        deleted = [x for x in result["entries"]
+                   if x["path"] == str(unreadable) and x["action"] == "deleted"]
+        self.assertEqual(len(deleted), 1)
+        self.assertIn("réparés", deleted[0]["detail"])
+
+    def test_foreign_owner_entry_is_reported_not_deleted(self):
+        foreign = self.root / "foreign-owned"
+        foreign.mkdir()
+        (foreign / "file").write_text("x")
+        other = foreign.stat().st_uid + 1
+        real_lstat = os.lstat
+
+        def lstat(path):
+            st = real_lstat(path)
+            if os.path.abspath(path) == str(foreign):
+                return types.SimpleNamespace(
+                    st_uid=other, st_mode=st.st_mode, st_mtime=st.st_mtime,
+                    st_ctime=st.st_ctime)
+            return st
+        with mock.patch.object(hk.os, "lstat", side_effect=lstat):
+            result = self.sweep()
+        self.assertTrue(foreign.exists())
+        garde = {x["path"]: x["detail"] for x in result["plan"]
+                 if x["action"] == "garde"}
+        self.assertIn(str(foreign), garde)
+        self.assertIn("uid %d" % other, garde[str(foreign)])
+        self.assertTrue(any(str(foreign) in line for line in result["skipped"]))
+
+    def test_incomplete_git_inspection_is_reported_and_kept(self):
+        directory = self.root / "nested-incomplete"
+        directory.mkdir()
+        (directory / "file").write_text("x")
+        with mock.patch.object(hk, "_git_copies_report",
+                               return_value=([], "more than 10000 directories")):
+            result = self.sweep()
+        self.assertTrue(directory.exists())
+        garde = {x["path"]: x["detail"] for x in result["plan"]
+                 if x["action"] == "garde"}
+        self.assertIn(str(directory), garde)
+        self.assertIn("incomplète", garde[str(directory)])
+
+
+if __name__ == "__main__":
+    unittest.main()
