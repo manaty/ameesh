@@ -133,15 +133,18 @@ du débit (`~*`, `roadmap\s*:`) : casse et blancs libres, sinon le sommeil et
 la règle 1 verraient moins que le débit (revue B).
 
 #10955 : la note d'épuisement n'est pas un état final. À chaque passe, si un
-lot ouvert du projet créé après elle n'y est pas nommé (`#N`) ou si un lot
-qu'elle nomme a été livré depuis, le pilote reçoit une alerte `note périmée :
-#N` (courrier et journal du lot de découpage, une fois par ensemble de faits
-nouveaux) pour réexaminer la note. L'état `roadmap:` et le sommeil gardent
-leur règle propre : l'alerte ne rouvre ni ne rendort à la place du pilote.
-#10969 : les véhicules de paquet (source `paquet-horaire` #3845, branche
-`integration/**`, titre de porteur horaire) sont ignorés par les deux
-lectures (`created` et `delivered`) : la coupure d'un paquet n'est pas un
-fait nouveau pour la note.
+lot libre du projet (créé sans assignee, démarrable) est né après elle sans y
+être nommé, le pilote reçoit une alerte `note périmée : #N` (courrier et
+journal du lot de découpage) pour réexaminer la note. #11120 : un lot déjà
+attribué ou une livraison seule ne réveille pas le pilote ; les lots libres
+observés dans une fenêtre de 30 min (`STALE_BATCH_S`) sont regroupés en un
+seul courrier qui les liste, l'état de la fenêtre vivant dans l'état du
+notifieur (`STALE_STATE_KEY`), et les lots déjà annoncés ne sont pas répétés.
+L'état `roadmap:` et le sommeil gardent leur règle propre : l'alerte ne
+rouvre ni ne rendort à la place du pilote. #10969 : les véhicules de paquet
+(source `paquet-horaire` #3845, branche `integration/**`, titre de porteur
+horaire) sont ignorés par les deux lectures (`created` et `delivered`) : la
+coupure d'un paquet n'est pas un fait nouveau pour la note.
 
 #8199 : le **mouvement** du lot de découpage (§2.2, repli) se lit sur les
 mêmes notes que la feuille de route : seule une note `roadmap:` du pilote
