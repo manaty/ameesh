@@ -756,6 +756,8 @@ _STAGING_SQL = """
 #: `observed_version` (nouveaux producteurs).
 _SIGNAL_ALERTS_SQL = """
     SELECT data->>'key' AS cle,
+           data->>'alert' AS alerte,
+           data->>'lot' AS lot,
            data->>'host' AS hote,
            data->>'emitter_host' AS hote_emetteur,
            data->>'revision' AS revision,
@@ -1338,6 +1340,14 @@ def build(*, project: str = DEFAULT_PROJECT, at: float,
         signals, scopes, refused = _envelopes(
             signal_alerts, project=project, environment=environment,
             received_at=iso_z(at))
+    alert_rows = {}
+    if signal_alerts is not None:
+        import hashlib
+        for row in signal_alerts:
+            key = row.get("cle")
+            if isinstance(key, str) and key.strip():
+                native = key if len(key) == 64 and all(c in "0123456789abcdef" for c in key) else hashlib.sha256(key.encode("utf-8")).hexdigest()
+                alert_rows[native] = row
     summary = (repair_signals.summary(signals) if signals is not None
                else None)
     if signals is None:
@@ -1386,7 +1396,11 @@ def build(*, project: str = DEFAULT_PROJECT, at: float,
             "alertes_par_type": alert_types,
             "alertes_sans_reference_lot": alert_without,
             "qualifications": (repair_triage.summary(
-                repair_triage.qualify(signal) for signal in signals)
+                repair_triage.qualify_alert(
+                    signal, kind=alert_rows.get(signal.native_id, {}).get("alerte") or "",
+                    lot=alert_rows.get(signal.native_id, {}).get("lot"),
+                    host=alert_rows.get(signal.native_id, {}).get("hote") or "")
+                for signal in signals)
                 if signals is not None else None),
         },
         "A3": {
