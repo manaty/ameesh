@@ -212,6 +212,35 @@ class PaquetCacheGuardsTest(unittest.TestCase):
         self.assertTrue(any("entrée illisible sous la racine worktree" in line
                             for line in result["skipped"]))
 
+    def test_broken_worktree_pointer_is_dead_not_unreadable_repo(self):
+        entry = self._fixture_repo(self.root / "fixture-entry")
+        dead = self.base / "dead-worktree"
+        dead.mkdir()
+        (dead / ".git").write_text(
+            "gitdir: %s/.git/worktrees/gone\n" % (self.base / "deleted-repo"))
+        roots = self.base / "roots"
+        roots.mkdir()
+        dead_child = roots / "impl06-old"
+        dead_child.mkdir()
+        (dead_child / ".git").write_text(
+            "gitdir: %s/.git/worktrees/gone\n" % (self.base / "deleted-repo"))
+        policy = hk.Policy(worktree_roots=(str(roots),))
+        planned = self.sweep(dry_run=True, repos=[str(self.repo), str(dead)],
+                             policy=policy)
+        suppressed = {x["path"] for x in planned["plan"]
+                      if x["action"] == "suppression"}
+        self.assertIn(str(entry), suppressed)
+        self.assertFalse(any("non vérifiable" in x["detail"]
+                             for x in planned["plan"]
+                             if x["action"] == "garde"))
+        self.assertFalse(any("dépôt illisible" in line
+                             for line in planned["skipped"]))
+        result = self.sweep(repos=[str(self.repo), str(dead)], policy=policy)
+        self.assertFalse(entry.exists())
+        deleted = {x["path"] for x in result["entries"]
+                   if x["action"] == "deleted"}
+        self.assertIn(str(entry), deleted)
+
     def test_unreadable_entry_is_reported_then_repaired_for_owner(self):
         unreadable = self.root / "unreadable-fixture"
         work = unreadable / "home" / "runner" / "_work"
