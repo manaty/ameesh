@@ -181,6 +181,9 @@ class Pair:
     declared: bool = False
     #: #10479 : candidat d'un processus élu sans en détenir le bail
     standby: bool = False
+    #: #11143 : les autres commits observés qui doivent aussi contenir ce
+    #: qu'on attend (le lien installé de l'adaptateur), hors du schéma JSON.
+    also: tuple[str, ...] = ()
 
     def to_dict(self) -> dict:
         return {"host": self.host, "component": self.component,
@@ -476,7 +479,8 @@ def build(registry: dc.Registry, hosts, observations: dict,
                 placement=component.placement, executor=component.executor,
                 alert=(observation.alert if observation else None),
                 online=entry.online,
-                declared=bool(observation and observation.declared)))
+                declared=bool(observation and observation.declared),
+                also=(tuple(observation.also) if observation else ())))
     return Report(release, tuple(pairs), stable=stable, reason=reason,
                   now=now, registry_digest=registry.digest,
                   previous=tuple(releases), hosts=tuple(entries))
