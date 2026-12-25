@@ -1808,19 +1808,31 @@ def _quantiles(values: list[float]) -> dict:
             "max_s": max(values) if values else None}
 
 
+#: sentinelle d'un appelant sans lecture de preuves (calcul pur des tests)
+_PROOFS_OMITTED = object()
+
+
 def _reproduction_reminders(items: Iterable[Mapping[str, Any]],
                             plans: Mapping[int, Mapping[str, Any]] | None,
-                            now: float) -> list[dict] | None:
-    """#10397 (R3) : les lots de défaut ouverts sans plan complet, un par lot.
+                            now: float, *, freezes: Mapping[int, str] | None = None,
+                            proofs: Mapping[int, Any] | None | object
+                            = _PROOFS_OMITTED) -> list[dict] | None:
+    """#10397 (R3) : les lots de défaut ouverts sans plan complet ou, gelés,
+    sans preuve A8 probante pour le gel courant (#11145), un par lot.
 
     Le rappel est **informatif** : il n'entre ni dans `slow_waits` ni dans la
-    sortie 2 de `--check`, et ne retient ni gel ni paquet. `plans=None` dit
-    une lecture en échec : le rappel reste inconnu, jamais un faux rappel.
-    Un plan incomplet rappelle son lot une seule fois, avec son état.
+    sortie 2 de `--check`, et ne retient ni gel ni paquet. `plans=None` ou
+    `proofs=None` dit une lecture en échec : le rappel reste inconnu, jamais
+    un faux rappel. Un plan incomplet rappelle son lot une seule fois, avec
+    son état ; un plan au schéma complet mais non encore gelé n'est pas
+    rappelé (aucune preuve n'est possible avant le gel) ; une fois gelé, une
+    preuve absente, périmée ou non probante rappelle `work repair-proof`.
     """
-    if plans is None:
+    if plans is None or proofs is None:
         return None
-    from . import reproduction_plan
+    from . import repair_proof, reproduction_plan
+    freezes = freezes or {}
+    known_proofs = {} if proofs is _PROOFS_OMITTED else proofs
     out = []
     seen: set[int] = set()
     for row in items:
@@ -1832,20 +1844,32 @@ def _reproduction_reminders(items: Iterable[Mapping[str, Any]],
         if str(row.get("state") or "") in lifecycle.COMPLETED:
             continue
         evidence = plans.get(ident)
-        if evidence is not None and reproduction_plan.is_complete(evidence):
-            continue
+        missing_proof = False
+        if evidence is not None and not reproduction_plan.validate(evidence):
+            freeze = str(freezes.get(ident) or "").strip().lower()
+            if not freeze:
+                continue
+            if reproduction_plan.complete(evidence, known_proofs.get(ident),
+                                          freeze):
+                continue
+            missing_proof = True
         seen.add(ident)
         created = float(row.get("created_ts") or 0.0)
+        gesture = (("déposer la preuve A8 de reproduction "
+                    "(`%s`)" % repair_proof.command_hint(ident))
+                   if missing_proof else
+                   ("déposer son plan de reproduction structuré "
+                    "(`ameesh work reproduction-plan %d ...`)" % ident))
         out.append({
             "lot": ident,
             "title": str(row.get("title") or ""),
             "app": str(row.get("app") or ""),
             "state": str(row.get("state") or ""),
             "assignee": row.get("assignee") or None,
-            "incomplete_plan": evidence is not None,
+            "incomplete_plan": evidence is not None and not missing_proof,
+            "missing_proof": missing_proof,
             "age_s": max(0.0, now - created) if created else None,
-            "gesture": ("déposer son plan de reproduction structuré "
-                        "(`ameesh work reproduction-plan %d ...`)" % ident),
+            "gesture": gesture,
         })
     out.sort(key=lambda row: (-float(row.get("age_s") or 0.0), row["lot"]))
     return out
@@ -1888,7 +1912,8 @@ def build(*, items: Iterable[Mapping[str, Any]],
           next_packet: float | None = None,
           verdict_family=None,
           canon_repos: Iterable[str] = (),
-          plans: Mapping[int, Mapping[str, Any]] | None = None) -> dict:
+          plans: Mapping[int, Mapping[str, Any]] | None = None,
+          proofs: Mapping[int, Any] | None | object = _PROOFS_OMITTED) -> dict:
     """Le rapport de débit, calculé sans I/O (témoins et tests).
 
     `canon_repos` (#10406) : les dépôts `owner/repo` des canons lisibles
@@ -3718,7 +3743,14 @@ def build(*, items: Iterable[Mapping[str, Any]],
         zone=zone, now=now)
 
     # -- total et sortie -----------------------------------------------------
-    reproduction_reminders = _reproduction_reminders(by_id.values(), plans, now)
+    freezes = {}
+    for ident, lot_milestones in milestones_by_lot.items():
+        freeze = _latest_freeze(lot_milestones)
+        sha = str((freeze or {}).get("sha") or "").strip().lower()
+        if sha:
+            freezes[int(ident)] = sha
+    reproduction_reminders = _reproduction_reminders(
+        by_id.values(), plans, now, freezes=freezes, proofs=proofs)
     totals = {
         "lots": len(by_id),
         "qa": len(qa),
@@ -4990,6 +5022,17 @@ def _read(db, *, cfg, now, hours, wait_s, ci_hours, ci_slow_s, canons,
         plans = None
         unreadable.append("reproduction plans unreadable: %s"
                           % " ".join(str(exc).split())[:200])
+    # #11145 (A8) : les dernières preuves A8 des lots lus, pour que le rappel
+    # d'un lot gelé exige la preuve probante du gel courant. Une lecture en
+    # échec est nommée et laisse le rappel inconnu, jamais complaisant.
+    proofs: dict[int, object] | None = {}
+    try:
+        from . import repair_proof
+        proofs = repair_proof.latest_for_ids(db, plan_ids)
+    except Exception as exc:  # noqa: BLE001 - lecture nommée, jamais devinée
+        proofs = None
+        unreadable.append("repair proofs unreadable: %s"
+                          % " ".join(str(exc).split())[:200])
     # #6215 : une seule lecture des notes de feuille de route, partagée par
     # `build` (hold couvert par l'épuisement) et par la capacité. La règle de
     # verdict est celle de `file_decoupage.roadmap_state`, jamais une copie.
@@ -5310,7 +5353,7 @@ def _read(db, *, cfg, now, hours, wait_s, ci_hours, ci_slow_s, canons,
                    host_closed_since=host_closed_since, zone=zone,
                    next_packet=next_packet, verdict_family=verdict_family,
                    canon_repos=_canon_repos(cfg, unreadable),
-                   plans=plans)
+                   plans=plans, proofs=proofs)
     annotate_candidate_causes(db, cfg, report, milestones, unreadable)
     report["capacity"] = read_capacity(db, cfg=cfg, now=now, hours=hours, turns=turns,
                                        canons=canons, unreadable=unreadable,
@@ -5804,8 +5847,9 @@ def format_text(report: Mapping[str, Any]) -> str:
         for row in plan_reminders[:20]:
             lines.append("  #%-6d %-10s %8s  %-22s %s"
                          % (int(row.get("lot") or 0),
-                            "bug" + (" (incomplet)" if row.get("incomplete_plan")
-                                     else ""),
+                            "bug" + (" (preuve)" if row.get("missing_proof")
+                                     else " (incomplet)"
+                                     if row.get("incomplete_plan") else ""),
                             _duration(row.get("age_s")),
                             str(row.get("assignee") or "—")[:22],
                             str(row.get("title") or "")[:48]))

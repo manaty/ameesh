@@ -11,7 +11,7 @@ import json
 import time
 import unittest
 
-from ameesh import (fire, repair_proof as rpf, repair_report,
+from ameesh import (debit, fire, repair_proof as rpf, repair_report,
                     reproduction_plan as rp, storage, work)
 from ameesh import review_designation_pg as designation
 
@@ -64,12 +64,26 @@ class PlanCompleteTest(unittest.TestCase):
         value = plan()
         # le schéma du plan reste valide (dépôt, A6/A7)
         self.assertEqual(rp.validate(value), [])
-        self.assertTrue(rp.is_complete(value))
+        # le plan seul n'est jamais « complet » au sens R3/A8
+        self.assertFalse(rp.is_complete(value))
+        self.assertFalse(rp.complete(value))
         # la complétude R4/A8 exige une preuve rouge base → vert gel
         self.assertFalse(rp.is_complete(value, proof=None, freeze_sha=FROZEN))
         self.assertFalse(rp.complete(value, None, FROZEN))
         errors = rp.validate(value, proof=None, freeze_sha=FROZEN)
         self.assertTrue(any("preuve" in error for error in errors))
+
+    def test_le_gel_courant_est_explicite_jamais_celui_de_la_preuve(self):
+        value = plan()
+        good = proof(the_plan=value)
+        # #11145 (B #58439) : sans gel courant fourni, la preuve ne se
+        # déclare pas son propre gel : un regel ne peut pas passer pour courant.
+        self.assertFalse(rp.is_complete(value, proof=good))
+        self.assertFalse(rp.complete(value, good))
+        errors = rp.validate(value, proof=good)
+        self.assertTrue(any("gel courant" in error for error in errors))
+        # un gel courant différent de celui déclaré par la preuve est périmé
+        self.assertFalse(rp.complete(value, good, OTHER))
 
     def test_preuve_probante_rend_le_plan_complet(self):
         value = plan()
@@ -100,6 +114,66 @@ class PlanCompleteTest(unittest.TestCase):
         good = proof(the_plan=value)
         self.assertEqual(rpf.classify(good, freeze_sha=FROZEN, plan=value),
                          rpf.PROVEN)
+
+
+class DebitReminderTest(unittest.TestCase):
+    """Le rappel du débit exige la preuve probante du gel courant quand le
+    plan est complet (B #58439 : `debit` ne fournissait aucune preuve)."""
+
+    @staticmethod
+    def item(ident=1):
+        return {"id": ident, "title": "lot %d" % ident, "app": "ameesh",
+                "type": "bug", "state": "build", "assignee": "dev",
+                "created_ts": 0.0}
+
+    @staticmethod
+    def milestone(sha=FROZEN):
+        return {"work_item_id": 1, "id": 9, "kind": "frozen", "sha": sha,
+                "at_ts": time.time()}
+
+    def build(self, plans, proofs, milestones=None):
+        return debit.build(
+            items=[self.item(1)], milestones=milestones if milestones is not None
+            else [self.milestone()],
+            events=[], agents=[], turns=[], merges=[], ci_runs=[], jobs=[],
+            now=time.time(), installed="2.24.1",
+            devices={"names": [], "phrases": [], "sources": [], "unreadable": []},
+            hours=6, wait_s=2 * 3600, ci_hours=24, ci_slow_s=30 * 60,
+            plans=plans, proofs=proofs)
+
+    def test_plan_gelé_sans_preuve_reste_rappelé_pour_la_preuve(self):
+        value = plan(1)
+        report_obj = self.build({1: value}, {})
+        reminders = report_obj["reproduction_reminders"]
+        self.assertEqual([row["lot"] for row in reminders], [1])
+        self.assertTrue(reminders[0]["missing_proof"])
+        self.assertIn(rpf.command_hint(1), reminders[0]["gesture"])
+        self.assertNotIn(rp.COMMAND, reminders[0]["gesture"])
+        self.assertIn("bug (preuve)", debit.format_text(report_obj))
+
+    def test_preuve_probante_pour_le_gel_retire_le_rappel(self):
+        value = plan(1)
+        report_obj = self.build({1: value}, {1: proof(1, the_plan=value)})
+        self.assertEqual(report_obj["reproduction_reminders"], [])
+
+    def test_preuve_d_un_autre_gel_ou_non_probante_rappelle_encore(self):
+        value = plan(1)
+        for candidate in (proof(1, the_plan=value, sha=OTHER),
+                          proof(1, the_plan=value, before=rpf.GREEN)):
+            with self.subTest(candidate=candidate["verdict"]):
+                reminders = self.build(
+                    {1: value}, {1: candidate})["reproduction_reminders"]
+                self.assertEqual([row["lot"] for row in reminders], [1])
+                self.assertTrue(reminders[0]["missing_proof"])
+
+    def test_plan_sans_gel_n_est_pas_rappelé_pour_la_preuve(self):
+        report_obj = self.build({1: plan(1)}, {}, milestones=[])
+        self.assertEqual(report_obj["reproduction_reminders"], [])
+
+    def test_preuves_illisibles_laissent_le_rappel_inconnu(self):
+        report_obj = self.build({1: plan(1)}, None)
+        self.assertIsNone(report_obj["reproduction_reminders"])
+        self.assertIsNone(report_obj["totals"]["reproduction_reminders"])
 
 
 class ReportTest(unittest.TestCase):
@@ -225,6 +299,13 @@ class FreezeReminderTest(PgTestCase):
         reminder = rp.missing_reminder(self.db, lot)
         self.assertIn(rp.command_hint(lot), reminder)
         self.assertNotIn(rpf.command_hint(lot), reminder)
+
+    def test_dernieres_preuves_lues_par_lot(self):
+        lot = self.bug()
+        self.store_proof(lot, self.freeze(lot, FROZEN), proof(lot))
+        latest = rpf.latest_for_ids(self.db, [lot, lot, 999999999])
+        self.assertEqual(set(latest), {lot})
+        self.assertEqual(latest[lot]["verdict"], rpf.PROVEN)
 
     def test_hors_defaut_ou_base_illisible_ne_rappelle_rien(self):
         evo = work.add(self.db, title="évolution", app="ameesh",

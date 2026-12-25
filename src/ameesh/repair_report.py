@@ -669,13 +669,14 @@ _PROOF_SQL = """
 """
 
 #: R5 (#10399) : la lecture A7 — un lot de défaut de la cohorte par ligne,
-#: avec son dernier gel, son dernier plan et les derniers verdicts (un par
-#: relecteur) jusqu'à l'instant du relevé. Les verdicts sont lus par
-#: `DISTINCT ON` avant le gel de l'instant : un verdict postérieur au relevé
-#: n'entre pas. L'empreinte `diff` (#4173) est du domaine dev : le noyau la
-#: lit par le contrat de stockage (`work_footprints.for_items`) et l'attache
-#: après coup, jamais par un SQL propre (test_7650). Le LEFT JOIN garde les
-#: lots sans plan, sans gel ou sans avis.
+#: avec son dernier gel, son dernier plan, sa dernière preuve A8 (#11145) et
+#: les derniers verdicts (un par relecteur) jusqu'à l'instant du relevé. Les
+#: verdicts sont lus par `DISTINCT ON` avant le gel de l'instant : un verdict
+#: postérieur au relevé n'entre pas. L'empreinte `diff` (#4173) est du domaine
+#: dev : le noyau la lit par le contrat de stockage
+#: (`work_footprints.for_items`) et l'attache après coup, jamais par un SQL
+#: propre (test_7650). Le LEFT JOIN garde les lots sans plan, sans preuve,
+#: sans gel ou sans avis.
 _AUTHORITY_SQL = """
     WITH cohort AS (
       SELECT id
@@ -697,6 +698,7 @@ _AUTHORITY_SQL = """
            f.sha AS freeze_sha,
            r.evidence AS plan,
            g.evidence AS plan_at_freeze,
+           p.evidence AS proof,
            v.verdicts AS verdicts
       FROM cohort c
       LEFT JOIN LATERAL (
@@ -719,6 +721,12 @@ _AUTHORITY_SQL = """
            AND evidence->>'schema' = %s AND created_at <= f.at
          ORDER BY id DESC LIMIT 1
       ) g ON true
+      LEFT JOIN LATERAL (
+        SELECT evidence FROM work_item_events
+         WHERE work_item_id = c.id AND evidence IS NOT NULL
+           AND evidence->>'schema' = %s AND created_at <= to_timestamp(%s)
+         ORDER BY id DESC LIMIT 1
+      ) p ON true
       LEFT JOIN LATERAL (
         SELECT jsonb_agg(jsonb_build_object(
                    'sha', l.sha, 'verdict', l.verdict, 'actor', l.actor)
@@ -871,7 +879,8 @@ def read(db, *, project: str = DEFAULT_PROJECT, now: Any = None,
                           at, reproduction_plan.SCHEMA, at)),
             (_AUTHORITY_SQL, (project, start_ts, end_ts, at, at,
                               reproduction_plan.SCHEMA, at,
-                              reproduction_plan.SCHEMA)),
+                              reproduction_plan.SCHEMA,
+                              repair_proof.SCHEMA, at)),
         ])
         journal_summary = storage.of(tx).repair_signals.summary(
             project=project, since=start_ts, until=end_ts)
@@ -1359,9 +1368,10 @@ def build(*, project: str = DEFAULT_PROJECT, at: float,
     (appelant N-1), A8 reste inconnu ; une lecture partielle aussi.
 
     `authority` (#10399, R5) est la lecture A7 : une ligne par lot de défaut
-    de la cohorte, `{work_item_id, freeze_sha, plan, diff_heads,
+    de la cohorte, `{work_item_id, freeze_sha, plan, proof, diff_heads,
     diff_paths, verdicts}`. Sans elle (appelant N-1), A7 reste inconnu ; une
-    lecture partielle aussi.
+    lecture partielle aussi. Depuis #11145, `proof` (dernière preuve A8)
+    alimente la complétude R3 pour le gel courant.
     """
     if end <= start:
         raise RepairReportError("fenêtre vide ou inversée")

@@ -30,13 +30,15 @@ Le dépôt se fait sur un lot `type='bug'` uniquement ; un lot d'évolution est
 refusé avant toute écriture.
 
 #11145 (A8) : la complétude du plan R3 exige désormais la preuve R4
-(`repair_proof`) — rouge sur l'arbre de base puis vert sur l'arbre gelé, pour
-le dernier gel et le plan courant. `validate(evidence)` seul garde la
-validation du plan (dépôt, lecteurs A6/A7) ; dès qu'une preuve est fournie
-(`validate(evidence, proof=..., freeze_sha=...)`, `is_complete(...)`,
-`complete(...)`), son verdict `probante` est exigé. Le rappel d'un lot gelé
-nomme `ameesh work repair-proof` quand la preuve manque, sans jamais retenir
-le gel, un avis, un paquet ou une fusion (canon §3, observation seule).
+(`repair_proof`) — rouge sur l'arbre de base puis vert sur l'arbre gelé — pour
+le **gel courant** et le plan courant. `is_complete(evidence, proof,
+freeze_sha)` et `complete(...)` l'exigent ; le gel `freeze_sha` est obligatoire
+et jamais déduit de la preuve elle-même (un regel ne peut pas passer pour
+courant). `validate(evidence)` seul garde la validation du schéma du plan là
+où elle est nécessaire (dépôt, couverture A6, classement d'une preuve). Le
+rappel d'un lot gelé nomme `ameesh work repair-proof` quand la preuve manque,
+sans jamais retenir le gel, un avis, un paquet ou une fusion (canon §3,
+observation seule).
 """
 from __future__ import annotations
 
@@ -215,13 +217,15 @@ def _proof_errors(evidence: Any, proof: Any,
     circulaire entre les deux modules.
     """
     from . import repair_proof
+    current = str(freeze_sha or "").strip().lower()
+    if not current:
+        # le gel courant est un contexte de l'appelant, jamais celui que la
+        # preuve se déclare : accepter son propre gel masquerait un regel.
+        return ["preuve: gel courant requis (un gel explicite, jamais celui "
+                "de la preuve)"]
     raw = _decoded(proof)
-    if freeze_sha is None and isinstance(raw, Mapping):
-        freeze = raw.get("freeze")
-        if isinstance(freeze, Mapping):
-            freeze_sha = str(freeze.get("sha") or "").strip().lower() or None
     plan = _decoded(evidence)
-    state = repair_proof.classify(raw, freeze_sha=freeze_sha, plan=plan)
+    state = repair_proof.classify(raw, freeze_sha=current, plan=plan)
     if state == repair_proof.PROVEN:
         return []
     if state == repair_proof.ABSENT:
@@ -306,22 +310,23 @@ def validate(evidence: Any, proof: Any = _NO_PROOF,
     return errors
 
 
-def is_complete(evidence: Any, proof: Any = _NO_PROOF,
+def is_complete(evidence: Any, proof: Any = None,
                 freeze_sha: str | None = None) -> bool:
-    """Le plan est-il complet et lisible ? (un plan absent ne l'est pas).
+    """Le plan est-il complet au sens R3/A8 ?
 
-    Sans `proof`, c'est la complétude du plan seul (R3, schéma). Avec
-    `proof=...`, la preuve R4 doit être probante pour ce plan et
-    `freeze_sha` (#11145).
+    Schéma valide **et** preuve R4 probante (rouge sur l'arbre de base puis
+    vert sur l'arbre gelé) pour le plan courant et le gel courant
+    `freeze_sha`, qui est obligatoire (#11145). Un plan seul, une preuve
+    absente, périmée ou d'un autre gel ne sont pas complets ; le schéma seul
+    se lit par `validate(evidence)`.
     """
     return not validate(evidence, proof=proof, freeze_sha=freeze_sha)
 
 
 def complete(evidence: Any, proof: Any = None,
              freeze_sha: str | None = None) -> bool:
-    """Le plan est-il complet au sens A8 : schéma valide **et** preuve R4
-    probante (rouge sur la base, vert sur le gel) pour `freeze_sha`."""
-    return is_complete(evidence, proof=proof, freeze_sha=freeze_sha)
+    """Alias explicite de `is_complete` : plan R3 complet avec preuve A8."""
+    return is_complete(evidence, proof, freeze_sha)
 
 
 def proof_errors(evidence: Any, proof: Any = None,
@@ -427,7 +432,7 @@ def missing_reminder(db, lot: int, item: Mapping[str, Any] | None = None) -> str
         if not item or item.get("type") != "bug":
             return ""
         plan = latest_for(db, [ident]).get(ident)
-        if not is_complete(plan):
+        if validate(plan):
             return ("lot de défaut #%d sans plan de reproduction complet (R3, "
                     "non bloquant) : `%s`" % (ident, command_hint(ident)))
         # #11145 : un lot de défaut gelé sans preuve R4 probante rappelle la

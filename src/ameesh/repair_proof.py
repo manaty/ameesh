@@ -217,8 +217,9 @@ def counts(rows: Iterable[Mapping[str, Any]],
                          plan=row.get("plan"))
         tally[state] += 1
         # #11145 : la part A8 se mesure sur les lots qui portent un plan R3
-        # complet (schéma), pas sur la seule cohorte entière.
-        if reproduction_plan.is_complete(row.get("plan")):
+        # au schéma complet, pas sur la seule cohorte entière ; la preuve
+        # probante exige déjà le gel courant et le plan courant.
+        if not reproduction_plan.validate(row.get("plan")):
             lots_avec_plan += 1
             if state == PROVEN:
                 probantes_sur_plans += 1
@@ -376,6 +377,27 @@ def latest_for(db, lot: int) -> Any:
         " AND evidence IS NOT NULL AND evidence->>'schema' = %s"
         " ORDER BY id DESC LIMIT 1", (int(lot), SCHEMA))
     return _decoded(rows[0]["evidence"]) if rows else None
+
+
+def latest_for_ids(db, ids: Iterable[int]) -> dict[int, Any]:
+    """La dernière preuve de chaque lot, `{lot: evidence}` en une lecture."""
+    idents = sorted({int(ident) for ident in ids})
+    if not idents:
+        return {}
+    rows = db.query(
+        """
+        SELECT DISTINCT ON (e.work_item_id)
+               e.work_item_id, e.evidence
+          FROM work_item_events e
+         WHERE e.work_item_id = ANY(string_to_array(%s, ',')::bigint[])
+           AND e.evidence IS NOT NULL
+           AND e.evidence->>'schema' = %s
+         ORDER BY e.work_item_id, e.id DESC
+        """,
+        (",".join(str(ident) for ident in idents), SCHEMA),
+    )
+    return {int(row["work_item_id"]): _decoded(row.get("evidence"))
+            for row in rows or ()}
 
 
 def _latest_freeze(db, lot: int) -> dict[str, Any] | None:

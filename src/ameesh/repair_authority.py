@@ -42,9 +42,13 @@ lot dont tous les derniers verdicts liés au gel sont `ok` compte dans
 que `diffs_changes_apres_avis` plus `diffs_hors_perimetre`, plan ou non.
 
 Un lot **sans plan complet** reste inconnu (`sans-plan`, `plan-incomplet`),
-jamais zéro : rien ne dit quel périmètre était autorisé. Un lot sans gel, sans
-avis, ou dont l'empreinte `diff` n'est pas celle de la tête gelée reste
-également inconnu pour la mesure concernée.
+jamais zéro : rien ne dit quel périmètre était autorisé. Depuis #11145, un
+plan R3 n'est complet qu'avec sa preuve A8 probante pour le gel courant
+(`reproduction_plan.is_complete(plan, proof, freeze_sha)`) : une preuve
+absente, périmée ou non probante laisse le plan incomplet et A7 inconnu, sans
+retenir aucun geste. Un lot sans gel, sans avis, ou dont l'empreinte `diff`
+n'est pas celle de la tête gelée reste également inconnu pour la mesure
+concernée.
 
 Aucune écriture, aucune admission, aucune réparation automatique, aucune
 condition de porte : ce module est un lecteur de la tranche 1 (observation
@@ -190,9 +194,13 @@ def facts(row: Mapping[str, Any] | None) -> dict[str, Any]:
     if not isinstance(row, Mapping):
         row = {}
     plan = _decoded(row.get("plan"))
-    plan_complete = (plan is not None
-                     and reproduction_plan.is_complete(plan))
+    proof = _decoded(row.get("proof"))
     freeze = _sha(row.get("freeze_sha"))
+    plan_schema = (plan is not None and not reproduction_plan.validate(plan))
+    # #11145 : la complétude R3 exige la preuve A8 probante pour le gel
+    # courant ; un plan seul ou une preuve d'un autre gel ne suffit pas.
+    plan_complete = bool(plan_schema and freeze
+                         and reproduction_plan.is_complete(plan, proof, freeze))
     verdicts = latest_verdicts(row.get("verdicts"))
     tied = None
     if freeze and verdicts:
@@ -233,10 +241,14 @@ def _state(plan: Any, plan_complete: bool, freeze: str, verdicts: list,
     """La première pièce manquante, sinon le constat."""
     if plan is None:
         state = SANS_PLAN
-    elif not plan_complete:
+    elif not plan_schema:
         state = PLAN_INCOMPLET
     elif not freeze:
         state = SANS_GEL
+    elif not plan_complete:
+        # plan lisible mais preuve A8 absente, périmée ou non probante pour
+        # ce gel : le plan R3 n'est pas complet, le périmètre reste inconnu.
+        state = PLAN_INCOMPLET
     elif not verdicts:
         state = SANS_AVIS
     elif tied is False:
