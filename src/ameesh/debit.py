@@ -2649,6 +2649,8 @@ def build(*, items: Iterable[Mapping[str, Any]],
                 "device": device, "undeployed": undeployed,
                 "version": ".".join(str(p) for p in version) if version else None,
             }
+            # #11122 : la même recherche de décision citée couvre les holds
+            # de pilote ; seuls les self-holds héritent de waiting_human.
             # #9888 : un self-hold n'est humain que s'il nomme une demande de
             # décision encore ouverte du lot (ou si le lot attend une telle
             # demande) ; sinon il reste une attente d'agent. La note qui
@@ -2656,7 +2658,7 @@ def build(*, items: Iterable[Mapping[str, Any]],
             # lot est signalée (une demande existante mais non nommée ne
             # prouve pas le lien, elle n'est donc pas citée à tort « sans
             # demande »).
-            if self_hold and not hold.get("pilot"):
+            if self_hold or hold.get("pilot"):
                 open_here: set[int] = set()
                 for request in open_decisions.get(ident, ()):
                     try:
@@ -2686,8 +2688,8 @@ def build(*, items: Iterable[Mapping[str, Any]],
                 state = state_by_lot.get(ident)
                 entry["open_decision"] = bool(
                     open_named
-                    or (state == lifecycle.WAITING_HUMAN and open_here))
-                entry["open_decision_ids"] = sorted(open_here | open_named)
+                    or (self_hold and state == lifecycle.WAITING_HUMAN and open_here))
+                entry["open_decision_ids"] = sorted((open_here | open_named) if self_hold else open_named)
                 entry["decision_claimed"] = bool(
                     _human_wait(state, note)
                     or _OWNER_DECISION_RE.search(note))
@@ -3294,7 +3296,15 @@ def build(*, items: Iterable[Mapping[str, Any]],
         if (int(row["lot"]) in family_paused_lots and not row.get("device")
                 and not row.get("undeployed")):
             continue                # #10328 : la pause de famille, datée, à part
-        if row.get("device"):
+        if (row.get("pilot") and row.get("open_decision")
+                and not row.get("device") and not row.get("undeployed")):
+            ids = row.get("open_decision_ids") or []
+            add_wait("hold", row, row["since_ts"], row.get("by") or "?",
+                     "attendre la décision humaine citée : " + ", ".join(
+                         "#%d" % ident for ident in ids),
+                     level=2, decided=True, decision_ids=ids,
+                     **dependents_of(row["lot"]))
+        elif row.get("device"):
             add_wait("hold_device", row, row["since_ts"], row.get("by") or "?",
                      GESTURES["hold_device"], level=2, device=row["device"],
                      human=human, **dependents_of(row["lot"]))
@@ -3356,7 +3366,7 @@ def build(*, items: Iterable[Mapping[str, Any]],
     for row in hold_rows:
         by_hold_lot.setdefault(int(row["lot"]), []).append(row)
     for rows in by_hold_lot.values():
-        rows.sort(key=lambda row: (bool(row["human"]), -float(row["age_s"]),
+        rows.sort(key=lambda row: (bool(row["human"] or row.get("decided")), -float(row["age_s"]),
                                    str(row.get("who") or "")))
         # #10328 : un hold de pilote posé après le dernier self-hold de
         # l'assigné est la décision la plus récente sur le lot : c'est lui qui
@@ -5735,7 +5745,7 @@ def format_text(report: Mapping[str, Any]) -> str:
     if decided:
         lines.append("")
         lines.append("Attentes couvertes par une décision owner, hors --check (%d) "
-                     "— aucun geste avant l'échéance :" % len(decided))
+                     "— en attente de décision ou de son échéance :" % len(decided))
         for row in decided[:20]:
             lines.append("  #%-6d %-16s %8s  %-22s %s"
                          % (int(row.get("lot") or 0), str(row.get("kind")),

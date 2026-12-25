@@ -141,6 +141,23 @@ class SelfHoldDebitTest(unittest.TestCase):
         self.assertEqual([row["lot"] for row in report["human_waits"]], [6625])
         self.assertEqual(report["totals"]["flagged_holds"], 0)
 
+    def test_hold_pilote_decision_citee_ouverte_ou_close(self):
+        hold = event(6625, 1, T - 3 * H,
+                     "hold: attend #246019", actor="pilote")
+        decision = {"id": 246019, "lot": 1234, "state": "pending"}
+        report = run(items=[item(6625)], events=[hold], decisions=[decision],
+                     closure_allowed=lambda who: who == "pilote")
+        self.assertEqual([r["lot"] for r in report["decision_waits"]], [6625])
+        self.assertEqual(report["slow_waits"], [])
+        self.assertNotIn("relancer", report["decision_waits"][0]["gesture"])
+        self.assertEqual(check(report), 0)
+        report = run(items=[item(6625)], events=[hold],
+                     decision_history=[dict(decision, state="closed")],
+                     closure_allowed=lambda who: who == "pilote")
+        self.assertEqual(report["decision_waits"], [])
+        self.assertEqual([r["lot"] for r in report["slow_waits"]], [6625])
+        self.assertEqual(check(report), 2)
+
     def test_decision_compagnon_close_ou_absente_ne_couvre_pas(self):
         for history in ([], [{"id": 246019, "lot": 1234, "state": "closed"}]):
             with self.subTest(history=history):
