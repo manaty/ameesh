@@ -77,6 +77,7 @@ seule écriture du rapport : une lecture, jamais une alerte ni un geste.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import logging
 import re
 import time
 
@@ -916,7 +917,10 @@ def publish_probe(events, payload: dict, *, now: float) -> bool:
                 == payload.get("action_warnings", [])):
             return False
         events.record(PROBE_EVENT, obj, None, payload)
-    except Exception:  # noqa: BLE001 - la publication n'est qu'une lecture partagée
+    except Exception as exc:  # noqa: BLE001 - la publication n'est qu'une lecture partagée
+        logging.getLogger(__name__).warning(
+            "staging-components: sonde de %s non publiée : %s: %s",
+            payload.get("host") or obj, type(exc).__name__, exc)
         return False
     return True
 
