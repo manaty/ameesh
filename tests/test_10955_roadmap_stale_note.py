@@ -11,10 +11,11 @@ Témoins : un lot libre (créé sans assignee, démarrable) né APRÈS la note
 sans y être nommé déclenche une seule alerte « note périmée : #N » au pilote
 (courrier et journal du lot de découpage), après une fenêtre de regroupement
 (#11120) ; deux lots libres créés dans la même fenêtre tiennent dans un seul
-courrier qui les liste. Un lot créé déjà attribué, une livraison seule, un lot
-livré avant la note, un lot abandonné ou un lot créé avant elle n'alertent
-pas ; le sommeil garde son cours (l'alerte ne rouvre pas à la place du
-pilote).
+courrier qui les liste, et un lot observé libre y reste même s'il est
+attribué avant l'échéance. Un lot créé déjà attribué, une livraison seule, un
+lot livré avant la note, un lot abandonné ou un lot créé avant elle
+n'alertent pas ; le sommeil garde son cours (l'alerte ne rouvre pas à la
+place du pilote).
 """
 from __future__ import annotations
 
@@ -42,7 +43,7 @@ class NamedLotsTest(unittest.TestCase):
     def test_state_document_keeps_the_stale_batch_window(self):
         # #11120 : la fenêtre de regroupement survit au rechargement de
         # l'état du notifieur (document partagé entre hôtes).
-        book = {"12": {"event": 3, "since": 100.0}}
+        book = {"12": {"event": 3, "since": 100.0, "lots": [4, 7]}}
         doc = dict(notify.empty_state(), stale_note_alerts=book)
         self.assertEqual(notify._state_from_document(doc)["stale_note_alerts"],
                          book)
@@ -213,6 +214,35 @@ class StaleNotePassTest(PgTestCase):
         self.assertEqual(len(self.mails("pilote")), 1)
         self.assertEqual(len(self.stale_notes(split)), 1)
 
+    def test_a_free_lot_assigned_before_the_deadline_still_alerts(self):
+        # #11120 (relecture) : un lot libre observé dans la fenêtre reste
+        # annoncé même s'il est attribué avant l'échéance ; même seul, il ne
+        # fait pas effacer la fenêtre sans courrier.
+        split = self.make_split()
+        work.note(self.db, split,
+                  "roadmap: épuisée ameesh — rien de plus pour l'instant",
+                  actor="pilote")
+        later = int(work.add(self.db, title="lot libre attribué avant l'envoi",
+                             app="ameesh", actor="pilote")["id"])
+        self.assertEqual(self.run_pass(1900), [])
+        self.assertEqual(self.mails("pilote"), [])
+        work.assign(self.db, later, "devb0", actor="pilote")
+        out = self.run_pass(1900 + 300)
+        self.assertEqual([g["kind"] for g in out], ["sleep"])
+        self.assertEqual(self.mails("pilote"), [])
+        self.assertEqual(self.run_pass(1900 + 1800,
+                                       self.asleep("dev0", "dev1")), [])
+        mails = self.mails("pilote")
+        self.assertEqual(len(mails), 1, mails)
+        self.assertIn("note périmée : #%d" % later, mails[0]["body"])
+        self.assertIn("créé après la note", mails[0]["body"])
+        notes = self.stale_notes(split)
+        self.assertEqual(len(notes), 1, notes)
+        self.assertIn("note périmée : #%d" % later, notes[0])
+        self.run_pass(1900 + 2000)
+        self.assertEqual(len(self.mails("pilote")), 1)
+        self.assertEqual(len(self.stale_notes(split)), 1)
+
     def test_two_free_lots_within_five_minutes_make_one_mail_listing_them(self):
         # #11120 : deux lots libres nés à 5 min d'intervalle tiennent dans un
         # seul courrier au pilote, qui liste les deux lots.
@@ -227,6 +257,11 @@ class StaleNotePassTest(PgTestCase):
         second = int(work.add(self.db, title="second lot libre", app="ameesh",
                               actor="pilote")["id"])
         self.assertEqual(self.run_pass(1900 + 300), [])
+        self.assertEqual(self.mails("pilote"), [])
+        # Le premier, observé libre, devient attribué avant l'échéance : il
+        # reste dans la fenêtre et le courrier le liste avec le second.
+        work.assign(self.db, first, "devb0", actor="pilote")
+        self.assertEqual(self.run_pass(1900 + 600), [])
         self.assertEqual(self.mails("pilote"), [])
         self.assertEqual(self.run_pass(1900 + 1800), [])
         mails = self.mails("pilote")

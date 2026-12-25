@@ -2390,7 +2390,7 @@ def empty_state() -> dict:
             #: humain (humain → instant), pour un signal au plus par fenêtre.
             "avatar_signals": {},
             #: #11120 : fenêtres de regroupement des alertes « note périmée »
-            #: par lot de découpage (lot → {event, since}).
+            #: par lot de découpage (lot → {event, since, lots}).
             "stale_note_alerts": {}}
 
 

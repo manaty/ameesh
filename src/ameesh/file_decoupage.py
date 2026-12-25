@@ -100,10 +100,11 @@ courrier toutes les quelques minutes, son dernier tour ne dit pas son repos.
   (créés sans assignee, démarrables) nés après la note sans y être nommés
   réveillent le pilote ; un lot déjà attribué ou une livraison seule ne le
   réveille pas. Les lots libres observés dans une fenêtre de `STALE_BATCH_S`
-  (30 min) sont regroupés en UN courrier qui les liste tous. L'état de la
-  feuille de route reste celui du pilote : l'alerte ne rouvre ni ne rendort à
-  sa place (un nouveau lot assigné mais non actionnable ne doit pas relever
-  le sommeil). #10969 : les véhicules de paquet (source `paquet-horaire`
+  (30 min) sont regroupés en UN courrier qui les liste tous ; la fenêtre
+  retient les lots observés libres même s'ils sont attribués avant l'envoi.
+  L'état de la feuille de route reste celui du pilote : l'alerte ne rouvre ni
+  ne rendort à sa place (un nouveau lot assigné mais non actionnable ne doit
+  pas relever le sommeil). #10969 : les véhicules de paquet (source `paquet-horaire`
   #3845, branche `integration/**`, titre de porteur horaire) ne sont ni des
   créations ni des livraisons à réexaminer : ils ne rendent pas la note
   périmée.
@@ -195,8 +196,9 @@ STALE_NOTE_PREFIX = "exhausted note stale:"
 #: #11120 : fenêtre (secondes) de regroupement des lots libres qui rendent une
 #: note d'épuisement périmée : un seul courrier les liste au pilote.
 STALE_BATCH_S = 1800.0
-#: #11120 : clé de l'état du notifieur qui retient le début de la fenêtre par
-#: lot de découpage : `{<lot>: {"event": id, "since": ts}}`.
+#: #11120 : clé de l'état du notifieur qui retient la fenêtre par lot de
+#: découpage : `{<lot>: {"event": id, "since": ts, "lots": [ids]}}` ; la
+#: liste garde les lots libres observés pendant la fenêtre.
 STALE_STATE_KEY = "stale_note_alerts"
 #: #11120 : lecture de la marque de trace sur le lot de découpage
 #: (`exhausted note stale: #<event> d<livrés>-c<créés>`) pour savoir quels
@@ -910,9 +912,10 @@ def stale_exhaustion(db, notes: list, project: str, split: dict,
     créés déclenchent une alerte ; `delivered` reste lu pour mémoire mais ne
     réveille jamais seul (`alert_stale_exhaustion`). `startable` restreint
     `created` aux lots déclarés démarrables par `measure` ; None applique le
-    repli `_free_lot`. Rend
-    `{event_id, since, delivered: [...], created: [...]}` ou None. Une note
-    sans date, ou une lecture en échec, ne conclut rien."""
+    repli `_free_lot`. Rend `{event_id, since, delivered: [...],
+    created: [...]}` (listes vides si rien de neuf : la fenêtre observée peut
+    encore attendre son échéance) ou None sans note datée. Une note sans date,
+    ou une lecture en échec, ne conclut rien."""
     from . import projects as projects_mod
     note_row = last_exhausted_note(notes, project)
     if note_row is None:
@@ -945,17 +948,33 @@ def stale_exhaustion(db, notes: list, project: str, split: dict,
         elif not _free_lot(lot):
             continue
         created.append(ident)
-    if not delivered and not created:
-        return None
     return {"event_id": int(note_row.get("id") or 0), "since": since,
             "delivered": sorted(delivered), "created": sorted(created)}
 
 
-def _stale_signature(stale: dict) -> str:
-    """#10955 : signature stable des faits nouveaux d'une note périmée."""
+def _stale_signature(stale: dict, created=None) -> str:
+    """#10955 : signature stable des faits nouveaux d'une note périmée.
+
+    #11120 : `created` peut nommer les lots retenus dans la fenêtre, qui
+    diffèrent des créations visibles à cette passe (lot observé libre puis
+    attribué avant l'envoi)."""
+    lots = (stale.get("created") or ()) if created is None else created
     return "d%s-c%s" % (
         "_".join(str(int(i)) for i in stale.get("delivered") or ()),
-        "_".join(str(int(i)) for i in stale.get("created") or ()))
+        "_".join(str(int(i)) for i in lots))
+
+
+def _stale_window_lots(entry) -> set[int]:
+    """#11120 : lots libres retenus dans une fenêtre en attente."""
+    if not isinstance(entry, dict):
+        return set()
+    out: set[int] = set()
+    for raw in entry.get("lots") or ():
+        try:
+            out.add(int(raw))
+        except (TypeError, ValueError):
+            continue
+    return out
 
 
 def _stale_alerted_created(db, lot: int, event_id: int) -> set[int]:
@@ -997,8 +1016,10 @@ def alert_stale_exhaustion(db, project: str, split: dict, stale: dict, *,
     #11120 : seuls les lots libres (`created`) réveillent le pilote ; une
     livraison seule ne produit aucun courrier. Les lots libres d'une même
     fenêtre `STALE_BATCH_S` sont regroupés en un seul courrier qui les liste ;
-    l'état `state[STALE_STATE_KEY]` garde le début de la fenêtre par lot de
-    découpage. `state=None` (appel direct sans notifieur) agit sans attendre.
+    l'état `state[STALE_STATE_KEY]` garde par lot de découpage le début de la
+    fenêtre, la note et les lots observés (`lots`), conservés même s'ils sont
+    attribués avant l'envoi. `state=None` (appel direct sans notifieur) agit
+    sans attendre.
 
     Le courrier part vers les pilotes du projet (repli : l'assigné du lot de
     découpage) et une note préfixée `STALE_NOTE_PREFIX` garde la trace sur ce
@@ -1013,24 +1034,37 @@ def alert_stale_exhaustion(db, project: str, split: dict, stale: dict, *,
         covered = _stale_alerted_created(db, lot, event_id)
     except Exception:  # noqa: BLE001 - lecture en échec : pas de double envoi
         return None
-    pending = sorted(int(ident) for ident in stale.get("created") or ()
-                     if int(ident) not in covered)
-    if not pending:
-        _stale_pending_drop(state, lot)
-        return None
+    observed = {int(ident) for ident in stale.get("created") or ()
+                if int(ident) not in covered}
     if isinstance(state, dict):
+        stamp = time.time() if now is None else float(now)
         book = state.get(STALE_STATE_KEY)
         if not isinstance(book, dict):
             book = {}
             state[STALE_STATE_KEY] = book
-        stamp = time.time() if now is None else float(now)
         entry = book.get(str(lot))
-        if not isinstance(entry, dict) or int(entry.get("event") or -1) != event_id:
-            book[str(lot)] = {"event": event_id, "since": stamp}
+        if (not isinstance(entry, dict)
+                or int(entry.get("event") or -1) != event_id):
+            entry = {"event": event_id, "since": stamp, "lots": []}
+            book[str(lot)] = entry
+        try:
+            started = float(entry.get("since"))
+        except (TypeError, ValueError):
+            started = stamp
+        entry["since"] = started
+        pending = (_stale_window_lots(entry) | observed) - covered
+        if not pending:
+            _stale_pending_drop(state, lot)
             return None
-        if stamp - float(entry.get("since") or stamp) < STALE_BATCH_S:
+        entry["lots"] = sorted(pending)
+        if stamp - started < STALE_BATCH_S:
             return None
-    signature = _stale_signature(stale)
+    else:
+        pending = observed
+        if not pending:
+            return None
+    pending = sorted(pending)
+    signature = _stale_signature(stale, pending)
     marker = "%s #%d %s" % (STALE_NOTE_PREFIX, event_id, signature)
     text = "; ".join("note périmée : #%d créé après la note" % ident
                      for ident in pending)

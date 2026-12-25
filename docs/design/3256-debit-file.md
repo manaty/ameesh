@@ -139,7 +139,9 @@ journal du lot de découpage) pour réexaminer la note. #11120 : un lot déjà
 attribué ou une livraison seule ne réveille pas le pilote ; les lots libres
 observés dans une fenêtre de 30 min (`STALE_BATCH_S`) sont regroupés en un
 seul courrier qui les liste, l'état de la fenêtre vivant dans l'état du
-notifieur (`STALE_STATE_KEY`), et les lots déjà annoncés ne sont pas répétés.
+notifieur (`STALE_STATE_KEY`, début, note et lots observés), et les lots déjà
+annoncés ne sont pas répétés. Un lot retenu dans la fenêtre y reste même s'il
+est attribué avant l'envoi : le courrier le liste encore.
 L'état `roadmap:` et le sommeil gardent leur règle propre : l'alerte ne
 rouvre ni ne rendort à la place du pilote. #10969 : les véhicules de paquet
 (source `paquet-horaire` #3845, branche `integration/**`, titre de porteur
