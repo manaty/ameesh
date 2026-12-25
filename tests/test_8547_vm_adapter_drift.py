@@ -338,8 +338,13 @@ class WorkerDriftTest(unittest.TestCase):
         self.assertEqual(report, actif.attestation_partagee(attestation)['vm_adapter'])
         self.assertIn('RATTRAPE', actif.corps_courrier(attestation, 'proof',
                                                        now=NOW))
+        self.assertIn('instantane du staging a date inconnue',
+                      actif.corps_courrier(attestation, 'proof', now=NOW))
+        attestation['date'] = '2026-12-24T19:35:00Z'
         report['state'] = 'reporte'
         corps = actif.corps_courrier(attestation, 'proof', now=NOW)
+        self.assertIn('instantane du staging a 2026-12-24T19:35:00Z', corps)
+        self.assertIn('etat courant : `ameesh alerts` (vm_adapter_drift)', corps)
         self.assertIn('en retard, attend tag', corps)
         self.assertNotIn('ameesh-vm-adapter-catchup', corps)
         report['tag'] = 'v2.5.1'

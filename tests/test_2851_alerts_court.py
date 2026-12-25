@@ -35,8 +35,11 @@ from .support import PgTestCase
 #: durée du faux transport : assez pour qu'une sonde qui fetche se voie, assez
 #: courte pour qu'une régression ne bloque pas la CI.
 HANG_S = 5
-#: la borne du témoin : une lecture d'objets locale est en millisecondes.
-BOUND_S = 2.0
+#: la borne du témoin : un vrai fetch se paie au moins `HANG_S` ; la borne
+#: reste juste en dessous, avec la marge des requêtes registre et rev-parse
+#: d'un runner chargé (#11125 : 3,32 s en CI contre 2 s). Le témoin décisif
+#: est le journal du transport, asserté d'abord.
+BOUND_S = HANG_S - 0.5
 
 
 def _git(repo, *args, **kw):
@@ -109,9 +112,9 @@ class LocalPresenceProbe(unittest.TestCase):
             started = time.monotonic()
             self.assertIsNone(plan_git.local_commit(self.repo, missing))
             elapsed = time.monotonic() - started
-        self.assertLess(elapsed, BOUND_S, "la sonde ne doit pas fetcher")
         self.assertFalse(self.transport.called(),
                          "le transport promisor ne doit jamais être réveillé")
+        self.assertLess(elapsed, BOUND_S, "la sonde ne doit pas fetcher")
 
     def test_present_commit_se_resout_quand_même(self):
         head = _git(self.repo, "rev-parse", "HEAD").stdout.strip()
@@ -119,8 +122,8 @@ class LocalPresenceProbe(unittest.TestCase):
             started = time.monotonic()
             self.assertEqual(plan_git.local_commit(self.repo, head[:12]), head)
             elapsed = time.monotonic() - started
-        self.assertLess(elapsed, BOUND_S)
         self.assertFalse(self.transport.called())
+        self.assertLess(elapsed, BOUND_S)
 
 
 class RepoForFreezeTest(PgTestCase):
@@ -146,8 +149,8 @@ class RepoForFreezeTest(PgTestCase):
             found = lot_class.repo_for_freeze(self.db, self.cfg, item, sha)
             elapsed = time.monotonic() - started
         self.assertEqual(found, (os.path.realpath(right), sha))
-        self.assertLess(elapsed, BOUND_S, "le clone partiel ne doit pas fetcher")
         self.assertFalse(transport.called())
+        self.assertLess(elapsed, BOUND_S, "le clone partiel ne doit pas fetcher")
 
 
 class BatchedSnapshotTest(PgTestCase):

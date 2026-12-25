@@ -568,12 +568,14 @@ def view_startable(db, now):
     once and only for a host that may rest shorter. #9912: the ready baskets
     (`work.backlog`) count as waiting work, as for the sleep of
     `file_decoupage` (#8119). Any failed read is None: doubt keeps the
-    ordinary rest."""
+    ordinary rest. #11114: an item the take cannot assign (external
+    executor, live pilot hold, team without a wakeable agent) is not waiting
+    work."""
     cache = []
 
     def startable():
         if not cache:
-            from . import host_release
+            from . import host_release, take_refusals
             try:
                 st = storage.of(db)
                 rows = st.operations.open_lots_activity(None)
@@ -581,6 +583,14 @@ def view_startable(db, now):
                     db, rows, now=now, strict=True))
                 waiting.extend(st.work.backlog(open_only=True, limit=200,
                                                ready_only=True) or ())
+                # #11114: only what the take could assign holds the rest; a
+                # failed read of the filter keeps every item counted.
+                try:
+                    exempt = take_refusals.rest_untakeable(db, waiting, now=now)
+                except Exception:  # noqa: BLE001 - doubt keeps the refusal
+                    exempt = set()
+                waiting = [item for item in waiting
+                           if int(item["id"]) not in exempt]
                 cache.append(waiting)
             except Exception:  # noqa: BLE001 - doubt keeps the ordinary rest
                 cache.append(None)

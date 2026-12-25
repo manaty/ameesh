@@ -62,8 +62,9 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 SCHEMA = "ameesh-context/1"
-#: révision du contrat publiée avec la politique du tour (CTX-01 r9, #10958).
-CONTRACT_REVISION = 9
+#: révision du contrat publiée avec la politique du tour (CTX-01 r10, #11123 :
+#: défaut de plafond Codex à 100 k ; même schéma, même mesure).
+CONTRACT_REVISION = 10
 
 #: qualités du contrat §2.4
 MEASURED = "measured"

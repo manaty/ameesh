@@ -238,10 +238,11 @@ class TourTest(_Base):
         data = rows[0]["data"]
         data = json.loads(data) if isinstance(data, str) else data
         # #9852 : sans réglage de rôle, les réglages toujours publiés disent
-        # leur provenance (hôte, canon, défaut) ; aucun seuil de compaction.
+        # leur provenance (harnais, hôte, canon, défaut) ; aucun seuil de
+        # compaction. #11123 : Codex a son plafond par défaut (100 k).
         self.assertNotIn("compact_tokens", data["policy"])
         self.assertEqual(data["policy"]["sources"], {
-            "context_max_tokens": "host",
+            "context_max_tokens": "harness:codex",
             "session_max_tokens": "canon",
             "turn_max_seconds": "host",
             "session_policy": "host",
