@@ -32,9 +32,10 @@ paramétrées et exécutées dans une transaction `READ ONLY`.
 laisser dormir (§5). Chaque `alert.raised` de la fenêtre devient une
 enveloppe `repair-signal/1` par `repair_signals.from_alert` (clé
 `data->>'key'`), résumée par `repair_signals.summary` (A1), puis corrélée à
-la version active par `repair_correlation.correlate` avec les vues
-`active_view`/`journal_view` (A4). L'environnement du mesh est **déclaré une
-fois** (`SIGNAL_ENVIRONMENT` = `staging`, canon §14) : l'enveloppe U2 exige
+la version attestée à son instant d'observation par
+`repair_correlation.correlate_at_observation` avec les vues
+`history_view`/`journal_view` (A4, #11148). L'environnement du mesh est
+**déclaré une fois** (`SIGNAL_ENVIRONMENT` = `staging`, canon §14) : l'enveloppe U2 exige
 un environnement et le rapport ne l'attribue pas signal par signal. Une
 alerte qui ne porte pas de révision observée reste `inconnu` : le rapport le
 dit (`correlations_par_verdict`, `correlations_raisons`) et le compte, jamais
@@ -354,13 +355,12 @@ LIMITS = {
         "jamais corrélée par défaut",
         "l'hôte vient de data->>'host' quand l'alerte le porte ; sans lui, "
         "aucune portée n'est supposée et la corrélation est inconnue",
-        "journal_view ne lit que le journal staging du jour "
-        "(release_cutoff.read_journal, quotidien) alors que la fenêtre fait "
-        "sept jours : les contradictions antérieures au jour du relevé restent "
-        "invisibles",
-        "une alerte d'il y a six jours est corrélée à la version active au "
-        "moment du rapport (now=at), pas à celle qui était active à son "
-        "observation : inhérent à U4",
+        "chaque signal est corrélé à la version attestée sur son hôte à son "
+        "instant d'observation (observed_at) ; aucune attestation à cet "
+        "instant ou avant, ou un passage de staging en cours, le rend inconnu",
+        "l'historique se limite aux attestations encore lisibles : un fichier "
+        "actif-<sha>.json ne garde que le dernier passage de son commit, et "
+        "les attestations partagées sont bornées (60 jours, 1000 événements)",
     ),
     "A5": (
         "politique absente ou inconnue : aucune nouvelle réparation "
@@ -839,8 +839,11 @@ def read(db, *, project: str = DEFAULT_PROJECT, now: Any = None,
     # servent à rien : les compteurs A4 sont alors des zéros mesurés.
     active = journal = None
     if signal_rows:
-        active = repair_correlation.active_view(db)
-        journal = repair_correlation.journal_view(iso_z(start_ts))
+        # #11148 : l'historique des attestations et le journal de toute la
+        # fenêtre, pour corréler chaque signal à son instant d'observation.
+        active = repair_correlation.history_view(db)
+        journal = repair_correlation.journal_view(iso_z(start_ts),
+                                                  iso_z(end_ts))
     return build(
         project=project, at=at, start=start_ts, end=end_ts,
         cohort=cohort_rows[0] if cohort_rows else None,
@@ -1050,10 +1053,16 @@ def _signal_counters(summary: Mapping[str, Any] | None, refused: Counter | None
 def _correlations(signals: Sequence, scopes: Sequence[Sequence[str]], *,
                   active: Mapping[str, Any], journal: Sequence[Mapping[str, Any]],
                   at: float, is_ancestor=None) -> list[dict]:
-    """La corrélation A4 de chaque enveloppe (U4, pure avec `now=at`)."""
-    return [repair_correlation.correlate(
+    """La corrélation A4 de chaque enveloppe, à son instant d'observation.
+
+    #11148 : `active` est l'historique des attestations par hôte
+    (`history_view`, ou une vue `active_view` d'une entrée par hôte) ; chaque
+    signal est corrélé à la version attestée à son `observed_at`, jamais à
+    celle du relevé (`at`, gardé pour la signature).
+    """
+    return [repair_correlation.correlate_at_observation(
                 signal.record(), active, journal=journal or (),
-                hosts=list(scope) or None, now=at, is_ancestor=is_ancestor)
+                hosts=list(scope) or None, is_ancestor=is_ancestor)
             for signal, scope in zip(signals, scopes)]
 
 
@@ -1258,8 +1267,8 @@ def build(*, project: str = DEFAULT_PROJECT, at: float,
     une mesure réelle de zéro.
 
     `signal_alerts` : les `alert.raised` de la fenêtre (une ligne par alerte,
-    `_SIGNAL_ALERTS_SQL`). `active`/`journal` : la vue des attestations et le
-    journal staging fournis par le lecteur (`active_view`/`journal_view`) ;
+    `_SIGNAL_ALERTS_SQL`). `active`/`journal` : l'historique des attestations
+    et le journal staging de la fenêtre (`history_view`/`journal_view`) ;
     `active=None` avec des signaux rend la corrélation A4 inconnue, jamais
     concluante par défaut. `is_ancestor` est le prédicat d'ascendance injecté
     de U4 : sans lui, deux SHA inégaux restent `version-differente`.

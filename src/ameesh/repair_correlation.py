@@ -48,6 +48,13 @@ correction est active (son SHA contenu dans la version attestée) appartient à
 U16 (A10), qui prend ce SHA en entrée et peut réutiliser la même relation
 d'ascendance.
 
+#11148 : `correlate()` juge la version active à `now`. Pour un signal passé,
+`correlate_at_observation()` prend son `observed_at` comme instant, la
+version de chaque hôte dans l'historique de ses attestations
+(`history_view()`, `active_at()`), et le journal staging de toute la fenêtre
+(`journal_view(since, until)`) ; sans attestation à cet instant ni date
+d'observation, il rend `inconnu`.
+
 Le lecteur est borné : `MAX_HOTES` hôtes et des références tronquées. Il ne
 lit aucun secret, aucun contenu brut de signal, et ne journalise rien. Le
 prédicat d'ascendance réel est fourni séparément par `git_is_ancestor`
@@ -56,6 +63,7 @@ prédicat d'ascendance réel est fourni séparément par `git_is_ancestor`
 from __future__ import annotations
 
 import datetime as _dt
+import json
 import math
 import os
 import re
@@ -494,12 +502,173 @@ def active_view(db=None) -> dict:
     return staging_pending.active_hosts(db=db)
 
 
-def journal_view(since: str = "") -> list[dict]:
-    """Les lignes du journal de staging du jour (`release_cutoff`).
+def history_view(db=None) -> dict[str, list[dict]]:
+    """#11148 : toutes les attestations connues de chaque hôte, chronologiques.
 
-    Le journal est quotidien et append-only ; `since` borne les instants en
-    ISO UTC, comme le lecteur existant. Le rapport U1 peut passer directement
-    ces lignes à :func:`correlate`.
+    Mêmes sources et même validation que :func:`active_view`
+    (`staging_pending._merge_attestation`), mais chaque attestation est
+    gardée au lieu de ne retenir que la dernière : :func:`active_at` y lit la
+    version attestée à un instant passé. Les fichiers `actif-<sha>.json` sont
+    réécrits à chaque passage du même commit (seule leur dernière date reste)
+    et les événements partagés sont bornés par `release_cutoff`
+    (`STAGING_EVENT_DAYS`, `STAGING_EVENT_LIMIT`) : un instant que ces preuves
+    ne couvrent plus reste `inconnu`.
+    """
+    from pathlib import Path
+    from . import release_cutoff as rc, staging_pending
+    sources = []
+    folder = Path(rc.attestation_path("0" * 40)).parent
+    for path in sorted(folder.glob("actif-*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            sources.append((data, staging_pending._stamp(
+                data, path.stat().st_mtime), str(path)))
+        except (OSError, ValueError, TypeError, AttributeError):
+            continue
+    for data in rc.stored_attestations(db):
+        sha = data.get("sha") if isinstance(data, dict) else None
+        sources.append((data, staging_pending._stamp(data, 0.0),
+                        "ameesh_events:%s" % (sha or "?")))
+    out: dict[str, list[dict]] = {}
+    seen = set()
+    for data, at, source in sources:
+        one: dict = {}
+        try:
+            staging_pending._merge_attestation(one, data, at, source)
+        except (TypeError, AttributeError):
+            continue
+        for host, entry in one.items():
+            # la même preuve lue en fichier et en événement ne compte qu'une fois
+            key = (host, entry["at"], entry["sha"], entry["absent"])
+            if key in seen:
+                continue
+            seen.add(key)
+            out.setdefault(host, []).append(entry)
+    for entries in out.values():
+        entries.sort(key=lambda entry: entry["at"])
+    return out
+
+
+def active_at(history, instant: float) -> dict[str, dict]:
+    """#11148 : la dernière attestation de chaque hôte à `instant` ou avant.
+
+    `history` est :func:`history_view` (hôte → liste) ; une valeur qui est
+    déjà une attestation unique (la vue :func:`active_view`) compte comme un
+    historique d'une entrée. Une attestation postérieure à l'instant n'en
+    dit rien : l'hôte sans attestation antérieure est absent de la vue, et
+    :func:`correlate` le rend `inconnu`. Pure : ni fichier, ni horloge.
+    """
+    if not isinstance(history, Mapping):
+        return {}
+    out: dict[str, dict] = {}
+    for host, entries in history.items():
+        if isinstance(entries, Mapping):
+            entries = [entries]
+        if not isinstance(entries, (list, tuple)):
+            continue
+        best = None
+        for entry in entries:
+            if not isinstance(entry, Mapping):
+                continue
+            stamp = _instant(entry.get("at") or entry.get("date"))
+            if stamp is None or stamp > instant:
+                continue
+            # à instant égal, la dernière lue l'emporte (comme active_hosts)
+            if best is None or stamp >= best[0]:
+                best = (stamp, entry)
+        if best is not None:
+            out[host] = dict(best[1])
+    return out
+
+
+def correlate_at_observation(signal, history, *, journal=(), hosts=None,
+                             max_age_s: float = DUREE_MAX_ATTESTATION_S,
+                             is_ancestor=None) -> dict:
+    """#11148 : corrèle un signal à la version attestée à son observation.
+
+    L'instant est l'`observed_at` de l'enveloppe (A1), jamais l'heure du
+    relevé : la version de chaque hôte est sa dernière attestation à cet
+    instant ou avant (:func:`active_at`), et seules les lignes de journal
+    jusqu'à cet instant peuvent la contredire (un passage en cours à
+    l'observation rend l'hôte `inconnu`). Sans date d'observation lisible, le
+    rapport est `inconnu` : aucune corrélation par défaut à la version
+    courante. Le rapport porte `observe_a`, l'instant retenu.
+    """
+    observed = None
+    if isinstance(signal, Mapping):
+        observed = _instant(signal.get("observed_at")
+                            or signal.get("observe_a"))
+    if observed is None:
+        view = _signal(signal)
+        report = _refus("date d'observation absente ou illisible",
+                        projet=view["projet"],
+                        environnement=view["environnement"],
+                        revision=view["revision"])
+        report["observe_a"] = None
+        return report
+    rows = []
+    if isinstance(journal, Sequence) and not isinstance(journal, (str, bytes)):
+        for row in journal:
+            if not isinstance(row, Mapping):
+                continue
+            stamp = _instant(row.get("ts") or row.get("at"))
+            if stamp is not None and stamp <= observed:
+                rows.append(row)
+    report = correlate(signal, active_at(history, observed), journal=rows,
+                       hosts=hosts, now=observed, max_age_s=max_age_s,
+                       is_ancestor=is_ancestor)
+    report["observe_a"] = _dt.datetime.fromtimestamp(
+        observed, _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return report
+
+
+#: borne des fichiers quotidiens lus par :func:`journal_view` : la durée de
+#: l'historique partagé des attestations (`release_cutoff.STAGING_EVENT_DAYS`).
+JOURNAL_JOURS_MAX = 60
+
+
+def journal_view(since: str = "", until: str = "") -> list[dict]:
+    """Les lignes du journal de staging (`release_cutoff`), sur une fenêtre.
+
+    Le journal est quotidien et append-only. Sans `since`, seul le fichier du
+    jour est lu (le lecteur existant). #11148 : avec `since` (ISO UTC), chaque
+    fichier quotidien de ce jour jusqu'à `until` (ou aujourd'hui) est lu, au
+    plus `JOURNAL_JOURS_MAX` jours (les plus récents) : une contradiction
+    antérieure au jour du relevé reste visible. Les instants hors de
+    `[since, until)` sont écartés.
     """
     from . import release_cutoff
-    return release_cutoff.read_journal(since)
+    if not since:
+        return release_cutoff.read_journal(since)
+    start = _instant(since)
+    end = _instant(until) if until else None
+    if start is None:
+        return []
+    first = _dt.datetime.fromtimestamp(start, _dt.timezone.utc).date()
+    last = (_dt.datetime.fromtimestamp(end, _dt.timezone.utc).date()
+            if end is not None else _dt.datetime.now(_dt.timezone.utc).date())
+    if last < first:
+        return []
+    first = max(first, last - _dt.timedelta(days=JOURNAL_JOURS_MAX - 1))
+    out = []
+    for offset in range((last - first).days + 1):
+        day = (first + _dt.timedelta(days=offset)).isoformat()
+        try:
+            with open(release_cutoff.staging_journal(day),
+                      encoding="utf-8") as stream:
+                lines = list(stream)
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(row, dict):
+                continue
+            stamp = _instant(row.get("ts"))
+            if stamp is None or stamp < start or (end is not None
+                                                  and stamp >= end):
+                continue
+            out.append(row)
+    return out
