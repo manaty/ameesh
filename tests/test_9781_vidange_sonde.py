@@ -280,10 +280,45 @@ class MailHealthClosedHostTest(unittest.TestCase):
         self.assertEqual(report['verdict'], 'ko')
         self.assertEqual(code, 1)
 
-    def test_a_real_stuck_mail_still_blocks_on_a_closed_host(self):
-        # Un bail vivant peut lire : son courrier en souffrance reste un KO.
+    def test_live_lease_mail_on_a_closed_host_waits_for_the_return(self):
+        # #11138 : prises fermées, `begin_turn` refuse tout tour hors sonde de
+        # retour (#7799, #8552) : un bail vivant ne lit pas le courrier
+        # ordinaire. Son courrier attend le retour : nommé en vidange, jamais
+        # un KO (staging 2.48.0 revenu en arrière sur AG1 le 25/12).
         code, report = self.run_main(
             _closed(), rows=self.rows(driven=True),
+            unread=[{'id': 1, 'created_ts': 1}],
+            probe=lambda *_a, **_k: dict(
+                message=0, destinataire='claude2', delai_s=None,
+                concluant=False, tour='mail', hote_destinataire='vm'))
+        self.assertEqual(report['verdict'], 'non-concluant')
+        self.assertEqual(code, 3)
+        self.assertEqual(report['souffrance'], [])
+        vidange = report['sans_executeur_vidange']
+        self.assertEqual([c['destinataire'] for c in vidange], ['claude2'])
+        self.assertIn('prises fermees', vidange[0]['motif'])
+        self.assertIn('bail vivant', vidange[0]['motif_agent'])
+
+    def test_live_lease_returning_probe_never_delivered_is_sans_objet(self):
+        # #11138, le cas AG1 : `returning`, bail vivant, courrier ancien, sonde
+        # envoyée mais jamais remise (prises fermées) : état attendu.
+        code, report = self.run_main(
+            _closed('returning'), rows=self.rows(driven=True),
+            unread=[{'id': 1, 'created_ts': 1}],
+            probe=lambda *_a, **_k: dict(
+                message=7, destinataire='claude2', delai_s=None,
+                remise_s=None, concluant=True, tour='non remis',
+                hote_destinataire='vm'))
+        self.assertEqual(report['verdict'], 'sans-objet')
+        self.assertEqual(code, 4)
+        self.assertEqual(report['souffrance'], [])
+
+    def test_live_lease_stuck_mail_on_an_open_host_stays_ko(self):
+        # Prises ouvertes : le bail vivant peut lire, le courrier bloqué reste
+        # une panne de remise.
+        code, report = self.run_main(
+            dict(host='vm', mode='available', claims_open=True),
+            rows=self.rows(driven=True),
             unread=[{'id': 1, 'created_ts': 1}],
             probe=lambda *_a, **_k: dict(
                 message=0, destinataire='claude2', delai_s=None,
