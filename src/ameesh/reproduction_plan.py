@@ -28,6 +28,15 @@ Deux lecteurs le consomment :
 
 Le dépôt se fait sur un lot `type='bug'` uniquement ; un lot d'évolution est
 refusé avant toute écriture.
+
+#11145 (A8) : la complétude du plan R3 exige désormais la preuve R4
+(`repair_proof`) — rouge sur l'arbre de base puis vert sur l'arbre gelé, pour
+le dernier gel et le plan courant. `validate(evidence)` seul garde la
+validation du plan (dépôt, lecteurs A6/A7) ; dès qu'une preuve est fournie
+(`validate(evidence, proof=..., freeze_sha=...)`, `is_complete(...)`,
+`complete(...)`), son verdict `probante` est exigé. Le rappel d'un lot gelé
+nomme `ameesh work repair-proof` quand la preuve manque, sans jamais retenir
+le gel, un avis, un paquet ou une fusion (canon §3, observation seule).
 """
 from __future__ import annotations
 
@@ -192,11 +201,53 @@ def build_plan(*, lot: int, symptom_kind: str, witness: str, scope: Iterable[str
     return plan
 
 
-def validate(evidence: Any) -> list[str]:
+#: sentinelle : aucun contexte de preuve fourni, validation du plan seul
+_NO_PROOF = object()
+
+
+def _proof_errors(evidence: Any, proof: Any,
+                  freeze_sha: str | None) -> list[str]:
+    """Les erreurs de preuve R4 d'un plan R3 : seule une preuve probante
+    (rouge sur la base puis vert sur le gel) rend le plan complet.
+
+    Import différé de `repair_proof` : `repair_proof.classify` valide le plan
+    par le schéma seul (`validate` sans preuve), ce qui casse la dépendance
+    circulaire entre les deux modules.
+    """
+    from . import repair_proof
+    raw = _decoded(proof)
+    if freeze_sha is None and isinstance(raw, Mapping):
+        freeze = raw.get("freeze")
+        if isinstance(freeze, Mapping):
+            freeze_sha = str(freeze.get("sha") or "").strip().lower() or None
+    plan = _decoded(evidence)
+    state = repair_proof.classify(raw, freeze_sha=freeze_sha, plan=plan)
+    if state == repair_proof.PROVEN:
+        return []
+    if state == repair_proof.ABSENT:
+        return ["preuve: absente (rouge sur l'arbre de base puis vert sur "
+                "l'arbre gelé requis)"]
+    if state == repair_proof.STALE:
+        return ["preuve: périmée (gel ou plan changé depuis la preuve)"]
+    if state == repair_proof.NOT_PROVEN:
+        return ["preuve: non probante (témoin vert avant le correctif)"]
+    if state == repair_proof.RED_AFTER:
+        return ["preuve: rouge après (le témoin échoue sur l'arbre gelé)"]
+    if state == repair_proof.INCONCLUSIVE:
+        return ["preuve: non concluante (jeux impossibles ou base repliée)"]
+    return ["preuve: %s" % state]
+
+
+def validate(evidence: Any, proof: Any = _NO_PROOF,
+             freeze_sha: str | None = None) -> list[str]:
     """Les erreurs du plan, vide s'il est complet et conforme au schéma.
 
     Tolère les champs additifs d'une version future (N-1), mais refuse un
     schéma inconnu, un champ requis absent ou une forme libre.
+
+    Avec `proof=...` (même `None`), exige en plus la preuve R4 probante pour
+    ce plan et le gel `freeze_sha` : le plan R3 n'est alors « complet » que
+    rouge sur l'arbre de base puis vert sur l'arbre gelé (#11145).
     """
     plan = _decoded(evidence)
     if not isinstance(plan, Mapping):
@@ -250,12 +301,33 @@ def validate(evidence: Any) -> list[str]:
         _head(plan.get("head"))
     except ReproductionPlanError as exc:
         errors.append(str(exc))
+    if not errors and proof is not _NO_PROOF:
+        errors.extend(_proof_errors(plan, proof, freeze_sha))
     return errors
 
 
-def is_complete(evidence: Any) -> bool:
-    """Le plan est-il complet et lisible ? (un plan absent ne l'est pas)."""
-    return not validate(evidence)
+def is_complete(evidence: Any, proof: Any = _NO_PROOF,
+                freeze_sha: str | None = None) -> bool:
+    """Le plan est-il complet et lisible ? (un plan absent ne l'est pas).
+
+    Sans `proof`, c'est la complétude du plan seul (R3, schéma). Avec
+    `proof=...`, la preuve R4 doit être probante pour ce plan et
+    `freeze_sha` (#11145).
+    """
+    return not validate(evidence, proof=proof, freeze_sha=freeze_sha)
+
+
+def complete(evidence: Any, proof: Any = None,
+             freeze_sha: str | None = None) -> bool:
+    """Le plan est-il complet au sens A8 : schéma valide **et** preuve R4
+    probante (rouge sur la base, vert sur le gel) pour `freeze_sha`."""
+    return is_complete(evidence, proof=proof, freeze_sha=freeze_sha)
+
+
+def proof_errors(evidence: Any, proof: Any = None,
+                 freeze_sha: str | None = None) -> list[str]:
+    """Les erreurs empêchant le plan d'être complet avec cette preuve."""
+    return validate(evidence, proof=proof, freeze_sha=freeze_sha)
 
 
 def latest_for(db, ids: Iterable[int]) -> dict[int, Any]:
@@ -341,7 +413,8 @@ def creation_body(body: str | None, type_: str | None) -> str:
 
 
 def missing_reminder(db, lot: int, item: Mapping[str, Any] | None = None) -> str:
-    """Le rappel d'un lot de défaut sans plan complet, vide sinon.
+    """Le rappel d'un lot de défaut sans plan complet ou, une fois gelé, sans
+    preuve A8 probante ; vide sinon.
 
     Vide aussi pour un lot d'un autre type ou une lecture impossible : le
     rappel n'est jamais une condition ni une erreur du geste qui le montre.
@@ -353,12 +426,23 @@ def missing_reminder(db, lot: int, item: Mapping[str, Any] | None = None) -> str
             item = work.get(db, ident)
         if not item or item.get("type") != "bug":
             return ""
-        if is_complete(latest_for(db, [ident]).get(ident)):
-            return ""
+        plan = latest_for(db, [ident]).get(ident)
+        if not is_complete(plan):
+            return ("lot de défaut #%d sans plan de reproduction complet (R3, "
+                    "non bloquant) : `%s`" % (ident, command_hint(ident)))
+        # #11145 : un lot de défaut gelé sans preuve R4 probante rappelle la
+        # preuve manquante ; avant le gel, aucune preuve n'est possible.
+        from . import repair_proof
+        return repair_proof.missing_reminder(db, ident, item)
     except Exception:  # noqa: BLE001 - un rappel n'est jamais fatal
         return ""
-    return ("lot de défaut #%d sans plan de reproduction complet (R3, non "
-            "bloquant) : `%s`" % (ident, command_hint(ident)))
+
+
+def proof_reminder(db, lot: int,
+                   item: Mapping[str, Any] | None = None) -> str:
+    """Le rappel de la preuve A8 manquante d'un lot gelé (vide sinon)."""
+    from . import repair_proof
+    return repair_proof.missing_reminder(db, lot, item)
 
 
 def note_for(plan: Mapping[str, Any]) -> str:

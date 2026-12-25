@@ -280,6 +280,18 @@ UNKNOWN = {
     "lots_sans_preuve": (
         "les preuves avant/après de la cohorte n'ont pas été lues : l'absence "
         "de preuve n'est pas comptée"),
+    "lots_avec_plan": (
+        "les preuves avant/après de la cohorte n'ont pas été lues : les lots "
+        "qui portent un plan R3 complet ne sont pas comptés"),
+    "probantes_sur_plans": (
+        "les preuves avant/après de la cohorte n'ont pas été lues : les "
+        "preuves probantes des lots avec plan ne sont pas comptées"),
+    "part_preuves_probantes_pct": (
+        "les preuves avant/après de la cohorte n'ont pas été lues : la part "
+        "des lots avec plan qui ont une preuve probante n'est pas calculable"),
+    "preuves_probantes_pct": (
+        "les preuves avant/après de la cohorte n'ont pas été lues : la part "
+        "des lots avec plan qui ont une preuve probante n'est pas calculable"),
     "decisions_sans_echeance": (
         "aucune mesure des demandes de décision sans échéance dans la fenêtre"),
     "escalades": (
@@ -453,6 +465,10 @@ LIMITS = {
         "un regel ou un plan changé la rend périmée",
         "la preuve est une observation : absente ou non concluante, elle ne "
         "retient ni gel, ni avis, ni paquet, ni fusion",
+        "la part des preuves probantes se calcule sur les lots qui portent un "
+        "plan R3 complet (schéma) : un lot sans plan n'entre ni au numérateur "
+        "ni au dénominateur, et un plan n'est complet au sens R4 qu'avec une "
+        "preuve rouge sur l'arbre de base puis verte sur l'arbre gelé",
     ),
     "A9": (
         "une alerte de décision prouve l'usage de la file, pas l'absence de "
@@ -1517,6 +1533,11 @@ def build(*, project: str = DEFAULT_PROJECT, at: float,
             "preuves_rouges_apres": proof("rouges_apres"),
             "preuves_perimees": proof("perimees"),
             "lots_sans_preuve": proof("sans_preuve"),
+            # #11145 : part des lots avec plan R3 qui ont une preuve probante
+            "lots_avec_plan": proof("lots_avec_plan"),
+            "probantes_sur_plans": proof("probantes_sur_plans"),
+            "part_preuves_probantes_pct": proof("part_preuves_probantes_pct"),
+            "preuves_probantes_pct": proof("part_preuves_probantes_pct"),
         },
         "A9": {
             "alertes_decision": decision_alerts,
