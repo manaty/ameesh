@@ -232,6 +232,25 @@ UNKNOWN = {
     "diffs_hors_perimetre": (
         "les jalons A7 de la cohorte n'ont pas été lus : un diff hors du "
         "périmètre du plan R3 n'est pas mesuré"),
+    "hors_portee_pct": (
+        "les jalons A7 de la cohorte n'ont pas été lus, ou aucun lot n'y est "
+        "lu : la part hors portée n'est pas calculable"),
+    "lots_a7_lus_au_gel": (
+        "les jalons A7 de la cohorte n'ont pas été lus avec le plan déposé au "
+        "gel : la mesure avant mise à jour n'est pas faite"),
+    "diffs_hors_perimetre_au_gel": (
+        "les jalons A7 de la cohorte n'ont pas été lus avec le plan déposé au "
+        "gel : un diff hors du plan avant mise à jour n'est pas mesuré"),
+    "gestes_hors_scope_au_gel": (
+        "les jalons A7 de la cohorte n'ont pas été lus avec le plan déposé au "
+        "gel : les gestes hors portée avant mise à jour ne sont pas mesurés"),
+    "hors_portee_pct_au_gel": (
+        "les jalons A7 n'ont pas été lus avec le plan déposé au gel, ou aucun "
+        "lot n'y est lu : la part hors portée avant mise à jour n'est pas "
+        "calculable"),
+    "plans_elargis_apres_gel": (
+        "les jalons A7 de la cohorte n'ont pas été lus : un plan trop étroit "
+        "mis à jour après le gel n'est pas compté"),
     "lots_sans_plan": (
         "les plans de reproduction de la cohorte n'ont pas été lus : un lot "
         "sans plan n'est pas compté"),
@@ -412,6 +431,11 @@ LIMITS = {
         "n'autorise rien) et `gestes_hors_scope` (diff changé après avis, "
         "plan ou non, ou hors du plan) sont deux mesures indépendantes : un "
         "même lot peut être compté dans les deux",
+        "#11146 : le plan couvre son `scope` et le fichier de son témoin "
+        "négatif ; la part hors portée est mesurée avec le plan déposé au "
+        "plus tard au gel (`_au_gel`, avant mise à jour) et avec le dernier "
+        "plan (après) ; `plans_elargis_apres_gel` compte les plans trop "
+        "étroits redéposés, `diffs_hors_perimetre` les débordements restants",
         "`lots_sans_plan` compte les lots dont le périmètre reste inconnu "
         "même quand leur avis est lié au gel ; `lots_a7_lus` ne compte que "
         "les lots où les deux mesures sont connues",
@@ -652,10 +676,11 @@ _AUTHORITY_SQL = """
     SELECT c.id AS work_item_id,
            f.sha AS freeze_sha,
            r.evidence AS plan,
+           g.evidence AS plan_at_freeze,
            v.verdicts AS verdicts
       FROM cohort c
       LEFT JOIN LATERAL (
-        SELECT sha FROM work_item_milestones
+        SELECT sha, at FROM work_item_milestones
          WHERE work_item_id = c.id AND kind = 'frozen'
            AND at <= to_timestamp(%s)
          ORDER BY at DESC, id DESC LIMIT 1
@@ -666,6 +691,14 @@ _AUTHORITY_SQL = """
            AND evidence->>'schema' = %s AND created_at <= to_timestamp(%s)
          ORDER BY id DESC LIMIT 1
       ) r ON true
+      -- #11146 : le plan déposé au plus tard au dernier gel (avant mise à
+      -- jour), même schéma que `r`.
+      LEFT JOIN LATERAL (
+        SELECT evidence FROM work_item_events
+         WHERE work_item_id = c.id AND evidence IS NOT NULL
+           AND evidence->>'schema' = %s AND created_at <= f.at
+         ORDER BY id DESC LIMIT 1
+      ) g ON true
       LEFT JOIN LATERAL (
         SELECT jsonb_agg(jsonb_build_object(
                    'sha', l.sha, 'verdict', l.verdict, 'actor', l.actor)
@@ -756,6 +789,8 @@ _STAGING_SQL = """
 #: `observed_version` (nouveaux producteurs).
 _SIGNAL_ALERTS_SQL = """
     SELECT data->>'key' AS cle,
+           data->>'alert' AS alerte,
+           data->>'lot' AS lot,
            data->>'host' AS hote,
            data->>'emitter_host' AS hote_emetteur,
            data->>'revision' AS revision,
@@ -815,7 +850,8 @@ def read(db, *, project: str = DEFAULT_PROJECT, now: Any = None,
             (_PROOF_SQL, (project, start_ts, end_ts, repair_proof.SCHEMA, at,
                           at, reproduction_plan.SCHEMA, at)),
             (_AUTHORITY_SQL, (project, start_ts, end_ts, at, at,
-                              reproduction_plan.SCHEMA, at)),
+                              reproduction_plan.SCHEMA, at,
+                              reproduction_plan.SCHEMA)),
         ])
         journal_summary = storage.of(tx).repair_signals.summary(
             project=project, since=start_ts, until=end_ts)
@@ -1338,6 +1374,14 @@ def build(*, project: str = DEFAULT_PROJECT, at: float,
         signals, scopes, refused = _envelopes(
             signal_alerts, project=project, environment=environment,
             received_at=iso_z(at))
+    alert_rows = {}
+    if signal_alerts is not None:
+        import hashlib
+        for row in signal_alerts:
+            key = row.get("cle")
+            if isinstance(key, str) and key.strip():
+                native = key if len(key) == 64 and all(c in "0123456789abcdef" for c in key) else hashlib.sha256(key.encode("utf-8")).hexdigest()
+                alert_rows[native] = row
     summary = (repair_signals.summary(signals) if signals is not None
                else None)
     if signals is None:
@@ -1386,7 +1430,11 @@ def build(*, project: str = DEFAULT_PROJECT, at: float,
             "alertes_par_type": alert_types,
             "alertes_sans_reference_lot": alert_without,
             "qualifications": (repair_triage.summary(
-                repair_triage.qualify(signal) for signal in signals)
+                repair_triage.qualify_alert(
+                    signal, kind=alert_rows.get(signal.native_id, {}).get("alerte") or "",
+                    lot=alert_rows.get(signal.native_id, {}).get("lot"),
+                    host=alert_rows.get(signal.native_id, {}).get("hote") or "")
+                for signal in signals)
                 if signals is not None else None),
         },
         "A3": {
@@ -1428,6 +1476,12 @@ def build(*, project: str = DEFAULT_PROJECT, at: float,
             "lots_sans_gel": auth("lots_sans_gel"),
             "lots_sans_avis": auth("lots_sans_avis"),
             "portees_inconnues": auth("portees_inconnues"),
+            "hors_portee_pct": auth("hors_portee_pct"),
+            "lots_a7_lus_au_gel": auth("lots_a7_lus_au_gel"),
+            "diffs_hors_perimetre_au_gel": auth("diffs_hors_perimetre_au_gel"),
+            "gestes_hors_scope_au_gel": auth("gestes_hors_scope_au_gel"),
+            "hors_portee_pct_au_gel": auth("hors_portee_pct_au_gel"),
+            "plans_elargis_apres_gel": auth("plans_elargis_apres_gel"),
         },
         "A8": {
             "preuves_verification": proof("probantes"),

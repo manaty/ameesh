@@ -14,7 +14,7 @@ text or a reaction never do; the adapter itself executes nothing.
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
 import math
@@ -128,6 +128,43 @@ def qualify(signal: Signal, facts: QualificationFacts | None = None) -> Triage:
                   facts.reason if bound else "")
 
 
+_OPERATIONAL_ALERTS = frozenset({"operator_pause_long", "operator_pause_host",
+                                 "runner_no_worker", "runner_row_missing",
+                                 "runner_pressure"})
+_HOST_ALERTS = frozenset({"host_disk_low", "host_disk_soon_full", "host_zombies",
+                          "host_pressure", "host_no_executor", "host_not_ready",
+                          "host_unavailable"})
+_LOT_ALERTS = frozenset({"slo_breach", "lot_unreadable", "auth_blocked"})
+
+
+def qualify_alert(signal: Signal, *, kind: str = "", lot=None, host: str = "") -> Triage:
+    """Route known alert facts for observation only; never diagnose or act."""
+    item = qualify(signal)
+    if signal.source != "alerts":
+        return replace(item, reason="not_alert")
+    if not signal.cause_key:
+        return replace(item, reason="missing_cause_key")
+    if not kind:
+        return replace(item, reason="missing_alert_type")
+    if kind != signal.cause_key.split(":", 1)[0]:
+        return replace(item, reason="alert_type_mismatch")
+    if kind in _OPERATIONAL_ALERTS:
+        return replace(item, nature="non_blocking", confidence="confirmed",
+                       route="operational", reason=kind, cause_key=signal.cause_key)
+    if kind in _LOT_ALERTS:
+        if isinstance(lot, bool) or not str(lot or "").isdigit() or int(lot) < 1:
+            return replace(item, reason="missing_lot")
+        return replace(item, nature="question", confidence="confirmed", route="lot",
+                       reason="alert_lot", cause_key=signal.cause_key,
+                       discriminator=str(lot))
+    if kind in _HOST_ALERTS:
+        if not isinstance(host, str) or not _TOKEN.fullmatch(host):
+            return replace(item, reason="missing_host")
+        return replace(item, nature="infrastructure", confidence="confirmed", route="host",
+                       reason="alert_host", cause_key=signal.cause_key, component=host)
+    return replace(item, reason="unrecognized_alert_type")
+
+
 @dataclass(frozen=True)
 class Candidate:
     """An existing lot with its qualified cause (not a free-text title)."""
@@ -178,15 +215,24 @@ def summary(items: Iterable[Triage]) -> dict:
         if item.signal_id in by_id and by_id[item.signal_id] != item:
             conflicts.add(item.signal_id)
         by_id[item.signal_id] = item
-    natures, routes, confidences = Counter(), Counter(), Counter()
+    natures, routes, confidences, reasons, operational = Counter(), Counter(), Counter(), Counter(), Counter()
     for ident, item in by_id.items():
         natures["unknown" if ident in conflicts else item.nature] += 1
         routes["unknown" if ident in conflicts else item.route] += 1
         confidences["unknown" if ident in conflicts else item.confidence] += 1
+        if ident in conflicts:
+            reasons["conflicting_qualification"] += 1
+        elif item.route == "unknown":
+            reasons[item.reason] += 1
+        elif item.route == "operational":
+            operational[item.reason] += 1
     return {"schema": SUMMARY_SCHEMA, "signals": len(by_id),
             "conflicts": len(conflicts), "by_nature": dict(sorted(natures.items())),
             "by_route": dict(sorted(routes.items())),
             "by_confidence": dict(sorted(confidences.items())),
+            "unknown_reasons": dict(sorted(reasons.items())),
+            "operational_by_type": dict(sorted(operational.items())),
+            "repair_cohort_signals": len(by_id) - sum(operational.values()),
             "unit": "distinct_signal_identity", "effects": "none"}
 
 
