@@ -153,6 +153,30 @@ class CorrelateAtObservationTest(unittest.TestCase):
                                     HOST2: rc.VERSION_ANTERIEURE})
 
 
+    def test_attestation_anterieure_au_journal_lu_inconnue(self):
+        """Relecture du 25/12 : A à J-8, passage vers B à J-7,5 non lu."""
+        history = {HOST: [entry(OLD, END - 8 * DAY)]}
+        report = rc.correlate_at_observation(
+            signal(END - 6 * DAY), history, journal=[],
+            journal_since=END - 7 * DAY)
+        self.assertEqual(report["verdict"], rc.INCONNU)
+        self.assertEqual(report["hotes"][0]["raison"],
+                         "journal staging non lu depuis l'attestation")
+        # journal lu depuis l'attestation : le passage la contredit
+        journal = [ligne(END - 7.5 * DAY, sha=NEW, etape="copie",
+                         verdict="echec")]
+        report = rc.correlate_at_observation(
+            signal(END - 6 * DAY), history, journal=journal,
+            journal_since=END - 9 * DAY)
+        self.assertEqual(report["verdict"], rc.INCONNU)
+        self.assertIn("échec", report["hotes"][0]["raison"])
+        # sans passage dans le journal couvert, A est bien la version active
+        report = rc.correlate_at_observation(
+            signal(END - 6 * DAY), history, journal=[],
+            journal_since=END - 9 * DAY)
+        self.assertEqual(report["verdict"], rc.VERSION_ACTIVE)
+
+
 class ViewsTest(unittest.TestCase):
     def test_historique_garde_chaque_attestation(self):
         with tempfile.TemporaryDirectory() as home:
@@ -201,6 +225,15 @@ class ViewsTest(unittest.TestCase):
                          [iso(END - 3 * DAY), iso(END - DAY)])
         self.assertEqual(inverted, [])
 
+    def test_debut_reel_du_journal(self):
+        self.assertEqual(rc.journal_start(iso(END - 14 * DAY), iso(END)),
+                         END - 14 * DAY)
+        # tronqué à JOURNAL_JOURS_MAX jours : minuit du premier jour lu
+        start = rc.journal_start(iso(END - 400 * DAY), iso(END))
+        self.assertEqual(iso(start), "2026-09-10T00:00:00Z")
+        self.assertIsNone(rc.journal_start(iso(END), iso(END - DAY)))
+        self.assertIsNone(rc.journal_start("hier", iso(END)))
+
     def test_journal_borne_en_jours(self):
         days = []
         with mock.patch.object(release_cutoff, "staging_journal",
@@ -229,6 +262,21 @@ class ReportTest(unittest.TestCase):
     def row(self, key: str, revision: str, observed: float) -> dict:
         return {"cle": key, "hote": HOST, "revision": revision,
                 "version_observee": "", "depuis": None, "cree": observed}
+
+    def test_build_journal_couvert_depuis_la_fenetre_par_defaut(self):
+        history = {HOST: [entry(OLD, END - 8 * DAY)]}
+        report = self.build([self.row("1" * 64, OLD, END - 6 * DAY)], history)
+        self.assertEqual(self.counters(report)["correlations_raisons"],
+                         {"aucune attestation utilisable : journal staging "
+                          "non lu depuis l'attestation": 1})
+        report = repair_report.build(
+            project="ameesh", at=END, start=END - 7 * DAY, end=END,
+            cohort=None, alerts=[], occurrences=None, open_duplicates=None,
+            duplicate_links=None, qa_returns=None, staging=[],
+            signal_alerts=[self.row("1" * 64, OLD, END - 6 * DAY)],
+            active=history, journal=[], journal_since=END - 14 * DAY)
+        self.assertEqual(self.counters(report)["correlations_par_verdict"],
+                         {"version-active": 1})
 
     def test_alertes_correlees_a_leur_observation(self):
         report = self.build([self.row("1" * 64, OLD, END - 2 * DAY),
@@ -284,8 +332,10 @@ class ReportDatabaseTest(PgTestCase):
                 self.db, project="ameesh", now=END,
                 start=repair_report.iso_z(END - 7 * DAY),
                 end=repair_report.iso_z(END))
+        # le journal couvre aussi la fraîcheur d'une attestation d'avant la
+        # fenêtre (relecture du 25/12)
         self.assertEqual(calls["journal"],
-                         (repair_report.iso_z(END - 7 * DAY),
+                         (repair_report.iso_z(END - 14 * DAY),
                           repair_report.iso_z(END)))
         a4 = next(entry for entry in report["capabilities"]
                   if entry["id"] == "A4")["counters"]
