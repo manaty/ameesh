@@ -101,7 +101,7 @@ class PaquetCacheGuardsTest(unittest.TestCase):
         self.assertIn(str(primary), deleted)
         self.assertIn(str(broken), deleted)
 
-    def test_missing_marker_kept_only_when_repos_unknown(self):
+    def test_unknown_repos_keep_entries_conservatively(self):
         ambiguous = self.root / "paquet-auto-nameonly"
         ambiguous.mkdir()
         (ambiguous / "prets.txt").write_text("x")
@@ -109,11 +109,49 @@ class PaquetCacheGuardsTest(unittest.TestCase):
         orphan.mkdir()
         result = self.sweep(repos=None)
         self.assertTrue(ambiguous.exists())
-        self.assertFalse(orphan.exists())
+        self.assertTrue(orphan.exists())
         garde = {x["path"]: x["detail"] for x in result["plan"]
                  if x["action"] == "garde"}
         self.assertIn(str(ambiguous), garde)
         self.assertIn("non vérifiable", garde[str(ambiguous)])
+        self.assertIn(str(orphan), garde)
+        self.assertIn("non vérifiable", garde[str(orphan)])
+
+    def test_nested_registered_worktree_without_marker_is_kept(self):
+        entry = self._fixture_repo(self.root / "fixture-entry")
+        nested = entry / "nested-worktree"
+        git(self.repo, "worktree", "add", "-q", "--detach", str(nested))
+        (nested / ".git").unlink()      # Git le liste encore
+        planned = self.sweep(dry_run=True)
+        suppressed = {x["path"] for x in planned["plan"]
+                      if x["action"] == "suppression"}
+        self.assertNotIn(str(entry), suppressed)
+        kept = {x["path"]: x["detail"] for x in planned["plan"]
+                if x["action"] == "garde"}
+        self.assertIn(str(entry), kept)
+        self.assertIn("git worktree list", kept[str(entry)])
+        result = self.sweep()
+        self.assertTrue(entry.exists())
+        self.assertTrue(nested.exists())
+        deleted = {x["path"] for x in result["entries"]
+                   if x["action"] == "deleted"}
+        self.assertNotIn(str(entry), deleted)
+
+    def test_incomplete_registered_inspection_keeps_entries(self):
+        entry = self._fixture_repo(self.root / "fixture-entry")
+        plain = self.root / "plain-directory"
+        plain.mkdir()
+        (plain / "file.txt").write_text("x")
+        with mock.patch.object(hk, "_paquet_registered_worktrees",
+                               return_value=(set(), "dépôt illisible : /x")):
+            result = self.sweep()
+        self.assertTrue(entry.exists())
+        self.assertTrue(plain.exists())
+        garde = {x["path"]: x["detail"] for x in result["plan"]
+                 if x["action"] == "garde"}
+        for path in (entry, plain):
+            self.assertIn(str(path), garde)
+            self.assertIn("non vérifiable", garde[str(path)])
 
     def test_unreadable_entry_is_reported_then_repaired_for_owner(self):
         unreadable = self.root / "unreadable-fixture"

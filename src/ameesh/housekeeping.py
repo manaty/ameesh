@@ -5080,10 +5080,13 @@ def paquet_cache_sweep(policy: Policy, *, dry_run: bool, now: float,
     """Retire les entrées abandonnées du cache des compositions (#10979, #11124).
 
     Un worktree vivant — inscrit dans `git worktree list` d'un dépôt dont le
-    worktree principal est hors du cache — et toute inspection incomplète
-    sont conservés. Les copies Git de fixtures (`.git` de dépôt principal ou
-    imbriqué) ne sont plus une garde à elles seules : sans worktree inscrit,
-    l'entrée est un vestige de série vieux de plus de 24 h. Les entrées
+    worktree principal est hors du cache, même imbriqué dans une entrée et
+    même sans marqueur `.git` — et toute inspection incomplète (entrée
+    illisible, copies Git non inspectées, liste des worktrees inscrits
+    indisponible ou partielle) sont conservés. Les copies Git de fixtures
+    (`.git` de dépôt principal ou imbriqué) ne sont plus une garde à elles
+    seules : sans worktree inscrit, l'entrée est un vestige de série vieux
+    de plus de 24 h. Les entrées
     illisibles sont signalées ; en passe réelle, celles qui appartiennent à
     ce compte sont rendues lisibles avant nouvelle lecture. `repos` est la
     liste des dépôts connus de l'hôte pour retrouver un worktree dont le
@@ -5153,7 +5156,6 @@ def paquet_cache_sweep(policy: Policy, *, dry_run: bool, now: float,
         live = False
         live_detail = "worktree inscrit dans git worktree list"
         marker = os.path.join(path, ".git")
-        marker_is_dir = os.path.isdir(marker) and not os.path.islink(marker)
         if os.path.isfile(marker) and not os.path.islink(marker):
             live, main, doubt = _paquet_live_worktree(path, root, budget=budget)
             if live:
@@ -5163,20 +5165,31 @@ def paquet_cache_sweep(policy: Policy, *, dry_run: bool, now: float,
                 out["plan"].append(dict(item, action="garde",
                                         detail="worktree non vérifiable : %s" % doubt))
                 continue
-        if not live and not marker_is_dir:
-            if not registered:
-                registered_paths, doubt_registered = _paquet_registered_worktrees(
-                    repos, root, budget=budget,
-                    roots=getattr(policy, "worktree_roots", ()))
-                registered = True
-            if registered_paths and target in registered_paths:
-                live = True
-        if not live and stat.S_ISDIR(st.st_mode) and not os.path.lexists(marker) \
-                and name.startswith("paquet-auto-") and doubt_registered:
-            out["plan"].append(dict(item, action="garde",
-                                    detail="worktree éventuel non vérifiable : %s"
-                                           % doubt_registered))
+        if not registered:
+            registered_paths, doubt_registered = _paquet_registered_worktrees(
+                repos, root, budget=budget,
+                roots=getattr(policy, "worktree_roots", ()))
+            registered = True
+        # #11124 (relecture) : toute inspection incomplète de la liste des
+        # worktrees inscrits est conservatrice, et une entrée qui CONTIENT un
+        # chemin inscrit (à toute profondeur, même sans marqueur `.git`) est
+        # gardée, quelle que soit la racine de l'entrée.
+        why_registered = doubt_registered
+        if registered_paths is None:
+            why_registered = why_registered or "liste des dépôts indisponible"
+        if why_registered:
+            out["plan"].append(dict(
+                item, action="garde",
+                detail="worktrees inscrits non vérifiables : %s" % why_registered))
+            out["skipped"].append(
+                "paquet cache %s kept: worktrees inscrits non vérifiables (%s)"
+                % (path, why_registered))
             continue
+        inside = sorted(rp for rp in registered_paths if _under(rp, target))
+        if inside:
+            live = True
+            live_detail = ("worktree inscrit dans git worktree list : %s"
+                           % inside[0])
         if live:
             out["plan"].append(dict(item, action="garde", detail=live_detail))
             continue
@@ -5190,9 +5203,6 @@ def paquet_cache_sweep(policy: Policy, *, dry_run: bool, now: float,
         for copy in copies:
             if _real(copy) == target:
                 continue                # racine déjà jugée (dépôt ou pointeur mort)
-            if registered_paths and _real(copy) in registered_paths:
-                nested_live = copy
-                break
             cmarker = os.path.join(copy, ".git")
             if os.path.isfile(cmarker) and not os.path.islink(cmarker):
                 ok, _main, cdoubt = _paquet_live_worktree(copy, root,
