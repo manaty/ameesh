@@ -22,7 +22,17 @@ reproduction R3 (#10397), sur les lots de défaut de la cohorte :
 * `diff changé après avis` : au moins un dernier verdict nomme une autre tête
   que le dernier gel ; le contenu autorisé a changé sans nouvel avis ;
 * `diff hors du périmètre du plan` : un chemin du diff n'est pas couvert par le
-  `scope` du plan.
+  `scope` du plan, ni par le fichier de son témoin négatif.
+
+#11146 (bilan #7771 : 94 % hors portée) distingue un plan trop étroit d'un
+vrai débordement. Le fichier du témoin que le plan nomme est couvert : le
+plan l'a déclaré, et 18 des 44 lots hors portée du 25/12 ne sortaient que
+par lui. Au gel, `scope_reminder` compare l'empreinte `diff` de la tête
+gelée au `scope` et donne à l'auteur la commande d'un nouveau dépôt daté,
+sans retenir le gel. Le rapport mesure la part hors portée deux fois : avec
+le plan déposé au plus tard au gel (`..._au_gel`, avant mise à jour) et avec
+le dernier plan (après) ; `plans_elargis_apres_gel` compte les plans trop
+étroits ainsi corrigés, `diffs_hors_perimetre` ce qui déborde encore.
 
 Les deux mesures sont indépendantes : un avis peut être lié au gel et le diff
 hors du périmètre ; un lot sans plan garde donc un `gestes_avec_digest`
@@ -43,6 +53,8 @@ seule, #222968 a). Il ne remplace ni la revue ni ses gardes.
 from __future__ import annotations
 
 import json
+import shlex
+import sys
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
@@ -122,10 +134,19 @@ def covers(scope: str, path: str) -> bool:
             or path.startswith(scope + "/"))
 
 
+def witness_file(plan: Mapping[str, Any] | Any) -> str:
+    """Le fichier du témoin négatif d'un plan (`tests/x.py`), vide sinon."""
+    plan = _decoded(plan)
+    witness = plan.get("negative_witness") if isinstance(plan, Mapping) else None
+    test = witness.get("test") if isinstance(witness, Mapping) else None
+    return str(test or "").split("::", 1)[0].strip()
+
+
 def paths_outside(plan: Mapping[str, Any] | Any,
                   paths: Iterable[Any]) -> list[str]:
-    """Les chemins du diff que le `scope` du plan ne couvre pas, triés.
+    """Les chemins du diff que le plan ne couvre pas, triés.
 
+    Le plan couvre son `scope` et le fichier de son témoin négatif (#11146).
     Une liste vide est une mesure réelle : le diff reste dans le périmètre.
     Un plan incomplet ne devrait pas être passé ici ; il ne couvre rien.
     """
@@ -133,6 +154,7 @@ def paths_outside(plan: Mapping[str, Any] | Any,
     scope = []
     if isinstance(plan, Mapping) and not reproduction_plan.validate(plan):
         scope = [str(path) for path in plan.get("scope") or ()]
+        scope.append(witness_file(plan))
     outside = []
     for value in paths or ():
         path = str(value or "").strip()
@@ -182,9 +204,33 @@ def facts(row: Mapping[str, Any] | None) -> dict[str, Any]:
     paths = _items(row.get("diff_paths"))
     heads = [_sha(head) for head in (_items(row.get("diff_heads")) or ())
              if _sha(head)]
-    scope_known = bool(plan_complete and freeze and verdicts
-                       and paths is not None and heads == [freeze])
+    diff_known = bool(freeze and verdicts and paths is not None
+                      and heads == [freeze])
+    scope_known = bool(plan_complete and diff_known)
     outside = bool(paths_outside(plan, paths)) if scope_known else None
+    state = _state(plan, plan_complete, freeze, verdicts, tied, scope_known,
+                   outside)
+    # #11146 : le même constat avec le plan déposé au plus tard au gel (avant
+    # mise à jour). Une ligne sans cette colonne la laisse inconnue.
+    before = _decoded(row.get("plan_at_freeze"))
+    before_complete = (before is not None
+                       and reproduction_plan.is_complete(before))
+    before_known = bool(before_complete and diff_known)
+    before_outside = (bool(paths_outside(before, paths)) if before_known
+                      else None)
+    state_at_freeze = (_state(before, before_complete, freeze, verdicts,
+                              tied, before_known, before_outside)
+                       if "plan_at_freeze" in row else None)
+    return {"state": state, "plan_complete": plan_complete, "freeze": freeze,
+            "tied": tied, "granted": granted,
+            "changed": (None if tied is None else not tied),
+            "scope_known": scope_known, "outside": outside,
+            "state_at_freeze": state_at_freeze}
+
+
+def _state(plan: Any, plan_complete: bool, freeze: str, verdicts: list,
+           tied: bool | None, scope_known: bool, outside: bool | None) -> str:
+    """La première pièce manquante, sinon le constat."""
     if plan is None:
         state = SANS_PLAN
     elif not plan_complete:
@@ -201,10 +247,7 @@ def facts(row: Mapping[str, Any] | None) -> dict[str, Any]:
         state = HORS_PERIMETRE
     else:
         state = DANS_PERIMETRE
-    return {"state": state, "plan_complete": plan_complete, "freeze": freeze,
-            "tied": tied, "granted": granted,
-            "changed": (None if tied is None else not tied),
-            "scope_known": scope_known, "outside": outside}
+    return state
 
 
 def classify(row: Mapping[str, Any] | None) -> str:
@@ -225,16 +268,23 @@ def counts(rows: Sequence[Mapping[str, Any]] | None,
         return None
     found = [facts(row) for row in rows]
     tally = Counter(entry["state"] for entry in found)
+    before = Counter(entry["state_at_freeze"] for entry in found)
+    measured = sum(tally[state] for state in MEASURED)
+    measured_before = sum(before[state] for state in MEASURED)
+    hors_scope = sum(1 for entry in found
+                     if entry["changed"] is True
+                     or entry["state"] == HORS_PERIMETRE)
+    hors_scope_before = sum(1 for entry in found
+                            if entry["changed"] is True
+                            or entry["state_at_freeze"] == HORS_PERIMETRE)
     return {
         "lots": len(rows),
-        "lots_a7_lus": sum(tally[state] for state in MEASURED),
+        "lots_a7_lus": measured,
         "gestes_avec_digest": sum(1 for entry in found
                                   if entry["granted"] is True),
         # #10424 : même population que `diffs_changes_apres_avis`, y compris
         # les lots sans plan ou au plan incomplet dont le diff a changé.
-        "gestes_hors_scope": sum(1 for entry in found
-                                 if entry["changed"] is True
-                                 or entry["state"] == HORS_PERIMETRE),
+        "gestes_hors_scope": hors_scope,
         "diffs_changes_apres_avis": sum(1 for entry in found
                                          if entry["changed"] is True),
         "diffs_hors_perimetre": tally[HORS_PERIMETRE],
@@ -243,4 +293,85 @@ def counts(rows: Sequence[Mapping[str, Any]] | None,
         "lots_sans_gel": tally[SANS_GEL],
         "lots_sans_avis": tally[SANS_AVIS],
         "portees_inconnues": tally[PORTEE_INCONNUE],
+        # la part du bilan #7771 : diff changé après avis ou hors du plan,
+        # sur les lots où A7 est lu (au plus 100 %).
+        "hors_portee_pct": _pct(tally[DIFF_CHANGE] + tally[HORS_PERIMETRE],
+                                measured),
+        # #11146 : avant mise à jour, avec le plan déposé au plus tard au gel.
+        "lots_a7_lus_au_gel": measured_before,
+        "diffs_hors_perimetre_au_gel": before[HORS_PERIMETRE],
+        "gestes_hors_scope_au_gel": hors_scope_before,
+        "hors_portee_pct_au_gel": _pct(
+            before[DIFF_CHANGE] + before[HORS_PERIMETRE], measured_before),
+        "plans_elargis_apres_gel": sum(
+            1 for entry in found
+            if entry["state_at_freeze"] == HORS_PERIMETRE
+            and entry["state"] == DANS_PERIMETRE),
     }
+
+
+def _pct(part: int, whole: int) -> float | None:
+    """La part hors portée des lots où A7 est lu ; inconnue sans lot lu."""
+    return round(100.0 * part / whole, 1) if whole else None
+
+
+def scope_reminder(db, lot: int, sha: str) -> str:
+    """#11146 : au gel d'un lot de défaut, les chemins du diff de la tête
+    gelée hors du plan R3, avec la commande d'un nouveau dépôt daté qui les
+    couvre ; vide sinon.
+
+    Un plan trop étroit se corrige par l'auteur ; un vrai débordement reste
+    compté hors portée. Jamais un refus ni une erreur du gel : une lecture
+    impossible, un lot sans plan complet ou une empreinte `diff` d'une autre
+    tête ne disent rien.
+    """
+    try:
+        ident = int(lot)
+        head = _sha(sha)
+        from . import storage, work
+        item = work.get(db, ident)
+        if not head or not item or item.get("type") != "bug":
+            return ""
+        plan = _decoded(reproduction_plan.latest_for(db, [ident]).get(ident))
+        if not reproduction_plan.is_complete(plan):
+            return ""
+        paths = []
+        for line in storage.of(db).work_footprints.for_items([ident]) or ():
+            if str(line.get("source") or "") != "diff":
+                continue
+            if _sha(line.get("head")) != head:
+                return ""
+            paths.append(str(line.get("path") or ""))
+        outside = paths_outside(plan, paths)
+        if not outside:
+            return ""
+        scope = list(plan["scope"])
+        for path in outside:
+            try:
+                scope.append(reproduction_plan._path(path))
+            except reproduction_plan.ReproductionPlanError:
+                continue
+        witness = plan["negative_witness"]["test"]
+        ref = plan["symptom"]["ref"]
+        command = "%s %d --symptom-kind %s --witness %s%s %s --head %s" % (
+            reproduction_plan.COMMAND, ident, plan["symptom"]["kind"],
+            shlex.quote(witness),
+            "" if ref == "test:" + witness
+            else " --symptom-ref %s" % shlex.quote(ref),
+            " ".join("--scope %s" % shlex.quote(path)
+                     for path in sorted(set(scope))),
+            plan["head"])
+    except Exception:  # noqa: BLE001 - un rappel n'est jamais fatal
+        return ""
+    return ("lot de défaut #%d : le diff gelé sort du périmètre du plan R3 "
+            "(%s) ; plan trop étroit : redéposer le plan à jour (A7, non "
+            "bloquant) : `%s` ; vrai débordement : rien à faire, il reste "
+            "compté hors portée" % (ident, ", ".join(outside), command))
+
+
+def warn_scope(db, lot: int, sha: str, stream=None) -> str:
+    """Affiche `scope_reminder` sur la sortie d'erreur du gel."""
+    text = scope_reminder(db, lot, sha)
+    if text:
+        print("warning: %s" % text, file=stream or sys.stderr)
+    return text
