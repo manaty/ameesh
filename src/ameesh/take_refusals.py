@@ -355,6 +355,39 @@ def _reason(ctx: _Context, item: dict, kind: str, holds, waits, footprint) -> tu
         row["name"] for row in cands), [])
 
 
+def rest_untakeable(db, items, *, now: float | None = None,
+                    listing: list | None = None) -> set[int]:
+    """#11114 : les éléments que la prise ne peut pas attribuer, pour le repos.
+
+    Seuls trois motifs prouvés de `_reason` écartent un élément du « travail
+    prêt » qui tient le repos du mesh : exécutant externe (#3447), hold de
+    pilote vivant (#3556) et équipe sans agent réveillable (`team`). Un
+    projet inconnu ou une lecture en échec ne prouve rien : l'élément reste
+    compté (doute → refus maintenu). Une lecture des holds en échec lève.
+    """
+    from . import backlog, projects, storage
+    items = list(items or ())
+    if not items:
+        return set()
+    stamp = time.time() if now is None else float(now)
+    if listing is None:
+        listing = storage.of(db).operations.listing()
+    staffed: set[str] = set()
+    for row in listing or ():
+        if _wakeable(row):
+            staffed.update(projects.agent_projects(row))
+    holds = backlog._take_holds(db, items) or {}
+    out: set[int] = set()
+    for item in items:
+        ident = int(item["id"])
+        project = backlog._lot_project(item)
+        if ((item.get("external_executor") or "").strip()
+                or backlog._hold_blocks(item, holds.get(ident), stamp)
+                or (project and project not in staffed)):
+            out.add(ident)
+    return out
+
+
 def explain(cfg, db, *, now: float | None = None, listing: list | None = None,
             min_age: float = 0.0) -> list[dict]:
     """Les éléments sans assigné, avec le motif du refus de L165.
