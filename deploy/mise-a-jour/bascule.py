@@ -49,11 +49,14 @@ un venv complet par mise à jour (#3792) et les anciens instantanés
 `src-<sha7>` du layout d'hôte (#6606) : il garde la CIBLE du lien
 `venv-courant`, le nom écrit dans `venv.precedent`, l'instantané que le venv
 vivant déclare servir (`direct_url.json`, et la cible de `src-current` sur le
-poste), celui du journal de récupération `installation-en-cours`, et tout
-venv ou instantané qu'un processus vivant nomme par un chemin absolu
-(`/proc/*/cmdline`, ou `ps` sans `/proc`). Le lien `venv-courant` et le clone
+poste), celui du journal de récupération `installation-en-cours`, tout venv ou
+instantané qu'un processus vivant nomme par un chemin absolu ou résolu
+(`/proc/*/cmdline`, ou `ps` sans `/proc`), et tout venv dont un processus
+vivant a publié le préfixe résolu dans son attestation `venv-vivant/*.json`
+(#11174 ; PID et `start_ticks` vérifiés). Le lien `venv-courant` et le clone
 `src` ne sont jamais candidats — on n'énumère que des répertoires réels au nom
-exact — et rien n'est retiré quand l'état ne permet pas de conclure.
+exact — et rien n'est retiré quand l'état ne permet pas de conclure
+(attestation illisible comprise).
 `activer` l'applique en fin de bascule réussie ; le mode à blanc (`--apply`
 absent) montre ce qui serait retiré.
 """
@@ -1117,7 +1120,11 @@ def _chemins_proc(racine):
         for argument in brut.split(b"\0"):
             texte = os.fsdecode(argument)
             if texte and os.path.isabs(texte):
-                chemins.add(os.path.normpath(texte))
+                chemin = os.path.normpath(texte)
+                chemins.add(chemin)
+                # #11174 : un argument peut passer par un lien (venv stable,
+                # alias) ; le chemin réel aussi est défendu au moment du ménage.
+                chemins.add(os.path.realpath(chemin))
     return chemins
 
 
@@ -1132,7 +1139,9 @@ def _chemins_ps():
     for ligne in sortie.stdout.splitlines():
         # un argument absolu suffit ; le découpage reste conservateur
         for mot in re.findall(r"/[^\s'\"]+", ligne):
-            chemins.add(os.path.normpath(mot))
+            chemin = os.path.normpath(mot)
+            chemins.add(chemin)
+            chemins.add(os.path.realpath(chemin))
     return chemins
 
 
@@ -1141,6 +1150,89 @@ def _chemins_des_processus(racine=PROC):
     if os.path.isdir(racine):
         return _chemins_proc(racine)
     return _chemins_ps()
+
+
+#: #11174 : attestations des processus vivants (`platform/process.py`), même
+#: règle de dossier que `deploy/mise-a-jour/venv-processus.py`.
+ATTESTATIONS = os.path.join("ameesh-host", "venv-vivant")
+
+
+def _dossier_attestations():
+    base = os.environ.get("XDG_STATE_HOME", "").strip()
+    if not os.path.isabs(base):
+        base = os.path.expanduser("~/.local/state")
+    return os.path.join(base, ATTESTATIONS)
+
+
+def _lire_attestation(chemin):
+    """Contenu de l'attestation, ou None si illisible ou non fiable."""
+    try:
+        fd = os.open(chemin, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, encoding="utf-8") as flux:
+            info = os.fstat(flux.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_mode & 0o077):
+                return None
+            return json.load(flux)
+    except (OSError, UnicodeError, ValueError):
+        return None
+
+
+def _demarrage_proc(racine, pid):
+    """Champ 22 de `<racine>/<pid>/stat` (start_ticks), None si le PID est mort."""
+    chemin = os.path.join(racine, str(pid), "stat")
+    try:
+        with open(chemin, encoding="utf-8", errors="replace") as flux:
+            texte = flux.read()
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    return texte.rsplit(")", 1)[1].split()[19]
+
+
+def _prefixes_attestes(racine=PROC, dossier=None):
+    """Préfixes des venvs servant un processus vivant attesté (#11174).
+
+    Lit `venv-vivant/*.json` : une attestation n'est retenue que si son PID
+    existe encore avec le même `start_ticks` (un PID recyclé est écarté) et
+    que son préfixe résolu est absolu. Dossier absent : ensemble vide. Doute
+    (attestation illisible ou non fiable, processus non vérifiable) : None, et
+    le ménage ne retire rien.
+    """
+    if dossier is None:
+        dossier = _dossier_attestations()
+    try:
+        noms = sorted(os.listdir(dossier))
+    except FileNotFoundError:
+        return set()
+    except OSError:
+        return None
+    prefixes = set()
+    for nom in noms:
+        if not nom.endswith(".json"):
+            continue
+        lu = _lire_attestation(os.path.join(dossier, nom))
+        if not isinstance(lu, dict):
+            return None
+        pid = lu.get("pid")
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+            return None
+        ticks = lu.get("start_ticks")
+        if isinstance(ticks, bool) or not isinstance(ticks, (str, int)):
+            return None
+        try:
+            debut = _demarrage_proc(racine, pid)
+        except (OSError, ValueError, IndexError):
+            return None
+        if debut is None or debut != str(ticks):
+            continue
+        prefixe = lu.get("prefix", lu.get("sys_prefix"))
+        if not isinstance(prefixe, str) or not os.path.isabs(prefixe):
+            return None
+        prefixes.add(os.path.normpath(prefixe))
+    return prefixes
 
 
 def _sous(chemin, dossier):
@@ -1417,9 +1509,11 @@ def _menager(venv, appliquer=False, racine=PROC):
     Le courant est la CIBLE du lien `venv-courant`, le précédent le nom écrit
     dans `venv.precedent` ; aucun des deux n'est déduit d'un motif. Le lien
     lui-même n'est jamais candidat, et un venv qu'un processus vivant nomme
-    par un chemin absolu est conservé. Rien n'est retiré si l'état ne permet
-    pas de conclure (lien illisible, processus illisibles) : un venv qu'on ne
-    peut pas innocenter reste en place. Rend un compte rendu ; ne lève pas.
+    par un chemin absolu (ou dont un processus vivant a publié le préfixe dans
+    son attestation, #11174) est conservé. Rien n'est retiré si l'état ne
+    permet pas de conclure (lien illisible, processus ou attestation
+    illisibles) : un venv qu'on ne peut pas innocenter reste en place. Rend
+    un compte rendu ; ne lève pas.
     """
     rapport = {"courant": None, "precedent": None, "gardes": [],
                "retirables": [], "retires": [], "erreurs": [], "probleme": None}
@@ -1459,6 +1553,12 @@ def _menager(venv, appliquer=False, racine=PROC):
     if vivants is None:
         rapport["probleme"] = "processus vivants illisibles (%s)" % racine
         return rapport
+    attestes = _prefixes_attestes(racine)
+    if attestes is None:
+        rapport["probleme"] = ("attestation vivante illisible (%s)"
+                               % _dossier_attestations())
+        return rapport
+    vivants = set(vivants) | attestes
     retirables = []
     for nom, chemin in candidats:
         try:

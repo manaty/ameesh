@@ -444,8 +444,9 @@ def become_undumpable() -> bool:
 def venv_attestation_dir(environ=None) -> str:
     """#5100: where the executors of this host attest their executable.
 
-    Same rule as `deploy/mise-a-jour/venv-processus.py`, its reader, which
-    imports nothing from ameesh."""
+    Same rule as `deploy/mise-a-jour/venv-processus.py` and the versioned venv
+    cleanup of `deploy/mise-a-jour/bascule.py` (#11174), its readers, which
+    import nothing from ameesh."""
     env = os.environ if environ is None else environ
     base = str(env.get("XDG_STATE_HOME") or "").strip()
     if not os.path.isabs(base):
@@ -460,10 +461,12 @@ def publish_venv_attestation() -> str | None:
     update's `controler` must compare it with the interpreter of the current
     venv. The process publishes what only it can still read: its pid, its start
     in clock ticks (a recycled pid has another one), the device and inode of
-    its executable and its resolved path. The path lets the reader distinguish
-    a system interpreter replaced after startup (#10741, ``(deleted)``) from a
-    contradicting executable; it stays advisory when absent (older records).
-    No secret, mode 0600.
+    its executable, its resolved path and its resolved ``sys.prefix`` (#11174:
+    the cleanup keeps a versioned venv still serving a live attested process
+    even when its command line names only the stable launcher). The executable
+    path lets the reader distinguish a system interpreter replaced after
+    startup (#10741, ``(deleted)``) from a contradicting executable; it stays
+    advisory when absent (older records). No secret, mode 0600.
 
     Accepted limit: a process of the same user can forge this file. `controler`
     proves the health of a host, this is not a security boundary.
@@ -498,7 +501,8 @@ def publish_venv_attestation() -> str | None:
         exe_path = ""
     with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
         payload = {"pid": pid, "start_ticks": ticks,
-                   "exe_dev": exe.st_dev, "exe_ino": exe.st_ino}
+                   "exe_dev": exe.st_dev, "exe_ino": exe.st_ino,
+                   "prefix": os.path.realpath(sys.prefix)}
         if exe_path:
             payload["exe_path"] = exe_path
         json.dump(payload, stream)
