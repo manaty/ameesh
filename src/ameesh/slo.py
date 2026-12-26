@@ -1528,7 +1528,8 @@ def lot_steps(item: dict, jalons: dict, events: Iterable[dict], *,
     # #3162 : le début mesuré conclut l'étape comme le passage en build, même
     # quand le lot est resté en intake.
     started = start_ts(events)
-    if requested is not None and state not in lifecycle.COMPLETED and not blocked:
+    if (requested is not None and state not in lifecycle.COMPLETED and not blocked
+            and not (item.get("source") or "").startswith("release-preflight:")):
         step = step_of("intake_started")
         ready = intake_ready_ts(assigned, requested, dependencies, started=started)
         # #2916 : le temps passé sous retenue n'est pas un retard intake ; au
