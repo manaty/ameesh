@@ -296,7 +296,9 @@ n'est dans un home, et le drop-in `compte-propre.conf.example` pose
   dépôt nu par SHA comme un clone (#11166) ; sans fetch, seule la référence
   déclarée (`origin/main`) compte. L'agent l'alimente depuis son clone par
   l'unité utilisateur `canon-miroir/ameesh-vm-adapter-canon.{service,timer}`
-  (toutes les 5 min, `safe.directory` de ce seul miroir en argument). La
+  (toutes les 5 min) ; `safe.directory` de ce seul miroir est dans sa
+  configuration dédiée `canon-miroir/gitconfig` (`GIT_CONFIG_GLOBAL`, que
+  receive-pack hérite ; un `-c` ne l'atteint pas en transport local). La
   confiance ne change pas, l'agent fournit déjà le canon lu ; ce qui change :
   `agent` ne lit plus les secrets de l'adaptateur.
 

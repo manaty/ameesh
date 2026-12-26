@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# #11166: install as ~/.config/ameesh-vm-adapter-canon/gitconfig of the
+# agent account. ameesh-vm-adapter-canon.service points GIT_CONFIG_GLOBAL
+# here: receive-pack of the local push inherits it (git strips `-c` options
+# before running it), and the agent's own git configuration stays untouched.
+[safe]
+	directory = /var/lib/ameesh-vm-adapter-canon/home.git
