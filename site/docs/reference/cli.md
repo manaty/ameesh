@@ -691,7 +691,11 @@ ameesh work delegate <id> <agent> --within 30m|2h|1d|SECONDS [--actor A]
 ameesh work expire-delegations [--dry-run] [--json]
 ameesh work note <id> <text> [--actor A]
 ameesh work milestone <id> <frozen|verdict> [ok|blocked] [--sha SHA] [--note N] [--actor A]
-                       [--repo R] [--no-static-checks REASON]
+                       [--repo R] [--no-static-checks REASON] [--detach]
+        # --detach starts the whole freeze in a user systemd service and returns
+        # before it is recorded; inspect the printed journalctl command for the
+        # result before treating the lot as frozen. The service needs the same
+        # repository and prevalidation map to remain accessible until it finishes.
         # frozen: the project's static checks (scripts/freeze-checks.py of SHA,
         # run on SHA's tree) pass first; red refuses the freeze (#2542)
         # a diff that touches the merge gate (paths of the canon rule naming
