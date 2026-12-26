@@ -280,6 +280,18 @@ UNKNOWN = {
     "lots_sans_preuve": (
         "les preuves avant/après de la cohorte n'ont pas été lues : l'absence "
         "de preuve n'est pas comptée"),
+    "lots_avec_plan": (
+        "les preuves avant/après de la cohorte n'ont pas été lues : les lots "
+        "qui portent un plan R3 complet ne sont pas comptés"),
+    "probantes_sur_plans": (
+        "les preuves avant/après de la cohorte n'ont pas été lues : les "
+        "preuves probantes des lots avec plan ne sont pas comptées"),
+    "part_preuves_probantes_pct": (
+        "les preuves avant/après de la cohorte n'ont pas été lues : la part "
+        "des lots avec plan qui ont une preuve probante n'est pas calculable"),
+    "preuves_probantes_pct": (
+        "les preuves avant/après de la cohorte n'ont pas été lues : la part "
+        "des lots avec plan qui ont une preuve probante n'est pas calculable"),
     "decisions_sans_echeance": (
         "aucune mesure des demandes de décision sans échéance dans la fenêtre"),
     "escalades": (
@@ -453,6 +465,10 @@ LIMITS = {
         "un regel ou un plan changé la rend périmée",
         "la preuve est une observation : absente ou non concluante, elle ne "
         "retient ni gel, ni avis, ni paquet, ni fusion",
+        "la part des preuves probantes se calcule sur les lots qui portent un "
+        "plan R3 complet (schéma) : un lot sans plan n'entre ni au numérateur "
+        "ni au dénominateur, et un plan n'est complet au sens R4 qu'avec une "
+        "preuve rouge sur l'arbre de base puis verte sur l'arbre gelé",
     ),
     "A9": (
         "une alerte de décision prouve l'usage de la file, pas l'absence de "
@@ -653,13 +669,14 @@ _PROOF_SQL = """
 """
 
 #: R5 (#10399) : la lecture A7 — un lot de défaut de la cohorte par ligne,
-#: avec son dernier gel, son dernier plan et les derniers verdicts (un par
+#: avec son dernier gel, son dernier plan, le plan déposé au plus tard au gel
+#: (#11146), sa dernière preuve A8 (#11145) et les derniers verdicts (un par
 #: relecteur) jusqu'à l'instant du relevé. Les verdicts sont lus par
 #: `DISTINCT ON` avant le gel de l'instant : un verdict postérieur au relevé
 #: n'entre pas. L'empreinte `diff` (#4173) est du domaine dev : le noyau la
 #: lit par le contrat de stockage (`work_footprints.for_items`) et l'attache
 #: après coup, jamais par un SQL propre (test_7650). Le LEFT JOIN garde les
-#: lots sans plan, sans gel ou sans avis.
+#: lots sans plan, sans preuve, sans gel ou sans avis.
 _AUTHORITY_SQL = """
     WITH cohort AS (
       SELECT id
@@ -681,6 +698,7 @@ _AUTHORITY_SQL = """
            f.sha AS freeze_sha,
            r.evidence AS plan,
            g.evidence AS plan_at_freeze,
+           p.evidence AS proof,
            v.verdicts AS verdicts
       FROM cohort c
       LEFT JOIN LATERAL (
@@ -703,6 +721,12 @@ _AUTHORITY_SQL = """
            AND evidence->>'schema' = %s AND created_at <= f.at
          ORDER BY id DESC LIMIT 1
       ) g ON true
+      LEFT JOIN LATERAL (
+        SELECT evidence FROM work_item_events
+         WHERE work_item_id = c.id AND evidence IS NOT NULL
+           AND evidence->>'schema' = %s AND created_at <= to_timestamp(%s)
+         ORDER BY id DESC LIMIT 1
+      ) p ON true
       LEFT JOIN LATERAL (
         SELECT jsonb_agg(jsonb_build_object(
                    'sha', l.sha, 'verdict', l.verdict, 'actor', l.actor)
@@ -855,7 +879,8 @@ def read(db, *, project: str = DEFAULT_PROJECT, now: Any = None,
                           at, reproduction_plan.SCHEMA, at)),
             (_AUTHORITY_SQL, (project, start_ts, end_ts, at, at,
                               reproduction_plan.SCHEMA, at,
-                              reproduction_plan.SCHEMA)),
+                              reproduction_plan.SCHEMA,
+                              repair_proof.SCHEMA, at)),
         ])
         journal_summary = storage.of(tx).repair_signals.summary(
             project=project, since=start_ts, until=end_ts)
@@ -1343,9 +1368,11 @@ def build(*, project: str = DEFAULT_PROJECT, at: float,
     (appelant N-1), A8 reste inconnu ; une lecture partielle aussi.
 
     `authority` (#10399, R5) est la lecture A7 : une ligne par lot de défaut
-    de la cohorte, `{work_item_id, freeze_sha, plan, diff_heads,
-    diff_paths, verdicts}`. Sans elle (appelant N-1), A7 reste inconnu ; une
-    lecture partielle aussi.
+    de la cohorte, `{work_item_id, freeze_sha, plan, plan_at_freeze, proof,
+    diff_heads, diff_paths, verdicts}`. `plan_at_freeze` (#11146) est le plan
+    déposé au plus tard au gel ; `proof` (#11145, dernière preuve A8) alimente
+    la complétude R3 du dernier plan pour le gel courant. Sans `authority`
+    (appelant N-1), A7 reste inconnu ; une lecture partielle aussi.
     """
     if end <= start:
         raise RepairReportError("fenêtre vide ou inversée")
@@ -1517,6 +1544,11 @@ def build(*, project: str = DEFAULT_PROJECT, at: float,
             "preuves_rouges_apres": proof("rouges_apres"),
             "preuves_perimees": proof("perimees"),
             "lots_sans_preuve": proof("sans_preuve"),
+            # #11145 : part des lots avec plan R3 qui ont une preuve probante
+            "lots_avec_plan": proof("lots_avec_plan"),
+            "probantes_sur_plans": proof("probantes_sur_plans"),
+            "part_preuves_probantes_pct": proof("part_preuves_probantes_pct"),
+            "preuves_probantes_pct": proof("part_preuves_probantes_pct"),
         },
         "A9": {
             "alertes_decision": decision_alerts,

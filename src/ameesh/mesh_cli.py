@@ -4008,6 +4008,12 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                 # avec la commande du dépôt à jour, sans retenir le gel.
                 from . import repair_authority
                 repair_authority.warn_scope(db, args.id, sha)
+                # #11145 (A8) : un lot de défaut gelé sans preuve probante
+                # rappelle `ameesh work repair-proof`, sans retenir le gel.
+                from . import repair_proof
+                proof_warning = repair_proof.missing_reminder(db, args.id)
+                if proof_warning and proof_warning != reminder:
+                    print("warning: %s" % proof_warning, file=sys.stderr)
                 # #2962 : l'avertissement de publication (ou de gel distant non
                 # vérifié) est dans la note du jalon ; la sortie le dit aussi,
                 # sans en faire un refus.

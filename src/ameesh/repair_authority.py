@@ -42,9 +42,15 @@ lot dont tous les derniers verdicts liés au gel sont `ok` compte dans
 que `diffs_changes_apres_avis` plus `diffs_hors_perimetre`, plan ou non.
 
 Un lot **sans plan complet** reste inconnu (`sans-plan`, `plan-incomplet`),
-jamais zéro : rien ne dit quel périmètre était autorisé. Un lot sans gel, sans
-avis, ou dont l'empreinte `diff` n'est pas celle de la tête gelée reste
-également inconnu pour la mesure concernée.
+jamais zéro : rien ne dit quel périmètre était autorisé. Depuis #11145, le
+dernier plan R3 n'est complet qu'avec sa preuve A8 probante pour le gel
+courant (`reproduction_plan.is_complete(plan, proof, freeze_sha)`) : une
+preuve absente, périmée ou non probante laisse le plan incomplet et A7
+inconnu, sans retenir aucun geste. La mesure « au gel » (#11146, avant mise à
+jour) garde la complétude de schéma du plan déposé au plus tard au gel : la
+preuve A8 se joue après le gel et ne conditionne pas ce constat. Un lot sans
+gel, sans avis, ou dont l'empreinte `diff` n'est pas celle de la tête gelée
+reste également inconnu pour la mesure concernée.
 
 Aucune écriture, aucune admission, aucune réparation automatique, aucune
 condition de porte : ce module est un lecteur de la tranche 1 (observation
@@ -190,9 +196,13 @@ def facts(row: Mapping[str, Any] | None) -> dict[str, Any]:
     if not isinstance(row, Mapping):
         row = {}
     plan = _decoded(row.get("plan"))
-    plan_complete = (plan is not None
-                     and reproduction_plan.is_complete(plan))
+    proof = _decoded(row.get("proof"))
     freeze = _sha(row.get("freeze_sha"))
+    plan_schema = (plan is not None and not reproduction_plan.validate(plan))
+    # #11145 : la complétude R3 exige la preuve A8 probante pour le gel
+    # courant ; un plan seul ou une preuve d'un autre gel ne suffit pas.
+    plan_complete = bool(plan_schema and freeze
+                         and reproduction_plan.is_complete(plan, proof, freeze))
     verdicts = latest_verdicts(row.get("verdicts"))
     tied = None
     if freeze and verdicts:
@@ -208,18 +218,20 @@ def facts(row: Mapping[str, Any] | None) -> dict[str, Any]:
                       and heads == [freeze])
     scope_known = bool(plan_complete and diff_known)
     outside = bool(paths_outside(plan, paths)) if scope_known else None
-    state = _state(plan, plan_complete, freeze, verdicts, tied, scope_known,
-                   outside)
+    state = _state(plan, plan_schema, plan_complete, freeze, verdicts, tied,
+                   scope_known, outside)
     # #11146 : le même constat avec le plan déposé au plus tard au gel (avant
-    # mise à jour). Une ligne sans cette colonne la laisse inconnue.
+    # mise à jour). Une ligne sans cette colonne la laisse inconnue. La mesure
+    # « au gel » ne demande que le schéma du plan : la preuve A8 se joue après
+    # le gel et ne doit pas effacer ce qu'on mesurait avant la mise à jour.
     before = _decoded(row.get("plan_at_freeze"))
-    before_complete = (before is not None
-                       and reproduction_plan.is_complete(before))
-    before_known = bool(before_complete and diff_known)
+    before_schema = (before is not None
+                     and not reproduction_plan.validate(before))
+    before_known = bool(before_schema and diff_known)
     before_outside = (bool(paths_outside(before, paths)) if before_known
                       else None)
-    state_at_freeze = (_state(before, before_complete, freeze, verdicts,
-                              tied, before_known, before_outside)
+    state_at_freeze = (_state(before, before_schema, before_schema, freeze,
+                              verdicts, tied, before_known, before_outside)
                        if "plan_at_freeze" in row else None)
     return {"state": state, "plan_complete": plan_complete, "freeze": freeze,
             "tied": tied, "granted": granted,
@@ -228,15 +240,20 @@ def facts(row: Mapping[str, Any] | None) -> dict[str, Any]:
             "state_at_freeze": state_at_freeze}
 
 
-def _state(plan: Any, plan_complete: bool, freeze: str, verdicts: list,
-           tied: bool | None, scope_known: bool, outside: bool | None) -> str:
+def _state(plan: Any, plan_schema: bool, plan_complete: bool, freeze: str,
+           verdicts: list, tied: bool | None, scope_known: bool,
+           outside: bool | None) -> str:
     """La première pièce manquante, sinon le constat."""
     if plan is None:
         state = SANS_PLAN
-    elif not plan_complete:
+    elif not plan_schema:
         state = PLAN_INCOMPLET
     elif not freeze:
         state = SANS_GEL
+    elif not plan_complete:
+        # plan lisible mais preuve A8 absente, périmée ou non probante pour
+        # ce gel : le plan R3 n'est pas complet, le périmètre reste inconnu.
+        state = PLAN_INCOMPLET
     elif not verdicts:
         state = SANS_AVIS
     elif tied is False:
@@ -322,8 +339,8 @@ def scope_reminder(db, lot: int, sha: str) -> str:
 
     Un plan trop étroit se corrige par l'auteur ; un vrai débordement reste
     compté hors portée. Jamais un refus ni une erreur du gel : une lecture
-    impossible, un lot sans plan complet ou une empreinte `diff` d'une autre
-    tête ne disent rien.
+    impossible, un lot sans plan R3 lisible ou une empreinte `diff` d'une
+    autre tête ne disent rien.
     """
     try:
         ident = int(lot)
@@ -333,7 +350,9 @@ def scope_reminder(db, lot: int, sha: str) -> str:
         if not head or not item or item.get("type") != "bug":
             return ""
         plan = _decoded(reproduction_plan.latest_for(db, [ident]).get(ident))
-        if not reproduction_plan.is_complete(plan):
+        # #11145/#11146 : le rappel de périmètre lit le plan R3 au schéma
+        # complet, avant toute preuve A8 (qui se joue après le gel).
+        if reproduction_plan.validate(plan):
             return ""
         paths = []
         for line in storage.of(db).work_footprints.for_items([ident]) or ():

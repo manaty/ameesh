@@ -58,7 +58,9 @@ class PlanTest(unittest.TestCase):
     def test_plan_valide_est_complet(self):
         plan = complete_plan()
         self.assertEqual(rp.validate(plan), [])
-        self.assertTrue(rp.is_complete(plan))
+        # #11145 : le plan seul est valide au schéma, pas « complet » sans
+        # preuve A8 probante pour le gel courant.
+        self.assertFalse(rp.is_complete(plan))
         self.assertEqual(plan["schema"], rp.SCHEMA)
         self.assertEqual(plan["negative_witness"]["expect"],
                          rp.WITNESS_EXPECTATION)
@@ -110,12 +112,13 @@ class PlanTest(unittest.TestCase):
     def test_preuve_lue_en_texte_reste_valide(self):
         # le pilote psql rend la colonne jsonb en texte : le lecteur N-1 la
         # décode avant de valider, sans la convertir en inconnue.
-        self.assertTrue(rp.is_complete(json.dumps(complete_plan())))
+        self.assertEqual(rp.validate(json.dumps(complete_plan())), [])
 
     def test_schema_inconnu_n_est_jamais_couvert(self):
         future = dict(complete_plan(), schema="ameesh-reproduction-plan/2")
         self.assertTrue(rp.validate(future))
         self.assertFalse(rp.is_complete(future))
+        self.assertTrue(rp.validate(future, proof=None, freeze_sha=HEAD))
 
     def test_note_index_porte_le_digest(self):
         plan = complete_plan()
@@ -287,7 +290,7 @@ class DatabaseTest(PgTestCase):
         written, plan = self.deposit(lot)
         self.assertTrue(written["note"].startswith(rp.NOTE_PREFIX))
         latest = rp.latest_for(self.db, [lot])
-        self.assertTrue(rp.is_complete(latest[lot]))
+        self.assertEqual(rp.validate(latest[lot]), [])
         self.assertEqual(latest[lot]["head"], HEAD)
         # le même plan ne crée pas une seconde ligne de journal
         self.deposit(lot)
@@ -319,7 +322,7 @@ class DatabaseTest(PgTestCase):
         self.assertEqual(payload["lot"], lot)
         self.assertFalse(payload["replaced"])
         self.assertEqual(payload["plan"]["head"], HEAD)
-        self.assertTrue(rp.is_complete(rp.latest_for(self.db, [lot])[lot]))
+        self.assertEqual(rp.validate(rp.latest_for(self.db, [lot])[lot]), [])
 
     def test_lot_hors_defaut_refuse_avant_ecriture(self):
         lot = work.add(self.db, title="évolution", app="ameesh",
