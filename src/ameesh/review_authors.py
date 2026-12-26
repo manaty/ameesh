@@ -26,6 +26,8 @@ auteurs, avec les mêmes exceptions du canon §2 :
   classe du lot ne change pas. #6103 : l'adaptation de test d'un **tiers**
   (ni référence ni relecteur, canon §2 « adaptation de test : aucun avis »)
   suit la même exception quand tous ses commits survivants sont des tests ;
+  un agent qui a tenu le lot n'est jamais ce tiers (#11222) : réassigné, il
+  reste l'auteur prouvé de ses commits ;
 * une réécriture d'historique **à contenu identique** n'efface pas la
   provenance (#2924) : les auteurs des gels antérieurs du même lot dont le
   contenu subsiste restent auteurs de la tête. Une consolidation sur une cible
@@ -1153,6 +1155,22 @@ def _freeze_actor(db, milestone: Optional[Mapping],
     if not actor:
         return None
     return actor, _family(receipt.get("harness"), families)
+
+
+def _lot_holders(db, item: Mapping) -> set[str]:
+    """#11222 : les agents qui ont tenu le lot, en minuscules.
+
+    Un détenteur (assigné courant ou passé, délégué : `review_lot._holders`)
+    est le producteur de ses commits, pas un tiers qui adapte un test. Une
+    réassignation (hôte drainé) change l'auteur de référence du gel suivant ;
+    sans cette garde, l'ancien assigné passait en « adaptation de tests d'un
+    tiers » (#6103) et la plage ne nommait plus aucun auteur."""
+    try:
+        return {str(name).casefold()
+                for name in review_lot._holders(db, int(item.get("id") or 0),
+                                                dict(item)) if name}
+    except Exception:  # noqa: BLE001 - journal illisible : l'assigné seul
+        return {str(item.get("assignee") or "").strip().casefold()} - {""}
 
 
 def _unreceived_role(actor: str, author_name: str, reviewers) -> str:
@@ -4748,10 +4766,12 @@ def _prior_reading(db, item: Mapping, freeze: Mapping, commits: Sequence[str],
                 third_commits.setdefault(actor, []).append((sha, proven))
     # #6103 : l'adaptation de test d'un tiers est lue comme dans `reading` :
     # tests seuls, elle devient une correction `test_only` (exclusion par le
-    # nom, via `_prior_correctors`), pas un auteur du gel antérieur.
+    # nom, via `_prior_correctors`), pas un auteur du gel antérieur. #11222 :
+    # un détenteur du lot n'est jamais ce tiers.
+    holders = _lot_holders(db, item) if third_commits else set()
     for actor, entries in third_commits.items():
         if (author_name and actor.casefold() == author_name.casefold()) \
-                or actor in review_commits:
+                or actor in review_commits or actor.casefold() in holders:
             continue
         if _test_only_correction(repo, entries, str(item.get("app") or "")):
             by_name.pop(actor, None)
@@ -7352,10 +7372,12 @@ def reading(db, item: Mapping, milestone: Optional[Mapping],
     # **tous** ses commits survivants soient des tests ; un seul chemin produit
     # (ou une lecture impossible) le garde auteur.
     third_tests: dict[str, set] = {}
+    holders = _lot_holders(db, item) if third_commits else set()
     for actor in sorted(third_commits):
         kept = third_surviving.get(actor) or []
         if (not kept or actor not in by_name
-                or (author_name and str(actor).casefold() == author_name.casefold())):
+                or (author_name and str(actor).casefold() == author_name.casefold())
+                or str(actor).casefold() in holders):
             continue
         if _test_only_correction(repo, [(sha, "") for sha in kept],
                                  str(item.get("app") or "")):
