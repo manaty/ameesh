@@ -78,7 +78,7 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 from . import ci_transition_cycle, config, db as db_mod, election, host_idle, host_lifecycle, host_release, planned_waits, storage
-from .storage.postgres.vm_adapter import IDLE_IN_TRANSACTION_S, Queue
+from .storage.postgres.vm_adapter import GateBusy, IDLE_IN_TRANSACTION_S, Queue
 
 
 class Refused(ValueError):
@@ -2355,7 +2355,11 @@ def main(argv=None):
             q = Queue(db)
             with db.transaction() as tx:
                 q = Queue(tx)
-                row = q.lock(args.host)
+                try:
+                    row = q.lock(args.host, try_gate=True)
+                except GateBusy:
+                    print("VM adapter: verrou occupé; attente")
+                    return host_release.ADAPTER_WAIT_CODE
                 generation = int(os.environ.get('AMEESH_HOST_GENERATION', '0'))
                 if not row or row['generation'] != generation:
                     return 1
