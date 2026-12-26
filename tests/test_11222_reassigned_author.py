@@ -82,9 +82,32 @@ class ReassignedAuthorTest(base.TestOnlyCorrectorTest):
         self.assertNotIn("author", {row["actor"] for row in out["accepted"]})
 
 
+class ReviewerCorrectionThenReassignedTest(base.TestOnlyCorrectorTest):
+    """Avis cx2/docs-01 sur 7dfad056ae70 : le rôle se lit à l'instant du
+    commit. Une correction de relecteur reste une correction quand le lot est
+    ensuite confié à son auteur sans nouveau commit."""
+
+    def test_reassignment_without_commit_changes_nothing(self):
+        self.freeze(["tests/test_product.py"])
+        before = self.gate()
+        self.assertTrue(before["ok"], before)
+        self.assertEqual(before["corrections"], ["cx2"])
+        work.assign(self.db, self.lot, "cx2", actor="orchestrateur",
+                    force="host drained")
+        after = self.gate()
+        self.assertTrue(after["ok"], after)
+        self.assertEqual(after["corrections"], ["cx2"])
+        self.assertEqual([row["name"] for row in after["authors"]], ["author"])
+        self.assertEqual({row["actor"] for row in after["accepted"]},
+                         {row["actor"] for row in before["accepted"]})
+
+
 def load_tests(loader, tests, pattern):
     """Only this module's witnesses: the fixture's own tests run in #3518."""
     import unittest
 
-    own = [name for name in vars(ReassignedAuthorTest) if name.startswith("test_")]
-    return unittest.TestSuite(ReassignedAuthorTest(name) for name in sorted(own))
+    suite = unittest.TestSuite()
+    for case in (ReassignedAuthorTest, ReviewerCorrectionThenReassignedTest):
+        own = [name for name in vars(case) if name.startswith("test_")]
+        suite.addTests(case(name) for name in sorted(own))
+    return suite

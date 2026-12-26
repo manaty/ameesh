@@ -26,8 +26,10 @@ auteurs, avec les mêmes exceptions du canon §2 :
   classe du lot ne change pas. #6103 : l'adaptation de test d'un **tiers**
   (ni référence ni relecteur, canon §2 « adaptation de test : aucun avis »)
   suit la même exception quand tous ses commits survivants sont des tests ;
-  un agent qui a tenu le lot n'est jamais ce tiers (#11222) : réassigné, il
-  reste l'auteur prouvé de ses commits ;
+  un commit écrit par un agent qui tenait déjà le lot, sans verdict de sa
+  part avant ce commit, est un commit d'auteur, jamais une correction de
+  tiers ou de relecteur (#11222) : une réassignation ultérieure, sans
+  nouveau commit, ne change ni les auteurs ni les corrections ;
 * une réécriture d'historique **à contenu identique** n'efface pas la
   provenance (#2924) : les auteurs des gels antérieurs du même lot dont le
   contenu subsiste restent auteurs de la tête. Une consolidation sur une cible
@@ -1157,31 +1159,56 @@ def _freeze_actor(db, milestone: Optional[Mapping],
     return actor, _family(receipt.get("harness"), families)
 
 
-def _lot_holders(db, item: Mapping) -> set[str]:
-    """#11222 : les agents qui ont tenu le lot, en minuscules.
+def _holder_commits(db, item: Mapping, repo: str):
+    """#11222 : `(acteur, sha) -> bool`, vrai pour un commit d'auteur d'un
+    détenteur du lot.
 
-    Un détenteur (assigné courant ou passé, délégué : `review_lot._holders`)
-    est le producteur de ses commits, pas un tiers qui adapte un test. Une
-    réassignation (hôte drainé) change l'auteur de référence du gel suivant ;
-    sans cette garde, l'ancien assigné passait en « adaptation de tests d'un
-    tiers » (#6103) et la plage ne nommait plus aucun auteur."""
+    Le rôle se lit à l'instant du commit (date d'auteur Git, qui survit au
+    rebase), jamais à l'assignation courante : le commit est d'auteur quand
+    son acteur tenait déjà le lot (attribution `assigned to` / `delegated to`
+    du journal au plus tard à cette seconde ; assigné de départ ou nommé
+    `(before: X)` : depuis toujours) et n'avait posé aucun verdict sur le lot
+    avant lui. Une correction écrite après un verdict, ou avant que son
+    auteur reçoive le lot, reste une correction (avis cx2/docs-01). Journal
+    ou commit illisible : faux, la lecture d'avant #11222."""
+    lot = int((item or {}).get("id") or 0)
+    starts: dict[str, float] = {}
+    verdicts: dict[str, list[float]] = {}
     try:
-        return {str(name).casefold()
-                for name in review_lot._holders(db, int(item.get("id") or 0),
-                                                dict(item)) if name}
-    except Exception:  # noqa: BLE001 - journal illisible : l'assigné seul
-        return {str(item.get("assignee") or "").strip().casefold()} - {""}
+        store = storage.of(db).work
+        for event in reversed(store.events(lot, None) or []):
+            at = float(event.get("created_ts") or 0.0)
+            for match in review_lot._HELD.finditer(str(event.get("note") or "")):
+                if match.group(1):
+                    name = match.group(1).casefold()
+                    starts[name] = min(starts.get(name, at), at)
+                else:
+                    starts[match.group(2).casefold()] = float("-inf")
+        for row in store.milestones(lot, None) or []:
+            if row.get("kind") == "verdict" and row.get("actor"):
+                verdicts.setdefault(str(row["actor"]).casefold(), []).append(
+                    float(row.get("at_ts") or 0.0))
+    except Exception:  # noqa: BLE001 - journal illisible : aucun détenteur daté
+        return lambda actor, sha: False
+    current = str((item or {}).get("assignee") or "").strip().casefold()
+    if current and current not in starts:
+        starts[current] = float("-inf")       # assigné dès la création
+    stamps: dict[str, Optional[int]] = {}
 
-
-def _not_holders(reviewers, holders: set[str]) -> set[str]:
-    """#11222 : les relecteurs désignés moins les détenteurs du lot.
-
-    Un ancien relecteur à qui le lot est réassigné en devient l'auteur : ses
-    commits sont des commits d'auteur, jamais des corrections post-verdict.
-    Retirer un nom de cette liste ne peut qu'ajouter des auteurs (lecture plus
-    stricte de l'indépendance), jamais en retirer."""
-    return {name for name in (reviewers or ())
-            if str(name).casefold() not in holders}
+    def authored(actor: str, sha: str) -> bool:
+        name = str(actor or "").strip().casefold()
+        if not name or name not in starts or not sha:
+            return False
+        if sha not in stamps:
+            text = (_read_out(repo, "show", "-s", "--format=%at", sha) or "").strip()
+            stamps[sha] = int(text) if text.isdigit() else None
+        stamp, start = stamps[sha], starts[name]
+        # la même seconde est ambiguë : elle garde la lecture d'avant #11222
+        # (une attribution ou un verdict de cette seconde précède le commit)
+        if stamp is None or (start != float("-inf") and int(start) >= stamp):
+            return False
+        return not any(at < stamp + 1 for at in verdicts.get(name, ()))
+    return authored
 
 
 def _unreceived_role(actor: str, author_name: str, reviewers) -> str:
@@ -4684,11 +4711,9 @@ def _prior_reading(db, item: Mapping, freeze: Mapping, commits: Sequence[str],
     reference = _freeze_reference(db, item, freeze, families)
     author_name = str(reference.get("name") or "").strip()
     author_family = str(reference.get("family") or "")
-    # #11222 : un détenteur du lot écrit des commits d'auteur, jamais des
-    # corrections de relecteur, même s'il a été désigné relecteur avant.
-    holders = _lot_holders(db, item)
-    reviewers = _not_holders(
-        designated_reviewers(db, item, freeze, author_name), holders)
+    reviewers = designated_reviewers(db, item, freeze, author_name)
+    # #11222 : un commit d'un détenteur du lot, à l'instant du commit
+    holder_authored = _holder_commits(db, item, repo)
     by_name: dict[str, set] = {}
     written: dict[str, list] = {}
     review_commits: dict[str, list] = {}
@@ -4754,14 +4779,17 @@ def _prior_reading(db, item: Mapping, freeze: Mapping, commits: Sequence[str],
                           if str(value or "").strip()}
                 if row["family"]:
                     values.add(str(row["family"]))
-                if row["role"] == "reviewer":
+                role = row["role"]
+                if role == "reviewer" and holder_authored(actor, sha):
+                    role = "third"                # #11222
+                if role == "reviewer":
                     review_commits.setdefault(actor, []).append(
                         (sha, row["family"]))
                     review_families.setdefault(actor, {}).setdefault(
                         sha, set()).update(values)
                 else:
                     by_name.setdefault(actor, set()).update(values)
-                    if row["role"] == "third":
+                    if role == "third":
                         third_commits.setdefault(actor, []).append(
                             (sha, row["family"]))
                         review_families.setdefault(actor, {}).setdefault(
@@ -4773,7 +4801,8 @@ def _prior_reading(db, item: Mapping, freeze: Mapping, commits: Sequence[str],
             continue
         proven = _family(receipt.get("harness"), families)
         written.setdefault(actor, []).append(sha)
-        if actor != author_name and actor in reviewers:
+        if actor != author_name and actor in reviewers \
+                and not holder_authored(actor, sha):
             review_commits.setdefault(actor, []).append((sha, proven))
         else:
             by_name.setdefault(actor, set()).add(proven)
@@ -4782,10 +4811,11 @@ def _prior_reading(db, item: Mapping, freeze: Mapping, commits: Sequence[str],
     # #6103 : l'adaptation de test d'un tiers est lue comme dans `reading` :
     # tests seuls, elle devient une correction `test_only` (exclusion par le
     # nom, via `_prior_correctors`), pas un auteur du gel antérieur. #11222 :
-    # un détenteur du lot n'est jamais ce tiers.
+    # un commit écrit en détenteur du lot n'est jamais ce tiers.
     for actor, entries in third_commits.items():
         if (author_name and actor.casefold() == author_name.casefold()) \
-                or actor in review_commits or actor.casefold() in holders:
+                or actor in review_commits \
+                or any(holder_authored(actor, sha) for sha, _ in entries):
             continue
         if _test_only_correction(repo, entries, str(item.get("app") or "")):
             by_name.pop(actor, None)
@@ -7187,10 +7217,9 @@ def reading(db, item: Mapping, milestone: Optional[Mapping],
                                      receipt=milestone_proof)
     author_name = str((reference or {}).get("name") or "").strip()
     author_family = str((reference or {}).get("family") or "")
-    # #11222 : un détenteur du lot n'est jamais relecteur-correcteur.
-    holders = _lot_holders(db, item)
-    reviewers = _not_holders(
-        designated_reviewers(db, item, milestone, author_name), holders)
+    reviewers = designated_reviewers(db, item, milestone, author_name)
+    # #11222 : un commit d'un détenteur du lot, à l'instant du commit
+    holder_authored = _holder_commits(db, item, repo)
     by_name: dict[str, set] = {}
     #: #9758 : familles de la **référence** (trace du gel, reçu du jalon),
     #: séparées des preuves des commits de la plage. Elles ne s'attachent
@@ -7289,7 +7318,10 @@ def reading(db, item: Mapping, milestone: Optional[Mapping],
                           if str(value or "").strip()}
                 if row["family"]:
                     values.add(str(row["family"]))
-                if row["role"] == "reviewer":
+                role = row["role"]
+                if role == "reviewer" and holder_authored(actor, sha):
+                    role = "third"                # #11222
+                if role == "reviewer":
                     review_commits.setdefault(actor, []).append(
                         (sha, row["family"]))
                     review_families.setdefault(actor, {}).setdefault(
@@ -7301,7 +7333,7 @@ def reading(db, item: Mapping, milestone: Optional[Mapping],
                         # #9758 : la famille de CE commit de la référence,
                         # jamais la trace historique du gel.
                         reference_commit_proof.setdefault(sha, set()).update(values)
-                    if row["role"] == "third":
+                    if role == "third":
                         third_commits.setdefault(actor, []).append(sha)
                     record_commit(actor, sha)
                 if row["proof"]:
@@ -7319,7 +7351,7 @@ def reading(db, item: Mapping, milestone: Optional[Mapping],
             # trace historique ne s'y ajoute que si ce commit n'en a aucune.
             reference_commit_proof.setdefault(sha, set()).add(proven)
             record_commit(actor, sha)
-        elif actor in reviewers:
+        elif actor in reviewers and not holder_authored(actor, sha):
             # sa correction est un contenu de la tête (#2888) ; le seuil ne
             # décide que de la trace « correcteur de premier tour »
             review_commits.setdefault(actor, []).append((sha, proven))
@@ -7393,7 +7425,7 @@ def reading(db, item: Mapping, milestone: Optional[Mapping],
         kept = third_surviving.get(actor) or []
         if (not kept or actor not in by_name
                 or (author_name and str(actor).casefold() == author_name.casefold())
-                or str(actor).casefold() in holders):
+                or any(holder_authored(actor, sha) for sha in kept)):
             continue
         if _test_only_correction(repo, [(sha, "") for sha in kept],
                                  str(item.get("app") or "")):
