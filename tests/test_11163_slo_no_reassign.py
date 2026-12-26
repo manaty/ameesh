@@ -1,20 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""#11163 : SLO niveau ≥ 2 sans réaffectation quand aucun autre agent n'est
-admissible (avatar externe, ou seul agent admis sur son hôte).
-
-Témoins :
-
-* `slo.assignee_unreplaceable` reconnaît l'avatar `externe` et le seul agent
-  admis sur son hôte (`admitted_hosts`, sinon l'hôte de la ligne) ; un autre
-  agent admis sur le même hôte ou un remplaçant retiré ne compte pas ;
-* pour un lot P1 assigné à un avatar externe, les textes de niveau 2 et 3 ne
-  contiennent ni « reassign » ni « work assign » : ils demandent un hold de
-  pilote daté (`hold: attente externe : … (due …)`) ou une requalification de
-  priorité (`work set-priority`) ;
-* la passe SLO réelle porte le constat de l'assigné dans l'alerte
-  (`assignee_unreplaceable`) pour un avatar externe comme pour un agent seul
-  admis sur son hôte.
-"""
+"""#11163 et #11172 : seul un avatar externe est irremplaçable."""
 from __future__ import annotations
 
 import time
@@ -36,14 +21,14 @@ class AssigneeUnreplaceableTest(unittest.TestCase):
         }
         self.assertTrue(slo.assignee_unreplaceable("bureau", rows))
 
-    def test_seul_agent_admis_sur_son_hote_est_sans_remplacant(self):
+    def test_seul_agent_admis_sur_son_hote_est_remplacable(self):
         rows = {
             "dev1": {"name": "dev1", "host": "solo",
                      "admitted_hosts": ["solo"]},
             "dev2": {"name": "dev2", "host": "autre",
                      "admitted_hosts": ["autre"]},
         }
-        self.assertTrue(slo.assignee_unreplaceable("dev1", rows))
+        self.assertFalse(slo.assignee_unreplaceable("dev1", rows))
 
     def test_un_autre_agent_admis_sur_le_meme_hote_est_un_remplacant(self):
         rows = {
@@ -63,14 +48,14 @@ class AssigneeUnreplaceableTest(unittest.TestCase):
             "session": {"name": "session", "host": "solo",
                         "admitted_hosts": ["solo"], "mode": "externe"},
         }
-        self.assertTrue(slo.assignee_unreplaceable("dev1", rows))
+        self.assertFalse(slo.assignee_unreplaceable("dev1", rows))
 
     def test_hote_de_la_ligne_quand_admitted_hosts_est_absent(self):
         rows = {
             "dev1": {"name": "dev1", "host": "solo"},
             "dev2": {"name": "dev2", "host": "autre"},
         }
-        self.assertTrue(slo.assignee_unreplaceable("dev1", rows))
+        self.assertFalse(slo.assignee_unreplaceable("dev1", rows))
         rows["dev2"]["host"] = "solo"
         self.assertFalse(slo.assignee_unreplaceable("dev1", rows))
 
@@ -171,9 +156,8 @@ class SloExterneReassignTest(_Base):
         self.assertEqual([(a["step"], a["level"]) for a in alerts],
                          [("intake_started", 2)])
         alert = alerts[0]
-        self.assertTrue(alert.get("assignee_unreplaceable"))
-        text = alert_briefs._slo_breach(alert, level=2)
-        self.assertNotIn("reassign", text.lower())
-        self.assertNotIn("work assign", text)
-        self.assertIn("hold: attente externe", text)
-        self.assertIn("work set-priority", text)
+        self.assertFalse(alert.get("assignee_unreplaceable", False))
+        for level in (2, 3):
+            text = alert_briefs._slo_breach(alert, level=level)
+            self.assertIn("reassign", text.lower())
+            self.assertNotIn("hold: attente externe", text)
