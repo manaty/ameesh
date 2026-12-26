@@ -1180,6 +1180,26 @@ def preflight_source(project_name, version):
     return "release-preflight:%s:%s" % (project_name, version)
 
 
+def _handoff_holder(db, name):
+    """#11168: who holds a cutoff lot for the staging agent ``name``.
+
+    An ``execute`` agent of the registry (the bureau since the B6 switch,
+    #11153) is assigned the lot through ``work.check_assignee``, the single
+    gate of assignments: a retired, unwakeable or held agent is refused
+    (WorkError, the cutoff reports and retries) rather than given a lot it
+    would never work on. Anyone else (an ``externe`` avatar, a human, a
+    declared system) keeps the external reservation, checked by
+    ``work.check_external_executor``. Returns ``(assignee, external)``."""
+    from ... import registry, work
+    from ...agent_names import resolve
+    canonical = resolve((name or "").strip(), db=db,
+                        operation="release.staging_handoff") or name
+    row = registry.get(db, canonical) if canonical else None
+    if row is not None and (row.get("mode") or "execute") != "externe":
+        return work.check_assignee(db, canonical)["assignee"], None
+    return None, work.check_external_executor(db, name)
+
+
 def open_preflight_lot(db, project, pending):
     """The cutoff's durable preflight lot, created once and reserved (#11044).
 
@@ -1193,7 +1213,7 @@ def open_preflight_lot(db, project, pending):
             "no staging handoff agent to reserve the preflight lot of %s %s"
             % (project.name, pending.get("version") or "?"))
     source = preflight_source(project.name, pending["version"])
-    executor = work.check_external_executor(db, expected)
+    assignee, executor = _handoff_holder(db, expected)
     with db.transaction() as tx:
         tx.query("SELECT pg_advisory_xact_lock(hashtextextended(lower(%s), 0))",
                  (source,))
@@ -1208,11 +1228,12 @@ def open_preflight_lot(db, project, pending):
                   "exigée avant le tag. Demande écrite par la coupure ; preuve "
                   "écrite par %s avec `ameesh release inventory`."
                   % expected),
-            issue_ref=None, workstream=None, assignee=None, budget_usd=None,
+            issue_ref=None, workstream=None, assignee=assignee, budget_usd=None,
             priority=1, actor=work.SYSTEM_SENDER,
-            note="created by the %s cutoff %s; durable preflight lot reserved "
-                 "to external executor %s" % (
-                     project.name, pending["version"], executor),
+            note="created by the %s cutoff %s; durable preflight lot %s" % (
+                project.name, pending["version"],
+                "assigned to %s" % assignee if assignee
+                else "reserved to external executor %s" % executor),
             external_executor=executor, footprint=[])
     return int(created["id"])
 
@@ -2134,7 +2155,7 @@ def open_handoff_lot(db, project, pending):
     gesture. The advisory lock and the source make a retry find it again."""
     from ... import storage, work
     source = handoff_source(project.name, pending["version"])
-    executor = work.check_external_executor(db, project.staging_handoff)
+    assignee, executor = _handoff_holder(db, project.staging_handoff)
     handoff = pending["handoff"]
     deadline = datetime.datetime.fromtimestamp(float(handoff["deadline"]),
                                                datetime.timezone.utc)
@@ -2148,9 +2169,12 @@ def open_handoff_lot(db, project, pending):
             title="staging %s %s : attestation (échéance %s)" % (
                 project.name, pending["version"], deadline.strftime("%d/%m %H:%MZ")),
             body=handoff["instructions"], issue_ref=None, workstream=None,
-            assignee=None, budget_usd=None, priority=1, actor=work.SYSTEM_SENDER,
-            note="created by the %s cutoff %s; reserved to external executor %s"
-                 % (project.name, pending["version"], executor),
+            assignee=assignee, budget_usd=None, priority=1,
+            actor=work.SYSTEM_SENDER,
+            note="created by the %s cutoff %s; %s" % (
+                project.name, pending["version"],
+                "assigned to %s" % assignee if assignee
+                else "reserved to external executor %s" % executor),
             external_executor=executor, footprint=[])
     return int(created["id"])
 
