@@ -1121,7 +1121,10 @@ Comportement du worker :
 3. **Échec de la sortie : alerte et reprise.** Le retour n'est jamais défait.
    Le journal du worker porte
    `ready; standby exit failed (synchronous list left empty)` (ou
-   `inactive; …` au rejeu), un événement `vm.standby_exit_failed` (hôte,
+   `inactive; …` au rejeu), #11217 : le code de sortie et la dernière ligne
+   bornée et expurgée de `standby_exit_argv` (stderr en priorité, sinon
+   stdout ; jamais la sortie brute ni un secret ; un succès reste silencieux),
+   un événement `vm.standby_exit_failed` (hôte,
    génération, époque) est écrit **une fois par hôte et par épisode**, et
    `host_release.alerts` lève `host_release_standby_exit_failed` : visible
    dans `ameesh alerts` et adressée aux agents comme les autres alertes de
