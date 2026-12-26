@@ -263,6 +263,26 @@ class FakeInstallTest(unittest.TestCase):
                 r3.check_unit(source)
             run.assert_not_called()
 
+    def test_installed_unit_may_run_under_the_dedicated_adapter_account(self):
+        # #11156: the adapter's own UID is accepted; any other account is not.
+        source = self.base / 'source'
+        path = source / 'deploy/vm-adapter/ameesh-vm-adapter.service'
+        path.parent.mkdir(parents=True)
+        template = (ROOT / 'deploy/vm-adapter/ameesh-vm-adapter.service').read_bytes()
+        path.write_bytes(template)
+        installed = self.base / 'installed.service'
+        marker = b'User=REPLACE_WITH_EXISTING_OPERATOR_ACCOUNT'
+        with mock.patch.object(r3, 'UNIT', installed), mock.patch.object(r3, 'run') as run:
+            installed.write_bytes(template.replace(marker, b'User=ameesh-vmadapter'))
+            r3.check_unit(source)
+            run.assert_called_once()
+            run.reset_mock()
+            for account in (b'root', b'ameesh', b'agent2', b''):
+                installed.write_bytes(template.replace(marker, b'User=' + account))
+                with self.subTest(account=account), self.assertRaises(r3.Refused):
+                    r3.check_unit(source)
+            run.assert_not_called()
+
     def test_forge_requires_main_release_marker_version_and_notes(self):
         responses = [b'', b'', (SHA + '\n').encode(), b'',
                      b'release commit\n\nameesh-release: 1.58.0\n',
