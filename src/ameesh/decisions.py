@@ -1080,6 +1080,9 @@ def ask(cfg: Config, db, *, requester: str, question: str, options=(), lot: str 
         from . import prod_go
         try:
             prod_rule = prod_go.validate_request(cfg, question, opts, project, now=now)
+            # #11164 : sur un lot de go prod, la déclaration est vérifiée au
+            # dépôt, jamais découverte à l'export après la signature
+            prod_go.require_for_go_lot(item, prod_rule)
             if prod_rule:
                 for pending_row in storage.of(db).decisions.lock_and_find_prod_go(project, prod_rule["sha"]):
                     existing = (pending_row.get("payload") or {}).get("decision") or {}

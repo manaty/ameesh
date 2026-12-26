@@ -59,6 +59,25 @@ class ContractTest(unittest.TestCase):
             with self.assertRaisesRegex(prod_go.ProdGoError, 'not compiled'):
                 prod_go.validate_request(None, question(now), OPTIONS, 'acme', now=now)
 
+    def test_go_lot_title_selects_the_requirement(self):
+        rule = {'version': 'release-11x'}
+        go = prod_go.require_for_go_lot
+        go({'title': 'Fix the login page', 'source': 'decision'}, None)
+        go({'title': 'Release ameesh 2.1 : go owner signé', 'source': 'decision'}, None)
+        go({'title': 'Fix', 'source': 'releases'}, None)
+        go({'title': 'prod acme 11x : go owner'}, rule)
+        go({'title': 'Prod acme release-11x: go owner'}, rule)
+        with self.assertRaisesRegex(prod_go.ProdGoError, 'needs one line prod-go/1'):
+            go({'title': 'prod acme 11x : go owner (org/acme#1)'}, None)
+        with self.assertRaisesRegex(prod_go.ProdGoError, 'differs'):
+            go({'title': 'prod acme 11y : go owner'}, rule)
+        # provenance release : déclaration exigée quel que soit le titre
+        for source in ('release', 'Release:acme 11x', 'release/acme'):
+            with self.subTest(source=source):
+                with self.assertRaisesRegex(prod_go.ProdGoError, 'needs one line prod-go/1'):
+                    go({'title': 'Mise en production acme', 'source': source}, None)
+                go({'title': 'Mise en production acme', 'source': source}, rule)
+
     def test_answered_window_cannot_be_revoked_but_pending_can(self):
         now = 1_800_000_000
         view = {'id': 42, 'question': question(now), 'options': OPTIONS, 'state': 'answered'}
@@ -99,6 +118,28 @@ class SignedExportTest(fixtures._Base):
         first = self.production()
         with self.assertRaisesRegex(decisions.DecisionError, 'already pending.*#%s' % first['id']):
             self.production()
+
+    def test_go_lot_requires_a_valid_declaration_at_ask(self):
+        # #11164 : refusé au dépôt, jamais après la signature (#267347)
+        options = ['%s=%s' % (o['key'], o['label']) for o in OPTIONS]
+        self.db.execute("UPDATE work_items SET title = %s WHERE id = %s",
+                        ('prod acme 11x : go owner (org/acme#1)', self.lot['id']))
+        with self.assertRaisesRegex(decisions.DecisionError, 'production go.*prod-go/1 project='):
+            self.ask(question='Go prod acme 11x ? rollback=api:revision', options=options)
+        with self.assertRaisesRegex(decisions.DecisionError, 'prod_go_max_hours'):
+            self.ask(question=question(self.now, hours=25), options=options)
+        with self.assertRaisesRegex(decisions.DecisionError, 'differs from the work item'):
+            self.ask(question=question(self.now).replace('release-11x', 'release-11y'), options=options)
+        self.assertTrue(self.production()['needs_signature'])
+
+    def test_release_source_lot_requires_a_declaration_at_ask(self):
+        # #11164 (relecture) : la provenance release suffit, titre hors gabarit
+        options = ['%s=%s' % (o['key'], o['label']) for o in OPTIONS]
+        self.db.execute("UPDATE work_items SET title = %s, source = %s WHERE id = %s",
+                        ('Mise en production acme 11x', 'release', self.lot['id']))
+        with self.assertRaisesRegex(decisions.DecisionError, 'production go.*prod-go/1 project='):
+            self.ask(question='Go prod acme 11x ? rollback=api:revision', options=options)
+        self.assertTrue(self.production()['needs_signature'])
 
     def test_ask_forces_owner_signature_and_export_binds_exact_document(self):
         view = self.production()
