@@ -15,8 +15,8 @@ import time
 import unittest
 
 from ameesh import (fire, freeze_gate, merge_pr, packet_candidates,
-                    repair_authority as ra, repair_report,
-                    reproduction_plan as rp, work)
+                    repair_authority as ra, repair_proof as rpf,
+                    repair_report, reproduction_plan as rp, storage, work)
 
 from .support import PgTestCase
 
@@ -50,13 +50,32 @@ def a7(report_obj):
     return next(cap for cap in report_obj["capabilities"] if cap["id"] == "A7")
 
 
+def proof(lot=1, *, plan_value, sha=HEAD, before=rpf.RED, after=rpf.GREEN):
+    if plan_value is None or rp.validate(plan_value):
+        return None
+    def run(state):
+        return {"state": state, "reason": "x", "result": {}}
+    return rpf.build_proof(
+        lot=lot, plan=plan_value, freeze={"id": 9, "sha": sha}, base=OTHER,
+        base_source="gel:9", fallback=False,
+        runs={"before": run(before), "after": run(after)})
+
+
 def row(*, freeze=HEAD, verdicts=(), plan_value=_MISSING,
-        paths=("src/toy_mod.py",), heads=(HEAD,), lot=1):
-    """Une ligne de `_AUTHORITY_SQL` : les jalons déjà écrits d'un lot."""
+        proof_value=_MISSING, paths=("src/toy_mod.py",), heads=(HEAD,), lot=1):
+    """Une ligne de `_AUTHORITY_SQL` : les jalons déjà écrits d'un lot,
+    dont sa dernière preuve A8 (#11145)."""
+    plan_obj = plan(lot) if plan_value is _MISSING else plan_value
+    if proof_value is _MISSING:
+        proof_obj = (proof(lot, plan_value=plan_obj, sha=freeze)
+                     if freeze else None)
+    else:
+        proof_obj = proof_value
     return {
         "work_item_id": lot,
         "freeze_sha": freeze,
-        "plan": plan(lot) if plan_value is _MISSING else plan_value,
+        "plan": plan_obj,
+        "proof": proof_obj,
         "verdicts": [{"sha": sha, "verdict": "ok", "actor": actor}
                      for actor, sha in verdicts],
         "diff_paths": None if paths is None else list(paths),
@@ -126,6 +145,20 @@ class ClassifyTest(unittest.TestCase):
     def test_plan_incomplet_est_inconnu(self):
         self.assertEqual(ra.classify(row(plan_value={"schema": rp.SCHEMA})),
                          ra.PLAN_INCOMPLET)
+
+    def test_plan_sans_preuve_du_gel_courant_est_incomplet(self):
+        # #11145 : un plan R3 sans preuve A8 probante pour le gel courant
+        # n'est pas complet et A7 reste inconnu.
+        self.assertEqual(ra.classify(row(proof_value=None)),
+                         ra.PLAN_INCOMPLET)
+        self.assertEqual(
+            ra.classify(row(proof_value=proof(1, plan_value=plan(),
+                                              sha=OTHER))),
+            ra.PLAN_INCOMPLET)
+        self.assertEqual(
+            ra.classify(row(proof_value=proof(1, plan_value=plan(),
+                                              before=rpf.GREEN))),
+            ra.PLAN_INCOMPLET)
 
     def test_sans_gel_et_sans_avis(self):
         self.assertEqual(ra.classify(row(freeze=None, verdicts=(("a", HEAD),))),
@@ -265,11 +298,26 @@ class DatabaseTest(PgTestCase):
         return work.add(self.db, title="défaut", app="ameesh", type="bug",
                         actor="auteur")["id"]
 
-    def freeze(self, lot, sha):
-        return self.db.query(
+    def prove(self, lot, sha, *, plan_value=None):
+        plan_obj = (rp.latest_for(self.db, [lot]).get(lot)
+                    if plan_value is None else plan_value)
+        if plan_obj is None or rp.validate(plan_obj):
+            return None
+        proof_obj = proof(lot, plan_value=plan_obj, sha=sha)
+        item = work.get(self.db, lot)
+        storage.of(self.db).work.note_evidence(
+            lot, str(item.get("state") or ""), rpf.note_for(proof_obj),
+            "auteur", proof_obj)
+        return proof_obj
+
+    def freeze(self, lot, sha, *, prove=True):
+        freeze_id = self.db.query(
             "INSERT INTO work_item_milestones (work_item_id, kind, sha, actor,"
             " note) VALUES (%s, 'frozen', %s, 'test', '') RETURNING id",
             (lot, sha))[0]["id"]
+        if prove:
+            self.prove(lot, sha)
+        return freeze_id
 
     def verdict(self, lot, sha, *, actor="relecteur", verdict="ok",
                 at=None):
@@ -363,6 +411,18 @@ class DatabaseTest(PgTestCase):
         cap = self.read()
         self.assertEqual(cap["counters"]["plans_incomplets"], 1)
         self.assertEqual(cap["counters"]["lots_a7_lus"], 0)
+
+    def test_plan_gelé_sans_preuve_reste_incomplet(self):
+        lot = self.bug()
+        self.deposit(lot)
+        self.freeze(lot, HEAD, prove=False)
+        self.verdict(lot, HEAD)
+        self.footprint(lot, ["src/toy_mod.py"])
+        cap = self.read()
+        self.assertEqual(cap["counters"]["plans_incomplets"], 1)
+        self.assertEqual(cap["counters"]["lots_a7_lus"], 0)
+        # l'avis reste lié au gel, mais le périmètre du plan incomplet manque
+        self.assertEqual(cap["counters"]["gestes_avec_digest"], 1)
 
     def test_sans_gel_et_sans_avis(self):
         without_freeze = self.bug()

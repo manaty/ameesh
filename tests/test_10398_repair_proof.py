@@ -155,7 +155,9 @@ class ClassifyTest(unittest.TestCase):
         ]
         self.assertEqual(rpf.counts(rows, total=6), {
             "lots": 6, "probantes": 1, "non_probantes": 1, "rouges_apres": 1,
-            "non_concluants": 1, "perimees": 1, "sans_preuve": 1})
+            "non_concluants": 1, "perimees": 1, "sans_preuve": 1,
+            "lots_avec_plan": 5, "probantes_sur_plans": 1,
+            "part_preuves_probantes_pct": 20.0})
         self.assertIsNone(rpf.counts(rows, total=7))
 
     def test_rapport_publie_a8_et_n_moins_1_garde_l_inconnue(self):
@@ -167,6 +169,9 @@ class ClassifyTest(unittest.TestCase):
         self.assertEqual(cap["counters"]["preuves_verification"], 1)
         self.assertEqual(cap["counters"]["lots_sans_preuve"], 1)
         self.assertEqual(cap["counters"]["non_concluants"], 0)
+        # #11145 : part des lots avec plan qui ont une preuve probante
+        self.assertEqual(cap["counters"]["lots_avec_plan"], 1)
+        self.assertEqual(cap["counters"]["part_preuves_probantes_pct"], 100.0)
         self.assertNotIn("preuves_verification", cap["unknown"])
         legacy = a8(report(cohort=cohort))
         self.assertIsNone(legacy["counters"]["preuves_verification"])

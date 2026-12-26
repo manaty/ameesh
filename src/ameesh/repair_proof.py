@@ -33,6 +33,13 @@ périmée ou non concluante, elle est comptée en A8 par `ameesh repair-report`
 et ne retient jamais ni gel, ni avis, ni paquet, ni fusion ; aucun module de
 porte ne la lit. Le relecteur ne rejoue rien (§3) : il lit la preuve.
 Tranche 1 : aucune admission, aucune réparation automatique.
+
+#11145 (A8, décision owner #264433 a) : le plan R3 n'est « complet » qu'avec
+cette preuve probante (`reproduction_plan.complete`) ; le gel d'un lot de
+défaut rappelle la preuve manquante à l'auteur (`missing_reminder`) ; le
+rapport A8 publie en plus la part des lots qui ont un plan et une preuve
+probante (`lots_avec_plan`, `part_preuves_probantes_pct`). La preuve reste
+une observation : elle ne retient ni gel, ni avis, ni paquet, ni fusion.
 """
 from __future__ import annotations
 
@@ -72,6 +79,14 @@ DEFAULT_TIMEOUT_S = 600
 MARK_PREFIXES = ("review-designation:", "review-designation-continued:")
 FALLBACK_REASON = "base repliée"
 _FULL_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+
+#: la commande de dépôt de la preuve, rappelée à l'auteur au gel (#11145)
+COMMAND = "ameesh work repair-proof"
+
+
+def command_hint(lot: int | str | None = None) -> str:
+    """La commande de preuve A8 pour le lot (ou `<id>`)."""
+    return "%s %s" % (COMMAND, lot if lot not in (None, "") else "<id>")
 
 #: le jeu d'un témoin, exécuté dans l'arbre préparé ; il n'écrit que son
 #: résultat JSON et ne lit que le nom du témoin.
@@ -175,7 +190,10 @@ def classify(proof: Any, *, freeze_sha: str | None, plan: Any) -> str:
     if not current or proved != current:
         return STALE
     plan = _decoded(plan)
-    if not reproduction_plan.is_complete(plan) \
+    # validation du plan seul (schéma) : la preuve est classée ici, et
+    # `reproduction_plan.is_complete(plan, proof=...)` rappellerait `classify`
+    # (dépendance circulaire, #11145).
+    if reproduction_plan.validate(plan) \
             or reproduction_plan.digest(plan) != proof.get("plan_digest"):
         return STALE
     if fallback:
@@ -192,13 +210,27 @@ def counts(rows: Iterable[Mapping[str, Any]],
     if total is not None and int(total) != len(rows):
         return None
     tally = {state: 0 for state in VERDICTS + (STALE, ABSENT)}
+    lots_avec_plan = 0
+    probantes_sur_plans = 0
     for row in rows:
-        tally[classify(row.get("proof"), freeze_sha=row.get("freeze_sha"),
-                       plan=row.get("plan"))] += 1
+        state = classify(row.get("proof"), freeze_sha=row.get("freeze_sha"),
+                         plan=row.get("plan"))
+        tally[state] += 1
+        # #11145 : la part A8 se mesure sur les lots qui portent un plan R3
+        # au schéma complet, pas sur la seule cohorte entière ; la preuve
+        # probante exige déjà le gel courant et le plan courant.
+        if not reproduction_plan.validate(row.get("plan")):
+            lots_avec_plan += 1
+            if state == PROVEN:
+                probantes_sur_plans += 1
+    part = (round(100.0 * probantes_sur_plans / lots_avec_plan, 1)
+            if lots_avec_plan else None)
     return {"lots": len(rows), "probantes": tally[PROVEN],
             "non_probantes": tally[NOT_PROVEN], "rouges_apres": tally[RED_AFTER],
             "non_concluants": tally[INCONCLUSIVE], "perimees": tally[STALE],
-            "sans_preuve": tally[ABSENT]}
+            "sans_preuve": tally[ABSENT], "lots_avec_plan": lots_avec_plan,
+            "probantes_sur_plans": probantes_sur_plans,
+            "part_preuves_probantes_pct": part}
 
 
 # -- établir la preuve -------------------------------------------------------
@@ -347,12 +379,71 @@ def latest_for(db, lot: int) -> Any:
     return _decoded(rows[0]["evidence"]) if rows else None
 
 
+def latest_for_ids(db, ids: Iterable[int]) -> dict[int, Any]:
+    """La dernière preuve de chaque lot, `{lot: evidence}` en une lecture."""
+    idents = sorted({int(ident) for ident in ids})
+    if not idents:
+        return {}
+    rows = db.query(
+        """
+        SELECT DISTINCT ON (e.work_item_id)
+               e.work_item_id, e.evidence
+          FROM work_item_events e
+         WHERE e.work_item_id = ANY(string_to_array(%s, ',')::bigint[])
+           AND e.evidence IS NOT NULL
+           AND e.evidence->>'schema' = %s
+         ORDER BY e.work_item_id, e.id DESC
+        """,
+        (",".join(str(ident) for ident in idents), SCHEMA),
+    )
+    return {int(row["work_item_id"]): _decoded(row.get("evidence"))
+            for row in rows or ()}
+
+
 def _latest_freeze(db, lot: int) -> dict[str, Any] | None:
     from . import plan_git
     row = plan_git.latest_freeze(storage.of(db).work.milestones(int(lot), None) or [])
     if not row or not plan_git.full_commit_id(row.get("sha")):
         return None
     return {"id": int(row["id"]), "sha": plan_git.full_commit_id(row["sha"])}
+
+
+def latest_freeze(db, lot: int) -> dict[str, Any] | None:
+    """Le dernier gel complet du lot (`{id, sha}`), ou None."""
+    return _latest_freeze(db, lot)
+
+
+def missing_reminder(db, lot: int,
+                     item: Mapping[str, Any] | None = None) -> str:
+    """Le rappel de preuve A8 manquante pour un lot de défaut gelé.
+
+    Vide si le lot n'est pas un défaut, s'il n'a pas de plan R3 complet (le
+    rappel du plan appartient à `reproduction_plan`) ou s'il n'est pas encore
+    gelé (aucune preuve n'est alors possible). Un gel sans preuve probante
+    pour le plan courant nomme `ameesh work repair-proof <lot>`, sans jamais
+    retenir le gel ni rien bloquer ; une lecture impossible ne rappelle rien.
+    """
+    try:
+        ident = int(lot)
+        if item is None or "type" not in item:
+            from . import work
+            item = work.get(db, ident)
+        if not item or item.get("type") != "bug":
+            return ""
+        plan = _decoded(reproduction_plan.latest_for(db, [ident]).get(ident))
+        if reproduction_plan.validate(plan):
+            return ""
+        freeze = latest_freeze(db, ident)
+        if freeze is None:
+            return ""
+        proof = latest_for(db, ident)
+        if reproduction_plan.complete(plan, proof, freeze["sha"]):
+            return ""
+    except Exception:  # noqa: BLE001 - un rappel n'est jamais fatal
+        return ""
+    return ("lot de défaut #%d sans preuve A8 probante (rouge sur la base puis "
+            "vert sur le gel %s, observation non bloquante) : `%s`"
+            % (ident, freeze["sha"][:12], command_hint(ident)))
 
 
 def add_parser(sub, func):
@@ -390,7 +481,7 @@ def run(cfg, db, args, *, player=play) -> int:
             "lot #%s: type %r — la preuve A8 porte sur un lot de défaut "
             "(`type=bug`)" % (args.id, item.get("type")))
     plan = _decoded(reproduction_plan.latest_for(db, [args.id]).get(int(args.id)))
-    if not reproduction_plan.is_complete(plan):
+    if reproduction_plan.validate(plan):
         raise RepairProofError(
             "lot #%s: aucun plan de reproduction complet — `ameesh work "
             "reproduction-plan` d'abord (la preuve joue son témoin)" % args.id)

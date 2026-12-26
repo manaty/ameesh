@@ -13,10 +13,11 @@ import io
 import time
 import unittest
 
-from ameesh import repair_authority as ra, repair_report, reproduction_plan as rp, work
+from ameesh import (repair_authority as ra, repair_proof as rpf, repair_report,
+                    reproduction_plan as rp, storage, work)
 
 from .support import PgTestCase
-from .test_10399_repair_authority import HEAD, OTHER, a7, plan, row
+from .test_10399_repair_authority import HEAD, OTHER, a7, plan, proof, row
 
 
 def with_before(value, *, before):
@@ -106,6 +107,15 @@ class DatabaseTest(PgTestCase):
             " verdict, note) VALUES (%s, 'verdict', %s, 'relecteur', 'ok', '')",
             (lot, HEAD))
 
+    def prove(self, lot, *, sha=HEAD):
+        # #11145 : A7 (dernier plan) exige la preuve A8 probante du gel.
+        plan_obj = rp.latest_for(self.db, [lot]).get(lot)
+        proof_obj = proof(lot, plan_value=plan_obj, sha=sha)
+        item = work.get(self.db, lot)
+        storage.of(self.db).work.note_evidence(
+            lot, str(item.get("state") or ""), rpf.note_for(proof_obj),
+            "auteur", proof_obj)
+
     def footprint(self, lot, paths, *, head=HEAD):
         for path in paths:
             self.db.execute(
@@ -123,6 +133,7 @@ class DatabaseTest(PgTestCase):
         lot = self.bug()
         self.deposit(lot, ("src/toy_mod.py",), ago=120)
         self.freeze(lot, ago=60)
+        self.prove(lot)
         self.footprint(lot, ["src/toy_mod.py", "src/x.py",
                              "tests/test_toy.py"])
         out = io.StringIO()
@@ -139,6 +150,7 @@ class DatabaseTest(PgTestCase):
         # l'auteur redépose le plan à jour : nouveau dépôt daté après le gel
         self.deposit(lot, ("src/toy_mod.py", "src/x.py"))
         self.assertEqual(ra.scope_reminder(self.db, lot, HEAD), "")
+        self.prove(lot)
         after = self.read()["counters"]
         self.assertEqual(after["diffs_hors_perimetre"], 0)
         self.assertEqual(after["hors_portee_pct"], 0.0)
