@@ -6109,7 +6109,8 @@ class Notifier:
                     # #3036 : `setdefault` — un repli a pu y placer le texte
                     # du palier effectivement visé, avec ses absents nommés.
                     briefs.setdefault("thread:%s" % name,
-                                      alert_briefs._slo_breach(alert, desk=name))
+                                      alert_briefs._slo_breach(alert, desk=name,
+                                                               by_name=by_name))
             if kind == "slo_breach":
                 briefs = {n: t for n, t in briefs.items() if n not in covered}
             if kind == "vm_adapter_drift" and alert.get("sha") and briefs:
