@@ -18630,6 +18630,11 @@ class Runner:
                 self.cfg, db, policy=self.housekeeping_policy(),
                 gate=gate.snapshot() if gate is not None else None,
                 runtime=getattr(self, "_host_runtime", None))
+            # #11215 : plancher disque projeté proche, ménage appliqué tout de suite
+            try:
+                Runner.disk_floor_pass(self, db, reading)
+            except Exception as exc:  # jamais fatal pour le relevé
+                log_async("disk floor: check failed (%s)" % type(exc).__name__)
             Runner.host_lifecycle_once(self, db)
             # #9964 : le relevé GitHub de l'heure close, une fois par hôte
             try:
@@ -18859,6 +18864,102 @@ class Runner:
                                                     self.housekeeping_policy())))
 
         threading.Thread(target=passage, daemon=True, name="menage-tmpfs").start()
+        return True
+
+    def disk_floor_pass(self, db, reading: dict | None, *, now: float | None = None,
+                        background: bool = True) -> bool:
+        """#11215 : quand la tendance du disque atteint le plancher de pause
+        dans `DISK_FLOOR_PASS_ETA_S` (12 h), l'exécuteur applique lui-même un
+        passage de ménage (acteur runner), sans attendre le passage
+        périodique : `ameesh menage --apply` n'est ouvert à aucune session
+        d'agent, l'alerte `host_disk_soon_full` ne peut pas l'attendre d'eux.
+        Le plancher est relu toutes les `DISK_FLOOR_CHECK_S`, un passage au
+        plus par `DISK_FLOOR_PASS_EVERY_S` ; le passage est journalisé
+        (`disk_floor` : place libérée, place libre après) pour que l'alerte
+        dise ce qui a été fait et ce qui reste. Mêmes exclusions que le
+        ménage périodique. Rend vrai si le passage est lancé ; ne lève jamais."""
+        from . import resources as resources_mod
+        interval = float(getattr(self.cfg, "housekeeping_interval", 0) or 0)
+        if (interval <= 0 or getattr(self, "once", False) or getattr(self, "mediated", False)
+                or _tenant_runner(self) or not reading):
+            return False
+        tick = time.time() if now is None else float(now)
+        checked = getattr(self, "_disk_floor_checked_ts", None)
+        if checked is not None and tick - checked < workspaces.DISK_FLOOR_CHECK_S:
+            return False
+        last = getattr(self, "_disk_floor_pass_ts", None)
+        if last is not None and tick - last < workspaces.DISK_FLOOR_PASS_EVERY_S:
+            return False
+        self._disk_floor_checked_ts = tick
+        try:
+            history = [past for past in storage.of(db).hosts.disk_history(
+                self.host, resources_mod.DISK_TREND_WINDOW_S,
+                resources_mod.DISK_TREND_STEP_S)
+                if past.get("id") is None or past.get("id") != reading.get("id")]
+        except Exception:  # pas d'historique : le plancher franchi seul compte
+            history = []
+        try:
+            found = resources_mod.disk_warnings(reading, dict(self._host_limits or {}),
+                                                history)
+        except Exception as exc:  # jamais fatal pour l'exécuteur
+            log_async("disk floor: trend unreadable (%s)" % type(exc).__name__)
+            return False
+        late = [w for w in found if w.get("floor_eta_s") is not None
+                and w["floor_eta_s"] <= workspaces.DISK_FLOOR_PASS_ETA_S]
+        if not late:
+            return False
+        self._disk_floor_pass_ts = tick
+        eta = min(w["floor_eta_s"] for w in late)
+        before = {w["path"]: w.get("free") for w in late if w.get("path")}
+
+        def passage() -> None:
+            report = self.housekeeping_once()
+            if not report or report.get("status") == "skipped":
+                log_async("disk floor in %s: a housekeeping pass is already running "
+                          "on this host" % _duree(eta))
+                return
+            after = {}
+            for path in before:
+                try:
+                    after[path] = shutil.disk_usage(path).free
+                except OSError:
+                    after[path] = None
+            freed = sum(max(0, after[path] - before[path]) for path in before
+                        if after.get(path) is not None and before[path] is not None)
+            free_now = ", ".join("%s %s free" % (path, resources_mod.fmt_value(
+                "bytes", after[path])) for path in sorted(after) if after[path] is not None)
+            detail = ("pause floor projected in %s: housekeeping applied by the runner, "
+                      "%s freed%s%s" % (
+                          _duree(eta), resources_mod.fmt_value("bytes", freed),
+                          "; %s" % free_now if free_now else "",
+                          "; pass timed out" if report.get("status") == "timed_out"
+                          else ""))
+            log_async("disk floor: %s" % detail)
+            entry = {"kind": workspaces.DISK_FLOOR_KIND, "action": "applied",
+                     "path": sorted(before)[0] if before else "", "bytes": freed,
+                     "detail": detail,
+                     "data": {"floor_eta_s": round(eta), "freed": freed,
+                              "free_before": before, "free_after": after,
+                              "status": report.get("status") or "done"}}
+            log_db = None
+            try:
+                from .scoped_db import ScopedDb
+                log_db = ScopedDb(self.cfg, family="runner.scoped.housekeeping")
+                storage.of(log_db).housekeeping.log(
+                    self.host, [entry], actor="runner:%s" % self.runner_id)
+            except Exception as exc:  # la ligne de journal ci-dessus reste
+                log_async("disk floor: journal not written (%s)" % type(exc).__name__)
+            finally:
+                if log_db is not None:
+                    try:
+                        log_db.close()
+                    except Exception:
+                        pass
+
+        if background:
+            threading.Thread(target=passage, daemon=True, name="menage-disque").start()
+        else:
+            passage()
         return True
 
     def _housekeeping_pass(self, *, min_interval_s: float = 0.0) -> dict | None:
