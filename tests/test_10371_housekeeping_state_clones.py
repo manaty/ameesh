@@ -38,8 +38,29 @@ def _git(path: str, *args: str, input_text: str | None = None) -> str:
     return proc.stdout
 
 
+def _without_auto_maintenance(test: unittest.TestCase) -> None:
+    """#11162: no background Git maintenance in the clones of a test.
+
+    After a commit, a recent Git (macOS runner) may start `git maintenance
+    run --auto --detach`, whose transient `.git/objects/maintenance.lock`
+    vanishes between the listing and the `stat` of the activity walk: the
+    clone is then rightly kept as "not verifiable", which is not the guard a
+    test here pins. The configuration rides on the environment, so every Git
+    process of the test (and of the code under test) inherits it."""
+    count = int(os.environ.get("GIT_CONFIG_COUNT", "0") or 0)
+    env = {"GIT_CONFIG_COUNT": str(count + 2)}
+    for offset, (key, value) in enumerate((("maintenance.auto", "false"),
+                                           ("gc.auto", "0"))):
+        env["GIT_CONFIG_KEY_%d" % (count + offset)] = key
+        env["GIT_CONFIG_VALUE_%d" % (count + offset)] = value
+    patcher = mock.patch.dict(os.environ, env)
+    patcher.start()
+    test.addCleanup(patcher.stop)
+
+
 class StateClonesTest(unittest.TestCase):
     def setUp(self) -> None:
+        _without_auto_maintenance(self)
         self.base = tempfile.mkdtemp(prefix="ameesh-10371-")
         self.addCleanup(shutil.rmtree, self.base)
         _sans_processus(self)
