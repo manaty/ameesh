@@ -104,6 +104,14 @@ class NiveauxTest(unittest.TestCase):
 
 
 class MesureTest(unittest.TestCase):
+    def test_preflight_has_no_intake_start_slo(self):
+        for source, expected in (("release-preflight:nexlink:11fl", False),
+                                 ("other:nexlink:11fl", True)):
+            item = _item(source=source, assignee="bureau")
+            rows = slo.lot_steps(item, _jalons(item, []), [], now=T0 + 7200)
+            self.assertEqual(any(r["step"] == "intake_started" for r in rows), expected)
+
+
     def _row(self, rows, key):
         got = [r for r in rows if r["step"] == key]
         self.assertEqual(len(got), 1, "%s absent de %s" % (key, rows))

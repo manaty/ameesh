@@ -5841,7 +5841,7 @@ def milestone_writer_refusal(db: Db, kind: str) -> str | None:
 
 def close(db: Db, item_id: int, *, abandoned: bool = False, superseded_by: int | None = None,
           delivered: bool = False, done: bool = False, sha: str = "", note: str = "",
-          actor: str = "") -> dict:
+          actor: str = "", force: str = "") -> dict:
     """Ferme un lot qui ne sera pas fusionné : abandonné, remplacé par un
     autre lot, **livré hors cible** (#988 : un rapport, une note, un livrable
     dont la tête relue reste sur sa branche) ou `done` — livré sans fusion
@@ -5888,6 +5888,12 @@ def close(db: Db, item_id: int, *, abandoned: bool = False, superseded_by: int |
     head = (sha or "").strip().lower()
     if not delivered and head:
         raise WorkError("--sha only makes sense with --delivered")
+    if force and not abandoned:
+        raise WorkError("--force is only available with --abandoned")
+    if force and not force.strip():
+        raise WorkError("--force requires a reason")
+    if force:
+        note = (note + "\n" if note else "") + "preflight force: " + force.strip()
     refusal = close_writer_refusal(db)
     if refusal:
         raise WorkError(refusal)
@@ -5897,7 +5903,7 @@ def close(db: Db, item_id: int, *, abandoned: bool = False, superseded_by: int |
     if done:
         return deliver(db, item_id, connector="done", evidence={}, actor=actor, note=note)
     return _close(db, item_id, abandoned=abandoned, superseded_by=superseded_by,
-                  note=note, actor=actor)
+                  note=note, actor=actor, release_preflight=bool(force))
 
 
 def _moment_utc(ts) -> str:
@@ -5965,13 +5971,15 @@ def close_fresh(db: Db, item_id: int, *, note: str = "",
 def _close(db: Db, item_id: int, *, abandoned: bool = False,
            superseded_by: int | None = None, delivered: bool = False, done: bool = False,
            sha: str = "", note: str = "", actor: str = "", connector: str = "",
-           fresh: bool = False) -> dict:
+           fresh: bool = False, release_preflight: bool = False) -> dict:
     """Le corps de `close` : une porte, déjà choisie et validée par l'appelant
     (`close`, ou les connecteurs `document` et `done` de `deliver`)."""
     head = (sha or "").strip().lower()
     item = get(db, item_id)
     if item is None:
         raise WorkError("lot %s not found" % item_id)
+    if (item.get("source") or "").startswith("release-preflight:") and not release_preflight:
+        raise WorkError("preflight lot %s belongs to a release cutoff; only the cutoff can close it" % item_id)
     pinned = _pinned_ref(item)
     if pinned:
         # #1922 : la fermeture d'un lot sous workflow passe par le registre.

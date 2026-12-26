@@ -920,7 +920,7 @@ class NexlinkExecuteGuardTests(GitFixture):
                                side_effect=refusal), \
              mock.patch.object(rc, "staging_migration_guard") as guard, \
              mock.patch.object(nx, "publish") as publish, \
-             mock.patch.object(work, "close") as close:
+             mock.patch.object(work, "_close") as close:
             with self.assertRaisesRegex(
                     rc.ReleaseError,
                     "staging inventory proof is stale"):
@@ -929,6 +929,7 @@ class NexlinkExecuteGuardTests(GitFixture):
         guard.assert_not_called()
         close.assert_called_once()
         self.assertEqual(close.call_args.args[1], 90)
+        self.assertTrue(close.call_args.kwargs["release_preflight"])
         slot = rc.load_state(self.cfg)["projects"]["nexlink"]
         self.assertNotIn("pending_nexlink", slot)
         self.assertEqual(slot["last_result"], "refused-preflight")

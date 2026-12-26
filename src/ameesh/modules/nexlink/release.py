@@ -3402,7 +3402,8 @@ def _close_preflight_lot(db, pending, note):
     if db is None or not lot:
         return
     try:
-        work.close(db, int(lot), done=True, note=note, actor=work.SYSTEM_SENDER)
+        work._close(db, int(lot), done=True, note=note, actor=work.SYSTEM_SENDER,
+                    connector="done", release_preflight=True)
     except work.WorkError as exc:  # already closed by hand: the cutoff still closes
         print("release: preflight lot #%s not closed: %s" % (lot, exc))
 
