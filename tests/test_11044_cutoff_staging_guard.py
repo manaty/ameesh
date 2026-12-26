@@ -24,6 +24,8 @@ import unittest
 from unittest import mock
 
 from ameesh import decisions
+from ameesh import estimates
+from ameesh import storage
 from ameesh import release_cutoff as rc
 from ameesh import staging_migrations as sm
 from ameesh import work
@@ -652,7 +654,14 @@ class NexlinkInventoryProviderTests(GitFixture):
             self.queries.append((target, sql))
             return list(self.ledger[target])
 
+        self.started = []
+        store = mock.Mock()
+        store.work.mark_started.side_effect = (
+            lambda agent, ids, note: self.started.append((agent, ids, note))
+            or list(ids))
+
         for patcher in (
+                mock.patch.object(storage, "of", return_value=store),
                 mock.patch.object(work, "open_with_source",
                                   return_value={"id": 42, "state": "in_progress"}),
                 mock.patch.object(work, "events_noted",
@@ -668,6 +677,13 @@ class NexlinkInventoryProviderTests(GitFixture):
         result = nx.inventory(object(), self.project, version="11ac",
                               sha=self.sha, actor="bureau")
         self.assertEqual(result["lot"], 42)
+        # The signed proof is the holder's measured start on the preflight
+        # lot: the SLO step "ready -> started" stops counting (false P1
+        # alerts on the 11fl and 11fn preflight lots).
+        self.assertEqual(len(self.started), 1)
+        agent, ids, note = self.started[0]
+        self.assertEqual((agent, ids), ("bureau", [42]))
+        self.assertTrue(note.startswith(estimates.START_NOTE))
         self.assertEqual(len(self.queries), 2)
         self.assertEqual([target for target, _sql in self.queries],
                          ["content", "hub"])
