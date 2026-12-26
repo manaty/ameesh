@@ -2383,6 +2383,11 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                               "lot": item},
                              ensure_ascii=False, indent=2, default=str))
         return code
+    if (args.work_command == "milestone" and getattr(args, "detach", False)):
+        from . import freeze_detach
+        unit = freeze_detach.launch(args, _note_arg(args.note))
+        print("freeze launched, not yet recorded; inspect: journalctl --user -u %s" % unit)
+        return 0
     v = _vocabulary()
     from . import plan, plan_cli, prevalidation, stagnation  # plan de travail (L29)
     db = _open(cfg)
@@ -5802,6 +5807,8 @@ def build_parser(vocabulary=None, only: str | None = None) -> argparse.ArgumentP
     pw_ms.add_argument("--prevalidation-map", default="",
                        help="#2644: measured map (carte.json.gz) for the freeze "
                             "prevalidation; default: the last carte artifact")
+    pw_ms.add_argument("--detach", action="store_true",
+                       help="launch a freeze in a user systemd service; the journal reports its outcome")
     pw_ms.add_argument("--prevalidation-budget", type=float, default=None,
                        metavar="SECONDS",
                        help="#4067: the freeze prevalidation (host queue included) "
