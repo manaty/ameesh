@@ -7123,6 +7123,17 @@ def tmp_problem(path: str, owner: str | None, key: str, *, registered: bool,
 #: #3802 : action of the journal line that names a blocked host pass
 HOST_PASS_KIND = "host_pass"
 
+#: #11215 : the runner applies a housekeeping pass by itself when the disk
+#: trend reaches the pause floor within this delay (no agent may run
+#: `ameesh menage --apply`, and the alert must not prescribe it)
+DISK_FLOOR_PASS_ETA_S = 12 * 3600.0
+#: at most one such pass per runner in this delay; the floor is re-read
+#: every `DISK_FLOOR_CHECK_S`, not at each resource reading
+DISK_FLOOR_PASS_EVERY_S = 3600.0
+DISK_FLOOR_CHECK_S = 300.0
+#: kind of the journal line of that pass (freed space, free space after)
+DISK_FLOOR_KIND = "disk_floor"
+
 
 def host_pass_lock(cfg) -> str:
     """The stable path of the host-wide housekeeping lock (#3802)."""
