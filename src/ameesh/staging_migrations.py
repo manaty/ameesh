@@ -167,7 +167,23 @@ def load_policy(text=None):
             raise ValueError("SQL defaults live in ameesh; use project exceptions")
         if not isinstance(policy.get("declarations", {}), dict):
             raise ValueError("declarations must be an object")
-        return dict(policy, declarations=policy.get("declarations", {}), rules=rules)
+        registries = policy.get("registries", [])
+        identifier = r"[a-z_][a-z0-9_$]*"
+        if not isinstance(registries, list):
+            raise ValueError("registries must be a list")
+        seen = set()
+        for entry in registries:
+            if (not isinstance(entry, dict) or set(entry) != {"table", "key_column", "reason"}
+                    or not isinstance(entry["table"], str)
+                    or not re.fullmatch(identifier + r"(?:\." + identifier + r")?", entry["table"])
+                    or not isinstance(entry["key_column"], str)
+                    or not re.fullmatch(identifier, entry["key_column"])
+                    or not isinstance(entry["reason"], str) or not entry["reason"].strip()
+                    or entry["table"] in seen):
+                raise ValueError("invalid registry declaration")
+            seen.add(entry["table"])
+        return dict(policy, declarations=policy.get("declarations", {}),
+                    registries=registries, rules=rules)
     except (ValueError, TypeError, KeyError, re.error) as exc:
         raise Refused("staging migration policy unreadable: %s" % exc) from exc
 
@@ -220,7 +236,8 @@ def _code(sql, *, procedural=False, depth=0, literals=None, opaque_do=None):
             if (re.search(r"\bdo\b|__staging_do_\d+__", part)
                     and _LITERAL_RE.search(part)):
                 raise Refused("unexplained literal in DO statement")
-    code = ";".join(part if re.match(r"\s*alter table\b.*\badd column\b", part)
+    code = ";".join(part if (re.match(r"\s*alter table\b.*\badd column\b", part)
+                             or re.match(r"\s*insert\s+into\b", part))
                     else _LITERAL_RE.sub(" ", part)
                     for part in code.split(";"))
     for i, body in enumerate(bodies):
@@ -916,13 +933,35 @@ def _table_created_by_migration(code, table):
 
 def _proven_additive(statement, code, literals, *, proves_new, constraint_marker,
                      trigger_marker, added_constraints, created_triggers,
-                     unconditional):
+                     unconditional, registries):
     """Reasons this statement cannot break N-1 code, or None.
 
     Only exact shapes are accepted: every ALTER TABLE action is proven on its
     own, so a single DROP COLUMN or an unmarked constraint keeps the statement
     in the generic (worst-class) path.
     """
+    ident = r"[a-z_][a-z0-9_$]*"
+    insert = re.fullmatch(
+        r"insert\s+into\s+(?P<table>" + ident + r"(?:\." + ident + r")?)\s*"
+        r"\((?P<columns>" + ident + r"(?:\s*,\s*" + ident + r")*)\)\s*"
+        r"values\s*\(\s*(?P<values>" + _LITERAL + r"(?:\s*,\s*" + _LITERAL + r")*)\s*\)\s*"
+        r"on\s+conflict\s*\((?P<conflict>" + ident + r")\)\s+do\s+nothing", statement)
+    if insert and unconditional:
+        columns = [v.strip() for v in insert.group("columns").split(",")]
+        values = [v.strip() for v in insert.group("values").split(",")]
+        for registry in registries:
+            key = registry["key_column"]
+            if (insert.group("table") == registry["table"] and insert.group("conflict") == key
+                    and len(columns) == len(values) and len(set(columns)) == len(columns)
+                    and key in columns):
+                try:
+                    table = _literal_value(literals[values[columns.index(key)]])
+                except (KeyError, _Unsupported):
+                    break
+                if (re.fullmatch(ident + r"(?:\." + ident + r")?", table)
+                        and migrations._proven_new(code, "table", table)):
+                    return ("registry entry for a table created by this migration",)
+        return None
     altered = _alter_actions(statement)
     if altered is not None:
         table, actions = altered
@@ -1047,7 +1086,10 @@ def classify(sql, policy=None, *, proves_new=None, proves_revoke=None):
             statement, code, literals, proves_new=proves_new,
             constraint_marker=constraint_marker, trigger_marker=trigger_marker,
             added_constraints=added_constraints, created_triggers=created_triggers,
-            unconditional=unconditional)
+            unconditional=unconditional, registries=policy.get("registries", []))
+        if re.match(r"insert\s+into\b", statement):
+            # Preserve the historic exception and fallback matching surface.
+            statement = _LITERAL_RE.sub(" ", statement)
         if proof is not None and not _residual_hits(policy, statement):
             # The marker or the frozen proof is the reviewed declaration: an
             # additive file needs no policy entry. Project exceptions keep

@@ -35,6 +35,13 @@ project SQL forms, grouped by `additive`, `relaxation` or `destructive`; each
 entry has `pattern` (whole-statement regular expression) and `reason`.
 Exceptions cannot override a matching destructive default.
 
+Optional `registries` declares tables that record newly created tables, for
+example `[{"table": "ops.registry", "key_column": "table_name", "reason": "table catalog"}]`.
+Names are unquoted lowercase SQL identifiers. A single literal VALUES row with
+`ON CONFLICT` on the declared key and `DO NOTHING` is additive only when the
+key names a table created unconditionally by the same migration. Project
+destructive and relaxation exceptions still take precedence.
+
 For a relaxation, add this entry before applying:
 
 ```json
