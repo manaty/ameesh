@@ -1683,7 +1683,7 @@ def _require_elected_release_host(cfg, db) -> None:
 
 
 def _abandon(cfg, args) -> int:
-    """`ameesh release abandon` (#7567): the pilot closes a red-CI cutoff.
+    """`ameesh release abandon` (#7567): close a red or superseded cutoff.
 
     A frozen Nexlink cutoff whose final-tree CI part is conclusively red has
     no automatic exit: the engine re-reads the same run at every tick. This
@@ -1996,7 +1996,7 @@ def add_parser(sub, func) -> None:
     retag_p.set_defaults(func=func)
     abandon_p = rel.add_parser(
         "abandon", help="#7567: the verified pilot abandons a frozen release cutoff "
-                        "whose final-tree CI part is conclusively red; no tag, no "
+                        "with conclusive red CI or --superseded-inconclusive; no tag, no "
                         "staging, no deployment; #7584: only on the elected release "
                         "host")
     abandon_p.add_argument("--project", default=None,
@@ -2004,7 +2004,9 @@ def add_parser(sub, func) -> None:
                                 "else required")
     abandon_p.add_argument("--reason", required=True)
     abandon_p.add_argument("--superseded-inconclusive", action="store_true",
-                           help="abandon a superseded cutoff with a cancelled or timed-out CI part")
+                           help="abandon when a planned CI part completed cancelled/timed_out and "
+                                "the target head read by ls-remote differs from the frozen base; "
+                                "refuses existing tags or started staging; creates no tag or staging")
     abandon_p.add_argument("--actor", default=None,
                            help="at a human terminal: human:<id>")
     abandon_p.add_argument("--now", type=float, default=None,

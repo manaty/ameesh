@@ -2969,9 +2969,10 @@ def abandon(cfg, db, project, *, now, reason, actor, superseded_inconclusive=Fal
     The engine re-reads the same failed part at every tick and never rewrites
     a release branch: without this gesture the only exit was editing the
     release state by hand. The refusals are the safety of the gesture: no
-    frozen candidate, no *conclusive* red part (a running, cancelled or
-    timed-out part is not proof), a tag already published, or a staging
-    handover in progress.
+    frozen candidate, no *conclusive* red part by default, a tag already
+    published, or a staging handover in progress. With superseded_inconclusive,
+    a planned completed cancelled/timed_out part and a target head read by
+    ls-remote different from the frozen base are required instead of red CI.
 
     On success the cutoff closes exactly like `_preflight_refused`: the slot
     records `refused-ci` at the candidate's cutoff, the integration ref is
