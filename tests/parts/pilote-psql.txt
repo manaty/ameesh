@@ -24,6 +24,7 @@
 test_1037_bascule_harnais  # stockage : adoption (0384, session_harness) et reglages du harnais quitte purges en SQL (#1037)
 test_10501_wake_reveil  # stockage : demande staging.wake, preuve de reveil et attestation partagee completee (#10501)
 test_1060_alert_types  # stockage : alerts() lit la base (tri d'un type d'alerte inconnu, garde ALERT_TYPES) (#1060)
+test_11163_slo_no_reassign  # stockage : SLO niveau ≥ 2 sans réaffectation (avatar externe, seul agent admis sur son hôte) (#11163)
 test_1425_stop_sweep_suites  # stockage : suites N de #753 — CLI stop, gardes de la passe, espacement des canons (#1425)
 test_1677_prise_empilee  # stockage : blocage par dépendances lu sous verrou (verdict favorable en qa), lots actionnables du listing (#1677)
 test_2076_multiple_reviewers  # stockage : désignations concurrentes, retrait et compatibilité des anciens runners (#2076)

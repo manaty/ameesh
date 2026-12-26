@@ -17,6 +17,13 @@ LINE = re.compile(
 OP_LINE = re.compile(
     r"^prod-op/1 project=([a-z][a-z0-9-]*) lot=([1-9][0-9]*) "
     r"sha=([0-9a-f]{40}) until=(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)$", re.M)
+#: #11164 : titre d'un lot de go prod (gabarit #11109/#11157).
+GO_LOT_TITLE = re.compile(r"^\s*prod\s+([a-z][a-z0-9-]*)\s+(\S+)\s*:\s*go owner\b", re.I)
+#: #11164 : provenance d'un lot de go prod (`source` release, nue ou qualifiée).
+RELEASE_SOURCE = re.compile(r"^\s*release(?:\s*$|[:/ ])", re.I)
+TEMPLATE = ("prod-go/1 project=<project> sha=<40 hex> version=release-<version> "
+            "deploy=<options|-> migrations=<options|-> merge=<options|-> "
+            "until=<YYYY-MM-DDTHH:MM:SSZ> and rollback=<service>:<revision>,...")
 
 
 class ProdGoError(RuntimeError):
@@ -92,6 +99,34 @@ def validate_request(cfg, question, options, project, *, now=None):
     if not now < rule["until"] <= now + max_hours(cfg) * 3600:
         raise ProdGoError("prod-go/1 until is expired or exceeds canon prod_go_max_hours")
     return rule
+
+
+def is_go_lot(item) -> bool:
+    """#11164 : lot de go prod, par son titre (« prod <projet> <version> :
+    go owner », gabarit #11109/#11157) ou par sa provenance release."""
+    item = item or {}
+    if GO_LOT_TITLE.match(str(item.get("title") or "")):
+        return True
+    return bool(RELEASE_SOURCE.match(str(item.get("source") or "")))
+
+
+def require_for_go_lot(item, rule):
+    """#11164 : une demande sur un lot de go prod porte une déclaration
+    prod-go/1 (déjà validée en `rule`) ; la version du titre, s'il en cite
+    une au gabarit, est celle de la déclaration."""
+    if not is_go_lot(item):
+        return
+    title = " ".join(str(item.get("title") or "").split())
+    if rule is None:
+        raise ProdGoError("work item %r is a production go: the request needs one line %s"
+                          % (title, TEMPLATE))
+    match = GO_LOT_TITLE.match(title)
+    if match is None:
+        return
+    version = match.group(2)
+    if rule["version"] not in (version, "release-" + version):
+        raise ProdGoError("prod-go/1 version %s differs from the work item's version %s"
+                          % (rule["version"], version))
 
 
 def require_unlocked(view, *, now=None):
