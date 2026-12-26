@@ -1164,7 +1164,8 @@ def canon_alerts(db, *, now: float, cfg) -> list[dict]:
     (`origin/main` without one). No canon or an unknown commit: no alert."""
     from . import canon
     path = getattr(cfg, "canon", "") if cfg is not None else ""
-    repo = canon.git_toplevel(path) if path else None
+    # #11166: a bare canon mirror (VM adapter) reads like a clone.
+    repo = canon.git_repository(path) if path else None
     if not repo:
         return []
     head = None

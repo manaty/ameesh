@@ -991,7 +991,8 @@ def canon_commit(cfg) -> str:
     from ameesh import canon
     path = getattr(cfg, "canon", "")
     try:
-        repo = canon.git_toplevel(path) if path else None
+        # #11166: the VM adapter reads its canon from a bare mirror.
+        repo = canon.git_repository(path) if path else None
         if not repo:
             return ""
         for rev in ([cfg.canon_ref] if getattr(cfg, "canon_ref", "")

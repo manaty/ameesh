@@ -4433,7 +4433,9 @@ class _Loader:
     def _source(self, member: str, directory: str, rev: str, explicit: bool,
                 same_repo_commit: tuple[str, str, str] | None = None) -> Source | None:
         try:
-            repo = git_toplevel(directory, deadline=self.deadline)
+            # #11166 : un dépôt nu (canon de l'adaptateur VM hors du home
+            # d'agent) se lit par SHA comme un clone ; jamais des fichiers.
+            repo = git_repository(directory, deadline=self.deadline)
         except GitError:
             repo = None
         if repo is None:
@@ -4492,7 +4494,7 @@ class _Loader:
     # -- chargement --------------------------------------------------------------
     def _bootstrap_rev(self) -> str:
         """Révision où lire le manifeste quand AMEESH_CANON_REF n'est pas posé."""
-        repo = git_toplevel(self.root, deadline=self.deadline)
+        repo = git_repository(self.root, deadline=self.deadline)
         default = "%s/%s" % (DEFAULT_REMOTE, DEFAULT_BRANCH)
         if repo is None:
             return default

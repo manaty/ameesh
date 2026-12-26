@@ -1,4 +1,6 @@
 # Install as ci-github.conf only on the controller enrolled for CI VMs.
 # This is a read-only service token, never the owner's personal gh credential.
+# #11166: root:root 0600 under /etc, never in an agent's home; systemd reads
+# it as root and hands a private copy to the service account.
 [Service]
-LoadCredential=github-ci.env:/home/agent/.config/ameesh-vm-adapter/github-ci.env
+LoadCredential=github-ci.env:/etc/ameesh-vm-adapter/github-ci.env

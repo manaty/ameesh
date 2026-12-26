@@ -34,6 +34,8 @@ ENV = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'HOME': '/root',
        'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null',
        'GIT_TERMINAL_PROMPT': '0', 'GIT_ATTR_NOSYSTEM': '1',
        'PYTHONDONTWRITEBYTECODE': '1'}
+# #11156: accepted service accounts; `agent` stays until the controller switches.
+OPERATOR_ACCOUNTS = (b'agent', b'ameesh-vmadapter')
 TIMER = 'ameesh-vm-adapter.timer'
 SERVICE = 'ameesh-vm-adapter.service'
 MAX_JSON = 1024 * 1024
@@ -177,8 +179,12 @@ def extract(sha, git, source, work):
 def check_unit(source):
     template = (source / 'deploy/vm-adapter/ameesh-vm-adapter.service').read_bytes()
     marker = b'User=REPLACE_WITH_EXISTING_OPERATOR_ACCOUNT'
-    if template.count(marker) != 1 or read_file(UNIT) != template.replace(marker, b'User=agent'):
-        raise Refused('installed service differs from release (except User=agent)')
+    installed = read_file(UNIT)
+    # #11156: the adapter moves from the shared `agent` UID to its own account.
+    if template.count(marker) != 1 or not any(
+            installed == template.replace(marker, b'User=' + account)
+            for account in OPERATOR_ACCOUNTS):
+        raise Refused('installed service differs from release (except User=)')
     run(['/usr/bin/systemd-analyze', 'verify', UNIT], timeout=30)
 
 
