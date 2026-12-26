@@ -1011,14 +1011,44 @@ class HandoffLotStorageTests(unittest.TestCase):
                "responsible": "human:smichea"}
         pending = {"version": "11at", "sha": "a" * 40, "cutoff_at": 100,
                    "label": "11:00"}
-        with mock.patch("ameesh.registry.get", return_value=row):
+        gate = {"assignee": "bureau", "externe": False, "responsible": None,
+                "warning": None}
+        with mock.patch("ameesh.registry.get", return_value=row), \
+                mock.patch("ameesh.work.check_assignee",
+                           return_value=gate) as check:
             handoff = nx.open_handoff_lot(self.db, self.project, self.pending())
             preflight = nx.open_preflight_lot(self.db, self.project, pending)
         self.assertEqual((handoff, preflight), (101, 102))
+        self.assertEqual(check.call_count, 2)
         for added in self.store.added:
             self.assertEqual((added["assignee"], added["external_executor"]),
                              ("bureau", None))
             self.assertIn("assigned to bureau", added["note"])
+
+    def test_retired_execute_agent_is_refused_before_any_lot(self):
+        # B ameesh-cx2: the assignment gate applies; a retired agent would
+        # hold the cutoff's lots forever.
+        row = {"name": "bureau", "mode": "execute",
+               "responsible": "human:smichea", "retired_ts": 1}
+        pending = {"version": "11at", "sha": "a" * 40, "cutoff_at": 100,
+                   "label": "11:00"}
+        with mock.patch("ameesh.registry.get", return_value=row):
+            with self.assertRaisesRegex(self.work.WorkError, "retired"):
+                nx.open_handoff_lot(self.db, self.project, self.pending())
+            with self.assertRaisesRegex(self.work.WorkError, "retired"):
+                nx.open_preflight_lot(self.db, self.project, pending)
+        self.assertEqual(self.store.added, [])
+
+    def test_unwakeable_execute_agent_is_refused_before_any_lot(self):
+        row = {"name": "bureau", "mode": "execute",
+               "responsible": "human:smichea"}
+        with mock.patch("ameesh.registry.get", return_value=row), \
+                mock.patch("ameesh.work.check_assignee",
+                           side_effect=self.work.WorkError(
+                               "assignment refused: bureau is not wakeable")):
+            with self.assertRaisesRegex(self.work.WorkError, "not wakeable"):
+                nx.open_handoff_lot(self.db, self.project, self.pending())
+        self.assertEqual(self.store.added, [])
 
     def test_unknown_handoff_is_refused_before_any_lot(self):
         with mock.patch("ameesh.registry.get", return_value=None), \
