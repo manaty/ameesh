@@ -283,6 +283,16 @@ class ReopenCliTest(PgTestCase):
         self.assertEqual(out["previous"]["closed_by"], "backlog-watch-1")
         self.assertIsInstance(out["previous"]["closed_at"], float)
 
+    def test_text_output_names_the_previous_closure(self):
+        """#11212 : la sortie texte rend le compte rendu après l'écriture."""
+        proc = self.mesh("work", "reopen", str(self.lot_id), "--note",
+                         "issue reopened", "--actor", "human:owner")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("work item #%d reopened (closed" % self.lot_id, proc.stdout)
+        self.assertIn("previous closure: delivered outside the target by "
+                      "backlog-watch-1 at ", proc.stdout)
+        self.assertEqual(work.get(self.db, self.lot_id)["state"], "intake")
+
     def test_idempotent_json_on_an_open_lot(self):
         first = self.mesh("work", "reopen", str(self.lot_id), "--note", "why",
                          "--actor", "human:owner", "--json")

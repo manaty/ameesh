@@ -798,6 +798,32 @@ class AdapterTest(PgTestCase):
         self.provider.action.assert_not_called()
         self.assertFalse(self.q.control('burst')['claims_open'])
 
+    def test_hook_waits_when_another_connection_holds_host_gate(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        host = self.schema + '-gate'
+        other = self.connect()
+        try:
+            with other.transaction() as tx:
+                tx.query("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
+                         ('host-gate:' + host,))
+                output = StringIO()
+                with mock.patch('ameesh.vm_adapter.config.load', return_value=self.cfg), \
+                        mock.patch('ameesh.vm_adapter.db_mod.connect', return_value=self.db), \
+                        mock.patch.object(self.db, 'close'), redirect_stdout(output):
+                    code = vm.main(['request', 'busy', host])
+                self.assertEqual(code, host_release.ADAPTER_WAIT_CODE)
+                self.assertIn('verrou occupé', output.getvalue())
+        finally:
+            other.close()
+
+    def test_hook_database_error_is_not_a_wait(self):
+        with mock.patch('ameesh.vm_adapter.config.load', return_value=self.cfg), \
+                mock.patch('ameesh.vm_adapter.db_mod.connect', return_value=self.db), \
+                mock.patch.object(self.db, 'close'), \
+                mock.patch.object(Queue, 'lock', side_effect=db_mod.DbError('failure')):
+            self.assertEqual(vm.main(['request', 'busy', 'burst']), 1)
+
     def test_real_hook_only_acknowledges_completed_current_attempt(self):
         self.db.execute("UPDATE host_lifecycle SET hook_state='busy' WHERE host='burst'")
         control = self.q.control('burst')
