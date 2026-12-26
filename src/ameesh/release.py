@@ -1714,8 +1714,9 @@ def _abandon(cfg, args) -> int:
         _require_elected_release_host(cfg, db)
         actor = work.corrector(cfg, db, args.actor, what="release abandon",
                                history=False)
+        options = {"superseded_inconclusive": True} if getattr(args, "superseded_inconclusive", False) else {}
         report = provider.abandon(
-            cfg, db, project, now=moment, reason=args.reason, actor=actor)
+            cfg, db, project, now=moment, reason=args.reason, actor=actor, **options)
     except (work.WorkError, release_cutoff.ReleaseError) as exc:
         print("error: %s" % exc, file=sys.stderr)
         return 1
@@ -2002,6 +2003,8 @@ def add_parser(sub, func) -> None:
                            help="release project; default: release.default_project, "
                                 "else required")
     abandon_p.add_argument("--reason", required=True)
+    abandon_p.add_argument("--superseded-inconclusive", action="store_true",
+                           help="abandon a superseded cutoff with a cancelled or timed-out CI part")
     abandon_p.add_argument("--actor", default=None,
                            help="at a human terminal: human:<id>")
     abandon_p.add_argument("--now", type=float, default=None,
