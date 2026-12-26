@@ -50,7 +50,7 @@ from __future__ import annotations
 import re
 import time
 
-from . import sous_utilisation, vocab, work_lifecycle as lifecycle
+from . import slo, sous_utilisation, vocab, work_lifecycle as lifecycle
 from .roles import AUDITOR_ROLES
 
 #: #8172 : le texte d'un véhicule de paquet validé, au détail de l'alerte SLO
@@ -775,12 +775,18 @@ def _with_desk(text: str, desk: str | None) -> str:
 
 
 def _slo_breach(alert: dict, *, level: int | None = None,
-                desk: str | None = None) -> str:
+                desk: str | None = None, by_name: dict | None = None) -> str:
     """#789 tranche 2 (canon §9) : une étape interne du lot a dépassé son
     délai ; le texte dit l'étape, le retard, et le geste du niveau atteint
     (1× l'assigné, 2× le pilote, 3× le bureau ou l'auditeur, bureau et
     auditeur pour un P1). #2395 : aucun dépassement n'est notifié à l'owner
     (décision owner 18/10 : « rien sur les SLO »).
+
+    #11163 : quand l'assigné est un avatar externe ou le seul agent admis sur
+    son hôte (`slo.assignee_unreplaceable`), aucun autre agent ne peut le
+    remplacer : aux niveaux ≥ 2 le geste demande un hold de pilote daté
+    (`hold: attente externe : … (due …)`) ou une requalification de priorité
+    (`work set-priority`), jamais une réaffectation.
 
     #3036 : `level` force le niveau du texte quand le palier atteint n'avait
     aucun destinataire vivant et que le brief part au palier suivant — le
@@ -825,6 +831,9 @@ def _slo_breach(alert: dict, *, level: int | None = None,
     step = alert.get("step_label") or alert.get("step") or "?"
     who = alert.get("agent")
     external = alert.get("external_executor")
+    unreplaceable = bool(alert.get("assignee_unreplaceable")) or (
+        by_name is not None
+        and slo.assignee_unreplaceable(alert.get("agent"), by_name))
     v = vocab.active()
     head = ("SLO breach, level %d: %s%s (%s), step `%s` late by %s (target %s)%s."
             % (level, v.label(lot), " \"%s\"" % title if title else "",
@@ -903,13 +912,34 @@ def _slo_breach(alert: dict, *, level: int | None = None,
             detail = str(cause.get("detail") or "")
             seen = " — %s" % detail if detail else ""
             gesture = str(cause.get("gesture") or "")
-            if level >= 3:
+            if level >= 3 and unreplaceable:
+                move = ("avatar or auditor: the %s is frozen with its review verdict "
+                        "acquired, but a package cannot carry it — cause `%s`%s; the "
+                        "author %s still owes the fix (%s) — push the author and the "
+                        "pilot; no other agent can replace the holder (external "
+                        "session or sole agent admitted on its host) — keep the "
+                        "holder, record a dated hold (ameesh work note %d \"hold: "
+                        "attente externe : <gesture> (due <YYYY-MM-DD HH:MM UTC>)\") "
+                        "or requalify its priority (ameesh work set-priority %d "
+                        "<2|3> --reason \"…\"); do not wait for the composer"
+                        % (v.noun, code, seen, author, gesture, lot, lot))
+            elif level >= 3:
                 move = ("avatar or auditor: the %s is frozen with its review verdict "
                         "acquired, but a package cannot carry it — cause `%s`%s; the "
                         "author %s still owes the fix (%s) — push the author and the "
                         "pilot, reassign the %s to a free agent of the same family if "
                         "the author cannot act; do not wait for the composer"
                         % (v.noun, code, seen, author, gesture, v.noun))
+            elif level >= 2 and unreplaceable:
+                move = ("pilot: the %s is frozen with its review verdict acquired, but a "
+                        "package cannot carry it — cause `%s`%s; the author %s owes the fix "
+                        "(%s) — push them; no other agent can replace the holder (external "
+                        "session or sole agent admitted on its host) — keep the holder, "
+                        "record a dated hold (ameesh work note %d \"hold: attente externe : "
+                        "<gesture> (due <YYYY-MM-DD HH:MM UTC>)\") or requalify its priority "
+                        "(ameesh work set-priority %d <2|3> --reason \"…\"); the composer "
+                        "cannot carry it before"
+                        % (v.noun, code, seen, author, gesture, lot, lot))
             elif level >= 2:
                 move = ("pilot: the %s is frozen with its review verdict acquired, but a "
                         "package cannot carry it — cause `%s`%s; the author %s owes the fix "
@@ -1098,6 +1128,14 @@ def _slo_breach(alert: dict, *, level: int | None = None,
                     "fix); push the holder and the pilot to deliver the new freeze, and "
                     "ask the pilot to record a hold if it cannot advance (a pilot hold is "
                     "what suspends this clock)" % (reason, who or "the assignee"))
+        elif level >= 2 and unreplaceable:
+            move = ("pilot: %s — push %s; no other agent can replace the holder "
+                    "(external session or sole agent admitted on its host) — keep "
+                    "the holder, record a dated hold (ameesh work note %d \"hold: "
+                    "attente externe : <gesture> (due <YYYY-MM-DD HH:MM UTC>)\") or "
+                    "requalify its priority (ameesh work set-priority %d <2|3> "
+                    "--reason \"…\")"
+                    % (reason, who or "the assignee", lot, lot))
         elif level >= 2:
             move = ("pilot: %s — push %s; if the holder cannot deliver it, take the fix "
                     "yourself or hand it over to a free agent of the same family (ameesh "
@@ -1177,6 +1215,26 @@ def _slo_breach(alert: dict, *, level: int | None = None,
                     "the pilot it is not for you (the pilot clears the reservation with "
                     "ameesh work external-executor %d --clear)"
                     % (external, v.label(lot), lot))
+    elif unreplaceable and level >= 2:
+        # #11163 : avatar externe ou seul agent admis sur son hôte — aucun
+        # autre agent n'est admissible. Le texte ne prescrit pas de
+        # réaffectation : il demande un hold daté ou une requalification.
+        if level >= 3:
+            move = ("avatar or auditor: %s is held by %s, whom no other agent "
+                    "can replace (external session or sole agent admitted on "
+                    "its host) — keep its holder; push the pilot to record a "
+                    "dated hold (ameesh work note %d \"hold: attente externe : "
+                    "<gesture> (due <YYYY-MM-DD HH:MM UTC>)\") or requalify its "
+                    "priority (ameesh work set-priority %d <2|3> --reason \"…\")"
+                    % (v.label(lot), who or "its holder", lot, lot))
+        else:
+            move = ("pilot: %s is held by %s, whom no other agent can replace "
+                    "(external session or sole agent admitted on its host) — "
+                    "keep its holder; record a dated hold (ameesh work note %d "
+                    "\"hold: attente externe : <gesture> (due <YYYY-MM-DD HH:MM "
+                    "UTC>)\") or requalify its priority (ameesh work set-priority "
+                    "%d <2|3> --reason \"…\")"
+                    % (v.label(lot), who or "its holder", lot, lot))
     elif level >= 3:
         move = ("avatar or auditor: reassign it now to a free agent (ameesh work assign "
                 "%d <agent>%s, then agent-mail send <agent> \"…\" --lot %d); do not wait "
@@ -1803,7 +1861,7 @@ def _slo_briefs(alert: dict, by_name: dict, orchestras, teams: set,
     live_desks, _ = _split_live({name: "" for name in desk}, by_name, closed,
                                 respect_pause=True)
     label = next(iter(live_desks), "avatar")
-    text = _slo_breach(alert, desk=label)
+    text = _slo_breach(alert, desk=label, by_name=by_name)
     raw: dict = {}
     for role in roles:
         for name in _target_names(role, alert, by_name, orchestras, teams,
@@ -1842,7 +1900,8 @@ def _slo_briefs(alert: dict, by_name: dict, orchestras, teams: set,
                or any(r not in known for r in roles)
                else 2 if "pilot" in roles else 1)
     for next_level in range(current + 1, 4):
-        next_text = _slo_breach(alert, level=next_level, desk=label)
+        next_text = _slo_breach(alert, level=next_level, desk=label,
+                                by_name=by_name)
         if next_level == 2:
             names = _target_names("pilot", alert, by_name, orchestras, teams,
                                   auditor_names, avatar_names)
@@ -1882,7 +1941,8 @@ def _slo_briefs(alert: dict, by_name: dict, orchestras, teams: set,
     avatar_ok = not (waiting.get("canon")
                      and waiting.get("avatar_reachable") is False)
     fallback = ({} if not avatar_ok else
-                _fallback_avatar(by_name, _slo_breach(alert, level=3, desk=label), desk))
+                _fallback_avatar(by_name, _slo_breach(alert, level=3, desk=label,
+                                                      by_name=by_name), desk))
     live, more = _split_live(fallback, by_name, closed, covered, respect_pause=True)
     dead.update(more)
     if live:
@@ -1892,7 +1952,7 @@ def _slo_briefs(alert: dict, by_name: dict, orchestras, teams: set,
         if name in by_name:
             return {"thread:%s" % name:
                     _dead_note(dead) + _slo_breach(alert, level=3,
-                                                   desk=label)}
+                                                   desk=label, by_name=by_name)}
     return {}
 
 
