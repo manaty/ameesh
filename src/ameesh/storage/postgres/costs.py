@@ -73,25 +73,21 @@ class TurnCosts(interface.TurnCosts):
         if limit <= 0:
             return []
         rows = self.db.query(
-            "SELECT agent, harness, session, turn_id,"
-            "       input_tokens, cached_input_tokens, output_tokens,"
-            "       extract(epoch from recorded_at)::float8 AS recorded_ts"
-            "  FROM (SELECT agent, harness, session, turn_id,"
-            "               input_tokens, cached_input_tokens, output_tokens,"
-            "               recorded_at,"
-            "               row_number() OVER (PARTITION BY agent"
-            "                                  ORDER BY recorded_at DESC, id DESC)"
-            "                   AS seq"
-            "          FROM turn_costs"
-            "         WHERE agent = ANY(%s::text[]) AND void_reason IS NULL"
-            # Un appel fournisseur relayé (`provider-response`) n'est pas un
-            # tour : un exécuteur médié garde son issue (#10256). Un accusé
-            # de sonde d'exécuteur (`sonde-executeur`, #10647) est un tour à
-            # coût nul sans modèle : il ne prouve rien d'une série 0/0.
-            "           AND coalesce(turn, '') NOT IN"
-            "               ('provider-response', 'sonde-executeur')) ranked"
-            " WHERE seq <= %s"
-            " ORDER BY agent, seq", (names, limit))
+            "SELECT recent.agent, recent.harness, recent.session, recent.turn_id,"
+            "       recent.input_tokens, recent.cached_input_tokens, recent.output_tokens,"
+            "       extract(epoch from recent.recorded_at)::float8 AS recorded_ts"
+            "  FROM unnest(%s::text[]) AS names(agent)"
+            " CROSS JOIN LATERAL ("
+            "    SELECT agent, harness, session, turn_id, input_tokens,"
+            "           cached_input_tokens, output_tokens, recorded_at, id"
+            "      FROM turn_costs"
+            "     WHERE agent = names.agent AND void_reason IS NULL"
+            "       AND coalesce(turn, '') NOT IN"
+            "           ('provider-response', 'sonde-executeur')"
+            "     ORDER BY recorded_at DESC, id DESC LIMIT %s"
+            " ) recent"
+            " ORDER BY recent.agent, recent.recorded_at DESC, recent.id DESC",
+            (names, limit))
         if not rows:
             return rows
         # #10283 : la preuve de fin de tour vit dans la conversation, pas dans
