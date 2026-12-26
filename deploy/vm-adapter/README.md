@@ -206,7 +206,9 @@ durée.
    de l'opérateur. Le DSN ne contient aucune clé cloud. Ce fichier de
    configuration doit déclarer `canons` : le chemin du clone synchronisé et sa
    référence, par exemple
-   `"canons": [{"path": "/home/agent/canon", "ref": "origin/main"}]`. Sans
+   `"canons": [{"path": "/var/lib/ameesh-vm-adapter-canon/home.git", "ref": "origin/main"}]`
+   (miroir nu hors du home d'agent, section « Compte propre » ; l'ancien
+   `/home/agent/canon` ne vaut que sous `User=agent`). Sans
    cette clé, l'adaptateur refuse tout arrêt (`no canon configured`, distinct
    d'un canon configuré mais illisible) et la veille GitHub (#8059), qui lit
    la même configuration et donc les mêmes cartes, ne collecte rien. Vérifier
@@ -276,6 +278,32 @@ durée.
    le hook sans secret dans la configuration des seuls hôtes autorisés,
    dans l'ordre de la section « Déclarer le hook d'une cible » (#7656).
    Aucune commande de cette étape n'a été exécutée par l'auteur du lot.
+
+### Compte propre de l'adaptateur (#11156, #11166)
+
+Décision owner #267339 a (échéance 09/01/2027) : l'adaptateur quitte l'UID
+partagé `agent` pour `ameesh-vmadapter`, que R3 accepte aussi (`User=agent`
+reste admis jusqu'à la bascule). Sous ce compte, rien de ce que lit le service
+n'est dans un home, et le drop-in `compte-propre.conf.example` pose
+`ProtectHome=yes` avec `HOME=/var/lib/ameesh-vm-adapter` :
+
+- configuration (`AMEESH_CONFIG` de `database.env`), secrets et drop-ins sous
+  `/etc/ameesh-vm-adapter` ; `github-ci.env` y est root:root 0600
+  (`ci-github.conf.example`), plus sous `/home/agent/.config` ;
+- canon : miroir **nu** `/var/lib/ameesh-vm-adapter-canon/home.git`, propriété
+  de `ameesh-vmadapter`, groupe dédié comprenant `agent` et `ameesh-vmadapter`,
+  répertoires 2770 et `core.sharedRepository=0660`. Le chargeur du canon lit un
+  dépôt nu par SHA comme un clone (#11166) ; sans fetch, seule la référence
+  déclarée (`origin/main`) compte. L'agent l'alimente depuis son clone par
+  l'unité utilisateur `canon-miroir/ameesh-vm-adapter-canon.{service,timer}`
+  (toutes les 5 min, `safe.directory` de ce seul miroir en argument). La
+  confiance ne change pas, l'agent fournit déjà le canon lu ; ce qui change :
+  `agent` ne lit plus les secrets de l'adaptateur.
+
+Vérifier sous le compte du service, avec `ProtectHome=yes` effectif, que
+`_canon_read` rend `1 canon, unknown False` (section R1) et que `agent` ne peut
+lire ni `/etc/ameesh-vm-adapter` ni le répertoire d'état. La pose (compte,
+droits, miroir, unités) est la partie B, geste root du bureau.
 
 ### Veille GitHub au repos, à côté du worker (#8059)
 

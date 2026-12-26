@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# #11166: the adapter reads the canon without fetch; refresh its mirror.
+[Unit]
+Description=Mirror the canon for the ameesh VM adapter every 5 minutes
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

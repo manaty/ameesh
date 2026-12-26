@@ -1,0 +1,8 @@
+# #11166 (partie A de #11156): install as compte-propre.conf once the unit
+# runs under its own account (User=ameesh-vmadapter). Nothing the service
+# reads lives under /home: configuration, secrets and drop-ins under
+# /etc/ameesh-vm-adapter, canon in the bare mirror of canon-miroir/.
+[Service]
+ProtectHome=yes
+# The account's state directory, private (StateDirectoryMode=0700).
+Environment=HOME=/var/lib/ameesh-vm-adapter

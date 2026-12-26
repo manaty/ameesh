@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# #11166: user unit of the agent account that keeps the canon clone; it
+# pushes the canonical ref into the adapter's bare mirror, read under
+# ProtectHome=yes. Trust is unchanged: the agent already supplies the canon.
+# safe.directory names this one mirror (owned by the adapter account) and is
+# passed to receive-pack through the environment, never set globally.
+[Unit]
+Description=Mirror the canon for the ameesh VM adapter
+
+[Service]
+Type=oneshot
+UMask=0027
+ExecStart=/usr/bin/git -c safe.directory=/var/lib/ameesh-vm-adapter-canon/home.git -C %h/canon push --quiet /var/lib/ameesh-vm-adapter-canon/home.git +refs/remotes/origin/main:refs/remotes/origin/main
+TimeoutStartSec=2min
