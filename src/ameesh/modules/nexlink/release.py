@@ -2899,7 +2899,7 @@ def _preflight_refused(cfg, db, project, slot, pending, exc, save, now):
 CI_FAILURES = frozenset({"failure", "startup_failure"})
 
 
-def failing_ci_parts(pending):
+def failing_ci_parts(pending, conclusions=CI_FAILURES):
     """The final-tree parts whose last observed run is conclusively red.
 
     The durable `dispatches` ledger is the engine's own proof: workflow,
@@ -2922,7 +2922,7 @@ def failing_ci_parts(pending):
         if not isinstance(run, dict) or str(run.get("status") or "") != "completed":
             continue
         conclusion = str(run.get("conclusion") or "")
-        if conclusion not in CI_FAILURES:
+        if conclusion not in conclusions:
             continue
         failures.append(dict(workflow=workflow, conclusion=conclusion,
                              run=run.get("databaseId") or run.get("id"),
@@ -2963,7 +2963,7 @@ def staging_in_progress(pending):
     return ""
 
 
-def abandon(cfg, db, project, *, now, reason, actor):
+def abandon(cfg, db, project, *, now, reason, actor, superseded_inconclusive=False):
     """#7567: the pilot's coded way out of a frozen cutoff stuck on red CI.
 
     The engine re-reads the same failed part at every tick and never rewrites
@@ -3007,6 +3007,20 @@ def abandon(cfg, db, project, *, now, reason, actor):
             raise rc.ReleaseError(
                 "Nexlink %s cannot be abandoned: %s" % (version, staging))
         failures = failing_ci_parts(pending)
+        target_head = None
+        if superseded_inconclusive:
+            failures = failing_ci_parts(pending, frozenset({"cancelled", "timed_out"}))
+            if not failures:
+                raise rc.ReleaseError("no planned CI part has a completed cancelled or timed_out run")
+            base = str(pending.get("base") or "")
+            ref = "refs/heads/" + project.target
+            found = rc._git(project.repo, "ls-remote", project.remote, ref, check=True).stdout.split()
+            if (not re.fullmatch(r"[0-9a-f]{40}", base) or len(found) != 2
+                    or found[1] != ref or not re.fullmatch(r"[0-9a-f]{40}", found[0])):
+                raise rc.ReleaseError("cannot prove the frozen base and current target head")
+            target_head = found[0]
+            if target_head == base:
+                raise rc.ReleaseError("target has not advanced since the frozen base")
         if not failures:
             raise rc.ReleaseError(
                 "Nexlink %s cannot be abandoned: no CI part is conclusively red "
@@ -3020,6 +3034,9 @@ def abandon(cfg, db, project, *, now, reason, actor):
                      base=pending.get("base"), integration=pending.get("integration"),
                      cutoff_at=pending.get("cutoff_at"), label=pending.get("label"),
                      red=red, failures=failures, by=actor, why=text, at=now)
+        if superseded_inconclusive:
+            trace.update(kind="superseded-inconclusive", runs=failures,
+                         target_head=target_head)
         save = lambda: rc.save_state(cfg, state)
         # #10943 (B cx2): an earlier trace still unresolved is retired first;
         # if that retry fails the gesture refuses, leaving the pending and the
@@ -3067,9 +3084,8 @@ def abandon(cfg, db, project, *, now, reason, actor):
         except OSError as exc:
             print("release: abandon report not written: %s" % exc, file=sys.stderr)
         body = (
-            "Nexlink %s : coupure ABANDONNÉE par %s — aucune part de CI ne peut "
-            "plus la sauver.\n"
-            "Parts concluantes en échec : %s.\n"
+            "Nexlink %s : coupure ABANDONNÉE par %s.\n"
+            "Parts CI concernées : %s.\n"
             "Raison : %s\n"
             "Aucun tag, aucune branche release, aucun staging ni déploiement n'a "
             "été produit pour ce candidat (sha %s, base %s, créneau %s).\n"

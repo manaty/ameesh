@@ -164,6 +164,40 @@ class AbandonTests(unittest.TestCase):
     def slot(self):
         return rc.load_state(self.cfg)["projects"]["nexlink"]
 
+    def test_superseded_inconclusive_requires_all_guards(self):
+        for conclusion in ("cancelled", "timed_out"):
+            row = pending(dispatches={"ci/sql-invariant.yml": {"run": run(conclusion)}})
+            self.write_state(row)
+            with mock.patch.object(rc, "_git", return_value=types.SimpleNamespace(
+                    stdout="%s\trefs/heads/develop\n" % ("f" * 40))):
+                result = nx.abandon(self.cfg, self.db, self.project, now=1,
+                                    reason="new base", actor="mesh-design",
+                                    superseded_inconclusive=True)
+            trace = result["abandoned_pending"]
+            self.assertEqual(trace["kind"], "superseded-inconclusive")
+            self.assertEqual(trace["runs"][0]["conclusion"], conclusion)
+            self.assertEqual(trace["target_head"], "f" * 40)
+        row = pending(dispatches={"ci/sql-invariant.yml": {"run": run("cancelled")}})
+        self.write_state(row)
+        with self.assertRaises(rc.ReleaseError):
+            nx.abandon(self.cfg, self.db, self.project, now=1, reason="why", actor="pilot")
+        with mock.patch.object(rc, "_git", return_value=types.SimpleNamespace(
+                stdout=BASE + "\trefs/heads/develop\n")):
+            with self.assertRaises(rc.ReleaseError):
+                nx.abandon(self.cfg, self.db, self.project, now=1, reason="why",
+                           actor="pilot", superseded_inconclusive=True)
+        for changes in ({"handoff": {"open": True}}, {"staging_attestation": {"ok": True}}):
+            self.write_state(dict(row, **changes))
+            with self.assertRaises(rc.ReleaseError):
+                nx.abandon(self.cfg, self.db, self.project, now=1, reason="why",
+                           actor="pilot", superseded_inconclusive=True)
+        self.write_state(row)
+        with mock.patch.object(nx, "release_tags", return_value={"11bo": SHA}):
+            with self.assertRaises(rc.ReleaseError):
+                nx.abandon(self.cfg, self.db, self.project, now=1, reason="why",
+                           actor="pilot", superseded_inconclusive=True)
+        self.assertIn("pending_nexlink", self.slot())
+
     def test_abandons_a_conclusively_red_cutoff(self):
         result = nx.abandon(self.cfg, self.db, self.project, now=1794824000.0,
                             reason="  hotfix #7561   in develop ",
@@ -419,6 +453,12 @@ class AbandonCommandTests(unittest.TestCase):
                          {"now": 1794824000.0, "reason": "red SQL invariant",
                           "actor": "mesh-design"})
         opened.return_value.close.assert_called_once_with()
+
+    def test_command_passes_superseded_option(self):
+        status, _, abandon, _, _ = self.run_abandon(
+            self.args(superseded_inconclusive=True))
+        self.assertEqual(status, 0)
+        self.assertTrue(abandon.call_args.kwargs["superseded_inconclusive"])
 
     def test_the_trace_keeps_the_real_hour_within_the_now_window(self):
         status, _, abandon, _, _ = self.run_abandon(
