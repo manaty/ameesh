@@ -704,6 +704,12 @@ HEALTH_STEP = re.compile(r'[1-9][0-9]?\Z')
 #: #8083: `run_probe` reads at most this many bytes of the health command's
 #: stdout; one byte past the accepted line proves it is over the bound.
 HEALTH_OUTPUT_MAX = 4096
+#: #11217: a failed `standby_exit_argv` probe journals its exit code and only
+#: the bounded, redacted last line of its combined output.
+STANDBY_DETAIL_MAX = 300
+_ANSI_SEQUENCE = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
+_CONTROL_CHARS = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
+_DSN_TEXT = re.compile(r'\bpostgres(?:ql)?://\S+', re.I)
 
 
 def health_line(out):
@@ -819,6 +825,95 @@ def run_probe(argv, timeout, *, pending=False):
     if pending and code == host_release.ADAPTER_WAIT_CODE:
         return 'pending'
     return code == 0
+
+
+def _probe_outputs_bounded(argv, timeout):
+    """#11217: (code, stdout tail, stderr tail) of a probe, bounded memory.
+
+    Both pipes are read together so a child filling one never blocks the
+    other; each keeps at most the last 4097 bytes (a rolling bound, so the
+    true last line survives a long output without unbounded memory). The
+    child is reaped within the same deadline, killed if it outlives it."""
+    proc = subprocess.Popen(argv, env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'},
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE)
+    deadline = time.monotonic() + timeout
+    limit = HEALTH_OUTPUT_MAX + 1
+    stdout, stderr = bytearray(), bytearray()
+    buffers = {proc.stdout: stdout, proc.stderr: stderr}
+    try:
+        with selectors.DefaultSelector() as selector:
+            for stream in buffers:
+                selector.register(stream, selectors.EVENT_READ)
+            while selector.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError('probe output read timed out')
+                for key, _ in selector.select(remaining):
+                    stream = key.fileobj
+                    buf = buffers[stream]
+                    chunk = os.read(stream.fileno(), 4096)
+                    if not chunk:
+                        selector.unregister(stream)
+                        stream.close()
+                        continue
+                    buf.extend(chunk)
+                    if len(buf) > limit:
+                        del buf[:len(buf) - limit]
+        try:
+            proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            raise
+    finally:
+        for stream in buffers:
+            if not stream.closed:
+                stream.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    return proc.returncode, bytes(stdout), bytes(stderr)
+
+
+def standby_failure_line(raw):
+    """#11217: bounded, redacted last line of a failed standby exit output.
+
+    Only the last non-empty line is kept; terminal controls are removed, DSNs
+    masked and secret assignments/tokens redacted (same rule as
+    `staging_executor.public_reason`). Empty output gives an empty string."""
+    if not isinstance(raw, (bytes, bytearray)):
+        return ''
+    text = bytes(raw).decode('utf-8', 'replace')
+    text = _ANSI_SEQUENCE.sub('', text)
+    text = _CONTROL_CHARS.sub(' ', text)
+    lines = [' '.join(line.split()) for line in text.splitlines()]
+    lines = [line for line in lines if line]
+    if not lines:
+        return ''
+    line = _DSN_TEXT.sub('<dsn>', lines[-1])
+    from .activity import redact
+    return redact(line)[:STANDBY_DETAIL_MAX]
+
+
+def standby_exit_probe(argv, timeout, *, host=None):
+    """#11217: `standby_exit_argv` probe; journal code and last line on failure.
+
+    Same boolean contract as `run_probe`, but a failed probe is no longer mute:
+    the worker journal gets the exit code and the bounded, redacted last line
+    of stderr when present, else of stdout (or a fixed message when it did not
+    run or did not end within its bound). A success stays silent."""
+    target = ('standby exit probe %s' % host) if host else 'standby exit probe'
+    try:
+        code, out, err = _probe_outputs_bounded(argv, timeout)
+    except (OSError, subprocess.SubprocessError):
+        print('%s: not run or not ended within its bound' % target, flush=True)
+        return False
+    if code == 0:
+        return True
+    line = standby_failure_line(err) or standby_failure_line(out)
+    print('%s: exit %s: %s' % (target, code, line or 'no output'), flush=True)
+    return False
 
 
 def hold_freezes(control, holds, host):
@@ -1691,6 +1786,8 @@ def standby_exit(db, policy, host, probe, *, prefix='ready'):
     journalled once per host and episode and alerted
     (`host_release_standby_exit_failed`), and the list stays empty (safe,
     degraded durability) until a later tick or an operator restores it.
+    #11217: the default probe journals the exit code and bounded last line of
+    a failed `standby_exit_argv`, so the cause reads from the worker log alone.
 
     The debt and the mark (mode-veille.partants) are **per host** (B de revue
     #8557): the script confirms only `host` (in flux and caught up) and clears
@@ -1701,7 +1798,13 @@ def standby_exit(db, policy, host, probe, *, prefix='ready'):
     that carries its retry."""
     if not replicas_back(db, policy):
         return prefix + '; standby exit waits for the other replica'
-    if probe(policy['targets'][host]['standby_exit_argv'], policy['standby_timeout_s']):
+    argv = policy['targets'][host]['standby_exit_argv']
+    timeout = policy['standby_timeout_s']
+    if probe is run_probe:
+        ok = standby_exit_probe(argv, timeout, host=host)
+    else:
+        ok = probe(argv, timeout)
+    if ok:
         with db.transaction() as tx:
             Queue(tx).note_standby_exit_ok(host)
         return prefix + '; standby exited'
