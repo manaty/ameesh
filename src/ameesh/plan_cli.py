@@ -389,7 +389,6 @@ def run(db, args: argparse.Namespace, cfg=None) -> int:
                 print(estimates.format_published(row))
             return 0
         if args.bias:
-            import time
             from . import estimate_replay
             if args.app:
                 print("error: --bias covers the whole mesh (without --app)",
@@ -420,7 +419,6 @@ def run(db, args: argparse.Namespace, cfg=None) -> int:
             print(lot_schedule.format_schedule(sched, written))
         return 0
     if command == "measure":
-        import os
         from . import lot_measures
         repos = [os.path.abspath(os.path.expanduser(r)) for r in args.repo or [os.getcwd()]]
         rows = lot_measures.measure(db, args.ids or None, repos=repos,
