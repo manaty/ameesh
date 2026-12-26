@@ -11,6 +11,10 @@ from .host_lifecycle import HostLifecycle, WITHDRAWN_RETURN_RESULT
 IDLE_IN_TRANSACTION_S = 120
 
 
+class GateBusy(Exception):
+    """The host gate is held by another transaction."""
+
+
 class Queue:
     def ci_boot_evidence(self, host, repo):
         from ... import storage
@@ -308,13 +312,20 @@ class Queue:
             (event['repo'], event['run_id'], event['run_attempt'], event['head_sha'], event['job_id'], host,
              event['runner_name'], event['criterion'])))
 
-    def lock(self, host):
+    def lock(self, host, *, try_gate=False):
         # Bounded external I/O is performed under this gate: a new generation
         # cannot reopen claims between the final check and a provider action.
         # #8459: the enrollment's standby bound is derived from this value.
         self.db.execute("SET LOCAL idle_in_transaction_session_timeout='%ds'"
                         % IDLE_IN_TRANSACTION_S)
-        Hosts._lock_gate(self.db, host)
+        if try_gate:
+            acquired = self.db.query(
+                "SELECT pg_try_advisory_xact_lock(hashtextextended(%s,0)) AS ok",
+                ("host-gate:" + host,))[0]["ok"]
+            if not acquired:
+                raise GateBusy()
+        else:
+            Hosts._lock_gate(self.db, host)
         # Native transition attempts and return intents also update this row
         # directly. Fence them through the bounded provider action as well.
         rows = self.db.query('SELECT return_probe FROM host_lifecycle WHERE host=%s FOR UPDATE',
