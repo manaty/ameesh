@@ -35,6 +35,13 @@ from . import canon, housekeeping, lot_workdir, projects, registry
 #: Politique de ménage d'un hôte : même objet que `housekeeping.Policy`.
 Policy = housekeeping.Policy
 
+#: #11215 : the runner's own pass at the projected disk floor (delays and
+#: journal kind, owned by `housekeeping`)
+DISK_FLOOR_PASS_ETA_S = housekeeping.DISK_FLOOR_PASS_ETA_S
+DISK_FLOOR_PASS_EVERY_S = housekeeping.DISK_FLOOR_PASS_EVERY_S
+DISK_FLOOR_CHECK_S = housekeeping.DISK_FLOOR_CHECK_S
+DISK_FLOOR_KIND = housekeeping.DISK_FLOOR_KIND
+
 
 def dev_module():
     """Le module `dev` qui porte la capacité `workspaces` (L101 T4), ou None.

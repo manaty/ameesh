@@ -217,7 +217,7 @@ class HousekeepingBlockedTest(PgTestCase):
     def test_host_disk_soon_full_cites_the_active_block(self):
         limits = resources.thresholds(None)
         low = reading(10 * GIB)
-        self.assertNotIn("housekeeping", exploitation._disk_soon_full_alert(
+        self.assertNotIn("housekeeping blocked", exploitation._disk_soon_full_alert(
             self.db, low, limits)["detail"])
         self._measure({"count": 493, "since": time.time() - 7 * HOUR, "detail": DOUBT})
         alert = exploitation._disk_soon_full_alert(self.db, low, limits)

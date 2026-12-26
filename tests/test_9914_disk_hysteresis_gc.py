@@ -504,7 +504,7 @@ class ContainerAdviceTest(unittest.TestCase):
 
     def test_a_plain_host_keeps_the_menage_advice(self):
         alert = alert_at([], 100 * HOUR, 60 * GIB, LIMITS)
-        self.assertIn("space on the listed volumes (`ameesh menage`)",
+        self.assertIn("space on the listed volumes by hand (`ameesh menage`",
                       alert["detail"])
 
     def test_a_node_root_mounted_elsewhere_gets_the_gc_advice(self):
