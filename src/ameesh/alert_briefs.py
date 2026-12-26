@@ -782,9 +782,8 @@ def _slo_breach(alert: dict, *, level: int | None = None,
     auditeur pour un P1). #2395 : aucun dépassement n'est notifié à l'owner
     (décision owner 18/10 : « rien sur les SLO »).
 
-    #11163 : quand l'assigné est un avatar externe ou le seul agent admis sur
-    son hôte (`slo.assignee_unreplaceable`), aucun autre agent ne peut le
-    remplacer : aux niveaux ≥ 2 le geste demande un hold de pilote daté
+    #11163 : quand l'assigné est un avatar externe
+    (`slo.assignee_unreplaceable`), aucun autre agent ne peut le remplacer : aux niveaux ≥ 2 le geste demande un hold de pilote daté
     (`hold: attente externe : … (due …)`) ou une requalification de priorité
     (`work set-priority`), jamais une réaffectation.
 
@@ -917,7 +916,7 @@ def _slo_breach(alert: dict, *, level: int | None = None,
                         "acquired, but a package cannot carry it — cause `%s`%s; the "
                         "author %s still owes the fix (%s) — push the author and the "
                         "pilot; no other agent can replace the holder (external "
-                        "session or sole agent admitted on its host) — keep the "
+                        "session) — keep the "
                         "holder, record a dated hold (ameesh work note %d \"hold: "
                         "attente externe : <gesture> (due <YYYY-MM-DD HH:MM UTC>)\") "
                         "or requalify its priority (ameesh work set-priority %d "
@@ -934,7 +933,7 @@ def _slo_breach(alert: dict, *, level: int | None = None,
                 move = ("pilot: the %s is frozen with its review verdict acquired, but a "
                         "package cannot carry it — cause `%s`%s; the author %s owes the fix "
                         "(%s) — push them; no other agent can replace the holder (external "
-                        "session or sole agent admitted on its host) — keep the holder, "
+                        "session) — keep the holder, "
                         "record a dated hold (ameesh work note %d \"hold: attente externe : "
                         "<gesture> (due <YYYY-MM-DD HH:MM UTC>)\") or requalify its priority "
                         "(ameesh work set-priority %d <2|3> --reason \"…\"); the composer "
@@ -1130,7 +1129,7 @@ def _slo_breach(alert: dict, *, level: int | None = None,
                     "what suspends this clock)" % (reason, who or "the assignee"))
         elif level >= 2 and unreplaceable:
             move = ("pilot: %s — push %s; no other agent can replace the holder "
-                    "(external session or sole agent admitted on its host) — keep "
+                    "(external session) — keep "
                     "the holder, record a dated hold (ameesh work note %d \"hold: "
                     "attente externe : <gesture> (due <YYYY-MM-DD HH:MM UTC>)\") or "
                     "requalify its priority (ameesh work set-priority %d <2|3> "
@@ -1216,20 +1215,19 @@ def _slo_breach(alert: dict, *, level: int | None = None,
                     "ameesh work external-executor %d --clear)"
                     % (external, v.label(lot), lot))
     elif unreplaceable and level >= 2:
-        # #11163 : avatar externe ou seul agent admis sur son hôte — aucun
-        # autre agent n'est admissible. Le texte ne prescrit pas de
+        # #11163 : avatar externe — aucun autre agent ne peut remplacer
+        # la session humaine. Le texte ne prescrit pas de
         # réaffectation : il demande un hold daté ou une requalification.
         if level >= 3:
             move = ("avatar or auditor: %s is held by %s, whom no other agent "
-                    "can replace (external session or sole agent admitted on "
-                    "its host) — keep its holder; push the pilot to record a "
+                    "can replace (external session) — keep its holder; push the pilot to record a "
                     "dated hold (ameesh work note %d \"hold: attente externe : "
                     "<gesture> (due <YYYY-MM-DD HH:MM UTC>)\") or requalify its "
                     "priority (ameesh work set-priority %d <2|3> --reason \"…\")"
                     % (v.label(lot), who or "its holder", lot, lot))
         else:
             move = ("pilot: %s is held by %s, whom no other agent can replace "
-                    "(external session or sole agent admitted on its host) — "
+                    "(external session) — "
                     "keep its holder; record a dated hold (ameesh work note %d "
                     "\"hold: attente externe : <gesture> (due <YYYY-MM-DD HH:MM "
                     "UTC>)\") or requalify its priority (ameesh work set-priority "

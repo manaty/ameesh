@@ -170,41 +170,10 @@ def targets(level_: int, *, critical: bool = False) -> tuple:
 
 
 def assignee_unreplaceable(agent: str | None, by_name: dict) -> bool:
-    """#11163 : l'assigné ne peut pas être remplacé par un autre agent.
-
-    Un avatar externe (`mode == "externe"`, session humaine) n'est pas un
-    agent réveillable ; et si aucun autre agent du registre n'est admis sur
-    l'hôte de l'assigné (`admitted_hosts` déclaré, sinon l'hôte de la ligne,
-    #7769), il n'y a personne à qui réattribuer le lot. Les autres avatars
-    externes et les agents retirés (que `work.assign` refuse, #3460) ne
-    comptent pas comme remplaçants."""
+    """Seul un avatar externe représente une session humaine irremplaçable."""
     name = str(agent or "").strip()
-    if not name:
-        return False
-    row = by_name.get(name)
-    if not row:
-        return False
-    if (row.get("mode") or "") == "externe":
-        return True
-    host = str(row.get("host") or "").strip()
-    if not host:
-        return False
-    for other_name, other in by_name.items():
-        if other_name == name or not other:
-            continue
-        if (other.get("mode") or "") == "externe":
-            continue
-        if other.get("retired_ts") is not None:
-            continue
-        admitted = {str(h).strip() for h in (other.get("admitted_hosts") or ())
-                    if str(h).strip()}
-        if not admitted:
-            other_host = str(other.get("host") or "").strip()
-            if other_host:
-                admitted.add(other_host)
-        if host in admitted:
-            return False
-    return True
+    row = by_name.get(name) or {} if name else {}
+    return row.get("mode") == "externe"
 
 
 # --------------------------------------------------------------------------
