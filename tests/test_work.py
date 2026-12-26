@@ -17,6 +17,18 @@ class WorkTest(PgTestCase):
     def _add(self, title: str = "un lot", **kwargs) -> dict:
         return work.add(self.db, title=title, actor="orchestrateur", **kwargs)
 
+    def test_orphan_preflight_can_be_abandoned_with_audited_force(self):
+        item = self._add(source="release-preflight:nexlink:11fl")
+        with self.assertRaisesRegex(work.WorkError, "only the cutoff"):
+            work.close(self.db, item["id"], abandoned=True)
+        with self.assertRaisesRegex(work.WorkError, "requires a reason"):
+            work.close(self.db, item["id"], abandoned=True, force="   ")
+        row = work.close(self.db, item["id"], abandoned=True,
+                         force="orphan after interrupted cutoff", actor="operator")
+        self.assertEqual(row["state"], "closed")
+        self.assertTrue(any("preflight force: orphan after interrupted cutoff" in (event.get("note") or "")
+                            for event in work.events(self.db, item["id"])))
+
     def _wait_own_notification(self, listener, item, timeout: float = 5.0):
         """La notification de CE lot, les autres ignorées.
 

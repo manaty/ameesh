@@ -19,6 +19,19 @@ RUNS = {"deploy-api.yml": 11, "deploy-web.yml": 12, "deploy-media-worker.yml": 1
 CHECKSUM = "c" * 64
 
 
+class PreflightClosureTests(unittest.TestCase):
+    def test_manual_close_is_refused_and_cutoff_uses_owned_path(self):
+        from ameesh import work
+        item = {"id": 12, "source": "release-preflight:nexlink:11fl"}
+        with mock.patch.object(work, "get", return_value=item):
+            with self.assertRaisesRegex(work.WorkError, "only the cutoff"):
+                work._close(None, 12, abandoned=True)
+        with mock.patch.object(work, "_close") as close:
+            nx._close_preflight_lot(object(), {"preflight_lot": 12}, "finished")
+        self.assertTrue(close.call_args.kwargs["release_preflight"])
+        self.assertTrue(close.call_args.kwargs["done"])
+
+
 class VersionTests(unittest.TestCase):
     def test_letters_count_like_columns(self):
         for value, expected in (("11ar", "11as"), ("11az", "11ba"), ("11z", "11aa"),

@@ -151,6 +151,8 @@ def add_parsers(work_sub, func) -> None:
                      help="delivered without a merge (a review, an analysis); refused "
                           "when the work item carries a branch, and for a review whose "
                           "parent has no verdict milestone")
+    p_close.add_argument("--force", default="", metavar="REASON",
+                         help="force abandonment of a preflight lot, recording the reason")
     p_close.add_argument("--note", default="")
     p_close.add_argument("--actor", default="")
     p_close.set_defaults(func=func)
@@ -449,7 +451,8 @@ def run(db, args: argparse.Namespace, cfg=None) -> int:
     if command == "close":
         row = work.close(db, args.id, abandoned=args.abandoned,
                          superseded_by=args.superseded_by, delivered=args.delivered,
-                         done=args.done, sha=args.sha, note=args.note, actor=args.actor)
+                         done=args.done, sha=args.sha, note=args.note, actor=args.actor,
+                         force=args.force)
         print("work item #%d closed: %s" % (row["id"], work.close_label(row)))
         return 0
     if command == "reopen":
