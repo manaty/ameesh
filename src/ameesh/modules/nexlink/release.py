@@ -1434,6 +1434,18 @@ def inventory(db, project, *, version, sha, actor):
     except DbError as exc:
         raise rc.ReleaseError(
             "staging preflight journal unavailable: %s" % exc) from exc
+    # The signed inventory proof is the holder's work on the preflight lot:
+    # record it as the measured start, so the SLO step "ready -> started"
+    # stops counting (false P1 alerts on 11fl and 11fn while bureau's proof
+    # was already on the lot). `mark_started` writes nothing when the lot
+    # already has a measured start or is not assigned to `actor`.
+    from ... import estimates, storage
+    try:
+        storage.of(db).work.mark_started(
+            actor, [int(lot_id)],
+            estimates.START_NOTE + "staging inventory proof signed by %s" % actor)
+    except DbError:
+        pass  # the proof is written; a missing start mark only costs an alert
     return dict(written, lot=lot_id, evidence=evidence, targets=targets)
 
 
