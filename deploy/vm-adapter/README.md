@@ -320,6 +320,20 @@ Préalables sur BG : `github.host` = `bureau-goal` (et, si le canon renomme le
 rôle, `github.watch_role`) dans la configuration lue par `database.env`, cartes
 `github_watch` synchronisées, et un jeton GitHub en lecture seule.
 
+Compte sans home (#11176, avec #11166) : le gabarit se pose sous le compte
+opérateur sans home `ameesh-vmadapter` (celui du worker après la partie B de
+#11156, jamais un compte d'agent), avec `ProtectHome=yes`. Il déclare
+`StateDirectory=ameesh-github-watch` (`/var/lib/ameesh-github-watch`),
+`CacheDirectory=ameesh-github-watch` (`/var/cache/ameesh-github-watch`) et
+`Environment=HOME=/var/lib/ameesh-github-watch` (`XDG_CACHE_HOME` sous le
+cache). Le passage `ameesh notify --once --only github-watch` n'écrit que
+sous ces deux répertoires et dans la base du mesh : l'état par défaut
+`~/.local/state/ameesh` du compte porte le cache GitHub partagé (`github/`) et
+les fils lisibles (`fils/`) ; sans la passe `alerts` il n'écrit ni
+`notify/state.json` ni verrou d'alertes, et `--once` ne publie pas de preuve de
+vie. Configuration, jeton et miroir du canon restent hors d'un home de compte
+(sections précédentes).
+
 Jeton : `GH_TOKEN` (ou `GITHUB_TOKEN`) dans
 `/etc/ameesh-github-watch/notify.env`, root:root 0600. systemd lit ce fichier
 avant de passer au compte du service : le compte opérateur ne peut pas le lire
@@ -335,8 +349,13 @@ Installation, sur BG, en root, comme le worker (aucune commande de cette
 
 1. `install -m 0644 deploy/systemd/ameesh-github-watch.service
    deploy/systemd/ameesh-github-watch.timer /etc/systemd/system/`, puis
-   remplacer `User=` par le compte opérateur existant — le même que
-   `ameesh-vm-adapter.service`, jamais un compte d'agent.
+   remplacer `User=` par le compte opérateur sans home — `ameesh-vmadapter`,
+   le même que `ameesh-vm-adapter.service` après la partie B de #11156, jamais
+   un compte d'agent : `sed -i
+   's/REPLACE_WITH_EXISTING_OPERATOR_ACCOUNT/ameesh-vmadapter/'
+   /etc/systemd/system/ameesh-github-watch.service`. systemd crée au premier
+   démarrage `/var/lib/ameesh-github-watch` et `/var/cache/ameesh-github-watch`
+   (0700, propriété de ce compte).
 2. Poser le jeton : `install -d -m 0700 /etc/ameesh-github-watch`, puis
    `install -m 0600 -o root -g root <fichier 0600 du jeton>
    /etc/ameesh-github-watch/notify.env` (contenu `GH_TOKEN=…`).

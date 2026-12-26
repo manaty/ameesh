@@ -19,11 +19,24 @@
 # lire sur disque. Le code lit `GH_TOKEN`/`GITHUB_TOKEN` et ne lit pas
 # `$CREDENTIALS_DIRECTORY`, d'où ce choix plutôt que `LoadCredential`.
 #
+# Compte opérateur sans home (#11176, avec #11166) : le gabarit tourne avec
+# `ProtectHome=yes` sous le compte opérateur du worker (`ameesh-vmadapter`,
+# jamais un compte d'agent). Tout ce que le passage écrit reste sous
+# `StateDirectory=ameesh-github-watch` (`/var/lib/ameesh-github-watch`, état
+# par défaut `~/.local/state/ameesh` : cache GitHub `github/`, fils lisibles
+# `fils/`) ou `CacheDirectory=ameesh-github-watch`
+# (`/var/cache/ameesh-github-watch`, `XDG_CACHE_HOME`) : la configuration, le
+# jeton et le miroir du canon sont hors d'un home de compte. Un passage
+# `notify --once --only github-watch` n'écrit ni `state.json` ni verrou
+# d'alertes, ni preuve de vie (`--once`), et `PYTHONDONTWRITEBYTECODE=1`
+# empêche les `.pyc`.
+#
 # Installation (root, sur BG) :
 #   install -m 0644 deploy/systemd/ameesh-github-watch.service \
 #                      deploy/systemd/ameesh-github-watch.timer \
 #                      /etc/systemd/system/
-#   # remplacer User= par le compte opérateur existant (celui du worker)
+#   # remplacer User= par le compte opérateur sans home (ameesh-vmadapter,
+#   # jamais un compte d'agent)
 #   systemctl daemon-reload
 #   # poser /etc/ameesh-github-watch/notify.env (root:root 0600, GH_TOKEN=…)
 #   systemctl enable --now ameesh-github-watch.timer
@@ -37,7 +50,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-# Le compte opérateur existant du worker : jamais un compte d'agent.
+# Le compte opérateur du worker (ameesh-vmadapter) : jamais un compte d'agent.
 User=REPLACE_WITH_EXISTING_OPERATOR_ACCOUNT
 UMask=0077
 # La connexion mesh de l'opérateur (AMEESH_CONFIG), le même fichier que le
@@ -46,13 +59,25 @@ EnvironmentFile=/etc/ameesh-vm-adapter/database.env
 # GH_TOKEN en lecture seule, root:root 0600 (voir l'en-tête).
 EnvironmentFile=/etc/ameesh-github-watch/notify.env
 Environment=PYTHONDONTWRITEBYTECODE=1
+# Compte sans home : systemd crée ces deux répertoires (0700, propriété du
+# compte) ; l'état par défaut de `ameesh` (`~/.local/state/ameesh`, cache
+# GitHub et fils lisibles compris) tombe sous HOME, les caches sous
+# CacheDirectory.
+StateDirectory=ameesh-github-watch
+StateDirectoryMode=0700
+CacheDirectory=ameesh-github-watch
+CacheDirectoryMode=0700
+Environment=HOME=/var/lib/ameesh-github-watch
+Environment=XDG_CACHE_HOME=/var/cache/ameesh-github-watch
 ExecStart=/opt/ameesh-vm-adapter/venv/bin/python -m ameesh notify --once --only github-watch
 TimeoutStartSec=5min
 Nice=10
 NoNewPrivileges=yes
 PrivateTmp=yes
-# Pas de ProtectHome=read-only : `ameesh notify` écrit son cache et son état
-# sous le répertoire du compte. Le jeton, lui, n'est pas sur son disque.
+# Rien à lire ni à écrire dans un home de compte : configuration, jeton et
+# miroir du canon sont sous /etc et /var/lib ; seuls StateDirectory,
+# CacheDirectory et le tmp privé sont inscriptibles.
+ProtectHome=yes
 ProtectSystem=full
 ProtectProc=invisible
 RestrictSUIDSGID=yes
