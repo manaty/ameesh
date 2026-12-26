@@ -559,6 +559,34 @@ class ClassificationTests(unittest.TestCase):
             'exceptions':{'additive':[{'pattern':'select 1','reason':'reviewed project probe'}]}}))
         self.assertEqual(sm.classify('SELECT 1;', policy).kind, 'additive')
 
+    def test_declared_registry_insert_requires_new_table_and_exact_shape(self):
+        registry = {'table': 'ops.registry', 'key_column': 'table_name', 'reason': 'registry'}
+        policy = sm.load_policy(json.dumps({'schema': 'ameesh-staging-migrations/1',
+                                            'registries': [registry]}))
+        insert = ("INSERT INTO ops.registry (table_name, domain) VALUES ('public.t', 'd') "
+                  "ON CONFLICT (table_name) DO NOTHING;")
+        create = 'CREATE TABLE public.t (id int); '
+        self.assertEqual(sm.classify(create + insert, policy).kind, 'additive')
+        for sql in (insert, create.replace('TABLE ', 'TABLE IF NOT EXISTS ') + insert,
+                    create + insert.replace('ops.registry', 'ops.other'),
+                    create + insert.replace('DO NOTHING', 'DO UPDATE SET domain = excluded.domain'),
+                    create + insert.replace("('public.t', 'd')", "('public.t', 'd'), ('public.t', 'e')"),
+                    create + insert.replace("'d'", 'current_user'),
+                    create + insert.replace(' ON CONFLICT (table_name) DO NOTHING', ''),
+                    create + insert.replace('DO NOTHING', 'DO NOTHING RETURNING *'),
+                    'DO $$ BEGIN NULL; END $$; ' + create + insert):
+            with self.subTest(sql=sql):
+                self.assertNotEqual(sm.classify(sql, policy).kind, 'additive')
+        policy = sm.load_policy(json.dumps({'schema': 'ameesh-staging-migrations/1',
+            'registries': [registry], 'exceptions': {'destructive': [
+                {'pattern': r'insert into ops\.registry .*', 'reason': 'protected'}]}}))
+        self.assertEqual(sm.classify(create + insert, policy).kind, 'destructive')
+        for registries in ({}, [{}], [dict(registry, reason='')],
+                           [dict(registry, table='ops.*')], [registry, registry]):
+            with self.subTest(registries=registries), self.assertRaises(sm.Refused):
+                sm.load_policy(json.dumps({'schema': 'ameesh-staging-migrations/1',
+                                           'registries': registries}))
+
 
 class GitInventoryTests(unittest.TestCase):
     def setUp(self):
