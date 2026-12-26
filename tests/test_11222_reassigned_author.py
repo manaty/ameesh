@@ -57,6 +57,21 @@ class ReassignedAuthorTest(base.TestOnlyCorrectorTest):
         self.assertTrue(out["ok"], out)
         self.assertEqual([row["name"] for row in out["authors"]], ["author"])
 
+    def test_former_holder_also_designated_reviewer_stays_author(self):
+        # avis cx2 : un ancien détenteur que la colonne nomme aussi relecteur
+        # (désignation historique) écrit des commits d'auteur, pas des
+        # corrections : sa famille reste auteur et la porte s'ouvre
+        self.db.execute("UPDATE work_items SET reviewers = ARRAY['cx2', 'author']"
+                        " WHERE id = %s", (self.lot,))
+        self.reassign_and_freeze()
+        self.db.execute("UPDATE work_items SET reviewers = ARRAY['cx2', 'author']"
+                        " WHERE id = %s", (self.lot,))
+        out = self.gate()
+        self.assertTrue(out["ok"], out)
+        self.assertEqual([row["name"] for row in out["authors"]], ["author"])
+        self.assertEqual(out["author_families"], ["deepseek"])
+        self.assertEqual(out["corrections"], [])
+
     def test_author_family_stays_excluded_after_reassignment(self):
         # the proven author's family never reviews its own delta, reassigned or not
         self.reassign_and_freeze()

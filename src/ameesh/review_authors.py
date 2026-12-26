@@ -1173,6 +1173,17 @@ def _lot_holders(db, item: Mapping) -> set[str]:
         return {str(item.get("assignee") or "").strip().casefold()} - {""}
 
 
+def _not_holders(reviewers, holders: set[str]) -> set[str]:
+    """#11222 : les relecteurs désignés moins les détenteurs du lot.
+
+    Un ancien relecteur à qui le lot est réassigné en devient l'auteur : ses
+    commits sont des commits d'auteur, jamais des corrections post-verdict.
+    Retirer un nom de cette liste ne peut qu'ajouter des auteurs (lecture plus
+    stricte de l'indépendance), jamais en retirer."""
+    return {name for name in (reviewers or ())
+            if str(name).casefold() not in holders}
+
+
 def _unreceived_role(actor: str, author_name: str, reviewers) -> str:
     """Le rôle d'un acteur dans la lecture : référence, relecteur ou tiers."""
     if author_name and str(actor).casefold() == str(author_name).strip().casefold():
@@ -4673,7 +4684,11 @@ def _prior_reading(db, item: Mapping, freeze: Mapping, commits: Sequence[str],
     reference = _freeze_reference(db, item, freeze, families)
     author_name = str(reference.get("name") or "").strip()
     author_family = str(reference.get("family") or "")
-    reviewers = designated_reviewers(db, item, freeze, author_name)
+    # #11222 : un détenteur du lot écrit des commits d'auteur, jamais des
+    # corrections de relecteur, même s'il a été désigné relecteur avant.
+    holders = _lot_holders(db, item)
+    reviewers = _not_holders(
+        designated_reviewers(db, item, freeze, author_name), holders)
     by_name: dict[str, set] = {}
     written: dict[str, list] = {}
     review_commits: dict[str, list] = {}
@@ -4768,7 +4783,6 @@ def _prior_reading(db, item: Mapping, freeze: Mapping, commits: Sequence[str],
     # tests seuls, elle devient une correction `test_only` (exclusion par le
     # nom, via `_prior_correctors`), pas un auteur du gel antérieur. #11222 :
     # un détenteur du lot n'est jamais ce tiers.
-    holders = _lot_holders(db, item) if third_commits else set()
     for actor, entries in third_commits.items():
         if (author_name and actor.casefold() == author_name.casefold()) \
                 or actor in review_commits or actor.casefold() in holders:
@@ -7173,7 +7187,10 @@ def reading(db, item: Mapping, milestone: Optional[Mapping],
                                      receipt=milestone_proof)
     author_name = str((reference or {}).get("name") or "").strip()
     author_family = str((reference or {}).get("family") or "")
-    reviewers = designated_reviewers(db, item, milestone, author_name)
+    # #11222 : un détenteur du lot n'est jamais relecteur-correcteur.
+    holders = _lot_holders(db, item)
+    reviewers = _not_holders(
+        designated_reviewers(db, item, milestone, author_name), holders)
     by_name: dict[str, set] = {}
     #: #9758 : familles de la **référence** (trace du gel, reçu du jalon),
     #: séparées des preuves des commits de la plage. Elles ne s'attachent
@@ -7372,7 +7389,6 @@ def reading(db, item: Mapping, milestone: Optional[Mapping],
     # **tous** ses commits survivants soient des tests ; un seul chemin produit
     # (ou une lecture impossible) le garde auteur.
     third_tests: dict[str, set] = {}
-    holders = _lot_holders(db, item) if third_commits else set()
     for actor in sorted(third_commits):
         kept = third_surviving.get(actor) or []
         if (not kept or actor not in by_name
