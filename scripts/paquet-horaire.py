@@ -2520,6 +2520,22 @@ def after_compose(ctx: Context, carrier: int, name: str, result: Result,
                     MAX_ATTEMPTS, auto._tail(result.text, 30)))
         raise CompositionRed("paquet-auto rc %d pour %s" % (
             result.returncode, name))
+    if result.returncode == auto.BRANCH_MOVED_RC:
+        # #11271 : la branche du paquet a été poussée par un autre écrivain
+        # (geste du pilote, autre composeur) sous le bail de la poussée ; rien
+        # n'est écrasé. L'échec est consigné comme une tentative (bornée par
+        # MAX_ATTEMPTS) et le tic suivant relit la branche, mais ce n'est pas
+        # une panne du composeur : ni rc 1 du tic ni lot d'empreinte §16.
+        ctx.note(carrier, "%s%s n=%d base=%s rc=%d" % (
+            MARK_FAILED, step, this.n, this.base or "-", result.returncode))
+        ctx.mail(ctx.pilot, carrier,
+                 "#%d %s : poussée refusée, la branche du paquet a bougé sous le "
+                 "bail (autre écrivain) pendant la %s (tentative %d/%d) ; rien "
+                 "n'est écrasé, le tic suivant relit la branche.\n\n%s"
+                 % (carrier, name, step, this.n, MAX_ATTEMPTS,
+                    auto._tail(result.text, 10)), info=True)
+        return "#%d : branche du paquet poussée par un autre écrivain pendant la " \
+               "%s, reprise au tic suivant" % (carrier, step)
     if result.returncode != 0:
         ctx.note(carrier, "%s%s n=%d base=%s rc=%d" % (
             MARK_FAILED, step, this.n, this.base or "-", result.returncode))
