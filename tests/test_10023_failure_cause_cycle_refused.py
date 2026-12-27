@@ -4,7 +4,7 @@ import ast
 import unittest
 from pathlib import Path
 
-from ameesh import ci_transition_cycle, vm_adapter
+from ameesh import ci_transition_cycle, db, vm_adapter
 
 
 class FailureCauseCycleRefused(unittest.TestCase):
@@ -16,6 +16,14 @@ class FailureCauseCycleRefused(unittest.TestCase):
         self.assertEqual(vm_adapter.failure_cause(RuntimeError('token=secret')), 'RuntimeError')
         error = ci_transition_cycle.RecoveryPending('/path/secret')
         self.assertEqual(vm_adapter.failure_cause(error), 'RecoveryPending')
+
+    def test_database_sqlstate_is_safe_and_diagnostic(self):
+        error = db.DbError('secret in database error', sqlstate='57014')
+        self.assertEqual(vm_adapter.failure_cause(error), 'DbError (SQLSTATE 57014)')
+        for state in (None, 'secret', '42\n01', 'ABCDEsecret', 12345):
+            with self.subTest(state=state):
+                self.assertEqual(vm_adapter.failure_cause(
+                    db.DbError('secret', sqlstate=state)), 'DbError')
 
     def test_cycle_refusals_are_fixed_literals(self):
         source = Path(ci_transition_cycle.__file__).read_text()
