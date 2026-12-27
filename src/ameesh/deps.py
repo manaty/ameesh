@@ -1558,9 +1558,23 @@ def gc_node_modules(cache_root: str, *, now: float | None = None,
                 except OSError:
                     continue               # link removed concurrently
                 seen_links.add(link)
-                out.append({"kind": "deps", "action": "kept", "path": link,
-                            "bytes": 0, "detail": "broken node_modules link: %s" %
-                            target})
+                if dry_run:
+                    out.append({"kind": "deps", "action": "would-delete", "path": link,
+                                "bytes": 0,
+                                "detail": "broken node_modules link: %s" % target})
+                    continue
+                try:
+                    if os.path.islink(link) and not os.path.exists(link):
+                        os.unlink(link)
+                except OSError as exc:
+                    out.append({"kind": "deps", "action": "kept", "path": link,
+                                "bytes": 0,
+                                "detail": "broken node_modules link: %s (removal "
+                                          "failed: %s)" % (target, exc)})
+                    continue
+                out.append({"kind": "deps", "action": "deleted", "path": link,
+                            "bytes": 0,
+                            "detail": "broken node_modules link removed: %s" % target})
 
     return out
 

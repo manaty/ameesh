@@ -222,6 +222,59 @@ def archive_private_origin(path: str, head: str, host: str, agent: str) -> dict:
         raise ArchiveRefused("origin archive verification failed (%s)" % exc) from exc
 
 
+def _branch_part(value: str, what: str) -> str:
+    """A safe single branch component for a preserve ref (never a path trick)."""
+    raw = str(value or "").strip()
+    text = re.sub(r"[^A-Za-z0-9_.-]+", "-", raw).strip(".-")
+    if not text or ".." in text or text.endswith(".lock"):
+        raise ArchiveRefused("preserve %s is unknown or unsafe" % what)
+    return text[:120]
+
+
+def preserve_on_origin(path: str, head: str, host: str, name: str, *,
+                       timeout: float = GIT_TIMEOUT) -> dict:
+    """Push and verify `preserve/<host>/<name>` on origin before deleting a
+    worktree whose commits are not on the remote.
+
+    A commit that is already on origin needs no preserve branch; this helper
+    is the mechanical proof for the others. It refuses ambiguity (push URL
+    different from fetch URL), an unreadable HEAD, and an existing preserve ref
+    pointing to another commit: it never overwrites a divergent ref.
+    """
+    if not re.fullmatch(r"[0-9a-f]{40,64}", head or ""):
+        raise ArchiveRefused("unreadable archive HEAD")
+    ref = "refs/heads/preserve/%s/%s" % (_branch_part(host, "host"),
+                                          _branch_part(name, "worktree"))
+
+    def output(*args: str) -> str:
+        return _git(path, *args, timeout=timeout).stdout.decode("utf-8", "strict").strip()
+
+    try:
+        fetch_url = output("remote", "get-url", "origin")
+        push_url = output("remote", "get-url", "--push", "--all", "origin")
+        if not fetch_url or push_url != fetch_url:
+            raise ArchiveRefused("origin is not an unambiguous push destination")
+        if output("rev-parse", "--verify", "HEAD") != head:
+            raise ArchiveRefused("HEAD changed before preserve")
+        existing = output("ls-remote", "origin", ref).splitlines()
+        expected = "%s\t%s" % (head, ref)
+        if existing and existing != [expected]:
+            raise ArchiveRefused("preserve ref already points to a different commit")
+        if not existing:
+            _git(path, "push", "origin", "%s:%s" % (head, ref), timeout=timeout)
+        remote = output("ls-remote", "origin", ref).splitlines()
+        if remote != [expected]:
+            raise ArchiveRefused("remote preserve ref does not match HEAD")
+        if output("rev-parse", "--verify", "HEAD") != head:
+            raise ArchiveRefused("HEAD changed during preserve")
+        return {"repository": fetch_url, "ref": ref, "sha": head,
+                "timestamp": datetime.now(timezone.utc).isoformat(), "verified": True}
+    except ArchiveRefused:
+        raise
+    except (OSError, subprocess.SubprocessError, ValueError, UnicodeError) as exc:
+        raise ArchiveRefused("origin preserve verification failed (%s)" % exc) from exc
+
+
 def root_of(state_dir: str, managed_dir: str) -> str:
     return os.path.join(state_dir, managed_dir, ARCHIVE_DIR)
 

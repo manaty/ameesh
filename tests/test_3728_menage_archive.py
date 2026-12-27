@@ -156,15 +156,41 @@ class ArchiveThenRemoveTest(_ArchiveRepo):
             self.assertTrue(os.path.isdir(wt))
         self.assertFalse(os.path.exists(self.archives))
 
-    def test_unpushed_commit_is_kept_until_offsite_backup_is_verified(self):
+    def test_unpushed_commit_is_preserved_on_origin_then_archived_and_removed(self):
         wt = self.dirty("lot-9642")
         _write(os.path.join(wt, "local.txt"))
         _git("add", "local.txt", cwd=wt)
         _git("commit", "-q", "-m", "unpublished", cwd=wt)
+        head = _git("rev-parse", "HEAD", cwd=wt).strip()
         _store, entries, plan = self.run_pass(wt, {9642: "merged"})
-        self.assertEqual(plan[0]["action"], "garde")
-        self.assertIn("origin is not an unambiguous GitHub push destination", plan[0]["detail"])
+        self.assertEqual(plan[0]["action"], "retrait", plan)
+        self.assertFalse(os.path.exists(wt))
+        archived, = [e for e in entries if e["action"] == "archived"]
+        preserve = archived["data"]["preserve"]
+        expected_ref = "refs/heads/preserve/pc/%s" % os.path.basename(wt)
+        self.assertEqual(preserve["ref"], expected_ref)
+        self.assertEqual(_git("ls-remote", "origin", expected_ref, cwd=self.main).strip(),
+                         "%s\t%s" % (head, expected_ref))
+        self.assertEqual(archived["data"]["commits"], 1)
+        self.assertTrue(any(row["action"] == "preserve_verified" for row in entries))
+
+    def test_divergent_preserve_ref_is_never_overwritten_and_keeps_worktree(self):
+        wt = self.dirty("lot-9643")
+        _write(os.path.join(wt, "local.txt"))
+        _git("add", "local.txt", cwd=wt)
+        _git("commit", "-q", "-m", "unpublished", cwd=wt)
+        head = _git("rev-parse", "HEAD", cwd=wt).strip()
+        parent = _git("rev-parse", "HEAD^", cwd=wt).strip()
+        ref = "refs/heads/preserve/pc/%s" % os.path.basename(wt)
+        _git("push", "origin", "%s:%s" % (parent, ref), cwd=wt)
+        _store, entries, plan = self.run_pass(wt, {9643: "merged"})
+        self.assertEqual(plan[0]["action"], "garde", plan)
+        self.assertIn("preserve branch refused", plan[0]["detail"])
         self.assertTrue(os.path.isdir(wt))
+        self.assertEqual(_git("ls-remote", "origin", ref, cwd=self.main).strip(),
+                         "%s\t%s" % (parent, ref))
+        self.assertNotEqual(_git("rev-parse", "HEAD", cwd=wt).strip(), parent)
+        self.assertEqual(_git("rev-parse", "HEAD", cwd=wt).strip(), head)
         self.assertFalse(any(row["action"] == "archived" for row in entries))
 
     @mock.patch("ameesh.housekeeping_archive.archive_private_origin", return_value={"verified": True})
