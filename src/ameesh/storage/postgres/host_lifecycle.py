@@ -1183,10 +1183,15 @@ class HostLifecycle(interface.HostLifecycle):
                 # moved the generation or the release epoch.
                 "hook_wait_generation=%s,hook_wait_epoch=%s,"
                 "release_error=NULL,release_error_state=NULL,"
-                "release_error_at=NULL,release_error_since=NULL,"
+                "release_error_at=NULL,"
+                # #11233: a wait between two failures of the same state is
+                # the same failure episode; only a success, another state or
+                # a new wave ends it. Its start identifies the alert episode.
+                "release_error_since=CASE WHEN release_error_state=%s "
+                "                         THEN release_error_since END,"
                 "updated_at=clock_timestamp() "
                 "WHERE host=%s AND generation=%s AND release_epoch=%s",
-                (state, state, generation, release_epoch, host, generation,
+                (state, state, generation, release_epoch, state, host, generation,
                  release_epoch))
             if first:
                 tx.execute(

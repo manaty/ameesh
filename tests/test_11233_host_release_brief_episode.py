@@ -8,8 +8,10 @@ mesh-design à chaque tick de l'adaptateur, en alternance (#268661, #268676,
 #268683, #268693…), même génération (62), même époque (68). L'échec de hook
 masquait la dette de veille à sa passe, et l'attente posée entre deux échecs
 effaçait `release_error_since` : chaque retour était une clé neuve. Attendu :
-un brief par (hôte, état, génération, époque, cause), puis la relance de 6 h
-ou un changement.
+un brief par (hôte, état, génération, époque, cause, début), puis la relance
+de 6 h ou un changement. Revue B (impl-11) : un succès clôt l'épisode ; l'échec
+suivant, même de même clé, est briefé aussitôt — le début de l'échec survit à
+l'attente entre deux essais, pas au succès.
 """
 from __future__ import annotations
 
@@ -18,6 +20,7 @@ from unittest import mock
 
 from ameesh import alert_briefs, config, exploitation, host_release, release_progress, storage
 
+from tests.support import PgTestCase
 from . import test_5203_pause_host_brief as base
 
 SIX_H = alert_briefs.REMIND_AFTER_S
@@ -54,7 +57,7 @@ class AlertsTest(unittest.TestCase):
     def test_cle_stable_d_un_tick_a_l_autre(self):
         first, = [a for a in alerts_of(control()) if a["type"] == "host_release_failed"]
         later, = [a for a in alerts_of(control(
-            release_error_ts=NOW, release_error_since_ts=NOW,
+            release_error_ts=NOW,
             release_error="DbError: server closed the connection (pid 5151)"))
             if a["type"] == "host_release_failed"]
         self.assertEqual(first["cause"], "DbError")
@@ -72,6 +75,13 @@ class AlertsTest(unittest.TestCase):
         self.assertNotEqual(key(release_error_state="idle-drained"), base_key)
 
 
+def succeeded():
+    # The hook and the standby exit both succeeded: no debt, no alert.
+    return alerts_of(control(release_error_ts=None, release_error_since_ts=None,
+                             release_error=None, release_error_state=None,
+                             standby_exit_failed_ts=None))
+
+
 class BriefTest(base.PauseBriefTest):
     def alerts(self, tick):
         # The adapter tick alternates a failed hook and a queued wait: the
@@ -79,8 +89,7 @@ class BriefTest(base.PauseBriefTest):
         if tick % 2:
             return alerts_of(control(release_error_ts=None, release_error_since_ts=None,
                                      release_error=None, release_error_state=None))
-        return alerts_of(control(release_error_ts=NOW + tick * 300,
-                                 release_error_since_ts=NOW + tick * 300))
+        return alerts_of(control(release_error_ts=NOW + tick * 300))
 
     def designers(self):
         # the alert's orchestrators stand for the design role (mesh-design)
@@ -100,6 +109,68 @@ class BriefTest(base.PauseBriefTest):
         self.run_briefs(self.alerts(0), now=NOW)
         self.run_briefs(alerts_of(control(release_error="exit 7")), now=NOW + 300)
         self.assertEqual(self.designers(), ["pilot"] * 3)
+
+
+    def test_un_succes_puis_le_meme_echec_rebriefe(self):
+        self.run_briefs(self.alerts(0), now=NOW)
+        self.run_briefs(succeeded(), now=NOW + 300)
+        # Same state, generation, epoch and cause: a new episode all the same.
+        self.run_briefs(alerts_of(control(
+            release_error_ts=NOW + 600, release_error_since_ts=NOW + 600,
+            standby_exit_failed_ts=NOW + 600)), now=NOW + 600)
+        self.assertEqual(self.designers(), ["pilot"] * 4)
+
+
+class EpisodeStartTest(PgTestCase):
+    """The failure start survives the wait between two retries, not a success."""
+    STATE = "idle-drained"
+
+    def setUp(self):
+        super().setUp()
+        self.db.execute("DELETE FROM vm_adapter_requests")
+        self.db.execute("DELETE FROM host_lifecycle")
+        self.api = storage.of(self.db).host_lifecycle
+        self.api.drain("vm", actor="human:op", close_claims=True)
+        self.db.execute("UPDATE host_lifecycle SET hook_state='draining' WHERE host='vm'")
+
+    def attempt(self):
+        self.db.execute(
+            "UPDATE host_lifecycle SET hook_attempt_at=clock_timestamp(),"
+            "hook_attempt_state=%s,hook_attempt_generation=generation,"
+            "hook_attempt_epoch=release_epoch WHERE host='vm'", (self.STATE,))
+        control = self.api.get("vm")
+        return dict(generation=control["generation"], release_epoch=control["release_epoch"])
+
+    def failure(self):
+        wave = self.attempt()
+        self.api.finish_transition("vm", wave["generation"], self.STATE,
+                                   release_epoch=wave["release_epoch"], actor="worker", detail={},
+                                   error="DbError: closed (pid 1)")
+        return self.api.get("vm")["release_error_since_ts"]
+
+    def wait(self):
+        wave = self.attempt()
+        self.api.wait_transition("vm", wave["generation"], self.STATE,
+                                 release_epoch=wave["release_epoch"], actor="worker", detail={})
+
+    def test_l_attente_garde_le_debut_le_succes_le_clot(self):
+        start = self.failure()
+        self.assertIsNotNone(start)
+        self.wait()
+        self.assertIsNone(self.api.get("vm")["release_error"])
+        self.assertEqual(self.failure(), start)
+        wave = self.attempt()
+        self.api.finish_transition("vm", wave["generation"], self.STATE,
+                                   release_epoch=wave["release_epoch"], actor="worker", detail={})
+        self.assertIsNone(self.api.get("vm")["release_error_since_ts"])
+        self.db.execute("UPDATE host_lifecycle SET hook_state='draining' WHERE host='vm'")
+        self.assertGreater(self.failure(), start)
+
+    def test_l_attente_d_un_autre_etat_clot_l_episode(self):
+        self.failure()
+        self.STATE = "draining"
+        self.wait()
+        self.assertIsNone(self.api.get("vm")["release_error_since_ts"])
 
 
 if __name__ == "__main__":
