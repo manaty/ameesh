@@ -55,8 +55,11 @@ class SharedCacheTests(fixtures._Base):
         os.makedirs(top)
         link = os.path.join(top, deps.NODE_MODULES)
         os.symlink(os.path.join(self.base, 'gone', deps.NODE_MODULES), link)
-        for dry_run in (True, False):
+        for dry_run, action in ((True, 'would-delete'), (False, 'deleted')):
             lines = deps.gc_node_modules(self.cache, worktrees=[top], dry_run=dry_run)
-            self.assertEqual(lines[0]['path'], link)
+            self.assertEqual((lines[0]['path'], lines[0]['action']), (link, action))
             self.assertIn('broken node_modules link', lines[0]['detail'])
-            self.assertTrue(os.path.islink(link))
+            if dry_run:
+                self.assertTrue(os.path.islink(link))
+            else:
+                self.assertFalse(os.path.lexists(link))
