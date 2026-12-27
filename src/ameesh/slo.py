@@ -183,17 +183,48 @@ def assignee_unreplaceable(agent: str | None, by_name: dict) -> bool:
 #: #4002 : la note que `packet_link.record` écrit sur le porteur à chaque
 #: composition enregistrée (test de concordance dans test_789_slo).
 PACKET_COMPOSITION_NOTE = "packet composition recorded: "
+#: #11234 : lot d'attestation staging ouvert par une coupure Nexlink
+#: (`modules/nexlink/release.handoff_source`), suivi de `<projet>:<version>`.
+HANDOFF_SOURCE_PREFIX = "release-handoff:"
 
 
-def start_ts(events: Iterable[dict]) -> float | None:
+def handoff_note_start(item: dict, events: Iterable[dict]) -> float | None:
+    """#11234 : début daté par la première note de l'assigné d'un lot
+    `release-handoff:*`.
+
+    Le lot d'attestation est créé assigné au bureau à la coupure ; ses tours
+    de préparation (inventaire post-remise, déploiements lancés) écrivent des
+    notes sur ce lot — souvent des `hold:` — sans qu'un tour ne porte le lot
+    ni qu'un début mesuré ne soit posé. La première note de l'assigné est la
+    preuve datée que le travail a commencé : le pas `intake_started` s'arrête
+    là au lieu d'alerter pendant les déploiements. `None` hors de ce cas,
+    sans assigné, ou sans note de l'assigné."""
+    source = str(item.get("source") or "")
+    assignee = str(item.get("assignee") or "").strip()
+    if not source.startswith(HANDOFF_SOURCE_PREFIX) or not assignee:
+        return None
+    stamps = []
+    for ev in events or ():
+        if str(ev.get("actor") or "").strip() != assignee:
+            continue
+        if not str(ev.get("note") or "").strip():
+            continue
+        at = ev.get("created_ts")
+        if at is not None:
+            stamps.append(float(at))
+    return min(stamps) if stamps else None
+
+
+def start_ts(events: Iterable[dict], *, item: dict | None = None) -> float | None:
     """L'instant mesuré du début du lot : le premier passage en `build`, ou le
     début mesuré (premier tour du porteur, `estimates.START_NOTE`) s'il est
     antérieur (#3162). Un lot dont le porteur travaille déjà reste parfois en
     intake : le début mesuré conclut alors `intake_started`. #4002 : un
     porteur de paquet reste en intake jusqu'au gel, la composition en cours ;
     sa première composition enregistrée (`PACKET_COMPOSITION_NOTE`) est
-    son début. Sans aucune composition, l'alerte de démarrage reste due.
-    `None` sans aucun de ces faits."""
+    son début. #11234 : sur un lot `release-handoff:*`, la première note de
+    l'assigné est ce début (voir `handoff_note_start`). Sans aucun de ces
+    faits, l'alerte de démarrage reste due. `None` sans aucun de ces faits."""
     from . import estimates
 
     starts = (estimates.START_NOTE, PACKET_COMPOSITION_NOTE)
@@ -201,6 +232,10 @@ def start_ts(events: Iterable[dict]) -> float | None:
               if ev.get("created_ts") is not None
               and (ev.get("state") == lifecycle.IN_PROGRESS
                    or (ev.get("note") or "").startswith(starts))]
+    if item is not None:
+        note_start = handoff_note_start(item, events)
+        if note_start is not None:
+            stamps.append(note_start)
     return min(stamps) if stamps else None
 
 
@@ -1527,7 +1562,7 @@ def lot_steps(item: dict, jalons: dict, events: Iterable[dict], *,
 
     # #3162 : le début mesuré conclut l'étape comme le passage en build, même
     # quand le lot est resté en intake.
-    started = start_ts(events)
+    started = start_ts(events, item=item)
     if (requested is not None and state not in lifecycle.COMPLETED and not blocked
             and not (item.get("source") or "").startswith("release-preflight:")):
         step = step_of("intake_started")
