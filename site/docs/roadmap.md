@@ -913,6 +913,7 @@ a compatibility window on roadmap links (2.2). See
 - **v2.51.7** (2026-12-27): +1 internal lots.
 - **v2.51.8** (2026-12-27): +1 internal lots.
 - **v2.51.9** (2026-12-27): +1 internal lots.
+- **v2.51.10** (2026-12-27): +1 internal lots.
 <!-- generated releases: end -->
 
 ## In progress
