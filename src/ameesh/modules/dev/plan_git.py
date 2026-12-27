@@ -177,16 +177,26 @@ PROBE_TIMEOUT_S = 2.0
 #: de se prolonger d'une sonde à l'autre et payait un `init --bare` et un
 #: `rev-parse --git-path objects` par sonde. Les entrées sont bornées et
 #: nettoyées à la sortie du processus ; une instance de dépôt remplacée
-#: (identité #3829) ou un lecteur disparu en obtient un neuf.
+#: (identité #3829), un gc/prune qui a pu vider des objets (génération du
+#: cache de contenu, N de revue #59000) ou un lecteur disparu en obtient un
+#: neuf, et le lecteur retiré voit ses entrées de cache effacées.
 _READERS: "OrderedDict[tuple, tuple]" = OrderedDict()
 _READERS_LOCK = threading.Lock()
 MAX_READERS = 32
 
 
+def _retire_readers(gitdirs) -> None:
+    """Efface les entrées de cache d'un lecteur retiré, puis son dossier."""
+    from ... import canon as canon_mod
+    for gitdir in gitdirs:
+        canon_mod._content_cache_clear(gitdir, bump=False)
+        shutil.rmtree(gitdir, ignore_errors=True)
+
+
 def _cleanup_readers() -> None:
     with _READERS_LOCK:
         while _READERS:
-            _key, (gitdir, _objects) = _READERS.popitem()
+            _key, (gitdir, _objects, _born) = _READERS.popitem()
             shutil.rmtree(gitdir, ignore_errors=True)
 
 
@@ -199,16 +209,20 @@ def _local_reader(repo: str, deadline: Deadline | None = None):
     identity = canon_mod._repository_identity(repo)
     if identity is None:
         return None
+    generation = canon_mod._content_cache_generation()
     key = (os.path.realpath(repo), identity)
+    stale = None
     with _READERS_LOCK:
         entry = _READERS.get(key)
         if entry is not None:
-            gitdir, objects = entry
-            if os.path.isdir(gitdir) and os.path.isdir(objects):
+            gitdir, objects, born = entry
+            if (born == generation and os.path.isdir(gitdir)
+                    and os.path.isdir(objects)):
                 _READERS.move_to_end(key)
-                return entry
-            _READERS.pop(key, None)
-            shutil.rmtree(gitdir, ignore_errors=True)
+                return gitdir, objects
+            stale = _READERS.pop(key)[0]
+    if stale is not None:
+        _retire_readers([stale])
     objects = _out(repo, "rev-parse", "--git-path", "objects",
                    **_bounded(deadline))
     if not objects:
@@ -225,18 +239,25 @@ def _local_reader(repo: str, deadline: Deadline | None = None):
     except (GitError, GitDeadline, OSError):
         shutil.rmtree(gitdir, ignore_errors=True)
         raise
+    retired: list[str] = []
     with _READERS_LOCK:
         existing = _READERS.get(key)
-        if (existing is not None and os.path.isdir(existing[0])
-                and os.path.isdir(existing[1])):
+        if (existing is not None and existing[2] == generation
+                and os.path.isdir(existing[0]) and os.path.isdir(existing[1])):
             _READERS.move_to_end(key)
             shutil.rmtree(gitdir, ignore_errors=True)
-            return existing
-        _READERS[key] = (gitdir, objects)
+            return existing[0], existing[1]
+        if existing is not None:
+            _READERS.pop(key, None)
+            retired.append(existing[0])
+        _READERS[key] = (gitdir, objects, generation)
         _READERS.move_to_end(key)
         while len(_READERS) > MAX_READERS:
-            _old_key, (old_gitdir, _old_objects) = _READERS.popitem(last=False)
-            shutil.rmtree(old_gitdir, ignore_errors=True)
+            _old_key, (old_gitdir, _old_objects, _old_born) = (
+                _READERS.popitem(last=False))
+            retired.append(old_gitdir)
+    if retired:
+        _retire_readers(retired)
     return gitdir, objects
 
 

@@ -2886,6 +2886,10 @@ _CONTENT_CACHE_LOCK = threading.Lock()
 _CONTENT_CACHE_BYTES = 0
 _CONTENT_CACHE_HITS = 0
 _CONTENT_CACHE_MISSES = 0
+#: #11264 : incrémenté à chaque vidage du cache de contenu ; les lecteurs
+#: d'objets persistants (`plan_git`) ne réutilisent pas un lecteur né avant un
+#: gc/prune qui a pu vider des objets du dépôt réel (N de revue #59000).
+_CONTENT_CACHE_GENERATION = 0
 CONTENT_CACHE_MAX_ENTRIES = 4096
 CONTENT_CACHE_MAX_BYTES = 32 * 1024 * 1024
 
@@ -3182,16 +3186,20 @@ def _repository_identity(repo: str, env_extra: dict | None = None):
     return (token, object_token)
 
 
-def _content_cache_clear(repo: str | None = None) -> None:
+def _content_cache_clear(repo: str | None = None, *,
+                         bump: bool = True) -> None:
     """Vide le cache de contenu (tout, ou les seules entrées d'un dépôt).
 
     Les tests s'en servent pour compter des lancements ; la production n'a
     pas besoin de l'appeler à la main (les commandes destructrices ci-dessus
     oublient d'elles-mêmes le dépôt concerné, et `init`/`clone` aussi leur
-    destination, #3829).
+    destination, #3829). `bump=False` retire les entrées d'un lecteur
+    jetable sans invalider les autres lecteurs.
     """
-    global _CONTENT_CACHE_BYTES
+    global _CONTENT_CACHE_BYTES, _CONTENT_CACHE_GENERATION
     with _CONTENT_CACHE_LOCK:
+        if bump:
+            _CONTENT_CACHE_GENERATION += 1
         if repo is None:
             _CONTENT_CACHE.clear()
             _CONTENT_CACHE_BYTES = 0
@@ -3201,6 +3209,12 @@ def _content_cache_clear(repo: str | None = None) -> None:
             _CONTENT_CACHE.pop(key, None)
         _CONTENT_CACHE_BYTES = sum(
             len(value[1]) + len(value[2]) for value in _CONTENT_CACHE.values())
+
+
+def _content_cache_generation() -> int:
+    """Génération courante du cache de contenu (vidages compris)."""
+    with _CONTENT_CACHE_LOCK:
+        return _CONTENT_CACHE_GENERATION
 
 
 def _content_cache_stats() -> dict:
@@ -3459,12 +3473,13 @@ def _git(repo: str, *args: str, stdin: bytes | None = None,
     if safe is not None:
         cmd += ["-c", "safe.directory=%s" % safe]
     cmd += list(args)
-    command_key = _command_cache_key(repo, args, stdin, env_extra)
+    key = _content_cache_key(repo, args, stdin, env_extra)
+    command_key = _command_cache_key(repo, args, stdin, env_extra,
+                                     content_keyed=key is not None)
     if command_key is not None:
         hit = _COMMAND_READS.entries.get(command_key)
         if hit is not None:
             return subprocess.CompletedProcess(cmd, hit[0], hit[1], hit[2])
-    key = _content_cache_key(repo, args, stdin, env_extra)
     if key is not None:
         hit = _content_cache_take(key)
         if hit is not None:
@@ -3495,24 +3510,29 @@ def _git(repo: str, *args: str, stdin: bytes | None = None,
         # empêcherait « canon sync » d’enregistrer l’état fermé.
         raise GitError("git %s: %s" % (args[0], exc.strerror or exc)) from exc
     if command_key is not None and (
-            proc.returncode == 0 or _command_cache_failure_ok(args)):
+            proc.returncode == 0 or command_key[-1] != ("path",)):
+        # Un échec de ref/config est définitif tant que l'empreinte ne bouge
+        # pas : la création d'une ref, d'un objet ou d'une entrée de config
+        # change l'empreinte (ou l'identité du dépôt) et relance la lecture.
+        # Un échec de métadonnée de chemin n'est jamais retenu.
         _COMMAND_READS.entries[command_key] = (
             proc.returncode, proc.stdout, proc.stderr)
     if key is not None and _content_cache_store(args, proc):
         _content_cache_put(key, proc)
-    if args and args[0] in _COMMAND_STATE_CHANGES:
-        touched = [repo]
-        if args[0] in _CACHE_DROP_COMMANDS and proc.returncode == 0:
-            touched += _recreated_repository_paths(args[0], repo, args[1:])
-        _command_cache_clear(*touched)
+    if not _command_is_read_only(args):
+        _command_cache_clear()
     if args and args[0] in _CACHE_DROP_COMMANDS and proc.returncode == 0:
-        # `gc`/`prune` peuvent supprimer des objets : une lecture retenue pour
-        # ce dépôt ne doit pas survivre à leur disparition. `init`/`clone`
-        # couvrent un chemin réutilisé par un autre dépôt ; leur destination
-        # est un argument (relative au cwd de la commande), pas le cwd (#3829).
-        _content_cache_clear(repo)
+        # `gc`/`prune`/`repack` peuvent supprimer des objets : une lecture
+        # retenue pour ce dépôt ne doit pas survivre à leur disparition, et la
+        # génération du cache change pour les lecteurs d'objets persistants
+        # (#11264). `init`/`clone` couvrent un chemin réutilisé par un autre
+        # dépôt ; leur destination est un argument (relative au cwd de la
+        # commande), pas le cwd (#3829) ; elles ne bougent pas la génération
+        # (l'identité du dépôt change déjà).
+        _content_cache_clear(
+            repo, bump=args[0] in ("gc", "prune", "repack"))
         for path in _recreated_repository_paths(args[0], repo, args[1:]):
-            _content_cache_clear(path)
+            _content_cache_clear(path, bump=False)
     return proc
 
 
@@ -6658,30 +6678,46 @@ def check_identities(canons: list[Canon]) -> None:
 _CANONS = threading.local()
 
 
-#: #11264 : lectures git stables partagées dans une commande courte (gel CLI) :
-#: le même `rev-parse main`, le même `remote get-url`, le même `--show-toplevel`
-#: étaient relancés à chaque porte et contrôle. La fenêtre ne dure que le bloc
-#: appelant ; une commande qui peut changer refs ou objets (`fetch`, `commit`,
-#: `update-ref`, …) vide la fenêtre à son retour.
+#: #11264 : lectures git partagées dans une commande courte (gel CLI).
+#: Deux familles seulement :
+#: - les **métadonnées de chemin** du dépôt (`--show-toplevel`,
+#:   `--git-common-dir`, `--git-path …`), immuables ;
+#: - les lectures **mutables** bornées (résolution de refs, `config --get*`,
+#:   `remote`/`remote get-url`, `symbolic-ref`), retenues avec une **empreinte
+#:   de fraîcheur** (refs, HEAD, shallow, magasin d'objets, fichiers de
+#:   config) recalculée à chaque usage : si un processus git externe déplace
+#:   une ref, réécrit la config ou lance un gc, l'empreinte change et la
+#:   lecture est relancée. Un dépôt à includes ou reftable n'est pas caché.
+#: `status`, `diff`, index et arbre de travail ne sont jamais mémorisés. La
+#: fenêtre ne survit pas au bloc appelant, et toute commande qui n'est pas une
+#: lecture prouvée la vide entière (une écriture dans un worktree lié change
+#: les entrées des autres).
 _COMMAND_READS = threading.local()
-_COMMAND_CACHEABLE = frozenset((
-    "rev-parse", "remote", "config", "merge-base", "for-each-ref", "ls-tree",
-    "cat-file", "show", "log", "diff", "rev-list", "patch-id", "status",
-    "describe",
+_COMMAND_CACHE_REV_PARSE_FLAGS = frozenset((
+    "--show-toplevel", "--git-dir", "--absolute-git-dir", "--git-common-dir",
 ))
-_COMMAND_STATE_CHANGES = frozenset(_CACHE_DROP_COMMANDS | {
-    "fetch", "update-ref", "symbolic-ref", "commit", "merge", "rebase",
-    "cherry-pick", "reset", "checkout", "switch", "stash", "add", "rm", "mv",
-    "notes", "replace",
-})
+_COMMAND_READ_ONLY = frozenset((
+    "rev-parse", "cat-file", "merge-base", "ls-tree", "log", "diff", "status",
+    "show", "rev-list", "patch-id", "for-each-ref", "merge-tree", "describe",
+    "grep", "show-ref", "ls-files", "count-objects", "name-rev", "shortlog",
+    "var", "check-ignore", "check-ref-format", "blame", "archive", "cherry",
+))
+_CONFIG_WRITE_FLAGS = frozenset((
+    "--unset", "--unset-all", "--replace-all", "--add", "--rename-section",
+    "--remove-section", "--edit", "-e",
+))
+_REV_PARSE_REF_FLAGS = frozenset((
+    "--verify", "--quiet", "-q", "--end-of-options", "--is-shallow-repository",
+))
+_REV_PARSE_REF_TOKEN = re.compile(r"^[A-Za-z0-9_./@^~:${}+-]+$")
 
 
 @contextlib.contextmanager
 def command_cache():
-    """Cache les lectures git stables le temps d'une commande CLI (#11264).
+    """Cache les lectures git bornées le temps d'une commande CLI (#11264).
 
     Comme `configured_cache`, la fenêtre ne survit ni au bloc ni à une
-    commande qui modifie le dépôt : chaque écriture git la vide."""
+    commande qui n'est pas une lecture prouvée : celle-ci vide tout."""
     previous = getattr(_COMMAND_READS, "entries", None)
     _COMMAND_READS.entries = {}
     try:
@@ -6690,48 +6726,290 @@ def command_cache():
         _COMMAND_READS.entries = previous
 
 
-def _command_cache_key(repo: str, args: tuple[str, ...],
-                       stdin: bytes | None, env_extra: dict | None):
-    entries = getattr(_COMMAND_READS, "entries", None)
-    if entries is None or not args or args[0] not in _COMMAND_CACHEABLE:
-        return None
-    return (_repo_cache_key(repo), _repository_identity(repo, env_extra),
-            tuple(args), stdin or b"",
-            tuple(sorted((env_extra or {}).items())))
+def _command_cacheable_rev_parse(tokens: list[str]) -> bool:
+    """La lecture `rev-parse` ne vise-t-elle qu'un chemin immuable ?"""
+    if tokens and tokens[0].startswith("--path-format="):
+        if tokens[0] not in ("--path-format=absolute",
+                             "--path-format=relative"):
+            return False
+        tokens = tokens[1:]
+    if len(tokens) == 1 and tokens[0] in _COMMAND_CACHE_REV_PARSE_FLAGS:
+        return True
+    return (len(tokens) == 2 and tokens[0] == "--git-path"
+            and bool(tokens[1]) and not tokens[1].startswith("-"))
 
 
-def _command_cache_failure_ok(args: tuple[str, ...]) -> bool:
-    """Un échec ne se retient que pour une métadonnée du dépôt.
+def _command_cacheable_ref_rev_parse(tokens: list[str]) -> bool:
+    """`rev-parse` de refs/objets : cachable seulement avec empreinte."""
+    if tokens == ["--is-shallow-repository"]:
+        return True
+    if not tokens:
+        return False
+    positional = 0
+    for token in tokens:
+        if token in _REV_PARSE_REF_FLAGS:
+            continue
+        if token.startswith("-") or not _REV_PARSE_REF_TOKEN.match(token):
+            return False
+        positional += 1
+    return positional > 0
 
-    Une ref ou un objet absent peut apparaître après un fetch (même hors de
-    `_git`) : les sondes de présence ne mémorisent jamais leur réponse
-    négative, comme `_content_cache_store`."""
+
+def _command_is_config_read(args: tuple[str, ...]) -> bool:
+    tokens = list(args[1:])
+    if any(token in _CONFIG_WRITE_FLAGS for token in tokens):
+        return False
+    positionals = [token for token in tokens if not token.startswith("-")]
+    return len(positionals) <= 1
+
+
+def _command_is_remote_read(args: tuple[str, ...]) -> bool:
+    tokens = list(args[1:])
+    if not tokens or tokens in (["-v"], ["--verbose"], ["show"]):
+        return True
+    return tokens[0] in ("get-url", "show")
+
+
+def _command_is_symbolic_ref_read(args: tuple[str, ...]) -> bool:
+    positionals = [token for token in args[1:] if not token.startswith("-")]
+    return len(positionals) <= 1
+
+
+def _command_is_read_only(args: tuple[str, ...]) -> bool:
+    """La commande git ne peut-elle pas modifier le dépôt ?"""
     if not args:
         return False
-    if args[0] in ("remote", "config"):
+    sub = args[0]
+    tokens = list(args[1:])
+    if sub in _COMMAND_READ_ONLY:
         return True
-    if args[0] != "rev-parse":
-        return False
-    tokens = args[1:]
-    if any("^{" in token or token.startswith("--verify") or token == "--verify"
-           for token in tokens):
-        return False
-    return any(token in ("--show-toplevel", "--is-shallow-repository",
-                         "--is-bare-repository", "--absolute-git-dir",
-                         "--git-path") or token.startswith("--path-format=")
-               for token in tokens)
+    if sub == "config":
+        return _command_is_config_read(args)
+    if sub == "remote":
+        return _command_is_remote_read(args)
+    if sub == "symbolic-ref":
+        return _command_is_symbolic_ref_read(args)
+    if sub == "worktree":
+        return bool(tokens) and tokens[0] == "list"
+    return False
 
 
-def _command_cache_clear(*repos: str) -> None:
+def _command_cache_kind(args: tuple[str, ...]):
+    """`path`, `ref`, `config` ou None (lecture non cachable)."""
+    if not args:
+        return None
+    sub = args[0]
+    tokens = list(args[1:])
+    if sub == "rev-parse":
+        if _command_cacheable_rev_parse(tokens):
+            return "path"
+        if _command_cacheable_ref_rev_parse(tokens):
+            return "ref"
+        return None
+    if sub == "config" and _command_is_config_read(args):
+        return "config"
+    if sub == "remote" and _command_is_remote_read(args):
+        return "config"
+    if sub == "symbolic-ref" and _command_is_symbolic_ref_read(args):
+        return "ref"
+    return None
+
+
+def _git_directory_path(repo: str, env_extra: dict | None = None):
+    """Répertoire git réel, en résolvant le fichier `.git` d'un worktree lié."""
+    path = _git_directory(repo, env_extra)
+    if not path:
+        return None
+    if os.path.isdir(path):
+        return path
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            line = handle.readline().strip()
+    except OSError:
+        return None
+    prefix = "gitdir:"
+    if not line.startswith(prefix):
+        return None
+    target = line[len(prefix):].strip()
+    if not target:
+        return None
+    if not os.path.isabs(target):
+        target = os.path.join(os.path.dirname(path), target)
+    return os.path.realpath(target)
+
+
+def _git_common_directory(gitdir):
+    """Répertoire git commun (refs, config, objets) d'un dépôt ou worktree."""
+    if not gitdir:
+        return None
+    marker = os.path.join(gitdir, "commondir")
+    if os.path.isfile(marker):
+        try:
+            with open(marker, "r", encoding="utf-8") as handle:
+                target = handle.readline().strip()
+        except OSError:
+            return None
+        if not target:
+            return None
+        if not os.path.isabs(target):
+            target = os.path.join(gitdir, target)
+        return os.path.realpath(target)
+    return gitdir
+
+
+def _path_meta(path: str):
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    return (info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns,
+            info.st_size)
+
+
+def _children_stamp(path: str):
+    """Métadonnées des enfants directs d'un dossier (sans récursion)."""
+    try:
+        with os.scandir(path) as entries:
+            out = []
+            for entry in entries:
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                    out.append((entry.name, info.st_dev, info.st_ino,
+                                info.st_ctime_ns, info.st_mtime_ns,
+                                info.st_size))
+                except OSError:
+                    out.append((entry.name, "err"))
+    except OSError:
+        return None
+    out.sort()
+    return tuple(out)
+
+
+def _tree_stamp(path: str):
+    """Métadonnées récursives d'un arbre (refs) ou None s'il est illisible."""
+    try:
+        root = os.stat(path)
+    except OSError:
+        return None
+    out = []
+    stack = [path]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    relative = os.path.relpath(entry.path, path)
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                        is_dir = entry.is_dir(follow_symlinks=False)
+                        out.append((relative, info.st_dev, info.st_ino,
+                                    info.st_ctime_ns, info.st_mtime_ns,
+                                    info.st_size, is_dir))
+                        if is_dir:
+                            stack.append(entry.path)
+                    except OSError:
+                        out.append((relative, "err"))
+        except OSError:
+            return None
+    out.sort()
+    return (root.st_dev, root.st_ino, root.st_ctime_ns, root.st_mtime_ns,
+            tuple(out))
+
+
+def _command_ref_stamp(repo: str, env_extra: dict | None, gitdir: str,
+                       common: str):
+    """Empreinte de tout ce qui peut changer une résolution de ref/objet."""
+    parts = []
+    for base in dict.fromkeys((gitdir, common)):
+        if os.path.isdir(os.path.join(base, "reftable")):
+            return None
+        for name in ("HEAD", "packed-refs", "shallow"):
+            parts.append((base, name,
+                          _path_meta(os.path.join(base, name))))
+        parts.append((base, "refs",
+                      _tree_stamp(os.path.join(base, "refs"))))
+    objects = (env_extra or {}).get("GIT_OBJECT_DIRECTORY")
+    if objects:
+        if not os.path.isabs(objects):
+            objects = os.path.join(repo, objects)
+        objects = os.path.realpath(objects)
+    else:
+        objects = os.path.join(common, "objects")
+    parts.append(("objects", _path_meta(objects),
+                  _children_stamp(objects),
+                  _children_stamp(os.path.join(objects, "pack")),
+                  _children_stamp(os.path.join(objects, "info"))))
+    return tuple(parts)
+
+
+def _command_config_stamp(repo: str, gitdir: str, common: str):
+    """Empreinte des fichiers de config lus par git (includes exclus)."""
+    env = os.environ
+    candidates = []
+    if not env.get("GIT_CONFIG_NOSYSTEM"):
+        candidates.append(env.get("GIT_CONFIG_SYSTEM") or "/etc/gitconfig")
+    if env.get("GIT_CONFIG_GLOBAL"):
+        candidates.append(env["GIT_CONFIG_GLOBAL"])
+    else:
+        home = env.get("HOME")
+        if home:
+            xdg = env.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+            candidates.append(os.path.join(xdg, "git", "config"))
+            candidates.append(os.path.join(home, ".gitconfig"))
+    candidates.append(os.path.join(common, "config"))
+    candidates.append(os.path.join(gitdir, "config.worktree"))
+    parts = []
+    for raw in candidates:
+        path = raw if os.path.isabs(raw) else os.path.join(repo, raw)
+        path = os.path.abspath(path)
+        try:
+            if os.path.isfile(path):
+                with open(path, "rb") as handle:
+                    data = handle.read()
+                if b"include" in data.lower():
+                    return None
+        except OSError:
+            return None
+        parts.append((path, _path_meta(path)))
+    return tuple(parts)
+
+
+def _command_cache_key(repo: str, args: tuple[str, ...],
+                       stdin: bytes | None, env_extra: dict | None,
+                       *, content_keyed: bool = False):
     entries = getattr(_COMMAND_READS, "entries", None)
-    if entries is None:
-        return
-    if not repos:
+    if entries is None or content_keyed or stdin is not None:
+        return None
+    kind = _command_cache_kind(args)
+    if kind is None:
+        return None
+    identity = _repository_identity(repo, env_extra)
+    if identity is None:
+        return None
+    if kind == "path":
+        stamp = ("path",)
+    else:
+        gitdir = _git_directory_path(repo, env_extra)
+        common = _git_common_directory(gitdir)
+        if gitdir is None or common is None:
+            return None
+        if kind == "ref":
+            stamp = _command_ref_stamp(repo, env_extra, gitdir, common)
+        else:
+            stamp = _command_config_stamp(repo, gitdir, common)
+        if stamp is None:
+            return None
+        stamp = (kind, stamp)
+    return (_repo_cache_key(repo), identity, tuple(args), stdin or b"",
+            tuple(sorted((env_extra or {}).items())), stamp)
+
+
+def _command_cache_clear() -> None:
+    entries = getattr(_COMMAND_READS, "entries", None)
+    if entries is not None:
         entries.clear()
-        return
-    keys = {_repo_cache_key(repo) for repo in repos if repo}
-    for key in [key for key in entries if key[0] in keys]:
-        entries.pop(key, None)
 
 
 @contextlib.contextmanager
