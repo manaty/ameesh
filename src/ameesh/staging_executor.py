@@ -2556,6 +2556,8 @@ def tick(db, cfg, options) -> dict:
         folder, tree = release_cutoff._worktree(
             repo, sha, prefix=_worktree_prefix(attempt["run"]))
         drop = True
+        busy_reason_path = os.path.join(folder, "staging-busy-reason")
+        env["STAGING_BUSY_REASON"] = busy_reason_path
         # #5450: the same lateness verdict as the independent alerts pass; the
         # attempt's own started/deadline pair is the no-heartbeat fallback.
         monitor = staging_watch.Monitor(db, attempt["run"], fallback=attempt)
@@ -2670,7 +2672,11 @@ def tick(db, cfg, options) -> dict:
                 # Refused before any host operation (shared start or local
                 # flock): the request is queued again, not failed.
                 request = queued
-                return blocked("another staging sequence running")
+                try:
+                    reason = Path(busy_reason_path).read_text(encoding="utf-8")
+                except OSError:
+                    reason = "another staging sequence running"
+                return blocked(reason or "another staging sequence running")
             if code == 0 and terminal not in ("completed", "partial"):
                 # The last snapshot publication can fail after a successful
                 # sequence. The shared attestation written by actif.py is

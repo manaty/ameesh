@@ -71,6 +71,10 @@ class EnrollmentTest(unittest.TestCase):
 class HaltTest(PgTestCase):
     def setUp(self):
         super().setUp()
+        topology = mock.patch('ameesh.release_cutoff.topology_for',
+                              return_value=SimpleNamespace(hosts=('burst',)))
+        topology.start()
+        self.addCleanup(topology.stop)
         self.db.execute('DELETE FROM vm_adapter_requests')
         self.db.execute('DELETE FROM vm_adapter_observations')
         self.db.execute('DELETE FROM host_lifecycle')

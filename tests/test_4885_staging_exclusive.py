@@ -6,6 +6,8 @@ synchronous `staging.sh` does not. Both now start through an exclusive write
 in the shared `staging.sequence` log. Simulated hosts only.
 """
 import time
+import tempfile
+from pathlib import Path
 import types
 import unittest
 from contextlib import nullcontext
@@ -40,6 +42,19 @@ class InFlightTest(unittest.TestCase):
         self.assertEqual(list(staging_watch.in_flight(rows, attested=proof)), ["live"])
 
 
+class BusyReasonTest(unittest.TestCase):
+    def test_cli_writes_busy_reason_for_executor(self):
+        from ameesh import config, db
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "reason"
+            with mock.patch.dict("os.environ", {"STAGING_BUSY_REASON": str(path)}), \
+                 mock.patch.object(config, "load"), \
+                 mock.patch.object(db, "connect"), \
+                 mock.patch.object(staging_watch, "record", side_effect=staging_watch.Busy("host halt in progress: vm")):
+                self.assertEqual(staging_watch.main(['{}', '--exclusive']), staging_watch.BUSY)
+            self.assertEqual(path.read_text(), "host halt in progress: vm")
+
+
 class SharedLog:
     """One shared `staging.sequence` log, seen by two launcher hosts.
 
@@ -51,6 +66,7 @@ class SharedLog:
         self.locks = []
         self.attested = []
         self.halting = []
+        self.cfg = object()
 
     def transaction(self):
         return nullcontext(self)
@@ -60,7 +76,8 @@ class SharedLog:
             self.locks.append(params)
             return [{}]
         if "vm_adapter_requests" in sql:
-            return [dict(host=host) for host in self.halting]
+            return [dict(host=host) for host in self.halting
+                    if "v.host = any" not in sql or host in params[-1]]
         if params[0] == "staging.attested":
             return self.attested
         self.assertion(sql, params)
@@ -89,6 +106,9 @@ class ExclusiveRecordTest(unittest.TestCase):
         patch = mock.patch.object(staging_watch.storage, "of", return_value=store)
         patch.start()
         self.addCleanup(patch.stop)
+        topo = mock.patch("ameesh.release_cutoff.topology_for", return_value=types.SimpleNamespace(hosts=("ameesh-agents-2",)))
+        topo.start()
+        self.addCleanup(topo.stop)
 
     def start(self, run, deadline=None, **kw):
         snapshot = row(0, run, deadline=deadline)["data"]
@@ -158,6 +178,29 @@ class ExclusiveRecordTest(unittest.TestCase):
             self.start("mine")
         self.assertEqual(self.log.rows, [])
 
+    def test_ci_halt_does_not_block_staging(self):
+        self.log.halting = ["ameesh-ci-2"]
+        self.start("mine")
+        self.assertEqual(len(self.log.rows), 1)
+
+    def test_missing_topology_preserves_halt_guard(self):
+        self.log.halting = ["ci-host"]
+        with mock.patch("ameesh.release_cutoff.topology_for",
+                        return_value=types.SimpleNamespace(hosts=())):
+            with self.assertRaisesRegex(staging_watch.Busy, "ci-host"):
+                self.start("mine")
+        self.assertEqual(self.log.rows, [])
+
+    def test_halt_guard_works_when_module_is_run_from_stdin(self):
+        import subprocess
+        import sys
+        source = Path(staging_watch.__file__).read_text()
+        source = source.replace('    raise SystemExit(main())', '    pass')
+        source += "\nclass Tx:\n    def query(self, *args): return []\nassert _halting_hosts(Tx()) == []\n"
+        result = subprocess.run([sys.executable, '-'], input=source, text=True,
+                                capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_no_durable_halt_does_not_refuse_the_start(self):
         # Up to `poweroff intent` the adapter re-reads the log under the same
         # lock before the effect; staging wins and the halt waits for a later
@@ -215,6 +258,10 @@ class HaltingStartPgTest(PgTestCase):
     """#9921: the durable stop journal, not a stale event read."""
     def setUp(self):
         super().setUp()
+        topology = mock.patch("ameesh.release_cutoff.topology_for",
+                              return_value=types.SimpleNamespace(hosts=("vm",)))
+        topology.start()
+        self.addCleanup(topology.stop)
         self.db.execute("DELETE FROM vm_adapter_requests")
         self.db.execute("DELETE FROM host_lifecycle")
         # Events are append-only: close any sequence an earlier test left

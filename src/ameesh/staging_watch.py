@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import sys
 import time
@@ -418,7 +419,7 @@ def hold_guard(db, *, host=None):
     return refusal_text(active_run(db), host=host)
 
 
-def _halting_hosts(tx) -> list[str]:
+def _halting_hosts(tx, db=None) -> list[str]:
     """#9921: hosts on which the halt command may run.
 
     The durable stop journal is the authority, not the latest event: a start
@@ -431,15 +432,22 @@ def _halting_hosts(tx) -> list[str]:
     back) or a new generation/epoch replaces the wave. A stale
     generation/epoch is not current and does not block.
     """
+    from ameesh import release_cutoff
+    hosts = list(release_cutoff.topology_for(db if db is not None else tx).hosts)
+    # An unreadable topology must not disable the halt guard.
+    host_filter = "and v.host = any(%s) " if hosts else ""
+    params = (list(HALT_STATUSES), sorted(HALT_MARKERS))
+    if hosts:
+        params += (hosts,)
     rows = tx.query(
         "select distinct v.host from vm_adapter_requests v "
         "join host_lifecycle h on h.host=v.host "
         " and h.generation=v.generation and h.release_epoch=v.release_epoch "
         "where v.state='idle-drained' and v.status = any(%s) "
         "and v.result = any(%s) "
-        "and h.mode in ('draining','returning') order by v.host limit 8",
-        (list(HALT_STATUSES),
-         sorted(HALT_MARKERS)))
+        "and h.mode in ('draining','returning') "
+        + host_filter + "order by v.host limit 8",
+        params)
     return [str(row.get("host")) for row in rows if row.get("host")]
 
 
@@ -514,7 +522,7 @@ def record(db, snapshot: dict, *, exclusive: bool = False,
         # did run if the process died before `halt sent`); the OS may go down
         # under the release. Refused (75, retried) until the host is stopped
         # and returns, or the stop request is settled.
-        halting = _halting_hosts(tx)
+        halting = _halting_hosts(tx, db)
         if halting:
             raise Busy("host halt in progress: " + ", ".join(halting))
         # A superseded run was proved stopped: close it as failed, in the
@@ -1814,6 +1822,12 @@ def main(argv=None) -> int:
         record(conn, json.loads(args.snapshot), exclusive=args.exclusive,
                supersede=[run for run in args.supersede if run])
     except Busy as exc:
+        reason_path = os.environ.get("STAGING_BUSY_REASON")
+        if reason_path:
+            try:
+                Path(reason_path).write_text(str(exc), encoding="utf-8")
+            except OSError:
+                pass
         print(exc, file=sys.stderr)
         return BUSY
     finally:
