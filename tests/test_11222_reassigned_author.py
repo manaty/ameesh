@@ -82,6 +82,42 @@ class ReassignedAuthorTest(base.TestOnlyCorrectorTest):
         self.assertNotIn("author", {row["actor"] for row in out["accepted"]})
 
 
+class AttestedTimeTest(base.TestOnlyCorrectorTest):
+    """Avis cx2 sur 2460cb500fd7 : la date d'auteur Git se règle ; seul
+    l'instant du reçu exact date un commit."""
+
+    def test_backdated_author_date_keeps_the_holder_author(self):
+        work.assign(self.db, self.lot, "cx3", actor="orchestrateur",
+                    force="host drained")
+        self.db.execute("UPDATE work_item_events SET created_at = created_at"
+                        " - interval '2 minutes' WHERE work_item_id = %s",
+                        (self.lot,))
+        self.repo.write("tests/test_product.py", "holder\n")
+        self.repo.git("add", "-A")
+        self.repo.git("commit", "-qm", "cx3: backdated test",
+                      env=dict(self.repo.dry, GIT_AUTHOR_DATE="2001-01-01T00:00:00Z"))
+        self.frozen = self.repo.git("rev-parse", "HEAD")
+        self.receipt("cx3", "codex", [self.frozen])
+        work.assign(self.db, self.lot, "author", actor="orchestrateur",
+                    force="handed back")
+        self.db.execute("UPDATE work_item_events SET created_at = created_at"
+                        " + interval '2 minutes' WHERE work_item_id = %s"
+                        " AND note LIKE 'assigned to author%%'", (self.lot,))
+        work.milestone(self.db, self.lot, "frozen", sha=self.frozen, actor="author")
+        for name, family in (("cx2", "codex"), ("dev1", "claude")):
+            mark = work.milestone(self.db, self.lot, "verdict", sha=self.frozen,
+                                  actor=name, verdict="ok")
+            self.verdict_receipt(mark, family)
+        out = self.gate()
+        self.assertIn("cx3", {row["name"] for row in out["authors"]})
+        self.assertEqual(out["corrections"], [])
+        # la famille de cx3 reste auteur de son delta (#7745) : codex ne le
+        # relit pas
+        codex_delta = [row for row in out["deltas"] if "codex" in row["families"]]
+        self.assertEqual(len(codex_delta), 1, out["deltas"])
+        self.assertNotIn("codex", codex_delta[0]["eligible"])
+
+
 class ReviewerCorrectionThenReassignedTest(base.TestOnlyCorrectorTest):
     """Avis cx2/docs-01 sur 7dfad056ae70 : le rôle se lit à l'instant du
     commit. Une correction de relecteur reste une correction quand le lot est
@@ -151,7 +187,8 @@ def load_tests(loader, tests, pattern):
     import unittest
 
     suite = unittest.TestSuite()
-    for case in (ReassignedAuthorTest, ReviewerCorrectionThenReassignedTest):
+    for case in (ReassignedAuthorTest, AttestedTimeTest,
+                 ReviewerCorrectionThenReassignedTest):
         own = [name for name in vars(case) if name.startswith("test_")]
         suite.addTests(case(name) for name in sorted(own))
     return suite

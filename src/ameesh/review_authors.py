@@ -1167,8 +1167,10 @@ def _holder_commits(db, item: Mapping, repo: str):
     """#11222 : `(acteur, sha) -> bool`, vrai pour un commit d'auteur d'un
     détenteur du lot.
 
-    Le rôle se lit à l'instant du commit (date d'auteur Git, qui survit au
-    rebase), jamais à l'assignation courante. Les périodes de détention se
+    Le rôle se lit à l'instant **attesté** du commit, celui de son reçu exact
+    (`provenance_receipts.at`, écrit par le hook au moment du commit), jamais
+    à la date d'auteur Git (réglable par qui commite, avis cx2) ni à
+    l'assignation courante. Les périodes de détention se
     lisent dans le journal : `assigned to X … (before: Y)` (ou `delegated to`)
     ouvre celle de X et ferme celle de Y ; l'assigné de départ tient le lot
     depuis toujours jusqu'à sa première passation, l'assigné courant jusqu'à
@@ -1177,7 +1179,9 @@ def _holder_commits(db, item: Mapping, repo: str):
     correction écrite hors détention reste une correction, même si le lot
     est confié ensuite à son auteur ; un verdict rendu avant la détention
     n'interdit pas les commits d'auteur qui suivent (avis cx2/docs-01).
-    Journal ou commit illisible : faux, la lecture d'avant #11222."""
+    Sans instant attesté (pas de reçu de cet acteur), un détenteur du lot
+    garde sa famille d'auteur : le doute ne retire jamais un auteur. Journal
+    illisible : faux, la lecture d'avant #11222."""
     lot = int((item or {}).get("id") or 0)
     inf = float("inf")
     periods: dict[str, list[list[float]]] = {}
@@ -1212,25 +1216,33 @@ def _holder_commits(db, item: Mapping, repo: str):
     current = str((item or {}).get("assignee") or "").strip().casefold()
     if current and current not in periods:
         periods[current] = [[-inf, inf]]          # assigné dès la création
-    stamps: dict[str, Optional[int]] = {}
+    stamps: dict[str, Optional[float]] = {}
+
+    def attested(name: str, sha: str) -> Optional[float]:
+        """L'instant du reçu exact du commit par cet acteur, ou None."""
+        if sha not in stamps:
+            try:
+                row = storage.of(db).provenance.get("commit:" + sha)
+            except Exception:  # noqa: BLE001 - reçu illisible : non attesté
+                row = None
+            stamps[sha] = (float(row["at_ts"]) if row and row.get("at_ts")
+                           and str(row.get("actor") or "").casefold() == name
+                           else None)
+        return stamps[sha]
 
     def authored(actor: str, sha: str) -> bool:
         name = str(actor or "").strip().casefold()
         if not name or name not in periods or not sha:
             return False
-        if sha not in stamps:
-            text = (_read_out(repo, "show", "-s", "--format=%at", sha) or "").strip()
-            stamps[sha] = int(text) if text.isdigit() else None
-        stamp = stamps[sha]
+        stamp = attested(name, sha)
         if stamp is None:
-            return False
-        # la même seconde est ambiguë : une prise de lot ou un verdict de
-        # cette seconde précède le commit (lecture d'avant #11222) ; une
-        # passation de cette seconde le suit (on livre, puis on passe la main)
+            return True
+        # le même instant est ambigu : une prise de lot ou un verdict de cet
+        # instant précède le commit (lecture d'avant #11222) ; une passation
+        # de cet instant le suit (on livre, puis on passe la main)
         for begin, until in periods[name]:
-            if (begin == -inf or int(begin) < stamp) \
-                    and (until == inf or stamp <= int(until)):
-                return not any(begin <= at < stamp + 1
+            if begin < stamp <= until:
+                return not any(begin <= at <= stamp
                                for at in verdicts.get(name, ()))
         return False
     return authored
