@@ -49,6 +49,9 @@
 # Contrat avec le déclencheur : sortie 0 = le geste peut suivre (arrêt ou
 # réveil des agents) ; sortie non nulle = ne pas arrêter les agents, l'état
 # est consigné dans $AMEESH_REPLICATION_VEILLE (/etc/ameesh/mode-veille).
+# #11260 : sortie 3 = sortir --pour NOM en veille, NOM non rattrapée, mais la
+# liste a été rétablie avec une autre candidate non marquée rattrapée ; le
+# retour de NOM n'est pas confirmé (marque et dette conservées, à rejouer).
 #
 # Sauvegarde logique : « entrer » exige un dump de moins de 26 h dans
 # /home/ameesh/sauvegardes (le minuteur ameesh-sauvegarde) ; --sans-sauvegarde
@@ -419,24 +422,28 @@ attendre_tours() {
 # peut disparaître juste après, laissant ANY 1 sans standby (B de revue
 # #8557).
 attendre_rattrapage_non_marque() {
-  local essais=$(( ATTENTE_REVEIL / 2 )) i rattrapes="" nom
-  local -a retenus
+  local essais=$(( ATTENTE_REVEIL / 2 )) i
   (( essais > 0 )) || essais=1
   for ((i = 0; i < essais; i++)); do
-    rattrapes=$(sync_candidats_rattrapes || true)
-    retenus=()
-    while IFS= read -r nom; do
-      [[ -n $nom ]] || continue
-      est_partant "$nom" && continue
-      retenus+=("$nom")
-    done <<< "$rattrapes"
-    if (( ${#retenus[@]} )); then
-      printf '%s\n' "${retenus[@]}"
-      return 0
-    fi
+    rattrapes_non_marques && return 0
     (( i + 1 < essais )) && sleep 2
   done
   return 1
+}
+
+# Une seule lecture, sans attente : imprime les candidates non marquées en flux
+# et rattrapées, ou rend 1 s'il n'y en a aucune.
+rattrapes_non_marques() {
+  local rattrapes nom
+  local -a retenus=()
+  rattrapes=$(sync_candidats_rattrapes || true)
+  while IFS= read -r nom; do
+    [[ -n $nom ]] || continue
+    est_partant "$nom" && continue
+    retenus+=("$nom")
+  done <<< "$rattrapes"
+  (( ${#retenus[@]} )) || return 1
+  printf '%s\n' "${retenus[@]}"
 }
 
 # Attend que NOM précisément soit en flux et rattrapée : c'est la confirmation
@@ -565,6 +572,33 @@ entrer() {
   fi
 }
 
+# Rétablit la liste synchrone au réveil : retire le marqueur de veille, réécrit
+# le fragment, recharge et relit. Pose sync_apres. Si la liste reste vide,
+# revient à l'état veille et échoue (die).
+retablir_liste() {
+  local i apres=""
+  retirer_mode_veille
+  ecrire_fichier "$CONF_FRAGMENT" 0644 "$(fragment_conf)"
+  controler_configuration
+  pg_ctlcluster "$PG_VERSION" main reload
+  log "configuration rechargée (pg_ctlcluster $PG_VERSION main reload)"
+  for ((i = 0; i < 5; i++)); do
+    apres=$(psql_local -tAc 'SHOW synchronous_standby_names' || true)
+    [[ -n $apres ]] && break
+    sleep 1
+  done
+  if [[ -z $apres ]]; then
+    # Revenir à l'état veille plutôt que laisser un marqueur « actif » mentir :
+    # la liste vide est sûre (aucun COMMIT bloqué), la veille sera rejouée.
+    sync_apres=""
+    consigner veille "0" "echec-reveil"
+    ecrire_fichier "$CONF_FRAGMENT" 0644 "$(fragment_conf)"
+    pg_ctlcluster "$PG_VERSION" main reload
+    die "synchronous_standby_names toujours vide après le réveil : état de veille conservé, réplique en flux non confirmée"
+  fi
+  sync_apres=$apres
+}
+
 sortir() {
   exiger_primaire
 
@@ -599,9 +633,24 @@ sortir() {
   if [[ -n $pour ]]; then
     if ! rattrapes=$(attendre_rattrapage_de "$pour"); then
       flux=$(sync_candidats_en_flux || true)
+      # #11260 : NOM ne revient pas (slot perdu, réplique hors flux), mais une
+      # autre candidate non marquée est en flux et rattrapée. Une candidate
+      # non marquée n'est pas en cours d'arrêt (tout arrêt par le worker passe
+      # par entrer --pour, qui la marque) : elle peut porter ANY 1, comme pour
+      # le sortir global. On rétablit donc la liste avec elle au lieu de la
+      # laisser vide sans échéance. Le retour de NOM reste non confirmé : sa
+      # marque et sa dette de sortie sont conservées, et le code 3 fait
+      # rejouer le worker, hors veille cette fois (branche sans geste sur la
+      # liste).
+      if autres=$(rattrapes_non_marques); then
+        retablir_liste
+        consigner actif "0" "reveil-partiel"
+        printf 'ERREUR : %s\n' "retour de $pour non confirmé après ${ATTENTE_REVEIL}s : $pour n'est pas en flux et rattrapée (en flux : ${flux:-aucune}) ; liste synchrone rétablie avec $(printf '%s' "$autres" | paste -sd, -) ($sync_apres) ; sa marque et sa dette de sortie sont conservées" >&2
+        exit 3
+      fi
       sync_apres=""
       consigner veille "0" "reveil-incomplet"
-      die "retour de $pour non confirmé après ${ATTENTE_REVEIL}s : $pour n'est pas en flux et rattrapée (en flux : ${flux:-aucune}) ; liste synchrone laissée vide, sa marque et sa dette de sortie sont conservées"
+      die "retour de $pour non confirmé après ${ATTENTE_REVEIL}s : $pour n'est pas en flux et rattrapée (en flux : ${flux:-aucune}) ; aucune autre réplique non marquée rattrapée : liste synchrone laissée vide, sa marque et sa dette de sortie sont conservées"
     fi
     # B de revue cx2 (#49205) : l'effacement de la marque fait partie de la
     # confirmation. S'il échoue, on échoue avant de rétablir la liste : la
@@ -619,32 +668,11 @@ sortir() {
     die "aucune réplique non marquée rattrapée après ${ATTENTE_REVEIL}s (en flux : ${flux:-aucune}) : liste synchrone laissée vide, marques conservées, agents à vérifier avant de rétablir"
   fi
 
-  retirer_mode_veille
-  ecrire_fichier "$CONF_FRAGMENT" 0644 "$(fragment_conf)"
-  controler_configuration
-  pg_ctlcluster "$PG_VERSION" main reload
-  log "configuration rechargée (pg_ctlcluster $PG_VERSION main reload)"
-
-  apres=""
-  for ((i = 0; i < 5; i++)); do
-    apres=$(psql_local -tAc 'SHOW synchronous_standby_names' || true)
-    [[ -n $apres ]] && break
-    sleep 1
-  done
-  if [[ -z $apres ]]; then
-    # Revenir à l'état veille plutôt que laisser un marqueur « actif » mentir :
-    # la liste vide est sûre (aucun COMMIT bloqué), la veille sera rejouée.
-    sync_apres=""
-    consigner veille "0" "echec-reveil"
-    ecrire_fichier "$CONF_FRAGMENT" 0644 "$(fragment_conf)"
-    pg_ctlcluster "$PG_VERSION" main reload
-    die "synchronous_standby_names toujours vide après le réveil : état de veille conservé, réplique en flux non confirmée"
-  fi
-  sync_apres=$apres
+  retablir_liste
   consigner actif "0" "ok"
 
   log "réveil : réplique(s) rattrapée(s) : $(printf '%s' "$rattrapes" | paste -sd, -)"
-  log "réveil : synchronous_standby_names rétabli : $apres"
+  log "réveil : synchronous_standby_names rétabli : $sync_apres"
   if [[ -n $pour ]]; then
     log "réveil : retour de $pour confirmé, sa marque de partante levée ; les marques des autres hôtes sont conservées"
   else

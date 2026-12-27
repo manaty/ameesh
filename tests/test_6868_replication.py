@@ -1424,23 +1424,107 @@ class ReplicationTest(unittest.TestCase):
     def test_mode_veille_sortir_pour_attend_sa_propre_replique(self):
         # B de revue #8557 : le sortir --pour NOM confirme le retour de NOM
         # lui-même. Une autre réplique rattrapée ne suffit pas à confirmer ce
-        # retour : la liste reste vide et la veille est rejouée.
+        # retour : le geste échoue et la dette est rejouée. #11260 : la liste
+        # est en revanche rétablie avec cette autre réplique (non marquée),
+        # au lieu de rester vide sans échéance (code 3).
         env = self.hub_primaire(tours=0)
         self.run_script("mode-veille.sh", "entrer", env=env)
         self.flux([["ameesh-agents-2", "streaming", "quorum",
                     "0/5000000", "0/5000000"]], flush="0/5000000")
         resultat = self.run_script("mode-veille.sh", "sortir",
                                    "--pour", "ameesh-agents-1", env=env,
-                                   attendu=1)
+                                   attendu=3)
         self.assertIn("retour de ameesh-agents-1 non confirmé",
                       resultat.stderr)
-        self.assertEqual(self.etat_veille_champs()["mode"], "veille")
-        self.assertIn("synchronous_standby_names = ''",
+        self.assertIn("liste synchrone rétablie avec ameesh-agents-2",
+                      resultat.stderr)
+        champs = self.etat_veille_champs()
+        self.assertEqual(champs["mode"], "actif")
+        self.assertEqual(champs["resultat"], "reveil-partiel")
+        self.assertIn("synchronous_standby_names = 'ANY 1",
                       self.fragment().read_text(encoding="utf-8"))
         self.run_script("mode-veille.sh", "sortir",
                         "--pour", "ameesh-agents-2", env=env)
         self.assertIn("synchronous_standby_names = 'ANY 1",
                       self.fragment().read_text(encoding="utf-8"))
+
+    def test_11260_sortir_pour_absente_retablit_avec_l_autre(self):
+        # #11260 : AG1 s'arrête (entrer --pour, AG2 en retard : liste vidée),
+        # puis AG1 ne revient pas (slot perdu) alors qu'AG2 est rattrapée et
+        # non marquée. Le sortir --pour AG1 rétablit la liste avec AG2, garde
+        # la marque d'AG1 (dette conservée) et rend 3.
+        env = self.hub_primaire(tours=0)
+        self.flux([["ameesh-agents-1", "streaming", "quorum",
+                    "0/5000000", "0/5000000"],
+                   ["ameesh-agents-2", "streaming", "quorum",
+                    "0/4000000", "0/4000000"]], flush="0/5000000")
+        self.run_script("mode-veille.sh", "entrer",
+                        "--pour", "ameesh-agents-1", env=env)
+        self.assertEqual(self.etat_veille_champs()["mode"], "veille")
+        self.assertEqual(self.partants_texte(), "ameesh-agents-1\n")
+        self.flux([["ameesh-agents-2", "streaming", "quorum",
+                    "0/5000000", "0/5000000"]], flush="0/5000000")
+        resultat = self.run_script("mode-veille.sh", "sortir",
+                                   "--pour", "ameesh-agents-1", env=env,
+                                   attendu=3)
+        self.assertIn("liste synchrone rétablie avec ameesh-agents-2",
+                      resultat.stderr)
+        self.assertIn("sa marque et sa dette de sortie sont conservées",
+                      resultat.stderr)
+        self.assertEqual(self.partants_texte(), "ameesh-agents-1\n")
+        champs = self.etat_veille_champs()
+        self.assertEqual(champs["mode"], "actif")
+        self.assertEqual(champs["resultat"], "reveil-partiel")
+        self.assertIn("synchronous_standby_names = 'ANY 1",
+                      self.fragment().read_text(encoding="utf-8"))
+        self.assertNotEqual(
+            (self.state / "params" / "synchronous_standby_names")
+            .read_text(encoding="utf-8"), "")
+        # Rejeu du worker, hors veille désormais : échoue (AG1 toujours
+        # absente), marque conservée, liste intacte.
+        rejeu = self.run_script("mode-veille.sh", "sortir",
+                                "--pour", "ameesh-agents-1", env=env,
+                                attendu=1)
+        self.assertIn("mode veille inactif", rejeu.stderr)
+        self.assertEqual(self.partants_texte(), "ameesh-agents-1\n")
+        self.assertIn("synchronous_standby_names = 'ANY 1",
+                      self.fragment().read_text(encoding="utf-8"))
+        # AG1 revient enfin : sa marque est levée.
+        self.flux([["ameesh-agents-1", "streaming", "quorum",
+                    "0/5000000", "0/5000000"],
+                   ["ameesh-agents-2", "streaming", "quorum",
+                    "0/5000000", "0/5000000"]], flush="0/5000000")
+        self.run_script("mode-veille.sh", "sortir",
+                        "--pour", "ameesh-agents-1", env=env)
+        self.assertFalse(self.partants().exists())
+
+    def test_11260_sortir_pour_sans_autre_rattrapee_laisse_vide(self):
+        # #11260 : aucune autre réplique non marquée rattrapée (AG2 marquée,
+        # donc peut-être en cours d'arrêt) : comportement inchangé, liste vide.
+        env = self.hub_primaire(tours=0)
+        self.flux([["ameesh-agents-1", "streaming", "quorum",
+                    "0/5000000", "0/5000000"],
+                   ["ameesh-agents-2", "streaming", "quorum",
+                    "0/5000000", "0/5000000"]], flush="0/5000000")
+        self.run_script("mode-veille.sh", "entrer",
+                        "--pour", "ameesh-agents-2", env=env)
+        self.run_script("mode-veille.sh", "entrer",
+                        "--pour", "ameesh-agents-1", env=env)
+        self.assertEqual(self.etat_veille_champs()["mode"], "veille")
+        self.flux([["ameesh-agents-2", "streaming", "quorum",
+                    "0/5000000", "0/5000000"]], flush="0/5000000")
+        resultat = self.run_script("mode-veille.sh", "sortir",
+                                   "--pour", "ameesh-agents-1", env=env,
+                                   attendu=1)
+        self.assertIn("aucune autre réplique non marquée rattrapée",
+                      resultat.stderr)
+        champs = self.etat_veille_champs()
+        self.assertEqual(champs["mode"], "veille")
+        self.assertEqual(champs["resultat"], "reveil-incomplet")
+        self.assertIn("synchronous_standby_names = ''",
+                      self.fragment().read_text(encoding="utf-8"))
+        self.assertEqual(sorted(self.partants_texte().split()),
+                         ["ameesh-agents-1", "ameesh-agents-2"])
 
     def test_mode_veille_verrou_tenu_refuse_sans_attente(self):
         # B1 de revue #8557 : le verrou tenu est refusé vite par défaut, pour
