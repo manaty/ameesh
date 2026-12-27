@@ -16,6 +16,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import types
@@ -751,9 +752,17 @@ class WitnessTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.script = os.path.join(WITNESS_DIR, "preuve-isolation-comptes.sh")
+        # Le script appelle `python3` du PATH : en CI, les parts psycopg
+        # lancent les tests par `.venv-ci/bin/python` (PyYAML présent) mais
+        # le `python3` du PATH est celui du système (sans PyYAML), et le pod
+        # de connexion n'était alors pas rendu (4 pods au lieu de 5). On
+        # place l'interpréteur des tests en tête du PATH du script.
+        env = dict(os.environ)
+        env["PATH"] = os.pathsep.join(
+            [os.path.dirname(sys.executable), env.get("PATH", "")])
         cls.rendu = subprocess.run(
             [cls.script, "--render-only"], check=True, text=True,
-            capture_output=True)
+            capture_output=True, env=env)
         cls.docs = [d for d in yaml.safe_load_all(cls.rendu.stdout) if d]
 
     def of_kind(self, kind):
