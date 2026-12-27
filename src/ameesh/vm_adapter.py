@@ -1511,7 +1511,19 @@ def tick_host(cfg, db, policy, host, provider, *, probe=run_probe, evidence=None
                 and control.get('mode') not in ('draining', 'returning')
                 and (control.get('standby_entered_ts') is not None
                      or control.get('standby_exit_failed_ts') is not None)):
-            return standby_exit(db, policy, host, probe, prefix='inactive')
+            replayed = standby_exit(db, policy, host, probe, prefix='inactive')
+            if not replayed.endswith(WAITS_OTHER):
+                return replayed
+            result = replayed
+        # #11262: a healthy replica restores an empty list while another
+        # replica stays in its release (stopped, or stuck there): no other
+        # gesture would, the stopped one's exit waits for its own return.
+        if (result == 'inactive' or result.endswith(WAITS_OTHER)) \
+                and control.get('mode') not in ('draining', 'returning') \
+                and control.get('claims_open') \
+                and other_replica_in_release(db, policy, host) \
+                and synchronous_list_empty(db):
+            return restore_list_with(db, policy, host, probe)
     return result
 
 
@@ -1777,6 +1789,67 @@ def replicas_back(db, policy):
     return True
 
 
+WAITS_OTHER = '; standby exit waits for the other replica'
+
+
+def other_replica_in_release(db, policy, host):
+    """#11262: another replica target is in its release (gates closed, or a
+    release or return not completed) and its standby entry is recorded: the
+    hub may hold the standby mode for it."""
+    controls = {c['host']: c for c in storage.of(db).host_lifecycle.listing()}
+    for name, target in policy['targets'].items():
+        if name == host or not target.get('replica'):
+            continue
+        control = controls.get(name)
+        if control and control.get('standby_entered_ts') is not None \
+                and (not control['claims_open']
+                     or control['mode'] in ('draining', 'returning')):
+            return True
+    return False
+
+
+def synchronous_list_empty(db):
+    """#11262: the hub's `synchronous_standby_names` reads empty. The worker's
+    connection is to the primary; an unreadable value is never read as empty
+    (no gesture: the safe side)."""
+    try:
+        rows = db.query('SHOW synchronous_standby_names')
+    except Exception:
+        return False
+    if not rows:
+        return False
+    value = next(iter(rows[0].values()), None)
+    return value is not None and not str(value).strip()
+
+
+def restore_list_with(db, policy, host, probe):
+    """#11262: `sortir --pour <host>` from a healthy replica while another one
+    is in its release and the list is empty.
+
+    In standby mode the script confirms `host` (in flux and caught up), clears
+    only its own mark and restores ANY 1 with it; the stopped replica keeps
+    its mark and its exit debt (#8557). A healthy replica has no exit debt of
+    its own here, so a failure records none and raises no alert (the stopped
+    replica's alert already stands); the next idle tick tries again. Runs in
+    `host`'s own tick, after its release check: its own `entrer` cannot run
+    concurrently (one worker, `worker_lock`)."""
+    argv = policy['targets'][host]['standby_exit_argv']
+    timeout = policy['standby_timeout_s']
+    if probe is run_probe:
+        ok = standby_exit_probe(argv, timeout, host=host)
+    else:
+        ok = probe(argv, timeout)
+    if not ok:
+        return 'inactive; synchronous list restore failed (another replica in release)'
+    with db.transaction() as tx:
+        Queue(tx).note_standby_exit_ok(host)
+    if synchronous_list_empty(db):
+        # Outside standby mode the script confirms `host` without touching
+        # the list: say so rather than claim a restore.
+        return 'inactive; standby exit ran, synchronous list still empty'
+    return 'inactive; synchronous list restored (another replica in release)'
+
+
 def standby_exit(db, policy, host, probe, *, prefix='ready'):
     """#8420/#8459: `mode-veille.sh sortir --pour <host>` once every replica is back.
 
@@ -1797,7 +1870,7 @@ def standby_exit(db, policy, host, probe, *, prefix='ready'):
     mark: the debt is then kept and replayed, so a mark never outlives the debt
     that carries its retry."""
     if not replicas_back(db, policy):
-        return prefix + '; standby exit waits for the other replica'
+        return prefix + WAITS_OTHER
     argv = policy['targets'][host]['standby_exit_argv']
     timeout = policy['standby_timeout_s']
     if probe is run_probe:

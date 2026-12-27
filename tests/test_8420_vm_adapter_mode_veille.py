@@ -354,6 +354,76 @@ class ExitTest(Base):
         self.probe.return_value = True
         self.assertEqual(self.tick(), 'inactive; standby exited')
 
+    # -- #11262: a healthy replica restores the list while the other stays out -
+    def other_in_standby(self):
+        """`other` stopped in its release, its standby entry recorded."""
+        self.other('draining', False)
+        self.db.execute("UPDATE host_lifecycle SET standby_entered_at=clock_timestamp() "
+                        "WHERE host='other'")
+
+    def healthy(self):
+        self.assertEqual(self.returned(), 'ready; standby exited')
+        self.available()
+        self.probe.reset_mock()
+
+    def tick_with_list(self, *empty):
+        with mock.patch('ameesh.vm_adapter.synchronous_list_empty', side_effect=list(empty)):
+            return self.tick()
+
+    def test_11262_healthy_replica_restores_an_empty_list(self):
+        self.healthy()
+        self.other_in_standby()
+        self.assertEqual(self.tick_with_list(True, False),
+                         'inactive; synchronous list restored (another replica in release)')
+        self.assertEqual(self.argvs(), [['/sortir']])
+        self.assertIsNone(self.control_of('burst')['standby_exit_failed_ts'])
+        # The stopped replica keeps its debt: only its own return clears it.
+        self.assertIsNotNone(self.control_of('other')['standby_entered_ts'])
+
+    def test_11262_no_gesture_when_the_list_is_set(self):
+        self.healthy()
+        self.other_in_standby()
+        self.assertEqual(self.tick_with_list(False), 'inactive')
+        self.assertEqual(self.probe.call_args_list, [])
+
+    def test_11262_no_gesture_without_a_standby_entry_elsewhere(self):
+        self.healthy()
+        self.other('draining', False)
+        self.assertEqual(self.tick_with_list(True), 'inactive')
+        self.assertEqual(self.probe.call_args_list, [])
+
+    def test_11262_failure_records_no_debt_and_no_alert(self):
+        self.healthy()
+        self.other_in_standby()
+        self.failing_exit()
+        self.assertEqual(self.tick_with_list(True),
+                         'inactive; synchronous list restore failed (another replica in release)')
+        burst = self.control_of('burst')
+        self.assertIsNone(burst['standby_entered_ts'])
+        self.assertIsNone(burst['standby_exit_failed_ts'])
+        self.assertEqual(self.events(), [])
+
+    def test_11262_still_empty_is_not_claimed_restored(self):
+        self.healthy()
+        self.other_in_standby()
+        self.assertEqual(self.tick_with_list(True, True),
+                         'inactive; standby exit ran, synchronous list still empty')
+
+    def test_11262_own_debt_waiting_falls_through_to_the_restore(self):
+        # burst owes its own exit, but the other replica is in its release:
+        # the debt replay waits, the restore path still runs and, on success,
+        # confirms burst (its debt is cleared).
+        self.failing_exit()
+        self.assertEqual(self.returned(), 'ready; standby exit failed (synchronous list left empty)')
+        self.available()
+        self.other_in_standby()
+        self.probe.side_effect = None
+        self.probe.return_value = True
+        self.probe.reset_mock()
+        self.assertEqual(self.tick_with_list(True, False),
+                         'inactive; synchronous list restored (another replica in release)')
+        self.assertIsNone(self.control_of('burst')['standby_exit_failed_ts'])
+
     def test_success_clears_only_its_own_debt(self):
         # B de revue #8557 : le succès d'un sortir --pour ne confirme que son
         # hôte. La dette de l'autre réplique reste, sinon sa marque de partante
