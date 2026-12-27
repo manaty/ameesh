@@ -1830,20 +1830,41 @@ def restore_list_with(db, policy, host, probe):
     only its own mark and restores ANY 1 with it; the stopped replica keeps
     its mark and its exit debt (#8557). A healthy replica has no exit debt of
     its own here, so a failure records none and raises no alert (the stopped
-    replica's alert already stands); the next idle tick tries again. Runs in
-    `host`'s own tick, after its release check: its own `entrer` cannot run
-    concurrently (one worker, `worker_lock`)."""
+    replica's alert already stands); the next idle tick tries again.
+
+    B de revue cx2 (#11262): the gesture runs under `host`'s worker lock and
+    host gate, with its lifecycle row locked, and every condition is read
+    again there. A release of `host` (gates closed, drain or stop request,
+    `entrer`) is fenced by the same gate and row: it cannot start between the
+    check and `sortir`, so a late `sortir` never clears a fresh mark nor
+    restores the list on a replica about to stop. A busy gate defers to the
+    next tick."""
     argv = policy['targets'][host]['standby_exit_argv']
     timeout = policy['standby_timeout_s']
-    if probe is run_probe:
-        ok = standby_exit_probe(argv, timeout, host=host)
-    else:
-        ok = probe(argv, timeout)
-    if not ok:
-        return 'inactive; synchronous list restore failed (another replica in release)'
     with db.transaction() as tx:
-        Queue(tx).note_standby_exit_ok(host)
-    if synchronous_list_empty(db):
+        q = Queue(tx)
+        if not q.worker_lock(host):
+            return 'inactive; synchronous list restore deferred (worker lock busy)'
+        try:
+            control = q.lock(host, try_gate=True)
+        except GateBusy:
+            return 'inactive; synchronous list restore deferred (host gate busy)'
+        if (not control or not control.get('claims_open')
+                or control.get('mode') in ('draining', 'returning')
+                or q.pending(host)):
+            return 'inactive; synchronous list restore skipped (host leaving)'
+        if not (other_replica_in_release(tx, policy, host)
+                and synchronous_list_empty(tx)):
+            return 'inactive'
+        if probe is run_probe:
+            ok = standby_exit_probe(argv, timeout, host=host)
+        else:
+            ok = probe(argv, timeout)
+        if not ok:
+            return 'inactive; synchronous list restore failed (another replica in release)'
+        q.note_standby_exit_ok(host)
+        still_empty = synchronous_list_empty(tx)
+    if still_empty:
         # Outside standby mode the script confirms `host` without touching
         # the list: say so rather than claim a restore.
         return 'inactive; standby exit ran, synchronous list still empty'

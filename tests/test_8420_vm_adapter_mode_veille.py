@@ -373,7 +373,7 @@ class ExitTest(Base):
     def test_11262_healthy_replica_restores_an_empty_list(self):
         self.healthy()
         self.other_in_standby()
-        self.assertEqual(self.tick_with_list(True, False),
+        self.assertEqual(self.tick_with_list(True, True, False),
                          'inactive; synchronous list restored (another replica in release)')
         self.assertEqual(self.argvs(), [['/sortir']])
         self.assertIsNone(self.control_of('burst')['standby_exit_failed_ts'])
@@ -396,7 +396,7 @@ class ExitTest(Base):
         self.healthy()
         self.other_in_standby()
         self.failing_exit()
-        self.assertEqual(self.tick_with_list(True),
+        self.assertEqual(self.tick_with_list(True, True),
                          'inactive; synchronous list restore failed (another replica in release)')
         burst = self.control_of('burst')
         self.assertIsNone(burst['standby_entered_ts'])
@@ -406,7 +406,7 @@ class ExitTest(Base):
     def test_11262_still_empty_is_not_claimed_restored(self):
         self.healthy()
         self.other_in_standby()
-        self.assertEqual(self.tick_with_list(True, True),
+        self.assertEqual(self.tick_with_list(True, True, True),
                          'inactive; standby exit ran, synchronous list still empty')
 
     def test_11262_own_debt_waiting_falls_through_to_the_restore(self):
@@ -420,9 +420,43 @@ class ExitTest(Base):
         self.probe.side_effect = None
         self.probe.return_value = True
         self.probe.reset_mock()
-        self.assertEqual(self.tick_with_list(True, False),
+        self.assertEqual(self.tick_with_list(True, True, False),
                          'inactive; synchronous list restored (another replica in release)')
         self.assertIsNone(self.control_of('burst')['standby_exit_failed_ts'])
+
+    def test_11262_revalidates_under_the_gate_a_release_that_started(self):
+        # B de revue cx2 : entre la lecture du contrôle après le tick et le
+        # geste, la libération de burst a commencé (portes fermées, demande
+        # de vidange). Le geste relit tout sous la porte et s'abstient.
+        self.healthy()
+        self.other_in_standby()
+        self.db.execute("UPDATE host_lifecycle SET mode='draining',claims_open=false "
+                        "WHERE host='burst'")
+        with mock.patch('ameesh.vm_adapter.storage.of', return_value=self.store), \
+                mock.patch('ameesh.vm_adapter.synchronous_list_empty', return_value=True):
+            self.assertEqual(vm.restore_list_with(self.db, self.policy, 'burst', self.probe),
+                             'inactive; synchronous list restore skipped (host leaving)')
+        self.assertEqual(self.probe.call_args_list, [])
+
+    def test_11262_pending_request_skips_the_restore(self):
+        self.healthy()
+        self.other_in_standby()
+        with mock.patch('ameesh.vm_adapter.storage.of', return_value=self.store), \
+                mock.patch('ameesh.vm_adapter.synchronous_list_empty', return_value=True), \
+                mock.patch.object(vm.Queue, 'pending', return_value=[{'state': 'draining'}]):
+            self.assertEqual(vm.restore_list_with(self.db, self.policy, 'burst', self.probe),
+                             'inactive; synchronous list restore skipped (host leaving)')
+        self.assertEqual(self.probe.call_args_list, [])
+
+    def test_11262_busy_gate_defers(self):
+        self.healthy()
+        self.other_in_standby()
+        with mock.patch('ameesh.vm_adapter.storage.of', return_value=self.store), \
+                mock.patch('ameesh.vm_adapter.synchronous_list_empty', return_value=True), \
+                mock.patch.object(vm.Queue, 'lock', side_effect=vm.GateBusy()):
+            self.assertEqual(vm.restore_list_with(self.db, self.policy, 'burst', self.probe),
+                             'inactive; synchronous list restore deferred (host gate busy)')
+        self.assertEqual(self.probe.call_args_list, [])
 
     def test_success_clears_only_its_own_debt(self):
         # B de revue #8557 : le succès d'un sortir --pour ne confirme que son
