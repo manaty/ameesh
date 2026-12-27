@@ -2740,6 +2740,18 @@ def _poweroff_since(row, observation):
     return since
 
 
+def _error_cause(error) -> str | None:
+    """#11233: the stable cause of a hook failure, for the alert identity.
+
+    The recorded error is the adapter's message; its head (exception class or
+    first clause, before `:`) names the cause, the tail may carry a pid, a
+    duration or a connection detail that changes from one retry to the next."""
+    text = " ".join(str(error or "").split())
+    if not text:
+        return None
+    return text.split(":", 1)[0].strip()[:80] or None
+
+
 def alerts(cfg, db, now, *, listing=None, orchestrators=()):
     """Agent-facing warnings derived from the durable release controls."""
     from .exploitation import _alert
@@ -2799,29 +2811,14 @@ def alerts(cfg, db, now, *, listing=None, orchestrators=()):
                               host=host, mode=control.get("mode"),
                               orchestrators=list(orchestrators)))
             continue
-        if control.get("release_error_ts"):
-            since = (control.get("release_error_since_ts")
-                     or control["release_error_ts"])
-            detail = ("Host %s: lifecycle hook failed for %s (generation %s): %s. "
-                      "Previous acknowledged state kept (%s); claims %s; no new lease "
-                      "is accepted. Fix the adapter, then the scanner retries every %gs "
-                      "(or `ameesh host undrain %s`)." % (
-                          host, control.get("release_error_state") or "?",
-                          control.get("generation"), control.get("release_error"),
-                          control.get("hook_state") or "none",
-                          "open" if control.get("claims_open") else "closed",
-                          float(cfg.host_release_retry), host))
-            out.append(_alert("host_release_failed", None, since,
-                              max(0.0, now - since), 0.0, detail,
-                              host=host, state=control.get("release_error_state"),
-                              generation=control.get("generation"),
-                              orchestrators=list(orchestrators)))
-            continue
         # #8459: #8420 empties the hub's synchronous list before halting a
         # replica; a failed `sortir` leaves it empty (safe: no COMMIT blocks,
         # but synchronous durability is degraded). The VM adapter records the
         # debt and replays `sortir` at each tick; this alert is its stable
         # signal, and it clears when the replay (or an operator) succeeds.
+        # #11233: read before the hook failure below, which ends the pass for
+        # this host: the two debts coexist, and hiding this one every other
+        # tick re-opened its brief to the design role at each return.
         failed = resources.finite_float(control.get("standby_exit_failed_ts"))
         if failed is not None:
             detail = ("Host %s: the standby exit (`mode-veille.sh sortir`) failed "
@@ -2841,6 +2838,26 @@ def alerts(cfg, db, now, *, listing=None, orchestrators=()):
                               host=host, generation=control.get("generation"),
                               release_epoch=control.get("release_epoch"),
                               orchestrators=list(orchestrators)))
+        if control.get("release_error_ts"):
+            since = (control.get("release_error_since_ts")
+                     or control["release_error_ts"])
+            detail = ("Host %s: lifecycle hook failed for %s (generation %s): %s. "
+                      "Previous acknowledged state kept (%s); claims %s; no new lease "
+                      "is accepted. Fix the adapter, then the scanner retries every %gs "
+                      "(or `ameesh host undrain %s`)." % (
+                          host, control.get("release_error_state") or "?",
+                          control.get("generation"), control.get("release_error"),
+                          control.get("hook_state") or "none",
+                          "open" if control.get("claims_open") else "closed",
+                          float(cfg.host_release_retry), host))
+            out.append(_alert("host_release_failed", None, since,
+                              max(0.0, now - since), 0.0, detail,
+                              host=host, state=control.get("release_error_state"),
+                              generation=control.get("generation"),
+                              release_epoch=control.get("release_epoch"),
+                              cause=_error_cause(control.get("release_error")),
+                              orchestrators=list(orchestrators)))
+            continue
         # #5932: a queued adapter request is a normal asynchronous wait, not a
         # failure. Only a durable poweroff intent that stops progressing (or a
         # queued request whose wave no longer matches the control) names the
