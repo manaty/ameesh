@@ -26,6 +26,10 @@ auteurs, avec les mêmes exceptions du canon §2 :
   classe du lot ne change pas. #6103 : l'adaptation de test d'un **tiers**
   (ni référence ni relecteur, canon §2 « adaptation de test : aucun avis »)
   suit la même exception quand tous ses commits survivants sont des tests ;
+  un commit écrit par un agent qui tenait déjà le lot, sans verdict de sa
+  part avant ce commit, est un commit d'auteur, jamais une correction de
+  tiers ou de relecteur (#11222) : une réassignation ultérieure, sans
+  nouveau commit, ne change ni les auteurs ni les corrections ;
 * une réécriture d'historique **à contenu identique** n'efface pas la
   provenance (#2924) : les auteurs des gels antérieurs du même lot dont le
   contenu subsiste restent auteurs de la tête. Une consolidation sur une cible
@@ -126,6 +130,7 @@ from typing import Callable, Mapping, Optional, Sequence
 
 from . import (canon, fetch_cache, grep_cache, plan_git, registry, review_lot,
                review_provenance, storage)
+from .storage import interface
 from .deadline import Deadline
 
 #: #3974 : échéance du balayage d'auctorialité, posée par l'appelant borné
@@ -1153,6 +1158,148 @@ def _freeze_actor(db, milestone: Optional[Mapping],
     if not actor:
         return None
     return actor, _family(receipt.get("harness"), families)
+
+
+#: #11222 : les notes de journal qui changent le détenteur d'un lot. Prise :
+#: attribution, création, délégation (`interface.ASSIGN_NOTE_PREFIXES`,
+#: preneur en tête), attribution au panier (`basket_assign.NOTE`), prises
+#: spontanées et reprise sur pause budget (preneur après « par »), délégation
+#: échue rendue au délégant ; rendu : `interface.RETURNED_NOTE` et le rendu
+#: sur pause budget (`handoff.RETURN_NOTE`), libération d'occupation
+#: (`work_footprints.release`, l'assigné rendu nommé). Un nom peut porter `:`
+#: (`human:<id>`) : seul un `:` suivi d'une espace ou en fin de texte le
+#: termine (« by ameesh: raison »).
+_NAME = r"([^\s,;()]+?)(?=:?(?:\s|$|[,;()]))"
+_TAKES = (
+    re.compile(r"^(?:assigned to|delegated to|created and assigned to) " + _NAME),
+    re.compile(r"^assigné à la création \(#\d+\) : " + _NAME),
+    re.compile(r"^assigné à (?!la création)" + _NAME),
+    re.compile(r"^(?:%s) par %s" % ("|".join(re.escape(prefix) for prefix in (
+        interface.LOT_TAKE_NOTE, interface.AUTO_TAKE_NOTE,
+        interface.HANDOFF_NOTE)), _NAME)),
+    re.compile(r"^delegation expired: back to " + _NAME),
+)
+_BEFORE = re.compile(r"\(before: " + _NAME)
+_RELEASED = re.compile(r"^occupation released by .*?, assignee " + _NAME + r" → none")
+#: le détenteur en pause budget, cédant de `handoff.handoff_note` et
+#: `handoff.return_note`
+_PAUSED = re.compile(r" : " + _NAME + r" est en pause budget")
+
+
+def _handover(note: str) -> Optional[tuple]:
+    """#11222 : `(preneur, cédant)` d'une note qui change le détenteur (preneur
+    vide pour un rendu à la file), None pour toute autre note. Le cédant se
+    lit sur `(before: …)` (`interface.returned_from` pour un rendu) ou sur le
+    détenteur en pause budget ; vide sinon."""
+    from . import handoff
+
+    text = str(note or "").strip()
+
+    def giver() -> str:
+        found = _BEFORE.search(text) or _PAUSED.search(text)
+        name = found.group(1).casefold() if found else ""
+        return "" if name in ("none", "nobody") else name
+
+    if text.startswith((interface.RETURNED_NOTE, handoff.RETURN_NOTE)):
+        return ("", giver())
+    released = _RELEASED.match(text)
+    if released:
+        name = released.group(1).casefold()
+        return ("", "" if name in ("none", "nobody") else name)
+    for pattern in _TAKES:
+        match = pattern.match(text)
+        if match:
+            return (match.group(1).casefold(), giver())
+    return None
+
+
+def _holder_commits(db, item: Mapping, repo: str):
+    """#11222 : `(acteur, sha) -> bool`, vrai pour un commit d'auteur d'un
+    détenteur du lot.
+
+    Le rôle se lit à l'instant **attesté** du commit, celui de son reçu exact
+    (`provenance_receipts.at`, écrit par le hook au moment du commit), jamais
+    à la date d'auteur Git (réglable par qui commite, avis cx2) ni à
+    l'assignation courante. Les périodes de détention se rejouent dans le
+    journal (`_handover`) : une prise ouvre celle du preneur et ferme celle
+    du détenteur d'avant, un rendu à la file ferme celle du détenteur (qui
+    reste auteur de ses commits passés). Le détenteur de départ, avant la
+    première note, est le cédant de cette note `(before: …)` ; sans aucune
+    note de passation, l'assigné courant tient le lot depuis toujours. Un
+    assigné pris par une note illisible n'a pas de période inventée.
+    Le commit est d'auteur quand il tombe dans une période de son acteur,
+    sans verdict de cet acteur dans cette période avant lui. Une correction
+    écrite hors détention reste une correction, même si le lot est confié
+    ensuite à son auteur ; un verdict rendu avant la détention n'interdit pas
+    les commits d'auteur qui suivent (avis cx2/docs-01). Sans instant attesté
+    (pas de reçu exact de cet acteur), faux : la lecture d'avant #11222, la
+    même avant et après toute attribution (avis cx2 sur b9efb61f2917).
+    Journal illisible : faux aussi."""
+    lot = int((item or {}).get("id") or 0)
+    inf = float("inf")
+    periods: dict[str, list[list[float]]] = {}
+    verdicts: dict[str, list[float]] = {}
+    try:
+        store = storage.of(db).work
+        holder, seen = "", False
+        for event in reversed(store.events(lot, None) or []):
+            change = _handover(event.get("note"))
+            if change is None:
+                continue
+            at = float(event.get("created_ts") or 0.0)
+            taker, giver = change
+            if not seen and giver:
+                # de départ ; `assigned to X (before: X)` (exception §4 posée
+                # sur un lot créé assigné) le garde sans le rouvrir
+                periods.setdefault(giver, []).append([-inf, inf])
+                holder = giver
+            seen = True
+            if holder == taker:
+                continue
+            if holder:
+                periods[holder][-1][1] = at
+            holder = taker
+            if taker:
+                periods.setdefault(taker, []).append([at, inf])
+        for row in store.milestones(lot, None) or []:
+            if row.get("kind") == "verdict" and row.get("actor"):
+                verdicts.setdefault(str(row["actor"]).casefold(), []).append(
+                    float(row.get("at_ts") or 0.0))
+    except Exception:  # noqa: BLE001 - journal illisible : aucun détenteur daté
+        return lambda actor, sha: False
+    current = str((item or {}).get("assignee") or "").strip().casefold()
+    if current and not seen:
+        periods[current] = [[-inf, inf]]          # assigné dès la création
+    stamps: dict[str, Optional[float]] = {}
+
+    def attested(name: str, sha: str) -> Optional[float]:
+        """L'instant du reçu exact du commit par cet acteur, ou None."""
+        if sha not in stamps:
+            try:
+                row = storage.of(db).provenance.get("commit:" + sha)
+            except Exception:  # noqa: BLE001 - reçu illisible : non attesté
+                row = None
+            stamps[sha] = (float(row["at_ts"]) if row and row.get("at_ts")
+                           and str(row.get("actor") or "").casefold() == name
+                           else None)
+        return stamps[sha]
+
+    def authored(actor: str, sha: str) -> bool:
+        name = str(actor or "").strip().casefold()
+        if not name or name not in periods or not sha:
+            return False
+        stamp = attested(name, sha)
+        if stamp is None:
+            return False
+        # le même instant est ambigu : une prise de lot ou un verdict de cet
+        # instant précède le commit (lecture d'avant #11222) ; une passation
+        # de cet instant le suit (on livre, puis on passe la main)
+        for begin, until in periods[name]:
+            if begin < stamp <= until:
+                return not any(begin <= at <= stamp
+                               for at in verdicts.get(name, ()))
+        return False
+    return authored
 
 
 def _unreceived_role(actor: str, author_name: str, reviewers) -> str:
@@ -4656,6 +4803,8 @@ def _prior_reading(db, item: Mapping, freeze: Mapping, commits: Sequence[str],
     author_name = str(reference.get("name") or "").strip()
     author_family = str(reference.get("family") or "")
     reviewers = designated_reviewers(db, item, freeze, author_name)
+    # #11222 : un commit d'un détenteur du lot, à l'instant du commit
+    holder_authored = _holder_commits(db, item, repo)
     by_name: dict[str, set] = {}
     written: dict[str, list] = {}
     review_commits: dict[str, list] = {}
@@ -4721,14 +4870,17 @@ def _prior_reading(db, item: Mapping, freeze: Mapping, commits: Sequence[str],
                           if str(value or "").strip()}
                 if row["family"]:
                     values.add(str(row["family"]))
-                if row["role"] == "reviewer":
+                role = row["role"]
+                if role == "reviewer" and holder_authored(actor, sha):
+                    role = "third"                # #11222
+                if role == "reviewer":
                     review_commits.setdefault(actor, []).append(
                         (sha, row["family"]))
                     review_families.setdefault(actor, {}).setdefault(
                         sha, set()).update(values)
                 else:
                     by_name.setdefault(actor, set()).update(values)
-                    if row["role"] == "third":
+                    if role == "third":
                         third_commits.setdefault(actor, []).append(
                             (sha, row["family"]))
                         review_families.setdefault(actor, {}).setdefault(
@@ -4740,7 +4892,8 @@ def _prior_reading(db, item: Mapping, freeze: Mapping, commits: Sequence[str],
             continue
         proven = _family(receipt.get("harness"), families)
         written.setdefault(actor, []).append(sha)
-        if actor != author_name and actor in reviewers:
+        if actor != author_name and actor in reviewers \
+                and not holder_authored(actor, sha):
             review_commits.setdefault(actor, []).append((sha, proven))
         else:
             by_name.setdefault(actor, set()).add(proven)
@@ -4748,10 +4901,12 @@ def _prior_reading(db, item: Mapping, freeze: Mapping, commits: Sequence[str],
                 third_commits.setdefault(actor, []).append((sha, proven))
     # #6103 : l'adaptation de test d'un tiers est lue comme dans `reading` :
     # tests seuls, elle devient une correction `test_only` (exclusion par le
-    # nom, via `_prior_correctors`), pas un auteur du gel antérieur.
+    # nom, via `_prior_correctors`), pas un auteur du gel antérieur. #11222 :
+    # un commit écrit en détenteur du lot n'est jamais ce tiers.
     for actor, entries in third_commits.items():
         if (author_name and actor.casefold() == author_name.casefold()) \
-                or actor in review_commits:
+                or actor in review_commits \
+                or any(holder_authored(actor, sha) for sha, _ in entries):
             continue
         if _test_only_correction(repo, entries, str(item.get("app") or "")):
             by_name.pop(actor, None)
@@ -7154,6 +7309,8 @@ def reading(db, item: Mapping, milestone: Optional[Mapping],
     author_name = str((reference or {}).get("name") or "").strip()
     author_family = str((reference or {}).get("family") or "")
     reviewers = designated_reviewers(db, item, milestone, author_name)
+    # #11222 : un commit d'un détenteur du lot, à l'instant du commit
+    holder_authored = _holder_commits(db, item, repo)
     by_name: dict[str, set] = {}
     #: #9758 : familles de la **référence** (trace du gel, reçu du jalon),
     #: séparées des preuves des commits de la plage. Elles ne s'attachent
@@ -7252,7 +7409,10 @@ def reading(db, item: Mapping, milestone: Optional[Mapping],
                           if str(value or "").strip()}
                 if row["family"]:
                     values.add(str(row["family"]))
-                if row["role"] == "reviewer":
+                role = row["role"]
+                if role == "reviewer" and holder_authored(actor, sha):
+                    role = "third"                # #11222
+                if role == "reviewer":
                     review_commits.setdefault(actor, []).append(
                         (sha, row["family"]))
                     review_families.setdefault(actor, {}).setdefault(
@@ -7264,7 +7424,7 @@ def reading(db, item: Mapping, milestone: Optional[Mapping],
                         # #9758 : la famille de CE commit de la référence,
                         # jamais la trace historique du gel.
                         reference_commit_proof.setdefault(sha, set()).update(values)
-                    if row["role"] == "third":
+                    if role == "third":
                         third_commits.setdefault(actor, []).append(sha)
                     record_commit(actor, sha)
                 if row["proof"]:
@@ -7282,7 +7442,7 @@ def reading(db, item: Mapping, milestone: Optional[Mapping],
             # trace historique ne s'y ajoute que si ce commit n'en a aucune.
             reference_commit_proof.setdefault(sha, set()).add(proven)
             record_commit(actor, sha)
-        elif actor in reviewers:
+        elif actor in reviewers and not holder_authored(actor, sha):
             # sa correction est un contenu de la tête (#2888) ; le seuil ne
             # décide que de la trace « correcteur de premier tour »
             review_commits.setdefault(actor, []).append((sha, proven))
@@ -7355,7 +7515,8 @@ def reading(db, item: Mapping, milestone: Optional[Mapping],
     for actor in sorted(third_commits):
         kept = third_surviving.get(actor) or []
         if (not kept or actor not in by_name
-                or (author_name and str(actor).casefold() == author_name.casefold())):
+                or (author_name and str(actor).casefold() == author_name.casefold())
+                or any(holder_authored(actor, sha) for sha in kept)):
             continue
         if _test_only_correction(repo, [(sha, "") for sha in kept],
                                  str(item.get("app") or "")):
