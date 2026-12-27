@@ -1165,8 +1165,11 @@ def _freeze_actor(db, milestone: Optional[Mapping],
 #: preneur en tête), attribution au panier (`basket_assign.NOTE`), prises
 #: spontanées et reprise sur pause budget (preneur après « par »), délégation
 #: échue rendue au délégant ; rendu : `interface.RETURNED_NOTE` et le rendu
-#: sur pause budget (`handoff.RETURN_NOTE`).
-_NAME = r"([^\s,;:()]+)"
+#: sur pause budget (`handoff.RETURN_NOTE`), libération d'occupation
+#: (`work_footprints.release`, l'assigné rendu nommé). Un nom peut porter `:`
+#: (`human:<id>`) : seul un `:` suivi d'une espace ou en fin de texte le
+#: termine (« by ameesh: raison »).
+_NAME = r"([^\s,;()]+?)(?=:?(?:\s|$|[,;()]))"
 _TAKES = (
     re.compile(r"^(?:assigned to|delegated to|created and assigned to) " + _NAME),
     re.compile(r"^assigné à la création \(#\d+\) : " + _NAME),
@@ -1177,6 +1180,7 @@ _TAKES = (
     re.compile(r"^delegation expired: back to " + _NAME),
 )
 _BEFORE = re.compile(r"\(before: " + _NAME)
+_RELEASED = re.compile(r"^occupation released by .*?, assignee " + _NAME + r" → none")
 #: le détenteur en pause budget, cédant de `handoff.handoff_note` et
 #: `handoff.return_note`
 _PAUSED = re.compile(r" : " + _NAME + r" est en pause budget")
@@ -1198,6 +1202,10 @@ def _handover(note: str) -> Optional[tuple]:
 
     if text.startswith((interface.RETURNED_NOTE, handoff.RETURN_NOTE)):
         return ("", giver())
+    released = _RELEASED.match(text)
+    if released:
+        name = released.group(1).casefold()
+        return ("", "" if name in ("none", "nobody") else name)
     for pattern in _TAKES:
         match = pattern.match(text)
         if match:
@@ -1240,8 +1248,10 @@ def _holder_commits(db, item: Mapping, repo: str):
                 continue
             at = float(event.get("created_ts") or 0.0)
             taker, giver = change
-            if not seen and giver and taker != giver:
-                periods.setdefault(giver, []).append([-inf, inf])  # de départ
+            if not seen and giver:
+                # de départ ; `assigned to X (before: X)` (exception §4 posée
+                # sur un lot créé assigné) le garde sans le rouvrir
+                periods.setdefault(giver, []).append([-inf, inf])
                 holder = giver
             seen = True
             if holder == taker:

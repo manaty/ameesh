@@ -90,6 +90,63 @@ class ReassignedAuthorTest(base.TestOnlyCorrectorTest):
         self.assertEqual([row["name"] for row in out["authors"]], ["author"])
         self.assertEqual(out["corrections"], [])
 
+    def test_lot_returned_by_wip_sweep_keeps_its_author(self):
+        # avis docs-01 sur 5ab58a97a9bf (1) : le rendu du balayage §4 nomme
+        # le détenteur, même sur un lot créé assigné (aucune note de prise)
+        from ameesh import storage
+
+        self.db.execute("UPDATE work_item_events SET created_at = created_at"
+                        " - interval '2 minutes' WHERE work_item_id = %s",
+                        (self.lot,))
+        storage.of(self.db).work.unassign_surplus(
+            self.lot, current="author", marker=work.WIP_EXCEPTION_MARK,
+            prefixes=work.ASSIGN_NOTES, max_build=0,
+            note="returned to the queue by ameesh (§4: 2 lots in build, at most"
+                 " 1 kept) — least recently active", actor="ameesh")
+        self.reassign_and_freeze()
+        out = self.gate()
+        self.assertTrue(out["ok"], out)
+        self.assertEqual([row["name"] for row in out["authors"]], ["author"])
+        self.assertEqual(out["corrections"], [])
+
+    def test_occupation_release_closes_and_names_the_holder(self):
+        # avis docs-01 sur 5ab58a97a9bf (2) : `work_footprints.release`
+        # retire l'assigné ; sa note est un rendu qui nomme le détenteur
+        self.db.execute("UPDATE work_item_events SET created_at = created_at"
+                        " - interval '2 minutes' WHERE work_item_id = %s",
+                        (self.lot,))
+        self.db.execute(
+            "INSERT INTO work_item_events (work_item_id, state, note, actor)"
+            " VALUES (%s, 'intake', %s, 'pilote')",
+            (self.lot, "occupation released by pilote (build → intake, assignee"
+                       " author → none; #6092)"))
+        self.db.execute("UPDATE work_items SET assignee = NULL WHERE id = %s",
+                        (self.lot,))
+        self.reassign_and_freeze()
+        out = self.gate()
+        self.assertTrue(out["ok"], out)
+        self.assertEqual([row["name"] for row in out["authors"]], ["author"])
+
+    def test_first_note_naming_the_holder_twice_keeps_it_from_the_start(self):
+        # avis docs-01 sur 5ab58a97a9bf (4) : `assigned to X (before: X)`
+        # (exception §4 sur un lot créé assigné X) ne rouvre pas X à sa date
+        self.db.execute("UPDATE work_items SET assignee = 'author' WHERE id = %s",
+                        (self.lot,))
+        self.db.execute(
+            "INSERT INTO work_item_events (work_item_id, state, note, actor, created_at)"
+            " VALUES (%s, 'build', 'assigned to author (before: author)', 'pilote',"
+            " now() + interval '1 minute')", (self.lot,))
+        self.db.execute("UPDATE work_item_events SET created_at = created_at"
+                        " - interval '2 minutes' WHERE work_item_id = %s",
+                        (self.lot,))
+        # le commit de l'auteur précède la note (reçu à 3 minutes)
+        self.db.execute("UPDATE provenance_receipts SET at = at"
+                        " - interval '3 minutes' WHERE sha = %s", (self.frozen,))
+        self.reassign_and_freeze()
+        out = self.gate()
+        self.assertTrue(out["ok"], out)
+        self.assertEqual([row["name"] for row in out["authors"]], ["author"])
+
     def test_author_family_stays_excluded_after_reassignment(self):
         # the proven author's family never reviews its own delta, reassigned or not
         self.reassign_and_freeze()
@@ -250,9 +307,22 @@ class HandoverNotesTest(unittest.TestCase):
                 ("", "author"),
             "build → qa — frozen (#3467)": None,
             "not assigned to cx3 (before: author, now: nobody)": None,
+            # avis docs-01 sur 5ab58a97a9bf (2, 3)
+            "occupation released by p (build → intake, assignee author → none;"
+            " #6092)": ("", "author"),
+            "assigned to human:smichea (before: nobody)": ("human:smichea", ""),
+            "assigned to cx3 (before: human:smichea)": ("cx3", "human:smichea"),
+            interface.returned_from("%s by human:smichea (§4: test)"
+                                    % interface.RETURNED_NOTE, "agent1"):
+                ("", "agent1"),
         }
         for note, expected in cases.items():
             self.assertEqual(_handover(note), expected, note)
+        self.assertEqual(
+            interface.returned_from("%s by human:smichea (§4: test)"
+                                    % interface.RETURNED_NOTE, "agent1"),
+            "%s by human:smichea (before: agent1) (§4: test)"
+            % interface.RETURNED_NOTE)
 
 
 def load_tests(loader, tests, pattern):

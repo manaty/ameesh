@@ -1948,7 +1948,9 @@ class WorkItems(interface.WorkItems):
                     if not work._wip_exception_locked(i, marker, prefixes)]
             if len(free) <= int(max_build):
                 return None
-            return work._unassign_locked(item_id, agent, note, actor)
+            # #11222 : le rendu du balayage nomme le détenteur (`before:`)
+            return work._unassign_locked(
+                item_id, agent, interface.returned_from(note, agent), actor)
 
     def set_external_executor(self, item_id, executor, *, session=None, note,
                               actor, expect_executor=None,

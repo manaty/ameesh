@@ -214,7 +214,9 @@ def returned_from(note: str, holder: str) -> str:
     if not holder or "(before: " in note:
         return note
     mark = " (before: %s)" % holder
-    head = re.match(re.escape(RETURNED_NOTE) + r"(?: by [^\s:(),;]+)?", note)
+    # un nom peut porter `:` (`human:<id>`) ; « by ameesh: raison » le termine
+    head = re.match(re.escape(RETURNED_NOTE)
+                    + r"(?: by [^\s(),;]+?(?=:?(?:\s|$)))?", note)
     cut = head.end() if head else len(note)
     return note[:cut] + mark + note[cut:]
 
