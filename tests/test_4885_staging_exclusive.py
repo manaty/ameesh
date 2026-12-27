@@ -183,6 +183,24 @@ class ExclusiveRecordTest(unittest.TestCase):
         self.start("mine")
         self.assertEqual(len(self.log.rows), 1)
 
+    def test_missing_topology_preserves_halt_guard(self):
+        self.log.halting = ["ci-host"]
+        with mock.patch("ameesh.release_cutoff.topology_for",
+                        return_value=types.SimpleNamespace(hosts=())):
+            with self.assertRaisesRegex(staging_watch.Busy, "ci-host"):
+                self.start("mine")
+        self.assertEqual(self.log.rows, [])
+
+    def test_halt_guard_works_when_module_is_run_from_stdin(self):
+        import subprocess
+        import sys
+        source = Path(staging_watch.__file__).read_text()
+        source = source.replace('    raise SystemExit(main())', '    pass')
+        source += "\nclass Tx:\n    def query(self, *args): return []\nassert _halting_hosts(Tx()) == []\n"
+        result = subprocess.run([sys.executable, '-'], input=source, text=True,
+                                capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_no_durable_halt_does_not_refuse_the_start(self):
         # Up to `poweroff intent` the adapter re-reads the log under the same
         # lock before the effect; staging wins and the halt waits for a later

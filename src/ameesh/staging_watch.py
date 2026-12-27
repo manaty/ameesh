@@ -432,10 +432,13 @@ def _halting_hosts(tx, db=None) -> list[str]:
     back) or a new generation/epoch replaces the wave. A stale
     generation/epoch is not current and does not block.
     """
-    from . import release_cutoff
-    hosts = list(release_cutoff.topology_for(db or tx).hosts)
-    if not hosts:
-        return []
+    from ameesh import release_cutoff
+    hosts = list(release_cutoff.topology_for(db if db is not None else tx).hosts)
+    # An unreadable topology must not disable the halt guard.
+    host_filter = "and v.host = any(%s) " if hosts else ""
+    params = (list(HALT_STATUSES), sorted(HALT_MARKERS))
+    if hosts:
+        params += (hosts,)
     rows = tx.query(
         "select distinct v.host from vm_adapter_requests v "
         "join host_lifecycle h on h.host=v.host "
@@ -443,8 +446,8 @@ def _halting_hosts(tx, db=None) -> list[str]:
         "where v.state='idle-drained' and v.status = any(%s) "
         "and v.result = any(%s) "
         "and h.mode in ('draining','returning') "
-        "and v.host = any(%s) order by v.host limit 8",
-        (list(HALT_STATUSES), sorted(HALT_MARKERS), hosts))
+        + host_filter + "order by v.host limit 8",
+        params)
     return [str(row.get("host")) for row in rows if row.get("host")]
 
 
