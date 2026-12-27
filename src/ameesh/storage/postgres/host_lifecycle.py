@@ -1094,9 +1094,18 @@ class HostLifecycle(interface.HostLifecycle):
                     "hook_wait_generation=NULL,hook_wait_epoch=NULL,"
                     "release_error=%s,release_error_state=%s,"
                     "release_error_at=clock_timestamp(),"
-                    "release_error_since=coalesce(release_error_since,clock_timestamp()),"
+                    # #11233: the failure episode goes on only for the same
+                    # state, named by the previous error or by the wait that
+                    # kept its start (B qa-01 #58896); another state starts
+                    # its own episode. The right-hand side reads the old row.
+                    "release_error_since=CASE WHEN release_error_state=%s "
+                    "                           OR (release_error_state IS NULL "
+                    "                               AND hook_wait_state=%s) "
+                    "                         THEN coalesce(release_error_since,"
+                    "                                       clock_timestamp()) "
+                    "                         ELSE clock_timestamp() END,"
                     "updated_at=clock_timestamp() WHERE host=%s AND generation=%s",
-                    (text, state, host, generation))
+                    (text, state, state, state, host, generation))
                 tx.execute(
                     "INSERT INTO ameesh_events(type,object,project,data) "
                     "VALUES ('host.release_failed',%s,NULL,%s::jsonb)",

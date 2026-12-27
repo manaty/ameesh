@@ -134,10 +134,17 @@ class EpisodeStartTest(PgTestCase):
         self.db.execute("UPDATE host_lifecycle SET hook_state='draining' WHERE host='vm'")
 
     def attempt(self):
+        # The scanner's claim (`begin_transition`) without its pacing gates:
+        # it keeps a wait of the same state and clears the wait of another.
         self.db.execute(
             "UPDATE host_lifecycle SET hook_attempt_at=clock_timestamp(),"
             "hook_attempt_state=%s,hook_attempt_generation=generation,"
-            "hook_attempt_epoch=release_epoch WHERE host='vm'", (self.STATE,))
+            "hook_attempt_epoch=release_epoch,"
+            "hook_wait_at=CASE WHEN hook_wait_state IS NOT DISTINCT FROM %s "
+            "                  THEN hook_wait_at END,"
+            "hook_wait_state=CASE WHEN hook_wait_state IS NOT DISTINCT FROM %s "
+            "                     THEN hook_wait_state END WHERE host='vm'",
+            (self.STATE, self.STATE, self.STATE))
         control = self.api.get("vm")
         return dict(generation=control["generation"], release_epoch=control["release_epoch"])
 
@@ -180,6 +187,17 @@ class EpisodeStartTest(PgTestCase):
         self.STATE = "draining"
         self.wait()
         self.assertIsNone(self.api.get("vm")["release_error_since_ts"])
+
+    def test_l_echec_d_un_autre_etat_ouvre_son_episode(self):
+        # B qa-01 #58896: failure(A) → wait(A) → failure(B) → failure(A).
+        start = self.failure()
+        self.wait()
+        self.STATE = "draining"
+        other = self.failure()
+        self.assertGreater(other, start)
+        self.STATE = "idle-drained"
+        again = self.failure()
+        self.assertGreater(again, other)
 
     def test_l_attente_d_un_autre_etat_clot_l_episode(self):
         self.failure()
