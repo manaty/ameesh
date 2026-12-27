@@ -67,7 +67,14 @@ def _age_tree(path: str, age_s: float) -> None:
     at = time.time() - age_s
     for root, dirs, files in os.walk(path, topdown=False):
         for name in files + dirs:
-            os.utime(os.path.join(root, name), (at, at))
+            # The link itself, never its target (a dangling link raised
+            # FileNotFoundError on the macOS runner, run 51931249466), and an
+            # entry that git removed meanwhile (lock, socket) is skipped.
+            try:
+                os.utime(os.path.join(root, name), (at, at),
+                         follow_symlinks=os.utime not in os.supports_follow_symlinks)
+            except FileNotFoundError:
+                pass
     os.utime(path, (at, at))
 
 
