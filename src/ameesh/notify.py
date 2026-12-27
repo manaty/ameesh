@@ -5838,7 +5838,13 @@ class Notifier:
                     # #2602: brief gaps in available capacity are not a fresh
                     # reason to wake the pilots every few minutes.
                     continue
-                if entry.get("type") in ("host_idle_reserved", "baseline_oversized") \
+                if entry.get("type") in ("host_idle_reserved", "baseline_oversized",
+                                         # #11233 : l'échec de hook quitte la
+                                         # passe pendant l'attente entre deux
+                                         # essais ; un succès clôt l'épisode
+                                         # et l'échec suivant a un autre début
+                                         # (autre clé), briefé aussitôt.
+                                         "host_release_failed") \
                         and now - _last_brief_ts(entry) < alert_briefs.REMIND_AFTER_S:
                     # #9694 : la réserve inoccupée d'un hôte quitte une passe
                     # (relevé périmé, tour d'une minute, mesure invitée
