@@ -135,6 +135,16 @@ def _convert_automatic_drain(tx, old, *, actor, duration,
         "THEN false ELSE return_requested_automatic END,"
         "release_epoch=CASE WHEN release_state='idle-drained' "
         "THEN release_epoch+1 ELSE release_epoch END,"
+        # #11243: the epoch bump starts a new wave; a hook failure of the old
+        # epoch is cleared so the next failure begins a fresh episode.
+        "release_error=CASE WHEN release_state='idle-drained' "
+        "THEN NULL ELSE release_error END,"
+        "release_error_state=CASE WHEN release_state='idle-drained' "
+        "THEN NULL ELSE release_error_state END,"
+        "release_error_at=CASE WHEN release_state='idle-drained' "
+        "THEN NULL ELSE release_error_at END,"
+        "release_error_since=CASE WHEN release_state='idle-drained' "
+        "THEN NULL ELSE release_error_since END,"
         "updated_at=clock_timestamp() "
         "WHERE host=%s AND mode='draining' AND automatic "
         "RETURNING " + _ROW,
@@ -533,6 +543,10 @@ class HostLifecycle(interface.HostLifecycle):
                     # same withdrawal window (same generation).
                     row = tx.query("UPDATE host_lifecycle SET mode='lost',actor=%s,"
                                    "release_epoch=release_epoch+1,"
+                                   # #11243: a new generation/epoch ends the
+                                   # previous hook failure episode.
+                                   "release_error=NULL,release_error_state=NULL,"
+                                   "release_error_at=NULL,release_error_since=NULL,"
                                    # #5932: a loss ends any adapter wait.
                                    "hook_wait_at=NULL,hook_wait_state=NULL,"
                                    "hook_wait_generation=NULL,hook_wait_epoch=NULL,"
@@ -544,6 +558,10 @@ class HostLifecycle(interface.HostLifecycle):
                         "ON CONFLICT(host) DO UPDATE SET mode='lost',actor=excluded.actor, "
                         "generation=host_lifecycle.generation+1,requested_at=clock_timestamp(), "
                         "return_at=NULL,release_epoch=host_lifecycle.release_epoch+1,"
+                        # #11243: a new generation/epoch ends the previous hook
+                        # failure episode.
+                        "release_error=NULL,release_error_state=NULL,"
+                        "release_error_at=NULL,release_error_since=NULL,"
                         "hook_wait_at=NULL,hook_wait_state=NULL,"
                         "hook_wait_generation=NULL,hook_wait_epoch=NULL,"
                         "updated_at=clock_timestamp() RETURNING " + _ROW,
@@ -817,6 +835,10 @@ class HostLifecycle(interface.HostLifecycle):
                 "release_epoch=release_epoch+1, claims_open=(%s AND ci_resume_epoch IS NULL AND NOT EXISTS "
                 "(SELECT 1 FROM ci_vm_transition_lease l WHERE l.singleton AND l.host=%s)), "
                 "return_requested_at=NULL,return_requested_by=NULL, "
+                # #11243: a new wave ends the previous failure episode; the
+                # next failure starts its own `since`.
+                "release_error=NULL,release_error_state=NULL,"
+                "release_error_at=NULL,release_error_since=NULL, "
                 # #5932: the return supersedes any adapter wait of the old wave.
                 "hook_wait_at=NULL,hook_wait_state=NULL,"
                 "hook_wait_generation=NULL,hook_wait_epoch=NULL, "
@@ -893,6 +915,9 @@ class HostLifecycle(interface.HostLifecycle):
                     # #4148: the busy hook must answer before claims reopen;
                     # the epoch invalidates any transition decided before.
                     "release_epoch=release_epoch+1, "
+                    # #11243: a new wave ends the previous failure episode.
+                    "release_error=NULL,release_error_state=NULL,"
+                    "release_error_at=NULL,release_error_since=NULL, "
                     # #5932: the scheduled return supersedes any adapter wait.
                     "hook_wait_at=NULL,hook_wait_state=NULL,"
                     "hook_wait_generation=NULL,hook_wait_epoch=NULL, "
@@ -1068,6 +1093,10 @@ class HostLifecycle(interface.HostLifecycle):
                         # even when a `busy` journal already exists for the
                         # current wave: the stale release is newer.
                         "release_epoch=release_epoch+1,"
+                        # #11243: the new epoch ends the previous failure
+                        # episode; a later failure starts from a new instant.
+                        "release_error=NULL,release_error_state=NULL,"
+                        "release_error_at=NULL,release_error_since=NULL,"
                         "updated_at=clock_timestamp() WHERE host=%s",
                         (state, host))
                 tx.execute(
@@ -1487,6 +1516,9 @@ class HostLifecycle(interface.HostLifecycle):
                 # #5932: the return ends the wait of the closed gate.
                 "hook_wait_at=NULL,hook_wait_state=NULL,"
                 "hook_wait_generation=NULL,hook_wait_epoch=NULL,"
+                # #11243: a new wave ends the previous failure episode.
+                "release_error=NULL,release_error_state=NULL,"
+                "release_error_at=NULL,release_error_since=NULL,"
                 "release_epoch=c.release_epoch+1,updated_at=clock_timestamp() "
                 "WHERE c.host=%s AND c.generation=%s AND c.release_epoch=%s "
                 "AND c.mode IN ('draining','returning') "
@@ -1783,6 +1815,9 @@ class HostLifecycle(interface.HostLifecycle):
             if restore:
                 restored = tx.query(
                     "UPDATE host_lifecycle SET mode='draining',actor=%s, "
+                    # #11243: a new epoch ends the previous failure episode.
+                    "release_error=NULL,release_error_state=NULL,"
+                    "release_error_at=NULL,release_error_since=NULL,"
                     "release_epoch=release_epoch+1,updated_at=clock_timestamp() "
                     "WHERE host=%s AND mode='lost' AND generation=%s "
                     "RETURNING " + _ROW, (actor, host, control["generation"]))
@@ -1827,6 +1862,9 @@ class HostLifecycle(interface.HostLifecycle):
             # move back before the host is open.
             returned = tx.query(
                 "UPDATE host_lifecycle SET mode='returning',actor=%s,return_at=NULL, "
+                # #11243: a new epoch ends the previous failure episode.
+                "release_error=NULL,release_error_state=NULL,"
+                "release_error_at=NULL,release_error_since=NULL, "
                 "release_epoch=release_epoch+1, "
                 "updated_at=clock_timestamp() WHERE host=%s AND mode='lost' "
                 "RETURNING host", (actor, host))
