@@ -106,9 +106,12 @@ print(json.dumps(housekeeping.run_pass(cfg, None, housekeeping.Policy(),
             # `PYTHONPATH` est vide et l'enfant n'importerait pas `ameesh`.
             # Le sous-processus reçoit donc le même chemin d'import que le
             # parent, sans dépendre d'une variable posée par le poste.
+            # #11254 : l'import d'`ameesh` dans l'enfant dépasse 10 s sur un
+            # runner chargé ; borne haute large et à l'échelle du banc (#5629),
+            # qui ne coûte rien au vert.
             child = subprocess.run([sys.executable, "-c", script, self.cfg.state_dir],
                                    text=True, capture_output=True, check=True,
-                                   timeout=10, env=support.child_env())
+                                   timeout=support.scaled(60), env=support.child_env())
             self.assertIn("another housekeeping pass", json.loads(child.stdout)["skipped"][0])
             return {}
 
