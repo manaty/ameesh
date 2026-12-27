@@ -463,7 +463,35 @@ class GitHub:
     def ready(self) -> bool:
         return bool(self.jeton and self.depot and self.tete)
 
+    #: #11251 : délais avant chaque nouvel essai d'un PATCH refusé par une
+    #: panne passagère de la forge (5xx, 429, réseau). Le 27/12/2026, un 500
+    #: sur le PATCH final de `close` a laissé « tests (flux) psycopg 8/12 » en
+    #: cours alors que la part était verte ; le sweep l'a conclu `cancelled`.
+    #: Le PATCH est idempotent ; le POST de création n'est pas réessayé (un
+    #: check créé malgré l'erreur en doublerait un second, orphelin).
+    ESSAIS_PATCH = (2.0, 5.0, 10.0)
+    dormir = staticmethod(time.sleep)
+
+    @staticmethod
+    def _passagere(exc: Exception) -> bool:
+        if isinstance(exc, urllib.error.HTTPError):
+            return exc.code >= 500 or exc.code == 429
+        return isinstance(exc, (urllib.error.URLError, OSError))
+
     def _request(self, methode: str, chemin: str, corps: dict | None = None) -> dict:
+        delais = self.ESSAIS_PATCH if methode == "PATCH" else ()
+        for delai in delais:
+            try:
+                return self._request_une_fois(methode, chemin, corps)
+            except (urllib.error.URLError, OSError) as exc:
+                if not self._passagere(exc):
+                    raise
+                print("ci-flow : %s %s refusé (%s), nouvel essai dans %.0f s"
+                      % (methode, chemin, exc, delai), file=sys.stderr, flush=True)
+                self.dormir(delai)
+        return self._request_une_fois(methode, chemin, corps)
+
+    def _request_une_fois(self, methode: str, chemin: str, corps: dict | None = None) -> dict:
         req = urllib.request.Request(
             "%s/repos/%s/%s" % (self.api, self.depot, chemin), method=methode,
             data=None if corps is None else json.dumps(corps).encode("utf-8"),
