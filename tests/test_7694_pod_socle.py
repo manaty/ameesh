@@ -16,7 +16,6 @@ import json
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 import types
@@ -752,13 +751,9 @@ class WitnessTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.script = os.path.join(WITNESS_DIR, "preuve-isolation-comptes.sh")
-        # #11268 : le script appelle `python3` du PATH pour le pod de connexion ;
-        # celui du runner (ubuntu-26.04) n'a pas PyYAML, l'interpréteur des
-        # tests (qui l'a, cf. skipIf) passe donc en tête du PATH.
-        path = os.pathsep.join((os.path.dirname(sys.executable), os.environ.get("PATH", "")))
         cls.rendu = subprocess.run(
             [cls.script, "--render-only"], check=True, text=True,
-            capture_output=True, env=dict(os.environ, PATH=path))
+            capture_output=True)
         cls.docs = [d for d in yaml.safe_load_all(cls.rendu.stdout) if d]
 
     def of_kind(self, kind):
