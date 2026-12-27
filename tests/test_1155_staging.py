@@ -645,6 +645,29 @@ class StagingTest(unittest.TestCase):
         return dict(os.environ, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@invalid',
                     GIT_COMMITTER_NAME='t', GIT_COMMITTER_EMAIL='t@invalid')
 
+    def horloge_preflight_simulee(self):
+        """#11249 : horloge du préflight, indépendante de la vitesse du runner.
+
+        Les pauses courtes du préflight avancent `$SECONDS` sans attendre ;
+        le battement de suivi (120 s) garde sa vraie pause. Le fichier n'est
+        lu que par le shell de staging.sh (BASH_ENV), jamais par les stubs :
+        un `verifier` lent reste réellement lent.
+        """
+        chemin = self.root / 'horloge-preflight.sh'
+        chemin.write_text(
+            'case "${0##*/}" in\n'
+            '  staging.sh)\n'
+            '    sleep() {\n'
+            '      if [ "${1:-}" -le 100 ] 2>/dev/null; then\n'
+            '        SECONDS=$((SECONDS + $1))\n'
+            '      else\n'
+            '        command sleep "$@"\n'
+            '      fi\n'
+            '    }\n'
+            '    ;;\n'
+            'esac\n')
+        return {'BASH_ENV': str(chemin)}
+
     def run_staging(self, *args, env=None):
         env = env or self.env
         # garde-fous : le staging de test ne doit jamais lire le HOME, la
@@ -1723,8 +1746,10 @@ class StagingTest(unittest.TestCase):
         (self.state / 'scenario').write_text(
             'retour-recent=ameesh-agents-1=05:31\n'
             'ko=ameesh-agents-1:verifier\n')
+        # #11249 : échéance large, le premier essai sur un runner chargé ne
+        # doit pas la consommer avant la reprise ; la pause reste réelle.
         env = dict(self.env, STAGING_RETOUR_RECENT_S='600',
-                   STAGING_PREFLIGHT_REESSAI_S='3',
+                   STAGING_PREFLIGHT_REESSAI_S='60',
                    STAGING_PREFLIGHT_PAUSE_S='1')
         p = self.run_staging(env=env)
         self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
@@ -1746,9 +1771,13 @@ class StagingTest(unittest.TestCase):
         (self.state / 'scenario').write_text(
             'retour-recent=ameesh-agents-1=05:31\n'
             'ko-toujours=ameesh-agents-1:verifier\n')
+        # #11249 : l'échéance laisse une marge au premier essai (60 s) et
+        # l'horloge simulée fait échoir le délai après une seule reprise,
+        # sans dépendre de la vitesse du runner.
         env = dict(self.env, STAGING_RETOUR_RECENT_S='600',
-                   STAGING_PREFLIGHT_REESSAI_S='3',
-                   STAGING_PREFLIGHT_PAUSE_S='3')
+                   STAGING_PREFLIGHT_REESSAI_S='60',
+                   STAGING_PREFLIGHT_PAUSE_S='60',
+                   **self.horloge_preflight_simulee())
         p = self.run_staging(env=env)
         self.assertEqual(p.returncode, 1)
         actions = self.actions()
@@ -1771,10 +1800,15 @@ class StagingTest(unittest.TestCase):
             'retour-recent=ameesh-agents-1=05:31\n'
             'ko-toujours=ameesh-agents-1:verifier\n'
             'lent=ameesh-agents-1:verifier\n')
+        # #11249 : échéance de 60 s, marge pour le premier essai ; la pause
+        # simulée vaut 60 - 2 s (DUREE_LENT), si bien que le `verifier` lent
+        # consomme lui-même les 2 dernières secondes et borne la reprise à
+        # deux tentatives (un verifier instantané en aurait lancé trois).
         env = dict(self.env, STAGING_RETOUR_RECENT_S='600',
-                   STAGING_PREFLIGHT_REESSAI_S='4',
-                   STAGING_PREFLIGHT_PAUSE_S='1',
-                   DUREE_LENT='2')
+                   STAGING_PREFLIGHT_REESSAI_S='60',
+                   STAGING_PREFLIGHT_PAUSE_S='58',
+                   DUREE_LENT='2',
+                   **self.horloge_preflight_simulee())
         p = self.run_staging(env=env)
         self.assertEqual(p.returncode, 1)
         actions = self.actions()
