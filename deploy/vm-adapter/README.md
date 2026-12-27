@@ -1118,6 +1118,17 @@ Comportement du worker :
    sa marque échoue (écriture des marques), le `sortir` échoue : la liste reste
    vide en veille, la marque et la dette de sortie sont conservées, et le
    worker rejoue (B de revue #8557).
+   #11262 : si une réplique reste dans sa libération (arrêtée, ou bloquée
+   en `draining`) avec son entrée en veille enregistrée, sa propre sortie
+   attend son retour et rien ne rétablissait la liste. Au tick d'une autre
+   réplique saine (portes ouvertes, hors libération), si
+   `synchronous_standby_names` se lit vide sur le primaire, le worker lance
+   le `sortir --pour <nom>` de cette réplique saine : en veille, il la
+   confirme, ne retire que sa marque et rétablit ANY 1 avec elle ; la marque
+   et la dette de la réplique arrêtée restent. Un échec n'inscrit ni dette ni
+   alerte pour la réplique saine (celle de l'arrêtée tient déjà) ; le tick
+   suivant réessaie (`inactive; synchronous list restore failed …`). Une
+   valeur illisible ne vaut jamais « vide » : aucun geste.
 3. **Échec de la sortie : alerte et reprise.** Le retour n'est jamais défait.
    Le journal du worker porte
    `ready; standby exit failed (synchronous list left empty)` (ou
