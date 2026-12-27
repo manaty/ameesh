@@ -664,6 +664,20 @@ class ExecutorTest(unittest.TestCase):
         self.assertEqual(self.request["state"], "pending")
         self.assertNotIn("run", self.request)
 
+    def test_busy_requeues_with_original_reason(self):
+        def busy(argv, env, *_, **__):
+            Path(env["STAGING_BUSY_REASON"]).write_text("host halt in progress: agent-2")
+            return staging_watch.BUSY, False
+        release_cutoff._worktree.return_value = (str(self.root), str(self.root))
+        executor.role_run._run_under_lease.side_effect = busy
+        result = executor.tick(self.db, self.cfg, self.options)
+        self.assertEqual(result["reason"], "host halt in progress: agent-2")
+        self.assertEqual(self.request["blocked_reason"], result["reason"])
+        findings = staging_watch.request_findings(
+            [dict(id=1, object="staging-request:mesh", data=self.request)],
+            now=time.time())
+        self.assertIn(result["reason"], findings[0]["detail"])
+
     def test_late_sequence_of_another_path_still_blocks(self):
         self.foreign = [running("manual", deadline=-60)]
         self.assertEqual(executor.tick(self.db, self.cfg, self.options)["state"], "blocked")
