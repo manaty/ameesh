@@ -84,9 +84,13 @@ lot fermé.
 """
 from __future__ import annotations
 
+import atexit
 import os
 import re
+import shutil
 import tempfile
+import threading
+from collections import OrderedDict
 
 from ... import planned_waits
 from ... import storage
@@ -167,6 +171,96 @@ def _commit(repo: str, rev: str, *, timeout: float | None = None,
 PROBE_TIMEOUT_S = 2.0
 
 
+#: #11264 : lecteurs d'objets locaux réutilisés par instance de dépôt. Un
+#: lecteur est un dépôt nu vide dont le magasin d'objets est celui de `repo` ;
+#: le recréer à chaque sonde empêchait le cache de contenu de `canon._git`
+#: de se prolonger d'une sonde à l'autre et payait un `init --bare` et un
+#: `rev-parse --git-path objects` par sonde. Les entrées sont bornées et
+#: nettoyées à la sortie du processus ; une instance de dépôt remplacée
+#: (identité #3829), un gc/prune qui a pu vider des objets (génération du
+#: cache de contenu, N de revue #59000) ou un lecteur disparu en obtient un
+#: neuf, et le lecteur retiré voit ses entrées de cache effacées.
+_READERS: "OrderedDict[tuple, tuple]" = OrderedDict()
+_READERS_LOCK = threading.Lock()
+MAX_READERS = 32
+
+
+def _retire_readers(gitdirs) -> None:
+    """Efface les entrées de cache d'un lecteur retiré, puis son dossier."""
+    from ... import canon as canon_mod
+    for gitdir in gitdirs:
+        canon_mod._content_cache_clear(gitdir, bump=False)
+        shutil.rmtree(gitdir, ignore_errors=True)
+
+
+def _cleanup_readers() -> None:
+    with _READERS_LOCK:
+        while _READERS:
+            _key, (gitdir, _objects, _born) = _READERS.popitem()
+            shutil.rmtree(gitdir, ignore_errors=True)
+
+
+atexit.register(_cleanup_readers)
+
+
+def _local_reader(repo: str, deadline: Deadline | None = None):
+    """`(gitdir, objects)` réutilisé pour l'instance courante de `repo`, ou None."""
+    from ... import canon as canon_mod
+    identity = canon_mod._repository_identity(repo)
+    if identity is None:
+        return None
+    generation = canon_mod._content_cache_generation()
+    key = (os.path.realpath(repo), identity)
+    stale = None
+    with _READERS_LOCK:
+        entry = _READERS.get(key)
+        if entry is not None:
+            gitdir, objects, born = entry
+            if (born == generation and os.path.isdir(gitdir)
+                    and os.path.isdir(objects)):
+                _READERS.move_to_end(key)
+                return gitdir, objects
+            stale = _READERS.pop(key)[0]
+    if stale is not None:
+        _retire_readers([stale])
+    objects = _out(repo, "rev-parse", "--git-path", "objects",
+                   **_bounded(deadline))
+    if not objects:
+        return None
+    objects = os.path.realpath(os.path.join(repo, objects))
+    if not os.path.isdir(objects):
+        return None
+    gitdir = tempfile.mkdtemp(prefix="ameesh-objets-")
+    try:
+        init = _git(gitdir, "init", "--quiet", "--bare", **_bounded(deadline))
+        if init.returncode != 0:
+            shutil.rmtree(gitdir, ignore_errors=True)
+            return None
+    except (GitError, GitDeadline, OSError):
+        shutil.rmtree(gitdir, ignore_errors=True)
+        raise
+    retired: list[str] = []
+    with _READERS_LOCK:
+        existing = _READERS.get(key)
+        if (existing is not None and existing[2] == generation
+                and os.path.isdir(existing[0]) and os.path.isdir(existing[1])):
+            _READERS.move_to_end(key)
+            shutil.rmtree(gitdir, ignore_errors=True)
+            return existing[0], existing[1]
+        if existing is not None:
+            _READERS.pop(key, None)
+            retired.append(existing[0])
+        _READERS[key] = (gitdir, objects, generation)
+        _READERS.move_to_end(key)
+        while len(_READERS) > MAX_READERS:
+            _old_key, (old_gitdir, _old_objects, _old_born) = (
+                _READERS.popitem(last=False))
+            retired.append(old_gitdir)
+    if retired:
+        _retire_readers(retired)
+    return gitdir, objects
+
+
 def local_commit(repo: str, rev: str, *,
                  timeout: float | None = PROBE_TIMEOUT_S,
                  deadline: Deadline | None = None) -> str | None:
@@ -197,26 +291,17 @@ def local_commit(repo: str, rev: str, *,
             return None
     bound = {} if timeout is None else {"timeout": timeout}
     try:
-        objects = _out(repo, "rev-parse", "--git-path", "objects",
-                       **_bounded(deadline))
+        entry = _local_reader(repo, deadline)
+        if entry is None:
+            return None
+        gitdir, objects = entry
+        proc = _git(gitdir, "rev-parse", "--verify", "--quiet",
+                    rev + "^{commit}", env_extra={
+                        "GIT_DIR": gitdir,
+                        "GIT_OBJECT_DIRECTORY": objects,
+                        "GIT_ALTERNATE_OBJECT_DIRECTORIES": objects,
+                        **NO_LAZY_FETCH}, **_bounded(deadline), **bound)
     except Exception:  # noqa: BLE001 - dépôt illisible : la piste est écartée
-        return None
-    if not objects:
-        return None
-    objects = os.path.realpath(os.path.join(repo, objects))
-    try:
-        with tempfile.TemporaryDirectory(prefix="ameesh-objets-") as gitdir:
-            # sans GIT_DIR, `git init --bare` prend le dossier courant
-            init = _git(gitdir, "init", "--quiet", "--bare", **_bounded(deadline))
-            if init.returncode != 0:
-                return None
-            proc = _git(gitdir, "rev-parse", "--verify", "--quiet",
-                        rev + "^{commit}", env_extra={
-                            "GIT_DIR": gitdir,
-                            "GIT_OBJECT_DIRECTORY": objects,
-                            "GIT_ALTERNATE_OBJECT_DIRECTORIES": objects,
-                            **NO_LAZY_FETCH}, **_bounded(deadline), **bound)
-    except (GitError, GitDeadline, OSError):
         return None
     if proc.returncode != 0:
         return None
