@@ -74,6 +74,19 @@ class AlertsTest(unittest.TestCase):
         self.assertNotEqual(key(release_epoch=69), base_key)
         self.assertNotEqual(key(release_error_state="idle-drained"), base_key)
 
+    def test_deux_debuts_dans_la_meme_seconde_sont_deux_episodes(self):
+        # B impl-11 #58904: success then failure within the same second.
+        def key(start):
+            alert, = [a for a in alerts_of(control(release_error_since_ts=start))
+                      if a["type"] == "host_release_failed"]
+            return exploitation.alert_key(alert)
+        self.assertNotEqual(key(NOW + 0.1), key(NOW + 0.4))
+        alert, = [a for a in alerts_of(control(standby_exit_failed_ts=NOW + 0.1))
+                  if a["type"] == "host_release_standby_exit_failed"]
+        later, = [a for a in alerts_of(control(standby_exit_failed_ts=NOW + 0.4))
+                  if a["type"] == "host_release_standby_exit_failed"]
+        self.assertNotEqual(exploitation.alert_key(alert), exploitation.alert_key(later))
+
 
 def succeeded():
     # The hook and the standby exit both succeeded: no debt, no alert.
@@ -198,6 +211,9 @@ class EpisodeStartTest(PgTestCase):
         self.STATE = "idle-drained"
         again = self.failure()
         self.assertGreater(again, other)
+        # Same state, generation, epoch and cause as the first failure: the
+        # alert identity still differs, at the precision the alert keeps.
+        self.assertNotEqual(round(again, 3), round(start, 3))
 
     def test_l_attente_d_un_autre_etat_clot_l_episode(self):
         self.failure()
