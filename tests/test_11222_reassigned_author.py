@@ -100,6 +100,50 @@ class ReviewerCorrectionThenReassignedTest(base.TestOnlyCorrectorTest):
         self.assertEqual([row["name"] for row in after["authors"]], ["author"])
         self.assertEqual({row["actor"] for row in after["accepted"]},
                          {row["actor"] for row in before["accepted"]})
+        # avis docs-01 sur 8776025d3b91 : une seconde passation sans commit
+        # ne réécrit pas la détention de cx2 depuis toujours
+        work.assign(self.db, self.lot, "cx3", actor="orchestrateur",
+                    force="host drained")
+        again = self.gate()
+        self.assertTrue(again["ok"], again)
+        self.assertEqual(again["corrections"], ["cx2"])
+        self.assertEqual([row["name"] for row in again["authors"]], ["author"])
+
+    def shift(self, minutes: int, table: str, where: str = "") -> None:
+        """Décale les instants du journal : la seconde du commit n'est pas
+        ambiguë (même seconde = lecture d'avant #11222)."""
+        column = "at" if table == "work_item_milestones" else "created_at"
+        self.db.execute(
+            "UPDATE %s SET %s = %s + make_interval(mins => %%s)"
+            " WHERE work_item_id = %%s %s" % (table, column, column, where),
+            (minutes, self.lot))
+
+    def test_verdict_before_holding_keeps_later_author_commit(self):
+        # avis cx2 sur 8776025d3b91 : cx2 relit (B), reçoit le lot, écrit un
+        # commit de tests en détenteur, puis le lot repart : ce commit est
+        # d'auteur, son verdict antérieur ne l'interdit pas
+        self.frozen = self.author_commit
+        work.milestone(self.db, self.lot, "frozen", sha=self.frozen, actor="author")
+        mark = work.milestone(self.db, self.lot, "verdict", sha=self.author_commit,
+                              actor="cx2", verdict="blocked")
+        self.verdict_receipt(mark, "codex")
+        work.assign(self.db, self.lot, "cx2", actor="orchestrateur",
+                    force="host drained")
+        self.shift(-2, "work_item_events")
+        self.shift(-2, "work_item_milestones")
+        self.repo.write("tests/test_product.py", "holder\n")
+        self.frozen = self.repo.commit("cx2: holder test")
+        self.receipt("cx2", "codex", [self.frozen])
+        work.assign(self.db, self.lot, "author", actor="orchestrateur",
+                    force="handed back")
+        self.shift(2, "work_item_events", "AND note LIKE 'assigned to author%%'")
+        work.milestone(self.db, self.lot, "frozen", sha=self.frozen, actor="author")
+        mark = work.milestone(self.db, self.lot, "verdict", sha=self.frozen,
+                              actor="dev1", verdict="ok")
+        self.verdict_receipt(mark, "claude")
+        out = self.gate()
+        self.assertEqual({row["name"] for row in out["authors"]}, {"author", "cx2"})
+        self.assertEqual(out["corrections"], [])
 
 
 def load_tests(loader, tests, pattern):

@@ -1159,31 +1159,50 @@ def _freeze_actor(db, milestone: Optional[Mapping],
     return actor, _family(receipt.get("harness"), families)
 
 
+_HANDOVER = re.compile(r"(?:^|; )(?:assigned|delegated) to ([^\s,;()]+)"
+                       r".*?\(before: ([^\s,;()]+)")
+
+
 def _holder_commits(db, item: Mapping, repo: str):
     """#11222 : `(acteur, sha) -> bool`, vrai pour un commit d'auteur d'un
     détenteur du lot.
 
     Le rôle se lit à l'instant du commit (date d'auteur Git, qui survit au
-    rebase), jamais à l'assignation courante : le commit est d'auteur quand
-    son acteur tenait déjà le lot (attribution `assigned to` / `delegated to`
-    du journal au plus tard à cette seconde ; assigné de départ ou nommé
-    `(before: X)` : depuis toujours) et n'avait posé aucun verdict sur le lot
-    avant lui. Une correction écrite après un verdict, ou avant que son
-    auteur reçoive le lot, reste une correction (avis cx2/docs-01). Journal
-    ou commit illisible : faux, la lecture d'avant #11222."""
+    rebase), jamais à l'assignation courante. Les périodes de détention se
+    lisent dans le journal : `assigned to X … (before: Y)` (ou `delegated to`)
+    ouvre celle de X et ferme celle de Y ; l'assigné de départ tient le lot
+    depuis toujours jusqu'à sa première passation, l'assigné courant jusqu'à
+    maintenant. Le commit est d'auteur quand il tombe dans une période de son
+    acteur, sans verdict de cet acteur dans cette période avant lui. Une
+    correction écrite hors détention reste une correction, même si le lot
+    est confié ensuite à son auteur ; un verdict rendu avant la détention
+    n'interdit pas les commits d'auteur qui suivent (avis cx2/docs-01).
+    Journal ou commit illisible : faux, la lecture d'avant #11222."""
     lot = int((item or {}).get("id") or 0)
-    starts: dict[str, float] = {}
+    inf = float("inf")
+    periods: dict[str, list[list[float]]] = {}
     verdicts: dict[str, list[float]] = {}
+
+    def holding(name: str) -> Optional[list]:
+        spans = periods.get(name) or []
+        return spans[-1] if spans and spans[-1][1] == inf else None
+
     try:
         store = storage.of(db).work
         for event in reversed(store.events(lot, None) or []):
+            match = _HANDOVER.search(str(event.get("note") or ""))
+            if not match:
+                continue
             at = float(event.get("created_ts") or 0.0)
-            for match in review_lot._HELD.finditer(str(event.get("note") or "")):
-                if match.group(1):
-                    name = match.group(1).casefold()
-                    starts[name] = min(starts.get(name, at), at)
-                else:
-                    starts[match.group(2).casefold()] = float("-inf")
+            taker, giver = match.group(1).casefold(), match.group(2).casefold()
+            if giver not in ("none", "nobody"):
+                span = holding(giver)
+                if span is not None:
+                    span[1] = at
+                elif giver not in periods:
+                    periods[giver] = [[-inf, at]]   # assigné de départ
+            if holding(taker) is None:
+                periods.setdefault(taker, []).append([at, inf])
         for row in store.milestones(lot, None) or []:
             if row.get("kind") == "verdict" and row.get("actor"):
                 verdicts.setdefault(str(row["actor"]).casefold(), []).append(
@@ -1191,23 +1210,29 @@ def _holder_commits(db, item: Mapping, repo: str):
     except Exception:  # noqa: BLE001 - journal illisible : aucun détenteur daté
         return lambda actor, sha: False
     current = str((item or {}).get("assignee") or "").strip().casefold()
-    if current and current not in starts:
-        starts[current] = float("-inf")       # assigné dès la création
+    if current and current not in periods:
+        periods[current] = [[-inf, inf]]          # assigné dès la création
     stamps: dict[str, Optional[int]] = {}
 
     def authored(actor: str, sha: str) -> bool:
         name = str(actor or "").strip().casefold()
-        if not name or name not in starts or not sha:
+        if not name or name not in periods or not sha:
             return False
         if sha not in stamps:
             text = (_read_out(repo, "show", "-s", "--format=%at", sha) or "").strip()
             stamps[sha] = int(text) if text.isdigit() else None
-        stamp, start = stamps[sha], starts[name]
-        # la même seconde est ambiguë : elle garde la lecture d'avant #11222
-        # (une attribution ou un verdict de cette seconde précède le commit)
-        if stamp is None or (start != float("-inf") and int(start) >= stamp):
+        stamp = stamps[sha]
+        if stamp is None:
             return False
-        return not any(at < stamp + 1 for at in verdicts.get(name, ()))
+        # la même seconde est ambiguë : une prise de lot ou un verdict de
+        # cette seconde précède le commit (lecture d'avant #11222) ; une
+        # passation de cette seconde le suit (on livre, puis on passe la main)
+        for begin, until in periods[name]:
+            if (begin == -inf or int(begin) < stamp) \
+                    and (until == inf or stamp <= int(until)):
+                return not any(begin <= at < stamp + 1
+                               for at in verdicts.get(name, ()))
+        return False
     return authored
 
 
