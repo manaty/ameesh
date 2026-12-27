@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Real archive/restore proof on newly created databases of the test bench."""
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -39,9 +40,22 @@ class BackupRestoreTest(unittest.TestCase):
         # une base invalide (datconnlimit = -2), que la suite purge ensuite.
         self.admin.execute("SET statement_timeout = 0")
         server_major = int(self.admin.execute("SHOW server_version_num").fetchone()[0]) // 10000
+        # #11267 : sur l'image hébergée, pg_wrapper résout pg_dump vers la
+        # majeure la plus récente installée (18) alors que le serveur du banc
+        # est postgres:17 ; une archive 18 ne se restaure pas dans un 17
+        # (refus juste de #5189). Les clients de la majeure du serveur passent
+        # en tête du PATH quand ils existent ; sinon une majeure différente
+        # rend le test non concluant au lieu de le rougir.
+        server_bin = Path("/usr/lib/postgresql/%d/bin" % server_major)
+        if (server_bin / "pg_dump").is_file() and (server_bin / "pg_restore").is_file():
+            patcher = mock.patch.dict(os.environ, {
+                "PATH": os.pathsep.join([str(server_bin), os.environ.get("PATH", "")])})
+            patcher.start()
+            self.addCleanup(patcher.stop)
         client_major = int(subprocess.check_output(["pg_dump", "--version"], text=True).split()[2].split(".")[0])
-        if client_major < server_major:
-            self.skipTest("pg_dump must support the test server's PostgreSQL version")
+        if client_major != server_major:
+            self.skipTest("pg_dump %d does not match the test server's PostgreSQL %d"
+                          % (client_major, server_major))
         self.database = "ameesh_backup_test_" + uuid.uuid4().hex
         # Le cleanup est posé avant la création : une création annulée peut
         # laisser une base invalide que ce DROP FORCE retire.
