@@ -130,6 +130,7 @@ from typing import Callable, Mapping, Optional, Sequence
 
 from . import (canon, fetch_cache, grep_cache, plan_git, registry, review_lot,
                review_provenance, storage)
+from .storage import interface
 from .deadline import Deadline
 
 #: #3974 : échéance du balayage d'auctorialité, posée par l'appelant borné
@@ -1159,8 +1160,49 @@ def _freeze_actor(db, milestone: Optional[Mapping],
     return actor, _family(receipt.get("harness"), families)
 
 
-_HANDOVER = re.compile(r"(?:^|; )(?:assigned|delegated) to ([^\s,;()]+)"
-                       r".*?\(before: ([^\s,;()]+)")
+#: #11222 : les notes de journal qui changent le détenteur d'un lot. Prise :
+#: attribution, création, délégation (`interface.ASSIGN_NOTE_PREFIXES`,
+#: preneur en tête), attribution au panier (`basket_assign.NOTE`), prises
+#: spontanées et reprise sur pause budget (preneur après « par »), délégation
+#: échue rendue au délégant ; rendu : `interface.RETURNED_NOTE` et le rendu
+#: sur pause budget (`handoff.RETURN_NOTE`).
+_NAME = r"([^\s,;:()]+)"
+_TAKES = (
+    re.compile(r"^(?:assigned to|delegated to|created and assigned to) " + _NAME),
+    re.compile(r"^assigné à la création \(#\d+\) : " + _NAME),
+    re.compile(r"^assigné à (?!la création)" + _NAME),
+    re.compile(r"^(?:%s) par %s" % ("|".join(re.escape(prefix) for prefix in (
+        interface.LOT_TAKE_NOTE, interface.AUTO_TAKE_NOTE,
+        interface.HANDOFF_NOTE)), _NAME)),
+    re.compile(r"^delegation expired: back to " + _NAME),
+)
+_BEFORE = re.compile(r"\(before: " + _NAME)
+#: le détenteur en pause budget, cédant de `handoff.handoff_note` et
+#: `handoff.return_note`
+_PAUSED = re.compile(r" : " + _NAME + r" est en pause budget")
+
+
+def _handover(note: str) -> Optional[tuple]:
+    """#11222 : `(preneur, cédant)` d'une note qui change le détenteur (preneur
+    vide pour un rendu à la file), None pour toute autre note. Le cédant se
+    lit sur `(before: …)` (`interface.returned_from` pour un rendu) ou sur le
+    détenteur en pause budget ; vide sinon."""
+    from . import handoff
+
+    text = str(note or "").strip()
+
+    def giver() -> str:
+        found = _BEFORE.search(text) or _PAUSED.search(text)
+        name = found.group(1).casefold() if found else ""
+        return "" if name in ("none", "nobody") else name
+
+    if text.startswith((interface.RETURNED_NOTE, handoff.RETURN_NOTE)):
+        return ("", giver())
+    for pattern in _TAKES:
+        match = pattern.match(text)
+        if match:
+            return (match.group(1).casefold(), giver())
+    return None
 
 
 def _holder_commits(db, item: Mapping, repo: str):
@@ -1170,42 +1212,44 @@ def _holder_commits(db, item: Mapping, repo: str):
     Le rôle se lit à l'instant **attesté** du commit, celui de son reçu exact
     (`provenance_receipts.at`, écrit par le hook au moment du commit), jamais
     à la date d'auteur Git (réglable par qui commite, avis cx2) ni à
-    l'assignation courante. Les périodes de détention se
-    lisent dans le journal : `assigned to X … (before: Y)` (ou `delegated to`)
-    ouvre celle de X et ferme celle de Y ; l'assigné de départ tient le lot
-    depuis toujours jusqu'à sa première passation, l'assigné courant jusqu'à
-    maintenant. Le commit est d'auteur quand il tombe dans une période de son
-    acteur, sans verdict de cet acteur dans cette période avant lui. Une
-    correction écrite hors détention reste une correction, même si le lot
-    est confié ensuite à son auteur ; un verdict rendu avant la détention
-    n'interdit pas les commits d'auteur qui suivent (avis cx2/docs-01).
-    Sans instant attesté (pas de reçu de cet acteur), un détenteur du lot
-    garde sa famille d'auteur : le doute ne retire jamais un auteur. Journal
-    illisible : faux, la lecture d'avant #11222."""
+    l'assignation courante. Les périodes de détention se rejouent dans le
+    journal (`_handover`) : une prise ouvre celle du preneur et ferme celle
+    du détenteur d'avant, un rendu à la file ferme celle du détenteur (qui
+    reste auteur de ses commits passés). Le détenteur de départ, avant la
+    première note, est le cédant de cette note `(before: …)` ; sans aucune
+    note de passation, l'assigné courant tient le lot depuis toujours. Un
+    assigné pris par une note illisible n'a pas de période inventée.
+    Le commit est d'auteur quand il tombe dans une période de son acteur,
+    sans verdict de cet acteur dans cette période avant lui. Une correction
+    écrite hors détention reste une correction, même si le lot est confié
+    ensuite à son auteur ; un verdict rendu avant la détention n'interdit pas
+    les commits d'auteur qui suivent (avis cx2/docs-01). Sans instant attesté
+    (pas de reçu exact de cet acteur), faux : la lecture d'avant #11222, la
+    même avant et après toute attribution (avis cx2 sur b9efb61f2917).
+    Journal illisible : faux aussi."""
     lot = int((item or {}).get("id") or 0)
     inf = float("inf")
     periods: dict[str, list[list[float]]] = {}
     verdicts: dict[str, list[float]] = {}
-
-    def holding(name: str) -> Optional[list]:
-        spans = periods.get(name) or []
-        return spans[-1] if spans and spans[-1][1] == inf else None
-
     try:
         store = storage.of(db).work
+        holder, seen = "", False
         for event in reversed(store.events(lot, None) or []):
-            match = _HANDOVER.search(str(event.get("note") or ""))
-            if not match:
+            change = _handover(event.get("note"))
+            if change is None:
                 continue
             at = float(event.get("created_ts") or 0.0)
-            taker, giver = match.group(1).casefold(), match.group(2).casefold()
-            if giver not in ("none", "nobody"):
-                span = holding(giver)
-                if span is not None:
-                    span[1] = at
-                elif giver not in periods:
-                    periods[giver] = [[-inf, at]]   # assigné de départ
-            if holding(taker) is None:
+            taker, giver = change
+            if not seen and giver and taker != giver:
+                periods.setdefault(giver, []).append([-inf, inf])  # de départ
+                holder = giver
+            seen = True
+            if holder == taker:
+                continue
+            if holder:
+                periods[holder][-1][1] = at
+            holder = taker
+            if taker:
                 periods.setdefault(taker, []).append([at, inf])
         for row in store.milestones(lot, None) or []:
             if row.get("kind") == "verdict" and row.get("actor"):
@@ -1214,7 +1258,7 @@ def _holder_commits(db, item: Mapping, repo: str):
     except Exception:  # noqa: BLE001 - journal illisible : aucun détenteur daté
         return lambda actor, sha: False
     current = str((item or {}).get("assignee") or "").strip().casefold()
-    if current and current not in periods:
+    if current and not seen:
         periods[current] = [[-inf, inf]]          # assigné dès la création
     stamps: dict[str, Optional[float]] = {}
 
@@ -1236,7 +1280,7 @@ def _holder_commits(db, item: Mapping, repo: str):
             return False
         stamp = attested(name, sha)
         if stamp is None:
-            return True
+            return False
         # le même instant est ambigu : une prise de lot ou un verdict de cet
         # instant précède le commit (lecture d'avant #11222) ; une passation
         # de cet instant le suit (on livre, puis on passe la main)

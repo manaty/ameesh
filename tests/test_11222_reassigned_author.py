@@ -10,6 +10,8 @@ gate refused an independent ok verdict ("names no author"). A holder of the lot
 """
 from __future__ import annotations
 
+import unittest
+
 from ameesh import work
 from . import test_3518_test_only_corrector as base
 
@@ -70,6 +72,22 @@ class ReassignedAuthorTest(base.TestOnlyCorrectorTest):
         self.assertTrue(out["ok"], out)
         self.assertEqual([row["name"] for row in out["authors"]], ["author"])
         self.assertEqual(out["author_families"], ["deepseek"])
+        self.assertEqual(out["corrections"], [])
+
+    def test_lot_released_by_drained_host_keeps_its_author(self):
+        # avis docs-01 sur b9efb61f2917 : le chemin « hôte de l'auteur
+        # drainé » rend d'abord le lot à la file (`release_lots`), puis
+        # l'attribue (`before: nobody`) ; le rendu ferme la détention de
+        # l'auteur, qui reste auteur de ses commits passés
+        self.db.execute("UPDATE work_item_events SET created_at = created_at"
+                        " - interval '2 minutes' WHERE work_item_id = %s",
+                        (self.lot,))
+        work.release_lots(self.db, "author", reason="host drained",
+                          actor="orchestrateur")
+        self.reassign_and_freeze()
+        out = self.gate()
+        self.assertTrue(out["ok"], out)
+        self.assertEqual([row["name"] for row in out["authors"]], ["author"])
         self.assertEqual(out["corrections"], [])
 
     def test_author_family_stays_excluded_after_reassignment(self):
@@ -145,6 +163,30 @@ class ReviewerCorrectionThenReassignedTest(base.TestOnlyCorrectorTest):
         self.assertEqual(again["corrections"], ["cx2"])
         self.assertEqual([row["name"] for row in again["authors"]], ["author"])
 
+    def test_unreceived_correction_stays_a_correction_once_assigned(self):
+        # avis cx2 sur b9efb61f2917 : sans reçu exact, la correction de tests
+        # de cx2 est lue au journal des tours (relecteur) ; lui confier le
+        # lot ensuite, sans commit, ne la rend pas commit d'auteur
+        self.db.execute(
+            "INSERT INTO turn_costs (agent, harness, session, recorded_at)"
+            " VALUES ('cx2', 'codex', 's-cx2', now() - interval '1 minute')")
+        self.repo.write("tests/test_product.py", "correction\n")
+        self.frozen = self.repo.commit("cx2: unreceived test fix", agent="cx2")
+        work.milestone(self.db, self.lot, "frozen", sha=self.frozen, actor="author")
+        for name, family in (("cx3", "codex"), ("dev1", "claude")):
+            mark = work.milestone(self.db, self.lot, "verdict", sha=self.frozen,
+                                  actor=name, verdict="ok")
+            self.verdict_receipt(mark, family)
+        # lue après l'attribution seulement : un premier gel lu fige déjà le
+        # quorum (le lot passe validé), le témoin ne verrait rien
+        work.assign(self.db, self.lot, "cx2", actor="orchestrateur",
+                    force="host drained")
+        out = self.gate()
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["corrections"], ["cx2"])
+        self.assertEqual([row["name"] for row in out["authors"]], ["author"])
+        self.assertEqual(out["author_families"], ["deepseek"])
+
     def shift(self, minutes: int, table: str, where: str = "") -> None:
         """Décale les instants du journal : la seconde du commit n'est pas
         ambiguë (même seconde = lecture d'avant #11222)."""
@@ -182,13 +224,42 @@ class ReviewerCorrectionThenReassignedTest(base.TestOnlyCorrectorTest):
         self.assertEqual(out["corrections"], [])
 
 
+class HandoverNotesTest(unittest.TestCase):
+    """Avis docs-01 sur b9efb61f2917 : toutes les passations du journal."""
+
+    def test_every_holder_change_is_read(self):
+        from ameesh import basket_assign, handoff
+        from ameesh.review_authors import _handover
+        from ameesh.storage import interface
+
+        item = {"state": "build"}
+        cases = {
+            "assigned to cx3 (before: nobody)": ("cx3", ""),
+            "assigned to cx3 (before: author); delegation from x cancelled":
+                ("cx3", "author"),
+            "delegated to cx3 by p, due in 2h (before: author)": ("cx3", "author"),
+            "%s par cx3, au repos" % interface.LOT_TAKE_NOTE: ("cx3", ""),
+            "%s par cx3 (valeur 40) : v" % interface.AUTO_TAKE_NOTE: ("cx3", ""),
+            handoff.handoff_note(item, "author", "cx3", "plafond"): ("cx3", "author"),
+            handoff.return_note(item, "author", "plafond"): ("", "author"),
+            basket_assign.NOTE % (7, "cx3", ""): ("cx3", ""),
+            "delegation expired: back to author (no turn from cx3 on the lot"
+            " since the delegation)": ("author", ""),
+            interface.returned_from("%s by ameesh: host drained"
+                                    % interface.RETURNED_NOTE, "author"):
+                ("", "author"),
+            "build → qa — frozen (#3467)": None,
+            "not assigned to cx3 (before: author, now: nobody)": None,
+        }
+        for note, expected in cases.items():
+            self.assertEqual(_handover(note), expected, note)
+
+
 def load_tests(loader, tests, pattern):
     """Only this module's witnesses: the fixture's own tests run in #3518."""
-    import unittest
-
     suite = unittest.TestSuite()
     for case in (ReassignedAuthorTest, AttestedTimeTest,
-                 ReviewerCorrectionThenReassignedTest):
+                 ReviewerCorrectionThenReassignedTest, HandoverNotesTest):
         own = [name for name in vars(case) if name.startswith("test_")]
         suite.addTests(case(name) for name in sorted(own))
     return suite

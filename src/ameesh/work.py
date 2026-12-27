@@ -4214,6 +4214,7 @@ def return_to_queue(db: Db, item_id: int, *, actor: str = "", cfg=None,
             RETURN_NOTE, who or UNKNOWN_ACTOR)
     if reason.strip():
         note += ": %s" % " ".join(str(reason).split())
+    note = interface.returned_from(note, current)   # #11222
     row = storage.of(db).work.unassign(item_id, current=current, note=note,
                                        actor=who or UNKNOWN_ACTOR,
                                        states=states)

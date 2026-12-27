@@ -204,6 +204,21 @@ UNKNOWN_ACTOR = "inconnu"
 #: cours (prérequis, travail confié par courrier) garde son état sans passer à
 #: la file (le pilote lit ce marqueur dans le journal, `requeued_sql`).
 RETURNED_NOTE = "returned to the queue"
+
+
+def returned_from(note: str, holder: str) -> str:
+    """#11222 : la note d'un rendu à la file nomme le détenteur rendu,
+    `(before: X)` comme une attribution, juste après « … by Y », avant la
+    raison (texte libre)."""
+    note, holder = str(note or ""), str(holder or "").strip()
+    if not holder or "(before: " in note:
+        return note
+    mark = " (before: %s)" % holder
+    head = re.match(re.escape(RETURNED_NOTE) + r"(?: by [^\s:(),;]+)?", note)
+    cut = head.end() if head else len(note)
+    return note[:cut] + mark + note[cut:]
+
+
 #: Débuts des notes par lesquelles un lot est CONFIÉ : attribution et création
 #: (`work.assign`, `work.add`), délégation à échéance (`work.delegate`), prises
 #: automatiques (`backlog.LOT_TAKE_NOTE`, `backlog.AUTO_TAKE_NOTE`), reprise

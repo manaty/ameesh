@@ -3766,6 +3766,9 @@ class WorkItems(interface.WorkItems):
                 who = str(actor or "").strip()
                 head = interface.RETURNED_NOTE + (" by %s" % who if who else "")
                 note = "%s: %s" % (head, note) if note else head
+            # #11222 : le détenteur rendu se lit au journal (`before:`, comme
+            # une attribution) : il reste l'auteur de ses commits passés
+            note = interface.returned_from(note, agent)
             self._event(int(row["id"]), updated[0]["state"], note, actor)
             out.append(updated[0])
         # 2. lots promus : acteur de la mesure post-deploiement (l'auditeur).
