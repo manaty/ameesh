@@ -2424,6 +2424,12 @@ def failure_cause(error):
         # #10023: the cycle raises fixed literals only (guarded by test).
         return str(error)
     cause = type(error).__name__
+    if isinstance(error, db_mod.DbError):
+        state = error.sqlstate
+        # SQLSTATE is a five-character server code, not an error message.
+        # Validate it before including it in the bounded hook output.
+        if isinstance(state, str) and re.fullmatch(r'[0-9A-Z]{5}', state):
+            cause += ' (SQLSTATE ' + state + ')'
     if isinstance(error, KeyError) and len(error.args) == 1:
         key = error.args[0]
         # KeyError accepts arbitrary payloads; only known schema keys are safe.

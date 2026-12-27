@@ -173,7 +173,10 @@ class ReturnDrainTakeableTest(PgTestCase):
         second = self.lot("arrêt déjà marqué", assignee=agent, state="build")
         already = "%s by ameesh (§4: test)" % interface.RETURNED_NOTE
         work.release_lots(self.db, agent, reason=already, actor="ameesh")
-        self.assertEqual(self.only_event(second)["note"], already)
+        # #11222 : le détenteur rendu est nommé, le préfixe n'est pas doublé
+        self.assertEqual(self.only_event(second)["note"],
+                         "%s by ameesh (before: %s) (§4: test)"
+                         % (interface.RETURNED_NOTE, agent))
         ids = [int(row["id"]) for row in
                storage.of(self.db).work.unassigned_lots(50)]
         self.assertIn(first, ids)

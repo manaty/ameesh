@@ -134,6 +134,13 @@ def _dump(db, schema: str) -> str | None:
         return None
     password, base = dsn_mod.split_password(db.cfg.dsn)
     env = dict(os.environ, LC_ALL="C")
+    # #11240 : les requêtes de catalogue de pg_dump peuvent partir en
+    # parallèle ; leurs workers réclament un segment de mémoire partagée
+    # dynamique (/dev/shm), qui manque sur un banc partagé saturé
+    # (« could not resize shared memory segment … No space left on device »).
+    # Les options de l'appelant restent devant, les nôtres l'emportent.
+    options = env.get("PGOPTIONS", "").strip()
+    env["PGOPTIONS"] = (options + " -c max_parallel_workers_per_gather=0").strip()
     if password:
         env["PGPASSWORD"] = password
     try:

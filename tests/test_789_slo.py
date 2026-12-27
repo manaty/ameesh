@@ -111,6 +111,32 @@ class MesureTest(unittest.TestCase):
             rows = slo.lot_steps(item, _jalons(item, []), [], now=T0 + 7200)
             self.assertEqual(any(r["step"] == "intake_started" for r in rows), expected)
 
+    def test_handoff_note_de_l_assigne_date_le_debut(self):
+        # #11234 : le lot d'attestation staging (release-handoff:*) est assigné
+        # au bureau à la coupure ; sa première note (inventaire post-remise,
+        # déploiements lancés — souvent un `hold:`) est le début : plus
+        # d'alerte « prêt → démarré » pendant les déploiements. Une note d'un
+        # autre acteur ne date pas le début, et sans note le retard reste dû.
+        source = "release-handoff:nexlink:11fo"
+        note = "hold: staging 11fo : inventaire post-remise noté"
+        for actor, at, expected_done, expected_level in (
+                ("bureau", T0 + 60, T0 + 60, 0),
+                ("orchestrateur", T0 + 60, None, 1),
+                (None, None, None, 1)):
+            with self.subTest(actor=actor):
+                item = _item(source=source, assignee="bureau", priority=1,
+                             updated_ts=T0 + 1200)
+                events = [_ev("intake", T0, "created by the nexlink cutoff 11fo")]
+                if actor is not None:
+                    events.append({"state": "intake", "created_ts": at,
+                                   "note": note, "actor": actor})
+                rows = slo.lot_steps(item, _jalons(item, events), events,
+                                     now=T0 + 1200)
+                row = self._row(rows, "intake_started")
+                self.assertEqual(row.get("done_ts"), expected_done, row)
+                self.assertEqual(row["elapsed_s"],
+                                 60 if expected_done is not None else 1200)
+                self.assertEqual(row["level"], expected_level)
 
     def _row(self, rows, key):
         got = [r for r in rows if r["step"] == key]

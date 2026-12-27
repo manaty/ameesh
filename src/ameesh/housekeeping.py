@@ -5510,8 +5510,17 @@ def _archive_dirty_worktree(path: str, repo: str, base: dict, *, why: str, st: d
             proof_time = 10.0 if budget is None else min(10.0, budget.window(reserve_s).remaining())
             if not st.get("pushed") or not housekeeping_archive.head_on_origin(
                     path, st["head"], timeout=proof_time):
-                made["offsite"] = housekeeping_archive.archive_private_origin(
-                    path, st.get("head") or "", host, base.get("agent") or "")
+                try:
+                    made["offsite"] = housekeeping_archive.archive_private_origin(
+                        path, st.get("head") or "", host, base.get("agent") or "")
+                except housekeeping_archive.ArchiveRefused as private_exc:
+                    try:
+                        made["preserve"] = housekeeping_archive.preserve_on_origin(
+                            path, st.get("head") or "", host,
+                            os.path.basename(path.rstrip(os.sep)))
+                    except housekeeping_archive.ArchiveRefused as preserve_exc:
+                        return "not archived: %s; preserve branch refused: %s" % (
+                            private_exc, preserve_exc)
         except (housekeeping_archive.ArchiveRefused, OSError) as exc:
             return "not archived: %s" % exc
         return ""
@@ -5528,6 +5537,11 @@ def _archive_dirty_worktree(path: str, repo: str, base: dict, *, why: str, st: d
     if made.get("offsite"):
         entries.append(dict(base, action="archive_verified", detail="private origin archive verified",
                             data={"offsite": made["offsite"]}))
+    if made.get("preserve"):
+        entries.append(dict(base, action="preserve_verified",
+                            detail="preserve branch verified on origin: %s" %
+                                   made["preserve"].get("ref"),
+                            data={"preserve": made["preserve"]}))
     if outcome in ("garde", "attend"):
         if made:
             # removal refused after the archive: the archive goes, the
@@ -5547,11 +5561,13 @@ def _archive_dirty_worktree(path: str, repo: str, base: dict, *, why: str, st: d
     else:
         conflicts_note = (", %d conflicted path(s)" % made["conflicts"]
                           if made.get("conflicts") else "")
+        preserve_note = (", preserve branch %s" % made["preserve"].get("ref")
+                         if made.get("preserve") else "")
         detail = "%s: archived to %s (%d tracked change(s)%s, %d untracked file(s), " \
-                 "%d unpushed commit(s), kept until %s), deleted (logged trash), " \
+                 "%d unpushed commit(s)%s, kept until %s), deleted (logged trash), " \
                  "git worktree prune%s" % (
                      why, made.get("archive"), made.get("tracked", 0), conflicts_note,
-                     made.get("files", 0), made.get("commits", 0),
+                     made.get("files", 0), made.get("commits", 0), preserve_note,
                      time.strftime("%Y-%m-%d",
                                    time.gmtime(made.get("retain_until_ts") or now)),
                      "; %s" % note if note else "")
@@ -5562,7 +5578,7 @@ def _archive_dirty_worktree(path: str, repo: str, base: dict, *, why: str, st: d
         "conflict_bytes": made.get("conflict_bytes"),
         "commits": made.get("commits"), "bundle_bytes": made.get("bundle_bytes"),
         "mode": made.get("mode") or "patches",
-        "offsite": made.get("offsite"),
+        "offsite": made.get("offsite"), "preserve": made.get("preserve"),
         "retain_until_ts": made.get("retain_until_ts"), "outcome": outcome}))
     return {"plan": dict(base, action="retrait", bytes=freed, detail=detail),
             "entries": entries, "removed": True}
@@ -5593,6 +5609,163 @@ def _worktree_agent_resolver(db):
     return resolve
 
 
+def _project_for_repo(cfg, repo: str) -> str:
+    """Projet GitHub déclaré pour le dépôt d'un worktree (vide si inconnu)."""
+    if cfg is None or not repo:
+        return ""
+    github = getattr(cfg, "github", None) or {}
+    projects = github.get("projects") if isinstance(github, dict) else None
+    if not isinstance(projects, dict) or not projects:
+        return ""
+    proc = _git(["remote", "get-url", "origin"], repo)
+    origin = (proc.stdout.strip() if proc is not None and proc.returncode == 0 else "")
+    match = re.search(r"github\.com[/:]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$",
+                      origin)
+    if not match:
+        return ""
+    slug = match.group(1).casefold()
+    for name, value in projects.items():
+        target = value.get("repo") if isinstance(value, dict) else value
+        if isinstance(target, str) and target.strip().rstrip("/").removesuffix(".git").casefold() == slug:
+            return str(name)
+    return ""
+
+
+def _listing_pilots(listing: list) -> list[str]:
+    """Repli sans canon : les agents dont la projection `roles` nomme un rôle
+    de pilotage (jamais un agent retiré)."""
+    from .roles import ORCHESTRATOR_ROLES
+    wanted = {str(role).casefold() for role in ORCHESTRATOR_ROLES}
+    out = []
+    for row in listing or ():
+        if row.get("retired") or row.get("retired_ts") is not None:
+            continue
+        roles = row.get("roles")
+        if isinstance(roles, str):
+            try:
+                roles = json.loads(roles)
+            except ValueError:
+                roles = [roles]
+        if not isinstance(roles, list):
+            roles = [roles] if roles else []
+        if any(str(role or "").casefold() in wanted for role in roles):
+            out.append(str(row.get("name") or ""))
+    return sorted(name for name in out if name)
+
+
+def _worktree_responsible(db, row: dict, lot, cfg=None) -> dict:
+    """Responsable d'un worktree gardé : l'agent du lot, sinon le pilote du
+    projet (jamais un nom codé en dur). Rend agent, source et projet."""
+    work_row = None
+    if lot is not None:
+        try:
+            work_row = storage.of(db).work.get(int(str(lot).lstrip("#")))
+        except Exception:
+            work_row = None
+    work_row = work_row or {}
+    assignee = str(work_row.get("assignee") or "").strip()
+    project = str(work_row.get("app") or work_row.get("workstream") or "").strip()
+    if not project:
+        project = _project_for_repo(cfg, row.get("repo") or "")
+    if assignee:
+        return {"agent": assignee, "source": "lot", "project": project}
+    listing: list = []
+    try:
+        listing = storage.of(db).operations.listing()
+    except Exception:
+        listing = []
+    pilots: list = []
+    try:
+        from . import alert_briefs
+        pilots = alert_briefs.project_pilots(project, listing, cfg=cfg, db=db)
+    except Exception:
+        pilots = []
+    if not pilots:
+        pilots = _listing_pilots(listing)
+    if pilots:
+        return {"agent": str(pilots[0]), "source": "pilot", "project": project}
+    return {"agent": "", "source": "unresolved", "project": project}
+
+
+def _worktree_deadline_ts(db, idents, row: dict, lot, archive: dict | None, *,
+                          now: float, youngest: float, orphan: bool,
+                          foreign: bool) -> float:
+    """Instant où la sortie mécanique du worktree gardé devient due."""
+    if archive and archive.get("after"):
+        due_after = float(archive["after"])
+        if orphan or foreign:
+            due_after = max(due_after, ORPHAN_WORKTREE_IDLE_S)
+            base = youngest
+        else:
+            ended_ts = _lots_ended_ts(db, idents)
+            base = ended_ts if ended_ts is not None else youngest
+        return base + due_after
+    return youngest + ORPHAN_WORKTREE_IDLE_S
+
+
+def _notify_worktree_owner(db, host: str, row: dict, lot, *, owner: dict,
+                           detail: str, why: str, deadline_ts: float, now: float,
+                           store, dry_run: bool) -> dict | None:
+    """Relance unique par lot (ou par orphelin) du responsable déterminé, avec
+    l'échéance et la sortie mécanique annoncée. Un échec d'envoi ne retient
+    pas le ménage ; il sera retenté au passage suivant."""
+    if dry_run or db is None or not owner.get("agent"):
+        return None
+    lot_key = "" if lot is None else str(lot)
+    path = row.get("path") or ""
+    try:
+        previous = store.latest_by_path(host, "worktree_owner", path=path)
+    except Exception:
+        previous = []
+    for line in previous or ():
+        data = line.get("data") or {}
+        if line.get("action") == "owner_notified" and \
+                str(data.get("lot") or "") == lot_key:
+            return None
+    recipient = owner["agent"]
+    when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(deadline_ts))
+    try:
+        from . import housekeeping_archive
+        branch = "preserve/%s/%s" % (
+            housekeeping_archive._branch_part(host, "host"),
+            housekeeping_archive._branch_part(os.path.basename(path.rstrip(os.sep)),
+                                              "worktree"))
+    except Exception:
+        branch = "preserve/%s/%s" % (host, os.path.basename(path.rstrip(os.sep)))
+    who = ("agent du lot" if owner.get("source") == "lot"
+           else "pilote du projet %s" % (owner.get("project") or "?"))
+    body = (
+        "Le ménage garde le worktree %s (lot %s ; %s).\n"
+        "Responsable : %s (%s). Échéance : %s.\n"
+        "D'ici l'échéance, poussez ou intégrez son travail, ou retirez-le.\n"
+        "Passé l'échéance, le ménage poussera la branche de sauvegarde %s "
+        "vers origin quand l'origine l'accepte, archivera les fichiers locaux "
+        "puis retirera le worktree ; aucun commit non préservé n'est supprimé."
+        % (path, ("#%s" % lot) if lot is not None else "(aucun)",
+           detail, recipient, who, when, branch))
+    key = "worktree-owner-" + hashlib.sha256(
+        ("%s\0%s\0%s\0%s\0%d" % (host, path, lot_key, recipient,
+                                  int(deadline_ts))).encode()).hexdigest()
+    try:
+        from . import mail
+        message_id = mail.send(db, "ameesh", recipient, body, host=host,
+                               kind="notify", idempotency_key=key)
+    except Exception as exc:
+        return {"kind": "worktree_owner", "action": "notify_failed", "path": path,
+                "agent": recipient, "lot": lot,
+                "detail": "owner notice failed (%s)" % type(exc).__name__}
+    if not message_id:
+        return None
+    return {
+        "kind": "worktree_owner", "action": "owner_notified", "path": path,
+        "agent": recipient, "lot": lot,
+        "detail": "owner notified (%s): deadline %s" % (who, when),
+        "data": {"lot": lot_key, "responsible": recipient,
+                 "source": owner.get("source"), "project": owner.get("project"),
+                 "deadline_ts": deadline_ts, "message_id": message_id,
+                 "preserve_branch": branch}}
+
+
 def _worktree_pass(db, host: str, *, dry_run: bool,
                    protected: set[str], now: float,
                    running: set | None = None, artifacts=None,
@@ -5602,7 +5775,7 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
                    archive: dict | None = None,
                    budget: PassBudget | None = None,
                    reserve_s: float = 0.0,
-                   cursor=None, on_cursor=None) -> tuple[list[dict], list[dict]]:
+                   cursor=None, on_cursor=None, cfg=None) -> tuple[list[dict], list[dict]]:
     """Fin de lot des worktrees suivis : (lignes du journal, plan lisible).
 
     Garde-fous (L73b) avant tout retrait : worktree attribué à l'agent du
@@ -5961,6 +6134,17 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
         # flux — elle est gardée, signalée, puis archivée/retirée comme les
         # autres quand la politique d'archivage le permet.
         detail = kept_detail(why, st)
+        # Responsable déterminé (agent du lot, sinon pilote du projet), relancé
+        # une seule fois par lot avec l'échéance de la sortie mécanique.
+        responsible = _worktree_responsible(db, row, lot, cfg=cfg)
+        deadline_ts = _worktree_deadline_ts(
+            db, idents, row, lot, archive, now=now, youngest=youngest,
+            orphan=orphan, foreign=foreign)
+        notice = _notify_worktree_owner(
+            db, host, row, lot, owner=responsible, detail=detail, why=why,
+            deadline_ts=deadline_ts, now=now, store=store, dry_run=dry_run)
+        if notice:
+            entries.append(notice)
         # L230: a worktree kept although its lot is merged goes once kept
         # (same reason) for more than a day, if clean and its HEAD is on the
         # remote: nothing is lost; its branch stays (not merged into main).
@@ -5999,8 +6183,9 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
                 else:
                     hold = ("processes inside (%s)" % ", ".join(held[:3])
                             if held else "")
-            if leftovers and ended and st["head"] \
-                    and _archive_due(db, idents, archive, now=now, youngest=youngest):
+            if leftovers and (ended or orphan) and st["head"] \
+                    and _archive_due(db, idents, archive, now=now, youngest=youngest,
+                                     orphan=orphan):
                 # #3734 (dev3 N2) : gardé pour des fichiers ignorés seulement
                 # (un `.env`, un `__pycache__`), lot fini depuis plus de
                 # `after` : archivé puis retiré comme un worktree modifié,
@@ -6010,8 +6195,8 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
                     archive=archive, now=now, dry_run=dry_run, artifacts=artifacts,
                     allow=allow, lock_path=lock_path, journal_path=journal_path,
                     skip_roots=skip_roots, held="ignored files only",
-                    host=host, agent=row["agent"], resolve=resolve_agent,
-                    budget=budget, reserve_s=reserve_s)
+                    orphan=orphan, host=host, agent=row["agent"],
+                    resolve=resolve_agent, budget=budget, reserve_s=reserve_s)
                 entries += done["entries"]
                 plan.append(done["plan"])
                 if done["removed"]:
@@ -7995,7 +8180,8 @@ def _run_pass(cfg, db, policy: Policy, *, host: str, actor: str, dry_run: bool =
                                              budget=worktrees_budget,
                                              # la tranche porte déjà la réserve
                                              reserve_s=0.0,
-                                             cursor=cursor, on_cursor=on_cursor)
+                                             cursor=cursor, on_cursor=on_cursor,
+                                             cfg=cfg)
         entries += wt_entries
         plan += wt_plan
         budget.check("clones")
