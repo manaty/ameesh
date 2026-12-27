@@ -2414,7 +2414,7 @@ def halted(q, request, target, policy, provider, state, probe):
     return 'halt proven'
 
 
-def failure_cause(error):
+def failure_cause(error, role=None):
     """Keep exception values, filenames, URLs and credentials out of logs."""
     if isinstance(error, Refused):
         # Fixed literals, except #7799's bounded list of placed agent names
@@ -2430,6 +2430,18 @@ def failure_cause(error):
         # Validate it before including it in the bounded hook output.
         if isinstance(state, str) and re.fullmatch(r'[0-9A-Z]{5}', state):
             cause += ' (SQLSTATE ' + state + ')'
+        if state == '42501':
+            # Accept the whole primary message, not an arbitrary suffix.
+            ident = r'(?:[A-Za-z_][A-Za-z_0-9$]*|"(?:[^"\\\r\n]|"")+")'
+            pattern = (r'(?:psql: (?:[^\n]*: )?ERROR:  42501: )?'
+                       r'permission denied for (table|sequence|function|schema|view) '
+                       r'(' + ident + r')')
+            match = re.fullmatch(pattern, str(error))
+            detail = ('denied ' + match.group(1) + ' ' + match.group(2)
+                      if match and len(match.group(2)) <= 128 else 'message non reconnu')
+            cause += ' (' + detail + ')'
+            if isinstance(role, str) and re.fullmatch(r'[A-Za-z_][A-Za-z_0-9$]{0,62}', role):
+                cause += ' (role ' + role + ')'
     if isinstance(error, KeyError) and len(error.args) == 1:
         key = error.args[0]
         # KeyError accepts arbitrary payloads; only known schema keys are safe.
@@ -2455,6 +2467,7 @@ def main(argv=None):
     cfg = None
     results = {}
     failure = None
+    role = None
     try:
         cfg = config.load()
         stage = 'base'
@@ -2463,6 +2476,7 @@ def main(argv=None):
             stage = 'request'
             q = Queue(db)
             with db.transaction() as tx:
+                role = tx.query('SELECT current_user AS role')[0]['role']
                 q = Queue(tx)
                 try:
                     row = q.lock(args.host, try_gate=True)
@@ -2527,8 +2541,8 @@ def main(argv=None):
                       + '; claims remain closed')
         return 0
     except Exception as error:
-        failure = stage + ': ' + failure_cause(error)
-        print('VM adapter unavailable at ' + stage + ': ' + failure_cause(error)
+        failure = stage + ': ' + failure_cause(error, role)
+        print('VM adapter unavailable at ' + stage + ': ' + failure_cause(error, role)
               + '; no acknowledgement')
         return 1
     finally:
