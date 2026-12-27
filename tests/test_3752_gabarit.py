@@ -191,6 +191,24 @@ class GabaritTest(PgTestCase):
                 self.assertEqual(b.query("SELECT current_schema() AS s")[0]["s"], cible)
                 self.assertEqual(migrations.pending(b), [])
 
+    def test_le_dump_desactive_les_workers_paralleles(self):
+        """#11240 : les requêtes de pg_dump peuvent partir en parallèle et
+        réclamer de la mémoire partagée dynamique, saturée sur un banc
+        partagé ; `_dump` coupe le parallèle sans perdre les options reçues."""
+        sortie = gabarit._SEARCH_PATH + "\nCREATE SCHEMA t_11240;\n"
+        with mock.patch.object(gabarit, "pg_dump_pour", return_value="/usr/bin/pg_dump"), \
+                mock.patch.object(gabarit, "_serveur", return_value=17), \
+                mock.patch.object(gabarit.subprocess, "run",
+                                  return_value=mock.Mock(stdout=sortie)) as run:
+            for options, attendu in (
+                    ("", "-c max_parallel_workers_per_gather=0"),
+                    ("-c work_mem=8MB",
+                     "-c work_mem=8MB -c max_parallel_workers_per_gather=0")):
+                with self.subTest(PGOPTIONS=options), \
+                        mock.patch.dict(os.environ, {"PGOPTIONS": options}):
+                    self.assertIsNotNone(gabarit._dump(self.db, "t_11240"))
+                self.assertEqual(run.call_args.kwargs["env"]["PGOPTIONS"], attendu)
+
     def test_clones_isoles_et_a_jour(self):
         self.exiger_pg_dump()
         premier, a = self.nouveau("un")
