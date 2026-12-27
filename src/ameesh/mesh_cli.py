@@ -2366,6 +2366,27 @@ def _show_unique_refs(db, args) -> int:
 
 
 def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
+    # #11264 : le gel CLI relit le canon une fois par contrôle et refait des
+    # lecteurs d'objets isolés à chaque porte ; borné à la commande, le canon
+    # est lu une fois et une échéance d'auteurs partagée sert tout le geste.
+    if (args.work_command in ("milestone", "reviewers")
+            and not getattr(args, "detach", False)):
+        import contextlib
+
+        from . import canon as canon_mod
+        from . import merge_queue, review_authors
+        outer = review_authors.active_sweep()
+        scope = (contextlib.nullcontext(outer) if outer is not None else
+                 review_authors.sweep_deadline(
+                     merge_queue.AUTHORS_SWEEP_BUDGET_S,
+                     "work %s #%s" % (args.work_command,
+                                      getattr(args, "id", "?"))))
+        with canon_mod.configured_cache(), canon_mod.command_cache(), scope:
+            return _cmd_work(cfg, args)
+    return _cmd_work(cfg, args)
+
+
+def _cmd_work(cfg: Config, args: argparse.Namespace) -> int:
     if args.work_command == "add" and getattr(args, "json", False):
         # #6043 : un exécutant externe (adaptateur Contoso) lit le lot créé sans
         # relire le plan ; le texte habituel passe sur stderr.

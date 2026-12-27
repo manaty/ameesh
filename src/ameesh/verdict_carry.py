@@ -156,6 +156,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, replace
 from typing import Mapping, Optional
@@ -337,6 +338,29 @@ def _union_merge(repo: str, objects: str, scratch: str, target: str, head: str, 
         return None
 
 
+#: #11264 : une fusion d'essai propre de commits complets est déterministe et
+#: son résultat n'est qu'un SHA d'arbre (les objets écrits vivent dans un
+#: dossier jetable) : deux reports successifs du même gel la refaisaient
+#: entièrement (trois fusions par réalignement). Bornée au processus, une
+#: entrée ne retient qu'un succès ; un échec n'est jamais mémorisé.
+_MERGED_TREES: dict = {}
+_MERGED_TREES_LOCK = threading.Lock()
+MERGED_TREES_MAX = 64
+
+
+def _merged_tree_key(repo: str, target: str, head: str, base: str | None,
+                     attributes: str | None, favor: str | None):
+    target = plan_git.full_commit_id(target)
+    head = plan_git.full_commit_id(head)
+    base_full = plan_git.full_commit_id(base) if base else ""
+    attrs = plan_git.full_commit_id(attributes or target)
+    if not target or not head or (base and not base_full) or not attrs:
+        return None
+    from . import canon as canon_mod
+    return (os.path.realpath(repo), canon_mod._repository_identity(repo),
+            target, head, base_full, attrs, favor or "")
+
+
 def merged_tree(repo: str, target: str, head: str, *, base: str | None = None,
                 attributes: str | None = None, favor: str | None = None) -> str | None:
     """L'arbre de la fusion d'essai **propre** de `head` dans `target`, ou None
@@ -350,12 +374,18 @@ def merged_tree(repo: str, target: str, head: str, *, base: str | None = None,
     #10825 : `.ameesh/staging-migrations.json` est fusionné clé par clé
     (`staging_union`), comme toutes les portes qui recalculent l'arbre du
     train."""
+    if favor and favor not in ("ours", "theirs"):
+        raise ValueError("favor: ours or theirs")
+    key = _merged_tree_key(repo, target, head, base, attributes, favor)
+    if key is not None:
+        with _MERGED_TREES_LOCK:
+            cached = _MERGED_TREES.get(key)
+        if cached is not None:
+            return cached
     objects = plan_git._out(repo, "rev-parse", "--path-format=absolute",
                             "--git-path", "objects")
     if not objects:
         return None
-    if favor and favor not in ("ours", "theirs"):
-        raise ValueError("favor: ours or theirs")
     scratch = tempfile.mkdtemp(prefix="ameesh-carry-")
     try:
         merged = _union_merge(repo, objects, scratch, target, head,
@@ -365,7 +395,13 @@ def merged_tree(repo: str, target: str, head: str, *, base: str | None = None,
     if (not merged or merged["conflicts"] is None or merged["conflicts"]
             or not merged.get("tree")):
         return None
-    return merged["tree"]
+    tree = merged["tree"]
+    if key is not None:
+        with _MERGED_TREES_LOCK:
+            _MERGED_TREES[key] = tree
+            while len(_MERGED_TREES) > MERGED_TREES_MAX:
+                _MERGED_TREES.pop(next(iter(_MERGED_TREES)))
+    return tree
 
 
 def conflict_hunks(repo: str, target: str, head: str) -> int | None:

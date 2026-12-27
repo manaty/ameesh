@@ -554,14 +554,13 @@ def _configured_origin(repo: str) -> str:
     except Exception:  # noqa: BLE001 - no parser: no identity
         return ""
     try:
-        proc = subprocess.run(
-            ["git", "-C", repo, "config", "--get", "remote.origin.url"],
-            capture_output=True, text=True, timeout=5)
-    except (OSError, subprocess.SubprocessError):
+        url = canon_mod._git_out(repo, "config", "--get", "remote.origin.url",
+                                 timeout=5)
+    except (canon_mod.GitError, OSError):
         return ""
-    if proc.returncode != 0:
+    if not url:
         return ""
-    return migrations.github_repo(proc.stdout.strip()) or ""
+    return migrations.github_repo(url) or ""
 
 
 def _origin_matches(repo: str, slug: str) -> bool:

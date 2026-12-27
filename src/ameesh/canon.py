@@ -3459,6 +3459,11 @@ def _git(repo: str, *args: str, stdin: bytes | None = None,
     if safe is not None:
         cmd += ["-c", "safe.directory=%s" % safe]
     cmd += list(args)
+    command_key = _command_cache_key(repo, args, stdin, env_extra)
+    if command_key is not None:
+        hit = _COMMAND_READS.entries.get(command_key)
+        if hit is not None:
+            return subprocess.CompletedProcess(cmd, hit[0], hit[1], hit[2])
     key = _content_cache_key(repo, args, stdin, env_extra)
     if key is not None:
         hit = _content_cache_take(key)
@@ -3489,8 +3494,17 @@ def _git(repo: str, *args: str, stdin: bytes | None = None,
         # dossier…) : le canon est illisible, jamais une exception qui
         # empêcherait « canon sync » d’enregistrer l’état fermé.
         raise GitError("git %s: %s" % (args[0], exc.strerror or exc)) from exc
+    if command_key is not None and (
+            proc.returncode == 0 or _command_cache_failure_ok(args)):
+        _COMMAND_READS.entries[command_key] = (
+            proc.returncode, proc.stdout, proc.stderr)
     if key is not None and _content_cache_store(args, proc):
         _content_cache_put(key, proc)
+    if args and args[0] in _COMMAND_STATE_CHANGES:
+        touched = [repo]
+        if args[0] in _CACHE_DROP_COMMANDS and proc.returncode == 0:
+            touched += _recreated_repository_paths(args[0], repo, args[1:])
+        _command_cache_clear(*touched)
     if args and args[0] in _CACHE_DROP_COMMANDS and proc.returncode == 0:
         # `gc`/`prune` peuvent supprimer des objets : une lecture retenue pour
         # ce dépôt ne doit pas survivre à leur disparition. `init`/`clone`
@@ -6642,6 +6656,82 @@ def check_identities(canons: list[Canon]) -> None:
 #: once per dry pass of `db.batched` — and every `load_configured` re-reads
 #: git and the fiches, which dominated `alerts` (L521).
 _CANONS = threading.local()
+
+
+#: #11264 : lectures git stables partagées dans une commande courte (gel CLI) :
+#: le même `rev-parse main`, le même `remote get-url`, le même `--show-toplevel`
+#: étaient relancés à chaque porte et contrôle. La fenêtre ne dure que le bloc
+#: appelant ; une commande qui peut changer refs ou objets (`fetch`, `commit`,
+#: `update-ref`, …) vide la fenêtre à son retour.
+_COMMAND_READS = threading.local()
+_COMMAND_CACHEABLE = frozenset((
+    "rev-parse", "remote", "config", "merge-base", "for-each-ref", "ls-tree",
+    "cat-file", "show", "log", "diff", "rev-list", "patch-id", "status",
+    "describe",
+))
+_COMMAND_STATE_CHANGES = frozenset(_CACHE_DROP_COMMANDS | {
+    "fetch", "update-ref", "symbolic-ref", "commit", "merge", "rebase",
+    "cherry-pick", "reset", "checkout", "switch", "stash", "add", "rm", "mv",
+    "notes", "replace",
+})
+
+
+@contextlib.contextmanager
+def command_cache():
+    """Cache les lectures git stables le temps d'une commande CLI (#11264).
+
+    Comme `configured_cache`, la fenêtre ne survit ni au bloc ni à une
+    commande qui modifie le dépôt : chaque écriture git la vide."""
+    previous = getattr(_COMMAND_READS, "entries", None)
+    _COMMAND_READS.entries = {}
+    try:
+        yield
+    finally:
+        _COMMAND_READS.entries = previous
+
+
+def _command_cache_key(repo: str, args: tuple[str, ...],
+                       stdin: bytes | None, env_extra: dict | None):
+    entries = getattr(_COMMAND_READS, "entries", None)
+    if entries is None or not args or args[0] not in _COMMAND_CACHEABLE:
+        return None
+    return (_repo_cache_key(repo), _repository_identity(repo, env_extra),
+            tuple(args), stdin or b"",
+            tuple(sorted((env_extra or {}).items())))
+
+
+def _command_cache_failure_ok(args: tuple[str, ...]) -> bool:
+    """Un échec ne se retient que pour une métadonnée du dépôt.
+
+    Une ref ou un objet absent peut apparaître après un fetch (même hors de
+    `_git`) : les sondes de présence ne mémorisent jamais leur réponse
+    négative, comme `_content_cache_store`."""
+    if not args:
+        return False
+    if args[0] in ("remote", "config"):
+        return True
+    if args[0] != "rev-parse":
+        return False
+    tokens = args[1:]
+    if any("^{" in token or token.startswith("--verify") or token == "--verify"
+           for token in tokens):
+        return False
+    return any(token in ("--show-toplevel", "--is-shallow-repository",
+                         "--is-bare-repository", "--absolute-git-dir",
+                         "--git-path") or token.startswith("--path-format=")
+               for token in tokens)
+
+
+def _command_cache_clear(*repos: str) -> None:
+    entries = getattr(_COMMAND_READS, "entries", None)
+    if entries is None:
+        return
+    if not repos:
+        entries.clear()
+        return
+    keys = {_repo_cache_key(repo) for repo in repos if repo}
+    for key in [key for key in entries if key[0] in keys]:
+        entries.pop(key, None)
 
 
 @contextlib.contextmanager
