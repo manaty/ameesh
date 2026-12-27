@@ -1187,12 +1187,17 @@ class HostLifecycle(interface.HostLifecycle):
                 # #11233: a wait between two failures of the same state is
                 # the same failure episode; only a success, another state or
                 # a new wave ends it. Its start identifies the alert episode.
+                # A second consecutive wait finds the error columns already
+                # cleared by the first: the same waited state keeps the start
+                # (B impl-11 #58891).
                 "release_error_since=CASE WHEN release_error_state=%s "
+                "                           OR (release_error_state IS NULL "
+                "                               AND hook_wait_state=%s) "
                 "                         THEN release_error_since END,"
                 "updated_at=clock_timestamp() "
                 "WHERE host=%s AND generation=%s AND release_epoch=%s",
-                (state, state, generation, release_epoch, state, host, generation,
-                 release_epoch))
+                (state, state, generation, release_epoch, state, state, host,
+                 generation, release_epoch))
             if first:
                 tx.execute(
                     "INSERT INTO ameesh_events(type,object,project,data) "

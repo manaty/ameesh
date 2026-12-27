@@ -166,6 +166,21 @@ class EpisodeStartTest(PgTestCase):
         self.db.execute("UPDATE host_lifecycle SET hook_state='draining' WHERE host='vm'")
         self.assertGreater(self.failure(), start)
 
+    def test_deux_attentes_consecutives_gardent_le_debut(self):
+        # B impl-11 #58891: failure → wait → wait → failure is one episode.
+        start = self.failure()
+        self.wait()
+        self.wait()
+        self.assertEqual(self.api.get("vm")["release_error_since_ts"], start)
+        self.assertEqual(self.failure(), start)
+
+    def test_l_attente_d_un_autre_etat_apres_une_attente_clot_l_episode(self):
+        self.failure()
+        self.wait()
+        self.STATE = "draining"
+        self.wait()
+        self.assertIsNone(self.api.get("vm")["release_error_since_ts"])
+
     def test_l_attente_d_un_autre_etat_clot_l_episode(self):
         self.failure()
         self.STATE = "draining"
