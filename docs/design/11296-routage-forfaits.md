@@ -92,9 +92,13 @@ Au-delà d'un seuil (Q2), l'effet est celui choisi en Q3.
   la fenêtre courte ou de l'enveloppe de facturation.
 - Familles : la porte §2 lit la famille dans les tours. Le registre lit la famille
   vivante dans `session_harness`. Un agent dont la session est empruntée n'est donc
-  plus désignable dans sa famille propre. Une session neuve n'emprunte que s'il
-  reste un autre agent sous bail de la même famille, dont la session tourne sous
-  ce harnais.
+  plus désignable dans sa famille propre. Toute entrée sous un forfait (session
+  neuve, reprise d'une session mise de côté, session gardée d'un tour à l'autre)
+  exige qu'il reste un autre agent sous bail de la même famille qui tourne sous ce
+  harnais. Le contrôle et la réservation se font d'un seul geste, sous un verrou
+  par famille : l'agent pose sa place sous le forfait (`account_turn_slots`) avant
+  de relâcher le verrou, et le suivant la voit. Deux agents qui empruntent en même
+  temps ne peuvent donc pas vider leur famille.
 - Chaque emprunt et chaque retour sont écrits au journal de l'exécuteur et au fil
   de l'équipe, avec leur raison.
 

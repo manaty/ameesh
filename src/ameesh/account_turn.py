@@ -313,29 +313,57 @@ def underused_accounts(worker, now: float | None = None) -> set:
     return found
 
 
-def _family_kept(worker, now: float) -> bool:
+#: #11298 r1 (avis cx de mty-amh-impl-11) : les agents d'une famille sous
+#: bail, avec le harnais EFFECTIF de chacun — la place de son dernier tour
+#: (`account_turn_slots`, réservation d'emprunt comprise), sinon le harnais de
+#: sa session vivante, sinon le déclaré
+_FAMILY_SQL = (
+    "SELECT r.name, coalesce(s.harness, nullif(r.session_harness, ''), r.harness)"
+    " AS effective"
+    "  FROM agent_registry r LEFT JOIN account_turn_slots s ON s.agent = r.name"
+    " WHERE r.harness = %s AND r.name <> %s"
+    "   AND coalesce(r.status, '') <> 'stopped'"
+    "   AND coalesce(r.mode, '') <> 'externe'"
+    "   AND r.lease_owner IS NOT NULL"
+    "   AND r.lease_expires_at > clock_timestamp()")
+
+
+def _reserve_borrow(worker, harness: str, label: str | None) -> bool:
     """#11298 règle 1 (4), comme `rebalance` : l'emprunt laisse au moins un
-    autre agent sous bail dont la session vivante est de la famille propre
-    (`registry.live_harness`), pour qu'une relecture de cette famille reste
-    désignable (§2). Registre illisible : non."""
+    autre agent sous bail de la famille propre qui tourne sous elle, pour
+    qu'une relecture de cette famille reste désignable (§2).
+
+    Vérifié et réservé d'un seul geste (avis de mty-amh-impl-11) : sous le
+    verrou de la famille, l'agent relit le harnais effectif des autres puis
+    pose sa place sous le forfait emprunté (`account_turn_slots`), visible du
+    suivant dès le commit. Deux agents qui empruntent ensemble ne peuvent donc
+    pas laisser la famille vide. Vaut pour toute entrée sous un forfait :
+    session neuve, reprise d'une session mise de côté, session gardée.
+    Sans transaction (exécuteur médié) ou registre illisible : non."""
     own = own_harness(worker)
+    db = worker.db
+    if not own or db is None or storage.is_remote(db) or not hasattr(db, "transaction"):
+        return False
     try:
-        rows = registry.overview(worker.db)
+        with db.transaction() as tx:
+            tx.query("select pg_advisory_xact_lock(hashtext(%s))",
+                     ("ameesh-forfait-family:%s" % own,))
+            rows = tx.query(_FAMILY_SQL, (own, worker.name))
+            if not any(r.get("effective") == own for r in rows):
+                return False
+            tx.query("insert into account_turn_slots (agent, harness, account, host, at)"
+                     " values (%s, %s, %s, %s, now())"
+                     " on conflict (agent) do update set"
+                     " harness = excluded.harness, account = excluded.account,"
+                     " host = excluded.host, at = excluded.at"
+                     " returning agent",
+                     (worker.name, harness, label or "", worker.cfg.host or ""))
+            return True
     except db_mod.Unavailable:
         raise
-    except Exception:  # noqa: BLE001 - registre illisible : pas d'emprunt
+    except Exception as exc:  # noqa: BLE001 - registre illisible : pas d'emprunt
+        _log("[%s] family reserve unreadable (%s)" % (worker.name, exc))
         return False
-    for row in rows:
-        if row.get("name") == worker.name or row.get("status") == "stopped" \
-                or row.get("mode") == "externe" or row.get("harness") != own:
-            continue
-        try:
-            alive = row.get("lease_owner") and float(row.get("lease_expires_ts")) > now
-        except (TypeError, ValueError):
-            alive = False
-        if alive and registry.live_harness(row) == own:
-            return True
-    return False
 
 
 def borrow_forfait(worker, *, harness: str | None = None, account: str | None = None,
@@ -349,8 +377,9 @@ def borrow_forfait(worker, *, harness: str | None = None, account: str | None = 
     ce compte (la sous-utilisation n'est plus exigée, seul le seuil non
     critique compte) ; sinon les harnais de `forfait_first_harnesses`, dans
     l'ordre. `underused` : le compte doit être sous-utilisé
-    (`underused_accounts`) et la famille propre gardée (`_family_kept`) —
-    l'ouverture d'une session de lot.
+    (`underused_accounts`) — l'ouverture d'une session de lot. Dans tous les
+    cas la famille propre reste gardée (`_reserve_borrow`), reprise et
+    session gardée comprises.
 
     Le compte est celui d'un non-critique (`accounts.choose`, `critical=False`,
     `margin=True` : la réserve des critiques reste, jamais d'overage), hors
@@ -405,7 +434,7 @@ def borrow_forfait(worker, *, harness: str | None = None, account: str | None = 
         except Exception as exc:  # noqa: BLE001 - état illisible : suivant
             _log("[%s] forfait %s unreadable (%s)" % (worker.name, name, exc))
             continue
-        if underused and not _family_kept(worker, now):
+        if not _reserve_borrow(worker, name, label):
             _log("[%s] forfait not borrowed: last live %s agent (review family kept)"
                  % (worker.name, own_harness(worker)))
             return False

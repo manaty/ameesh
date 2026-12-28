@@ -84,6 +84,7 @@ class EmpruntTest(_Forfait):
 
     def test_la_session_ouverte_garde_son_forfait_sans_sous_utilisation(self):
         worker = self.worker()
+        self.collegue()
         with self.sous_utilise(set()):
             self.assertTrue(account_turn.borrow_forfait(
                 worker, harness="codex", account="primaire", underused=False))
@@ -100,6 +101,37 @@ class EmpruntTest(_Forfait):
         with self.sous_utilise():
             self.assertFalse(account_turn.borrow_forfait(worker))
         self.assertIsNone(worker._borrowed)
+
+    def test_deux_derniers_ne_vident_pas_la_famille(self):
+        """Avis de mty-amh-impl-11 : les deux derniers agents DeepSeek qui
+        empruntent l'un après l'autre (chacun voyant l'autre sur DeepSeek au
+        départ) : la place réservée par le premier retient le second."""
+        worker = self.worker()
+        autre = self.collegue()
+        with self.sous_utilise():
+            self.assertTrue(account_turn.borrow_forfait(worker))
+            self.assertFalse(account_turn.borrow_forfait(autre))
+        self.assertIsNone(autre._borrowed)
+        place = self.db.query("SELECT harness, account FROM account_turn_slots"
+                              " WHERE agent = 'dev1'")
+        self.assertEqual(place, [{"harness": "codex", "account": "primaire"}])
+
+    def test_la_reprise_d_une_session_garde_la_famille(self):
+        """Avis de mty-amh-impl-11 : reprendre une session mise de côté sous
+        un forfait (`underused=False`) laisse aussi un agent de la famille."""
+        worker = self.worker()
+        with self.sous_utilise(set()):
+            self.assertFalse(account_turn.borrow_forfait(
+                worker, harness="codex", account="primaire", underused=False))
+        self.assertIsNone(worker._borrowed)
+
+    def test_un_collegue_deja_emprunteur_ne_garde_pas_la_famille(self):
+        worker = self.worker()
+        self.collegue()
+        self.db.execute("INSERT INTO account_turn_slots (agent, harness, account)"
+                        " VALUES ('dev2', 'codex', 'primaire')")
+        with self.sous_utilise():
+            self.assertFalse(account_turn.borrow_forfait(worker))
 
     def test_liste_vide_aucun_emprunt(self):
         worker = self.worker(forfait_first_harnesses=())
@@ -170,8 +202,10 @@ class SessionEmprunteeTest(_Forfait):
     que son compte est sous le seuil non critique, puis revient au harnais
     propre (rotation avec résumé par `continuity`)."""
 
-    def session_sous_codex(self):
+    def session_sous_codex(self, collegue=True):
         worker = self.worker()
+        if collegue:
+            self.collegue()
         worker.write_session_file("session-codex")
         worker._state_note("session_harness", "codex")
         return worker
@@ -182,6 +216,14 @@ class SessionEmprunteeTest(_Forfait):
             self.assertTrue(worker.budget_ok())
         self.assertEqual(worker.turn_harness(), "codex")
         self.assertTrue(account_turn.forfait_borrowing(worker))
+
+    def test_seul_de_sa_famille_la_session_revient(self):
+        """Les collègues partis, le dernier agent ne garde pas son emprunt."""
+        worker = self.session_sous_codex(collegue=False)
+        with self.sous_utilise(set()):
+            self.assertTrue(worker.budget_ok())
+        self.assertIsNone(worker._borrowed)
+        self.assertEqual(worker.turn_harness(), "deepseek")
 
     def test_au_seuil_retour_au_harnais_propre(self):
         worker = self.session_sous_codex()
