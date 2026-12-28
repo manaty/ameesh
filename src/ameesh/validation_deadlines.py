@@ -993,6 +993,9 @@ def _sweep_external(cfg, decisions, db, *, now):
                 continue
             late_view = None
             after: list = []
+            # #11291 : la clôture et le retour du lot partagent la transaction ;
+            # la cible de revue est rafraîchie hors de celle-ci.
+            decisions._refresh_return_gate(db, view)
             with db.transaction() as tx:
                 tx_store = storage.of(tx).decisions
                 locked = tx_store.validation_lock(decision_id)
