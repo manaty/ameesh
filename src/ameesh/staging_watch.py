@@ -1435,7 +1435,8 @@ def executor_version_findings(records, *, now: float, attested=(),
     return out
 
 
-def executor_probe_findings(records, *, now: float, ticks=None) -> list[dict]:
+def executor_probe_findings(records, *, now: float, ticks=None,
+                            descends=None) -> list[dict]:
     """#11284: one alert per executor whose pinned quiescence probe lags.
 
     `records`: (key, row) pairs of completed passes; the newest one names the
@@ -1443,9 +1444,9 @@ def executor_probe_findings(records, *, now: float, ticks=None) -> list[dict]:
     `ticks` maps (key, host) to the newest `staging.executor` event; its
     `probe` block carries whether the probe lives in the dedicated clone,
     the clone HEAD and the declared pin against the file's actual digest.
-    A probe outside the clone (not managed) or absent is silent; a tick that
-    predates the completed pass is not read (#7818, same rule as the venv
-    alert)."""
+    A probe outside the clone (not managed), absent, or a clone already
+    ahead of the deployed commit (#9911 rule) is silent; a tick that predates
+    the completed pass is not read (#7818, same rule as the venv alert)."""
     ticks = ticks or {}
     deployed = {}
     deployed_ids = {}
@@ -1476,11 +1477,14 @@ def executor_probe_findings(records, *, now: float, ticks=None) -> list[dict]:
         clone_head = str(probe.get("clone_head") or "")
         expected = str(probe.get("expected") or "")
         actual = str(probe.get("actual") or "")
-        drift = clone_head != sha or (bool(expected) and expected != actual)
+        ahead = (clone_head != sha
+                 and _venv_ahead(sha, clone_head, descends))
+        drift = ((clone_head != sha and not ahead)
+                 or (bool(expected) and expected != actual))
         if not drift:
             continue
         cause = []
-        if clone_head != sha:
+        if clone_head != sha and not ahead:
             cause.append("the dedicated clone is at %s while the deployed "
                          "commit is %s" % (clone_head[:12] or "?",
                                            sha[:12]))
@@ -1827,10 +1831,12 @@ def executor_alerts(db, *, now: float, cfg) -> list[dict]:
         release_cutoff.STAGING_EVENT, 60, LIMIT)
     versions = executor_versions(db)
     ticks = executor_ticks(db)
+    descends = git_descends(ancestry_repos(cfg))
     return (executor_version_findings(
         versions, now=now, attested=attested,
-        descends=git_descends(ancestry_repos(cfg)), ticks=ticks)
-        + executor_probe_findings(versions, now=now, ticks=ticks))
+        descends=descends, ticks=ticks)
+        + executor_probe_findings(
+            versions, now=now, ticks=ticks, descends=descends))
 
 
 def alerts(db, *, now: float, cfg=None) -> list[dict]:

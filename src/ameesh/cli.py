@@ -3499,6 +3499,15 @@ def cmd_doctor(cfg: Config, notify_test: bool, probe: bool = False,
     except Exception as exc:  # une lecture ne casse jamais le doctor
         print("components : not checked (%s)"
               % (" ".join(str(exc).split())[:120],))
+    # #11284 : la sonde de quiescence épinglée de cet éventuel compte
+    # d'exécutant (clone dédié et expected_sha256) ; signalé, sans verdict.
+    try:
+        from . import staging_executor
+        for line in staging_executor.doctor_lines(db=db):
+            print(line)
+    except Exception as exc:  # une lecture ne casse jamais le doctor
+        print("staging    : not checked (%s)"
+              % (" ".join(str(exc).split())[:120],))
     verdict = 1 if channel_ko else 0
     # L98 T2a: an active module that is not installed (or is refused) is a KO.
     if not modules_ok:

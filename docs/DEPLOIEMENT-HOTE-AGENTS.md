@@ -1591,8 +1591,11 @@ publié dans `probe_refresh` (passe `completed` ou tick de candidat au repos) et
 chaque tick porte aussi `probe` (`in_repo`, `clone_head`, `expected`,
 `actual`) : l'alerte `staging_executor_stale` part si le clone n'est pas au
 commit déployé ou si l'épingle diffère du fichier (tick postérieur à la passe
-`completed`). La garde reste active : un octet modifié à la main dans la sonde
-est toujours refusé par `fingerprints`.
+`completed`), et `ameesh doctor`, lancé sous le compte d'exécution, affiche un
+avertissement `staging` si la configuration locale, le clone et l'épingle de
+cet éventuel compte divergent (lecture seule, sans changer le verdict). La
+garde reste active : un octet modifié à la main dans la sonde est toujours
+refusé par `fingerprints`.
 
 Pour débloquer immédiatement un staging arrêté avant que ce code ne soit
 déployé (cas 2.51.16, clone resté à 1.61.0), l'opérateur ou le pilote, dans

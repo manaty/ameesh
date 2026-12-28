@@ -1307,6 +1307,52 @@ def probe_status(options: dict, env: dict | None = None) -> dict:
             "expected": expected, "actual": actual}
 
 
+def doctor_lines(path: str | None = None, *, db=None) -> list[str]:
+    """#11284: warning lines when this account's pinned probe lags its release.
+
+    Read-only and local: only a staging-executor configuration readable by
+    this account with a probe inside the clone is judged. A clone that is
+    unreadable (another account's private folder) is left silent, and a clone
+    ahead of the last completed pass is not drift."""
+    config = os.path.expanduser(
+        path or "~/.config/ameesh/staging-executor.json")
+    if not os.path.isfile(config):
+        return []
+    try:
+        options = settings(config)
+    except (OSError, ValueError) as exc:
+        return ["staging    : warning: %s unreadable (%s)" % (
+            config, type(exc).__name__)]
+    status = probe_status(options)
+    if not status.get("in_repo"):
+        return []
+    head = status.get("clone_head") or ""
+    if not head:
+        return []
+    expected = status.get("expected") or ""
+    actual = status.get("actual") or ""
+    cause = []
+    deployed = ""
+    if db is not None:
+        try:
+            deployed = deployed_commit(db, options.get("key") or "")
+        except Exception:  # noqa: BLE001 - a reading never breaks the doctor
+            deployed = ""
+    if (deployed and head != deployed
+            and not _git_ancestor(str(options.get("repo") or ""),
+                                  deployed, head)):
+        cause.append("clone at %s while %s was deployed"
+                     % (head[:12], deployed[:12]))
+    if expected and expected != actual:
+        cause.append("pin %s differs from probe file %s"
+                     % (expected[:12], actual[:12] or "missing"))
+    if not cause:
+        return []
+    return ["staging    : warning: quiescence probe stale (%s); the executor "
+            "repins it on its next tick or pass (#11284), or run "
+            "repin-probe" % "; ".join(cause)]
+
+
 def _write_probe_config(path: str, payload: bytes) -> None:
     """#11284: replace the executor configuration in one atomic rename."""
     mode = stat.S_IMODE(os.stat(path).st_mode)

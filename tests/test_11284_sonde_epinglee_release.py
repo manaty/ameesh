@@ -71,6 +71,7 @@ class ProbeRefreshTest(unittest.TestCase):
         self.options = dict(
             key="mesh", project="test", role="mesh-design",
             candidates=["host-a", "host-b"], repo=str(self.repo),
+            bascule_env=str(self.root / "bascule.env"), github="o/r",
             config_path=str(self.config),
             quiescence_probe=[str(self.probe)],
             expected_sha256={str(self.probe): self.pin_old})
@@ -182,17 +183,35 @@ class ProbeRefreshTest(unittest.TestCase):
         self.assertEqual(status["clone_head"], self.new)
         self.assertEqual(status["actual"], self.pin_new)
 
+    def test_doctor_signale_l_ecart_puis_se_tait(self):
+        self.assertEqual(staging_executor.doctor_lines(str(self.config)), [])
+        with mock.patch.object(staging_executor, "deployed_commit",
+                               return_value=self.new):
+            lines = staging_executor.doctor_lines(str(self.config),
+                                                  db=object())
+        self.assertEqual(len(lines), 1)
+        self.assertIn("staging", lines[0])
+        self.assertIn("clone", lines[0])
+        staging_executor.refresh_probe(self.options, str(self.repo), self.new)
+        aligned = dict(self.options, expected_sha256={
+            str(self.probe): self.pin_new})
+        self.write_config(aligned["expected_sha256"])
+        with mock.patch.object(staging_executor, "deployed_commit",
+                               return_value=self.new):
+            self.assertEqual(staging_executor.doctor_lines(
+                str(self.config), db=object()), [])
+
 
 class ProbeDriftAlertTest(unittest.TestCase):
     SHA = "a" * 40
     NOW = 1_800_000_000.0
 
-    def alert(self, probe, *, deployed=SHA, host="h1"):
+    def alert(self, probe, *, deployed=SHA, host="h1", descends=None):
         records = [("mesh", dict(id=5, data=dict(
             state="completed", sha=deployed, host=host,
             notify="mesh-design"))) ]
         return staging_watch.executor_probe_findings(
-            records, now=self.NOW,
+            records, now=self.NOW, descends=descends,
             ticks={("mesh", host): dict(
                 id=6, ts=self.NOW,
                 data=dict(key="mesh", host=host, role="mesh-design",
@@ -219,6 +238,13 @@ class ProbeDriftAlertTest(unittest.TestCase):
                  "clone_head": "b" * 40, "expected": "1" * 64,
                  "actual": "1" * 64}
         self.assertEqual(self.alert(probe), [])
+
+    def test_un_clone_en_avance_sur_le_dernier_deploiement_n_alerte_pas(self):
+        probe = {"in_repo": True, "path": "/clone/deploy/x.sh",
+                 "clone_head": "b" * 40, "expected": "1" * 64,
+                 "actual": "1" * 64}
+        self.assertEqual(self.alert(probe, descends=lambda a, d: True), [])
+        self.assertEqual(len(self.alert(probe, descends=lambda a, d: False)), 1)
 
     def test_un_tick_anterieur_a_la_passe_completee_est_ignore(self):
         probe = {"in_repo": True, "path": "/clone/deploy/x.sh",
