@@ -9,9 +9,11 @@ rien ne le signale au pilote.
   réservés à un exécutant externe (`file_decoupage.unclaimed_intake` restreint
   à `external_executor`), leur nombre, l'âge du plus ancien (depuis sa
   création) et la part de chaque exécutant. Le bilan l'affiche (`line`).
-* **Seuil** (`exceeded`) : plus de `external_lots` lots (défaut 5), ou le
-  plus ancien au-delà de `external_age_s` (défaut 48 h) — bloc `file` de la
-  mécanique du canon, clés facultatives.
+* **Seuil** (`exceeded`) : plus de `external_lots` lots, ou le plus ancien
+  au-delà de `external_age_s` secondes — bloc `file` de la mécanique du
+  canon, clés facultatives (valeurs proposées : 5 et 172800). Sans elles, le
+  bilan mesure et aucune tâche ne part ; aucun défaut codé en dur (garde
+  mécanique #2449).
 * **Tâche** (`task`) : au-delà du seuil, le pilote du projet reçoit, une fois
   par jour (UTC) et par projet, la tâche bornée de répartir : déléguer une
   partie à un rôle VM outillé, ou ouvrir un lot d'outillage qui supprime le
@@ -30,19 +32,16 @@ from . import file_decoupage as fd
 from . import storage
 from . import work_lifecycle as lifecycle
 
-#: défauts du seuil quand le canon ne déclare pas `file.external_*`
-DEFAULT_LOTS = 5
-DEFAULT_AGE_S = 48 * 3600
 #: marque, au journal du lot d'ancrage, de la tâche du jour
 NOTE_PREFIX = "external bottleneck task:"
 
 
-def thresholds(settings=None) -> tuple[int, int]:
-    """`(lots, âge en secondes)` du bloc `file` compilé, défauts sinon."""
+def thresholds(settings=None) -> tuple[int | None, int | None]:
+    """`(lots, âge en secondes)` du bloc `file` compilé ; une clé absente vaut
+    None (jamais un défaut codé en dur, garde mécanique #2449)."""
     lots = getattr(settings, "external_lots", None)
     age = getattr(settings, "external_age_s", None)
-    return (int(lots) if lots else DEFAULT_LOTS,
-            int(age) if age else DEFAULT_AGE_S)
+    return (int(lots) if lots else None, int(age) if age else None)
 
 
 def reserved(lots: list, project: str, *, exclude=()) -> list:
@@ -79,10 +78,13 @@ def measure(lots: list, project: str, now: float, *, exclude=()) -> dict:
 
 def exceeded(item: dict, settings=None) -> bool:
     """Le seuil est-il dépassé ? Plus de `lots` lots, ou le plus ancien plus
-    vieux que `âge`."""
+    vieux que `âge`. Une borne absente du canon ne déclenche rien : le bilan
+    mesure quand même."""
     limit, age = thresholds(settings)
-    return bool(item["count"]) and (item["count"] > limit
-                                    or item["oldest_age_s"] > age)
+    if not item["count"]:
+        return False
+    return ((limit is not None and item["count"] > limit)
+            or (age is not None and item["oldest_age_s"] > age))
 
 
 def _age(seconds: float) -> str:
@@ -134,18 +136,21 @@ def task(db, project: str, lots: list, now: float, *, settings=None,
     # assigné éventuel (l'exécutant lui-même) n'est pas un repli de pilote.
     anchor = dict(split) if split is not None else {"id": item["oldest"]}
     limit, age = thresholds(settings)
+    bounds = " ou ".join(part for part in (
+        "%d lots" % limit if limit is not None else "",
+        _age(age) if age is not None else "") if part)
     others = ", ".join("#%d" % i for i in item["lots"][:fd.TASK_LOT_LIMIT])
     if len(item["lots"]) > fd.TASK_LOT_LIMIT:
         others += ", …"
     body = (
         "Tâche bornée (#11299, canon §4) : le goulot de l'exécutant externe de "
-        "%s dépasse le seuil (%d lots ou %s). %s.\n\n"
+        "%s dépasse le seuil (%s). %s.\n\n"
         "Lots réservés : %s.\n\n"
         "Répartir, sur #%d : déléguer une partie à un rôle VM outillé (ameesh "
         "work delegate / assign), ou ouvrir un lot d'outillage qui supprime le "
         "geste manuel ; sortir en lots démarrables la part code (préparation, "
         "runbook testé à blanc). Cette tâche ne repart pas avant demain (UTC)."
-        % (project, limit, _age(age), line(item), others, int(anchor["id"])))
+        % (project, bounds, line(item), others, int(anchor["id"])))
     alerted = fd._send_task(db, project, anchor, body, prefix=NOTE_PREFIX,
                             key=key, summary="%d reserved, oldest #%d" % (
                                 item["count"], item["oldest"]),
@@ -175,13 +180,15 @@ def _open_lots(db) -> list:
             if not lifecycle.is_follow_up(lot)]
 
 
-def report(cfg, db, *, now: float | None = None, lots=None) -> list:
+def report(cfg, db, *, now: float | None = None, lots=None,
+           settings=None) -> list:
     """La lecture du bilan : une mesure par projet ayant des lots réservés,
     avec `exceeded` (seuil du canon). Les lots de découpage ouverts n'y
     entrent pas (jamais réservés, `unclaimed_intake` les écarte)."""
     now = time.time() if now is None else float(now)
     lots = _open_lots(db) if lots is None else lots
-    settings = fd.params(cfg) if cfg is not None else None
+    if settings is None:
+        settings = fd.params(cfg) if cfg is not None else None
     out = []
     for project in projects_of(lots):
         item = measure(lots, project, now)

@@ -116,6 +116,8 @@ SCHEMA_KEYS = (
     "file.repos_part",
     "file.repos_s",
     "file.wake_mail_s",
+    "file.external_lots",
+    "file.external_age_s",
     "veille.repos_epuise_s",
     "train.run_unfindable_seconds",
     "deployed.staging_missed_releases",
@@ -199,6 +201,9 @@ BINDINGS = {
     "repos_part": "file.repos_part",
     "repos_s": "file.repos_s",
     "wake_mail_s": "file.wake_mail_s",
+    # #11299 : les seuils du goulot de l'exécutant externe
+    "external_lots": "file.external_lots",
+    "external_age_s": "file.external_age_s",
     # #8029 : le repos d'un hôte aux routes épuisées
     "repos_epuise_s": "veille.repos_epuise_s",
     # #10823 : la borne du run introuvable d'un train
@@ -288,6 +293,9 @@ DICT_BINDINGS = {
     "repos_part": "file.repos_part",
     "repos_s": "file.repos_s",
     "wake_mail_s": "file.wake_mail_s",
+    # #11299 : les seuils du goulot de l'exécutant externe
+    "external_lots": "file.external_lots",
+    "external_age_s": "file.external_age_s",
     "repos_epuise_s": "veille.repos_epuise_s",
     "run_unfindable_seconds": "train.run_unfindable_seconds",
     # #10438 : les bornes de déploiement par chemin de pose
@@ -638,6 +646,9 @@ def _valid_binding(key: str, value, name: str, train_context: bool,
     if key == "file.wake_mail_s":
         # #4610 : la fenêtre du courrier récent, en secondes
         return type(value) is int and value > 0
+    if key in ("file.external_lots", "file.external_age_s"):
+        # #11299 : nombre de lots réservés, âge du plus ancien (secondes)
+        return type(value) is int and value > 0
     if key == "veille.repos_epuise_s":
         # #8029 : le repos d'un hôte aux routes épuisées, en secondes
         return type(value) is int and value > 0
@@ -736,6 +747,10 @@ def _binding_key(name: str, value, train_context: bool,
         key = "file.repos_s"
     if key is None and lower.endswith("wake_mail_s"):
         key = "file.wake_mail_s"
+    if key is None and lower.endswith("external_lots"):
+        key = "file.external_lots"
+    if key is None and lower.endswith("external_age_s"):
+        key = "file.external_age_s"
     if key is None and lower.endswith("repos_epuise_s"):
         key = "veille.repos_epuise_s"
     if key is None and lower.endswith("run_unfindable_seconds"):

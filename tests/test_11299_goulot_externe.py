@@ -10,7 +10,8 @@ Témoins :
 * sous le seuil (cinq lots récents), aucune tâche ;
 * le bilan affiche le compte et l'âge du plus ancien ;
 * les seuils `file.external_lots` / `file.external_age_s` sont lus du canon,
-  facultatifs.
+  facultatifs : sans eux, le bilan mesure et aucune tâche ne part (aucun
+  défaut codé en dur, garde mécanique #2449).
 """
 from __future__ import annotations
 
@@ -24,6 +25,9 @@ from .support import PgTestCase
 from .test_l1616_mechanics import MECHANICS
 
 DAY = 86400.0
+#: les valeurs proposées au canon (5 lots ou 48 h)
+SETTINGS = mechanics.QueueFill(repos_part=0.2, repos_s=1800, external_lots=5,
+                               external_age_s=172800)
 
 
 def lot(ident, *, age_s=0.0, now=1_000_000.0, executor="bureau", **extra):
@@ -54,12 +58,18 @@ class MeasureTest(unittest.TestCase):
 
     def test_threshold_is_more_than_five_lots_or_older_than_48_hours(self):
         five = [lot(i, age_s=3600) for i in range(1, 6)]
-        self.assertFalse(ge.exceeded(ge.measure(five, "ameesh", self.now)))
+        self.assertFalse(ge.exceeded(ge.measure(five, "ameesh", self.now), SETTINGS))
         six = five + [lot(6)]
-        self.assertTrue(ge.exceeded(ge.measure(six, "ameesh", self.now)))
+        self.assertTrue(ge.exceeded(ge.measure(six, "ameesh", self.now), SETTINGS))
         old = [lot(1, age_s=2 * DAY + 1)]
-        self.assertTrue(ge.exceeded(ge.measure(old, "ameesh", self.now)))
-        self.assertFalse(ge.exceeded(ge.measure([], "ameesh", self.now)))
+        self.assertTrue(ge.exceeded(ge.measure(old, "ameesh", self.now), SETTINGS))
+        self.assertFalse(ge.exceeded(ge.measure([], "ameesh", self.now), SETTINGS))
+        # sans borne au canon : rien ne se déclenche
+        self.assertFalse(ge.exceeded(ge.measure(six + old, "ameesh", self.now)))
+        only_age = mechanics.QueueFill(repos_part=0.2, repos_s=1800,
+                                       external_age_s=172800)
+        self.assertFalse(ge.exceeded(ge.measure(six, "ameesh", self.now), only_age))
+        self.assertTrue(ge.exceeded(ge.measure(old, "ameesh", self.now), only_age))
         tight = mechanics.QueueFill(repos_part=0.2, repos_s=1800,
                                     external_lots=10, external_age_s=4 * DAY)
         self.assertFalse(ge.exceeded(ge.measure(six + old, "ameesh", self.now), tight))
@@ -72,7 +82,7 @@ class MeasureTest(unittest.TestCase):
                          {"repos_part": 0.2, "repos_s": 1800,
                           "external_lots": 8, "external_age_s": 86400})
         bare = mechanics.compile_document(MECHANICS + "file:\n  repos_part: 0.2\n  repos_s: 1800\n")
-        self.assertEqual(ge.thresholds(bare.queue_fill), (5, 48 * 3600))
+        self.assertEqual(ge.thresholds(bare.queue_fill), (None, None))
         with self.assertRaises(mechanics.MechanicsError):
             mechanics.compile_document(MECHANICS + "file:\n  repos_part: 0.2\n  repos_s: 1800\n"
                                  "  external_lots: 0\n")
@@ -110,7 +120,8 @@ class BottleneckTaskTest(PgTestCase):
             "SELECT body FROM agent_mailbox WHERE recipient = 'pilote' ORDER BY id")]
 
     def run_pass(self, offset=0.0):
-        return ge.run(None, self.db, now=self.now + offset, listing=[])
+        return ge.run(None, self.db, now=self.now + offset, listing=[],
+                      settings=SETTINGS)
 
     def test_six_reserved_one_three_days_old_sends_one_task_a_day(self):
         ids = self.reserved(6, oldest_days=3)
@@ -143,28 +154,36 @@ class BottleneckTaskTest(PgTestCase):
         self.assertEqual(self.run_pass(), [])
         self.assertEqual(self.mails(), [])
 
+    def test_without_canon_bounds_no_task(self):
+        self.reserved(6, oldest_days=3)
+        self.assertEqual(ge.run(None, self.db, now=self.now, listing=[]), [])
+        self.assertEqual(self.mails(), [])
+
     def test_report_feeds_the_bilan(self):
         ids = self.reserved(6, oldest_days=3)
-        items = ge.report(None, self.db, now=self.now)
+        items = ge.report(None, self.db, now=self.now, settings=SETTINGS)
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["count"], 6)
         self.assertEqual(items[0]["oldest"], ids[0])
         self.assertTrue(items[0]["exceeded"])
         self.assertGreaterEqual(items[0]["oldest_age_s"], 3 * DAY - 60)
 
-    def test_cli_prints_the_bilan_line_and_exits_1_beyond_threshold(self):
+    def test_cli_prints_the_bilan_line(self):
+        # le canon du banc ne déclare pas `file.external_*` : mesure seule,
+        # sortie 0 (la sortie 1 au-delà du seuil suit `report`, témoin ci-dessus)
         ids = self.reserved(6, oldest_days=3)
         proc = self.mesh("work", "external-executor", "--bottleneck")
-        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("ameesh : 6 lot(s) réservé(s) (bureau 6), plus ancien #%d "
                       "depuis 3 j" % ids[0], proc.stdout)
-        self.assertIn("beyond threshold", proc.stdout)
+        self.assertNotIn("beyond threshold", proc.stdout)
         refused = self.mesh("work", "external-executor", "--bottleneck", "--list")
         self.assertNotEqual(refused.returncode, 0)
 
     def test_dry_run_measures_without_mail(self):
         self.reserved(6)
-        out = ge.run(None, self.db, now=self.now, listing=[], dry_run=True)
+        out = ge.run(None, self.db, now=self.now, listing=[], dry_run=True,
+                     settings=SETTINGS)
         self.assertEqual([(g["kind"], g["count"]) for g in out],
                          [("external_bottleneck", 6)])
         self.assertEqual(self.mails(), [])

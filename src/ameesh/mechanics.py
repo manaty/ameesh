@@ -529,7 +529,8 @@ class QueueFill:
     wake_mail_s: int | None = None
     #: #11299 : seuils du goulot de l'exécutant externe (`goulot_externe`) —
     #: plus de `external_lots` lots réservés, ou le plus ancien au-delà de
-    #: `external_age_s` secondes. `None` (clé absente) : 5 lots, 48 h.
+    #: `external_age_s` secondes. `None` (clé absente) : borne non déclarée,
+    #: aucune tâche (le bilan mesure quand même).
     external_lots: int | None = None
     external_age_s: int | None = None
 
