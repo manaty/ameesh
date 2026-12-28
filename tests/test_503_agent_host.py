@@ -1724,6 +1724,27 @@ class AgentHostTest(unittest.TestCase):
         self.assertIn('--user start ameesh-runner-agent@dev9.service', self.units())
         self.assertNotIn('--user restart ameesh-runner-agent@dev9.service', self.units())
 
+    def test_orphan_deployment_drain_is_adopted_and_lifted(self):
+        """#11285 : un vm.sh tue en plein drain laisse sa pause #2152 ; le
+        redemarrage suivant la reconnait, la leve conditionnellement par son
+        motif exact et prouve la reprise du bail (aucun runner laisse draine)."""
+        motif = ('drain de déploiement #2152 (vm.sh agents redemarrer sur '
+                 'host-agents) [ameesh-agents-3-4242-7]')
+        (self.state / 'pause-dev9').write_text('')
+        (self.state / 'motif-dev9').write_text(motif)
+        p = self.run_vm('redemarrer', 'lease', agents=[self.agents[0]])
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn('drain de déploiement #2152 orphelin reconnu', p.stderr)
+        self.assertIn('drain levé (redémarrage hors tour)', p.stdout)
+        self.assertIn('reprise prouvée (operator_paused=false)', p.stdout)
+        self.assertNotIn('pause opérateur', p.stdout)
+        journal = self.operateur()
+        self.assertIn('resume dev9 --operator', journal)
+        self.assertIn('--expect-reason ' + motif, journal)
+        self.assertFalse((self.state / 'pause-dev9').exists())
+        self.assertIn('--user stop ameesh-runner-agent@dev9.service', self.units())
+        self.assertIn('--user start ameesh-runner-agent@dev9.service', self.units())
+
     def test_concurrent_pause_is_left_in_place(self):
         """Posée entre notre lecture et notre pause : elle n'est pas de nous."""
         self.env['DRAIN_ATTENTE'] = '1'

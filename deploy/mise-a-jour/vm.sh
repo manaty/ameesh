@@ -1216,6 +1216,31 @@ drain_retire() {  # $1 persona : notre drain n'est plus en place
   done
   DRAINS=(${reste[@]+"${reste[@]}"})
 }
+# #11285 : un vm.sh tue entre la pose du drain #2152 et sa levee (TERM du bail,
+# arret de service) laisse sa pause orpheline. Le motif exact est l'identite du
+# drain (comme cote CLI, agent_pause.DRAIN_REASON_RE) ; un redemarrage/retour
+# ulterieur doit le reconnaitre et le lever conditionnellement, pas le classer
+# « pause etrangere » et laisser l'executeur draine a vie.
+DRAIN_MOTIF_RE='^drain de déploiement #2152 \(vm\.sh [^()[:cntrl:]]{1,200}\) \[[A-Za-z0-9._-]{1,200}\]$'
+est_motif_drain_2152() {  # $1 raison de pause
+  [[ $1 =~ $DRAIN_MOTIF_RE ]]
+}
+drain_orphelin_2152() {  # $1 persona : adopte une pause #2152 orpheline dans DRAINS
+  local etat pose raison
+  etat=$(pause_reelle "$1") || return 1
+  IFS='|' read -r pose raison <<<"$etat"
+  [ "$pose" = 1 ] || return 1
+  est_motif_drain_2152 "$raison" || return 1
+  if [ -z "${OPERATEUR_DRAIN:-}" ]; then choisir_operateur_drain; fi
+  if [ -z "${OPERATEUR_DRAIN:-}" ] || ! drain_supporte; then
+    echo "$1 : drain de déploiement #2152 orphelin non levé (opérateur ou reprise conditionnelle indisponible) — pause laissée en place" >&2
+    return 1
+  fi
+  drain_retire "$1"
+  DRAINS+=("$1"$'\t'"$raison"$'\t\t'0)
+  echo "$1 : drain de déploiement #2152 orphelin reconnu (vm.sh interrompu) — levée conditionnelle prévue" >&2
+  return 0
+}
 drain_marque_indisponible() {  # $1 persona : ne pas reposer pendant ce balayage
   DRAINS_INDISPONIBLES+=("$1")
   echo "$1 : drain indisponible pour ce balayage — les autres agents continuent" >&2
@@ -1594,6 +1619,9 @@ redemarrer_agents() {
       if [ "$st" = skip ]; then
         echo "$p : déplacé ou mode non execute ($detail), ignoré"; continue
       fi
+      if [ "$deja_pause" = 1 ] && ! drain_motif_de "$p" >/dev/null; then
+        drain_orphelin_2152 "$p" || true
+      fi
       etat_unite=$(etat_unite_agents "$p") || etat_unite=
       # Une unité masquée ne peut pas être démarrée : si elle tourne encore,
       # le seul geste sûr est de l'arrêter (aucun exécuteur actif attendu).
@@ -1653,7 +1681,9 @@ redemarrer_agents() {
       # Le drain, lui, est levé avant la preuve : le bail reste exigé.
       pause_etrangere=0
       if [ "$deja_pause" = 1 ] && ! drain_motif_de "$p" >/dev/null; then
-        pause_etrangere=1
+        if ! drain_orphelin_2152 "$p"; then
+          pause_etrangere=1
+        fi
       fi
       # #1131 : persona arrêtée par le propriétaire — un déploiement ne la
       # réactive pas. #1633 : son unité encore active est seulement rechargée
@@ -2817,10 +2847,14 @@ redemarrer() {
         echo "$p : déplacé ou mode non execute ($detail), ignoré"; continue
       fi
       # #7717 : le drain de ce script est levé avant la preuve ; une pause
-      # opérateur étrangère, elle, survit au redémarrage.
+      # opérateur étrangère, elle, survit au redémarrage. #11285 : une pause
+      # #2152 laissée par un vm.sh interrompu est notre drain orphelin, levé
+      # conditionnellement et suivi jusqu'à preuve de reprise.
       pause_etrangere=0
       if [ "$deja_pause" = 1 ] && ! drain_motif_de "$p" >/dev/null; then
-        pause_etrangere=1
+        if ! drain_orphelin_2152 "$p"; then
+          pause_etrangere=1
+        fi
       fi
       # #1131 : persona arrêtée par le propriétaire — un déploiement ne la
       # réactive pas.

@@ -1666,6 +1666,20 @@ class ReturnAfterStopTest(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertTrue(result["drop"])
 
+    def test_a_restart_state_names_the_resume_not_a_return(self):
+        """#11285 : l'etat d'une etape redemarrer interrompue est une reprise,
+        pas un retour previous-sha."""
+        self.state.write_text(
+            "ameesh-agents-2\tredemarrer\t0123456789abcdef\t"
+            "vm.sh agents redemarrer\t/tmp/journal.jsonl\t"
+            + "a" * 40 + "\n")
+        self.write('echo "reprise du redemarrage apres arret effectuee"; exit 0')
+        result = self.run_step()
+        self.assertTrue(result["ran"], result)
+        self.assertTrue(result["ok"], result)
+        self.assertIn("reprise apres arret: ok", result["note"])
+        self.assertNotIn("retour apres arret", result["note"])
+
     def test_too_little_room_before_timeoutstart_mails(self):
         result = release_cutoff._return_after_stop(
             str(self.tree), "a" * 40, env=self.env, budget=1)

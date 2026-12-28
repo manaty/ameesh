@@ -435,6 +435,65 @@ class ExecutorTest(unittest.TestCase):
         mail2.assert_not_called()
         drop2.assert_not_called()
 
+    def test_a_restart_state_left_by_a_killed_supervisor_is_resumed(self):
+        """#11285 : une etape redemarrer interrompue reprend d'elle-meme
+        (redemarrage + controle), sans retour et sans marche manuelle."""
+        self.request.update(state="running", host="host-a", run="attempt-a",
+                            started=time.time())
+        tree = self.root / "kept" / "worktree"
+        tree.mkdir(parents=True)
+        (tree / release_cutoff.STAGING_RETURN_STATE).write_text(
+            "ameesh-agents-2\tredemarrer\t0123456789abcdef\t"
+            "vm.sh agents redemarrer\t/tmp/journal.jsonl\t"
+            + "a" * 40 + "\n")
+        def reprend(*args, **kwargs):
+            (tree / release_cutoff.STAGING_RETURN_STATE).unlink()
+            return dict(ran=True, ok=True, note="reprise apres arret: ok",
+                        mailed=False, drop=True, pid=123)
+        with mock.patch.object(executor, "_retained_trees",
+                               return_value=[(str(tree.parent), str(tree))]), \
+             mock.patch.object(release_cutoff, "_return_after_stop",
+                               side_effect=reprend) as retour, \
+             mock.patch.object(release_cutoff, "_manual_return_mail") as mail, \
+             mock.patch.object(executor, "_drop_retained") as drop:
+            result = executor.tick(self.db, self.cfg, self.options)
+        self.assertEqual(result["state"], "completed", result)
+        self.assertEqual(retour.call_count, 1)
+        self.assertEqual(retour.call_args.args[:2],
+                         (str(tree), "a" * 40))
+        mail.assert_not_called()
+        drop.assert_any_call(str(self.root.resolve()), "attempt-a")
+
+    def test_a_failed_restart_resume_keeps_the_guard_and_mails_manual(self):
+        """#11285 : une reprise de redemarrage en echec garde l'arbre et
+        remet la marche manuelle au pilote, avec le geste redemarrer."""
+        self.request.update(state="running", host="host-a", run="attempt-a",
+                            started=time.time())
+        tree = self.root / "kept" / "worktree"
+        tree.mkdir(parents=True)
+        (tree / release_cutoff.STAGING_RETURN_STATE).write_text(
+            "ameesh-agents-2\tredemarrer\t0123456789abcdef\t"
+            "vm.sh agents redemarrer\t/tmp/journal.jsonl\t"
+            + "a" * 40 + "\n")
+        with mock.patch.object(executor, "_retained_trees",
+                               return_value=[(str(tree.parent), str(tree))]), \
+             mock.patch.object(release_cutoff, "_return_after_stop",
+                               return_value=dict(ran=True, ok=False,
+                                                 note="reprise apres arret: echec",
+                                                 mailed=False, drop=True,
+                                                 pid=123)), \
+             mock.patch.object(release_cutoff, "_manual_return_mail") as mail, \
+             mock.patch.object(executor, "_drop_retained") as drop:
+            result = executor.tick(self.db, self.cfg, self.options)
+        self.assertEqual(result["state"], "blocked")
+        self.assertIn("reprise du redemarrage apres arret non conclue",
+                      result["reason"])
+        self.assertIn("reprise du redemarrage apres arret non conclue",
+                      self.request["blocked_reason"])
+        self.assertTrue(self.request.get("return_recovery"))
+        mail.assert_called_once()
+        drop.assert_not_called()
+
     def test_a_non_delivered_manual_return_is_recorded_not_claimed(self):
         """#7792 B: the blocked reason must not claim a return that never left."""
         self.request.update(state="running", host="host-a", run="attempt-a")

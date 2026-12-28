@@ -1610,9 +1610,10 @@ class StagingTest(unittest.TestCase):
         self.assertEqual(trace['rapport']['sha'], self.sha)
         self.assertEqual(json.loads(trace['detail']), trace['rapport'])
 
-    def test_term_on_same_sha_host_leaves_no_return_to_the_supervisor(self):
-        """#6778 : l'arret surveille d'un hote deja au commit vise ne laisse
-        aucun retour au superviseur : previous-sha redescendrait sous le SHA."""
+    def test_term_on_same_sha_host_resumes_restart_without_return(self):
+        """#6778 + #11285 : un redemarrage interrompu sur un hote deja au commit
+        vise reprend le redemarrage (jamais un retour previous-sha, qui
+        redescendrait sous le SHA)."""
         (self.state / 'scenario').write_text(
             'deja-10.77.0.4=%s\nlent=ameesh-agents-2:redemarrer\n' % self.sha)
         env = dict(self.env, DUREE_LENT='400')
@@ -1627,15 +1628,90 @@ class StagingTest(unittest.TestCase):
         out, err = proc.communicate(timeout=60)
         self.assertEqual(proc.returncode, 1, (out, err))
         self.assertFalse(any('action=retour' in line for line in self.calls()))
-        self.assertFalse((self.repo / '.retour-apres-arret').exists())
-        self.assertIn('aucun retour', err)
-        self.assertIn('etait deja au commit vise', err)
+        state_path = self.repo / '.retour-apres-arret'
+        self.assertTrue(state_path.exists(), err)
+        state = state_path.read_text().rstrip('\n').split('\t')
+        self.assertEqual(state[:2], ['ameesh-agents-2', 'redemarrer'], state)
+        self.assertEqual(state[3], 'vm.sh agents redemarrer', state)
+        self.assertIn('reprise du redemarrage confiee au superviseur', err)
         traces = self.traces()
         self.assertTrue(any(t['hote'] == 'ameesh-agents-2'
                             and t['etape'] == 'redemarrer'
                             and t['verdict'] == 'ko'
-                            and 'aucun retour' in (t['detail'] or '')
+                            and 'reprise du redemarrage' in (t['detail'] or '')
                             for t in traces), traces)
+        # Le superviseur rejoue le redemarrage puis controler, jamais retour.
+        self.run_staging('--retour-sur-arret', str(state_path), self.sha,
+                         env=dict(self.env, DUREE_LENT='1'))
+        self.assertFalse(state_path.exists())
+        calls = self.calls()
+        self.assertTrue(any('host=ameesh-agents-2 action=redemarrer' in line
+                            for line in calls), calls)
+        self.assertTrue(any('host=ameesh-agents-2 action=controler' in line
+                            for line in calls), calls)
+        self.assertFalse(any('action=retour' in line for line in calls), calls)
+        traces = self.traces()
+        self.assertTrue(any(t['hote'] == 'ameesh-agents-2'
+                            and t['etape'] == 'redemarrer'
+                            and t['verdict'] == 'ok' for t in traces), traces)
+        self.assertTrue(any(t['hote'] == 'ameesh-agents-2'
+                            and t['etape'] == 'controler'
+                            and t['verdict'] == 'ok' for t in traces), traces)
+        self.assert_no_escape()
+
+    def test_term_during_restart_resumes_restart_not_return(self):
+        """#11285 : une etape redemarrer interrompue sur un hote installe
+        reprend redemarrer + controler ; aucun retour previous-sha, et la
+        marche manuelle nomme vm.sh agents redemarrer."""
+        (self.state / 'scenario').write_text(
+            'lent=ameesh-agents-2:redemarrer\n')
+        env = dict(self.env, DUREE_LENT='400')
+        proc = subprocess.Popen(
+            ['bash', str(self.script_dir / 'staging.sh')], env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            start_new_session=True)
+        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        self.wait_for_step_start(
+            'slow host=ameesh-agents-2 action=redemarrer', proc, 'restart')
+        os.killpg(proc.pid, signal.SIGTERM)
+        out, err = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 1, (out, err))
+        self.assertFalse(any('action=retour' in line for line in self.calls()))
+        state_path = self.repo / '.retour-apres-arret'
+        self.assertTrue(state_path.exists(), err)
+        fields = state_path.read_text().rstrip('\n').split('\t')
+        self.assertEqual(fields[:2], ['ameesh-agents-2', 'redemarrer'], fields)
+        self.assertEqual(fields[3], 'vm.sh agents redemarrer', fields)
+        self.assertIn('reprise du redemarrage', err)
+        self.run_staging('--retour-sur-arret', str(state_path), self.sha,
+                         env=dict(self.env, DUREE_LENT='1'))
+        self.assertFalse(state_path.exists())
+        calls = self.calls()
+        self.assertIn('call host=ameesh-agents-2 action=redemarrer args=redemarrer',
+                      calls)
+        self.assertIn('call host=ameesh-agents-2 action=controler args=controler',
+                      calls)
+        self.assertFalse(any('action=retour' in line for line in calls), calls)
+        self.assert_no_escape()
+
+    def test_failed_restart_resume_mails_the_manual_restart(self):
+        """#11285 : une reprise de redemarrage en echec remet la marche
+        manuelle avec vm.sh agents redemarrer, pas un retour."""
+        state_path = self.repo / '.retour-apres-arret'
+        state_path.write_text(
+            'ameesh-agents-2\tredemarrer\t0123456789abcdef\t'
+            'vm.sh agents redemarrer\t%s\t%s\n'
+            % (self.state / 'journal.jsonl', self.sha))
+        (self.state / 'scenario').write_text('ko=ameesh-agents-2:redemarrer\n')
+        p = self.run_staging('--retour-sur-arret', str(state_path), self.sha)
+        self.assertEqual(p.returncode, 1, (p.stdout, p.stderr))
+        self.assertIn('marche manuelle remise au pilote', p.stderr)
+        self.assertFalse(state_path.exists())
+        calls = self.calls()
+        self.assertTrue(any('mesh-design' in line
+                            and 'reprise du redemarrage apres arret en ECHEC' in line
+                            for line in calls), calls)
+        self.assertFalse(any('action=retour' in line for line in calls), calls)
         self.assert_no_escape()
 
     def test_failed_rollback_is_reported_and_stops(self):
