@@ -13,6 +13,8 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+import uuid
+from unittest import mock
 
 from ameesh import handoff_contract, handoffs, registry, resources, storage
 from .support import PgTestCase
@@ -596,11 +598,17 @@ class AdapterTest(PgTestCase):
 
     # -- verify ------------------------------------------------------------
 
+    def new_turn_id(self):
+        # Identifiant unique : deux tours créés dans la même milliseconde
+        # partageaient le même `turn_id`, et l'ON CONFLICT d'open_turn laissait
+        # alors la ligne terminale du premier (#11305).
+        return 'turn-%d-%s' % (time.time_ns(), uuid.uuid4().hex[:8])
+
     def turn(self, *, tokens=10, host='target', before_switch=False):
         self.db.execute(
             "INSERT INTO host_handoff_events (operation, state, detail)"
             " VALUES (%s, 'switched', 'test')", (self.row['id'],))
-        turn = 'turn-%d-%d' % (int(time.time() * 1000), len(self.fake.requests))
+        turn = self.new_turn_id()
         self.api.turn_resources.open_turn(turn, 'dev', host, pgid=None,
                                           label='first')
         if before_switch:
@@ -664,7 +672,7 @@ class AdapterTest(PgTestCase):
 
     def terminal_turn(self, *, tokens=None, orphan=False, settled_seconds=None):
         """A terminal target turn; its ledger line only when ``tokens`` is set."""
-        turn = 'turn-%d-%d' % (int(time.time() * 1000), len(self.fake.requests))
+        turn = self.new_turn_id()
         self.api.turn_resources.open_turn(turn, 'dev', 'target', pgid=None,
                                           label='first')
         self.api.turn_resources.close_turn(turn, orphan=orphan)
@@ -715,7 +723,7 @@ class AdapterTest(PgTestCase):
         self.assertEqual(proof, {'ok': True, 'pending': True})
 
     def running_turn(self):
-        turn = 'turn-%d-%d' % (int(time.time() * 1000), len(self.fake.requests))
+        turn = self.new_turn_id()
         self.api.turn_resources.open_turn(turn, 'dev', 'target', pgid=None,
                                           label='first')
         self.addCleanup(self.db.execute,
@@ -731,6 +739,24 @@ class AdapterTest(PgTestCase):
         self.switch(seconds=300)
         self.terminal_turn(tokens=None, settled_seconds=120)
         self.running_turn()
+        operation = self.intent('verify')
+        try:
+            proof = self.adapter.verify(operation)
+        finally:
+            self.finish(operation)
+        self.assertEqual(proof, {'ok': True, 'pending': True})
+
+    def test_verify_waits_for_a_running_turn_in_the_same_millisecond(self):
+        # Témoin #11305 : l'ancien identifiant `turn-<ms>-<n>` collisionnait
+        # quand le tour terminal et le tour en cours tombaient dans la même
+        # milliseconde ; l'ON CONFLICT d'open_turn laissait la ligne terminale
+        # et verify rendait un faux échec d'authentification.
+        self.set_state('activated', release_revision=COMMIT, branch='main',
+                       commit=COMMIT, cwd='/w/dev')
+        self.switch(seconds=300)
+        with mock.patch.object(time, 'time', return_value=1700000000.0):
+            self.terminal_turn(tokens=None, settled_seconds=120)
+            self.running_turn()
         operation = self.intent('verify')
         try:
             proof = self.adapter.verify(operation)

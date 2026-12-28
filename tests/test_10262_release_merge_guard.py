@@ -128,6 +128,13 @@ class Base(unittest.TestCase):
         tour = dict(self.env)
         tour.update(env)
         tour["SHIM"] = self.shim
+        # L'enfant est relancé avec un argv[0] factice (« node », « python »,
+        # « ameesh ») introuvable dans le PATH minimal du tour. Là où
+        # l'interpréteur de test vient d'une stdlib déplacée (setup-python sous
+        # le venv de CI), Python ne résout plus son préfixe par argv[0] et
+        # retombe sur /usr/lib/python3.12, sans l'extension _posixsubprocess
+        # (#11305) : PYTHONHOME réancre la stdlib sur le préfixe réel.
+        tour.setdefault("PYTHONHOME", sys.base_prefix)
         code = ("import os, sys\n"
                 "os.execv(sys.executable, [%r, sys.argv[1]] + sys.argv[2:])\n"
                 % argv0)
