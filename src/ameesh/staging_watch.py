@@ -1435,6 +1435,77 @@ def executor_version_findings(records, *, now: float, attested=(),
     return out
 
 
+def executor_probe_findings(records, *, now: float, ticks=None,
+                            descends=None) -> list[dict]:
+    """#11284: one alert per executor whose pinned quiescence probe lags.
+
+    `records`: (key, row) pairs of completed passes; the newest one names the
+    deployed commit of its key and its id orders the candidates' ticks.
+    `ticks` maps (key, host) to the newest `staging.executor` event; its
+    `probe` block carries whether the probe lives in the dedicated clone,
+    the clone HEAD and the declared pin against the file's actual digest.
+    A probe outside the clone (not managed), absent, or a clone already
+    ahead of the deployed commit (#9911 rule) is silent; a tick that predates
+    the completed pass is not read (#7818, same rule as the venv alert)."""
+    ticks = ticks or {}
+    deployed = {}
+    deployed_ids = {}
+    for key, row in records:
+        data = row.get("data") or {}
+        sha = str(data.get("sha") or "")
+        if not sha:
+            continue
+        row_id = int(row.get("id") or 0)
+        if key not in deployed_ids or row_id >= deployed_ids[key]:
+            deployed[key] = sha
+            deployed_ids[key] = row_id
+    out = []
+    for (key, host), tick in sorted(ticks.items()):
+        data = tick.get("data") or {}
+        probe = data.get("probe")
+        if not isinstance(probe, dict) or not probe.get("in_repo"):
+            continue
+        if not _tick_fresh(tick, data, host, now):
+            continue
+        sha = deployed.get(key)
+        if not sha:
+            continue
+        tick_id = int(tick.get("id") or 0)
+        pass_id = deployed_ids.get(key) or 0
+        if tick_id and pass_id and tick_id <= pass_id:
+            continue
+        clone_head = str(probe.get("clone_head") or "")
+        expected = str(probe.get("expected") or "")
+        actual = str(probe.get("actual") or "")
+        ahead = (clone_head != sha
+                 and _venv_ahead(sha, clone_head, descends))
+        drift = ((clone_head != sha and not ahead)
+                 or (bool(expected) and expected != actual))
+        if not drift:
+            continue
+        cause = []
+        if clone_head != sha and not ahead:
+            cause.append("the dedicated clone is at %s while the deployed "
+                         "commit is %s" % (clone_head[:12] or "?",
+                                           sha[:12]))
+        if expected and expected != actual:
+            cause.append("its expected_sha256 pin is %s but the probe file "
+                         "is %s" % (expected[:12], actual[:12] or "missing"))
+        detail = ("Staging executor %s on %s runs a stale quiescence probe: "
+                  "%s. The probe pin no longer follows the release; see "
+                  "\"Sonde de quiescence\" in DEPLOIEMENT-HOTE-AGENTS.md."
+                  % (key, host, "; ".join(cause)))
+        out.append(dict(
+            schema="ameesh-alert/1", type="staging_executor_stale", agent=None,
+            since=None, value=None, threshold=None, reason=key, host=host,
+            probe=probe, sha=sha, urgent=False,
+            orchestrators=([data["notify"]] if isinstance(
+                data.get("notify"), str) else
+                ([data["role"]] if isinstance(data.get("role"), str) else [])),
+            detail=detail))
+    return out
+
+
 def executor_versions(db) -> list[tuple[str, dict]]:
     """#7164: the newest completed executor record per request key."""
     events = storage.of(db).events
@@ -1753,13 +1824,19 @@ def vm_checks_findings(attested, rereads=()) -> list[dict]:
 
 
 def executor_alerts(db, *, now: float, cfg) -> list[dict]:
-    """#7164: `executor_version_findings` over the shared log."""
+    """#7164: `executor_version_findings` over the shared log.
+    #11284: and `executor_probe_findings` for the pinned quiescence probe."""
     from . import release_cutoff
     attested = storage.of(db).events.latest_type(
         release_cutoff.STAGING_EVENT, 60, LIMIT)
-    return executor_version_findings(
-        executor_versions(db), now=now, attested=attested,
-        descends=git_descends(ancestry_repos(cfg)), ticks=executor_ticks(db))
+    versions = executor_versions(db)
+    ticks = executor_ticks(db)
+    descends = git_descends(ancestry_repos(cfg))
+    return (executor_version_findings(
+        versions, now=now, attested=attested,
+        descends=descends, ticks=ticks)
+        + executor_probe_findings(
+            versions, now=now, ticks=ticks, descends=descends))
 
 
 def alerts(db, *, now: float, cfg=None) -> list[dict]:
