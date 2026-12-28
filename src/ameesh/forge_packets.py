@@ -34,6 +34,7 @@ La liste des PR ouvertes est lue une fois par dépôt et par passe, et gardée
 from __future__ import annotations
 
 import json
+import os
 import time
 
 #: préfixe des branches de paquet (§11 bis/§12)
@@ -52,7 +53,7 @@ def _default_gh(args: list[str]):
 
 
 def open_packets(slug: str, *, gh=None, now: float | None = None,
-                 cache: dict | None = None) -> tuple[list[dict] | None, str]:
+                 cache: dict | None = None, reads=None) -> tuple[list[dict] | None, str]:
     """Les PR ouvertes `integration/paquet*` de `slug` : `(prs, "")`, ou
     `(None, raison)` quand la forge ne répond pas lisiblement."""
     now = time.time() if now is None else float(now)
@@ -60,6 +61,15 @@ def open_packets(slug: str, *, gh=None, now: float | None = None,
     hit = store.get(slug)
     if hit is not None and now - hit[0] < TTL_S:
         return hit[1], hit[2]
+    # Les passages notify --once ne partagent pas _OPEN. Garder la même
+    # durée de vie sur disque évite de repayer GraphQL à chaque processus.
+    key = "forge-packets/open/" + slug
+    entry = reads.cached(key) if reads is not None else None
+    if (entry is not None and reads.fresh(entry, now=now, ttl=TTL_S)
+            and isinstance(entry.value, list)
+            and all(isinstance(row, dict) for row in entry.value)):
+        store[slug] = (entry.read_ts, entry.value, "")
+        return entry.value, ""
     prs: list[dict] | None
     reason = ""
     try:
@@ -80,6 +90,8 @@ def open_packets(slug: str, *, gh=None, now: float | None = None,
                if str(r.get("headRefName") or "").startswith(PACKET_PREFIX)]
     except Exception as exc:  # noqa: BLE001 — forge illisible : aucune conclusion
         prs, reason = None, "forge unreadable (%s)" % str(exc)[:120]
+    if reads is not None and prs is not None:
+        reads.store(key, prs, read_ts=now)
     store[slug] = (now, prs, reason)
     return prs, reason
 
@@ -204,7 +216,14 @@ def vehicle(cfg, row: dict, milestones, *, db=None, gh=None, now: float | None =
         slug = work.lot_repository(row, cfg)
     except Exception:  # noqa: BLE001 — dépôt du lot inconnu : aucun véhicule lisible
         return {}
-    prs, reason = open_packets(slug, gh=gh, now=now, cache=cache)
+    reads = None
+    state_dir = str(getattr(cfg, "state_dir", "") or "").strip()
+    if state_dir and gh is None:
+        from . import plan_github
+        reads = plan_github.SharedReads(
+            state_dir, scope=plan_github.reads_scope(os.environ.get("GITHUB_API_URL"),
+                                                      plan_github.token_of(os.environ)))
+    prs, reason = open_packets(slug, gh=gh, now=now, cache=cache, reads=reads)
     if prs is None:
         return {"unreadable": reason}
     if not prs:
