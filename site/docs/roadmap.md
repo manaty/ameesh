@@ -923,6 +923,7 @@ a compatibility window on roadmap links (2.2). See
 - **v2.51.17** (2026-12-28): +1 internal lots.
 - **v2.51.18** (2026-12-28): Maintenance.
 - **v2.52.0** (2026-12-28): +8 internal lots.
+- **v2.53.0** (2026-12-29): Migrations 0673; +10 internal lots.
 <!-- generated releases: end -->
 
 ## In progress
