@@ -1437,6 +1437,77 @@ def answer_digest(view: dict, text: str, option: str | None, human: str,
         sort_keys=True, separators=(",", ":"), ensure_ascii=False))
 
 
+#: #11290: the signed answer document includes `request.checksum_fields`
+#: since #10946 (v2.43.29). A client older than this signs a document without
+#: those fields; its digest must never close a checksum-bearing request.
+SIGNED_CHECKSUM_MIN_VERSION = "2.43.29"
+
+
+def legacy_answer_digest(view: dict, text: str, option: str | None, human: str,
+                         signer: dict | None = None) -> str:
+    """Empreinte du document signé par un client d'avant #10946, sans
+    `request.checksum_fields` (les options restent telles quelles) : sert à
+    reconnaître une signature d'ancien client sans la consommer."""
+    from . import authority
+    document = answer_document(view, text, option, human, signer)
+    request = document.get("request")
+    if isinstance(request, dict):
+        request.pop("checksum_fields", None)
+    return authority.hash_artifact(json.dumps(
+        document, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
+
+
+def _signed_answer_refusal(view: dict, legacy: bool = False) -> str:
+    if legacy:
+        return (
+            "signed answer refused: not a valid signed answer — the signed document "
+            "lacks request.checksum_fields although decision #%d carries checksum "
+            "fields (#10946); minimum client version >= %s is required. The decision "
+            "remains pending."
+            % (int(view["id"]), SIGNED_CHECKSUM_MIN_VERSION))
+    if _signed_checksum_fields(view):
+        return (
+            "signed answer refused: not a valid signed answer — the signed digest does "
+            "not match the recorded answer (minimum client version >= %s is required "
+            "for a request carrying checksum fields, #10946); decision #%d remains "
+            "pending."
+            % (SIGNED_CHECKSUM_MIN_VERSION, int(view["id"])))
+    return (
+        "signed answer refused: not a valid signed answer — the signed digest does "
+        "not match the recorded answer; decision #%d remains pending." % int(view["id"]))
+
+
+def validate_signed_deposit(view: dict, record: dict | None) -> None:
+    """#11290: refuse, avant toute écriture, un dépôt de réponse signée dont
+    l'empreinte ne correspond pas au document recalculé côté serveur (un
+    client antérieur à #10946 omet `request.checksum_fields`). La décision
+    reste en attente, sans ligne « answered » ni approbation consommée."""
+    if not isinstance(record, dict):
+        return
+    answer = record.get("answer")
+    if not isinstance(answer, dict):
+        return
+    channel = answer.get("channel")
+    proof = answer.get("proof")
+    if proof is None and channel != "signed":
+        return
+    if not isinstance(proof, dict):
+        raise DecisionError(_signed_answer_refusal(view))
+    text = answer.get("text") or ""
+    option = answer.get("option")
+    human = answer.get("by") or ""
+    signer = answer.get("signer")
+    if not isinstance(signer, dict):
+        signer = None
+    expected = answer_digest(view, text, option, human, signer)
+    recorded = proof.get("digest")
+    if isinstance(recorded, str) and recorded == expected:
+        return
+    legacy = legacy_answer_digest(view, text, option, human, signer)
+    is_legacy = legacy != expected and isinstance(recorded, str) and recorded == legacy
+    raise DecisionError(_signed_answer_refusal(view, legacy=is_legacy))
+
+
 #: #7631 : qui a tenu la clé owner pour une réponse signée
 SIGNED_BY_OWNER = "owner"
 SIGNED_BY_AVATAR = "avatar"
@@ -1773,7 +1844,14 @@ def _sign(db, view: dict, text: str, option: str | None, human: str, *,
     row, verdict = authority.find_approval(db, APPROVAL_ACTION, digest,
                                            consume_by="decision:%d" % int(view["id"]))
     if row is None or not verdict.ok:
+        legacy = legacy_answer_digest(view, text, option, human, signer)
+        legacy_row, legacy_verdict = ((None, None) if legacy == digest else
+                                      authority.find_approval(db, APPROVAL_ACTION, legacy))
         _abandon_decision_grant(db, reservation, "signed answer rejected")
+        if legacy_row is not None and legacy_verdict is not None and legacy_verdict.ok:
+            raise DecisionError("%s\n%s" % (
+                _signed_answer_refusal(view, legacy=True),
+                signature_hint(view, text, option, human)))
         raise DecisionError("signed answer rejected: %s\n%s" % (
             verdict.reason, signature_hint(view, text, option, human)))
     if production:

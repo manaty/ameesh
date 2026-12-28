@@ -231,6 +231,11 @@ class Decisions(interface.Decisions):
         target = ((request or {}).get("payload") or {}).get("decision", {}).get("supersedes")
         from ... import prod_go
         view = decisions.view_of(request) if request else None
+        if view is not None and status == "answered" and view.get("state") == "pending":
+            # #11290 : le dépôt recalcule l'empreinte côté serveur ; une
+            # réponse signée par un client antérieur à #10946 (document sans
+            # request.checksum_fields) est refusée avant toute écriture.
+            decisions.validate_signed_deposit(view, record)
         production = (view and status == "answered" and
                       (prod_go.parse(view.get("question"), view.get("options") or ())
                        or prod_go.parse_op(view.get("question"))))
