@@ -268,7 +268,8 @@ class HarnaisPropreEnPauseTest(_Forfait):
             spec = worker.rotate_for_lot({"lot": str(self.lot("dev1"))})
         self.assertFalse(spec.get("lot_switch_failed"))
         self.assertEqual(worker.turn_harness(), "codex")
-        rotation.assert_called_once_with(worker, "deepseek", "codex", "session-deepseek")
+        rotation.assert_called_once_with(worker, "deepseek", "codex", "session-deepseek",
+                                         summary=False)
 
     def test_hors_par_lot_rotation_ratee_le_tour_ne_part_pas(self):
         worker = self.en_pause()
@@ -395,7 +396,8 @@ class SortieSansBasculeTest(_Forfait):
         self.assertFalse(spec.get("lot_switch_failed"))
         self.assertIsNone(worker._borrowed)
         self.assertEqual(worker.turn_harness(), "deepseek")
-        rotation.assert_called_once_with(worker, "codex", "deepseek", "session-codex")
+        rotation.assert_called_once_with(worker, "codex", "deepseek", "session-codex",
+                                         summary=False)
 
     def test_harnais_propre_en_pause_pas_de_reemprunt_en_boucle(self):
         """Avis r3 de mty-amh-docs-01 : session notée sous codex, DeepSeek en
@@ -422,6 +424,37 @@ class SortieSansBasculeTest(_Forfait):
             spec = worker.rotate_for_lot({"lot": None})
         self.assertTrue(spec.get("lot_switch_failed"))
         self.assertIsNone(worker._borrowed)
+
+    def test_deplacement_la_session_du_forfait_n_est_pas_servie_par_le_propre(self):
+        """Avis r4 de mty-amh-docs-01 : harnais propre hors pause, une relecture
+        refusée pendant un déplacement ; à la passe suivante, le refus récent
+        rend la garde au harnais propre, mais la session encore notée sous
+        codex n'est pas servie sans rotation : le tour attend."""
+        worker = self.emprunteur()
+        worker.write_session_file("session-codex")
+        worker._state_note("session_harness", "codex")
+        with mock.patch.object(worker, "_conversation_move_open", return_value=True):
+            spec = worker.rotate_for_lot({"lot": str(self.lot("autre"))})
+            self.assertTrue(spec.get("lot_switch_failed"))
+            self.assertTrue(worker.budget_ok())
+            self.assertIsNone(worker._borrowed)
+            spec = worker.rotate_for_lot({"lot": str(self.lot("autre"))})
+        self.assertTrue(spec.get("lot_switch_failed"))
+        self.assertEqual(worker.current_session(), "session-codex")
+
+    def test_la_rotation_du_tour_choisi_ne_lance_aucun_tour(self):
+        """Avis r4 de mty-amh-docs-01 : la consigne du tour est déjà prise ;
+        la rotation se fait sur le brief déterministe, sans tour de résumé
+        (qui effacerait `current_prompt` ou la remettrait en attente)."""
+        worker = self.emprunteur()
+        worker.write_session_file("session-codex")
+        worker._state_note("session_harness", "codex")
+        account_turn.release_forfait(worker, "test", harness="codex")
+        worker._account = worker._own_account
+        with mock.patch.object(worker, "run_turn") as tour:
+            self.assertTrue(worker._forfait_rotate())
+        tour.assert_not_called()
+        self.assertFalse(worker.current_session())
 
     def test_sans_emprunt_rien_ne_change(self):
         worker = self.worker()

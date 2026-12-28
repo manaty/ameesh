@@ -6882,7 +6882,13 @@ class AgentWorker(threading.Thread):
                 if self._forfait_rotate():
                     return True
         elif not essai:
-            return True
+            session = self.current_session()
+            if not session or account_turn.session_harness(self) == self.turn_harness():
+                return True
+            # r4 (avis de mty-amh-docs-01) : session encore notée sous un
+            # forfait quitté (refus récent, déplacement) ; jamais servie par
+            # le harnais propre sans rotation : le tour attend sinon
+            return switchable and self._forfait_rotate()
         elif switchable and auteur and account_turn.borrow_forfait(
                 self, probe=True, why="own harness paused: %s" % self._own_budget_reason):
             self._forfait_paused_pending = False
@@ -6897,9 +6903,11 @@ class AgentWorker(threading.Thread):
 
     def _forfait_rotate(self) -> bool:
         """#11298 r3 : hors `par-lot`, la session courante ouverte sous un
-        autre harnais que celui du tour tourne avec résumé sous son ancien
-        harnais (`account_turn.rotate_harness`, comme `continuity`), une fois
-        le tour choisi. Faux : la rotation n'a pas eu lieu."""
+        autre harnais que celui du tour tourne vers lui (comme `continuity`),
+        une fois le tour choisi. r4 (avis de mty-amh-docs-01) : la consigne du
+        tour est déjà prise (`current_prompt`) ; un tour de résumé l'effacerait
+        à sa fin ou la remettrait en attente à son échec : la rotation se fait
+        sur le brief déterministe (`summary=False`). Faux : pas de rotation."""
         session = self.current_session()
         if not session:
             return True
@@ -6907,7 +6915,7 @@ class AgentWorker(threading.Thread):
         new = self.turn_harness()
         if old == new:
             return True
-        return bool(account_turn.rotate_harness(self, old, new, session))
+        return bool(account_turn.rotate_harness(self, old, new, session, summary=False))
 
     def _lot_authored(self, lot) -> bool:
         """#11298 : le lot est-il assigné à l'agent et encore ouvert ? Une

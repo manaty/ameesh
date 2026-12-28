@@ -110,10 +110,13 @@ Au-delà d'un seuil (Q2), l'effet est celui choisi en Q3.
   conversation, politique de session autre que `par-lot`) ne part sous un forfait
   que pour le travail de lot de l'agent. Avec une politique autre que `par-lot` et
   sans processus vivant, le lot de l'agent emprunte aussi pendant la pause, et la
-  session tourne avec résumé une fois le tour choisi. Une relecture sous un
+  session tourne sur le brief déterministe une fois le tour choisi (la consigne
+  du tour est déjà prise : pas de tour de résumé). Une relecture sous un
   forfait revient au harnais propre s'il n'est pas en pause. Dans les autres cas,
   le tour ne part pas et sa consigne reste à livrer. La session gardée sous le
   forfait n'est alors pas réempruntée avant 5 min : pas de refus à chaque passe.
+  Une session encore notée sous un forfait quitté n'est jamais servie par le
+  harnais propre sans rotation : pendant un déplacement, le tour attend.
 - Au retour au harnais propre, la place réservée sous le forfait est retirée :
   l'agent ne bloque plus l'emprunt des autres agents de sa famille.
 - Chaque emprunt et chaque retour sont écrits au journal de l'exécuteur et au fil

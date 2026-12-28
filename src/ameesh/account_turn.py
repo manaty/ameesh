@@ -1117,10 +1117,12 @@ def _is_critical(cfg, db, name: str, row: dict) -> bool:
         return True
 
 
-def rotate_harness(worker, old_harness: str, new_harness: str, session: str) -> bool:
+def rotate_harness(worker, old_harness: str, new_harness: str, session: str, *,
+                   summary: bool = True) -> bool:
     """L242b (3) : rotation avec résumé au changement de harnais. Le résumé se
     fait sous l'ANCIEN harnais et le compte de la session (sans compte
-    déclaré : son environnement par défaut), seul à pouvoir la reprendre."""
+    déclaré : son environnement par défaut), seul à pouvoir la reprendre.
+    `summary=False` (#11298 r4) : brief déterministe, sans tour de résumé."""
     try:
         items = accounts.profiles(worker.cfg, old_harness)
     except accounts.AccountError:
@@ -1133,17 +1135,20 @@ def rotate_harness(worker, old_harness: str, new_harness: str, session: str) -> 
     new = getattr(worker, "_account", None)
     new_label = "%s/%s" % (new_harness, new.name if new is not None else "(default)")
     return rotate(worker, old_harness, old, new, session, new_label=new_label,
-                  undeclared=not items)
+                  undeclared=not items, summary=summary)
 
 
 def rotate(worker, harness: str, old, new, session: str, *, new_label: str | None = None,
-           undeclared: bool = False) -> bool:
+           undeclared: bool = False, summary: bool = True) -> bool:
     """Rotation avec résumé de reprise (mécanisme L11) pour une bascule de compte.
 
     L242b (3) : `new_label` (« codex/secondaire ») dit un changement de
     harnais — `harness` est alors l'ANCIEN, sous lequel se fait le résumé ;
     `undeclared` : l'ancien harnais n'a pas de compte déclaré (le résumé
-    tourne sous son environnement par défaut)."""
+    tourne sous son environnement par défaut). `summary=False` (#11298 r4) :
+    aucun tour de résumé, le brief déterministe (L39) — pour une rotation
+    faite après la prise de la consigne du tour, qu'un tour interne
+    effacerait ou remettrait en attente."""
     switch = new_label is not None
     nom_ancien = old.name if old is not None else ("(default)" if undeclared else "(removed)")
     nom_nouveau = new_label if switch else new.name
@@ -1152,7 +1157,8 @@ def rotate(worker, harness: str, old, new, session: str, *, new_label: str | Non
                                     else "account switch", harness, session, nom_ancien,
                                     nom_nouveau))
     resume = ""
-    possible = (old is not None and not accounts.check(old)) or (undeclared and old is None)
+    possible = summary and (
+        (old is not None and not accounts.check(old)) or (undeclared and old is None))
     if possible and old is not None:
         # L39 : une jauge saturée de l'ancien compte ferait échouer le résumé ;
         # L226b : ni compte en échec d'authentification, ni plafond fixe
