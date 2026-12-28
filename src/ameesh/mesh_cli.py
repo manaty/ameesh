@@ -4562,6 +4562,14 @@ def cmd_set(cfg: Config, args) -> int:
                     print("compact_tokens: harness %r declares no compaction "
                           "threshold (`ameesh.compact`)" % harness, file=sys.stderr)
                     return 2
+                borne_min, borne_max = descriptor.compact.min, descriptor.compact.max
+                if ((borne_min is not None and int(valeur) < borne_min)
+                        or (borne_max is not None and int(valeur) > borne_max)):
+                    # #11283 : Claude n'accepte que 100k–1M (`--autocompact`)
+                    print("compact_tokens: harness %r accepts %s–%s tokens, not %s"
+                          % (harness, borne_min or COMPACT_TOKENS_MIN,
+                             borne_max or "∞", valeur), file=sys.stderr)
+                    return 2
             if cle == "turn_max_seconds" and valeur:
                 try:
                     valeur = str(parse_duration(valeur))
