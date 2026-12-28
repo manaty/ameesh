@@ -1481,7 +1481,11 @@ def validate_signed_deposit(view: dict, record: dict | None) -> None:
     """#11290: refuse, avant toute écriture, un dépôt de réponse signée dont
     l'empreinte ne correspond pas au document recalculé côté serveur (un
     client antérieur à #10946 omet `request.checksum_fields`). La décision
-    reste en attente, sans ligne « answered » ni approbation consommée."""
+    reste en attente, sans ligne « answered » ni approbation consommée.
+
+    Le contrôle porte sur la vue **finale** (la demande avec la réponse du
+    dépôt) : `_signed_checksum_fields` lit aussi les champs de somme portés
+    par `answer`, que `verify_proof` recalcule sur la vue enregistrée."""
     if not isinstance(record, dict):
         return
     answer = record.get("answer")
@@ -1493,19 +1497,22 @@ def validate_signed_deposit(view: dict, record: dict | None) -> None:
         return
     if not isinstance(proof, dict):
         raise DecisionError(_signed_answer_refusal(view))
+    final_view = dict(view)
+    final_view["state"] = record.get("state") or view.get("state")
+    final_view["answer"] = answer
     text = answer.get("text") or ""
     option = answer.get("option")
     human = answer.get("by") or ""
     signer = answer.get("signer")
     if not isinstance(signer, dict):
         signer = None
-    expected = answer_digest(view, text, option, human, signer)
+    expected = answer_digest(final_view, text, option, human, signer)
     recorded = proof.get("digest")
     if isinstance(recorded, str) and recorded == expected:
         return
-    legacy = legacy_answer_digest(view, text, option, human, signer)
+    legacy = legacy_answer_digest(final_view, text, option, human, signer)
     is_legacy = legacy != expected and isinstance(recorded, str) and recorded == legacy
-    raise DecisionError(_signed_answer_refusal(view, legacy=is_legacy))
+    raise DecisionError(_signed_answer_refusal(final_view, legacy=is_legacy))
 
 
 #: #7631 : qui a tenu la clé owner pour une réponse signée
@@ -2001,6 +2008,163 @@ def verify_proof(db, view: dict, *, live: bool = False, public_only: bool = Fals
         row.get("approver"), str(row.get("signature_key") or "")[:12], row["id"])
 
 
+#: #11290 : taille d'un balayage serveur des réponses signées récentes.
+PROOF_SWEEP_LIMIT = 200
+
+
+def _proof_sweep_recipients(cfg, db, view: dict, item: dict | None) -> list[str]:
+    """#11290 : le demandeur puis le bureau (avatar déclaré, sinon route
+    configurée de l'humain visé). Aucun nom n'est deviné hors de ces sources."""
+    from . import avatars
+    names: list[str] = []
+
+    def add(name) -> None:
+        name = str(name or "").strip()
+        if name and name != work.SYSTEM_SENDER and name not in names:
+            names.append(name)
+
+    add(view.get("requester"))
+    owner = view.get("owner")
+    if not owner:
+        try:
+            from .notify import parse_config
+            owner = parse_config(cfg.notify).default_human
+        except Exception:  # noqa: BLE001 - sans route humaine, pas de bureau
+            owner = None
+    if owner:
+        try:
+            rows = storage.of(db).operations.listing()
+        except Exception:  # noqa: BLE001 - registre illisible : pas de route
+            rows = []
+        try:
+            avatar = avatars.name_for(cfg, owner, rows)
+        except Exception:  # noqa: BLE001
+            avatar = None
+        if avatar:
+            add(avatar)
+        else:
+            try:
+                for name in avatars.configured_desks(
+                        cfg, owner, rows, view.get("project")):
+                    add(name)
+            except Exception:  # noqa: BLE001
+                pass
+    return names
+
+
+def _proof_sweep_body(view: dict, reason: str, recipients: list[str],
+                      answer: dict) -> str:
+    client_version = answer.get("client_version")
+    lines = [
+        "Decision #%d — signed answer rejected by the server proof sweep (#11290): "
+        "the proof is invalid, so the decision was reopened and is pending again."
+        % int(view["id"]),
+        "Work item #%s \"%s\"." % (view.get("lot"), view.get("lot_title") or ""),
+        "Server verification: %s." % reason,
+        ("Recorded client marker: %s." % client_version if client_version else
+         "No client version marker was recorded by the old client."),
+        "The answer must be signed by a client version >= %s (#10946); older clients "
+        "omit request.checksum_fields and their digest is refused. The invalid answer "
+        "was NOT accepted." % SIGNED_CHECKSUM_MIN_VERSION,
+        "Question: \"%s\"" % fil.excerpt(view.get("question") or "", 300),
+        "Alert recipients: %s." % (", ".join(recipients) or "(none)"),
+        "Verifiable: `ameesh decide show %d`." % int(view["id"]),
+    ]
+    return "\n".join(lines)
+
+
+def sweep_signed_answers(cfg: Config, db, *, now: float | None = None) -> list[dict]:
+    """#11290 : balayage serveur des réponses signées fermées depuis la
+    migration. Une preuve invalide (client antérieur à #10946, écriture
+    directe) est rouverte EN ATTENTE sous verrou de ligne, le lot est remis
+    en attente, et le demandeur + le bureau sont alertés par courrier système.
+    Les preuves valides sont retenues dans `decision_proof_checks` pour ne pas
+    être revérifiées ; l'historique antérieur à la migration n'est jamais
+    rouvert. Le balayage est sérialisé par un verrou consultatif."""
+    if storage.is_remote(db):
+        return []
+    now = time.time() if now is None else float(now)
+    from . import mail
+    reopened: list[dict] = []
+    after: list = []
+    try:
+        with db.transaction() as tx:
+            store = storage.of(tx).decisions
+            store.proof_sweep_lock()
+            candidates = store.proof_sweep_candidates(limit=PROOF_SWEEP_LIMIT)
+            for row in candidates:
+                view = view_of(row, now)
+                answer = view.get("answer") or {}
+                proof = answer.get("proof") if isinstance(answer.get("proof"), dict) else {}
+                digest = str(proof.get("digest") or "")
+                ok, reason = verify_proof(tx, view)
+                if ok:
+                    store.proof_sweep_record(int(view["id"]), digest)
+                    continue
+                reopened_row = store.proof_reopen(
+                    int(view["id"]), expected_digest=digest,
+                    marker={"at": round(now, 3), "reason": reason,
+                            "digest": digest})
+                if reopened_row is None:
+                    continue
+                reopened_view = view_of(reopened_row, now)
+                item = None
+                lot = reopened_view.get("lot")
+                if str(lot if lot is not None else "").isdigit():
+                    item = work.get(tx, int(lot))
+                note = ("decision #%d: signed answer with an invalid proof reopened "
+                        "pending (proof sweep: %s); minimum client version >= %s (#10946)"
+                        % (int(reopened_view["id"]), reason, SIGNED_CHECKSUM_MIN_VERSION))
+                if item is not None:
+                    _hold_lot(tx, item, actor=work.SYSTEM_SENDER, note=note)
+                recipients = _proof_sweep_recipients(cfg, tx, reopened_view, item)
+                body = _proof_sweep_body(reopened_view, reason, recipients, answer)
+                payload = {
+                    "human": False, "urgent": True,
+                    "decision_proof_reopened": {
+                        "decision": int(reopened_view["id"]),
+                        "lot": reopened_view.get("lot"),
+                        "reason": reason,
+                        "digest": digest,
+                        "client_version": answer.get("client_version"),
+                    },
+                }
+                sent, warnings = [], []
+                for recipient in recipients:
+                    try:
+                        message_id = mail.send(
+                            tx, work.SYSTEM_SENDER, recipient, body, host=cfg.host,
+                            kind="event",
+                            work_item_id=(str(reopened_view["lot"])
+                                          if reopened_view.get("lot") is not None else None),
+                            payload=payload,
+                            thread_meta={"decision": reopened_view["id"],
+                                         "channel": "proof_sweep"},
+                            idempotency_key="decision:%d:proof-sweep:%s:%d" % (
+                                int(reopened_view["id"]), digest[:16] or "none",
+                                int(now * 1000)),
+                            after_commit=after)
+                        sent.append({"recipient": recipient, "message_id": int(message_id)})
+                    except (fil.UnreadableBody, storage.MailboxRefused) as exc:
+                        warnings.append("%s: %s" % (recipient, exc))
+                    except Exception as exc:  # noqa: BLE001 - la réouverture est gardée
+                        if isinstance(exc, db_mod.DbError):
+                            raise
+                        warnings.append("%s: %s" % (recipient, exc))
+                reopened.append({"id": int(reopened_view["id"]), "outcome": "reopened",
+                                 "reason": reason, "recipients": recipients,
+                                 "messages": sent, "warnings": warnings})
+            store.proof_sweep_mark(now)
+    except db_mod.DbError as exc:
+        if getattr(exc, "sqlstate", None) == "42P01":
+            # Migration pas encore appliquée : le balayage attend.
+            return []
+        raise
+    for record in after:
+        record(cfg, db)
+    return reopened
+
+
 def _closed_reason(view: dict) -> str:
     if view["state"] == "closed":
         return "decision #%d closed without an answer or withdrawal" % view["id"]
@@ -2438,12 +2602,19 @@ def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel:
     human_account = human_account_proof(cfg, db)
 
     def record_for(proof) -> dict:
-        return {"state": "answered", "answer": {
+        answer = {
             "by": human, "channel": channel, "text": text, "option": option,
             "option_label": _option_label(view, option), "ts": round(now, 3),
             "host": cfg.host, "proof": proof,
             **({"human_account": human_account} if human_account else {}),
-            **({"signer": signer or {"by": SIGNED_BY_OWNER}} if proof else {})}}
+            **({"signer": signer or {"by": SIGNED_BY_OWNER}} if proof else {})}
+        if proof:
+            # #11290 : marqueur de version du client qui a contrôlé le
+            # document signé ; le balayage serveur relève les preuves
+            # invalides (client antérieur à 2.43.29 / #10946).
+            from . import version
+            answer["client_version"] = str(version())
+        return {"state": "answered", "answer": answer}
 
     def said(view: dict) -> str:
         if option:

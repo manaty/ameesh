@@ -275,6 +275,12 @@ def sweep(cfg, db, *, now=None):
         return []
     changed = _sweep_routes(decisions, db, now=now)
     changed.extend(_sweep_external(cfg, decisions, db, now=now))
+    try:
+        # #11290 : les réponses signées d'un client trop ancien (écriture
+        # directe) sont vérifiées côté serveur et rouvertes en attente.
+        decisions.sweep_signed_answers(cfg, db, now=now)
+    except Exception as exc:  # noqa: BLE001 - n'empêche pas les échéances
+        LOGGER.warning("signed answer proof sweep failed (%s)", type(exc).__name__)
     return changed
 
 

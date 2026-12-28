@@ -357,6 +357,64 @@ class Decisions(interface.Decisions):
             PROSE_CANDIDATES_SQL,
             (float(since_ts), json.dumps(list(recipients)), int(limit)))[::-1]
 
+    def proof_sweep_lock(self):
+        # #11290 : un seul balayage serveur à la fois (hôte notificateur,
+        # exécuteurs) ; le verrou est relâché à la fin de la transaction.
+        self.db.query("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                      ("decision-proof-sweep/1",))
+
+    def proof_sweep_candidates(self, *, limit):
+        # #11290 : réponses signées fermées depuis la migration, dont la
+        # preuve n'a pas encore été vérifiée valide. `decision_proof_sweep`
+        # fige la borne `since` : l'historique n'est jamais rouvert.
+        return self.db.query(
+            "SELECT %s FROM agent_mailbox"
+            " WHERE kind = 'request'"
+            " AND jsonb_typeof(payload -> 'decision') = 'object'"
+            " AND delivered_at IS NOT NULL"
+            " AND delivered_at >= (SELECT since FROM decision_proof_sweep WHERE id = 1)"
+            " AND payload -> 'decision' ->> 'state' = 'answered'"
+            " AND jsonb_typeof(payload -> 'decision' -> 'answer' -> 'proof') = 'object'"
+            " AND NOT EXISTS ("
+            "  SELECT 1 FROM decision_proof_checks c"
+            "  WHERE c.decision_id = agent_mailbox.id"
+            "  AND c.digest = coalesce(payload -> 'decision' -> 'answer' -> 'proof' ->> 'digest', ''))"
+            " ORDER BY delivered_at, id LIMIT %%s" % _COLUMNS,
+            (int(limit),))
+
+    def proof_sweep_record(self, decision_id, digest):
+        self.db.execute(
+            "INSERT INTO decision_proof_checks (decision_id, digest)"
+            " VALUES (%s, %s) ON CONFLICT (decision_id, digest) DO NOTHING",
+            (int(decision_id), str(digest)))
+
+    def proof_reopen(self, decision_id, *, expected_digest, marker):
+        # #11290 : rouvre la demande EN ATTENTE sous verrou de ligne, sans
+        # toucher la question ni `previous_state` ; une preuve inchangée est
+        # la condition de l'écriture (une autre réponse gagnante reste close).
+        rows = self.db.query(
+            """
+            UPDATE agent_mailbox
+               SET status = 'pending', delivered_at = NULL,
+                   payload = jsonb_set(payload, '{decision}',
+                                       (payload -> 'decision') - 'state' - 'answer'),
+                   meta = coalesce(meta, '{}'::jsonb)
+                          || jsonb_build_object('proof_sweep', %s::jsonb)
+             WHERE id = %s AND kind = 'request'
+               AND delivered_at IS NOT NULL
+               AND payload -> 'decision' ->> 'state' = 'answered'
+               AND payload -> 'decision' -> 'answer' -> 'proof' ->> 'digest' = %s
+            RETURNING __COLUMNS__
+            """.replace("__COLUMNS__", _COLUMNS),
+            (json.dumps(marker or {}, ensure_ascii=False), int(decision_id),
+             str(expected_digest)))
+        return rows[0] if rows else None
+
+    def proof_sweep_mark(self, now):
+        self.db.execute(
+            "UPDATE decision_proof_sweep SET checked_at = to_timestamp(%s) WHERE id = 1",
+            (float(now),))
+
     def validation_register(self, decision_id, *, routing):
         self.db.execute("INSERT INTO decision_validations(decision_id, routing)"
                         " VALUES (%s, %s::jsonb)",

@@ -5817,6 +5817,25 @@ class Decisions(Domain):
         l'implémente pas lève NotImplementedError."""
         raise NotImplementedError
 
+    # #11290 : balayage serveur des réponses signées récentes (prouvé par
+    # `verify_proof`) ; rouvre en attente une preuve invalide d'un client
+    # antérieur à #10946. Opérations serveur seules, hors contrat médié.
+    def proof_sweep_candidates(self, *, limit: int) -> list[dict]:
+        raise NotImplementedError
+
+    def proof_sweep_record(self, decision_id: int, digest: str) -> None:
+        raise NotImplementedError
+
+    def proof_reopen(self, decision_id: int, *, expected_digest: str,
+                     marker: dict) -> dict | None:
+        raise NotImplementedError
+
+    def proof_sweep_mark(self, now: float) -> None:
+        raise NotImplementedError
+
+    def proof_sweep_lock(self) -> None:
+        raise NotImplementedError
+
     @abc.abstractmethod
     def close(self, decision_id: int, *, status: str, record: dict) -> dict | None:
         """Clôt la demande si elle est encore en attente : `status`
