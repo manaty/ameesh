@@ -921,6 +921,7 @@ a compatibility window on roadmap links (2.2). See
 - **v2.51.15** (2026-12-28): +1 internal lots.
 - **v2.51.16** (2026-12-28): +1 internal lots.
 - **v2.51.17** (2026-12-28): +1 internal lots.
+- **v2.51.18** (2026-12-28): Maintenance.
 <!-- generated releases: end -->
 
 ## In progress
