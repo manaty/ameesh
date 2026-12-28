@@ -60,6 +60,12 @@ NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 #: politiques de session d'un agent (décision 0025, L26)
 SESSION_POLICIES = ("par-lot", "taille", "jamais")
 
+#: #5905, #7687 : interfaces déclarées par hôte. Les garder ici évite de
+#: charger le stockage via host_idle à chaque hook et rendu de la barre d'état.
+RUNS_NONE = "none"  # aucun travail hors des tours et baux
+RUNS_GUEST = "guest"  # mesure des tâches déportées, requise pour un hôte prêteur
+RUNS_INTERFACES = (RUNS_NONE, RUNS_GUEST)
+
 #: canaux LISTEN/NOTIFY
 CHANNEL_MAIL = "agent_mail"
 CHANNEL_LEASE = "agent_lease"
@@ -1582,7 +1588,6 @@ def load(env: dict | None = None, *, register_credentials: bool = True) -> Confi
     interfaces = cfg.runs_interfaces
     if not isinstance(interfaces, dict):
         raise SystemExit("invalid runs_interfaces: an object {host: interface} expected")
-    from .host_idle import RUNS_INTERFACES
     for host, value in interfaces.items():
         if not isinstance(host, str) or not NAME_RE.match(host):
             raise SystemExit("invalid runs_interfaces host: %r" % (host,))
