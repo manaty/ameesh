@@ -328,7 +328,7 @@ _FAMILY_SQL = (
     "   AND r.lease_expires_at > clock_timestamp()")
 
 
-def _reserve_borrow(worker, harness: str, label: str | None) -> bool:
+def _reserve_borrow(worker, harness: str, label: str | None, *, dry: bool = False) -> bool:
     """#11298 règle 1 (4), comme `rebalance` : l'emprunt laisse au moins un
     autre agent sous bail de la famille propre qui tourne sous elle, pour
     qu'une relecture de cette famille reste désignable (§2).
@@ -339,6 +339,7 @@ def _reserve_borrow(worker, harness: str, label: str | None) -> bool:
     suivant dès le commit. Deux agents qui empruntent ensemble ne peuvent donc
     pas laisser la famille vide. Vaut pour toute entrée sous un forfait :
     session neuve, reprise d'une session mise de côté, session gardée.
+    `dry` : la vérification seule, sans place posée (r2).
     Sans transaction (exécuteur médié) ou registre illisible : non."""
     own = own_harness(worker)
     db = worker.db
@@ -351,6 +352,8 @@ def _reserve_borrow(worker, harness: str, label: str | None) -> bool:
             rows = tx.query(_FAMILY_SQL, (own, worker.name))
             if not any(r.get("effective") == own for r in rows):
                 return False
+            if dry:
+                return True
             tx.query("insert into account_turn_slots (agent, harness, account, host, at)"
                      " values (%s, %s, %s, %s, now())"
                      " on conflict (agent) do update set"
@@ -367,7 +370,8 @@ def _reserve_borrow(worker, harness: str, label: str | None) -> bool:
 
 
 def borrow_forfait(worker, *, harness: str | None = None, account: str | None = None,
-                   underused: bool = True, probe: bool = False, why: str = "") -> bool:
+                   underused: bool = True, probe: bool = False, why: str = "",
+                   dry: bool = False) -> bool:
     """#11298 règle 1 (décision owner #269949 a) : un agent non critique payé
     au jeton tourne sous un forfait. Rend vrai et pose `worker._borrowed`,
     `worker._account` et `worker._forfait_borrow` si un harnais retient un
@@ -379,7 +383,9 @@ def borrow_forfait(worker, *, harness: str | None = None, account: str | None = 
     l'ordre. `underused` : le compte doit être sous-utilisé
     (`underused_accounts`) — l'ouverture d'une session de lot. Dans tous les
     cas la famille propre reste gardée (`_reserve_borrow`), reprise et
-    session gardée comprises.
+    session gardée comprises. `dry` (r2, avis de mty-amh-docs-01) : dire
+    seulement si l'emprunt passerait, sans place réservée ni état posé — le
+    tour n'est pas encore choisi.
 
     Le compte est celui d'un non-critique (`accounts.choose`, `critical=False`,
     `margin=True` : la réserve des critiques reste, jamais d'overage), hors
@@ -434,10 +440,12 @@ def borrow_forfait(worker, *, harness: str | None = None, account: str | None = 
         except Exception as exc:  # noqa: BLE001 - état illisible : suivant
             _log("[%s] forfait %s unreadable (%s)" % (worker.name, name, exc))
             continue
-        if not _reserve_borrow(worker, name, label):
+        if not _reserve_borrow(worker, name, label, dry=dry):
             _log("[%s] forfait not borrowed: last live %s agent (review family kept)"
                  % (worker.name, own_harness(worker)))
             return False
+        if dry:
+            return True
         worker._borrowed = (name, profile)
         worker._account = profile
         worker._forfait_borrow = True
@@ -455,10 +463,25 @@ def borrow_forfait(worker, *, harness: str | None = None, account: str | None = 
     return False
 
 
-def release_forfait(worker, why: str) -> None:
-    """#11298 : le tour repart sous le harnais propre (retour journalisé)."""
+def release_forfait(worker, why: str, harness: str | None = None) -> None:
+    """#11298 : le tour repart sous le harnais propre (retour journalisé).
+    La place réservée sous le forfait quitté (`harness`, sinon celui de
+    l'emprunt courant) est retirée (r2, avis de mty-amh-docs-01) : l'agent
+    n'est plus vu sous le forfait par `_FAMILY_SQL` et ne retient pas
+    l'emprunt des autres agents de sa famille."""
+    if harness is None and forfait_borrowing(worker):
+        harness = worker._borrowed[0]
     worker._borrowed = None
     worker._forfait_borrow = False
+    db = worker.db
+    if harness and db is not None and not storage.is_remote(db):
+        try:
+            db.execute("DELETE FROM account_turn_slots WHERE agent = %s AND harness = %s",
+                       (worker.name, harness))
+        except db_mod.Unavailable:
+            raise
+        except Exception as exc:  # noqa: BLE001 - place laissée : reprise au tour suivant
+            _log("[%s] forfait slot not released (%s)" % (worker.name, exc))
     if getattr(worker, "_forfait_seen", None):
         texte = ("Pay-per-token agent back on its own harness %s (was %s): %s (#11298)."
                  % (own_harness(worker), worker._forfait_seen, why))

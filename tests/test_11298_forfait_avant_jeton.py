@@ -227,6 +227,28 @@ class HarnaisPropreEnPauseTest(_Forfait):
             self.assertFalse(worker._forfait_when_paused())     # délai de réessai
         self.assertIsNone(worker._borrowed)
 
+    def test_l_essai_ne_touche_ni_session_ni_place(self):
+        """Avis r2 de mty-amh-docs-01 : avant le choix du tour, rien n'est
+        emprunté ni réservé ; `continuity` voit le harnais propre."""
+        worker = self.en_pause()
+        with self.sous_utilise():
+            self.assertTrue(worker._forfait_when_paused())
+        self.assertIsNone(worker._borrowed)
+        self.assertEqual(worker.turn_harness(), "deepseek")
+        self.assertEqual(self.db.query("SELECT agent FROM account_turn_slots"), [])
+
+    def test_sans_bascule_l_essai_ne_part_pas(self):
+        """Sortie de `rotate_for_lot` sans bascule (politique hors `par-lot`) :
+        l'essai pendant la pause n'emprunte rien et le tour ne part pas."""
+        worker = self.en_pause()
+        with self.sous_utilise(), \
+                mock.patch.object(worker, "session_policy", return_value="taille"):
+            self.assertTrue(worker._forfait_when_paused())
+            spec = worker.rotate_for_lot({"lot": str(self.lot("dev1"))})
+        self.assertTrue(spec.get("lot_switch_failed"))
+        self.assertIsNone(worker._borrowed)
+        self.assertTrue(worker._budget_paused)
+
     def test_sans_forfait_sous_utilise_la_pause_tient(self):
         worker = self.en_pause()
         with self.sous_utilise(set()):
@@ -282,3 +304,54 @@ class SessionEmprunteeTest(_Forfait):
             self.assertTrue(worker.budget_ok())
         self.assertIsNone(worker._borrowed)
         self.assertEqual(worker.turn_harness(), "deepseek")
+
+
+class SortieSansBasculeTest(_Forfait):
+    """#11298 r2 (avis de mty-amh-docs-01) : `_forfait_early`, les chemins de
+    `rotate_for_lot` qui ne passent pas par `_forfait_route`, et la place
+    réservée retirée au retour."""
+
+    def emprunteur(self):
+        worker = self.worker()
+        self.collegue()
+        self.assertTrue(worker.budget_ok())
+        with self.sous_utilise():
+            self.assertTrue(worker._forfait_route(str(self.lot("dev1"))))
+        self.assertTrue(account_turn.forfait_borrowing(worker))
+        return worker
+
+    def places(self):
+        return self.db.query("SELECT harness FROM account_turn_slots WHERE agent = 'dev1'")
+
+    def test_son_lot_garde_l_emprunt(self):
+        worker = self.emprunteur()
+        self.assertTrue(worker._forfait_early(str(self.lot("dev1"))))
+        self.assertTrue(account_turn.forfait_borrowing(worker))
+
+    def test_une_relecture_sans_bascule_ne_part_pas_sous_le_forfait(self):
+        worker = self.emprunteur()
+        with mock.patch.object(worker, "session_policy", return_value="taille"):
+            spec = worker.rotate_for_lot({"lot": str(self.lot("autre"))})
+        self.assertTrue(spec.get("lot_switch_failed"))
+        self.assertIsNone(worker._borrowed)
+        self.assertEqual(self.places(), [])
+
+    def test_un_tour_sans_lot_pendant_un_deplacement_ne_part_pas(self):
+        worker = self.emprunteur()
+        with mock.patch.object(worker, "_conversation_move_open", return_value=True):
+            spec = worker.rotate_for_lot({"lot": None})
+        self.assertTrue(spec.get("lot_switch_failed"))
+        self.assertIsNone(worker._borrowed)
+
+    def test_sans_emprunt_rien_ne_change(self):
+        worker = self.worker()
+        self.assertTrue(worker._forfait_early(None))
+
+    def test_le_retour_retire_la_place(self):
+        worker = self.emprunteur()
+        self.assertEqual(self.places(), [{"harness": "codex"}])
+        self.assertTrue(worker._forfait_route(None))         # tour sans lot
+        self.assertEqual(self.places(), [])
+        autre = self.collegue("dev3")
+        with self.sous_utilise():
+            self.assertTrue(account_turn.borrow_forfait(autre))

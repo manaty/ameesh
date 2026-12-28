@@ -100,11 +100,18 @@ Au-delà d'un seuil (Q2), l'effet est celui choisi en Q3.
   de relâcher le verrou, et le suivant la voit. Deux agents qui empruntent en même
   temps ne peuvent donc pas vider leur famille.
 - Harnais propre en pause budget (seuil, part non critique du plafond horaire,
-  enveloppe de facturation) : l'emprunt d'un forfait sous-utilisé est tenté avant
-  le choix du tour (`_forfait_when_paused`). Il n'est gardé que pour le travail de
-  lot de l'agent. Tout autre tour reste en pause, puis l'agent attend 5 min avant
-  un nouvel essai. Une comptabilité en échec ou une garde désactivée n'empruntent
-  jamais.
+  enveloppe de facturation) : avant le choix du tour, l'exécuteur vérifie
+  seulement qu'un forfait sous-utilisé passerait (`_forfait_when_paused`), sans
+  rien réserver ni toucher à la session. L'emprunt se décide une fois le tour
+  choisi, et seulement pour le travail de lot de l'agent. Tout autre tour reste en
+  pause, puis l'agent attend 5 min avant un nouvel essai. Une comptabilité en
+  échec ou une garde désactivée n'empruntent jamais.
+- Un tour qui ne change pas de session (processus vivant, déplacement de
+  conversation, politique de session autre que `par-lot`) ne part sous un forfait
+  que pour le travail de lot de l'agent. Sinon il ne part pas, et sa consigne
+  reste à livrer.
+- Au retour au harnais propre, la place réservée sous le forfait est retirée :
+  l'agent ne bloque plus l'emprunt des autres agents de sa famille.
 - Chaque emprunt et chaque retour sont écrits au journal de l'exécuteur et au fil
   de l'équipe, avec leur raison.
 
