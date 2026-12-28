@@ -281,6 +281,12 @@ COMPOSE_IDENTITY = {
 #: suivi des échecs) ; la durée d'un relevé n'est pas bornée globalement, donc
 #: aucune détection en « <= 10 min » n'est promise.
 GUARD_SCAN_S = 600.0
+#: #11306 : la fenêtre du relevé tant qu'une VM CI du dépôt est retirée
+#: (`draining`/`returning` : arrêt en cours, arrêtée, ou retour) : chaque
+#: passage de `notify` (~60 s) relève la file de réveil, pour qu'un job en
+#: file pour elle la rallume dans la minute et non au relevé suivant (600 s).
+#: Les lectures inchangées sont revalidées (304) par le cache partagé (#848).
+GUARD_WAKE_SCAN_S = 45.0
 #: #845 (arbitrage A) : au-delà de ce nombre d'exécutions non conclues, le
 #: relevé est trop large : rien n'est publié et l'incomplétude est journalisée
 #: (`too_many_runs`), plutôt que de risquer une fausse panne (leçon de la mesure
@@ -316,6 +322,11 @@ GUARD_QUEUE_HELD_S = 1800.0
 
 class _GuardBudget(RuntimeError):
     """#845 : le budget d'appels du relevé de la garde est épuisé."""
+
+
+class _GuardStale(RuntimeError):
+    """#11306 : une lecture de la garde a été servie du cache périmé (quota
+    épuisé) : le relevé n'est pas une mesure de l'instant."""
 
 
 class CiError(RuntimeError):
@@ -1030,15 +1041,16 @@ def gh_job_log(gh=None, *, timeout: float = 120.0):
     return read
 
 
-def gh_api(gh=None, *, cache_dir=None, ttl=None, clock=None):
+def gh_api(gh=None, *, cache_dir=None, ttl=None, clock=None, priority="poll"):
     """La fonction `chemin -> JSON` de l'API GitHub : le jeton partagé, avec
     le cache et le quota partagés (#848) quand ils sont donnés, sinon le repli
-    local `gh api`."""
+    local `gh api`. `priority="gate"` (#11306) passe la réserve de quota
+    (#6649), comme les lectures de porte."""
     from . import plan_github
 
     client = plan_github.client(
         gh=gh, cache_dir=cache_dir, clock=clock or time.time, caller="ci",
-        ttl=plan_github.DEFAULT_CI_TTL if ttl is None else ttl)
+        ttl=plan_github.DEFAULT_CI_TTL if ttl is None else ttl, priority=priority)
     if client is None:
         raise plan_github.GithubError("no GitHub token (%s) and no local gh"
                                       % ", ".join(plan_github.TOKEN_VARS))
@@ -1328,6 +1340,10 @@ class Watcher:
         #: avertissements déjà journalisés par ce passage de service
         self._warned_workflows: set = set()
         self.ttl = None if ttl is None else float(ttl)
+        #: #11306 : le client de la garde (priorité `gate`), construit à la
+        #: première garde quand aucun client n'est injecté
+        self._guard_api = None
+        self._api_injected = api is not None
         #: #1483 : workflows découverts écartés (pas une suite), listes
         #: d'exécutions tronquées — journalisés une fois par passage
         self._warned_skipped: set = set()
@@ -1836,6 +1852,20 @@ class Watcher:
         self._disk_reads[repo] = now
         try:
             store = storage.of(db).ci
+            # #11312 : `notify --once` est un processus neuf chaque minute ; la
+            # mémoire ci-dessus ne bornait que la boucle longue. Daté en base,
+            # le relevé (jobs et annotations, sans ETag) part au plus une fois
+            # par `READ_INTERVAL`, tous processus et hôtes confondus.
+            # Un magasin sans revendication, ou en panne, garde la borne
+            # mémoire seule : la mesure du disque n'en dépend pas.
+            claim = getattr(store, "claim_disk_read", None)
+            try:
+                due = claim is None or claim(repo, now=now, interval_s=ci_disk.READ_INTERVAL)
+            except Exception as exc:  # noqa: BLE001 — la borne n'arrête jamais la mesure
+                self.log('CI %s: disk read claim unreadable (%s)' % (repo, str(exc)[:200]))
+                due = True
+            if not due:
+                return
             branch = (tuple(bases) or BASE_BRANCHES)[0]
             # #10562 : le veilleur seul planifie la sonde, vers les hôtes
             # éveillés ; un hôte endormi n'est ni sondé ni oublié.
@@ -2614,6 +2644,49 @@ class Watcher:
         except Exception as exc:  # noqa: BLE001 - jamais fatal au passage
             self.log("CI %s: guard failed (%s)" % (repo, " ".join(str(exc).split())[:200]))
 
+    def _guard_reader(self):
+        """#11306 : le lecteur GitHub de la garde.
+
+        La garde mesure la file qui réveille les VM CI arrêtées (#8031), donc
+        la CI des paquets (porte de fusion) : ses quelques appels par fenêtre
+        de 600 s lisent à la priorité `gate` et passent la réserve de 20 %
+        (#6649). Sous la réserve, le client `poll` servait le cache périmé
+        (runners encore en ligne, job absent) : le 28/12, ameesh-ci-1 est
+        restée arrêtée 22 min devant `cpu-hello`. Un client injecté (tests,
+        outillage) sert aussi la garde."""
+        if self._api_injected:
+            return self.api
+        if self._guard_api is None:
+            # #11306 (B de relecture) : `ttl=0` — aucune lecture de la garde
+            # n'est servie du cache sans revalidation. Le TTL CI (60 s) dépasse
+            # la fenêtre de réveil (45 s) : un relevé aurait republié la file
+            # vide d'un passage précédent (ou d'un autre client `poll`). La
+            # revalidation par ETag (304) ne consomme pas de quota (#848).
+            self._guard_api = gh_api(cache_dir=getattr(self.cfg, "state_dir", None),
+                                     ttl=0, clock=self.clock, priority="gate")
+        return self._guard_api
+
+    @staticmethod
+    def _guard_window(db, repo) -> float:
+        """#11306 : `GUARD_WAKE_SCAN_S` tant qu'un hôte dont un runner
+        enregistré sert `repo` (`<hôte>-<slot>`) est retiré (`draining` ou
+        `returning`, réclamations fermées) ; sinon `GUARD_SCAN_S`. Une lecture
+        illisible garde la fenêtre longue (le coût n'augmente pas sur un
+        doute)."""
+        try:
+            st = storage.of(db)
+            names = [str(row.get("name") or "") for row in st.ci.all_runners()
+                     if row.get("repo") == repo]
+            for control in st.host_lifecycle.listing():
+                host = str(control.get("host") or "")
+                if (host and control.get("mode") in ("draining", "returning")
+                        and not control.get("claims_open")
+                        and any(name.startswith(host + "-") for name in names)):
+                    return GUARD_WAKE_SCAN_S
+        except Exception:  # noqa: BLE001 - doute : fenêtre normale
+            pass
+        return GUARD_SCAN_S
+
     def _guard_state(self, db, repo) -> None:
         from . import ci_disk
         st = storage.of(db)
@@ -2623,7 +2696,8 @@ class Watcher:
         # concurrents (ou deux hôtes) ne doublent pas le coût, et un relevé tué
         # en vol laisse la fenêtre expirer. Le battement en mémoire ne suffisait
         # pas.
-        if not st.ci.claim_guard_scan(repo, now=now, window_s=GUARD_SCAN_S):
+        if not st.ci.claim_guard_scan(repo, now=now,
+                                      window_s=self._guard_window(db, repo)):
             self.log("CI %s: guard scan skipped (window held)" % repo)
             return
         calls = 0
@@ -2632,13 +2706,24 @@ class Watcher:
         complete = False
         reason = None
 
+        reader = self._guard_reader()
+        transport = getattr(reader, "__self__", reader)
+
         def api(path: str):
-            """Un appel compté : le budget arrête le relevé, il ne le tronque pas."""
+            """Un appel compté : le budget arrête le relevé, il ne le tronque pas.
+
+            #11306 : une valeur servie du cache périmé (quota épuisé, même à
+            la priorité `gate`) arrête le relevé : rien n'est publié, jamais
+            un instantané ancien estampillé comme la mesure de l'instant."""
             nonlocal calls
             if calls >= GUARD_SCAN_MAX_CALLS:
                 raise _GuardBudget(path)
             calls += 1
-            return self.api(path)
+            value = reader(path)
+            meta = getattr(transport, "last_read", None)
+            if meta is not None and getattr(meta, "stale", False) is True:
+                raise _GuardStale(path)
+            return value
 
         try:
             # #845 : le relevé liste lui-même les exécutions non conclues, tous
@@ -2799,6 +2884,8 @@ class Watcher:
                                      % (repo, " ".join(str(exc).split())[:120]))
         except _GuardBudget:
             reason = "budget"
+        except _GuardStale:
+            reason = "stale"
         finally:
             if reason is None and not complete:
                 reason = "failed"

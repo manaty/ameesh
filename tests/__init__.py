@@ -31,6 +31,8 @@ EMPTY_CONFIG = os.path.join(_CONFIG_TMP, "empty.json")
 with open(EMPTY_CONFIG, "w", encoding="utf-8") as _fh:
     _fh.write("{}\n")
 os.environ["AMEESH_CONFIG"] = EMPTY_CONFIG
+# #11312 : les faux `gh` des tests ne vont jamais au journal des gestes de l'hôte.
+os.environ["AMEESH_GH_SPAWN_JOURNAL"] = "0"
 os.environ["AGENT_MESH_CONFIG"] = EMPTY_CONFIG
 # Le ménage du cache des paquets ne doit jamais balayer le vrai home du banc.
 os.environ["AMEESH_PAQUET_CACHE_ROOT"] = os.path.join(_CONFIG_TMP, "paquet-cache")

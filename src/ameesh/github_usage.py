@@ -119,8 +119,134 @@ def _bucket_of(argv) -> str:
     return poll_resource(argv) or "write"
 
 
+#: #11312 : le hook des `gh` lancés hors shim, posé une fois par processus
+_SPAWN = {"installed": False, "state_dir": None}
+#: `0` : aucun hook (la suite de tests, qui lance de faux `gh`)
+SPAWN_JOURNAL_ENV = "AMEESH_GH_SPAWN_JOURNAL"
+#: #11312 (relectures) : `caller` ne prend que des mots d'une liste fermée ;
+#: aucune forme (longueur, préfixe) ne distingue une valeur sensible d'un
+#: mot, donc tout mot hors liste arrête l'étiquette
+#: mots de commande des appelants de `gh` (ameesh, paquet-auto/horaire, outils)
+_CALLER_COMMANDS = frozenset((
+    "notify", "release", "tick", "doctor", "role", "run", "work", "github",
+    "usage", "merge-pr", "land", "fire", "paquet", "sync-github", "plan", "ci",
+    "status", "review", "show", "decide", "watch", "radar", "train", "deploy",
+    "compose", "publish", "reconcile", "check", "sync", "list", "go"))
+#: valeurs admises de `--only` (`notify.ONLY_PASSES`, `ROLE_ONLY_PASSES`) et
+#: de `--pass` (`role_run`) ; `ci,issues` est admis si chaque part l'est
+_CALLER_VALUES = {
+    "--only": frozenset(("alerts", "take", "issues", "github-watch", "ci",
+                         "fingerprints", "coherence")),
+    "--pass": frozenset(("alerts", "release")),
+}
+#: options sans valeur, sautées (`--publish REF` prend une valeur : il arrête
+#: l'étiquette, comme toute option hors de ces deux listes)
+_CALLER_FLAGS = frozenset(("--once", "--json", "--dry-run", "--apply", "--fleet",
+                           "--reconcile"))
+
+
+def _caller_label(argv) -> str:
+    """`ameesh notify ci`, `paquet-horaire.py tick` : le programme, ses mots
+    de commande de `_CALLER_COMMANDS` et la valeur de `--only`/`--pass` prise
+    dans `_CALLER_VALUES`. Tout autre mot ou option arrête l'étiquette : une
+    valeur (`--password x`, un jeton, un nom) n'y entre jamais."""
+    argv = [str(a) for a in argv or ()]
+    if not argv:
+        return ""
+    words = [os.path.basename(argv[0])]
+    named = None
+    for arg in argv[1:]:
+        if len(words) > 3:
+            break
+        if named:
+            allowed, named = _CALLER_VALUES[named], None
+            parts = arg.split(",")
+            if not all(part in allowed for part in parts):
+                break
+            words.append(arg)
+            continue
+        if arg in _CALLER_VALUES:
+            named = arg
+            continue
+        if arg in _CALLER_FLAGS:
+            continue
+        if arg not in _CALLER_COMMANDS:
+            break                    # valeur, nom ou option inconnue
+        words.append(arg)
+    return " ".join(words)[:120]
+
+
+def _spawn_hook(event, args) -> None:
+    if event != "subprocess.Popen" or not _SPAWN["state_dir"]:
+        return
+    try:
+        record_spawn(_SPAWN["state_dir"], *args)
+    except Exception:  # noqa: BLE001 — la mesure ne fait jamais échouer un gh
+        pass
+
+
+def install_spawn_journal(env=None) -> None:
+    """#11312 : consigne au journal des gestes chaque `gh` lancé par ce
+    processus sans passer par le shim des tours.
+
+    Le shim (#1645) ne couvre que les tours : l'exécuteur, les minuteries des
+    rôles (`notify`, `release tick`, paquet horaire) et leurs enfants Python
+    lançaient `gh` sans rien consigner, et ~4 700 appels par heure du jeton du
+    mesh restaient « non attribués » le 28/12. Un hook d'audit (`sys.audit`)
+    voit chaque `subprocess.Popen`, quel que soit l'appelant. Jamais bloquant."""
+    import sys
+    env = os.environ if env is None else env
+    if env.get(SPAWN_JOURNAL_ENV) == "0":
+        return                       # la suite de tests : jamais le journal de l'hôte
+    base = env.get("AMEESH_GITHUB_STATE") or os.path.join(
+        env.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "ameesh")
+    _SPAWN["state_dir"] = base
+    if not _SPAWN["installed"]:
+        sys.addaudithook(_spawn_hook)
+        _SPAWN["installed"] = True
+
+
+def record_spawn(state_dir, executable, args, cwd=None, env=None, *, now=None) -> bool:
+    """Consigne un `gh` lancé hors shim ; rend True s'il a été écrit."""
+    import shutil
+    import sys
+    from .github_identity import ENV_JOURNAL, journal_pattern, sanitize_argv
+    if isinstance(args, (str, bytes)):
+        return False                 # commande shell : jamais analysée
+    argv = [os.fsdecode(a) for a in args or ()]
+    command = os.fsdecode(executable) if executable is not None else (argv[0] if argv else "")
+    if os.path.basename(command) != "gh" or not argv:
+        return False
+    child = os.environ if env is None else env
+    resolved = command if os.path.sep in command else (
+        shutil.which(command, path=child.get("PATH")) or command)
+    shim = os.path.join(str(state_dir), "github", "bin", "gh")
+    if child.get(ENV_JOURNAL) and os.path.realpath(resolved) == os.path.realpath(shim):
+        return False                 # le shim consigne lui-même ce geste
+    now = time.time() if now is None else now
+    line = json.dumps({
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%S+0000", time.gmtime(now)),
+        "agent": os.environ.get("AGENT_MAIL_NAME", ""),
+        "turn": os.environ.get("AMEESH_TURN_ID", ""),
+        "lot": os.environ.get("AMEESH_LOT", ""),
+        "role": os.environ.get("AMEESH_ROLE", ""),
+        "host": os.environ.get("AMEESH_HOST", ""),
+        "pid": os.getpid(), "ppid": os.getppid(),
+        "caller": _caller_label(sys.argv), "source": "popen",
+        "argv": sanitize_argv(argv[1:])}, ensure_ascii=False)
+    path = time.strftime(journal_pattern(str(state_dir)), time.gmtime(now))
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        os.write(fd, (line + "\n").encode("utf-8"))
+    finally:
+        os.close(fd)
+    return True
+
+
 def direct_usage(state_dir: str, hour: int) -> dict:
-    """Les `gh` des tours consignés par le shim pendant l'heure `hour`."""
+    """Les `gh` consignés pendant l'heure `hour` : ceux des tours par le shim,
+    les autres par le hook des processus ameesh (#11312)."""
     from .github_identity import journal_pattern
     start = int(hour) * 3600
     path = time.strftime(journal_pattern(state_dir), time.gmtime(start))
@@ -143,7 +269,10 @@ def direct_usage(state_dir: str, hour: int) -> dict:
                 argv = [str(a) for a in geste.get("argv") or ()]
                 bucket = _bucket_of(argv)
                 command = " ".join(a for a in argv[:2] if not a.startswith("-"))
-                by[(geste.get("agent") or "", command, bucket)] += 1
+                # #11312 : hors tour, l'appelant (`ameesh notify ci`) tient lieu d'agent
+                who = geste.get("agent") or (
+                    "[%s]" % geste["caller"] if geste.get("caller") else "")
+                by[(who, command, bucket)] += 1
                 resources[bucket] += 1
                 paginated += int("--paginate" in argv)
     except OSError:
