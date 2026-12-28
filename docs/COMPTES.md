@@ -183,6 +183,14 @@ dans le canon :
   `public_names: true`, ou après le préfixe d'un nom par défaut, est
   recopiée telle quelle. N'attester `public_names` qu'après avoir relu les
   noms du profil.
+* `external_consumers: ["autre-mesh"]` (facultatif, `api_key_env`, #11119) :
+  libellés courts des consommateurs **connus** de la même clé hors du grand
+  livre de ce mesh (un autre mesh, un outil de l'opérateur). Quand la dépense
+  comptée est sous la baisse des soldes, `budget_drift` les nomme et ne
+  renvoie plus vers le barème ni vers un trou de comptage ; l'alerte reste
+  émise, chiffres et heures compris (un vrai trou s'y ajouterait). Seule une
+  clé dédiée par mesh sépare les deux dépenses. Un surcompte n'est jamais
+  attribué à ces consommateurs. Libellés fictifs dans un dépôt public.
 * `adopts_unnamed: true` (facultatif, `api_key_env`, #4944) : déclare que
   **tous les relevés de solde sans compte de ce fournisseur** appartiennent à
   ce profil. Une seule adoption est permise par fournisseur ; sa valeur est
