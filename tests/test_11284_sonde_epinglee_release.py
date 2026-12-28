@@ -123,6 +123,30 @@ class ProbeRefreshTest(unittest.TestCase):
                          _git(self.repo, "rev-parse", "other"))
         self.assertEqual(self.pins()[str(self.probe)], self.pin_old)
 
+    def test_un_commit_refuse_par_la_forge_ne_bouge_rien(self):
+        """Le commit lu au journal partagé (tick, standby, repin-probe) passe
+        `forge_ci` avant toute mutation : une ligne `completed` forgée vers
+        une branche non relue ne fait ni avancer le clone ni ré-épingler."""
+        with mock.patch.object(staging_executor, "forge_ci",
+                               return_value=("CI not green", None)) as forge:
+            result = staging_executor.refresh_probe(
+                self.options, str(self.repo), self.new,
+                verify=staging_executor.forge_verifier(
+                    self.options, str(self.repo)))
+        self.assertEqual(result["state"], "refused")
+        self.assertEqual(result["step"], "forge")
+        forge.assert_called_once_with(str(self.repo), "o/r", self.new)
+        self.assertEqual(_git(self.repo, "rev-parse", "HEAD"), self.old)
+        self.assertEqual(self.pins()[str(self.probe)], self.pin_old)
+        with mock.patch.object(staging_executor, "forge_ci",
+                               return_value=(None, "CI green")):
+            result = staging_executor.refresh_probe(
+                self.options, str(self.repo), self.new,
+                verify=staging_executor.forge_verifier(
+                    self.options, str(self.repo)))
+        self.assertEqual(result["state"], "installed")
+        self.assertEqual(self.pins()[str(self.probe)], self.pin_new)
+
     def test_un_clone_deja_avance_mais_epingle_ancienne_est_repinne(self):
         """Le geste manuel du bureau (clone avancé sans épingle) est réparé."""
         _git(self.repo, "checkout", "-q", "--detach", self.new)
@@ -364,7 +388,9 @@ class ProbeStandbyTest(unittest.TestCase):
             code = staging_executor.main([
                 "--config", "/config.json", "repin-probe", "a" * 40])
         self.assertEqual(code, 0)
-        refresh.assert_called_once_with(options, "/clone", "a" * 40)
+        refresh.assert_called_once()
+        self.assertEqual(refresh.call_args.args, (options, "/clone", "a" * 40))
+        self.assertIsNotNone(refresh.call_args.kwargs.get("verify"))
         self.assertIn('"installed"', out.getvalue())
 
 

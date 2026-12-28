@@ -1379,16 +1379,33 @@ def _write_probe_config(path: str, payload: bytes) -> None:
                 pass
 
 
-def refresh_probe(options: dict, repo: str, sha: str) -> dict:
+def forge_verifier(options: dict, repo: str):
+    """#11284: the forge check of a commit not executed by this pass.
+
+    `deployed_commit` is read from the shared log: before the clone moves or
+    a pin changes, the commit must pass `forge_ci` as a request does (#5500),
+    the same gate as the standby venv route (#7750)."""
+    def verify(sha: str) -> str | None:
+        slug = options.get("github")
+        if not slug:
+            return "no forge configured to verify %s" % sha[:12]
+        refusal, _evidence = forge_ci(repo, slug, sha)
+        return refusal
+    return verify
+
+
+def refresh_probe(options: dict, repo: str, sha: str, *,
+                  verify=None) -> dict:
     """#11284: `_refresh_probe`, whose surprises are a refusal, never raised."""
     try:
-        return _refresh_probe(options, repo, sha)
+        return _refresh_probe(options, repo, sha, verify=verify)
     except Exception as exc:  # noqa: BLE001 - the pass is already completed
         return {"state": "refused", "to": str(sha or "")[:7],
                 "reason": "executor error: " + type(exc).__name__}
 
 
-def _refresh_probe(options: dict, repo: str, sha: str) -> dict:
+def _refresh_probe(options: dict, repo: str, sha: str, *,
+                   verify=None) -> dict:
     """#11284: advance the dedicated clone and repin the probe with it.
 
     The probe of `quiescence_probe` lives in the executor's dedicated clone;
@@ -1399,7 +1416,9 @@ def _refresh_probe(options: dict, repo: str, sha: str) -> dict:
     clone from the commit's own objects, in one atomic write of the private
     configuration. A failed configuration write restores the previous clone
     commit. The pin guard remains active: an on-disk modification is still
-    refused by `fingerprints`."""
+    refused by `fingerprints`. `verify(sha)`, when given, returns a refusal
+    or None and runs before any mutation: a commit read from the shared log
+    is forge-checked first (`forge_verifier`)."""
     if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
         return {"state": "refused", "reason": "invalid commit"}
     probe = options.get("quiescence_probe") or []
@@ -1489,6 +1508,11 @@ def _refresh_probe(options: dict, repo: str, sha: str) -> dict:
     moved = head != sha
     if not moved and not changed:
         return {"state": "current", "from": head[:7]}
+    if verify is not None:
+        refusal = verify(sha)
+        if refusal:
+            return {"state": "refused", "from": head[:7], "to": sha[:7],
+                    "step": "forge", "reason": public_reason(refusal, 200)}
     payload = None
     if changed:
         data["expected_sha256"] = pins
@@ -1589,7 +1613,9 @@ def prepare_standby(db, cfg, options) -> dict:
             and isinstance(item.get("ts"), (int, float))
             and 0 <= time.time() - item["ts"] < STANDBY_RETRY_S)
         if not recent:
-            result = refresh_probe(options, options["repo"], target)
+            result = refresh_probe(
+                options, options["repo"], target,
+                verify=forge_verifier(options, options["repo"]))
             state["probe"] = {"sha": target, "ts": time.time(),
                               "state": result.get("state"),
                               "reason": public_reason(result.get("reason"))}
@@ -2698,7 +2724,8 @@ def tick(db, cfg, options) -> dict:
         repo = str(Path(options["repo"]).resolve())
         deployed = deployed_commit(db, options["key"])
         if deployed and options.get("quiescence_probe"):
-            outcome = refresh_probe(options, repo, deployed)
+            outcome = refresh_probe(options, repo, deployed,
+                                    verify=forge_verifier(options, repo))
             if outcome.get("state") == "installed" and options.get("config_path"):
                 try:
                     options = settings(options["config_path"])
@@ -3120,7 +3147,9 @@ def main(argv=None):
     options = settings(args.config)
     if args.command == "repin-probe":
         # #11284: operator gesture to repin the probe now, without a pass.
-        result = refresh_probe(options, options["repo"], args.sha)
+        result = refresh_probe(
+            options, options["repo"], args.sha,
+            verify=forge_verifier(options, options["repo"]))
         print(json.dumps(result, ensure_ascii=False))
         return 1 if result.get("state") in (
             "refused", "failed", "blocked", "unconfigured", "outside-repo") else 0
