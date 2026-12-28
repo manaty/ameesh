@@ -75,11 +75,11 @@ class RecordSpawnTest(unittest.TestCase):
             ["/x/paquet-horaire.py", "tick", "--repo", "/home/a/b", "--pilot", "mesh-design"]),
             "paquet-horaire.py tick")
         self.assertEqual(github_usage._caller_label(
-            ["ameesh", "login", "--password", "secret", "ghp_" + "a" * 20]), "ameesh login")
+            ["ameesh", "login", "--password", "secret", "ghp_" + "a" * 20]), "ameesh")
         self.assertEqual(github_usage._caller_label(
             ["ameesh", "notify", "--once", "--only", "ci"]), "ameesh notify ci")
         self.assertEqual(github_usage._caller_label(
-            ["ameesh", "role", "run", "mesh-design", "--", "x"]), "ameesh role run mesh-design")
+            ["ameesh", "role", "run", "mesh-design", "--", "x"]), "ameesh role run")
         self.assertEqual(github_usage._caller_label(["ameesh", "work", "show", "11312"]),
                          "ameesh work show")
 
@@ -92,6 +92,24 @@ class RecordSpawnTest(unittest.TestCase):
             self.assertNotIn(token, github_usage._caller_label(["ameesh", "notify", token]))
         self.assertEqual(github_usage._caller_label(
             ["paquet-auto.py", "--publish", "lot-ref", "tick"]), "paquet-auto.py")
+        for secret in ("secretpassword", "pypi-abcdefghijklm", "hunter2"):
+            for argv in (["ameesh", "notify", "--only", secret],
+                         ["ameesh", "notify", "--only", "ci," + secret],
+                         ["ameesh", "role", "run", "x", "--pass", secret],
+                         ["ameesh", "notify", "--project", secret],
+                         ["ameesh", "login", secret], ["ameesh", "notify", secret, "ci"]):
+                self.assertNotIn(secret, github_usage._caller_label(argv), argv)
+        self.assertEqual(github_usage._caller_label(
+            ["ameesh", "notify", "--only", "ci,issues"]), "ameesh notify ci,issues")
+        self.assertEqual(github_usage._caller_label(
+            ["ameesh", "role", "run", "--pass", "alerts"]), "ameesh role run alerts")
+
+    def test_closed_values_follow_their_sources(self):
+        from ameesh import notify, role_run
+        self.assertEqual(github_usage._CALLER_VALUES["--only"],
+                         frozenset(notify.ONLY_PASSES + notify.ROLE_ONLY_PASSES))
+        action = next(a for a in role_run.build_parser()._actions if "--pass" in a.option_strings)
+        self.assertEqual(github_usage._CALLER_VALUES["--pass"], frozenset(action.choices))
 
 
 class AuditHookTest(unittest.TestCase):

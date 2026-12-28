@@ -123,45 +123,56 @@ def _bucket_of(argv) -> str:
 _SPAWN = {"installed": False, "state_dir": None}
 #: `0` : aucun hook (la suite de tests, qui lance de faux `gh`)
 SPAWN_JOURNAL_ENV = "AMEESH_GH_SPAWN_JOURNAL"
-#: un mot d'étiquette : court, sans `_` (`ghp_`, `gho_`, `github_pat_`) ni
-#: préfixe de jeton connu (`sk-`, `xox…-`) ; une valeur hors de cette forme
-#: n'entre jamais dans `caller` (relecture #11312)
-_CALLER_WORD = __import__("re").compile(r"^(?!sk-|xox)[a-z][a-z0-9-]{0,19}$")
-#: options sans valeur, sautées ; options dont la valeur est un nom d'unité
-#: (`--only ci`, `--pass alerts`), gardée si elle a la forme d'un mot
-#: (`--publish REF` prend une valeur : hors liste, il arrête l'étiquette)
+#: #11312 (relectures) : `caller` ne prend que des mots d'une liste fermée ;
+#: aucune forme (longueur, préfixe) ne distingue une valeur sensible d'un
+#: mot, donc tout mot hors liste arrête l'étiquette
+#: mots de commande des appelants de `gh` (ameesh, paquet-auto/horaire, outils)
+_CALLER_COMMANDS = frozenset((
+    "notify", "release", "tick", "doctor", "role", "run", "work", "github",
+    "usage", "merge-pr", "land", "fire", "paquet", "sync-github", "plan", "ci",
+    "status", "review", "show", "decide", "watch", "radar", "train", "deploy",
+    "compose", "publish", "reconcile", "check", "sync", "list", "go"))
+#: valeurs admises de `--only` (`notify.ONLY_PASSES`, `ROLE_ONLY_PASSES`) et
+#: de `--pass` (`role_run`) ; `ci,issues` est admis si chaque part l'est
+_CALLER_VALUES = {
+    "--only": frozenset(("alerts", "take", "issues", "github-watch", "ci",
+                         "fingerprints", "coherence")),
+    "--pass": frozenset(("alerts", "release")),
+}
+#: options sans valeur, sautées (`--publish REF` prend une valeur : il arrête
+#: l'étiquette, comme toute option hors de ces deux listes)
 _CALLER_FLAGS = frozenset(("--once", "--json", "--dry-run", "--apply", "--fleet",
                            "--reconcile"))
-_CALLER_NAMED = frozenset(("--only", "--pass", "--project"))
 
 
 def _caller_label(argv) -> str:
     """`ameesh notify ci`, `paquet-horaire.py tick` : le programme, ses mots
-    de commande et la valeur des seules options de `_CALLER_NAMED`. Toute
-    autre option arrête l'étiquette : sa valeur (`--password x`, un jeton)
-    n'y entre jamais, ni un positionnel qui n'a pas la forme d'un mot."""
+    de commande de `_CALLER_COMMANDS` et la valeur de `--only`/`--pass` prise
+    dans `_CALLER_VALUES`. Tout autre mot ou option arrête l'étiquette : une
+    valeur (`--password x`, un jeton, un nom) n'y entre jamais."""
     argv = [str(a) for a in argv or ()]
     if not argv:
         return ""
     words = [os.path.basename(argv[0])]
-    named = False
+    named = None
     for arg in argv[1:]:
         if len(words) > 3:
             break
         if named:
-            named = False
-            if _CALLER_WORD.match(arg):
-                words.append(arg)
-            continue
-        if arg.startswith("-"):
-            if arg in _CALLER_NAMED:
-                named = True
-                continue
-            if arg in _CALLER_FLAGS:
-                continue
-            break                    # option inconnue : la suite peut être une valeur
-        if _CALLER_WORD.match(arg):
+            allowed, named = _CALLER_VALUES[named], None
+            parts = arg.split(",")
+            if not all(part in allowed for part in parts):
+                break
             words.append(arg)
+            continue
+        if arg in _CALLER_VALUES:
+            named = arg
+            continue
+        if arg in _CALLER_FLAGS:
+            continue
+        if arg not in _CALLER_COMMANDS:
+            break                    # valeur, nom ou option inconnue
+        words.append(arg)
     return " ".join(words)[:120]
 
 
