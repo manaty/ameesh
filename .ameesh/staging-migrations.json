@@ -35,6 +35,14 @@
       "checksum": "4d508c0fa46116ee16b16f482b402609ab3fde1f34e55b83c7f5c8ec5bc4570d",
       "lot": 10068,
       "restore": "src/ameesh/migrations/rollback/0657_restore.sql"
+    },
+    "src/ameesh/migrations/0673_decision_proof_sweep.sql": {
+      "checksum": "37dc5823043d71023e7d897aefc8ca550737dee1f389c234d7fc8af6c9186341",
+      "lot": 11324,
+      "rejects_previous_writes": true,
+      "previous_writes_justification": "#11290 : le déclencheur ameesh_decision_answer_guard refuse une réponse signée dont l'empreinte ne correspond pas au document (clients < 2.43.29 compris) ; le N-1 2.52 signe le même document et passe. Aucune ligne existante n'est réécrite.",
+      "decision": 270392,
+      "approval_option": "a"
     }
   },
   "exceptions": {
