@@ -530,6 +530,12 @@ def run_hook(cfg, command, state, host, *, generation=None, runner=None,
             "AMEESH_LIFECYCLE_ACTION": state,
             "AMEESH_HOST_GENERATION": "" if generation is None else str(generation),
         })
+        # The installed child filter strips database credentials from Python
+        # children. Grant them only to the built-in adapter, not arbitrary
+        # lifecycle hooks declared by a host.
+        if shlex.split(command) == ["@ameesh-python", "-m", "ameesh.vm_adapter", "request"]:
+            from .platform import child_environment
+            env = child_environment.grant(env, child_environment.MESH_CREDENTIALS)
         proc = runner(argv + [state, host], capture_output=True, text=True,
                       timeout=timeout, env=env)
         result.update(ok=proc.returncode == 0, code=proc.returncode,
