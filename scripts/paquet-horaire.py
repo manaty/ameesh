@@ -2536,6 +2536,33 @@ def after_compose(ctx: Context, carrier: int, name: str, result: Result,
                     auto._tail(result.text, 10)), info=True)
         return "#%d : branche du paquet poussée par un autre écrivain pendant la " \
                "%s, reprise au tic suivant" % (carrier, step)
+    if result.returncode == auto.FORWARD_COMMITS_RC:
+        # #11292 (récidive de #11271) : la recomposition a refusé de perdre un
+        # contenu propre hors composition (#10517) ; ce n'est pas une panne du
+        # composeur (ni rc 1 du tic ni lot d'empreinte §16). L'échec est
+        # consigné et la tête est laissée au pilote, une fois par tête.
+        ctx.note(carrier, "%s%s n=%d base=%s rc=%d" % (
+            MARK_FAILED, step, this.n, this.base or "-", result.returncode))
+        try:
+            item = show(ctx, carrier)
+        except HoraireError:
+            item = None
+        head = this.base or ""
+        if item is not None and not head:
+            head = remote_branch_head(ctx, auto.package_branch(name)) or ""
+        if item is not None and head:
+            left = manual_head_left(ctx, item, head)
+            if left:
+                return left
+        ctx.mail(ctx.pilot, carrier,
+                 "#%d %s : la branche du paquet porte un contenu propre hors "
+                 "composition, la recomposition a refusé de le perdre (rc %d, "
+                 "%s, tentative %d/%d) ; le tic ne relance pas, elle reste au "
+                 "pilote.\n\n%s"
+                 % (carrier, name, result.returncode, step, this.n,
+                    MAX_ATTEMPTS, auto._tail(result.text, 10)), info=True)
+        return "#%d : contenu propre hors composition sur %s, laissé au pilote" % (
+            carrier, head[:12] if head else "la branche du paquet")
     if result.returncode != 0:
         ctx.note(carrier, "%s%s n=%d base=%s rc=%d" % (
             MARK_FAILED, step, this.n, this.base or "-", result.returncode))
@@ -2687,6 +2714,9 @@ def snapshot_pending(ctx: Context, item: dict, sha: str, exc: HoraireError) -> s
 #: en avant poussée à la main au-dessus d'une composition lisible.
 FORWARD_FIX_DEPTH = 8
 MARK_FORWARD = MARK + "correction en avant au pilote "
+#: #11292 : tête portée par un contenu propre hors composition (#10517),
+#: laissée au pilote au lieu d'être recomposée ou republiée par le tic.
+MARK_MANUAL = MARK + "contenu propre au pilote "
 
 
 def forward_fix_base(ctx: Context, item: dict, sha: str) -> str:
@@ -2742,6 +2772,83 @@ def forward_fix_left(ctx: Context, item: dict, sha: str, exc: HoraireError) -> s
             "laissée au pilote (#10703)" % (carrier, sha[:12], base[:12]))
 
 
+def _manual_commit(ctx: Context, sha: str) -> bool:
+    """#11292 : ce commit hors composition porte-t-il un contenu propre ?
+
+    Une fusion propre de la cible (mise à jour de la branche du paquet) n'en
+    porte pas : son second parent est déjà dans `origin/<cible>` et son arbre
+    est la fusion automatique de ses parents. Tout le reste (commit simple,
+    fusion à contenu propre, fusion d'une autre branche) est laissé au pilote.
+    Lecture impossible : pas de conclusion (le chemin ordinaire reste)."""
+    result = ctx.git("rev-list", "--parents", "-n", "1", sha)
+    if result.returncode != 0:
+        return False
+    tokens = result.stdout.split()
+    parents = tokens[1:]
+    if len(parents) != 2:
+        return True
+    if auto._merge_has_own_content(ctx.repo, sha, parents):
+        return True
+    check = ctx.git("merge-base", "--is-ancestor", parents[1],
+                    "origin/" + ctx.target)
+    return check.returncode != 0
+
+
+def manual_composition(ctx: Context, item: dict, sha: str) -> tuple[str, list[tuple[str, str]]]:
+    """#11292 : `(base, commits)` du contenu propre hors composition sous `sha`.
+
+    Lit le manifeste de la tête gelée (`Base : <cible> <sha>`) puis les
+    commits que `paquet-auto.forward_commits` (#10517) refuserait de perdre
+    lors d'une recomposition, en écartant les seules mises à jour propres de
+    la cible. Manifeste ou git illisible : (`""`, []), le chemin ordinaire
+    reste (`snapshot_pending`, correction en avant)."""
+    name = auto.package_name(str(item.get("branch") or ""))
+    if not name or not sha:
+        return "", []
+    try:
+        base = manifest_base(manifest_at(ctx, item, sha))
+    except HoraireError:
+        return "", []
+    if not base:
+        return "", []
+    try:
+        ahead = auto.forward_commits(ctx.repo, base, sha)
+    except (auto.PaquetAutoError, OSError):
+        return "", []
+    kept: list[tuple[str, str]] = []
+    for commit, subject in ahead:
+        if _manual_commit(ctx, commit):
+            kept.append((commit, subject))
+    return base, kept
+
+
+def manual_head_left(ctx: Context, item: dict, sha: str) -> str:
+    """#11292 (récidive de #11271) : une tête portée par un contenu propre
+    hors composition n'est ni recomposée ni republiée par le tic ; elle est
+    laissée au pilote, une fois par tête (courrier, puis marque après
+    livraison), sans paquet-auto relancé ni lot d'empreinte §16."""
+    if not sha:
+        return ""
+    base, commits = manual_composition(ctx, item, sha)
+    if not commits:
+        return ""
+    carrier = int(item["id"])
+    described = ", ".join("%s « %s »" % (commit[:12], subject)
+                          for commit, subject in commits[:3])
+    if (not any(note.startswith(MARK_MANUAL + sha) for note in marks(item))
+            and ctx.mail(ctx.pilot, carrier,
+                         "#%d : tête %s de la branche %s portée par un contenu "
+                         "propre hors composition (%s, composition lue sur %s) : "
+                         "le tic horaire ne recompose ni ne publie cette tête, "
+                         "elle est laissée au pilote (#11292)."
+                         % (carrier, sha[:12], item.get("branch"),
+                            described, base[:12]))):
+        ctx.note(carrier, MARK_MANUAL + sha + " (composition lue sur %s)"
+                 % base[:12])
+    return ("#%d : tête %s portée par un contenu propre hors composition (%s), "
+            "laissée au pilote (#11292)" % (carrier, sha[:12], described))
+
+
 def waived(item: dict) -> bool:
     """#6933 : « verdict non requis » déjà posé (pose automatique d'un
     véhicule sans delta propre, #4109, ou tic précédent)."""
@@ -2787,6 +2894,11 @@ def publish(ctx: Context, item: dict) -> str:
         # le retour de paquet-auto ; ni verdict ni ci-full sur un porteur clos
         return "#%d déjà %s : rien à publier" % (
             carrier, "fusionné" if landed else "clos")
+    # #11292 : une tête à contenu propre hors composition n'est ni publiée ni
+    # recomposée par le tic ; elle reste au pilote.
+    manual = manual_head_left(ctx, item, sha)
+    if manual:
+        return manual
     # #6665 (récidive de #6565) : une ci-full déjà terminée non verte sur
     # cette tête n'est jamais redemandée — `ci run` la refuse (« already ran…
     # none green »), le tic sortait en rc 1 et ouvrait un lot d'empreinte à
@@ -3049,6 +3161,12 @@ def follow(ctx: Context, item: dict) -> str:
         # (hold du pilote, balayage) ; le tic n'y recompose ni ne republie.
         return "#%d : fusionné, rien à faire (tête %s dans %s)" % (
             carrier, sha[:12] or "aucune", ctx.target)
+    # #11292 : une tête portée par un contenu propre hors composition (fusion
+    # adaptée du pilote, #10517) n'est ni recomposée ni republiée ; elle est
+    # laissée au pilote avant toute reprise de tentative.
+    manual = manual_head_left(ctx, item, sha)
+    if manual:
+        return manual
     if not sha and not attempts(item):
         # #6563 : sans tête gelée ni marque de tentative, une composition déjà
         # enregistrée ou une tête poussée par un autre composeur n'est pas
