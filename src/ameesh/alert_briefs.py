@@ -887,7 +887,45 @@ def _slo_breach(alert: dict, *, level: int | None = None,
     # le brief nomme l'auteur et son geste. « Le composeur le porte » reste
     # réservé au lot réellement prêt (`ready`) et pas encore composé.
     cause = waiting.get("candidate") if isinstance(waiting, dict) else None
-    if what in ("merge", "merge-approval", "merge-outcome"):
+    packet_exception = (alert.get("packet_exception")
+                        if isinstance(alert.get("packet_exception"), dict) else None)
+    if packet_exception:
+        # #11275 : un lot à exception déclarée hors paquet fusionne par la
+        # voie déterministe du canon §2 (feu puis fusion directe sur la tête
+        # gelée), jamais par un paquet qui ne le portera pas ; le geste le
+        # nomme à chaque palier au lieu d'une réassignation générique.
+        exc_kind = str(packet_exception.get("exception") or "exception")
+        exc_sha = str(packet_exception.get("sha") or "").strip()
+        exc_reason = str(packet_exception.get("reason") or "").strip()
+        why = " (%s)" % exc_reason if exc_reason else ""
+        head_sha = exc_sha or "<frozen head>"
+        command = "`gh pr merge --merge --match-head-commit %s`" % head_sha
+        if packet_exception.get("fire_active"):
+            fire_state = ("fire active on %s: the fire pass performs the merge"
+                          % head_sha)
+        else:
+            fire_state = ("no active fire: give it with `ameesh work fire %d --sha %s`"
+                          % (lot, head_sha))
+        if level >= 3:
+            move = ("avatar or auditor: the %s carries a declared packet exception "
+                    "`%s` on %s%s — it merges outside the packet (canon §2 exact-head "
+                    "direct merge), not by a package: expected gesture is %s; %s; do "
+                    "not wait for a package and do not reassign its holder"
+                    % (v.noun, exc_kind, head_sha, why, command, fire_state))
+        elif level >= 2:
+            move = ("pilot: the %s carries a declared packet exception `%s` on %s%s — "
+                    "it merges outside the packet (canon §2 exact-head direct merge), "
+                    "not by a package: expected gesture is %s; %s; do not wait for a "
+                    "package and do not reassign its holder"
+                    % (v.noun, exc_kind, head_sha, why, command, fire_state))
+        else:
+            move = ("assignee: the %s carries a declared packet exception `%s` on %s%s — "
+                    "it merges outside the packet, not by a package: the expected "
+                    "gesture is the pilot's fire (`ameesh work fire %d --sha %s`) and "
+                    "%s; %s; do not wait for a package and do not reassign its holder"
+                    % (v.noun, exc_kind, head_sha, why, lot, head_sha, command,
+                       fire_state))
+    elif what in ("merge", "merge-approval", "merge-outcome"):
         if canon:
             # #9755 : le pilote du projet fusionne la PR du canon (canon §2) ;
             # l'avatar (bureau, §10) n'est nommé que s'il est réveillable. La

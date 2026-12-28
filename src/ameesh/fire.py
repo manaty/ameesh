@@ -26,7 +26,10 @@ l'exécuteur), pour chaque lot ouvert qui porte un feu, **dans cet ordre**
    jamais celle de l'hôte qui a pris le bail (#2256) : un projet `land: local`
    ou `pr` entre en file ; `land: off` fusionne en direct ; un hôte qui ne
    déclare ni le projet ni sa file s'abstient (`no-land`) au lieu de fusionner
-   en direct par défaut ;
+   en direct par défaut — sauf un lot à exception déclarée sur la tête gelée
+   (`packet-exception incident|unblock`, #11275) sur un hôte qui déclare le
+   projet : sa voie déterministe est la fusion directe du §2,
+   `gh pr merge --match-head-commit <sha>`, hors paquet ;
 5. la PR manquante est alors ouverte (mode GitHub) ou le lot entre dans la
    file de fusion (`merge_queue.enter`, Nexlink), une fois les portes vertes ;
 6. en mode GitHub, la fusion est **faite par ce passage**, sous
@@ -585,6 +588,71 @@ def landing_path(cfg, db, project, repo: str | None, slug: str | None) -> tuple[
         "this host has no explicit landing mode for %s or cannot establish the absence of "
         "a shared queue: refusing a direct merge (#2256); declare radar.projects on the host "
         "that holds the repository, or queue the lot" % (slug or repo or "this lot"))
+
+
+def exception_landing(cfg, db, project, repo: str | None, slug: str | None,
+                      exception: dict) -> tuple[str, str]:
+    """La voie déterministe d'un lot à exception déclarée (#11275).
+
+    Une exception `packet-exception incident|unblock` sur la tête gelée sort
+    le lot du paquet (canon §11 bis) : le geste du canon §2 est la fusion
+    directe sur la tête exacte (`gh pr merge --merge --match-head-commit
+    <tête gelée>`), jamais une attente muette d'un paquet. La voie est
+    `direct` seulement quand le projet est **déclaré sur cet hôte** et que sa
+    voie n'est pas `local`/`pr` (qui passent par la file), avec l'absence de
+    file partagée établie (`_queue_declared` rend False) ; un hôte sans
+    projet pour ce dépôt garde `unknown` (garde #2256 : une file vide ne
+    prouve pas que le dépôt n'est pas en file ailleurs). Une file partagée
+    déjà présente garde `queue` ; une file ou des conditions de dépôt
+    illisibles gardent `unknown` en nommant le geste attendu et l'hôte qui
+    peut l'exécuter."""
+    kind = str((exception or {}).get("exception") or "exception").strip()
+    sha = str((exception or {}).get("sha") or "").strip().lower()
+    reason = str((exception or {}).get("reason") or "").strip()
+    gesture = ("gh pr merge --merge --match-head-commit %s"
+               % (sha or "<frozen head>"))
+    why_exc = ("declared packet exception %s on %s%s"
+               % (kind, sha or "the frozen head",
+                  " (%s)" % reason if reason else ""))
+    try:
+        declared = merge_queue.declared_projects(cfg)
+    except merge_queue.QueueError as exc:
+        return "unknown", (
+            "%s: cannot read repository landing conditions (%s); expected gesture %s "
+            "from a host declaring the project that can read them"
+            % (why_exc, exc, gesture))
+    if project is None:
+        if declared:
+            return "unknown", (
+                "%s: this host declares radar.projects (%s) but none matches %s — its "
+                "landing conditions are not this repository's (#1467/#2120); expected "
+                "gesture %s from a host declaring the project"
+                % (why_exc, ", ".join(sorted(declared)), slug or repo or "this lot",
+                   gesture))
+        return "unknown", (
+            "%s: this host declares no radar.projects entry for %s: its landing mode "
+            "is unknown and an empty queue does not prove land=off (#2256); refusing "
+            "a direct merge; expected gesture %s from a host declaring the project"
+            % (why_exc, slug or repo or "this lot", gesture))
+    if getattr(project, "land", "off") != "off":
+        return "queue", (
+            "%s: project %s declares land=%s: its landing path is the queue"
+            % (why_exc, getattr(project, "name", "?") or "?",
+               getattr(project, "land", "off")))
+    queued = _queue_declared(db, repo, slug)
+    if queued:
+        return "queue", (
+            "%s: the shared merge queue already holds %s: its landing path is the queue"
+            % (why_exc, slug or repo or "this repository"))
+    if queued is None:
+        return "unknown", (
+            "%s: cannot establish the absence of a shared queue for %s: refusing a "
+            "direct merge; expected gesture is %s from a host declaring the project "
+            "that establishes it (or queue the lot)"
+            % (why_exc, slug or repo or "this lot", gesture))
+    return "direct", (
+        "%s: canon §2 exact-head direct merge (%s) outside the packet"
+        % (why_exc, gesture))
 
 
 def _repo_info(slug: str, *, gh, cache: dict) -> dict:
@@ -3187,13 +3255,23 @@ def _act(cfg, db, row: dict, marks: list, *, gh, dry_run: bool, repo: str | None
     # #8323 : la garde lit le dépôt (`slug`, marque du gel) et la base réels
     # de la PR ; sans PR lue, la cible du lot.
     try:
-        packet_guard.check_merge(db, lot, branch,
-                                 str((status or {}).get("base") or "") or target,
-                                 _norm(fire.get("sha")),
-                                 repo=slug or work_repo or "", cfg=cfg)
+        packet = packet_guard.check_merge(db, lot, branch,
+                                          str((status or {}).get("base") or "") or target,
+                                          _norm(fire.get("sha")),
+                                          repo=slug or work_repo or "", cfg=cfg)
     except packet_guard.PacketGuardError as exc:
         return _not_ready(db, row, status, out, str(exc), gh=gh, slug=slug,
                           dry_run=dry_run, handle=handle)
+    # #11275 : une exception déclarée sur la tête gelée a une voie
+    # déterministe hors paquet (canon §2). Le `no-land` d'un hôte sans
+    # déclaration `land` n'est plus une impasse : la fusion directe
+    # `--match-head-commit` est le geste attendu, jamais l'attente muette
+    # d'un paquet qui ne portera jamais le lot.
+    if path == "unknown" and (packet or {}).get("exception"):
+        path, landing_why = exception_landing(
+            cfg, db, project, work_repo, slug,
+            dict(packet, sha=_norm(fire.get("sha"))))
+        out["landing"] = path
 
     # 4. LA PORTE DES VERDICTS, AVANT TOUTE PR, TOUTE FILE ET TOUTE CI (#1374,
     #    B et P1-1). Le feu peut être enregistré au gel ; rien ne part avant
