@@ -1209,7 +1209,9 @@ groupe (`staging_executor.tick` ou
 `retour` puis `controler` pour une étape `installer` ou `retour` ; pour une
 étape `redemarrer` interrompue, `redemarrer` puis `controler`, sans retour
 `previous-sha` (le redémarrage est idempotent et reconnaît puis lève le drain
-#2152 laissé par le `vm.sh` tué). Garde du staging et worktree tenus jusqu'à
+#2152 laissé par le `vm.sh` tué : jeton du même hôte et PID mort seulement —
+une pause tenue par un `vm.sh` vivant ou posée depuis un autre hôte reste une
+pause étrangère, jamais levée). Garde du staging et worktree tenus jusqu'à
 « retour ok » / « reprise ok » ou l'échec. Sa borne est sa propre durée
 (`return_timeout_s`, 30 min) et le temps restant avant le
 `TimeoutStartSec=11h30` des unités (`service_timeout_s`, 41400 s) ; il ne

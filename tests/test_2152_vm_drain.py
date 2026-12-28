@@ -171,7 +171,8 @@ class RedemarrageServeurDrainTest(unittest.TestCase):
         cli.chmod(0o755)
         self.bin = self.root / 'bin'
         self.bin.mkdir()
-        for name, source in (('ssh', FAKE_SSH), ('sleep', SLEEP)):
+        for name, source in (('ssh', FAKE_SSH), ('sleep', SLEEP),
+                             ('hostname', '#!/bin/sh\necho host-exec\n')):
             path = self.bin / name
             path.write_text(source)
             path.chmod(0o755)
@@ -316,11 +317,11 @@ class RedemarrageServeurDrainTest(unittest.TestCase):
                       (self.state / 'ssh.log').read_text())
 
     def test_orphan_deployment_drain_is_adopted_and_lifted(self):
-        """#11285 : une pause #2152 laissee par un vm.sh interrompu est un
-        drain orphelin, leve conditionnellement par son motif exact."""
+        """#11285 : une pause #2152 posee par un vm.sh de cet hote dont le PID
+        est mort est un drain orphelin, leve conditionnellement par son motif."""
         self.env['DRAIN_ATTENTE'] = '1'
         motif = ('drain de déploiement #2152 (vm.sh redemarrer sur 10.77.0.2) '
-                 '[ameesh-agents-3-4242-7]')
+                 '[host-exec-999999999-7]')
         (self.state / 'pause-dev9').touch()
         (self.state / 'motif-dev9').write_text(motif)
         p = self.run_vm()
@@ -331,6 +332,38 @@ class RedemarrageServeurDrainTest(unittest.TestCase):
         self.assertIn('resume dev9 --operator', journal)
         self.assertIn('--expect-reason ' + motif, journal)
         self.assertFalse((self.state / 'pause-dev9').exists())
+
+    def test_live_vm_drain_is_left_foreign(self):
+        """#11285 (B) : un drain #2152 tenu par un vm.sh vivant sur cet hote
+        n'est pas orphelin ; la pause reste, aucun resume."""
+        self.env['DRAIN_ATTENTE'] = '1'
+        motif = ('drain de déploiement #2152 (vm.sh redemarrer sur 10.77.0.2) '
+                 '[host-exec-%d-7]' % os.getpid())
+        (self.state / 'pause-dev9').touch()
+        (self.state / 'motif-dev9').write_text(motif)
+        p = self.run_vm()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn('encore tenu par un vm.sh vivant', p.stderr)
+        self.assertNotIn('orphelin reconnu', p.stderr)
+        self.assertNotIn('resume dev9', self.poste())
+        self.assertTrue((self.state / 'pause-dev9').exists())
+        self.assertIn('systemctl start ameesh-runner@dev9',
+                      (self.state / 'ssh.log').read_text())
+
+    def test_other_host_drain_is_left_foreign(self):
+        """#11285 (B) : un jeton d'un autre hote ne peut pas etre prouve mort
+        ici ; la pause reste etrangere et n'est jamais levee."""
+        self.env['DRAIN_ATTENTE'] = '1'
+        motif = ('drain de déploiement #2152 (vm.sh redemarrer sur 10.77.0.2) '
+                 '[autre-hote-4242-7]')
+        (self.state / 'pause-dev9').touch()
+        (self.state / 'motif-dev9').write_text(motif)
+        p = self.run_vm()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn('posé sur autre-hote, pas host-exec', p.stderr)
+        self.assertNotIn('orphelin reconnu', p.stderr)
+        self.assertNotIn('resume dev9', self.poste())
+        self.assertTrue((self.state / 'pause-dev9').exists())
 
     def test_transient_resume_failure_is_not_reported_once_lifted(self):
         """#2498 : une reprise en échec passager est rejouée (passe du trap)

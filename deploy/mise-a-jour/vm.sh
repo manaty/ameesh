@@ -1218,19 +1218,45 @@ drain_retire() {  # $1 persona : notre drain n'est plus en place
 }
 # #11285 : un vm.sh tue entre la pose du drain #2152 et sa levee (TERM du bail,
 # arret de service) laisse sa pause orpheline. Le motif exact est l'identite du
-# drain (comme cote CLI, agent_pause.DRAIN_REASON_RE) ; un redemarrage/retour
-# ulterieur doit le reconnaitre et le lever conditionnellement, pas le classer
-# « pause etrangere » et laisser l'executeur draine a vie.
-DRAIN_MOTIF_RE='^drain de déploiement #2152 \(vm\.sh [^()[:cntrl:]]{1,200}\) \[[A-Za-z0-9._-]{1,200}\]$'
-est_motif_drain_2152() {  # $1 raison de pause
-  [[ $1 =~ $DRAIN_MOTIF_RE ]]
+# drain (comme cote CLI, agent_pause.DRAIN_REASON_RE) et son jeton encode
+# hostname-PID-RANDOM : seul un drain pose par un vm.sh de cet hote dont le PID
+# n'existe plus est orphelin. Un vm.sh vivant sur le meme hote, ou un jeton
+# d'un autre hote, reste une pause etrangere : le lever en pleine reprise
+# laisserait repartir un tour avant son arret.
+DRAIN_MOTIF_RE='^drain de déploiement #2152 \(vm\.sh [^()[:cntrl:]]{1,200}\) \[([A-Za-z0-9._-]{1,200})\]$'
+est_vivant_pid() {  # $1 pid : vivant, zombie exclu ; doute = vivant
+  local pid=$1 etat
+  if [ -e "/proc/$pid" ]; then
+    if [ -r "/proc/$pid/stat" ]; then
+      etat=$(sed -n 's/^.*) \([A-Za-z]\).*$/\1/p' "/proc/$pid/stat" 2>/dev/null) || etat=""
+      case "$etat" in Z|X|x) return 1 ;; esac
+    fi
+    return 0
+  fi
+  kill -0 "$pid" 2>/dev/null
 }
 drain_orphelin_2152() {  # $1 persona : adopte une pause #2152 orpheline dans DRAINS
-  local etat pose raison
+  local etat pose raison jeton hote_local hote_jeton pid_jeton
   etat=$(pause_reelle "$1") || return 1
   IFS='|' read -r pose raison <<<"$etat"
   [ "$pose" = 1 ] || return 1
-  est_motif_drain_2152 "$raison" || return 1
+  [[ $raison =~ $DRAIN_MOTIF_RE ]] || return 1
+  jeton=${BASH_REMATCH[1]}
+  if [[ ! $jeton =~ ^(.+)-([0-9]+)-([0-9]+)$ ]]; then
+    echo "$1 : drain de déploiement #2152 laissé étranger (jeton illisible : $jeton)" >&2
+    return 1
+  fi
+  hote_jeton=${BASH_REMATCH[1]}
+  pid_jeton=${BASH_REMATCH[2]}
+  hote_local=$(hostname 2>/dev/null) || hote_local=""
+  if [ -z "$hote_local" ] || [ "$hote_jeton" != "$hote_local" ]; then
+    echo "$1 : drain de déploiement #2152 laissé étranger (posé sur ${hote_jeton:-?}, pas ${hote_local:-?})" >&2
+    return 1
+  fi
+  if est_vivant_pid "$pid_jeton"; then
+    echo "$1 : drain de déploiement #2152 encore tenu par un vm.sh vivant (pid $pid_jeton) — laissé étranger" >&2
+    return 1
+  fi
   if [ -z "${OPERATEUR_DRAIN:-}" ]; then choisir_operateur_drain; fi
   if [ -z "${OPERATEUR_DRAIN:-}" ] || ! drain_supporte; then
     echo "$1 : drain de déploiement #2152 orphelin non levé (opérateur ou reprise conditionnelle indisponible) — pause laissée en place" >&2

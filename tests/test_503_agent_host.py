@@ -676,6 +676,7 @@ class AgentHostTest(unittest.TestCase):
         for name, source in [('ssh', SSH), ('runuser', RUNUSER), ('ameesh', AMEESH),
                              ('systemctl', SYSTEMCTL), ('systemd-run', SYSTEMD_RUN), ('db-python', DB_PYTHON), ('sleep', SLEEP),
                              ('date', DATE), ('cat', CAT), ('id', '#!/bin/sh\necho 1001\n'),
+                             ('hostname', '#!/bin/sh\necho host-exec\n'),
                              ('journalctl', '#!/bin/sh\n'
                               '[ -f "$FAKE_STATE/journal" ] && cat "$FAKE_STATE/journal"\n'
                               'exit 0\n')]:
@@ -1725,11 +1726,12 @@ class AgentHostTest(unittest.TestCase):
         self.assertNotIn('--user restart ameesh-runner-agent@dev9.service', self.units())
 
     def test_orphan_deployment_drain_is_adopted_and_lifted(self):
-        """#11285 : un vm.sh tue en plein drain laisse sa pause #2152 ; le
-        redemarrage suivant la reconnait, la leve conditionnellement par son
-        motif exact et prouve la reprise du bail (aucun runner laisse draine)."""
+        """#11285 : un vm.sh de cet hote tue en plein drain (PID mort) laisse
+        sa pause #2152 ; le redemarrage suivant la reconnait, la leve
+        conditionnellement par son motif exact et prouve la reprise du bail
+        (aucun runner laisse draine)."""
         motif = ('drain de déploiement #2152 (vm.sh agents redemarrer sur '
-                 'host-agents) [ameesh-agents-3-4242-7]')
+                 'host-agents) [host-exec-999999999-7]')
         (self.state / 'pause-dev9').write_text('')
         (self.state / 'motif-dev9').write_text(motif)
         p = self.run_vm('redemarrer', 'lease', agents=[self.agents[0]])
@@ -1743,6 +1745,23 @@ class AgentHostTest(unittest.TestCase):
         self.assertIn('--expect-reason ' + motif, journal)
         self.assertFalse((self.state / 'pause-dev9').exists())
         self.assertIn('--user stop ameesh-runner-agent@dev9.service', self.units())
+        self.assertIn('--user start ameesh-runner-agent@dev9.service', self.units())
+
+    def test_live_vm_drain_is_left_foreign(self):
+        """#11285 (B) : un drain #2152 tenu par un vm.sh vivant sur cet hote
+        n'est pas orphelin ; la pause reste etrangere (aucun resume) et le
+        redemarrage ne prouve pas de bail."""
+        motif = ('drain de déploiement #2152 (vm.sh agents redemarrer sur '
+                 'host-agents) [host-exec-%d-7]' % os.getpid())
+        (self.state / 'pause-dev9').write_text('')
+        (self.state / 'motif-dev9').write_text(motif)
+        p = self.run_vm('redemarrer', 'lease', agents=[self.agents[0]])
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn('encore tenu par un vm.sh vivant', p.stderr)
+        self.assertNotIn('orphelin reconnu', p.stderr)
+        self.assertNotIn('resume dev9', self.operateur())
+        self.assertTrue((self.state / 'pause-dev9').exists())
+        self.assertIn('pause opérateur', p.stdout)
         self.assertIn('--user start ameesh-runner-agent@dev9.service', self.units())
 
     def test_concurrent_pause_is_left_in_place(self):
