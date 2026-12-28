@@ -687,3 +687,63 @@ class CiGuardStaleReadTest(PgTestCase):
         # un client injecté (tests, outillage) sert aussi la garde
         injected = ci.Watcher(config.Config(), api=self.api)
         self.assertIs(injected._guard_reader(), self.api)
+
+
+class CiWakeWithinTheMinuteTest(PgTestCase):
+    """#11306 : libération → job en file → réveil, dans la minute. Tant qu'une
+    VM CI du dépôt est retirée, la fenêtre du relevé n'est plus de 600 s : le
+    passage suivant de `notify` (~60 s) publie le job, que l'adaptateur lit."""
+
+    LABELS = ["self-hosted", "linux", "ameesh-ci-pool", "ameesh-ci-1"]
+
+    def setUp(self):
+        super().setUp()
+        for table in ("ci_runner_state", "ci_queue_state", "ci_queue_wait",
+                      "ci_queue_wait_scan", "ci_guard_scan", "ci_guard_run",
+                      "host_lifecycle"):
+            self.db.execute("DELETE FROM %s" % table)
+        self.horloge = time.time()
+        self.api = GuardApi()
+        self.logs = []
+
+    def scan(self, step):
+        self.horloge += step
+        watcher = ci.Watcher(config.Config(), api=self.api,
+                             clock=lambda: self.horloge, log=self.logs.append)
+        watcher._guard(self.db, REPO)
+
+    def release(self):
+        self.db.execute("INSERT INTO host_lifecycle"
+                        "(host,mode,actor,claims_open,release_state,hook_state) "
+                        "VALUES (%s,'draining','vm-adapter',false,'idle-drained',"
+                        "'idle-drained')", (HOST,))
+
+    def test_a_job_queued_after_the_release_wakes_the_host_within_the_minute(self):
+        self.api.runners = [guard_runner("ameesh-ci-1-1", self.LABELS, status="online")]
+        self.scan(ci.GUARD_SCAN_S)
+        released = time.time()  # la base date les relevés à son horloge
+        self.release()
+        # la VM est arrêtée, puis le paquet met `cpu-hello (ameesh-ci-1)` en file
+        self.api.runners = [guard_runner("ameesh-ci-1-1", self.LABELS)]
+        self.api.runs = [guard_run(52306528559, status="in_progress")]
+        self.api.jobs = {52306528559: [guard_job(1, self.LABELS)]}
+        self.scan(60)
+        self.assertFalse([t for t in self.logs if "window held" in t], self.logs)
+        evidence = host_release.ci_wake_evidence(
+            self.db, HOST, now=self.horloge, released_ts=released)
+        self.assertEqual(evidence["state"], "waiting")
+        self.assertIn("ameesh-ci-1", evidence["labels"])
+
+    def test_without_a_withdrawn_ci_host_the_window_stays_long(self):
+        self.api.runners = [guard_runner("ameesh-ci-1-1", self.LABELS, status="online")]
+        self.scan(ci.GUARD_SCAN_S)
+        self.scan(60)
+        self.assertTrue([t for t in self.logs if "window held" in t], self.logs)
+        # un hôte retiré sans runner de ce dépôt ne raccourcit rien
+        self.db.execute("INSERT INTO host_lifecycle"
+                        "(host,mode,actor,claims_open,release_state,hook_state) "
+                        "VALUES ('ameesh-agents-1','draining','t',false,"
+                        "'idle-drained','idle-drained')")
+        self.assertEqual(ci.Watcher._guard_window(self.db, REPO), ci.GUARD_SCAN_S)
+        self.release()
+        self.assertEqual(ci.Watcher._guard_window(self.db, REPO), ci.GUARD_WAKE_SCAN_S)

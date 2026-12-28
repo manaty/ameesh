@@ -281,6 +281,12 @@ COMPOSE_IDENTITY = {
 #: suivi des échecs) ; la durée d'un relevé n'est pas bornée globalement, donc
 #: aucune détection en « <= 10 min » n'est promise.
 GUARD_SCAN_S = 600.0
+#: #11306 : la fenêtre du relevé tant qu'une VM CI du dépôt est retirée
+#: (`draining`/`returning` : arrêt en cours, arrêtée, ou retour) : chaque
+#: passage de `notify` (~60 s) relève la file de réveil, pour qu'un job en
+#: file pour elle la rallume dans la minute et non au relevé suivant (600 s).
+#: Les lectures inchangées sont revalidées (304) par le cache partagé (#848).
+GUARD_WAKE_SCAN_S = 45.0
 #: #845 (arbitrage A) : au-delà de ce nombre d'exécutions non conclues, le
 #: relevé est trop large : rien n'est publié et l'incomplétude est journalisée
 #: (`too_many_runs`), plutôt que de risquer une fausse panne (leçon de la mesure
@@ -2642,6 +2648,27 @@ class Watcher:
                                      priority="gate")
         return self._guard_api
 
+    @staticmethod
+    def _guard_window(db, repo) -> float:
+        """#11306 : `GUARD_WAKE_SCAN_S` tant qu'un hôte dont un runner
+        enregistré sert `repo` (`<hôte>-<slot>`) est retiré (`draining` ou
+        `returning`, réclamations fermées) ; sinon `GUARD_SCAN_S`. Une lecture
+        illisible garde la fenêtre longue (le coût n'augmente pas sur un
+        doute)."""
+        try:
+            st = storage.of(db)
+            names = [str(row.get("name") or "") for row in st.ci.all_runners()
+                     if row.get("repo") == repo]
+            for control in st.host_lifecycle.listing():
+                host = str(control.get("host") or "")
+                if (host and control.get("mode") in ("draining", "returning")
+                        and not control.get("claims_open")
+                        and any(name.startswith(host + "-") for name in names)):
+                    return GUARD_WAKE_SCAN_S
+        except Exception:  # noqa: BLE001 - doute : fenêtre normale
+            pass
+        return GUARD_SCAN_S
+
     def _guard_state(self, db, repo) -> None:
         from . import ci_disk
         st = storage.of(db)
@@ -2651,7 +2678,8 @@ class Watcher:
         # concurrents (ou deux hôtes) ne doublent pas le coût, et un relevé tué
         # en vol laisse la fenêtre expirer. Le battement en mémoire ne suffisait
         # pas.
-        if not st.ci.claim_guard_scan(repo, now=now, window_s=GUARD_SCAN_S):
+        if not st.ci.claim_guard_scan(repo, now=now,
+                                      window_s=self._guard_window(db, repo)):
             self.log("CI %s: guard scan skipped (window held)" % repo)
             return
         calls = 0
