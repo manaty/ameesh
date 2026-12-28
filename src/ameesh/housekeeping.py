@@ -5667,13 +5667,28 @@ def _worktree_responsible(db, row: dict, lot, cfg=None) -> dict:
     project = str(work_row.get("app") or work_row.get("workstream") or "").strip()
     if not project:
         project = _project_for_repo(cfg, row.get("repo") or "")
-    if assignee:
-        return {"agent": assignee, "source": "lot", "project": project}
     listing: list = []
     try:
         listing = storage.of(db).operations.listing()
     except Exception:
         listing = []
+    retired_from = ""
+    if assignee:
+        # #11279 : un assigné retiré ne lit plus rien (`RecipientRetired`) ;
+        # l'avis bascule vers son successeur vivant, sinon le pilote.
+        by_name = {str(r.get("name") or ""): r for r in listing or ()}
+        if not _is_retired_row(by_name.get(assignee)):
+            return {"agent": assignee, "source": "lot", "project": project}
+        retired_from = assignee
+        try:
+            from . import undeliverable
+            heirs = undeliverable.successor(db, by_name.get(assignee))
+        except Exception:
+            heirs = []
+        for heir in heirs:
+            if heir in by_name and not _is_retired_row(by_name[heir]):
+                return {"agent": heir, "source": "successor", "project": project,
+                        "retired_from": retired_from}
     pilots: list = []
     try:
         from . import alert_briefs
@@ -5682,9 +5697,20 @@ def _worktree_responsible(db, row: dict, lot, cfg=None) -> dict:
         pilots = []
     if not pilots:
         pilots = _listing_pilots(listing)
+    pilots = [p for p in pilots if str(p) != retired_from]
     if pilots:
-        return {"agent": str(pilots[0]), "source": "pilot", "project": project}
-    return {"agent": "", "source": "unresolved", "project": project}
+        out = {"agent": str(pilots[0]), "source": "pilot", "project": project}
+    else:
+        out = {"agent": "", "source": "unresolved", "project": project}
+    if retired_from:
+        out["retired_from"] = retired_from
+    return out
+
+
+def _is_retired_row(row) -> bool:
+    """#11279 : ligne du registre d'un agent retiré (`ameesh agent retire`)."""
+    row = row or {}
+    return bool(row.get("retired") or row.get("retired_ts") is not None)
 
 
 def _worktree_deadline_ts(db, idents, row: dict, lot, archive: dict | None, *,
@@ -5723,6 +5749,14 @@ def _notify_worktree_owner(db, host: str, row: dict, lot, *, owner: dict,
                 str(data.get("lot") or "") == lot_key:
             return None
     recipient = owner["agent"]
+    for line in previous or ():
+        # #11279 : un refus `RecipientRetired` déjà consigné pour ce lot et ce
+        # destinataire ne se renvoie pas ; l'échéance s'applique.
+        data = line.get("data") or {}
+        if line.get("action") == "owner_retired" and \
+                str(data.get("lot") or "") == lot_key and \
+                str(data.get("responsible") or "") == recipient:
+            return None
     when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(deadline_ts))
     try:
         from . import housekeeping_archive
@@ -5732,8 +5766,14 @@ def _notify_worktree_owner(db, host: str, row: dict, lot, *, owner: dict,
                                               "worktree"))
     except Exception:
         branch = "preserve/%s/%s" % (host, os.path.basename(path.rstrip(os.sep)))
-    who = ("agent du lot" if owner.get("source") == "lot"
-           else "pilote du projet %s" % (owner.get("project") or "?"))
+    if owner.get("source") == "lot":
+        who = "agent du lot"
+    elif owner.get("source") == "successor":
+        who = "successeur de %s, retiré" % owner.get("retired_from")
+    else:
+        who = "pilote du projet %s" % (owner.get("project") or "?")
+        if owner.get("retired_from"):
+            who += " (%s, agent du lot, est retiré)" % owner["retired_from"]
     body = (
         "Le ménage garde le worktree %s (lot %s ; %s).\n"
         "Responsable : %s (%s). Échéance : %s.\n"
@@ -5750,6 +5790,14 @@ def _notify_worktree_owner(db, host: str, row: dict, lot, *, owner: dict,
         from . import mail
         message_id = mail.send(db, "ameesh", recipient, body, host=host,
                                kind="notify", idempotency_key=key)
+    except storage.RecipientRetired:
+        # #11279 : retiré entre la lecture du registre et le dépôt : consigné
+        # une fois (clé de cause : lot, destinataire), jamais renvoyé en boucle.
+        return {"kind": "worktree_owner", "action": "owner_retired", "path": path,
+                "agent": recipient, "lot": lot,
+                "detail": "owner notice refused: %s is retired" % recipient,
+                "data": {"lot": lot_key, "responsible": recipient,
+                         "deadline_ts": deadline_ts}}
     except Exception as exc:
         return {"kind": "worktree_owner", "action": "notify_failed", "path": path,
                 "agent": recipient, "lot": lot,
@@ -5762,6 +5810,7 @@ def _notify_worktree_owner(db, host: str, row: dict, lot, *, owner: dict,
         "detail": "owner notified (%s): deadline %s" % (who, when),
         "data": {"lot": lot_key, "responsible": recipient,
                  "source": owner.get("source"), "project": owner.get("project"),
+                 "retired_from": owner.get("retired_from"),
                  "deadline_ts": deadline_ts, "message_id": message_id,
                  "preserve_branch": branch}}
 
