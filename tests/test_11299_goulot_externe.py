@@ -1,0 +1,174 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""#11299 (volet 4 de #11296) — le goulot de l'exécutant externe, mesuré.
+
+Constat du 28/12 : dix lots ameesh réservés au bureau, un geste à la fois,
+sans signal au pilote.
+
+Témoins :
+* six lots réservés dont un de trois jours → UNE tâche « répartir » au
+  pilote par jour et par projet ; le jour suivant la renvoie ;
+* sous le seuil (cinq lots récents), aucune tâche ;
+* le bilan affiche le compte et l'âge du plus ancien ;
+* les seuils `file.external_lots` / `file.external_age_s` sont lus du canon,
+  facultatifs.
+"""
+from __future__ import annotations
+
+import time
+import unittest
+from unittest import mock
+
+from ameesh import goulot_externe as ge, mechanics, registry, work
+
+from .support import PgTestCase
+from .test_l1616_mechanics import MECHANICS
+
+DAY = 86400.0
+
+
+def lot(ident, *, age_s=0.0, now=1_000_000.0, executor="bureau", **extra):
+    row = {"id": ident, "state": "intake", "app": "ameesh",
+           "external_executor": executor, "created_ts": now - age_s}
+    row.update(extra)
+    return row
+
+
+class MeasureTest(unittest.TestCase):
+    now = 1_000_000.0
+
+    def test_count_oldest_and_executors(self):
+        lots = [lot(3, age_s=3 * DAY + 7200), lot(1, age_s=3600),
+                lot(2, age_s=DAY, executor="human:smichea"),
+                {"id": 4, "state": "intake", "app": "ameesh"},  # libre
+                lot(5, app="nexlink"),
+                lot(6, state="in_progress")]
+        item = ge.measure(lots, "ameesh", self.now)
+        self.assertEqual(item["count"], 3)
+        self.assertEqual(item["oldest"], 3)
+        self.assertEqual(item["lots"], [3, 2, 1])
+        self.assertEqual(item["executors"], {"bureau": 2, "human:smichea": 1})
+        self.assertEqual(ge.line(item),
+                         "ameesh : 3 lot(s) réservé(s) (bureau 2, human:smichea 1), "
+                         "plus ancien #3 depuis 3 j 2 h")
+        self.assertEqual(ge.projects_of(lots), ["ameesh", "nexlink"])
+
+    def test_threshold_is_more_than_five_lots_or_older_than_48_hours(self):
+        five = [lot(i, age_s=3600) for i in range(1, 6)]
+        self.assertFalse(ge.exceeded(ge.measure(five, "ameesh", self.now)))
+        six = five + [lot(6)]
+        self.assertTrue(ge.exceeded(ge.measure(six, "ameesh", self.now)))
+        old = [lot(1, age_s=2 * DAY + 1)]
+        self.assertTrue(ge.exceeded(ge.measure(old, "ameesh", self.now)))
+        self.assertFalse(ge.exceeded(ge.measure([], "ameesh", self.now)))
+        tight = mechanics.QueueFill(repos_part=0.2, repos_s=1800,
+                                    external_lots=10, external_age_s=4 * DAY)
+        self.assertFalse(ge.exceeded(ge.measure(six + old, "ameesh", self.now), tight))
+
+    def test_canon_keys_are_optional_and_positive(self):
+        doc = mechanics.compile_document(MECHANICS + "file:\n  repos_part: 0.2\n  repos_s: 1800\n"
+                                   "  external_lots: 8\n  external_age_s: 86400\n")
+        self.assertEqual(ge.thresholds(doc.queue_fill), (8, 86400))
+        self.assertEqual(doc.queue_fill.to_dict(),
+                         {"repos_part": 0.2, "repos_s": 1800,
+                          "external_lots": 8, "external_age_s": 86400})
+        bare = mechanics.compile_document(MECHANICS + "file:\n  repos_part: 0.2\n  repos_s: 1800\n")
+        self.assertEqual(ge.thresholds(bare.queue_fill), (5, 48 * 3600))
+        with self.assertRaises(mechanics.MechanicsError):
+            mechanics.compile_document(MECHANICS + "file:\n  repos_part: 0.2\n  repos_s: 1800\n"
+                                 "  external_lots: 0\n")
+
+
+class BottleneckTaskTest(PgTestCase):
+    def setUp(self):
+        super().setUp()
+        registry.upsert(self.db, "pilote", harness="claude", host=self.cfg.host,
+                        cwd=self.tmp)
+        registry.upsert(self.db, "bureau", harness="codex", host=self.cfg.host,
+                        cwd=self.tmp)
+        self.db.execute("UPDATE agent_registry SET responsible = 'human:alice'")
+        self.db.execute("UPDATE agent_registry SET mode = 'externe'"
+                        " WHERE name = 'bureau'")
+        pilots = mock.patch("ameesh.alert_briefs.project_pilots",
+                            return_value=["pilote"])
+        pilots.start()
+        self.addCleanup(pilots.stop)
+        self.now = time.time()
+
+    def reserved(self, count, *, oldest_days=0.0):
+        ids = [int(work.add(self.db, title="geste bureau %d" % i, app="ameesh",
+                            external_executor="bureau", actor="human:alice",
+                            cfg=self.cfg)["id"]) for i in range(count)]
+        if oldest_days:
+            self.db.execute("UPDATE work_items SET created_at = now() - make_interval("
+                            "secs => %s) WHERE id = %s", (oldest_days * DAY, ids[0]))
+        # horloge du témoin lue après `now()` de la base (#j : horloge + Δ)
+        self.now = time.time()
+        return ids
+
+    def mails(self):
+        return [r["body"] for r in self.db.query(
+            "SELECT body FROM agent_mailbox WHERE recipient = 'pilote' ORDER BY id")]
+
+    def run_pass(self, offset=0.0):
+        return ge.run(None, self.db, now=self.now + offset, listing=[])
+
+    def test_six_reserved_one_three_days_old_sends_one_task_a_day(self):
+        ids = self.reserved(6, oldest_days=3)
+        out = self.run_pass()
+        self.assertEqual([g["kind"] for g in out], ["external_bottleneck"])
+        self.assertEqual(out[0]["count"], 6)
+        self.assertEqual(out[0]["oldest"], ids[0])
+        self.assertEqual(out[0]["lot"], ids[0])  # sans découpage : le plus ancien
+        self.assertEqual(out[0]["pilots"], ["pilote"])
+        bodies = self.mails()
+        self.assertEqual(len(bodies), 1)
+        self.assertIn("6 lot(s) réservé(s) (bureau 6), plus ancien #%d depuis 3 j"
+                      % ids[0], bodies[0])
+        self.assertIn("rôle VM outillé", bodies[0])
+        self.assertIn("lot d'outillage", bodies[0])
+        # Une seule fois dans la journée, même si l'ancrage change.
+        work.close(self.db, ids[0], done=True, note="livré", actor="human:alice")
+        now = self.now
+        self.reserved(1)  # toujours six lots, l'ancrage n'est plus le même
+        self.now = now
+        self.assertEqual(self.run_pass(), [])
+        self.assertEqual(len(self.mails()), 1)
+        # Le lendemain (UTC), la tâche repart.
+        out = self.run_pass(DAY)
+        self.assertEqual([g["kind"] for g in out], ["external_bottleneck"])
+        self.assertEqual(len(self.mails()), 2)
+
+    def test_below_threshold_no_task(self):
+        self.reserved(5)
+        self.assertEqual(self.run_pass(), [])
+        self.assertEqual(self.mails(), [])
+
+    def test_report_feeds_the_bilan(self):
+        ids = self.reserved(6, oldest_days=3)
+        items = ge.report(None, self.db, now=self.now)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["count"], 6)
+        self.assertEqual(items[0]["oldest"], ids[0])
+        self.assertTrue(items[0]["exceeded"])
+        self.assertGreaterEqual(items[0]["oldest_age_s"], 3 * DAY - 60)
+
+    def test_cli_prints_the_bilan_line_and_exits_1_beyond_threshold(self):
+        ids = self.reserved(6, oldest_days=3)
+        proc = self.mesh("work", "external-executor", "--bottleneck")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("ameesh : 6 lot(s) réservé(s) (bureau 6), plus ancien #%d "
+                      "depuis 3 j" % ids[0], proc.stdout)
+        self.assertIn("beyond threshold", proc.stdout)
+        refused = self.mesh("work", "external-executor", "--bottleneck", "--list")
+        self.assertNotEqual(refused.returncode, 0)
+
+    def test_dry_run_measures_without_mail(self):
+        self.reserved(6)
+        out = ge.run(None, self.db, now=self.now, listing=[], dry_run=True)
+        self.assertEqual([(g["kind"], g["count"]) for g in out],
+                         [("external_bottleneck", 6)])
+        self.assertEqual(self.mails(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
