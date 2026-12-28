@@ -409,6 +409,10 @@ class Profile:
     declared: bool = False
     #: #4944: explicitly assign historical unnamed balance readings to this profile.
     adopts_unnamed: bool = False
+    #: #11119 : consommateurs externes connus de la même clé, hors du grand
+    #: livre de ce mesh (libellés libres, déclarés par l'opérateur) ;
+    #: `budget_drift` les nomme au lieu d'une dérive inexpliquée
+    external_consumers: tuple[str, ...] = ()
     #: #8457 : l'opérateur atteste que `env`/`key_env` sont des noms de
     #: variables publiables (lecture publique des profils)
     public_names: bool = False
@@ -747,6 +751,14 @@ def parse(raw) -> dict[str, list[Profile]]:
             if not isinstance(adopts, bool) or (adopts and kind != "api_key_env"):
                 raise AccountError("account %s/%s: adopts_unnamed must be a boolean "
                                    "on an api_key_env profile" % (harness, name))
+            external = item.get("external_consumers", [])
+            if (not isinstance(external, list) or (external and kind != "api_key_env")
+                    or not all(isinstance(x, str) and re.fullmatch(
+                        r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}", x) for x in external)
+                    or len(set(external)) != len(external)):
+                raise AccountError("account %s/%s: external_consumers must be a list of "
+                                   "distinct short labels on an api_key_env profile"
+                                   % (harness, name))
             public_names = item.get("public_names", False)
             if not isinstance(public_names, bool):
                 raise AccountError("account %s/%s: public_names must be a boolean"
@@ -760,6 +772,7 @@ def parse(raw) -> dict[str, list[Profile]]:
                 env=env or (default_key_env_of(harness) if kind == "api_key_env" else ""),
                 key_env=key_env, key_file=_expand(key_file) if key_file else "",
                 hourly_usd=hourly, min_balance=min_balance, adopts_unnamed=adopts,
+                external_consumers=tuple(external),
                 public_names=public_names,
                 check_credentials=bool(item.get("check_credentials", True)),
                 priority=priority, overage=overage, scope=scope, holder=holder, **caps,

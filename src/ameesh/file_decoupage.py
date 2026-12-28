@@ -108,6 +108,16 @@ courrier toutes les quelques minutes, son dernier tour ne dit pas son repos.
   #3845, branche `integration/**`, titre de porteur horaire) ne sont ni des
   créations ni des livraisons à réexaminer : ils ne rendent pas la note
   périmée.
+* **#11296, une correction et non un constat** : quand `plan_underused` et
+  la capacité au repos du projet sont vrais en même temps, le pilote reçoit
+  sur le lot de découpage ouvert une tâche bornée « produire N lots
+  démarrables » (N = agents au repos), au plus une fois par fenêtre de
+  forfait et par projet (marque `underuse task:` au journal). Une note
+  `roadmap: épuisée` n'est pas recevable tant qu'un lot d'intake sans
+  preneur existe (sans assignee, ou réservé à un exécutant externe) :
+  `roadmap_exhausted` n'est pas émis et le pilote reçoit, une fois par note,
+  la tâche d'en sortir la part code (marque `exhausted note refused:`). Le
+  sommeil des agents en trop garde son cours.
 """
 from __future__ import annotations
 
@@ -2579,6 +2589,16 @@ def run(cfg, db, *, now: float | None = None, state: dict | None = None,
     state[STATE_KEY] = since
     by_name = {row["name"]: row for row in listing}
     out = []
+    # #11296 : `plan_underused` lu une fois par passe, seulement s'il sert
+    plan_cache: list = []
+
+    def plan_alerts() -> list:
+        if not plan_cache:
+            try:
+                plan_cache.append(su.plan_underused(db, listing, now, cfg=cfg) or [])
+            except Exception:  # noqa: BLE001 - une jauge illisible ne réveille personne
+                plan_cache.append([])
+        return plan_cache[0]
     # #4610 : la levée sur lot attribué ou courrier ne dépend pas du lot de
     # découpage encore ouvert : elle se fait à chaque passe, pour tous les
     # dormeurs du sommeil automatique.
@@ -2607,7 +2627,34 @@ def run(cfg, db, *, now: float | None = None, state: dict | None = None,
                 out.append({"kind": "wake", "project": project, "agents": woken})
             if verdict == REOPENED_STATE and not dry_run:
                 _journal_reopen(db, int(split["id"]), project, notes, woken)
+        if (split is not None and not dry_run and item.idle
+                and not item.startable and not item.baskets):
+            # #11296 (1) : capacité oisive + forfait sous-utilisé = tâche
+            # bornée du pilote, une fois par fenêtre et par projet.
+            try:
+                task = underuse_task(db, project, split, item, plan_alerts(),
+                                     lots, listing=listing, cfg=cfg,
+                                     canons=canons, actor=actor)
+            except Exception:  # noqa: BLE001 - un courrier ne renverse pas la passe
+                task = None
+            if task:
+                out.append(dict(task, kind="underuse_task", project=project))
         if verdict == EXHAUSTED_STATE:
+            # #11296 (2) : une note d'épuisement n'est pas recevable tant
+            # qu'un lot d'intake sans preneur existe ; le pilote en sort la
+            # part code faisable par un agent (une fois par note).
+            if not dry_run:
+                try:
+                    refused = refuse_exhaustion(db, project, split, notes, lots,
+                                                startable=item.startable,
+                                                footprint=footprint,
+                                                listing=listing, cfg=cfg,
+                                                canons=canons, actor=actor)
+                except Exception:  # noqa: BLE001
+                    refused = None
+                if refused:
+                    out.append(dict(refused, kind="exhaustion_refused",
+                                    project=project))
             # #10955 : la note d'épuisement n'est pas un état final ; si un
             # lot libre du projet est né après elle sans y être nommé, le
             # pilote est alerté pour la réexaminer (#11120 : lots libres
@@ -2781,6 +2828,11 @@ def exhausted_alerts(db, listing: list) -> list:
                                             exclude=(int(split["id"]),))
         except Exception:  # noqa: BLE001 - le détail ne retient pas l'alerte
             count, reasons = 0, ""
+        # #11296 (2) : pas d'alerte d'épuisement tant qu'un lot d'intake sans
+        # preneur existe (le pilote en reçoit la tâche, `refuse_exhaustion`).
+        if lots is not None and unclaimed_intake(lots, project,
+                                                 exclude=(int(split["id"]),)):
+            continue
         if count:
             action = ("Action: %d lot(s) in intake are not started (%s): unblock "
                       "or assign them, add a decision (ameesh decide), or close #%d"
@@ -2798,3 +2850,240 @@ def exhausted_alerts(db, listing: list) -> list:
             lot=int(split["id"]), project=project,
             responsible=_owner_of(rows)))
     return out
+
+
+# --------------------------------------------------------------------------
+# #11296 : capacité oisive et forfait sous-utilisé appellent une correction
+# --------------------------------------------------------------------------
+
+#: #11296 : marque, sur le lot de découpage, de la tâche bornée « produire N
+#: lots démarrables » envoyée au pilote ; la suite porte la clé de fenêtre.
+UNDERUSE_NOTE_PREFIX = "underuse task:"
+#: #11296 : marque du refus d'une note d'épuisement tant que des lots
+#: d'intake non démarrés et sans preneur existent ; la suite porte l'id de la
+#: note refusée.
+REFUSED_NOTE_PREFIX = "exhausted note refused:"
+#: #11296 : lots nommés dans le courrier du pilote
+TASK_LOT_LIMIT = 12
+
+
+def unclaimed_intake(lots: list, project: str, *, exclude=()) -> list:
+    """#11296 : les lots d'intake de `project` qu'aucun agent du mesh ne
+    démarrera de lui-même : sans assignee, ou réservés à un exécuteur externe
+    (bureau, root, owner). Hors suivis (#8194), véhicules de paquet (#10969),
+    sentinelles de découpage et `exclude` (le lot de découpage). Un lot
+    d'intake déjà confié à un agent du mesh a son preneur : il ne rend pas la
+    feuille de route « non épuisée ». Rend les lots triés par id."""
+    from . import projects as projects_mod
+    skip = {int(i) for i in exclude}
+    out = []
+    for lot in lots or ():
+        try:
+            ident = int(lot["id"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if (ident in skip or lot.get("state") != lifecycle.REQUESTED
+                or lifecycle.is_follow_up(lot) or is_packet_vehicle(lot)
+                or is_sentinel_source(lot.get("source"))
+                or projects_mod.lot_project(lot) != project):
+            continue
+        external = str(lot.get("external_executor") or "").strip()
+        assignee = str(lot.get("assignee") or "").strip()
+        if external or not assignee:
+            out.append(lot)
+    return sorted(out, key=lambda lot: int(lot["id"]))
+
+
+def _task_pilots(db, project: str, split: dict, *, listing=(), cfg=None,
+                 canons=None) -> list:
+    """Les pilotes du projet (`alert_briefs.project_pilots`), repli sur
+    l'assigné du lot de découpage — la règle de `alert_stale_exhaustion`."""
+    from . import alert_briefs
+    try:
+        pilots = sorted({
+            str(name).strip()
+            for name in alert_briefs.project_pilots(
+                project, listing, cfg=cfg, db=db, canons=canons)
+            if str(name or "").strip()})
+    except Exception:  # noqa: BLE001 - repli sur l'assigné du découpage
+        pilots = []
+    if not pilots:
+        assignee = str((split or {}).get("assignee") or "").strip()
+        if assignee:
+            pilots = [assignee]
+    return pilots
+
+
+def _marked(db, lot: int, prefix: str, key: str) -> bool:
+    """La marque `<prefix> <key>` est-elle déjà au journal du lot ? Une
+    lecture en échec répond oui : le doute n'envoie pas deux fois."""
+    wanted = "%s %s" % (prefix, key)
+    try:
+        events = work.events(db, int(lot), None) or ()
+    except Exception:  # noqa: BLE001
+        return True
+    for row in events:
+        note = str((row or {}).get("note") or "")
+        if note == wanted or note.startswith(wanted + " "):
+            return True
+    return False
+
+
+def _send_task(db, project: str, split: dict, body: str, *, prefix: str,
+               key: str, summary: str, listing=(), cfg=None, canons=None,
+               actor: str = DECOUPAGE_ACTOR) -> list:
+    """Envoie `body` aux pilotes, une fois par `key` (marque au journal du lot
+    de découpage et clé d'idempotence du courrier). Rend les pilotes servis."""
+    from . import mail
+    lot = int(split["id"])
+    if _marked(db, lot, prefix, key):
+        return []
+    alerted = []
+    import hashlib
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+    idem = "file-decoupage-%s-%d-%s" % (
+        re.sub(r"[^a-z]+", "-", prefix.lower()).strip("-"), lot, digest)
+    for name in _task_pilots(db, project, split, listing=listing, cfg=cfg,
+                             canons=canons):
+        try:
+            sent = mail.send(db, actor, name, body, work_item_id=str(lot),
+                             idempotency_key=idem)
+        except ValueError as exc:
+            # clé déjà servie avec un autre corps (marque perdue) : déjà envoyé
+            if "already used" not in str(exc):
+                continue
+            sent = 0
+        except Exception:  # noqa: BLE001 - la passe suivante réessaie
+            continue
+        if sent is not None:
+            alerted.append(name)
+    if not alerted:
+        return []
+    try:
+        work.note(db, lot, "%s %s %s (pilot %s alerted)"
+                  % (prefix, key, summary, ", ".join(alerted)), actor=actor)
+    except Exception:  # noqa: BLE001 - le courrier est parti
+        pass
+    return alerted
+
+
+def _lot_lines(db, lots: list, project: str, *, exclude=()) -> str:
+    """Les lots réservés et leur blocage (`intake_reasons`, #10570), sinon
+    leurs numéros."""
+    try:
+        _count, text = intake_reasons(db, lots, project, exclude=exclude,
+                                      limit=TASK_LOT_LIMIT)
+        return text
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def underuse_window_key(plan_alerts: list) -> str:
+    """#11296 : la clé de fenêtre de la tâche bornée — les jauges sous-utilisées
+    et leur échéance (`harnais/compte/jauge@reset`), triées. Une même fenêtre
+    ne sert la tâche qu'une fois par projet ; la fenêtre suivante (reset passé)
+    porte une autre clé."""
+    parts = sorted({
+        "%s/%s/%s@%d" % (alert.get("harness") or "?",
+                         alert.get("account") or "default",
+                         alert.get("gauge") or "?",
+                         int(float(alert.get("resets_at") or 0.0)))
+        for alert in plan_alerts or ()})
+    return ",".join(parts)
+
+
+def underuse_task(db, project: str, split: dict, item: Measure,
+                  plan_alerts: list, lots: list, *, listing=(), cfg=None,
+                  canons=None, actor: str = DECOUPAGE_ACTOR) -> dict | None:
+    """#11296 (1) : `plan_underused` et `idle_capacity` vrais en même temps
+    dans `project` → le pilote reçoit une tâche bornée « produire N lots
+    démarrables », N = agents au repos du projet. Au plus une fois par fenêtre
+    de forfait et par projet (`underuse_window_key`). Rend le geste ou None."""
+    if not plan_alerts or not item.idle or split is None:
+        return None
+    lot = int(split["id"])
+    # Une fenêtre déjà servie ne repart pas, même si une autre jauge s'ajoute :
+    # la clé retenue est celle de chaque jauge, la tâche part si une jauge au
+    # moins est nouvelle.
+    keys = underuse_window_key(plan_alerts).split(",")
+    fresh = [key for key in keys if key and not _marked(db, lot, UNDERUSE_NOTE_PREFIX, key)]
+    if not fresh:
+        return None
+    key = fresh[0]
+    count = len(item.idle)
+    lost = "; ".join(
+        "%s/%s %s : %d %% perdus au reset" % (
+            alert.get("harness") or "?", alert.get("account") or "default",
+            alert.get("gauge") or "?", int(alert.get("value") or 0))
+        for alert in plan_alerts[:4])
+    reserved = _lot_lines(db, unclaimed_intake(lots, project, exclude=(lot,)),
+                          project, exclude=(lot,))
+    body = (
+        "Tâche bornée (#11296, canon §4) : produire %d lot(s) démarrable(s) pour "
+        "%s dans %s, sur ce lot de découpage #%d.\n\n"
+        "Forfait sous-utilisé : %s. Agents au repos : %s.\n\n"
+        "Sources, dans l'ordre : suites ouvertes ; part code faisable par un "
+        "agent des lots réservés (préparation, outillage, runbook testé à blanc "
+        "du geste) ; ménage de la dette.%s\n\n"
+        "Une note « %s %s » n'est pas recevable tant qu'un lot d'intake sans "
+        "preneur existe. Cette tâche ne repart pas avant la prochaine fenêtre "
+        "du forfait." % (
+            count, ", ".join(item.idle), project, lot, lost or "?",
+            ", ".join(item.idle),
+            (" Lots réservés : %s." % reserved) if reserved else "",
+            EXHAUSTED_PREFIX, project))
+    for other in fresh[1:]:
+        # les autres jauges nouvelles de la même passe sont servies aussi
+        try:
+            work.note(db, lot, "%s %s (same task)" % (UNDERUSE_NOTE_PREFIX, other),
+                      actor=actor)
+        except Exception:  # noqa: BLE001
+            pass
+    alerted = _send_task(db, project, split, body, prefix=UNDERUSE_NOTE_PREFIX,
+                         key=key, summary="N=%d" % count, listing=listing,
+                         cfg=cfg, canons=canons, actor=actor)
+    if not alerted:
+        return None
+    return {"lot": lot, "pilots": alerted, "count": count, "window": key}
+
+
+def refuse_exhaustion(db, project: str, split: dict, notes: list, lots: list, *,
+                      startable=(), footprint=None, listing=(), cfg=None,
+                      canons=None, actor: str = DECOUPAGE_ACTOR) -> dict | None:
+    """#11296 (2) : la note `roadmap: épuisée <projet>` n'est pas recevable
+    tant qu'un lot d'intake sans preneur existe (`unclaimed_intake`) — un lot
+    réservé à un exécuteur externe ou en attente de décision n'est pas un
+    épuisement. Le pilote reçoit, une fois par note, la tâche d'en sortir la
+    part code faisable par un agent. Un lot démarrable (`startable`) n'y
+    entre pas : un agent le prend, et l'alerte « note périmée » (#11120) le
+    signale déjà au pilote. Un lot recouvert par l'empreinte d'un lot en
+    cours (`footprint`, #4717) n'y entre pas non plus : il attend ce lot,
+    pas un preneur, et sa libération réveille les dormeurs (#8364). Rend le
+    geste ou None."""
+    note_row = last_exhausted_note(notes, project)
+    if note_row is None or split is None:
+        return None
+    lot = int(split["id"])
+    taken = {int(i) for i in startable or ()} | {int(i) for i in footprint or ()}
+    waiting = [l for l in unclaimed_intake(lots, project, exclude=(lot,))
+               if int(l["id"]) not in taken]
+    if not waiting:
+        return None
+    key = "#%d" % int(note_row.get("id") or 0)
+    reserved = _lot_lines(db, waiting, project, exclude=(lot,))
+    body = (
+        "Note d'épuisement refusée (#11296, canon §4) : %d lot(s) d'intake de %s "
+        "attendent sans preneur (%s). Une feuille de route n'est pas épuisée "
+        "tant qu'ils existent. Sur #%d, sortez-en la part code faisable par un "
+        "agent (préparation, outillage, runbook testé à blanc, tests à blanc) "
+        "en lots démarrables, puis notez « %s %s »." % (
+            len(waiting), project,
+            reserved or ", ".join("#%d" % int(l["id"]) for l in waiting[:TASK_LOT_LIMIT]),
+            lot, REOPENED_PREFIX, project))
+    alerted = _send_task(db, project, split, body, prefix=REFUSED_NOTE_PREFIX,
+                         key=key, summary="%d unclaimed" % len(waiting),
+                         listing=listing, cfg=cfg, canons=canons, actor=actor)
+    if not alerted:
+        return None
+    return {"lot": lot, "pilots": alerted,
+            "unclaimed": [int(l["id"]) for l in waiting]}

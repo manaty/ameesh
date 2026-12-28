@@ -5817,6 +5817,33 @@ class Decisions(Domain):
         l'implémente pas lève NotImplementedError."""
         raise NotImplementedError
 
+    # #11290 : balayage serveur des réponses signées récentes (prouvé par
+    # `verify_proof`) ; rouvre en attente une preuve invalide d'un client
+    # antérieur à #10946. Opérations serveur seules, hors contrat médié.
+    def proof_sweep_candidates(self, *, limit: int) -> list[dict]:
+        raise NotImplementedError
+
+    def proof_sweep_record(self, decision_id: int, digest: str) -> None:
+        raise NotImplementedError
+
+    def proof_reopen(self, decision_id: int, *, expected_digest: str,
+                     marker: dict) -> dict | None:
+        raise NotImplementedError
+
+    def proof_invalidate_replies(self, decision_id: int, *, marker: dict) -> list[int]:
+        """#11290 : neutralise les courriers de réponse (`kind = 'reply'`,
+        `payload.decision_answer.decision`) d'une décision rouverte ; rend les
+        ids touchés. Un courrier non remis ne partira plus (delivered_at posé) ;
+        tous portent `payload.decision_answer_invalidated` et sont ignorés par
+        `reply_for`, pour qu'une réponse corrigée produise un nouveau courrier."""
+        raise NotImplementedError
+
+    def proof_sweep_mark(self, now: float) -> None:
+        raise NotImplementedError
+
+    def proof_sweep_lock(self) -> None:
+        raise NotImplementedError
+
     @abc.abstractmethod
     def close(self, decision_id: int, *, status: str, record: dict) -> dict | None:
         """Clôt la demande si elle est encore en attente : `status`

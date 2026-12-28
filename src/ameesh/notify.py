@@ -3646,6 +3646,14 @@ class Notifier:
                         self.log("validation retry #%s: %s" % (result["id"], result["error"]))
             except Exception as exc:
                 self.log("validation retry unavailable: %s" % exc)
+            try:
+                # #11290 : balayage serveur des réponses signées récentes ;
+                # une preuve invalide rouvre la décision en attente et alerte.
+                from . import decisions as decisions_mod
+                decisions_mod.sweep_signed_answers(self.cfg, db, now=now)
+            except Exception as exc:  # noqa: BLE001 - un balayage ne fait pas le passage
+                self.log("signed answer proof sweep unavailable: %s"
+                         % type(exc).__name__)
         observed_ts = storage.of(db).alert_acknowledgements.clock() if db is not None else None
         #: #1901 : familles qu'une passe n'a pas pu lire du tout (porte d'hôte
         #: au registre illisible) ; une alerte absente d'un relevé incomplet
