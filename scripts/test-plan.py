@@ -1856,24 +1856,28 @@ def psql_full_target_s() -> float:
     return PSQL_FULL_PLAFOND_MIN * 60 * parts.MARGE_PLAFOND * PSQL_FULL_DEBIT
 
 
-def part_target_s(driver: str) -> float:
+def part_target_s(driver: str, debit: float | None = None) -> float:
     """#10243 : l'estimation qu'une part de lot tient sous son plafond.
 
-    `PART_CAP_MIN` est le `timeout-minutes` du job ; `LOT_PART_DEBIT` la
-    vitesse mesurée d'une part parallèle, et `MARGE_PLAFOND` la marge sous le
-    plafond (la part s'arrête 3 min avant, `--echeance`). Le découpage relève
-    les parts jusqu'à `LOT_PARTS_MAX[driver]` pour l'éviter ; une part qui resterait
-    au-delà refuse le plan (`PlanRefused`), elle serait coupée sans échec."""
-    return PART_CAP_MIN[driver] * 60 * parts.MARGE_PLAFOND * LOT_PART_DEBIT
+    `PART_CAP_MIN` est le `timeout-minutes` du job ; `debit` (défaut
+    `LOT_PART_DEBIT`, ou #11270 le débit mesuré de l'hôte le plus lent) la
+    vitesse d'une part parallèle en secondes d'estimation par seconde de mur,
+    et `MARGE_PLAFOND` la marge sous le plafond (la part s'arrête 3 min avant,
+    `--echeance`). Le découpage relève les parts jusqu'à `LOT_PARTS_MAX[driver]`
+    pour l'éviter ; une part qui resterait au-delà refuse le plan
+    (`PlanRefused`), elle serait coupée sans échec."""
+    vitesse = LOT_PART_DEBIT if debit is None else debit
+    return PART_CAP_MIN[driver] * 60 * parts.MARGE_PLAFOND * vitesse
 
 
 def lot_part_refusal(driver: str, n: int, weighed: dict[str, float],
-                     heavy: float) -> str:
+                     heavy: float, debit: float | None = None) -> str:
     """#10243 : pourquoi le plan d'un lot ne peut pas borner `driver`.
 
     Nomme la cause — module insécable au-dessus de la cible, ou
     `LOT_PARTS_MAX` atteint — et la part qui serait coupée à son échéance."""
-    target = part_target_s(driver)
+    vitesse = LOT_PART_DEBIT if debit is None else debit
+    target = part_target_s(driver, vitesse)
     biggest = max(weighed, key=weighed.get) if weighed else ""
     causes = []
     if weighed and weighed[biggest] > target:
@@ -1884,10 +1888,64 @@ def lot_part_refusal(driver: str, n: int, weighed: dict[str, float],
     if not causes:
         causes.append("no count up to the lot parts max bounds the heaviest part")
     return (f"{driver}: heaviest part still ~{heavy:.0f} s of tests at "
-            f"{LOT_PART_DEBIT:g} s per wall second, above the ~{target:.0f} s "
+            f"{vitesse:g} s per wall second, above the ~{target:.0f} s "
             f"target under the {PART_CAP_MIN[driver]} min job cap, after raising "
             f"to {n} part(s) ({'; '.join(causes)}); it would be cut at its "
             f"deadline, so the plan is refused (#10243)")
+
+
+def calibration_charge(calibration: dict | None, driver: str,
+                       hosts: list[str]) -> float | None:
+    """#11270 : charge par seconde du pilote sur l'hôte le plus lent.
+
+    La calibration d'un paquet mesure `estimate_s` (échelle statique du plan,
+    `split_weights`) par seconde de mur, pour chaque hôte. Le mur d'un run est
+    celui de son hôte le plus lent : on garde le minimum des charges des hôtes
+    configurés. Une mesure absente ou incomplète ne donne rien (repli)."""
+    if not isinstance(calibration, dict) or not calibration.get("applied"):
+        return None
+    drivers = calibration.get("drivers")
+    per_host = drivers.get(driver) if isinstance(drivers, dict) else None
+    if not isinstance(per_host, dict) or not hosts:
+        return None
+    charges = []
+    for host in hosts:
+        entry = per_host.get(host)
+        charge = entry.get("charge_per_s") if isinstance(entry, dict) else None
+        if (isinstance(charge, bool) or not isinstance(charge, (int, float))
+                or not math.isfinite(charge) or charge <= 0):
+            return None
+        charges.append(float(charge))
+    return min(charges)
+
+
+def lot_part_debit(driver: str, calibration: dict | None,
+                   selected: list[str], weighed: dict[str, float],
+                   card: dict | None, hosts: list[str]) -> tuple[float, bool]:
+    """#11270 : débit d'une part de lot, calibré sur les paquets frais.
+
+    `weights()` pèse un lot à l'échelle de la carte (`_overhead`) ; la
+    calibration est à l'échelle statique du job (`split_weights`). Le rapport
+    des deux sommes de la sélection courante ramène la charge mesurée à
+    l'échelle du découpage. Le débit ne dépasse jamais `LOT_PART_DEBIT` : la
+    calibration ne peut que relever les parts d'un lot, jamais les réduire.
+    Sans mesure exploitable, `(LOT_PART_DEBIT, False)`."""
+    charge = calibration_charge(calibration, driver, hosts)
+    if charge is None:
+        return LOT_PART_DEBIT, False
+    reference = split_weights(selected, driver, card)
+    total_reference = sum(v for v in reference.values()
+                          if isinstance(v, (int, float)) and not isinstance(v, bool))
+    total_weighed = sum(v for v in weighed.values()
+                        if isinstance(v, (int, float)) and not isinstance(v, bool))
+    if total_reference <= 0 or total_weighed <= 0:
+        return LOT_PART_DEBIT, False
+    debit = charge * (total_weighed / total_reference)
+    if not math.isfinite(debit) or debit <= 0:
+        return LOT_PART_DEBIT, False
+    if debit >= LOT_PART_DEBIT:
+        return LOT_PART_DEBIT, False
+    return debit, True
 
 
 #: #8549 : la flotte CI n'est pas homogène. Sur les paquets h-10 et h-11
@@ -2482,6 +2540,36 @@ def apply_calibration(spec_json: str, calibration: dict,
     return json.dumps(merged), info
 
 
+def fetch_calibration(base_spec: str, hosts_file, hosts_measured: dict | None,
+                      calibration_fetcher, now: datetime.datetime
+                      ) -> tuple[dict, list[tuple[str, float]] | None]:
+    """#10571/#11270 : lit et applique la mesure d'hôtes, sans lever.
+
+    Rend `(info, places fusionnées)` ; les places ne sont rendues que si la
+    mesure est appliquée (le fichier reste le repli sinon)."""
+    measured = hosts_measured
+    error = ""
+    if measured is None:
+        try:
+            measured = calibration_fetcher(json.loads(base_spec), now)
+        except CalibrationError as exc:
+            error = str(exc)
+        except Exception as exc:  # noqa: BLE001 - repli sur le fichier livré
+            error = f"{type(exc).__name__}: {exc}"
+    if error:
+        return {"applied": False, "why": error}, None
+    if measured is None:
+        return {"applied": False, "why": "aucune mesure exploitable"}, None
+    merged, info = apply_calibration(base_spec, measured, now)
+    if info.get("applied"):
+        merged_slots, merged_why = host_slots(
+            merged, name=pathlib.Path(hosts_file).name if hosts_file else "mesures")
+        if merged_slots and not merged_why:
+            return info, merged_slots
+        return {"applied": False, "why": merged_why or "mesure illisible"}, None
+    return info, None
+
+
 def cpu_model_speeds(models: dict[str, str], fallback: dict[str, float]) -> dict[str, float]:
     """Use known CPU performance for responding hosts; preserve other speeds.
 
@@ -3023,6 +3111,48 @@ def make_plan(event: str, card: dict | None, now: datetime.datetime | None = Non
     # #6437 : le nocturne pèse la suite entière avec les durées mesurées du
     # run nocturne (`psql_full`), pas la carte sous couverture.
     pleine = psql_full_weights(modules, card) if psql_full else None
+    #: #8549 : un paquet ou une release (les runs du pool prioritaire) pèse
+    #: ses parts par la vitesse de l'hôte de chaque place ; ailleurs (lot,
+    #: main, nocturne), parts égales sans étiquette.
+    #: #10571 : si la source est le fichier livré (la variable explicite est
+    #: absente), une mesure fraîche des paquets précédents remplace ses
+    #: vitesses ; sans mesure valide et fraîche, le fichier reste le repli.
+    #: #11270 : la mesure sert aussi au dimensionnement d'un lot (sans le
+    #: router) : ses parts sont pesées à l'échelle de la carte, la charge
+    #: mesurée à l'échelle du job, d'où la conversion dans `lot_part_debit`.
+    raw_hosts = (hosts or "").strip()
+    hosts_off = raw_hosts.lower() == "off"
+    slots, routing_why = host_slots(hosts)
+    source = "variable" if raw_hosts and not hosts_off else ""
+    base_spec = ""
+    if not source and not hosts_off and hosts_file is not None:
+        spec, file_why = hosts_from_file(hosts_file)
+        if spec:
+            base_spec = spec
+            slots, routing_why = host_slots(spec, name=pathlib.Path(hosts_file).name)
+            source = "file"
+        elif file_why:
+            routing_why = file_why
+    prio = (os.environ.get("AMEESH_CI_PRIO", "").strip().lower() == "on"
+            if priority is None else bool(priority))
+    #: #8549/#9847 — hors du pool prioritaire, `runs-on` ignore l'étiquette
+    #: d'hôte : peser les parts par vitesse les enverrait au hasard et
+    #: allongerait le mur. Aucun routage, aucune inégalité hors du pool.
+    if slots and not prio:
+        routing_why = ("priority pool off (AMEESH_CI_PRIO): "
+                       "equal parts, no host label")
+    branches = (_branch(ref), base_ref or "", head_ref or "")
+    calibration_info = None
+    lot_sizing: dict[str, dict] = {}
+    lot_sizing_plan = bool(lot and chosen_set is not None and slots and prio)
+    if lot_sizing_plan and source == "file" and base_spec and (
+            hosts_measured is not None or calibration_fetcher is not None):
+        calibration_info, _merged_slots = fetch_calibration(
+            base_spec, hosts_file, hosts_measured, calibration_fetcher, now)
+    elif (lot_sizing_plan and source == "variable"
+          and calibration_fetcher is not None):
+        calibration_info = {"applied": False,
+                            "why": "réglage explicite AMEESH_CI_HOSTS prioritaire"}
     pending: dict[str, tuple[list[str], int, dict[str, float] | None]] = {}
     for driver, (n_pr, n_other) in PARTS.items():
         selected = modules
@@ -3060,12 +3190,22 @@ def make_plan(event: str, card: dict | None, now: datetime.datetime | None = Non
             #: Si elle y reste (module insécable, ou ce maximum atteint), le
             #: plan est refusé : la matrice ne doit pas lancer une part coupée.
             weighed = weights(selected, driver, card)
+            debit, calibrated = lot_part_debit(
+                driver, calibration_info, selected, weighed, card,
+                [h for h, _ in slots])
             n = parts.nombre_de_parts(weighed, n, PART_CAP_MIN[driver],
-                                      LOT_PARTS_MAX[driver], debit=LOT_PART_DEBIT)
+                                      LOT_PARTS_MAX[driver], debit=debit)
             heavy = max((sum(weighed[m] for m in part)
                          for part in parts.split(weighed, n)), default=0.0)
-            if heavy > part_target_s(driver):
-                raise PlanRefused(lot_part_refusal(driver, n, weighed, heavy))
+            target = part_target_s(driver, debit)
+            if heavy > target:
+                raise PlanRefused(lot_part_refusal(driver, n, weighed, heavy,
+                                                   debit=debit))
+            lot_sizing[driver] = {
+                "debit_s_per_wall_s": round(debit, 3),
+                "target_s": round(target, 1),
+                "parts": n,
+                "source": "calibration" if calibrated else "default"}
         if driver == "psql" and psql_full and chosen_set is None:
             n = psql_full_count({m: pleine[m] for m in selected})
         #: #7590/#8436 : hors sélection d'un lot, la suite est complète. Le
@@ -3081,41 +3221,12 @@ def make_plan(event: str, card: dict | None, now: datetime.datetime | None = Non
         plan["parts"][driver] = []
         if not skip:
             pending[driver] = (selected, n, weighed)
-    #: #8549 : un paquet ou une release (les runs du pool prioritaire) pèse
-    #: ses parts par la vitesse de l'hôte de chaque place ; ailleurs (lot,
-    #: main, nocturne), parts égales sans étiquette.
-    #: #10571 : si la source est le fichier livré (la variable explicite est
-    #: absente), une mesure fraîche des paquets précédents remplace ses
-    #: vitesses ; sans mesure valide et fraîche, le fichier reste le repli.
     dealt: dict[str, list[tuple[str, float]]] = {}
-    raw_hosts = (hosts or "").strip()
-    hosts_off = raw_hosts.lower() == "off"
-    slots, routing_why = host_slots(hosts)
-    source = "variable" if raw_hosts and not hosts_off else ""
-    base_spec = ""
-    if not source and not hosts_off and hosts_file is not None:
-        spec, file_why = hosts_from_file(hosts_file)
-        if spec:
-            base_spec = spec
-            slots, routing_why = host_slots(spec, name=pathlib.Path(hosts_file).name)
-            source = "file"
-        elif file_why:
-            routing_why = file_why
-    prio = (os.environ.get("AMEESH_CI_PRIO", "").strip().lower() == "on"
-            if priority is None else bool(priority))
-    #: #8549/#9847 — hors du pool prioritaire, `runs-on` ignore l'étiquette
-    #: d'hôte : peser les parts par vitesse les enverrait au hasard et
-    #: allongerait le mur. Aucun routage, aucune inégalité hors du pool.
-    if slots and not prio:
-        routing_why = ("priority pool off (AMEESH_CI_PRIO): "
-                       "equal parts, no host label")
-    branches = (_branch(ref), base_ref or "", head_ref or "")
     #: #11077 : la poussée sur main qui refait la suite complète (arbre non
     #: qualifié) tourne hébergée (`ubuntu-latest`, hors flotte de 24 runners) :
     #: elle ne retient plus les parts d'un paquet ni les places de conclusion,
     #: n'est ni routée par hôte ni classée prioritaire du pool ; le plan garde
     #: ses 12 + 12 parts égales.
-    calibration_info = None
     configured_speeds = {h: speed for h, speed in slots}
     if (slots and prio and not lot and chosen_set is None
             and not psql_full and pending):
@@ -3131,30 +3242,12 @@ def make_plan(event: str, card: dict | None, now: datetime.datetime | None = Non
             eligible = False
         if eligible and source == "file" and base_spec and (
                 hosts_measured is not None or calibration_fetcher is not None):
-            measured = hosts_measured
-            error = ""
-            if measured is None:
-                try:
-                    measured = calibration_fetcher(json.loads(base_spec), now)
-                except CalibrationError as exc:
-                    error = str(exc)
-                except Exception as exc:  # noqa: BLE001 - repli sur le fichier livré
-                    error = f"{type(exc).__name__}: {exc}"
-            if error:
-                calibration_info = {"applied": False, "why": error}
-            elif measured is not None:
-                merged, calibration_info = apply_calibration(base_spec, measured, now)
-                if calibration_info.get("applied"):
-                    merged_slots, merged_why = host_slots(
-                        merged, name=pathlib.Path(hosts_file).name if hosts_file else "mesures")
-                    if merged_slots and not merged_why:
-                        slots = merged_slots
-                    else:
-                        calibration_info = {"applied": False,
-                                            "why": merged_why or "mesure illisible"}
-            if calibration_info is None:
-                calibration_info = {"applied": False, "why": "aucune mesure exploitable"}
-        elif source == "variable" and calibration_fetcher is not None:
+            calibration_info, merged_slots = fetch_calibration(
+                base_spec, hosts_file, hosts_measured, calibration_fetcher, now)
+            if merged_slots:
+                slots = merged_slots
+        elif (not lot and chosen_set is None and source == "variable"
+              and calibration_fetcher is not None):
             calibration_info = {"applied": False,
                                 "why": "réglage explicite AMEESH_CI_HOSTS prioritaire"}
         if eligible and routed_plan is not None:
@@ -3201,6 +3294,8 @@ def make_plan(event: str, card: dict | None, now: datetime.datetime | None = Non
         if calibration_info is not None:
             routing["calibration"] = calibration_info
         plan["routing"] = routing
+    if lot_sizing:
+        plan["lot_sizing"] = lot_sizing
     for driver, (selected, n, weighed) in pending.items():
         plan["parts"][driver] = split(selected, driver, n, card, classes,
                                       weighed=weighed, slots=dealt.get(driver))
@@ -3542,6 +3637,20 @@ def summary(plan: dict) -> str:
             if raised:
                 lines.append("* parts raised under the job cap (#10243): "
                              + ", ".join(raised))
+            sizing = plan.get("lot_sizing")
+            if isinstance(sizing, dict) and sizing:
+                details = []
+                for driver in ("psycopg", "psql"):
+                    entry = sizing.get(driver)
+                    if isinstance(entry, dict):
+                        details.append(
+                            f"{driver} {entry.get('parts')} part(s) at "
+                            f"{entry.get('debit_s_per_wall_s', 0):g} s/s "
+                            f"({entry.get('source', 'default')}, target "
+                            f"~{entry.get('target_s', 0):.0f} s)")
+                if details:
+                    lines.append("* lot part sizing (#11270): "
+                                 + "; ".join(details))
     routing = plan.get("routing")
     if routing and routing.get("routed"):
         source = routing.get("source") or "?"
