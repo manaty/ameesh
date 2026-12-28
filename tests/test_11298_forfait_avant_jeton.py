@@ -197,6 +197,50 @@ class RoutageDuTourTest(_Forfait):
         self.assertIsNone(worker._borrowed)
 
 
+class HarnaisPropreEnPauseTest(_Forfait):
+    """#11298 r1 (avis de mty-amh-docs-01) : DeepSeek en pause budget, un
+    forfait sous-utilisé passe quand même pour le travail de lot."""
+
+    PAUSE = "hourly budget: $7.50 reached (non-critical share)"
+
+    def en_pause(self):
+        worker = self.worker()
+        self.collegue()
+        with mock.patch("ameesh.cost.CostBook.over", return_value=self.PAUSE):
+            self.assertFalse(worker.budget_ok())
+        self.assertEqual(worker._own_budget_reason, self.PAUSE)
+        return worker
+
+    def test_le_forfait_passe_avant_la_pause_propre(self):
+        worker = self.en_pause()
+        with self.sous_utilise():
+            self.assertTrue(worker._forfait_when_paused())
+            self.assertTrue(worker._forfait_route(str(self.lot("dev1"))))
+        self.assertEqual(worker.turn_harness(), "codex")
+
+    def test_une_relecture_reste_en_pause_puis_attend_avant_un_nouvel_essai(self):
+        worker = self.en_pause()
+        with self.sous_utilise():
+            self.assertTrue(worker._forfait_when_paused())
+            self.assertFalse(worker._forfait_route(str(self.lot("autre"))))
+            self.assertIsNone(worker._borrowed)
+            self.assertFalse(worker._forfait_when_paused())     # délai de réessai
+        self.assertIsNone(worker._borrowed)
+
+    def test_sans_forfait_sous_utilise_la_pause_tient(self):
+        worker = self.en_pause()
+        with self.sous_utilise(set()):
+            self.assertFalse(worker._forfait_when_paused())
+        self.assertIsNone(worker._borrowed)
+
+    def test_comptabilite_en_echec_aucun_emprunt(self):
+        worker = self.worker()
+        self.collegue()
+        worker._own_budget_reason = None
+        with self.sous_utilise():
+            self.assertFalse(worker._forfait_when_paused())
+
+
 class SessionEmprunteeTest(_Forfait):
     """`AgentWorker._forfait_keep` : la session du lot garde son forfait tant
     que son compte est sous le seuil non critique, puis revient au harnais

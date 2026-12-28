@@ -6796,7 +6796,36 @@ class AgentWorker(threading.Thread):
             self, "lot #%s goes on under the agent's own harness" % lot if auteur
             else "this turn is not lot work of the agent (review, role turn or "
                  "finished lot)")
-        return not self._own_budget_reason
+        if self._own_budget_reason:
+            self._forfait_paused_refused = time.monotonic()   # r1
+            self._budget_paused = True
+            return False
+        return True
+
+    #: #11298 r1 : après un tour refusé hors travail de lot sous l'emprunt
+    #: tenté pendant une pause propre, délai avant d'en retenter un
+    FORFAIT_PAUSED_RETRY_S = 300.0
+
+    def _forfait_when_paused(self) -> bool:
+        """#11298 r1 (avis de mty-amh-docs-01) : le harnais propre d'un agent
+        payé au jeton est en pause budget (seuil, part non critique du
+        plafond horaire, enveloppe) ; un forfait sous-utilisé passe quand même
+        avant lui. L'emprunt est tenté ici, avant le choix du tour ;
+        `_forfait_route` ne le garde que pour le travail de lot de l'agent et
+        refuse tout autre tour (la pause propre tient). Après un refus, pas de
+        nouvel essai pendant `FORFAIT_PAUSED_RETRY_S` : un courrier de
+        relecture en attente ne fait pas tourner le choix à chaque sondage.
+        Pause hors garde (comptabilité en échec, garde désactivée) : non."""
+        if not getattr(self, "_own_budget_reason", None):
+            return False
+        refus = getattr(self, "_forfait_paused_refused", None)
+        if refus is not None and time.monotonic() - refus < self.FORFAIT_PAUSED_RETRY_S:
+            return False
+        if not account_turn.borrow_forfait(
+                self, probe=True, why="own harness paused: %s" % self._own_budget_reason):
+            return False
+        self._budget_paused = False
+        return True
 
     def _lot_authored(self, lot) -> bool:
         """#11298 : le lot est-il assigné à l'agent et encore ouvert ? Une
@@ -7019,6 +7048,11 @@ class AgentWorker(threading.Thread):
             # #1469 : l'enveloppe du compte de facturation retenu (y compris
             # le repli d'un critique) — aucune exception ne la dépasse
             raison = account_budget.reason(self.db, self._account)
+            if (raison and getattr(self, "_own_budget_reason", None) == ""
+                    and not account_turn.forfait_borrowing(self)):
+                # #11298 r1 : l'enveloppe du compte propre est une pause propre
+                # (`_forfait_when_paused`)
+                self._own_budget_reason = raison
         self._budget_paused = bool(raison)
         # #10172 : la raison fraîche, que `_pace_relief_plan` lit (la raison
         # publiée, `_budget_reason`, n'est rafraîchie qu'à la cadence)
@@ -8801,7 +8835,7 @@ class AgentWorker(threading.Thread):
             # dossier, authentification, crédits, sonde de retour,
             # déplacement de conversation, continuité).
             relief = self._pace_relief_plan()
-            if relief is None:
+            if relief is None and not self._forfait_when_paused():
                 return None
         if self.runner.gate_holds():
             return None  # L159f : porte d'hôte fermée, rien n'est consommé

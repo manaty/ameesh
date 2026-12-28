@@ -99,6 +99,12 @@ Au-delà d'un seuil (Q2), l'effet est celui choisi en Q3.
   par famille : l'agent pose sa place sous le forfait (`account_turn_slots`) avant
   de relâcher le verrou, et le suivant la voit. Deux agents qui empruntent en même
   temps ne peuvent donc pas vider leur famille.
+- Harnais propre en pause budget (seuil, part non critique du plafond horaire,
+  enveloppe de facturation) : l'emprunt d'un forfait sous-utilisé est tenté avant
+  le choix du tour (`_forfait_when_paused`). Il n'est gardé que pour le travail de
+  lot de l'agent. Tout autre tour reste en pause, puis l'agent attend 5 min avant
+  un nouvel essai. Une comptabilité en échec ou une garde désactivée n'empruntent
+  jamais.
 - Chaque emprunt et chaque retour sont écrits au journal de l'exécuteur et au fil
   de l'équipe, avec leur raison.
 
