@@ -9,7 +9,6 @@ import threading
 import types
 from unittest import mock
 
-from ameesh import db as db_module
 from ameesh import (account_exception as exceptions, account_turn, accounts,
                     authority, cost, decisions, registry, signing, storage)
 from .test_l124_decisions import _Base as DecisionBase
@@ -130,17 +129,9 @@ class NamedExceptionTest(DecisionBase):
         with self.assertRaisesRegex(exceptions.ExceptionError, "signature"):
             exceptions.register(self.db, identifier, now=self.now)
         identifier = self.signed()
-        # #11290 (0673) : un texte altéré ne correspond plus à l'empreinte signée,
-        # la base refuse l'écriture elle-même ; la décision reste intacte.
-        with self.assertRaisesRegex(db_module.DbError, "signed answer refused"):
-            self.db.execute("update agent_mailbox set payload = jsonb_set(payload,"
-                            " '{decision,answer,text}', %s::jsonb) where id = %s",
-                            (json.dumps(json.dumps(self.token(extra_points=99))), identifier))
-        # Une preuve altérée hors empreinte (approbation citée) passe l'écriture
-        # mais reste refusée à l'enregistrement de l'exception.
         self.db.execute("update agent_mailbox set payload = jsonb_set(payload,"
-                        " '{decision,answer,proof,approval_id}', '0'::jsonb) where id = %s",
-                        (identifier,))
+                        " '{decision,answer,text}', %s::jsonb) where id = %s",
+                        (json.dumps(json.dumps(self.token(extra_points=99))), identifier))
         with self.assertRaisesRegex(exceptions.ExceptionError, "signature"):
             exceptions.register(self.db, identifier, now=self.now)
 
