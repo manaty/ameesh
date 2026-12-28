@@ -661,9 +661,11 @@ class PaquetTest(_Base):
             self.assertIn("host-rust.yml", text)
             self.assertIn("mobile-android-release.yml", text)
 
-    def test_hors_paquet_le_niveau_3_garde_la_reassignation(self):
-        # #3487, contrôle positif : un lot relu hors paquet (exception
-        # déclarée, aucun porteur) garde le geste de réassignation du niveau 3.
+    def test_hors_paquet_nomme_le_geste_de_fusion_directe(self):
+        # #11275 : un lot relu hors paquet (exception déclarée, aucun porteur)
+        # a une voie déterministe (canon §2 : feu puis fusion directe
+        # --match-head-commit) ; le niveau 3 nomme ce geste, jamais une
+        # réassignation générique sans issue.
         self.qa_at(self.GO)
         head = "b" * 40
         self._outside_packet(head)                  # P1 : cible 15 min
@@ -673,10 +675,39 @@ class PaquetTest(_Base):
         self.assertEqual([(a["step"], a["level"], a["targets"]) for a in alerts],
                          [("verdict_merge", 3, ["avatar", "auditeur"])])
         self.assertIsNone(alerts[0]["waiting"])
+        exc = alerts[0]["packet_exception"]
+        self.assertEqual((exc["exception"], exc["sha"], exc["reason"],
+                          exc["fire_active"]),
+                         ("incident", head, "cible rouge", False))
+        self.assertIn("gh pr merge --merge --match-head-commit %s" % head,
+                      alerts[0]["detail"])
         out = self.briefs(alerts[0])
         self.assertEqual(sorted(out), ["auditeur", "bureau"])
         for text in out.values():
-            self.assertIn("reassign it now", text)
+            self.assertIn("declared packet exception `incident`", text)
+            self.assertIn("gh pr merge --merge --match-head-commit %s" % head, text)
+            self.assertIn("ameesh work fire %d --sha %s" % (self.lot["id"], head), text)
+            self.assertNotIn("reassign it now", text)
+
+    def test_hors_paquet_niveau_3_nomme_le_feu_actif(self):
+        # #11275 : quand le feu couvre déjà la tête gelée, la cause SLO le dit
+        # et le geste reste la fusion directe du feu au vert.
+        self.qa_at(self.GO)
+        head = "b" * 40
+        self._outside_packet(head)
+        self.db.execute(
+            "INSERT INTO work_item_milestones (work_item_id, kind, at, sha, actor)"
+            " VALUES (%s, 'fire', to_timestamp(%s), %s, 'orch')",
+            (self.lot["id"], self.GO, head))
+        self._ci_on_head(head, self.GO - 10 * 60)
+        self.now = self.GO + 46 * 60
+        alerts = self.slo()
+        self.assertEqual(len(alerts), 1)
+        self.assertTrue(alerts[0]["packet_exception"]["fire_active"])
+        self.assertIn("fire active on that head", alerts[0]["detail"])
+        for text in self.briefs(alerts[0]).values():
+            self.assertIn("fire active on %s" % head, text)
+            self.assertIn("gh pr merge --merge --match-head-commit %s" % head, text)
 
     def test_retour_en_build_quitte_le_go_et_repart_sur_le_correctif(self):
         # #3487, cas auditeur #3450 : un lot relu, revenu en build avec un
