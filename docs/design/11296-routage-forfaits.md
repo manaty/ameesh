@@ -65,10 +65,10 @@ Au-delà d'un seuil (Q2), l'effet est celui choisi en Q3.
 - Q1 : a. Un forfait Claude ou Codex passe d'abord pour tout rôle non critique ;
   les relectures n'empruntent jamais.
 - Q3 : a. Alerte bloquante : réveil du bureau et du pilote, forfaits forcés d'abord.
-- Q2 : seuil de 3 $ sur 24 h glissantes, mais calculé **hors consommation TPK**.
-  Le mesh TPK (hors mesh, géré par l'owner) partage la clé DeepSeek et dépense
+- Q2 : seuil de 3 $ sur 24 h glissantes, mais calculé **hors consommation du mesh tiers**.
+  Un mesh tiers (hors de ce mesh, géré par l'owner) partage la clé DeepSeek et dépense
   environ 13 $ par jour. Sa part doit être identifiée et déduite avant la
-  comparaison au seuil, sans jamais toucher aux agents TPK.
+  comparaison au seuil, sans jamais toucher aux agents de ce mesh tiers.
 
 ## Mise en œuvre de la règle 1 (lot #11298)
 
@@ -122,8 +122,8 @@ Au-delà d'un seuil (Q2), l'effet est celui choisi en Q3.
 - Chaque emprunt et chaque retour sont écrits au journal de l'exécuteur et au fil
   de l'équipe, avec leur raison.
 
-La règle 2 (dépense hors grand livre, alerte bloquante, part TPK déduite) est un lot
-séparé. La part TPK doit d'abord être mesurée sans toucher aux agents TPK.
+La règle 2 (dépense hors grand livre, alerte bloquante, part du mesh tiers déduite) est un lot
+séparé. La part du mesh tiers doit d'abord être mesurée sans toucher à ses agents.
 
 ## Acceptation
 
