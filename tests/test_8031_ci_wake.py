@@ -612,3 +612,183 @@ class CiWakeAdapterTest(PgTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StaleGuardApi(GuardApi):
+    """#11306 : le client partagé sous la réserve de quota (#6649) sert le
+    cache périmé et le dit dans `last_read.stale`, sans lever."""
+
+    def __init__(self):
+        super().__init__()
+        self.stale = False
+        self.last_read = None
+
+    def __call__(self, path):
+        value = super().__call__(path)
+        self.last_read = mock.Mock(stale=self.stale)
+        return value
+
+
+class CiGuardStaleReadTest(PgTestCase):
+    """#11306 (28/12, paquet #11304) : ameesh-ci-1 arrêtée à 13:35, job
+    `cpu-hello (ameesh-ci-1)` en file à 13:39 ; le quota GitHub sous la réserve
+    de 20 % de 13:37 à 13:57 : le relevé de la garde a lu les runners et les
+    runs du cache (ci-1 encore « en ligne ») et les a publiés comme un relevé
+    complet et frais. Le réveil a lu « rien n'attend » pendant 22 min."""
+
+    def setUp(self):
+        super().setUp()
+        for table in ("ci_runner_state", "ci_queue_state", "ci_queue_wait",
+                      "ci_queue_wait_scan", "ci_guard_scan", "ci_guard_run"):
+            self.db.execute("DELETE FROM %s" % table)
+        self.horloge = time.time()
+        self.api = StaleGuardApi()
+        self.logs = []
+
+    def scan(self, **kwargs):
+        self.horloge += ci.GUARD_SCAN_S
+        watcher = ci.Watcher(config.Config(), api=self.api,
+                             clock=lambda: self.horloge,
+                             log=self.logs.append, **kwargs)
+        watcher._guard(self.db, REPO)
+        return storage.of(self.db).ci
+
+    def test_a_stale_cache_read_is_never_published_as_a_fresh_scan(self):
+        labels = ["self-hosted", "linux", "ameesh-ci-pool", "ameesh-ci-1"]
+        self.api.runners = [guard_runner("ameesh-ci-1-1", labels, status="online")]
+        st = self.scan()
+        (before,) = st.wake_queue()
+        # la VM s'arrête ; le cache, lui, la montre encore en ligne, sans le job
+        self.api.stale = True
+        st = self.scan()
+        (after,) = st.wake_queue()
+        self.assertEqual(after["scan_seen_ts"], before["scan_seen_ts"])
+        self.assertEqual(after["seen_ts"], before["seen_ts"])
+        self.assertTrue(any("guard scan incomplete (stale)" in text
+                            for text in self.logs), self.logs)
+        (scan,) = self.db.query(
+            "SELECT complete, reason FROM ci_guard_scan WHERE repo=%s", (REPO,))
+        self.assertEqual((scan["complete"], scan["reason"]), (False, "stale"))
+
+    def test_the_guard_reads_github_at_gate_priority(self):
+        """La garde mesure la file qui réveille les VM CI de la porte de fusion
+        (paquet) : ses quelques lectures passent la réserve de quota."""
+        built = []
+
+        def fake_gh_api(**kwargs):
+            built.append(kwargs.get("priority"))
+            return self.api
+
+        watcher = ci.Watcher(config.Config(), clock=lambda: self.horloge)
+        with mock.patch.object(ci, "gh_api", side_effect=fake_gh_api):
+            reader = watcher._guard_reader()
+        self.assertIs(reader, self.api)
+        self.assertEqual(built, ["gate"])
+        # un client injecté (tests, outillage) sert aussi la garde
+        injected = ci.Watcher(config.Config(), api=self.api)
+        self.assertIs(injected._guard_reader(), self.api)
+
+
+class CiWakeWithinTheMinuteTest(PgTestCase):
+    """#11306 : libération → job en file → réveil, dans la minute. Tant qu'une
+    VM CI du dépôt est retirée, la fenêtre du relevé n'est plus de 600 s : le
+    passage suivant de `notify` (~60 s) publie le job, que l'adaptateur lit."""
+
+    LABELS = ["self-hosted", "linux", "ameesh-ci-pool", "ameesh-ci-1"]
+
+    def setUp(self):
+        super().setUp()
+        for table in ("ci_runner_state", "ci_queue_state", "ci_queue_wait",
+                      "ci_queue_wait_scan", "ci_guard_scan", "ci_guard_run",
+                      "host_lifecycle"):
+            self.db.execute("DELETE FROM %s" % table)
+        self.horloge = time.time()
+        self.api = GuardApi()
+        self.logs = []
+
+    def scan(self, step):
+        self.horloge += step
+        watcher = ci.Watcher(config.Config(), api=self.api,
+                             clock=lambda: self.horloge, log=self.logs.append)
+        watcher._guard(self.db, REPO)
+
+    def release(self):
+        self.db.execute("INSERT INTO host_lifecycle"
+                        "(host,mode,actor,claims_open,release_state,hook_state) "
+                        "VALUES (%s,'draining','vm-adapter',false,'idle-drained',"
+                        "'idle-drained')", (HOST,))
+
+    def test_a_job_queued_after_the_release_wakes_the_host_within_the_minute(self):
+        self.api.runners = [guard_runner("ameesh-ci-1-1", self.LABELS, status="online")]
+        self.scan(ci.GUARD_SCAN_S)
+        released = time.time()  # la base date les relevés à son horloge
+        self.release()
+        # la VM est arrêtée, puis le paquet met `cpu-hello (ameesh-ci-1)` en file
+        self.api.runners = [guard_runner("ameesh-ci-1-1", self.LABELS)]
+        self.api.runs = [guard_run(52306528559, status="in_progress")]
+        self.api.jobs = {52306528559: [guard_job(1, self.LABELS)]}
+        self.scan(60)
+        self.assertFalse([t for t in self.logs if "window held" in t], self.logs)
+        evidence = host_release.ci_wake_evidence(
+            self.db, HOST, now=self.horloge, released_ts=released)
+        self.assertEqual(evidence["state"], "waiting")
+        self.assertIn("ameesh-ci-1", evidence["labels"])
+
+    def test_without_a_withdrawn_ci_host_the_window_stays_long(self):
+        self.api.runners = [guard_runner("ameesh-ci-1-1", self.LABELS, status="online")]
+        self.scan(ci.GUARD_SCAN_S)
+        self.scan(60)
+        self.assertTrue([t for t in self.logs if "window held" in t], self.logs)
+        # un hôte retiré sans runner de ce dépôt ne raccourcit rien
+        self.db.execute("INSERT INTO host_lifecycle"
+                        "(host,mode,actor,claims_open,release_state,hook_state) "
+                        "VALUES ('ameesh-agents-1','draining','t',false,"
+                        "'idle-drained','idle-drained')")
+        self.assertEqual(ci.Watcher._guard_window(self.db, REPO), ci.GUARD_SCAN_S)
+        self.release()
+        self.assertEqual(ci.Watcher._guard_window(self.db, REPO), ci.GUARD_WAKE_SCAN_S)
+
+
+class CiGuardRevalidatesTest(unittest.TestCase):
+    """#11306 (B de relecture, mty-amh-impl-11 et mty-amh-docs-01) : la garde
+    rapide (45 s) ne lit jamais une entrée du cache partagé encore « fraîche »
+    au TTL CI (60 s) : relevé (ou autre client `poll`) à t=0, job à t=1,
+    relevé à t=45 — la file vide ne doit pas être republiée."""
+
+    def test_the_guard_revalidates_a_cache_entry_another_client_just_filled(self):
+        import functools
+        import os
+        import tempfile
+        from types import SimpleNamespace
+        from ameesh import plan_github
+        from tests.test_l848_github_quota import BASE, Clock, FakeGitHub
+
+        clock = Clock(NOW)
+        gh = FakeGitHub(clock)
+        path = "repos/%s/actions/runners?per_page=%d" % (REPO, ci.GUARD_PER_PAGE)
+        gh.body[path] = {"total_count": 0, "runners": []}
+        gh.etags[path] = '"v1"'
+        with tempfile.TemporaryDirectory() as state_dir, \
+                mock.patch.dict(os.environ, {"GITHUB_TOKEN": "jeton-test",
+                                             "GITHUB_API_URL": BASE}), \
+                mock.patch.object(plan_github, "Api",
+                                  functools.partial(plan_github.Api, opener=gh)):
+            poll = plan_github.client(cache_dir=state_dir, clock=clock, ttl=60,
+                                      caller="ci")
+            self.assertEqual(poll.get(path)["runners"], [])
+            clock.advance(1)
+            gh.body[path] = {"total_count": 1, "runners": [guard_runner(
+                "ameesh-ci-1-1", ["self-hosted", "ameesh-ci-1"])]}
+            gh.etags[path] = '"v2"'
+            cfg = SimpleNamespace(state_dir=state_dir, github={}, host="h")
+            reader = ci.Watcher(cfg, clock=clock)._guard_reader()
+            clock.advance(44)
+            value = reader(path)
+            self.assertEqual([r["name"] for r in value["runners"]], ["ameesh-ci-1-1"])
+            self.assertEqual(len(gh.calls), 2)
+            self.assertEqual(gh.headers[1].get("if-none-match"), '"v1"')
+            # inchangé : revalidé en 304, sans quota, jamais servi sans requête
+            clock.advance(10)
+            reader(path)
+            self.assertEqual(len(gh.calls), 3)
+            self.assertFalse(reader.__self__.last_read.stale)
