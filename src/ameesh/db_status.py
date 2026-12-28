@@ -20,7 +20,10 @@ passe d'un hôte du mesh, PC éteint.
 - `db_stats_masked` : des walsenders sont visibles mais PostgreSQL en masque
   l'état et les retards (rôle sans `pg_read_all_stats`) : rien n'est
   interprété, et le chemin de lecture autorisé est dans
-  `docs/EXPLOITATION.md`.
+  `docs/EXPLOITATION.md` ;
+- `db_slot_invalidated` : un slot de réplication porte un
+  `invalidation_reason` non nul (`wal_removed`, etc.) : il ne retient plus de
+  WAL et le standby concerné devra être re-seedé après recréation du slot.
 
 Depuis PostgreSQL 10, `pg_stat_replication` joint `pg_stat_get_activity` et
 `pg_stat_get_wal_senders` (system_views.sql, REL_17_STABLE) : hors
@@ -93,6 +96,12 @@ SELECT r.pid, r.application_name, r.client_addr::text AS client_addr,
                   AND s.slot_type = 'logical') AS logical
   FROM pg_stat_replication r
  ORDER BY r.application_name
+"""
+
+_SLOTS_SQL = """
+SELECT slot_name, slot_type, active, wal_status, invalidation_reason
+  FROM pg_replication_slots
+ ORDER BY slot_name
 """
 
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -274,6 +283,32 @@ def _replication_rows(db) -> list[dict]:
     return list(db.query(_REPLICATION_SQL) or [])
 
 
+def _slot_rows(db) -> list[dict]:
+    return list(db.query(_SLOTS_SQL) or [])
+
+
+def _slots(rows) -> list[dict]:
+    """Les slots de réplication du nœud, avec leur invalidation éventuelle."""
+    out = []
+    for row in rows:
+        reason = row.get("invalidation_reason")
+        if reason is not None and not str(reason).strip():
+            reason = None
+        out.append({
+            "name": row.get("slot_name") or "",
+            "type": row.get("slot_type") or "",
+            "active": _as_bool(row.get("active")),
+            "wal_status": row.get("wal_status"),
+            "invalidation_reason": str(reason) if reason is not None else None,
+        })
+    return out
+
+
+def _invalidated_slots(status: dict) -> list[dict]:
+    return [slot for slot in (status.get("slots") or [])
+            if slot.get("invalidation_reason")]
+
+
 def _masked_row(row) -> bool:
     """Vrai pour une ligne de `pg_stat_replication` aux détails masqués.
 
@@ -339,6 +374,7 @@ def read(cfg, db, *, patroni_reading: dict | None = None) -> dict:
     in_recovery = _as_bool(row.get("in_recovery"))
     replication_rows = _replication_rows(db)
     standbys, masked_rows, logical_rows = _standbys(replication_rows)
+    slots = _slots(_slot_rows(db))
     privileged = _as_bool(row.get("read_all_stats")) or _as_bool(
         row.get("superuser"))
     if patroni_reading is None and not db_mod.is_dry_pass(db):
@@ -378,6 +414,7 @@ def read(cfg, db, *, patroni_reading: dict | None = None) -> dict:
         },
         "primary": primary,
         "standbys": standbys,
+        "slots": slots,
         "visibility": {
             "role": row.get("role_name"),
             "superuser": _as_bool(row.get("superuser")),
@@ -480,6 +517,16 @@ def alerts_from_status(cfg, status: dict | None) -> list[dict]:
             "masked: %s lacks pg_read_all_stats (grant it, or read with the "
             "documented monitoring role)" % (masked, role),
             masked=masked, role=role))
+    invalidated = _invalidated_slots(status)
+    if invalidated:
+        out.append(_alert(
+            "db_slot_invalidated", len(invalidated), 0,
+            "%d replication slot%s invalidated: %s; an invalidated slot no "
+            "longer retains WAL — recreate it reserved and re-seed any "
+            "physical standby that used it"
+            % (len(invalidated), "" if len(invalidated) == 1 else "s",
+               ", ".join(_slot_invalidation(s) for s in invalidated)),
+            slots=[s.get("name") for s in invalidated]))
     if not in_recovery and not masked:
         # Un secours ne voit pas les secours du primaire : ces trois alertes
         # se lisent depuis le primaire, jamais depuis un nœud qui rejoue.
@@ -556,6 +603,13 @@ def _one_standby(standby: dict) -> str:
     return " ".join(bits)
 
 
+def _slot_invalidation(slot: dict) -> str:
+    return "%s (%s, %s)" % (
+        slot.get("name") or "?",
+        slot.get("invalidation_reason") or "?",
+        "active" if _as_bool(slot.get("active")) else "inactive")
+
+
 def _patroni_text(patroni_reading: dict) -> str:
     """La vue Patroni en une phrase, chaque source d'erreur dite à part."""
     errors = _patroni_errors(patroni_reading)
@@ -611,6 +665,11 @@ def line(status: dict) -> str:
     if logical:
         bits.append("%d logical walsender%s excluded" % (
             logical, "" if logical == 1 else "s"))
+    invalidated = _invalidated_slots(status)
+    if invalidated:
+        bits.append("%d invalidated slot%s: %s" % (
+            len(invalidated), "" if len(invalidated) == 1 else "s",
+            "; ".join(_slot_invalidation(s) for s in invalidated)))
     if replication.get("max_lag_s") is not None:
         bits.append("lag %.1f s / %.1f s" % (
             replication["max_lag_s"], replication.get("threshold_s") or 0.0))
@@ -680,6 +739,17 @@ def format_lines(status: dict) -> list[str]:
     if logical:
         out.append("logical    : %d walsender(s) excluded "
                    "(logical subscriber, not a physical standby)" % logical)
+    invalidated = _invalidated_slots(status)
+    if invalidated:
+        out.append("slots      : %d invalidated — %s" % (
+            len(invalidated),
+            "; ".join(
+                "%s (%s, %s, wal_status=%s, invalidation_reason=%s)" % (
+                    slot.get("name") or "?", slot.get("type") or "?",
+                    "active" if _as_bool(slot.get("active")) else "inactive",
+                    slot.get("wal_status") or "?",
+                    slot.get("invalidation_reason"))
+                for slot in invalidated)))
     lag = replication.get("max_lag_s")
     out.append("replication: lag %s / threshold %.1f s; "
                "synchronous_standby_names = %r" % (

@@ -62,19 +62,28 @@ def masked_standby(name="n2", pid=1234, logical=False):
             "sent_lsn": None, "replay_lsn": None, "logical": logical}
 
 
+def slot(name, *, slot_type="physical", active=False, wal_status="reserved",
+         reason=None):
+    return {"slot_name": name, "slot_type": slot_type, "active": active,
+            "wal_status": wal_status, "invalidation_reason": reason}
+
+
 class FakeDb:
-    """Les deux lectures de `read`, sans base ni réseau."""
+    """Les lectures de `read`, sans base ni réseau."""
 
     name = "psycopg"
 
-    def __init__(self, *, local=None, standbys=()):
+    def __init__(self, *, local=None, standbys=(), slots=()):
         self.local = dict(LOCAL_PRIMARY if local is None else local)
         self.standbys = [dict(row) for row in standbys]
+        self.slots = [dict(row) for row in slots]
         self.cfg = types.SimpleNamespace(backend="pg")
 
     def query(self, sql, params=()):
         if "pg_stat_replication" in sql:
             return [dict(row) for row in self.standbys]
+        if "FROM pg_replication_slots" in sql:
+            return [dict(row) for row in self.slots]
         return [dict(self.local)]
 
 
@@ -507,10 +516,55 @@ class PatroniTest(unittest.TestCase):
         self.assertNotIn("secret", json.dumps(view))
 
 
+class SlotInvalidatedTest(unittest.TestCase):
+    """#11289 : un slot dont invalidation_reason n'est pas nul alerte."""
+
+    def test_slot_invalide_alerte_et_verdict_degrade(self):
+        status = db_status.read(cfg(), FakeDb(slots=[
+            slot("ameesh_agents_1", active=True, wal_status="unreserved",
+                 reason="wal_removed"),
+            slot("ameesh_agents_2", active=True)]))
+        self.assertEqual(len(status["slots"]), 2)
+        self.assertEqual(status["slots"][0]["invalidation_reason"],
+                         "wal_removed")
+        self.assertIsNone(status["slots"][1]["invalidation_reason"])
+        alerts = db_status.alerts_from_status(cfg(), status)
+        self.assertEqual([a["type"] for a in alerts], ["db_slot_invalidated"])
+        self.assertEqual(alerts[0]["value"], 1)
+        self.assertEqual(alerts[0]["threshold"], 0)
+        self.assertEqual(alerts[0]["slots"], ["ameesh_agents_1"])
+        self.assertIn("ameesh_agents_1", alerts[0]["detail"])
+        self.assertIn("wal_removed", alerts[0]["detail"])
+        self.assertIn("invalidated slot", db_status.line(status))
+        self.assertIn("ameesh_agents_1", db_status.line(status))
+        text = "\n".join(db_status.format_lines(dict(status, alerts=alerts)))
+        self.assertIn("slots      : 1 invalidated", text)
+        self.assertIn("invalidation_reason=wal_removed", text)
+        self.assertIn("verdict    : DEGRADED", text)
+
+    def test_slot_valide_ne_produit_aucune_alerte(self):
+        status = db_status.read(cfg(), FakeDb(slots=[
+            slot("ameesh_agents_1", active=True)]))
+        self.assertEqual(db_status.alerts_from_status(cfg(), status), [])
+        text = "\n".join(db_status.format_lines(dict(status, alerts=[])))
+        self.assertNotIn("invalidated", text)
+        self.assertIn("verdict    : OK", text)
+
+    def test_slot_invalide_signale_aussi_depuis_un_standby(self):
+        status = db_status.read(
+            cfg(), FakeDb(local=dict(LOCAL_PRIMARY, in_recovery=True),
+                          slots=[slot("ameesh_agents_1",
+                                      reason="wal_removed")]))
+        self.assertEqual([a["type"] for a in
+                          db_status.alerts_from_status(cfg(), status)],
+                         ["db_slot_invalidated"])
+
+
 class RegistrationTest(unittest.TestCase):
     def test_les_types_sont_declares_et_urgents(self):
         kinds = ("db_no_standby", "db_replication_lag",
-                 "db_sync_lost", "db_two_primaries", "db_stats_masked")
+                 "db_sync_lost", "db_two_primaries", "db_stats_masked",
+                 "db_slot_invalidated")
         for kind in kinds:
             with self.subTest(kind=kind):
                 self.assertIn(kind, exploitation.ALERT_TYPES)
@@ -521,6 +575,7 @@ class RegistrationTest(unittest.TestCase):
         # Une visibilité masquée est un diagnostic de surveillance, pas une
         # panne de service : elle ne réveille pas.
         self.assertNotIn("db_stats_masked", notify.URGENT_TYPES)
+        self.assertNotIn("db_slot_invalidated", notify.URGENT_TYPES)
 
 
 class ConfigurationTest(unittest.TestCase):

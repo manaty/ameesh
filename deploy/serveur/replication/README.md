@@ -49,8 +49,10 @@ Règles encodées :
 - `wal_level = replica`, `max_wal_senders = 10`, `max_replication_slots = 10`,
   `hot_standby = on` ;
 - `wal_keep_size` et `max_slot_wal_keep_size` bornent le WAL retenu : un slot
-  inactif au-delà de la borne est invalidé (`wal_status = lost`) et le standby
-  concerné se re-seed ; l'alerte correspondante est du lot EP8.4 ;
+  inactif au-delà de la borne est invalidé (`invalidation_reason` non nul,
+  `wal_status = lost`) et le standby concerné se re-seed ; `configurer-noeud.sh`
+  supprime puis recrée réservé un slot invalidé **inactif** (#11289), et
+  `ameesh db status` comme `etat.sh` signalent tout slot invalidé ;
 - `password_encryption = 'scram-sha-256'`, `pg_hba` en `hostssl` seulement.
 
 ## Prérequis
@@ -517,23 +519,25 @@ Deux niveaux, à ne pas confondre :
 
 `etat.sh` lit le nœud local, sans connexion distante ni secret (il ne lit pas
 `replication.env`). Sur le primaire il affiche les standbys (`state`,
-`sync_state`, LSN), les slots (`active`, `wal_status`) ; sur un standby, le
-flux (`pg_stat_wal_receiver`, source, slot, `written_lsn`/`flushed_lsn`/
-`latest_end_lsn`, date du dernier message — les colonnes `*_lag` n'existent
-que dans `pg_stat_replication`, côté primaire). Il affiche le mode veille
-(#8027) et, sur un primaire, si le primaire effectif est bien le hub de
+`sync_state`, LSN), les slots (`active`, `wal_status`, `invalidation_reason`) ;
+sur un standby, le flux (`pg_stat_wal_receiver`, source, slot, `written_lsn`/
+`flushed_lsn`/`latest_end_lsn`, date du dernier message — les colonnes `*_lag`
+n'existent que dans `pg_stat_replication`, côté primaire). Il affiche le mode
+veille (#8027) et, sur un primaire, si le primaire effectif est bien le hub de
 l'inventaire. Il avertit si `wal_log_hints` est off, si un nœud `nofailover`
 apparaît dans `synchronous_standby_names`, si la liste synchrone est active
 sans candidat en flux (risque de `COMMIT` bloqués, B1) ou vide hors veille
-(RPO dégradé), si aucun standby n'est `sync`/`quorum`, si un slot est inactif
-ou perdu. En veille, la liste vide n'est pas une dégradation : les slots
-inactifs restent signalés (ils retiennent du WAL). Il sort 0 si le serveur
-répond, 1 sinon : il n'est pas une sonde de supervision.
+(RPO dégradé), si aucun standby n'est `sync`/`quorum`, si un slot est inactif,
+perdu ou invalidé (`invalidation_reason` non nul : il ne retient plus de WAL).
+En veille, la liste vide n'est pas une dégradation : les slots inactifs
+restent signalés (ils retiennent du WAL). Il sort 0 si le serveur répond, 1
+sinon : il n'est pas une sonde de supervision.
 
-Les alertes `db_replication_lag`, `db_slot_lost`, `db_no_primary` et
+Les alertes `db_replication_lag`, `db_slot_invalidated`, `db_no_primary` et
 `db_archive_stale` sont du lot EP8.4/EP8.5 (étude §7) : ce lot ne fixe pas de
-seuil. Les slots sont bornés par `max_slot_wal_keep_size` ; un `wal_status`
-perdu impose un re-seed, pas une augmentation silencieuse de la borne.
+seuil. Les slots sont bornés par `max_slot_wal_keep_size` ; un slot invalidé
+ou `wal_status` perdu impose recréation du slot et re-seed, pas une
+augmentation silencieuse de la borne.
 
 ## Sécurité et moindre privilège
 

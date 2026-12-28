@@ -302,6 +302,7 @@ DEFAULT_TYPES = ("stopped_with_mail", "avatar_failover", "orphan_lot",
                  # être éteint, ces alertes partent d'un hôte du mesh.
                  "db_no_standby", "db_replication_lag",
                  "db_sync_lost", "db_two_primaries", "db_stats_masked",
+                 "db_slot_invalidated",
                  # #6862 (EP8.5) : le collecteur de santé de chaque nœud,
                  # lu sans la base par le passage local (primaire absent
                  # compris) ; le PC peut être éteint.
@@ -428,6 +429,7 @@ TYPE_LABELS = {
     "db_sync_lost": "database has no synchronous standby",
     "db_two_primaries": "database has two primaries",
     "db_stats_masked": "database replication statistics masked",
+    "db_slot_invalidated": "database replication slot invalidated",
     "db_no_primary": "database cluster has no primary",
     "db_failover": "database failover",
     "db_etcd_no_quorum": "database consensus (etcd) without quorum",
