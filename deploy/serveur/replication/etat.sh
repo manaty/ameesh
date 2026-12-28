@@ -7,7 +7,8 @@
 #   etat.sh [nom-du-noeud]
 #
 # Sur un primaire : rôles des standbys (pg_stat_replication), synchrones
-# attendus, slots et leur état (actif, wal_status), paramètres de réplication.
+# attendus, slots et leur état (actif, wal_status, invalidation_reason),
+# paramètres de réplication.
 # Sur un standby : flux entrant (pg_stat_wal_receiver), source, slot, retards.
 # Affiche aussi le mode veille (#8027) et, sur un primaire, si le primaire
 # effectif est bien celui de l'inventaire (le hub).
@@ -144,19 +145,24 @@ if [[ $role == primaire ]]; then
   fi
 
   echo
-  echo 'slots physiques (slot_name|active|wal_status) :'
-  slots=$(psql_local -tAc 'SELECT slot_name, active, wal_status FROM pg_replication_slots ORDER BY slot_name')
+  echo 'slots physiques (slot_name|active|wal_status|invalidation_reason) :'
+  slots=$(psql_local -tAc "SELECT slot_name, active, wal_status, coalesce(invalidation_reason, '') FROM pg_replication_slots ORDER BY slot_name")
   if [[ -z $slots ]]; then
     echo '  (aucun)'
   else
-    while IFS='|' read -r slot actif statut; do
+    while IFS='|' read -r slot actif statut raison; do
       [[ -n $slot ]] || continue
-      printf '  %-24s actif=%-5s wal_status=%s\n' "$slot" "${actif:-?}" "${statut:-?}"
-      case $statut in
-        lost) avertir "slot $slot perdu (WAL non retenu) : re-seed du standby concerné" ;;
-        unreserved | extended) avertir "slot $slot en état $statut : WAL non réservé, surveiller le disque" ;;
-      esac
-      [[ $actif == t ]] || avertir "slot $slot inactif : il retient du WAL jusqu'à max_slot_wal_keep_size"
+      printf '  %-24s actif=%-5s wal_status=%-10s invalidation_reason=%s\n' "$slot" "${actif:-?}" "${statut:-?}" "${raison:--}"
+      if [[ -n $raison ]]; then
+        avertir "slot $slot invalidé (invalidation_reason=$raison, wal_status=${statut:-?}, actif=${actif:-?}) : il ne retient plus de WAL ; le recréer réservé (configurer-noeud.sh, standby arrêté) puis re-seed"
+      elif [[ $statut == lost ]]; then
+        avertir "slot $slot perdu (WAL non retenu) : re-seed du standby concerné"
+      elif [[ $statut == unreserved || $statut == extended ]]; then
+        avertir "slot $slot en état $statut : WAL non réservé, surveiller le disque"
+      fi
+      if [[ $actif != t && -z $raison ]]; then
+        avertir "slot $slot inactif : il retient du WAL jusqu'à max_slot_wal_keep_size"
+      fi
     done <<< "$slots"
   fi
 else

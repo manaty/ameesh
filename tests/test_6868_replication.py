@@ -191,6 +191,16 @@ elif "pg_drop_replication_slot" in q:
     nom = re.search(r"slot_name = '([^']+)'", q).group(1)
     ecrire_slots([ligne for ligne in slots()
                   if not (ligne[0] == nom and ligne[1] != "t")])
+elif "coalesce(invalidation_reason" in q and "SELECT slot_name, active, wal_status" in q:
+    for ligne in slots():
+        raison = ligne[3] if len(ligne) > 3 else ""
+        print("|".join([ligne[0], ligne[1], ligne[2], raison]))
+elif "coalesce(invalidation_reason" in q and "slot_name = '" in q:
+    nom = re.search(r"slot_name = '([^']+)'", q).group(1)
+    for ligne in slots():
+        if ligne[0] == nom:
+            raison = ligne[3] if len(ligne) > 3 else ""
+            print(ligne[1] + "|" + raison)
 elif "SELECT active FROM pg_replication_slots" in q:
     nom = re.search(r"slot_name = '([^']+)'", q).group(1)
     for ligne in slots():
@@ -798,6 +808,54 @@ class ReplicationTest(unittest.TestCase):
         self.run_script("configurer-noeud.sh", "manaty-mesh-1")
         self.assertIn("ANY 1 (",
                       self.fragment().read_text(encoding="utf-8"))
+
+    def test_configurer_recree_un_slot_invalide_inactif(self):
+        """#11289 : un slot invalidé inactif est supprimé puis recréé réservé."""
+        self.serveur(demarre=True, en_recuperation=False)
+        self.slots([
+            ["ameesh_agents_1", "f", "unreserved", "wal_removed"],
+            ["ameesh_agents_2", "f", "reserved", ""],
+        ])
+        resultat = self.run_script("configurer-noeud.sh", "manaty-mesh-1")
+        self.assertIn(
+            "slot ameesh_agents_1 pour ameesh-agents-1 invalidé (wal_removed) et inactif",
+            resultat.stdout)
+        self.assertIn("suppression puis recréation réservée", resultat.stdout)
+        lignes = {
+            ligne.split("|")[0]: ligne.split("|")
+            for ligne in (self.state / "slots").read_text(
+                encoding="utf-8").splitlines() if ligne
+        }
+        self.assertEqual(lignes["ameesh_agents_1"][:3],
+                         ["ameesh_agents_1", "f", "reserved"])
+        self.assertNotIn("wal_removed", "|".join(lignes["ameesh_agents_1"]))
+        # Le slot valide n'est ni supprimé ni recréé.
+        self.assertEqual(lignes["ameesh_agents_2"][:3],
+                         ["ameesh_agents_2", "f", "reserved"])
+        journal = self.journal_texte()
+        suppr = journal.index("pg_drop_replication_slot('ameesh_agents_1')")
+        recree = journal.index(
+            "pg_create_physical_replication_slot('ameesh_agents_1'", suppr)
+        self.assertGreater(recree, suppr)
+        self.assertNotIn("pg_drop_replication_slot('ameesh_agents_2')", journal)
+
+    def test_configurer_signale_un_slot_invalide_actif_sans_le_supprimer(self):
+        """Un slot invalidé encore tenu par un walsender n'est pas supprimé."""
+        self.serveur(demarre=True, en_recuperation=False)
+        self.slots([["ameesh_agents_1", "t", "unreserved", "wal_removed"]])
+        resultat = self.run_script("configurer-noeud.sh", "manaty-mesh-1")
+        self.assertIn(
+            "slot ameesh_agents_1 invalidé (wal_removed) mais actif : non supprimé",
+            resultat.stdout)
+        lignes = {
+            ligne.split("|")[0]: ligne.split("|")
+            for ligne in (self.state / "slots").read_text(
+                encoding="utf-8").splitlines() if ligne
+        }
+        self.assertEqual(lignes["ameesh_agents_1"],
+                         ["ameesh_agents_1", "t", "unreserved", "wal_removed"])
+        self.assertNotIn("pg_drop_replication_slot('ameesh_agents_1')",
+                         self.journal_texte())
 
     def test_configurer_primaire_sans_standby_amorce_sans_synchrone(self):
         """B1 : sans standby en flux, la préparation termine et n'attend pas.
@@ -1903,6 +1961,21 @@ os.execv({vrai_stat!r}, ["stat"] + args)
         self.assertIn("slot ameesh_agents_2 absent", resultat.stderr)
         self.assertNotIn("pg_basebackup ", self.journal_texte())
 
+    def test_initialiser_refuse_un_slot_invalide(self):
+        """#11289 : jamais de base backup sur un slot invalidé."""
+        self.serveur(demarre=False)
+        hub = self.hote_distant("manaty-mesh-1", demarre=True,
+                                en_recuperation=False)
+        self.slots([["ameesh_agents_2", "f", "unreserved", "wal_removed"]],
+                   base=hub)
+        resultat = self.run_script("initialiser-standby.sh",
+                                   "--source", "manaty-mesh-1", "ameesh-agents-2",
+                                   attendu=1)
+        self.assertIn("slot ameesh_agents_2 invalidé sur manaty-mesh-1",
+                      resultat.stderr)
+        self.assertIn("invalidation_reason=wal_removed", resultat.stderr)
+        self.assertNotIn("pg_basebackup ", self.journal_texte())
+
     # --- pg_rewind -----------------------------------------------------------
     def test_reintegrer_pg_rewind_et_repose_la_configuration(self):
         self.donnees()
@@ -2127,6 +2200,29 @@ os.execv({vrai_stat!r}, ["stat"] + args)
         self.assertIn("written_lsn=0/5000000", resultat.stdout)
         self.assertIn("recu=2026-11-11 10:00:00", resultat.stdout)
         self.assertNotIn("write_lag", resultat.stdout)
+
+    def test_etat_signale_un_slot_invalide(self):
+        """#11289 : invalidation_reason non nul est dit et averti."""
+        self.env_file.unlink()
+        self.serveur(demarre=True, en_recuperation=False)
+        (self.state / "replication").write_text(
+            "ameesh-agents-2|streaming|quorum|0/5000000|0/5000000\n",
+            encoding="utf-8")
+        self.slots([["ameesh_agents_1", "t", "unreserved", "wal_removed"],
+                    ["ameesh_agents_2", "t", "reserved", ""]])
+        resultat = self.run_script("etat.sh", "ameesh-agents-1")
+        self.assertIn("invalidation_reason=wal_removed", resultat.stdout)
+        self.assertIn("slot ameesh_agents_1 invalidé", resultat.stdout)
+        self.assertIn("wal_removed", resultat.stdout)
+        self.assertNotIn("slot ameesh_agents_1 en état unreserved",
+                         resultat.stdout)
+        self.assertNotIn("slot ameesh_agents_2 invalidé", resultat.stdout)
+        # Inactif et invalidé : l'avertissement « retient du WAL » est faux.
+        self.slots([["ameesh_agents_1", "f", "unreserved", "wal_removed"],
+                    ["ameesh_agents_2", "t", "reserved", ""]])
+        resultat = self.run_script("etat.sh", "ameesh-agents-1")
+        self.assertIn("slot ameesh_agents_1 invalidé", resultat.stdout)
+        self.assertNotIn("slot ameesh_agents_1 inactif", resultat.stdout)
 
     def test_etat_injoignable(self):
         self.serveur(demarre=False)

@@ -96,11 +96,14 @@ fi
 [[ $source_recovery == f ]] \
   || die "source $SOURCE_NOM est en récupération : une base backup se prend sur un primaire"
 slot=$(slot_de "$NOM_LOCAL")
-if ! slot_present=$(psql_rewind "$SOURCE_HOTE" -tAc "SELECT 1 FROM pg_replication_slots WHERE slot_name = '$slot'"); then
+if ! slot_etat=$(psql_rewind "$SOURCE_HOTE" -tAc "SELECT active || '|' || coalesce(invalidation_reason, '') FROM pg_replication_slots WHERE slot_name = '$slot' AND slot_type = 'physical'"); then
   die "source $SOURCE_NOM joignable mais la lecture de ses slots a échoué (rôle rewind, pg_hba, pgpass)"
 fi
-[[ $slot_present == 1 ]] \
+[[ -n $slot_etat ]] \
   || die "slot $slot absent sur $SOURCE_NOM : rejouer configurer-noeud.sh sur le primaire $SOURCE_NOM"
+IFS='|' read -r slot_actif slot_raison <<< "$slot_etat"
+[[ -z $slot_raison ]] \
+  || die "slot $slot invalidé sur $SOURCE_NOM (invalidation_reason=$slot_raison, actif=${slot_actif:-?}) : le recréer réservé (rejouer configurer-noeud.sh sur $SOURCE_NOM, standby arrêté) avant la base backup"
 
 # 4. Répertoire de données : vide, absent, ou déplacé avec --reinitialiser.
 sauvegarde=""

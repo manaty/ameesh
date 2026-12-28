@@ -656,12 +656,28 @@ poser_roles() {
 
 # Crée sur le primaire le slot de chaque autre nœud, réservé immédiatement
 # pour couvrir la fenêtre entre la base backup et le premier flux. Rejouable.
+# Un slot physique invalidé (invalidation_reason non nul, par exemple
+# wal_removed) ne retient plus de WAL : s'il est inactif, il est supprimé
+# puis recréé réservé avant la base backup (#11289). S'il est encore actif
+# (walsender vivant), il ne peut pas être supprimé et il est signalé.
 poser_slots() {
-  local i nom slot
+  local i nom slot etat actif raison
   for ((i = 0; i < ${#NOEUDS_NOMS[@]}; i++)); do
     (( i == IDX_LOCAL )) && continue
     nom=${NOEUDS_NOMS[$i]}
     slot=$(slot_de "$nom")
+    etat=$(psql_local -tAc "SELECT active || '|' || coalesce(invalidation_reason, '') FROM pg_replication_slots WHERE slot_name = '$slot' AND slot_type = 'physical'")
+    if [[ -n $etat ]]; then
+      IFS='|' read -r actif raison <<< "$etat"
+      if [[ -n $raison ]]; then
+        if [[ $actif == t ]]; then
+          info "ATTENTION : slot $slot invalidé ($raison) mais actif : non supprimé ; arrêter le standby puis rejouer ce script (ou re-seed) pour le recréer réservé"
+          continue
+        fi
+        log "slot $slot pour $nom invalidé ($raison) et inactif : suppression puis recréation réservée"
+        psql_local -tAc "SELECT pg_drop_replication_slot('$slot') FROM pg_replication_slots WHERE slot_name = '$slot' AND slot_type = 'physical' AND NOT active" >/dev/null
+      fi
+    fi
     psql_local -tAc "SELECT pg_create_physical_replication_slot('$slot', true) WHERE NOT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = '$slot');" >/dev/null
     log "slot $slot pour $nom (réservé ; un slot inactif retient du WAL jusqu'à max_slot_wal_keep_size)"
   done
