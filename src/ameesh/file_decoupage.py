@@ -2647,6 +2647,7 @@ def run(cfg, db, *, now: float | None = None, state: dict | None = None,
                 try:
                     refused = refuse_exhaustion(db, project, split, notes, lots,
                                                 startable=item.startable,
+                                                footprint=footprint,
                                                 listing=listing, cfg=cfg,
                                                 canons=canons, actor=actor)
                 except Exception:  # noqa: BLE001
@@ -3047,20 +3048,23 @@ def underuse_task(db, project: str, split: dict, item: Measure,
 
 
 def refuse_exhaustion(db, project: str, split: dict, notes: list, lots: list, *,
-                      startable=(), listing=(), cfg=None, canons=None,
-                      actor: str = DECOUPAGE_ACTOR) -> dict | None:
+                      startable=(), footprint=None, listing=(), cfg=None,
+                      canons=None, actor: str = DECOUPAGE_ACTOR) -> dict | None:
     """#11296 (2) : la note `roadmap: épuisée <projet>` n'est pas recevable
     tant qu'un lot d'intake sans preneur existe (`unclaimed_intake`) — un lot
     réservé à un exécuteur externe ou en attente de décision n'est pas un
     épuisement. Le pilote reçoit, une fois par note, la tâche d'en sortir la
     part code faisable par un agent. Un lot démarrable (`startable`) n'y
     entre pas : un agent le prend, et l'alerte « note périmée » (#11120) le
-    signale déjà au pilote. Rend le geste ou None."""
+    signale déjà au pilote. Un lot recouvert par l'empreinte d'un lot en
+    cours (`footprint`, #4717) n'y entre pas non plus : il attend ce lot,
+    pas un preneur, et sa libération réveille les dormeurs (#8364). Rend le
+    geste ou None."""
     note_row = last_exhausted_note(notes, project)
     if note_row is None or split is None:
         return None
     lot = int(split["id"])
-    taken = {int(i) for i in startable or ()}
+    taken = {int(i) for i in startable or ()} | {int(i) for i in footprint or ()}
     waiting = [l for l in unclaimed_intake(lots, project, exclude=(lot,))
                if int(l["id"]) not in taken]
     if not waiting:
