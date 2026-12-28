@@ -2800,6 +2800,53 @@ def tick(db, cfg, options) -> dict:
                         return {"state": "blocked",
                                 "reason": request.get("blocked_reason")
                                 or "retour apres arret interrompu"}
+                    # #11285 : une etape `redemarrer` interrompue reprend
+                    # d'elle-meme (redemarrage idempotent, aucun retour
+                    # previous-sha) des que l'ancienne execution est prouvee
+                    # arretee ; un echec garde la garde et remet la marche
+                    # manuelle au pilote, comme le retour.
+                    etat_arret = _release_cutoff._return_state(tree)
+                    if etat_arret.get("step") == "redemarrer":
+                        retour_env = dict(env)
+                        for cle in ("STAGING_RUN_ID", "STAGING_PREVIOUS_RUN",
+                                    "STAGING_PREVIOUS_HOST"):
+                            retour_env.pop(cle, None)
+                        retour_env["STAGING_TIMEOUT_S"] = str(timeout)
+                        retour = _release_cutoff._return_after_stop(
+                            tree, request["sha"], env=retour_env,
+                            budget=_release_cutoff._return_budget(
+                                float(request.get("started") or time.time()),
+                                timeout_s=float(options.get(
+                                    "return_timeout_s",
+                                    _release_cutoff.STAGING_RETURN_TIMEOUT_S)),
+                                service_timeout_s=float(options.get(
+                                    "service_timeout_s",
+                                    _release_cutoff.STAGING_SERVICE_TIMEOUT_S))))
+                        if retour.get("ok") and retour.get("drop"):
+                            continue
+                        reason = ("reprise du redemarrage apres arret non "
+                                  "conclue: "
+                                  + (retour.get("note")
+                                     or "unites de l'hote non prouvees")
+                                  + "; sources kept")
+                        if not retour.get("ok") and not retour.get("mailed"):
+                            if db is not None:
+                                _release_cutoff._manual_return_mail(
+                                    db, tree, request.get("notify"),
+                                    retour.get("note"))
+                        enregistre = dict(
+                            request, blocked_reason=reason,
+                            return_recovery=True)
+                        if retour.get("pid"):
+                            enregistre["return_pid"] = retour["pid"]
+                        _record(db, options["key"], enregistre, lease=lease)
+                        if not retour.get("drop"):
+                            note = reason + "; unites de l'hote non prouvees"
+                            return {"state": "blocked",
+                                    "reason": note,
+                                    "run": request.get("run")}
+                        return {"state": "blocked", "reason": reason,
+                                "run": request.get("run")}
                     remise = _release_cutoff._manual_return_mail(
                         db, tree, request.get("notify"),
                         "superviseur interrompu avant la fin du retour")

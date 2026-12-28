@@ -1206,14 +1206,23 @@ groupe (`staging_executor.tick` ou
 `run_staging`) attend/arrête d'abord les unités
 `poste-maj-staging-<pid>-*` survivantes, puis rejoue le retour comme une
 **étape à part, hors du groupe tué** (`staging.sh --retour-sur-arret`) :
-`retour` puis `controler`, garde du staging et worktree tenus jusqu'à
-« retour ok » ou l'échec. Sa borne est sa propre durée
+`retour` puis `controler` pour une étape `installer` ou `retour` ; pour une
+étape `redemarrer` interrompue, `redemarrer` puis `controler`, sans retour
+`previous-sha` (le redémarrage est idempotent et reconnaît puis lève le drain
+#2152 laissé par le `vm.sh` tué : jeton du même hôte et PID mort seulement —
+une pause tenue par un `vm.sh` vivant ou posée depuis un autre hôte reste une
+pause étrangère, jamais levée). Garde du staging et worktree tenus jusqu'à
+« retour ok » / « reprise ok » ou l'échec. Sa borne est sa propre durée
 (`return_timeout_s`, 30 min) et le temps restant avant le
 `TimeoutStartSec=11h30` des unités (`service_timeout_s`, 41400 s) ; il ne
 tente pas le retour s'il reste moins d'une minute. Un retour en échec, hors
 délai, ou un superviseur tué par systemd fait remettre au pilote la marche
 manuelle (`vm.sh agents retour`, `poste.sh retour`), l'hôte restant sur son
-`previous-sha` ; la garde n'est libérée et l'échec publié qu'après. La release
+`previous-sha` ; pour une étape `redemarrer` laissée par un superviseur tué,
+le tick suivant rejoue la reprise (`redemarrer` puis `controler`) après preuve
+de quiescence avant de reprendre la séquence, et ne remet la marche manuelle
+(`vm.sh agents redemarrer`) qu'en cas d'échec. La garde n'est libérée et
+l'échec publié qu'après. La release
 synchrone (`run_staging`) ne publie `failed` qu'après la même preuve ; sinon
 elle laisse le snapshot `running` et son `TransientReleaseError` nomme la
 garde conservée. Un arrêt
