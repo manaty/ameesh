@@ -90,6 +90,8 @@ class RecordSpawnTest(unittest.TestCase):
                 label = github_usage._caller_label(["ameesh", "notify", opt, token])
                 self.assertEqual(label, "ameesh notify", (opt, token))
             self.assertNotIn(token, github_usage._caller_label(["ameesh", "notify", token]))
+        self.assertEqual(github_usage._caller_label(
+            ["paquet-auto.py", "--publish", "lot-ref", "tick"]), "paquet-auto.py")
 
 
 class AuditHookTest(unittest.TestCase):

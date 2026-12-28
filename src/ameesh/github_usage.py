@@ -129,8 +129,9 @@ SPAWN_JOURNAL_ENV = "AMEESH_GH_SPAWN_JOURNAL"
 _CALLER_WORD = __import__("re").compile(r"^(?!sk-|xox)[a-z][a-z0-9-]{0,19}$")
 #: options sans valeur, sautées ; options dont la valeur est un nom d'unité
 #: (`--only ci`, `--pass alerts`), gardée si elle a la forme d'un mot
+#: (`--publish REF` prend une valeur : hors liste, il arrête l'étiquette)
 _CALLER_FLAGS = frozenset(("--once", "--json", "--dry-run", "--apply", "--fleet",
-                           "--publish", "--reconcile"))
+                           "--reconcile"))
 _CALLER_NAMED = frozenset(("--only", "--pass", "--project"))
 
 
