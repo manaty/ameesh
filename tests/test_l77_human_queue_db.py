@@ -364,6 +364,9 @@ class PickHumanFirstTest(PgTestCase):
         from unittest import mock
         from ameesh import lot_workdir, mail, registry
         name = "worker-pick-retained-day"
+        # #11273 : minuit UTC lu AVANT les insertions ; un run qui franchit
+        # minuit sortirait sinon ces courriers du « jour » de la page.
+        minuit = mail.day_start()
         worker = _make_worker(self, name)
         self.db.execute(
             "UPDATE agent_registry SET projects = ARRAY['ameesh', 'second']"
@@ -387,6 +390,7 @@ class PickHumanFirstTest(PgTestCase):
 
         real_unread = lot_workdir.mail.unread
         real_priority = lot_workdir.mail.unread_priority
+        real_day_start = lot_workdir.mail.day_start
         priorite = []
 
         def priorite_suivie(*args, **kwargs):
@@ -398,6 +402,10 @@ class PickHumanFirstTest(PgTestCase):
                                side_effect=_capped(real_unread)), \
                 mock.patch.object(lot_workdir.mail, "unread_priority",
                                   side_effect=priorite_suivie), \
+                mock.patch.object(
+                    lot_workdir.mail, "day_start",
+                    side_effect=lambda now=None: (
+                        minuit if now is None else real_day_start(now))), \
                 mock.patch.object(lot_workdir, "deliverable", side_effect=garder):
             spec = worker._pick()
         self.assertTrue(priorite and len(priorite[0]) == mail.UNREAD_LIMIT,
