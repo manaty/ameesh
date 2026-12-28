@@ -4,18 +4,18 @@ import ast
 import pathlib
 import unittest
 
-from .role_acl import serialize_role_acl
+from .role_acl import ADMIN_DATABASES, serialize_module_writers, serialize_role_acl
 from .support import PgTestCase
 
 
-def lock_holders(db, database) -> list[int]:
+def lock_holders(db, database, nom="ameesh-test-role-public-acl") -> list[int]:
     """Porteurs du verrou dans `database` (le verrou est propre à une base)."""
     return [row["pid"] for row in db.query(
         "SELECT l.pid FROM pg_locks l JOIN pg_database d ON l.database = d.oid "
         "WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 1 "
         "AND d.datname = %s "
         "AND (l.classid::bigint << 32 | l.objid::bigint) = "
-        "hashtextextended('ameesh-test-role-public-acl', 0)", (database,))]
+        "hashtextextended(%s, 0)", (database, nom))]
 
 
 class RoleAclIsolationTest(PgTestCase):
@@ -44,6 +44,34 @@ class RoleAclIsolationTest(PgTestCase):
         # Pas de nouvel essai de verrou : une autre classe en file le prend
         # dès la libération, seule compte la session de cette garde.
         self.assertNotIn(guard.pid, lock_holders(probe, guard.database))
+
+    def test_module_writers_guard_is_taken_on_common_admin_database(self):
+        """#11293 : le verrou des rôles figés vaut pour toute la grappe.
+
+        `ameesh_canon_sync` est global à la grappe : deux workers aux bases
+        jetables différentes (#6803) ne se sérialisent que si le verrou est
+        pris sur la base d'administration commune (#8481).
+        """
+        class Fixture:
+            cfg = self.cfg
+            cleanups = []
+
+            @classmethod
+            def addClassCleanup(cls, cleanup):
+                cls.cleanups.append(cleanup)
+
+        probe = self.connect()
+        self.addCleanup(probe.close)
+        try:
+            guard = serialize_module_writers(Fixture)
+            self.assertIn(guard.database, ADMIN_DATABASES)
+            self.assertIn(guard.pid, lock_holders(
+                probe, guard.database, "ameesh-role-module-writers"))
+        finally:
+            for cleanup in reversed(Fixture.cleanups):
+                cleanup()
+        self.assertNotIn(guard.pid, lock_holders(
+            probe, guard.database, "ameesh-role-module-writers"))
 
 
 class RoleContractGuardCoverageTest(unittest.TestCase):
@@ -92,3 +120,57 @@ class RoleContractGuardCoverageTest(unittest.TestCase):
         self.assertLess(gardes[0].lineno, min(mutations),
                         "la garde doit précéder la création de la base et les "
                         "GRANT/REVOKE de la classe")
+
+    @staticmethod
+    def _classe(nom_fichier, nom_classe):
+        source = pathlib.Path(__file__).with_name(nom_fichier)
+        arbre = ast.parse(source.read_text(encoding="utf-8"))
+        classe = next((noeud for noeud in arbre.body
+                       if isinstance(noeud, ast.ClassDef)
+                       and noeud.name == nom_classe), None)
+        if classe is None:
+            raise AssertionError("%s introuvable dans %s" % (nom_classe, nom_fichier))
+        return classe
+
+    @staticmethod
+    def _appels(noeud, nom):
+        return [appel for appel in ast.walk(noeud)
+                if isinstance(appel, ast.Call)
+                and isinstance(appel.func, ast.Name)
+                and appel.func.id == nom]
+
+    def test_rejeu_roles_prend_le_verrou_des_roles_figes_avant_la_base(self):
+        """#11293 : RejeuRolesTest crée et détruit `ameesh_canon_sync`."""
+        classe = self._classe("test_7986_rejeu_roles.py", "RejeuRolesTest")
+        setup = next((noeud for noeud in classe.body
+                      if isinstance(noeud, ast.FunctionDef)
+                      and noeud.name == "setUpClass"), None)
+        self.assertIsNotNone(setup, "RejeuRolesTest.setUpClass introuvable")
+        gardes = self._appels(setup, "serialize_module_writers")
+        self.assertEqual(len(gardes), 1)
+        self.assertEqual(len(gardes[0].args), 1)
+        self.assertEqual(ast.unparse(gardes[0].args[0]), "cls")
+        creations = self._appels(setup, "_create_database")
+        self.assertTrue(creations)
+        self.assertLess(gardes[0].lineno, min(c.lineno for c in creations),
+                        "la garde doit précéder la création de la base jetable")
+
+    def test_l56_prend_le_verrou_des_roles_figes_sur_la_base_commune(self):
+        """#11293 : le contrat exécuteur détruit `ameesh_canon_sync` sous garde."""
+        classe = self._classe("test_l56_role_executor.py", "RoleExecutorTest")
+        nom = "test_module_writer_role_contract_and_executor_separation"
+        methode = next((noeud for noeud in classe.body
+                        if isinstance(noeud, ast.FunctionDef)
+                        and noeud.name == nom), None)
+        self.assertIsNotNone(methode, "test du contrat module writers introuvable")
+        gardes = [noeud for noeud in ast.walk(methode)
+                  if isinstance(noeud, ast.With)
+                  and any(
+                      isinstance(item.context_expr, ast.Call)
+                      and isinstance(item.context_expr.func, ast.Name)
+                      and item.context_expr.func.id == "module_writers_lock"
+                      and [ast.unparse(a) for a in item.context_expr.args]
+                      == ["self.cfg"]
+                      for item in noeud.items)]
+        self.assertEqual(len(gardes), 1,
+                         "le test doit prendre module_writers_lock(self.cfg)")
