@@ -6,10 +6,11 @@
 schéma Postgres après les migrations : le gel, qui est sans base (#3687), ne
 peut pas le jouer. Cette garde en donne la variante statique. Elle lit les
 `CREATE TABLE` et `ALTER TABLE … ADD COLUMN` des migrations SQL du diff gelé
-(`AMEESH_FREEZE_PATHS`), ne retient que les colonnes de type texte, tableau ou
-`jsonb` (la requête de test_4299), applique `IDENTITY_COLUMNS` et refuse une
-colonne absente de `REWRITTEN + CASCADED + KEPT + IGNORED` (`NOT_AGENTS`
-compris), toutes lues dans `src/ameesh/agent_rename.py` de l'arbre contrôlé.
+(`AMEESH_FREEZE_PATHS` ; une migration supprimée est ignorée, #11332), ne
+retient que les colonnes de type texte, tableau ou `jsonb` (la requête de
+test_4299), applique `IDENTITY_COLUMNS` et refuse une colonne absente de
+`REWRITTEN + CASCADED + KEPT + IGNORED` (`NOT_AGENTS` compris), toutes lues
+dans `src/ameesh/agent_rename.py` de l'arbre contrôlé.
 
 Les commentaires SQL, les chaînes et les corps `$$…$$` sont masqués avant
 l'analyse : un `ADD COLUMN` cité dans un commentaire ne rougit pas, et un SQL
@@ -327,6 +328,11 @@ def migration_files(root: str, paths: list[str] | None) -> list[str]:
         parts = path.split("/")
         if any(part in ("", ".", "..") for part in parts):
             raise GuardError("unsafe migration path: %r" % path)
+        # #11332 : le diff gelé porte aussi ses suppressions (#5427) ; une
+        # migration absente de l'arbre contrôlé n'ajoute aucune colonne. Un
+        # chemin présent mais illisible reste un doute : `check` refuse.
+        if not os.path.lexists(os.path.join(root, *parts)):
+            continue
         out.append(path)
     return sorted(set(out))
 
