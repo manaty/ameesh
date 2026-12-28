@@ -212,6 +212,10 @@ def install() -> None:
         original(self, args, *values, **kwargs)
 
     protected._ameesh_child_environment = True
+    # #11312 : les `gh` lancés hors shim (exécuteur, minuteries) sont
+    # consignés au journal des gestes ; même porte que la garde ci-dessus.
+    from ..github_usage import install_spawn_journal
+    install_spawn_journal()
     # Patch the boundary method, not the class: existing Popen subclasses
     # (the resident's LeaderPopen) must receive exactly the same protection.
     subprocess.Popen.__init__ = protected

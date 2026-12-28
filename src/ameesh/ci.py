@@ -1852,6 +1852,20 @@ class Watcher:
         self._disk_reads[repo] = now
         try:
             store = storage.of(db).ci
+            # #11312 : `notify --once` est un processus neuf chaque minute ; la
+            # mémoire ci-dessus ne bornait que la boucle longue. Daté en base,
+            # le relevé (jobs et annotations, sans ETag) part au plus une fois
+            # par `READ_INTERVAL`, tous processus et hôtes confondus.
+            # Un magasin sans revendication, ou en panne, garde la borne
+            # mémoire seule : la mesure du disque n'en dépend pas.
+            claim = getattr(store, "claim_disk_read", None)
+            try:
+                due = claim is None or claim(repo, now=now, interval_s=ci_disk.READ_INTERVAL)
+            except Exception as exc:  # noqa: BLE001 — la borne n'arrête jamais la mesure
+                self.log('CI %s: disk read claim unreadable (%s)' % (repo, str(exc)[:200]))
+                due = True
+            if not due:
+                return
             branch = (tuple(bases) or BASE_BRANCHES)[0]
             # #10562 : le veilleur seul planifie la sonde, vers les hôtes
             # éveillés ; un hôte endormi n'est ni sondé ni oublié.

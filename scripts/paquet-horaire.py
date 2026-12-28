@@ -4570,6 +4570,16 @@ def check_recompose(args) -> float:
     return wait
 
 
+def _spawn_journal() -> None:
+    """#11312 : les `gh` du tic (hors shim des tours) vont au journal des
+    gestes ; une bibliothèque d'arbre plus ancienne n'a pas le hook."""
+    try:
+        from ameesh.github_usage import install_spawn_journal
+    except ImportError:
+        return
+    install_spawn_journal()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Paquet horaire déclenché par minuterie, sans agent (#3845).")
@@ -4644,6 +4654,7 @@ def main(argv: list[str] | None = None) -> int:
               "ou déjà chargée ailleurs (%s) : aucun geste" % (TREE_SRC, loaded),
               file=sys.stderr)
         return 1
+    _spawn_journal()
     if args.command in ("pause", "resume", "status"):
         return main_pause(args)
     repo = Path(args.repo).resolve()

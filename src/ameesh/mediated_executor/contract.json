@@ -5078,6 +5078,7 @@
     "expect_disk",
     "observe_disk_refusal",
     "claim_disk_dispatch",
+    "claim_disk_read",
     "disk_signals",
     "disk_refusals",
     "set_disk_refusal_message",

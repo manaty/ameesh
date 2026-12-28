@@ -382,7 +382,8 @@ class DispatchTest(PgTestCase):
             watcher._disks(self.db, REPO, ("main",))
             dispatch.assert_called_once_with(REPO, "main", ["ameesh-ci-1"])
             states[0] = {"ameesh-ci-1": ("awake", None), "ameesh-ci-2": ("awake", NOW + 600)}
-            for at in (ci_disk.READ_INTERVAL, ci_disk.DISPATCH_AGE - 1):
+            # #11312 : le relevé est borné en base à un par READ_INTERVAL
+            for at in (ci_disk.READ_INTERVAL, ci_disk.DISPATCH_AGE - ci_disk.READ_INTERVAL):
                 clock[0] = NOW + at
                 watcher._disk_reads.clear()
                 watcher._disks(self.db, REPO, ("main",))

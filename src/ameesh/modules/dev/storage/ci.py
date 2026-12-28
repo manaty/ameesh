@@ -811,6 +811,13 @@ class CiResults(DevDomain, interface.CiResults):
             "WHERE d.requested_at <= excluded.requested_at - (%s * interval '1 second') "
             "RETURNING repo", (repo, float(now), float(interval_s))))
 
+    def claim_disk_read(self, repo, *, now, interval_s) -> bool:
+        # #11312 : la même table que l'intention de sonde, sous la clé
+        # `read:<dépôt>` (aucun autre lecteur de la table) : le relevé des
+        # sondes disque est daté en base, pas dans la mémoire d'un
+        # `notify --once` qui meurt à chaque minute.
+        return self.claim_disk_dispatch("read:" + str(repo), now=now, interval_s=interval_s)
+
     def disk_signals(self) -> list[dict]:
         rows = self.db.query("SELECT repo, host, payload FROM ci_disk_refusals "
                              "WHERE seen_at >= now() - interval '7 days'")
