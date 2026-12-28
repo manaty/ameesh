@@ -1572,6 +1572,50 @@ entrée non fiable :
   recalculée. Le réépinglage ne couvre que le changement de venv : un octet
   modifié dans le venv courant reste refusé.
 
+**La sonde de quiescence suit la release (#11284).** L'épingle
+`expected_sha256` de la sonde pouvait rester cohérente avec un clone dédié
+figé : le clone n'avançait plus et l'ancienne sonde `quiescence-staging.sh`
+(antérieure à #9984, sans `arrete_burst`) refusait un hôte burst arrêté, sans
+qu'aucun refus d'empreinte n'alerte. Désormais, à chaque tick d'un candidat au
+repos, avant les empreintes d'une demande, et après chaque passe `completed`,
+l'exécutant fait suivre le clone dédié du dernier commit déployé : arbre propre
+exigé, avance rapide ou commit égal seulement (un clone déjà au-delà est laissé
+tel quel, une divergence ou des modifications locales sont refusées sans
+mutation), `git checkout --detach <sha>`, puis recalcul des empreintes des
+entrées `expected_sha256` situées sous le clone (sonde et scripts) depuis les
+objets git de ce commit, et réécriture atomique de la configuration privée
+(mode conservé) ; si l'écriture échoue, le clone est ramené à son commit
+précédent. Les autres entrées (venv, chemins hors clone) ne bougent pas ; une
+sonde hors du clone rend `outside-repo` et n'est pas touchée. Le résultat est
+publié dans `probe_refresh` (passe `completed` ou tick de candidat au repos) et
+chaque tick porte aussi `probe` (`in_repo`, `clone_head`, `expected`,
+`actual`) : l'alerte `staging_executor_stale` part si le clone n'est pas au
+commit déployé ou si l'épingle diffère du fichier (tick postérieur à la passe
+`completed`). La garde reste active : un octet modifié à la main dans la sonde
+est toujours refusé par `fingerprints`.
+
+Pour débloquer immédiatement un staging arrêté avant que ce code ne soit
+déployé (cas 2.51.16, clone resté à 1.61.0), l'opérateur ou le pilote, dans
+la session du compte d'exécution sur le candidat élu, hors de toute séquence en
+cours, avance le clone et ré-épingle la sonde en un geste avec le code du
+commit déployé (venv vivant ou arbre) :
+
+```sh
+python3 -m ameesh.staging_executor \
+  --config "$HOME/.config/ameesh/staging-executor.json" \
+  repin-probe SHA_COMPLET_A_DEPLOYER
+```
+
+Le JSON rendu vaut `installed` (clone avancé et/ou épingle réécrite),
+`current`, `ahead`, `outside-repo`, `unconfigured`, ou `refused` avec sa raison
+(aucune mutation en cas de refus) ; la commande sort 1 sur un refus. Le
+`SHA_COMPLET_A_DEPLOYER` est celui de la release en attente (par exemple le
+SHA de la demande `pending`/`running` ou `git -C <clone> rev-parse
+origin/main`) ; s'il manque au clone, la commande tente un fetch unique. Après
+`installed`, le tick suivant relit la configuration, `fingerprints` accepte la
+nouvelle sonde et la demande bloquée repart ; vérifier `probe` dans
+l'événement `staging.executor` suivant.
+
 Le programme `quiescence_probe` doit prouver l'arrêt de l'ancien exécutant
 et de ses opérations distantes, y compris les unités transitoires du poste.
 Il reçoit `STAGING_PREVIOUS_HOST` et `STAGING_PREVIOUS_RUN`, et ne rend zéro
