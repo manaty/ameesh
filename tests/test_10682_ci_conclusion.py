@@ -492,7 +492,7 @@ class WorkflowWiringTest(unittest.TestCase):
 
     def test_gate_job_is_hosted_read_only_and_fail_open(self):
         job = self.attente
-        self.assertEqual(job["runs-on"], "ubuntu-latest")
+        self.assertEqual(job["runs-on"], "ubuntu-24.04")
         self.assertTrue(job["continue-on-error"])
         self.assertGreaterEqual(job["timeout-minutes"], 62)
         self.assertEqual(job["permissions"],

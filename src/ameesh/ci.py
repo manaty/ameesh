@@ -1251,8 +1251,9 @@ def _github_hosted(job, known) -> bool:
     celle du dépôt — aucun runner auto-hébergé enregistré (en ligne ou hors
     ligne) ne porte **tous** ses labels, et il ne demande pas `self-hosted`.
 
-    La suite macOS (`macos-26-intel`) et les jobs `ubuntu-latest` d'une PR de
-    fork ne peuvent pas être pris par nos runners : leur attente ne dit rien
+    La suite macOS (`macos-26-intel`) et les jobs hébergés (`ubuntu-24.04`
+    épinglée, `ubuntu-latest` ailleurs) d'une PR de fork ne peuvent pas être
+    pris par nos runners : leur attente ne dit rien
     de notre capacité et ne doit pas lever `ci_queue_saturated`.
 
     Un job sans labels connus n'est pas prouvé GitHub : il reste compté. Un
@@ -2578,7 +2579,8 @@ class Watcher:
         réintègre la file pour qu'un dispatch gelé finisse par alerter. Un job
         sans labels connus reste compté. #7935 : un job dont **aucun** runner
         auto-hébergé enregistré (en ligne ou hors ligne) ne porte les labels —
-        `macos-26-intel`, `ubuntu-latest` d'une PR de fork — attend la capacité
+        `macos-26-intel`, image `ubuntu-24.04`/`ubuntu-latest` d'une PR de fork —
+        attend la capacité
         de GitHub, pas la nôtre ; il ne compte pas dans `ci_queue_state` et ne
         lève pas `ci_queue_saturated`. Un job à labels `self-hosted` reste
         compté même sans runner correspondant : GitHub ne le prendra jamais,
@@ -2718,8 +2720,9 @@ class Watcher:
                         # peut pas prouver qu'un runner pourrait le prendre.
                         # #7935 : un job qu'aucun runner auto-hébergé enregistré
                         # (en ligne ou hors ligne) ne peut prendre — la suite
-                        # macOS `macos-26-intel`, un `ubuntu-latest` de PR de
-                        # fork — attend la capacité de GitHub, pas la nôtre : il
+                        # macOS `macos-26-intel`, une image `ubuntu-24.04`
+                        # ou `ubuntu-latest` de PR de fork — attend la capacité
+                        # de GitHub, pas la nôtre : il
                         # ne compte pas. Un job `self-hosted` reste compté même
                         # sans runner correspondant, car GitHub ne le prendra
                         # jamais.
