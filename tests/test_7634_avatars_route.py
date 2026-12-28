@@ -176,6 +176,26 @@ class NotifyAvatarRouteTest(PgTestCase):
         self.assertEqual((entry["status"], entry["avatar"]), ("avatar", "bureau"))
         self.assertEqual(len(self.events("avatar.routed", alert)), before + 1)
 
+    def test_11277_depot_sans_marque_humaine_et_resolution_sans_reveil(self):
+        """#11277 : `human` d'un dépôt chez l'avatar nomme l'humain visé, ce
+        n'est pas un message humain (ni réveil immédiat, ni remise en cours
+        de tour) ; la résolution ne demande aucun geste : passive."""
+        alert = self.alert()
+        alert.pop("urgent")
+        self.notifier.run_pass(self.db, current=[alert])
+        [raised] = self.alerts("bureau")
+        self.assertEqual(raised["payload"]["human"], "human:smichea")
+        row = dict(raised, sender="ameesh")
+        self.assertFalse(mail.is_human(row))
+        self.assertFalse(mail.mid_turn(row))
+        self.assertEqual(mail.passive_reason(row), "")   # l'alerte réveille
+        self.now += 60
+        self.notifier.run_pass(self.db, current=[])
+        [_raised, resolved] = self.alerts("bureau")
+        self.assertIn("resolved", resolved["body"])
+        self.assertEqual(mail.passive_reason(dict(resolved, sender="ameesh")),
+                         "info")
+
     def test_avatar_arrete_replie_apres_le_delai_et_journalise(self):
         alert = self.alert()          # le `since` ne bouge pas d'une passe à l'autre
         self.notifier.run_pass(self.db, current=[alert])

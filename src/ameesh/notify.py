@@ -6488,10 +6488,13 @@ class Notifier:
         message = render(entry["alert"], "resolved", now,
                          raised_ts=entry.get("raised_ts"))
         try:
+            # #11277 : une résolution ne demande aucun geste à l'avatar : elle
+            # est lue à son tour suivant, sans réveil (une session longue
+            # réveillée après plus d'une heure réécrit tout son cache).
             mail.send(db, work.SYSTEM_SENDER, avatar, message.text, kind="event",
                       payload={"alert": entry["alert"].get("type"),
                                "human": entry.get("human"), "avatar": avatar,
-                               "key": entry.get("key")})
+                               "key": entry.get("key"), "info": True})
         except Exception as exc:  # noqa: BLE001 — la résolution ne bloque pas
             self.log("[%s] avatar %s resolution not delivered: %s"
                      % (entry["alert"].get("type"), avatar,
