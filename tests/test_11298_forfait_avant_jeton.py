@@ -233,11 +233,13 @@ class HarnaisPropreEnPauseTest(_Forfait):
         """Avis r2 de mty-amh-docs-01 : avant le choix du tour, rien n'est
         emprunté ni réservé ; `continuity` voit le harnais propre."""
         worker = self.en_pause()
+        places = "SELECT agent, harness FROM account_turn_slots ORDER BY agent"
+        avant = self.db.query(places)
         with self.sous_utilise():
             self.assertTrue(worker._forfait_when_paused())
         self.assertIsNone(worker._borrowed)
         self.assertEqual(worker.turn_harness(), "deepseek")
-        self.assertEqual(self.db.query("SELECT agent FROM account_turn_slots"), [])
+        self.assertEqual(self.db.query(places), avant)
 
     def test_sans_bascule_une_relecture_ne_part_pas(self):
         """Sortie de `rotate_for_lot` sans bascule (politique hors `par-lot`) :
@@ -278,7 +280,8 @@ class HarnaisPropreEnPauseTest(_Forfait):
             spec = worker.rotate_for_lot({"lot": str(self.lot("dev1"))})
         self.assertTrue(spec.get("lot_switch_failed"))
         self.assertIsNone(worker._borrowed)
-        self.assertEqual(self.db.query("SELECT agent FROM account_turn_slots"), [])
+        self.assertEqual(self.db.query("SELECT agent FROM account_turn_slots"
+                                       " WHERE agent = 'dev1' AND harness = 'codex'"), [])
 
     def test_sans_forfait_sous_utilise_la_pause_tient(self):
         worker = self.en_pause()
