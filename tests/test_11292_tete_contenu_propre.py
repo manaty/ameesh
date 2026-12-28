@@ -72,7 +72,10 @@ class TeteContenuPropreTest(Base):
             self.assertFalse([c for c in self.shell.calls
                               if c[1:3] == ["work", "note"]])
 
-    def test_courrier_non_livre_sans_marque_et_reessai(self):
+    def test_courrier_non_livre_garde_posee_notification_reessayee(self):
+        """B #59170 : la garde durable est posée même si le courrier échoue ;
+        l'accusé de notification n'est posé qu'après livraison, et le tic
+        suivant réessaie le courrier."""
         row = carrier(notes=self.failed_attempts())
         self.shell.items[row["id"]] = row
         with mock.patch.object(
@@ -81,10 +84,31 @@ class TeteContenuPropreTest(Base):
                 mock.patch.object(self.ctx, "mail", return_value=False) as mail:
             got = ph.follow(self.ctx, row)
             self.assertIn("contenu propre", got)
-            self.assertFalse([c for c in self.shell.calls
-                              if c[1:3] == ["work", "note"]])
+            notes = [c[4] for c in self.shell.calls
+                     if c[1:3] == ["work", "note"]]
+            self.assertTrue(any(note.startswith(ph.MARK_MANUAL + HEAD)
+                                for note in notes))
+            self.assertFalse(any(note.startswith(ph.MARK_NOTIFIED + HEAD)
+                                 for note in notes))
             ph.follow(self.ctx, row)
             self.assertEqual(2, mail.call_count)
+        with mock.patch.object(
+                ph.auto, "forward_commits",
+                return_value=[(COMMIT, "composition : #11283 f88955833234")]), \
+                mock.patch.object(self.ctx, "mail", return_value=True) as mail:
+            again = ph.follow(self.ctx, row)
+            self.assertIn("contenu propre", again)
+            self.assertEqual(1, mail.call_count)
+            notes = [c[4] for c in self.shell.calls
+                     if c[1:3] == ["work", "note"]]
+            self.assertTrue(any(note.startswith(ph.MARK_NOTIFIED + HEAD)
+                                for note in notes))
+        with mock.patch.object(
+                ph.auto, "forward_commits",
+                return_value=[(COMMIT, "composition : #11283 f88955833234")]), \
+                mock.patch.object(self.ctx, "mail", return_value=True) as mail:
+            ph.follow(self.ctx, row)
+            self.assertEqual(0, mail.call_count)
 
     def test_mise_a_jour_propre_de_la_cible_reste_publiee(self):
         """Une fusion propre de la cible sur la branche n'est pas un contenu
@@ -175,12 +199,13 @@ class TeteContenuPropreTest(Base):
             self.ctx, 4000, "h-20261228-06", ph.Result(rc, "", text),
             ph.Attempt(ph.RECOMPOSITION, 2, HEAD, run_id=ph.TARGET_RUN))
         self.assertIn("contenu propre", got)
-        notes = [c for c in self.shell.calls if c[1:3] == ["work", "note"]]
-        guard = [note[4] for note in notes
-                 if note[4].startswith(ph.MARK_MANUAL + HEAD)]
+        notes = [c[4] for c in self.shell.calls if c[1:3] == ["work", "note"]]
+        guard = [note for note in notes if note.startswith(ph.MARK_MANUAL + HEAD)]
         self.assertEqual(1, len(guard))
+        self.assertTrue(any(note.startswith(ph.MARK_NOTIFIED + HEAD)
+                            for note in notes))
         self.assertEqual(1, len(self.shell.mails))
-        row = carrier(notes=[guard[0]])
+        row = carrier(notes=notes)
         self.shell.items[row["id"]] = row
         self.shell.calls.clear()
         again = ph.follow(self.ctx, row)
@@ -220,6 +245,53 @@ class TeteContenuPropreTest(Base):
                               if "paquet-auto.py" in " ".join(c)])
             self.assertEqual(1, len(self.shell.mails))
 
+    def test_apres_composition_courrier_en_echec_puis_livre_retente(self):
+        """B #59170 : sans manifeste lisible, si le courrier échoue la garde
+        durable est posée mais pas l'accusé ; les tics suivants réessaient le
+        courrier jusqu'à livraison, puis arrêtent."""
+        row = carrier()
+        self.shell.items[row["id"]] = row
+        rc = getattr(ph.auto, "FORWARD_COMMITS_RC", 9)
+        text = ("paquet-auto : integration/paquet-h-20261027-04 porte 1 commit(s) "
+                "hors des unités composées : 9c99fa6989b7 « composition » (#10517).")
+        with mock.patch.object(
+                ph, "manifest_at",
+                side_effect=ph.HoraireError("composition illisible")):
+            with mock.patch.object(self.ctx, "mail", return_value=False) as mail:
+                got = ph.after_compose(
+                    self.ctx, row["id"], "h-20261027-04",
+                    ph.Result(rc, "", text),
+                    ph.Attempt(ph.RECOMPOSITION, 2, HEAD, run_id=ph.TARGET_RUN))
+                self.assertIn("laissé au pilote", got)
+                notes = [c[4] for c in self.shell.calls
+                         if c[1:3] == ["work", "note"]]
+                self.assertTrue(any(note.startswith(ph.MARK_MANUAL + HEAD)
+                                    for note in notes))
+                self.assertFalse(any(note.startswith(ph.MARK_NOTIFIED + HEAD)
+                                     for note in notes))
+                self.assertEqual(1, mail.call_count)
+                self.shell.calls.clear()
+                again = ph.follow(self.ctx, row)
+                self.assertIn("laissée au pilote", again)
+                self.assertEqual(2, mail.call_count)
+                self.assertFalse([c for c in self.shell.calls
+                                  if "paquet-auto.py" in " ".join(c)])
+                self.assertFalse([c for c in self.shell.calls
+                                  if c[1:3] == ["work", "note"]
+                                  and c[4].startswith(ph.MARK_NOTIFIED)])
+            with mock.patch.object(self.ctx, "mail", return_value=True) as mail:
+                self.shell.calls.clear()
+                again = ph.follow(self.ctx, row)
+                self.assertIn("laissée au pilote", again)
+                self.assertEqual(1, mail.call_count)
+                notes = [c[4] for c in self.shell.calls
+                         if c[1:3] == ["work", "note"]]
+                self.assertTrue(any(note.startswith(ph.MARK_NOTIFIED + HEAD)
+                                    for note in notes))
+        with mock.patch.object(self.ctx, "mail", return_value=True) as mail:
+            ph.follow(self.ctx, row)
+            self.assertEqual(0, mail.call_count)
+
     def test_apres_composition_branche_distante_avancee_garde_tete_refusee(self):
         """B #59162 : la garde est liée à la tête distante effectivement
         refusée (au-delà de this.base), et follow la reconnaît même quand le
@@ -249,6 +321,7 @@ class TeteContenuPropreTest(Base):
             self.assertIn(HEAD2[:12], again)
             self.assertFalse([c for c in self.shell.calls
                               if "paquet-auto.py" in " ".join(c)])
+            self.assertEqual(1, len(self.shell.mails))
 
     def test_paquet_auto_rend_le_code_dedie(self):
         dedicated = getattr(ph.auto, "FORWARD_COMMITS_RC", None)

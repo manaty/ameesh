@@ -2565,14 +2565,11 @@ def after_compose(ctx: Context, carrier: int, name: str, result: Result,
             if not already:
                 ctx.note(carrier, "%s%s (refus hors composition n=%d rc=%d)"
                          % (MARK_MANUAL, refused, this.n, result.returncode))
-        ctx.mail(ctx.pilot, carrier,
-                 "#%d %s : la branche du paquet porte un contenu propre hors "
-                 "composition sur la tête %s ; la recomposition a refusé de le "
-                 "perdre (rc %d, %s, tentative %d/%d), le tic ne relance pas, "
-                 "elle reste au pilote.\n\n%s"
-                 % (carrier, name, refused[:12] if refused else "distante",
-                    result.returncode, step, this.n, MAX_ATTEMPTS,
-                    auto._tail(result.text, 10)))
+        # Notification séparée de la garde (B #59170) : un courrier perdu est
+        # réessayé au tic suivant tant que l'accusé n'est pas posé.
+        manual_notice(ctx, carrier, item, refused,
+                      branch=auto.package_branch(name),
+                      extra=auto._tail(result.text, 10))
         return "#%d : contenu propre hors composition sur %s, laissé au pilote" % (
             carrier, refused[:12] if refused else "la branche du paquet")
     if result.returncode != 0:
@@ -2729,6 +2726,9 @@ MARK_FORWARD = MARK + "correction en avant au pilote "
 #: #11292 : tête portée par un contenu propre hors composition (#10517),
 #: laissée au pilote au lieu d'être recomposée ou republiée par le tic.
 MARK_MANUAL = MARK + "contenu propre au pilote "
+#: #11292 (B #59170) : accusé de notification du pilote, séparé de la garde
+#: durable `MARK_MANUAL` : un courrier perdu est réessayé au tic suivant.
+MARK_NOTIFIED = MARK + "pilote prévenu "
 
 
 def forward_fix_base(ctx: Context, item: dict, sha: str) -> str:
@@ -2854,15 +2854,44 @@ def _manual_guard(ctx: Context, item: dict, sha: str) -> str:
     return ""
 
 
+def manual_notice(ctx: Context, carrier: int, item: dict | None, head: str,
+                  *, branch: str = "", base: str = "", described: str = "",
+                  extra: str = "") -> bool:
+    """#11292 : courrier au pilote pour une tête laissée au pilote, une fois
+    par tête. L'accusé `MARK_NOTIFIED` n'est posé qu'après livraison (B
+    #59170 : un courrier perdu est réessayé au tic suivant, la garde durable
+    restant seule)."""
+    if not head:
+        return False
+    if item is not None and any(
+            note.startswith(MARK_NOTIFIED + head) for note in marks(item)):
+        return True
+    branch = str((item or {}).get("branch") or branch)
+    origin = ("composition lue sur %s" % base[:12]) if base else (
+        "refus hors composition")
+    detail = " (%s, %s)" % (described, origin) if described else " (%s)" % origin
+    body = ("#%d : tête %s de la branche %s portée par un contenu propre hors "
+            "composition%s : le tic horaire ne recompose ni ne publie cette "
+            "tête, elle est laissée au pilote (#11292)."
+            % (carrier, head[:12], branch, detail))
+    if extra:
+        body += "\n\n%s" % extra
+    if not ctx.mail(ctx.pilot, carrier, body):
+        return False
+    ctx.note(carrier, MARK_NOTIFIED + head + detail)
+    return True
+
+
 def manual_head_left(ctx: Context, item: dict, sha: str) -> str:
     """#11292 (récidive de #11271) : une tête portée par un contenu propre
     hors composition n'est ni recomposée ni republiée par le tic ; elle est
-    laissée au pilote, une fois par tête (courrier, puis marque après
-    livraison), sans paquet-auto relancé ni lot d'empreinte §16. Une garde
-    déjà posée (tête gelée ou distante) s'applique sans relire le manifeste."""
+    laissée au pilote (garde durable par tête, courrier réessayé jusqu'à
+    accusé), sans paquet-auto relancé ni lot d'empreinte §16. Une garde déjà
+    posée (tête gelée ou distante) s'applique sans relire le manifeste."""
     carrier = int(item["id"])
     guarded = _manual_guard(ctx, item, sha)
     if guarded:
+        manual_notice(ctx, carrier, item, guarded)
         return ("#%d : tête %s portée par un contenu propre hors composition, "
                 "laissée au pilote (#11292)" % (carrier, guarded[:12]))
     if not sha:
@@ -2872,16 +2901,11 @@ def manual_head_left(ctx: Context, item: dict, sha: str) -> str:
         return ""
     described = ", ".join("%s « %s »" % (commit[:12], subject)
                           for commit, subject in commits[:3])
-    if (not any(note.startswith(MARK_MANUAL + sha) for note in marks(item))
-            and ctx.mail(ctx.pilot, carrier,
-                         "#%d : tête %s de la branche %s portée par un contenu "
-                         "propre hors composition (%s, composition lue sur %s) : "
-                         "le tic horaire ne recompose ni ne publie cette tête, "
-                         "elle est laissée au pilote (#11292)."
-                         % (carrier, sha[:12], item.get("branch"),
-                            described, base[:12]))):
+    if not any(note.startswith(MARK_MANUAL + sha) for note in marks(item)):
         ctx.note(carrier, MARK_MANUAL + sha + " (composition lue sur %s)"
                  % base[:12])
+    manual_notice(ctx, carrier, item, sha, branch=str(item.get("branch") or ""),
+                  base=base, described=described)
     return ("#%d : tête %s portée par un contenu propre hors composition (%s), "
             "laissée au pilote (#11292)" % (carrier, sha[:12], described))
 
