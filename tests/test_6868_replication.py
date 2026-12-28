@@ -195,6 +195,15 @@ elif "coalesce(invalidation_reason" in q and "SELECT slot_name, active, wal_stat
     for ligne in slots():
         raison = ligne[3] if len(ligne) > 3 else ""
         print("|".join([ligne[0], ligne[1], ligne[2], raison]))
+elif "active ||" in q and "coalesce(invalidation_reason" in q:
+    # PostgreSQL 17 concatène le booléen en texte « true »/« false » : le
+    # témoin reproduit ce piège vu en relecture (#11289).
+    nom = re.search(r"slot_name = '([^']+)'", q).group(1)
+    for ligne in slots():
+        if ligne[0] == nom:
+            raison = ligne[3] if len(ligne) > 3 else ""
+            actif = "true" if ligne[1] == "t" else "false"
+            print(actif + "|" + raison)
 elif "coalesce(invalidation_reason" in q and "slot_name = '" in q:
     nom = re.search(r"slot_name = '([^']+)'", q).group(1)
     for ligne in slots():
@@ -1974,6 +1983,7 @@ os.execv({vrai_stat!r}, ["stat"] + args)
         self.assertIn("slot ameesh_agents_2 invalidé sur manaty-mesh-1",
                       resultat.stderr)
         self.assertIn("invalidation_reason=wal_removed", resultat.stderr)
+        self.assertIn("actif=f", resultat.stderr)
         self.assertNotIn("pg_basebackup ", self.journal_texte())
 
     # --- pg_rewind -----------------------------------------------------------

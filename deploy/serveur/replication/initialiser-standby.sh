@@ -96,7 +96,7 @@ fi
 [[ $source_recovery == f ]] \
   || die "source $SOURCE_NOM est en récupération : une base backup se prend sur un primaire"
 slot=$(slot_de "$NOM_LOCAL")
-if ! slot_etat=$(psql_rewind "$SOURCE_HOTE" -tAc "SELECT active || '|' || coalesce(invalidation_reason, '') FROM pg_replication_slots WHERE slot_name = '$slot' AND slot_type = 'physical'"); then
+if ! slot_etat=$(psql_rewind "$SOURCE_HOTE" -tAc "SELECT active, coalesce(invalidation_reason, '') FROM pg_replication_slots WHERE slot_name = '$slot' AND slot_type = 'physical'"); then
   die "source $SOURCE_NOM joignable mais la lecture de ses slots a échoué (rôle rewind, pg_hba, pgpass)"
 fi
 [[ -n $slot_etat ]] \

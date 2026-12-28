@@ -522,7 +522,8 @@ def alerts_from_status(cfg, status: dict | None) -> list[dict]:
         out.append(_alert(
             "db_slot_invalidated", len(invalidated), 0,
             "%d replication slot%s invalidated: %s; an invalidated slot no "
-            "longer retains WAL — recreate it reserved and re-seed the standby"
+            "longer retains WAL — recreate it reserved and re-seed any "
+            "physical standby that used it"
             % (len(invalidated), "" if len(invalidated) == 1 else "s",
                ", ".join(_slot_invalidation(s) for s in invalidated)),
             slots=[s.get("name") for s in invalidated]))

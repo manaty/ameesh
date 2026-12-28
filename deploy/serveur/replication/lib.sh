@@ -666,7 +666,7 @@ poser_slots() {
     (( i == IDX_LOCAL )) && continue
     nom=${NOEUDS_NOMS[$i]}
     slot=$(slot_de "$nom")
-    etat=$(psql_local -tAc "SELECT active || '|' || coalesce(invalidation_reason, '') FROM pg_replication_slots WHERE slot_name = '$slot' AND slot_type = 'physical'")
+    etat=$(psql_local -tAc "SELECT active, coalesce(invalidation_reason, '') FROM pg_replication_slots WHERE slot_name = '$slot' AND slot_type = 'physical'")
     if [[ -n $etat ]]; then
       IFS='|' read -r actif raison <<< "$etat"
       if [[ -n $raison ]]; then
