@@ -45,16 +45,22 @@ class MeasureTest(unittest.TestCase):
                 lot(2, age_s=DAY, executor="human:smichea"),
                 {"id": 4, "state": "intake", "app": "ameesh"},  # libre
                 lot(5, app="nexlink"),
-                lot(6, state="in_progress")]
+                lot(6, state="merged"),  # fermé
+                lot(7, state="build", age_s=600),
+                lot(8, state="waiting_human", age_s=300),
+                lot(9, app="acme", state="blocked")]  # projet sans intake
         item = ge.measure(lots, "ameesh", self.now)
-        self.assertEqual(item["count"], 3)
+        # un lot réservé passé en build ou en attente attend toujours
+        # l'exécutant (avis mty-amh-impl-11, gel #59315)
+        self.assertEqual(item["count"], 5)
         self.assertEqual(item["oldest"], 3)
-        self.assertEqual(item["lots"], [3, 2, 1])
-        self.assertEqual(item["executors"], {"bureau": 2, "human:smichea": 1})
+        self.assertEqual(item["lots"], [3, 2, 1, 7, 8])
+        self.assertEqual(item["executors"], {"bureau": 4, "human:smichea": 1})
         self.assertEqual(ge.line(item),
-                         "ameesh : 3 lot(s) réservé(s) (bureau 2, human:smichea 1), "
+                         "ameesh : 5 lot(s) réservé(s) (bureau 4, human:smichea 1), "
                          "plus ancien #3 depuis 3 j 2 h")
-        self.assertEqual(ge.projects_of(lots), ["ameesh", "nexlink"])
+        self.assertEqual(ge.projects_of(lots), ["acme", "ameesh", "nexlink"])
+        self.assertEqual(ge.measure(lots, "acme", self.now)["lots"], [9])
 
     def test_threshold_is_more_than_five_lots_or_older_than_48_hours(self):
         five = [lot(i, age_s=3600) for i in range(1, 6)]
@@ -167,6 +173,17 @@ class BottleneckTaskTest(PgTestCase):
         self.assertEqual(items[0]["oldest"], ids[0])
         self.assertTrue(items[0]["exceeded"])
         self.assertGreaterEqual(items[0]["oldest_age_s"], 3 * DAY - 60)
+
+    def test_a_reserved_lot_out_of_intake_still_counts(self):
+        ids = self.reserved(6, oldest_days=3)
+        self.db.execute("UPDATE work_items SET state = 'build' WHERE id = %s",
+                        (ids[0],))
+        items = ge.report(None, self.db, now=self.now, settings=SETTINGS)
+        self.assertEqual(items[0]["count"], 6)
+        self.assertEqual(items[0]["oldest"], ids[0])
+        out = self.run_pass()
+        self.assertEqual([(g["kind"], g["count"]) for g in out],
+                         [("external_bottleneck", 6)])
 
     def test_cli_prints_the_bilan_line(self):
         # le canon du banc ne déclare pas `file.external_*` : mesure seule,

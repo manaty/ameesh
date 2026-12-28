@@ -5,10 +5,10 @@ Constat du 28/12 : dix lots ameesh réservés au bureau (exécutant externe
 unique, un geste à la fois), le plus ancien de plusieurs semaines, sans que
 rien ne le signale au pilote.
 
-* **Mesure** (`measure`) : par projet, les lots d'intake sans preneur du mesh
-  réservés à un exécutant externe (`file_decoupage.unclaimed_intake` restreint
-  à `external_executor`), leur nombre, l'âge du plus ancien (depuis sa
-  création) et la part de chaque exécutant. Le bilan l'affiche (`line`).
+* **Mesure** (`measure`) : par projet, les lots ouverts réservés à un
+  exécutant externe (intake, build, en attente…), leur nombre, l'âge du plus
+  ancien (depuis sa création) et la part de chaque exécutant. Le bilan
+  l'affiche (`line`).
 * **Seuil** (`exceeded`) : plus de `external_lots` lots, ou le plus ancien
   au-delà de `external_age_s` secondes — bloc `file` de la mécanique du
   canon, clés facultatives (valeurs proposées : 5 et 172800). Sans elles, le
@@ -29,7 +29,7 @@ from __future__ import annotations
 import time
 
 from . import file_decoupage as fd
-from . import storage
+from . import storage, work
 from . import work_lifecycle as lifecycle
 
 #: marque, au journal du lot d'ancrage, de la tâche du jour
@@ -44,11 +44,27 @@ def thresholds(settings=None) -> tuple[int | None, int | None]:
     return (int(lots) if lots else None, int(age) if age else None)
 
 
+def _reserved_open(lot) -> bool:
+    """Un lot ouvert (quel que soit son état : intake, build, en attente…)
+    réservé à un exécutant externe ; hors suivis (#8194), véhicules de
+    paquet (#10969) et sentinelles de découpage."""
+    return bool(str(lot.get("external_executor") or "").strip()
+                and lot.get("state") in work.OPEN_STATES
+                and not lifecycle.is_follow_up(lot)
+                and not fd.is_packet_vehicle(lot)
+                and not fd.is_sentinel_source(lot.get("source")))
+
+
 def reserved(lots: list, project: str, *, exclude=()) -> list:
-    """Les lots d'intake de `project` réservés à un exécutant externe (même
-    lecture que le refus d'épuisement, #11296), triés par id."""
-    return [lot for lot in fd.unclaimed_intake(lots, project, exclude=exclude)
-            if str(lot.get("external_executor") or "").strip()]
+    """Les lots ouverts de `project` réservés à un exécutant externe, triés
+    par id. Un lot réservé passé en build ou en attente attend toujours
+    l'exécutant : il reste compté (avis mty-amh-impl-11, gel #59315)."""
+    from . import projects as projects_mod
+    skip = {int(i) for i in exclude}
+    return sorted((lot for lot in lots or ()
+                   if _reserved_open(lot) and int(lot["id"]) not in skip
+                   and projects_mod.lot_project(lot) == project),
+                  key=lambda lot: int(lot["id"]))
 
 
 def measure(lots: list, project: str, now: float, *, exclude=()) -> dict:
@@ -167,8 +183,7 @@ def projects_of(lots: list) -> list:
     from . import projects as projects_mod
     found = set()
     for lot in lots or ():
-        if (str(lot.get("external_executor") or "").strip()
-                and lot.get("state") == lifecycle.REQUESTED):
+        if _reserved_open(lot):
             project = projects_mod.lot_project(lot)
             if project:
                 found.add(project)
@@ -184,7 +199,7 @@ def report(cfg, db, *, now: float | None = None, lots=None,
            settings=None) -> list:
     """La lecture du bilan : une mesure par projet ayant des lots réservés,
     avec `exceeded` (seuil du canon). Les lots de découpage ouverts n'y
-    entrent pas (jamais réservés, `unclaimed_intake` les écarte)."""
+    entrent pas (jamais réservés, sentinelles écartées)."""
     now = time.time() if now is None else float(now)
     lots = _open_lots(db) if lots is None else lots
     if settings is None:
