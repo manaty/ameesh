@@ -312,14 +312,17 @@ class ExceptionLandingTest(unittest.TestCase):
         ops.queue.return_value = list(rows)
         return mock.patch.object(fire.storage, "of", return_value=mock.Mock(work=ops))
 
-    def test_declared_exception_direct_when_queue_is_known_absent(self):
+    def test_declared_exception_without_declared_project_abstains(self):
+        """Un hôte qui ne déclare pas le projet ne peut pas se fier à une file
+        vide : #2256 interdit la fusion directe par défaut."""
         cfg = types.SimpleNamespace(radar={})
         with self._rows():
             path, why = fire.exception_landing(cfg, object(), None, None,
                                                "manaty/nexlink", self.EXC)
-        self.assertEqual(path, "direct", why)
+        self.assertEqual(path, "unknown", why)
         self.assertIn("gh pr merge --merge --match-head-commit %s" % A, why)
         self.assertIn("packet exception incident", why)
+        self.assertIn("from a host declaring the project", why)
 
     def test_declared_exception_with_missing_project_land_is_direct(self):
         cfg = types.SimpleNamespace(radar={"projects": {"nexlink": {
@@ -330,10 +333,22 @@ class ExceptionLandingTest(unittest.TestCase):
                                                "manaty/nexlink", self.EXC)
         self.assertEqual(path, "direct", why)
 
+    def test_declared_exception_with_queue_project_stays_in_queue(self):
+        cfg = types.SimpleNamespace(radar={"projects": {"nexlink": {
+            "repo": "/srv/nexlink", "github": "manaty/nexlink", "target": "develop",
+            "land": "local", "gates": ["true"]}}})
+        project = fire._project(cfg, None, "manaty/nexlink")
+        with self._rows():
+            path, why = fire.exception_landing(cfg, object(), project, None,
+                                               "manaty/nexlink", self.EXC)
+        self.assertEqual(path, "queue", why)
+
     def test_declared_exception_names_expected_gesture_when_queue_unreadable(self):
-        cfg = types.SimpleNamespace(radar={})
+        cfg = types.SimpleNamespace(radar={"projects": {"nexlink": {
+            "repo": "/srv/nexlink", "github": "manaty/nexlink", "target": "develop"}}})
+        project = fire._project(cfg, None, "manaty/nexlink")
         with mock.patch.object(fire.storage, "of", side_effect=RuntimeError("unavailable")):
-            path, why = fire.exception_landing(cfg, object(), None, None,
+            path, why = fire.exception_landing(cfg, object(), project, None,
                                                "manaty/nexlink", self.EXC)
         self.assertEqual(path, "unknown")
         self.assertIn("gh pr merge --merge --match-head-commit %s" % A, why)
@@ -351,9 +366,11 @@ class ExceptionLandingTest(unittest.TestCase):
         self.assertIn("#1467", why)
 
     def test_declared_exception_keeps_queue_when_shared_queue_exists(self):
-        cfg = types.SimpleNamespace(radar={})
+        cfg = types.SimpleNamespace(radar={"projects": {"nexlink": {
+            "repo": "/srv/nexlink", "github": "manaty/nexlink", "target": "develop"}}})
+        project = fire._project(cfg, None, "manaty/nexlink")
         with self._rows({"source": "github.com/manaty/nexlink", "state": "queued"}):
-            path, why = fire.exception_landing(cfg, object(), None, None,
+            path, why = fire.exception_landing(cfg, object(), project, None,
                                                "manaty/nexlink", self.EXC)
         self.assertEqual(path, "queue", why)
 

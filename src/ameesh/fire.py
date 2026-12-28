@@ -27,9 +27,9 @@ l'exécuteur), pour chaque lot ouvert qui porte un feu, **dans cet ordre**
    ou `pr` entre en file ; `land: off` fusionne en direct ; un hôte qui ne
    déclare ni le projet ni sa file s'abstient (`no-land`) au lieu de fusionner
    en direct par défaut — sauf un lot à exception déclarée sur la tête gelée
-   (`packet-exception incident|unblock`, #11275) : sa voie déterministe est
-   la fusion directe du §2, `gh pr merge --match-head-commit <sha>`, hors
-   paquet ;
+   (`packet-exception incident|unblock`, #11275) sur un hôte qui déclare le
+   projet : sa voie déterministe est la fusion directe du §2,
+   `gh pr merge --match-head-commit <sha>`, hors paquet ;
 5. la PR manquante est alors ouverte (mode GitHub) ou le lot entre dans la
    file de fusion (`merge_queue.enter`, Nexlink), une fois les portes vertes ;
 6. en mode GitHub, la fusion est **faite par ce passage**, sous
@@ -598,12 +598,14 @@ def exception_landing(cfg, db, project, repo: str | None, slug: str | None,
     le lot du paquet (canon §11 bis) : le geste du canon §2 est la fusion
     directe sur la tête exacte (`gh pr merge --merge --match-head-commit
     <tête gelée>`), jamais une attente muette d'un paquet. La voie est
-    `direct` dès que l'absence de file partagée est établie (`_queue_declared`
-    rend False) et que l'hôte n'est pas dans le cas #1467 d'un profil radar
-    qui déclare d'autres projets sans celui du lot. Une file partagée déjà
-    présente garde `queue` ; une file illisible, des conditions de dépôt
-    illisibles ou un profil étranger gardent `unknown` en nommant le geste
-    attendu."""
+    `direct` seulement quand le projet est **déclaré sur cet hôte** et que sa
+    voie n'est pas `local`/`pr` (qui passent par la file), avec l'absence de
+    file partagée établie (`_queue_declared` rend False) ; un hôte sans
+    projet pour ce dépôt garde `unknown` (garde #2256 : une file vide ne
+    prouve pas que le dépôt n'est pas en file ailleurs). Une file partagée
+    déjà présente garde `queue` ; une file ou des conditions de dépôt
+    illisibles gardent `unknown` en nommant le geste attendu et l'hôte qui
+    peut l'exécuter."""
     kind = str((exception or {}).get("exception") or "exception").strip()
     sha = str((exception or {}).get("sha") or "").strip().lower()
     reason = str((exception or {}).get("reason") or "").strip()
@@ -617,13 +619,26 @@ def exception_landing(cfg, db, project, repo: str | None, slug: str | None,
     except merge_queue.QueueError as exc:
         return "unknown", (
             "%s: cannot read repository landing conditions (%s); expected gesture %s "
-            "from a host that can read them" % (why_exc, exc, gesture))
-    if declared and project is None:
+            "from a host declaring the project that can read them"
+            % (why_exc, exc, gesture))
+    if project is None:
+        if declared:
+            return "unknown", (
+                "%s: this host declares radar.projects (%s) but none matches %s — its "
+                "landing conditions are not this repository's (#1467/#2120); expected "
+                "gesture %s from a host declaring the project"
+                % (why_exc, ", ".join(sorted(declared)), slug or repo or "this lot",
+                   gesture))
         return "unknown", (
-            "%s: this host declares radar.projects (%s) but none matches %s — its "
-            "landing conditions are not this repository's (#1467/#2120); expected "
-            "gesture %s from a host declaring the project"
-            % (why_exc, ", ".join(sorted(declared)), slug or repo or "this lot", gesture))
+            "%s: this host declares no radar.projects entry for %s: its landing mode "
+            "is unknown and an empty queue does not prove land=off (#2256); refusing "
+            "a direct merge; expected gesture %s from a host declaring the project"
+            % (why_exc, slug or repo or "this lot", gesture))
+    if getattr(project, "land", "off") != "off":
+        return "queue", (
+            "%s: project %s declares land=%s: its landing path is the queue"
+            % (why_exc, getattr(project, "name", "?") or "?",
+               getattr(project, "land", "off")))
     queued = _queue_declared(db, repo, slug)
     if queued:
         return "queue", (
@@ -632,8 +647,9 @@ def exception_landing(cfg, db, project, repo: str | None, slug: str | None,
     if queued is None:
         return "unknown", (
             "%s: cannot establish the absence of a shared queue for %s: refusing a "
-            "direct merge; expected gesture is %s from a host that establishes it "
-            "(or queue the lot)" % (why_exc, slug or repo or "this lot", gesture))
+            "direct merge; expected gesture is %s from a host declaring the project "
+            "that establishes it (or queue the lot)"
+            % (why_exc, slug or repo or "this lot", gesture))
     return "direct", (
         "%s: canon §2 exact-head direct merge (%s) outside the packet"
         % (why_exc, gesture))
