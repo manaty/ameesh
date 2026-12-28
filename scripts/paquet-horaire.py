@@ -4465,6 +4465,9 @@ def main(argv: list[str] | None = None) -> int:
               "ou déjà chargée ailleurs (%s) : aucun geste" % (TREE_SRC, loaded),
               file=sys.stderr)
         return 1
+    # #11312 : les `gh` du tic (hors shim des tours) sont consignés
+    from ameesh.github_usage import install_spawn_journal
+    install_spawn_journal()
     if args.command in ("pause", "resume", "status"):
         return main_pause(args)
     repo = Path(args.repo).resolve()
