@@ -19,7 +19,8 @@ Chaque part reste bornée à 60 minutes : une part admise avant 06Z libère son
 runner avant 07Z, loin des coupures de staging.
 
 Le nocturne n'exécute que quatre parts psql simultanément, sur seize parts
-au total. Toute exécution `psql-full` est routée vers `ubuntu-latest` : la
+au total. Toute exécution `psql-full` est routée vers l'image hébergée
+épinglée `ubuntu-24.04` (#11276) : la
 nocturne ne prend **aucun** runner de la flotte, et le paquet de 24 parts
 garde les 24 runners. Le dépôt est public et les runners standard hébergés
 sont gratuits ; quatre jobs à la fois restent sous le plafond de 20 jobs

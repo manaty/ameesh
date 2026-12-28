@@ -4,8 +4,9 @@
 Le `runs-on` des jobs Linux de `.github/workflows/tests.yml` choisit entre
 trois destinations : `ameesh-ci` (runs ordinaires), `ameesh-ci-pool` (runs
 prioritaires : paquet, release, lot marqué déblocage/incident, interrupteur
-`vars.AMEESH_CI_PRIO` à `on`) et `ubuntu-latest` (PR d'une fourche, comme
-avant). Ce module lit les expressions du workflow sans PyYAML (absent du venv
+`vars.AMEESH_CI_PRIO` à `on`) et l'image hébergée épinglée `ubuntu-24.04`
+(PR d'une fourche, poussée main de repli, nocturne psql, comme avant). Ce
+module lit les expressions du workflow sans PyYAML (absent du venv
 de la CI) et les évalue avec un petit interpréteur du sous-ensemble
 d'expressions GitHub qu'elles emploient (`&&`/`||` qui rendent un opérande,
 `==`/`!=`, `!`, `startsWith`, `contains`, `fromJSON`, chemins de contexte) :
@@ -13,8 +14,9 @@ le routage est vérifié sur l'expression réellement livrée, pas sur une copie
 
 Garanties : la même expression sur chaque job Linux ; interrupteur absent ou
 éteint = comportement d'avant pour tous les runs ; aucune destination hébergée
-autre que `ubuntu-latest` pour une fourche ; l'interrupteur n'apparaît dans
-aucun `if:` (le routage ne décide ni d'un saut ni d'un check requis).
+autre que l'image épinglée `ubuntu-24.04` pour une fourche ; l'interrupteur
+n'apparaît dans aucun `if:` (le routage ne décide ni d'un saut ni d'un check
+requis).
 """
 from __future__ import annotations
 
@@ -28,7 +30,7 @@ WORKFLOW = ROOT / ".github" / "workflows" / "tests.yml"
 
 ORDINARY = ["self-hosted", "linux", "ameesh-ci"]
 POOL = ["self-hosted", "linux", "ameesh-ci-pool"]
-HOSTED = "ubuntu-latest"
+HOSTED = "ubuntu-24.04"
 
 _JOB = re.compile(r"^  ([A-Za-z0-9_-]+):\s*$")
 _RUNS_ON = re.compile(r"^    runs-on:\s*(.*)$")
@@ -301,13 +303,13 @@ class RunsOnTest(unittest.TestCase):
         # Le littéral reste épinglé : toute dérive de l'image est vue.
         self.assertEqual(self.jobs["platform-macos"], "macos-26-intel")
         # #3380: the optional interpreter smoke runs on GitHub, outside the fleet.
-        self.assertEqual(self.jobs["python314"], "ubuntu-latest")
+        self.assertEqual(self.jobs["python314"], "ubuntu-24.04")
         # #10451: the early stop of a packet runs no repository code and must
         # not queue behind the parts it cancels in the saturated pool.
-        self.assertEqual(self.jobs["arret-anticipe"], "ubuntu-latest")
+        self.assertEqual(self.jobs["arret-anticipe"], "ubuntu-24.04")
         # #10682: the conclusion gate is hosted too: it must not take one of
         # the 24 runners whose slots it keeps free for the previous run.
-        self.assertEqual(self.jobs["attente"], "ubuntu-latest")
+        self.assertEqual(self.jobs["attente"], "ubuntu-24.04")
 
     def test_switch_off_keeps_previous_routing(self):
         for vars_ in ({}, {"AMEESH_CI_PRIO": "off"}, {"AMEESH_CI_PRIO": ""},
@@ -378,13 +380,33 @@ class RunsOnTest(unittest.TestCase):
     def test_no_other_destination(self):
         """Only the known destinations: no paid hosted fallback.
 
-        #10180 : `ubuntu-latest` pour le repli d'une PR de fourche et la voie
-        `psql-full` du nocturne (dépôt public, runners standard gratuits, hors
-        de la flotte). #11077 : il porte aussi la poussée main de repli, qui ne
-        doit jamais retenir les parts d'un paquet. Aucune autre destination.
+        #10180 : `ubuntu-24.04` (image épinglée, #11276) pour le repli d'une
+        PR de fourche et la voie `psql-full` du nocturne (dépôt public,
+        runners standard gratuits, hors de la flotte). #11077 : il porte aussi
+        la poussée main de repli, qui ne doit jamais retenir les parts d'un
+        paquet. Aucune autre destination.
         """
-        self.assertEqual(self.expr.count("ubuntu-latest"), 3)
-        self.assertNotRegex(self.expr, r"macos|windows|ubuntu-\d|large|xl")
+        self.assertEqual(self.expr.count(HOSTED), 3)
+        self.assertNotRegex(self.expr, r"macos|windows|large|xl")
+        self.assertEqual(set(re.findall(r"ubuntu-[0-9A-Za-z.]+", self.expr)),
+                         {HOSTED})
+
+    def test_hosted_ubuntu_image_is_pinned(self):
+        """#11276 : image hébergée épinglée, jamais `ubuntu-latest`.
+
+        Le changement d'image d'`ubuntu-latest` vers 26.04 n'avait été vu que
+        par un main rouge de la suite hébergée (pg_dump 18, python3 sans
+        PyYAML). Le littéral explicite rend toute dérive de l'image visible :
+        une migration se fait par une PR, pas sous un run de repli.
+        """
+        text = WORKFLOW.read_text(encoding="utf-8")
+        self.assertNotIn("ubuntu-latest", text)
+        self.assertEqual(set(re.findall(r"ubuntu-[0-9A-Za-z.]+", text)),
+                         {HOSTED})
+        for job in ("python314", "arret-anticipe", "attente"):
+            self.assertEqual(self.jobs[job], HOSTED, job)
+        for job, expr in self.jobs.items():
+            self.assertNotIn("ubuntu-latest", expr, job)
 
     def test_nightly_psql_is_hosted_off_the_fleet(self):
         """#10180 : une exécution `psql-full` (le nocturne) ne demande aucun

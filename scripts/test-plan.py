@@ -3223,7 +3223,7 @@ def make_plan(event: str, card: dict | None, now: datetime.datetime | None = Non
             pending[driver] = (selected, n, weighed)
     dealt: dict[str, list[tuple[str, float]]] = {}
     #: #11077 : la poussée sur main qui refait la suite complète (arbre non
-    #: qualifié) tourne hébergée (`ubuntu-latest`, hors flotte de 24 runners) :
+    #: qualifié) tourne hébergée (`ubuntu-24.04` épinglée, hors flotte de 24 runners) :
     #: elle ne retient plus les parts d'un paquet ni les places de conclusion,
     #: n'est ni routée par hôte ni classée prioritaire du pool ; le plan garde
     #: ses 12 + 12 parts égales.

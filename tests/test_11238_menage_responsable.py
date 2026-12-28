@@ -78,6 +78,75 @@ class KeptWorktreeResponsibleTest(PgTestCase):
         self.assertEqual(len(self.db.query(
             "SELECT id FROM agent_mailbox WHERE recipient = %s", ("a1",))), 1)
 
+    def _lot_garde_retire(self, main: str, name: str) -> tuple[int, str]:
+        lot = int(work.add(self.db, title="lot gardé", app="ameesh")["id"])
+        work.assign(self.db, lot, "a1")
+        branch = "lot/%d-%s" % (lot, name)
+        wt = self._suivi(main, "lot-%d-%s" % (lot, name), lot=lot, branch=branch)
+        with open(os.path.join(wt, "wip.txt"), "w") as out:
+            out.write("travail local\n")
+        work.close(self.db, lot, abandoned=True)
+        self.db.execute("UPDATE agent_registry SET retired_at = now() WHERE name = %s",
+                        ("a1",))
+        return lot, wt
+
+    def test_retired_assignee_falls_back_to_pilot_once(self):
+        """#11279 : l'assigné retiré n'est plus relancé à chaque passage
+        (261 RecipientRetired sur 24 h) : l'avis part une fois au pilote."""
+        main = _repo(self.tmp)
+        _lot, wt = self._lot_garde_retire(main, "retire")
+        now = time.time() + 2 * 3600
+        with mock.patch("ameesh.alert_briefs.project_pilots",
+                        return_value=["pilote-projet"]):
+            for step in range(3):
+                report = menage.run_pass(self.cfgl, self.db, menage.Policy(),
+                                         host="pc", actor="t", now=now + 60 * step)
+                self.assertFalse(any(e.get("action") == "notify_failed"
+                                     for e in report["entries"]), report["entries"])
+        rows = self.db.query(
+            "SELECT recipient, body FROM agent_mailbox WHERE recipient = %s",
+            ("pilote-projet",))
+        self.assertEqual(len(rows), 1)
+        self.assertIn("a1, agent du lot, est retiré", rows[0]["body"])
+        self.assertIn(wt, rows[0]["body"])
+
+    def test_retired_assignee_notice_goes_to_live_successor(self):
+        main = _repo(self.tmp)
+        _lot, wt = self._lot_garde_retire(main, "heritier")
+        registry.upsert(self.db, "a2", harness="claude", host="pc",
+                        cwd=os.path.join(self.tmp, "a2"))
+        now = time.time() + 2 * 3600
+        with mock.patch("ameesh.undeliverable.successor", return_value=["a2"]):
+            report = menage.run_pass(self.cfgl, self.db, menage.Policy(), host="pc",
+                                     actor="t", now=now)
+        self.assertTrue(any(e.get("action") == "owner_notified" and
+                            e.get("agent") == "a2" for e in report["entries"]))
+        rows = self.db.query(
+            "SELECT body FROM agent_mailbox WHERE recipient = %s", ("a2",))
+        self.assertEqual(len(rows), 1)
+        self.assertIn("successeur de a1", rows[0]["body"])
+
+    def test_retired_refusal_at_send_is_recorded_once(self):
+        """Course : retiré entre la lecture et le dépôt → consigné une fois."""
+        main = _repo(self.tmp)
+        lot = int(work.add(self.db, title="lot gardé", app="ameesh")["id"])
+        work.assign(self.db, lot, "a1")
+        wt = self._suivi(main, "lot-%d-course" % lot, lot=lot,
+                         branch="lot/%d-course" % lot)
+        with open(os.path.join(wt, "wip.txt"), "w") as out:
+            out.write("travail local\n")
+        work.close(self.db, lot, abandoned=True)
+        now = time.time() + 2 * 3600
+        with mock.patch("ameesh.mail.send",
+                        side_effect=storage.RecipientRetired("a1 is retired")) as send:
+            first = menage.run_pass(self.cfgl, self.db, menage.Policy(), host="pc",
+                                    actor="t", now=now)
+            menage.run_pass(self.cfgl, self.db, menage.Policy(), host="pc",
+                            actor="t", now=now + 60)
+        self.assertTrue(any(e.get("action") == "owner_retired" and e.get("path") == wt
+                            for e in first["entries"]))
+        self.assertEqual(send.call_count, 1)
+
     def test_orphan_without_lot_notifies_the_project_pilot(self):
         main = _repo(self.tmp)
         wt = self._suivi(main, "orphelin-sans-lot", branch="brouillon-sans-lot")
