@@ -185,8 +185,11 @@ dans le canon :
   noms du profil.
 * `external_consumers: ["autre-mesh"]` (facultatif, `api_key_env`, #11119) :
   libellés courts des consommateurs **connus** de la même clé hors du grand
-  livre de ce mesh (un autre mesh, un outil de l'opérateur). Quand la dépense
-  comptée est sous la baisse des soldes, `budget_drift` les nomme et ne
+  livre de ce mesh (un autre mesh, un outil de l'opérateur). La déclaration
+  ne vaut que pour la série de soldes de CE compte (relevés à son nom, ou
+  adoptés par `adopts_unnamed`) ; une série sans compte ou plusieurs séries
+  ne sont jamais expliquées par elle. Quand la dépense comptée de cette série
+  est sous la baisse de ses soldes, `budget_drift` les nomme et ne
   renvoie plus vers le barème ni vers un trou de comptage ; l'alerte reste
   émise, chiffres et heures compris (un vrai trou s'y ajouterait). Seule une
   clé dédiée par mesh sépare les deux dépenses. Un surcompte n'est jamais

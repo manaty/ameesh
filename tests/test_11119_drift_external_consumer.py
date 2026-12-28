@@ -13,11 +13,18 @@ from ameesh import accounts, exploitation
 from tests.test_10370_budget_drift_hours import H, START, NOW, STEP, diffuse_scenario, scenario
 
 
-def config(external=("autre-mesh",)):
-    profile = {"name": "compte-a", "type": "api_key_env", "key_env": "TEST_KEY"}
+def config(external=("autre-mesh",), *, adopt=True, other=False):
+    profile = {"name": "compte-a", "type": "api_key_env", "key_env": "TEST_KEY",
+               "adopts_unnamed": adopt}
     if external is not None:
         profile["external_consumers"] = list(external)
-    return SimpleNamespace(accounts={"deepseek": [profile]})
+    profiles = [profile]
+    if other:
+        # la déclaration porte sur un autre compte que la série comparée
+        profile.pop("external_consumers", None)
+        profiles.append({"name": "compte-b", "type": "api_key_env", "key_env": "OTHER_KEY",
+                         "external_consumers": list(external or ())})
+    return SimpleNamespace(accounts={"deepseek": profiles})
 
 
 def drift(rows, costs, cfg):
@@ -52,6 +59,27 @@ class ExternalConsumerTest(unittest.TestCase):
         [alert] = drift(rows, costs, config(external=None))
         self.assertNotIn("external_consumers", alert)
         self.assertIn("possible spend outside the ledger", alert["detail"])
+
+    def test_declaration_sur_un_autre_compte_n_explique_rien(self):
+        # revue cx2 (B, 28/12) : la série comparée est celle de compte-a ;
+        # une déclaration sur compte-b ne rend pas son écart attendu
+        rows, costs = diffuse_scenario()
+        [alert] = drift(rows, costs, config(other=True))
+        self.assertNotIn("external_consumers", alert)
+        self.assertIn("possible spend outside the ledger", alert["detail"])
+
+    def test_serie_sans_compte_n_est_pas_rattachee(self):
+        # relevés sans nom et aucune adoption : la série n'est le compte de
+        # personne, la déclaration ne s'y applique pas
+        rows, costs = diffuse_scenario()
+        [alert] = drift(rows, costs, config(adopt=False))
+        self.assertNotIn("external_consumers", alert)
+
+    def test_serie_nommee_du_compte_declare(self):
+        rows, costs = diffuse_scenario()
+        rows = [dict(r, account="compte-a") for r in rows]
+        [alert] = drift(rows, costs, config(adopt=False))
+        self.assertEqual(alert["external_consumers"], ["autre-mesh"])
 
     def test_surcompte_reste_le_bareme(self):
         rows, costs = scenario(0.25, 0.25)
