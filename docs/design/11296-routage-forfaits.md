@@ -106,10 +106,14 @@ Au-delà d'un seuil (Q2), l'effet est celui choisi en Q3.
   choisi, et seulement pour le travail de lot de l'agent. Tout autre tour reste en
   pause, puis l'agent attend 5 min avant un nouvel essai. Une comptabilité en
   échec ou une garde désactivée n'empruntent jamais.
-- Un tour qui ne change pas de session (processus vivant, déplacement de
+- Un tour qui ne change pas de session de lot (processus vivant, déplacement de
   conversation, politique de session autre que `par-lot`) ne part sous un forfait
-  que pour le travail de lot de l'agent. Sinon il ne part pas, et sa consigne
-  reste à livrer.
+  que pour le travail de lot de l'agent. Avec une politique autre que `par-lot` et
+  sans processus vivant, le lot de l'agent emprunte aussi pendant la pause, et la
+  session tourne avec résumé une fois le tour choisi. Une relecture sous un
+  forfait revient au harnais propre s'il n'est pas en pause. Dans les autres cas,
+  le tour ne part pas et sa consigne reste à livrer. La session gardée sous le
+  forfait n'est alors pas réempruntée avant 5 min : pas de refus à chaque passe.
 - Au retour au harnais propre, la place réservée sous le forfait est retirée :
   l'agent ne bloque plus l'emprunt des autres agents de sa famille.
 - Chaque emprunt et chaque retour sont écrits au journal de l'exécuteur et au fil

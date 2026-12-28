@@ -4947,7 +4947,7 @@ class AgentWorker(threading.Thread):
                         and len(projects_mod.agent_projects(self.agent)) > 1
                         and str(lot) != str((self.agent or {}).get("session_work_item") or ""))
         if self.proc is not None or (self.session_policy() != "par-lot" and not multi_switch):
-            if not self._forfait_early(lot):
+            if not self._forfait_early(lot, switchable=self.proc is None):
                 return dict(spec, lot_switch_failed=True)   # #11298 r2
             if self.proc is None and not lot:
                 # #10829 : hors `par-lot` (politique `taille`), le tour sans lot
@@ -6743,6 +6743,16 @@ class AgentWorker(threading.Thread):
                 or harness not in account_turn.forfait_first_harnesses(self.cfg)
                 or not self.current_session()):
             return raison
+        refus = getattr(self, "_forfait_paused_refused", None)
+        if refus is not None and time.monotonic() - refus < self.FORFAIT_PAUSED_RETRY_S:
+            # r3 (avis de mty-amh-docs-01) : un tour vient d'être refusé sous
+            # ce forfait (relecture, tour sans lot) ; pas de réemprunt à
+            # chaque passe, le harnais propre décide jusqu'au prochain essai
+            account_turn.release_forfait(
+                self, "turn refused under forfait %s: own harness until the "
+                      "next try" % harness, harness=harness)
+            self._account = self._own_account
+            return raison
         try:
             from . import accounts as accounts_mod
             compte = account_turn.session_account(
@@ -6755,7 +6765,8 @@ class AgentWorker(threading.Thread):
                                        underused=False, probe=True):
             return ""
         account_turn.release_forfait(
-            self, "forfait %s no longer under its non-critical threshold" % harness)
+            self, "forfait %s no longer under its non-critical threshold" % harness,
+            harness=harness)
         self._account = self._own_account
         return raison
 
@@ -6843,30 +6854,60 @@ class AgentWorker(threading.Thread):
         self._budget_paused = False
         return True
 
-    def _forfait_early(self, lot) -> bool:
+    def _forfait_early(self, lot, *, switchable: bool = False) -> bool:
         """#11298 r2 (avis de mty-amh-docs-01) : les sorties de
-        `rotate_for_lot` sans bascule de session (processus vivant,
+        `rotate_for_lot` sans bascule de session de lot (processus vivant,
         déplacement de conversation, politique hors `par-lot`) ne passent
-        pas par `_forfait_route`. Un tour sous un forfait emprunté n'y part
-        que pour le travail de lot de l'agent ; un essai pendant la pause
-        propre n'y emprunte rien. Sinon le tour ne part pas (sa consigne reste
-        à livrer) : jamais une relecture, un tour sans lot ou un lot fini sous
-        un forfait, ni une session de forfait servie par le harnais propre."""
+        pas par `_forfait_route`. Un tour sous un forfait n'y part que pour le
+        travail de lot de l'agent : jamais une relecture, un tour sans lot ou
+        un lot fini, ni une session de forfait servie par le harnais propre.
+
+        `switchable` (r3, avis de mty-amh-impl-11) : politique hors `par-lot`
+        sans processus vivant. Le tour est choisi : l'essai d'une pause propre
+        emprunte pour le lot de l'agent, et la session tourne avec résumé
+        vers le forfait (`_forfait_rotate`) ; un autre tour sous un forfait
+        y revient au harnais propre s'il n'est pas en pause. Sinon le tour ne
+        part pas (sa consigne reste à livrer)."""
         essai = bool(getattr(self, "_forfait_paused_pending", False))
+        auteur = lot is not None and (
+            account_turn.forfait_borrowing(self) or essai) and self._lot_authored(lot)
         if account_turn.forfait_borrowing(self):
-            if lot is not None and self._lot_authored(lot):
-                return True
+            if auteur:
+                return not switchable or self._forfait_rotate()
             harness = self._borrowed[0]
             self._account = getattr(self, "_own_account", None)
             account_turn.release_forfait(
-                self, "this turn is not lot work of the agent and does not switch "
-                      "session: not started", harness=harness)
+                self, "this turn is not lot work of the agent", harness=harness)
+            if switchable and not getattr(self, "_own_budget_reason", None):
+                if self._forfait_rotate():
+                    return True
         elif not essai:
             return True
+        elif switchable and auteur and account_turn.borrow_forfait(
+                self, probe=True, why="own harness paused: %s" % self._own_budget_reason):
+            self._forfait_paused_pending = False
+            if self._forfait_rotate():
+                return True
+            account_turn.release_forfait(self, "session rotation to the forfait failed")
+            self._account = getattr(self, "_own_account", None)
         self._forfait_paused_pending = False
         self._forfait_paused_refused = time.monotonic()
         self._budget_paused = bool(getattr(self, "_own_budget_reason", None))
         return False
+
+    def _forfait_rotate(self) -> bool:
+        """#11298 r3 : hors `par-lot`, la session courante ouverte sous un
+        autre harnais que celui du tour tourne avec résumé sous son ancien
+        harnais (`account_turn.rotate_harness`, comme `continuity`), une fois
+        le tour choisi. Faux : la rotation n'a pas eu lieu."""
+        session = self.current_session()
+        if not session:
+            return True
+        old = account_turn.session_harness(self)
+        new = self.turn_harness()
+        if old == new:
+            return True
+        return bool(account_turn.rotate_harness(self, old, new, session))
 
     def _lot_authored(self, lot) -> bool:
         """#11298 : le lot est-il assigné à l'agent et encore ouvert ? Une
