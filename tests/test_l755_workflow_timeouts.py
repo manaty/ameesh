@@ -60,7 +60,7 @@ MAX_TIMEOUT_MINUTES = 60
 #: mesurée plus 20 %. La suite a quitté le chemin du paquet (#3198) : elle vit
 #: dans `macos.yml`, nocturne et à la demande, et ne bloque aucune fusion.
 #: #10682 : la porte de conclusion `attente` de `tests.yml`, hébergée
-#: (ubuntu-latest, aucun runner de la flotte), fail-open ; son script est
+#: (ubuntu-24.04 épinglée, aucun runner de la flotte), fail-open ; son script est
 #: borné à 60 min, le job à 65 min (marge du checkout et de la sortie).
 #: Toute autre borne au-dessus du plafond reste refusée.
 TIMEOUT_EXCEPTIONS = {("macos.yml", "suite"): 120, ("tests.yml", "attente"): 65}
