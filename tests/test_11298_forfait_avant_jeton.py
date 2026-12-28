@@ -1,0 +1,198 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""#11298 (décision owner #269949 a) : un agent non critique payé au jeton
+(DeepSeek) emprunte un forfait sous-utilisé pour une session de lot, jamais
+en overage, jamais pour une relecture ; il revient à son harnais pour tout
+autre tour."""
+from __future__ import annotations
+
+from unittest import mock
+
+from ameesh import account_turn, accounts
+
+from .test_l30_accounts import _Base
+
+CODEX_SOUS_UTILISE = {("codex", "primaire")}
+
+
+class _Forfait(_Base):
+    def setUp(self) -> None:
+        super().setUp()
+        account_turn._underused_seen.clear()
+        self.addCleanup(account_turn._underused_seen.clear)
+
+    def worker(self, name="dev1", critical=False, **cfg):
+        self.codex = self._codex_comptes()
+        cfg.setdefault("forfait_first_harnesses", ("codex", "claude"))
+        _runner, worker = self._worker(name, "deepseek", {"codex": self.codex},
+                                       critical_agents=(name,) if critical else (), **cfg)
+        self.addCleanup(worker.watchdog_stop.set)
+        return worker
+
+    def collegue(self, name="dev2"):
+        """Un autre agent DeepSeek sous bail : la famille reste désignable."""
+        _runner, other = self._worker(name, "deepseek", {"codex": self.codex})
+        self.addCleanup(other.watchdog_stop.set)
+        return other
+
+    def sous_utilise(self, comptes=CODEX_SOUS_UTILISE):
+        return mock.patch.object(account_turn, "underused_accounts",
+                                 return_value=set(comptes))
+
+    def lot(self, assignee: str) -> int:
+        return self.db.query("INSERT INTO work_items (title, state, assignee)"
+                             " VALUES ('lot', 'build', %s) RETURNING id",
+                             (assignee,))[0]["id"]
+
+
+class EmpruntTest(_Forfait):
+    def test_le_forfait_sous_utilise_passe_avant_deepseek(self):
+        worker = self.worker()
+        self.collegue()
+        reel = accounts.choose
+        vus = []
+
+        def choose(db, host, harness, items, book, **kw):
+            vus.append((harness, kw.get("critical"), kw.get("margin")))
+            return reel(db, host, harness, items, book, **kw)
+        with self.sous_utilise(), \
+                mock.patch.object(accounts, "choose", side_effect=choose):
+            self.assertTrue(account_turn.borrow_forfait(worker))
+        self.assertEqual(worker._borrowed[0], "codex")
+        self.assertEqual(worker._account.name, "primaire")
+        self.assertEqual(account_turn._harness(worker), "codex")
+        self.assertTrue(account_turn.forfait_borrowing(worker))
+        # le choix d'un non-critique : réserve des critiques gardée
+        self.assertEqual(vus, [("codex", False, True)])
+        self.assertIn("runs under the forfait codex/primaire", self._fil())
+
+    def test_aucun_overage_n_est_retenu(self):
+        worker = self.worker()
+        self.collegue()
+        refus = accounts.Choice(None, None, reason="account primaire in overage")
+        with self.sous_utilise(), \
+                mock.patch.object(accounts, "choose", return_value=refus):
+            self.assertFalse(account_turn.borrow_forfait(worker))
+        self.assertIsNone(worker._borrowed)
+        self.assertEqual(account_turn._harness(worker), "deepseek")
+
+    def test_un_forfait_qui_n_est_pas_sous_utilise_n_est_pas_emprunte(self):
+        worker = self.worker()
+        self.collegue()
+        with self.sous_utilise(set()):
+            self.assertFalse(account_turn.borrow_forfait(worker))
+        self.assertIsNone(worker._borrowed)
+
+    def test_la_session_ouverte_garde_son_forfait_sans_sous_utilisation(self):
+        worker = self.worker()
+        with self.sous_utilise(set()):
+            self.assertTrue(account_turn.borrow_forfait(
+                worker, harness="codex", account="primaire", underused=False))
+        self.assertEqual(worker._borrowed[0], "codex")
+
+    def test_un_critique_n_emprunte_pas(self):
+        worker = self.worker(critical=True)
+        self.collegue()
+        with self.sous_utilise():
+            self.assertFalse(account_turn.borrow_forfait(worker))
+
+    def test_le_dernier_agent_de_sa_famille_n_emprunte_pas(self):
+        worker = self.worker()
+        with self.sous_utilise():
+            self.assertFalse(account_turn.borrow_forfait(worker))
+        self.assertIsNone(worker._borrowed)
+
+    def test_liste_vide_aucun_emprunt(self):
+        worker = self.worker(forfait_first_harnesses=())
+        self.collegue()
+        with self.sous_utilise():
+            self.assertFalse(account_turn.borrow_forfait(worker))
+
+
+class RoutageDuTourTest(_Forfait):
+    """`AgentWorker._forfait_route` : travail de lot de l'agent ou non."""
+
+    def prepare(self):
+        worker = self.worker()
+        self.collegue()
+        self.assertTrue(worker.budget_ok())
+        self.assertEqual(worker._own_budget_reason, "")
+        return worker
+
+    def test_son_lot_emprunte(self):
+        worker = self.prepare()
+        with self.sous_utilise():
+            self.assertTrue(worker._forfait_route(str(self.lot("dev1"))))
+        self.assertEqual(worker.turn_harness(), "codex")
+
+    def test_une_relecture_n_emprunte_jamais(self):
+        worker = self.prepare()
+        with self.sous_utilise():
+            self.assertTrue(worker._forfait_route(str(self.lot("autre"))))
+        self.assertIsNone(worker._borrowed)
+        self.assertEqual(worker.turn_harness(), "deepseek")
+
+    def test_retour_au_harnais_propre_hors_travail_de_lot(self):
+        worker = self.prepare()
+        with self.sous_utilise():
+            self.assertTrue(worker._forfait_route(str(self.lot("dev1"))))
+            self.assertTrue(worker._forfait_route(None))      # tour sans lot
+        self.assertIsNone(worker._borrowed)
+        self.assertEqual(worker.turn_harness(), "deepseek")
+        self.assertIn("back on its own harness deepseek", self._fil())
+
+    def test_harnais_propre_en_pause_le_tour_hors_lot_ne_part_pas(self):
+        worker = self.prepare()
+        with self.sous_utilise():
+            self.assertTrue(worker._forfait_route(str(self.lot("dev1"))))
+        worker._own_budget_reason = "hourly budget: $10.00 reached"
+        self.assertFalse(worker._forfait_route(str(self.lot("autre"))))
+        self.assertIsNone(worker._borrowed)
+
+    def test_garde_de_budget_non_calculee_rien_ne_change(self):
+        worker = self.worker()
+        self.collegue()
+        with self.sous_utilise():
+            self.assertTrue(worker._forfait_route(str(self.lot("dev1"))))
+        self.assertIsNone(worker._borrowed)
+
+    def test_sans_emprunt_la_decision_de_la_garde_tient(self):
+        """#10172 : un tour de relecture d'exception (allure seule) part avec
+        la pause propre posée ; sans emprunt à quitter, rien ne le retient."""
+        worker = self.prepare()
+        worker._own_budget_reason = "pause (pace)"
+        with self.sous_utilise():
+            self.assertTrue(worker._forfait_route(str(self.lot("autre"))))
+        self.assertIsNone(worker._borrowed)
+
+
+class SessionEmprunteeTest(_Forfait):
+    """`AgentWorker._forfait_keep` : la session du lot garde son forfait tant
+    que son compte est sous le seuil non critique, puis revient au harnais
+    propre (rotation avec résumé par `continuity`)."""
+
+    def session_sous_codex(self):
+        worker = self.worker()
+        worker.write_session_file("session-codex")
+        worker._state_note("session_harness", "codex")
+        return worker
+
+    def test_la_session_garde_son_forfait(self):
+        worker = self.session_sous_codex()
+        with self.sous_utilise(set()):              # plus sous-utilisé : gardé quand même
+            self.assertTrue(worker.budget_ok())
+        self.assertEqual(worker.turn_harness(), "codex")
+        self.assertTrue(account_turn.forfait_borrowing(worker))
+
+    def test_au_seuil_retour_au_harnais_propre(self):
+        worker = self.session_sous_codex()
+        refus = accounts.Choice(None, None, reason="account primaire at threshold")
+        reel = accounts.choose
+
+        def choose(db, host, harness, items, book, **kw):
+            if harness == "codex":
+                return refus
+            return reel(db, host, harness, items, book, **kw)
+        with mock.patch.object(accounts, "choose", side_effect=choose):
+            self.assertTrue(worker.budget_ok())
+        self.assertIsNone(worker._borrowed)
+        self.assertEqual(worker.turn_harness(), "deepseek")

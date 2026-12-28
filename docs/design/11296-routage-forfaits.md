@@ -60,6 +60,47 @@ Au-delà d'un seuil (Q2), l'effet est celui choisi en Q3.
   passe par un login web de l'owner (§10). (b) Coupe : le harnais DeepSeek est mis
   en pause dans le mesh jusqu'à une levée signée.
 
+## Réponse de l'owner (décision #269949, signée le 28/12 à 16:21)
+
+- Q1 : a. Un forfait Claude ou Codex passe d'abord pour tout rôle non critique ;
+  les relectures n'empruntent jamais.
+- Q3 : a. Alerte bloquante : réveil du bureau et du pilote, forfaits forcés d'abord.
+- Q2 : seuil de 3 $ sur 24 h glissantes, mais calculé **hors consommation TPK**.
+  Le mesh TPK (hors mesh, géré par l'owner) partage la clé DeepSeek et dépense
+  environ 13 $ par jour. Sa part doit être identifiée et déduite avant la
+  comparaison au seuil, sans jamais toucher aux agents TPK.
+
+## Mise en œuvre de la règle 1 (lot #11298)
+
+- `forfait_first_harnesses` (configuration de l'hôte, défaut `codex, claude`,
+  variable `AMEESH_FORFAIT_FIRST_HARNESSES`) ; vide : aucun emprunt.
+- Le harnais d'un tour est choisi avant le tour lui-même, par la garde de budget.
+  Le lot du tour n'est connu qu'au passage dans sa session (`rotate_for_lot`). C'est
+  donc là que l'emprunt se décide (`AgentWorker._forfait_route`). Le travail de lot
+  de l'agent est un lot qui lui est assigné et qui n'est pas fini. Ce travail emprunte
+  un forfait sous-utilisé quand il ouvre une session neuve. Il reprend aussi le forfait
+  sous lequel sa session a été mise de côté, si ce forfait est sous son seuil non critique.
+  Les autres tours repartent sous le harnais propre : relecture du lot d'un autre,
+  tour sans lot, lot fini.
+- Pendant la session, la garde de budget garde le forfait
+  (`AgentWorker._forfait_keep`) tant que son compte est sous le seuil non critique.
+  Sinon, `continuity` fait la rotation avec résumé vers le harnais propre.
+- La sous-utilisation est lue par `plan_underused`, sans la liste des agents :
+  seul le compte compte. La lecture est gardée 120 s. Le compte est celui
+  d'un non-critique : `accounts.choose` avec `critical=False` et `margin=True`.
+  Un compte en échec d'authentification n'est jamais retenu, ni un compte au-delà de
+  la fenêtre courte ou de l'enveloppe de facturation.
+- Familles : la porte §2 lit la famille dans les tours. Le registre lit la famille
+  vivante dans `session_harness`. Un agent dont la session est empruntée n'est donc
+  plus désignable dans sa famille propre. Une session neuve n'emprunte que s'il
+  reste un autre agent sous bail de la même famille, dont la session tourne sous
+  ce harnais.
+- Chaque emprunt et chaque retour sont écrits au journal de l'exécuteur et au fil
+  de l'équipe, avec leur raison.
+
+La règle 2 (dépense hors grand livre, alerte bloquante, part TPK déduite) est un lot
+séparé. La part TPK doit d'abord être mesurée sans toucher aux agents TPK.
+
 ## Acceptation
 
 - Test unitaire : avec un forfait Codex sous-utilisé et un agent DeepSeek non critique,

@@ -263,6 +263,182 @@ def fallback(worker, reason: str, limits=None, *, probe: bool = False) -> str:
     return reason
 
 
+#: #11298 (décision owner #269949 a) : durée de vie de la lecture des forfaits
+#: sous-utilisés (`sous_utilisation.plan_underused`) — elle relit jauges et
+#: historique, et l'ouverture d'une session de lot ne la demande qu'une fois
+UNDERUSED_TTL_S = 120.0
+_underused_seen: dict = {}
+
+
+def forfait_first_harnesses(cfg) -> tuple:
+    """#11298 : les harnais au forfait qu'un agent payé au jeton emprunte,
+    dans l'ordre (`forfait_first_harnesses`, défaut Codex puis Claude)."""
+    return tuple(getattr(cfg, "forfait_first_harnesses", None) or ())
+
+
+def forfait_candidate(worker) -> bool:
+    """#11298 règle 1 : l'agent peut-il emprunter un forfait ? Non critique
+    (un critique a son repli, L242b (3)), harnais propre payé au jeton.
+    Descripteurs illisibles : non, dans le doute rien ne change."""
+    own = own_harness(worker)
+    if not own or not forfait_first_harnesses(worker.cfg) or is_critical(worker):
+        return False
+    try:
+        return own in cost_mod.paid_harnesses_of()
+    except Exception:  # noqa: BLE001 - descripteurs illisibles : pas d'emprunt
+        return False
+
+
+def forfait_borrowing(worker) -> bool:
+    """#11298 : le tour en préparation part-il sous un forfait emprunté
+    (règle 1), et non sous le repli d'un critique ?"""
+    return isinstance(getattr(worker, "_borrowed", None), tuple) \
+        and bool(getattr(worker, "_forfait_borrow", False))
+
+
+def underused_accounts(worker, now: float | None = None) -> set:
+    """#11298 : les comptes `(harnais, compte ou None)` qu'`plan_underused`
+    déclare sous-utilisés (perte projetée à la remise à zéro au-dessus du
+    seuil, compte sous son plafond de pause non critique, réserve des
+    critiques déduite). Lu sans la liste des agents : seul le compte compte,
+    pas la tenue des agents de son harnais. Gardé `UNDERUSED_TTL_S`."""
+    from . import sous_utilisation
+    now = time.time() if now is None else now
+    seen = _underused_seen.get(id(worker.db))
+    if seen is not None and now - seen[0] < UNDERUSED_TTL_S:
+        return seen[1]
+    alerts = sous_utilisation.plan_underused(worker.db, [], now, cfg=worker.cfg)
+    found = {(a.get("harness"), a.get("account") or None) for a in alerts}
+    _underused_seen[id(worker.db)] = (now, found)
+    return found
+
+
+def _family_kept(worker, now: float) -> bool:
+    """#11298 règle 1 (4), comme `rebalance` : l'emprunt laisse au moins un
+    autre agent sous bail dont la session vivante est de la famille propre
+    (`registry.live_harness`), pour qu'une relecture de cette famille reste
+    désignable (§2). Registre illisible : non."""
+    own = own_harness(worker)
+    try:
+        rows = registry.overview(worker.db)
+    except db_mod.Unavailable:
+        raise
+    except Exception:  # noqa: BLE001 - registre illisible : pas d'emprunt
+        return False
+    for row in rows:
+        if row.get("name") == worker.name or row.get("status") == "stopped" \
+                or row.get("mode") == "externe" or row.get("harness") != own:
+            continue
+        try:
+            alive = row.get("lease_owner") and float(row.get("lease_expires_ts")) > now
+        except (TypeError, ValueError):
+            alive = False
+        if alive and registry.live_harness(row) == own:
+            return True
+    return False
+
+
+def borrow_forfait(worker, *, harness: str | None = None, account: str | None = None,
+                   underused: bool = True, probe: bool = False, why: str = "") -> bool:
+    """#11298 règle 1 (décision owner #269949 a) : un agent non critique payé
+    au jeton tourne sous un forfait. Rend vrai et pose `worker._borrowed`,
+    `worker._account` et `worker._forfait_borrow` si un harnais retient un
+    compte ; sinon rien ne change.
+
+    `harness`/`account` : garder la session déjà ouverte sous ce harnais et
+    ce compte (la sous-utilisation n'est plus exigée, seul le seuil non
+    critique compte) ; sinon les harnais de `forfait_first_harnesses`, dans
+    l'ordre. `underused` : le compte doit être sous-utilisé
+    (`underused_accounts`) et la famille propre gardée (`_family_kept`) —
+    l'ouverture d'une session de lot.
+
+    Le compte est celui d'un non-critique (`accounts.choose`, `critical=False`,
+    `margin=True` : la réserve des critiques reste, jamais d'overage), hors
+    authentification en échec, sous la fenêtre courte (#3779) et l'enveloppe
+    de son compte de facturation (#1469). Un forfait n'est jamais soumis au
+    plafond payé au jeton du mesh."""
+    from . import account_budget
+    if not forfait_candidate(worker):
+        return False
+    now = time.time()
+    order = (harness,) if harness else forfait_first_harnesses(worker.cfg)
+    paid = set(cost_mod.paid_harnesses_of())
+    under = None
+    for name in order:
+        if not name or name == own_harness(worker) or name in paid:
+            continue
+        try:
+            adapters.adapter_for(name)
+        except Exception:  # noqa: BLE001 - harnais absent de l'hôte : suivant
+            continue
+        try:
+            items = accounts.profiles(worker.cfg, name)
+            book = cost_mod.CostBook(state_dir=worker.cfg.state_dir, db=worker.db,
+                                     tools={worker.name: name})
+            profile = None
+            if items:
+                choice = accounts.choose(
+                    worker.db, worker.cfg.host, name, items, book, agent=worker.name,
+                    critical=False, margin=True, session_account=account,
+                    # sous un harnais emprunté, le tour part sans modèle
+                    model="", cfg=worker.cfg, probe=probe)
+                if choice.profile is None or choice.auth_blocked:
+                    continue
+                if account and choice.profile.name != account:
+                    continue                # la session ne se reprendrait pas
+                profile = choice.profile
+            elif book.pace_exceeded(name):
+                continue
+            label = profile.name if profile else None
+            if underused:
+                if under is None:
+                    under = underused_accounts(worker, now)
+                if (name, label) not in under:
+                    continue
+            if account_window.reason(worker.db, name, label or "",
+                                     exclude_agent=worker.name, profile=profile):
+                continue
+            if profile is not None and account_budget.reason(worker.db, profile):
+                continue
+        except db_mod.Unavailable:
+            raise
+        except Exception as exc:  # noqa: BLE001 - état illisible : suivant
+            _log("[%s] forfait %s unreadable (%s)" % (worker.name, name, exc))
+            continue
+        if underused and not _family_kept(worker, now):
+            _log("[%s] forfait not borrowed: last live %s agent (review family kept)"
+                 % (worker.name, own_harness(worker)))
+            return False
+        worker._borrowed = (name, profile)
+        worker._account = profile
+        worker._forfait_borrow = True
+        shown = "%s/%s" % (name, label or "(default)")
+        if getattr(worker, "_forfait_seen", None) != shown:
+            worker._forfait_seen = shown
+            texte = ("Pay-per-token agent (%s): its lot session runs under the forfait "
+                     "%s (%s), never in overage, reviews excluded (#11298, owner "
+                     "decision #269949 a)." % (own_harness(worker), shown,
+                                               why or "underused forfait"))
+            _log("[%s] %s" % (worker.name, texte))
+            worker._fil_note(texte, meta={"action": "harnais", "type": "forfait-first",
+                                          "harnais": name, "compte": label})
+        return True
+    return False
+
+
+def release_forfait(worker, why: str) -> None:
+    """#11298 : le tour repart sous le harnais propre (retour journalisé)."""
+    worker._borrowed = None
+    worker._forfait_borrow = False
+    if getattr(worker, "_forfait_seen", None):
+        texte = ("Pay-per-token agent back on its own harness %s (was %s): %s (#11298)."
+                 % (own_harness(worker), worker._forfait_seen, why))
+        worker._forfait_seen = None
+        _log("[%s] %s" % (worker.name, texte))
+        worker._fil_note(texte, meta={"action": "harnais", "type": "forfait-return",
+                                      "harnais": own_harness(worker)})
+
+
 def borrowing(worker) -> bool:
     """L242b (3) : le dernier tour lancé est-il parti sous un autre harnais
     que le sien (`turn_harness` de l'état local) ?"""
