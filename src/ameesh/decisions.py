@@ -1971,6 +1971,48 @@ def _last_closed_previous_state(db, lot_id: int, now: float) -> str | None:
     return None
 
 
+def _refresh_return_gate(db, view: dict, *, signed_answer: bool = False) -> None:
+    """Rafraîchit la cible de revue **hors** de la transaction qui rend le lot
+    (#11291).
+
+    La réponse, son rejeu, le retrait et la clôture sur preuve externe
+    s'écrivent dans une transaction qui contient aussi le retour du lot
+    (#3892). `work.move` n'effectue jamais de fetch dans une transaction
+    (#7677) : la porte relisait donc le `origin/<cible>` local du clone. Une
+    cible en retard (develop avancé depuis le dernier fetch du clone) faisait
+    entrer dans le diff des commits déjà fusionnés, classait le lot plus
+    lourdement et refusait le retour en `validated` (ou la restauration en
+    `qa` d'un lot actif relu pendant l'attente) — le lot restait en
+    `waiting_human` sans question ouverte. On fetche ici, avant le `BEGIN` ;
+    la garde de quorum reste relue dans la transaction. Un fetch raté garde la
+    cible locale, plus stricte (#7677)."""
+    if storage.is_remote(db) or db_mod.in_transaction(db):
+        return
+    target = str(view.get("previous_state") or "")
+    question = str(view.get("question") or "")
+    production = "prod-go/" in question or "prod-op/" in question
+    needs_gate = target == "validated" or production or (
+        target in work_lifecycle.ACTIVE
+        and ((signed_answer and bool(view.get("needs_signature")))
+             or (view.get("state") == "answered" and view.get("needs_signature")
+                 and (view.get("answer") or {}).get("proof"))))
+    if not needs_gate:
+        return
+    lot = view.get("lot")
+    if lot is None or not str(lot).isdigit():
+        return
+    try:
+        item = work.get(db, int(lot))
+        if not item or item.get("state") != "waiting_human":
+            return
+        from . import merge_queue
+        merge_queue.review_gate_for_item(
+            db, getattr(db, "cfg", None), item, work.milestones(db, int(lot)),
+            refresh_target=True)
+    except Exception:  # noqa: BLE001 - un rafraîchissement raté garde la cible locale
+        return
+
+
 def _release_lot(db, view: dict, *, actor: str, note: str, replay: bool = False) -> dict:
     """Après la réponse (ou le retrait) : le lot revient à son état d'avant la
     demande s'il attend encore et qu'aucune autre demande ne le tient ; sinon
@@ -2018,6 +2060,7 @@ def _release_lot(db, view: dict, *, actor: str, note: str, replay: bool = False)
     # `waiting_human` et la note le dit (même repli qu'un déplacement refusé).
     allowed = work.development_transitions().get("waiting_human", ())
     refused = None
+    qa_refusal = None
     if item["state"] == "waiting_human" and not others and target \
             and target in allowed:
         try:
@@ -2028,6 +2071,24 @@ def _release_lot(db, view: dict, *, actor: str, note: str, replay: bool = False)
             # #10826 : le refus réel est écrit dans la note, jamais tu
             refused = str(exc) or exc.__class__.__name__
             item = work.get(db, int(lot)) or item
+            # #11291 : un retour en `validated` refusé par la porte (quorum
+            # perdu ou illisible sur la cible fraîche, gel/avis concurrent) ne
+            # laisse pas le lot en `waiting_human` sans question ouverte. Il
+            # revient à `qa`, où la porte se relit et repromeut au quorum
+            # revenu (`sync_validations`) ; le refus réel reste dans la note.
+            if (target == "validated" and "qa" in allowed
+                    and item["state"] == "waiting_human"):
+                try:
+                    work.move(
+                        db, int(lot), "qa",
+                        note="%s — the work item returns to qa: the return to "
+                             "validated was refused (%s); the review gate will be "
+                             "read again" % (note, fil.excerpt(refused, 300)),
+                        actor=actor)
+                    return {"lot": int(lot), "state": "qa", "moved": True, "others": 0}
+                except work.WorkError as qa_exc:
+                    qa_refusal = str(qa_exc) or qa_exc.__class__.__name__
+                    item = work.get(db, int(lot)) or item
     if replay:
         # une réponse identique ne laisse jamais de seconde note sur le lot
         return {"lot": int(lot), "state": item["state"], "moved": False,
@@ -2039,6 +2100,8 @@ def _release_lot(db, view: dict, *, actor: str, note: str, replay: bool = False)
         elif refused is not None:
             suffix = (" — the work item stays in waiting_human: the move to %s was refused (%s)"
                       % (target, fil.excerpt(refused, 300)))
+            if qa_refusal is not None:
+                suffix += "; the move to qa was refused (%s)" % fil.excerpt(qa_refusal, 300)
         elif target and target != "waiting_human":
             suffix = (" — the work item stays in waiting_human: no transition to %s from it"
                       % target)
@@ -2228,6 +2291,7 @@ def _replay_answer(cfg: Config, db, view: dict, *, text: str, option: str | None
         return {"decision": view, "lot": lot, "message_id": message_id,
                 "warning": warning, "replayed": True, "mail_sent": sent}
     after: list = []
+    _refresh_return_gate(db, view)
     with db.transaction() as tx:
         latest = get(tx, view["id"], now) or view
         if not _same_answer(latest, text, option, human):
@@ -2400,6 +2464,9 @@ def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel:
                 "warning": warning, "replayed": False}
 
     after: list = []
+    # #11291 : la cible de revue est rafraîchie hors de la transaction du
+    # retour d'état (la porte ne fetche jamais sous transaction, #7677).
+    _refresh_return_gate(db, view, signed_answer=signed_requested)
     try:
         with db.transaction() as tx:
             production = (prod_go.parse(view["question"], view["options"])
@@ -2802,6 +2869,7 @@ def withdraw(cfg: Config, db, decision_id: int, *, requester: str, why: str | No
         # #3892 : le retrait et la libération du lot sont UNE transaction,
         # comme la réponse ; une panne entre les deux ne laisse plus le lot
         # en waiting_human sans sa demande.
+        _refresh_return_gate(db, view)
         try:
             with db.transaction() as tx:
                 view, lot, closed = close_and_release(tx)

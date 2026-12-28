@@ -425,6 +425,11 @@ CARRIER_CLOSED_RC = 7
 #: branche (h-20261227-13 : fusion de la cible poussée à la main à 22:08
 #: pendant la recomposition automatique de 22:10).
 BRANCH_MOVED_RC = 8
+#: #11292 (récidive de #11271) : une recomposition refuse de perdre des
+#: commits posés en avant sur la branche du paquet (#10517, contenu propre du
+#: pilote). Ce n'est pas une panne du composeur (rc 1, lot d'empreinte §16) :
+#: `paquet-horaire.py` laisse cette tête au pilote.
+FORWARD_COMMITS_RC = 9
 #: #11271 : la marque git d'un bail périmé dans la sortie de `git push`
 LEASE_STALE_MARK = "(stale info)"
 #: #6563 : bail de composition d'un porteur, tenu par un enfant `ameesh work
@@ -764,6 +769,14 @@ class CompositionBusy(PaquetAutoError):
 
 class BranchMoved(PaquetAutoError):
     """#11271 : la branche du paquet a bougé sous le bail de la poussée."""
+
+
+class ForwardCommits(PaquetAutoError):
+    """#11292 : la branche du paquet porte un contenu propre hors composition.
+
+    `--force` refuse de le perdre (#10517) ; `main` sort en
+    `FORWARD_COMMITS_RC` pour que `paquet-horaire.py` laisse cette tête au
+    pilote au lieu d'ouvrir un lot d'empreinte (§16)."""
 
 
 class TargetMoved(PaquetAutoError):
@@ -10256,7 +10269,7 @@ def compose_packet(args: argparse.Namespace) -> int:
                 # elle refuse et le nomme, sauf abandon explicite.
                 ahead = forward_commits(repo, base_sha, remote_sha)
                 if ahead and not getattr(args, "drop_forward", False):
-                    raise InputError(
+                    raise ForwardCommits(
                         "%s porte %d commit(s) hors des unités composées : %s ; "
                         "une recomposition les perdrait (#10517). Les rejouer "
                         "dans un lot (ou sur la tête recomposée), ou relancer "
@@ -11427,6 +11440,11 @@ def main(argv: list[str] | None = None) -> int:
     except InputError as error:
         print("paquet-auto : %s" % error, file=sys.stderr)
         return 2
+    except ForwardCommits as error:
+        # #11292 : contenu propre hors composition sur la branche du paquet ;
+        # le tic laisse cette tête au pilote au lieu d'un rc 1 / empreinte §16.
+        print("paquet-auto : %s" % error, file=sys.stderr)
+        return FORWARD_COMMITS_RC
     except ChainRefused as error:
         print("paquet-auto : tête testée non publiable : %s" % error, file=sys.stderr)
         return PUBLISH_REFUSED
