@@ -44,9 +44,11 @@ create index if not exists agent_mailbox_signed_answer_idx
 -- `ameesh_decision_canonical_json` reproduit `json.dumps(sort_keys=True,
 -- séparateurs ',' et ':', ensure_ascii=False)` : clés triées en ordre
 -- d'octets (convert_to UTF-8), chaînes encodées comme PostgreSQL encode le JSON
--- (to_jsonb(text)::text), nombres et booléens tels quels. Python tronque
--- l'instant `created_ts` arrondi au millième : on vérifie les deux entiers
--- possibles (plancher et plancher+1), ce qui couvre l'arrondi binaire.
+-- (to_jsonb(text)::text), nombres et booléens tels quels.
+-- `ameesh_decision_created_epoch` reproduit exactement la valeur de
+-- `int(float(round(extract(epoch from created_at)::float8, 3)))` calculée par
+-- Python (view_of puis answer_document), y compris l'autre seconde près d'un
+-- changement de seconde (B ameesh-cx2 #269908).
 CREATE FUNCTION ameesh_decision_canonical_json(v jsonb) RETURNS text
 LANGUAGE plpgsql IMMUTABLE
 SET search_path = pg_catalog, pg_temp AS $$
@@ -92,6 +94,69 @@ BEGIN
     RETURN 'null';
 END $$;
 
+-- Un double positif (IEEE 754, transmis par float8send) vaut mantisse * 2^-k :
+-- partie entière mantisse >> k, fraction rem / 2^k. Python arrondit au
+-- millième le plus proche (demi-pair), mais un double binaire n'atteint jamais
+-- exactement 1999/2000 : int(round(x, 3)) vaut whole + 1 si et seulement si
+-- rem * 2000 > 1999 * 2^k. On obtient ainsi la même seconde que Python, sans
+-- accepter l'autre.
+CREATE FUNCTION ameesh_decision_created_epoch(ts timestamptz) RETURNS bigint
+LANGUAGE plpgsql IMMUTABLE
+SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    x double precision;
+    neg boolean := false;
+    raw bytea;
+    bits bigint := 0;
+    i integer;
+    bexp integer;
+    mant bigint;
+    k integer;
+    whole bigint;
+    rem bigint;
+    result bigint;
+BEGIN
+    IF ts IS NULL THEN
+        RETURN 0;
+    END IF;
+    x := extract(epoch from ts)::double precision;
+    IF x = 0 THEN
+        RETURN 0;
+    END IF;
+    IF x < 0 THEN
+        neg := true;
+        x := -x;
+    END IF;
+    IF x < 0.5 THEN
+        RETURN 0;
+    END IF;
+    raw := float8send(x);
+    FOR i IN 0..7 LOOP
+        bits := (bits << 8) | get_byte(raw, i)::bigint;
+    END LOOP;
+    bexp := ((bits >> 52) & 2047)::integer;
+    IF bexp = 0 OR bexp = 2047 THEN
+        RETURN 0;
+    END IF;
+    mant := (bits & ((1::bigint << 52) - 1)) | (1::bigint << 52);
+    k := 1075 - bexp;
+    IF k < 0 THEN
+        result := floor(x)::bigint;
+    ELSE
+        whole := mant >> k;
+        rem := mant - (whole << k);
+        IF rem::numeric * 2000 > 1999::numeric * ((1::bigint << k)::numeric) THEN
+            result := whole + 1;
+        ELSE
+            result := whole;
+        END IF;
+    END IF;
+    IF neg THEN
+        RETURN -result;
+    END IF;
+    RETURN result;
+END $$;
+
 CREATE FUNCTION ameesh_decision_answer_guard() RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp AS $$
@@ -117,11 +182,8 @@ DECLARE
     doc jsonb;
     item jsonb;
     idx bigint;
-    created_epoch double precision;
-    base bigint;
-    candidate bigint;
+    created_value bigint;
     recorded text;
-    ok boolean := false;
 BEGIN
     IF NEW.kind IS DISTINCT FROM 'request' THEN
         RETURN NEW;
@@ -209,33 +271,26 @@ BEGIN
         req := req || jsonb_build_object('checksum_fields', cf);
     END IF;
 
-    created_epoch := coalesce(extract(epoch from NEW.created_at)::double precision, 0.0);
-    base := floor(created_epoch)::bigint;
-    FOR candidate IN SELECT base, base + 1 LOOP
-        doc := jsonb_build_object(
-            'v', 1,
-            'kind', 'ameesh-decision-answer',
-            'decision', to_jsonb(NEW.id),
-            'request', req || jsonb_build_object('created', to_jsonb(candidate)),
-            'answer', to_jsonb(coalesce(a ->> 'text', '')),
-            'option', coalesce(a -> 'option', 'null'::jsonb),
-            'by', to_jsonb(coalesce(a ->> 'by', ''))
-        );
-        IF jsonb_typeof(a -> 'signer') = 'object'
-           AND a -> 'signer' ->> 'by' = 'avatar' THEN
-            doc := doc || jsonb_build_object('signer', a -> 'signer');
-        END IF;
-        IF encode(sha256(convert_to(ameesh_decision_canonical_json(doc), 'UTF8')),
-                  'hex') = recorded THEN
-            ok := true;
-            EXIT;
-        END IF;
-    END LOOP;
-    IF NOT ok THEN
-        RAISE EXCEPTION 'signed answer refused: not a valid signed answer — the signed digest does not match the recorded answer (minimum client version >= 2.43.29 is required for a request carrying checksum fields, #10946); decision #% remains pending.', NEW.id
-            USING ERRCODE = 'check_violation';
+    created_value := ameesh_decision_created_epoch(NEW.created_at);
+    doc := jsonb_build_object(
+        'v', 1,
+        'kind', 'ameesh-decision-answer',
+        'decision', to_jsonb(NEW.id),
+        'request', req || jsonb_build_object('created', to_jsonb(created_value)),
+        'answer', to_jsonb(coalesce(a ->> 'text', '')),
+        'option', coalesce(a -> 'option', 'null'::jsonb),
+        'by', to_jsonb(coalesce(a ->> 'by', ''))
+    );
+    IF jsonb_typeof(a -> 'signer') = 'object'
+       AND a -> 'signer' ->> 'by' = 'avatar' THEN
+        doc := doc || jsonb_build_object('signer', a -> 'signer');
     END IF;
-    RETURN NEW;
+    IF encode(sha256(convert_to(ameesh_decision_canonical_json(doc), 'UTF8')),
+              'hex') = recorded THEN
+        RETURN NEW;
+    END IF;
+    RAISE EXCEPTION 'signed answer refused: not a valid signed answer — the signed digest does not match the recorded answer (minimum client version >= 2.43.29 is required for a request carrying checksum fields, #10946); decision #% remains pending.', NEW.id
+        USING ERRCODE = 'check_violation';
 END $$;
 
 DO $pin$

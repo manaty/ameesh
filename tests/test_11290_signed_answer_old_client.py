@@ -130,6 +130,50 @@ class SignedAnswerOldClientTest(PgTestCase):
         self.assertEqual(work.get(self.db, self.lot["id"])["state"], "waiting_human")
         self.assertFalse(any("answered" in note for note in self.events()))
 
+    def test_sql_guard_accepts_only_python_created_second_at_boundary(self):
+        """B cx2 #269908 : la garde SQL retient exactement la seconde de
+        Python (`int(round(created_ts, 3))`) ; une preuve signée avec l'autre
+        seconde, que l'essai plancher/plancher+1 acceptait, est refusée avant
+        clôture près d'une frontière de seconde."""
+        for stamp in ("2026-01-01T00:00:00.999400+00:00",
+                      "2026-01-01T00:00:00.999500+00:00",
+                      "2026-01-01T00:00:00.999501+00:00"):
+            with self.subTest(stamp=stamp):
+                view = self.ask()
+                self.db.execute(
+                    "UPDATE agent_mailbox SET created_at = %s::timestamptz"
+                    " WHERE id = %s", (stamp, view["id"]))
+                view = decisions.get(self.db, view["id"])
+                expected = int(float(view["created_ts"] or 0))
+                floor_epoch = int(self.db.query(
+                    "SELECT floor(extract(epoch from created_at)::float8)::bigint AS f"
+                    " FROM agent_mailbox WHERE id = %s", (view["id"],))[0]["f"])
+                self.assertIn(expected, (floor_epoch, floor_epoch + 1))
+                other = expected + 1 if expected == floor_epoch else expected - 1
+                helper = int(self.db.query(
+                    "SELECT ameesh_decision_created_epoch(created_at) AS v"
+                    " FROM agent_mailbox WHERE id = %s", (view["id"],))[0]["v"])
+                self.assertEqual(helper, expected)
+                doc = decisions.answer_document(view, "a", "a", ALICE)
+                self.assertEqual(doc["request"]["created"], expected)
+                doc["request"]["created"] = other
+                wrong = authority.hash_artifact(json.dumps(
+                    doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
+                self.assertNotEqual(
+                    wrong, decisions.answer_digest(view, "a", "a", ALICE))
+                with self.assertRaises(db_mod.DbError) as ctx:
+                    self.direct_close(view["id"], self.signed_record(view, wrong))
+                self.assertIn("2.43.29", str(ctx.exception))
+                self.assertEqual(
+                    decisions.get(self.db, view["id"])["state"], "pending")
+                closed = storage.of(self.db).decisions.close(
+                    view["id"], status="answered",
+                    record=self.signed_record(
+                        view, decisions.answer_digest(view, "a", "a", ALICE)))
+                self.assertIsNotNone(closed)
+                self.assertEqual(
+                    decisions.get(self.db, view["id"])["state"], "answered")
+
     def test_reopen_neutralizes_old_reply_and_corrected_answer_delivers_new_mail(self):
         """Cycle complet (B cx2 #269868) : le courrier de la réponse invalide
         est neutralisé à la réouverture ; la réponse corrigée du même humain
