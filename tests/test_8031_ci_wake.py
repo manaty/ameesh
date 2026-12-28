@@ -612,3 +612,78 @@ class CiWakeAdapterTest(PgTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StaleGuardApi(GuardApi):
+    """#11306 : le client partagé sous la réserve de quota (#6649) sert le
+    cache périmé et le dit dans `last_read.stale`, sans lever."""
+
+    def __init__(self):
+        super().__init__()
+        self.stale = False
+        self.last_read = None
+
+    def __call__(self, path):
+        value = super().__call__(path)
+        self.last_read = mock.Mock(stale=self.stale)
+        return value
+
+
+class CiGuardStaleReadTest(PgTestCase):
+    """#11306 (28/12, paquet #11304) : ameesh-ci-1 arrêtée à 13:35, job
+    `cpu-hello (ameesh-ci-1)` en file à 13:39 ; le quota GitHub sous la réserve
+    de 20 % de 13:37 à 13:57 : le relevé de la garde a lu les runners et les
+    runs du cache (ci-1 encore « en ligne ») et les a publiés comme un relevé
+    complet et frais. Le réveil a lu « rien n'attend » pendant 22 min."""
+
+    def setUp(self):
+        super().setUp()
+        for table in ("ci_runner_state", "ci_queue_state", "ci_queue_wait",
+                      "ci_queue_wait_scan", "ci_guard_scan", "ci_guard_run"):
+            self.db.execute("DELETE FROM %s" % table)
+        self.horloge = time.time()
+        self.api = StaleGuardApi()
+        self.logs = []
+
+    def scan(self, **kwargs):
+        self.horloge += ci.GUARD_SCAN_S
+        watcher = ci.Watcher(config.Config(), api=self.api,
+                             clock=lambda: self.horloge,
+                             log=self.logs.append, **kwargs)
+        watcher._guard(self.db, REPO)
+        return storage.of(self.db).ci
+
+    def test_a_stale_cache_read_is_never_published_as_a_fresh_scan(self):
+        labels = ["self-hosted", "linux", "ameesh-ci-pool", "ameesh-ci-1"]
+        self.api.runners = [guard_runner("ameesh-ci-1-1", labels, status="online")]
+        st = self.scan()
+        (before,) = st.wake_queue()
+        # la VM s'arrête ; le cache, lui, la montre encore en ligne, sans le job
+        self.api.stale = True
+        st = self.scan()
+        (after,) = st.wake_queue()
+        self.assertEqual(after["scan_seen_ts"], before["scan_seen_ts"])
+        self.assertEqual(after["seen_ts"], before["seen_ts"])
+        self.assertTrue(any("guard scan incomplete (stale)" in text
+                            for text in self.logs), self.logs)
+        (scan,) = self.db.query(
+            "SELECT complete, reason FROM ci_guard_scan WHERE repo=%s", (REPO,))
+        self.assertEqual((scan["complete"], scan["reason"]), (False, "stale"))
+
+    def test_the_guard_reads_github_at_gate_priority(self):
+        """La garde mesure la file qui réveille les VM CI de la porte de fusion
+        (paquet) : ses quelques lectures passent la réserve de quota."""
+        built = []
+
+        def fake_gh_api(**kwargs):
+            built.append(kwargs.get("priority"))
+            return self.api
+
+        watcher = ci.Watcher(config.Config(), clock=lambda: self.horloge)
+        with mock.patch.object(ci, "gh_api", side_effect=fake_gh_api):
+            reader = watcher._guard_reader()
+        self.assertIs(reader, self.api)
+        self.assertEqual(built, ["gate"])
+        # un client injecté (tests, outillage) sert aussi la garde
+        injected = ci.Watcher(config.Config(), api=self.api)
+        self.assertIs(injected._guard_reader(), self.api)
