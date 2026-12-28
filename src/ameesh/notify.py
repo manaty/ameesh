@@ -1274,6 +1274,16 @@ def _app_notice(alert: dict) -> bool:
     return (alert or {}).get("type") == app_notices.NOTICE_TYPE
 
 
+def _avatar_passive(alert: dict) -> bool:
+    """#11277 : le dépôt chez l'avatar n'attend de lui ni geste ni décision —
+    un constat d'état (`AVATAR_INFO_TYPES`). Une alerte urgente ou critique
+    garde son réveil ; un avis d'application (#9928) s'adresse à l'humain et
+    garde son signal court."""
+    if alert_urgent(alert):
+        return False
+    return alert.get("type") in AVATAR_INFO_TYPES
+
+
 def _render_notice(alert: dict, event: str, now: float) -> Message:
     """#9928 : le message d'un avis one-shot — jamais de « resolved » ni de
     durée d'ouverture : un avis n'a pas d'état, il se dit une fois."""
@@ -2418,6 +2428,15 @@ AVATAR_SIGNAL_S = 5 * 60.0
 #: #10102 : au plus un signal par humain dans cette fenêtre ; il compte les
 #: alertes en attente et nomme leurs types (jamais leur contenu).
 AVATAR_SIGNAL_WINDOW_S = 60 * 60.0
+#: #11277 : un dépôt passif (`_avatar_passive`) est lu au tour suivant de
+#: l'avatar, sans réveil ni signal court ; la route directe ne reprend que
+#: s'il reste non lu après ce délai (celui de la relance des briefs).
+AVATAR_INFO_FALLBACK_S = 6 * 3600.0
+#: #11277 (voie (c), mesh-design 28/12 05:19) : constats d'état sans geste
+#: ni décision de l'avatar (le pilote découpe, réaffecte ou libère) ; ils ne
+#: réveillent pas sa session.
+AVATAR_INFO_TYPES = ("idle_capacity", "plan_underused", "host_underused",
+                     "backlog_empty", "roadmap_exhausted")
 #: intervalle de renouvellement : trois occasions avant l'expiration
 STATE_RENEW_S = STATE_LEASE_S / 3.0
 #: attente maximale du fil de renouvellement au rendu du bail
@@ -5183,6 +5202,9 @@ class Notifier:
                            notice_id=notice_id)
             if alert.get("urgent"):
                 payload["urgent"] = True
+        passive = _avatar_passive(alert)
+        if passive:
+            payload["info"] = True
         if db is None and not self.dry_run:
             entry["status"] = "sans_destinataire"
             self._record("raised", entry, "sans_destinataire", {})
@@ -5215,7 +5237,7 @@ class Notifier:
                 self.delivery_dirty = True
         entry.pop("signal_ts", None)
         entry.update(status="avatar", avatar=avatar, avatar_sent_ts=now,
-                     avatar_fallback=False, channels={})
+                     avatar_fallback=False, avatar_info=passive, channels={})
         self._event(db, "avatar.routed", entry.get("key") or "", alert)
         self._record("raised", entry, "avatar", {})
         return True
@@ -5248,6 +5270,7 @@ class Notifier:
             if (not isinstance(entry, dict) or entry.get("status") != "avatar"
                     or entry.get("avatar_fallback")
                     or entry.get("signal_ts") is not None
+                    or entry.get("avatar_info")
                     or not entry.get("human")):
                 continue
             if now - float(entry.get("avatar_sent_ts") or now) < AVATAR_SIGNAL_S:
@@ -5350,7 +5373,8 @@ class Notifier:
         if entry.get("avatar_fallback"):
             return
         sent = float(entry.get("avatar_sent_ts") or 0.0)
-        if now - sent < AVATAR_FALLBACK_S:
+        if now - sent < (AVATAR_INFO_FALLBACK_S if entry.get("avatar_info")
+                         else AVATAR_FALLBACK_S):
             return
         if (self._avatar_mail_delivered(entry, db)
                 and self._avatar_reachable(entry.get("avatar"), db)):

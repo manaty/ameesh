@@ -196,6 +196,43 @@ class NotifyAvatarRouteTest(PgTestCase):
         self.assertEqual(mail.passive_reason(dict(resolved, sender="ameesh")),
                          "info")
 
+    def test_11277_constat_d_etat_depose_sans_reveil_ni_signal(self):
+        """#11277 (voie (c)) : un constat d'état n'attend de l'avatar ni
+        geste ni décision : dépôt passif, aucun signal court à son humain ;
+        la route directe ne reprend qu'après `AVATAR_INFO_FALLBACK_S`."""
+        self.ncfg = notify.parse_config({
+            "default_human": "human:smichea",
+            "routes": {"human:smichea": ["app"]},
+            "types": ["backlog_empty"],
+        })
+        self.notifier = notify.Notifier(
+            self.cfg, self.ncfg, notify.empty_state(), sender=self.sender,
+            log=lambda text: None, clock=lambda: self.now)
+        alert = {"type": "backlog_empty", "responsible": "human:smichea",
+                 "since": self.now - 1200, "detail": "file vide"}
+        self.notifier.run_pass(self.db, current=[alert])
+        [raised] = [row for row in self.mails("bureau")
+                    if (row["payload"] or {}).get("alert") == "backlog_empty"]
+        self.assertEqual(mail.passive_reason(dict(raised, sender="ameesh")),
+                         "info")
+        self.assertTrue(self.entry()["avatar_info"])
+        self.now += notify.AVATAR_FALLBACK_S + 1.0
+        self.notifier.run_pass(self.db, current=[alert])
+        self.assertEqual(self.sender.sent, [])        # ni signal ni repli
+        self.now += notify.AVATAR_INFO_FALLBACK_S
+        self.notifier.run_pass(self.db, current=[alert])
+        self.assertTrue(self.entry()["avatar_fallback"])
+        self.assertEqual(self.signals(), [])
+        self.assertEqual([name for name, _ in self.sender.sent], ["app"])
+
+    def test_11277_urgence_et_alerte_actionnable_gardent_le_reveil(self):
+        self.assertFalse(notify._avatar_passive(self.alert()))
+        self.assertFalse(notify._avatar_passive(
+            {"type": "decision_overdue", "responsible": "human:smichea"}))
+        self.assertFalse(notify._avatar_passive(
+            {"type": "roadmap_exhausted", "critical": True}))
+        self.assertTrue(notify._avatar_passive({"type": "plan_underused"}))
+
     def test_avatar_arrete_replie_apres_le_delai_et_journalise(self):
         alert = self.alert()          # le `since` ne bouge pas d'une passe à l'autre
         self.notifier.run_pass(self.db, current=[alert])
