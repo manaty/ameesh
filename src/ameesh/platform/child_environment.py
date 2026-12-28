@@ -212,6 +212,10 @@ def install() -> None:
         original(self, args, *values, **kwargs)
 
     protected._ameesh_child_environment = True
+    # #11312 : les `gh` lancés hors shim (exécuteur, minuteries) sont
+    # consignés au journal des gestes ; même porte que la garde ci-dessus.
+    from ..github_usage import install_spawn_journal
+    install_spawn_journal()
     # Patch the boundary method, not the class: existing Popen subclasses
     # (the resident's LeaderPopen) must receive exactly the same protection.
     subprocess.Popen.__init__ = protected
@@ -255,9 +259,6 @@ def managed_entry() -> bool:
     Manual CLI calls and service children stay readable to holder scans.
     """
     install()
-    # #11312 : les `gh` de ce processus hors shim sont consignés (attribution)
-    from ..github_usage import install_spawn_journal
-    install_spawn_journal()
     if os.environ.get("INVOCATION_ID"):
         from .process import _trusted_executor, executor_processes
         if _trusted_executor(os.getpid(), executor_processes):

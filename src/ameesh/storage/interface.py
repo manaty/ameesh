@@ -7865,6 +7865,11 @@ class CiResults(Domain):
         """#5751 : consomme atomiquement une intention de sonde dédiée."""
 
     @abc.abstractmethod
+    def claim_disk_read(self, repo: str, *, now: float, interval_s: float) -> bool:
+        """#11312 : revendique atomiquement le relevé des sondes disque de
+        `repo` : vrai si aucun processus ne l'a fait depuis `interval_s`."""
+
+    @abc.abstractmethod
     def disk_signals(self) -> list[dict]:
         """#5751 : signaux non fiables, uniquement levants, distincts des mesures."""
 

@@ -124,18 +124,38 @@ _SPAWN = {"installed": False, "state_dir": None}
 #: `0` : aucun hook (la suite de tests, qui lance de faux `gh`)
 SPAWN_JOURNAL_ENV = "AMEESH_GH_SPAWN_JOURNAL"
 _CALLER_WORD = __import__("re").compile(r"^[a-z][a-z0-9_-]{0,40}$")
+#: options sans valeur, sautées ; options dont la valeur est un nom d'unité
+#: (`--only ci`, `--pass alerts`), gardée si elle a la forme d'un mot
+_CALLER_FLAGS = frozenset(("--once", "--json", "--dry-run", "--apply", "--fleet",
+                           "--publish", "--reconcile"))
+_CALLER_NAMED = frozenset(("--only", "--pass", "--project"))
 
 
 def _caller_label(argv) -> str:
-    """`ameesh notify ci`, `paquet-horaire.py tick` : le programme et ses trois
-    premiers mots en minuscules, jamais une valeur (option, nombre, chemin)."""
+    """`ameesh notify ci`, `paquet-horaire.py tick` : le programme, ses mots
+    de commande et la valeur des seules options de `_CALLER_NAMED`. Toute
+    autre option arrête l'étiquette : sa valeur (`--password x`, un jeton)
+    n'y entre jamais, ni un positionnel qui n'a pas la forme d'un mot."""
     argv = [str(a) for a in argv or ()]
     if not argv:
         return ""
     words = [os.path.basename(argv[0])]
+    named = False
     for arg in argv[1:]:
         if len(words) > 3:
             break
+        if named:
+            named = False
+            if _CALLER_WORD.match(arg):
+                words.append(arg)
+            continue
+        if arg.startswith("-"):
+            if arg in _CALLER_NAMED:
+                named = True
+                continue
+            if arg in _CALLER_FLAGS:
+                continue
+            break                    # option inconnue : la suite peut être une valeur
         if _CALLER_WORD.match(arg):
             words.append(arg)
     return " ".join(words)[:120]

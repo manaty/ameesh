@@ -12,7 +12,9 @@ import textwrap
 import unittest
 from unittest import mock
 
-from ameesh import github_usage
+from ameesh import ci, ci_disk, github_usage, storage
+
+from .support import PgTestCase
 
 NOW = 499_062 * 3600 + 120  # 2026-12-07T06:02Z
 HOUR = 499_062
@@ -71,7 +73,13 @@ class RecordSpawnTest(unittest.TestCase):
     def test_values_never_reach_the_caller_label(self):
         self.assertEqual(github_usage._caller_label(
             ["/x/paquet-horaire.py", "tick", "--repo", "/home/a/b", "--pilot", "mesh-design"]),
-            "paquet-horaire.py tick mesh-design")
+            "paquet-horaire.py tick")
+        self.assertEqual(github_usage._caller_label(
+            ["ameesh", "login", "--password", "secret", "ghp_" + "a" * 20]), "ameesh login")
+        self.assertEqual(github_usage._caller_label(
+            ["ameesh", "notify", "--once", "--only", "ci"]), "ameesh notify ci")
+        self.assertEqual(github_usage._caller_label(
+            ["ameesh", "role", "run", "mesh-design", "--", "x"]), "ameesh role run mesh-design")
         self.assertEqual(github_usage._caller_label(["ameesh", "work", "show", "11312"]),
                          "ameesh work show")
 
@@ -108,6 +116,48 @@ class AuditHookTest(unittest.TestCase):
             with open(os.path.join(d, "github", names[0]), encoding="utf-8") as fh:
                 rows = [json.loads(line) for line in fh]
         self.assertEqual([r["argv"] for r in rows], [["run", "list"]])
+
+
+class DiskReadBoundTest(PgTestCase):
+    """#11312 : le relevé des sondes disque (jobs et annotations sans ETag)
+    part au plus une fois par `READ_INTERVAL`, même quand chaque minute lance
+    un `notify --once` neuf : le tic suivant ne coûte aucun appel."""
+
+    REPO = "acme/widget"
+
+    def setUp(self):
+        super().setUp()
+        self.db.execute("TRUNCATE ci_disk_state, ci_disk_dispatch")
+
+    def _tick(self, at, calls):
+        watcher = ci.Watcher(self.cfg, clock=lambda: at, log=lambda _t: None)
+
+        def api(path):
+            calls.append(path)
+            return {}
+        watcher.api = api
+        with mock.patch.object(watcher, "discovered_workflows",
+                               return_value=(ci_disk.WORKFLOW,)), \
+                mock.patch.object(watcher, "_dispatch_disk"):
+            watcher._disks(self.db, self.REPO, ("main",))
+
+    def test_fresh_once_processes_share_the_interval(self):
+        now = 1_793_700_000.0
+        calls: list[str] = []
+        self._tick(now, calls)
+        first = len(calls)
+        self.assertGreater(first, 0)
+        for minute in range(1, int(ci_disk.READ_INTERVAL // 60)):
+            self._tick(now + 60 * minute, calls)
+        self.assertEqual(len(calls), first)        # quatre tics suivants : 0 appel
+        self._tick(now + ci_disk.READ_INTERVAL, calls)
+        self.assertEqual(len(calls), 2 * first)
+
+    def test_claim_is_keyed_apart_from_the_dispatch_intent(self):
+        st = storage.of(self.db).ci
+        self.assertTrue(st.claim_disk_read(self.REPO, now=100.0, interval_s=300))
+        self.assertTrue(st.claim_disk_dispatch(self.REPO, now=100.0, interval_s=300))
+        self.assertFalse(st.claim_disk_read(self.REPO, now=200.0, interval_s=300))
 
 
 if __name__ == "__main__":

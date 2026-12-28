@@ -11369,6 +11369,14 @@ def main(argv: list[str] | None = None) -> int:
         scoped = maybe_scope(raw_argv, name=args.name, carrier=args.carrier)
         if scoped is not None:
             return scoped
+        # #11312 : les `gh` du script (hors shim des tours) sont consignés ;
+        # une bibliothèque d'arbre plus ancienne n'a pas le hook.
+        try:
+            from ameesh.github_usage import install_spawn_journal
+        except ImportError:
+            pass
+        else:
+            install_spawn_journal()
     global _PYTHON_OVERRIDE
     if args.python:
         if not Path(args.python).is_file():
