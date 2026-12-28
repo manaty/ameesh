@@ -29,6 +29,7 @@ import uuid
 
 from ameesh import db as db_mod, droits_roles, migrations
 
+from .role_acl import serialize_module_writers
 from .support import REPO, TEST_DSN, PgTestCase
 
 SQL = os.path.join(REPO, "deploy", "sql")
@@ -215,18 +216,13 @@ class RejeuRolesTest(PgTestCase):
     def setUpClass(cls) -> None:
         super().setUpClass()
         cls.admin_db = cls.db
-        # `ameesh_canon_sync` est un nom fixe de la grappe : le même verrou que
-        # tests/test_l56_role_executor.py sérialise sa création et sa
-        # destruction entre les workers du banc.
-        cls.lock_db = db_mod.connect(cls.cfg)
-        # `transaction()` est un gestionnaire de contexte dans les deux
-        # pilotes (psycopg et psql) : le verrou doit tenir de BEGIN à COMMIT
-        # pendant toute la classe, donc on entre et sort explicitement.
-        cls.lock_cm = cls.lock_db.transaction()
-        cls.lock_tx = cls.lock_cm.__enter__()
-        cls.lock_tx.execute(
-            "SELECT pg_advisory_xact_lock(hashtextextended('ameesh-role-module-writers', 0))")
-        cls.addClassCleanup(cls._release_lock)
+        # `ameesh_canon_sync` est un nom fixe de la grappe : le verrou commun
+        # avec tests/test_l56_role_executor.py sérialise sa création et sa
+        # destruction entre les workers du banc. Il est pris sur la base
+        # d'administration commune (#8481), pas sur la base jetable du worker
+        # (#6803) ; `_cleanup` est enregistré après, donc passé avant sa
+        # libération (LIFO) et les rôles sont détruits sous le verrou.
+        serialize_module_writers(cls)
         cls.database = "t_rejeu_roles_" + uuid.uuid4().hex[:8]
         cls.addClassCleanup(cls._cleanup)
         _create_database(cls.cfg, cls.database)
@@ -313,27 +309,25 @@ class RejeuRolesTest(PgTestCase):
             raise AssertionError("role-bureau.sql : %s" % proc.stderr)
 
     @classmethod
-    def _release_lock(cls) -> None:
-        try:
-            cls.lock_cm.__exit__(None, None, None)
-        except Exception:  # noqa: BLE001 — nettoyage
-            pass
-        try:
-            cls.lock_db.close()
-        except Exception:  # noqa: BLE001 — nettoyage
-            pass
-
-    @classmethod
     def _cleanup(cls) -> None:
-        if cls.__dict__.get("_schema_dropped"):
+        # `PgTestCase.tearDownClass` passe la première et marque
+        # `_schema_dropped` : ce nettoyage-ci a ses propres ressources (base
+        # jetable, rôles figés du cluster) et doit tourner même après lui.
+        if cls.__dict__.get("_roles_cleaned"):
             return
+        cls._roles_cleaned = True
         cls._schema_dropped = True
         try:
             cls.db.close()
         except Exception:  # noqa: BLE001 — nettoyage
             pass
         try:
-            _drop_database(cls.cfg, cls.database)
+            # `cls.cfg` porte le DSN de la base jetable à détruire : s'y
+            # connecter pour la supprimer échoue (« currently open database »)
+            # et laisse ses objets attachés aux rôles figés, donc `DROP ROLE`
+            # en 2BP01. La connexion d'administration reste sur la base du
+            # worker (`cls.admin_db`).
+            _drop_database(cls.admin_db.cfg, cls.database)
         except Exception:  # noqa: BLE001 — nettoyage
             pass
         roles = ["ameesh_superviseur", "ameesh_superviseur_contenus", "ameesh_approve",

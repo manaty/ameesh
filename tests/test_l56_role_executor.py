@@ -18,7 +18,7 @@ from ameesh import db as db_mod, decisions, mail, registry, work, modules
 from ameesh.modules.storage import ModuleStore
 from tests.test_l317_project_modules import federation
 
-from .role_acl import serialize_role_acl
+from .role_acl import module_writers_lock, serialize_role_acl
 from .support import REPO, PgTestCase, attendu
 from .test_cluster import TEST_DSN, _dsn_for
 
@@ -27,12 +27,12 @@ ROLE_SQL = os.path.join(REPO, "deploy", "sql", "role-executor.sql")
 #: `ameesh_canon_sync` est le nom fixe que le déclencheur de politique de la
 #: migration 0363 refuse de remplacer, et aucune migration ne lui accorde de
 #: droit dans les schémas voisins : il reste le nom de production, créé et
-#: détruit sous ce verrou. Les deux groupes d'écriture, eux, reçoivent EXECUTE
-#: dans chaque schéma migré tant qu'ils existent (migration 0427) : un nom
-#: fixe y laisse une ACL qui empêche `DROP ROLE` (h-32 v2, #3842, --parallel).
-#: Leurs noms de test sont donc suffixés par processus, et le script du contrat
-#: est exécuté sur une copie où seuls ces deux noms sont remplacés.
-MODULE_WRITERS_LOCK = "SELECT pg_advisory_xact_lock(hashtextextended('ameesh-role-module-writers', 0))"
+#: détruit sous le verrou de `tests/role_acl.py`, pris sur la base commune de
+#: la grappe. Les deux groupes d'écriture, eux, reçoivent EXECUTE dans chaque
+#: schéma migré tant qu'ils existent (migration 0427) : un nom fixe y laisse
+#: une ACL qui empêche `DROP ROLE` (h-32 v2, #3842, --parallel). Leurs noms de
+#: test sont donc suffixés par processus, et le script du contrat est exécuté
+#: sur une copie où seuls ces deux noms sont remplacés.
 
 
 def _database_admin(cfg):
@@ -432,9 +432,9 @@ class RoleExecutorTest(PgTestCase):
         qa = "ameesh_it_qa_%s" % suffix
         names = (canon, proof, qa)
         # Le nom de canon sync est figé par le déclencheur de 0363 : le verrou
-        # sérialise sa création/destruction entre les runs du banc.
-        with self.admin_db.transaction() as lock_db:
-            lock_db.execute(MODULE_WRITERS_LOCK)
+        # sérialise sa création/destruction entre les runs du banc, sur la base
+        # d'administration commune à la grappe (#8481, #6803).
+        with module_writers_lock(self.cfg):
             placeholders = ", ".join(["%s"] * len(names))
             existing = {r["rolname"] for r in self.db.query(
                 "SELECT rolname FROM pg_roles WHERE rolname IN (%s)" % placeholders, names)}
