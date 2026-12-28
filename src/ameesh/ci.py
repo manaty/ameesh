@@ -2643,9 +2643,13 @@ class Watcher:
         if self._api_injected:
             return self.api
         if self._guard_api is None:
+            # #11306 (B de relecture) : `ttl=0` — aucune lecture de la garde
+            # n'est servie du cache sans revalidation. Le TTL CI (60 s) dépasse
+            # la fenêtre de réveil (45 s) : un relevé aurait republié la file
+            # vide d'un passage précédent (ou d'un autre client `poll`). La
+            # revalidation par ETag (304) ne consomme pas de quota (#848).
             self._guard_api = gh_api(cache_dir=getattr(self.cfg, "state_dir", None),
-                                     ttl=self._cache_ttl(), clock=self.clock,
-                                     priority="gate")
+                                     ttl=0, clock=self.clock, priority="gate")
         return self._guard_api
 
     @staticmethod

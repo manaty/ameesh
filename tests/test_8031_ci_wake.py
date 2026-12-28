@@ -747,3 +747,48 @@ class CiWakeWithinTheMinuteTest(PgTestCase):
         self.assertEqual(ci.Watcher._guard_window(self.db, REPO), ci.GUARD_SCAN_S)
         self.release()
         self.assertEqual(ci.Watcher._guard_window(self.db, REPO), ci.GUARD_WAKE_SCAN_S)
+
+
+class CiGuardRevalidatesTest(unittest.TestCase):
+    """#11306 (B de relecture, mty-amh-impl-11 et mty-amh-docs-01) : la garde
+    rapide (45 s) ne lit jamais une entrée du cache partagé encore « fraîche »
+    au TTL CI (60 s) : relevé (ou autre client `poll`) à t=0, job à t=1,
+    relevé à t=45 — la file vide ne doit pas être republiée."""
+
+    def test_the_guard_revalidates_a_cache_entry_another_client_just_filled(self):
+        import functools
+        import os
+        import tempfile
+        from types import SimpleNamespace
+        from ameesh import plan_github
+        from tests.test_l848_github_quota import BASE, Clock, FakeGitHub
+
+        clock = Clock(NOW)
+        gh = FakeGitHub(clock)
+        path = "repos/%s/actions/runners?per_page=%d" % (REPO, ci.GUARD_PER_PAGE)
+        gh.body[path] = {"total_count": 0, "runners": []}
+        gh.etags[path] = '"v1"'
+        with tempfile.TemporaryDirectory() as state_dir, \
+                mock.patch.dict(os.environ, {"GITHUB_TOKEN": "jeton-test",
+                                             "GITHUB_API_URL": BASE}), \
+                mock.patch.object(plan_github, "Api",
+                                  functools.partial(plan_github.Api, opener=gh)):
+            poll = plan_github.client(cache_dir=state_dir, clock=clock, ttl=60,
+                                      caller="ci")
+            self.assertEqual(poll.get(path)["runners"], [])
+            clock.advance(1)
+            gh.body[path] = {"total_count": 1, "runners": [guard_runner(
+                "ameesh-ci-1-1", ["self-hosted", "ameesh-ci-1"])]}
+            gh.etags[path] = '"v2"'
+            cfg = SimpleNamespace(state_dir=state_dir, github={}, host="h")
+            reader = ci.Watcher(cfg, clock=clock)._guard_reader()
+            clock.advance(44)
+            value = reader(path)
+            self.assertEqual([r["name"] for r in value["runners"]], ["ameesh-ci-1-1"])
+            self.assertEqual(len(gh.calls), 2)
+            self.assertEqual(gh.headers[1].get("if-none-match"), '"v1"')
+            # inchangé : revalidé en 304, sans quota, jamais servi sans requête
+            clock.advance(10)
+            reader(path)
+            self.assertEqual(len(gh.calls), 3)
+            self.assertFalse(reader.__self__.last_read.stale)
