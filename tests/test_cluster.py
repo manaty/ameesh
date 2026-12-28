@@ -599,6 +599,12 @@ HORS_CONTRAT = {
         "nonce", "signed_payload", "signature", "signature_key", "created_at",
         "expires_at", "consumed_at", "consumed_by", "unconsumed", "unexpired",
         "key_known", "key_live", "key_matches", "key_is_owner"},
+    # #11290 (0673) : balayage des réponses signées invalides (borne et
+    # dernier passage) et cache des preuves déjà vérifiées (décision, empreinte
+    # du document signé, instant) ; état interne de la passe, sans lecteur
+    # superviseur, aucun GRANT ajouté.
+    "decision_proof_sweep": {"id", "since", "checked_at"},
+    "decision_proof_checks": {"decision_id", "digest", "checked_at"},
     "host_release_operations": {"operation", "host", "manifest_digest", "created_at"},
     # #9654 (0626) : les liens aux travaux et leurs décisions, comme
     # work_item_links, restent internes et fermés aux deux rôles superviseur.

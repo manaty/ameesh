@@ -1364,6 +1364,7 @@ def fill_fixture(db, sql: str, params=(), *, triggers=()) -> None:
 #: c'est ainsi qu'un DSN hérité a vidé public sur la base centrale le 29/11.
 TRUNCATE_TABLES = (
     "agent_registry", "key_holders", "key_events", "agent_mailbox", "mesh_approvals",
+    "decision_proof_checks",
     "work_items", "work_item_events", "work_item_milestones", "work_packages",
     "work_creation_gate",
     "thread_index", "notify_liveness", "notify_briefs", "estimate_references",
