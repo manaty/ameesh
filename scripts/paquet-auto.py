@@ -417,6 +417,16 @@ TARGET_MOVED_RC = 6
 #: chaque geste, il arrête la composition sans rien pousser, geler ni armer ;
 #: `paquet-horaire.py` s'arrête proprement, sans marque d'échec ni courrier.
 CARRIER_CLOSED_RC = 7
+#: #11271 : la poussée sous bail (`--force-with-lease=<branche>:<sha>`) est
+#: refusée « stale info » : un autre écrivain (geste du pilote, autre
+#: composeur) a poussé la branche du paquet depuis la lecture du bail. Rien
+#: n'est écrasé ; ce n'est pas une panne du composeur (rc 1, lot d'empreinte
+#: §16) : `paquet-horaire.py` consigne l'échec et le tic suivant relit la
+#: branche (h-20261227-13 : fusion de la cible poussée à la main à 22:08
+#: pendant la recomposition automatique de 22:10).
+BRANCH_MOVED_RC = 8
+#: #11271 : la marque git d'un bail périmé dans la sortie de `git push`
+LEASE_STALE_MARK = "(stale info)"
 #: #6563 : bail de composition d'un porteur, tenu par un enfant `ameesh work
 #: packet hold` pendant toute la composition réelle. Renouvelé par l'enfant
 #: (TTL/3) ; un processus mort le laisse expirer en cinq minutes.
@@ -750,6 +760,10 @@ class CompositionBusy(PaquetAutoError):
         self.host = host
         self.pid = pid
         super().__init__("composition en cours (%s)" % holder_label(host, pid))
+
+
+class BranchMoved(PaquetAutoError):
+    """#11271 : la branche du paquet a bougé sous le bail de la poussée."""
 
 
 class TargetMoved(PaquetAutoError):
@@ -8803,6 +8817,12 @@ def push_branch(worktree: Path, branch: str,
     proc = push_with_retry(run, cmd, trace=lambda line: print(
         "poussée %s : %s" % (branch, line), flush=True))
     if proc.returncode != 0:
+        if force_lease and LEASE_STALE_MARK in (proc.stderr or ""):
+            # #11271 : un autre écrivain a poussé la branche ; rien n'est écrasé
+            raise BranchMoved(
+                "git push origin %s : la branche a bougé sous le bail %s (autre "
+                "écrivain), rien n'est écrasé : %s"
+                % (branch, force_lease[:12], _tail(proc.stderr)))
         raise PaquetAutoError(
             "git push origin %s : %s" % (branch, _tail(proc.stderr)))
     return proc.stderr.strip()
@@ -11425,6 +11445,10 @@ def main(argv: list[str] | None = None) -> int:
         # #8290 : porteur clos pendant la tentative ; rien n'est écrit.
         print("paquet-auto : %s" % error, file=sys.stderr)
         return CARRIER_CLOSED_RC
+    except BranchMoved as error:
+        # #11271 : branche poussée par un autre écrivain pendant la tentative
+        print("paquet-auto : %s" % error, file=sys.stderr)
+        return BRANCH_MOVED_RC
     except TargetMoved as error:
         # #6891 : la cible a avancé avant les tests locaux ; rien n'est poussé.
         # `paquet-horaire.py` relance aussitôt sur la nouvelle tête.
