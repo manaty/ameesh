@@ -123,7 +123,10 @@ def _bucket_of(argv) -> str:
 _SPAWN = {"installed": False, "state_dir": None}
 #: `0` : aucun hook (la suite de tests, qui lance de faux `gh`)
 SPAWN_JOURNAL_ENV = "AMEESH_GH_SPAWN_JOURNAL"
-_CALLER_WORD = __import__("re").compile(r"^[a-z][a-z0-9_-]{0,40}$")
+#: un mot d'étiquette : court, sans `_` (`ghp_`, `gho_`, `github_pat_`) ni
+#: préfixe de jeton connu (`sk-`, `xox…-`) ; une valeur hors de cette forme
+#: n'entre jamais dans `caller` (relecture #11312)
+_CALLER_WORD = __import__("re").compile(r"^(?!sk-|xox)[a-z][a-z0-9-]{0,19}$")
 #: options sans valeur, sautées ; options dont la valeur est un nom d'unité
 #: (`--only ci`, `--pass alerts`), gardée si elle a la forme d'un mot
 _CALLER_FLAGS = frozenset(("--once", "--json", "--dry-run", "--apply", "--fleet",

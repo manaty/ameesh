@@ -83,6 +83,14 @@ class RecordSpawnTest(unittest.TestCase):
         self.assertEqual(github_usage._caller_label(["ameesh", "work", "show", "11312"]),
                          "ameesh work show")
 
+    def test_token_shaped_values_never_reach_the_caller_label(self):
+        for token in ("ghp_abcdefghijklmnopqrst", "gho_" + "a" * 36, "github_pat_" + "a" * 30,
+                      "sk-" + "a" * 20, "xoxb-abcdefghij", "a" * 21):
+            for opt in ("--only", "--pass", "--project"):
+                label = github_usage._caller_label(["ameesh", "notify", opt, token])
+                self.assertEqual(label, "ameesh notify", (opt, token))
+            self.assertNotIn(token, github_usage._caller_label(["ameesh", "notify", token]))
+
 
 class AuditHookTest(unittest.TestCase):
 
