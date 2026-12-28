@@ -15,6 +15,7 @@ requested commit's CI is read at the forge itself, never from the database.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -788,6 +789,8 @@ def publish_sequence_readiness(db, cfg, options, problem, descriptor, *,
     #7750: `refresh` carries the standby preparation's outcome (`venv` and
     `canon`) and `canon_ref` the canon copy this host reads, so a candidate
     that never completes a pass is still visible to both alert families.
+    #11284: `probe` carries the probe's clone head and pin against its file,
+    and `probe_refresh` the standby or pass repin outcome.
     """
     object_name = "staging-executor:%s:%s" % (options.get("role") or "", cfg.host)
     ready = problem is None
@@ -795,6 +798,7 @@ def publish_sequence_readiness(db, cfg, options, problem, descriptor, *,
     try:
         version = executor_venv(options)
         canon_ref = canon_commit(cfg)
+        probe = probe_status(options)
         payload = {"key": options.get("key") or "",
                    "role": options.get("role") or "",
                    "host": cfg.host, "ready": ready,
@@ -802,10 +806,14 @@ def publish_sequence_readiness(db, cfg, options, problem, descriptor, *,
                    "candidates": list(options.get("candidates") or []),
                    "config": descriptor, "executor_venv": version,
                    "canon_ref": canon_ref}
+        if probe:
+            payload["probe"] = probe
         if refresh.get("venv") is not None:
             payload["venv_refresh"] = refresh["venv"]
         if refresh.get("canon") is not None:
             payload["canon_refresh"] = refresh["canon"]
+        if refresh.get("probe") is not None:
+            payload["probe_refresh"] = refresh["probe"]
         rows = storage.of(db).events.recent_type(
             SEQUENCE_EVENT, 1, 1, object=object_name)
         previous = (rows[0].get("data") or {}) if rows else {}
@@ -814,8 +822,10 @@ def publish_sequence_readiness(db, cfg, options, problem, descriptor, *,
         if (previous.get("ready") == ready and fresh
                 and previous.get("executor_venv") == version
                 and previous.get("canon_ref") == canon_ref
+                and previous.get("probe") == payload.get("probe")
                 and previous.get("venv_refresh") == payload.get("venv_refresh")
-                and previous.get("canon_refresh") == payload.get("canon_refresh")):
+                and previous.get("canon_refresh") == payload.get("canon_refresh")
+                and previous.get("probe_refresh") == payload.get("probe_refresh")):
             return
         storage.of(db).events.record(SEQUENCE_EVENT, object_name, None, payload)
     except Exception as exc:  # noqa: BLE001 - the refusal itself remains
@@ -1233,6 +1243,308 @@ def _fetch_origin(repo: str) -> str | None:
         lines[-1] if lines else "code %d" % proc.returncode, 200)
 
 
+def _git_capture(repo: str, *args, timeout: int = 60) -> tuple:
+    """#11284: (stdout bytes or None, named error) of one bounded git call."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", repo, *args], stdin=subprocess.DEVNULL,
+            capture_output=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, "git: " + type(exc).__name__
+    if proc.returncode != 0:
+        lines = proc.stderr.decode("utf-8", "replace").strip().splitlines()
+        return None, public_reason(
+            lines[-1] if lines else "code %d" % proc.returncode, 200)
+    return proc.stdout, None
+
+
+def _under_repo(path: str, repo: str) -> str | None:
+    """#11284: the path's relative name inside the clone, None when outside."""
+    base = os.path.realpath(repo)
+    candidate = os.path.realpath(path)
+    if candidate == base or not candidate.startswith(base + os.sep):
+        return None
+    return os.path.relpath(candidate, base)
+
+
+def _probe_program(options: dict, env: dict | None = None) -> str | None:
+    probe = options.get("quiescence_probe") or []
+    if not probe:
+        return None
+    return _program(probe[0], env if env is not None else os.environ)
+
+
+def _probe_pin(options: dict, path: str) -> str:
+    expected = options.get("expected_sha256") or {}
+    for key in (path, os.path.realpath(path)):
+        if key in expected and isinstance(expected[key], str):
+            return expected[key]
+    return ""
+
+
+def probe_status(options: dict, env: dict | None = None) -> dict:
+    """#11284: the pinned probe against the dedicated clone it lives in.
+
+    Evidence for the drift alert, never a refusal: the alert compares the
+    clone head with the deployed commit and the declared pin with the file's
+    actual digest. A probe outside the clone is reported but not managed."""
+    program = _probe_program(options, env)
+    if not program:
+        return {}
+    repo = options.get("repo") or ""
+    path = os.path.abspath(program)
+    if not repo or _under_repo(path, repo) is None:
+        return {"in_repo": False, "path": path}
+    head_raw, _problem = _git_capture(
+        repo, "rev-parse", "--verify", "--quiet", "HEAD", timeout=30)
+    head = head_raw.decode("utf-8", "replace").strip() if head_raw else ""
+    expected = _probe_pin(options, path)
+    try:
+        actual = _sha256(path) if os.path.isfile(path) else ""
+    except OSError:
+        actual = ""
+    return {"in_repo": True, "path": path, "clone_head": head,
+            "expected": expected, "actual": actual}
+
+
+def doctor_lines(path: str | None = None, *, db=None) -> list[str]:
+    """#11284: warning lines when this account's pinned probe lags its release.
+
+    Read-only and local: only a staging-executor configuration readable by
+    this account with a probe inside the clone is judged. A clone that is
+    unreadable (another account's private folder) is left silent, and a clone
+    ahead of the last completed pass is not drift."""
+    config = os.path.expanduser(
+        path or "~/.config/ameesh/staging-executor.json")
+    if not os.path.isfile(config):
+        return []
+    try:
+        options = settings(config)
+    except (OSError, ValueError) as exc:
+        return ["staging    : warning: %s unreadable (%s)" % (
+            config, type(exc).__name__)]
+    status = probe_status(options)
+    if not status.get("in_repo"):
+        return []
+    head = status.get("clone_head") or ""
+    if not head:
+        return []
+    expected = status.get("expected") or ""
+    actual = status.get("actual") or ""
+    cause = []
+    deployed = ""
+    if db is not None:
+        try:
+            deployed = deployed_commit(db, options.get("key") or "")
+        except Exception:  # noqa: BLE001 - a reading never breaks the doctor
+            deployed = ""
+    if (deployed and head != deployed
+            and not _git_ancestor(str(options.get("repo") or ""),
+                                  deployed, head)):
+        cause.append("clone at %s while %s was deployed"
+                     % (head[:12], deployed[:12]))
+    if expected and expected != actual:
+        cause.append("pin %s differs from probe file %s"
+                     % (expected[:12], actual[:12] or "missing"))
+    if not cause:
+        return []
+    return ["staging    : warning: quiescence probe stale (%s); the executor "
+            "repins it on its next tick or pass (#11284), or run "
+            "repin-probe" % "; ".join(cause)]
+
+
+def _write_probe_config(path: str, payload: bytes) -> None:
+    """#11284: replace the executor configuration in one atomic rename."""
+    mode = stat.S_IMODE(os.stat(path).st_mode)
+    folder = os.path.dirname(os.path.abspath(path))
+    fd, temporary = tempfile.mkstemp(prefix=".staging-executor.", dir=folder)
+    try:
+        try:
+            os.fchmod(fd, mode)
+            with os.fdopen(fd, "wb") as handle:
+                fd = -1
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        os.replace(temporary, path)
+        temporary = ""
+    finally:
+        if temporary:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+
+
+def forge_verifier(options: dict, repo: str):
+    """#11284: the forge check of a commit not executed by this pass.
+
+    `deployed_commit` is read from the shared log: before the clone moves or
+    a pin changes, the commit must pass `forge_ci` as a request does (#5500),
+    the same gate as the standby venv route (#7750)."""
+    def verify(sha: str) -> str | None:
+        slug = options.get("github")
+        if not slug:
+            return "no forge configured to verify %s" % sha[:12]
+        refusal, _evidence = forge_ci(repo, slug, sha)
+        return refusal
+    return verify
+
+
+def refresh_probe(options: dict, repo: str, sha: str, *,
+                  verify=None) -> dict:
+    """#11284: `_refresh_probe`, whose surprises are a refusal, never raised."""
+    try:
+        return _refresh_probe(options, repo, sha, verify=verify)
+    except Exception as exc:  # noqa: BLE001 - the pass is already completed
+        return {"state": "refused", "to": str(sha or "")[:7],
+                "reason": "executor error: " + type(exc).__name__}
+
+
+def _refresh_probe(options: dict, repo: str, sha: str, *,
+                   verify=None) -> dict:
+    """#11284: advance the dedicated clone and repin the probe with it.
+
+    The probe of `quiescence_probe` lives in the executor's dedicated clone;
+    its `expected_sha256` pin was kept by hand and stayed on a frozen clone
+    for forty days (#11284). After a deployment, move the clone to the
+    deployed commit (clean tree, fast-forward or equal only; an already newer
+    clone is left alone) and rewrite the `expected_sha256` entries under the
+    clone from the commit's own objects, in one atomic write of the private
+    configuration. A failed configuration write restores the previous clone
+    commit. The pin guard remains active: an on-disk modification is still
+    refused by `fingerprints`. `verify(sha)`, when given, returns a refusal
+    or None and runs before any mutation: a commit read from the shared log
+    is forge-checked first (`forge_verifier`)."""
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+        return {"state": "refused", "reason": "invalid commit"}
+    probe = options.get("quiescence_probe") or []
+    if not probe:
+        return {"state": "unconfigured"}
+    program = _probe_program(options)
+    if not program:
+        return {"state": "unconfigured",
+                "reason": "probe not found: %s" % probe[0]}
+    if _under_repo(program, repo) is None:
+        return {"state": "outside-repo", "path": program}
+    config_path = options.get("config_path")
+    if not config_path:
+        return {"state": "unconfigured", "reason": "no config_path"}
+    try:
+        data = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        return {"state": "refused",
+                "reason": "configuration unreadable: " + (
+                    getattr(exc, "strerror", None) or type(exc).__name__)}
+    if not isinstance(data, dict):
+        return {"state": "refused", "reason": "configuration is not an object"}
+    expected = data.get("expected_sha256")
+    if expected is None:
+        expected = {}
+    if not isinstance(expected, dict) or not all(
+            isinstance(key, str) and os.path.isabs(key)
+            and isinstance(value, str) and _SHA256.fullmatch(value)
+            for key, value in expected.items()):
+        return {"state": "refused", "reason": "expected_sha256 invalid"}
+    commit, _problem = _git_capture(
+        repo, "rev-parse", "--verify", "--quiet", sha + "^{commit}", timeout=30)
+    if commit is None:
+        problem = _fetch_origin(repo)
+        if problem:
+            return {"state": "refused", "to": sha[:7], "step": "fetch",
+                    "reason": problem}
+        commit, _problem = _git_capture(
+            repo, "rev-parse", "--verify", "--quiet", sha + "^{commit}",
+            timeout=30)
+    if commit is None:
+        return {"state": "refused", "to": sha[:7],
+                "reason": "commit unreadable"}
+    if commit.decode("utf-8", "replace").strip() != sha:
+        return {"state": "refused", "to": sha[:7],
+                "reason": "commit does not resolve to %s" % sha[:12]}
+    head_raw, _problem = _git_capture(
+        repo, "rev-parse", "--verify", "--quiet", "HEAD", timeout=30)
+    if head_raw is None:
+        return {"state": "refused", "to": sha[:7],
+                "reason": "clone HEAD unreadable"}
+    head = head_raw.decode("utf-8", "replace").strip()
+    status, problem = _git_capture(
+        repo, "status", "--porcelain", timeout=60)
+    if status is None:
+        return {"state": "refused", "to": sha[:7],
+                "reason": "clone status: " + (problem or "unreadable")}
+    if status.strip():
+        return {"state": "refused", "to": sha[:7],
+                "reason": "clone has local changes"}
+    if head != sha and not _git_ancestor(repo, head, sha):
+        if _git_ancestor(repo, sha, head):
+            return {"state": "ahead", "from": head[:7], "to": sha[:7]}
+        return {"state": "refused", "from": head[:7], "to": sha[:7],
+                "reason": "not a fast-forward from %s" % head[:7]}
+    targets = {}
+    for key in sorted(expected):
+        rel = _under_repo(key, repo)
+        if rel is not None:
+            targets[key] = rel
+    probe_rel = _under_repo(program, repo)
+    digests = {}
+    for rel in sorted(set(targets.values()) | {probe_rel}):
+        blob, problem = _git_capture(
+            repo, "cat-file", "-p", "%s:%s" % (sha, rel), timeout=60)
+        if blob is None:
+            return {"state": "refused", "to": sha[:7],
+                    "reason": "%s missing in %s: %s" % (
+                        rel, sha[:7], problem or "unreadable")}
+        digests[rel] = hashlib.sha256(blob).hexdigest()
+    pins = dict(expected)
+    changed = 0
+    for key, rel in targets.items():
+        if pins[key] != digests[rel]:
+            pins[key] = digests[rel]
+            changed += 1
+    moved = head != sha
+    if not moved and not changed:
+        return {"state": "current", "from": head[:7]}
+    if verify is not None:
+        refusal = verify(sha)
+        if refusal:
+            return {"state": "refused", "from": head[:7], "to": sha[:7],
+                    "step": "forge", "reason": public_reason(refusal, 200)}
+    payload = None
+    if changed:
+        data["expected_sha256"] = pins
+        payload = (json.dumps(data, ensure_ascii=False, indent=2)
+                   + "\n").encode("utf-8")
+    if moved:
+        out, problem = _git_capture(
+            repo, "checkout", "--quiet", "--detach", sha, timeout=60)
+        if out is None:
+            return {"state": "refused", "from": head[:7], "to": sha[:7],
+                    "step": "checkout", "reason": problem or "checkout failed"}
+    if payload is not None:
+        try:
+            _write_probe_config(config_path, payload)
+        except Exception as exc:  # noqa: BLE001 - restore the clone first
+            restored = True
+            if moved:
+                back, _problem = _git_capture(
+                    repo, "checkout", "--quiet", "--detach", head, timeout=60)
+                restored = back is not None
+            reason = "configuration write: " + (
+                getattr(exc, "strerror", None) or type(exc).__name__)
+            if not restored:
+                reason += "; clone restore failed"
+            return {"state": "refused", "from": head[:7], "to": sha[:7],
+                    "step": "config", "reason": public_reason(reason, 200)}
+    result = {"state": "installed", "from": head[:7], "to": sha[:7]}
+    if changed:
+        result["pins"] = changed
+    return result
+
+
 def _prepare_standby_venv(options, sha: str) -> dict:
     """#7750: sealed, forge-checked, forward-only route for a standby tick."""
     update = options["venv_update"]
@@ -1288,6 +1600,29 @@ def prepare_standby(db, cfg, options) -> dict:
     target = deployed_commit(db, options["key"])
     if not target:
         return evidence
+    if options.get("quiescence_probe"):
+        # #11284: the probe pin follows the last completed deployment too; a
+        # refused repin is retried after the standby delay, not every tick.
+        state = _standby_state(options)
+        item = state.get("probe")
+        recent = (
+            isinstance(item, dict) and item.get("sha") == target
+            and item.get("state") not in (None, "installed", "current",
+                                          "ahead", "unconfigured",
+                                          "outside-repo")
+            and isinstance(item.get("ts"), (int, float))
+            and 0 <= time.time() - item["ts"] < STANDBY_RETRY_S)
+        if not recent:
+            result = refresh_probe(
+                options, options["repo"], target,
+                verify=forge_verifier(options, options["repo"]))
+            state["probe"] = {"sha": target, "ts": time.time(),
+                              "state": result.get("state"),
+                              "reason": public_reason(result.get("reason"))}
+            _standby_save(options, state)
+            if result.get("state") not in (None, "current", "ahead",
+                                           "unconfigured", "outside-repo"):
+                evidence["probe"] = result
     version = executor_venv(options)
     running, live = version.get("running") or "", version.get("live") or ""
     if not options.get("venv_update"):
@@ -2383,6 +2718,19 @@ def tick(db, cfg, options) -> dict:
                 return blocked(INTERPRETER_REFUSAL + "rebuild installed but "
                                "the repinned configuration is unreadable: "
                                + type(exc).__name__)
+        # #11284: the pinned quiescence probe follows the last deployed
+        # commit, not the frozen checkout it was first installed from. Repin
+        # before fingerprinting so the sequence runs the current probe.
+        repo = str(Path(options["repo"]).resolve())
+        deployed = deployed_commit(db, options["key"])
+        if deployed and options.get("quiescence_probe"):
+            outcome = refresh_probe(options, repo, deployed,
+                                    verify=forge_verifier(options, repo))
+            if outcome.get("state") == "installed" and options.get("config_path"):
+                try:
+                    options = settings(options["config_path"])
+                except (OSError, ValueError):
+                    pass
         # #5665: the probe and its notifier, read and fingerprinted before
         # any host operation; recorded in the attempt.
         prints, problem = fingerprints(options, env)
@@ -2425,7 +2773,6 @@ def tick(db, cfg, options) -> dict:
         env.pop("STAGING_RUN_ID", None)
         env.pop("STAGING_PREVIOUS_RUN", None)
         env.pop("STAGING_PREVIOUS_HOST", None)
-        repo = str(Path(options["repo"]).resolve())
         if request["state"] == "running" or request.get("previous_run"):
             probe = options.get("quiescence_probe")
             if not probe:
@@ -2453,6 +2800,53 @@ def tick(db, cfg, options) -> dict:
                         return {"state": "blocked",
                                 "reason": request.get("blocked_reason")
                                 or "retour apres arret interrompu"}
+                    # #11285 : une etape `redemarrer` interrompue reprend
+                    # d'elle-meme (redemarrage idempotent, aucun retour
+                    # previous-sha) des que l'ancienne execution est prouvee
+                    # arretee ; un echec garde la garde et remet la marche
+                    # manuelle au pilote, comme le retour.
+                    etat_arret = _release_cutoff._return_state(tree)
+                    if etat_arret.get("step") == "redemarrer":
+                        retour_env = dict(env)
+                        for cle in ("STAGING_RUN_ID", "STAGING_PREVIOUS_RUN",
+                                    "STAGING_PREVIOUS_HOST"):
+                            retour_env.pop(cle, None)
+                        retour_env["STAGING_TIMEOUT_S"] = str(timeout)
+                        retour = _release_cutoff._return_after_stop(
+                            tree, request["sha"], env=retour_env,
+                            budget=_release_cutoff._return_budget(
+                                float(request.get("started") or time.time()),
+                                timeout_s=float(options.get(
+                                    "return_timeout_s",
+                                    _release_cutoff.STAGING_RETURN_TIMEOUT_S)),
+                                service_timeout_s=float(options.get(
+                                    "service_timeout_s",
+                                    _release_cutoff.STAGING_SERVICE_TIMEOUT_S))))
+                        if retour.get("ok") and retour.get("drop"):
+                            continue
+                        reason = ("reprise du redemarrage apres arret non "
+                                  "conclue: "
+                                  + (retour.get("note")
+                                     or "unites de l'hote non prouvees")
+                                  + "; sources kept")
+                        if not retour.get("ok") and not retour.get("mailed"):
+                            if db is not None:
+                                _release_cutoff._manual_return_mail(
+                                    db, tree, request.get("notify"),
+                                    retour.get("note"))
+                        enregistre = dict(
+                            request, blocked_reason=reason,
+                            return_recovery=True)
+                        if retour.get("pid"):
+                            enregistre["return_pid"] = retour["pid"]
+                        _record(db, options["key"], enregistre, lease=lease)
+                        if not retour.get("drop"):
+                            note = reason + "; unites de l'hote non prouvees"
+                            return {"state": "blocked",
+                                    "reason": note,
+                                    "run": request.get("run")}
+                        return {"state": "blocked", "reason": reason,
+                                "run": request.get("run")}
                     remise = _release_cutoff._manual_return_mail(
                         db, tree, request.get("notify"),
                         "superviseur interrompu avant la fin du retour")
@@ -2721,9 +3115,14 @@ def tick(db, cfg, options) -> dict:
             # the same tree, after the terminal record (the build may take
             # minutes; the request's outcome must not wait for it). A second
             # record carries the outcome and the version now live.
+            # #11284: the pinned quiescence probe's clone and pin follow the
+            # deployed commit the same way, in the same pass.
             if result["state"] == "completed" and not execution.lost.is_set():
-                result = dict(result, venv_refresh=refresh_venv(
-                    options, repo, tree, sha), executor_venv=executor_venv(options))
+                result = dict(result,
+                              probe_refresh=refresh_probe(options, repo, sha),
+                              venv_refresh=refresh_venv(
+                                  options, repo, tree, sha),
+                              executor_venv=executor_venv(options))
                 try:
                     if not execution.lost.is_set():
                         _record(db, options["key"], result, lease=lease)
@@ -2773,6 +3172,8 @@ def main(argv=None):
     resume_p = commands.add_parser("resume")
     resume_p.add_argument("request")
     resume_p.add_argument("--reason", required=True)
+    repin_p = commands.add_parser("repin-probe")
+    repin_p.add_argument("sha")
     args = parser.parse_args(argv)
     # #5500: whatever this process creates (the attempt's worktree) must
     # pass the guard: never group or other writable.
@@ -2781,6 +3182,7 @@ def main(argv=None):
         from .platform.child_environment import harden
         if not harden():
             return 1
+    if args.command in ("tick", "repin-probe"):
         # #5500: refuse before reading a configuration another account
         # could have written; the pilot sees the request time out.
         problem = startup_problem(args.config)
@@ -2789,8 +3191,16 @@ def main(argv=None):
                   file=sys.stderr)
             return 1
     from ameesh import config, db as db_mod
-    cfg = config.load()
     options = settings(args.config)
+    if args.command == "repin-probe":
+        # #11284: operator gesture to repin the probe now, without a pass.
+        result = refresh_probe(
+            options, options["repo"], args.sha,
+            verify=forge_verifier(options, options["repo"]))
+        print(json.dumps(result, ensure_ascii=False))
+        return 1 if result.get("state") in (
+            "refused", "failed", "blocked", "unconfigured", "outside-repo") else 0
+    cfg = config.load()
     conn = db_mod.connect(cfg)
     try:
         if args.command == "submit":

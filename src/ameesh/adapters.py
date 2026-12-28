@@ -1257,12 +1257,27 @@ class HarnessAdapter:
         """#6040 : le descripteur sait-il passer un seuil de compaction ?"""
         return bool(self.descriptor.compact.flag)
 
+    def compact_value(self, compact: int | None) -> int | None:
+        """#11283 : le seuil réellement passé, ramené dans les bornes que le
+        harnais déclare (`ameesh.compact.min`/`max`) : un seuil de rôle sous
+        le plancher de Claude (100k) ne fait pas échouer le lancement."""
+        if not compact or not self.supports_compact():
+            return None
+        setting = self.descriptor.compact
+        value = int(compact)
+        if setting.min is not None:
+            value = max(value, setting.min)
+        if setting.max is not None:
+            value = min(value, setting.max)
+        return value
+
     def _compact_options(self, compact: int | None) -> list[str]:
         """#6040 : seuil de compaction native, en jetons ; rien sans réglage
         ou sur un harnais qui n'en déclare pas (il garde son défaut)."""
-        if not compact or not self.supports_compact():
+        value = self.compact_value(compact)
+        if value is None:
             return []
-        return [flag.format(compact=int(compact)) for flag in self.descriptor.compact.flag]
+        return [flag.format(compact=value) for flag in self.descriptor.compact.flag]
 
     def command(self, text: str, session_id: str | None = None,
                 model: str | None = None, effort: str | None = None,

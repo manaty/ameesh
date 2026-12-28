@@ -1454,6 +1454,39 @@ if [ -n "$RETOUR_SUR_ARRET" ]; then
   fi
   PRECEDENT=$precedent_retour
   journal_etat=${journal_etat:-$JOURNAL}
+  # #11285 : une etape `redemarrer` interrompue n'a rien a annuler (le code
+  # cible est deja installe et teste par installer) ; elle reprend le
+  # redemarrage puis controle, sans retour previous-sha. Le redemarrage est
+  # idempotent et leve aussi un drain #2152 laisse par le vm.sh tue.
+  if [ "$etape_retour" = redemarrer ]; then
+    case "$(mode_de "$hote_retour")" in
+      poste) outil_retour="poste.sh redemarrer" ;;
+      agents) outil_retour="vm.sh agents redemarrer" ;;
+      serveur) outil_retour="vm.sh redemarrer" ;;
+      *) outil_retour="le redemarrage de $hote_retour" ;;
+    esac
+    etape "$hote_retour : reprise du redemarrage apres arret"
+    if exec_hote "$hote_retour" redemarrer; then
+      trace "$hote_retour" redemarrer ok "reprise du redemarrage apres arret appliquee"
+      etape "$hote_retour : controle de la reprise apres arret"
+      if exec_hote "$hote_retour" controler; then
+        trace "$hote_retour" controler ok "unites et baux verts apres reprise du redemarrage"
+        rm -f -- "$RETOUR_SUR_ARRET"
+        echo "reprise du redemarrage apres arret effectuee et controlee sur $hote_retour" >&2
+        exit 0
+      fi
+      trace "$hote_retour" controler ko "l'hote ne repond pas apres la reprise du redemarrage"
+      detail_retour="La reprise du redemarrage a ete appliquee mais les controles echouent."
+    else
+      trace "$hote_retour" redemarrer ko "la reprise du redemarrage apres arret a echoue"
+      detail_retour="La reprise du redemarrage apres arret a echoue."
+    fi
+    notifier "staging #5450 : reprise du redemarrage apres arret en ECHEC sur $hote_retour" \
+      "Le staging $SHA_TRAVE a ete arrete par la surveillance de progression sur $hote_retour, etape $etape_retour. $detail_retour L'hote peut rester a mi-parcours (redemarrage interrompu, version precedente ${PRECEDENT:-previous-sha} enregistree). Remise manuelle : $outil_retour, puis controler. Trace : $journal_etat"
+    rm -f -- "$RETOUR_SUR_ARRET"
+    echo "reprise du redemarrage apres arret en echec sur $hote_retour (marche manuelle remise au pilote)" >&2
+    exit 1
+  fi
   etape "$hote_retour : retour automatique apres arret (previous-sha ${PRECEDENT:-previous-sha})"
   if exec_hote "$hote_retour" retour; then
     trace "$hote_retour" retour ok "retour automatique apres arret applique"
@@ -1820,6 +1853,31 @@ arret_surveillance() {
       serveur) outil="vm.sh retour" ;;
       *) outil="la remise en version precedente de $hote" ;;
     esac
+    # #11285 : une etape `redemarrer` interrompue reprend (idempotente, aucun
+    # retour previous-sha, y compris hote deja au commit vise ou migration non
+    # additive) ; le superviseur rejoue redemarrer puis controler. Un vm.sh tue
+    # en plein drain laisse sa pause #2152 : le redemarrage la reconnait et la
+    # leve, donc aucun executeur n'est laisse draine.
+    if [ "$etape_ouverte" = redemarrer ]; then
+      case "$(mode_de "$hote")" in
+        poste) outil="poste.sh redemarrer" ;;
+        agents) outil="vm.sh agents redemarrer" ;;
+        serveur) outil="vm.sh redemarrer" ;;
+        *) outil="le redemarrage de $hote" ;;
+      esac
+      if [ "$ECHEC_EN_COURS" = 1 ]; then
+        detail="arret demande par la surveillance de progression ; reprise d'echec du redemarrage confiee au superviseur (hors groupe, borne)"
+      else
+        detail="arret demande par la surveillance de progression ; reprise du redemarrage confiee au superviseur (hors groupe, borne)"
+      fi
+      ( umask 077; printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
+          "$hote" "${etape_ouverte:-surveillance}" "${PRECEDENT:-}" \
+          "$outil" "$JOURNAL" "$SHA" > "$DEPOT/.retour-apres-arret" ) \
+        || echo "etat de reprise non ecrit dans $DEPOT" >&2
+      trace "$hote" "${etape_ouverte:-surveillance}" ko "$detail"
+      echo "staging arrete par la surveillance (reprise du redemarrage confiee au superviseur)" >&2
+      exit 1
+    fi
     # #4616 : apres une migration non additive, aucun retour de code n'est
     # lance (l'ancien code est dangereux sur la base migree) : la marche
     # manuelle existante, rollback SQL d'abord, reste le seul chemin.

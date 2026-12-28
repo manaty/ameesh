@@ -39,11 +39,16 @@ class DescripteurTest(unittest.TestCase):
         argv = _adaptateur(CODEX).command("consigne")
         self.assertFalse(any("auto_compact" in a for a in argv))
 
-    def test_harnais_sans_option_ignore_le_seuil(self):
+    def test_claude_recoit_le_seuil(self):
         adapter = _adaptateur(CLAUDE)
-        self.assertFalse(adapter.supports_compact())
-        self.assertEqual(adapter.command("consigne", compact=120000),
-                         adapter.command("consigne"))
+        self.assertTrue(adapter.supports_compact())
+        argv = adapter.command("consigne", compact=120000)
+        self.assertEqual(argv[argv.index("--autocompact") + 1], "120000")
+        self.assertNotIn("--autocompact", adapter.command("consigne"))
+        # #11283 : ramené dans les bornes de Claude (100k–1M)
+        argv = adapter.command("consigne", compact=50000)
+        self.assertEqual(argv[argv.index("--autocompact") + 1], "100000")
+        self.assertEqual(adapter.compact_value(2_000_000), 1_000_000)
 
     def test_livraison_par_fichier_refusee(self):
         with open(CODEX, encoding="utf-8") as fh:
@@ -68,10 +73,14 @@ class ReglageTest(_Base):
         self._worker("cdx-set")
         registry_row = registry.get(self.db, "cdx-set")
         self.assertIsNone(registry_row["compact_tokens"])
-        # L'agent de `_worker` tourne sous Claude : aucun seuil déclaré.
+        # L'agent de `_worker` tourne sous Claude.
         proc = self.mesh("set", "cdx-set", "compact_tokens=100k")
-        self.assertEqual(proc.returncode, 2)
-        self.assertIn("declares no compaction threshold", proc.stderr)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        # #11283 : hors des bornes de `--autocompact`, refusé sous Claude
+        for refus in ("compact_tokens=50k", "compact_tokens=2M"):
+            proc = self.mesh("set", "cdx-set", refus)
+            self.assertEqual(proc.returncode, 2, refus)
+            self.assertIn("accepts 100000", proc.stderr)
         self.db.execute("UPDATE agent_registry SET harness = 'codex' WHERE name = 'cdx-set'")
         proc = self.mesh("set", "cdx-set", "compact_tokens=100k")
         self.assertEqual(proc.returncode, 0, proc.stderr)

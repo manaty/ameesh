@@ -4090,15 +4090,20 @@ def _return_after_stop(tree: str, sha: str, *, env: dict, budget: float) -> dict
     if not os.path.isfile(state):
         return {"ran": False, "ok": True, "note": "", "mailed": False,
                 "drop": True, "pid": None}
+    # #11285 : une etape `redemarrer` interrompue reprend le redemarrage (pas
+    # un retour previous-sha) ; le script porte les deux gestes, le libelle
+    # des notes et de la marche manuelle suit l'etape.
+    libelle = ("reprise" if _return_state(tree).get("step") == "redemarrer"
+               else "retour")
     if budget < STAGING_RETURN_MIN_S:
         return {"ran": False, "ok": False,
-                "note": "retour non tente: %ss restantes avant TimeoutStartSec"
-                        % round(budget), "mailed": False, "drop": True,
+                "note": "%s non tente: %ss restantes avant TimeoutStartSec"
+                        % (libelle, round(budget)), "mailed": False, "drop": True,
                 "pid": None}
     script = os.path.join(tree, "deploy", "mise-a-jour", "staging.sh")
     if not os.path.isfile(script):
         return {"ran": False, "ok": False,
-                "note": "retour non tente: %s absent" % script,
+                "note": "%s non tente: %s absent" % (libelle, script),
                 "mailed": False, "drop": True, "pid": None}
     log = tempfile.TemporaryFile(mode="w+")
     try:
@@ -4134,20 +4139,22 @@ def _return_after_stop(tree: str, sha: str, *, env: dict, budget: float) -> dict
         output = ""
     except OSError as exc:
         return {"ran": False, "ok": False,
-                "note": "retour non lance: %s" % exc, "mailed": False,
+                "note": "%s non lance: %s" % (libelle, exc), "mailed": False,
                 "drop": True, "pid": None}
     finally:
         log.close()
     tail = " | ".join((output or "").strip().splitlines()[-2:])[:300]
     if timed_out:
         return {"ran": True, "ok": False,
-                "note": ("retour apres arret: depassement de la borne (%ss)%s%s"
-                         % (round(budget), (": " + tail) if tail else "", note)),
+                "note": ("%s apres arret: depassement de la borne (%ss)%s%s"
+                         % (libelle, round(budget),
+                            (": " + tail) if tail else "", note)),
                 "mailed": False, "drop": settled, "pid": proc.pid}
     ok = proc.returncode == 0
     return {"ran": True, "ok": ok,
-            "note": ("retour apres arret: %s%s%s"
-                     % ("ok" if ok else "echec (code %s)" % proc.returncode,
+            "note": ("%s apres arret: %s%s%s"
+                     % (libelle,
+                        "ok" if ok else "echec (code %s)" % proc.returncode,
                         (": " + tail) if tail else "", note)),
             # The return step mails the manual fallback itself on a normal
             # failure; a signal kill (no mail) leaves it to the supervisor.
@@ -4225,15 +4232,27 @@ def _manual_return_mail(db, tree: str, notify: str | None, reason: str) -> bool:
     host = state.get("host") or "?"
     step = state.get("step") or "?"
     precedent = state.get("precedent") or "previous-sha"
-    outil = state.get("outil") or "le retour de l'hote"
+    action = "reprise" if step == "redemarrer" else "retour"
+    outil = state.get("outil") or (
+        "le redemarrage de l'hote" if action == "reprise" else "le retour de l'hote")
     journal = state.get("journal") or "journal du staging"
     sha = state.get("sha") or ""
-    subject = "staging #5450 : retour apres arret non conclu sur %s" % host
-    detail = reason or "Le retour automatique n'a pas conclu."
-    body = ("Le staging %s a ete arrete par la surveillance de progression sur %s, "
-            "etape %s. %s L'hote peut rester a mi-parcours (version precedente %s). "
-            "Remise manuelle : %s, puis controler. Trace : %s"
-            % (sha[:9] or "?", host, step, detail, precedent, outil, journal))
+    subject = "staging #5450 : %s apres arret non conclu sur %s" % (
+        "reprise du redemarrage" if action == "reprise" else action, host)
+    detail = reason or (
+        "La reprise du redemarrage n'a pas conclu." if action == "reprise"
+        else "Le retour automatique n'a pas conclu.")
+    if action == "reprise":
+        body = ("Le staging %s a ete arrete par la surveillance de progression sur %s, "
+                "etape %s. %s L'hote peut rester a mi-parcours (redemarrage interrompu, "
+                "version precedente %s enregistree). Remise manuelle : %s, puis controler. "
+                "Trace : %s"
+                % (sha[:9] or "?", host, step, detail, precedent, outil, journal))
+    else:
+        body = ("Le staging %s a ete arrete par la surveillance de progression sur %s, "
+                "etape %s. %s L'hote peut rester a mi-parcours (version precedente %s). "
+                "Remise manuelle : %s, puis controler. Trace : %s"
+                % (sha[:9] or "?", host, step, detail, precedent, outil, journal))
     try:
         from . import work
         mail.send(db, work.SYSTEM_SENDER, notify,

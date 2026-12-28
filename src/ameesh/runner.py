@@ -1227,6 +1227,11 @@ class AgentWorker(threading.Thread):
         self._account_ceiling_next: float = 0.0
         #: #6040 : seuil de compaction réellement passé au harnais de ce tour
         self._turn_compact_tokens: int | None = None
+        #: #11283 : la compaction native publiée par le dernier tour (pre/post),
+        #: résident ou non ; et la session et le dernier tour déjà compactés
+        #: au réveil (une tentative par silence, jamais une boucle).
+        self._turn_compaction: dict | None = None
+        self._wake_compact_tried: tuple | None = None
         #: M4 (#6662) : le réglage capturé **avant** le lancement pour la
         #: section `adapter` de `turn.context` (harnais, repli, modèle et
         #: effort remis, compte non secret) ; les valeurs effectives et la
@@ -4163,6 +4168,10 @@ class AgentWorker(threading.Thread):
         entretien = self._resident_maintenance()
         if entretien and self._resident_maintain(entretien):
             return True
+        # #11283 : la session d'un avatar ne tourne jamais ; réveillée après
+        # l'expiration de son cache, elle est compactée avant le tour.
+        if self._wake_compact():
+            return True
         if self.proc is None and (self.rotation_forcee or self.context_rotation_due()
                                   or self.rotation_due()):
             if self.rotation_retry_at > time.time():
@@ -4396,6 +4405,107 @@ class AgentWorker(threading.Thread):
                 % (courant.compact_pre, courant.compact_post),
                 meta={"action": "compaction", "pre": courant.compact_pre,
                       "post": courant.compact_post})
+        return True
+
+    def _session_last_turn_ts(self, session: str) -> float | None:
+        """#11283 : l'instant du dernier tour Claude de `session` au grand
+        livre, ou None (aucun tour, autre harnais, lecture impossible)."""
+        try:
+            total = storage.of(self.db).turn_costs.session_total(self.name, session)
+        except Exception as exc:  # noqa: BLE001 — sans mesure, aucune compaction
+            log_async("[%s] wake compaction: last turn of %s unreadable (%s)"
+                      % (self.name, session, " ".join(str(exc).split())[:160]))
+            return None
+        if not total or total.get("last_ts") is None or total.get("harness") != "claude":
+            return None
+        return float(total["last_ts"])
+
+    def _wake_compact_due(self) -> tuple[str, tuple] | None:
+        """#11283 : (motif, clé) de la compaction d'une session d'avatar avant
+        le tour qui la réveille, ou None.
+
+        Un avatar garde sa session (#8204) : ni rotation, ni brief neuf. Après
+        un silence plus long que `session.role_resume_idle_seconds` (le cache
+        de prompt d'une heure a expiré), le tour réécrirait tout son contexte
+        en cache ; au-delà de `compact_tokens`, `/compact` le réduit d'abord,
+        dans la même session. Seulement si du travail attend (jamais un réveil
+        pour compacter), sur une mesure du contexte de cette session (jamais
+        un avant de compaction non remesuré), et une fois par silence : la clé
+        (session, dernier tour) d'une tentative n'est pas retentée."""
+        from . import mechanics, resident_runner
+        if self.proc is not None or (self.turn_harness()
+                                     not in resident_runner.NATIVE_COMPACT_HARNESSES):
+            return None
+        session = self.current_session()
+        if not session:
+            return None
+        contexte, contexte_session = self.last_turn_context_reread()
+        if (self.last_turn_context is None or contexte_session != session
+                or self._last_context_stale):
+            return None
+        seuil = self.compact_tokens()
+        if not seuil or contexte <= seuil or not self._attached_human():
+            return None
+        attente = mechanics.role_resume_idle_seconds(getattr(self, "cfg", None))
+        if attente <= 0:
+            return None
+        dernier = self._session_last_turn_ts(session)
+        if dernier is None:
+            return None
+        silence = time.time() - dernier
+        cle = (session, dernier)
+        if silence <= attente or self._wake_compact_tried == cle:
+            return None
+        if not self._work_waiting():
+            return None
+        return ("context %d tokens over compact_tokens %d, last turn %d min ago "
+                "(threshold %d min): the prompt cache has expired"
+                % (contexte, seuil, silence // 60, attente // 60)), cle
+
+    def _wake_compact(self) -> bool:
+        """#11283 : exécute la compaction au réveil (`_wake_compact_due`),
+        quand les gardes d'un tour de modèle le permettent. Rend True si la
+        session a été compactée."""
+        from . import resident_runner
+        due = self._wake_compact_due()
+        if due is None or not self._rotation_allowed():
+            return False
+        raison, cle = due
+        session = cle[0]
+        self._wake_compact_tried = cle
+        log_async("[%s] wake compaction of session %s: %s" % (self.name, session, raison))
+        self._turn_compaction = None
+        ok = self.run_turn({"kind": "prompt", "prompt": resident_runner.COMPACT_COMMAND,
+                            "ids": [], "_maintenance": True})
+        compaction, self._turn_compaction = self._turn_compaction, None
+        if ok is None:
+            # tour différé (attach, verrou de session) : retenté à la passe suivante
+            self._wake_compact_tried = None
+            return False
+        if not ok:
+            log_async("[%s] wake compaction cancelled: the turn did not complete"
+                      % self.name)
+            self._fil_note("Wake compaction cancelled: the turn did not complete. "
+                           "The session goes on.",
+                           meta={"action": "compaction", "etat": "annulee",
+                                 "motif": "wake"})
+            return False
+        if compaction is None:
+            log_async("[%s] wake compaction: no compact_boundary reported" % self.name)
+            self._conversation_state(
+                "Wake compaction asked (%s): the harness reported no compact_boundary; "
+                "the session goes on." % resident_runner.COMPACT_COMMAND,
+                meta={"action": "compaction", "etat": "sans-frontiere", "motif": "wake"})
+            return False
+        apres = self.current_session()
+        self._conversation_state(
+            "Session compacted on wake (%s): context %s → %s tokens; session %s%s."
+            % (raison, compaction.get("pre"),
+               "unknown" if compaction.get("post") is None else compaction.get("post"),
+               apres or "?", " (kept)" if apres == session else " (was %s)" % session),
+            meta={"action": "compaction", "motif": "wake", "pre": compaction.get("pre"),
+                  "post": compaction.get("post"), "session": apres or "",
+                  "session_kept": apres == session})
         return True
 
     def _rotation_allowed(self) -> bool:
@@ -12150,7 +12260,8 @@ class AgentWorker(threading.Thread):
         # #6040 : seuil de compaction native (Codex : en cours de tour) ; un
         # compte emprunté garde les défauts de son harnais, comme l'effort.
         compact = None if emprunte else self.compact_tokens()
-        self._turn_compact_tokens = compact if compact and adapter.supports_compact() else None
+        self._turn_compact_tokens = (adapter.compact_value(compact)
+                                     if compact and adapter.supports_compact() else None)
         # M4 (#6662) : le réglage **réellement remis** à l'adaptateur, capturé
         # avant le lancement ; le modèle effectif et la version du binaire ne
         # seront connus qu'à la publication. Un effort livré par gabarit
@@ -13403,6 +13514,7 @@ class AgentWorker(threading.Thread):
                 else:
                     compaction = None
                 document["compaction"] = compaction
+                self._turn_compaction = compaction
                 self._context_observation = document
                 self._remember_context_session(document, session_new or session)
                 self._window_measure_keep(document, compaction is not None)

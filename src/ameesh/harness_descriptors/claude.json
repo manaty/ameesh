@@ -28,6 +28,7 @@
     "env": {"CLAUDE_CODE_DISABLE_TERMINAL_TITLE": "1"},
     "model": {"flag": ["--model", "{model}"]},
     "effort": {"flag": ["--effort", "{effort}"]},
+    "compact": {"flag": ["--autocompact", "{compact}"], "min": 100000, "max": 1000000},
     "hooks": {
       "mail": {
         "command": ["agent-mail", "hook", "claude"],
