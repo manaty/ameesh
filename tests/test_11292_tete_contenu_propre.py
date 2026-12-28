@@ -13,7 +13,7 @@ from __future__ import annotations
 from unittest import mock
 
 from tests.test_3845_paquet_horaire import (
-    HEAD, MANIFEST, NOW, Base, carrier, ph)
+    HEAD, HEAD2, MANIFEST, NOW, Base, carrier, ph)
 
 BASE = "c" * 40
 COMMIT = "9c99fa6989b7" + "1" * 28
@@ -164,6 +164,91 @@ class TeteContenuPropreTest(Base):
         notes = [c for c in self.shell.calls if c[1:3] == ["work", "note"]]
         self.assertTrue(any(note[4].startswith(
             ph.MARK + "contenu propre au pilote " + HEAD) for note in notes))
+
+    def test_apres_composition_show_illisible_garde_durable(self):
+        """B #59162 : même si `show` échoue, la garde liée à la tête refusée
+        est écrite et le tic suivant ne relance pas la tentative."""
+        rc = getattr(ph.auto, "FORWARD_COMMITS_RC", 9)
+        text = ("paquet-auto : integration/paquet-h-20261228-06 porte 1 commit(s) "
+                "hors des unités composées : 9c99fa6989b7 « composition » (#10517).")
+        got = ph.after_compose(
+            self.ctx, 4000, "h-20261228-06", ph.Result(rc, "", text),
+            ph.Attempt(ph.RECOMPOSITION, 2, HEAD, run_id=ph.TARGET_RUN))
+        self.assertIn("contenu propre", got)
+        notes = [c for c in self.shell.calls if c[1:3] == ["work", "note"]]
+        guard = [note[4] for note in notes
+                 if note[4].startswith(ph.MARK_MANUAL + HEAD)]
+        self.assertEqual(1, len(guard))
+        self.assertEqual(1, len(self.shell.mails))
+        row = carrier(notes=[guard[0]])
+        self.shell.items[row["id"]] = row
+        self.shell.calls.clear()
+        again = ph.follow(self.ctx, row)
+        self.assertIn("contenu propre", again)
+        self.assertIn("laissée au pilote", again)
+        self.assertFalse([c for c in self.shell.calls
+                          if "paquet-auto.py" in " ".join(c)])
+        self.assertFalse([c for c in self.shell.calls
+                          if c[1:3] == ["ci", "run"]])
+        self.assertEqual(1, len(self.shell.mails))
+
+    def test_apres_composition_manifeste_illisible_garde_durable(self):
+        """B #59162 : un manifeste illisible ne laisse pas MARK_FAILED seule ;
+        la garde durable empêche pending/resume de relancer au tic suivant."""
+        row = carrier()
+        self.shell.items[row["id"]] = row
+        rc = getattr(ph.auto, "FORWARD_COMMITS_RC", 9)
+        text = ("paquet-auto : integration/paquet-h-20261228-06 porte 1 commit(s) "
+                "hors des unités composées : 9c99fa6989b7 « composition » (#10517).")
+        with mock.patch.object(
+                ph, "manifest_at",
+                side_effect=ph.HoraireError("composition illisible")):
+            got = ph.after_compose(
+                self.ctx, row["id"], "h-20261228-06", ph.Result(rc, "", text),
+                ph.Attempt(ph.RECOMPOSITION, 2, HEAD, run_id=ph.TARGET_RUN))
+            self.assertIn("contenu propre", got)
+            notes = [c for c in self.shell.calls if c[1:3] == ["work", "note"]]
+            guard = [note[4] for note in notes
+                     if note[4].startswith(ph.MARK_MANUAL + HEAD)]
+            self.assertEqual(1, len(guard))
+            self.assertEqual(1, len(self.shell.mails))
+            self.shell.calls.clear()
+            again = ph.follow(self.ctx, row)
+            self.assertIn("contenu propre", again)
+            self.assertIn("laissée au pilote", again)
+            self.assertFalse([c for c in self.shell.calls
+                              if "paquet-auto.py" in " ".join(c)])
+            self.assertEqual(1, len(self.shell.mails))
+
+    def test_apres_composition_branche_distante_avancee_garde_tete_refusee(self):
+        """B #59162 : la garde est liée à la tête distante effectivement
+        refusée (au-delà de this.base), et follow la reconnaît même quand le
+        gel du lot pointe encore sur l'ancienne tête."""
+        row = carrier()
+        self.shell.items[row["id"]] = row
+        rc = getattr(ph.auto, "FORWARD_COMMITS_RC", 9)
+        text = ("paquet-auto : integration/paquet-h-20261027-04 porte 1 commit(s) "
+                "hors des unités composées : 9c99fa6989b7 « composition » (#10517).")
+        with mock.patch.object(ph, "remote_branch_head", return_value=HEAD2), \
+                mock.patch.object(
+                    ph.auto, "forward_commits",
+                    return_value=[(COMMIT, "composition : #11283 f88955833234")]):
+            got = ph.after_compose(
+                self.ctx, row["id"], "h-20261027-04",
+                ph.Result(rc, "", text),
+                ph.Attempt(ph.RECOMPOSITION, 2, HEAD, run_id=ph.TARGET_RUN))
+            self.assertIn("contenu propre", got)
+            notes = [c for c in self.shell.calls if c[1:3] == ["work", "note"]]
+            self.assertTrue(any(note[4].startswith(ph.MARK_MANUAL + HEAD2)
+                                for note in notes))
+            self.assertFalse(any(note[4].startswith(ph.MARK_MANUAL + HEAD)
+                                 for note in notes))
+            self.shell.calls.clear()
+            again = ph.follow(self.ctx, row)
+            self.assertIn("contenu propre", again)
+            self.assertIn(HEAD2[:12], again)
+            self.assertFalse([c for c in self.shell.calls
+                              if "paquet-auto.py" in " ".join(c)])
 
     def test_paquet_auto_rend_le_code_dedie(self):
         dedicated = getattr(ph.auto, "FORWARD_COMMITS_RC", None)

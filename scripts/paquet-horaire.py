@@ -2540,29 +2540,41 @@ def after_compose(ctx: Context, carrier: int, name: str, result: Result,
         # #11292 (récidive de #11271) : la recomposition a refusé de perdre un
         # contenu propre hors composition (#10517) ; ce n'est pas une panne du
         # composeur (ni rc 1 du tic ni lot d'empreinte §16). L'échec est
-        # consigné et la tête est laissée au pilote, une fois par tête.
+        # consigné et la tête distante effectivement refusée est laissée au
+        # pilote, avec une garde durable même si le manifeste ou `show` est
+        # illisible (B ameesh-cx2 #59162).
         ctx.note(carrier, "%s%s n=%d base=%s rc=%d" % (
             MARK_FAILED, step, this.n, this.base or "-", result.returncode))
         try:
             item = show(ctx, carrier)
         except HoraireError:
             item = None
-        head = this.base or ""
-        if item is not None and not head:
-            head = remote_branch_head(ctx, auto.package_branch(name)) or ""
-        if item is not None and head:
-            left = manual_head_left(ctx, item, head)
+        refused = (remote_branch_head(ctx, auto.package_branch(name))
+                   or this.base or "")
+        if item is not None and refused:
+            left = manual_head_left(ctx, item, refused)
             if left:
                 return left
+        if refused:
+            # Garde durable liée à la tête refusée : même sans composition
+            # lisible (ou sans `show`), le tic suivant ne relance pas la
+            # tentative (sinon MARK_FAILED la laisserait repartir via
+            # pending/resume jusqu'à épuisement).
+            already = item is not None and any(
+                note.startswith(MARK_MANUAL + refused) for note in marks(item))
+            if not already:
+                ctx.note(carrier, "%s%s (refus hors composition n=%d rc=%d)"
+                         % (MARK_MANUAL, refused, this.n, result.returncode))
         ctx.mail(ctx.pilot, carrier,
                  "#%d %s : la branche du paquet porte un contenu propre hors "
-                 "composition, la recomposition a refusé de le perdre (rc %d, "
-                 "%s, tentative %d/%d) ; le tic ne relance pas, elle reste au "
-                 "pilote.\n\n%s"
-                 % (carrier, name, result.returncode, step, this.n,
-                    MAX_ATTEMPTS, auto._tail(result.text, 10)), info=True)
+                 "composition sur la tête %s ; la recomposition a refusé de le "
+                 "perdre (rc %d, %s, tentative %d/%d), le tic ne relance pas, "
+                 "elle reste au pilote.\n\n%s"
+                 % (carrier, name, refused[:12] if refused else "distante",
+                    result.returncode, step, this.n, MAX_ATTEMPTS,
+                    auto._tail(result.text, 10)))
         return "#%d : contenu propre hors composition sur %s, laissé au pilote" % (
-            carrier, head[:12] if head else "la branche du paquet")
+            carrier, refused[:12] if refused else "la branche du paquet")
     if result.returncode != 0:
         ctx.note(carrier, "%s%s n=%d base=%s rc=%d" % (
             MARK_FAILED, step, this.n, this.base or "-", result.returncode))
@@ -2822,17 +2834,42 @@ def manual_composition(ctx: Context, item: dict, sha: str) -> tuple[str, list[tu
     return base, kept
 
 
+def _manual_guard(ctx: Context, item: dict, sha: str) -> str:
+    """#11292 : tête déjà laissée au pilote (marque `MARK_MANUAL`), gelée ou
+    distante refusée par une recomposition précédente (B #59162).
+
+    La garde est liée à la tête : un marqueur d'une autre tête ne retient que
+    si la branche distante porte encore la tête marquée."""
+    if sha and any(note.startswith(MARK_MANUAL + sha) for note in marks(item)):
+        return sha
+    if not any(note.startswith(MARK_MANUAL) for note in marks(item)):
+        return ""
+    name = auto.package_name(str(item.get("branch") or ""))
+    if not name:
+        return ""
+    remote = remote_branch_head(ctx, auto.package_branch(name)) or ""
+    if remote and any(note.startswith(MARK_MANUAL + remote)
+                      for note in marks(item)):
+        return remote
+    return ""
+
+
 def manual_head_left(ctx: Context, item: dict, sha: str) -> str:
     """#11292 (récidive de #11271) : une tête portée par un contenu propre
     hors composition n'est ni recomposée ni republiée par le tic ; elle est
     laissée au pilote, une fois par tête (courrier, puis marque après
-    livraison), sans paquet-auto relancé ni lot d'empreinte §16."""
+    livraison), sans paquet-auto relancé ni lot d'empreinte §16. Une garde
+    déjà posée (tête gelée ou distante) s'applique sans relire le manifeste."""
+    carrier = int(item["id"])
+    guarded = _manual_guard(ctx, item, sha)
+    if guarded:
+        return ("#%d : tête %s portée par un contenu propre hors composition, "
+                "laissée au pilote (#11292)" % (carrier, guarded[:12]))
     if not sha:
         return ""
     base, commits = manual_composition(ctx, item, sha)
     if not commits:
         return ""
-    carrier = int(item["id"])
     described = ", ".join("%s « %s »" % (commit[:12], subject)
                           for commit, subject in commits[:3])
     if (not any(note.startswith(MARK_MANUAL + sha) for note in marks(item))
