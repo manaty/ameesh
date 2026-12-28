@@ -231,11 +231,6 @@ class Decisions(interface.Decisions):
         target = ((request or {}).get("payload") or {}).get("decision", {}).get("supersedes")
         from ... import prod_go
         view = decisions.view_of(request) if request else None
-        if view is not None and status == "answered" and view.get("state") == "pending":
-            # #11290 : le dépôt recalcule l'empreinte côté serveur ; une
-            # réponse signée par un client antérieur à #10946 (document sans
-            # request.checksum_fields) est refusée avant toute écriture.
-            decisions.validate_signed_deposit(view, record)
         production = (view and status == "answered" and
                       (prod_go.parse(view.get("question"), view.get("options") or ())
                        or prod_go.parse_op(view.get("question"))))
@@ -335,8 +330,7 @@ class Decisions(interface.Decisions):
         # courrier quand il est là, le renvoie quand il manque.
         sql = ("SELECT %s FROM agent_mailbox"
                " WHERE kind = 'reply'"
-               " AND payload->'decision_answer'->>'decision' = %%s"
-               " AND NOT (payload ? 'decision_answer_invalidated')" % _COLUMNS)
+               " AND payload->'decision_answer'->>'decision' = %%s" % _COLUMNS)
         params: tuple = (str(int(decision_id)),)
         if sender is not None:
             sql += " AND sender = %s"
@@ -357,84 +351,6 @@ class Decisions(interface.Decisions):
         return self.db.query(
             PROSE_CANDIDATES_SQL,
             (float(since_ts), json.dumps(list(recipients)), int(limit)))[::-1]
-
-    def proof_sweep_lock(self):
-        # #11290 : un seul balayage serveur à la fois (hôte notificateur,
-        # exécuteurs) ; le verrou est relâché à la fin de la transaction.
-        self.db.query("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
-                      ("decision-proof-sweep/1",))
-
-    def proof_sweep_candidates(self, *, limit):
-        # #11290 : réponses signées fermées depuis la migration, dont la
-        # preuve n'a pas encore été vérifiée valide. `decision_proof_sweep`
-        # fige la borne `since` : l'historique n'est jamais rouvert.
-        return self.db.query(
-            "SELECT %s FROM agent_mailbox"
-            " WHERE kind = 'request'"
-            " AND jsonb_typeof(payload -> 'decision') = 'object'"
-            " AND delivered_at IS NOT NULL"
-            " AND delivered_at >= (SELECT since FROM decision_proof_sweep WHERE id = 1)"
-            " AND payload -> 'decision' ->> 'state' = 'answered'"
-            " AND jsonb_typeof(payload -> 'decision' -> 'answer' -> 'proof') = 'object'"
-            " AND NOT EXISTS ("
-            "  SELECT 1 FROM decision_proof_checks c"
-            "  WHERE c.decision_id = agent_mailbox.id"
-            "  AND c.digest = coalesce(payload -> 'decision' -> 'answer' -> 'proof' ->> 'digest', ''))"
-            " ORDER BY delivered_at, id LIMIT %%s" % _COLUMNS,
-            (int(limit),))
-
-    def proof_sweep_record(self, decision_id, digest):
-        self.db.execute(
-            "INSERT INTO decision_proof_checks (decision_id, digest)"
-            " VALUES (%s, %s) ON CONFLICT (decision_id, digest) DO NOTHING",
-            (int(decision_id), str(digest)))
-
-    def proof_reopen(self, decision_id, *, expected_digest, marker):
-        # #11290 : rouvre la demande EN ATTENTE sous verrou de ligne, sans
-        # toucher la question ni `previous_state` ; une preuve inchangée est
-        # la condition de l'écriture (une autre réponse gagnante reste close).
-        rows = self.db.query(
-            """
-            UPDATE agent_mailbox
-               SET status = 'pending', delivered_at = NULL,
-                   payload = jsonb_set(payload, '{decision}',
-                                       (payload -> 'decision') - 'state' - 'answer'),
-                   meta = coalesce(meta, '{}'::jsonb)
-                          || jsonb_build_object('proof_sweep', %s::jsonb)
-             WHERE id = %s AND kind = 'request'
-               AND delivered_at IS NOT NULL
-               AND payload -> 'decision' ->> 'state' = 'answered'
-               AND payload -> 'decision' -> 'answer' -> 'proof' ->> 'digest' = %s
-            RETURNING __COLUMNS__
-            """.replace("__COLUMNS__", _COLUMNS),
-            (json.dumps(marker or {}, ensure_ascii=False), int(decision_id),
-             str(expected_digest)))
-        return rows[0] if rows else None
-
-    def proof_invalidate_replies(self, decision_id, *, marker):
-        # #11290 : le courrier de la réponse invalide ne vaut plus : un courrier
-        # non remis est retiré de la file (delivered_at posé) et tous portent le
-        # marqueur qui les exclut de `reply_for`. Une réponse corrigée du même
-        # humain produit alors un nouveau courrier.
-        rows = self.db.query(
-            """
-            UPDATE agent_mailbox
-               SET payload = payload || jsonb_build_object(
-                               'decision_answer_invalidated', %s::jsonb),
-                   delivered_at = coalesce(delivered_at, now()),
-                   status = CASE WHEN delivered_at IS NULL THEN 'delivered' ELSE status END
-             WHERE kind = 'reply'
-               AND payload->'decision_answer'->>'decision' = %s
-               AND NOT (payload ? 'decision_answer_invalidated')
-            RETURNING id
-            """,
-            (json.dumps(marker or {}, ensure_ascii=False), str(int(decision_id))))
-        return sorted(int(row["id"]) for row in rows)
-
-    def proof_sweep_mark(self, now):
-        self.db.execute(
-            "UPDATE decision_proof_sweep SET checked_at = to_timestamp(%s) WHERE id = 1",
-            (float(now),))
 
     def validation_register(self, decision_id, *, routing):
         self.db.execute("INSERT INTO decision_validations(decision_id, routing)"
