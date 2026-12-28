@@ -1637,9 +1637,19 @@ def is_human(row: Any) -> bool:
     """L125 : message d'un humain, marqué à l'envoi — il réveille tout de suite.
 
     L77/B1 : un expéditeur déjà qualifié ``human:<id>`` est humain même si une
-    ancienne ligne n'a pas le marqueur (les décisions l'écrivent ainsi)."""
+    ancienne ligne n'a pas le marqueur (les décisions l'écrivent ainsi).
+
+    #11277 : le marqueur est le booléen ``true``, comme le lit le SQL
+    (`payload @> '{"human": true}'`) ; l'alerte déposée chez un avatar porte
+    ``human: "human:<id>"`` (l'humain visé, pas l'expéditeur) et n'est pas
+    un message humain."""
     sender = str(row.get("sender") or row.get("from") or "")
-    return bool(_payload(row).get("human")) or sender.startswith("human:")
+    return _human_mark(_payload(row)) or sender.startswith("human:")
+
+
+def _human_mark(payload: dict) -> bool:
+    """#11277 : le marqueur humain posé à l'envoi (booléen ``true`` seul)."""
+    return payload.get("human") is True
 
 
 def human_account(row: Any) -> str:
@@ -1676,7 +1686,7 @@ def mid_turn(row: Any) -> bool:
     comme le dit le SQL de `mailbox.unread_mid_turn`.
     """
     payload = _payload(row)
-    if payload.get("urgent") or payload.get("human"):
+    if payload.get("urgent") or _human_mark(payload):
         return True
     if payload.get("info") and not payload.get("reassigned"):
         return False

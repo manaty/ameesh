@@ -131,6 +131,14 @@ BRIEFED_TYPES = ("host_disk_soon_full", "host_unsampled", "staging_interrupted",
 NOTIFIER_EXCLUDED = ("notify_undeliverable",)
 #: une relance, si l'alerte dure encore 6 h après le premier courrier
 REMIND_AFTER_S = 6 * 3600.0
+#: #11277 (voie (c), mesh-design 28/12 05:19) : le bureau reçoit ces briefs en
+#: copie à côté du pilote qui porte le geste ; il n'en est ni décideur ni
+#: acteur et les lit à son tour suivant, sans réveil (une session longue
+#: réveillée après plus d'une heure réécrit tout son cache). Sans autre
+#: destinataire vivant, le bureau est le repli et garde son réveil.
+#: `vm_adapter_drift`, `host_release_adapter_stalled` (geste root du bureau),
+#: `host_disk_soon_full`/`host_unsampled` (nettoyage d'hôte) n'y sont pas.
+DESK_COPY_INFO_TYPES = ("review_family_paused", "train_stuck")
 #: #7307 : une pause d'allure de famille de relecture se lève puis se repose
 #: 10 à 25 min plus tard sur le même compte et la même fenêtre ; c'est le même
 #: épisode tant que l'absence continue reste sous ce seuil.
@@ -1609,6 +1617,12 @@ def quiet_modes(alert: dict, names, by_name: dict, *,
                                  "no red CI: no action due"} for name in vehicles}
     if alert.get("urgent"):
         return {}
+    if kind in DESK_COPY_INFO_TYPES and not alert.get("critical"):
+        desks = set(_desk_names(alert, by_name, avatar_names, desk_names))
+        if any(name not in desks for name in names):
+            return {name: {"payload": {"info": True},
+                           "reason": "desk copy: the pilot carries the gesture"}
+                    for name in names if name in desks}
     if kind in ("staging_executor_stale", "packet_ready_waiting") \
             and not alert.get("critical"):
         # #10611 : avis de suivi sans geste immédiat — le pilote les lit au
