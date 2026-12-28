@@ -11,7 +11,7 @@ import time
 import unittest
 from unittest import mock
 
-from ameesh import authority, decisions, registry, signing, storage, version, work
+from ameesh import authority, db as db_mod, decisions, mail, registry, signing, storage, version, work
 
 from .support import PgTestCase
 
@@ -81,12 +81,99 @@ class SignedAnswerOldClientTest(PgTestCase):
         return {"state": "answered", "answer": answer}
 
     def raw_close(self, decision_id, record):
-        """Écriture directe d'un ancien client, sans le contrôle Python local."""
+        """Écriture directe d'un ancien client, en contournant la garde SQL
+        (simule une ligne écrite avant la migration / un balayage de fond)."""
+        self.db.execute(
+            "ALTER TABLE agent_mailbox DISABLE TRIGGER ameesh_decision_answer_guard")
+        try:
+            self.direct_close(decision_id, record)
+        finally:
+            self.db.execute(
+                "ALTER TABLE agent_mailbox ENABLE TRIGGER ameesh_decision_answer_guard")
+
+    def direct_close(self, decision_id, record):
+        """UPDATE direct sans contrôle Python (la garde SQL reste active)."""
         self.db.execute(
             "UPDATE agent_mailbox SET status = 'answered', delivered_at = now(),"
             " payload = jsonb_set(payload, '{decision}',"
             " (payload->'decision') || %s::jsonb) WHERE id = %s",
             (json.dumps(record), int(decision_id)))
+
+    def old_reply(self, view, record):
+        """Courrier de réponse tel que l'ancien client le dépose."""
+        answer = record["answer"]
+        closed = dict(view, state="answered", answer=answer)
+        return mail.send(
+            self.db, ALICE, view["requester"], decisions.answer_text(closed),
+            host=self.cfg.host, kind=decisions.REPLY_KIND,
+            work_item_id=str(view["lot"]),
+            payload={"human": True, "urgent": True,
+                     "decision_answer": {"decision": view["id"], "lot": view["lot"],
+                                         "by": ALICE, "channel": answer["channel"],
+                                         "option": answer.get("option"),
+                                         "text": answer.get("text")}},
+            idempotency_key="decision:%d:reply" % int(view["id"]))
+
+    def test_direct_deposit_of_legacy_answer_is_refused_by_sql_guard(self):
+        """La garde SQL refuse la réponse d'ancien client avant clôture : ni
+        réponse, ni courrier, ni note de lot."""
+        view = self.ask()
+        record = self.signed_record(view, legacy_digest(view))
+        with self.assertRaises(db_mod.DbError) as ctx:
+            self.direct_close(view["id"], record)
+        self.assertIn("2.43.29", str(ctx.exception))
+        current = decisions.get(self.db, view["id"])
+        self.assertEqual(current["state"], "pending")
+        self.assertIsNone(current["answer"])
+        self.assertEqual(self.db.query(
+            "SELECT id FROM agent_mailbox WHERE kind = 'reply'"), [])
+        self.assertEqual(work.get(self.db, self.lot["id"])["state"], "waiting_human")
+        self.assertFalse(any("answered" in note for note in self.events()))
+
+    def test_reopen_neutralizes_old_reply_and_corrected_answer_delivers_new_mail(self):
+        """Cycle complet (B cx2 #269868) : le courrier de la réponse invalide
+        est neutralisé à la réouverture ; la réponse corrigée du même humain
+        produit un nouveau courrier, non remis."""
+        view = self.ask()
+        record = self.signed_record(view, legacy_digest(view))
+        self.raw_close(view["id"], record)
+        old_reply_id = self.old_reply(view, record)
+        old = self.db.query(
+            "SELECT delivered_at, payload FROM agent_mailbox WHERE id = %s",
+            (old_reply_id,))[0]
+        self.assertIsNone(old["delivered_at"])
+        reopened = decisions.sweep_signed_answers(self.cfg, self.db)
+        self.assertEqual([r["id"] for r in reopened], [view["id"]])
+        self.assertEqual(reopened[0]["invalidated_replies"], [old_reply_id])
+        old = self.db.query(
+            "SELECT delivered_at, payload, status FROM agent_mailbox WHERE id = %s",
+            (old_reply_id,))[0]
+        self.assertIsNotNone(old["delivered_at"])
+        self.assertIn("decision_answer_invalidated", old["payload"])
+        current = decisions.get(self.db, view["id"])
+        self.assertEqual(current["state"], "pending")
+        self.assertIsNone(decisions._reply_for(self.db, current, ALICE))
+        out = decisions.answer(self.cfg, self.db, view["id"], "a", human=ALICE,
+                               channel="cli", key_path=self.private)
+        self.assertEqual(out["decision"]["state"], "answered")
+        self.assertFalse(out["replayed"])
+        self.assertIsNotNone(out["message_id"])
+        self.assertNotEqual(out["message_id"], old_reply_id)
+        new = self.db.query(
+            "SELECT id, sender, recipient, delivered_at, payload FROM agent_mailbox"
+            " WHERE kind = 'reply' ORDER BY id")[-1]
+        self.assertEqual(int(new["id"]), int(out["message_id"]))
+        self.assertEqual((new["sender"], new["recipient"]), (ALICE, "orch"))
+        self.assertIsNone(new["delivered_at"])
+        self.assertNotIn("decision_answer_invalidated", new["payload"])
+        self.assertEqual(new["payload"]["decision_answer"]["decision"], view["id"])
+        self.assertEqual(new["payload"]["decision_answer"]["text"], "a")
+        self.assertNotEqual(new["payload"]["idempotency_key"],
+                            "decision:%d:reply" % view["id"])
+        self.assertEqual(int(decisions._reply_for(self.db, out["decision"], ALICE)["id"]),
+                         int(out["message_id"]))
+        self.assertEqual(len(self.db.query(
+            "SELECT id FROM agent_mailbox WHERE kind = 'reply'")), 2)
 
     def test_signed_answer_on_legacy_document_is_refused(self):
         view = self.ask()
@@ -309,6 +396,16 @@ class SignedAnswerOldClientTest(PgTestCase):
         self.raw_close(view["id"], self.signed_record(view, legacy_digest(view)))
         validation_deadlines.sweep(self.cfg, self.db)
         self.assertEqual(decisions.get(self.db, view["id"])["state"], "pending")
+
+    def test_sql_guard_accepts_valid_signature_with_unicode_and_quotes(self):
+        """La sérialisation canonique SQL reproduit celle de Python sur les
+        accents, guillemets, antislashs et emoji (question et libellés)."""
+        view = self.ask(question="Autoriser « l'été » \\ \"quote\" 🚀 ?",
+                        options=["a=oui « été » 🚀", "b=non"])
+        out = decisions.answer(self.cfg, self.db, view["id"], "a", human=ALICE,
+                               channel="cli", key_path=self.private)
+        self.assertEqual(out["decision"]["state"], "answered")
+        self.assertTrue(decisions.verify_proof(self.db, out["decision"])[0])
 
     def test_signed_answer_without_checksum_fields_is_unchanged(self):
         view = self.ask(approved_checksums=())

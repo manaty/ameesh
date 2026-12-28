@@ -2107,6 +2107,10 @@ def sweep_signed_answers(cfg: Config, db, *, now: float | None = None) -> list[d
                             "digest": digest})
                 if reopened_row is None:
                     continue
+                invalidated_replies = store.proof_invalidate_replies(
+                    int(view["id"]),
+                    marker={"at": round(now, 3), "reason": reason,
+                            "digest": digest})
                 reopened_view = view_of(reopened_row, now)
                 item = None
                 lot = reopened_view.get("lot")
@@ -2153,7 +2157,8 @@ def sweep_signed_answers(cfg: Config, db, *, now: float | None = None) -> list[d
                         warnings.append("%s: %s" % (recipient, exc))
                 reopened.append({"id": int(reopened_view["id"]), "outcome": "reopened",
                                  "reason": reason, "recipients": recipients,
-                                 "messages": sent, "warnings": warnings})
+                                 "messages": sent, "warnings": warnings,
+                                 "invalidated_replies": invalidated_replies})
             store.proof_sweep_mark(now)
     except db_mod.DbError as exc:
         if getattr(exc, "sqlstate", None) == "42P01":
@@ -2415,6 +2420,22 @@ def human_account_proof(cfg: Config, db) -> str:
         return ""
 
 
+def _reply_key(view: dict) -> str:
+    """#11290 : clé d'idempotence propre à CETTE réponse enregistrée. Un
+    courrier invalidé après réouverture (même ancienne clé `decision:N:reply`)
+    ne bloque plus le courrier de la réponse corrigée du même humain ; un rejeu
+    de la même réponse retrouve la même clé."""
+    answer = view.get("answer") or {}
+    proof = answer.get("proof") if isinstance(answer.get("proof"), dict) else {}
+    digest = str(proof.get("digest") or "")
+    if not digest:
+        from . import authority
+        digest = authority.hash_artifact(json.dumps(
+            {key: answer.get(key) for key in ("by", "channel", "text", "option", "ts")},
+            sort_keys=True, ensure_ascii=False))
+    return "decision:%d:reply:%s" % (int(view["id"]), digest[:24])
+
+
 def _answer_mail(cfg: Config, db, view: dict, *, human: str,
                  after: list | None = None) -> tuple[int | None, str | None, bool]:
     """Dépose le courrier de la réponse gardée, ou rend celui déjà déposé.
@@ -2445,7 +2466,7 @@ def _answer_mail(cfg: Config, db, view: dict, *, human: str,
             # tour du demandeur, qui repart avec elle en tête.
             payload=payload,
             thread_meta={"decision": view["id"], "channel": answer.get("channel")},
-            idempotency_key="decision:%d:reply" % int(view["id"]),
+            idempotency_key=_reply_key(view),
             after_commit=after)
     except (fil.UnreadableBody, storage.MailboxRefused) as exc:
         return None, ("answer recorded, but the mail to %s was not delivered (%s): "

@@ -335,7 +335,8 @@ class Decisions(interface.Decisions):
         # courrier quand il est là, le renvoie quand il manque.
         sql = ("SELECT %s FROM agent_mailbox"
                " WHERE kind = 'reply'"
-               " AND payload->'decision_answer'->>'decision' = %%s" % _COLUMNS)
+               " AND payload->'decision_answer'->>'decision' = %%s"
+               " AND NOT (payload ? 'decision_answer_invalidated')" % _COLUMNS)
         params: tuple = (str(int(decision_id)),)
         if sender is not None:
             sql += " AND sender = %s"
@@ -409,6 +410,26 @@ class Decisions(interface.Decisions):
             (json.dumps(marker or {}, ensure_ascii=False), int(decision_id),
              str(expected_digest)))
         return rows[0] if rows else None
+
+    def proof_invalidate_replies(self, decision_id, *, marker):
+        # #11290 : le courrier de la réponse invalide ne vaut plus : un courrier
+        # non remis est retiré de la file (delivered_at posé) et tous portent le
+        # marqueur qui les exclut de `reply_for`. Une réponse corrigée du même
+        # humain produit alors un nouveau courrier.
+        rows = self.db.query(
+            """
+            UPDATE agent_mailbox
+               SET payload = payload || jsonb_build_object(
+                               'decision_answer_invalidated', %s::jsonb),
+                   delivered_at = coalesce(delivered_at, now()),
+                   status = CASE WHEN delivered_at IS NULL THEN 'delivered' ELSE status END
+             WHERE kind = 'reply'
+               AND payload->'decision_answer'->>'decision' = %s
+               AND NOT (payload ? 'decision_answer_invalidated')
+            RETURNING id
+            """,
+            (json.dumps(marker or {}, ensure_ascii=False), str(int(decision_id))))
+        return sorted(int(row["id"]) for row in rows)
 
     def proof_sweep_mark(self, now):
         self.db.execute(

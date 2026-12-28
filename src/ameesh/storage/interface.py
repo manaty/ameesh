@@ -5830,6 +5830,14 @@ class Decisions(Domain):
                      marker: dict) -> dict | None:
         raise NotImplementedError
 
+    def proof_invalidate_replies(self, decision_id: int, *, marker: dict) -> list[int]:
+        """#11290 : neutralise les courriers de réponse (`kind = 'reply'`,
+        `payload.decision_answer.decision`) d'une décision rouverte ; rend les
+        ids touchés. Un courrier non remis ne partira plus (delivered_at posé) ;
+        tous portent `payload.decision_answer_invalidated` et sont ignorés par
+        `reply_for`, pour qu'une réponse corrigée produise un nouveau courrier."""
+        raise NotImplementedError
+
     def proof_sweep_mark(self, now: float) -> None:
         raise NotImplementedError
 
