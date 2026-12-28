@@ -139,6 +139,10 @@ class Setting:
     flag: tuple[str, ...] = ()
     file: Mapping[str, Any] | None = None
     default: str | None = None
+    #: #11283 : bornes acceptées par le harnais (le seuil de compaction de
+    #: Claude : 100k–1M) ; None : aucune borne déclarée.
+    min: int | None = None
+    max: int | None = None
 
 
 @dataclass(frozen=True)
@@ -641,7 +645,7 @@ def _check_setting(key: str, value: Any, findings: list[Finding]) -> None:
         findings.append(Finding("harness-option-invalid", ERROR,
                                 "`ameesh.%s`: object expected" % key))
         return
-    unknown = [k for k in value if k not in ("flag", "file", "default")]
+    unknown = [k for k in value if k not in ("flag", "file", "default", "min", "max")]
     for name in unknown:
         findings.append(Finding("harness-key-unknown", WARNING,
                                 "`ameesh.%s.%s`: unknown key (ignored)" % (key, name)))
@@ -649,6 +653,12 @@ def _check_setting(key: str, value: Any, findings: list[Finding]) -> None:
     if flag is not None and _strings(flag) is None:
         findings.append(Finding("harness-option-invalid", ERROR,
                                 "`ameesh.%s.flag`: list of strings expected" % key))
+    for bound in ("min", "max"):
+        number = value.get(bound)
+        if number is not None and (isinstance(number, bool) or not isinstance(number, int)
+                                   or number <= 0):
+            findings.append(Finding("harness-option-invalid", ERROR,
+                                    "`ameesh.%s.%s`: positive integer expected" % (key, bound)))
     default = value.get("default")
     if default is not None and not isinstance(default, (str, int, float)):
         findings.append(Finding("harness-option-invalid", ERROR,
@@ -1224,8 +1234,14 @@ def _setting(value: Any) -> Setting:
     default = str(default) if isinstance(default, (str, int, float)) \
         and not isinstance(default, bool) else None
     delivery = value.get("file")
+
+    def bound(name: str) -> int | None:
+        number = value.get(name)
+        return number if isinstance(number, int) and not isinstance(number, bool) \
+            and number > 0 else None
+
     return Setting(flag=tuple(flag), file=delivery if isinstance(delivery, dict) else None,
-                   default=default)
+                   default=default, min=bound("min"), max=bound("max"))
 
 
 def _permission_modes(value: Any) -> dict[str, tuple[str, ...]]:
