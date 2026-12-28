@@ -203,7 +203,8 @@ _PACKET_TESTS_KEYS = ("unit_timeout_seconds", "parallel", "total_timeout_seconds
 #: #4463 : clés du bloc `packet_tests` qui peuvent manquer
 _PACKET_TESTS_OPTIONAL = ("total_timeout_seconds", "contracts_timeout_seconds")
 #: #3256 A : clés du bloc optionnel `file` (déclencheur du lot de découpage)
-_FILE_KEYS = ("repos_part", "repos_s", "wake_mail_s")
+_FILE_KEYS = ("repos_part", "repos_s", "wake_mail_s", "external_lots",
+              "external_age_s")
 _VEILLE_KEYS = ("repos_epuise_s",)
 #: #10823 : clés du bloc optionnel `train`
 _TRAIN_KEYS = ("run_unfindable_seconds",)
@@ -526,6 +527,12 @@ class QueueFill:
     repos_part: float
     repos_s: int
     wake_mail_s: int | None = None
+    #: #11299 : seuils du goulot de l'exécutant externe (`goulot_externe`) —
+    #: plus de `external_lots` lots réservés, ou le plus ancien au-delà de
+    #: `external_age_s` secondes. `None` (clé absente) : borne non déclarée,
+    #: aucune tâche (le bilan mesure quand même).
+    external_lots: int | None = None
+    external_age_s: int | None = None
 
     def mail_window(self) -> float:
         """La fenêtre du courrier récent (#4610), en secondes."""
@@ -533,8 +540,9 @@ class QueueFill:
 
     def to_dict(self) -> dict:
         out = {"repos_part": self.repos_part, "repos_s": self.repos_s}
-        if self.wake_mail_s is not None:
-            out["wake_mail_s"] = self.wake_mail_s
+        for key in ("wake_mail_s", "external_lots", "external_age_s"):
+            if getattr(self, key) is not None:
+                out[key] = getattr(self, key)
         return out
 
 
@@ -1488,16 +1496,22 @@ def _accounts(value, where: str) -> AccountsPace:
 def _queue_fill(value, where: str) -> QueueFill:
     """Le bloc `file` (#3256 A, canon §4) : `repos_part` dans ]0, 1],
     `repos_s` entier > 0 ; les deux sont requis. #4610 : `wake_mail_s`,
-    facultatif, entier > 0 (défaut : `repos_s`)."""
+    facultatif, entier > 0 (défaut : `repos_s`). #11299 : `external_lots` et
+    `external_age_s`, facultatifs, entiers > 0."""
     data = _mapping(value, where, _FILE_KEYS)
     part = _number(data.get("repos_part"), where + ".repos_part")
     if not 0 < part <= 1:
         raise MechanicsError("%s.repos_part: a share in ]0, 1] is required" % where)
-    wake = data.get("wake_mail_s")
+
+    def optional(key):
+        raw = data.get(key)
+        return _positive_int(raw, where + "." + key) if raw is not None else None
+
     return QueueFill(repos_part=part,
                      repos_s=_positive_int(data.get("repos_s"), where + ".repos_s"),
-                     wake_mail_s=(_positive_int(wake, where + ".wake_mail_s")
-                                  if wake is not None else None))
+                     wake_mail_s=optional("wake_mail_s"),
+                     external_lots=optional("external_lots"),
+                     external_age_s=optional("external_age_s"))
 
 
 def _veille(value, where: str) -> int:

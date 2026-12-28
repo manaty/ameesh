@@ -2842,6 +2842,23 @@ def _cmd_work(cfg: Config, args: argparse.Namespace) -> int:
             # owner), jamais une attribution.
             # #6091 : déclaration des exécutants non-agents (`system:…`), qui
             # ne sont ni réveillés ni assignables.
+            if args.bottleneck:
+                # #11299 : le goulot de l'exécutant externe, lu pour le bilan
+                if args.id is not None or args.agent or args.clear or args.declare \
+                        or args.retire or args.responsible or args.note \
+                        or args.session or args.list:
+                    raise work.WorkError("--bottleneck goes alone")
+                from . import goulot_externe
+                items = goulot_externe.report(cfg, db)
+                if args.json:
+                    print(json.dumps(items, ensure_ascii=False, indent=2, default=str))
+                else:
+                    for item in items:
+                        print(goulot_externe.line(item)
+                              + (" — beyond threshold" if item["exceeded"] else ""))
+                    if not items:
+                        print("no intake lot reserved to an external executor")
+                return 1 if any(item["exceeded"] for item in items) else 0
             if args.list:
                 if args.id is not None or args.agent or args.clear or args.declare \
                         or args.retire or args.responsible or args.note or args.session:
@@ -5616,6 +5633,10 @@ def build_parser(vocabulary=None, only: str | None = None) -> argparse.ArgumentP
                              help="#6091: list the declared non-agent external executors")
     pw_executor.add_argument("--include-retired", action="store_true",
                              help="#6091: with --list, include retired declarations")
+    pw_executor.add_argument("--bottleneck", action="store_true",
+                             help=("#11299: per project, the intake lots reserved to an "
+                                  "external executor, their count and the oldest age "
+                                  "(the bilan line); exit 1 beyond the canon threshold"))
     pw_executor.add_argument("--json", action="store_true")
     pw_executor.add_argument("--actor", default="")
     pw_executor.set_defaults(func=cmd_work)

@@ -4493,6 +4493,23 @@ class Notifier:
                                "project": gesture.get("project")},
                      "human": None, "source": "file remplie (#3256 A)"}
             self._record("queue_fill", entry, "a_blanc" if self.dry_run else "geste", {})
+        # #11299 : goulot de l'exécutant externe — au-delà du seuil, tâche
+        # « répartir » au pilote, une fois par jour et par projet.
+        from . import goulot_externe
+        try:
+            bottlenecks = goulot_externe.run(self.cfg, db, now=now,
+                                             dry_run=self.dry_run)
+        except db_mod.DbError:
+            raise
+        except Exception as exc:     # la mesure ne fait jamais tomber les alertes
+            self.log("external bottleneck failed: %s" % _clean(exc, 200))
+            return
+        for gesture in bottlenecks:
+            entry = {"alert": {"type": "external_bottleneck",
+                               "lot": gesture.get("lot") or gesture.get("oldest"),
+                               "project": gesture.get("project")},
+                     "human": None, "source": "goulot de l'exécutant externe (#11299)"}
+            self._record("queue_fill", entry, "a_blanc" if self.dry_run else "geste", {})
 
     # -- §4 (owner 14/10/2026) : limite d'en-cours -----------------------------
     def _wip_sweep(self, db, now: float) -> None:
