@@ -78,6 +78,12 @@ class AccuseDeReceptionTest(unittest.TestCase):
             self.assertIn(nature, rendu)
         self.assertTrue(mail.is_human(_ligne(payload={"human": True})))
         self.assertFalse(mail.is_human(_ligne()))
+        # #11277 : seul le booléen marque un humain, comme le SQL ; le nom
+        # de l'humain visé (dépôt chez un avatar) ne réveille pas tout de suite.
+        avatar = _ligne("event", {"human": "human:smichea", "avatar": "bureau"})
+        self.assertFalse(mail.is_human(avatar))
+        self.assertFalse(mail.mid_turn(avatar))
+        self.assertTrue(mail.mid_turn(_ligne(payload={"human": True})))
 
     def test_la_consigne_du_tour_rappelle_la_regle(self):
         for option in ("--ack", "--cc", "--urgent"):
