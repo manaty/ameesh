@@ -12,7 +12,7 @@ Ce que ces tests protègent :
 * le marqueur lui-même : posé après un passage complet, invalidé par un envoi
   local, et un cache de barre d'état de quelques secondes ;
 * le coût d'import : le vrai sous-processus rapide ne charge ni `ameesh.cli`,
-  ni le backend, ni psycopg. Le CPU se mesure après installation (protocole
+  ni le stockage, ni psycopg. Le CPU se mesure après installation (protocole
   du lot #1604), sans seuil dépendant de la machine dans la CI (#1785).
 """
 from __future__ import annotations
@@ -39,7 +39,8 @@ SONDE = (
     "import ameesh.entry as e; rc = e.main();"
     "print('rc', rc);"
     "print('cli' if 'ameesh.cli' in sys.modules else 'rapide');"
-    "print('backend' if 'ameesh.backend' in sys.modules else 'sans-base');"
+    "base = ('ameesh.backend', 'ameesh.db', 'ameesh.storage');"
+    "print(','.join(m for m in base if m in sys.modules) or 'sans-base');"
     "print('psycopg' if 'psycopg' in sys.modules else 'sans-psycopg')"
 )
 
@@ -120,6 +121,10 @@ class HookRapideTest(PgTestCase):
     # -- décision rapide ---------------------------------------------------
     def test_posttooluse_sans_base_quand_rien_a_faire(self):
         env = self._marqueur_frais()
+        # La validation des interfaces de l'hôte doit rester légère elle aussi.
+        env["AMEESH_CONFIG"] = os.path.join(self.tmp, "hook-config.json")
+        with open(env["AMEESH_CONFIG"], "w", encoding="utf-8") as fh:
+            json.dump({"runs_interfaces": {"vm": "guest"}}, fh)
         env["INVOCATION_ID"] = "inherited-from-runner"
         garde = (
             "import sys\n"

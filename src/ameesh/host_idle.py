@@ -11,17 +11,11 @@ import datetime
 import time
 
 from . import planned_waits, resources, storage
+from .config import RUNS_GUEST, RUNS_INTERFACES, RUNS_NONE
 from .host_lifecycle import staleness_s
 from .storage import interface
 
 DONE = frozenset(lifecycle.COMPLETED)
-#: #5905: the run interfaces a host may declare. `none`: nothing runs on the
-#: host outside its turns and leases, so zero runs is a known count. `guest`
-#: (#7687): the host measures the live offloaded jobs of its guest
-#: (`resources.guest_jobs`), the only interface a lending host can use.
-RUNS_NONE = "none"
-RUNS_GUEST = "guest"
-RUNS_INTERFACES = (RUNS_NONE, RUNS_GUEST)
 #: the source of an undeclared host: unknown for the release, never zero
 RUNS_UNDECLARED = 'aucune interface de déclaration'
 #: a Host card whose `runs_interface` did not parse keeps this value, so it
