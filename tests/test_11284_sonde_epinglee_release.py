@@ -378,7 +378,10 @@ class ProbeStandbyTest(unittest.TestCase):
 
     def test_la_commande_repin_probe_rend_le_resultat(self):
         options = dict(repo="/clone")
-        with mock.patch.object(staging_executor, "startup_problem",
+        # #5180 : `main` installe la garde Popen de l'environnement de
+        # l'exécutant ; le test ne doit pas laisser ce patch global derrière lui.
+        with mock.patch("ameesh.platform.child_environment.install"), \
+                mock.patch.object(staging_executor, "startup_problem",
                                return_value=None), \
                 mock.patch.object(staging_executor, "settings",
                                   return_value=options), \
