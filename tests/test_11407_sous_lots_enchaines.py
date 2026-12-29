@@ -20,9 +20,28 @@ class _Chaine(_Empreintes):
         self.cfg = dataclasses.replace(self.cfg, release={"projects": {
             app: {"chained_sublots": True} for app in apps}})
 
-    def dependency(self, item, blocker):
+    def feature(self, title="fonctionnalité"):
+        """Le lot parent d'une fonctionnalité, tenu par un humain : il n'est
+        ni offert ni pris par la passe."""
+        parent = self.lot(title)
+        self.db.execute("UPDATE work_items SET state = 'build', assignee = 'human:proprio',"
+                        " started_at = now() WHERE id = %s", (parent["id"],))
+        return parent
+
+    def part_of(self, item, parent):
+        storage.of(self.db).work_dependencies.add_link(
+            int(item["id"]), int(parent["id"]), "part_of", actor="test")
+
+    def dependency(self, item, blocker, *, feature=True):
+        """La dépendance ; `feature` (défaut) range les deux lots dans la même
+        fonctionnalité (`part_of` d'un même parent, revue B de 4ffa95ef7)."""
         storage.of(self.db).work_dependencies.add(
             int(item["id"]), int(blocker["id"]), actor="test")
+        if feature:
+            if not hasattr(self, "_parent"):
+                self._parent = self.feature()
+            self.part_of(item, self._parent)
+            self.part_of(blocker, self._parent)
 
     def freeze(self, item, agent, *, state="qa"):
         """Le jalon `frozen` écrit par le stockage, sans la porte du gel (qui
@@ -156,6 +175,40 @@ class PriseTest(_Chaine):
         self.assertNotIn(suite["id"], self.offered())
         self.assertIsNone(self.guard(suite, "claude1"))
         self.assertIsNone(self.guard(suite, "claude3"))
+
+    def test_sans_fonctionnalite_commune_ou_hors_projet_retient(self):
+        """Revue B de mty-amh-impl-11 : témoins négatifs de la preuve commune
+        de fonctionnalité et de projet."""
+        self.chained("nexlink", "ailleurs")
+        self.agent("claude1", team="nexlink")
+        cases = {}
+        # aucune fonctionnalité déclarée
+        base, suite = self.lot("base sans parent"), self.lot("suite sans parent")
+        self.dependency(suite, base, feature=False)
+        self.freeze(base, "claude1")
+        cases["sans parent"] = suite
+        # deux fonctionnalités distinctes
+        base, suite = self.lot("base de A"), self.lot("suite de B")
+        self.dependency(suite, base, feature=False)
+        self.part_of(base, self.feature("A"))
+        self.part_of(suite, self.feature("B"))
+        self.freeze(base, "claude1")
+        cases["deux parents"] = suite
+        # même parent, mais la base est d'un autre projet (réglé lui aussi)
+        parent = self.feature("C")
+        base, suite = self.lot("base ailleurs", app="ailleurs"), self.lot("suite nexlink")
+        self.dependency(suite, base, feature=False)
+        self.part_of(base, parent)
+        self.part_of(suite, parent)
+        self.freeze(base, "claude1")
+        cases["autre projet"] = suite
+
+        offered = self.offered()
+        for name, item in cases.items():
+            with self.subTest(case=name):
+                self.assertNotIn(item["id"], offered)
+                self.assertIsNone(self.guard(item, "claude1"))
+        self.assertEqual(self.taken(), [])
 
     def test_porteur_humain_n_enchaine_pas(self):
         self.chained("nexlink")

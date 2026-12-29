@@ -85,7 +85,13 @@ def exempt_sql(dependent: str, blocker: str, chain: Chain | None) -> str:
     Le dépendant déclare la dépendance, son projet porte le réglage, le
     prérequis est gelé (`qa`/`validated`) et porté par un agent ; sous une
     garde de prise, cet agent est le preneur. `dependent` et `blocker` sont
-    des alias de `work_items`."""
+    des alias de `work_items`.
+
+    Revue B de mty-amh-impl-11 (4ffa95ef7) : la dépendance doit relier deux
+    sous-lots de la MÊME fonctionnalité — même projet, et un même lot parent
+    `part_of` (#4167, `work links --kind part_of`) pour les deux. Une
+    dépendance entre fonctionnalités distinctes, ou vers un autre projet,
+    attend la fusion comme avant."""
     from . import work_lifecycle as lifecycle
     if chain is None or not chain.apps:
         return "false"
@@ -100,9 +106,22 @@ def exempt_sql(dependent: str, blocker: str, chain: Chain | None) -> str:
             " AND coalesce(btrim(" + blocker + ".assignee), '') <> ''"
             " AND left(btrim(" + blocker + ".assignee), 6) <> 'human:'"
             + taker +
+            " AND lower(btrim(" + blocker + ".app)) = lower(btrim(" + dependent + ".app))"
             " AND EXISTS (SELECT 1 FROM work_item_dependencies cd"
             "  WHERE cd.work_item_id = " + dependent + ".id"
-            "    AND cd.blocker_id = " + blocker + ".id))")
+            "    AND cd.blocker_id = " + blocker + ".id)"
+            " AND " + same_feature_sql(dependent, blocker) + ")")
+
+
+def same_feature_sql(left: str, right: str) -> str:
+    """Prédicat SQL : les lots `left` et `right` sont des parties (`part_of`)
+    d'un même lot parent — la preuve commune de fonctionnalité."""
+    return ("EXISTS (SELECT 1 FROM work_item_links pl"
+            "  JOIN work_item_links pr ON pr.kind = 'part_of'"
+            "   AND pr.other_id = pl.other_id"
+            " WHERE pl.kind = 'part_of'"
+            "   AND pl.work_item_id = " + left + ".id"
+            "   AND pr.work_item_id = " + right + ".id)")
 
 
 def owner_sql(dependent: str, chain: Chain | None, not_blocking) -> str:

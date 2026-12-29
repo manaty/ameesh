@@ -286,7 +286,10 @@ A project that sets `chained_sublots: true` under `release.projects.<project>`
 (compiled canon configuration) lets the agent of a feature chain its
 sub-lots: a prerequisite that is **frozen** (`qa` or `validated`) and assigned
 to an agent no longer holds the start of the lot that declares the
-dependency, **for that agent only**. The footprint overlap with that
+dependency, **for that agent only**, when both lots belong to the **same
+feature**: same project, and `part_of` the same parent lot
+(`ameesh work links <sub-lot> --add <feature lot> --kind part_of`). A
+dependency across features or projects waits for the merge as before. The footprint overlap with that
 prerequisite does not hold either.
 
 - `unassigned_lots` offers the sub-lot with its `chain_owner`; the take pass
