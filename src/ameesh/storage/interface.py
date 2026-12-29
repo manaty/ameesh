@@ -5818,6 +5818,12 @@ class Decisions(Domain):
         l'implémente pas lève NotImplementedError."""
         raise NotImplementedError
 
+    # #11408 : les demandes répondues d'un projet dont la question porte une
+    # déclaration (signature de programme), les plus récentes d'abord.
+    # Lecture serveur seule, hors contrat médié.
+    def answered_with_marker(self, project: str, marker: str) -> list[dict]:
+        raise NotImplementedError
+
     # #11290 : balayage serveur des réponses signées récentes (prouvé par
     # `verify_proof`) ; rouvre en attente une preuve invalide d'un client
     # antérieur à #10946. Opérations serveur seules, hors contrat médié.
@@ -5896,6 +5902,12 @@ class Decisions(Domain):
         Returns True when this call inserted the row, False when an identical
         event key already existed (a concurrent host or a retried pass).
         """
+        raise NotImplementedError
+
+    def validation_event_get(self, decision_id: int, *, event_key: str):
+        """#11408: one private audit row (``kind``, ``person``, ``facts``) by
+        its idempotency key, or None. Read under the decision row lock to
+        bind a historical contradiction follow-up to its recorded evidence."""
         raise NotImplementedError
 
     def validation_external_pending(self) -> list[dict]:

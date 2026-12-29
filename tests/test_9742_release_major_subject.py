@@ -93,6 +93,7 @@ class MajorSubjectTest(ReleaseFixtureMixin, unittest.TestCase):
         kwargs = self.ask.call_args.kwargs
         self.assertEqual(kwargs["lot"], "9742")
         self.assertTrue(kwargs["needs_signature"])
+        self.assertEqual(kwargs["category"], "publication")
         self.assertIn(SCOPE, kwargs["options"][0].split())
         self.assertTrue(kwargs["options"][0].startswith("go="))
 

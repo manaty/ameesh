@@ -235,6 +235,10 @@
         observations journal (#4425): the bureau collects staging
         attestations and approvals, the hosts read a fresh fail-closed
         projection; deployed never expires by age, QA observations do;
+  ameesh programme coverage <lot> | choose <lot> --reason … | report [--project P] [--since 30d]
+        #11408 : couverture d'un lot par une signature programme/1, choix
+        tranché par le pilote sur un lot couvert, bilan des décisions owner
+        par semaine et catégorie ;
   ameesh progress [--json] [--html FILE | --serve [--port 8765]] [--project P] [--since 24h]
         progress: {works}, agents, milestones, budget (schema ameesh-progress/1);
         --serve: the page served locally, read-only, with a Refresh button (L304);
@@ -717,6 +721,10 @@ def _dispatch(argv: list[str] | None) -> int:
         # #1465 : preuve exacte d'origine d'un commit ou d'un jalon
         from . import review_provenance
         return review_provenance.main(rest)
+    if command == "programme":
+        # #11408 : signature de programme, choix du pilote, bilan
+        from . import programme
+        return programme.main(rest)
     if command == "decide":
         # L124 : demandes de décision au propriétaire, et ses réponses
         from . import decisions

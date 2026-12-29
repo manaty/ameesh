@@ -468,6 +468,7 @@ class AdoptionTest(PgTestCase):
         self.assertIn("12.50", question)
         self.assertEqual(ask.call_args.kwargs["recommend"], "adopt")
         self.assertTrue(ask.call_args.kwargs["needs_signature"])
+        self.assertEqual(ask.call_args.kwargs["category"], "depense")
         state = veille.load(self.db, self.lot)["state"]
         self.assertEqual(state["decision_id"], 91)
 
