@@ -5310,6 +5310,13 @@ def measure(cfg, policy: Policy, budget: PassBudget | None = None) -> dict:
                                           else WALK_LIMIT), budget=budget, state=state)
         if state.get("truncated"):
             cache_partial.append(name)
+    # Harness-owned database: inventory only, never a deletion candidate.
+    history = os.path.expanduser("~/.codex/thread_history_1.sqlite")
+    try:
+        history_stat = os.lstat(history)
+        history_bytes = history_stat.st_size if stat.S_ISREG(history_stat.st_mode) else None
+    except OSError:
+        history_bytes = None
     system = resources_mod.fs_usage(resources_mod.system_tmp())
     fraction = resources_mod.tmpfs_fraction(system)
     shm = resources_mod.tmpfs_usage(resources_mod.system_shm())
@@ -5321,6 +5328,7 @@ def measure(cfg, policy: Policy, budget: PassBudget | None = None) -> dict:
                             if os.path.isdir(troot) else None),
         "cache_root": croot, "cache_bytes": sum(caches.values()), "cache_by_name": caches,
         "cache_quota": policy.cache_quota,
+        "codex_thread_history_bytes": history_bytes,
         "cache_partial": cache_partial,
         "cache_quota_exceeded": (True if sum(caches.values()) > policy.cache_quota
                                  else None if cache_partial else False),
@@ -8527,6 +8535,9 @@ def print_report(report: dict) -> None:
                  " in phase %r" % blocked.get("phase") if blocked.get("phase") else ""))
     m = report.get("measure") or {}
     if m:
+        if m.get("codex_thread_history_bytes") is not None:
+            print("  Codex thread history  %s (reported only)"
+                  % _fmt(m["codex_thread_history_bytes"]))
         print("  temporary dirs        %s (%s); quota %s per agent"
               % (_fmt(m["tmp_bytes"]), m["tmp_root"], _fmt(m["tmp_quota"])))
         print("  shared caches         %s%s / %s (%s)%s"
