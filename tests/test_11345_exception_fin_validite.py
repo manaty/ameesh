@@ -170,13 +170,19 @@ class GreenSinceTest(PgTestCase):
         self.run_on("4", "contract.yml")
         self.assertEqual(self.green()["head_sha"], "2" * 40)
 
-    def test_a_green_path_filtered_workflow_absent_from_the_head_does_not_hold(self):
-        """B #59507 : un workflow vert avant la tête et filtré par chemins sur
-        elle ne l'empêche pas de prouver le retour au vert."""
-        self.run_on("1", "ui.yml", "success")
+    def test_a_previously_green_workflow_absent_from_the_head_is_not_green(self):
+        """B #59528 : A {tests rouge, contract vert}, B {tests vert} sans
+        contract (pas encore relevé, ou filtré : indiscernables) : B ne prouve
+        pas le retour au vert ; C qui porte toute la suite, si."""
         self.run_on("1", "tests.yml", "failure")
+        self.run_on("1", "contract.yml", "success")
         self.run_on("2", "tests.yml", "success")
-        self.assertEqual(self.green()["head_sha"], "2" * 40)
+        self.assertIsNone(self.green())
+        self.run_on("2", "contract.yml")  # relevé ensuite, encore en cours
+        self.assertIsNone(self.green())
+        self.run_on("3", "tests.yml", "success")
+        self.run_on("3", "contract.yml", "success")
+        self.assertEqual(self.green()["head_sha"], "3" * 40)
 
     def test_green_before_the_declaration_or_elsewhere_does_not_count(self):
         self.run_on("2", "tests.yml", "success")
