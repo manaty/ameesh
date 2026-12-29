@@ -336,10 +336,9 @@ def main(argv=None) -> int:
     import time
     from . import config, db as db_mod
     argv = list(sys.argv[1:] if argv is None else argv)
-    if not argv or argv[0] in ("-h", "--help", "help"):
-        print(__doc__ + "\n" + USAGE)
-        return 0
-    parser = argparse.ArgumentParser(prog="ameesh programme")
+    parser = argparse.ArgumentParser(
+        prog="ameesh programme", description=__doc__ + "\n" + USAGE,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
     cover = sub.add_parser("coverage", help="is this lot covered by a signed programme")
     cover.add_argument("lot", type=int)
@@ -352,6 +351,9 @@ def main(argv=None) -> int:
     rep.add_argument("--project", default=None)
     rep.add_argument("--since", default="30d", help="window, in days (30d)")
     rep.add_argument("--json", action="store_true")
+    if not argv or argv[0] == "help":
+        parser.print_help()
+        return 0
     args = parser.parse_args(argv)
     cfg = config.load()
     now = time.time()
