@@ -13,7 +13,9 @@ by this night run alone. `watch` (role timer after the window) reads the last
 night of each repository: a red night opens a root-cause lot for the pilot
 (commits since the last green night, failed jobs, likely units), and a night
 with no completed run opens one too. Never a silent red, never an absence
-read as green.
+read as green. A run whose suite job was skipped (late admission refused by
+`fenetre`) still concludes `success`: a green night must prove on the run's
+jobs that every announced psql part actually executed.
 """
 from __future__ import annotations
 
@@ -21,6 +23,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import re
 import sys
 
 
@@ -105,16 +108,27 @@ def _gh_json(gh, path: str):
     return json.loads(out or "null")
 
 
-def night_of(runs: list[dict], day: dt.date) -> dict | None:
-    """The latest run of `day` created in the window [00:00, 07:00) UTC."""
-    chosen = None
+#: a psql part job of the night suite: `psql 3/16` (reusable workflow jobs
+#: are prefixed by the calling job: `suite psql complète (nocturne) / psql 3/16`)
+PSQL_PART = re.compile(r"^psql (\d+)/(\d+)$")
+
+
+def _window_runs(runs: list[dict], day: dt.date) -> list[dict]:
+    """Runs of `day` created in the window [00:00, 07:00) UTC, newest first."""
+    found = []
     for run in runs:
         created = _ts(run.get("created_at"))
         if created is None or created.date() != day or created.hour >= END_HOUR + 1:
             continue
-        if chosen is None or created > _ts(chosen.get("created_at")):
-            chosen = run
-    return chosen
+        found.append((created, run))
+    found.sort(key=lambda item: item[0], reverse=True)
+    return [run for _, run in found]
+
+
+def night_of(runs: list[dict], day: dt.date) -> dict | None:
+    """The latest run of `day` created in the window [00:00, 07:00) UTC."""
+    window = _window_runs(runs, day)
+    return window[0] if window else None
 
 
 def _ts(value) -> dt.datetime | None:
@@ -124,10 +138,52 @@ def _ts(value) -> dt.datetime | None:
         return None
 
 
-def last_green(runs: list[dict], before: dt.datetime) -> dict | None:
+def _job_leaf(name) -> str:
+    """Job name without its reusable-workflow prefix (`caller / leaf`)."""
+    return str(name or "").rsplit(" / ", 1)[-1].strip()
+
+
+def suite_proof(jobs: list[dict]) -> bool:
+    """Whether the jobs prove the full psql suite actually executed.
+
+    A run can conclude `success` with no psql test at all: when the hourly
+    gate of `fenetre` refuses a late start, the reusable `suite` job is
+    skipped and GitHub still concludes the run green (#11381). The proof is
+    therefore read on the jobs: every announced psql part (`psql i/n`) must
+    have run and succeeded.
+    """
+    totals: dict[int, dict[int, str]] = {}
+    for job in jobs or []:
+        if not isinstance(job, dict):
+            continue
+        match = PSQL_PART.fullmatch(_job_leaf(job.get("name")))
+        if not match:
+            continue
+        part, total = int(match.group(1)), int(match.group(2))
+        if total < 1 or not 1 <= part <= total:
+            continue
+        totals.setdefault(total, {})[part] = str(job.get("conclusion") or "")
+    for total, parts in totals.items():
+        if len(parts) == total and all(
+                parts.get(i) == "success" for i in range(1, total + 1)):
+            return True
+    return False
+
+
+def _jobs_of(gh, repo: str, run: dict) -> list[dict]:
+    return (_gh_json(gh, "repos/%s/actions/runs/%s/jobs?per_page=100"
+                     % (repo, run["id"])) or {}).get("jobs") or []
+
+
+def last_green(gh, repo: str, runs: list[dict], before: dt.datetime) -> dict | None:
+    """Latest earlier night whose psql suite actually ran green."""
     greens = [r for r in runs if r.get("conclusion") == "success"
               and (_ts(r.get("created_at")) or before) < before]
-    return max(greens, key=lambda r: _ts(r.get("created_at")), default=None)
+    greens.sort(key=lambda r: _ts(r.get("created_at")), reverse=True)
+    for run in greens:
+        if suite_proof(_jobs_of(gh, repo, run)):
+            return run
+    return None
 
 
 def likely_units(files: list[str], limit: int = 12) -> list[str]:
@@ -137,12 +193,12 @@ def likely_units(files: list[str], limit: int = 12) -> list[str]:
     return (first + [f for f in code if f not in first])[:limit]
 
 
-def verdict(night: dict | None) -> str:
-    """`green`, `red` or `missing` (no run, still running, cancelled…)."""
+def verdict(night: dict | None, jobs: list[dict] | None = None) -> str:
+    """`green`, `red` or `missing` (no run, still running, cancelled, no proof…)."""
     if night is None or night.get("status") != "completed":
         return "missing"
     if night.get("conclusion") == "success":
-        return "green"
+        return "green" if suite_proof(jobs or []) else "missing"
     return "red" if night.get("conclusion") in RED else "missing"
 
 
@@ -150,17 +206,37 @@ def report(gh, repo: str, branch: str, day: dt.date) -> dict:
     """What the night of `day` says, with the facts a root-cause lot needs."""
     runs = (_gh_json(gh, "repos/%s/actions/workflows/%s/runs?branch=%s&per_page=30"
                      % (repo, WORKFLOW, branch)) or {}).get("workflow_runs") or []
-    night = night_of(runs, day)
+    window = _window_runs(runs, day)
     out = {"repo": repo, "branch": branch, "day": day.isoformat(),
-           "verdict": verdict(night), "run": night, "jobs": [], "commits": [],
-           "units": [], "green": None}
-    if out["verdict"] != "red":
+           "verdict": "missing", "run": None, "jobs": [], "commits": [],
+           "units": [], "green": None, "proof": False}
+    night, jobs, state = None, [], "missing"
+    for candidate in window:
+        if candidate.get("status") != "completed":
+            night, state = candidate, "missing"
+            break
+        conclusion = candidate.get("conclusion")
+        if conclusion == "success":
+            found = _jobs_of(gh, repo, candidate)
+            if suite_proof(found):
+                night, jobs, state, out["proof"] = candidate, found, "green", True
+                break
+            # A green run whose `suite` job was skipped (refused gate) is not
+            # an execution: an older run of the same window may be the night.
+            continue
+        night = candidate
+        if conclusion in RED:
+            jobs = _jobs_of(gh, repo, candidate)
+            state = "red"
+        break
+    if night is None and window:
+        night = window[0]  # only skipped runs: absence witnessed by latest
+    out["verdict"], out["run"] = state, night
+    if state != "red":
         return out
-    jobs = (_gh_json(gh, "repos/%s/actions/runs/%s/jobs?per_page=100"
-                     % (repo, night["id"])) or {}).get("jobs") or []
     out["jobs"] = sorted(j.get("name", "?") for j in jobs
                          if j.get("conclusion") not in ("success", "skipped", None))
-    green = last_green(runs, _ts(night.get("created_at")))
+    green = last_green(gh, repo, runs, _ts(night.get("created_at")))
     out["green"] = green
     if green and green.get("head_sha") and night.get("head_sha"):
         compare = _gh_json(gh, "repos/%s/compare/%s...%s"
@@ -201,6 +277,8 @@ def lot_text(rep: dict) -> tuple[str, str, str]:
         ref = "psql-nocturne-absent:%s:%s" % (rep["repo"], rep["day"])
         state = ("aucun run" if not run else "run %s %s/%s" % (
             run.get("id"), run.get("status"), run.get("conclusion")))
+        if run and run.get("status") == "completed" and run.get("conclusion") == "success":
+            state += ", sans preuve d'exécution psql (suite sautée ou parts absentes)"
         title = ("Nocturne psql sans résultat le %s (%s) : %s"
                  % (rep["day"], rep["repo"], state))
         lines = [

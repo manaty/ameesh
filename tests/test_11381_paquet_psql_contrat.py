@@ -17,6 +17,7 @@ from __future__ import annotations
 import datetime as dt
 import importlib.util
 import json
+import re
 import types
 import unittest
 from pathlib import Path
@@ -75,9 +76,27 @@ def _run(rid, created, conclusion="success", status="completed", sha=None):
             "html_url": "https://github.com/acme/tool/actions/runs/%d" % rid}
 
 
+def _job(name, conclusion="success", status="completed"):
+    return {"name": name, "status": status, "conclusion": conclusion}
+
+
+def _suite(total=16):
+    """Jobs of a night run whose psql suite actually executed green."""
+    prefix = "suite psql complète (nocturne) / "
+    return ([_job("fenêtre du nocturne")]
+            + [_job("%spsql %d/%d" % (prefix, part, total))
+               for part in range(1, total + 1)]
+            + [_job("%stests (dispatch)" % prefix)])
+
+
+REFUSED_GATE_JOBS = [_job("fenêtre du nocturne"),
+                     _job("suite psql complète (nocturne)", "skipped")]
+
+
 class FakeGh:
-    def __init__(self, runs, jobs=(), compare=None):
+    def __init__(self, runs, jobs=(), compare=None, jobs_by_run=None):
         self.runs, self.jobs, self.compare, self.calls = list(runs), list(jobs), compare, []
+        self.jobs_by_run = dict(jobs_by_run or {})
 
     def run(self, argv, stdin=None):
         self.calls.append(argv)
@@ -87,7 +106,9 @@ class FakeGh:
         if "/workflows/psql-nocturne.yml/runs" in path:
             return 0, json.dumps({"workflow_runs": self.runs}), ""
         if path.endswith("/jobs?per_page=100"):
-            return 0, json.dumps({"jobs": self.jobs}), ""
+            match = re.search(r"/actions/runs/(\d+)/jobs", path)
+            run_id = int(match.group(1)) if match else None
+            return 0, json.dumps({"jobs": self.jobs_by_run.get(run_id, self.jobs)}), ""
         if "/compare/" in path:
             return 0, json.dumps(self.compare or {}), ""
         return 1, "", "unexpected %s" % path
@@ -99,7 +120,35 @@ NOW = dt.datetime(2026, 12, 30, 7, 15, tzinfo=dt.timezone.utc)
 
 class NightReadTest(unittest.TestCase):
     def test_green_night(self):
-        gh = FakeGh([_run(2, "2026-12-30T01:47:03Z"), _run(1, "2026-12-29T01:47:03Z")])
+        gh = FakeGh([_run(2, "2026-12-30T01:47:03Z"), _run(1, "2026-12-29T01:47:03Z")],
+                    jobs=_suite(16))
+        rep = nocturne.report(gh, "acme/tool", "main", DAY)
+        self.assertEqual(rep["verdict"], "green")
+        self.assertTrue(rep["proof"])
+        self.assertEqual(rep["run"]["id"], 2)
+
+    def test_refused_gate_success_run_is_missing_not_green(self):
+        """#11381 relecture : la garde horaire refuse le lancement, `suite` est
+        sauté et le run conclut success sans aucun test psql ; la preuve se lit
+        sur les jobs, jamais sur la seule conclusion du run."""
+        gh = FakeGh([_run(2, "2026-12-30T05:59:30Z")], jobs=REFUSED_GATE_JOBS)
+        rep = nocturne.report(gh, "acme/tool", "main", DAY)
+        self.assertEqual(rep["verdict"], "missing")
+        self.assertFalse(rep["proof"])
+        ref, title, body = nocturne.lot_text(rep)
+        self.assertEqual(ref, "psql-nocturne-absent:acme/tool:2026-12-30")
+        self.assertIn("sans preuve d'exécution psql", title)
+        self.assertIn("sans preuve d'exécution psql", body)
+
+    def test_partial_psql_parts_are_not_green_proof(self):
+        jobs = [_job("suite / psql 1/2"), _job("suite / psql 2/2", "skipped")]
+        gh = FakeGh([_run(2, "2026-12-30T01:47:03Z")], jobs=jobs)
+        self.assertEqual(nocturne.report(gh, "acme/tool", "main", DAY)["verdict"], "missing")
+
+    def test_late_refused_run_does_not_shadow_a_green_night(self):
+        gh = FakeGh(
+            [_run(3, "2026-12-30T06:10:00Z"), _run(2, "2026-12-30T01:47:03Z")],
+            jobs_by_run={2: _suite(16), 3: REFUSED_GATE_JOBS})
         rep = nocturne.report(gh, "acme/tool", "main", DAY)
         self.assertEqual(rep["verdict"], "green")
         self.assertEqual(rep["run"]["id"], 2)
@@ -127,7 +176,8 @@ class NightReadTest(unittest.TestCase):
                 {"name": "suite / psql 4/16", "conclusion": "success"}]
         gh = FakeGh([_run(3, "2026-12-30T01:47:03Z", "failure", sha="c" * 40),
                      _run(2, "2026-12-29T01:47:03Z", "failure"),
-                     _run(1, "2026-12-28T01:47:03Z", sha="d" * 40)], jobs, compare)
+                     _run(1, "2026-12-28T01:47:03Z", sha="d" * 40)],
+                    compare=compare, jobs_by_run={3: jobs, 1: _suite(16)})
         rep = nocturne.report(gh, "acme/tool", "main", DAY)
         self.assertEqual(rep["verdict"], "red")
         self.assertEqual(rep["green"]["id"], 1)
@@ -158,7 +208,8 @@ class WatchTest(unittest.TestCase):
             calls.append(fields)
             return {"id": 42}
         gh = FakeGh([_run(3, "2026-12-30T01:47:03Z", "failure"),
-                     _run(1, "2026-12-29T01:47:03Z")], compare={})
+                     _run(1, "2026-12-29T01:47:03Z")],
+                    compare={}, jobs_by_run={1: _suite(16)})
         self.assertEqual(self._watch(gh, add), 0)
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["assignee"], "pilote")
@@ -175,8 +226,23 @@ class WatchTest(unittest.TestCase):
         self.assertEqual(calls[0]["unique_ref"], "psql-nocturne-absent:acme/tool:2026-12-30")
         self.assertIn("sans résultat", calls[0]["title"])
         calls.clear()
-        self.assertEqual(self._watch(FakeGh([_run(2, "2026-12-30T01:47:03Z")]), add), 0)
+        self.assertEqual(self._watch(FakeGh([_run(2, "2026-12-30T01:47:03Z")],
+                                            jobs=_suite(16)), add), 0)
         self.assertEqual(calls, [])
+
+    def test_refused_gate_run_opens_an_absence_lot_not_green(self):
+        calls = []
+
+        def add(db, **fields):
+            calls.append(fields)
+            return {"id": 45}
+        gh = FakeGh([_run(2, "2026-12-30T05:59:30Z")], jobs=REFUSED_GATE_JOBS)
+        self.assertEqual(self._watch(gh, add), 0)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["unique_ref"],
+                         "psql-nocturne-absent:acme/tool:2026-12-30")
+        self.assertEqual(calls[0]["priority"], 2)
+        self.assertIn("sans preuve d'exécution psql", calls[0]["body"])
 
     def test_refused_assignee_never_loses_the_lot(self):
         calls = []
