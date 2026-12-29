@@ -528,6 +528,8 @@ def _fake_gh(directory):
     path = os.path.join(directory, "gh-real")
     with open(path, "w", encoding="utf-8") as fh:
         fh.write("#!%s\nimport json, sys\nargv = sys.argv[1:]\n"
+                 "if argv[:1] == ['api'] and '-i' in argv:\n"
+                 "    print('HTTP/1.1 200 OK\\r\\n\\r\\n[]'); sys.exit(0)\n"
                  "if argv[:1] == ['api'] and '--paginate' in argv:\n"
                  "    sys.exit(0)\n"
                  "if argv[:1] == ['api'] and '--jq' in argv:\n"

@@ -26,16 +26,23 @@ from .test_3554_canon_lowering import ENV, MECHANICS
 RUNNER_SANDBOX = "src/ameesh/runner_sandbox.py"
 
 
-def _federation(*, with_count=True, stale_rule=False, project_rules=True):
+def _federation(*, with_count=True, stale_rule=False, project_rules=True,
+                canon_rule=None, canon_count=None):
     classes = ("          - paths:\n              - \"%s\"\n"
                "            class: sensitive\n" % RUNNER_SANDBOX)
     if stale_rule:
         classes += ("          - paths:\n              - \"gone/**\"\n"
                     "            class: sensitive\n")
+    if canon_rule:
+        classes += ("          - paths:\n              - \"%s\"\n"
+                    "            class: sensitive\n" % canon_rule)
     counts = ("          - paths:\n              - \"%s\"\n"
               "            reviews: 2\n" % RUNNER_SANDBOX) if with_count else ""
     if stale_rule:
         counts += "          - paths:\n              - \"gone/**\"\n            reviews: 1\n"
+    if canon_count:
+        counts += ("          - paths:\n              - \"%s\"\n"
+                   "            reviews: 2\n" % canon_count)
     train = ("      ameesh:\n        rules:\n" + counts) if counts else \
         "      ameesh:\n        rules: []\n"
     return ("federation: \"0.1\"\nid: manaty\nreview_policies:\n"
@@ -104,6 +111,24 @@ class CoverageTest(unittest.TestCase):
         warned = [f for f in found if f.code == coverage.CODE_NO_FILE]
         self.assertEqual(canon_mod.WARNING, warned[0].severity)
         self.assertIn("gone/**", warned[0].message)
+
+    def test_rule_matching_a_canon_file_is_measured_and_kept_quiet(self):
+        # #11356 : `processus/**` ne vit que dans le dépôt du canon ; la règle
+        # sensible du projet ameesh le classe et le nombre d'avis est déclaré.
+        found = coverage.findings(
+            None, self._canon(canon_rule="processus/**",
+                              canon_count="processus/**"),
+            {"ameesh": self.project})
+        self.assertEqual([], self._codes(found, canon_mod.ERROR))
+        self.assertNotIn(coverage.CODE_NO_FILE, self._codes(found, canon_mod.WARNING))
+
+    def test_sensitive_canon_file_without_count_is_an_error_naming_it(self):
+        found = coverage.findings(
+            None, self._canon(canon_rule="processus/**"),
+            {"ameesh": self.project})
+        errors = [f for f in found if f.severity == canon_mod.ERROR]
+        self.assertEqual([coverage.CODE_MISSING], [f.code for f in errors])
+        self.assertIn("processus/mecanique.yaml", errors[0].message)
 
     def test_incomplete_policy_without_repository_is_not_measured(self):
         found = coverage.findings(None, self._canon(), {"ameesh": self.project})

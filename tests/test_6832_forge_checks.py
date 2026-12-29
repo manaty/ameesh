@@ -370,5 +370,44 @@ class DoctorTest(CanonTestCase):
         self.assertIn("canon declarations cannot be proven", "\n".join(lines))
 
 
+class CanonDeclarationTest(unittest.TestCase):
+    """#11356 : `extensions.ameesh.forge_checks` est une clé connue de
+    `canon.validate` ; une clé inconnue reste avertie."""
+
+    FEDERATION = "id: acme\nroot: acme\nmembers: []\n"
+    DECLARATION = ("extensions:\n"
+                   "  ameesh:\n"
+                   "    forge_checks:\n"
+                   "      schema: %s\n"
+                   "      projects: {}\n" % forge_checks.SCHEMA)
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = os.path.join(tmp.name, "canon")
+        os.makedirs(self.root)
+        with open(os.path.join(self.root, "federation.yaml"), "w",
+                  encoding="utf-8") as handle:
+            handle.write(self.FEDERATION)
+
+    def _warnings(self, federation: str) -> list:
+        with open(os.path.join(self.root, "federation.yaml"), "w",
+                  encoding="utf-8") as handle:
+            handle.write(federation)
+        loaded = canon_mod.load(self.root, untrusted=True)
+        return [f for f in canon_mod.validate(loaded)
+                if f.code == "ameesh-key-unknown"]
+
+    def test_forge_checks_is_a_known_extension_key(self):
+        self.assertEqual([], self._warnings(self.FEDERATION + self.DECLARATION))
+
+    def test_an_unknown_extension_key_is_still_warned(self):
+        found = self._warnings(self.FEDERATION + self.DECLARATION
+                               + "    inconnue: 1\n")
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("inconnue", found[0].message)
+        self.assertEqual(canon_mod.WARNING, found[0].severity)
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

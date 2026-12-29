@@ -215,6 +215,10 @@ STANDING_APPROVALS_KEY = "standing_approvals"
 #: lecture appartient à #7630 ; absent vaut `journal`, et ce défaut implicite
 #: est signalé pour un canon qui porte un avatar.
 ACTION_GATE_KEY = "action_gate"
+#: #6832 / #11356 : déclaration versionnée des checks requis de la forge, au
+#: PREMIER niveau de `extensions.ameesh` ; lue au commit exact du canon par
+#: `forge_checks.py`, elle n'est pas une clé inconnue de `canon check`.
+FORGE_CHECKS_KEY = "forge_checks"
 #: L243 (#468) : un segment de nom est en minuscules, 2 à 6 caractères.
 #: `\Z` (et non `$`) : `$` accepte une fin de ligne, donc `"mty\n"` passerait
 #: et engendrerait un nom invalide.
@@ -4848,9 +4852,10 @@ class _Loader:
                 continue
             allowed = set(SCOPE_FIELDS)
             if member == root.member:
-                allowed.add('action_gate')  # #7630: root canon action policy
+                allowed.add(ACTION_GATE_KEY)  # #7630: root canon action policy
                 allowed.add(NAMING_KEY)     # L243 (#468) : le nommage est à la racine
                 allowed.add(STANDING_APPROVALS_KEY)  # #7629 : plafond des grants
+                allowed.add(FORGE_CHECKS_KEY)  # #6832/#11356 : checks requis de la forge
             for unknown in sorted(set(map(str, raw)) - allowed):
                 self.add("ameesh-key-unknown", WARNING,
                          "`%s.%s`: unknown key (ignored)" % (label, unknown), **where)

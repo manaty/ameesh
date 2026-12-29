@@ -87,7 +87,8 @@ def _scan(policy: mechanics.Mechanics, paths, add) -> None:
     for index, rule in enumerate(policy.review_policy.rules):
         if index not in used:
             add(CODE_NO_FILE, canon_mod.WARNING,
-                "project %s: class %s rule matches no tracked file: %s"
+                "project %s: class %s rule matches no tracked file of the "
+                "project or the canon: %s"
                 % (project, rule.cls, ", ".join(rule.paths)))
 
 
@@ -123,6 +124,16 @@ def findings(cfg, canon: canon_mod.Canon,
     for project in sorted(set(explicit) - set(projects)):
         add(CODE_UNMEASURED, canon_mod.ERROR,
             "--project-repo names %s, which risk_classes does not declare" % project)
+    # #11356 : les chemins du canon (federation.yaml, processus/**, agents/**,
+    # hotes/**, placements/**) sont ceux des lots du canon, classés par la
+    # politique du projet ameesh ; ils sont rattachés au dépôt du canon, pas
+    # signalés comme règle sans fichier du seul dépôt du projet.
+    try:
+        canon_paths = canon_lowering._tracked(root.repo, root.commit)
+    except (canon_mod.GitError, canon_mod.CanonError, OSError) as exc:
+        add(CODE_UNMEASURED, canon_mod.ERROR,
+            "canon repository files unreadable: %s" % exc)
+        canon_paths = ()
     for project in projects:
         severity = canon_mod.ERROR if project in explicit else canon_mod.INFO
         try:
@@ -151,7 +162,7 @@ def findings(cfg, canon: canon_mod.Canon,
             add(CODE_UNMEASURED, severity,
                 "project %s not measured: no revision in %s" % (project, repository[0]))
             continue
-        _scan(policy, paths, add)
+        _scan(policy, tuple(paths) + canon_lowering.named_policy_paths(policy, canon_paths), add)
     return out
 
 
@@ -207,8 +218,15 @@ def _measure_project(cfg, repo: str, base: str, head: str, project: str,
         unmeasured.append("%s (no revision in %s)" % (project, found[0]))
         return
     paths = canon_lowering._tracked(found[0], commit, deadline)
-    known = set(_missing(before, paths, deadline)) if before is not None else set()
-    fresh = [path for path in _missing(after, paths, deadline) if path not in known]
+    canon_paths = canon_lowering._tracked(repo, head, deadline)
+    extra = set()
+    if before is not None:
+        extra.update(canon_lowering.named_policy_paths(before, canon_paths))
+    extra.update(canon_lowering.named_policy_paths(after, canon_paths))
+    measured = tuple(paths) + tuple(sorted(extra))
+    known = set(_missing(before, measured, deadline)) if before is not None else set()
+    fresh = [path for path in _missing(after, measured, deadline)
+             if path not in known]
     if fresh:
         listed = fresh[:canon_lowering.MAX_LISTED]
         tail = len(fresh) - len(listed)

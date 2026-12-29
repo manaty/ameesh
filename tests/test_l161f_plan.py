@@ -2293,9 +2293,10 @@ class PlanTest(unittest.TestCase):
         self.assertNotEqual(p["selection"]["mode"], "full")
 
     def test_pull_request_runs_the_pilot_modules_with_psql(self):
-        p = plan.make_plan("pull_request", None, NOW, base_ref="main", head_ref="lot/x")
-        if p["version_only"] or p["docs_only"]:
-            self.skipTest("the checked out commit is a version or documentation change")
+        with mock.patch.object(plan, "nature", return_value={
+                "version_only": False, "docs_only": False, "why": "code",
+                "files": ["src/ameesh/runner.py"]}):
+            p = plan.make_plan("pull_request", None, NOW, base_ref="main", head_ref="lot/x")
         pilot = parts.read_list(plan.PILOT_FILE, parts.modules())
         psql = p["parts"]["psql"]
         # #947 puis #3343 : pas de carte -> repli suite complète, donc les
@@ -2358,8 +2359,7 @@ class PlanTest(unittest.TestCase):
                 "always": always,
                 "classes": {m: list(c) for m, c in classes.items()}}):
             p = plan.make_plan("pull_request", card, NOW, base_ref="main", head_ref="lot/x")
-        if p["version_only"] or p["docs_only"]:
-            self.skipTest("the checked out commit is a version or documentation change")
+        self.assertFalse(p["version_only"] or p["docs_only"])
         pilot = parts.read_list(plan.PILOT_FILE, parts.modules())
         seen = sorted(m for ps in p["parts"]["psql"] for m in ps["modules"])
         self.assertEqual(seen, sorted(set(pilot) | set(always)))

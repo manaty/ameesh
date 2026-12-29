@@ -388,7 +388,7 @@ class BriefsTest(_Base):
         for text in out.values():
             self.assertIn("late by 35 min (target 15 min)", text)
         # #2395 : le texte annonce la vraie cible, pas une notification owner.
-        self.assertIn("bureau handles it with the auditor", out["bureau"])
+        self.assertIn("bureau and the auditor chase the pilot", out["bureau"])
         self.assertIn("no SLO delay is notified to the owner", out["bureau"])
 
     def test_executeur_externe_travail_fait_est_a_clore(self):

@@ -108,16 +108,23 @@ def codes(findings, severity: str | None = None) -> set[str]:
 
 class _TmpMixin:
     def make_tmp(self) -> str:
-        path = tempfile.mkdtemp(prefix="ameesh-canon-")
-        self.addCleanup(shutil.rmtree, path, True)
-        return os.path.realpath(path)
+        """Un dossier temporaire hors de tout dépôt git : le canon d'exemple
+        se charge en mode non approuvé, ce qui exige d'être hors git."""
+        for parent in dict.fromkeys((tempfile.gettempdir(), "/tmp", "/var/tmp")):
+            base = os.path.realpath(parent)
+            if not os.path.isdir(base) or not os.access(base, os.W_OK | os.X_OK):
+                continue
+            if canon.git_toplevel(base):
+                continue
+            path = tempfile.mkdtemp(prefix="ameesh-canon-", dir=base)
+            self.addCleanup(shutil.rmtree, path, True)
+            return os.path.realpath(path)
+        raise AssertionError("aucun dossier temporaire hors dépôt git")
 
     def example_copy(self) -> str:
         """Le canon d'exemple, hors git (mode non approuvé)."""
         root = os.path.join(self.make_tmp(), "acme")
         shutil.copytree(EXAMPLE, root)
-        if canon.git_toplevel(root):
-            self.skipTest("le dossier temporaire est dans un dépôt git")
         return root
 
 

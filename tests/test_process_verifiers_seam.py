@@ -287,11 +287,8 @@ class SeamTest(unittest.TestCase):
         self.assertEqual(names, ("milestones",))
 
     def test_seam_avec_le_vrai_process_registry(self):
-        """Le jour ou B est fusionne, l'appelable rend son Verification reel."""
-        try:
-            from ameesh import process_registry as pr
-        except ImportError:  # pragma: no cover - B fusionne ensuite
-            self.skipTest("#1922 (B) pas encore fusionne dans ce worktree")
+        """L'appelable rend le Verification reel de process_registry."""
+        from ameesh import process_registry as pr
         raw = pr.Command(work_item_id=7, command_id=COMMAND_ID,
                          expected_version=0,
                          authority=pr.Authority(actor="agent:dev1",
