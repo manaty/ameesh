@@ -214,7 +214,10 @@ class PorteEtPlan11077Test(unittest.TestCase):
             "always": [], "contract": list(contract),
             "classes": {m: ["P3", ""] for m in mods},
         }
-        nature = {"version_only": False, "docs_only": False, "why": "", "files": []}
+        # #11381 : un paquet qui touche le pilote psql garde la liste pilote,
+        # donc la forme 12 + 12 que ce test route (le contrat seul : test_3749).
+        nature = {"version_only": False, "docs_only": False, "why": "",
+                  "files": ["src/ameesh/db.py"]}
 
         def make(ref):
             with mock.patch.object(plan, "classify", return_value=dict(state)), \

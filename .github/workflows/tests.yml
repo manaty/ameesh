@@ -28,6 +28,12 @@
 #               l'appel du portier de paquet (workflow_call) et sur une
 #               demande de gel #1343 (`ci-lot-<sha>`/`ci-full-<sha>`, parcours
 #               PR).
+#               #11381 : sur un paquet (integration/**), psql ne passe que
+#               le contrat, sauf diff inconnu ou touchant src/ameesh/db.py,
+#               src/ameesh/storage/ ou la liste pilote ; les 24 places se
+#               partagent alors au poids mesuré (ex. 21 psycopg + 3 psql).
+#               La liste pilote est couverte par le nocturne, veillé par
+#               `ameesh psql-nocturne watch` (nuit rouge ou absente = lot).
 # #3749 — règle owner du 26/10 (canon home#184) : suite complète en 10 min de
 # mur au plus. La suite entière tournait deux fois (16 psql + 8 psycopg,
 # ≈ 800 min de job par suite) ; elle ne tourne plus qu'avec psycopg, et la

@@ -65,6 +65,11 @@ def ameesh() -> tuple[Workflow, ...]:
     are conditional outside this contract. #3749: the 12 psql parts run the
     pilot list and the contract, the whole suite under psql is nightly
     (``psql-nocturne.yml``, outside the packet proof).
+    #11381: a push gate (``paquet.yml`` push, diff unknown) keeps this exact
+    12 + 12 matrix, so the audited proof stays the same. A packet pull request
+    without a change to the psql driver, storage or pilot list runs only the
+    psql contract and may split the same 24 places by measured weight (for
+    example 21 psycopg + 3 psql); it is not this push contract's proof.
 
     #3198: the packet run no longer carries the full macOS suite (8 psycopg
     parts under macOS, hours long); it lives in ``.github/workflows/macos.yml``
@@ -92,8 +97,8 @@ def ameesh() -> tuple[Workflow, ...]:
         event="push",
         called=".github/workflows/tests.yml",
         sources=((".github/workflows/paquet.yml", "c4fa5cb9c75b8c901dd43207e6089a96a61c2604"),
-                 (".github/workflows/tests.yml", "a522e24424cbf81510c4ac1e131f404a3d0c9285"),
-                 ("scripts/test-plan.py", "0408e01a24549882bf9cfbbc6ace2b96ca3992dd"),
+                 (".github/workflows/tests.yml", "d6df656d64e72203125bbbe7245f0700f2d275a9"),
+                 ("scripts/test-plan.py", "645d6384fc0abdf9151f37f85b87d3eff2936f09"),
                  ("scripts/test-parts.py", "a6644744f8986538a839ffe21dafdd91f198874a"),
                  ("scripts/ci-flow.py", "71c8c9cc5cfb2df946dd921cb68ec40610216a08"),
                  ("scripts/ci-test-space.py", "f5535ce3eadcd0b6a6e69567a8c36ed3a121420f"),

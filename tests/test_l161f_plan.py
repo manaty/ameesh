@@ -840,7 +840,8 @@ class MapTest(unittest.TestCase):
         card = self.repo.card()
         card["modules"] = {m: {"durees": {"psycopg": 1.0, "psql": 1.0}, "echecs": []}
                            for m in mods}
-        docs = {"version_only": False, "docs_only": False, "why": "", "files": []}
+        # #11381 : le diff touche le pilote psql, le paquet garde la liste pilote.
+        docs = {"version_only": False, "docs_only": False, "why": "", "files": ["src/ameesh/db.py"]}
         with mock.patch.object(plan, "nature", lambda *a, **k: dict(docs)):
             for base_ref, head_ref in (("main", "release/1.10.0"),
                                        ("main", "integration/example"),
@@ -2665,12 +2666,20 @@ class LotBranchTest(unittest.TestCase):
                 self.assertEqual(p["selection"]["mode"], "full", why)
                 self.assertIn("release/**", p["selection"]["why"])
                 self.assertEqual(self._ran(p), sorted(self.mods), why)
-                self.assertEqual(self._ran(p, "psql"),
-                                 sorted(set(self.pilot) | set(self.contract)), why)
-                self.assertEqual([ps["of"] for ps in p["parts"]["psycopg"]],
-                                 _full_suite_parts("psycopg"))
-                self.assertEqual([ps["of"] for ps in p["parts"]["psql"]],
-                                 _full_suite_parts("psql"))
+                if refs["head_ref"].startswith("integration/"):
+                    # #11381 : un paquet sans changement du pilote psql ne
+                    # passe que le contrat sous psql, sur les 24 places.
+                    self.assertEqual(self._ran(p, "psql"), sorted(set(self.contract)), why)
+                    self.assertEqual(len(p["parts"]["psycopg"]) + len(p["parts"]["psql"]),
+                                     sum(_full_suite_parts("psycopg")[:1]
+                                         + _full_suite_parts("psql")[:1]))
+                else:
+                    self.assertEqual(self._ran(p, "psql"),
+                                     sorted(set(self.pilot) | set(self.contract)), why)
+                    self.assertEqual([ps["of"] for ps in p["parts"]["psycopg"]],
+                                     _full_suite_parts("psycopg"))
+                    self.assertEqual([ps["of"] for ps in p["parts"]["psql"]],
+                                     _full_suite_parts("psql"))
                 self.assertEqual(plan.outputs(p)["code"], "true")
 
     def test_version_or_documentation_only_release_runs_the_full_suite(self):
