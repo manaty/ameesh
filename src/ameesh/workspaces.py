@@ -397,7 +397,8 @@ def periodic_pass(cfg, db, policy: Policy, *, host: str, actor: str,
                   runtime=None, min_interval_s: float = 0.0,
                   free_target: int = 0, disk_limits: dict | None = None,
                   artifact_scan: bool = True,
-                  units_dir: str | None = None) -> dict:
+                  units_dir: str | None = None,
+                  user_home: str | None = None) -> dict:
     """Un passage d'hôte (L73), partagé par les exécuteurs et la CLI.
 
     Mêmes verrous (`host-pass`, intervalle du passage) et mêmes seuils que
@@ -408,6 +409,9 @@ def periodic_pass(cfg, db, policy: Policy, *, host: str, actor: str,
     # #4754 : le dossier des unités n'est passé que s'il est nommé ; #10371 :
     # les seuils disque de l'hôte non plus (le défaut de `run_pass` suffit).
     extra = {"units_dir": units_dir} if units_dir else {}
+    # #11372 : la racine des caches d'utilisateur, seulement si nommée
+    if user_home:
+        extra["user_home"] = user_home
     if disk_limits is not None:
         extra["disk_limits"] = disk_limits
     return housekeeping.run_pass(

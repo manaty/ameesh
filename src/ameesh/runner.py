@@ -19345,7 +19345,9 @@ class Runner:
                 # L230: the worktrees are walked at most every few hours
                 artifact_scan=build_artifacts.due(time.time()),
                 # #4754 : les unités de veille de l'hôte, re-épinglées
-                units_dir=workspaces.host_units_dir())
+                units_dir=workspaces.host_units_dir(),
+                # #11372 : racine explicite des caches d'utilisateur (pip)
+                user_home=os.path.expanduser("~"))
             self.expire_threads_once(db)
             self.sweep_dead_letters_once(db)
             self.purge_sandbox_tokens_once(db)

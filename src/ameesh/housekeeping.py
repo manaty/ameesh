@@ -35,6 +35,10 @@ l'humain. Chaque famille a sa règle :
   le `min_disk_free` de l'hôte), l'éviction libère en plus le déficit, même
   sous le quota. Une variable déjà posée dans l'environnement de l'exécuteur
   est respectée : c'est un choix de l'hôte.
+* **Caches d'utilisateur** (#11372) : `<home>/.cache/pip`, hors racine gérée,
+  perd ses fichiers de plus de 30 jours — seulement sous un dossier personnel
+  nommé par l'appelant (`user_home`, jamais `HOME` lu par le passage) et
+  sous le contrat de propriété `user_cache_refusal`, relu avant suppression.
 * **Worktrees** : ceux qui APPARAISSENT pendant un tour (diff de `git
   worktree list` avant/après, sous-agents compris) sont enregistrés avec
   l'agent, le tour et le lot — s'ils sont sous le dossier de travail de
@@ -1120,6 +1124,46 @@ def _ensure_root(root: str) -> None:
 
 def _managed(root: str) -> bool:
     return os.path.isfile(os.path.join(root, MARKER)) and not os.path.islink(root)
+
+
+#: #11372 : caches d'utilisateur hors racine gérée, purgés par âge sous une
+#: racine explicite (`<home>/.cache/<nom>`) : nom → âge minimal d'un fichier
+#: purgé. Le cache pip est adressé par contenu : un fichier retiré est
+#: retéléchargé au besoin, sans synchronisation avec un pip en cours.
+USER_CACHES = (("pip", 30 * 86400.0),)
+
+
+def user_cache_refusal(root: str) -> str:
+    """#11372 : contrat de propriété d'un cache d'utilisateur, vide s'il tient.
+
+    Sans marqueur `.ameesh-menage`, une racine n'est purgée que si elle est
+    `<home>/.cache/<nom>` d'un nom de `USER_CACHES`, chemin absolu et
+    canonique (aucun lien symbolique, aucun `..`), et si la racine, `.cache`
+    et le dossier personnel sont des dossiers à l'UID effectif du passage,
+    sans écriture pour le groupe ni les autres. Le texte rendu dit la
+    première clause manquée ; il est relu juste avant toute suppression."""
+    if not root or not os.path.isabs(root) or os.path.normpath(root) != root:
+        return "root is not an absolute normalised path"
+    if os.path.realpath(root) != root:
+        return "root goes through a symbolic link"
+    parent = os.path.dirname(root)
+    if os.path.basename(root) not in {name for name, _age in USER_CACHES}:
+        return "root is not a known user cache"
+    if os.path.basename(parent) != ".cache":
+        return "root is not under a .cache directory"
+    uid = os.geteuid() if hasattr(os, "geteuid") else None
+    for path in (root, parent, os.path.dirname(parent)):
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return "%s unreadable" % path
+        if not stat.S_ISDIR(st.st_mode):
+            return "%s is not a directory" % path
+        if uid is not None and st.st_uid != uid:
+            return "%s is owned by uid %d, not %d" % (path, st.st_uid, uid)
+        if st.st_mode & 0o022:
+            return "%s is writable by group or others" % path
+    return ""
 
 
 def _shims_wanted(cfg) -> bool:
@@ -2309,8 +2353,11 @@ def _removable(path: str, uid: int | None, writable: dict) -> bool:
 def evict_lru(directories: list[str], root: str, quota: int, *, now: float | None = None,
               min_age: float = EVICT_MIN_AGE_S, dry_run: bool = False,
               evict_at_least: int = 0, budget: PassBudget | None = None,
-              is_held=None) -> dict:
+              is_held=None, user_cache: bool = False) -> dict:
     """Éviction du plus ancien (mtime) au plus récent, jusqu'au quota.
+
+    #11372 : avec `user_cache`, la racine n'a pas de marqueur : le contrat
+    `user_cache_refusal` le remplace, relu avant la première suppression.
 
     Un fichier modifié depuis moins de `min_age` n'est jamais évincé (il est
     peut-être en écriture) : le quota peut donc rester dépassé, et c'est dit
@@ -2427,7 +2474,11 @@ def evict_lru(directories: list[str], root: str, quota: int, *, now: float | Non
                 candidates.append(item)
         counted = before - unremovable
     if not truncated and (before > quota or evict_at_least > 0):
-        if not dry_run and not _managed(root):
+        if not dry_run and user_cache:
+            refusal = user_cache_refusal(root)
+            if refusal:
+                raise RefusedDeletion("%s is not an owned user cache: %s" % (root, refusal))
+        elif not dry_run and not _managed(root):
             raise RefusedDeletion("%s is not a directory managed by ameesh" % root)
         # #3293 : sous pression disque, des octets irrécupérables au-delà du
         # quota n'interdisent pas de libérer ce qui peut l'être (le déficit).
@@ -7449,7 +7500,8 @@ def run_pass(cfg, db, policy: Policy, *, host: str, actor: str, dry_run: bool = 
              runtime=None, artifact_scan: bool = True, min_interval_s: float = 0.0,
              free_target: int = 0, disk_limits: dict | None = None,
              budget_s: float | None = None,
-             progress=None, units_dir: str | None = None) -> dict:
+             progress=None, units_dir: str | None = None,
+             user_home: str | None = None) -> dict:
     """One host pass across all runners and the CLI, without waiting.
 
     Periodic callers share the last completed pass's timestamp, under the
@@ -7475,6 +7527,11 @@ def run_pass(cfg, db, policy: Policy, *, host: str, actor: str, dry_run: bool = 
     names the holder (pid, runner, since) — the alert `housekeeping_blocked`
     reads it. The lock file carries the holder record while held, and never
     after the pass (a dead holder releases the flock in the OS anyway).
+
+    #11372: `user_home` is the explicit home whose user caches
+    (`USER_CACHES`, `~/.cache/pip`) lose their files older than the family's
+    age, under the ownership contract `user_cache_refusal`. Without it no user
+    cache is touched: the pass never reads `HOME` for a purge.
     """
     from .platform import session_lock
 
@@ -7585,7 +7642,7 @@ def run_pass(cfg, db, policy: Policy, *, host: str, actor: str, dry_run: bool = 
                                free_target=free_target, disk_limits=disk_limits,
                                budget=budget,
                                cursor=cursors.get(key), on_cursor=on_cursor,
-                               units_dir=units_dir)
+                               units_dir=units_dir, user_home=user_home)
         except _PassExpired as expired:
             notify("timed_out:%s" % expired.phase)
             report = _timed_out_report(host, dry_run, budget, expired.phase)
@@ -7621,7 +7678,8 @@ def _run_pass(cfg, db, policy: Policy, *, host: str, actor: str, dry_run: bool =
               runtime=None, artifact_scan: bool = True,
               free_target: int = 0, disk_limits: dict | None = None,
               budget: PassBudget | None = None,
-              cursor=None, on_cursor=None, units_dir: str | None = None) -> dict:
+              cursor=None, on_cursor=None, units_dir: str | None = None,
+              user_home: str | None = None) -> dict:
     """Un passage de ménage sur CET hôte ; rend le rapport.
 
     * dossiers temporaires : quota par agent (sauf agent en tour) ; dossier
@@ -8137,6 +8195,41 @@ def _run_pass(cfg, db, policy: Policy, *, host: str, actor: str, dry_run: bool =
                                "%s freed" % (resources_mod.fmt_value("q", left),
                                              resources_mod.fmt_value("q", target),
                                              resources_mod.fmt_value("q", result["evicted"])))
+    budget.check("user_caches")
+    # 2a. #11372 : caches d'utilisateur à racine explicite (`user_home`),
+    #     purgés par âge sous le contrat de propriété, jamais sous `HOME` lu
+    #     ici : sans racine nommée par l'appelant, rien n'est touché.
+    for name, max_age in (USER_CACHES if user_home else ()):
+        root = os.path.join(os.path.abspath(user_home), ".cache", name)
+        if not os.path.isdir(root):
+            continue
+        refusal = user_cache_refusal(root)
+        if refusal:
+            skipped.append("user cache %s kept: %s" % (name, refusal))
+            continue
+        try:
+            result = evict_lru([root], root, 0, now=now, min_age=max_age,
+                               dry_run=dry_run, budget=budget, user_cache=True)
+        except RefusedDeletion as exc:
+            skipped.append("user cache %s kept: %s" % (name, exc))
+            continue
+        if result.get("mounts_unreadable"):
+            skipped.append("user cache %s: mount table unreadable, nothing purged" % name)
+            continue
+        if result["truncated"]:
+            skipped.append("user cache %s: listing truncated, nothing purged" % name)
+            continue
+        if result["blocked"]:
+            skipped.append("user cache %s: %s this pass cannot remove, nothing purged"
+                           % (name, resources_mod.fmt_value("q", result["unremovable"])))
+            continue
+        if result["files"]:
+            detail = "%d file(s) older than %s" % (result["files"], fmt_idle(max_age))
+            plan.append({"kind": "user_cache", "path": root, "action": "purge",
+                         "bytes": result["evicted"], "detail": detail})
+            if not dry_run:
+                entries.append({"kind": "user_cache", "action": "purged", "path": root,
+                                "bytes": result["evicted"], "detail": detail})
     budget.check("deps")
     # 2b. #248: node_modules shared per lockfile, entries no worktree links to
     if policy.deps and registered is None:
@@ -8803,7 +8896,9 @@ def cmd_housekeeping(cfg, args) -> int:
                           runtime=containers_mod.Runtime.from_config(cfg),
                           progress=progress,
                           # #4754 : les unités de veille de CET hôte
-                          units_dir=host_units_dir())
+                          units_dir=host_units_dir(),
+                          # #11372 : racine explicite des caches d'utilisateur
+                          user_home=os.path.expanduser("~"))
         if report.get("dry_run") and not report.get("status") == "skipped":
             # #4234 : le volume des arbres gardés est enfin visible, les plus
             # gros en tête ; le relevé ne supprime rien et reste borné.
