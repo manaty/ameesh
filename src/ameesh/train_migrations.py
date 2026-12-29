@@ -42,6 +42,13 @@ class Layout:
 
     directory: str
     width: int
+    #: #11412 : `numbered` (réservation L122, contiguïté) ou `timestamp`
+    #: (horodatage posé ici, à la composition ; aucune réservation)
+    numbering: str = migrations.NUMBERED
+
+    @property
+    def stamped(self) -> bool:
+        return self.numbering == migrations.TIMESTAMP
 
     def label(self, number: int) -> str:
         return str(int(number)).zfill(self.width)
@@ -68,6 +75,23 @@ def layout(project) -> Layout | None:
             str(getattr(project, "github", "") or ""))
         return None if inferred is None else Layout(inferred.directory, inferred.width)
     return Layout(directory, migrations.width_of(project))
+
+
+def with_numbering(target: Layout | None, path: str, ref: str) -> Layout | None:
+    """#11412 : ``target`` avec le mode de numérotation que la cible déclare.
+
+    Lu une fois au commit ``ref`` (la base du train) : un membre qui change le
+    réglage ne vaut qu'au paquet suivant. Un réglage illisible refuse la
+    composition (jamais un repli sur la numérotation)."""
+    if target is None:
+        return None
+    try:
+        mode = migrations.numbering_at(path, ref)
+    except migrations.NumberingError as exc:
+        raise TrainError(str(exc)) from exc
+    if mode == target.numbering:
+        return target
+    return Layout(target.directory, target.width, mode)
 
 
 def _run(path: str, *args: str):
@@ -264,6 +288,34 @@ def _rewrite_staging_policy(text: bytes, renames: dict[str, str],
     return (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
 
+def _rebind_declaration_file(text: bytes, old_path: str, old_data: bytes,
+                             new_data: bytes, renames: dict[str, str],
+                             names: dict[str, str]) -> bytes | None:
+    """#11412 : the own-file declaration with its checksum on the new bytes.
+
+    Only a declaration bound to the old bytes, whose SQL changed by the
+    deterministic renumbering alone, is re-bound; anything else is left for
+    the staging gate to refuse. None when nothing changes."""
+    old_sum = hashlib.sha256(old_data).hexdigest()
+    new_sum = hashlib.sha256(new_data).hexdigest()
+    if old_sum == new_sum:
+        return None
+    try:
+        entry = json.loads(text.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(entry, dict) or entry.get("checksum") != old_sum:
+        return None
+    old_number = migrations.numbered_basename_number(old_path)
+    new_number = migrations.numbered_basename_number(renames[old_path])
+    if (old_number is None or new_number is None
+            or not migrations.renumber_equivalent(old_data, new_data, old_number,
+                                                  new_number, names)):
+        return None
+    entry = dict(entry, checksum=new_sum)
+    return (json.dumps(entry, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
 def commit_present(path: str, sha: str) -> bool:
     """#10879 : le commit exact est-il lisible dans le clone ?"""
     if not sha or not isinstance(sha, str):
@@ -309,7 +361,8 @@ def precheck_additions(path: str, base: str, head: str,
 
 
 def rewrite(path: str, base: str, head: str, target: Layout, row: dict, *,
-            expected: dict | list | None = None, allocator=None) -> dict | None:
+            expected: dict | list | None = None, allocator=None,
+            now=None) -> dict | None:
     """Renumber the migrations one clean merge adds, and return the new tree.
 
     ``base`` is the composed prefix, ``head`` the merge commit of ``row``.
@@ -320,6 +373,11 @@ def rewrite(path: str, base: str, head: str, target: Layout, row: dict, *,
     before the tree is written. #2481 : a lot may add several migrations; they
     take the next contiguous numbers in file order, and each keeps its own
     ``reserved``/``landed`` mapping and companion files.
+
+    #11412 : in timestamp mode (``target.stamped``) each added migration
+    takes a composition timestamp strictly above the composed prefix
+    (``now``, the clock by default), never a reserved number: ``allocator``
+    is not called and nothing waits for another lot's number.
 
     Returns ``{"tree", "migrations"}`` when the merge adds a migration, else
     None.
@@ -339,7 +397,14 @@ def rewrite(path: str, base: str, head: str, target: Layout, row: dict, *,
         if match is None:
             raise _rename(row, name, "a migration file must be <number>_<name>.sql")
         number = int(match.group(1))
-        if not 1 <= number <= MAX_NUMBER:
+        if target.stamped:
+            # #11412 : l'horodatage de l'auteur est provisoire ; même largeur
+            # que celui de la composition, pour que la trace de renommage se
+            # lise au gel de staging (`_train_mapping`)
+            if len(match.group(1)) != migrations.STAMP_WIDTH or not migrations.is_stamp(number):
+                raise _rename(row, name, "timestamp numbering: a migration file must be "
+                                         "<YYYYMMDDHHMMSS>_<name>.sql")
+        elif not 1 <= number <= MAX_NUMBER:
             raise _rename(row, name, "migration number outside 0001-9999")
         numbered.append((number, name, match.group(1)))
     if not numbered:
@@ -351,11 +416,32 @@ def rewrite(path: str, base: str, head: str, target: Layout, row: dict, *,
     prefixes = {old: prefix for old, _, prefix in numbered}
     # The member's own additions are already in ``head``: the target's
     # numbering is the one of the composed prefix before this merge.
-    first = maximum(path, base, target) + 1
-    if first + len(numbered) - 1 > MAX_NUMBER:
-        raise _rename(row, numbered[-1][1], "no migration number left")
-    assigned = [(old, first + offset, name)
-                for offset, (old, name, _prefix) in enumerate(numbered)]
+    if target.stamped:
+        if len({old for old, _name, _prefix in numbered}) != len(numbered):
+            raise _rename(row, numbered[-1][1],
+                          "two migrations of the lot share one timestamp")
+        if expected is not None:
+            # a reconstruction replays the persisted stamps, never the clock
+            entries = [expected] if isinstance(expected, dict) else list(expected)
+            landed = sorted(entry.get("landed") for entry in entries
+                            if isinstance(entry, dict))
+        else:
+            try:
+                landed = migrations.next_stamps(maximum(path, base, target),
+                                                len(numbered), now)
+            except migrations.NumberingError as exc:
+                raise _rename(row, numbered[-1][1], str(exc))
+        if len(landed) != len(numbered):
+            raise TrainError("persisted migration mapping no longer belongs to lot #%s"
+                             % row["work_item_id"])
+        assigned = [(old, new, name)
+                    for (old, name, _prefix), new in zip(numbered, landed)]
+    else:
+        first = maximum(path, base, target) + 1
+        if first + len(numbered) - 1 > MAX_NUMBER:
+            raise _rename(row, numbered[-1][1], "no migration number left")
+        assigned = [(old, first + offset, name)
+                    for offset, (old, name, _prefix) in enumerate(numbered)]
     new_for_old = {old: new for old, new, _name in assigned}
     expected_by_reserved = None
     if expected is not None:
@@ -418,7 +504,7 @@ def rewrite(path: str, base: str, head: str, target: Layout, row: dict, *,
             if expected_by_reserved[entry["reserved"]].get("files") != entry["files"]:
                 raise TrainError("persisted migration files changed for lot #%s"
                                  % row["work_item_id"])
-    if allocator is not None and expected is None:
+    if allocator is not None and expected is None and not target.stamped:
         for old, new, _name in assigned:
             allocator.reserve(row, path, old, new, target, base=base)
     if not renames:
@@ -449,6 +535,19 @@ def rewrite(path: str, base: str, head: str, target: Layout, row: dict, *,
     old_bytes = {old_name: _read(path, head, old_name) for old_name in renames}
     new_bytes = {old_name: rewritten.get(old_name, data)
                  for old_name, data in old_bytes.items()}
+    for old_name, declaration_name in sorted(
+            (old_name, staging_migrations.declaration_file(old_name))
+            for old_name in renames):
+        if declaration_name not in renames:
+            continue
+        # #11412 : an own-file declaration is a companion (same prefix): it is
+        # renamed and its paths substituted above; its checksum follows the
+        # deterministic renumbering of its SQL, like the common file's entry
+        rebound = _rebind_declaration_file(
+            rewritten.get(declaration_name, _read(path, head, declaration_name)),
+            old_name, old_bytes[old_name], new_bytes[old_name], renames, names)
+        if rebound is not None:
+            rewritten[declaration_name] = rebound
     policy_data = _optional_read(path, head, policy_path)
     if policy_data is not None:
         policy_text = _rewrite_staging_policy(
@@ -519,6 +618,15 @@ def audit(path: str, base: str, head: str, target: Layout) -> None:
     if not added:
         return
     floor = maximum(path, base, target)
+    if target.stamped:
+        # #11412 : strictly increasing composition stamps above the base, no
+        # contiguity (a stamp leaves no gap to fill)
+        ordered = sorted(added)
+        if (len(set(ordered)) != len(ordered) or ordered[0] <= floor
+                or not all(migrations.is_stamp(number) for number in ordered)):
+            raise TrainError("train migration timestamps are not strictly above %d: %s"
+                             % (floor, ordered))
+        return
     expected = list(range(floor + 1, floor + 1 + len(added)))
     if sorted(added) != expected:
         raise TrainError("train migration numbering is not contiguous: %s (expected %s)"
@@ -883,14 +991,17 @@ class Allocator:
             numbers = [int(entry["landed"]) for entry in entries]
             reserved = [int(entry["reserved"]) for entry in entries]
             note = ""
-            if len(entries) > 1:
+            # #11412 : a composition timestamp is no L122 number (0001-9999
+            # in `work_items.migration_landed`): the journal note carries it
+            stamped = numbers[0] > MAX_NUMBER
+            if len(entries) > 1 or stamped:
                 note = "migration mapping %s -> %s" % (
                     ", ".join(str(number) for number in reserved),
                     ", ".join(str(number) for number in numbers))
             try:
                 work.merged(self.db, lot, sha=plan["head"], actor=self.actor,
-                            repo=path, migration_landed=numbers[0], note=note,
-                            cfg=self.cfg)
+                            repo=path, migration_landed=(None if stamped else numbers[0]),
+                            note=note, cfg=self.cfg)
             except Exception as exc:
                 errors.append("lot #%s landed migration not recorded: %s" % (lot, exc))
                 continue

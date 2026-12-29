@@ -35,6 +35,27 @@ project SQL forms, grouped by `additive`, `relaxation` or `destructive`; each
 entry has `pattern` (whole-statement regular expression) and `reason`.
 Exceptions cannot override a matching destructive default.
 
+Since #11412 a migration may instead be declared in its own file,
+`.ameesh/staging-migrations/<migration file name without .sql>.json`: the
+same entry as in `declarations`, plus `path` (the full migration path). Two
+lots then never touch the same declaration file. The common file stays read
+during the transition; a migration declared in both is refused, and so is a
+file under that directory that is not the own file of the migration it names.
+
+Timestamp numbering (#11412, per project). A repository that carries
+`.ameesh/migrations.json` with
+`{"schema": "ameesh-migrations/1", "numbering": "timestamp"}` (read on the
+target) reserves no migration number. The author names the file
+`<YYYYMMDDHHMMSS>_<name>.sql` (the writing time, provisional); the packet
+composition replaces it with a composition timestamp strictly above the
+target, in composition order, so staging and production apply the same order.
+No lot waits for another lot's number, no gap is to be filled, and
+`ameesh work migration` refuses with that remedy. The own declaration file,
+the restore file (same prefix) and the declaration's checksum follow the
+rename; the signed decision stays valid while the SQL bytes are unchanged
+apart from that renaming. Numbered migrations already delivered are never
+renamed; a project without the file keeps the contiguous numbering.
+
 Optional `registries` declares tables that record newly created tables, for
 example `[{"table": "ops.registry", "key_column": "table_name", "reason": "table catalog"}]`.
 Names are unquoted lowercase SQL identifiers. A single literal VALUES row with

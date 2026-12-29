@@ -216,9 +216,22 @@ def changed_files(repo: str, base: str, source: str) -> list[str]:
                    if name})
 
 
+def _stamped(repo: str, base: str) -> bool:
+    """#11412 : la cible `base` déclare-t-elle la numérotation horodatée ?
+    Un réglage illisible lève `CandidateError`, jamais un repli."""
+    try:
+        return migrations.numbering_at(repo, base) == migrations.TIMESTAMP
+    except migrations.NumberingError as exc:
+        raise CandidateError(str(exc)) from exc
+
+
 def _check_migration_coverage(db, entry, *, repo, origin_repo, base, target, cfg=None):
-    """#4430: added migration files require this lot's active reservation."""
+    """#4430: added migration files require this lot's active reservation.
+
+    #11412 : in timestamp mode no migration is reserved: nothing to cover."""
     from . import migration_reservations, migrations
+    if _stamped(repo, base):
+        return
     slug = migrations.origin_repo(origin_repo)
     layout = (migrations.layout_for(slug, cfg) if slug else None) or (
         migrations.inferred_layout(origin_repo, slug) if slug else None)
@@ -363,6 +376,37 @@ def migration_gap_causes(target_head: int, missing: int,
     return causes
 
 
+def _stamp_names(ready: list[dict], *, where: str, package_base: str,
+                 directory: str, target_branch: str) -> None:
+    """#11412 : en mode horodaté, la composition pose l'horodatage final : ni
+    numéro sur la cible, ni numéro partagé entre lots, ni trou ne retient un
+    lot. Seuls un nom qui n'est pas `AAAAMMJJHHMMSS_nom.sql` et deux
+    migrations du même lot au même horodatage (indiscernables au renommage)
+    l'écartent."""
+    for entry in ready:
+        try:
+            mine = added_migrations(where, package_base, entry["source"], directory)
+        except CandidateError as exc:
+            entry["error"] = "cannot read the added migrations: %s" % exc
+            entry["ready"] = False
+            continue
+        entry["migrations"] = {str(n): paths for n, paths in sorted(mine.items())}
+        for number, paths in sorted(mine.items()):
+            if not migrations.is_stamp(number):
+                _exclude(entry, _cause(
+                    "migration-collision",
+                    "migration %s: timestamp numbering on %s: name it "
+                    "<YYYYMMDDHHMMSS>_<name>.sql, freeze again"
+                    % (", ".join(paths), target_branch),
+                    number=number, paths=paths, case="name"))
+            elif len(paths) > 1:
+                _exclude(entry, _cause(
+                    "migration-collision",
+                    "migrations %s share timestamp %d in the same lot"
+                    % (", ".join(paths), number),
+                    number=number, paths=paths, case="lot"))
+
+
 def _migration_collisions(db, candidates: list[dict], *, where: str,
                           package_base: str, directory: str, slug: str,
                           target_branch: str) -> None:
@@ -377,6 +421,18 @@ def _migration_collisions(db, candidates: list[dict], *, where: str,
     ready = sorted((e for e in candidates if e["ready"] and not e["error"]),
                    key=_ready_order)
     if not ready:
+        return
+    try:
+        stamped = _stamped(where, package_base)
+    except CandidateError as exc:
+        for entry in ready:
+            entry["error"] = "cannot read the migration numbering of %s: %s" % (
+                target_branch, exc)
+            entry["ready"] = False
+        return
+    if stamped:
+        _stamp_names(ready, where=where, package_base=package_base,
+                     directory=directory, target_branch=target_branch)
         return
     try:
         on_target = target_migrations(where, package_base, directory)["numbers"]
