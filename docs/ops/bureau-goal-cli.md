@@ -159,6 +159,11 @@ L'étape `controler` doit montrer :
 Elle lève la prise et révoque ses liaisons de test. `retour` revient au venv
 précédent sans réseau.
 
+`installer` et `retour` redémarrent ensuite les exécuteurs actifs
+(`ameesh-runner-agent@*.service`) lancés depuis ce venv, le tour en cours
+compris (#11414) : un exécuteur laissé sur l'ancien venv perdait ses
+descripteurs de harnais. `REDEMARRER=0` bascule sans redémarrer.
+
 Chaque session du bureau commence ensuite par
 `ameesh mail bind bureau --session <id> --harness <harnais> --pid <PID du harnais>`.
 Avant le premier geste sur un hôte ou un geste à dépense, elle lance

@@ -14,6 +14,12 @@
 #   installer-bureau-goal.sh controler <lot>    lot de contrôle réservé au bureau (external-executor)
 #   installer-bureau-goal.sh retour             venv précédent, sans réseau
 #
+# #11414 : `installer` et `retour` redémarrent, APRÈS la bascule, les unités
+# d'exécuteur actives (`ameesh-runner-agent@*.service`) lancées depuis
+# $BASE/venv : un exécuteur laissé sur l'ancien venv a perdu ses descripteurs
+# (« unknown harness in `accounts`: 'claude' (known descriptors: none) »,
+# bureau en pause, 29/12/2026). REDEMARRER=0 bascule sans redémarrer.
+#
 # Variables (défauts) : DB_HOST (10.77.0.1, la base par le pair WireGuard),
 # DB_PORT (5432), DB_NAME (ameesh), DB_USER (bureau_goal), AGENT (bureau),
 # HOST_NAME (bureau-goal), HARNESS (claude), SRC_GIT (dépôt manaty/ameesh),
@@ -37,6 +43,7 @@ SRC_GIT=${SRC_GIT:-https://github.com/manaty/ameesh.git}
 BASE=${BASE:-$HOME/.local/share/ameesh}
 CANON=${CANON:-$HOME/canon}
 CONF_DIR=${AMEESH_CONFIG_DIR:-$HOME/.config/ameesh}
+REDEMARRER=${REDEMARRER:-1}
 BIN=$HOME/.local/bin
 AMEESH=$BASE/venv/bin/ameesh
 
@@ -44,6 +51,22 @@ log() { echo "== $*"; }
 die() { echo "refusé : $*" >&2; exit 1; }
 
 [[ $(id -u) -ne 0 ]] || die "à lancer par le compte du bureau, pas root"
+
+# #11414 : exécuteurs actifs de ce venv, relancés sur le venv basculé
+redemarrer_executeurs() {
+  [[ $REDEMARRER == 1 ]] || { log "REDEMARRER=0 : exécuteurs non redémarrés"; return 0; }
+  command -v systemctl >/dev/null || return 0
+  local u unites=()
+  while read -r u; do
+    [[ -n $u ]] || continue
+    systemctl --user show -p ExecStart --value "$u" | grep -qF -- "$BASE/venv/" \
+      && unites+=("$u")
+  done < <(systemctl --user list-units 'ameesh-runner-agent@*.service' --state=active \
+             --plain --no-legend 2>/dev/null | awk '{print $1}')
+  ((${#unites[@]})) || { log "aucun exécuteur actif sur $BASE/venv"; return 0; }
+  log "redémarrage : ${unites[*]}"
+  systemctl --user restart "${unites[@]}"
+}
 
 dsn() {
   # sans mot de passe : libpq le lit dans ~/.pgpass (0600)
@@ -113,6 +136,7 @@ installer() {
   ln -sfn "$BASE/venv/bin/ameesh" "$BIN/ameesh"
   ln -sfn "$BASE/venv/bin/agent-mail" "$BIN/agent-mail"
   log "ameesh $sha installé ($BASE/venv → $venv)"
+  redemarrer_executeurs
 }
 
 retour() {
@@ -120,6 +144,7 @@ retour() {
   local prev; prev=$(readlink "$BASE/venv.precedent")
   ln -sfn "$prev" "$BASE/venv.tmp" && mv -Tf "$BASE/venv.tmp" "$BASE/venv"
   log "retour : $BASE/venv → $prev"
+  redemarrer_executeurs
 }
 
 connexion() {
