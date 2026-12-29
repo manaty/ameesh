@@ -2671,8 +2671,7 @@ class LotBranchTest(unittest.TestCase):
                     # passe que le contrat sous psql, sur les 24 places.
                     self.assertEqual(self._ran(p, "psql"), sorted(set(self.contract)), why)
                     self.assertEqual(len(p["parts"]["psycopg"]) + len(p["parts"]["psql"]),
-                                     sum(_full_suite_parts("psycopg")[:1]
-                                         + _full_suite_parts("psql")[:1]))
+                                     sum(n for _, n in plan.PARTS.values()))
                 else:
                     self.assertEqual(self._ran(p, "psql"),
                                      sorted(set(self.pilot) | set(self.contract)), why)
