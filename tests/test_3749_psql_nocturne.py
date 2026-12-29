@@ -61,8 +61,9 @@ class PlanTest(unittest.TestCase):
             "changed": 1, "always": [], "contract": list(self.contract),
             "classes": {m: ["P3", ""] for m in self.mods}}
 
-    def _plan(self, event, **kw):
-        nature = {"version_only": False, "docs_only": False, "why": "", "files": []}
+    def _plan(self, event, files=(), **kw):
+        nature = {"version_only": False, "docs_only": False, "why": "",
+                  "files": None if files is None else list(files)}
         with mock.patch.object(plan, "classify", return_value=dict(self.state)), \
                 mock.patch.object(plan, "nature", return_value=nature):
             return plan.make_plan(event, {}, NOW, contract_policy=None, **kw)
@@ -84,11 +85,16 @@ class PlanTest(unittest.TestCase):
     def test_paquet_main_et_release_passent_psql_pilote_et_contrat(self):
         expected = sorted(set(self.pilot) | set(self.contract))
         self.assertLess(len(expected), len(self.mods))
+        #: #11381 : un paquet ne garde la liste pilote que s'il touche le pilote
+        #: psql, le stockage ou la liste, ou si son diff est inconnu
+        #: (paquet_passe_psql_contrat_seul ci-dessous).
         cases = {
             "poussée de main": dict(event="push", ref="refs/heads/main"),
-            "portier de paquet": dict(event="push", ref="refs/heads/integration/h-1"),
-            "PR de paquet": dict(event="pull_request", mode="full", base_ref="main",
-                                 head_ref="integration/paquet-h-1"),
+            "portier de paquet, diff inconnu": dict(
+                event="push", ref="refs/heads/integration/h-1", files=None),
+            "PR de paquet qui touche le pilote psql": dict(
+                event="pull_request", mode="full", base_ref="main",
+                head_ref="integration/paquet-h-1", files=["src/ameesh/db.py"]),
             "PR de release": dict(event="pull_request", mode="full", base_ref="main",
                                   head_ref="release/1.2.0"),
             "à la main": dict(event="workflow_dispatch"),
@@ -100,6 +106,25 @@ class PlanTest(unittest.TestCase):
                 self.assertEqual(self._ran(p, "psql"), expected)
                 self.assertFalse(p["psql_full"])
                 self.assertIn("pilot list + contract", plan.summary(p))
+
+    def test_paquet_passe_psql_contrat_seul(self):
+        """#11381 : un paquet qui ne touche ni le pilote psql, ni le stockage,
+        ni la liste pilote ne passe que le contrat sous psql ; psycopg garde la
+        suite entière et le résumé le dit."""
+        cases = {
+            "PR de paquet": dict(event="pull_request", mode="full", base_ref="main",
+                                 head_ref="integration/paquet-h-1",
+                                 files=["src/ameesh/work.py"]),
+            "portier de paquet, diff lu": dict(
+                event="push", ref="refs/heads/integration/h-1", files=["docs/x.md"]),
+        }
+        for why, kw in cases.items():
+            with self.subTest(why):
+                p = self._plan(**kw)
+                self.assertEqual(self._ran(p, "psycopg"), self.mods)
+                self.assertEqual(self._ran(p, "psql"), sorted(self.contract))
+                self.assertTrue(p["psql_packet"]["contract_only"])
+                self.assertIn("contract only", plan.summary(p))
 
     def test_le_nocturne_passe_toute_la_suite_sous_psql_et_rien_sous_psycopg(self):
         for event in ("schedule", "workflow_dispatch"):

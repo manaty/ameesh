@@ -181,6 +181,13 @@ NOCTURNE_PASS = "psql-nocturne"
 NOCTURNE_INTERVAL_S = 24 * 3600
 NOCTURNE_CALENDAR = "*-*-* 01:47:00 UTC"
 NOCTURNE_DESCRIPTION = "ameesh — daily psql dispatch in its window (#7483)"
+#: #11381: packets run only the psql contract; the night run alone covers the
+#: pilot list. After the window (06Z) and its last jobs (07Z), the watch opens
+#: a root-cause lot for the pilot on a red night, and one on a missing night.
+NOCTURNE_WATCH_PASS = "psql-nocturne-watch"
+NOCTURNE_WATCH_UNIT = "ameesh-psql-nocturne-watch"
+NOCTURNE_WATCH_CALENDAR = "*-*-* 07:15:00 UTC"
+NOCTURNE_WATCH_DESCRIPTION = "ameesh — red or missing psql night → root-cause lot (#11381)"
 
 #: #7865: le balayage des dépenses pré-déléguées doit passer AVANT la bascule
 #: du jour UTC, sinon le jour suivant peut être facturé alors que la
@@ -271,6 +278,8 @@ class TimerSpec:
             return CARTE_UNIT
         if self.name == NOCTURNE_PASS:
             return "ameesh-psql-nocturne"
+        if self.name == NOCTURNE_WATCH_PASS:
+            return NOCTURNE_WATCH_UNIT
         if self.name == SPEND_PASS:
             return SPEND_UNIT
         if self.name == ESTIMATES_PASS:
@@ -945,6 +954,9 @@ def plan(*, host: str, role: str, row: dict, settings, watch_intervals,
             CARTE_PASS, CARTE_PASS, CARTE_INTERVAL_S, CARTE_DESCRIPTION))
         reported.append(TimerSpec(
             NOCTURNE_PASS, NOCTURNE_PASS, NOCTURNE_INTERVAL_S, NOCTURNE_DESCRIPTION))
+        reported.append(TimerSpec(
+            NOCTURNE_WATCH_PASS, NOCTURNE_WATCH_PASS, NOCTURNE_INTERVAL_S,
+            NOCTURNE_WATCH_DESCRIPTION))
     if paquet is not None and observation:
         blocked, detail = paquet
         # #3854: a missing clone is a host setting, not a negative result (§3)
@@ -992,6 +1004,11 @@ def render_service(spec: TimerSpec, *, role: str, bin_path: str = DEFAULT_BIN) -
         return render_dispatch_service(
             role=role, bin_path=bin_path, description=NOCTURNE_DESCRIPTION,
             command="psql-nocturne dispatch", comment="#7483: UTC guard in workflow and each psql part.")
+    if spec.name == NOCTURNE_WATCH_PASS:
+        return render_dispatch_service(
+            role=role, bin_path=bin_path, description=NOCTURNE_WATCH_DESCRIPTION,
+            command="psql-nocturne watch",
+            comment="#11381: exits 1 if a night cannot be read or its lot not written.")
     if spec.name == SPEND_PASS:
         return render_dispatch_service(
             role=role, bin_path=bin_path, description=SPEND_DESCRIPTION,
@@ -1290,11 +1307,12 @@ def render_dispatch_service(*, role: str, bin_path: str, description: str,
 
 def render_timer(spec: TimerSpec) -> str:
     """The timer that wakes ``render_service``; bounded for the takeover."""
-    if spec.name in (CARTE_PASS, NOCTURNE_PASS, SPEND_PASS, SWEEP_PASS):
+    if spec.name in (CARTE_PASS, NOCTURNE_PASS, NOCTURNE_WATCH_PASS, SPEND_PASS, SWEEP_PASS):
         description, calendar = {
             CARTE_PASS: ("ameesh impact-map dispatch in its window (#6777)",
                          CARTE_CALENDAR),
             NOCTURNE_PASS: (NOCTURNE_DESCRIPTION, NOCTURNE_CALENDAR),
+            NOCTURNE_WATCH_PASS: (NOCTURNE_WATCH_DESCRIPTION, NOCTURNE_WATCH_CALENDAR),
             SPEND_PASS: (SPEND_DESCRIPTION, SPEND_CALENDAR),
             SWEEP_PASS: (SWEEP_DESCRIPTION, SWEEP_CALENDAR),
         }[spec.name]

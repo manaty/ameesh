@@ -111,12 +111,14 @@ class PlanSplitTest(unittest.TestCase):
         out = plan.outputs(p)
         avant = json.loads(out["psycopg_avant"])
         apres = json.loads(out["psycopg_apres"])
-        self.assertEqual(len(avant), 7)
+        # #11381 : un paquet au contrat psql seul répartit autrement les 24
+        # parts (plus de psycopg, moins de psql) ; l'invariant est le pool.
+        n_psycopg, n_psql = int(out["psycopg_parts"]), len(json.loads(out["psql"]))
+        self.assertEqual(n_psycopg + n_psql, 24)
         self.assertEqual(len(apres), 5)
-        self.assertEqual(sorted(avant + apres), list(range(1, 13)))
-        self.assertEqual(json.loads(out["psycopg"]), list(range(1, 13)))
-        self.assertEqual(out["psycopg_parts"], "12")
-        self.assertEqual(json.loads(out["psql"]), list(range(1, 13)))
+        self.assertEqual(sorted(avant + apres), list(range(1, n_psycopg + 1)))
+        self.assertEqual(json.loads(out["psycopg"]), list(range(1, n_psycopg + 1)))
+        self.assertEqual(json.loads(out["psql"]), list(range(1, n_psql + 1)))
         self.assertEqual(p["conclusion"]["reserve"], plan.CONCLUSION_RESERVE)
         self.assertTrue(p["conclusion"]["priority_pool"])
         # Places du pool : 19 parts immédiates + 3 petits jobs au plus = 22,
@@ -178,7 +180,9 @@ class PlanSplitTest(unittest.TestCase):
                     "os.environ", {"AMEESH_CI_PRIO_PRS": "[1500]"}):
                 p = self._plan(**kw)
                 out = plan.outputs(p)
-                self.assertEqual(len(json.loads(out["psycopg_avant"])), 7, name)
+                immediate = (len(json.loads(out["psycopg_avant"]))
+                             + len(json.loads(out["psql"])))
+                self.assertEqual(immediate, 19, name)
                 self.assertEqual(len(json.loads(out["psycopg_apres"])), 5, name)
         # Sans routage d'hôte (variable off), le run reste prioritaire : la
         # réservation ne dépend pas de `routing.routed`.

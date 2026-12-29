@@ -252,6 +252,7 @@
         record --signed : hors runner (bureau/owner), attestation signée par une
         clé owner (#4485), sans PID local ni ameesh sur l'hôte du commit ;
   ameesh psql-nocturne dispatch       daily bounded psql workflow dispatch (#7483);
+  ameesh psql-nocturne watch          #11381 : nuit psql rouge ou absente → lot de cause racine au pilote;
   ameesh receipt verify       approval receipts (spec §8);
   ameesh refusal emit --reason "…"   #5529 : preuve positive qu'un harnais a
         refusé le tour avant tout appel fournisseur (ameesh-refusal/1), lue

@@ -6,6 +6,11 @@
 # suite psql complète ne tourne plus que de nuit
 # (.github/workflows/psql-nocturne.yml). Un module ajouté ici doit exister
 # (scripts/test-parts.py refuse un nom inconnu).
+# #11381 : un paquet (integration/**) ne passe plus que le contrat sous psql ;
+# cette liste n'y tourne que si le paquet touche src/ameesh/db.py,
+# src/ameesh/storage/ ou ce fichier (scripts/test-plan.py, PSQL_PILOT_PATHS).
+# Sinon elle est couverte par le nocturne, que `ameesh psql-nocturne watch`
+# relit à 07:15Z : nuit rouge ou absente = lot de cause racine au pilote.
 #
 # L1211 (canon §3) : sur une branche de lot, le pilote psql ne voit que les
 # modules de cette liste retenus par le plan (impactés ou contrat), plus la
