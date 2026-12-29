@@ -5,6 +5,7 @@ import copy
 import contextlib
 from pathlib import Path
 import json
+import os
 import types
 import tempfile
 import threading
@@ -260,6 +261,12 @@ class OperatorRecipe(unittest.TestCase):
             'pgbouncer_host', Path(REPO) / 'deploy/pgbouncer-host.py')
         cls.recipe = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.recipe)
+
+    def setUp(self):
+        # #11423 : les modes attendus (0755, répertoire partagé refusé) ne
+        # dépendent pas de l'umask laissé par un test antérieur du processus
+        # (077 vu en CI, run 52523521750).
+        self.addCleanup(os.umask, os.umask(0o022))
 
     def test_host_user_guard_runs_before_every_action_mutation(self):
         for action in ('install', 'switch', 'rollback', 'measure', 'verify'):
