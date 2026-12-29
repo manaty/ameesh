@@ -48,15 +48,56 @@ class ReveilAuGelTest(_Chaine):
         branch = "lot/%d-sur-%d" % (suite["id"], base["id"])
         self.assertEqual(payload["chained_sublot"],
                          {"dependent": suite["id"], "blocker": base["id"],
-                          "head": head, "branch": branch})
+                          "head": head, "branch": branch, "reserved": False})
         for command in feature_chain.branch_commands(suite, base["id"], head):
             self.assertIn(command, body)
         self.assertIn("ameesh work branch %d %s" % (suite["id"], branch), body)
-        self.assertIn("ameesh work assign %d claude1" % suite["id"], body)
+        # revue B de mty-amh-docs-01 : le réveil prend le sous-lot par la prise
+        # gardée, aucune commande `work assign` (sans exemption) n'est prescrite
+        self.assertEqual(self.assignee(suite), "claude1")
+        self.assertNotIn("work assign", body)
+        self.assertIn("is yours", body)
         self.assertNotIn("`", body)
         # un regel de la même tête ne redépose rien
         self.frozen(base)
         self.assertEqual(len(self.wakes()), 1)
+
+    def assignee(self, item):
+        return work.get(self.db, item["id"]).get("assignee")
+
+    def test_empreinte_chevauchee_prise_au_gel(self):
+        """Revue B de mty-amh-docs-01 (#272378) : empreintes chevauchées avec
+        la base gelée en `qa` — la prise du réveil passe, comme la passe."""
+        self.chained("nexlink")
+        self.agent("claude1", team="nexlink")
+        base = self.lot("sous-lot 1")
+        suite = self.lot("sous-lot 2")
+        self.footprint(base, "src/ameesh/backlog.py")
+        self.footprint(suite, "src/ameesh")
+        self.dependency(suite, base)
+
+        self.assertEqual([s["lot"] for s in self.frozen(base)], [suite["id"]])
+        self.assertEqual(self.assignee(suite), "claude1")
+        [(_, body, payload)] = self.wakes()
+        self.assertFalse(payload["chained_sublot"]["reserved"])
+        self.assertNotIn("work assign", body)
+
+    def test_prise_refusee_reste_reservee_sans_commande_de_prise(self):
+        """Prise refusée sous verrou (plafond §4) : le courrier dit la
+        réservation, sans prescrire de geste qui échouerait."""
+        self.chained("nexlink")
+        self.agent("claude1", team="nexlink")
+        base = self.lot("sous-lot 1")
+        suite = self.lot("sous-lot 2")
+        self.dependency(suite, base)
+        from ameesh import backlog
+        with mock.patch.object(backlog, "_assign_ready", return_value=None):
+            self.assertEqual([s["lot"] for s in self.frozen(base)], [suite["id"]])
+        self.assertIsNone(self.assignee(suite))
+        [(_, body, payload)] = self.wakes()
+        self.assertTrue(payload["chained_sublot"]["reserved"])
+        self.assertIn("reserved to you", body)
+        self.assertNotIn("work assign", body)
 
     def test_suite_deja_assignee_garde_sa_branche(self):
         self.chained("nexlink")

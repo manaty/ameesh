@@ -221,26 +221,56 @@ def branch_commands(lot: dict, blocker: int, head: str) -> list[str]:
             "git rebase %s" % head]
 
 
-def wake_body(blocker: int, head: str, lot: dict, agent: str) -> str:
-    """Le corps court du réveil : la tête gelée et les commandes à jouer."""
+def wake_body(blocker: int, head: str, lot: dict, *, reserved: bool = False) -> str:
+    """Le corps court du réveil : la tête gelée et les commandes à jouer.
+
+    Revue B de mty-amh-docs-01 (#272378) : aucune commande de prise n'est
+    prescrite — `work assign` n'a pas l'exemption d'enchaînement. Le sous-lot
+    est déjà pris par le réveil (`reserved` faux), ou, prise refusée sous
+    verrou (plafond §4, hold), réservé à l'agent : la passe de prise le lui
+    offrira, rien n'est à jouer avant."""
     ident = int(lot["id"])
     title = str(lot.get("title") or "").strip()[:60]
     title = " \"%s\"" % title if title else ""
     branch = stacked_branch(lot, blocker)
-    take = ("" if str(lot.get("assignee") or "").strip()
-            else "ameesh work assign %d %s, then " % (ident, agent))
     git = ", then ".join(branch_commands(lot, blocker, head))
+    if reserved:
+        start = ("is reserved to you; the take pass assigns it when you have room "
+                 "(§4). Once it is yours, start it on top of that head:")
+    else:
+        start = ("is yours and can start now on top of that head, without waiting "
+                 "for review or merge:")
     return ("Chained sub-lot (#11407): lot #%d is frozen at %s; lot #%d%s, same "
-            "feature, can start now for you on top of that head, without waiting "
-            "for review or merge. %s%s, then ameesh work branch %d %s. "
+            "feature, %s %s, then ameesh work branch %d %s. "
             "Its own review covers its delta only; it merges after lot #%d."
-            % (int(blocker), head, ident, title, take, git, ident, branch,
+            % (int(blocker), head, ident, title, start, git, ident, branch,
                int(blocker)))
+
+
+def _take(db, row: dict, agent: str, chain: Chain) -> dict | None:
+    """La prise gardée de la passe (`backlog._assign_ready` : `assign_capped`
+    sous `ready_only`, plafond §4, holds relus sous verrou, exemption
+    d'enchaînement) ; None quand elle refuse ou que l'agent n'est pas
+    réveillable."""
+    from . import backlog, work
+    cfg = getattr(db, "cfg", None)
+    try:
+        check = work.check_assignee(db, agent, cfg=cfg)
+        item = work.get(db, int(row["id"]))
+        if item is None:
+            return None
+        return backlog._assign_ready(
+            db, item, check["assignee"], "chained sub-lot taken at freeze (#11417)",
+            work.takes_rule(check), work.build_limit(cfg), cfg=cfg,
+            hold_guard=True, chain_kw={"chain_apps": list(chain.apps)})
+    except Exception:  # noqa: BLE001 - prise refusée : le sous-lot reste réservé
+        return None
 
 
 def wake_at_freeze(db, item: dict, head: str) -> list[dict]:
     """#11417 : au gel de `item`, réveille son agent sur chaque sous-lot de la
-    même fonctionnalité que ce gel rend prenable pour lui.
+    même fonctionnalité que ce gel rend prenable pour lui ; un sous-lot non
+    assigné lui est pris d'abord, par la prise gardée de la passe.
 
     Sous réglage seulement (`chained_sublots` du projet) ; un assigné humain
     ou absent n'est pas réveillé. Un courrier `event` par (sous-lot, tête) —
@@ -264,12 +294,15 @@ def wake_at_freeze(db, item: dict, head: str) -> list[dict]:
     out: list[dict] = []
     for row in rows:
         dependent = int(row["id"])
+        reserved = False
+        if not str(row.get("assignee") or "").strip():
+            reserved = _take(db, row, agent, chain) is None
         message_id = mail.send(
-            db, work.SYSTEM_SENDER, agent, wake_body(lot, head, row, agent),
+            db, work.SYSTEM_SENDER, agent, wake_body(lot, head, row, reserved=reserved),
             kind="event", work_item_id=str(dependent),
             payload={"chained_sublot": {
                 "dependent": dependent, "blocker": lot, "head": head,
-                "branch": stacked_branch(row, lot)}},
+                "branch": stacked_branch(row, lot), "reserved": reserved}},
             idempotency_key="chained-sublot:%d:%d:%s" % (dependent, lot, head))
         out.append({"lot": dependent, "to": agent, "message_id": message_id})
     return out
