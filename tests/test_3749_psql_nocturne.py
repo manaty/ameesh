@@ -66,6 +66,10 @@ class PlanTest(unittest.TestCase):
                   "files": None if files is None else list(files)}
         with mock.patch.object(plan, "classify", return_value=dict(self.state)), \
                 mock.patch.object(plan, "nature", return_value=nature):
+            #: #11468 : refs explicites, jamais celles du runner (GITHUB_HEAD_REF
+            #: d'une PR de paquet ferait d'une poussée de main un paquet).
+            kw.setdefault("base_ref", "")
+            kw.setdefault("head_ref", "")
             return plan.make_plan(event, {}, NOW, contract_policy=None, **kw)
 
     @staticmethod
