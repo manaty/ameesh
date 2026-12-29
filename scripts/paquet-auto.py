@@ -1112,6 +1112,9 @@ class TestRun:
     #: Rouge écarté après rejeu des seuls voisins sur la base (#4048).
     ignored_red: bool = False
     log_path: str = ""
+    #: #11462 : détail écrit au journal local seulement (extraits des tests
+    #: rouges d'un flux), jamais relu par les classements de `output`
+    log_detail: str = ""
     #: #4221 : tests rouges sur la tête mais verts sur tous les préfixes de
     #: l'empilement (instables) : non concluants, ils ne retirent aucune unité.
     flaky_tests: list[str] = field(default_factory=list)
@@ -4455,6 +4458,10 @@ def _save_test_log(run: TestRun) -> TestRun:
         log.write("%s\nmodules: %s\nreturncode: %s\nseconds: %.3f\n\n%s"
                   % (run.label, ", ".join(run.modules), run.returncode,
                      run.seconds, run.output))
+        if run.log_detail:
+            # #11462 : le détail reste au journal, hors de `run.output` que
+            # les classements (`failure_kinds`, `unittest_failures`) relisent
+            log.write("\n\n%s\n" % run.log_detail)
         run.log_path = log.name
     return run
 
@@ -5264,6 +5271,33 @@ def _flow_play(text: str, schema: str) -> dict:
     return {"skipped": skipped, "played": tuple(sorted(played))}
 
 
+def flow_failure_detail(text: str, limit: int = 5) -> str:
+    """#11462 : les extraits des tests en échec ou en erreur d'un flux.
+
+    Le flux d'un job déporté reste sur l'hôte du déport et la sortie rendue
+    est tronquée (`_tail`) : sans eux, le journal local de la série nommait
+    le test rouge sans dire pourquoi. Au plus `limit` tests, dans l'ordre."""
+    blocks: list[str] = []
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or event.get("type") != "test" \
+                or event.get("statut") not in ("echec", "erreur"):
+            continue
+        blocks.append("--- %s (%s, %s s, %s)\n%s" % (
+            event.get("test") or event.get("module") or "?", event["statut"],
+            event.get("duree_s"), event.get("ts") or "",
+            str(event.get("extrait") or "(sans extrait)").rstrip()))
+        if len(blocks) >= limit:
+            break
+    return "\n".join(blocks)
+
+
 def _flow_interruption(text: str) -> tuple[str, set[str] | None, float]:
     """#10786 : la raison d'arrêt d'une part (`fin` `interrompu`), ses
     `restants` et sa durée.
@@ -5356,7 +5390,8 @@ def run_declared_contracts(worktree: Path, modules: list[str], *, end: float,
         output = "\n".join(["échecs (flux) : " + ", ".join(parsed["failed"]), output])
     return save_test_log(FlowTestRun(
         "contrats", list(modules), proc.returncode, output,
-        time.monotonic() - start, timed_out=capped, flow=parsed))
+        time.monotonic() - start, timed_out=capped, flow=parsed,
+        log_detail=flow_failure_detail(events)))
 
 
 def contract_tail_share(remaining: int, pending_after: int,
@@ -5654,7 +5689,8 @@ def split_flow(events: str, names: dict, *, host: str, seconds: float,
             text = "échecs (flux) : %s\n%s" % (", ".join(parsed["failed"]), text)
         runs.append(save_test_log(FlowTestRun(
             "contrats " + module, [module], rc, text, seconds,
-            timed_out=timed_out, flow=parsed)))
+            timed_out=timed_out, flow=parsed,
+            log_detail=flow_failure_detail(mine))))
     return runs
 
 
