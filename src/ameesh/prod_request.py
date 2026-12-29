@@ -289,8 +289,9 @@ def change_lines(release, sha: str, base: str, limit: int = 30,
                  db=None) -> tuple[list[str], int]:
     """Ce que la version change, une ligne par lot : « #<lot> <titre> » lus
     aux lignes `ameesh-work:` des fusions de train (#11467 : leur sujet,
-    « Integration train », ne dit pas ce qu'on signe) ; repli sur le sujet
-    d'une fusion « Merge #… » sans ces lignes, puis sur tous les sujets."""
+    « Integration train », ne dit pas ce qu'on signe) ; un commit sans ces
+    lignes garde son sujet, quel qu'il soit : rien de ce qu'on signe n'est
+    masqué (B de mty-amh-impl-11 sur 9599ace8bca9)."""
     from . import release_cutoff as rc, work
     raw = rc._out(release.repo, "log", "--first-parent", "--format=%s%x1f%b%x1e",
                   "%s..%s" % (base, sha))
@@ -300,8 +301,7 @@ def change_lines(release, sha: str, base: str, limit: int = 30,
         subjects.append(subject)
         lots = [int(i) for i in WORK_LINE.findall(body)]
         if not lots:
-            if subject.startswith("Merge #"):
-                shown.append(subject)
+            shown.append(subject)
             continue
         for lot in lots:
             if lot in seen:
@@ -310,7 +310,6 @@ def change_lines(release, sha: str, base: str, limit: int = 30,
             item = work.get(db, lot) if db is not None else None
             title = " ".join(str((item or {}).get("title") or "").split())
             shown.append(("#%d %s" % (lot, title)).rstrip())
-    shown = shown or subjects
     lines = ["- %s" % s for s in shown[:limit]]
     if len(shown) > limit:
         lines.append("- … %d de plus" % (len(shown) - limit))

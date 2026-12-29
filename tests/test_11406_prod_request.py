@@ -412,7 +412,7 @@ class TestChangeLines(unittest.TestCase):
         self.git("commit", "-q", "--allow-empty", "-m", message)
         return self.git("rev-parse", "HEAD")
 
-    def test_train_merges_show_lot_and_title_with_subject_fallback(self):
+    def test_train_merges_show_lot_and_title_with_per_commit_subject_fallback(self):
         tmp = tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR"))
         self.addCleanup(tmp.cleanup)
         self.repo = tmp.name
@@ -430,13 +430,11 @@ class TestChangeLines(unittest.TestCase):
                         lambda db, lot: {"title": titles[lot]} if lot in titles else None):
             lines, ahead = pr.change_lines(release, sha, base, db=object())
         self.assertEqual(ahead, 4)
-        # du plus récent au plus ancien, un lot une fois
-        self.assertEqual(lines, ["- Merge #7 « correctif »", "- #102 Carte hors ligne",
+        # du plus récent au plus ancien, un lot une fois ; historique mixte :
+        # un commit sans ameesh-work garde son sujet, quel qu'il soit
+        self.assertEqual(lines, ["- Merge #7 « correctif »", "- Release 11fz : notes",
+                                 "- #102 Carte hors ligne",
                                  "- #101 Paiement : reçu lisible"])
-        # sans fusion lisible : repli sur tous les sujets
-        lines, _ = pr.change_lines(release, self.git("rev-parse", "HEAD~1"),
-                                   self.git("rev-parse", "HEAD~2"), db=object())
-        self.assertEqual(lines, ["- Release 11fz : notes"])
 
 
 class TestReplacementTransaction(fixtures._Base):
