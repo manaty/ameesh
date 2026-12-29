@@ -42,6 +42,12 @@ class ResidueMeasurements(unittest.TestCase):
             self.assertEqual(set(sessions), {'codex', 'dsh'})
             self.assertTrue(all(row['bytes'] > 0 for row in sessions.values()))
             self.assertTrue(all(row['oldest_mtime'] is not None for row in sessions.values()))
+            for root, row in sessions.items():
+                self.assertEqual(len(row['entries']), 1)
+                self.assertEqual(row['entries'][0]['path'],
+                                 os.path.join(home, '.' + root, 'sessions', 'session-123', 'log'))
+                self.assertGreater(row['entries'][0]['bytes'], 0)
+                self.assertIsNotNone(row['entries'][0]['mtime'])
             self.assertTrue(os.path.isfile(path))
 
     def test_all_thread_histories_are_reported(self):

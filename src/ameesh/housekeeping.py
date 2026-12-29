@@ -5390,14 +5390,17 @@ def measure(cfg, policy: Policy, budget: PassBudget | None = None) -> dict:
         state = {}
         rows = _files(root, limit=10000, state=state, budget=budget, collect_links=False)
         count, total, oldest = 0, 0, None
-        for _path, size, mtime, info in rows:
+        files = []
+        for path, size, mtime, info in rows:
             if not stat.S_ISREG(info.st_mode):
                 continue
             count += 1
             total += size
             oldest = mtime if oldest is None else min(oldest, mtime)
+            files.append({"path": path, "bytes": size, "mtime": mtime})
         sessions[name] = {"path": root, "bytes": total, "files": count,
-                          "oldest_mtime": oldest, "partial": bool(state.get("truncated"))}
+                          "oldest_mtime": oldest, "partial": bool(state.get("truncated")),
+                          "entries": files}
     system = resources_mod.fs_usage(resources_mod.system_tmp())
     fraction = resources_mod.tmpfs_fraction(system)
     shm = resources_mod.tmpfs_usage(resources_mod.system_shm())
@@ -8630,6 +8633,12 @@ def print_report(report: dict) -> None:
             age = fmt_idle(max(0, time.time() - row["oldest_mtime"])) if row["oldest_mtime"] else "unknown"
             print("  %s sessions  at least %s (%d files; oldest %s; %s; reported only)" %
                   (name, _fmt(row["bytes"]), row["files"], age, row["path"]))
+            if row.get("partial"):
+                print("    inventory incomplete")
+            for entry in row.get("entries", ()):
+                age = fmt_idle(max(0, time.time() - entry["mtime"]))
+                print("    %s (%s; age %s)" %
+                      (entry["path"], _fmt(entry["bytes"]), age))
         for row in m.get("user_residue") or ():
             age = fmt_idle(max(0, time.time() - row["oldest_mtime"])) if row["oldest_mtime"] else "unknown"
             print("  %s  at least %s (%s; oldest %s; reported only)" %
