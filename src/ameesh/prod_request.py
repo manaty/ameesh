@@ -166,6 +166,23 @@ def pending_requests(db, project: str, now: float) -> tuple[dict, ...]:
     return tuple(out)
 
 
+def asked_on(db, item, sha: str, now: float) -> tuple[int, str] | None:
+    """La demande prod-go/1 de ce commit déjà portée par le lot de go, retirée
+    exceptée : (id, état). Une réponse, signée ou non, ferme la question."""
+    from . import decisions, prod_go, storage
+    for row in storage.of(db).decisions.for_work_item(str(item["id"])):
+        view = decisions.view_of(row, now)
+        if view["state"] == "withdrawn":
+            continue
+        try:
+            rule = prod_go.parse(view.get("question"), view.get("options") or ())
+        except prod_go.ProdGoError:
+            continue
+        if rule and rule["sha"] == sha:
+            return int(view["id"]), str(view["state"])
+    return None
+
+
 def open_incident(db, project: str) -> str | None:
     from . import work
     for state in work.OPEN_STATES:
@@ -184,8 +201,15 @@ def candidates(release, provider, db, branch: str) -> tuple[Candidate, ...]:
         return ()
     rc.fetch(release.repo, release.remote, branch, tag_prefix=provider.tag_prefix())
     prod = "refs/remotes/%s/%s" % (release.remote, branch)
-    ahead = {version: sha for version, sha in provider.release_tags(release).items()
-             if not rc.is_ancestor(release.repo, sha, prod)}
+    tags = provider.release_tags(release)
+    # une version sautée n'est jamais ancêtre de la prod : seules comptent les
+    # versions plus récentes que la dernière déjà en prod
+    served = [provider.version_key(v) for v, sha in tags.items()
+              if rc.is_ancestor(release.repo, sha, prod)]
+    floor = max(served) if served else None
+    ahead = {version: sha for version, sha in tags.items()
+             if (floor is None or provider.version_key(version) > floor)
+             and not rc.is_ancestor(release.repo, sha, prod)}
     out = []
     for proof in reader(release, db, ahead):
         out.append(Candidate(proof["version"], proof["sha"], proof["lot"],
@@ -198,7 +222,12 @@ def negative_tests(release, candidate: Candidate | None) -> dict:
     if candidate is None:
         return {}
     reading = rc.ci_reading(release, candidate.sha)
-    negative = list(reading.get("negative") or ())
+    # les tests de la version : ses parts de CI (statuts de commit) et ses
+    # checks requis ; jamais une porte de prod (« Release owner decision » est
+    # rouge jusqu'au go demandé ici)
+    negative = sorted(set(reading.get("required_negative") or ())
+                      | {name for name, result in (reading.get("statuses") or {}).items()
+                         if result == "failed"})
     return {candidate.version: ", ".join(negative)} if negative else {}
 
 
@@ -315,9 +344,12 @@ def record(db, project: str, plan: Plan, **data) -> None:
                                       line=plan.line(project)))
 
 
-def run_project(cfg, db, release, doc, *, now: float, provider=None) -> dict:
-    """Une passe pour un projet ; renvoie le constat (rien n'est signé ni déployé)."""
-    from . import decisions, prod_go, release_cutoff as rc
+def run_project(cfg, db, release, doc, *, now: float, provider=None,
+                apply: bool = True) -> dict:
+    """Une passe pour un projet ; renvoie le constat (rien n'est signé ni déployé).
+
+    `apply=False` (`--plan`) : le plan seul, sans lot, demande ni constat."""
+    from . import decisions, mail, prod_go, release_cutoff as rc, work
     name = release.name
     setting = doc.prod_request(name)
     if setting is None:
@@ -334,24 +366,27 @@ def run_project(cfg, db, release, doc, *, now: float, provider=None) -> dict:
                   incident=incident,
                   negative=negative_tests(release, newest) if newest else {})
     plan = decide(setting, now, (), facts)
+    if plan.action == "ask":
+        previous = work.existing_by_unique_ref(db, go_ref(name, plan.candidate.version))
+        asked = asked_on(db, previous, plan.candidate.sha, now) if previous else None
+        if previous is not None and (previous.get("state") in work.TERMINAL or asked):
+            # l'owner a déjà été saisi pour cette version : rien de nouveau
+            plan = Plan("skip", day, NOTHING_NEW, "lot #%d de %s : %s"
+                        % (int(previous["id"]), plan.candidate.version,
+                           "demande #%d %s" % asked if asked else "déjà fermé"),
+                        candidate=plan.candidate)
+    if not apply:
+        return {"project": name, "action": plan.action, "day": day, "plan": True,
+                "line": plan.line(name)}
     if plan.action == "skip":
         record(db, name, plan, version=plan.candidate.version if plan.candidate else None)
         return {"project": name, "action": "skip", "day": day, "line": plan.line(name)}
     candidate = plan.candidate
-    from . import work
-    previous = work.existing_by_unique_ref(db, go_ref(name, candidate.version))
-    if previous is not None and previous.get("state") in work.TERMINAL:
-        # l'owner a déjà répondu pour cette version : rien de nouveau
-        plan = Plan("skip", day, NOTHING_NEW, "lot #%d de %s déjà fermé"
-                    % (int(previous["id"]), candidate.version), candidate=candidate)
-        record(db, name, plan, version=candidate.version, lot=int(previous["id"]))
-        return {"project": name, "action": "skip", "day": day, "line": plan.line(name)}
     lot = go_lot(db, release, provider, name, candidate)
     requester = release.report or "orchestrateur"
     rollback = served_revisions(db, lot)
     if rollback is None:
         # garde du lot : la révision de retour arrière n'est jamais supposée
-        from . import mail
         asked = work.events_noted(db, lot, ROLLBACK_ASKED)
         if not asked:
             text = ("%s : noter sur ce lot la ligne rollback=<service>:<révision>,... des "
@@ -372,7 +407,6 @@ def run_project(cfg, db, release, doc, *, now: float, provider=None) -> dict:
                                % candidate.version, now=now)
             superseded.append(old["id"])
         else:
-            from . import mail
             mail.send(db, work.SYSTEM_SENDER, str(old.get("requester") or requester),
                       "Demande de prod #%d (%s) remplacée par celle de %s (lot #%d) : "
                       "la retirer (ameesh decide withdraw %d)."
@@ -393,7 +427,8 @@ def run_project(cfg, db, release, doc, *, now: float, provider=None) -> dict:
             "decision": view.get("id"), "line": plan.line(name)}
 
 
-def run(cfg, db, *, now: float | None = None) -> list[dict]:
+def run(cfg, db, *, now: float | None = None, project: str | None = None,
+        apply: bool = True) -> list[dict]:
     """La passe de tous les projets de release du canon ; un projet en erreur
     n'arrête pas les autres et le dit."""
     from . import mechanics, release_cutoff as rc
@@ -401,9 +436,24 @@ def run(cfg, db, *, now: float | None = None) -> list[dict]:
     doc = mechanics.configured(cfg)
     out = []
     for name, release in sorted(rc.projects(cfg).items()):
+        if project is not None and name != project:
+            continue
         try:
-            out.append(run_project(cfg, db, release, doc, now=now))
+            out.append(run_project(cfg, db, release, doc, now=now, apply=apply))
         except Exception as exc:  # noqa: BLE001 — rapporté, rejoué au tour suivant
             out.append({"project": name, "action": "error",
                         "error": "%s: %s" % (type(exc).__name__, exc)})
     return out
+
+
+def render(results) -> list[str]:
+    lines = []
+    for row in results:
+        text = row.get("line") or "%s %s : %s" % (row.get("project"), row.get("day", ""),
+                                                  row.get("action"))
+        if row.get("action") == "wait-rollback":
+            text += " (lot #%s : révisions servies demandées au bureau)" % row.get("lot")
+        if row.get("action") == "error":
+            text += " (%s)" % row.get("error")
+        lines.append(("plan : " if row.get("plan") else "") + text)
+    return lines
