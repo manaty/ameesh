@@ -1,0 +1,22 @@
+{
+  "sessions": [
+    {
+      "session": "session-bg",
+      "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIx5P8+N+e6ZwH02T/9H49wZY69k8Va9YJoAyvMqyz58 exemple-bg@example.invalid",
+      "from": [
+        "203.0.113.10"
+      ]
+    },
+    {
+      "session": "session-pc",
+      "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHvUIO9PCt0ddG51lK4K9gfwxBbQS3nQCjGEkVQ/79Oy exemple-pc@example.invalid",
+      "from": [
+        "198.51.100.20",
+        "2001:db8::20"
+      ]
+    }
+  ],
+  "shared_keys": [
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAID+/ZT4q2xnHbNPjQjRuFcgEKQwyYpTGBbcNK8QC/mBX exemple-partagee@example.invalid"
+  ]
+}
