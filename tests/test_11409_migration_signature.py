@@ -55,6 +55,8 @@ class CitedTests(unittest.TestCase):
                     "(rollback supabase/rollback/901_restore.sql) ?")
         self.assertEqual(ms.cited(question), ["901_drop_legacy.sql", "902_x.sql"])
         self.assertEqual(ms.cited("Autoriser la release 2.54.2 ?"), [])
+        self.assertEqual(ms.cited("Autoriser 901_drop_legacy.sql."), ["901_drop_legacy.sql"])
+        self.assertEqual(ms.cited("(901_x.SQL), 902_y.sql;"), ["901_x.SQL", "902_y.sql"])
 
 
 class AskSumsTests(unittest.TestCase):
@@ -189,3 +191,67 @@ class AskFillsSignedFieldTest(PgTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RequestAtFreezeTest(PgTestCase):
+    """B1 (ameesh-cx2): the signature is requested at freeze, with the sums."""
+
+    def setUp(self):
+        super().setUp()
+        for name in ("orch", "dev1"):
+            registry.upsert(self.db, name, harness="claude", host=self.cfg.host)
+        self.lot = work.add(self.db, title="RT-11409 : demande au gel", assignee="dev1")
+        work.move(self.db, self.lot["id"], "build")
+        self.lot = work.get(self.db, self.lot["id"])
+        self.repo = _Repo(self)
+        self.repo.put(sm.POLICY_PATH, json.dumps(POLICY))
+        self.repo.commit("base")
+        self.repo.git("checkout", "-q", "-b", "lot")
+        self.repo.put(PATH, DESTRUCTIVE)
+        self.sha = self.repo.commit("lot")
+        self.digest = hashlib.sha256(DESTRUCTIVE.encode()).hexdigest()
+        project = types.SimpleNamespace(name=self.lot["app"], migrations="supabase/migrations",
+                                        migrations_width=3, repo=str(self.repo.path),
+                                        github="", target="main")
+        patcher = mock.patch("ameesh.radar.settings_of",
+                             return_value=types.SimpleNamespace(
+                                 projects={self.lot["app"]: project}))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        # The hook runs once the freeze milestone is written.
+        frozen = mock.patch("ameesh.freeze_gate.frozen_head", side_effect=lambda db, i: self.sha)
+        frozen.start()
+        self.addCleanup(frozen.stop)
+
+    def request(self):
+        return ms.request_at_freeze(self.cfg, self.db, self.lot, self.sha,
+                                    repo=str(self.repo.path), actor="dev1")
+
+    def test_signature_requested_once_with_frozen_sum(self):
+        view = self.request()
+        options = {option["key"]: option for option in view["options"]}
+        self.assertEqual(options["a"].get("approved_sha256"), self.digest)
+        self.assertTrue(view["needs_signature"])
+        self.assertIn(PATH, view["question"])
+        self.assertIsNone(self.request())
+
+    def test_project_without_setting_requests_nothing(self):
+        self.repo.put(sm.POLICY_PATH, json.dumps({"schema": "ameesh-staging-migrations/1"}))
+        self.sha = self.repo.commit("policy off")
+        self.assertIsNone(self.request())
+
+
+class UnreadableTargetTest(unittest.TestCase):
+    """B2 (ameesh-cx2): an unfrozen lot whose project cannot be read refuses."""
+
+    def test_unreadable_target_refuses(self):
+        item = {"id": 1, "app": "demo"}
+        with mock.patch("ameesh.freeze_gate.frozen_head", return_value=""), \
+                mock.patch.object(ms, "_target_repository", return_value=None):
+            with self.assertRaises(ms.SignatureError):
+                ms.ask_for_lot(None, None, item, "Autoriser 901_x.sql ?", ())
+
+    def test_question_without_migration_needs_nothing(self):
+        with mock.patch.object(ms, "_target_repository", side_effect=AssertionError):
+            self.assertIsNone(ms.ask_for_lot(None, None, {"id": 1, "app": "demo"},
+                                             "Autoriser la release ?", ()))

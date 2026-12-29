@@ -30,7 +30,8 @@ CAUSE = "staging-signature"
 
 #: A migration file cited in a request: ``NNN_name.sql``, with or without its
 #: directory. Rollback files (``*_restore.sql``) are not migrations.
-_CITED = re.compile(r"(?<![\w.-])(?:[\w.-]+/)*(\d+_[\w.-]+\.sql)(?![\w.-])")
+#: Punctuation may follow the name (« …901_x.sql. »): any doubt cites it.
+_CITED = re.compile(r"(?<![\w.-])(?:[\w.-]+/)*(\d+_[\w.-]*?\.sql)(?!\w)", re.I)
 
 
 class SignatureError(ValueError):
@@ -158,10 +159,15 @@ def ask_for_lot(cfg, db, item: dict, question: str, approved) -> list[str] | Non
     frozen = freeze_gate.frozen_head(db, int(item["id"]))
     if not frozen:
         # An unfrozen lot: the project's rule is read on its target, and the
-        # request is refused only if the rule applies there.
+        # request is refused if the rule applies there. A target that cannot
+        # be read leaves the rule in doubt: refused too (B2 ameesh-cx2).
         repo = _target_repository(cfg, str(item.get("app") or ""))
         if repo is None:
-            return None
+            raise SignatureError(
+                "the request cites %s but the project %s cannot be read on its "
+                "target (configuration or clone unavailable): whether its signed "
+                "sums are required is unknown" % (", ".join(cited(question)),
+                                                 item.get("app") or "?"))
         return ask_sums(question, approved, repo=repo[0], frozen_sha="", policy_sha=repo[1])
     repo = lot_repository(cfg, str(item.get("app") or ""), frozen)
     if repo is None:
@@ -232,3 +238,73 @@ def candidate_refusal(repo: str, base: str, head: str, project, *,
             "`ameesh decide ask --lot <lot>` citing the migration (sums filled at "
             "the frozen SHA) and declare the decision in %s"
             % (CAUSE, " | ".join(refused), staging_migrations.POLICY_PATH))
+
+
+QUESTION = ("Staging migrations of work item #%(lot)s, frozen %(sha)s: %(files)s. "
+            "The staging gate requires the owner's signed agreement for these exact "
+            "files (SHA-256 at the frozen SHA, in the signed field of option a).")
+
+
+def _pending_covers(db, lot: int, sums) -> bool:
+    """A pending request of the lot already carries all these sums."""
+    from . import decisions, storage
+    wanted = set(sums)
+    for row in storage.of(db).decisions.pending_for_lot(str(lot)):
+        view = decisions.view_of(row)
+        carried = set()
+        for option in view.get("options") or ():
+            value = option.get("approved_sha256")
+            carried.update(value if isinstance(value, list) else [value] if value else [])
+        if wanted <= carried:
+            return True
+    return False
+
+
+def request_at_freeze(cfg, db, item: dict, sha: str, *, repo: str | None = None,
+                      actor: str = "") -> dict | None:
+    """§17 (#11409): at freeze, alongside the review designation, request the
+    signature the staging gate will require, sums in the signed field.
+
+    Applies only when the project policy at `sha` enables `sign_at_freeze`
+    and the gate refuses at least one migration the lot adds. Idempotent: a
+    pending request carrying the same sums is not repeated. Returns the
+    decision view, or None when nothing is requested."""
+    import os
+    from . import decisions, radar, train_migrations
+    app = str(item.get("app") or "")
+    try:
+        project = radar.settings_of(cfg).projects.get(app)
+    except Exception:  # noqa: BLE001 - no project: the candidate gate refuses later
+        return None
+    if project is None:
+        return None
+    repo = repo if repo and os.path.isdir(repo) and _has_commit(repo, sha) \
+        else lot_repository(cfg, app, sha)
+    if repo is None or not enabled(_tree(repo, sha)):
+        return None
+    layout = train_migrations.layout(project)
+    target = radar.target_commit(repo, item.get("branch_target") or project.target
+                                 or "origin/HEAD")[0]
+    if layout is None or not target:
+        return None
+    from . import packet_candidates
+    added = packet_candidates.added_migrations(repo, target, sha, layout.directory)
+    paths = sorted(path for group in added.values() for path in group)
+    if not paths:
+        return None
+    report = staging_migrations.check_inventory(repo, sha, app, paths, cfg=cfg,
+                                                connection=db, allow_deferrals=True)
+    refused = [row["path"] for row in report.get("files") or () if not row.get("allowed")]
+    if not refused:
+        return None
+    names = [posixpath.basename(path) for path in refused]
+    sums = list(frozen_sums(repo, sha, names).values())
+    if _pending_covers(db, int(item["id"]), sums):
+        return None
+    question = QUESTION % {"lot": item["id"], "sha": sha[:12], "files": ", ".join(refused)}
+    return decisions.ask(
+        cfg, db, requester=actor or str(item.get("assignee") or ""), question=question,
+        options=["a=Staging application granted for these exact sums",
+                 "b=Refused: the lot does not enter the integration branch"],
+        recommend="a", why="requested at freeze, alongside the reviews (§17)",
+        lot=str(item["id"]), needs_signature=True)
