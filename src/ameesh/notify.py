@@ -3654,6 +3654,13 @@ class Notifier:
             except Exception as exc:  # noqa: BLE001 - un balayage ne fait pas le passage
                 self.log("signed answer proof sweep unavailable: %s"
                          % type(exc).__name__)
+            try:
+                # #11411 : holds typés dont la décision a reçu sa réponse
+                # ailleurs (session médiée) : levés au plus toutes les 10 min.
+                from . import programme_holds
+                programme_holds.sweep(self.cfg, db, now=now)
+            except Exception as exc:  # noqa: BLE001 - un balayage ne fait pas le passage
+                self.log("typed hold sweep unavailable: %s" % type(exc).__name__)
         observed_ts = storage.of(db).alert_acknowledgements.clock() if db is not None else None
         #: #1901 : familles qu'une passe n'a pas pu lire du tout (porte d'hôte
         #: au registre illisible) ; une alerte absente d'un relevé incomplet

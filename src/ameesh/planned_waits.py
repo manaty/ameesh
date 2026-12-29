@@ -903,7 +903,15 @@ def active_holds(db, events, *, cfg=None,
                              "since": event.get("created_ts"), "note": text,
                              "pilot": bool(allowed(who))}
             elif is_lift_note(text):
-                if allowed(who):
+                from . import programme_holds
+                cited = programme_holds.system_lift_cites(event)
+                if cited is not None:
+                    # #11411 : la levée de l'outillage, à la réponse de la
+                    # décision citée, ne retire que les holds qui la citent
+                    held = {w: h for w, h in held.items()
+                            if (programme_holds.cause_of(h.get("note")) or {}
+                                ).get("decision") != cited}
+                elif allowed(who):
                     held = {}               # un pilote lève toute la retenue
                 else:
                     held.pop(who, None)     # l'auteur ne lève que la sienne

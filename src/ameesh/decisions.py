@@ -2878,6 +2878,7 @@ def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel:
         lot = _release_lot(db, view, actor=human, note="decision #%d answered by %s (%s): %s"
                            % (view["id"], human, CHANNEL_LABELS[channel], said(view)))
         message_id, warning, _sent = _answer_mail(cfg, db, view, human=human)
+        warning = _lift_typed_holds(cfg, db, view, warning)
         return {"decision": view, "lot": lot, "message_id": message_id,
                 "warning": warning, "replayed": False}
 
@@ -2931,8 +2932,24 @@ def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel:
         except Exception as exc:  # noqa: BLE001 - the signed answer is already committed
             warning = (warning + "; " if warning else "") + (
                 "production review designation needs retry: %s" % exc)
+    warning = _lift_typed_holds(cfg, db, view, warning)
     return {"decision": view, "lot": lot, "message_id": message_id,
             "warning": warning, "replayed": False}
+
+
+def _lift_typed_holds(cfg: Config, db, view: dict, warning):
+    """#11411 : la réponse lève les holds typés qui citent la décision.
+
+    Une suite de la réponse, jamais sa condition : un échec laisse un
+    avertissement, et le balayage du livreur (`programme_holds.sweep`) relève
+    la levée au passage suivant. Une session médiée n'écrit rien ici."""
+    from . import programme_holds
+    try:
+        programme_holds.lift_answered(cfg, db, decisions_ids=[int(view["id"])])
+    except Exception as exc:  # noqa: BLE001 - the answer is already committed
+        return (warning + "; " if warning else "") + (
+            "typed hold lift needs the next sweep: %s" % type(exc).__name__)
+    return warning
 
 
 # --------------------------------------------------------------------------
