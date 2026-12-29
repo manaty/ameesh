@@ -121,6 +121,65 @@ class HistoryProofTests(unittest.TestCase):
         self.assertEqual(self.classify(sql, policy={"created_here": "history"}).kind,
                          'destructive')
 
+    def test_explicit_search_path_never_proves_unqualified_names(self):
+        policy = {"created_here": "history", "registries": [REGISTRY]}
+        setup = ("BEGIN;\n"
+                 "SET LOCAL search_path = auth;\n"
+                 "CREATE TABLE IF NOT EXISTS secret_tokens (id uuid PRIMARY KEY);\n")
+        gestures = (
+            "ALTER TABLE secret_tokens ENABLE ROW LEVEL SECURITY;\n",
+            "REVOKE ALL ON secret_tokens FROM anon;\n",
+            "CREATE TRIGGER guard_tokens BEFORE UPDATE ON secret_tokens\n"
+            "  FOR EACH ROW EXECUTE FUNCTION secret_fn();\n",
+            "CREATE OR REPLACE FUNCTION secret_fn() RETURNS void LANGUAGE plpgsql\n"
+            "  AS $$ BEGIN RETURN; END $$;\n",
+        )
+        for path in ("auth", "auth, public", "pg_catalog, public"):
+            for gesture in gestures:
+                with self.subTest(path=path, gesture=gesture):
+                    sql = setup.replace("SET LOCAL search_path = auth;",
+                                        "SET LOCAL search_path = %s;" % path)
+                    result = self.classify(sql + gesture + "COMMIT;\n", policy=policy)
+                    self.assertNotEqual(result.kind, 'additive', result)
+
+    def test_explicit_search_path_transaction_keeps_doubt(self):
+        sql = ("BEGIN;\n"
+               "SET LOCAL search_path = auth;\n"
+               "CREATE TABLE IF NOT EXISTS secret_tokens (id uuid PRIMARY KEY);\n"
+               "ALTER TABLE secret_tokens ENABLE ROW LEVEL SECURITY;\n"
+               "REVOKE ALL ON secret_tokens FROM anon;\n"
+               "CREATE OR REPLACE FUNCTION secret_fn() RETURNS void LANGUAGE plpgsql\n"
+               "  AS $$ BEGIN RETURN; END $$;\n"
+               "COMMIT;\n")
+        result = self.classify(sql, policy={"created_here": "history"})
+        self.assertNotEqual(result.kind, 'additive', result)
+
+    def test_explicit_search_path_qualified_public_names_stay_proven(self):
+        sql = ("BEGIN;\n"
+               "SET LOCAL search_path = auth;\n"
+               "CREATE TABLE IF NOT EXISTS public.tokens (id uuid PRIMARY KEY);\n"
+               "ALTER TABLE public.tokens ENABLE ROW LEVEL SECURITY;\n"
+               "REVOKE ALL ON public.tokens FROM anon;\n"
+               "CREATE TRIGGER guard_tokens BEFORE UPDATE ON public.tokens\n"
+               "  FOR EACH ROW EXECUTE FUNCTION public.secret_fn();\n"
+               "CREATE OR REPLACE FUNCTION public.secret_fn() RETURNS void LANGUAGE plpgsql\n"
+               "  AS $$ BEGIN RETURN; END $$;\n"
+               "COMMIT;\n")
+        result = self.classify(sql, policy={"created_here": "history"})
+        self.assertEqual(result.kind, 'additive', result.reasons)
+
+    def test_public_first_search_path_still_proves_unqualified_names(self):
+        sql = ("SET LOCAL search_path = public, pg_temp;\n"
+               "CREATE TABLE IF NOT EXISTS receipts (id uuid PRIMARY KEY);\n"
+               "ALTER TABLE receipts ENABLE ROW LEVEL SECURITY;\n"
+               "REVOKE ALL ON receipts FROM anon;\n"
+               "CREATE OR REPLACE FUNCTION guard_receipts() RETURNS trigger LANGUAGE plpgsql\n"
+               "  AS $$ BEGIN RETURN NEW; END $$;\n"
+               "CREATE TRIGGER guard_receipts BEFORE UPDATE ON receipts\n"
+               "  FOR EACH ROW EXECUTE FUNCTION guard_receipts();\n")
+        result = self.classify(sql, policy={"created_here": "history"})
+        self.assertEqual(result.kind, 'additive', result.reasons)
+
     def test_do_block_keeps_doubt(self):
         sql = NEW_TABLE.replace("COMMIT;\n", "DO $$ BEGIN NULL; END $$;\nCOMMIT;\n")
         self.assertNotEqual(self.classify(sql, policy={"created_here": "history",

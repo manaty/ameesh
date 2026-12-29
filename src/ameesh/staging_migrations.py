@@ -454,7 +454,8 @@ def _routine_grant_targets(statement):
     return targets, roles
 
 
-def _routine_created_here(prefix, name, signature, proves_new, history=None):
+def _routine_created_here(prefix, name, signature, proves_new, history=None,
+                          *, unqualified_ambiguous=False):
     """Prove ``name(signature)`` was created earlier in this migration.
 
     A bare ``CREATE FUNCTION`` always creates a new object. A ``CREATE OR
@@ -462,8 +463,11 @@ def _routine_created_here(prefix, name, signature, proves_new, history=None):
     absent from every earlier migration: ``OR REPLACE`` alone never proves a
     routine new (#10921). A DROP of the base name in the prefix, or any
     unexplained statement naming it (ALTER ... RENAME, ...), keeps it
-    doubtful.
+    doubtful. Under an explicit ``search_path`` an unqualified name may target
+    a platform schema (auth, storage, ...): never proven new (#11409).
     """
+    if unqualified_ambiguous and "." not in name:
+        return False
     qualified = _routine_qualified(name)
     if qualified is None:
         return False
@@ -511,7 +515,8 @@ def _routine_created_here(prefix, name, signature, proves_new, history=None):
     return bool(proves_new("function", name, ", ".join(signature)))
 
 
-def _new_routine_revoke(statement, prefix, proves_new, proves_revoke, history=None):
+def _new_routine_revoke(statement, prefix, proves_new, proves_revoke, history=None,
+                        *, unqualified_ambiguous=False):
     """Revoking privileges absent from the proven initial state is additive.
 
     Either the routine was created new earlier in this file (bare CREATE, or
@@ -524,7 +529,8 @@ def _new_routine_revoke(statement, prefix, proves_new, proves_revoke, history=No
         return False
     targets, roles = parsed
     for name, signature in targets:
-        if _routine_created_here(prefix, name, signature, proves_new, history):
+        if _routine_created_here(prefix, name, signature, proves_new, history,
+                                 unqualified_ambiguous=unqualified_ambiguous):
             continue
         if (_routine_proof_name(name) is not None
                 and proves_revoke(name, signature, roles)):
@@ -940,9 +946,14 @@ def _table_created_by_migration(code, table, *, history=None):
     """
     if not _simple_name(table):
         return False
+    ambiguous = not _unqualified_names_are_public(code)
     if history is None:
+        if ambiguous and "." not in table:
+            return False
         return migrations._proven_new(code, "table", table)
     for name in _table_aliases(code, table):
+        if ambiguous and "." not in name:
+            continue
         if migrations._proven_new(code, "table", name):
             return True
         base = name.rsplit(".", 1)[-1]
@@ -964,11 +975,49 @@ def _table_created_by_migration(code, table, *, history=None):
     return False
 
 
+def _explicit_search_path(code):
+    """True when the file sets ``search_path`` as a statement.
+
+    An unqualified name may then resolve outside ``public``, to a platform
+    schema (auth, storage, ...) whose objects migration history cannot prove
+    new (#11409). A routine's own ``SET search_path`` clause is not a
+    top-level statement and does not count."""
+    return bool(re.search(
+        r"(?:^|;)\s*(?:set|reset)\s+(?:(?:local|session)\s+)?search_path\b", code))
+
+
+def _unqualified_names_are_public(code):
+    """Whether unqualified names still resolve to ``public`` in this file.
+
+    An explicit ``search_path`` whose first schema is not ``public`` (or a
+    ``RESET``, whose result depends on the role) can make an unqualified name
+    designate a platform schema (auth, storage, ...): migration history can
+    then never prove it new (#11409)."""
+    if not _explicit_search_path(code):
+        return True
+    for statement in code.split(";"):
+        statement = statement.strip()
+        match = re.match(
+            r"(?:set\s+(?:(?:local|session)\s+)?|reset\s+(?:(?:local|session)\s+)?)"
+            r"search_path\b(.*)", statement, re.I | re.S)
+        if match is None:
+            continue
+        if re.match(r"reset\b", statement, re.I):
+            return False
+        value = re.match(r"(?:=|\bto\b)\s*(.+)$", match.group(1).strip(), re.I | re.S)
+        if value is None:
+            return False
+        first = value.group(1).split(",", 1)[0].strip().strip('"').strip("'").lower()
+        if first != "public":
+            return False
+    return True
+
+
 def _table_aliases(code, table):
     """Spellings of one table: ``x`` and ``public.x`` are the same object unless
     this file sets the search path, then only the exact spelling counts. A
     routine's own ``SET search_path`` clause does not resolve this file's names."""
-    if re.search(r"(?:^|;)\s*(?:set|reset)\s+(?:(?:local|session)\s+)?search_path\b", code):
+    if _explicit_search_path(code):
         return (table,)
     if "." not in table:
         return (table, "public." + table)
@@ -1075,6 +1124,7 @@ def _proven_additive(statement, code, literals, *, proves_new, constraint_marker
                 except (KeyError, _Unsupported):
                     break
                 if (re.fullmatch(ident + r"(?:\." + ident + r")?", table)
+                        and (_unqualified_names_are_public(code) or "." in table)
                         and migrations._proven_new(code, "table", table)):
                     return ("registry entry for a table created by this migration",)
         return None
@@ -1130,6 +1180,8 @@ def _proven_additive(statement, code, literals, *, proves_new, constraint_marker
     routine = _CREATE_OR_REPLACE_ROUTINE.match(statement)
     if routine is not None:
         name = routine.group("name")
+        if not _unqualified_names_are_public(code) and "." not in name:
+            return None
         if history is not None:
             if history(routine.group("kind"), name):
                 return ("routine %s absent from earlier migrations" % name,)
@@ -1156,6 +1208,27 @@ def classify(sql, policy=None, *, proves_new=None, proves_revoke=None):
     policy = load_policy() if policy is None else policy
     proves_new = (lambda kind, name, signature="": False) if proves_new is None else proves_new
     proves_revoke = (lambda name, signature, roles: False) if proves_revoke is None else proves_revoke
+    literals = {}
+    try:
+        code = _code(sql, literals=literals)
+    except Refused as exc:
+        return Classification("unknown", (str(exc),))
+    ambiguous = not _unqualified_names_are_public(code)
+    raw_proves_new, raw_proves_revoke = proves_new, proves_revoke
+
+    def scoped_proves_new(kind, name, signature=""):
+        # #11409: under a non-public search_path an unqualified name may
+        # designate a platform schema (auth, storage, ...): never proven new.
+        if ambiguous and isinstance(name, str) and "." not in name:
+            return False
+        return raw_proves_new(kind, name, signature)
+
+    def scoped_proves_revoke(name, signature, roles):
+        if ambiguous and isinstance(name, str) and "." not in name:
+            return False
+        return raw_proves_revoke(name, signature, roles)
+
+    proves_new, proves_revoke = scoped_proves_new, scoped_proves_revoke
     history = None
     if policy.get("created_here") == "history":
         def history(kind, name):
@@ -1166,11 +1239,6 @@ def classify(sql, policy=None, *, proves_new=None, proves_revoke=None):
             if kind in ("function", "procedure"):
                 return bool(proves_new("project-" + kind, name))
             return False
-    literals = {}
-    try:
-        code = _code(sql, literals=literals)
-    except Refused as exc:
-        return Classification("unknown", (str(exc),))
     creates_trigger = bool(re.search(
         r"(?:^|;)\s*create\s+(?:or\s+replace\s+)?(?:constraint\s+)?trigger\b", code))
     if not code.strip(" ;"):
@@ -1209,7 +1277,8 @@ def classify(sql, policy=None, *, proves_new=None, proves_revoke=None):
         if re.match(r"(?:execute|call|do)\b", statement):
             return Classification("unknown", ("dynamic SQL not analysed",), creates_trigger)
         if unconditional and _new_routine_revoke(statement, prefix, proves_new, proves_revoke,
-                                                 history):
+                                                 history,
+                                                 unqualified_ambiguous=ambiguous):
             continue
         proof = _proven_additive(
             statement, code, literals, proves_new=proves_new,
