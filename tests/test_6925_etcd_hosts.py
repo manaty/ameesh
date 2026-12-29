@@ -92,16 +92,20 @@ def _patroni_disponible():
     pip install persistant de patroni==4.1.5 (« undefined symbol
     _PyErr_SetLocaleString ») ; on éprouve donc l'import réel, comme le
     générateur (`import patroni`), et la chaîne de validation complète.
+    La sonde tourne dans un sous-processus : importer patroni.config dans le
+    worker y exécute patroni.file_perm, qui pose os.umask(0o077) pour tout le
+    processus (#271730, test_653 OperatorRecipe rouge).
     """
     if not (importlib.util.find_spec("psycopg")
             or importlib.util.find_spec("psycopg2")):
         return False
     try:
-        import patroni  # noqa: F401
-        import patroni.config  # noqa: F401
-    except Exception:
+        sonde = subprocess.run(
+            [sys.executable, "-c", "import patroni, patroni.config"],
+            env=_env(), capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
         return False
-    return True
+    return sonde.returncode == 0
 
 
 class EtcdHostsTest(unittest.TestCase):
@@ -233,6 +237,26 @@ class EtcdHostsTest(unittest.TestCase):
                             if "://" in hote)
         self.assertEqual(constats, [],
                          "le banc #6902 corrigerait encore : %r" % constats)
+
+
+class ImportUmaskTest(unittest.TestCase):
+    def test_import_du_module_garde_l_umask(self):
+        """#11367/#271730 : importer patroni.config dans le worker pose
+        os.umask(0o077) via patroni.file_perm (test_653 OperatorRecipe rouge) ;
+        la sonde de saut doit rester hors du worker."""
+        code = (
+            "import importlib.util, os, sys\n"
+            "os.umask(0o022)\n"
+            "spec = importlib.util.spec_from_file_location('module_test', sys.argv[1])\n"
+            "module = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(module)\n"
+            "actuel = os.umask(0o022)\n"
+            "os.umask(actuel)\n"
+            "sys.exit(0 if actuel == 0o022 else 'umask après import : %o' % actuel)\n"
+        )
+        resultat = _run([sys.executable, "-c", code,
+                         str(pathlib.Path(__file__).resolve())])
+        self.assertEqual(resultat.returncode, 0, resultat.stderr)
 
 
 if __name__ == "__main__":
