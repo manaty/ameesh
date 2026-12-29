@@ -495,6 +495,23 @@ class RelanceChangeLePid(ExecuteurMuet):
         self.assertEqual(dc.BEHIND,
                          self.pair(self.report(self.silent(rows))).state)
 
+    def test_two_live_pids_with_the_same_agents_are_both_proven(self):
+        # gel 14c5572fe78c : l'instance restée sur l'ancien venv publie avant
+        # la nouvelle ; les deux tournent, la ligne n'est pas à jour
+        rows = [tick(5, "ctl", "ctl:1111", "venv-" + B40[:12], age=600,
+                     agents=["bureau"]),
+                tick(9, "ctl", "ctl:2222", "venv-" + D40[:12], agents=["bureau"])]
+        obs = self.silent(rows)[("ctl", "runtime-controleur")]
+        self.assertIn(B40[:12], (obs.identity,) + obs.also)
+        rep = self.report(self.silent(rows))
+        self.assertNotEqual(dc.UP_TO_DATE, self.pair(rep).state)
+        source = cd.source_for("ctl", "runtime-controleur")
+        plans = cd.assess(rep, BOUNDS, open_lots={source: {"id": 7, "state": "build"}},
+                          pilot="pilote", agents={"bureau": "interne"})
+        self.assertFalse([p for p in plans
+                          if (p.host, p.component) == ("ctl", "runtime-controleur")
+                          and p.action == "close"])
+
 
 if __name__ == "__main__":
     unittest.main()
