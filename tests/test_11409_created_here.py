@@ -37,7 +37,7 @@ NEW_TABLE = (
     "COMMIT;\n")
 
 EARLIER = (
-    "CREATE SCHEMA IF NOT EXISTS ops;\n"
+    "CREATE SCHEMA ops;\n"
     "CREATE TABLE ops.table_domains (table_name text PRIMARY KEY, domain text NOT NULL);\n"
     "CREATE TABLE public.messages (id uuid PRIMARY KEY);\n")
 
@@ -77,6 +77,23 @@ class HistoryProofTests(unittest.TestCase):
                                                   "registries": [REGISTRY]})
         self.assertEqual(result.kind, 'additive', result.reasons)
         self.assertFalse(result.creates_trigger)
+
+    def test_schema_must_be_effectively_created_by_an_earlier_migration(self):
+        policy = {"created_here": "history"}
+        sql = ("CREATE TABLE IF NOT EXISTS ops.receipt_audit (id uuid PRIMARY KEY);\n"
+               "ALTER TABLE ops.receipt_audit ENABLE ROW LEVEL SECURITY;\n"
+               "REVOKE ALL ON ops.receipt_audit FROM anon;\n")
+        self.assertEqual(self.classify(sql, policy=policy).kind, 'additive')
+        for statement in (
+                "CREATE SCHEMA IF NOT EXISTS ops;",
+                "-- CREATE SCHEMA ops;",
+                "/* CREATE SCHEMA ops; */",
+                "SELECT 'CREATE SCHEMA ops;';",
+                "DO $$ BEGIN CREATE SCHEMA ops; END $$;"):
+            with self.subTest(statement=statement):
+                earlier = EARLIER.replace("CREATE SCHEMA ops;", statement)
+                result = self.classify(sql, earlier=earlier, policy=policy)
+                self.assertNotEqual(result.kind, 'additive', result)
 
     def test_without_setting_behaviour_is_unchanged(self):
         self.assertNotEqual(self.classify(NEW_TABLE, policy={"registries": [REGISTRY]}).kind,

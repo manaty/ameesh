@@ -2419,20 +2419,32 @@ def _history_prover(tree, path):
 
     def proves_new_project_object(name):
         """#11409: a simple table or routine name in `public`, or in a schema an
-        earlier migration created, named by no earlier migration. Platform schemas
-        (auth, storage, ...) are never created by migrations, so absence
-        proves nothing about them."""
+        earlier migration effectively created, named by no earlier migration.
+        A schema is proven created only by a bare CREATE SCHEMA statement of
+        its parsed SQL: ``IF NOT EXISTS`` succeeds even on a pre-existing
+        schema, and comments, string literals or opaque DO blocks prove
+        nothing. Platform schemas (auth, storage, ...) thus stay unproven;
+        any doubt is refused."""
         if not isinstance(name, str) or not re.fullmatch(
                 r"[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)?", name):
             return False
         schema, _, base = name.rpartition(".")
-        if schema and schema != "public":
-            pattern = re.compile(r"\bcreate\s+schema\s+(?:if\s+not\s+exists\s+)?%s\b"
-                                 % re.escape(schema), re.I)
-            if not any(pattern.search(raw_text(candidate) or "")
-                       for _, candidate in name_paths(schema)):
-                return False
+        if schema and schema != "public" and not schema_effectively_created(schema):
+            return False
         return not name_paths(base)
+
+    def schema_effectively_created(schema):
+        pattern = re.compile(
+            r"create\s+schema\s+(?!if\s+not\s+exists\b)%s(?![\w$])"
+            % re.escape(schema), re.I)
+        for _, candidate in name_paths(schema):
+            parsed = migration_statements(candidate)
+            if parsed is None:
+                continue
+            statements, _ = parsed
+            if any(pattern.match(statement.strip()) for statement in statements):
+                return True
+        return False
 
     def raw_text(candidate):
         if candidate not in raw_earlier:
