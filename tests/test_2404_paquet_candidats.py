@@ -467,7 +467,9 @@ class InventoryTest(unittest.TestCase):
                  "concluded_ts": event["created_ts"] + 60}
         self.store.ci.green_since.return_value = green
         with mock.patch.object(packet_candidates, "_migration_repo",
-                               return_value="owner/produit"):
+                               return_value="owner/produit"), \
+                mock.patch.object(packet_guard, "expected_suite",
+                                  return_value=("tests.yml",)):
             entry = self.by_id(self.inventory())[1]
             self.store.ci.green_since.assert_called_with(
                 "owner/produit", "main", event["created_ts"], ("tests.yml",))

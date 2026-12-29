@@ -322,19 +322,21 @@ def repo_slug(repo: str) -> str:
         return ""
 
 
-def expected_suite(cfg, repo: str) -> tuple[str, ...]:
+def expected_suite(cfg, repo: str) -> tuple[str, ...] | None:
     """#11345 : la suite attendue sur la cible, celle que suit le veilleur :
-    `github.projects.<projet>.workflows` déclarés pour ce dépôt, sinon le
-    défaut L161 (`ci.WORKFLOWS`). Un dépôt sans ce défaut ni déclaration ne
-    lève jamais son exception (le doute garde)."""
-    from . import ci
-    declared = None
+    `github.projects.<projet>.workflows` déclarés pour ce dépôt, sinon (réglages
+    lisibles sans déclaration) le défaut L161 (`ci.WORKFLOWS`). Sans
+    configuration ou réglages illisibles, None : la suite attendue n'est pas
+    connue et l'exception tient (une déclaration invisible ne vaut pas le
+    défaut)."""
+    from . import ci, plan_github
+    if cfg is None:
+        return None
     try:
-        from . import plan_github
-        settings = plan_github.settings_of(cfg) if cfg is not None else None
-        declared = settings.workflows_for(repo) if settings is not None else None
-    except Exception:  # noqa: BLE001 - réglages illisibles : le défaut L161
-        declared = None
+        settings = plan_github.settings_of(cfg)
+        declared = settings.workflows_for(repo)
+    except Exception:  # noqa: BLE001 - réglages illisibles : rien n'est levé
+        return None
     return tuple(declared) if declared else tuple(ci.WORKFLOWS)
 
 
@@ -352,8 +354,9 @@ def lifted(db, declaration, repo: str, target: str, *, cfg=None) -> dict | None:
     un nouveau gel (#11305, #11270).
 
     `unblock` (déblocage de la CI) ne dépend pas de la couleur de la cible :
-    il n'expire jamais ici. Une déclaration sans date, un dépôt inconnu, un
-    relevé absent ou illisible gardent l'exception (aucun vert deviné)."""
+    il n'expire jamais ici. Une déclaration sans date, un dépôt inconnu, une
+    configuration absente ou illisible, un relevé absent ou illisible gardent
+    l'exception (aucun vert deviné)."""
     if not declaration or declaration.get("exception") != "incident":
         return None
     try:
@@ -363,10 +366,12 @@ def lifted(db, declaration, repo: str, target: str, *, cfg=None) -> dict | None:
     key, name = repo_slug(repo), branch_of(target)
     if db is None or not key or not name:
         return None
+    expected = expected_suite(cfg, key)
+    if not expected:
+        return None
     from . import storage
     try:
-        green = storage.of(db).ci.green_since(key, name, since,
-                                              expected_suite(cfg, key))
+        green = storage.of(db).ci.green_since(key, name, since, expected)
     except Exception:  # noqa: BLE001 - un relevé illisible ne prouve aucun vert
         return None
     if not isinstance(green, dict) or green.get("concluded_ts") is None:

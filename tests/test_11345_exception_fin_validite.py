@@ -45,7 +45,9 @@ class LiftedTest(unittest.TestCase):
     def lifted(self, green=GREEN, *, repo=REPO, error=None, **kw):
         declaration = packet_guard.declared_in([_event(**kw)], SHA)
         st = _store(green, error)
-        with mock.patch.object(storage, "of", return_value=st):
+        with mock.patch.object(storage, "of", return_value=st), \
+                mock.patch.object(packet_guard, "expected_suite",
+                                  return_value=("tests.yml",)):
             return packet_guard.lifted(object(), declaration, repo, "origin/main"), st
 
     def test_green_target_after_declaration_lifts_incident(self):
@@ -62,7 +64,9 @@ class LiftedTest(unittest.TestCase):
 
     def test_undated_declaration_keeps_the_exception(self):
         declaration = dict(packet_guard.declared_in([_event()], SHA), created_ts=None)
-        with mock.patch.object(storage, "of", return_value=_store(GREEN)):
+        with mock.patch.object(storage, "of", return_value=_store(GREEN)), \
+                mock.patch.object(packet_guard, "expected_suite",
+                                  return_value=("tests.yml",)):
             self.assertIsNone(packet_guard.lifted(object(), declaration, REPO, "main"))
 
     def test_the_expected_suite_is_the_declared_one(self):
@@ -80,10 +84,27 @@ class LiftedTest(unittest.TestCase):
                 packet_guard.lifted(object(), declaration, REPO, "main", cfg=object())
             st.ci.green_since.assert_called_once_with(
                 REPO, "main", 1000.0, ("tests.yml", "contract.yml"))
-        self.assertEqual(packet_guard.expected_suite(None, REPO), ("tests.yml",))
-        with mock.patch.object(plan_github, "settings_of",
-                               side_effect=plan_github.SettingsError("x")):
+        settings.workflows_for.return_value = None
+        with mock.patch.object(plan_github, "settings_of", return_value=settings):
             self.assertEqual(packet_guard.expected_suite(object(), REPO), ("tests.yml",))
+
+    def test_unreadable_or_absent_configuration_keeps_the_exception(self):
+        """B mty-amh-impl-11 (6ecb21db8) : réglages illisibles ou absents ne
+        valent pas « aucune déclaration » : la suite déclarée (tests.yml +
+        contract.yml) serait remplacée par le défaut et une tête tests.yml
+        seule lèverait l'exception. Rien n'est levé, rien n'est relu."""
+        from ameesh import plan_github
+        declaration = packet_guard.declared_in([_event()], SHA)
+        self.assertIsNone(packet_guard.expected_suite(None, REPO))
+        st = _store(GREEN)
+        with mock.patch.object(plan_github, "settings_of",
+                               side_effect=plan_github.SettingsError("x")), \
+                mock.patch.object(storage, "of", return_value=st):
+            self.assertIsNone(packet_guard.expected_suite(object(), REPO))
+            self.assertIsNone(packet_guard.lifted(object(), declaration, REPO, "main",
+                                                  cfg=object()))
+            self.assertIsNone(packet_guard.lifted(object(), declaration, REPO, "main"))
+        st.ci.green_since.assert_not_called()
 
     def test_unblock_never_expires_on_target_color(self):
         lift, st = self.lifted(kind="unblock")
@@ -112,6 +133,8 @@ class CheckMergeTest(unittest.TestCase):
 
     def check(self, green, kind="incident"):
         with mock.patch.object(storage, "of", return_value=_store(green)), \
+                mock.patch.object(packet_guard, "expected_suite",
+                                  return_value=("tests.yml",)), \
                 mock.patch.object(work, "events", return_value=[_event(kind=kind)]):
             return packet_guard.check_merge(object(), 7, "auditeur/x", "main", SHA,
                                             repo=REPO)
