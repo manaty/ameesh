@@ -1747,7 +1747,14 @@ def _review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
     strict = (required >= 2 or int(out.get("fallback_required") or 0) >= 2
               or cls in (lot_class.LIGHT, lot_class.SENSITIVE)
               or exclude_author_family)
-    if strict and not recognized:
+    # #11394 : la plage lue nomme ses seuls écrivains comme adaptations de
+    # tests (#6103, #3518) : exclus par leur nom, leur famille reste éligible.
+    # Un lot né libre n'a pas d'autre auteur à prouver ; la porte ne refuse
+    # plus « author (none) » (cas #11392).
+    tests_only = (attribution is not None and not recognized
+                  and any((row or {}).get("test_only")
+                          for row in range_correctors or ()))
+    if strict and not recognized and not tests_only:
         # Aucun auteur connu (assigné absent, ni `authors`) : l'indépendance
         # ne se suppose pas, comme avant #2681.
         if attribution is not None and author and not reference_is_author:
