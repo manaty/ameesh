@@ -28,10 +28,12 @@ from .test_2447_review_designation_activation import _Repo
 
 #: témoins réels #2614 (gel #14804) : la tête réécrite depuis main et le commit
 #: de relecture dev3 ; la base est main au moment du constat. Absents d'un
-#: clone partiel : le test est alors sauté (les témoins synthétiques restent).
+#: clone superficiel des parts : le test y porte un saut déclaré voulu et le
+#: job preflight-n1 (clone complet) l'exige (#11367).
 REAL_HEAD = "b6b97f080099fbf035939dfa425fa8ace0b57e41"
 REAL_REVIEW = "43b171323f0ae08fcf327fe7a42384638785528c"
 REAL_BASE = "5cb7b7fb2d8715c32e7594d33ba220c406e87020"
+REQUIS_HISTORIQUE = os.environ.get("AMEESH_TEST_HISTORIQUE_REQUIS") == "1"
 
 FIXTURE = ("def test_pick():\n"
            "    worker._turn_launched = True\n"
@@ -138,7 +140,12 @@ class CommitSurvivesTest(TestCase):
         # main ne reprend pas le commit de relecture dev3 43b171323.
         for sha in (REAL_HEAD, REAL_REVIEW, REAL_BASE):
             if not plan_git.local_commit(REPO, sha):
-                self.skipTest("témoins #2614 absents de ce clone")
+                if REQUIS_HISTORIQUE:
+                    self.fail("témoins #2614 absents du clone complet du job "
+                              "preflight-n1 (AMEESH_TEST_HISTORIQUE_REQUIS=1)")
+                self.skipTest("témoins #2614 absents de ce clone superficiel : "
+                              "saut déclaré voulu en CI, le témoin réel est joué "
+                              "par le job preflight-n1 (clone complet)")
         self.assertFalse(review_authors._commit_survives(
             REPO, REAL_HEAD, REAL_REVIEW, {}, REAL_BASE))
 

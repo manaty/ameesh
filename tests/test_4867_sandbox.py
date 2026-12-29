@@ -98,7 +98,9 @@ class SandboxTest(PgTestCase):
         for driver in ('psycopg', 'psql'):
             with self.subTest(driver=driver):
                 if driver == 'psycopg' and importlib.util.find_spec('psycopg') is None:
-                    self.skipTest('psycopg is not installed')
+                    self.skipTest('psycopg absent (psql part): declared intended '
+                                  'skip in CI; the psycopg subtest is played by '
+                                  'the psycopg parts')
                 db = db_mod.connect(self.cfg, driver=driver)
                 self.addCleanup(db.close)
                 for table in ('sandbox_results', 'sandbox_turns', 'spend_pending',
@@ -129,7 +131,9 @@ class SandboxTest(PgTestCase):
         for driver in ('psycopg', 'psql'):
             with self.subTest(driver=driver):
                 if driver == 'psycopg' and importlib.util.find_spec('psycopg') is None:
-                    self.skipTest('psycopg is not installed')
+                    self.skipTest('psycopg absent (psql part): declared intended '
+                                  'skip in CI; the psycopg subtest is played by '
+                                  'the psycopg parts')
                 db = db_mod.connect(self.cfg, driver=driver)
                 self.addCleanup(db.close)
                 self.db.execute("delete from sandbox_results")

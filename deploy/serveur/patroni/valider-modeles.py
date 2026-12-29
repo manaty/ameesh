@@ -8,6 +8,10 @@ Le validateur est celui de Patroni (`patroni.config.Config` avec le schéma
 10.78.0.0/24 de la grappe ne sont pas joignables depuis un poste d'essai, et
 la validation porte sur la structure, pas sur l'état de la grappe. `shutil.which`
 est aussi neutralisé : le `bin_dir` de PostgreSQL n'existe pas hors d'un nœud.
+De même, la sonde `data_dir` (contenu/version du dossier PostgreSQL local) est
+neutralisée : sur un hôte où `/var/lib/postgresql/17/main` existe mais reste
+privé de `postgres`, elle échouait sur un refus de permissions sans rapport
+avec la validité structurelle du modèle (#11367).
 
 Un module Patroni absent n'est pas un échec (canon §3 : un test non concluant
 ne retient rien) : le code de sortie 3 le signale à l'appelant. Le code 1 dit
@@ -30,6 +34,8 @@ def neutraliser_sondes() -> None:
     socket.getaddrinfo = resoudre
     socket.socket.connect_ex = lambda self, address: 0
     shutil.which = lambda commande, path=None: "/bin/true"
+    from patroni import validator as patroni_validator
+    patroni_validator.data_directory_empty = lambda _chemin: True
 
 
 def main(argv=None) -> int:

@@ -25,6 +25,9 @@ _spec = importlib.util.spec_from_file_location("version_level_l158",
                                                ROOT / "scripts" / "version-level.py")
 vl = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(vl)
+#: #11367 : le job preflight-n1 (clone complet, tags) exige la comparaison au
+#: tag v2.41.3 ; les parts superficielles portent un saut déclaré voulu.
+REQUIS_HISTORIQUE = os.environ.get("AMEESH_TEST_HISTORIQUE_REQUIS") == "1"
 
 CLI = '''def build(sub):
     p = sub.add_parser("show")
@@ -630,11 +633,21 @@ class SurfaceEqualityTest(unittest.TestCase):
 
     def test_same_surface_as_before_on_two_tags(self):
         if not (ROOT / ".git").exists():
-            self.skipTest("not a git checkout")
+            if REQUIS_HISTORIQUE:
+                self.fail("not a git checkout in the preflight-n1 job "
+                          "(AMEESH_TEST_HISTORIQUE_REQUIS=1)")
+            self.skipTest("not a git checkout: declared intended skip; the real "
+                          "test runs in the preflight-n1 full clone")
         old = subprocess.run(["git", "show", "v2.41.3:scripts/version-level.py"], cwd=ROOT,
                              capture_output=True, text=True)
         if old.returncode:
-            self.skipTest("tag v2.41.3 absent: %s" % old.stderr.strip())
+            if REQUIS_HISTORIQUE:
+                self.fail("tag v2.41.3 absent du clone complet du job preflight-n1 "
+                          "(AMEESH_TEST_HISTORIQUE_REQUIS=1): %s" % old.stderr.strip())
+            self.skipTest("tag v2.41.3 absent d'un clone superficiel sans tags : "
+                          "saut déclaré voulu en CI, la comparaison de surface est "
+                          "jouée par le job preflight-n1 (clone complet, tags) : %s"
+                          % old.stderr.strip())
         folder = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, folder)
         (folder / "version_level_v2_41_3.py").write_text(old.stdout, encoding="utf-8")

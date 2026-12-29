@@ -736,7 +736,8 @@ class VerifierClientsGardeTest(unittest.TestCase):
     def test_hors_hotes_locaux_exige_le_geste_reel(self):
         python = _python_psycopg()
         if not python:
-            self.skipTest("psycopg absent")
+            self.skipTest("psycopg absent (part psql) : saut déclaré voulu en "
+                          "CI, le témoin réel est joué par les parts psycopg")
         res = subprocess.run(
             [python, str(PATRONI / "verifier-clients.py"), "--dsn",
              "host=10.78.0.11,10.78.0.12 dbname=ameesh", "--tuer", "true"],
@@ -785,7 +786,7 @@ class VerifierClientsEvaluerTest(unittest.TestCase):
 
 
 @unittest.skipUnless(all((PG_BIN / b).exists() for b in ("initdb", "pg_ctl", "pg_basebackup")),
-                     "binaires serveur PostgreSQL 17 absents")
+                     "binaires serveur PostgreSQL 17 absents (fournis par l'étape CI pgdump17)")
 @unittest.skipIf(os.geteuid() == 0, "initdb refuse root")
 class VerifierClientsTest(unittest.TestCase):
     """Primaire tué, standby synchrone promu : le client tient l'acceptation."""
@@ -793,7 +794,8 @@ class VerifierClientsTest(unittest.TestCase):
     def setUp(self):
         self.python = _python_psycopg()
         if not self.python:
-            self.skipTest("psycopg absent")
+            self.skipTest("psycopg absent (part psql) : saut déclaré voulu en "
+                          "CI, le témoin réel est joué par les parts psycopg")
         self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="t6861-pg-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.a, self.b = self.tmp / "a", self.tmp / "b"
