@@ -182,6 +182,10 @@ def load_policy(text=None):
                     or entry["table"] in seen):
                 raise ValueError("invalid registry declaration")
             seen.add(entry["table"])
+        if policy.get("created_here", "bare") not in ("bare", "history"):
+            # #11409: "history" also proves new a table absent from every
+            # earlier migration; "bare" (default) keeps CREATE TABLE only.
+            raise ValueError("created_here must be bare or history")
         return dict(policy, declarations=policy.get("declarations", {}),
                     registries=registries, rules=rules)
     except (ValueError, TypeError, KeyError, re.error) as exc:
@@ -450,7 +454,7 @@ def _routine_grant_targets(statement):
     return targets, roles
 
 
-def _routine_created_here(prefix, name, signature, proves_new):
+def _routine_created_here(prefix, name, signature, proves_new, history=None):
     """Prove ``name(signature)`` was created earlier in this migration.
 
     A bare ``CREATE FUNCTION`` always creates a new object. A ``CREATE OR
@@ -498,13 +502,16 @@ def _routine_created_here(prefix, name, signature, proves_new):
         # A bare CREATE fails on an existing routine: whatever the simple
         # schema, the routine is new with default privileges (#10926).
         return True
+    if history is not None:
+        # #11409: a project schema is proven by the frozen history itself.
+        return bool(history("function", name))
     if _routine_proof_name(name) is None:
         # OR REPLACE outside public is never proven new (platform schemas).
         return False
     return bool(proves_new("function", name, ", ".join(signature)))
 
 
-def _new_routine_revoke(statement, prefix, proves_new, proves_revoke):
+def _new_routine_revoke(statement, prefix, proves_new, proves_revoke, history=None):
     """Revoking privileges absent from the proven initial state is additive.
 
     Either the routine was created new earlier in this file (bare CREATE, or
@@ -517,7 +524,7 @@ def _new_routine_revoke(statement, prefix, proves_new, proves_revoke):
         return False
     targets, roles = parsed
     for name, signature in targets:
-        if _routine_created_here(prefix, name, signature, proves_new):
+        if _routine_created_here(prefix, name, signature, proves_new, history):
             continue
         if (_routine_proof_name(name) is not None
                 and proves_revoke(name, signature, roles)):
@@ -919,28 +926,137 @@ def _simple_name(value):
     return bool(value) and '"' not in value
 
 
-def _table_created_by_migration(code, table):
+def _table_created_by_migration(code, table, *, history=None):
     """Prove ``table`` is new in this migration.
 
-    Only a bare ``CREATE TABLE`` proves it: PostgreSQL refuses that statement
-    on an existing object. A replayable ``CREATE TABLE IF NOT EXISTS`` (or a
-    guarded creation in a DO block) may target a pre-existing table, so
-    enabling RLS there keeps its previous doubtful class. Quoted identifiers
-    are never proven.
+    A bare ``CREATE TABLE`` proves it: PostgreSQL refuses that statement on an
+    existing object. A replayable ``CREATE TABLE IF NOT EXISTS`` (or a guarded
+    creation in a DO block) may target a pre-existing table; it proves the
+    table new only with `history` (#11409): a callback proving the name absent
+    from every earlier migration, enabled by the project policy
+    (``created_here``). The creation must then be the first statement naming
+    the table, and nothing in this file may drop or rename it. Quoted
+    identifiers are never proven.
     """
-    return _simple_name(table) and migrations._proven_new(code, "table", table)
+    if not _simple_name(table):
+        return False
+    if history is None:
+        return migrations._proven_new(code, "table", table)
+    for name in _table_aliases(code, table):
+        if migrations._proven_new(code, "table", name):
+            return True
+        base = name.rsplit(".", 1)[-1]
+        quoted = re.escape(name) + r"(?![\w.\"])"
+        statements = [part.strip() for part in code.split(";") if part.strip()]
+        first = next((at for at, statement in enumerate(statements)
+                      if re.search(r"(?<![\w$])%s(?![\w$])" % re.escape(base), statement)),
+                     None)
+        if first is None or not re.match(
+                r"create\s+table\s+if\s+not\s+exists\s+%s\s*\(" % quoted,
+                statements[first]):
+            continue
+        if re.search(r"\bdrop\s+table\s+(?:if\s+exists\s+)?%s" % quoted, code):
+            return False
+        if re.search(r"\brename\s+to\s+%s(?![\w$])" % re.escape(base), code):
+            return False
+        if history("table", name):
+            return True
+    return False
+
+
+def _table_aliases(code, table):
+    """Spellings of one table: ``x`` and ``public.x`` are the same object unless
+    this file sets the search path, then only the exact spelling counts. A
+    routine's own ``SET search_path`` clause does not resolve this file's names."""
+    if re.search(r"(?:^|;)\s*(?:set|reset)\s+(?:(?:local|session)\s+)?search_path\b", code):
+        return (table,)
+    if "." not in table:
+        return (table, "public." + table)
+    schema, base = table.split(".", 1)
+    return (table, base) if schema == "public" else (table,)
+
+
+def _registry_rows(statement, code, literals, registries):
+    """Key values of a multi-row registry INSERT, or None if not one.
+
+    ``INSERT INTO registry (cols) VALUES (lit, ...), (...) ON CONFLICT (key) DO
+    NOTHING`` on a declared registry; the registry table also matches its
+    unqualified ``public`` spelling. Any other shape returns None; an unreadable
+    key literal returns an empty list (refused by the caller)."""
+    ident = r"[a-z_][a-z0-9_$]*"
+    row = r"\(\s*" + _LITERAL + r"(?:\s*,\s*" + _LITERAL + r")*\s*\)"
+    match = re.fullmatch(
+        r"insert\s+into\s+(?P<table>" + ident + r"(?:\." + ident + r")?)\s*"
+        r"\((?P<columns>" + ident + r"(?:\s*,\s*" + ident + r")*)\)\s*"
+        r"values\s*(?P<rows>" + row + r"(?:\s*,\s*" + row + r")*)\s*"
+        r"on\s+conflict\s*\((?P<conflict>" + ident + r")\)\s+do\s+nothing", statement)
+    if match is None:
+        return None
+    columns = [value.strip() for value in match.group("columns").split(",")]
+    for registry in registries:
+        key = registry["key_column"]
+        if (registry["table"] not in _table_aliases(code, match.group("table"))
+                or match.group("conflict") != key or key not in columns
+                or len(set(columns)) != len(columns)):
+            continue
+        tables = []
+        for values in re.findall(r"\(([^()]*)\)", match.group("rows")):
+            values = [value.strip() for value in values.split(",")]
+            if len(values) != len(columns):
+                return []
+            try:
+                tables.append(_literal_value(literals[values[columns.index(key)]]))
+            except (KeyError, _Unsupported):
+                return []
+        return tables
+    return None
+
+
+def _table_revoke_targets(statement):
+    """Tables of ``REVOKE ... ON [TABLE] t[, u] FROM roles``, or None."""
+    match = re.fullmatch(
+        r"revoke\s+(?:grant\s+option\s+for\s+)?[a-z, ]+?\s+on\s+(?:table\s+)?"
+        r"(?P<tables>[\w.]+(?:\s*,\s*[\w.]+)*)\s+from\s+[\w, ]+"
+        r"(?:\s+(?:cascade|restrict))?", statement)
+    if match is None:
+        return None
+    tables = [name.strip() for name in match.group("tables").split(",")]
+    if any(name in ("function", "functions", "procedure", "routine", "schema", "all",
+                    "sequence", "sequences", "type", "domain", "database")
+           for name in tables):
+        return None
+    return tables
 
 
 def _proven_additive(statement, code, literals, *, proves_new, constraint_marker,
                      trigger_marker, added_constraints, created_triggers,
-                     unconditional, registries):
+                     unconditional, registries, history=None):
     """Reasons this statement cannot break N-1 code, or None.
 
     Only exact shapes are accepted: every ALTER TABLE action is proven on its
     own, so a single DROP COLUMN or an unmarked constraint keeps the statement
-    in the generic (worst-class) path.
+    in the generic (worst-class) path. `history` (#11409, project policy
+    ``created_here``) also proves a table created by ``CREATE TABLE IF NOT
+    EXISTS`` new when no earlier migration names it, and accepts several
+    registry rows per INSERT and an unqualified table name (``public``).
     """
     ident = r"[a-z_][a-z0-9_$]*"
+
+    def created(table):
+        return _table_created_by_migration(code, table, history=history)
+
+    if history is not None and unconditional:
+        rows = _registry_rows(statement, code, literals, registries)
+        if rows is not None:
+            if rows and all(re.fullmatch(ident + r"(?:\." + ident + r")?", table)
+                            and created(table) for table in rows):
+                return ("registry entries for tables created by this migration",)
+            return None
+        revoked = _table_revoke_targets(statement)
+        if revoked is not None:
+            if all(created(table) for table in revoked):
+                return ("privileges revoked on a table created by this migration",)
+            return None
     insert = re.fullmatch(
         r"insert\s+into\s+(?P<table>" + ident + r"(?:\." + ident + r")?)\s*"
         r"\((?P<columns>" + ident + r"(?:\s*,\s*" + ident + r")*)\)\s*"
@@ -968,8 +1084,7 @@ def _proven_additive(statement, code, literals, *, proves_new, constraint_marker
         reasons = []
         for action in actions:
             if action == "enable row level security":
-                if (unconditional and _simple_name(table)
-                        and _table_created_by_migration(code, table)):
+                if unconditional and _simple_name(table) and created(table):
                     reasons.append("row level security enabled on a table created by this migration")
                     continue
                 return None
@@ -1000,8 +1115,7 @@ def _proven_additive(statement, code, literals, *, proves_new, constraint_marker
                     % trigger.group("name"),)
         # A CREATE TABLE flattened out of a DO block may be conditional
         # (to_regclass guard): the table is then not proven new.
-        if (unconditional and table and _simple_name(table)
-                and migrations._proven_new(code, "table", table)):
+        if unconditional and table and _simple_name(table) and created(table):
             return ("trigger %s on a table created by this migration"
                     % trigger.group("name"),)
         return None
@@ -1010,12 +1124,16 @@ def _proven_additive(statement, code, literals, *, proves_new, constraint_marker
         name, table = dropped.group("name"), dropped.group("table")
         if (dropped.group(1) and unconditional and _simple_name(name)
                 and _simple_name(table) and (table, name) in created_triggers
-                and (trigger_marker or migrations._proven_new(code, "table", table))):
+                and (trigger_marker or created(table))):
             return ("trigger %s recreated in this migration" % name,)
         return None
     routine = _CREATE_OR_REPLACE_ROUTINE.match(statement)
     if routine is not None:
         name = routine.group("name")
+        if history is not None:
+            if history(routine.group("kind"), name):
+                return ("routine %s absent from earlier migrations" % name,)
+            return None
         if _routine_proof_name(name) is not None and proves_new(routine.group("kind"), name):
             return ("routine %s absent from earlier migrations" % name,)
         return None
@@ -1038,6 +1156,16 @@ def classify(sql, policy=None, *, proves_new=None, proves_revoke=None):
     policy = load_policy() if policy is None else policy
     proves_new = (lambda kind, name, signature="": False) if proves_new is None else proves_new
     proves_revoke = (lambda name, signature, roles: False) if proves_revoke is None else proves_revoke
+    history = None
+    if policy.get("created_here") == "history":
+        def history(kind, name):
+            # #11409: tables and routines of `public` or of a schema an
+            # earlier migration created, named by no earlier migration.
+            if kind == "table":
+                return bool(proves_new("table", name))
+            if kind in ("function", "procedure"):
+                return bool(proves_new("project-" + kind, name))
+            return False
     literals = {}
     try:
         code = _code(sql, literals=literals)
@@ -1080,13 +1208,15 @@ def classify(sql, policy=None, *, proves_new=None, proves_revoke=None):
         seen.append(statement)
         if re.match(r"(?:execute|call|do)\b", statement):
             return Classification("unknown", ("dynamic SQL not analysed",), creates_trigger)
-        if unconditional and _new_routine_revoke(statement, prefix, proves_new, proves_revoke):
+        if unconditional and _new_routine_revoke(statement, prefix, proves_new, proves_revoke,
+                                                 history):
             continue
         proof = _proven_additive(
             statement, code, literals, proves_new=proves_new,
             constraint_marker=constraint_marker, trigger_marker=trigger_marker,
             added_constraints=added_constraints, created_triggers=created_triggers,
-            unconditional=unconditional, registries=policy.get("registries", []))
+            unconditional=unconditional, registries=policy.get("registries", []),
+            history=history)
         if re.match(r"insert\s+into\b", statement):
             # Preserve the historic exception and fallback matching surface.
             statement = _LITERAL_RE.sub(" ", statement)
@@ -2208,11 +2338,31 @@ def _history_prover(tree, path):
         return acl_cache[base]
 
     def proves_new(kind, name, signature=""):
+        if kind in ("table", "project-function", "project-procedure"):
+            # #11409: only called under the project policy created_here.
+            return proves_new_project_object(name)
         if kind not in ("function", "procedure"):
             return False
         base = _routine_proof_name(name)
         if base is None:
             return False
+        return not name_paths(base)
+
+    def proves_new_project_object(name):
+        """#11409: a simple table or routine name in `public`, or in a schema an
+        earlier migration created, named by no earlier migration. Platform schemas
+        (auth, storage, ...) are never created by migrations, so absence
+        proves nothing about them."""
+        if not isinstance(name, str) or not re.fullmatch(
+                r"[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)?", name):
+            return False
+        schema, _, base = name.rpartition(".")
+        if schema and schema != "public":
+            pattern = re.compile(r"\bcreate\s+schema\s+(?:if\s+not\s+exists\s+)?%s\b"
+                                 % re.escape(schema), re.I)
+            if not any(pattern.search(raw_text(candidate) or "")
+                       for _, candidate in name_paths(schema)):
+                return False
         return not name_paths(base)
 
     def raw_text(candidate):
