@@ -25,7 +25,7 @@ import subprocess
 
 from . import staging_migrations
 
-POLICY_KEY = "sign_at_freeze"
+POLICY_KEY = staging_migrations.SIGN_AT_FREEZE
 CAUSE = "staging-signature"
 
 #: A migration file cited in a request: ``NNN_name.sql``, with or without its
@@ -90,15 +90,28 @@ def frozen_sums(repo: str, sha: str, names) -> dict[str, str]:
     return sums
 
 
+def logical_sums(sums: dict[str, str]) -> dict[str, str]:
+    """#11421 (§17.4): ``{logical name: sha256}``, the signed form the staging
+    gate matches; two cited files with one logical name are refused."""
+    named = {}
+    for path, digest in sums.items():
+        name = staging_migrations.logical_name(path)
+        if name in named:
+            raise SignatureError("two cited migrations share the logical name %s" % name)
+        named[name] = digest
+    return named
+
+
 def ask_sums(question: str, approved, *, repo: str | None, frozen_sha: str,
-             policy_sha: str | None = None) -> list[str] | None:
+             policy_sha: str | None = None) -> dict[str, str] | None:
     """The sums a request must carry, or None when the rule does not apply.
 
     Applies when the request cites a migration and the project policy (at the
-    frozen SHA, else at `policy_sha`) enables it. Explicit `approved` sums
-    must include every cited file's frozen sum; without them the frozen sums
-    are returned to be bound. Refuses (SignatureError) a cited migration on an
-    unfrozen lot, a file absent from the frozen tree, or a mismatch.
+    frozen SHA, else at `policy_sha`) enables it. Returns the cited files'
+    frozen sums keyed by logical name (#11421), bound to the affirmative
+    option. Explicit `approved` sums must be exactly those frozen sums. Refuses
+    (SignatureError) a cited migration on an unfrozen lot, a file absent from
+    the frozen tree, or a mismatch.
     """
     names = cited(question)
     if not names or not repo:
@@ -114,15 +127,18 @@ def ask_sums(question: str, approved, *, repo: str | None, frozen_sha: str,
             "approved SHA-256 is read at the frozen SHA" % ", ".join(names))
     sums = frozen_sums(repo, frozen_sha, names)
     approved = [str(value).strip().lower() for value in approved or ()]
-    if not approved:
-        return list(dict.fromkeys(sums.values()))
     missing = [path for path, digest in sums.items() if digest not in approved]
-    if missing:
+    if approved and missing:
         raise SignatureError(
             "--approved-sha256 does not include the frozen SHA-256 of %s (%s): "
             "omit it, ameesh fills it from the frozen SHA"
             % (", ".join(missing), ", ".join(sums[path] for path in missing)))
-    return None
+    extra = sorted(set(approved) - set(sums.values()))
+    if extra:
+        raise SignatureError(
+            "--approved-sha256 %s is not the frozen SHA-256 of a cited migration: "
+            "omit it, ameesh fills it from the frozen SHA" % ", ".join(extra))
+    return logical_sums(sums)
 
 
 def _has_commit(repo: str, sha: str) -> bool:
@@ -151,7 +167,7 @@ def lot_repository(cfg, app: str, sha: str) -> str | None:
     return None
 
 
-def ask_for_lot(cfg, db, item: dict, question: str, approved) -> list[str] | None:
+def ask_for_lot(cfg, db, item: dict, question: str, approved) -> dict[str, str] | None:
     """`ask_sums` for a work item: its frozen SHA, its project's clone."""
     from . import freeze_gate
     if not cited(question):
@@ -236,8 +252,9 @@ def candidate_refusal(repo: str, base: str, head: str, project, *,
         return None
     return ("%s: the staging gate would refuse it — %s; ask the signature with "
             "`ameesh decide ask --lot <lot>` citing the migration (sums filled at "
-            "the frozen SHA) and declare the decision in %s"
-            % (CAUSE, " | ".join(refused), staging_migrations.POLICY_PATH))
+            "the frozen SHA): the gate finds it by the file's sum, the declaration "
+            "in %s names no decision" % (CAUSE, " | ".join(refused),
+                                          staging_migrations.POLICY_PATH))
 
 
 QUESTION = ("Staging migrations of work item #%(lot)s, frozen %(sha)s: %(files)s. "
@@ -245,17 +262,13 @@ QUESTION = ("Staging migrations of work item #%(lot)s, frozen %(sha)s: %(files)s
             "files (SHA-256 at the frozen SHA, in the signed field of option a).")
 
 
-def _pending_covers(db, lot: int, sums) -> bool:
-    """A pending request of the lot already carries all these sums."""
+def _pending_covers(db, lot: int, sums: dict[str, str]) -> bool:
+    """A pending request of the lot already signs exactly these named sums."""
     from . import decisions, storage
-    wanted = set(sums)
     for row in storage.of(db).decisions.pending_for_lot(str(lot)):
         view = decisions.view_of(row)
-        carried = set()
-        for option in view.get("options") or ():
-            value = option.get("approved_sha256")
-            carried.update(value if isinstance(value, list) else [value] if value else [])
-        if wanted <= carried:
+        if any(staging_migrations.staging_signed_sums(option) == sums
+               for option in view.get("options") or ()):
             return True
     return False
 
@@ -298,7 +311,7 @@ def request_at_freeze(cfg, db, item: dict, sha: str, *, repo: str | None = None,
     if not refused:
         return None
     names = [posixpath.basename(path) for path in refused]
-    sums = list(frozen_sums(repo, sha, names).values())
+    sums = logical_sums(frozen_sums(repo, sha, names))
     if _pending_covers(db, int(item["id"]), sums):
         return None
     question = QUESTION % {"lot": item["id"], "sha": sha[:12], "files": ", ".join(refused)}

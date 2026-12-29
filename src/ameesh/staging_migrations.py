@@ -31,6 +31,19 @@ DECLARATIONS_DIR = ".ameesh/staging-migrations"
 #: the carrier `lot`; the staging gate reads it to resolve an old-path
 #: declaration whose key moved with the migration.
 TRACE_PREFIX = "ameesh-migration-path:"
+#: #11409/#11421 (§17.4): project policy key; when exactly `true`, the gate
+#: finds the carrier lot's signed decision from the file's sum, and the frozen
+#: declaration carries no `decision`.
+SIGN_AT_FREEZE = "sign_at_freeze"
+_MIGRATION_PREFIX = re.compile(r"^\d+_")
+
+
+def logical_name(path):
+    """#11421: a migration's path without the numeric (timestamp) prefix of
+    its file name; a renumbering by the train keeps it."""
+    directory, _, name = str(path).rpartition("/")
+    name = _MIGRATION_PREFIX.sub("", name, count=1)
+    return directory + "/" + name if directory else name
 
 
 @dataclass(frozen=True)
@@ -1411,8 +1424,13 @@ def _declaration_for(path, declarations, checksum, renumbered):
 
 
 def check(path, data, policy, *, read_file, signed_decision, proves_new=None,
-          proves_revoke=None, renumbered=None, bind_declaration=None):
-    """The frozen policy entry itself is the reviewed migration declaration."""
+          proves_revoke=None, renumbered=None, bind_declaration=None,
+          find_decision=None):
+    """The frozen policy entry itself is the reviewed migration declaration.
+
+    #11421: with `find_decision(path, checksum, lot, declaration)`, the signed
+    owner agreement is found from the file's sum instead of being read from
+    the declaration's `decision`."""
     try:
         result = classify(data.decode("utf-8"), policy, proves_new=proves_new,
                           proves_revoke=proves_revoke)
@@ -1452,6 +1470,12 @@ def check(path, data, policy, *, read_file, signed_decision, proves_new=None,
                 or not isinstance(justification, str) or not justification.strip()):
             raise Refused(reason + "; trigger requires boolean rejects_previous_writes and previous_writes_justification")
     if result.kind in ("destructive", "unknown") or rejects_previous_writes:
+        if find_decision is not None:
+            verdict = find_decision(path, checksum, lot, declaration)
+            if not verdict:
+                raise Refused(reason + "; " + (_decision_refusal_detail(verdict) or
+                    "signed owner agreement attached to carrier lot required"))
+            return result
         identifier, option = declaration.get("decision"), declaration.get("approval_option")
         if (type(identifier) is not int or identifier <= 0
                 or not isinstance(option, str) or not option):
@@ -1479,6 +1503,7 @@ class GitTree:
         self.repo, self.sha = repo, sha
         self._grep_cache = {}
         self._renumberings = None
+        self._migration_files = None
         self.git("rev-parse", "--verify", sha + "^{commit}")
 
     def _blob_id(self, commit, path):
@@ -1675,6 +1700,22 @@ class GitTree:
                        item.frozen)] = item
         self._renumberings = list(found.values())
         return self._renumberings
+
+    def logical_sums(self, name):
+        """#11421: ``{path: sha256}`` of the migration files of this tree
+        whose logical name is `name` (rollbacks excluded)."""
+        if self._migration_files is None:
+            files = {}
+            listing = self.git("ls-tree", "-r", "-z", "--name-only", self.sha)
+            for raw in listing.split(b"\0"):
+                path = raw.decode("utf-8", "replace")
+                lower = path.lower()
+                if (lower.endswith(".sql") and not lower.endswith("_restore.sql")
+                        and "migrations" in path.split("/")[:-1]):
+                    files.setdefault(logical_name(path), []).append(path)
+            self._migration_files = files
+        return {path: hashlib.sha256(self.read(path)).hexdigest()
+                for path in self._migration_files.get(name, ())}
 
     def migration_paths(self):
         """#10710: authenticated old -> new path map; ambiguous olds refused."""
@@ -2215,6 +2256,109 @@ def _other_lot_refusal(identifier, lot, view, accepted, *, approved=(),
     return _SignedDecisionRefusal("; ".join(parts))
 
 
+def staging_signed_sums(option):
+    """#11421: the ``{logical name: sha256}`` map an option signs in
+    `approved_sha256`, or None (list form, prose, or any invalid entry)."""
+    value = option.get("approved_sha256") if isinstance(option, dict) else None
+    if not isinstance(value, dict) or not value:
+        return None
+    sums = {}
+    for name, digest in value.items():
+        if (not _valid_repo_path(name) or not isinstance(digest, str)
+                or not _APPROVED_SHA256.fullmatch(digest)):
+            return None
+        sums[name] = digest
+    return sums
+
+
+def decision_finder(db, project, *, public_only=False):
+    """#11421 (§17.4): `find(lot) -> (candidates, excluded)`.
+
+    Among the decisions attached to `lot`, those signing a staging migration
+    map (an option with ``approved_sha256 = {logical name: sha256}``). A
+    candidate ``(id, option, sums)`` is answered on the option carrying the
+    map, signature requested and proven, same project and lot, not superseded.
+    Every other one is ``(id, reason)`` in `excluded`, cited on a refusal."""
+    def find(lot):
+        from . import decisions, storage
+        candidates, excluded = [], []
+        for row in storage.of(db).decisions.for_work_item(str(lot)):
+            view = decisions.view_of(row)
+            options = [option for option in view.get("options") or ()
+                       if isinstance(option, dict)]
+            if not any(staging_signed_sums(option) for option in options):
+                continue
+            identifier = int(view["id"])
+            answer = view.get("answer") if isinstance(view.get("answer"), dict) else {}
+            selected = answer.get("option")
+            sums = next((staging_signed_sums(option) for option in options
+                         if option.get("key") == selected), None)
+            issue = None
+            if view.get("state") != "answered":
+                issue = "not answered (state %s)" % (view.get("state") or "unknown")
+            elif not view.get("needs_signature"):
+                issue = "no owner signature requested"
+            elif view.get("project") != project:
+                issue = "project %r, not %r" % (view.get("project"), project)
+            elif view.get("lot") != lot:
+                issue = "attached to lot %s" % view.get("lot")
+            elif sums is None:
+                issue = "answer selects option %r, which signs no sums" % selected
+            else:
+                try:
+                    decisions.require_current(db, view, public_only=public_only)
+                    valid, why = decisions.verify_proof(db, view, public_only=public_only)
+                except decisions.DecisionError as exc:
+                    valid, why = False, str(exc)
+                if not valid:
+                    issue = "signature not proven (%s)" % (why or "invalid proof")
+            if issue:
+                excluded.append((identifier, issue))
+            else:
+                candidates.append((identifier, selected, sums))
+        return candidates, excluded
+    return find
+
+
+def _staging_decision(tree, path, checksum, lot, declaration, candidates, excluded):
+    """#11421: the one signed decision of the carrier lot for this file, as
+    ``{"id", "option", "sums"}``, or a refusal citing the candidates."""
+    name = logical_name(path)
+    matches = [entry for entry in candidates if entry[2].get(name) == checksum]
+
+    def cite():
+        parts = ["#%d %s" % (identifier, "signs %s" % ", ".join(
+                     "%s=%s" % item for item in sorted(sums.items())))
+                 for identifier, _option, sums in candidates]
+        parts += ["#%d %s" % item for item in excluded]
+        return "; candidates: " + (" | ".join(parts) if parts else "none")
+
+    head = "staging signature (%s sha256 %s, carrier lot %s): " % (name, checksum, lot)
+    if len(matches) != 1:
+        return _SignedDecisionRefusal(head + (
+            "no signed decision of the carrier lot signs this sum" if not matches else
+            "%d signed decisions sign this sum, exactly one required" % len(matches))
+            + cite())
+    identifier, option, sums = matches[0]
+    for signed_name, digest in sorted(sums.items()):
+        found = tree.logical_sums(signed_name)
+        if list(found.values()) != [digest]:
+            return _SignedDecisionRefusal(head + (
+                "decision #%d signs %s sha256 %s, %s in the frozen tree (stale signature)"
+                % (identifier, signed_name, digest,
+                   "absent" if not found else ", ".join(
+                       "%s sha256 %s" % item for item in sorted(found.items())))))
+    declared_option = declaration.get("approval_option")
+    if declared_option is not None and declared_option != option:
+        return _SignedDecisionRefusal(head + "declaration names option %r, decision #%d "
+                                      "is answered %r" % (declared_option, identifier, option))
+    if "decision" in declaration and declaration.get("decision") != identifier:
+        return _SignedDecisionRefusal(head + "declaration names decision %r, the signed "
+                                      "decision found is #%d" % (declaration.get("decision"),
+                                                                 identifier))
+    return {"id": identifier, "option": option, "sums": dict(sorted(sums.items()))}
+
+
 def decision_verifier(db, project, *, public_only=False, include_date=False):
     """Use full authority before migrations, or public consumed proofs for bureau.
 
@@ -2731,8 +2875,19 @@ def _deferral(path, data, policy, signed_decision):
 
 
 def inventory(tree, paths, *, signed_decision, allow_deferrals=False,
-              signed_deferral=None):
+              signed_deferral=None, find_candidates=None):
     policy, rows, refused = tree.policy(), [], False
+    # #11421: the signature is found by the file's sum when the project asks.
+    by_sum = find_candidates is not None and policy.get(SIGN_AT_FREEZE) is True
+    lots, found = {}, {}
+
+    def find_decision(path, checksum, lot, declaration):
+        if lot not in lots:
+            lots[lot] = find_candidates(lot)
+        verdict = _staging_decision(tree, path, checksum, lot, declaration, *lots[lot])
+        if verdict:
+            found[path] = verdict
+        return verdict
     renumberings = tree.renumberings()
     renumbered = [(item.old, item.new) for item in renumberings]
     verified = {}
@@ -2775,7 +2930,8 @@ def inventory(tree, paths, *, signed_decision, allow_deferrals=False,
                                    proves_new=proves_new,
                                    proves_revoke=proves_revoke,
                                    renumbered=renumbered,
-                                   bind_declaration=bind)
+                                   bind_declaration=bind,
+                                   find_decision=find_decision if by_sum else None)
             row = dict(path=path, checksum=hashlib.sha256(data).hexdigest(),
                        classification=classification.kind,
                        reasons=list(classification.reasons), allowed=True)
@@ -2783,6 +2939,8 @@ def inventory(tree, paths, *, signed_decision, allow_deferrals=False,
                 row["renumbered_from"] = classification.declaration_path
             if path_warnings:
                 row["warnings"] = sorted(path_warnings)
+            if path in found:
+                row["decision"] = found[path]
             rows.append(row)
         except Refused as exc:
             refused = True
@@ -2809,8 +2967,7 @@ def check_inventory(repo, sha, project, paths, *, cfg=None, connection=None, all
     owned = connection is None
     public_only = None
 
-    def verify(identifier, lot, option, checksum=None, frozen_checksum=None,
-               *, include_date=False):
+    def reader():
         nonlocal connection, owned, public_only
         # The usual ameesh proof reader is opened only for destructive SQL.
         # No staging credential, SQL execution, or credential CLI option.
@@ -2825,6 +2982,14 @@ def check_inventory(repo, sha, project, paths, *, cfg=None, connection=None, all
             public_only = bool(connection.query(
                 "SELECT to_regclass('ameesh_decision_proofs') IS NOT NULL AS present"
             )[0]["present"])
+        return connection
+
+    def find_candidates(lot):
+        return decision_finder(reader(), project, public_only=public_only)(lot)
+
+    def verify(identifier, lot, option, checksum=None, frozen_checksum=None,
+               *, include_date=False):
+        reader()
         return decision_verifier(connection, project, public_only=public_only,
                                  include_date=include_date)(
             identifier, lot, option, checksum=checksum,
@@ -2838,7 +3003,8 @@ def check_inventory(repo, sha, project, paths, *, cfg=None, connection=None, all
 
     try:
         return inventory(GitTree(repo, sha), paths, signed_decision=signed_decision,
-                         allow_deferrals=allow_deferrals, signed_deferral=signed_deferral)
+                         allow_deferrals=allow_deferrals, signed_deferral=signed_deferral,
+                         find_candidates=find_candidates)
     finally:
         if owned and connection is not None:
             connection.close()

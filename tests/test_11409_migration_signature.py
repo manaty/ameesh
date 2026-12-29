@@ -22,6 +22,7 @@ from .support import PgTestCase
 DESTRUCTIVE = "DROP TABLE public.legacy;\n"
 ADDITIVE = "CREATE TABLE public.fresh (id uuid PRIMARY KEY);\n"
 PATH = "supabase/migrations/901_drop_legacy.sql"
+LOGICAL = "supabase/migrations/drop_legacy.sql"
 POLICY = {"schema": "ameesh-staging-migrations/1", "sign_at_freeze": True}
 
 
@@ -73,10 +74,14 @@ class AskSumsTests(unittest.TestCase):
                            policy_sha=self.sha)
 
     def test_frozen_sum_is_filled(self):
-        self.assertEqual(self.sums(), [self.digest])
+        self.assertEqual(self.sums(), {LOGICAL: self.digest})
 
-    def test_matching_explicit_sum_is_kept(self):
-        self.assertIsNone(self.sums(approved=[self.digest]))
+    def test_matching_explicit_sum_is_named(self):
+        self.assertEqual(self.sums(approved=[self.digest]), {LOGICAL: self.digest})
+
+    def test_extra_explicit_sum_is_refused(self):
+        with self.assertRaises(ms.SignatureError):
+            self.sums(approved=[self.digest, "0" * 64])
 
     def test_other_explicit_sum_is_refused(self):
         with self.assertRaises(ms.SignatureError):
@@ -132,8 +137,9 @@ class CandidateRefusalTests(unittest.TestCase):
         digest = hashlib.sha256(DESTRUCTIVE.encode()).hexdigest()
         policy = dict(POLICY, declarations={PATH: {
             "checksum": digest, "lot": 11409, "decision": 42, "approval_option": "a"}})
-        with mock.patch.object(sm, "decision_verifier",
-                               return_value=lambda *a, **k: False):
+        # #11421: the gate looks the decision up by sum; a pending one is excluded.
+        finder = lambda lot: ([], [(42, "not answered (state pending)")])
+        with mock.patch.object(sm, "decision_finder", return_value=finder):
             connection = mock.Mock()
             connection.query.return_value = [{"present": True}]
             self.repo.git("checkout", "-q", "-B", "lot", self.base)
@@ -142,7 +148,8 @@ class CandidateRefusalTests(unittest.TestCase):
             head = self.repo.commit("lot")
             reason = ms.candidate_refusal(str(self.repo.path), self.base, head,
                                           self.project, connection=connection)
-        self.assertIn("signed owner agreement", reason)
+        self.assertIn("no signed decision of the carrier lot", reason)
+        self.assertIn("#42 not answered", reason)
 
 
 class AskFillsSignedFieldTest(PgTestCase):
@@ -177,7 +184,7 @@ class AskFillsSignedFieldTest(PgTestCase):
     def test_sums_filled_on_the_affirmative_option(self):
         view = self.ask()
         options = {option["key"]: option for option in view["options"]}
-        self.assertEqual(options["a"].get("approved_sha256"), self.digest)
+        self.assertEqual(options["a"].get("approved_sha256"), {LOGICAL: self.digest})
         self.assertNotIn("approved_sha256", options["b"])
 
     def test_wrong_explicit_sum_is_not_deposited(self):
@@ -230,7 +237,7 @@ class RequestAtFreezeTest(PgTestCase):
     def test_signature_requested_once_with_frozen_sum(self):
         view = self.request()
         options = {option["key"]: option for option in view["options"]}
-        self.assertEqual(options["a"].get("approved_sha256"), self.digest)
+        self.assertEqual(options["a"].get("approved_sha256"), {LOGICAL: self.digest})
         self.assertTrue(view["needs_signature"])
         self.assertIn(PATH, view["question"])
         self.assertIsNone(self.request())
