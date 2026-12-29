@@ -428,7 +428,8 @@ class Session:
 
     #10829 : `role_resume_idle_seconds`, le silence au-delà duquel une session
     de rôle Claude n'est plus reprise pour du courrier non urgent (`None` :
-    clé absente, défaut `ROLE_RESUME_IDLE_SECONDS` ; `0` : jamais de brief).
+    clé absente, défaut `ROLE_RESUME_IDLE_SECONDS` ; `0` : jamais de brief) ;
+    #11388 : la session d'un lot suit le même seuil (brief du lot).
 
     #10830 : `resume_max_usd` et `resume_max_input_tokens` plafonnent un tour
     de reprise, l'un en coût estimé (USD), l'autre en taille connue de la
