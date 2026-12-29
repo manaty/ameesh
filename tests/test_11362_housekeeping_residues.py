@@ -10,6 +10,23 @@ from ameesh import housekeeping
 
 
 class ResidueMeasurements(unittest.TestCase):
+    def test_pip_backups_and_incidents_are_reported(self):
+        with tempfile.TemporaryDirectory() as home:
+            for path in ('.cache/pip/item', 'backups/mesh-avant-test.dump',
+                         '.local/state/ameesh/incident-1/copy/item'):
+                full = os.path.join(home, path)
+                os.makedirs(os.path.dirname(full), exist_ok=True)
+                with open(full, 'wb') as stream:
+                    stream.write(b'data')
+            cfg = SimpleNamespace(state_dir=os.path.join(home, 'state'))
+            policy = housekeeping.Policy(tmp_root=os.path.join(home, 'tmp'),
+                                         cache_root=os.path.join(home, 'cache'))
+            with mock.patch.dict(os.environ, {'HOME': home}):
+                residues = housekeeping.measure(cfg, policy)['user_residue']
+            self.assertEqual({row['kind'] for row in residues},
+                             {'pip_cache', 'backup_dump', 'incident'})
+            self.assertTrue(all(row['bytes'] > 0 for row in residues))
+
     def test_session_directories_are_reported_without_removal(self):
         with tempfile.TemporaryDirectory() as home:
             for root in ('.codex', '.dsh'):

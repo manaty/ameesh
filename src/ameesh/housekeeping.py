@@ -5275,6 +5275,49 @@ def paquet_cache_sweep(policy: Policy, *, dry_run: bool, now: float,
 # un passage (exécuteur périodique, ou `ameesh menage`)
 # --------------------------------------------------------------------------
 
+def user_residue_inventory(home: str, *, budget=None) -> list[dict]:
+    """Bounded read-only inventory; no path here is a deletion candidate."""
+    found = []
+
+    def directory(kind, path):
+        if not os.path.isdir(path) or os.path.islink(path):
+            return
+        state = {}
+        rows = _files(path, limit=10000, state=state, budget=budget, collect_links=False)
+        total, oldest = 0, None
+        for _name, size, mtime, info in rows:
+            if stat.S_ISREG(info.st_mode):
+                total += size
+                oldest = mtime if oldest is None else min(oldest, mtime)
+        found.append({"kind": kind, "path": path, "bytes": total,
+                      "oldest_mtime": oldest, "partial": bool(state.get("truncated"))})
+
+    directory("pip_cache", os.path.join(home, ".cache", "pip"))
+    for parent, kind, pattern in (
+            (os.path.join(home, "backups"), "backup_dump", r"mesh-avant-.*\.dump"),
+            (os.path.join(home, ".local", "state", "ameesh"), "incident", r"incident-.*")):
+        try:
+            with os.scandir(parent) as entries:
+                for count, item in enumerate(entries):
+                    if count >= 10000 or (budget is not None and budget.expired()):
+                        break
+                    if not re.fullmatch(pattern, item.name):
+                        continue
+                    try:
+                        info = item.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if kind == "incident" and stat.S_ISDIR(info.st_mode):
+                        directory(kind, item.path)
+                    elif kind == "backup_dump" and stat.S_ISREG(info.st_mode):
+                        found.append({"kind": kind, "path": item.path,
+                                      "bytes": _used_bytes(info), "oldest_mtime": info.st_mtime,
+                                      "partial": False})
+        except OSError:
+            continue
+    return found
+
+
 def measure(cfg, policy: Policy, budget: PassBudget | None = None) -> dict:
     """Occupation des dossiers gérés et du /tmp du système (lecture seule).
 
@@ -5370,6 +5413,7 @@ def measure(cfg, policy: Policy, budget: PassBudget | None = None) -> dict:
         "codex_thread_histories": histories,
         "codex_thread_histories_partial": histories_partial,
         "session_residue": sessions,
+        "user_residue": user_residue_inventory(os.path.expanduser("~"), budget=budget),
         "cache_partial": cache_partial,
         "cache_quota_exceeded": (True if sum(caches.values()) > policy.cache_quota
                                  else None if cache_partial else False),
@@ -8576,18 +8620,20 @@ def print_report(report: dict) -> None:
                  " in phase %r" % blocked.get("phase") if blocked.get("phase") else ""))
     m = report.get("measure") or {}
     if m:
-        if m.get("codex_thread_history_bytes") is not None:
-            print("  Codex thread history  %s (reported only)"
-                  % _fmt(m["codex_thread_history_bytes"]))
         for history in m.get("codex_thread_histories") or ():
-            if os.path.basename(history["path"]) != "thread_history_1.sqlite":
-                print("  Codex thread history  %s (%s; reported only)"
-                      % (_fmt(history["bytes"]), history["path"]))
+            age = fmt_idle(max(0, time.time() - history["mtime"]))
+            print("  Codex thread history  %s (%s; age %s; reported only)"
+                  % (_fmt(history["bytes"]), history["path"], age))
         if m.get("codex_thread_histories_partial"):
             print("  Codex thread history  inventory incomplete")
         for name, row in (m.get("session_residue") or {}).items():
-            print("  %s sessions  at least %s (%d files; reported only)" %
-                  (name, _fmt(row["bytes"]), row["files"]))
+            age = fmt_idle(max(0, time.time() - row["oldest_mtime"])) if row["oldest_mtime"] else "unknown"
+            print("  %s sessions  at least %s (%d files; oldest %s; %s; reported only)" %
+                  (name, _fmt(row["bytes"]), row["files"], age, row["path"]))
+        for row in m.get("user_residue") or ():
+            age = fmt_idle(max(0, time.time() - row["oldest_mtime"])) if row["oldest_mtime"] else "unknown"
+            print("  %s  at least %s (%s; oldest %s; reported only)" %
+                  (row["kind"], _fmt(row["bytes"]), row["path"], age))
         print("  temporary dirs        %s (%s); quota %s per agent"
               % (_fmt(m["tmp_bytes"]), m["tmp_root"], _fmt(m["tmp_quota"])))
         print("  shared caches         %s%s / %s (%s)%s"
