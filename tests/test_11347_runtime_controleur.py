@@ -49,6 +49,17 @@ def fake_proc(directory, pid, argv):
     (path / "cmdline").write_bytes(b"\0".join(a.encode() for a in argv) + b"\0")
 
 
+def argv_from(directory):
+    """La lecture de la couche plateforme, sur un /proc de test."""
+    def argv_of(pid):
+        try:
+            data = (Path(directory) / str(pid) / "cmdline").read_bytes()
+        except OSError:
+            return []
+        return [a.decode() for a in data.split(b"\0") if a]
+    return argv_of
+
+
 def main_pid(pid, returncode=0):
     def run(argv, **kwargs):
         run.calls.append((list(argv), kwargs))
@@ -78,7 +89,8 @@ class SondeProcessus(unittest.TestCase):
         self._tmp.cleanup()
 
     def probe(self, run):
-        return cp.probe_component(compiled(), run=run, proc_root=self.proc)
+        return cp.probe_component(compiled(), run=run,
+                                  argv_of=argv_from(self.proc))
 
     def test_the_launched_venv_is_the_identity_not_the_installed_link(self):
         # le lien `venv` pointe déjà sur NEW ; le processus a été lancé de OLD

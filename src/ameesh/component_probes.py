@@ -29,7 +29,8 @@ module lit directement. Les autres sondes suivent leur argv déclaré.
 
 Preuve ``process`` (#11347) : l'argv déclaré rend le MainPID d'une unité
 utilisateur (``systemctl --user show --property=MainPID --value <unité>``) ;
-ce module lit ensuite ``/proc/<pid>/cmdline``, en lecture seule et bornée.
+ce module lit ensuite ses arguments par la couche plateforme (L63), jamais
+son environnement.
 L'identité est le venv **lancé**, pas le lien installé : un rattrapage qui
 bascule le lien sans relancer l'unité reste visible en retard. Une unité
 arrêtée (MainPID 0), un processus disparu ou lancé par le lien ``venv`` sont
@@ -77,8 +78,6 @@ HOST_CLASS_BY_KIND = {"agents": "agents", "server": "serveur",
 #: #11347 : l'hôte du contrôleur est hors de la séquence staging, sans
 #: ``staging.kind`` ; sa fiche le nomme par étiquette.
 HOST_CLASSES = tuple(sorted(set(HOST_CLASS_BY_KIND.values()) | {"controleur"}))
-#: #11347 : la ligne de commande d'un processus est courte ; au-delà, illisible.
-MAX_CMDLINE_BYTES = 64 * 1024
 
 #: Un tag de release : vX.Y.Z, sans zéro de tête (même grammaire que R3).
 RELEASE_TAG = re.compile(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
@@ -199,29 +198,15 @@ def _user_probe_env() -> dict:
     return env
 
 
-def read_cmdline(pid: int, *, proc_root="/proc",
-                 limit: int = MAX_CMDLINE_BYTES) -> tuple[list[str] | None, str]:
-    """(arguments, raison) d'un processus, lus en lecture seule et bornés."""
-    path = os.path.join(str(proc_root), str(int(pid)), "cmdline")
-    try:
-        with open(path, "rb") as handle:
-            data = handle.read(limit + 1)
-    except OSError as exc:
-        return None, "processus illisible (%s)" % type(exc).__name__
-    if not data:
-        return None, "processus sans ligne de commande"
-    if len(data) > limit:
-        return None, "ligne de commande trop longue"
-    try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError:
-        return None, "ligne de commande illisible (encodage)"
-    return [arg for arg in text.split("\0") if arg], ""
-
-
 def probe_process(component: dc.Component, *, run=subprocess.run,
-                  proc_root="/proc") -> ProbeReading:
-    """#11347 : le venv lancé par le MainPID que rend la sonde déclarée."""
+                  argv_of=None) -> ProbeReading:
+    """#11347 : le venv lancé par le MainPID que rend la sonde déclarée.
+
+    Les arguments du processus sont lus par la couche plateforme (L63) :
+    sa ligne de commande seule, jamais son environnement."""
+    if argv_of is None:
+        from .platform import process as platform_process
+        argv_of = platform_process.command_argv
     output, reason = _probe_output(component, run=run, env=_user_probe_env())
     if output is None:
         return _inconclusive(component, reason)
@@ -231,10 +216,12 @@ def probe_process(component: dc.Component, *, run=subprocess.run,
     pid = int(value)
     if pid <= 0:
         return _inconclusive(component, "unité arrêtée (MainPID 0)")
-    args, reason = read_cmdline(pid, proc_root=proc_root)
-    if args is None:
-        return _inconclusive(component, reason)
+    args = [arg for arg in argv_of(pid) or () if isinstance(arg, str)]
+    if not args:
+        return _inconclusive(component, "processus %d illisible ou disparu" % pid)
     text = "\n".join(args)
+    if len(text) > MAX_PROBE_OUTPUT:
+        return _inconclusive(component, "ligne de commande trop longue")
     identity = dc.normalize_identity(component.proof, text)
     if identity is None:
         return _inconclusive(component, "processus sans venv-<sha> lancé",
@@ -499,7 +486,7 @@ def _installed_path(component: dc.Component) -> str | None:
 def probe_component(component: dc.Component, *, repo=None,
                     run=subprocess.run, cache=None,
                     helper_reader=read_helper,
-                    proc_root="/proc") -> ProbeReading:
+                    argv_of=None) -> ProbeReading:
     """L'identité observée d'un composant sur cet hôte, ou son doute.
 
     Un composant ``fingerprint`` posé par un geste root est lu statiquement :
@@ -508,7 +495,7 @@ def probe_component(component: dc.Component, *, repo=None,
     Un composant ``process`` est lu sur le processus lancé (#11347).
     """
     if component.proof == "process":
-        return probe_process(component, run=run, proc_root=proc_root)
+        return probe_process(component, run=run, argv_of=argv_of)
     if component.proof == "fingerprint" and component.placement == "root":
         path = _installed_path(component)
         if path is None:
