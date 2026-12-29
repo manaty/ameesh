@@ -5793,8 +5793,9 @@ class Decisions(Domain):
         repair."""
         raise NotImplementedError
 
-    def lock_and_find_prod_go(self, project: str, sha: str) -> list[dict]:
-        """Lock the project and SHA until transaction end and return pending candidates."""
+    def lock_and_find_prod_go(self, project: str, sha: str | None = None) -> list[dict]:
+        """Lock the project (not only the SHA, #11406: one open prod-go/1 per
+        project) until transaction end and return its pending decision rows."""
         raise NotImplementedError
 
     @abc.abstractmethod

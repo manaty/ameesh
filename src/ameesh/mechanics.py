@@ -71,6 +71,9 @@ mécanique, ce que l'outillage exécute sans agent :
 - `projects.<projet>.repair_policy` (#6636, A5) : schéma `repair-policy/1`,
   interrupteur durable `paused` et règles explicites ; absent, inconnu ou
   invalide : observation seule. Aucune politique globale ni héritage.
+- `projects.<projet>.prod_request` (#11406, canon §17) : `time` ("HH:MM")
+  et `timezone` (IANA), l'heure locale de la demande de prod quotidienne.
+  Absent : aucune demande automatique ; clé manquante ou inconnue : refus.
 - `projects.<projet>.production.branch` (#3022, canon §5, décision owner
   #122895) : la branche de prod d'un projet, où un lot de porte de production
   (`prod_gate`) doit être présent pour se fermer. Absente : un tel lot n'est
@@ -171,7 +174,8 @@ _DOCUMENT_KEYS = ("schema", "timezone", "cutoffs", "packets", "build", "ci", "re
                   "paquet", "packet_tests", "file", "session", "auto_take", "projects", "prod_go_max_hours",
                   "post_incident_bounds", "release", "veille", "deployed", "train")
 _OVERRIDE_KEYS = ("timezone", "cutoffs", "packets", "build", "ci", "production",
-                  "contract_selection", "repair_policy", "prevalidation")
+                  "contract_selection", "repair_policy", "prevalidation",
+                  "prod_request")
 _PRODUCTION_KEYS = ("branch", "workflows", "mode_marked_workflows")
 _CONTRACT_SELECTION_KEYS = ("registry", "publish", "attestation_max_age_seconds")
 #: un nom de branche Git simple (`main`, `release/prod`) : ni `..`, ni `@{`,
@@ -302,6 +306,20 @@ class ProjectOverride:
     #: #6915 : le bloc `prevalidation` du projet, qui remplace le bloc global
     #: en entier (jamais une fusion clé par clé)
     prevalidation: "Prevalidation | None" = None
+    #: #11406 : l'heure locale de la demande de prod quotidienne ; None :
+    #: aucune demande automatique
+    prod_request: "ProdRequest | None" = None
+
+
+@dataclass(frozen=True)
+class ProdRequest:
+    """#11406 : `projects.<projet>.prod_request`, heure locale et fuseau IANA."""
+
+    time: str
+    timezone: str
+
+    def to_dict(self) -> dict:
+        return {"time": self.time, "timezone": self.timezone}
 
 
 @dataclass(frozen=True)
@@ -654,6 +672,11 @@ class Document:
             if item.name == project:
                 return item
         return None
+
+    def prod_request(self, project: str) -> ProdRequest | None:
+        """#11406 : le réglage de demande de prod du projet ; absent : None."""
+        override = self.override(project)
+        return override.prod_request if override else None
 
     def session_max_tokens(self, harness: str, fallback: float) -> float:
         """#4448 : le seuil de rotation du harnais, lu du bloc `session`.
@@ -1342,8 +1365,25 @@ def _overrides(value, where: str) -> tuple[ProjectOverride, ...]:
                                        if "contract_selection" in data else None),
                                    prevalidation=(_prevalidation(
                                        data["prevalidation"], scope + ".prevalidation")
-                                       if "prevalidation" in data else None)))
+                                       if "prevalidation" in data else None),
+                                   prod_request=(_prod_request(
+                                       data["prod_request"], scope + ".prod_request")
+                                       if "prod_request" in data else None)))
     return tuple(out)
+
+
+_PROD_REQUEST_KEYS = ("time", "timezone")
+
+
+def _prod_request(value, where: str) -> ProdRequest:
+    """#11406 : heure et fuseau tous deux requis, jamais supposés."""
+    data = _mapping(value, where, _PROD_REQUEST_KEYS)
+    time = data.get("time")
+    if not isinstance(time, str) or not _TIME.fullmatch(time):
+        raise MechanicsError("%s.time: local time \"HH:MM\" expected, got %r" % (where, time))
+    if "timezone" not in data:
+        raise MechanicsError("%s.timezone: an IANA timezone is required" % where)
+    return ProdRequest(time=time, timezone=_timezone(data["timezone"], where + ".timezone"))
 
 
 def _staging(value, where: str) -> Staging:

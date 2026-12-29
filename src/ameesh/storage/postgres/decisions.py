@@ -178,10 +178,11 @@ class Decisions(interface.Decisions):
                 result["copy_already_withdrawn"] = True
             return result
 
-    def lock_and_find_prod_go(self, project, sha):
-        """Serialize creation for this project and SHA and find pending requests."""
+    def lock_and_find_prod_go(self, project, sha=None):
+        """Serialize prod-go/1 creation for one project (whatever the SHA,
+        #11406) and return its pending decision rows."""
         self.db.query("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
-                      ("prod-go/1:%s:%s" % (project, sha),))
+                      ("prod-go/1:%s" % project,))
         return self.db.query(
             "SELECT id, payload FROM agent_mailbox WHERE delivered_at IS NULL AND %s"
             " AND payload -> 'decision' ->> 'project' = %%s" % _IS_DECISION,
@@ -280,7 +281,7 @@ class Decisions(interface.Decisions):
             old = repository.get(target)
             old_view = decisions.view_of(old) if old else None
             if not old_view or old_view["state"] != "answered":
-                raise decisions.DecisionError("supersedes requires an answered decision; pending uses withdraw")
+                raise decisions.DecisionError("signed supersession requires an answered decision; a pending target is replaced by withdraw")
             decisions.require_current(tx, old_view)
             from ... import prod_go
             try:
