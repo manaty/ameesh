@@ -233,7 +233,9 @@ class Repository:
             sync = dict(sync, base=base)
         pending = list(transports or [])
         pending_migrations = list(migrations) if migrations is not None else None
-        migration_layout = train_migrations.layout(self.project)
+        # #11412 : the numbering mode is the one the target declares at base
+        migration_layout = train_migrations.with_numbering(
+            train_migrations.layout(self.project), self.clone.path, base)
         recorded_migrations = []
         head, receipts = base, []
         # #10854 : what each composed member changed, to name the one a later

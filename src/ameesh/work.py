@@ -1957,6 +1957,20 @@ def reserve_migration(db: Db, item_id: int, number: int | None = None, *,
             "only (#2620); %s (`ameesh work branch %s <branch> --target <target>`, or "
             "`git config ameesh.target <target>`)"
             % (layout.label(number), detail, hint, item_id))
+    # #11412 : une cible en numérotation horodatée ne réserve rien — la
+    # composition du paquet pose l'horodatage final, aucun lot n'attend le
+    # numéro d'un autre
+    try:
+        stamped = migrations.numbering_at(
+            checkout, migrations.target_commit(checkout, target)[1]) == migrations.TIMESTAMP
+    except migrations.NumberingError as exc:
+        raise WorkError("migration: %s" % exc) from exc
+    if stamped:
+        raise WorkError(
+            "repository %s numbers its migrations by timestamp on %s (%s): no "
+            "reservation — name the file <YYYYMMDDHHMMSS>_<name>.sql, the packet "
+            "composition sets the final timestamp (#11412)"
+            % (slug, target, migrations.NUMBERING_PATH))
     if allocation:
         # #10900 : même source que la porte `migration-gap` — la cible seule
         # (jamais les branches non fusionnées, l'arbre de travail ni le paquet

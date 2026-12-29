@@ -50,6 +50,29 @@ PATRONI_SUPERUSER_PASSWORD=%s
 """ % (REST, REPL, SUPER)
 
 
+def _patroni_disponible():
+    """#11367 : find_spec seul voit un patroni cassé du toolcache partagé.
+
+    Le Python 3.12.15 du toolcache a chargé une _ctypes incomplète après un
+    pip install persistant de patroni==4.1.5 (« undefined symbol
+    _PyErr_SetLocaleString ») ; on éprouve donc l'import réel, comme le
+    générateur (`import patroni`), et la chaîne de validation complète.
+    La sonde tourne dans un sous-processus : importer patroni.config dans le
+    worker y exécute patroni.file_perm, qui pose os.umask(0o077) pour tout le
+    processus (#271730, test_653 OperatorRecipe rouge).
+    """
+    if not (importlib.util.find_spec("psycopg")
+            or importlib.util.find_spec("psycopg2")):
+        return False
+    try:
+        sonde = subprocess.run(
+            [sys.executable, "-c", "import patroni, patroni.config"],
+            env=_env(), capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return sonde.returncode == 0
+
+
 def _env(**extra):
     base = {
         "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
@@ -245,7 +268,8 @@ class ConfigurationTest(unittest.TestCase):
         try:
             from patroni.utils import split_host_port
         except ImportError:
-            self.skipTest("Patroni absent : validation effective impossible")
+            self.skipTest("Patroni absent (part psql) : saut déclaré voulu en CI, "
+                          "témoin joué par les parts psycopg")
         self.assertEqual(self.generer("--tous").returncode, 0)
         ports = self.topologie["ports"]
         for noeud in self.topologie["noeuds"]:
@@ -375,7 +399,10 @@ class ConfigurationTest(unittest.TestCase):
         with self.assertRaisesRegex(module.Erreur, "interdite|incomplète|privée"):
             module.verifier_structure(topologie, secrets, fichiers)
 
-    @unittest.skipUnless(importlib.util.find_spec("patroni"), "module Patroni absent")
+    @unittest.skipUnless(
+        _patroni_disponible(),
+        "module Patroni inutilisable ou pilote psycopg absent (part psql) : "
+        "saut déclaré voulu en CI, validation Patroni jouée par les parts psycopg")
     def test_valider_modeles_avec_patroni_si_present(self):
         self.assertEqual(self.generer("--tous").returncode, 0)
         fichiers = [str(self.sortie / noeud["nom"] / "patroni.yml")
@@ -385,6 +412,26 @@ class ConfigurationTest(unittest.TestCase):
         # au _ctypes cassé) ; la sortie 3 du validateur est un non-concluant (§3).
         if resultat.returncode == 3:
             self.skipTest(resultat.stderr.strip() or "Patroni non chargeable")
+        self.assertEqual(resultat.returncode, 0, resultat.stderr)
+
+
+class ImportUmaskTest(unittest.TestCase):
+    def test_import_du_module_garde_l_umask(self):
+        """#11367/#271730 : importer patroni.config dans le worker pose
+        os.umask(0o077) via patroni.file_perm (test_653 OperatorRecipe rouge) ;
+        la sonde de saut doit rester hors du worker."""
+        code = (
+            "import importlib.util, os, sys\n"
+            "os.umask(0o022)\n"
+            "spec = importlib.util.spec_from_file_location('module_test', sys.argv[1])\n"
+            "module = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(module)\n"
+            "actuel = os.umask(0o022)\n"
+            "os.umask(actuel)\n"
+            "sys.exit(0 if actuel == 0o022 else 'umask après import : %o' % actuel)\n"
+        )
+        resultat = _run([sys.executable, "-c", code,
+                         str(pathlib.Path(__file__).resolve())])
         self.assertEqual(resultat.returncode, 0, resultat.stderr)
 
 

@@ -1297,6 +1297,31 @@ def _packet_watch(cfg, args) -> int:
     return status
 
 
+def _prod_request(cfg, args, *, apply, quiet=False) -> int:
+    """#11406 : la demande de prod quotidienne ; dans le tic, jamais bloquante."""
+    from . import mechanics, prod_request, release_cutoff
+    from .db import open_db
+    try:
+        if quiet:
+            # dans le tic : aucune lecture de base sans projet réglé
+            doc = mechanics.configured(cfg)
+            if not any(doc.prod_request(name) for name in release_cutoff.projects(cfg)):
+                return 0
+        db = open_db(cfg)
+        try:
+            results = prod_request.run(cfg, db, project=getattr(args, "project", None),
+                                       apply=apply)
+        finally:
+            db.close()
+    except Exception as exc:  # noqa: BLE001 — le tic garde son statut
+        print("prod-request: %s: %s" % (type(exc).__name__, exc), file=sys.stderr)
+        return 0 if quiet else 1
+    for line in prod_request.render(
+            [r for r in results if not quiet or r.get("action") not in ("off", "done")]):
+        print("prod-request: " + line)
+    return 0 if quiet or all(r.get("action") != "error" for r in results) else 1
+
+
 def _elected_tick(cfg, args):
     """Return the elected wrapper status, or None inside its fenced child."""
     role = (getattr(cfg, "release", None) or {}).get("role")
@@ -1775,6 +1800,7 @@ def run(cfg, args) -> int:
     if command == "abandon":
         return _abandon(cfg, args)
     if (command in ("tick", "packet-watch", "cutoff")
+            or command == "prod-request" and not getattr(args, "plan", False)
             or command == "staging-needed" and getattr(args, "apply", False)):
         status = _elected_tick(cfg, args)
         if status is not None:
@@ -1830,6 +1856,8 @@ def run(cfg, args) -> int:
         return 0
     if command == "packet-watch":
         return _packet_watch(cfg, args)
+    if command == "prod-request":
+        return _prod_request(cfg, args, apply=not args.plan)
     if command in ("cutoff", "tick"):
         declared = release_cutoff.projects(cfg)
         if not declared:
@@ -1837,7 +1865,9 @@ def run(cfg, args) -> int:
             return _packet_watch(cfg, args) if command == "tick" else 0
         if command == "tick":
             status = _release_tick(cfg, args, declared)
-            return max(status, _packet_watch(cfg, args))
+            status = max(status, _packet_watch(cfg, args))
+            _prod_request(cfg, args, apply=True, quiet=True)
+            return status
         return _release_tick(cfg, args, declared)
     from .db import open_db
     db = open_db(cfg)
@@ -1957,6 +1987,15 @@ def add_parser(sub, func) -> None:
                                 "session acts as itself and must hold the active root "
                                 "right (#7788) or be an avatar")
     catchup_p.set_defaults(func=func)
+    prod_p = rel.add_parser(
+        "prod-request", help="#11406: the daily prod request (canon §17): at the "
+                             "projects.<p>.prod_request local time, the go owner lot and "
+                             "its prod-go/1 decision for the newest staging-attested "
+                             "version; never signs, merges nor deploys")
+    prod_p.add_argument("--project", default=None)
+    prod_p.add_argument("--plan", action="store_true",
+                        help="print the plan only: no lot, request nor record")
+    prod_p.set_defaults(func=func)
     attest_p = rel.add_parser(
         "attest", help="#6020: the staging agent attests a handed-over release staging "
                        "(migrations, then the staging dispatches) on the cutoff's "

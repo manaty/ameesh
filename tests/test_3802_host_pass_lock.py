@@ -734,9 +734,9 @@ class HostPassBlockedTest(PgTestCase):
 
         real_measure = hk.measure
 
-        def measured(cfg, policy, budget=None):
+        def measured(cfg, policy, budget=None, session_bindings=None):
             called["measure"] = True
-            return real_measure(cfg, policy, budget=budget)
+            return real_measure(cfg, policy, budget=budget, session_bindings=session_bindings)
 
         conteneurs = {"entries": [], "plan": [], "ameesh": [], "others": [],
                       "others_total": 0}

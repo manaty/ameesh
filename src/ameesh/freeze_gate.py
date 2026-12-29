@@ -1466,6 +1466,18 @@ def milestone(
         except Exception as exc:  # noqa: BLE001 - le gel est écrit ; l'empreinte se refait
             print("warning: footprint not refreshed from the frozen head: %s "
                   "(`ameesh work footprint %s --refresh`)" % (exc, item_id), file=sys.stderr)
+        # #11409 (§17) : la signature que la porte de staging exigera est
+        # demandée au gel, en même temps que les avis. Jamais d'échec du gel :
+        # sans elle, le lot n'est pas candidat (motif staging-signature).
+        try:
+            from . import migration_signature
+            migration_signature.request_at_freeze(
+                getattr(db, "cfg", None), db, item, sha.strip(),
+                repo=repo or freeze_info.get("repo") or None, actor=actor or "")
+        except Exception as exc:  # noqa: BLE001 - le gel est écrit ; la demande se refait
+            print("warning: staging signature not requested at freeze: %s "
+                  "(`ameesh decide ask --lot %s` citing the migration)" % (exc, item_id),
+                  file=sys.stderr)
     if carry_repo and outcome is not None:
         # #10579 : la CLI reporte après le gel ; sans `--repo`, elle lit le
         # dépôt où le gel a résolu sa tête (le crochet de désignation a déjà

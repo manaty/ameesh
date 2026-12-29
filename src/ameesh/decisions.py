@@ -9,7 +9,7 @@ migration 0515; ``decide validation-history`` requires the owner's key.
                     --option a="…" [--option b="…" …] [--recommend a [--why "…"]]
                     [--urgent] [--by 2h|18:00|"2026-10-12 09:00"] [--needs-signature] [--json]
                     [--external '<json predicate>']
-                    [--supersedes <answered decision id> --supersedes-option KEY]
+                    [--supersedes <decision id> [--supersedes-option KEY]]
         an agent files a request: attached to the project and the work item, the
         work item moves to `waiting_human` (it returns to its previous state on
         the answer), the target owner is notified;
@@ -21,11 +21,15 @@ migration 0515; ``decide validation-history`` requires the owner's key.
         request refuses it;
         `--from-mail <id>` (L233): the mail in which the agent wrote this
         decision in prose (the lot of the mail by default);
-        `--supersedes <id>` (#4991): replaces an answered decision only upon
-        a valid signed answer selecting `--supersedes-option`; pending
-        decisions use `withdraw`. The exact replaced id and approval option
-        are signed, both links are shown, and an additive event
-        in `decision_supersessions` preserves both decisions' original answers;
+        `--supersedes <id>` (#4991, #11406): for an answered decision, replaces
+        it only upon a valid signed answer selecting `--supersedes-option`;
+        the exact replaced id and approval option are signed, both links are
+        shown, and an additive event in `decision_supersessions` preserves
+        both decisions' original answers. A pending decision of the same
+        requester is replaced at deposit without an option: it is withdrawn
+        in the same transaction, the new request carries `supersedes` and the
+        withdrawal records `withdrawn.replaced_by` toward the new decision;
+        another requester's pending request uses `withdraw`;
   ameesh decide <id> <option | "free text"> [--key FILE [--as NAME] | --signed] [--json]
         the owner answers (a HUMAN identity only); the answer goes to the
         requester by mail (it wakes them up), to the thread and to the work item;
@@ -875,8 +879,12 @@ def request_text(decision: dict, *, requester: str, owner: str | None,
     if decision.get("needs_signature"):
         tail.append("SIGNED answer required (production or irreversible action).")
     if decision.get("supersedes") is not None:
-        tail.append("Replaces decision #%d only upon signed option %s."
-                    % (decision["supersedes"], decision.get("supersedes_option")))
+        if decision.get("supersedes_option"):
+            tail.append("Replaces decision #%d only upon signed option %s."
+                        % (decision["supersedes"], decision.get("supersedes_option")))
+        else:
+            tail.append("Replaces pending request #%d, withdrawn when this request "
+                        "was filed." % decision["supersedes"])
     if tail:
         lines.append(" ".join(tail))
     lines.append("Answer: ameesh decide %s <option | \"text\"> (or in ameesh chat)"
@@ -941,14 +949,33 @@ def ask(cfg: Config, db, *, requester: str, question: str, options=(), lot: str 
     option and never to the request as a whole. Free text is not a proof for
     the staging migration gate."""
     now = time.time() if now is None else float(now)
+    pending_supersede = False
     if supersedes is not None:
         if type(supersedes) is not int or supersedes <= 0:
             raise DecisionError("supersedes: positive decision id required")
         old = get(db, supersedes, now)
-        if not old or old["state"] != "answered":
-            raise DecisionError("supersedes requires an answered decision; pending uses withdraw")
-        require_current(db, old)
-        needs_signature = True
+        if not old:
+            raise DecisionError("supersedes requires an existing decision")
+        if old["state"] == "answered":
+            require_current(db, old)
+            needs_signature = True
+        elif old["state"] == "pending":
+            # #11406 : remplacer une demande encore en attente ne révoque
+            # aucune autorité : elle est retirée, atomiquement avec le nouveau
+            # dépôt, par son propre demandeur, sans option signée.
+            pending_supersede = True
+            if old["requester"] != requester:
+                raise DecisionError(
+                    "decision #%d: only its requester (%s) can supersede a pending decision"
+                    % (int(old["id"]), old.get("requester")))
+            if supersedes_option is not None:
+                raise DecisionError(
+                    "--supersedes-option only replaces an answered decision; "
+                    "a pending target is withdrawn without an option")
+        else:
+            raise DecisionError(
+                "supersedes requires a pending or answered decision; #%d is %s"
+                % (int(supersedes), old["state"]))
     mail_lot = None
     if source_mail is not None:
         mail_row = storage.of(db).decisions.source_mail(int(source_mail))
@@ -984,10 +1011,10 @@ def ask(cfg: Config, db, *, requester: str, question: str, options=(), lot: str 
     if reason:
         raise DecisionError("unreadable question — %s" % reason)
     opts = parse_options(options)
-    if supersedes is not None:
+    if supersedes is not None and not pending_supersede:
         if not supersedes_option or not any(o["key"] == supersedes_option for o in opts):
             raise DecisionError("--supersedes requires --supersedes-option naming an exact option key")
-    elif supersedes_option is not None:
+    elif supersedes is None and supersedes_option is not None:
         raise DecisionError("--supersedes-option requires --supersedes")
     recommend = (recommend or "").strip() or None
     why = " ".join(str(why or "").split()) or None
@@ -1031,6 +1058,21 @@ def ask(cfg: Config, db, *, requester: str, question: str, options=(), lot: str 
 
     def body(db):
         signature_required = needs_signature
+        if pending_supersede:
+            # Verrou de la demande remplacée : un dépôt concurrent ou une
+            # réponse pendant ce dépôt ne laisse jamais une supersession
+            # silencieusement acceptée sur une demande close.
+            db.query("SELECT id FROM agent_mailbox WHERE id = %s FOR UPDATE",
+                     (int(supersedes),))
+            current_old = get(db, supersedes, now)
+            if current_old is None or current_old["state"] != "pending":
+                raise DecisionError(
+                    "decision #%d is no longer pending: cannot supersede it"
+                    % int(supersedes))
+            if current_old["requester"] != requester:
+                raise DecisionError(
+                    "decision #%d: only its requester (%s) can supersede a pending decision"
+                    % (int(supersedes), current_old.get("requester")))
         requester_row = registry.get(db, requester)
         if parent_lot is not None and new_lot is None:
             raise DecisionError("--parent-lot goes with --new-lot")
@@ -1077,6 +1119,16 @@ def ask(cfg: Config, db, *, requester: str, question: str, options=(), lot: str 
                                     "reference, or --new-lot \"title\"" % lot)
         owner, source = resolve_owner(cfg, db, requester_row, item)
         project = _project(db, item, requester_row)
+        # #11409 : une demande qui cite une migration porte ses sommes au SHA
+        # gelé dans le champ signé, remplies ici, ou elle ne part pas.
+        from . import migration_signature
+        try:
+            frozen_sums = migration_signature.ask_for_lot(cfg, db, item, question, approved)
+        except migration_signature.SignatureError as exc:
+            raise DecisionError("migration signature: %s" % exc) from exc
+        if frozen_sums:
+            bind_approved_checksums(opts, frozen_sums, recommend=recommend,
+                                    approved_option=approved_option)
         from . import prod_go
         try:
             prod_rule = prod_go.validate_request(cfg, question, opts, project, now=now)
@@ -1084,11 +1136,17 @@ def ask(cfg: Config, db, *, requester: str, question: str, options=(), lot: str 
             # dépôt, jamais découverte à l'export après la signature
             prod_go.require_for_go_lot(item, prod_rule)
             if prod_rule:
+                # #11406 : une seule demande prod-go/1 ouverte par projet, quel
+                # que soit le SHA ; une demande en attente du même demandeur
+                # est remplacée par `supersedes` (retrait atomique), une autre
+                # demande en attente doit être retirée par son titulaire.
                 for pending_row in storage.of(db).decisions.lock_and_find_prod_go(project, prod_rule["sha"]):
+                    if pending_supersede and int(pending_row["id"]) == int(supersedes):
+                        continue
                     existing = (pending_row.get("payload") or {}).get("decision") or {}
                     match = prod_go.LINE.search(str(existing.get("question") or ""))
-                    if match and match.group(1) == project and match.group(2) == prod_rule["sha"]:
-                        raise DecisionError("prod-go/1 already pending as decision #%s for this project and SHA; withdraw it before requesting another" % pending_row["id"])
+                    if match and match.group(1) == project:
+                        raise DecisionError("prod-go/1 already pending as decision #%s for this project; withdraw it or supersede it with --supersedes before requesting another" % pending_row["id"])
                 signature_required = True
             if prod_go.validate_op_request(cfg, question, project, item["id"], now=now):
                 signature_required = True
@@ -1177,7 +1235,8 @@ def ask(cfg: Config, db, *, requester: str, question: str, options=(), lot: str 
             decision["key_provenance"] = True
         if supersedes is not None:
             decision["supersedes"] = supersedes
-            decision["supersedes_option"] = supersedes_option
+            if supersedes_option is not None:
+                decision["supersedes_option"] = supersedes_option
         if repair_plan is not None:
             decision["repair_plan"] = repair_plan
         if external_spec is not None:
@@ -1189,6 +1248,14 @@ def ask(cfg: Config, db, *, requester: str, question: str, options=(), lot: str 
                 body=request_text(decision, requester=requester, owner=owner),
                 payload={PAYLOAD_KEY: decision}, work_item_id=str(lot_id), host=cfg.host)
             decision_id = int(row["id"])
+            if pending_supersede:
+                # Retrait de l'ancienne demande dans la même transaction que
+                # le nouveau dépôt ; la preuve du lien est écrite des deux
+                # côtés : `supersedes` sur la nouvelle, `withdrawn.replaced_by`
+                # sur l'ancienne.
+                withdraw(cfg, tx, int(supersedes), requester=requester,
+                         why="superseded by decision #%d" % decision_id, now=now,
+                         replaced_by=decision_id)
             validations.register(tx, decision_id, route, now=now, due=due,
                                  defaulted=due_ts is None, links=validation["links"])
             fil.record(cfg, tx, sender=requester, recipients=[owner or OWNER_ANY],
@@ -2400,9 +2467,12 @@ def answer_text(view: dict) -> str:
     if supersession_approved(view):
         lines.append("Decision #%d supersedes decision #%d; the former authority is refused."
                      % (view["id"], view["supersedes"]))
-    elif view.get("supersedes") is not None:
+    elif view.get("supersedes") is not None and view.get("supersedes_option") is not None:
         lines.append("Decision #%d was not replaced: approval option %s was not selected."
                      % (view["supersedes"], view.get("supersedes_option")))
+    elif view.get("supersedes") is not None:
+        lines.append("Decision #%d replaces pending request #%d, withdrawn when it was filed."
+                     % (view["id"], view["supersedes"]))
     lines.append("This answer, recorded in the decision queue, is the owner's "
                  "decision: resume the work item accordingly (verifiable: ameesh decide "
                  "show %d)." % view["id"])
@@ -3102,9 +3172,15 @@ def batch(cfg: Config, db, *, human: str, agent: str, key_path: str | None,
 
 
 def withdraw(cfg: Config, db, decision_id: int, *, requester: str, why: str | None = None,
-             now: float | None = None) -> dict:
-    """Le demandeur retire sa demande ; le lot revient à son état d'avant."""
+             now: float | None = None, replaced_by: int | None = None) -> dict:
+    """Le demandeur retire sa demande ; le lot revient à son état d'avant.
+
+    `replaced_by` (#11406) : le retrait fait partie d'un remplacement atomique
+    par cette nouvelle décision ; le lien structuré est conservé dans
+    `withdrawn.replaced_by`."""
     now = time.time() if now is None else float(now)
+    if replaced_by is not None and (type(replaced_by) is not int or replaced_by <= 0):
+        raise DecisionError("replaced_by: positive decision id required")
     view = get(db, decision_id, now)
     if view is None:
         raise DecisionError("decision #%s not found" % decision_id)
@@ -3119,8 +3195,10 @@ def withdraw(cfg: Config, db, decision_id: int, *, requester: str, why: str | No
         raise DecisionError("decision #%d: only its requester (%s) can withdraw it"
                             % (view["id"], view["requester"]))
     why = " ".join(str(why or "").split()) or None
-    record = {"state": "withdrawn", "withdrawn": {"by": requester, "why": why,
-                                                  "ts": round(now, 3)}}
+    withdrawn = {"by": requester, "why": why, "ts": round(now, 3)}
+    if replaced_by is not None:
+        withdrawn["replaced_by"] = int(replaced_by)
+    record = {"state": "withdrawn", "withdrawn": withdrawn}
 
     def close_and_release(conn) -> tuple[dict, dict, dict]:
         closed = storage.of(conn).decisions.close(int(view["id"]), status="delivered",
@@ -3263,10 +3341,13 @@ def format_view(view: dict, now: float | None = None) -> list[str]:
         lines.append("      impact: %d open lot(s), %d milestone(s) blocked"
                      % (int(impact.get("lots") or 0), int(impact.get("milestones") or 0)))
     if view.get("supersedes") is not None:
-        lines.append("      supersedes decision #%d%s" % (
-            view["supersedes"], "" if supersession_approved(view) else
-            " upon signed option %s" % view.get("supersedes_option")
-            if view["state"] == "pending" else " (not effective)"))
+        if view.get("supersedes_option") is None:
+            lines.append("      replaces withdrawn request #%d" % view["supersedes"])
+        else:
+            lines.append("      supersedes decision #%d%s" % (
+                view["supersedes"], "" if supersession_approved(view) else
+                " upon signed option %s" % view.get("supersedes_option")
+                if view["state"] == "pending" else " (not effective)"))
     if view.get("superseded_by") is not None:
         lines.append("      superseded by decision #%d; authority refused" % view["superseded_by"])
     plan = view.get("repair_plan")
@@ -3311,6 +3392,8 @@ def format_view(view: dict, now: float | None = None) -> list[str]:
             withdrawn.get("by") or view.get("requester"),
             _local(withdrawn.get("ts") or view.get("closed_ts") or now),
             ": %s" % withdrawn["why"] if withdrawn.get("why") else ""))
+        if withdrawn.get("replaced_by") is not None:
+            lines.append("      replaced by decision #%d" % int(withdrawn["replaced_by"]))
     return lines
 
 
@@ -3399,9 +3482,12 @@ def cmd_ask(cfg: Config, argv: list[str]) -> int:
     parser.add_argument("--needs-signature", action="store_true",
                         help="production or irreversible action: signed answer required")
     parser.add_argument("--supersedes", type=int, metavar="ID",
-                        help="replace an answered decision upon this signed answer")
+                        help="replace an answered decision upon this signed answer, or "
+                             "withdraw a pending decision of the same requester atomically "
+                             "with this new request (no option)")
     parser.add_argument("--supersedes-option", metavar="KEY",
-                        help="exact approval option that effects the signed replacement")
+                        help="exact approval option that effects the replacement of an "
+                             "answered decision")
     parser.add_argument("--external", default=None, metavar="JSON",
                         help="#9833: strict read-only GitHub predicate that can close this "
                              "request with its evidence URL, e.g. "

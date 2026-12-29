@@ -5357,7 +5357,84 @@ def paquet_cache_sweep(policy: Policy, *, dry_run: bool, now: float,
 # un passage (exécuteur périodique, ou `ameesh menage`)
 # --------------------------------------------------------------------------
 
-def measure(cfg, policy: Policy, budget: PassBudget | None = None) -> dict:
+def user_residue_inventory(home: str, *, budget=None) -> list[dict]:
+    """Bounded read-only inventory; no path here is a deletion candidate."""
+    found = []
+
+    def directory(kind, path):
+        if not os.path.isdir(path) or os.path.islink(path):
+            return
+        state = {}
+        rows = _files(path, limit=10000, state=state, budget=budget, collect_links=False)
+        total, oldest = 0, None
+        for _name, size, mtime, info in rows:
+            if stat.S_ISREG(info.st_mode):
+                total += size
+                oldest = mtime if oldest is None else min(oldest, mtime)
+        found.append({"kind": kind, "path": path, "bytes": total,
+                      "oldest_mtime": oldest, "partial": bool(state.get("truncated"))})
+
+    directory("pip_cache", os.path.join(home, ".cache", "pip"))
+    for parent, kind, pattern in (
+            (os.path.join(home, "backups"), "backup_dump", r"mesh-avant-.*\.dump"),
+            (os.path.join(home, ".local", "state", "ameesh"), "incident", r"incident-.*")):
+        try:
+            with os.scandir(parent) as entries:
+                for count, item in enumerate(entries):
+                    if count >= 10000 or (budget is not None and budget.expired()):
+                        break
+                    if not re.fullmatch(pattern, item.name):
+                        continue
+                    try:
+                        info = item.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if kind == "incident" and stat.S_ISDIR(info.st_mode):
+                        directory(kind, item.path)
+                    elif kind == "backup_dump" and stat.S_ISREG(info.st_mode):
+                        found.append({"kind": kind, "path": item.path,
+                                      "bytes": _used_bytes(info), "oldest_mtime": info.st_mtime,
+                                      "partial": False})
+        except OSError:
+            continue
+    return found
+
+
+def docker_residue_inventory(runtime, *, budget=None):
+    """Report the rootless daemon's storage root; never modify it."""
+    from . import docker_storage
+    if (runtime is None or os.path.basename(getattr(runtime, 'binary', '')) != 'docker'
+            or not hasattr(runtime, 'rootless')):
+        return None
+    if budget is not None and budget.expired():
+        return {'partial': True, 'reason': 'pass budget exhausted'}
+    rootless = runtime.rootless()
+    if rootless is None:
+        return {'partial': True, 'reason': 'Docker rootless status unavailable'}
+    if rootless is not True:
+        return None
+    result = docker_storage._run(runtime, ['info', '--format', '{{json .DockerRootDir}}'])
+    if result is None or result.returncode:
+        return {'partial': True, 'reason': 'Docker root unavailable'}
+    try:
+        root = json.loads(result.stdout)
+    except (ValueError, TypeError):
+        return {'partial': True, 'reason': 'Docker root unreadable'}
+    if not isinstance(root, str) or not os.path.isabs(root) or os.path.islink(root) or not os.path.isdir(root):
+        return {'partial': True, 'reason': 'Docker root inaccessible'}
+    state = {}
+    rows = _files(root, limit=10000, state=state, budget=budget, collect_links=False)
+    total, oldest = 0, None
+    for _path, size, mtime, info in rows:
+        if stat.S_ISREG(info.st_mode):
+            total += size
+            oldest = mtime if oldest is None else min(oldest, mtime)
+    # Files can be unreadable or change during a live daemon's scan.
+    return {'path': root, 'bytes': total, 'oldest_mtime': oldest, 'partial': True}
+
+
+def measure(cfg, policy: Policy, budget: PassBudget | None = None,
+            session_bindings=()) -> dict:
     """Occupation des dossiers gérés et du /tmp du système (lecture seule).
 
     L162 : dès que le /tmp en tmpfs atteint l'alerte (ou le seuil de pression
@@ -5392,6 +5469,82 @@ def measure(cfg, policy: Policy, budget: PassBudget | None = None) -> dict:
                                           else WALK_LIMIT), budget=budget, state=state)
         if state.get("truncated"):
             cache_partial.append(name)
+    # Harness-owned database: inventory only, never a deletion candidate.
+    history = os.path.expanduser("~/.codex/thread_history_1.sqlite")
+    histories = []
+    histories_partial = False
+    try:
+        with os.scandir(os.path.dirname(history)) as scan:
+            for count, item in enumerate(scan):
+                if count >= 10000 or (budget is not None and budget.expired()):
+                    histories_partial = True
+                    break
+                if not re.fullmatch(r"thread_history_.*\.sqlite", item.name):
+                    continue
+                try:
+                    info = item.stat(follow_symlinks=False)
+                except OSError:
+                    histories_partial = True
+                    continue
+                if stat.S_ISREG(info.st_mode):
+                    histories.append({"path": item.path, "bytes": info.st_size,
+                                      "mtime": info.st_mtime})
+    except FileNotFoundError:
+        pass
+    except OSError:
+        histories_partial = True
+    try:
+        history_stat = os.lstat(history)
+        history_bytes = history_stat.st_size if stat.S_ISREG(history_stat.st_mode) else None
+    except OSError:
+        history_bytes = None
+    # A session id can have several bindings; only report an unambiguous lot.
+    session_lots = {}
+    for binding in session_bindings:
+        ident, lot = binding.get("session_id"), binding.get("work_item_id")
+        if ident and lot is not None:
+            session_lots.setdefault(str(ident), set()).add(lot)
+    sessions = {}
+    for name in ("codex", "dsh"):
+        root = os.path.expanduser("~/.%s/sessions" % name)
+        if not os.path.isdir(root) or os.path.islink(root):
+            continue
+        state = {}
+        rows = _files(root, limit=10000, state=state, budget=budget, collect_links=False)
+        count, total, oldest = 0, 0, None
+        files = []
+        lot_totals = {}
+        for path, size, mtime, info in rows:
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            count += 1
+            total += size
+            oldest = mtime if oldest is None else min(oldest, mtime)
+            relative = os.path.relpath(path, root).split(os.sep)
+            ident = None
+            if name == "dsh":
+                ident = next((part for part in relative[:-1]
+                              if part.startswith("session-")), None)
+            else:
+                match = re.search(r"-([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})\.jsonl$",
+                                  relative[-1])
+                ident = match.group(1) if match else None
+            lots = session_lots.get(ident, set())
+            lot = next(iter(lots)) if len(lots) == 1 else None
+            if lot is not None:
+                aggregate = lot_totals.setdefault(lot, {"lot": lot, "bytes": 0, "files": 0})
+                aggregate["bytes"] += size
+                aggregate["files"] += 1
+            files.append({"path": path, "bytes": size, "mtime": mtime,
+                          "session_id": ident, "lot": lot})
+            files.sort(key=lambda entry: (-entry["bytes"], entry["path"]))
+            del files[10:]
+        ranked_lots = sorted(lot_totals.values(), key=lambda row: (-row["bytes"], str(row["lot"])))
+        sessions[name] = {"path": root, "bytes": total, "files": count,
+                          "oldest_mtime": oldest, "partial": bool(state.get("truncated")),
+                          "entries": files, "entries_omitted": max(0, count - len(files)),
+                          "lots": ranked_lots[:20],
+                          "lots_omitted": max(0, len(ranked_lots) - 20)}
     system = resources_mod.fs_usage(resources_mod.system_tmp())
     fraction = resources_mod.tmpfs_fraction(system)
     shm = resources_mod.tmpfs_usage(resources_mod.system_shm())
@@ -5403,6 +5556,11 @@ def measure(cfg, policy: Policy, budget: PassBudget | None = None) -> dict:
                             if os.path.isdir(troot) else None),
         "cache_root": croot, "cache_bytes": sum(caches.values()), "cache_by_name": caches,
         "cache_quota": policy.cache_quota,
+        "codex_thread_history_bytes": history_bytes,
+        "codex_thread_histories": histories,
+        "codex_thread_histories_partial": histories_partial,
+        "session_residue": sessions,
+        "user_residue": user_residue_inventory(os.path.expanduser("~"), budget=budget),
         "cache_partial": cache_partial,
         "cache_quota_exceeded": (True if sum(caches.values()) > policy.cache_quota
                                  else None if cache_partial else False),
@@ -8495,7 +8653,11 @@ def _run_pass(cfg, db, policy: Policy, *, host: str, actor: str, dry_run: bool =
     except Exception as exc:
         skipped.append("paquet cache: pass failed (%s)" % type(exc).__name__)
     budget.check("measure")
-    report_measure = measure(cfg, policy, budget=budget)
+    try:
+        bindings = storage.of(db).lot_sessions.listing() if not budget.expired() else ()
+    except Exception:
+        bindings = ()  # a missing registry must not prevent housekeeping
+    report_measure = measure(cfg, policy, budget=budget, session_bindings=bindings)
     report_measure["tmp_sweep"] = {
         "age_s": policy.sweep_age, "bytes": swept["bytes"],
         "deleted": list(swept["deleted"]), "dry_run": dry_run,
@@ -8531,6 +8693,7 @@ def _run_pass(cfg, db, policy: Policy, *, host: str, actor: str, dry_run: bool =
         "ameesh": images["ours"], "others_total": images["others_total"]}
     from . import docker_storage
     report_measure["docker_storage"] = docker_storage.collect(runtime, now=now)
+    report_measure["docker_rootless_residue"] = docker_residue_inventory(runtime, budget=budget)
     if report_measure["docker_storage"] is not None:
         # #5861 : la cadence de CET hôte, pour juger plus tard de la fraîcheur
         report_measure["docker_storage"]["pass_period_s"] = docker_storage.pass_period(
@@ -8630,6 +8793,43 @@ def print_report(report: dict) -> None:
                  " in phase %r" % blocked.get("phase") if blocked.get("phase") else ""))
     m = report.get("measure") or {}
     if m:
+        for history in m.get("codex_thread_histories") or ():
+            age = fmt_idle(max(0, time.time() - history["mtime"]))
+            print("  Codex thread history  %s (%s; age %s; reported only)"
+                  % (_fmt(history["bytes"]), history["path"], age))
+        if m.get("codex_thread_histories_partial"):
+            print("  Codex thread history  inventory incomplete")
+        for name, row in (m.get("session_residue") or {}).items():
+            age = fmt_idle(max(0, time.time() - row["oldest_mtime"])) if row["oldest_mtime"] else "unknown"
+            print("  %s sessions  at least %s (%d files; oldest %s; %s; reported only)" %
+                  (name, _fmt(row["bytes"]), row["files"], age, row["path"]))
+            if row.get("partial"):
+                print("    inventory incomplete")
+            if row.get("entries_omitted"):
+                print("    %d additional files omitted" % row["entries_omitted"])
+            for lot in row.get("lots", ()):
+                print("    lot %s: at least %s (%d files)" %
+                      (lot["lot"], _fmt(lot["bytes"]), lot["files"]))
+            if row.get("lots_omitted"):
+                print("    %d additional lots omitted" % row["lots_omitted"])
+            for entry in row.get("entries", ()):
+                age = fmt_idle(max(0, time.time() - entry["mtime"]))
+                print("    %s (%s; age %s; session %s; lot %s)" %
+                      (entry["path"], _fmt(entry["bytes"]), age,
+                       entry.get("session_id") or "?", entry.get("lot") or "?"))
+        for row in m.get("user_residue") or ():
+            age = fmt_idle(max(0, time.time() - row["oldest_mtime"])) if row["oldest_mtime"] else "unknown"
+            print("  %s  at least %s (%s; oldest %s; reported only)" %
+                  (row["kind"], _fmt(row["bytes"]), row["path"], age))
+        docker_residue = m.get("docker_rootless_residue")
+        if docker_residue:
+            if docker_residue.get("path"):
+                oldest = docker_residue.get("oldest_mtime")
+                age = fmt_idle(max(0, time.time() - oldest)) if oldest is not None else "unknown"
+                print("  Docker rootless  at least %s (%s; oldest %s; partial; reported only)" %
+                      (_fmt(docker_residue["bytes"]), docker_residue["path"], age))
+            else:
+                print("  Docker rootless inventory incomplete: %s" % docker_residue["reason"])
         print("  temporary dirs        %s (%s); quota %s per agent"
               % (_fmt(m["tmp_bytes"]), m["tmp_root"], _fmt(m["tmp_quota"])))
         print("  shared caches         %s%s / %s (%s)%s"

@@ -91,9 +91,11 @@ class SchemaCoverageTest(unittest.TestCase):
                           "veille", "deployed", "train"})
         # #3022/#6179 : les blocs propres aux projets restent couverts par
         # leurs clés ci-dessus, sans entrer dans le schéma du document global.
+        # #11406 : `prod_request` n'existe que par projet, sans valeur commune.
         self.assertLessEqual(set(mechanics._OVERRIDE_KEYS),
                              set(mechanics._DOCUMENT_KEYS) |
-                             {"production", "contract_selection", "repair_policy"})
+                             {"production", "contract_selection", "repair_policy",
+                              "prod_request"})
 
     def test_every_key_has_a_working_detector(self):
         self.assertEqual(set(POSITIVE), set(garde.SCHEMA_KEYS))

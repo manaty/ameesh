@@ -9,6 +9,10 @@ from unittest import mock
 from ameesh import review_authors as authors
 from .test_2447_review_designation_activation import _Repo
 
+#: #11367 : le job preflight-n1 (clone complet + fetch des commits H8) exige le
+#: témoin réel ; les parts superficielles portent un saut déclaré voulu.
+REQUIS_HISTORIQUE = os.environ.get("AMEESH_TEST_HISTORIQUE_REQUIS") == "1"
+
 
 class LandingProofTest(unittest.TestCase):
     def setUp(self):
@@ -148,13 +152,26 @@ class RealLandingWitnessTest(unittest.TestCase):
                   "3f0f641bec21ab308e2b70cd5966f5e8ccc0e20a"]
         if any(not plan_git.local_commit(repo, sha)
                for sha in [target, head, *copies]):
-            self.skipTest("historical H8 commits unavailable (shallow checkout)")
+            if REQUIS_HISTORIQUE:
+                self.fail("historical H8 commits absent from the preflight-n1 "
+                          "full clone (AMEESH_TEST_HISTORIQUE_REQUIS=1)")
+            self.skipTest("historical H8 witness commits unavailable in a shallow "
+                          "checkout: declared intended skip in ordinary CI parts, "
+                          "the real witness runs in the preflight-n1 job")
         missing = self._missing_objects(repo, target, head, copies)
         if missing is None:
-            self.skipTest("historical H8 object store unreadable")
+            if REQUIS_HISTORIQUE:
+                self.fail("historical H8 object store unreadable in the "
+                          "preflight-n1 full clone (AMEESH_TEST_HISTORIQUE_REQUIS=1)")
+            self.skipTest("historical H8 object store unreadable: declared "
+                          "intended skip, the real witness runs in preflight-n1")
         if missing:
+            if REQUIS_HISTORIQUE:
+                self.fail("historical H8 content missing from the preflight-n1 "
+                          "full clone (%d missing object(s))" % missing)
             self.skipTest("historical H8 content unavailable in a partial clone "
-                          "(%d missing object(s))" % missing)
+                          "(%d missing object(s)): declared intended skip, the "
+                          "real witness runs in preflight-n1" % missing)
         self.assertEqual(authors._not_in_target(repo, copies, target), copies)
         # #3902 : les trois copies sont déjà dans la cible par contenu, et la
         # tête ne réintroduit aucune de leurs lignes **propres** (les lignes
