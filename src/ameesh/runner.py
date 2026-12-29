@@ -1269,6 +1269,15 @@ class AgentWorker(threading.Thread):
         #: résumé d'une rotation de harnais
         self._borrowed = None
         self._harness_override = None
+        #: #11298 : `_borrowed` est un forfait emprunté par un agent payé au
+        #: jeton (règle 1), et la pause de son harnais propre (None : non
+        #: calculée à cette passe) avec le compte qu'il y aurait pris
+        self._forfait_borrow = False
+        self._own_budget_reason = None
+        self._own_account = None
+        #: #11298 r2 : pause propre levée à l'essai, l'emprunt se décide au
+        #: choix du tour (`_forfait_route`)
+        self._forfait_paused_pending = False
         #: dossier de travail absent (L35) : blocage en cours, `cwd` du registre
         #: au dernier échec, attente courante et échéance du prochain essai
         #: complet. Un blocage hérité d'un exécuteur précédent est repris tel
@@ -4930,12 +4939,16 @@ class AgentWorker(threading.Thread):
         if self._conversation_move_open():
             # #7050 (B4) : aucune bascule de session de lot pendant un
             # déplacement (session_id et session_reset_at intacts)
+            if not self._forfait_early(lot):
+                return dict(spec, lot_switch_failed=True)   # #11298 r2
             return spec
         from . import projects as projects_mod
         multi_switch = (lot and self.proc is None
                         and len(projects_mod.agent_projects(self.agent)) > 1
                         and str(lot) != str((self.agent or {}).get("session_work_item") or ""))
         if self.proc is not None or (self.session_policy() != "par-lot" and not multi_switch):
+            if not self._forfait_early(lot, switchable=self.proc is None):
+                return dict(spec, lot_switch_failed=True)   # #11298 r2
             if self.proc is None and not lot:
                 # #10829 : hors `par-lot` (politique `taille`), le tour sans lot
                 # part aussi dans la session de rôle courante ; son cache expiré
@@ -4952,6 +4965,8 @@ class AgentWorker(threading.Thread):
                 # AUTRE lot passe par la bascule, qui la ferme aussi.
                 courant = ""
                 fini = True
+        if not lot and not self._forfait_route(None):
+            return dict(spec, lot_switch_failed=True)       # #11298
         if not lot:
             # #9753 : un tour de courrier sans lot ne se sert pas dans la
             # session d'un lot. Elle est mise de côté (comme pour un lot fini,
@@ -4979,6 +4994,8 @@ class AgentWorker(threading.Thread):
             # ouverte sur le brief déterministe posé par la fermeture) ; la
             # session n'est donc ni fermée ni rouverte à chaque tour.
             fini = self._lot_is_finished(lot)
+        if fini and not self._forfait_route(None):
+            return dict(spec, lot_switch_failed=True)       # #11298
         if fini:
             if courant and courant != str(lot):
                 # #2055 : la session courante est celle d'un autre lot, encore
@@ -4993,8 +5010,12 @@ class AgentWorker(threading.Thread):
             return spec
         if courant:
             if courant == str(lot):
+                if not self.current_session() and not self._forfait_route(lot):
+                    return dict(spec, lot_switch_failed=True)   # #11298
                 self._expire_idle_split_session(spec, str(lot))  # #11073
                 return spec
+            if not self._forfait_route(lot):
+                return dict(spec, lot_switch_failed=True)       # #11298
             if not self._switch_lot(courant, str(lot)):
                 return dict(spec, lot_switch_failed=True)
             self._expire_idle_split_session(spec, str(lot))  # #11073
@@ -5014,6 +5035,8 @@ class AgentWorker(threading.Thread):
         # attend pour le lot du tour (mise de côté par une bascule, ou avant le
         # tour d'un lot fini), elle est reprise, comme toute bascule (#408) —
         # jamais une session neuve quand la sienne est de côté.
+        if not self._forfait_route(lot):
+            return dict(spec, lot_switch_failed=True)           # #11298
         parked = self._has_parked_session(str(lot))
         if parked is None:
             return dict(spec, lot_switch_failed=True)
@@ -6695,7 +6718,7 @@ class AgentWorker(threading.Thread):
             **limites.book_kwargs())
         critique = account_turn.is_critical(self)
         if not critique:
-            return self._own_reason(book, margin=True)
+            return self._forfait_keep(self._own_reason(book, margin=True))
         # L242b (3), #389 r1 : sous un harnais emprunté, le retour au sien
         # demande la marge d'un non-critique (pas d'aller-retour à chaque
         # franchissement du plafond) — sauf si aucun emprunt n'en a plus
@@ -6704,6 +6727,221 @@ class AgentWorker(threading.Thread):
         if raison and retour:
             raison = self._own_reason(book, margin=False)
         return raison
+
+    def _forfait_keep(self, raison: str) -> str:
+        """#11298 règle 1 : la session courante d'un agent payé au jeton,
+        ouverte sous un forfait emprunté (`rotate_for_lot`), le garde tant
+        que son compte est sous le seuil non critique — l'emprunt vaut pour
+        toute la session du lot. Sinon le tour repart sous le harnais propre
+        (`raison`, sa pause éventuelle), et `continuity` fait la rotation
+        avec résumé. La pause propre et son compte restent notés : un tour
+        qui n'est pas du travail de lot de l'agent y revient."""
+        self._own_budget_reason = raison
+        self._own_account = self._account
+        harness = account_turn.session_harness(self)
+        if (harness == account_turn.own_harness(self)
+                or harness not in account_turn.forfait_first_harnesses(self.cfg)
+                or not self.current_session()):
+            return raison
+        refus = getattr(self, "_forfait_paused_refused", None)
+        if refus is not None and time.monotonic() - refus < self.FORFAIT_PAUSED_RETRY_S:
+            # r3 (avis de mty-amh-docs-01) : un tour vient d'être refusé sous
+            # ce forfait (relecture, tour sans lot) ; pas de réemprunt à
+            # chaque passe, le harnais propre décide jusqu'au prochain essai
+            account_turn.release_forfait(
+                self, "turn refused under forfait %s: own harness until the "
+                      "next try" % harness, harness=harness)
+            self._account = self._own_account
+            return raison
+        try:
+            from . import accounts as accounts_mod
+            compte = account_turn.session_account(
+                self, accounts_mod.profiles(self.cfg, harness))
+        except db_mod.Unavailable:
+            raise
+        except Exception:  # noqa: BLE001 - comptes illisibles : harnais propre
+            compte = None
+        if account_turn.borrow_forfait(self, harness=harness, account=compte,
+                                       underused=False, probe=True):
+            return ""
+        account_turn.release_forfait(
+            self, "forfait %s no longer under its non-critical threshold" % harness,
+            harness=harness)
+        self._account = self._own_account
+        return raison
+
+    def _forfait_route(self, lot) -> bool:
+        """#11298 règle 1 (décision owner #269949 a) : avant d'entrer dans la
+        session du lot du tour, le harnais du tour.
+
+        Le travail de lot de l'agent (lot assigné, non fini) emprunte un
+        forfait (`account_turn.borrow_forfait`) : celui sous lequel sa session
+        a été mise de côté, s'il est sous son seuil non critique ; sinon, pour
+        une session neuve, un forfait sous-utilisé. Tout autre tour —
+        relecture d'un lot d'un autre, tour sans lot, lot fini — repart sous
+        le harnais propre : une relecture n'emprunte jamais (famille = harnais
+        exécuté, §2, §11). Faux : le tour quitte un emprunt alors que le
+        harnais propre est en pause. Garde de budget désactivée, agent
+        critique ou au forfait : rien ne change."""
+        if getattr(self, "_own_budget_reason", None) is None:
+            return True
+        etait = account_turn.forfait_borrowing(self)
+        essai = bool(getattr(self, "_forfait_paused_pending", False))
+        if not etait and not essai and not account_turn.forfait_candidate(self):
+            return True
+        ancien = self._borrowed[0] if etait else None
+        if etait:
+            self._borrowed = None
+            self._forfait_borrow = False
+            self._account = self._own_account
+        auteur = lot is not None and self._lot_authored(lot)
+        if auteur:
+            origine = self._parked_origin(lot)
+            if origine:
+                harness, compte = origine
+                if (harness != account_turn.own_harness(self)
+                        and harness in account_turn.forfait_first_harnesses(self.cfg)):
+                    account_turn.borrow_forfait(
+                        self, harness=harness, account=compte, underused=False,
+                        probe=True, why="lot session put aside under it")
+            elif origine is False:
+                account_turn.borrow_forfait(self, probe=True)
+        if account_turn.forfait_borrowing(self):
+            self._forfait_paused_pending = False
+            return True
+        if not etait and not essai:
+            # la décision de la garde tient (y compris le tour de relecture
+            # d'une famille en pénurie, #10172)
+            return True
+        self._forfait_paused_pending = False
+        if etait:
+            account_turn.release_forfait(
+                self, "lot #%s goes on under the agent's own harness" % lot if auteur
+                else "this turn is not lot work of the agent (review, role turn or "
+                     "finished lot)", harness=ancien)
+        if self._own_budget_reason:
+            self._forfait_paused_refused = time.monotonic()   # r1
+            self._budget_paused = True
+            return False
+        return True
+
+    #: #11298 r1 : après un tour refusé hors travail de lot sous l'emprunt
+    #: tenté pendant une pause propre, délai avant d'en retenter un
+    FORFAIT_PAUSED_RETRY_S = 300.0
+
+    def _forfait_when_paused(self) -> bool:
+        """#11298 r1 (avis de mty-amh-docs-01) : le harnais propre d'un agent
+        payé au jeton est en pause budget (seuil, part non critique du
+        plafond horaire, enveloppe) ; un forfait sous-utilisé passe quand même
+        avant lui. Ici, seulement l'essai (r2, avis de mty-amh-docs-01) : un
+        forfait passerait-il (`borrow_forfait(dry=True)`, sans place réservée
+        ni harnais posé) ? La pause est alors levée à l'essai, sans toucher à
+        la session (`continuity` voit le harnais propre) ; l'emprunt se décide
+        au choix du tour, dans `_forfait_route`, pour le seul travail de lot
+        de l'agent ; tout autre tour est refusé (la pause propre tient), y
+        compris sur les chemins sans bascule (`_forfait_early`). Après un refus, pas de
+        nouvel essai pendant `FORFAIT_PAUSED_RETRY_S` : un courrier de
+        relecture en attente ne fait pas tourner le choix à chaque sondage.
+        Pause hors garde (comptabilité en échec, garde désactivée) : non."""
+        if not getattr(self, "_own_budget_reason", None):
+            return False
+        refus = getattr(self, "_forfait_paused_refused", None)
+        if refus is not None and time.monotonic() - refus < self.FORFAIT_PAUSED_RETRY_S:
+            return False
+        if not account_turn.borrow_forfait(self, probe=True, dry=True):
+            return False
+        self._forfait_paused_pending = True
+        self._budget_paused = False
+        return True
+
+    def _forfait_early(self, lot, *, switchable: bool = False) -> bool:
+        """#11298 r2 (avis de mty-amh-docs-01) : les sorties de
+        `rotate_for_lot` sans bascule de session de lot (processus vivant,
+        déplacement de conversation, politique hors `par-lot`) ne passent
+        pas par `_forfait_route`. Un tour sous un forfait n'y part que pour le
+        travail de lot de l'agent : jamais une relecture, un tour sans lot ou
+        un lot fini, ni une session de forfait servie par le harnais propre.
+
+        `switchable` (r3, avis de mty-amh-impl-11) : politique hors `par-lot`
+        sans processus vivant. Le tour est choisi : l'essai d'une pause propre
+        emprunte pour le lot de l'agent, et la session tourne avec résumé
+        vers le forfait (`_forfait_rotate`) ; un autre tour sous un forfait
+        y revient au harnais propre s'il n'est pas en pause. Sinon le tour ne
+        part pas (sa consigne reste à livrer)."""
+        essai = bool(getattr(self, "_forfait_paused_pending", False))
+        auteur = lot is not None and (
+            account_turn.forfait_borrowing(self) or essai) and self._lot_authored(lot)
+        if account_turn.forfait_borrowing(self):
+            if auteur:
+                return not switchable or self._forfait_rotate()
+            harness = self._borrowed[0]
+            self._account = getattr(self, "_own_account", None)
+            account_turn.release_forfait(
+                self, "this turn is not lot work of the agent", harness=harness)
+            if switchable and not getattr(self, "_own_budget_reason", None):
+                if self._forfait_rotate():
+                    return True
+        elif not essai:
+            session = self.current_session()
+            if not session or account_turn.session_harness(self) == self.turn_harness():
+                return True
+            # r4 (avis de mty-amh-docs-01) : session encore notée sous un
+            # forfait quitté (refus récent, déplacement) ; jamais servie par
+            # le harnais propre sans rotation : le tour attend sinon
+            return switchable and self._forfait_rotate()
+        elif switchable and auteur and account_turn.borrow_forfait(
+                self, probe=True, why="own harness paused: %s" % self._own_budget_reason):
+            self._forfait_paused_pending = False
+            if self._forfait_rotate():
+                return True
+            account_turn.release_forfait(self, "session rotation to the forfait failed")
+            self._account = getattr(self, "_own_account", None)
+        self._forfait_paused_pending = False
+        self._forfait_paused_refused = time.monotonic()
+        self._budget_paused = bool(getattr(self, "_own_budget_reason", None))
+        return False
+
+    def _forfait_rotate(self) -> bool:
+        """#11298 r3 : hors `par-lot`, la session courante ouverte sous un
+        autre harnais que celui du tour tourne vers lui (comme `continuity`),
+        une fois le tour choisi. r4 (avis de mty-amh-docs-01) : la consigne du
+        tour est déjà prise (`current_prompt`) ; un tour de résumé l'effacerait
+        à sa fin ou la remettrait en attente à son échec : la rotation se fait
+        sur le brief déterministe (`summary=False`). Faux : pas de rotation."""
+        session = self.current_session()
+        if not session:
+            return True
+        old = account_turn.session_harness(self)
+        new = self.turn_harness()
+        if old == new:
+            return True
+        return bool(account_turn.rotate_harness(self, old, new, session, summary=False))
+
+    def _lot_authored(self, lot) -> bool:
+        """#11298 : le lot est-il assigné à l'agent et encore ouvert ? Une
+        relecture porte sur le lot d'un autre. Illisible : non."""
+        lot = str(lot or "").strip()
+        if not lot.isdigit():
+            return False
+        try:
+            from . import work as work_mod
+            item = work_mod.get(self.db, int(lot))
+        except db_mod.DbError:
+            return False
+        return bool(item and item.get("assignee") == self.name
+                    and item.get("state") not in self.LOT_FINISHED_STATES)
+
+    def _parked_origin(self, lot):
+        """#11298 : `(harnais, compte)` de la session mise de côté pour `lot`,
+        False sans session, None si la lecture échoue."""
+        try:
+            rows = storage.of(self.db).lot_sessions.listing(self.name)
+        except db_mod.DbError:
+            return None
+        for row in rows:
+            if str(row.get("work_item_id")) == str(lot) and row.get("session_id"):
+                return (row.get("harness") or "", row.get("account") or None)
+        return False
 
     def _own_reason(self, book, *, margin: bool) -> str:
         """La raison de pause sur son propre harnais, ou ''. L30 (0027) : avec
@@ -6879,6 +7117,10 @@ class AgentWorker(threading.Thread):
         """
         self._account = None
         self._borrowed = None
+        self._forfait_borrow = False
+        self._own_budget_reason = None
+        self._own_account = None
+        self._forfait_paused_pending = False
         if self.runner.budget_limits(self.db).per_hour <= 0:
             # L30 : bascule sans pause de rythme ; L226b : jamais un compte en
             # overage ou au-dessus d'un plafond fixe, quels que soient les
@@ -6897,6 +7139,11 @@ class AgentWorker(threading.Thread):
             # #1469 : l'enveloppe du compte de facturation retenu (y compris
             # le repli d'un critique) — aucune exception ne la dépasse
             raison = account_budget.reason(self.db, self._account)
+            if (raison and getattr(self, "_own_budget_reason", None) == ""
+                    and not account_turn.forfait_borrowing(self)):
+                # #11298 r1 : l'enveloppe du compte propre est une pause propre
+                # (`_forfait_when_paused`)
+                self._own_budget_reason = raison
         self._budget_paused = bool(raison)
         # #10172 : la raison fraîche, que `_pace_relief_plan` lit (la raison
         # publiée, `_budget_reason`, n'est rafraîchie qu'à la cadence)
@@ -8679,7 +8926,7 @@ class AgentWorker(threading.Thread):
             # dossier, authentification, crédits, sonde de retour,
             # déplacement de conversation, continuité).
             relief = self._pace_relief_plan()
-            if relief is None:
+            if relief is None and not self._forfait_when_paused():
                 return None
         if self.runner.gate_holds():
             return None  # L159f : porte d'hôte fermée, rien n'est consommé
@@ -14861,6 +15108,7 @@ RELOADABLE_FIELDS = frozenset({
     "accounts", "budget_usd_per_hour", "budget_usd_per_day", "budget_explicit",
     "critical_agents", "idle_after_s", "baseline_hosts",
     "noncritical_hourly_share", "critical_fallback_harnesses",
+    "forfait_first_harnesses",
     # #8168 (N de #8152) : `idle_pace` lit ces deux champs à chaque appel et
     # n'a décidé aucun bail : les changer à chaud règle le pas au repos sans
     # redémarrer, comme la docstring d'`idle_pace` le promettait déjà.

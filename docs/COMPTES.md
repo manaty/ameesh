@@ -1259,6 +1259,25 @@ anyway, the runner marks its status text ("budget : critical agent: …").
 default and urgent, and is mailed (urgent) to the orchestrators of the
 agent's team and to the auditors.
 
+**Underused plan before pay-per-token** (#11298, owner decision #269949 a).
+A non-critical agent whose own harness is paid per token (DeepSeek) runs its
+lot work under a plan harness of `forfait_first_harnesses` (host
+configuration, `AMEESH_FORFAIT_FIRST_HARNESSES`; default `codex`, then
+`claude`; empty: never). A new lot session borrows a plan only when all of
+these hold:
+* the account is underused (`plan_underused`);
+* `accounts.choose` keeps it for a non-critical agent: the critical reserve
+  stays, and an account in overage is never used;
+* another live agent of the agent's own family remains, so that its family
+  can still be designated for reviews.
+
+The borrow holds for the whole lot session while the account stays under its
+non-critical threshold. Past that threshold, the agent goes back to its own
+harness by a rotation with summary. Only work on a lot assigned to the agent
+borrows: a review of another agent's lot, a role turn or a finished lot runs
+under the agent's own harness. Every borrow and every return is written to
+the runner log and the team thread.
+
 ## 8. One account, one mesh: two meshes on one host (#313, #2580, decision 0033)
 
 Decision [0033](design/decisions/0033-isolated-meshes-hosting-and-identity.md):

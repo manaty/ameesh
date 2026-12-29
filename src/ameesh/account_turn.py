@@ -263,6 +263,234 @@ def fallback(worker, reason: str, limits=None, *, probe: bool = False) -> str:
     return reason
 
 
+#: #11298 (décision owner #269949 a) : durée de vie de la lecture des forfaits
+#: sous-utilisés (`sous_utilisation.plan_underused`) — elle relit jauges et
+#: historique, et l'ouverture d'une session de lot ne la demande qu'une fois
+UNDERUSED_TTL_S = 120.0
+_underused_seen: dict = {}
+
+
+def forfait_first_harnesses(cfg) -> tuple:
+    """#11298 : les harnais au forfait qu'un agent payé au jeton emprunte,
+    dans l'ordre (`forfait_first_harnesses`, défaut Codex puis Claude)."""
+    return tuple(getattr(cfg, "forfait_first_harnesses", None) or ())
+
+
+def forfait_candidate(worker) -> bool:
+    """#11298 règle 1 : l'agent peut-il emprunter un forfait ? Non critique
+    (un critique a son repli, L242b (3)), harnais propre payé au jeton.
+    Descripteurs illisibles : non, dans le doute rien ne change."""
+    own = own_harness(worker)
+    if not own or not forfait_first_harnesses(worker.cfg) or is_critical(worker):
+        return False
+    try:
+        return own in cost_mod.paid_harnesses_of()
+    except Exception:  # noqa: BLE001 - descripteurs illisibles : pas d'emprunt
+        return False
+
+
+def forfait_borrowing(worker) -> bool:
+    """#11298 : le tour en préparation part-il sous un forfait emprunté
+    (règle 1), et non sous le repli d'un critique ?"""
+    return isinstance(getattr(worker, "_borrowed", None), tuple) \
+        and bool(getattr(worker, "_forfait_borrow", False))
+
+
+def underused_accounts(worker, now: float | None = None) -> set:
+    """#11298 : les comptes `(harnais, compte ou None)` qu'`plan_underused`
+    déclare sous-utilisés (perte projetée à la remise à zéro au-dessus du
+    seuil, compte sous son plafond de pause non critique, réserve des
+    critiques déduite). Lu sans la liste des agents : seul le compte compte,
+    pas la tenue des agents de son harnais. Gardé `UNDERUSED_TTL_S`."""
+    from . import sous_utilisation
+    now = time.time() if now is None else now
+    seen = _underused_seen.get(id(worker.db))
+    if seen is not None and now - seen[0] < UNDERUSED_TTL_S:
+        return seen[1]
+    alerts = sous_utilisation.plan_underused(worker.db, [], now, cfg=worker.cfg)
+    found = {(a.get("harness"), a.get("account") or None) for a in alerts}
+    _underused_seen[id(worker.db)] = (now, found)
+    return found
+
+
+#: #11298 r1 (avis cx de mty-amh-impl-11) : les agents d'une famille sous
+#: bail, avec le harnais EFFECTIF de chacun — la place de son dernier tour
+#: (`account_turn_slots`, réservation d'emprunt comprise), sinon le harnais de
+#: sa session vivante, sinon le déclaré
+_FAMILY_SQL = (
+    "SELECT r.name, coalesce(s.harness, nullif(r.session_harness, ''), r.harness)"
+    " AS effective"
+    "  FROM agent_registry r LEFT JOIN account_turn_slots s ON s.agent = r.name"
+    " WHERE r.harness = %s AND r.name <> %s"
+    "   AND coalesce(r.status, '') <> 'stopped'"
+    "   AND coalesce(r.mode, '') <> 'externe'"
+    "   AND r.lease_owner IS NOT NULL"
+    "   AND r.lease_expires_at > clock_timestamp()")
+
+
+def _reserve_borrow(worker, harness: str, label: str | None, *, dry: bool = False) -> bool:
+    """#11298 règle 1 (4), comme `rebalance` : l'emprunt laisse au moins un
+    autre agent sous bail de la famille propre qui tourne sous elle, pour
+    qu'une relecture de cette famille reste désignable (§2).
+
+    Vérifié et réservé d'un seul geste (avis de mty-amh-impl-11) : sous le
+    verrou de la famille, l'agent relit le harnais effectif des autres puis
+    pose sa place sous le forfait emprunté (`account_turn_slots`), visible du
+    suivant dès le commit. Deux agents qui empruntent ensemble ne peuvent donc
+    pas laisser la famille vide. Vaut pour toute entrée sous un forfait :
+    session neuve, reprise d'une session mise de côté, session gardée.
+    `dry` : la vérification seule, sans place posée (r2).
+    Sans transaction (exécuteur médié) ou registre illisible : non."""
+    own = own_harness(worker)
+    db = worker.db
+    if not own or db is None or storage.is_remote(db) or not hasattr(db, "transaction"):
+        return False
+    try:
+        with db.transaction() as tx:
+            tx.query("select pg_advisory_xact_lock(hashtext(%s))",
+                     ("ameesh-forfait-family:%s" % own,))
+            rows = tx.query(_FAMILY_SQL, (own, worker.name))
+            if not any(r.get("effective") == own for r in rows):
+                return False
+            if dry:
+                return True
+            tx.query("insert into account_turn_slots (agent, harness, account, host, at)"
+                     " values (%s, %s, %s, %s, now())"
+                     " on conflict (agent) do update set"
+                     " harness = excluded.harness, account = excluded.account,"
+                     " host = excluded.host, at = excluded.at"
+                     " returning agent",
+                     (worker.name, harness, label or "", worker.cfg.host or ""))
+            return True
+    except db_mod.Unavailable:
+        raise
+    except Exception as exc:  # noqa: BLE001 - registre illisible : pas d'emprunt
+        _log("[%s] family reserve unreadable (%s)" % (worker.name, exc))
+        return False
+
+
+def borrow_forfait(worker, *, harness: str | None = None, account: str | None = None,
+                   underused: bool = True, probe: bool = False, why: str = "",
+                   dry: bool = False) -> bool:
+    """#11298 règle 1 (décision owner #269949 a) : un agent non critique payé
+    au jeton tourne sous un forfait. Rend vrai et pose `worker._borrowed`,
+    `worker._account` et `worker._forfait_borrow` si un harnais retient un
+    compte ; sinon rien ne change.
+
+    `harness`/`account` : garder la session déjà ouverte sous ce harnais et
+    ce compte (la sous-utilisation n'est plus exigée, seul le seuil non
+    critique compte) ; sinon les harnais de `forfait_first_harnesses`, dans
+    l'ordre. `underused` : le compte doit être sous-utilisé
+    (`underused_accounts`) — l'ouverture d'une session de lot. Dans tous les
+    cas la famille propre reste gardée (`_reserve_borrow`), reprise et
+    session gardée comprises. `dry` (r2, avis de mty-amh-docs-01) : dire
+    seulement si l'emprunt passerait, sans place réservée ni état posé — le
+    tour n'est pas encore choisi.
+
+    Le compte est celui d'un non-critique (`accounts.choose`, `critical=False`,
+    `margin=True` : la réserve des critiques reste, jamais d'overage), hors
+    authentification en échec, sous la fenêtre courte (#3779) et l'enveloppe
+    de son compte de facturation (#1469). Un forfait n'est jamais soumis au
+    plafond payé au jeton du mesh."""
+    from . import account_budget
+    if not forfait_candidate(worker):
+        return False
+    now = time.time()
+    order = (harness,) if harness else forfait_first_harnesses(worker.cfg)
+    paid = set(cost_mod.paid_harnesses_of())
+    under = None
+    for name in order:
+        if not name or name == own_harness(worker) or name in paid:
+            continue
+        try:
+            adapters.adapter_for(name)
+        except Exception:  # noqa: BLE001 - harnais absent de l'hôte : suivant
+            continue
+        try:
+            items = accounts.profiles(worker.cfg, name)
+            book = cost_mod.CostBook(state_dir=worker.cfg.state_dir, db=worker.db,
+                                     tools={worker.name: name})
+            profile = None
+            if items:
+                choice = accounts.choose(
+                    worker.db, worker.cfg.host, name, items, book, agent=worker.name,
+                    critical=False, margin=True, session_account=account,
+                    # sous un harnais emprunté, le tour part sans modèle
+                    model="", cfg=worker.cfg, probe=probe)
+                if choice.profile is None or choice.auth_blocked:
+                    continue
+                if account and choice.profile.name != account:
+                    continue                # la session ne se reprendrait pas
+                profile = choice.profile
+            elif book.pace_exceeded(name):
+                continue
+            label = profile.name if profile else None
+            if underused:
+                if under is None:
+                    under = underused_accounts(worker, now)
+                if (name, label) not in under:
+                    continue
+            if account_window.reason(worker.db, name, label or "",
+                                     exclude_agent=worker.name, profile=profile):
+                continue
+            if profile is not None and account_budget.reason(worker.db, profile):
+                continue
+        except db_mod.Unavailable:
+            raise
+        except Exception as exc:  # noqa: BLE001 - état illisible : suivant
+            _log("[%s] forfait %s unreadable (%s)" % (worker.name, name, exc))
+            continue
+        if not _reserve_borrow(worker, name, label, dry=dry):
+            _log("[%s] forfait not borrowed: last live %s agent (review family kept)"
+                 % (worker.name, own_harness(worker)))
+            return False
+        if dry:
+            return True
+        worker._borrowed = (name, profile)
+        worker._account = profile
+        worker._forfait_borrow = True
+        shown = "%s/%s" % (name, label or "(default)")
+        if getattr(worker, "_forfait_seen", None) != shown:
+            worker._forfait_seen = shown
+            texte = ("Pay-per-token agent (%s): its lot session runs under the forfait "
+                     "%s (%s), never in overage, reviews excluded (#11298, owner "
+                     "decision #269949 a)." % (own_harness(worker), shown,
+                                               why or "underused forfait"))
+            _log("[%s] %s" % (worker.name, texte))
+            worker._fil_note(texte, meta={"action": "harnais", "type": "forfait-first",
+                                          "harnais": name, "compte": label})
+        return True
+    return False
+
+
+def release_forfait(worker, why: str, harness: str | None = None) -> None:
+    """#11298 : le tour repart sous le harnais propre (retour journalisé).
+    La place réservée sous le forfait quitté (`harness`, sinon celui de
+    l'emprunt courant) est retirée (r2, avis de mty-amh-docs-01) : l'agent
+    n'est plus vu sous le forfait par `_FAMILY_SQL` et ne retient pas
+    l'emprunt des autres agents de sa famille."""
+    if harness is None and forfait_borrowing(worker):
+        harness = worker._borrowed[0]
+    worker._borrowed = None
+    worker._forfait_borrow = False
+    db = worker.db
+    if harness and db is not None and not storage.is_remote(db):
+        try:
+            db.execute("DELETE FROM account_turn_slots WHERE agent = %s AND harness = %s",
+                       (worker.name, harness))
+        except db_mod.Unavailable:
+            raise
+        except Exception as exc:  # noqa: BLE001 - place laissée : reprise au tour suivant
+            _log("[%s] forfait slot not released (%s)" % (worker.name, exc))
+    if getattr(worker, "_forfait_seen", None):
+        texte = ("Pay-per-token agent back on its own harness %s (was %s): %s (#11298)."
+                 % (own_harness(worker), worker._forfait_seen, why))
+        worker._forfait_seen = None
+        _log("[%s] %s" % (worker.name, texte))
+        worker._fil_note(texte, meta={"action": "harnais", "type": "forfait-return",
+                                      "harnais": own_harness(worker)})
+
+
 def borrowing(worker) -> bool:
     """L242b (3) : le dernier tour lancé est-il parti sous un autre harnais
     que le sien (`turn_harness` de l'état local) ?"""
@@ -889,10 +1117,12 @@ def _is_critical(cfg, db, name: str, row: dict) -> bool:
         return True
 
 
-def rotate_harness(worker, old_harness: str, new_harness: str, session: str) -> bool:
+def rotate_harness(worker, old_harness: str, new_harness: str, session: str, *,
+                   summary: bool = True) -> bool:
     """L242b (3) : rotation avec résumé au changement de harnais. Le résumé se
     fait sous l'ANCIEN harnais et le compte de la session (sans compte
-    déclaré : son environnement par défaut), seul à pouvoir la reprendre."""
+    déclaré : son environnement par défaut), seul à pouvoir la reprendre.
+    `summary=False` (#11298 r4) : brief déterministe, sans tour de résumé."""
     try:
         items = accounts.profiles(worker.cfg, old_harness)
     except accounts.AccountError:
@@ -905,17 +1135,20 @@ def rotate_harness(worker, old_harness: str, new_harness: str, session: str) -> 
     new = getattr(worker, "_account", None)
     new_label = "%s/%s" % (new_harness, new.name if new is not None else "(default)")
     return rotate(worker, old_harness, old, new, session, new_label=new_label,
-                  undeclared=not items)
+                  undeclared=not items, summary=summary)
 
 
 def rotate(worker, harness: str, old, new, session: str, *, new_label: str | None = None,
-           undeclared: bool = False) -> bool:
+           undeclared: bool = False, summary: bool = True) -> bool:
     """Rotation avec résumé de reprise (mécanisme L11) pour une bascule de compte.
 
     L242b (3) : `new_label` (« codex/secondaire ») dit un changement de
     harnais — `harness` est alors l'ANCIEN, sous lequel se fait le résumé ;
     `undeclared` : l'ancien harnais n'a pas de compte déclaré (le résumé
-    tourne sous son environnement par défaut)."""
+    tourne sous son environnement par défaut). `summary=False` (#11298 r4) :
+    aucun tour de résumé, le brief déterministe (L39) — pour une rotation
+    faite après la prise de la consigne du tour, qu'un tour interne
+    effacerait ou remettrait en attente."""
     switch = new_label is not None
     nom_ancien = old.name if old is not None else ("(default)" if undeclared else "(removed)")
     nom_nouveau = new_label if switch else new.name
@@ -924,7 +1157,8 @@ def rotate(worker, harness: str, old, new, session: str, *, new_label: str | Non
                                     else "account switch", harness, session, nom_ancien,
                                     nom_nouveau))
     resume = ""
-    possible = (old is not None and not accounts.check(old)) or (undeclared and old is None)
+    possible = summary and (
+        (old is not None and not accounts.check(old)) or (undeclared and old is None))
     if possible and old is not None:
         # L39 : une jauge saturée de l'ancien compte ferait échouer le résumé ;
         # L226b : ni compte en échec d'authentification, ni plafond fixe
