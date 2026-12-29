@@ -213,13 +213,14 @@ class GateWrapperTest(unittest.TestCase):
         except OSError:
             return ""
 
-    def wait_event(self, text, timeout=6.0):
+    def wait_event(self, text, timeout=30.0):
         return self.wait_count(text, 1, timeout=timeout)
 
-    def wait_count(self, text, count, timeout=6.0):
-        # #11352 : la borne murale d'attente d'un sous-processus suit
-        # l'échelle du banc (#5629) ; sous psql chargé, le portier peut
-        # dépasser 6 s.
+    def wait_count(self, text, count, timeout=30.0):
+        # #11352 : borne haute d'un sous-processus. En CI psycopg,
+        # AMEESH_DRIVER=psycopg ne donne pas l'échelle psql (`scaled` = 1) :
+        # 6 s y étaient trop courts sous charge. 30 s ne coûte rien au vert
+        # et suit en plus l'échelle du banc (#5629) sous psql.
         deadline = time.monotonic() + scaled(timeout)
         while time.monotonic() < deadline:
             if self.events_now().count(text) >= count:
