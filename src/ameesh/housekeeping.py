@@ -5312,11 +5312,49 @@ def measure(cfg, policy: Policy, budget: PassBudget | None = None) -> dict:
             cache_partial.append(name)
     # Harness-owned database: inventory only, never a deletion candidate.
     history = os.path.expanduser("~/.codex/thread_history_1.sqlite")
+    histories = []
+    histories_partial = False
+    try:
+        with os.scandir(os.path.dirname(history)) as scan:
+            for count, item in enumerate(scan):
+                if count >= 10000 or (budget is not None and budget.expired()):
+                    histories_partial = True
+                    break
+                if not re.fullmatch(r"thread_history_.*\.sqlite", item.name):
+                    continue
+                try:
+                    info = item.stat(follow_symlinks=False)
+                except OSError:
+                    histories_partial = True
+                    continue
+                if stat.S_ISREG(info.st_mode):
+                    histories.append({"path": item.path, "bytes": info.st_size,
+                                      "mtime": info.st_mtime})
+    except FileNotFoundError:
+        pass
+    except OSError:
+        histories_partial = True
     try:
         history_stat = os.lstat(history)
         history_bytes = history_stat.st_size if stat.S_ISREG(history_stat.st_mode) else None
     except OSError:
         history_bytes = None
+    sessions = {}
+    for name in ("codex", "dsh"):
+        root = os.path.expanduser("~/.%s/sessions" % name)
+        if not os.path.isdir(root) or os.path.islink(root):
+            continue
+        state = {}
+        rows = _files(root, state=state, budget=budget, collect_links=False)
+        count, total, oldest = 0, 0, None
+        for _path, size, mtime, info in rows:
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            count += 1
+            total += size
+            oldest = mtime if oldest is None else min(oldest, mtime)
+        sessions[name] = {"path": root, "bytes": total, "files": count,
+                          "oldest_mtime": oldest, "partial": bool(state.get("truncated"))}
     system = resources_mod.fs_usage(resources_mod.system_tmp())
     fraction = resources_mod.tmpfs_fraction(system)
     shm = resources_mod.tmpfs_usage(resources_mod.system_shm())
@@ -5329,6 +5367,9 @@ def measure(cfg, policy: Policy, budget: PassBudget | None = None) -> dict:
         "cache_root": croot, "cache_bytes": sum(caches.values()), "cache_by_name": caches,
         "cache_quota": policy.cache_quota,
         "codex_thread_history_bytes": history_bytes,
+        "codex_thread_histories": histories,
+        "codex_thread_histories_partial": histories_partial,
+        "session_residue": sessions,
         "cache_partial": cache_partial,
         "cache_quota_exceeded": (True if sum(caches.values()) > policy.cache_quota
                                  else None if cache_partial else False),
@@ -8538,6 +8579,15 @@ def print_report(report: dict) -> None:
         if m.get("codex_thread_history_bytes") is not None:
             print("  Codex thread history  %s (reported only)"
                   % _fmt(m["codex_thread_history_bytes"]))
+        for history in m.get("codex_thread_histories") or ():
+            if os.path.basename(history["path"]) != "thread_history_1.sqlite":
+                print("  Codex thread history  %s (%s; reported only)"
+                      % (_fmt(history["bytes"]), history["path"]))
+        if m.get("codex_thread_histories_partial"):
+            print("  Codex thread history  inventory incomplete")
+        for name, row in (m.get("session_residue") or {}).items():
+            print("  %s sessions  at least %s (%d files; reported only)" %
+                  (name, _fmt(row["bytes"]), row["files"]))
         print("  temporary dirs        %s (%s); quota %s per agent"
               % (_fmt(m["tmp_bytes"]), m["tmp_root"], _fmt(m["tmp_quota"])))
         print("  shared caches         %s%s / %s (%s)%s"

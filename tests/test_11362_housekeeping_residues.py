@@ -10,6 +10,38 @@ from ameesh import housekeeping
 
 
 class ResidueMeasurements(unittest.TestCase):
+    def test_session_directories_are_reported_without_removal(self):
+        with tempfile.TemporaryDirectory() as home:
+            for root in ('.codex', '.dsh'):
+                path = os.path.join(home, root, 'sessions', 'session-123', 'log')
+                os.makedirs(os.path.dirname(path))
+                with open(path, 'wb') as stream:
+                    stream.write(b'session')
+            cfg = SimpleNamespace(state_dir=os.path.join(home, 'state'))
+            policy = housekeeping.Policy(tmp_root=os.path.join(home, 'tmp'),
+                                         cache_root=os.path.join(home, 'cache'))
+            with mock.patch.dict(os.environ, {'HOME': home}):
+                sessions = housekeeping.measure(cfg, policy)['session_residue']
+            self.assertEqual(set(sessions), {'codex', 'dsh'})
+            self.assertTrue(all(row['bytes'] > 0 for row in sessions.values()))
+            self.assertTrue(os.path.isfile(path))
+
+    def test_all_thread_histories_are_reported(self):
+        with tempfile.TemporaryDirectory() as home:
+            directory = os.path.join(home, '.codex')
+            os.makedirs(directory)
+            for name in ('thread_history_1.sqlite', 'thread_history_2.sqlite'):
+                with open(os.path.join(directory, name), 'wb') as stream:
+                    stream.write(b'history')
+            cfg = SimpleNamespace(state_dir=os.path.join(home, 'state'))
+            policy = housekeeping.Policy(tmp_root=os.path.join(home, 'tmp'),
+                                         cache_root=os.path.join(home, 'cache'))
+            with mock.patch.dict(os.environ, {'HOME': home}):
+                histories = housekeeping.measure(cfg, policy)['codex_thread_histories']
+            self.assertEqual({os.path.basename(row['path']) for row in histories},
+                             {'thread_history_1.sqlite', 'thread_history_2.sqlite'})
+            self.assertTrue(all(row['bytes'] == 7 for row in histories))
+
     def test_codex_thread_history_is_reported_without_deleting_it(self):
         with tempfile.TemporaryDirectory() as home:
             path = os.path.join(home, '.codex', 'thread_history_1.sqlite')
