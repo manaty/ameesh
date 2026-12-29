@@ -85,6 +85,25 @@ def _yaml(chemin):
     return yaml.safe_load(pathlib.Path(chemin).read_text(encoding="utf-8"))
 
 
+def _patroni_disponible():
+    """#11367 : find_spec seul voit un patroni cassé du toolcache partagé.
+
+    Le Python 3.12.15 du toolcache a chargé une _ctypes incomplète après un
+    pip install persistant de patroni==4.1.5 (« undefined symbol
+    _PyErr_SetLocaleString ») ; on éprouve donc l'import réel, comme le
+    générateur (`import patroni`), et la chaîne de validation complète.
+    """
+    if not (importlib.util.find_spec("psycopg")
+            or importlib.util.find_spec("psycopg2")):
+        return False
+    try:
+        import patroni  # noqa: F401
+        import patroni.config  # noqa: F401
+    except Exception:
+        return False
+    return True
+
+
 class EtcdHostsTest(unittest.TestCase):
     def setUp(self):
         self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="t6925-etcd-"))
@@ -159,10 +178,9 @@ class EtcdHostsTest(unittest.TestCase):
 
     @unittest.skipIf(yaml is None, "PyYAML absent")
     @unittest.skipUnless(
-        importlib.util.find_spec("patroni")
-        and (importlib.util.find_spec("psycopg") or importlib.util.find_spec("psycopg2")),
-        "module Patroni ou pilote psycopg absent (part psql) : saut déclaré "
-        "voulu en CI, validation Patroni jouée par les parts psycopg")
+        _patroni_disponible(),
+        "module Patroni inutilisable ou pilote psycopg absent (part psql) : "
+        "saut déclaré voulu en CI, validation Patroni jouée par les parts psycopg")
     def test_patroni_4_accepte_la_configuration_generee(self):
         self.assertEqual(self.generer("--tous").returncode, 0)
         fichiers = [str(self.sortie / n["nom"] / "patroni.yml")

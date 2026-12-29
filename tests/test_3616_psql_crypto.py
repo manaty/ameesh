@@ -33,6 +33,18 @@ class PsqlCryptoTest(unittest.TestCase):
         # Sans cet install, test_3536_notify_nexlink échoue en psql 2/16.
         self.assertIn(CRYPTO, _job(TESTS, "psql"))
 
+    def test_part_psql_installe_dans_un_venv_sous_runner_temp(self):
+        # #11367 (mesh-design #271207) : un pip install dans le Python de
+        # setup-python pollue le toolcache partagé des runners d'un run au
+        # suivant (patroni==4.1.5 y a cassé _ctypes sur 3.12.15) ; le job psql
+        # installe ses dépendances dans un venv sous $RUNNER_TEMP et le passe
+        # au pilote par PATH.
+        job = _job(TESTS, "psql")
+        self.assertIn('python -m venv "$RUNNER_TEMP/psql"', job)
+        self.assertIn('"$RUNNER_TEMP/psql/bin/python" -m pip install', job)
+        self.assertIn('PATH="$RUNNER_TEMP/psql/bin:$PATH"', job)
+        self.assertNotIn("python -m pip install", job)
+
     def test_venv_psycopg_controle_et_installe_cryptography(self):
         # Le venv cache doit être reconstruit s'il ne sait plus importer
         # cryptography : sinon un cache d'avant #3536 servirait la part.
