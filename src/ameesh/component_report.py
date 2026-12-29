@@ -1103,6 +1103,42 @@ def publish_probe(events, payload: dict, *, now: float) -> bool:
     return True
 
 
+def publish_local(db, cfg, *, now: float | None = None,
+                  canons=None, registry=None, probe_host=None) -> bool | None:
+    """#11377 : publie la sonde locale d'un hôte hors de la séquence staging.
+
+    Les VM de la séquence la publient par leur passage ``--reconcile`` ;
+    l'hôte du contrôleur n'a pas ce passage, et son login limité ne peut
+    écrire aucun événement (garde 0567). Son exécuteur d'agent appelle donc
+    cette publication seule : aucune réconciliation, aucun lot, aucun hold.
+    ``None`` sans geste : hôte de la séquence, classe inconnue ou registre
+    absent ; sinon le résultat de ``publish_probe``."""
+    from . import canon as canon_mod, component_probes, storage
+    host = getattr(cfg, "host", "") or ""
+    if not host:
+        return None
+    if canons is None:
+        canons = canon_mod.load_configured(cfg)
+    if host in topology_hosts(canons[:1]):
+        return None
+    if registry is None:
+        path = component_probes.registry_path()
+        if path is None:
+            return None
+        registry = dc.load_registry(path)
+    host_class = component_probes.host_class_of(
+        canons, host, classes=registry.host_classes())
+    if host_class is None:
+        return None
+    readings = local_observations(registry, host_class,
+                                  repo=component_probes.repository(),
+                                  probe_host=probe_host)
+    now = time.time() if now is None else now
+    return publish_probe(storage.of(db).events, probe_payload(
+        host, host_class, registry, readings,
+        action_warnings=component_probes.action_warnings(canons)), now=now)
+
+
 def _number(value) -> float | None:
     return float(value) if isinstance(value, (int, float)) \
         and not isinstance(value, bool) else None
@@ -1115,7 +1151,8 @@ def shared_observations(rows, registry: dc.Registry, topology, *,
     La plus récente par hôte, si elle a moins de ``PROBE_FRESH_S`` ; seuls
     les composants que **ce** registre donne à la classe de l'hôte sont
     gardés (un hôte resté sur une release antérieure peut en publier
-    d'autres)."""
+    d'autres). Un hôte hors de la séquence (#11377, l'hôte du contrôleur)
+    est lu à la classe qu'il publie, si ce registre la nomme."""
     newest = {}
     for row in rows or ():
         data = row.get("data") if isinstance(row, dict) else None
@@ -1128,7 +1165,13 @@ def shared_observations(rows, registry: dc.Registry, topology, *,
     for host, row in newest.items():
         ts = float(row.get("ts") or 0)
         entry = (topology or {}).get(host)
-        if now - ts > PROBE_FRESH_S or entry is None or not entry.host_class:
+        if entry is None:
+            published = row["data"].get("class")
+            host_class = published if isinstance(published, str) \
+                and published in registry.host_classes() else None
+        else:
+            host_class = entry.host_class
+        if now - ts > PROBE_FRESH_S or not host_class:
             continue
         if warnings_by_host is not None:
             warnings = row["data"].get("action_warnings")
@@ -1140,7 +1183,7 @@ def shared_observations(rows, registry: dc.Registry, topology, *,
                     and w.get("code") == "project-action-unsupported"
                     and all(isinstance(w.get(k), str) or (k == "version" and k in w
                                                          and w[k] is None) for k in keys)]
-        carried = {c.name for c in registry.for_host_class(entry.host_class)}
+        carried = {c.name for c in registry.for_host_class(host_class)}
         readings = (row.get("data") or {}).get("readings")
         observations = {}
         for name, item in (readings if isinstance(readings, dict) else {}).items():
@@ -1313,7 +1356,8 @@ def report_from_db(db, cfg, *, now: float | None = None, registry=None,
     warnings_by_host = {}
     host = getattr(cfg, "host", "") or ""
     if local and host:
-        host_class = component_probes.host_class_of(canons, host)
+        host_class = component_probes.host_class_of(
+            canons, host, classes=registry.host_classes())
         if host_class is not None:
             here = (host, local_observations(
                 registry, host_class, repo=component_probes.repository()))
