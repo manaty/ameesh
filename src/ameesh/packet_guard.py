@@ -327,8 +327,8 @@ def lifted(db, declaration, repo: str, target: str) -> dict | None:
 
     L'exception `incident` (canon §11 bis : cible rouge) tombe dès qu'une
     tête de la cible est **entièrement** verte après sa déclaration
-    (`ci.green_since` : chaque workflow suivi conclu `success` sur cette
-    tête, aucun en cours ni absent). Le vert acquis reste acquis : une tête
+    (`ci.green_since` : chacun de ses workflows conclu `success`, aucun en
+    cours, et tout workflow rouge avant elle rejoué vert sur elle). Le vert acquis reste acquis : une tête
     rouge ultérieure ne réactive pas l'exception levée. Le lot redevient
     candidat au paquet suivant ; il ne reste plus hors de tout paquet jusqu'à
     un nouveau gel (#11305, #11270).

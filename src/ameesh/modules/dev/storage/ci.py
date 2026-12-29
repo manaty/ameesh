@@ -388,9 +388,13 @@ class CiResults(DevDomain, interface.CiResults):
             """ % (FOLLOWS_BASE, RUN_COLUMNS, FOLLOWS_BASE), (json.dumps(sorted(branches)),))
 
     def green_since(self, repo, branch, since_ts) -> dict | None:
-        # #11345 : les workflows suivis sont ceux que le veilleur a relevés
-        # sur la branche autour de la déclaration (il ne relève que ceux-là) ;
-        # une tête n'est verte que si chacun y est conclu `success`.
+        # #11345 : l'exigence est figée par tête candidate. Une tête H est
+        # verte si chacun de SES workflows y est conclu `success` et si tout
+        # workflow rouge sur la branche juste avant H (dernière conclusion
+        # avant la première exécution de H) a été rejoué vert sur H. Un
+        # workflow apparu après H ne la requalifie pas (le vert acquis reste
+        # acquis) ; un workflow vert avant H et absent de H (filtré par
+        # chemins) ne la retient pas.
         rows = self.db.query(
             """
             WITH runs AS (
@@ -403,33 +407,47 @@ class CiResults(DevDomain, interface.CiResults):
                        >= to_timestamp(%%s) - make_interval(days => %%s)
                    AND %s
             ),
-            required AS (
-                SELECT coalesce(array_agg(DISTINCT workflow), '{}') AS names FROM runs
-            ),
             latest AS (
                 SELECT DISTINCT ON (head_sha, workflow)
                        head_sha, workflow, status, run_id, concluded_at
                   FROM runs
                  ORDER BY head_sha, workflow, run_id DESC
+            ),
+            heads AS (
+                SELECT head_sha,
+                       (SELECT min(x.run_id) FROM runs x
+                         WHERE x.head_sha = latest.head_sha) AS first_id,
+                       array_agg(workflow) AS names,
+                       max(concluded_at) AS green_at,
+                       (array_agg(run_id ORDER BY concluded_at DESC, run_id DESC))[1]
+                           AS run_id,
+                       (array_agg(workflow ORDER BY concluded_at DESC, run_id DESC))[1]
+                           AS workflow
+                  FROM latest
+                 GROUP BY head_sha
+                HAVING bool_and(status = 'success' AND concluded_at IS NOT NULL)
+                   AND max(concluded_at) > to_timestamp(%%s)
             )
-            SELECT head_sha,
-                   extract(epoch from max(concluded_at))::float8 AS concluded_ts,
-                   (array_agg(run_id ORDER BY concluded_at DESC, run_id DESC))[1] AS run_id,
-                   (array_agg(workflow ORDER BY concluded_at DESC, run_id DESC))[1]
-                       AS workflow
-              FROM latest
-             GROUP BY head_sha
-            HAVING bool_and(status = 'success' AND concluded_at IS NOT NULL)
-               AND array_agg(workflow) @> (SELECT names FROM required)
-               AND max(concluded_at) > to_timestamp(%%s)
-             ORDER BY concluded_ts, head_sha
+            SELECT h.head_sha, h.run_id, h.workflow,
+                   extract(epoch from h.green_at)::float8 AS concluded_ts
+              FROM heads h
+             WHERE NOT EXISTS (
+                   SELECT 1
+                     FROM (SELECT DISTINCT ON (p.workflow) p.workflow, p.status
+                             FROM runs p
+                            WHERE p.run_id < h.first_id
+                              AND p.status IN ('success', 'failure')
+                            ORDER BY p.workflow, p.run_id DESC) prev
+                    WHERE prev.status = 'failure'
+                      AND NOT (prev.workflow = ANY (h.names)))
+             ORDER BY h.green_at, h.head_sha
              LIMIT 1
             """ % FOLLOWS_BASE,
             (str(repo), str(branch), float(since_ts), int(self.GREEN_WINDOW_D),
              float(since_ts)))
         return dict(rows[0]) if rows else None
 
-    #: #11345 : jours relus avant la déclaration pour nommer les workflows suivis
+    #: #11345 : jours relus avant la déclaration pour trouver les workflows rouges
     GREEN_WINDOW_D = 7
 
     # -- #845 : garde de la CI (runners et file) ---------------------------

@@ -7707,15 +7707,17 @@ class CiResults(Domain):
     @abc.abstractmethod
     def green_since(self, repo: str, branch: str, since_ts: float) -> dict | None:
         """#11345 : la première tête de `branch` (dépôt `repo`) entièrement
-        verte après `since_ts`, ou None. Sur une même tête, la dernière
-        exécution de chaque workflow suivi doit être conclue `success`, et la
-        dernière de ces conclusions postérieure à `since_ts` ; un workflow en
-        cours, annulé, rouge ou absent (suivi sur la branche dans les
-        `GREEN_WINDOW_D` jours avant `since_ts` ou depuis) écarte la tête. Les
-        exécutions de pull request et les dispatchs d'une suite qui ne suit pas
-        la base ne comptent pas. Rend `{head_sha, run_id, workflow,
-        concluded_ts}` : un vert acquis reste acquis, une tête rouge ultérieure
-        ne l'efface pas."""
+        verte après `since_ts`, ou None. L'exigence est figée par tête : sur
+        cette tête, la dernière exécution de chacun de ses workflows est
+        conclue `success` (aucune en cours, annulée ou rouge), la dernière de
+        ces conclusions est postérieure à `since_ts`, et tout workflow rouge sur
+        la branche avant sa première exécution (relu jusqu'à `GREEN_WINDOW_D`
+        jours avant `since_ts`) y a été rejoué vert. Un workflow apparu après
+        cette tête ne la disqualifie pas, un workflow vert avant elle et absent
+        d'elle (filtré par chemins) ne la retient pas. Les exécutions de pull
+        request et les dispatchs d'une suite qui ne suit pas la base ne
+        comptent pas. Rend `{head_sha, run_id, workflow, concluded_ts}` : un
+        vert acquis reste acquis, une tête rouge ultérieure ne l'efface pas."""
 
     @abc.abstractmethod
     def head_replaced(self, repo: str, branch: str, head_sha: str, run_id: int) -> bool:

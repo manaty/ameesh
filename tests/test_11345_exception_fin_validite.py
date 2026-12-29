@@ -159,6 +159,25 @@ class GreenSinceTest(PgTestCase):
         self.assertEqual(found["run_id"], last)
         self.assertGreater(found["concluded_ts"], self.since)
 
+    def test_a_workflow_added_after_the_green_head_keeps_the_lift(self):
+        """B #59507 : A verte sur tests.yml lève l'exception ; B ajoute
+        contract.yml, rouge ou en cours : A reste la preuve."""
+        self.run_on("1", "tests.yml", "failure")
+        self.run_on("2", "tests.yml", "success")
+        self.assertEqual(self.green()["head_sha"], "2" * 40)
+        self.run_on("3", "tests.yml", "success")
+        self.run_on("3", "contract.yml", "failure")
+        self.run_on("4", "contract.yml")
+        self.assertEqual(self.green()["head_sha"], "2" * 40)
+
+    def test_a_green_path_filtered_workflow_absent_from_the_head_does_not_hold(self):
+        """B #59507 : un workflow vert avant la tête et filtré par chemins sur
+        elle ne l'empêche pas de prouver le retour au vert."""
+        self.run_on("1", "ui.yml", "success")
+        self.run_on("1", "tests.yml", "failure")
+        self.run_on("2", "tests.yml", "success")
+        self.assertEqual(self.green()["head_sha"], "2" * 40)
+
     def test_green_before_the_declaration_or_elsewhere_does_not_count(self):
         self.run_on("2", "tests.yml", "success")
         self.run_on("4", "tests.yml", "success", repo="owner/autre")
