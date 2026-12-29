@@ -12,6 +12,18 @@ en sortie. Un jour se ferme par un seul constat (`EVENT`), demande déposée ou
 motif d'absence ; un second passage le même jour ne dépose rien, et un hôte
 éteint à l'heure dite rattrape au premier passage (le créneau échu le plus
 récent, jamais un créneau supposé).
+
+Remplacement et reprise : une seule demande prod-go/1 reste ouverte par
+projet. La demande précédente d'un même demandeur est retirée par lui
+(`decisions.withdraw`), puis la nouvelle est déposée et le constat du jour
+écrit dans la même transaction, sous le verrou du projet prod-go/1 : une
+interruption ne laisse ni deux demandes ouvertes, ni un jour clos sans
+demande, ni une demande sans constat. Une demande en attente d'un autre
+demandeur ne peut être retirée que par celui-ci : la passe la lui demande
+(une fois, clé d'idempotence) et ne dépose rien tant qu'elle reste ouverte.
+`decisions.ask(supersedes=...)` reste réservé au remplacement signé d'une
+décision répondue ; le remplacement d'une demande en attente est le retrait
+structuré de celle-ci (`withdrawn`), jamais un simple texte.
 """
 from __future__ import annotations
 
@@ -22,8 +34,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-#: le constat d'un jour, un par projet et par créneau (`object` = DAY_KEY)
-EVENT = "prod_request.day"
+#: le constat d'un jour, un par projet et par créneau (`object` = day_key) ;
+#: le type d'événement suit la contrainte `ameesh_events_type_check`
+EVENT = "prod.request.day"
 
 #: les motifs d'absence de demande (critère 4 du lot)
 NOTHING_NEW = "rien de nouveau"
@@ -86,15 +99,15 @@ class Plan:
     reason: str = ""
     detail: str = ""
     candidate: Candidate | None = None
-    supersedes: tuple[int, ...] = ()
+    replaces: tuple[int, ...] = ()
 
     def line(self, project: str) -> str:
         """La ligne du bilan pour ce jour."""
         if self.action == "ask":
             text = "%s %s : demande de prod %s" % (project, self.day,
                                                    self.candidate.version)
-            if self.supersedes:
-                text += ", remplace %s" % ", ".join("#%d" % i for i in self.supersedes)
+            if self.replaces:
+                text += ", remplace %s" % ", ".join("#%d" % i for i in self.replaces)
             return text
         if self.action == "skip":
             return "%s %s : pas de demande de prod, %s%s" % (
@@ -123,7 +136,7 @@ def decide(setting, now: float, closed_days, facts: Facts) -> Plan:
         return Plan("skip", day, NOTHING_NEW, "demande #%d déjà ouverte pour %s"
                     % (int(same[0]["id"]), newest.version), candidate=newest)
     older = tuple(sorted(int(p["id"]) for p in facts.pending))
-    return Plan("ask", day, candidate=newest, supersedes=older)
+    return Plan("ask", day, candidate=newest, replaces=older)
 
 
 # --------------------------------------------------------------------------
@@ -276,7 +289,7 @@ def change_lines(release, sha: str, base: str, limit: int = 30) -> tuple[list[st
 
 
 def question(project: str, branch: str, candidate: Candidate, *, changes, ahead,
-             migrations, rollback, until: float, supersedes=()) -> str:
+             migrations, rollback, until: float, replaces=()) -> str:
     proof = candidate.proof
     attested = proof.get("attested_ts")
     stamp = (datetime.fromtimestamp(attested, timezone.utc).strftime("%d/%m %H:%MZ")
@@ -294,9 +307,13 @@ def question(project: str, branch: str, candidate: Candidate, *, changes, ahead,
              "", "Preuves de staging : attesté par %s le %s (lot #%s, note %s) ; %s ; "
              "migrations staging %s." % (proof.get("actor") or "?", stamp, candidate.lot,
                                          proof.get("event"), runs or "?", staged)]
-    if supersedes:
-        lines += ["", "Remplace la demande %s (supersedes)."
-                  % ", ".join("#%d" % i for i in supersedes)]
+    if replaces:
+        if len(replaces) == 1:
+            replaced = "Remplace la demande #%d (retirée" % replaces[0]
+        else:
+            replaced = "Remplace les demandes %s (retirées" % ", ".join(
+                "#%d" % i for i in replaces)
+        lines += ["", replaced + " ; une seule demande ouverte par projet)."]
     lines += ["",
               "prod-go/1 project=%s sha=%s version=release-%s deploy=a migrations=%s "
               "merge=a until=%s" % (project, candidate.sha, candidate.version,
@@ -383,12 +400,12 @@ def run_project(cfg, db, release, doc, *, now: float, provider=None,
         record(db, name, plan, version=plan.candidate.version if plan.candidate else None)
         return {"project": name, "action": "skip", "day": day, "line": plan.line(name)}
     candidate = plan.candidate
-    lot = go_lot(db, release, provider, name, candidate)
     # le demandeur est le destinataire des rapports de release du projet
     requester = release.report
     if not requester:
         raise ValueError("release.projects.%s.report: no requester for the prod request"
                          % name)
+    lot = go_lot(db, release, provider, name, candidate)
     rollback = served_revisions(db, lot)
     if rollback is None:
         # garde du lot : la révision de retour arrière n'est jamais supposée
@@ -397,39 +414,97 @@ def run_project(cfg, db, release, doc, *, now: float, provider=None,
             text = ("%s : noter sur ce lot la ligne rollback=<service>:<révision>,... des "
                     "révisions servies en prod de %s (lecture Cloud Run) ; la demande "
                     "de go part dès cette note." % (ROLLBACK_ASKED, name))
-            work.note(db, lot, text, actor=work.SYSTEM_SENDER)
+            # courrier d'abord, clé d'idempotence : une interruption entre le
+            # courrier et la note rejoue le même courrier, jamais un doublon
             mail.send(db, work.SYSTEM_SENDER, release.staging_handoff, text,
-                      work_item_id=str(lot))
+                      work_item_id=str(lot),
+                      idempotency_key="prod-request-rollback:%d" % lot)
+            work.note(db, lot, text, actor=work.SYSTEM_SENDER)
         return {"project": name, "action": "wait-rollback", "day": day, "lot": lot}
     base = "refs/remotes/%s/%s" % (release.remote, branch)
     changes, ahead = change_lines(release, candidate.sha, base)
+    migrations = migration_lines(release, provider, candidate.sha, base)
     until = now + prod_go.max_hours(cfg) * 3600 - 300
-    superseded = []
-    for old in facts.pending:
-        if old.get("requester") == requester:
-            decisions.withdraw(cfg, db, old["id"], requester=requester,
-                               why="remplacée par la demande de %s (#11406)"
-                               % candidate.version, now=now)
-            superseded.append(old["id"])
-        else:
-            mail.send(db, work.SYSTEM_SENDER, str(old.get("requester") or requester),
-                      "Demande de prod #%d (%s) remplacée par celle de %s (lot #%d) : "
-                      "la retirer (ameesh decide withdraw %d)."
-                      % (old["id"], old.get("version"), candidate.version, lot, old["id"]),
-                      work_item_id=str(lot))
-    text = question(name, branch, candidate, changes=changes, ahead=ahead,
-                    migrations=migration_lines(release, provider, candidate.sha, base),
-                    rollback=rollback, until=until, supersedes=plan.supersedes)
-    view = decisions.ask(
-        cfg, db, requester=requester, question=text, lot=str(lot),
-        options=("a=go complet : migrations, déploiement et fusion de release-%s"
-                 % candidate.version, "b=pas de prod"),
-        recommend="a", why="version la plus récente attestée en staging",
-        urgent=True, due_ts=until, needs_signature=True, now=now)
-    record(db, name, plan, version=candidate.version, lot=lot, decision=view.get("id"),
-           withdrawn=superseded)
-    return {"project": name, "action": "ask", "day": day, "lot": lot,
-            "decision": view.get("id"), "line": plan.line(name)}
+    why = "remplacée par la demande de %s (#11406)" % candidate.version
+    # Le retrait des demandes précédentes, le dépôt de la nouvelle et le
+    # constat du jour sont UNE transaction, sous le verrou du projet prod-go/1
+    # (le même que `decisions.ask`) : une interruption avant le commit ne
+    # laisse ni jour clos sans demande, ni demande sans jour, ni deux
+    # demandes ouvertes ; une interruption après commit laisse les trois.
+    with db.transaction() as tx:
+        tx.query("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                 ("prod-go/1:%s" % name,))
+        if closed_days(tx, name, day):
+            return {"project": name, "action": "done", "day": day}
+        current = pending_requests(tx, name, now)
+        same = [p for p in current if p.get("sha") == candidate.sha]
+        withdrawn = []
+        if same:
+            # une demande pour ce commit est apparue entre la lecture et le
+            # verrou : ne pas en doubler le dépôt ; retirer seulement nos
+            # demandes d'une autre version (hygiène « une seule ouverte »)
+            for old in sorted((p for p in current
+                               if p.get("requester") == requester
+                               and p.get("sha") != candidate.sha),
+                              key=lambda p: int(p["id"])):
+                decisions.withdraw(cfg, tx, int(old["id"]), requester=requester,
+                                   why=why, now=now)
+                withdrawn.append(int(old["id"]))
+            done = Plan("skip", day, NOTHING_NEW,
+                        "demande #%d déjà ouverte pour %s"
+                        % (int(same[0]["id"]), candidate.version), candidate=candidate)
+            record(tx, name, done, version=candidate.version, withdrawn=withdrawn)
+            return {"project": name, "action": "skip", "day": day,
+                    "line": done.line(name)}
+        own = [p for p in current if p.get("requester") == requester]
+        foreign = [p for p in current if p.get("requester") != requester]
+        for old in sorted(own, key=lambda p: int(p["id"])):
+            decisions.withdraw(cfg, tx, int(old["id"]), requester=requester,
+                               why=why, now=now)
+            withdrawn.append(int(old["id"]))
+        if foreign:
+            # Seul le demandeur titulaire peut retirer sa demande : lui écrire
+            # (clé d'idempotence : un seul courrier par demande et version) et
+            # ne rien déposer tant qu'elle reste ouverte. Le jour n'est pas
+            # clos : le passage suivant, une fois le retrait fait, déposera.
+            for old in sorted(foreign, key=lambda p: int(p["id"])):
+                holder = str(old.get("requester") or "")
+                if holder:
+                    mail.send(
+                        tx, work.SYSTEM_SENDER, holder,
+                        "Demande de prod #%d (%s) encore ouverte pour %s ; %s (%s) est "
+                        "attestée en staging et la remplace (une seule demande ouverte "
+                        "par projet). Retirez-la (ameesh decide withdraw %d) ou déposez "
+                        "la demande pour %s ; la passe quotidienne (#11406) ne crée "
+                        "aucune seconde demande et reprendra dès son retrait."
+                        % (int(old["id"]), old.get("version"), name, candidate.version,
+                           candidate.sha, int(old["id"]), candidate.version),
+                        work_item_id=(str(old.get("lot")) if old.get("lot") is not None
+                                      else None),
+                        idempotency_key="prod-request-replace:%s:%d:%s"
+                                        % (name, int(old["id"]), candidate.sha))
+            pending_ids = sorted(int(p["id"]) for p in foreign)
+            holders = ", ".join(sorted({str(p.get("requester") or "?")
+                                        for p in foreign}))
+            line = ("%s %s : remplacement en attente, demande(s) %s encore ouverte(s) "
+                    "chez %s ; retrait demandé"
+                    % (name, day, ", ".join("#%d" % i for i in pending_ids), holders))
+            return {"project": name, "action": "wait-holder", "day": day,
+                    "pending": pending_ids, "withdrawn": withdrawn, "line": line}
+        plan = Plan("ask", day, candidate=candidate, replaces=tuple(withdrawn))
+        text = question(name, branch, candidate, changes=changes, ahead=ahead,
+                        migrations=migrations, rollback=rollback, until=until,
+                        replaces=tuple(withdrawn))
+        view = decisions.ask(
+            cfg, tx, requester=requester, question=text, lot=str(lot),
+            options=("a=go complet : migrations, déploiement et fusion de release-%s"
+                     % candidate.version, "b=pas de prod"),
+            recommend="a", why="version la plus récente attestée en staging",
+            urgent=True, due_ts=until, needs_signature=True, now=now)
+        record(tx, name, plan, version=candidate.version, lot=lot, decision=view.get("id"),
+               withdrawn=withdrawn)
+        return {"project": name, "action": "ask", "day": day, "lot": lot,
+                "decision": view.get("id"), "line": plan.line(name)}
 
 
 def run(cfg, db, *, now: float | None = None, project: str | None = None,

@@ -119,6 +119,24 @@ class SignedExportTest(fixtures._Base):
         with self.assertRaisesRegex(decisions.DecisionError, 'already pending.*#%s' % first['id']):
             self.production()
 
+    def test_ask_rejects_a_second_open_prod_go_for_the_project_even_other_sha(self):
+        # #11406 : une seule demande prod-go/1 ouverte par projet, quel que
+        # soit le SHA ; le remplacement passe par le retrait puis un nouveau dépôt
+        options = ['%s=%s' % (o['key'], o['label']) for o in OPTIONS]
+        first = self.production()
+        other = question(self.now).replace(SHA, 'b' * 40)
+        with self.assertRaisesRegex(decisions.DecisionError,
+                                    'already pending.*#%s' % first['id']):
+            self.ask(question=other, options=options)
+        rows = self.db.query(
+            "SELECT id FROM agent_mailbox WHERE kind = 'request' AND delivered_at IS NULL")
+        self.assertEqual([row['id'] for row in rows], [first['id']])
+        decisions.withdraw(self.cfg, self.db, first['id'], requester='orch')
+        second = self.ask(question=other, options=options)
+        self.assertEqual(second['state'], 'pending')
+        self.assertEqual(second['supersedes'], None)
+        self.assertIsNone(decisions.get(self.db, first['id'])['superseded_by'])
+
     def test_go_lot_requires_a_valid_declaration_at_ask(self):
         # #11164 : refusé au dépôt, jamais après la signature (#267347)
         options = ['%s=%s' % (o['key'], o['label']) for o in OPTIONS]
