@@ -1297,9 +1297,14 @@ def _slo_breach(alert: dict, *, level: int | None = None,
                 "SLO clock — only a pilot's hold does" % (lot, v.noun))
     desk = desk or _desk_label(alert)
     if alert.get("critical"):
-        move += ("; the %s is P1: the avatar handles it with the auditor (canon §9, "
-                 "niveau 4), and no SLO delay is notified to the owner — nothing waits "
-                 "for a human that an agent can do" % v.noun)
+        # #11346 : `work fire` refuse l'auditeur et l'avatar (fire.py, sans
+        # `auditor=True`) ; le texte nomme le pilote pour le feu et la fusion,
+        # sinon l'auditeur tente le feu, est refusé et fusionne sans feu.
+        move += ("; the %s is P1: the pilot gives the fire and merges (ameesh work "
+                 "fire, merge) — the avatar and the auditor chase the pilot and do "
+                 "not fire or merge themselves (canon §9, niveau 4), and no SLO delay "
+                 "is notified to the owner — nothing waits for a human that an agent "
+                 "can do" % v.noun)
     return "%s Expected action: %s." % (head, _with_desk(move, desk))
 
 

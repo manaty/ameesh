@@ -135,7 +135,7 @@ class AvatarBriefFallbackTest(PgTestCase):
         self.assertEqual(self.mails("avatar-essai"), [])
         [mail] = self.mails("bureau")
         self.assertIn("bureau or auditor", mail["body"])
-        self.assertIn("the bureau handles it with the auditor", mail["body"])
+        self.assertIn("the bureau and the auditor chase the pilot", mail["body"])
         self.assertNotIn("avatar-essai", mail["body"])
         # le pilote et l'auditeur restent destinataires du palier
         self.assertEqual(len(self.mails("auditeur")), 1)
@@ -156,7 +156,7 @@ class AvatarBriefFallbackTest(PgTestCase):
         self.assertEqual(self.mails("bureau"), [])
         [entry] = fil.transport_for(self.cfg).read(fil.ThreadRef("ameesh", self.lot))
         self.assertIn("bureau or auditor", entry.text)
-        self.assertIn("the bureau handles it with the auditor", entry.text)
+        self.assertIn("the bureau and the auditor chase the pilot", entry.text)
         self.assertNotIn("avatar-essai", entry.text)
         self.assertIn("bureau", entry.recipient)
 
@@ -193,8 +193,8 @@ class DeskNamesTest(unittest.TestCase):
                  "value": 9000, "threshold": 3600}
         text = alert_briefs._slo_breach(alert, desk="bureau")
         self.assertIn("bureau or auditor", text)
-        self.assertIn("the bureau handles it with the auditor", text)
-        self.assertNotIn("the avatar handles it", text)
+        self.assertIn("the bureau and the auditor chase the pilot", text)
+        self.assertNotIn("the avatar and the auditor chase", text)
 
 
 class EscalationLabelTest(unittest.TestCase):
@@ -209,8 +209,8 @@ class EscalationLabelTest(unittest.TestCase):
         out = alert_briefs._slo_briefs(alert, rows, ["pilot"], set(), [], set(),
                                         avatar_names=["bureau"])
         for text in out.values():
-            self.assertIn("the bureau handles it with the auditor", text)
-            self.assertNotIn("the avatar-essai handles it", text)
+            self.assertIn("the bureau and the auditor chase the pilot", text)
+            self.assertNotIn("the avatar-essai and the auditor chase", text)
         self.assertIn("pilot", out)
 
     def test_dead_legacy_target_is_not_named_as_handler(self):
@@ -220,5 +220,5 @@ class EscalationLabelTest(unittest.TestCase):
                  "value": 9000, "threshold": 3600}
         rows = {"avatar-essai": {"status": "stopped"}, "auditeur": {"status": "idle"}}
         out = alert_briefs._slo_briefs(alert, rows, [], set(), ["auditeur"], set())
-        self.assertIn("the avatar handles it with the auditor", out["auditeur"])
-        self.assertNotIn("the avatar-essai handles it", out["auditeur"])
+        self.assertIn("the avatar and the auditor chase the pilot", out["auditeur"])
+        self.assertNotIn("the avatar-essai and the auditor chase", out["auditeur"])
