@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """User residue measurements must not remove harness-owned databases."""
 import os
+import json
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -10,6 +11,42 @@ from ameesh import housekeeping
 
 
 class ResidueMeasurements(unittest.TestCase):
+    def test_rootless_docker_root_is_only_measured(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, 'cache')
+            with open(path, 'wb') as stream:
+                stream.write(b'data')
+            runtime = mock.Mock(binary='docker', timeout=1)
+            runtime.rootless.return_value = True
+            runtime.run.return_value = SimpleNamespace(returncode=0, stdout=json.dumps(root))
+            measured = housekeeping.docker_residue_inventory(runtime)
+            self.assertEqual(measured['path'], root)
+            self.assertGreater(measured['bytes'], 0)
+            self.assertIsNotNone(measured['oldest_mtime'])
+            self.assertTrue(measured['partial'])
+            self.assertTrue(os.path.exists(path))
+            runtime.rootless.return_value = False
+            self.assertIsNone(housekeeping.docker_residue_inventory(runtime))
+
+    def test_session_binding_is_reported_only_when_unambiguous(self):
+        with tempfile.TemporaryDirectory() as home:
+            ident = '01234567-89ab-cdef-0123-456789abcdef'
+            path = os.path.join(home, '.codex', 'sessions', '2026', '12', '29',
+                                'rollout-date-' + ident + '.jsonl')
+            os.makedirs(os.path.dirname(path))
+            with open(path, 'wb') as stream:
+                stream.write(b'log')
+            cfg = SimpleNamespace(state_dir=os.path.join(home, 'state'))
+            policy = housekeeping.Policy(tmp_root=os.path.join(home, 'tmp'),
+                                         cache_root=os.path.join(home, 'cache'))
+            with mock.patch.dict(os.environ, {'HOME': home}):
+                bindings = [{'session_id': ident, 'work_item_id': 123}]
+                entry = housekeeping.measure(cfg, policy, session_bindings=bindings)['session_residue']['codex']['entries'][0]
+                self.assertEqual((entry['session_id'], entry['lot']), (ident, 123))
+                bindings.append({'session_id': ident, 'work_item_id': 456})
+                entry = housekeeping.measure(cfg, policy, session_bindings=bindings)['session_residue']['codex']['entries'][0]
+                self.assertIsNone(entry['lot'])
+
     def test_pip_backups_and_incidents_are_reported(self):
         with tempfile.TemporaryDirectory() as home:
             for path in ('.cache/pip/item', 'backups/mesh-avant-test.dump',
