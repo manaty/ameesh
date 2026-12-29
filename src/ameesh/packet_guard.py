@@ -270,6 +270,7 @@ def declarations(db, lot) -> list[dict]:
         if parsed is None:
             continue
         parsed["id"] = int(event.get("id") or 0)
+        parsed["created_ts"] = event.get("created_ts")
         out.append(parsed)
     return sorted(out, key=lambda row: row["id"], reverse=True)
 
@@ -300,8 +301,73 @@ def declared_in(events, sha) -> dict | None:
         parsed = _parse(event.get("note") or "")
         if parsed is not None and parsed["sha"] == wanted:
             parsed["id"] = int(event.get("id") or 0)
+            parsed["created_ts"] = event.get("created_ts")
             found = parsed
     return found
+
+
+def target_runs(db, repo: str, target: str) -> list[dict] | None:
+    """#11345 : les exécutions conclues de la dernière tête de la cible
+    (`ci.latest_concluded`, la source qui ouvre les incidents de cible rouge,
+    #1681), pour ce dépôt seul. None si la lecture échoue ou si le dépôt est
+    inconnu : rien ne prouve alors le retour au vert."""
+    key = (repo or "").strip().lower()
+    name = branch_of(target)
+    if db is None or not key or not name:
+        return None
+    from . import storage
+    try:
+        rows = storage.of(db).ci.latest_concluded([name])
+        return [dict(row) for row in rows or ()
+                if str(row.get("repo") or "").strip().lower() == key]
+    except Exception:  # noqa: BLE001 - un relevé illisible ne prouve aucun vert
+        return None
+
+
+def lifted(declaration, runs) -> dict | None:
+    """#11345 : la fin de validité d'une exception `incident`, ou None.
+
+    L'exception `incident` (canon §11 bis : cible rouge) tombe dès qu'une
+    exécution complète de la cible est verte **après** sa déclaration : la
+    dernière tête conclue de la cible a tous ses workflows suivis conclus
+    `success`, et le dernier de ces verts est postérieur à la déclaration. Le
+    lot redevient alors candidat au paquet suivant ; il ne reste plus hors de
+    tout paquet jusqu'à un nouveau gel (#11305, #11270).
+
+    `unblock` (déblocage de la CI) ne dépend pas de la couleur de la cible :
+    il n'expire jamais ici. Une déclaration sans date, un relevé absent ou
+    illisible, un workflow rouge, en cours ou sans conclusion gardent
+    l'exception (aucun vert deviné)."""
+    if not declaration or declaration.get("exception") != "incident":
+        return None
+    try:
+        since = float(declaration.get("created_ts"))
+    except (TypeError, ValueError):
+        return None
+    chosen = list(runs or ())
+    if not chosen:
+        return None
+    if any(run.get("status") != "success" or run.get("concluded_ts") is None
+           for run in chosen):
+        return None
+    green = max(float(run["concluded_ts"]) for run in chosen)
+    if green <= since:
+        return None
+    latest = max(chosen, key=lambda run: float(run["concluded_ts"]))
+    return {"head_sha": str(latest.get("head_sha") or ""),
+            "run_id": int(latest.get("run_id") or 0),
+            "workflow": str(latest.get("workflow") or ""),
+            "concluded_ts": green, "declared_ts": since}
+
+
+def lifted_why(declaration, lift) -> str:
+    """Le motif lisible d'une exception `incident` levée par le vert (#11345)."""
+    return ("exception incident declared on %s lifted: target green again at "
+            "head %s (run %s %s) after the declaration — the lot goes through "
+            "the next packet (§11 bis)"
+            % (str((declaration or {}).get("sha") or "?")[:12],
+               (lift.get("head_sha") or "?")[:12], lift.get("workflow") or "?",
+               lift.get("run_id") or "?"))
 
 
 def declare(db, lot, exception: str, reason: str, sha: str, *, actor: str = "") -> dict:
@@ -394,6 +460,15 @@ def check_merge(db, lot, source, target, sha, *, exception: str = "", reason: st
         return {"allowed": True, **declare(db, lot, exception, reason, sha, actor=actor)}
     found = declared(db, lot, sha)
     if found is not None:
+        # #11345 : une exception `incident` relue ne vaut plus quand la cible
+        # est redevenue verte après elle ; le lot passe par le paquet suivant.
+        # Une exception explicite (ci-dessus) est un geste nouveau, daté de
+        # maintenant : elle n'est pas concernée.
+        lift = (lifted(found, target_runs(db, repo, target_name))
+                if found["exception"] == "incident" else None)
+        if lift is not None:
+            raise PacketGuardError("%s; %s" % (
+                lifted_why(found, lift), _merge_refusal(source_name, target_name)))
         return {"allowed": True, "exception": found["exception"],
                 "reason": found["reason"], "declared": True, "journaled": True}
     raise PacketGuardError(_merge_refusal(source_name, target_name))

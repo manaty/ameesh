@@ -1152,6 +1152,10 @@ def inventory(db, project, *, repo: str, clone, target: str | None = None,
     packet_exceptions: dict[int, list[dict]] = {}
     for event in exception_events:
         packet_exceptions.setdefault(int(event["work_item_id"]), []).append(event)
+    # #11345 : la couleur de la cible, lue une fois, ne sert qu'à lever une
+    # exception `incident` ; illisible, elle ne lève rien (statu quo).
+    green_runs = packet_guard.target_runs(db, _migration_repo(project, repo),
+                                          target_branch)
     # #4144 : même vérité que `work show`, y compris les prérequis hors qa.
     # Une panne de lecture ne doit jamais transformer un lot bloqué en prêt.
     try:
@@ -1214,7 +1218,8 @@ def inventory(db, project, *, repo: str, clone, target: str | None = None,
             marks=[m for m in marks.get(lot, []) if not _names_remise(m, shas)],
             cfg=cfg, canons=canons, pilot_hold=holds.get(lot),
             hold_override=overrides.get(lot, ""),
-            packet_exceptions=packet_exceptions.get(lot, ())))
+            packet_exceptions=packet_exceptions.get(lot, ()),
+            target_runs=green_runs))
     _apply_remises(db, candidates, {int(row["id"]): row for row in rows}, marks,
                    remises, remise_error, where=where, package_base=package_base,
                    cfg=cfg, canons=canons)
@@ -1510,7 +1515,8 @@ def _packet_order(by_id: dict[int, dict]) -> list[int]:
 def _candidate(db, row: dict, *, target_branch: str, tips: dict, where: str,
                package_base: str, marks: list[dict], cfg=None,
                canons=None, pilot_hold: dict | None = None,
-               hold_override: str = "", packet_exceptions=()) -> dict:
+               hold_override: str = "", packet_exceptions=(),
+               target_runs=None) -> dict:
     """Un lot : tête publiée, gel, classe, porte des avis, essai de fusion.
 
     `packet_exceptions` : les événements du journal portant le marqueur
@@ -1556,6 +1562,7 @@ def _candidate(db, row: dict, *, target_branch: str, tips: dict, where: str,
         "hold_override": "",
         # #6893 : l'exception de paquet déclarée sur la tête gelée, s'il y en a
         "packet_exception": None,
+        "packet_exception_lifted": None,
     }
     if pilot_hold:
         entry["pilot_hold"] = dict(pilot_hold)
@@ -1622,6 +1629,15 @@ def _candidate(db, row: dict, *, target_branch: str, tips: dict, where: str,
         # hors paquet, le composer ne doit pas l'admettre. Une déclaration
         # d'une autre tête ne couvre rien.
         declared = packet_guard.declared_in(packet_exceptions, frozen)
+        # #11345 : une exception `incident` tombe quand la cible est redevenue
+        # verte après sa déclaration : le lot redevient candidat, il ne reste
+        # pas hors de tout paquet jusqu'à un nouveau gel.
+        lift = (packet_guard.lifted(declared, target_runs)
+                if declared is not None else None)
+        if lift is not None:
+            entry["packet_exception_lifted"] = dict(
+                lift, why=packet_guard.lifted_why(declared, lift))
+            declared = None
         if declared is not None:
             entry["packet_exception"] = declared
             entry["causes"].append(_cause(
