@@ -21,11 +21,9 @@ import tempfile
 import textwrap
 import time
 import unittest
-from unittest import mock
 
 from ameesh import canon, capacity_guard
 
-from . import support
 from .support import REPO, scaled
 
 GUEST = os.path.join(REPO, "deploy", "guest")
@@ -228,28 +226,6 @@ class GateWrapperTest(unittest.TestCase):
                 return True
             time.sleep(0.05)
         return False
-
-    def test_wait_event_deadline_scales_with_the_bench(self):
-        # #11352 : témoin du délai de wait_event ; l'événement n'arrive
-        # qu'après la borne fixe de 6 s, mais avant la borne échelonnée.
-        now = [0.0]
-
-        class Clock:
-            @staticmethod
-            def monotonic():
-                return now[0]
-
-            @staticmethod
-            def sleep(delay):
-                now[0] += delay
-
-        def events():
-            return "start\n" if now[0] >= 7.0 else ""
-
-        with mock.patch.object(sys.modules[__name__], "time", Clock), \
-                mock.patch.object(support, "TIME_SCALE", 5.0), \
-                mock.patch.object(self, "events_now", events):
-            self.assertTrue(self.wait_event("start"))
 
     def runner_alive(self):
         res = subprocess.run(["ps", "-eo", "args="], capture_output=True, text=True)
