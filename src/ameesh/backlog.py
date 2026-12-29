@@ -1356,7 +1356,7 @@ def lot_fits(item: dict, agent: dict, *, auditor: bool = False, card=None,
         return False
     # #11407 : un sous-lot enchaîné n'est pris que par l'agent de sa fonctionnalité
     from . import feature_chain
-    if not feature_chain.may_take(item, agent["name"]):
+    if not feature_chain.may_take(item, agent.get("name")):
         return False
     team = _lot_project(item)
     from . import projects as projects_mod
