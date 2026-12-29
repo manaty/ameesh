@@ -19159,6 +19159,7 @@ class Runner:
         def boucle() -> None:
             while not self.stop.is_set():
                 self.harness_versions_once()
+                self.runner_venv_once()
                 if self.stop.wait(self.VERSIONS_WAKE_S):
                     return
 
@@ -20790,6 +20791,44 @@ class Runner:
                     db.close()
                 except Exception:
                     pass
+
+    @migrations.writer_tick(on_admission_error=_background_admission_error)
+    def runner_venv_once(self, now: float | None = None) -> dict | None:
+        """#11347 : publie le venv que CE processus a lancé (``runner.venv``),
+        au réveil du fil des versions, s'il a changé ou au plus tard après
+        ``RUNNER_VENV_REPORT_S`` : le rapport des composants y lit l'exécuteur
+        de l'hôte du contrôleur, qu'un lien de venv rattrapé ne prouve pas.
+        Lecture de ``sys.prefix`` seule ; jamais fatal."""
+        if getattr(self, "mediated", False):
+            return None
+        from . import component_report, events as events_journal
+        now = time.time() if now is None else now
+        running = os.path.basename(venv_guard.running_venv().rstrip("/"))
+        # l'identité du processus : un exécuteur sert un ou plusieurs agents
+        data = {"host": self.host, "runner": self.runner_id,
+                "agents": sorted(self.agents_filter or ()), "running": running}
+        last = getattr(self, "_runner_venv_sent", None)
+        if last is not None and last[1] == data \
+                and now - last[0] < component_report.RUNNER_VENV_REPORT_S:
+            return None
+        db = None
+        try:
+            from .scoped_db import ScopedDb
+            db = ScopedDb(self.cfg, family="runner.scoped.runner_venv")
+            events_journal.record(db, component_report.RUNNER_VENV_EVENT,
+                                  "runner-venv:%s:%s" % (self.host, self.runner_id),
+                                  **data)
+        except Exception as exc:  # never fatal for the runner
+            log_async("runner venv: not published (%s)" % type(exc).__name__)
+            return None
+        finally:
+            if db is not None:
+                try:
+                    db.close()
+                except Exception:
+                    pass
+        self._runner_venv_sent = (now, data)
+        return data
 
     @migrations.writer_tick(on_admission_error=_background_admission_error)
     def account_claims_once(self) -> None:

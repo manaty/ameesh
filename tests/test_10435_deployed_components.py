@@ -69,7 +69,9 @@ class AmeeshRegistryTest(unittest.TestCase):
                          "adapter-catchup"} <= agents)
         # #10479 : le worker de l'adaptateur et son helper R3 vivent sur
         # l'hôte du contrôleur, hors des VM d'agents qu'il pilote
-        self.assertEqual({"vm-adapter", "adapter-reinstall"},
+        # #11347 : et l'exécuteur du bureau, prouvé par son processus
+        self.assertEqual({"vm-adapter", "adapter-reinstall",
+                          "runtime-controleur"},
                          {item.name for item in
                           self.registry.for_host_class("controleur")})
         self.assertEqual({"runtime-poste"},

@@ -54,6 +54,16 @@
       ]
     },
     {
+      "name": "runtime-controleur",
+      "host_classes": ["controleur"],
+      "placement": "staging",
+      "executor": "bureau",
+      "proof": "process",
+      "evidence": "runner-tick",
+      "probe": ["/usr/bin/systemctl", "--user", "show", "--property=MainPID", "--value", "ameesh-runner-agent@bureau.service"],
+      "requires": []
+    },
+    {
       "name": "adapter-catchup",
       "host_classes": ["agents"],
       "placement": "root",
