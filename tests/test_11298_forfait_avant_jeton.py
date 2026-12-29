@@ -5,6 +5,7 @@ en overage, jamais pour une relecture ; il revient à son harnais pour tout
 autre tour."""
 from __future__ import annotations
 
+import os
 from unittest import mock
 
 from ameesh import account_turn, accounts
@@ -17,6 +18,19 @@ CODEX_SOUS_UTILISE = {("codex", "primaire")}
 class _Forfait(_Base):
     def setUp(self) -> None:
         super().setUp()
+        # les harnais à forfait doivent être installés (`adapters.adapter_for`) :
+        # le banc ne dépend pas de l'hôte (codex/claude absents des runners, #11341)
+        bindir = os.path.join(self.tmp, "bin-forfait")
+        os.makedirs(bindir, exist_ok=True)
+        for nom in ("codex", "claude"):
+            chemin = os.path.join(bindir, nom)
+            with open(chemin, "w") as fh:
+                fh.write("#!/bin/sh\nexit 0\n")
+            os.chmod(chemin, 0o755)
+        patch = mock.patch.dict(os.environ, {
+            "PATH": bindir + os.pathsep + os.environ.get("PATH", "")})
+        patch.start()
+        self.addCleanup(patch.stop)
         account_turn._underused_seen.clear()
         self.addCleanup(account_turn._underused_seen.clear)
         # les places réservées d'un test ne retiennent pas l'emprunt du suivant
