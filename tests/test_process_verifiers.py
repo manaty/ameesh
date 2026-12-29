@@ -165,17 +165,11 @@ class VerificateursTest(unittest.TestCase):
         self.assertEqual(len(set(GUARD_NAMES)), 14)
 
     def test_registre_aligne_sur_le_compilateur_a(self):
-        try:
-            from ameesh.process_workflow import VERIFIER_NAMES
-        except ImportError:  # pragma: no cover - A fusionne ensuite
-            self.skipTest("#1918 (A) pas encore fusionne dans ce worktree")
+        from ameesh.process_workflow import VERIFIER_NAMES
         self.assertEqual(tuple(VERIFIER_NAMES), GUARD_NAMES)
 
     def test_max_reparations_aligne_sur_la_borne_native(self):
-        try:
-            from ameesh.work import MAX_QA_LOOPS
-        except ImportError:  # pragma: no cover
-            self.skipTest("borne native indisponible")
+        from ameesh.work import MAX_QA_LOOPS
         self.assertEqual(MAX_REPAIRS, MAX_QA_LOOPS)
 
     def test_capabilities_couvre_le_registre(self):

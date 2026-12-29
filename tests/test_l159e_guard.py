@@ -561,8 +561,6 @@ class StateTest(unittest.TestCase):
     def test_measure_keeps_what_the_guard_measured(self):
         # codex #211 r3: L159d leaves busy and app_disk_free_bytes null; the
         # guard's own readings are published
-        if getattr(guard.resources, "measure", None) is None:
-            self.skipTest("resources.measure comes with L159d")
         reading = dict(self.reading, busy=5, app_disk_free_bytes=GIB)
         state = guard.build_state(self.cfg, guard.Decision(1, "app_busy", 0.0), 1, 100.0,
                                   reading=reading)

@@ -141,10 +141,7 @@ class SchemaTest(unittest.TestCase):
         props = schema("ameesh-host-state-1.schema.json")["properties"]["measure"]["properties"]
         full = golden("state.json")["valid"][4]["doc"]["measure"]
         self.assertEqual(set(props), set(full))
-        measure = getattr(resources, "measure", None)
-        if measure is None:
-            self.skipTest("resources.measure comes with L159d")
-        self.assertEqual(set(measure(None)), set(props))
+        self.assertEqual(set(resources.measure(None)), set(props))
 
 
 class FreshnessTest(unittest.TestCase):
@@ -749,14 +746,11 @@ class LendableTest(unittest.TestCase):
     def test_golden_against_resources(self):
         """Once the common measure is in (L159d), ameesh's own computation
         gives the golden values too."""
-        lendable = getattr(resources, "lendable", None)
-        offered = getattr(resources, "offered", None)
-        if lendable is None or offered is None:
-            self.skipTest("resources.lendable comes with L159d")
         for case in golden("lendable.json")["cases"]:
             with self.subTest(case["why"]):
-                self.assertEqual(offered(lendable(case["reading"], case["history"]),
-                                         case["offer"]), case["lendable"])
+                self.assertEqual(resources.offered(
+                    resources.lendable(case["reading"], case["history"]),
+                    case["offer"]), case["lendable"])
 
 
 if __name__ == "__main__":

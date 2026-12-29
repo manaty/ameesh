@@ -331,9 +331,7 @@ class ChatWakeAlertTest(ChatWakeCase):
 
     def test_delivery_lifts_the_undelivered_reason(self):
         from ameesh import exploitation
-        check = getattr(exploitation, "_follow_ups_unfollowed", None)
-        if check is None:
-            self.skipTest("alerte #8196 absente de cette tête")
+        check = exploitation._follow_ups_unfollowed
         grace = exploitation.FOLLOW_UP_GRACE_S
         lot = self.arm(time.time() - 1)
         armed = time.time()

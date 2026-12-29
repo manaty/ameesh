@@ -53,8 +53,6 @@ class PipelineCardTest(_TmpMixin, unittest.TestCase):
     def charge(self, cartes: dict):
         root = os.path.join(self.make_tmp(), "acme")
         shutil.copytree(EXAMPLE, root)
-        if canon.git_toplevel(root):
-            self.skipTest("le dossier temporaire est dans un dépôt git")
         for chemin, contenu in cartes.items():
             write(root, chemin, contenu)
         loaded = canon.load(root, untrusted=True)
