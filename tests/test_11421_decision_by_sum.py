@@ -17,11 +17,13 @@ from unittest import mock
 from ameesh import decisions, staging_migrations as sm
 
 DESTRUCTIVE = "DROP TABLE public.legacy;\n"
+ADDITIVE = "CREATE TABLE public.fresh (id uuid PRIMARY KEY);\n"
 OTHER = "DROP TABLE public.other;\n"
 PATH = "supabase/migrations/901_drop_legacy.sql"
 LOGICAL = "supabase/migrations/drop_legacy.sql"
 LOT = 11421
 SUM = hashlib.sha256(DESTRUCTIVE.encode()).hexdigest()
+ADD_SUM = hashlib.sha256(ADDITIVE.encode()).hexdigest()
 
 
 class _Repo:
@@ -54,10 +56,12 @@ class GateFindsDecisionTests(unittest.TestCase):
         self.repo = _Repo(self)
 
     def gate(self, candidates=(), excluded=(), *, files=None, declaration=None,
-             sign_at_freeze=True):
+             sign_at_freeze=True, declare=True):
         files = {PATH: DESTRUCTIVE} if files is None else files
         declarations = {}
         for path, sql in files.items():
+            if not declare:
+                continue
             entry = {"checksum": hashlib.sha256(sql.encode()).hexdigest(), "lot": LOT}
             entry.update(declaration or {})
             declarations[path] = entry
@@ -150,6 +154,41 @@ class GateFindsDecisionTests(unittest.TestCase):
         self.assertIn("signed owner agreement attached to carrier lot required",
                       row["reason"])
         self.assertEqual(self.asked, [])
+
+    def test_additive_migration_requires_a_signed_decision(self):
+        # B (mty-amh-impl-11): the additive early return must not skip the
+        # sum check under sign_at_freeze.
+        row = self.gate([], files={PATH: ADDITIVE})
+        self.assertFalse(row["allowed"])
+        self.assertIn("no signed decision of the carrier lot", row["reason"])
+        self.assertEqual(self.asked, [LOT])
+
+    def test_additive_migration_with_signed_decision_is_found(self):
+        row = self.gate([(7, "a", {LOGICAL: ADD_SUM})], files={PATH: ADDITIVE})
+        self.assertTrue(row["allowed"], row)
+        self.assertEqual(row["decision"], {"id": 7, "option": "a",
+                                           "sums": {LOGICAL: ADD_SUM}})
+
+    def test_additive_migration_modified_after_signature_is_refused(self):
+        row = self.gate([(7, "a", {LOGICAL: ADD_SUM})],
+                        files={PATH: ADDITIVE.replace(";", " ;")})
+        self.assertFalse(row["allowed"])
+        self.assertIn("no signed decision of the carrier lot", row["reason"])
+        self.assertIn("#7 signs %s=%s" % (LOGICAL, ADD_SUM), row["reason"])
+
+    def test_additive_migration_without_declaration_is_refused(self):
+        row = self.gate([(7, "a", {LOGICAL: ADD_SUM})], files={PATH: ADDITIVE},
+                        declare=False)
+        self.assertFalse(row["allowed"])
+        self.assertIn("missing declaration for this checksum", row["reason"])
+        self.assertEqual(self.asked, [])
+
+    def test_additive_decision_with_absent_file_is_refused(self):
+        row = self.gate([(7, "a", {LOGICAL: ADD_SUM,
+                                   "supabase/migrations/drop_other.sql": SUM})],
+                        files={PATH: ADDITIVE})
+        self.assertFalse(row["allowed"])
+        self.assertIn("stale signature", row["reason"])
 
 
 def _view(identifier, *, lot=LOT, state="answered", selected="a", sums=None,

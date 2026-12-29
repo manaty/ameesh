@@ -126,8 +126,26 @@ class CandidateRefusalTests(unittest.TestCase):
         self.assertIn(ms.CAUSE, reason)
         self.assertIn("901_drop_legacy.sql", reason)
 
-    def test_additive_passes(self):
-        self.assertIsNone(self.refusal(ADDITIVE))
+    def test_additive_without_declaration_or_signature_is_refused(self):
+        reason = self.refusal(ADDITIVE)
+        self.assertIn(ms.CAUSE, reason)
+        self.assertIn("missing declaration for this checksum", reason)
+
+    def test_additive_with_signed_decision_passes(self):
+        digest = hashlib.sha256(ADDITIVE.encode()).hexdigest()
+        policy = dict(POLICY, declarations={PATH: {
+            "checksum": digest, "lot": 11409}})
+        finder = lambda lot: ([(42, "a", {LOGICAL: digest})], [])
+        with mock.patch.object(sm, "decision_finder", return_value=finder):
+            connection = mock.Mock()
+            connection.query.return_value = [{"present": True}]
+            self.repo.git("checkout", "-q", "-B", "lot", self.base)
+            self.repo.put(PATH, ADDITIVE)
+            self.repo.put(sm.POLICY_PATH, json.dumps(policy))
+            head = self.repo.commit("lot")
+            self.assertIsNone(ms.candidate_refusal(
+                str(self.repo.path), self.base, head, self.project,
+                connection=connection))
 
     def test_project_without_setting_keeps_behaviour(self):
         self.assertIsNone(self.refusal(DESTRUCTIVE,
@@ -241,6 +259,20 @@ class RequestAtFreezeTest(PgTestCase):
         self.assertTrue(view["needs_signature"])
         self.assertIn(PATH, view["question"])
         self.assertIsNone(self.request())
+
+    def test_signature_requested_for_additive_migration(self):
+        digest = hashlib.sha256(ADDITIVE.encode()).hexdigest()
+        policy = dict(POLICY, declarations={PATH: {
+            "checksum": digest, "lot": int(self.lot["id"])}})
+        self.repo.put(sm.POLICY_PATH, json.dumps(policy))
+        self.repo.put(PATH, ADDITIVE)
+        self.sha = self.repo.commit("additive")
+        view = self.request()
+        self.assertIsNotNone(view)
+        options = {option["key"]: option for option in view["options"]}
+        self.assertEqual(options["a"].get("approved_sha256"), {LOGICAL: digest})
+        self.assertTrue(view["needs_signature"])
+        self.assertIn(PATH, view["question"])
 
     def test_project_without_setting_requests_nothing(self):
         self.repo.put(sm.POLICY_PATH, json.dumps({"schema": "ameesh-staging-migrations/1"}))

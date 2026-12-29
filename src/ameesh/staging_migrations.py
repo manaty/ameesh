@@ -1449,9 +1449,11 @@ def check(path, data, policy, *, read_file, signed_decision, proves_new=None,
             declaration_path, declaration, frozen_checksum = bound
         else:
             declaration_path, declaration = bound
-    if result.kind == "additive" and not result.creates_trigger:
-        # An additive migration needs no declaration; a renumbered declaration
-        # is still bound to the carrier lot's frozen one (#10925).
+    if (result.kind == "additive" and not result.creates_trigger
+            and find_decision is None):
+        # Without `sign_at_freeze`, an additive migration needs no declaration;
+        # a renumbered declaration is still bound to the carrier lot's frozen
+        # one (#10925).
         return result
     reason = "%s: %s (%s)" % (path, result.kind, "; ".join(result.reasons))
     if not isinstance(declaration, dict) or declaration.get("checksum") != checksum:
@@ -1469,13 +1471,18 @@ def check(path, data, policy, *, read_file, signed_decision, proves_new=None,
         if (type(rejects_previous_writes) is not bool
                 or not isinstance(justification, str) or not justification.strip()):
             raise Refused(reason + "; trigger requires boolean rejects_previous_writes and previous_writes_justification")
-    if result.kind in ("destructive", "unknown") or rejects_previous_writes:
-        if find_decision is not None:
-            verdict = find_decision(path, checksum, lot, declaration)
-            if not verdict:
-                raise Refused(reason + "; " + (_decision_refusal_detail(verdict) or
-                    "signed owner agreement attached to carrier lot required"))
+    needs_decision = (result.kind in ("destructive", "unknown")
+                      or rejects_previous_writes)
+    if find_decision is not None:
+        # #11421: every migration of the tree, additive ones included, must
+        # carry a signed decision matching its logical name and sum.
+        verdict = find_decision(path, checksum, lot, declaration)
+        if not verdict:
+            raise Refused(reason + "; " + (_decision_refusal_detail(verdict) or
+                "signed owner agreement attached to carrier lot required"))
+        if needs_decision or (result.kind == "additive" and not result.creates_trigger):
             return result
+    elif needs_decision:
         identifier, option = declaration.get("decision"), declaration.get("approval_option")
         if (type(identifier) is not int or identifier <= 0
                 or not isinstance(option, str) or not option):
