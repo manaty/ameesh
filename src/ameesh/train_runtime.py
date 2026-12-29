@@ -216,6 +216,9 @@ class Runtime:
             return
         try:
             base = base or self.target()
+            # #11412 : timestamp mode reserves nothing, so nothing to predict
+            if train_migrations.with_numbering(layout, path, base).stamped:
+                return
             top = train_migrations.maximum(path, base, layout)
             lots = [int(row["work_item_id"]) for row in rows]
             wave = self.wave()

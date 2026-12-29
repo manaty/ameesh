@@ -20,6 +20,12 @@ import sys
 from . import migrations
 
 POLICY_PATH = ".ameesh/staging-migrations.json"
+#: #11412 : one staging declaration per migration, in its own file named after
+#: the migration (`<migration stem>.json`, its `path` inside). Two lots never
+#: touch the same file, and the train renames it with its migration (same
+#: numeric prefix). The common file above stays read during the transition;
+#: one migration declared on both sides is refused.
+DECLARATIONS_DIR = ".ameesh/staging-migrations"
 #: #10710: final train commit trace of a migration path renumbered by the
 #: train. Each line is `ameesh-migration-path: {json}` with `from`, `to` and
 #: the carrier `lot`; the staging gate reads it to resolve an old-path
@@ -190,6 +196,43 @@ def load_policy(text=None):
                     registries=registries, rules=rules)
     except (ValueError, TypeError, KeyError, re.error) as exc:
         raise Refused("staging migration policy unreadable: %s" % exc) from exc
+
+
+def declaration_file(path):
+    """#11412 : the own declaration file of migration `path`."""
+    return DECLARATIONS_DIR + "/" + PurePosixPath(path).stem + ".json"
+
+
+def load_declaration_file(name, data):
+    """#11412 : `(migration path, declaration entry)` read from `name`.
+
+    The entry is the common-file entry plus its `path`; the file must be the
+    migration's own one ([`declaration_file`]). Anything else refuses."""
+    try:
+        value = json.loads(data.decode("utf-8") if isinstance(data, bytes) else data)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise Refused("%s: staging declaration unreadable: %s" % (name, exc)) from exc
+    if not isinstance(value, dict) or not _valid_repo_path(value.get("path")):
+        raise Refused("%s: staging declaration needs the migration `path`" % name)
+    if declaration_file(value["path"]) != name:
+        raise Refused("%s: staging declaration of %s belongs in %s"
+                      % (name, value["path"], declaration_file(value["path"])))
+    return value["path"], {key: item for key, item in value.items() if key != "path"}
+
+
+def merge_declaration_files(policy, files):
+    """#11412 : `policy` with the own-file declarations `{name: bytes}` added.
+
+    A migration declared both in the common file and in its own file is
+    refused: two sources would let one silently win."""
+    common = policy.get("declarations", {})
+    declarations = dict(common)
+    for name in sorted(files):
+        path, entry = load_declaration_file(name, files[name])
+        if path in common:
+            raise Refused("%s: declared both in %s and %s" % (path, POLICY_PATH, name))
+        declarations[path] = entry
+    return dict(policy, declarations=declarations)
 
 
 _LITERAL = r"__staging_lit_\d+__"
@@ -1716,12 +1759,59 @@ class GitTree:
             raise Refused("%s: regular frozen file required" % path)
         return self.git("show", self.sha + ":" + path)
 
+    def declaration_files(self, commit=None):
+        """#11412 : `{name: bytes}` of the own-file declarations at `commit`.
+
+        Only regular `*.json` files directly under [`DECLARATIONS_DIR`] are
+        declarations; any other entry there is refused, never skipped."""
+        commit = self.sha if commit is None else commit
+        found = {}
+        for entry in self.git("ls-tree", "-z", commit, "--",
+                              DECLARATIONS_DIR + "/").split(b"\0"):
+            if not entry:
+                continue
+            meta, _, name = entry.partition(b"\t")
+            name = name.decode("utf-8", "replace")
+            parts = meta.split(b" ")
+            if (len(parts) != 3 or parts[0] not in (b"100644", b"100755")
+                    or parts[1] != b"blob" or not name.endswith(".json")
+                    or PurePosixPath(name).parent != PurePosixPath(DECLARATIONS_DIR)):
+                raise Refused("%s: only regular <migration>.json declarations belong here"
+                              % name)
+            found[name] = self._blob_bytes(parts[2].decode("ascii"))
+        return found
+
+    def declarations_at(self, commit):
+        """#11412 : `{migration path: entry}` of both declaration sources at
+        `commit`, or None when none is readable there."""
+        data = self._read_at(commit, POLICY_PATH)
+        policy = {"declarations": {}}
+        if data is not None:
+            try:
+                policy = json.loads(data.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                policy = None
+        if not isinstance(policy, dict) or not isinstance(policy.get("declarations"), dict):
+            policy = None
+        try:
+            files = self.declaration_files(commit)
+        except Refused:
+            files = {}
+        if policy is None and not files:
+            return None
+        try:
+            return merge_declaration_files(policy or {"declarations": {}},
+                                           files)["declarations"]
+        except Refused:
+            return None
+
     def policy(self):
         data = self.read(POLICY_PATH, optional=True)
         try:
-            return load_policy(None if data is None else data.decode("utf-8"))
+            policy = load_policy(None if data is None else data.decode("utf-8"))
         except UnicodeError as exc:
             raise Refused("staging migration policy is not UTF-8") from exc
+        return merge_declaration_files(policy, self.declaration_files())
 
 
 def _declaration_renames(renumberings):
@@ -1818,16 +1908,11 @@ def _bind_renumbered_declaration(tree, path, data, declaration,
             order.append(commit)
     frozen_entry = None
     for commit in order:
-        policy_data = tree._read_at(commit, POLICY_PATH)
-        if policy_data is None:
+        # #11412 : the common file or the migration's own declaration file
+        declared = tree.declarations_at(commit)
+        if declared is None:
             continue
-        try:
-            policy = json.loads(policy_data.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
-            continue
-        if not isinstance(policy, dict) or not isinstance(policy.get("declarations"), dict):
-            continue
-        entry = policy["declarations"].get(record.old)
+        entry = declared.get(record.old)
         if isinstance(entry, dict):
             frozen_entry = entry
             break

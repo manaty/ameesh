@@ -478,6 +478,22 @@ def migration_gap(cfg, item: dict, repo: str, commit: str, *, db=None,
     except packet_candidates.CandidateError as exc:
         raise Refused("checks-incomplete",
                       "migrations of %s cannot be read: %s" % (target, exc)) from exc
+    try:
+        stamped = migrations.numbering_at(repo, base) == migrations.TIMESTAMP
+    except migrations.NumberingError as exc:
+        raise Refused("checks-incomplete", str(exc)) from exc
+    if stamped:
+        # #11412 : the composition stamps every added migration; no number
+        # to reserve nor gap to fill, only the stamp-shaped file name
+        wrong = sorted(path for mine in added.values()
+                       for number, paths in mine.items() for path in paths
+                       if not migrations.is_stamp(number))
+        if not wrong:
+            return None
+        return "\n".join(
+            "migration %s: timestamp numbering on %s: name it "
+            "<YYYYMMDDHHMMSS>_<name>.sql (the composition sets the final stamp), "
+            "freeze again" % (path, target) for path in wrong)
     reserved: set[int] | None = None
     causes = []
     for directory in sorted(added):

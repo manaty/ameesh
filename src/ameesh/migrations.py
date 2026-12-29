@@ -131,6 +131,117 @@ def renumber_equivalent(old: bytes, new: bytes, old_number: int,
     return expected.encode("utf-8") == new
 
 
+# --------------------------------------------------------------------------
+# #11412 : mode de numérotation d'un projet (numéroté ou horodaté)
+# --------------------------------------------------------------------------
+
+#: réglage de projet versionné dans son dépôt, lu sur la cible : tous les
+#: hôtes lisent le même, aucun dépôt n'est compilé
+NUMBERING_PATH = ".ameesh/migrations.json"
+NUMBERING_SCHEMA = "ameesh-migrations/1"
+NUMBERED, TIMESTAMP = "numbered", "timestamp"
+NUMBERING_MODES = (NUMBERED, TIMESTAMP)
+#: `AAAAMMJJHHMMSS` (UTC) : le préfixe d'une migration horodatée
+STAMP_WIDTH = 14
+_STAMP_FORMAT = "%Y%m%d%H%M%S"
+
+
+class NumberingError(ValueError):
+    """Réglage de numérotation illisible : l'appelant refuse, jamais un repli."""
+
+
+def parse_numbering(data) -> str:
+    """#11412 : le mode déclaré par le contenu de `NUMBERING_PATH`.
+
+    Absent (None) : `numbered`, le comportement d'avant. Un fichier présent
+    mais illisible, d'un autre schéma ou d'un mode inconnu lève
+    [`NumberingError`] : un doute ne choisit jamais un mode."""
+    if data is None:
+        return NUMBERED
+    try:
+        value = json.loads(data.decode("utf-8") if isinstance(data, bytes) else data)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise NumberingError("%s unreadable: %s" % (NUMBERING_PATH, exc)) from exc
+    if not isinstance(value, dict) or value.get("schema") != NUMBERING_SCHEMA:
+        raise NumberingError("%s: schema %s expected" % (NUMBERING_PATH, NUMBERING_SCHEMA))
+    extra = sorted(set(value) - {"schema", "numbering"})
+    if extra:
+        raise NumberingError("%s: unknown key(s) %s" % (NUMBERING_PATH, ", ".join(extra)))
+    mode = value.get("numbering", NUMBERED)
+    if mode not in NUMBERING_MODES:
+        raise NumberingError("%s: numbering %r is not one of %s"
+                             % (NUMBERING_PATH, mode, ", ".join(NUMBERING_MODES)))
+    return mode
+
+
+def numbering_at(checkout: str, ref: str) -> str:
+    """#11412 : le mode de numérotation du dépôt `checkout` au commit `ref`.
+
+    Lu dans l'arbre Git (jamais l'arbre de travail). Fichier absent :
+    `numbered` ; lecture Git impossible ou réglage illisible : lève
+    [`NumberingError`]."""
+    import subprocess
+
+    try:
+        listed = subprocess.run(
+            ["git", "-C", checkout, "ls-tree", "-z", ref, "--", NUMBERING_PATH],
+            capture_output=True, timeout=30)
+        if listed.returncode:
+            raise NumberingError("cannot read %s at %s" % (NUMBERING_PATH, ref))
+        entries = [entry for entry in listed.stdout.split(b"\0") if entry]
+        if not entries:
+            return NUMBERED
+        meta = entries[0].split(b"\t", 1)[0].split()
+        if len(entries) != 1 or len(meta) != 3 or meta[0] not in (b"100644", b"100755"):
+            raise NumberingError("%s at %s is not a regular file" % (NUMBERING_PATH, ref))
+        shown = subprocess.run(["git", "-C", checkout, "cat-file", "blob", meta[2].decode()],
+                               capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise NumberingError("cannot read %s at %s" % (NUMBERING_PATH, ref)) from exc
+    if shown.returncode:
+        raise NumberingError("cannot read %s at %s" % (NUMBERING_PATH, ref))
+    return parse_numbering(shown.stdout)
+
+
+def _stamp_time(number: int):
+    import datetime
+
+    text = str(int(number))
+    if len(text) != STAMP_WIDTH:
+        return None
+    try:
+        return datetime.datetime.strptime(text, _STAMP_FORMAT)
+    except ValueError:
+        return None
+
+
+def is_stamp(number: int) -> bool:
+    """`number` est-il un horodatage `AAAAMMJJHHMMSS` valide ?"""
+    return _stamp_time(number) is not None
+
+
+def next_stamps(floor: int, count: int, now=None) -> list[int]:
+    """#11412 : `count` horodatages strictement croissants au-dessus de `floor`.
+
+    Le premier est l'instant de la composition (UTC, à la seconde), ou la
+    seconde qui suit `floor` quand `floor` est un horodatage égal ou plus
+    récent (horloges décalées entre hôtes, deux membres dans la même
+    seconde) : l'ordre d'application est celui de la composition. Un `floor`
+    numéroté (migrations livrées avant le mode) est toujours plus petit."""
+    import datetime
+
+    if now is None:
+        now = datetime.datetime.now(datetime.timezone.utc)
+    start = now.replace(microsecond=0, tzinfo=None)
+    floor_time = _stamp_time(floor) if floor else None
+    if floor_time is not None and floor_time >= start:
+        start = floor_time + datetime.timedelta(seconds=1)
+    elif floor_time is None and floor and int(floor) >= int(start.strftime(_STAMP_FORMAT)):
+        raise NumberingError("migration %s is above any timestamp" % floor)
+    return [int((start + datetime.timedelta(seconds=offset)).strftime(_STAMP_FORMAT))
+            for offset in range(count)]
+
+
 @dataclass(frozen=True)
 class Migration:
     version: int
