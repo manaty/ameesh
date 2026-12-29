@@ -58,7 +58,7 @@ def from_config(cfg) -> Chain | None:
     from . import mechanics
     try:
         document = mechanics.configured(cfg)
-    except Exception:  # noqa: BLE001 - canon illisible : on n'enchaîne pas
+    except mechanics.MechanicsError:  # canon illisible : on n'enchaîne pas
         return None
     return of_document(document)
 
@@ -91,6 +91,18 @@ def kwargs(cfg) -> dict:
     projet le porte, `{}` sinon — l'appel sans réglage reste celui d'avant."""
     apps = apps_of(cfg)
     return {"chain_apps": apps} if apps else {}
+
+
+def kwargs_of(document) -> dict:
+    """`kwargs` sur un document déjà lu (la prise le lit une fois, #5005)."""
+    chain = of_document(document)
+    return {"chain_apps": list(chain.apps)} if chain is not None else {}
+
+
+def resolve(cfg, chain_kw: dict | None) -> dict:
+    """Les mots-clés déjà lus par l'appelant (`{}` : sans réglage), ou, à
+    défaut (None), relus au canon de `cfg`."""
+    return kwargs(cfg) if chain_kw is None else dict(chain_kw)
 
 
 def exempt_sql(dependent: str, blocker: str, chain: Chain | None) -> str:

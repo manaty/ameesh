@@ -164,6 +164,21 @@ class PriseTest(_Chaine):
                                 " started_at = now() WHERE id = ANY(%s)",
                                 ([base["id"], suite["id"]],))
 
+    def test_une_lecture_du_canon_par_passage(self):
+        # #5005 (CI du paquet h-20261229-07) : la file enchaînée est lue au
+        # document de la prise, une fois, à la première prise tentée.
+        self.agent("claude1", team="nexlink")
+        base = self.lot("sous-lot 1")
+        suite = self.lot("sous-lot 2", priority=1)
+        self.dependency(suite, base)
+        self.freeze(base, "claude1")
+        with mock.patch.object(mechanics, "configured",
+                               return_value=mechanics.compile_document(canon("nexlink"))) as read:
+            taken = self.take()
+        self.assertEqual([(t["item"]["id"], t["agent"]) for t in taken],
+                         [(suite["id"], "claude1")])
+        read.assert_called_once()
+
     def test_aucun_autre_agent_ne_prend_le_sous_lot_reserve(self):
         self.chained("nexlink")
         self.agent("claude2", team="nexlink")

@@ -168,7 +168,7 @@ def acceptance_rule(cfg, project):
 
 
 def report(db, project, *, cfg=None, now=None, can_take=None, phase=True, snapshots=None,
-           executor=None):
+           executor=None, chain_kw=None):
     from . import backlog
     cfg = cfg or getattr(db, "cfg", None)
     rule = acceptance_rule(cfg, project)
@@ -177,8 +177,9 @@ def report(db, project, *, cfg=None, now=None, can_take=None, phase=True, snapsh
     else:
         # #11407 : le réglage `chained_sublots` du projet, même lecture que la prise
         from . import feature_chain
+        # `chain_kw` : le réglage déjà lu par la prise (#5005), sinon relu
         rows = [dict(row) for row in storage.of(db).work.project_plan_rows(
-            project, **feature_chain.kwargs(cfg))]
+            project, **feature_chain.resolve(cfg, chain_kw))]
         holds = backlog._take_holds(db, rows, cfg=cfg)
         if snapshots is not None:
             snapshots[project] = (rows, holds)
@@ -188,22 +189,27 @@ def report(db, project, *, cfg=None, now=None, can_take=None, phase=True, snapsh
                     can_take=can_take, phase=phase, policies=policies, executor=executor)
 
 
-def eligible(db, items, *, cfg=None, now=None, can_take=None, phase=True, snapshots=None):
+def eligible(db, items, *, cfg=None, now=None, can_take=None, phase=True, snapshots=None,
+             chain_kw=None):
     """Use the full project backlog, never a truncated candidate window."""
-    reports = {p: report(db, p, cfg=cfg, now=now, can_take=can_take, phase=phase, snapshots=snapshots)
+    if items and chain_kw is None:
+        from . import feature_chain
+        chain_kw = feature_chain.kwargs(cfg or getattr(db, "cfg", None))
+    reports = {p: report(db, p, cfg=cfg, now=now, can_take=can_take, phase=phase, snapshots=snapshots,
+                         chain_kw=chain_kw)
                for p in {str(i.get("app") or i.get("lot_team") or "").strip() for i in items}}
     ready = {i for r in reports.values() for i in r["ready"]}
     return sorted((i for i in items if int(i["id"]) in ready), key=order_key)
 
 
-def assignment_ready(db, item, done, *, cfg=None, now=None, can_take=None):
+def assignment_ready(db, item, done, *, cfg=None, now=None, can_take=None, chain_kw=None):
     """Recheck under the assignment's row lock; our own assignment is ignored."""
     from . import backlog
     project = str(item.get("app") or item.get("lot_team") or "").strip()
     cfg = cfg or getattr(db, "cfg", None)
     from . import feature_chain
     rows = storage.of(db).work.project_plan_rows(project, assignment_id=int(done["id"]),
-                                                 **feature_chain.kwargs(cfg))
+                                                 **feature_chain.resolve(cfg, chain_kw))
     target = next((r for r in rows if int(r["id"]) == int(done["id"])), None)
     if target is None:
         return False
