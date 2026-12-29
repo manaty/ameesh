@@ -268,9 +268,10 @@ BOUNDS = mechanics.DeployedBounds(staging_missed_releases=1,
 VM = cr.HostEntry("vm-1", "agents", "agents", True)
 
 
-def tick(ident, host, agent, running, *, age=60.0):
+def tick(ident, host, runner, running, *, age=60.0):
     return {"id": ident, "ts": NOW - age,
-            "data": {"host": host, "agent": agent, "running": running}}
+            "data": {"host": host, "runner": runner, "agents": [runner],
+                     "running": running}}
 
 
 class PreuvePartagee(unittest.TestCase):
@@ -330,38 +331,55 @@ class PreuvePartagee(unittest.TestCase):
 
 
 class PublicationParLExecuteur(unittest.TestCase):
-    def runner(self):
-        process = object.__new__(runner_mod.Runner)
-        process.db = object()
-        process.cfg = SimpleNamespace(host="ctl")
-        process.name = "bureau"
-        return process
+    """Sur un vrai Runner (relecture du paquet h-20261229-03 : ``self.name``
+    n'existe que sur l'agent, le fil des versions mourait sur AttributeError)."""
+
+    def setUp(self):
+        from ameesh import config as config_mod
+        self._home = tempfile.TemporaryDirectory()
+        with mock.patch.dict(os.environ, {"HOME": self._home.name}):
+            cfg = config_mod.load(env={})
+            self.process = runner_mod.Runner(cfg, None, agents=["bureau"])
+
+    def tearDown(self):
+        self._home.cleanup()
+
+    def publish(self, now, **patches):
+        with mock.patch.object(runner_mod.migrations, "require_compatible_writer"), \
+                mock.patch("ameesh.scoped_db.ScopedDb", **patches), \
+                mock.patch.object(runner_mod.venv_guard, "running_venv",
+                                  return_value="/b/venv-" + OLD):
+            return self.process.runner_venv_once(now=now)
 
     def test_the_runner_publishes_the_venv_it_was_launched_from(self):
-        process = self.runner()
-        with mock.patch.object(runner_mod.migrations, "require_compatible_writer"), \
-                mock.patch("ameesh.scoped_db.ScopedDb"), \
-                mock.patch.object(runner_mod.venv_guard, "running_venv",
-                                  return_value="/b/venv-" + OLD), \
-                mock.patch("ameesh.events.record") as record:
-            sent = process.runner_venv_once(now=100.0)
+        process = self.process
+        with mock.patch("ameesh.events.record") as record:
+            sent = self.publish(100.0)
             # inchangé : pas de nouvelle écriture avant le délai de republication
-            self.assertIsNone(process.runner_venv_once(now=700.0))
-            self.assertIsNotNone(process.runner_venv_once(
-                now=100.0 + cr.RUNNER_VENV_REPORT_S))
-        self.assertEqual({"host": "ctl", "agent": "bureau",
-                          "running": "venv-" + OLD}, sent)
+            self.assertIsNone(self.publish(700.0))
+            self.assertIsNotNone(self.publish(100.0 + cr.RUNNER_VENV_REPORT_S))
+        self.assertEqual({"host": process.host, "runner": process.runner_id,
+                          "agents": ["bureau"], "running": "venv-" + OLD}, sent)
+        self.assertTrue(process.runner_id)
         self.assertEqual(2, record.call_count)
         args, kwargs = record.call_args
         self.assertEqual(cr.RUNNER_VENV_EVENT, args[1])
-        self.assertEqual("runner-venv:ctl:bureau", args[2])
+        self.assertEqual("runner-venv:%s:%s" % (process.host, process.runner_id),
+                         args[2])
         self.assertEqual("venv-" + OLD, kwargs["running"])
+        # ce que publie le runner, le rapport le lit
+        row = {"id": 1, "ts": NOW, "data": dict(kwargs)}
+        obs = cr.runner_observations([row], REAL, {}, now=NOW)
+        self.assertEqual(OLD, obs[(process.host, "runtime-controleur")].identity)
+
+    def test_the_versions_thread_survives_a_publication(self):
+        # le fil réel : harness_versions_once puis runner_venv_once, sans lever
+        with mock.patch("ameesh.events.record"), \
+                mock.patch.object(runner_mod.Runner, "harness_versions_once"):
+            self.assertIsNotNone(self.publish(1.0))
 
     def test_a_publication_failure_never_breaks_the_runner(self):
-        process = self.runner()
-        with mock.patch.object(runner_mod.migrations, "require_compatible_writer"), \
-                mock.patch("ameesh.scoped_db.ScopedDb", side_effect=OSError("x")):
-            self.assertIsNone(process.runner_venv_once(now=1.0))
+        self.assertIsNone(self.publish(1.0, side_effect=OSError("x")))
 
 
 class ExecuteurMuet(unittest.TestCase):

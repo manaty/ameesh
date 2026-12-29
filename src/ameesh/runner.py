@@ -20556,7 +20556,9 @@ class Runner:
         from . import component_report, events as events_journal
         now = time.time() if now is None else now
         running = os.path.basename(venv_guard.running_venv().rstrip("/"))
-        data = {"host": self.cfg.host, "agent": self.name, "running": running}
+        # l'identité du processus : un exécuteur sert un ou plusieurs agents
+        data = {"host": self.host, "runner": self.runner_id,
+                "agents": sorted(self.agents_filter or ()), "running": running}
         last = getattr(self, "_runner_venv_sent", None)
         if last is not None and last[1] == data \
                 and now - last[0] < component_report.RUNNER_VENV_REPORT_S:
@@ -20566,7 +20568,7 @@ class Runner:
             from .scoped_db import ScopedDb
             db = ScopedDb(self.cfg, family="runner.scoped.runner_venv")
             events_journal.record(db, component_report.RUNNER_VENV_EVENT,
-                                  "runner-venv:%s:%s" % (self.cfg.host, self.name),
+                                  "runner-venv:%s:%s" % (self.host, self.runner_id),
                                   **data)
         except Exception as exc:  # never fatal for the runner
             log_async("runner venv: not published (%s)" % type(exc).__name__)

@@ -941,14 +941,14 @@ def runner_observations(rows, registry: dc.Registry, topology, *,
     newest = {}
     for row in rows or ():
         data = row.get("data") or {}
-        host, agent = data.get("host"), data.get("agent")
+        host, runner = data.get("host"), data.get("runner")
         if not isinstance(host, str) or not host or host in (topology or {}):
             continue
-        key = (host, str(agent or ""))
+        key = (host, str(runner or ""))
         if int(row.get("id") or 0) > int((newest.get(key) or {}).get("id") or 0):
             newest[key] = row
     by_host = {}
-    for (host, _agent), row in sorted(newest.items()):
+    for (host, _runner), row in sorted(newest.items()):
         by_host.setdefault(host, []).append(row)
     out = {}
     for host, ticks in by_host.items():
@@ -968,7 +968,7 @@ def runner_observations(rows, registry: dc.Registry, topology, *,
         for name in names:
             out[(host, name)] = Observation(
                 identity, "relevé exécuteur #%s (%s)" % (
-                    latest.get("id"), (latest.get("data") or {}).get("agent") or "?"),
+                    latest.get("id"), (latest.get("data") or {}).get("runner") or "?"),
                 float(latest.get("ts") or 0), also=also, reason=reason,
                 silent_since=silent)
     for host in sorted(set(expected or ()) - set(by_host)):
