@@ -2,6 +2,7 @@
 """Cache totals must expose incompleteness and retained entries survive a pass."""
 import contextlib
 import io
+import itertools
 import os
 from pathlib import Path
 import tempfile
@@ -34,7 +35,7 @@ class CacheMeasureTest(fixtures._Base):
         root.mkdir(parents=True)
         (root / 'payload').write_bytes(b'x' * 8192)
         budget = mock.Mock()
-        budget.expired.side_effect = [False, True, True]
+        budget.expired.side_effect = itertools.chain([False], itertools.repeat(True))
         measured = hk.measure(cfg, policy, budget=budget)
         self.assertEqual(measured['cache_partial'], ['nm'])
         self.assertIsNone(measured['cache_quota_exceeded'])
