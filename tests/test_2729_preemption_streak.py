@@ -22,6 +22,13 @@ from ameesh.runner import AgentWorker, Runner
 
 from .support import FAKEBIN, PgTestCase, scaled
 
+#: #11373 : borne HAUTE d'attente de la fin d'un tour joué hors du fil de
+#: test. La préparation (requêtes, sonde cgroup, identité) prend à elle seule
+#: plus de 15 s sur un banc CI chargé (psycopg 12/12, h-20261229-02 : 32 s
+#: avant le premier journal du tour) ; le verdict se lit après le join, donc
+#: une borne large ne coûte rien au vert.
+JOIN_TOUR = 60
+
 
 class MarqueurTest(unittest.TestCase):
     def test_le_marqueur_porte_la_serie_et_le_debut_d_episode(self):
@@ -165,7 +172,7 @@ class FenetreDeSelectionTest(PgTestCase):
                 worker.request_preempt()
                 self.assertTrue(worker.preempting.is_set())
                 liberer.set()
-                fil.join(timeout=scaled(10))
+                fil.join(timeout=scaled(JOIN_TOUR))
             self.assertFalse(fil.is_alive())
             self.assertEqual(resultat, [False],
                              "la préemption reçue pendant la préparation a été effacée")
@@ -210,7 +217,7 @@ class FrontiereAvantSelectionTest(PgTestCase):
             fil = threading.Thread(
                 target=lambda: verdict.append(worker.run_turn(spec)), daemon=True)
             fil.start()
-            fil.join(timeout=scaled(15))
+            fil.join(timeout=scaled(JOIN_TOUR))
         self.assertFalse(fil.is_alive(), "le tour n'a pas rendu la main")
         return verdict
 
