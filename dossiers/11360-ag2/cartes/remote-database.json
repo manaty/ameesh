@@ -1,0 +1,5 @@
+{
+  "host": "ameesh-agents-2",
+  "schema": "__SCHEMA_AG3__A_RELEVER__",
+  "dsn": "host=10.78.0.10 port=5432 dbname=__BASE_AG3__A_RELEVER__ user=vm_probe sslmode=require passfile=/var/lib/ameesh-vm-remote/vm_probe.pgpass"
+}
