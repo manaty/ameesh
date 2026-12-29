@@ -184,7 +184,8 @@ class LiftAnsweredTest(unittest.TestCase):
         written = []
         work_port = SimpleNamespace(
             events_noted=lambda prefix, since: [e for e in hold_events
-                                                if e["note"].startswith(prefix)],
+                                                if e["note"].startswith(prefix)
+                                                and e["created_ts"] >= since],
             lock=lambda lot: {"id": lot, "state": "build"},
             note=lambda lot, state, text, actor: written.append((lot, state, text, actor)))
         store = SimpleNamespace(work=work_port, progress=SimpleNamespace(
@@ -219,6 +220,20 @@ class LiftAnsweredTest(unittest.TestCase):
                        ts=1)]
         out, written, _ = self.run_lift("answered", holds=holds)
         self.assertEqual((out, written), ([], []))
+
+    def test_old_hold_is_lifted_when_its_decision_is_answered(self):
+        old = [event(1, "hold: décision #9 périmètre", "pilote", ts=-40 * 86400)]
+        out, written, remaining = self.run_lift("answered", holds=old, ids=[9])
+        self.assertEqual(out, [{"lot": 42, "decision": 9, "state": "answered"}])
+        self.assertEqual(written[0][3], work.SYSTEM_SENDER)
+        self.assertEqual(remaining, {})
+
+    def test_old_hold_is_lifted_when_sweep_scans_without_decision_ids(self):
+        old = [event(1, "hold: décision #9 périmètre", "pilote", ts=-40 * 86400)]
+        out, written, remaining = self.run_lift("answered", holds=old)
+        self.assertEqual(out, [{"lot": 42, "decision": 9, "state": "answered"}])
+        self.assertEqual(written[0][3], work.SYSTEM_SENDER)
+        self.assertEqual(remaining, {})
 
     def test_answer_hook_never_fails_the_answer(self):
         with mock.patch.object(programme_holds, "lift_answered",

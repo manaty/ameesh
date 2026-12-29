@@ -186,14 +186,17 @@ def lift_answered(cfg, db, *, decisions_ids=None, since_ts: Optional[float] = No
     """Lève les holds typés actifs dont la décision n'est plus en attente.
 
     `decisions_ids` borne aux décisions nommées (la réponse qui vient d'être
-    donnée) ; sans lui, toutes les causes typées posées depuis `since_ts`
-    (30 jours par défaut). Rend `[{lot, decision, state}]` des levées écrites.
-    Une session médiée n'écrit rien : le balayage serveur s'en charge."""
+    donnée) ; sans lui, toutes les causes typées. La lecture ne borne pas
+    l'âge par défaut : un hold actif ancien de plus de 30 jours doit être
+    levé quand sa décision reçoit sa réponse, par la réponse comme par le
+    balayage périodique ; `since_ts` permet de restreindre explicitement la
+    lecture. Rend `[{lot, decision, state}]` des levées écrites. Une session
+    médiée n'écrit rien : le balayage serveur s'en charge."""
     from . import decisions, planned_waits
     if storage.is_remote(db):
         return []
     now = time.time() if now is None else now
-    since_ts = now - 30 * 86400 if since_ts is None else since_ts
+    since_ts = 0.0 if since_ts is None else since_ts
     wanted = None if decisions_ids is None else {int(d) for d in decisions_ids}
     cited: dict[int, set[int]] = {}
     for event in storage.of(db).work.events_noted("hold:", since_ts) or ():
