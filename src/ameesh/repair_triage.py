@@ -278,7 +278,8 @@ class RepairPlan:
     rejeu du même plan rend la même demande. ``approve`` nomme la seule option
     qui autorise le plan ; tout autre choix, un texte libre, un silence ou une
     réaction ne l'autorisent jamais. ``signals`` ne porte que des identifiants
-    de reçus U5 — aucun corps, pile ou journal brut.
+    de reçus U5 — aucun corps, pile ou journal brut. ``category`` nomme la
+    catégorie owner du §17 sur un lot couvert (sinon None).
     """
     key: str
     project: str
@@ -292,6 +293,7 @@ class RepairPlan:
     signals: tuple[str, ...] = ()
     needs_signature: bool = False
     due_ts: float | None = None
+    category: str | None = None
 
     def __post_init__(self):
         if not isinstance(self.key, str) or not _PLAN_KEY_RE.fullmatch(self.key):
@@ -342,10 +344,17 @@ class RepairPlan:
                     or not isinstance(self.due_ts, (int, float))
                     or not math.isfinite(due) or due <= 0):
                 raise ValueError("plan deadline: a positive finite instant is required")
+        if self.category is not None:
+            from . import programme
+            try:
+                checked = programme.check_category(self.category)
+            except programme.ProgrammeError as exc:
+                raise ValueError("plan category: %s" % exc) from exc
+            object.__setattr__(self, "category", checked)
 
     def content(self) -> dict:
         """Le contenu exact que le propriétaire autorise (sans texte brut)."""
-        return {
+        content = {
             "schema": PLAN_SCHEMA, "key": self.key, "project": self.project,
             "environment": self.environment, "lot": self.lot,
             "question": self.question,
@@ -355,6 +364,9 @@ class RepairPlan:
             "needs_signature": self.needs_signature,
             "due_ts": round(float(self.due_ts), 3) if self.due_ts is not None else None,
         }
+        if self.category is not None:
+            content["category"] = self.category
+        return content
 
     def digest(self) -> str:
         """Empreinte stable du contenu : un plan modifié n'hérite pas du choix."""
@@ -432,7 +444,8 @@ def file_plan_decision(cfg, db, plan: RepairPlan, *, requester: str,
                 options=plan.option_values(), lot=str(plan.lot),
                 recommend=plan.recommend or None, why=plan.why or None,
                 due_ts=plan.due_ts, needs_signature=plan.needs_signature,
-                domain=DECISION_DOMAIN, repair_plan=plan.payload(), now=now)
+                domain=DECISION_DOMAIN, repair_plan=plan.payload(), now=now,
+                category=plan.category)
         except decisions.DecisionError as exc:
             raise RepairDecisionError(str(exc)) from exc
         return {"schema": DECISION_SCHEMA, "plan": plan.key, "decision": view,

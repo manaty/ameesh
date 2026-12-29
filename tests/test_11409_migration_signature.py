@@ -22,6 +22,7 @@ from .support import PgTestCase
 DESTRUCTIVE = "DROP TABLE public.legacy;\n"
 ADDITIVE = "CREATE TABLE public.fresh (id uuid PRIMARY KEY);\n"
 PATH = "supabase/migrations/901_drop_legacy.sql"
+LOGICAL = "supabase/migrations/drop_legacy.sql"
 POLICY = {"schema": "ameesh-staging-migrations/1", "sign_at_freeze": True}
 
 
@@ -73,10 +74,14 @@ class AskSumsTests(unittest.TestCase):
                            policy_sha=self.sha)
 
     def test_frozen_sum_is_filled(self):
-        self.assertEqual(self.sums(), [self.digest])
+        self.assertEqual(self.sums(), {LOGICAL: self.digest})
 
-    def test_matching_explicit_sum_is_kept(self):
-        self.assertIsNone(self.sums(approved=[self.digest]))
+    def test_matching_explicit_sum_is_named(self):
+        self.assertEqual(self.sums(approved=[self.digest]), {LOGICAL: self.digest})
+
+    def test_extra_explicit_sum_is_refused(self):
+        with self.assertRaises(ms.SignatureError):
+            self.sums(approved=[self.digest, "0" * 64])
 
     def test_other_explicit_sum_is_refused(self):
         with self.assertRaises(ms.SignatureError):
@@ -121,8 +126,26 @@ class CandidateRefusalTests(unittest.TestCase):
         self.assertIn(ms.CAUSE, reason)
         self.assertIn("901_drop_legacy.sql", reason)
 
-    def test_additive_passes(self):
-        self.assertIsNone(self.refusal(ADDITIVE))
+    def test_additive_without_declaration_or_signature_is_refused(self):
+        reason = self.refusal(ADDITIVE)
+        self.assertIn(ms.CAUSE, reason)
+        self.assertIn("missing declaration for this checksum", reason)
+
+    def test_additive_with_signed_decision_passes(self):
+        digest = hashlib.sha256(ADDITIVE.encode()).hexdigest()
+        policy = dict(POLICY, declarations={PATH: {
+            "checksum": digest, "lot": 11409}})
+        finder = lambda lot: ([(42, "a", {LOGICAL: digest})], [])
+        with mock.patch.object(sm, "decision_finder", return_value=finder):
+            connection = mock.Mock()
+            connection.query.return_value = [{"present": True}]
+            self.repo.git("checkout", "-q", "-B", "lot", self.base)
+            self.repo.put(PATH, ADDITIVE)
+            self.repo.put(sm.POLICY_PATH, json.dumps(policy))
+            head = self.repo.commit("lot")
+            self.assertIsNone(ms.candidate_refusal(
+                str(self.repo.path), self.base, head, self.project,
+                connection=connection))
 
     def test_project_without_setting_keeps_behaviour(self):
         self.assertIsNone(self.refusal(DESTRUCTIVE,
@@ -132,8 +155,9 @@ class CandidateRefusalTests(unittest.TestCase):
         digest = hashlib.sha256(DESTRUCTIVE.encode()).hexdigest()
         policy = dict(POLICY, declarations={PATH: {
             "checksum": digest, "lot": 11409, "decision": 42, "approval_option": "a"}})
-        with mock.patch.object(sm, "decision_verifier",
-                               return_value=lambda *a, **k: False):
+        # #11421: the gate looks the decision up by sum; a pending one is excluded.
+        finder = lambda lot: ([], [(42, "not answered (state pending)")])
+        with mock.patch.object(sm, "decision_finder", return_value=finder):
             connection = mock.Mock()
             connection.query.return_value = [{"present": True}]
             self.repo.git("checkout", "-q", "-B", "lot", self.base)
@@ -142,7 +166,8 @@ class CandidateRefusalTests(unittest.TestCase):
             head = self.repo.commit("lot")
             reason = ms.candidate_refusal(str(self.repo.path), self.base, head,
                                           self.project, connection=connection)
-        self.assertIn("signed owner agreement", reason)
+        self.assertIn("no signed decision of the carrier lot", reason)
+        self.assertIn("#42 not answered", reason)
 
 
 class AskFillsSignedFieldTest(PgTestCase):
@@ -177,7 +202,7 @@ class AskFillsSignedFieldTest(PgTestCase):
     def test_sums_filled_on_the_affirmative_option(self):
         view = self.ask()
         options = {option["key"]: option for option in view["options"]}
-        self.assertEqual(options["a"].get("approved_sha256"), self.digest)
+        self.assertEqual(options["a"].get("approved_sha256"), {LOGICAL: self.digest})
         self.assertNotIn("approved_sha256", options["b"])
 
     def test_wrong_explicit_sum_is_not_deposited(self):
@@ -230,10 +255,24 @@ class RequestAtFreezeTest(PgTestCase):
     def test_signature_requested_once_with_frozen_sum(self):
         view = self.request()
         options = {option["key"]: option for option in view["options"]}
-        self.assertEqual(options["a"].get("approved_sha256"), self.digest)
+        self.assertEqual(options["a"].get("approved_sha256"), {LOGICAL: self.digest})
         self.assertTrue(view["needs_signature"])
         self.assertIn(PATH, view["question"])
         self.assertIsNone(self.request())
+
+    def test_signature_requested_for_additive_migration(self):
+        digest = hashlib.sha256(ADDITIVE.encode()).hexdigest()
+        policy = dict(POLICY, declarations={PATH: {
+            "checksum": digest, "lot": int(self.lot["id"])}})
+        self.repo.put(sm.POLICY_PATH, json.dumps(policy))
+        self.repo.put(PATH, ADDITIVE)
+        self.sha = self.repo.commit("additive")
+        view = self.request()
+        self.assertIsNotNone(view)
+        options = {option["key"]: option for option in view["options"]}
+        self.assertEqual(options["a"].get("approved_sha256"), {LOGICAL: digest})
+        self.assertTrue(view["needs_signature"])
+        self.assertIn(PATH, view["question"])
 
     def test_project_without_setting_requests_nothing(self):
         self.repo.put(sm.POLICY_PATH, json.dumps({"schema": "ameesh-staging-migrations/1"}))
