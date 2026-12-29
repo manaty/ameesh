@@ -194,6 +194,13 @@ class Preparation:
         if head is None or head != published:
             raise TrainError("candidate #%s branch=%s frozen=%s published=%s" % (
                 item["id"], item["branch"], origin["sha"], published or "missing"))
+        # #11409 : rien n'entre dans la branche d'intégration sans l'accord
+        # que la porte de staging exigera (réglage `sign_at_freeze` du projet).
+        from . import migration_signature
+        refusal = migration_signature.candidate_refusal(
+            path, base, head, self.project, connection=self.history.db)
+        if refusal:
+            raise TrainError("candidate #%s refused: %s" % (item["id"], refusal))
         subject["frozen_sha"] = head
         requirement = requirement_of(self.history.db, self.policy, item, subject,
                                      base, self.history.path)
