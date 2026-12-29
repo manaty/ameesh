@@ -29,6 +29,7 @@ texte en silence.
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 import os
 import re
 import subprocess
@@ -425,9 +426,12 @@ def _default_read(env):
 class Index:
     """Visibilité des dépôts et contenu privé connu, avec cache sur disque."""
 
-    def __init__(self, *, env=None, read=None, declared=None, now=None):
+    def __init__(self, *, env=None, read=None, declared=None, now=None, issue_gh=None):
         self.env = dict(os.environ if env is None else env)
         self.read = read or _default_read(self.env)
+        self._custom_read = read is not None and issue_gh is None
+        self._issue_gh = issue_gh
+        self._issue_reader = None
         doubts = []
         if declared is None:
             declared, doubts = _declared(self.env)
@@ -577,10 +581,58 @@ class Index:
 
     def titles(self, repo):
         """[(dépôt, numéro, titre)] de tous les tickets et PR d'un dépôt privé."""
+        if not self._custom_read:
+            return self._incremental_titles(repo)
         return self._cached_titles(repo, lambda: self._all(
             "repos/%s/issues?state=all&per_page=100" % repo,
             ".[] | [.number, .title] | @json",
             lambda row: (repo, int(row[0]), str(row[1]))), repo)
+
+    def _incremental_titles(self, repo):
+        cache = self._load()["titles"]
+        hit = cache.get(repo)
+        hit = hit if isinstance(hit, dict) else {}
+        rows = [tuple(row) for row in hit.get("titles", [])]
+        if self.now < float(hit.get("until", 0)):
+            return rows
+        since = hit.get("since")
+        path = "repos/%s/issues?state=all" % repo
+        if since:
+            stamp = datetime.fromtimestamp(max(0, float(since) - 60), timezone.utc)
+            path += "&since=" + stamp.strftime("%Y-%m-%dT%H:%M:%SZ")
+        complete = False
+        try:
+            if self._issue_reader is None:
+                from . import plan_github
+                self._issue_reader = plan_github.client(
+                    env=self.env, gh=self._issue_gh or self.env.get("AMEESH_GH_REAL"),
+                    cache_dir=self.dir, caller="publication-guard")
+            known = set(rows)
+            for page in range(1, 1001):
+                if time.monotonic() - self._started > REFRESH_BUDGET_S:
+                    break
+                chunk = self._issue_reader.get(
+                    "%s&per_page=100&page=%d" % (path, page), ttl=0)
+                meta = self._issue_reader.last_read
+                if (meta is not None and meta.stale) or not isinstance(chunk, list):
+                    break
+                for item in chunk:
+                    row = (repo, int(item["number"]), str(item["title"]))
+                    if row not in known:
+                        rows.append(row)
+                        known.add(row)
+                if len(chunk) < 100:
+                    complete = True
+                    break
+        except Exception:  # noqa: BLE001 - une lecture impossible est un doute
+            pass
+        # Une lecture partielle est conservée mais ne permet pas de publier.
+        cache[repo] = {"until": self.now + TITLES_TTL if complete else 0,
+                       "titles": rows, "since": self.now if complete else since}
+        self._save()
+        if not complete:
+            self._doubt("titles of %s" % repo)
+        return rows
 
     def owner_repos(self, owner):
         """Tous les dépôts d'un propriétaire `owner/*` (organisation, sinon
@@ -612,10 +664,9 @@ class Index:
                 return None
             rows = []
             for repo in repos:
-                titles = self._all("repos/%s/issues?state=all&per_page=100" % repo,
-                                   ".[] | [.number, .title] | @json",
-                                   lambda row, r=repo: (r, int(row[0]), str(row[1])))
-                if titles is None:
+                before = len(self.incomplete)
+                titles = self.titles(repo)
+                if len(self.incomplete) != before:
                     return None
                 rows.extend(titles)
             return rows
@@ -690,14 +741,14 @@ class Index:
         return found
 
 
-def refusal(argv, stdin=None, *, env=None, read=None, index=None, cwd=None):
+def refusal(argv, stdin=None, *, env=None, read=None, index=None, cwd=None, issue_gh=None):
     """Le message de refus d'une commande `gh`, ou None si elle peut partir.
 
     Une cible de visibilité inconnue est publique (#9865)."""
     pub = publication(argv, stdin)
     if pub is None or not (pub.texts or pub.unchecked):
         return None
-    index = index or Index(env=env, read=read)
+    index = index or Index(env=env, read=read, issue_gh=issue_gh)
     target = pub.repo or _cwd_repo(cwd)
     # #10971 : la cible d'abord, hors borne : une cible privée publie sans
     # attendre l'index des titres (qui pouvait épuiser le budget de la lecture)
