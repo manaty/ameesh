@@ -5,7 +5,7 @@
 plus récente attestée en staging et en avance sur la branche de prod reçoit sa
 demande de go owner : un lot « prod <projet> <version> : go owner » et sa
 décision prod-go/1. Ce module ne signe, ne fusionne ni ne déploie rien : le go
-reste à l'owner, l'exécution au bureau.
+reste à l'owner, l'exécution à l'exécutant de staging du projet.
 
 Le cœur (`decide`) est pur : une horloge et des faits lus ailleurs, un plan
 en sortie. Un jour se ferme par un seul constat (`EVENT`), demande déposée ou
@@ -131,7 +131,7 @@ def decide(setting, now: float, closed_days, facts: Facts) -> Plan:
 # --------------------------------------------------------------------------
 #: titre d'un incident de prod ouvert du projet (« incident prod … »)
 INCIDENT_TITLE = re.compile(r"^\s*incident\s+(?:de\s+)?prod\b", re.I)
-#: la note du bureau qui donne les révisions servies, sur le lot de go
+#: la note de l'exécutant de staging qui donne les révisions servies, sur le lot de go
 ROLLBACK_NOTE = re.compile(r"(?:^|\s)(rollback=[^\s.,;][^\s]*)", re.I)
 #: la note qui demande ces révisions, posée une fois sur le lot de go
 ROLLBACK_ASKED = "prod-request: révisions servies demandées"
@@ -310,8 +310,8 @@ def question(project: str, branch: str, candidate: Candidate, *, changes, ahead,
 def go_lot(db, release, provider, project: str, candidate: Candidate) -> int:
     """Le lot « prod <projet> <version> : go owner », créé une fois (clé `go_ref`).
 
-    Réservé à l'exécutant de staging du projet (le bureau), comme le lot
-    d'attestation : l'exécution reste au bureau, la décision à l'owner."""
+    Réservé à l'exécutant de staging du projet (`staging_handoff`), comme le
+    lot d'attestation : l'exécution lui reste, la décision à l'owner."""
     from . import storage, work
     ref = go_ref(project, candidate.version)
     existing = work.existing_by_unique_ref(db, ref)
@@ -327,8 +327,9 @@ def go_lot(db, release, provider, project: str, candidate: Candidate) -> int:
             type="evolution", source="release", app=project,
             title="prod %s %s : go owner" % (project, candidate.version),
             body="Demande de prod quotidienne (#11406) : go owner de release-%s (%s), "
-                 "attestée en staging au lot #%s. Exécution par le bureau après go signé."
-                 % (candidate.version, candidate.sha, candidate.lot),
+                 "attestée en staging au lot #%s. Exécution par %s après go signé."
+                 % (candidate.version, candidate.sha, candidate.lot,
+                    release.staging_handoff),
             issue_ref=None, workstream=None, assignee=assignee, budget_usd=None,
             priority=1, actor=work.SYSTEM_SENDER, unique_ref=ref,
             note="created by the daily prod request (#11406)",
@@ -383,7 +384,11 @@ def run_project(cfg, db, release, doc, *, now: float, provider=None,
         return {"project": name, "action": "skip", "day": day, "line": plan.line(name)}
     candidate = plan.candidate
     lot = go_lot(db, release, provider, name, candidate)
-    requester = release.report or "orchestrateur"
+    # le demandeur est le destinataire des rapports de release du projet
+    requester = release.report
+    if not requester:
+        raise ValueError("release.projects.%s.report: no requester for the prod request"
+                         % name)
     rollback = served_revisions(db, lot)
     if rollback is None:
         # garde du lot : la révision de retour arrière n'est jamais supposée
@@ -452,7 +457,7 @@ def render(results) -> list[str]:
         text = row.get("line") or "%s %s : %s" % (row.get("project"), row.get("day", ""),
                                                   row.get("action"))
         if row.get("action") == "wait-rollback":
-            text += " (lot #%s : révisions servies demandées au bureau)" % row.get("lot")
+            text += " (lot #%s : révisions servies demandées)" % row.get("lot")
         if row.get("action") == "error":
             text += " (%s)" % row.get("error")
         lines.append(("plan : " if row.get("plan") else "") + text)
