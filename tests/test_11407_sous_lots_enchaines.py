@@ -6,19 +6,35 @@ ni fusion, derrière le réglage de projet `chained_sublots`.
 Projet sans réglage : aucun changement (#2252, fusion seulement)."""
 from __future__ import annotations
 
-import dataclasses
 import unittest
+from unittest import mock
 
-from ameesh import feature_chain, storage, take_refusals, work
+from ameesh import feature_chain, mail, mechanics, storage, take_refusals, work
 from ameesh.storage.postgres.work import WorkItems
 
 from .test_4173_empreinte import _Empreintes
+from .test_l1616_mechanics import MECHANICS
+
+
+def canon(*apps, value="true"):
+    """Le document du canon de banc (`MECHANICS`), `projects.<app>` réglé :
+    la vraie compilation stricte, pas un objet fabriqué."""
+    if not apps:
+        return MECHANICS
+    block = "projects:\n" + "".join(
+        "  %s:\n    chained_sublots: %s\n" % (app, value) for app in apps)
+    assert "projects: {}\n" in MECHANICS
+    return MECHANICS.replace("projects: {}\n", block)
 
 
 class _Chaine(_Empreintes):
     def chained(self, *apps):
-        self.cfg = dataclasses.replace(self.cfg, release={"projects": {
-            app: {"chained_sublots": True} for app in apps}})
+        """Le réglage au canon appliqué : `mechanics.configured` rend le
+        document compilé (même patch que `support.patch_mechanics`)."""
+        patcher = mock.patch.object(mechanics, "configured",
+                                    return_value=mechanics.compile_document(canon(*apps)))
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def feature(self, title="fonctionnalité"):
         """Le lot parent d'une fonctionnalité, tenu par un humain : il n'est
@@ -72,12 +88,28 @@ class _Chaine(_Empreintes):
 
 
 class ReglageTest(unittest.TestCase):
-    def test_lecture_du_reglage(self):
-        cfg = type("C", (), {"release": {"projects": {
-            "Nexlink": {"chained_sublots": True}, "ameesh": {"chained_sublots": "oui"},
-            "x'; drop": {"chained_sublots": True}}}})()
-        self.assertEqual(feature_chain.apps_of(cfg), ["nexlink"])
-        self.assertIsNone(feature_chain.apps_of(type("C", (), {"release": {}})()))
+    def test_lecture_du_reglage_au_canon(self):
+        """Revue B de ameesh-dev3 : le réglage vit au document du canon, lu par
+        le lecteur strict ; `release.projects` (configuration d'hôte) n'est
+        plus touché."""
+        doc = mechanics.compile_document(canon("Nexlink"))
+        self.assertTrue(doc.override("Nexlink").chained_sublots)
+        self.assertEqual(feature_chain.of_document(doc).apps, ("nexlink",))
+        # absent : false, la règle d'avant
+        doc = mechanics.compile_document(canon())
+        self.assertIsNone(feature_chain.of_document(doc))
+        plain = MECHANICS.replace("projects: {}\n",
+                                  "projects:\n  nexlink:\n    production:\n      branch: main\n")
+        self.assertFalse(mechanics.compile_document(plain).override("nexlink").chained_sublots)
+        # une valeur non booléenne est refusée en dur
+        with self.assertRaises(mechanics.MechanicsError) as ctx:
+            mechanics.compile_document(canon("nexlink", value="oui"))
+        self.assertIn("chained_sublots", str(ctx.exception))
+
+    def test_canon_illisible_n_enchaine_pas(self):
+        with mock.patch.object(mechanics, "configured",
+                               side_effect=mechanics.MechanicsError("illisible")):
+            self.assertIsNone(feature_chain.apps_of(object()))
         self.assertIsNone(feature_chain.apps_of(None))
 
     def test_sql_sans_reglage_et_preneur_douteux(self):
@@ -153,10 +185,32 @@ class PriseTest(_Chaine):
             self.cfg, self.db, now=self.now, min_age=0)}
         self.assertNotEqual(rows[suite["id"]]["reason"], "prerequisite")
 
-        self.cfg = dataclasses.replace(self.cfg, release={})
+        self.chained()
         rows = {int(r["id"]): r for r in take_refusals.explain(
             self.cfg, self.db, now=self.now, min_age=0)}
         self.assertEqual(rows[suite["id"]]["reason"], "prerequisite")
+
+    def test_motif_affiche_sur_empreinte_chevauchee(self):
+        """Revue P2 de ameesh-dev3 : base gelée `qa` qui chevauche l'empreinte
+        — le motif est celui du seul preneur, ni `footprint` ni `prerequisite`."""
+        self.chained("nexlink")
+        self.agent("claude2", team="nexlink")
+        self.agent("claude1", team="nexlink")
+        mail.send(self.db, "orchestrateur", "claude1", "un courrier non lu : occupé")
+        base = self.lot("sous-lot 1")
+        suite = self.lot("sous-lot 2", priority=1)
+        self.footprint(base, "src/ameesh/backlog.py")
+        self.footprint(suite, "src/ameesh")
+        self.dependency(suite, base)
+        self.freeze(base, "claude1")
+        rows = {int(r["id"]): r for r in take_refusals.explain(
+            self.cfg, self.db, now=self.now, min_age=0)}
+        self.assertNotIn(rows[suite["id"]]["reason"], ("footprint", "prerequisite"))
+
+        self.chained()
+        rows = {int(r["id"]): r for r in take_refusals.explain(
+            self.cfg, self.db, now=self.now, min_age=0)}
+        self.assertIn(rows[suite["id"]]["reason"], ("footprint", "prerequisite"))
 
     def test_prerequis_en_cours_ou_deux_porteurs_retiennent(self):
         self.chained("nexlink")
@@ -209,6 +263,19 @@ class PriseTest(_Chaine):
                 self.assertNotIn(item["id"], offered)
                 self.assertIsNone(self.guard(item, "claude1"))
         self.assertEqual(self.taken(), [])
+
+    def test_suite_partie_du_lot_decoupe(self):
+        """Le lot découpé reste le premier sous-lot : sa suite, `part_of` de
+        lui et dépendante, s'enchaîne sur sa tête gelée."""
+        self.chained("nexlink")
+        self.agent("claude1", team="nexlink")
+        base = self.lot("lot découpé, tranche 1")
+        suite = self.lot("suite a", priority=1)
+        self.dependency(suite, base, feature=False)
+        self.part_of(suite, base)
+        self.freeze(base, "claude1")
+        self.assertEqual(self.offered().get(suite["id"]), "claude1")
+        self.assertEqual([t["item"]["id"] for t in self.take()], [suite["id"]])
 
     def test_porteur_humain_n_enchaine_pas(self):
         self.chained("nexlink")

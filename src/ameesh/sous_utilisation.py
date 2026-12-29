@@ -1373,6 +1373,22 @@ def footprint_blockers(db, waiting_lots: list, lots: list, *,
     except Exception:  # noqa: BLE001 — lecture en panne : garde inchangée
         dependencies = {}
         declared = {}
+    # #11407 : un sous-lot enchaîné (`chain_owner`, rendu par la file sous le
+    # réglage) démarre aussi sur ses prérequis gelés que porte son agent — la
+    # même exemption que la garde (`feature_chain.exempt_sql`), relue ici pour
+    # le motif affiché.
+    from . import work_lifecycle as lifecycle
+    open_by_id = {int(lot["id"]): lot for lot in lots}
+    chained: dict = {}
+    for lot in waiting_lots:
+        owner = str(lot.get("chain_owner") or "").strip()
+        if not owner:
+            continue
+        for edge in dependencies.get(int(lot["id"]), ()):
+            blocker = open_by_id.get(int(edge["blocker_id"])) or {}
+            if (blocker.get("state") in (lifecycle.QA, lifecycle.VALIDATED)
+                    and str(blocker.get("assignee") or "").strip() == owner):
+                chained.setdefault(int(lot["id"]), set()).add(int(edge["blocker_id"]))
     # #4818 : chemins partagés et plafond de lots en vol de chaque dépôt
     from . import work_footprints
     policies = work_footprints.policies_of(
@@ -1381,7 +1397,7 @@ def footprint_blockers(db, waiting_lots: list, lots: list, *,
     for lot in waiting_lots:
         blockers = slo.footprint_blockers(
             lot, lots, paths, policies, declared.get(int(lot["id"]), ()),
-            dependencies=dependencies)
+            dependencies=dependencies, chained=chained.get(int(lot["id"]), ()))
         if blockers:
             out[int(lot["id"])] = blockers
     return out

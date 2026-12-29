@@ -12,16 +12,19 @@ agent ne le prend tant que la base n'est pas fusionnée.
 La règle de fusion ne bouge pas : chaque sous-lot garde ses avis sur son seul
 delta, et rien ne fusionne avant sa base (`not_blocking`).
 
-Réglage : `release.projects.<projet>.chained_sublots: true` dans la
-configuration compilée du canon. Un projet sans ce réglage garde le
-comportement d'avant (#2252 : seule une base fusionnée libère).
+Réglage : `projects.<projet>.chained_sublots: true` dans le document du canon
+(`processus/mecanique.yaml`), lu par le lecteur strict `mechanics` (revue B de
+ameesh-dev3 : `release.projects` est la configuration d'hôte, refusée par
+`ProjectRelease.from_config`). Un projet sans ce réglage, ou un canon
+illisible, garde le comportement d'avant (#2252 : seule une base fusionnée
+libère) — le doute n'enchaîne pas.
 """
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass, replace
 
-#: la clé du réglage, dans `release.projects.<projet>`
+#: la clé du réglage, dans `projects.<projet>` du document du canon
 SETTING = "chained_sublots"
 #: un nom sûr à écrire en littéral SQL (projet, agent)
 _SAFE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$")
@@ -46,14 +49,26 @@ def _literal(value: str) -> str:
 
 
 def from_config(cfg) -> Chain | None:
-    """Le réglage lu dans `cfg.release.projects`, ou None (aucun projet)."""
-    block = getattr(cfg, "release", None)
-    projects = block.get("projects") if isinstance(block, dict) else None
-    if not isinstance(projects, dict):
+    """Le réglage lu au canon appliqué (`mechanics.configured`), ou None.
+
+    Aucun projet réglé, pas de configuration, ou un canon illisible : None —
+    la règle d'avant, plus stricte, jamais un enchaînement supposé."""
+    if cfg is None:
         return None
-    apps = sorted({str(name).strip().casefold() for name, entry in projects.items()
-                   if isinstance(entry, dict) and entry.get(SETTING) is True
-                   and _SAFE.match(str(name).strip())})
+    from . import mechanics
+    try:
+        document = mechanics.configured(cfg)
+    except Exception:  # noqa: BLE001 - canon illisible : on n'enchaîne pas
+        return None
+    return of_document(document)
+
+
+def of_document(document) -> Chain | None:
+    """Les projets du document compilé qui portent `chained_sublots`."""
+    apps = sorted({str(item.name).strip().casefold()
+                   for item in getattr(document, "overrides", ()) or ()
+                   if getattr(item, SETTING, False) is True
+                   and _SAFE.match(str(item.name).strip())})
     return Chain(tuple(apps)) if apps else None
 
 
@@ -114,14 +129,20 @@ def exempt_sql(dependent: str, blocker: str, chain: Chain | None) -> str:
 
 
 def same_feature_sql(left: str, right: str) -> str:
-    """Prédicat SQL : les lots `left` et `right` sont des parties (`part_of`)
-    d'un même lot parent — la preuve commune de fonctionnalité."""
-    return ("EXISTS (SELECT 1 FROM work_item_links pl"
+    """Prédicat SQL : la preuve commune de fonctionnalité — `left` et `right`
+    sont des parties (`part_of`) d'un même lot parent, ou l'un est une partie
+    de l'autre (le lot découpé en reste le premier sous-lot : ses suites,
+    `--parent-lot`, sont `part_of` de lui)."""
+    return ("(EXISTS (SELECT 1 FROM work_item_links pl"
             "  JOIN work_item_links pr ON pr.kind = 'part_of'"
             "   AND pr.other_id = pl.other_id"
             " WHERE pl.kind = 'part_of'"
             "   AND pl.work_item_id = " + left + ".id"
-            "   AND pr.work_item_id = " + right + ".id)")
+            "   AND pr.work_item_id = " + right + ".id)"
+            " OR EXISTS (SELECT 1 FROM work_item_links pd"
+            " WHERE pd.kind = 'part_of'"
+            "   AND ((pd.work_item_id = " + left + ".id AND pd.other_id = " + right + ".id)"
+            "     OR (pd.work_item_id = " + right + ".id AND pd.other_id = " + left + ".id))))")
 
 
 def owner_sql(dependent: str, chain: Chain | None, not_blocking) -> str:

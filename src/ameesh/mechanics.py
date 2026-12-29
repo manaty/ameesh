@@ -23,6 +23,9 @@ mécanique, ce que l'outillage exécute sans agent :
   aucune exclusion ; canon illisible : passage arrêté à la première prise
   tentée, comme le plafond §4.
 - `build.max_in_build` : le plafond de lots en développement par agent ;
+- `projects.<projet>.chained_sublots` (#11407, canon §17) : booléen, les
+  sous-lots d'une même fonctionnalité s'enchaînent pour son agent sur un
+  prérequis gelé (`feature_chain`) ; absent : `false`, règle d'avant ;
 - `ci.packet`, `ci.incident_label`, `ci.environment_red`, `ci.faulty_lot` :
   une suite par paquet, l'étiquette qui autorise exceptionnellement la CI d'un
   lot, le sort d'un rouge seulement en CI (vert en local) et celui d'un lot
@@ -175,7 +178,7 @@ _DOCUMENT_KEYS = ("schema", "timezone", "cutoffs", "packets", "build", "ci", "re
                   "post_incident_bounds", "release", "veille", "deployed", "train")
 _OVERRIDE_KEYS = ("timezone", "cutoffs", "packets", "build", "ci", "production",
                   "contract_selection", "repair_policy", "prevalidation",
-                  "prod_request")
+                  "prod_request", "chained_sublots")
 _PRODUCTION_KEYS = ("branch", "workflows", "mode_marked_workflows")
 _CONTRACT_SELECTION_KEYS = ("registry", "publish", "attestation_max_age_seconds")
 #: un nom de branche Git simple (`main`, `release/prod`) : ni `..`, ni `@{`,
@@ -309,6 +312,8 @@ class ProjectOverride:
     #: #11406 : l'heure locale de la demande de prod quotidienne ; None :
     #: aucune demande automatique
     prod_request: "ProdRequest | None" = None
+    #: #11407 (§17) : sous-lots enchaînés sur un prérequis gelé du même agent
+    chained_sublots: bool = False
 
 
 @dataclass(frozen=True)
@@ -1368,7 +1373,10 @@ def _overrides(value, where: str) -> tuple[ProjectOverride, ...]:
                                        if "prevalidation" in data else None),
                                    prod_request=(_prod_request(
                                        data["prod_request"], scope + ".prod_request")
-                                       if "prod_request" in data else None)))
+                                       if "prod_request" in data else None),
+                                   chained_sublots=(_boolean(
+                                       data["chained_sublots"], scope + ".chained_sublots")
+                                       if "chained_sublots" in data else False)))
     return tuple(out)
 
 

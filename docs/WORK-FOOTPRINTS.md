@@ -282,13 +282,15 @@ failing `work show`; the start guard itself runs under the roles that decide.
 
 ### Chained sub-lots: one feature, one agent (#11407)
 
-A project that sets `chained_sublots: true` under `release.projects.<project>`
-(compiled canon configuration) lets the agent of a feature chain its
-sub-lots: a prerequisite that is **frozen** (`qa` or `validated`) and assigned
+A project that sets `chained_sublots: true` under `projects.<project>` of the
+canon document (`processus/mecanique.yaml`, strict `mechanics` reader: a
+non-boolean value is refused; absent means `false`; an unreadable canon
+chains nothing) lets the agent of a feature chain its sub-lots: a prerequisite that is **frozen** (`qa` or `validated`) and assigned
 to an agent no longer holds the start of the lot that declares the
 dependency, **for that agent only**, when both lots belong to the **same
 feature**: same project, and `part_of` the same parent lot
-(`ameesh work links <sub-lot> --add <feature lot> --kind part_of`). A
+(`ameesh work links <sub-lot> --add <feature lot> --kind part_of`), or one
+`part_of` the other (a split lot stays the first sub-lot of its suites). A
 dependency across features or projects waits for the merge as before. The footprint overlap with that
 prerequisite does not hold either.
 
@@ -298,8 +300,9 @@ prerequisite does not hold either.
   it while its base is not merged.
 - Prerequisites held by two different agents, a prerequisite in `build`, or
   one held by a human keep the start waiting, as before.
-- `take refusal` no longer reads such a lot as "prérequis bloquant ouvert":
-  the reason is its single taker's (busy, asleep, cap…).
+- `take refusal` no longer reads such a lot as "prérequis bloquant ouvert"
+  nor as "empreinte tenue" by that base (`footprint_blockers`): the reason is
+  its single taker's (busy, asleep, cap…).
 - The **merge gate does not change**: each sub-lot keeps its own reviews on
   its own delta, and nothing merges before its base.
 
