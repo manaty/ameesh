@@ -1119,6 +1119,16 @@ def ask(cfg: Config, db, *, requester: str, question: str, options=(), lot: str 
                                     "reference, or --new-lot \"title\"" % lot)
         owner, source = resolve_owner(cfg, db, requester_row, item)
         project = _project(db, item, requester_row)
+        # #11409 : une demande qui cite une migration porte ses sommes au SHA
+        # gelé dans le champ signé, remplies ici, ou elle ne part pas.
+        from . import migration_signature
+        try:
+            frozen_sums = migration_signature.ask_for_lot(cfg, db, item, question, approved)
+        except migration_signature.SignatureError as exc:
+            raise DecisionError("migration signature: %s" % exc) from exc
+        if frozen_sums:
+            bind_approved_checksums(opts, frozen_sums, recommend=recommend,
+                                    approved_option=approved_option)
         from . import prod_go
         try:
             prod_rule = prod_go.validate_request(cfg, question, opts, project, now=now)
