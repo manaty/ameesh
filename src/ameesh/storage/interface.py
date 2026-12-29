@@ -5817,6 +5817,12 @@ class Decisions(Domain):
         l'implémente pas lève NotImplementedError."""
         raise NotImplementedError
 
+    # #11408 : les demandes répondues d'un projet dont la question porte une
+    # déclaration (signature de programme), les plus récentes d'abord.
+    # Lecture serveur seule, hors contrat médié.
+    def answered_with_marker(self, project: str, marker: str) -> list[dict]:
+        raise NotImplementedError
+
     # #11290 : balayage serveur des réponses signées récentes (prouvé par
     # `verify_proof`) ; rouvre en attente une preuve invalide d'un client
     # antérieur à #10946. Opérations serveur seules, hors contrat médié.

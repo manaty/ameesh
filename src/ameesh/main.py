@@ -247,6 +247,10 @@
         le hook `post-commit` constate l'objet né puis écrit la preuve ;
         record --signed : hors runner (bureau/owner), attestation signée par une
         clé owner (#4485), sans PID local ni ameesh sur l'hôte du commit ;
+  ameesh programme coverage <lot> | choose <lot> --reason … | report [--project P] [--since 30d]
+        #11408 : couverture d'un lot par une signature programme/1, choix
+        tranché par le pilote sur un lot couvert, bilan des décisions owner
+        par semaine et catégorie ;
   ameesh psql-nocturne dispatch       daily bounded psql workflow dispatch (#7483);
   ameesh receipt verify       approval receipts (spec §8);
   ameesh refusal emit --reason "…"   #5529 : preuve positive qu'un harnais a
@@ -717,6 +721,10 @@ def _dispatch(argv: list[str] | None) -> int:
         # #1465 : preuve exacte d'origine d'un commit ou d'un jalon
         from . import review_provenance
         return review_provenance.main(rest)
+    if command == "programme":
+        # #11408 : signature de programme, choix du pilote, bilan
+        from . import programme
+        return programme.main(rest)
     if command == "decide":
         # L124 : demandes de décision au propriétaire, et ses réponses
         from . import decisions

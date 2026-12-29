@@ -212,6 +212,18 @@ class Decisions(interface.Decisions):
             " ORDER BY id DESC" % (_COLUMNS, _IS_DECISION),
             (str(lot).strip(),))
 
+    def answered_with_marker(self, project, marker):
+        # #11408 : borné au projet et aux demandes closes ; la question est
+        # relue et vérifiée par l'appelant (programme.signatures).
+        pattern = (marker.replace("\\", "\\\\").replace("%", "\\%")
+                   .replace("_", "\\_"))
+        return self.db.query(
+            "SELECT %s FROM agent_mailbox WHERE delivered_at IS NOT NULL AND %s"
+            " AND payload -> 'decision' ->> 'project' = %%s"
+            " AND payload -> 'decision' ->> 'question' LIKE %%s"
+            " ORDER BY id DESC LIMIT 200" % (_COLUMNS, _IS_DECISION),
+            (project, "%" + pattern + "%"))
+
     def supersession(self, decision_id):
         # #4995: append-only evidence, read by the authority gate; the
         # mutable payload marker is only a cache.
