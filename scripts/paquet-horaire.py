@@ -2737,26 +2737,52 @@ def forward_fix_base(ctx: Context, item: dict, sha: str) -> str:
     au-dessus d'une tête dont la composition est lisible ; sinon "".
 
     Une fusion (nouveau lot, résolution) arrête la remontée : seule une
-    retouche à la main, qui ne change pas les membres, est reconnue."""
+    retouche à la main, qui ne change pas les membres, est reconnue. #11342 :
+    sauf la fusion à la main d'une correction d'un membre (« composition : #N
+    sha » poussée sans enregistrement), dont le premier parent est composé et
+    le second descend de la source d'une de ses unités."""
     name = auto.package_name(str(item.get("branch") or ""))
     if not name:
         return ""
     from ameesh.packet_snapshot import SnapshotError
     from ameesh.db import DbError
+
+    def readable(head: str) -> str | None:
+        try:
+            return auto.composition_text(ctx.repo, head, name, target=ctx.target,
+                                         carrier=int(item["id"]),
+                                         through_target_merge=True)
+        except (auto.InputError, SnapshotError, DbError):
+            return None
+
     read = sha
     for _ in range(FORWARD_FIX_DEPTH):
         result = ctx.git("rev-list", "--parents", "-n", "1", read)
         parents = result.stdout.split()[1:] if result.returncode == 0 else []
+        if len(parents) == 2 and member_advance(ctx, readable(parents[0]), parents[1]):
+            return parents[0]
         if len(parents) != 1:
             return ""
         read = parents[0]
-        try:
-            auto.composition_text(ctx.repo, read, name, target=ctx.target,
-                                  carrier=int(item["id"]), through_target_merge=True)
-        except (auto.InputError, SnapshotError, DbError):
+        if readable(read) is None:
             continue
         return read
     return ""
+
+
+def member_advance(ctx: Context, text: str | None, tip: str) -> bool:
+    """#11342 : `tip` (second parent d'une fusion) descend-il de la source
+    d'une unité de la composition `text` ? Composition ou git illisible :
+    non (la fusion reste un échec, comme avant)."""
+    if not text:
+        return False
+    try:
+        units = composition_units(text)
+    except Exception:  # noqa: BLE001 - un manifeste illisible ne conclut pas
+        return False
+    return any(unit.source and ctx.git("merge-base", "--is-ancestor",
+                                       unit.source, tip).returncode == 0
+               for unit in units)
 
 
 def forward_fix_left(ctx: Context, item: dict, sha: str, exc: HoraireError) -> str:
