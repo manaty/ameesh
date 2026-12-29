@@ -1,0 +1,22 @@
+{
+  "host": "ameesh-agents-2",
+  "probe_agent": "__SONDE_AG2_A_CHOISIR__",
+  "ameesh_config": "/etc/ameesh-vm-adapter/remote-database.json",
+  "state_dir": "/var/lib/ameesh-vm-remote",
+  "fresh_seconds": 60,
+  "reconcile_deadline_s": 900,
+  "checks": {
+    "version-mode": [
+      "/usr/bin/python3",
+      "-I",
+      "/opt/ameesh-vm-adapter/checks/health.py",
+      "version-mode"
+    ],
+    "doctor": [
+      "/usr/bin/python3",
+      "-I",
+      "/opt/ameesh-vm-adapter/checks/health.py",
+      "doctor"
+    ]
+  }
+}
