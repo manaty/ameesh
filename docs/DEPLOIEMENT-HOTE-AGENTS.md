@@ -272,8 +272,12 @@ personne. Avant toute mutation et par le même chemin root, `installer` pose et
 applique le plafond du journal systemd de l’hôte d’agents (#11363) : il envoie
 `journald-hote.py` depuis le poste, pose le drop-in root
 `/etc/systemd/journald.conf.d/ameesh-journald.conf` (`Storage=persistent`,
-`SystemMaxUse=1G`) sans toucher les autres drop-ins, valide la configuration,
-redémarre `systemd-journald` quand le drop-in change, vide le journal runtime
+`SystemMaxUse=1G`) sans toucher les autres drop-ins, vérifie la configuration
+**effective** rendue par `systemd-analyze cat-config` (`Storage=persistent` et
+`SystemMaxUse` ≤ 1G ; un autre drop-in plus strict comme 128M reste accepté,
+un drop-in plus tardif qui dépasserait le plafond ou imposerait
+`Storage=volatile` fait échouer l’installation avant redémarrage), redémarre
+`systemd-journald` quand le drop-in change, vide le journal runtime
 (`journalctl --flush`) et ramène les archives au plafond
 (`journalctl --vacuum-size=1G`). Un échec ferme l’installation avant mutation et
 une relance rejoue l’étape, idempotente ; un drop-in déjà identique ne

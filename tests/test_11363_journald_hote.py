@@ -32,10 +32,16 @@ class JournaldHoteTest(unittest.TestCase):
         patch = mock.patch.object(journald, 'trusted', mock.Mock())
         patch.start()
         self.addCleanup(patch.stop)
-        self.run = mock.Mock(return_value=b'')
+        self.cat_config = b'[Journal]\nStorage=persistent\nSystemMaxUse=1G\n'
+        self.run = mock.Mock(side_effect=self.commande)
         patch = mock.patch.object(journald, 'run', self.run)
         patch.start()
         self.addCleanup(patch.stop)
+
+    def commande(self, argv, **kwargs):
+        if argv[:2] == ['/usr/bin/systemd-analyze', 'cat-config']:
+            return self.cat_config
+        return b''
 
     def commandes(self):
         return [call.args[0] for call in self.run.call_args_list]
@@ -127,7 +133,7 @@ class JournaldHoteTest(unittest.TestCase):
         def echec(argv, **kwargs):
             if argv[:2] == ['/usr/bin/systemctl', 'restart']:
                 raise journald.Refus('redemarrage refuse')
-            return b''
+            return self.commande(argv, **kwargs)
 
         self.run.side_effect = echec
         with self.assertRaises(journald.Refus):
@@ -140,6 +146,32 @@ class JournaldHoteTest(unittest.TestCase):
         with self.assertRaises(journald.Refus):
             journald.installer(self.root)
         self.assertFalse(os.path.lexists(self.cible))
+
+    def test_refuse_un_dropin_tardif_non_conforme_sans_redemarrer(self):
+        for conflit in (
+                b'[Journal]\nStorage=persistent\nSystemMaxUse=2G\n',
+                b'[Journal]\nStorage=volatile\nSystemMaxUse=1G\n',
+                b'[Journal]\nStorage=persistent\nSystemMaxUse=\n'):
+            with self.subTest(conflit=conflit):
+                self.run.reset_mock()
+                self.cat_config = (
+                    b'[Journal]\nStorage=persistent\nSystemMaxUse=1G\n'
+                    + conflit)
+                with self.assertRaises(journald.Refus):
+                    journald.installer(self.root)
+                self.assertFalse(os.path.lexists(self.cible))
+                self.assertEqual(self.commandes(), [[
+                    '/usr/bin/systemd-analyze', 'cat-config',
+                    'systemd/journald.conf']])
+
+    def test_accepte_un_dropin_plus_strict_comme_sur_ag3(self):
+        self.cat_config = (
+            b'# /etc/systemd/journald.conf.d/ameesh-journald.conf\n'
+            b'[Journal]\nStorage=persistent\nSystemMaxUse=1G\n'
+            b'# /etc/systemd/journald.conf.d/ameesh-vm-adapter.conf\n'
+            b'[Journal]\nStorage=persistent\nSystemMaxUse=128M\n')
+        self.assertEqual(journald.installer(self.root), 'installe')
+        self.assertEqual(self.cible.read_bytes(), journald.CONTENU)
 
     def test_main_refuse_hors_root_ou_avec_argument(self):
         with mock.patch.object(journald, 'installer') as installer:

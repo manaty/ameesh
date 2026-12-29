@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """R3 boundaries and publication on a fake /opt; no root, sudo or network."""
 import datetime as dt
+import fcntl
 import importlib.util
 import io
 import os
@@ -213,6 +214,37 @@ class FakeInstallTest(unittest.TestCase):
         self.assertIsNotNone(rapport['probleme'])
         self.assertTrue(garde_src.is_dir())
         self.assertTrue(garde_venv.is_dir())
+
+    def test_cleanup_abstains_while_catchup_holds_its_lock(self):
+        garde_src, garde_venv = self.versions('c' * 12)
+        for path in (garde_src, garde_venv):
+            path.mkdir()
+        verrou = (self.base / '.catchup.lock').open('w')
+        self.addCleanup(verrou.close)
+        fcntl.flock(verrou, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.install()
+        self.assertTrue(garde_src.is_dir())
+        self.assertTrue(garde_venv.is_dir())
+        self.assertIn('autre installation',
+                      r3.menage(self.base, self.proc)['probleme'])
+        verrou.close()
+        rapport = r3.menage(self.base, self.proc)
+        self.assertIsNone(rapport['probleme'])
+        self.assertFalse(garde_src.exists())
+        self.assertFalse(garde_venv.exists())
+
+    def test_point_refuses_missing_or_non_directory_target(self):
+        work = Path(self.temp.name) / 'work'
+        work.mkdir()
+        with self.assertRaises(r3.Refused):
+            r3.point(self.base / 'venv',
+                     self.base / ('venv-' + 'e' * 12), work)
+        fichier = self.base / 'fichier'
+        fichier.write_text('x')
+        with self.assertRaises(r3.Refused):
+            r3.point(self.base / 'venv', fichier, work)
+        self.assertEqual((self.base / 'venv').resolve(), self.old)
+        self.assertEqual(list(work.iterdir()), [])
 
     def test_cleanup_does_not_run_before_a_successful_switch(self):
         garde_src, garde_venv = self.versions('c' * 12)

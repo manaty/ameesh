@@ -5,18 +5,21 @@
 Run as root by ``vm.sh agents installer`` (the existing root deployment path)
 with no argument, no environment and no stdin. It installs a root:root 0644
 drop-in ``/etc/systemd/journald.conf.d/ameesh-journald.conf`` with
-``Storage=persistent`` and ``SystemMaxUse=1G``, validates the effective
-configuration, restarts ``systemd-journald`` when the drop-in changed, flushes
-runtime journals and vacuums archived files to the cap. Another drop-in (for
-example ``ameesh-vm-adapter.conf`` on AG3) is never modified. An unchanged
-drop-in skips the restart; a validation or restart failure restores the
-previous bytes so the host keeps its former configuration. Output is a single
-bounded line; no journal content or secret is printed.
+``Storage=persistent`` and ``SystemMaxUse=1G``, checks the **effective**
+configuration printed by ``systemd-analyze cat-config`` (a later drop-in may
+override it, including a stricter cap such as 128M on AG3), restarts
+``systemd-journald`` when the drop-in changed, flushes runtime journals and
+vacuums archived files to the cap. Another drop-in is never modified. A
+non-compliant effective configuration is refused; an unchanged drop-in with a
+compliant configuration skips the restart; a validation or restart failure
+restores the previous bytes so the host keeps its former configuration.
+Output is a single bounded line; no journal content or secret is printed.
 """
 from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -26,6 +29,10 @@ ROOT = Path('/')
 DROPIN_DIR = Path('etc/systemd/journald.conf.d')
 DROPIN = DROPIN_DIR / 'ameesh-journald.conf'
 CAP = '1G'
+CAP_OCTETS = 1024 ** 3
+UNITES = {'': 1, 'K': 1024, 'M': 1024 ** 2, 'G': 1024 ** 3,
+          'T': 1024 ** 4, 'P': 1024 ** 5, 'E': 1024 ** 6}
+TAILLE = re.compile(r'([0-9]+(?:\.[0-9]+)?)\s*([KMGTPE]?)', re.IGNORECASE)
 CONTENU = (
     b"# #11363 : plafond du journal systemd sur un hote d'agents.\n"
     b"# Pose par vm.sh agents installer ; ne pas modifier a la main.\n"
@@ -70,6 +77,47 @@ def run(argv, *, timeout=60):
         raise Refus('commande systeme en echec: '
                     + Path(str(argv[0])).name)
     return result.stdout
+
+
+def effective_journald(sortie):
+    """Effective [Journal] values from `cat-config`, in read order (last wins)."""
+    section = None
+    valeurs = {}
+    for ligne in sortie.decode('utf-8', 'replace').splitlines():
+        ligne = ligne.strip()
+        if not ligne or ligne[0] in '#;':
+            continue
+        if ligne.startswith('[') and ligne.endswith(']'):
+            section = ligne[1:-1].strip()
+            continue
+        if section != 'Journal' or '=' not in ligne:
+            continue
+        cle, valeur = ligne.split('=', 1)
+        cle = cle.strip()
+        if cle not in ('Storage', 'SystemMaxUse'):
+            continue
+        valeur = valeur.strip()
+        if len(valeur) >= 2 and valeur[0] == valeur[-1] and valeur[0] in '"\'':
+            valeur = valeur[1:-1]
+        valeurs[cle] = valeur
+    return valeurs
+
+
+def verifier_effectif(sortie):
+    """Refuse unless the merged configuration keeps Storage=persistent and
+    SystemMaxUse at or below 1G; a later drop-in may override our own."""
+    valeurs = effective_journald(sortie)
+    if valeurs.get('Storage', '').lower() != 'persistent':
+        raise Refus('Storage effectif non persistant')
+    taille = valeurs.get('SystemMaxUse', '')
+    if len(taille) > 64:
+        raise Refus('SystemMaxUse effectif illisible')
+    mesure = TAILLE.fullmatch(taille)
+    if mesure is None:
+        raise Refus('SystemMaxUse effectif absent ou illisible')
+    octets = float(mesure.group(1)) * UNITES[mesure.group(2).upper()]
+    if not (0 < octets <= CAP_OCTETS):
+        raise Refus('SystemMaxUse effectif hors plafond')
 
 
 def _fsync_dossier(dossier):
@@ -147,7 +195,7 @@ def _restaurer(cible, existant):
 
 
 def installer(racine=ROOT):
-    """Install, validate and apply the journal cap; idempotent."""
+    """Install, validate the effective config and apply the journal cap."""
     dossier = _preparer_dossier(racine)
     cible = dossier / DROPIN.name
     existant = _lire_existant(cible)
@@ -156,8 +204,8 @@ def installer(racine=ROOT):
     if not inchange:
         _ecrire_atomique(cible, CONTENU, 0o644)
         try:
-            run(['/usr/bin/systemd-analyze', 'cat-config',
-                 'systemd/journald.conf'], timeout=30)
+            verifier_effectif(run(['/usr/bin/systemd-analyze', 'cat-config',
+                                   'systemd/journald.conf'], timeout=30))
             run(['/usr/bin/systemctl', 'restart',
                  'systemd-journald.service'], timeout=60)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -166,8 +214,8 @@ def installer(racine=ROOT):
                 raise
             raise Refus('validation ou redemarrage journald en echec') from None
     else:
-        run(['/usr/bin/systemd-analyze', 'cat-config',
-             'systemd/journald.conf'], timeout=30)
+        verifier_effectif(run(['/usr/bin/systemd-analyze', 'cat-config',
+                               'systemd/journald.conf'], timeout=30))
     run(['/usr/bin/journalctl', '--flush'], timeout=30)
     run(['/usr/bin/journalctl', '--vacuum-size=' + CAP], timeout=60)
     return 'deja-conforme' if inchange else 'installe'

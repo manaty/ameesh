@@ -243,6 +243,12 @@ def no_downgrade(tag, previous):
 
 
 def point(link, target, work):
+    try:
+        info = Path(target).lstat()
+    except OSError:
+        raise Refused('version target absent or not a directory') from None
+    if not stat.S_ISDIR(info.st_mode):
+        raise Refused('version target absent or not a directory')
     temporary = work / link.name
     temporary.symlink_to(target.name)
     os.replace(temporary, link)
@@ -347,6 +353,30 @@ def _cible_valide(base, lien):
     return cible
 
 
+def _verrou_autre(base):
+    """Prend le verrou de l'autre outil (rattrapage) sans attendre.
+
+    Rend (fd, None) ou (None, probleme) : une installation en cours ou un
+    verrou illisible interdit le ménage.
+    """
+    chemin = base / '.catchup.lock'
+    try:
+        fd = os.open(chemin, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW
+                     | os.O_NONBLOCK, 0o600)
+    except OSError:
+        return None, 'verrou de rattrapage illisible; aucun menage'
+    try:
+        trusted(chemin)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None, 'autre installation en cours; aucun menage'
+    except (OSError, Refused):
+        os.close(fd)
+        return None, 'verrou de rattrapage illisible; aucun menage'
+    return fd, None
+
+
 def _nettoyer(base, proc=PROC):
     """Retire les versions autres que la courante et la précédente.
 
@@ -359,67 +389,74 @@ def _nettoyer(base, proc=PROC):
     """
     base = Path(base)
     rapport = {'retires': [], 'conserves': [], 'erreurs': [], 'probleme': None}
-    liens = {}
+    verrou, probleme = _verrou_autre(base)
+    if probleme:
+        rapport['probleme'] = probleme
+        return rapport
     try:
-        for lien in ('venv', 'venv-previous'):
-            chemin = base / lien
-            if lien == 'venv-previous' and not os.path.lexists(chemin):
-                liens[lien] = None
+        liens = {}
+        try:
+            for lien in ('venv', 'venv-previous'):
+                chemin = base / lien
+                if lien == 'venv-previous' and not os.path.lexists(chemin):
+                    liens[lien] = None
+                    continue
+                liens[lien] = _cible_valide(base, lien)
+        except (OSError, Refused) as exc:
+            rapport['probleme'] = ('lien de version illisible (%s)'
+                                   % (str(exc) if isinstance(exc, Refused)
+                                      else type(exc).__name__))
+            return rapport
+        gardees = set()
+        for cible in liens.values():
+            if cible is None:
                 continue
-            liens[lien] = _cible_valide(base, lien)
-    except (OSError, Refused) as exc:
-        rapport['probleme'] = ('lien de version illisible (%s)'
-                               % (str(exc) if isinstance(exc, Refused)
-                                  else type(exc).__name__))
-        return rapport
-    gardees = set()
-    for cible in liens.values():
-        if cible is None:
-            continue
-        suffixe = cible.name.split('-', 1)[1]
-        gardees.update(('src-' + suffixe, 'venv-' + suffixe))
-    chemins = _processus(proc)
-    if chemins is None:
-        rapport['probleme'] = 'processus vivants illisibles; aucun menage'
-        return rapport
-    if _reference_lien_stable(chemins, base):
-        rapport['probleme'] = ('lien stable utilise par un processus vivant; '
-                               'aucun menage')
-        return rapport
-    try:
-        noms = sorted(os.listdir(base))
-    except OSError:
-        rapport['probleme'] = 'contenu de %s illisible; aucun menage' % base
-        return rapport
-    for nom in noms:
-        if not VERSION_DIR.fullmatch(nom) or nom in gardees:
-            continue
-        suffixe = nom.split('-', 1)[1]
-        if _reference_version(chemins, base, suffixe):
-            rapport['conserves'].append(nom)
-            continue
-        chemin = base / nom
-        if not os.path.lexists(chemin):
-            continue
+            suffixe = cible.name.split('-', 1)[1]
+            gardees.update(('src-' + suffixe, 'venv-' + suffixe))
+        chemins = _processus(proc)
+        if chemins is None:
+            rapport['probleme'] = 'processus vivants illisibles; aucun menage'
+            return rapport
+        if _reference_lien_stable(chemins, base):
+            rapport['probleme'] = ('lien stable utilise par un processus vivant; '
+                                   'aucun menage')
+            return rapport
         try:
-            for lien, attendu in liens.items():
-                actuel = ((base / lien).resolve(strict=True)
-                          if os.path.lexists(base / lien) else None)
-                if actuel != attendu:
-                    raise Refused('lien %s change pendant le menage' % lien)
-            trusted(chemin, directory=True)
-            if not stat.S_ISDIR(chemin.lstat().st_mode):
-                raise Refused('repertoire attendu')
-        except (OSError, Refused):
-            rapport['erreurs'].append(nom)
-            continue
-        try:
-            shutil.rmtree(chemin)
+            noms = sorted(os.listdir(base))
         except OSError:
-            rapport['erreurs'].append(nom)
-        else:
-            rapport['retires'].append(nom)
-    return rapport
+            rapport['probleme'] = 'contenu de %s illisible; aucun menage' % base
+            return rapport
+        for nom in noms:
+            if not VERSION_DIR.fullmatch(nom) or nom in gardees:
+                continue
+            suffixe = nom.split('-', 1)[1]
+            if _reference_version(chemins, base, suffixe):
+                rapport['conserves'].append(nom)
+                continue
+            chemin = base / nom
+            if not os.path.lexists(chemin):
+                continue
+            try:
+                for lien, attendu in liens.items():
+                    actuel = ((base / lien).resolve(strict=True)
+                              if os.path.lexists(base / lien) else None)
+                    if actuel != attendu:
+                        raise Refused('lien %s change pendant le menage' % lien)
+                trusted(chemin, directory=True)
+                if not stat.S_ISDIR(chemin.lstat().st_mode):
+                    raise Refused('repertoire attendu')
+            except (OSError, Refused):
+                rapport['erreurs'].append(nom)
+                continue
+            try:
+                shutil.rmtree(chemin)
+            except OSError:
+                rapport['erreurs'].append(nom)
+            else:
+                rapport['retires'].append(nom)
+        return rapport
+    finally:
+        os.close(verrou)
 
 
 def menage(base=None, proc=PROC):

@@ -228,7 +228,11 @@ durée.
    `/etc/systemd/journald.conf.d/ameesh-journald.conf` (`Storage=persistent`,
    `SystemMaxUse=1G`, #11363) est posé et appliqué par `vm.sh agents installer`
    via le chemin root existant, sans écraser un autre drop-in (par exemple
-   `ameesh-vm-adapter.conf` sur AG3).
+   `ameesh-vm-adapter.conf` sur AG3, plus strict à 128M et donc accepté). Le
+   helper vérifie la configuration **effective** rendue par
+   `systemd-analyze cat-config` : un drop-in trié après qui imposerait
+   `Storage=volatile` ou `SystemMaxUse` au-dessus de 1G fait échouer
+   l'installation avant redémarrage.
    Au premier arrêt/réveil autorisé, vérifier **sous le compte VM non root
    réellement utilisé par `previous_boot`** (le `user` de l'accès SSH de la
    `cible.json`, membre du groupe `systemd-journal`, sans root ni `sudo`) que
@@ -604,8 +608,9 @@ Préparation par le **bureau**, hors de ce lot et sur feu distinct du pilote :
    fichiers root et le venv cible, élague les versions `src-<sha12>`/
    `venv-<sha12>` au-delà de la courante et de la précédente sans jamais
    retirer une version nommée par un processus vivant (reçu `menage` ;
-   abstention si `/proc` est illisible ou si le lien stable `venv` est nommé
-   par un processus, #11363), démarre une fois l'unité de santé
+   abstention si `/proc` est illisible, si le lien stable `venv` est nommé
+   par un processus ou si l'autre helper tient son verrou d'installation,
+   #11363), démarre une fois l'unité de santé
    `ameesh-vm-health.service` sous `ameesh` et publie
    `/opt/ameesh-vm-adapter/catchup.json` avec le reçu. Sur un hôte sans carte
    root `/etc/ameesh-vm-adapter/health-producer.json` (#11112), aucun
