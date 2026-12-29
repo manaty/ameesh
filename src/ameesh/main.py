@@ -239,6 +239,9 @@
         #11408 : couverture d'un lot par une signature programme/1, choix
         tranché par le pilote sur un lot couvert, bilan des décisions owner
         par semaine et catégorie ;
+  ameesh programme open <decision> [--depends F=P] | holds [--project P] | lift-answered
+        #11411 : tous les lots d'une signature en une fois (rejouable), bilan
+        des heures de hold par cause et projet, levée des holds typés répondus ;
   ameesh progress [--json] [--html FILE | --serve [--port 8765]] [--project P] [--since 24h]
         progress: {works}, agents, milestones, budget (schema ameesh-progress/1);
         --serve: the page served locally, read-only, with a Refresh button (L304);
