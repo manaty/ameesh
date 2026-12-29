@@ -268,9 +268,10 @@ BOUNDS = mechanics.DeployedBounds(staging_missed_releases=1,
 VM = cr.HostEntry("vm-1", "agents", "agents", True)
 
 
-def tick(ident, host, runner, running, *, age=60.0):
+def tick(ident, host, runner, running, *, age=60.0, agents=None):
     return {"id": ident, "ts": NOW - age,
-            "data": {"host": host, "runner": runner, "agents": [runner],
+            "data": {"host": host, "runner": runner,
+                     "agents": [runner] if agents is None else agents,
                      "running": running}}
 
 
@@ -438,6 +439,61 @@ class ExecuteurMuet(unittest.TestCase):
         plan = next(p for p in plans
                     if (p.host, p.component) == ("ctl", "runtime-controleur"))
         self.assertEqual("close", plan.action)
+
+
+class RelanceChangeLePid(ExecuteurMuet):
+    """Relecture du gel 97c9e568af7b : ``runner`` vaut ``hôte:PID`` et change
+    à chaque relance. L'ancienne instance, périmée au-delà de la fenêtre de
+    fraîcheur, n'est pas un exécuteur muet quand la nouvelle publie ; seul un
+    exécuteur que rien ne remplace reste attendu."""
+
+    OLD = cr.RUNNER_VENV_FRESH_S + 2 * HOUR
+
+    def test_a_restart_with_a_new_pid_is_up_to_date_past_the_window(self):
+        rows = [tick(5, "ctl", "ctl:1111", "venv-" + B40[:12], age=self.OLD,
+                     agents=["bureau"]),
+                tick(9, "ctl", "ctl:2222", "venv-" + D40[:12], agents=["bureau"])]
+        obs = self.silent(rows)[("ctl", "runtime-controleur")]
+        self.assertIsNone(obs.silent_since)
+        self.assertEqual(D40[:12], obs.identity)
+        rep = self.report(self.silent(rows))
+        self.assertEqual(dc.UP_TO_DATE, self.pair(rep).state)
+        source = cd.source_for("ctl", "runtime-controleur")
+        plans = cd.assess(rep, BOUNDS, open_lots={source: {"id": 7, "state": "build"}},
+                          pilot="pilote", agents={"bureau": "interne"})
+        plan = next(p for p in plans
+                    if (p.host, p.component) == ("ctl", "runtime-controleur"))
+        self.assertEqual("close", plan.action)
+        # sans lot ouvert, aucun lot de dérive n'est recréé
+        plans = cd.assess(rep, BOUNDS, open_lots={}, pilot="pilote",
+                          agents={"bureau": "interne"})
+        self.assertFalse([p for p in plans
+                          if (p.host, p.component) == ("ctl", "runtime-controleur")
+                          and p.action == "create"])
+
+    def test_a_restart_serving_more_agents_replaces_the_stopped_instance(self):
+        rows = [tick(5, "ctl", "ctl:1111", "venv-" + B40[:12], age=self.OLD,
+                     agents=["bureau"]),
+                tick(9, "ctl", "ctl:2222", "venv-" + D40[:12],
+                     agents=["bureau", "goal"])]
+        self.assertEqual(dc.UP_TO_DATE,
+                         self.pair(self.report(self.silent(rows))).state)
+
+    def test_a_stopped_runner_nobody_replaces_stays_silent(self):
+        rows = [tick(5, "ctl", "ctl:1111", "venv-" + B40[:12], age=4 * HOUR,
+                     agents=["goal"]),
+                tick(9, "ctl", "ctl:2222", "venv-" + D40[:12], agents=["bureau"])]
+        pair = self.pair(self.report(self.silent(rows)))
+        self.assertEqual(dc.BEHIND, pair.state)
+
+    def test_a_fresh_runner_started_before_the_last_stale_tick_replaces_nothing(self):
+        rows = [tick(4, "ctl", "ctl:2222", "venv-" + D40[:12], age=6 * HOUR,
+                     agents=[]),
+                tick(5, "ctl", "ctl:1111", "venv-" + B40[:12], age=4 * HOUR,
+                     agents=["bureau"]),
+                tick(9, "ctl", "ctl:2222", "venv-" + D40[:12], agents=[])]
+        self.assertEqual(dc.BEHIND,
+                         self.pair(self.report(self.silent(rows))).state)
 
 
 if __name__ == "__main__":

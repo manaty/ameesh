@@ -924,7 +924,9 @@ def runner_observations(rows, registry: dc.Registry, topology, *,
     séquence staging (l'hôte du contrôleur), pour les composants
     ``runner-tick``.
 
-    Le relevé le plus récent de chaque exécuteur compte ; un hôte qui en a
+    Le relevé le plus récent de chaque place d'exécuteur (les agents servis,
+    ``_runner_slot``) compte, quel que soit le PID ; une instance arrêtée
+    qu'un exécuteur frais remplace est écartée. Un hôte qui en a
     plusieurs les garde tous : chaque venv lancé doit contenir la release
     (``also``), le retard d'un seul suffit. Un relevé périmé ou sans venv
     lisible rend la ligne non concluante, jamais à jour. Les hôtes de la
@@ -938,18 +940,23 @@ def runner_observations(rows, registry: dc.Registry, topology, *,
     names = [c.name for c in registry.components if c.evidence == "runner-tick"]
     if not names:
         return {}
-    newest = {}
+    newest, started = {}, {}
     for row in rows or ():
         data = row.get("data") or {}
         host, runner = data.get("host"), data.get("runner")
         if not isinstance(host, str) or not host or host in (topology or {}):
             continue
-        key = (host, str(runner or ""))
+        key = (host, _runner_slot(data))
         if int(row.get("id") or 0) > int((newest.get(key) or {}).get("id") or 0):
             newest[key] = row
+        instance = (host, str(runner or ""))
+        started[instance] = min(started.get(instance, float("inf")),
+                                float(row.get("ts") or 0))
     by_host = {}
-    for (host, _runner), row in sorted(newest.items()):
+    for (host, _slot), row in sorted(newest.items()):
         by_host.setdefault(host, []).append(row)
+    for host, ticks in by_host.items():
+        by_host[host] = _without_superseded(ticks, started, host, now=now)
     out = {}
     for host, ticks in by_host.items():
         latest = max(ticks, key=lambda tick: int(tick.get("id") or 0))
@@ -980,6 +987,44 @@ def runner_observations(rows, registry: dc.Registry, topology, *,
                 reason="aucun relevé de l'exécuteur en %d j" % RUNNER_VENV_DAYS,
                 silent_since=now - RUNNER_VENV_DAYS * 86400)
     return out
+
+
+def _runner_slot(data: dict) -> tuple:
+    """#11347 : la place d'un exécuteur sur son hôte, stable d'un démarrage à
+    l'autre : les agents qu'il sert (``*`` : tous). ``runner`` vaut par
+    défaut ``hôte:PID`` et change à chaque relance ; un relevé sans liste
+    d'agents garde son identifiant."""
+    agents = data.get("agents")
+    if isinstance(agents, list):
+        return tuple(sorted(str(name) for name in agents)) or ("*",)
+    return ("runner", str(data.get("runner") or ""))
+
+
+def _without_superseded(ticks, started: dict, host: str, *, now: float) -> list:
+    """#11347 : écarte l'instance arrêtée qu'un exécuteur frais, démarré après
+    son dernier relevé, remplace (mêmes agents ou davantage, ``*`` couvre
+    tout) : une relance qui change la liste d'agents n'est pas un silence.
+    Un exécuteur périmé que rien ne remplace reste attendu, donc muet."""
+    def fresh(tick):
+        return now - float(tick.get("ts") or 0) <= RUNNER_VENV_FRESH_S
+
+    def covers(slot, other):
+        return slot == ("*",) or (other[0] != "runner"
+                                  and other != ("*",) and set(other) <= set(slot))
+
+    live = [tick for tick in ticks if fresh(tick)]
+    kept = []
+    for tick in ticks:
+        data = tick.get("data") or {}
+        if not fresh(tick) and any(
+                covers(_runner_slot(other.get("data") or {}), _runner_slot(data))
+                and started.get((host, str((other.get("data") or {})
+                                           .get("runner") or "")), 0.0)
+                >= float(tick.get("ts") or 0)
+                for other in live):
+            continue
+        kept.append(tick)
+    return kept
 
 
 def runner_hosts(observations: dict, registry: dc.Registry) -> set:
