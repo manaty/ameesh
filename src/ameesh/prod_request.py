@@ -24,6 +24,11 @@ demandes ouvertes, ni un jour clos sans demande, ni une demande sans constat.
 Une demande en attente d'un autre demandeur ne peut être retirée que par
 celui-ci : la passe la lui demande (une fois, clé d'idempotence) et ne dépose
 rien tant qu'elle reste ouverte.
+
+Lot de go remplacé (#11467) : le lot d'une version dépassée est fermé avec un
+renvoi `superseded_by` vers le lot de la nouvelle, tout de suite s'il ne porte
+aucune demande, au dépôt de la nouvelle s'il en porte une (retirée avec
+`replaced_by`) ; jamais quand l'owner a déjà répondu.
 """
 from __future__ import annotations
 
@@ -276,12 +281,36 @@ def migration_lines(release, provider, sha: str, base: str) -> list[str]:
     return lines
 
 
-def change_lines(release, sha: str, base: str, limit: int = 30) -> tuple[list[str], int]:
-    from . import release_cutoff as rc
-    subjects = rc._out(release.repo, "log", "--first-parent", "--format=%s",
-                       "%s..%s" % (base, sha)).splitlines()
-    packets = [s for s in subjects if s.startswith("Merge #")]
-    shown = packets or subjects
+#: la ligne canon d'appartenance d'un commit de train à ses lots (#2157)
+WORK_LINE = re.compile(r"^ameesh-work: (\d+)$", re.M)
+
+
+def change_lines(release, sha: str, base: str, limit: int = 30,
+                 db=None) -> tuple[list[str], int]:
+    """Ce que la version change, une ligne par lot : « #<lot> <titre> » lus
+    aux lignes `ameesh-work:` des fusions de train (#11467 : leur sujet,
+    « Integration train », ne dit pas ce qu'on signe) ; repli sur le sujet
+    d'une fusion « Merge #… » sans ces lignes, puis sur tous les sujets."""
+    from . import release_cutoff as rc, work
+    raw = rc._out(release.repo, "log", "--first-parent", "--format=%s%x1f%b%x1e",
+                  "%s..%s" % (base, sha))
+    commits = [c.strip("\n").split("\x1f", 1) for c in raw.split("\x1e") if c.strip()]
+    subjects, shown, seen = [], [], set()
+    for subject, body in ((c[0], c[1] if len(c) > 1 else "") for c in commits):
+        subjects.append(subject)
+        lots = [int(i) for i in WORK_LINE.findall(body)]
+        if not lots:
+            if subject.startswith("Merge #"):
+                shown.append(subject)
+            continue
+        for lot in lots:
+            if lot in seen:
+                continue
+            seen.add(lot)
+            item = work.get(db, lot) if db is not None else None
+            title = " ".join(str((item or {}).get("title") or "").split())
+            shown.append(("#%d %s" % (lot, title)).rstrip())
+    shown = shown or subjects
     lines = ["- %s" % s for s in shown[:limit]]
     if len(shown) > limit:
         lines.append("- … %d de plus" % (len(shown) - limit))
@@ -354,6 +383,50 @@ def go_lot(db, release, provider, project: str, candidate: Candidate) -> int:
     return int(created["id"])
 
 
+def close_replaced(cfg, db, release, provider, project: str, candidate: Candidate,
+                   lot: int, *, requester: str, now: float,
+                   replaced_by: int | None = None) -> list[int]:
+    """#11467 : ferme les lots de go encore ouverts d'une version plus ancienne
+    que `candidate` (`candidates` ne retient plus qu'elle), avec un renvoi
+    `superseded_by` vers `lot`.
+
+    Un lot sans demande en attente se ferme tout de suite (il attendait par
+    exemple sa note rollback=). Un lot qui en porte une n'est fermé qu'avec
+    `replaced_by`, la nouvelle demande : la sienne est d'abord retirée avec
+    ce lien. Un lot dont une demande a reçu réponse reste ouvert : la réponse
+    de l'owner est à l'exécutant, pas à la passe. Rend les lots fermés."""
+    from . import decisions, storage, work
+    tags = getattr(provider, "release_tags", None)
+    if tags is None or not candidate.key:
+        return []
+    keys = [go_ref(project, version) for version in tags(release)
+            if tuple(provider.version_key(version)) < candidate.key]
+    closed = []
+    for old in sorted(storage.of(db).work.by_unique_refs(keys) if keys else (),
+                      key=lambda row: int(row["id"])):
+        if int(old["id"]) == lot or old.get("state") not in work.OPEN_STATES:
+            continue
+        views = [decisions.view_of(row, now)
+                 for row in storage.of(db).decisions.for_work_item(str(old["id"]))]
+        if any(v["state"] not in ("pending", "withdrawn") for v in views):
+            continue
+        pending = [v for v in views if v["state"] == "pending"]
+        # seul son demandeur retire une demande : celle d'un autre garde le lot
+        if pending and (replaced_by is None
+                        or any(v.get("requester") != requester for v in pending)):
+            continue
+        for view in pending:
+            decisions.withdraw(cfg, db, int(view["id"]), requester=requester,
+                               why="remplacée par la demande de %s (#11467)"
+                                   % candidate.version,
+                               now=now, replaced_by=replaced_by)
+        work.close(db, int(old["id"]), superseded_by=lot, actor=work.SYSTEM_SENDER,
+                   note="lot de go remplacé par #%d (%s, version plus récente "
+                        "attestée en staging ; #11467)" % (lot, candidate.version))
+        closed.append(int(old["id"]))
+    return closed
+
+
 def record(db, project: str, plan: Plan, **data) -> None:
     from . import storage
     storage.of(db).events.record(EVENT, day_key(project, plan.day), project,
@@ -406,6 +479,8 @@ def run_project(cfg, db, release, doc, *, now: float, provider=None,
         raise ValueError("release.projects.%s.report: no requester for the prod request"
                          % name)
     lot = go_lot(db, release, provider, name, candidate)
+    close_replaced(cfg, db, release, provider, name, candidate, lot,
+                   requester=requester, now=now)
     rollback = served_revisions(db, lot)
     if rollback is None:
         # garde du lot : la révision de retour arrière n'est jamais supposée
@@ -422,7 +497,7 @@ def run_project(cfg, db, release, doc, *, now: float, provider=None,
             work.note(db, lot, text, actor=work.SYSTEM_SENDER)
         return {"project": name, "action": "wait-rollback", "day": day, "lot": lot}
     base = "refs/remotes/%s/%s" % (release.remote, branch)
-    changes, ahead = change_lines(release, candidate.sha, base)
+    changes, ahead = change_lines(release, candidate.sha, base, db=db)
     migrations = migration_lines(release, provider, candidate.sha, base)
     until = now + prod_go.max_hours(cfg) * 3600 - 300
     why = "remplacée par la demande de %s (#11406)" % candidate.version
@@ -450,10 +525,14 @@ def run_project(cfg, db, release, doc, *, now: float, provider=None,
                 decisions.withdraw(cfg, tx, int(old["id"]), requester=requester,
                                    why=why, now=now, replaced_by=int(same[0]["id"]))
                 withdrawn.append(int(old["id"]))
+            closed = close_replaced(cfg, tx, release, provider, name, candidate, lot,
+                                    requester=requester, now=now,
+                                    replaced_by=int(same[0]["id"]))
             done = Plan("skip", day, NOTHING_NEW,
                         "demande #%d déjà ouverte pour %s"
                         % (int(same[0]["id"]), candidate.version), candidate=candidate)
-            record(tx, name, done, version=candidate.version, withdrawn=withdrawn)
+            record(tx, name, done, version=candidate.version, withdrawn=withdrawn,
+                   closed=closed)
             return {"project": name, "action": "skip", "day": day,
                     "line": done.line(name)}
         own = sorted((p for p in current if p.get("requester") == requester),
@@ -517,7 +596,9 @@ def run_project(cfg, db, release, doc, *, now: float, provider=None,
         if primary is not None:
             ask_kwargs["supersedes"] = int(primary["id"])
         view = decisions.ask(cfg, tx, **ask_kwargs)
-        evidence = dict(withdrawn=replaced)
+        closed = close_replaced(cfg, tx, release, provider, name, candidate, lot,
+                                requester=requester, now=now, replaced_by=int(view["id"]))
+        evidence = dict(withdrawn=replaced, closed=closed)
         if primary is not None:
             evidence["supersedes"] = int(primary["id"])
         record(tx, name, plan, version=candidate.version, lot=lot,

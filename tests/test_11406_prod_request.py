@@ -11,6 +11,9 @@ titulaire est coordonné par courrier idempotent."""
 from __future__ import annotations
 
 import copy
+import os
+import subprocess
+import tempfile
 import unittest
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -177,7 +180,7 @@ class TestPass(unittest.TestCase):
             mock.patch.object(pr, "negative_tests", lambda *a: {}),
             mock.patch.object(pr, "go_lot", lambda *a: 42),
             mock.patch.object(pr, "served_revisions", lambda db, lot: self.state["rollback"]),
-            mock.patch.object(pr, "change_lines", lambda *a: (["- Merge #1 « x »"], 3)),
+            mock.patch.object(pr, "change_lines", lambda *a, **k: (["- Merge #1 « x »"], 3)),
             mock.patch.object(pr, "migration_lines", lambda *a: []),
             mock.patch.object(pr, "record", self.fake_record),
             mock.patch("ameesh.work.existing_by_unique_ref",
@@ -398,6 +401,44 @@ class TestPass(unittest.TestCase):
         self.assertEqual(self.db.tx_enters, 0)
 
 
+class TestChangeLines(unittest.TestCase):
+    """#11467 : les fusions de train se lisent « #<lot> <titre> »."""
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", self.repo, *args], check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def commit(self, message):
+        self.git("commit", "-q", "--allow-empty", "-m", message)
+        return self.git("rev-parse", "HEAD")
+
+    def test_train_merges_show_lot_and_title_with_subject_fallback(self):
+        tmp = tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR"))
+        self.addCleanup(tmp.cleanup)
+        self.repo = tmp.name
+        self.git("init", "-q")
+        self.git("config", "user.email", "t@example.invalid")
+        self.git("config", "user.name", "t")
+        base = self.commit("base")
+        self.commit("Integration train\n\nameesh-work: 101\nameesh-work: 102")
+        self.commit("Integration train\n\nameesh-work: 102")
+        self.commit("Release 11fz : notes")
+        sha = self.commit("Merge #7 « correctif »")
+        titles = {101: "Paiement : reçu  lisible", 102: "Carte hors ligne"}
+        release = SimpleNamespace(repo=self.repo)
+        with mock.patch("ameesh.work.get",
+                        lambda db, lot: {"title": titles[lot]} if lot in titles else None):
+            lines, ahead = pr.change_lines(release, sha, base, db=object())
+        self.assertEqual(ahead, 4)
+        # du plus récent au plus ancien, un lot une fois
+        self.assertEqual(lines, ["- Merge #7 « correctif »", "- #102 Carte hors ligne",
+                                 "- #101 Paiement : reçu lisible"])
+        # sans fusion lisible : repli sur tous les sujets
+        lines, _ = pr.change_lines(release, self.git("rev-parse", "HEAD~1"),
+                                   self.git("rev-parse", "HEAD~2"), db=object())
+        self.assertEqual(lines, ["- Release 11fz : notes"])
+
+
 class TestReplacementTransaction(fixtures._Base):
     """La transaction réelle : retrait, dépôt et constat, ou tout annulé."""
 
@@ -432,14 +473,14 @@ class TestReplacementTransaction(fixtures._Base):
                 "deploy=a migrations=- merge=a until=%s\nrollback=api:rev" %
                 (sha, version, stamp))
 
-    def run_project(self):
+    def run_project(self, rollback=ROLLBACK):
         patches = [
             mock.patch.object(pr, "open_incident", lambda db, p: None),
             mock.patch.object(pr, "candidates", lambda *a: (A, B)),
             mock.patch.object(pr, "negative_tests", lambda *a: {}),
             mock.patch.object(pr, "go_lot", lambda *a: self.lot["id"]),
-            mock.patch.object(pr, "served_revisions", lambda db, lot: ROLLBACK),
-            mock.patch.object(pr, "change_lines", lambda *a: (["- Merge #1 « x »"], 3)),
+            mock.patch.object(pr, "served_revisions", lambda db, lot: rollback),
+            mock.patch.object(pr, "change_lines", lambda *a, **k: (["- Merge #1 « x »"], 3)),
             mock.patch.object(pr, "migration_lines", lambda *a: []),
             mock.patch("ameesh.work.existing_by_unique_ref", lambda db, ref: None),
         ]
@@ -479,6 +520,56 @@ class TestReplacementTransaction(fixtures._Base):
                          "superseded by decision #%d" % result["decision"])
         self.assertIn("replaced by decision #%d" % result["decision"],
                       "\n".join(decisions.format_view(old_view)))
+
+
+    def go_lots(self, old_version="11fw"):
+        """Les lots de go réels : `self.lot` pour 11fx, `self.old_lot` pour 11fw."""
+        # le constat du jour d'un test voisin (rétention des événements) ne
+        # ferme pas ce jour-ci : le jour n'est pas l'objet de ces tests
+        patch = mock.patch.object(pr, "closed_days", lambda db, project, day: ())
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.db.execute("UPDATE work_items SET unique_ref = %s WHERE id = %s",
+                        (pr.go_ref("nexlink", "11fx"), self.lot["id"]))
+        self.db.execute("UPDATE work_items SET unique_ref = %s WHERE id = %s",
+                        (pr.go_ref("nexlink", old_version), self.old_lot))
+
+        class Provider:
+            @staticmethod
+            def release_tags(release):
+                return {"11fv": "c" * 40, "11fw": A.sha, "11fx": B.sha}
+
+            @staticmethod
+            def version_key(version):
+                return (11, version[2:])
+        self.provider = Provider()
+
+    def test_replaced_go_lot_with_pending_request_is_closed_after_the_new_ask(self):
+        # #11467 : la demande 11fw est retirée avec replaced_by, son lot fermé
+        # avec un renvoi vers le lot de 11fx
+        self.go_lots()
+        result = self.run_project()
+        self.assertEqual(result["action"], "ask")
+        old_view = decisions.get(self.db, self.old["id"])
+        self.assertEqual((old_view["state"], old_view["withdrawn"]["replaced_by"]),
+                         ("withdrawn", result["decision"]))
+        old = work.get(self.db, self.old_lot)
+        self.assertIn(old["state"], work.TERMINAL)
+        self.assertEqual(old["superseded_by"], self.lot["id"])
+        self.assertNotIn(work.get(self.db, self.lot["id"])["state"], work.TERMINAL)
+
+    def test_replaced_go_lot_waiting_its_rollback_note_is_closed_at_once(self):
+        # #11467 (cas #11465) : le lot 11fw attendait sa note rollback=, sans
+        # demande ; 11fx attestée le remplace dès la passe, avant toute demande
+        decisions.withdraw(self.cfg, self.db, self.old["id"], requester="orch",
+                           now=self.now)
+        self.go_lots()
+        with mock.patch("ameesh.mail.send", lambda *a, **k: None):
+            result = self.run_project(rollback=None)
+        self.assertEqual(result["action"], "wait-rollback")
+        old = work.get(self.db, self.old_lot)
+        self.assertIn(old["state"], work.TERMINAL)
+        self.assertEqual(old["superseded_by"], self.lot["id"])
 
 
 if __name__ == "__main__":
