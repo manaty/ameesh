@@ -5012,13 +5012,13 @@ class AgentWorker(threading.Thread):
             if courant == str(lot):
                 if not self.current_session() and not self._forfait_route(lot):
                     return dict(spec, lot_switch_failed=True)   # #11298
-                self._expire_idle_split_session(spec, str(lot))  # #11073
+                self._expire_idle_lot_session(spec, str(lot))  # #11073, #11388
                 return spec
             if not self._forfait_route(lot):
                 return dict(spec, lot_switch_failed=True)       # #11298
             if not self._switch_lot(courant, str(lot)):
                 return dict(spec, lot_switch_failed=True)
-            self._expire_idle_split_session(spec, str(lot))  # #11073
+            self._expire_idle_lot_session(spec, str(lot))  # #11073, #11388
             return spec
         # aucun lot noté : une session qui a déjà tourné ne sera jamais
         # partagée avec un lot ; celle qui va s'ouvrir est celle du lot. Elle
@@ -5043,7 +5043,7 @@ class AgentWorker(threading.Thread):
         if parked:
             if not self._switch_lot("", str(lot)):
                 return dict(spec, lot_switch_failed=True)
-            self._expire_idle_split_session(spec, str(lot))  # #11073
+            self._expire_idle_lot_session(spec, str(lot))  # #11073, #11388
             return spec
         self._open_lot_session(lot)
         return spec
@@ -5338,29 +5338,30 @@ class AgentWorker(threading.Thread):
         return ("last turn %d min ago (threshold %d min): the prompt cache has "
                 "expired and the mail is not urgent" % (silence // 60, seuil // 60))
 
-    def _expire_idle_split_session(self, spec: dict | None, lot: str) -> bool:
-        """#11073 : la session active du lot `lot`, s'il est le lot de
-        découpage permanent d'un projet (`file_decoupage.is_sentinel_lot`),
-        n'est pas reprise quand son cache a expiré pour un courrier non urgent
-        (même règle et même seuil que la session de rôle, `_role_session_idle`) :
-        une alerte « note périmée » la réveillait après des heures, en
-        réécrivant tout son cache pour une réponse d'une ligne. Elle est
-        oubliée (fencé par le bail) et le tour ouvre une session neuve sur le
-        brief du lot (`_open_lot_session`). Les autres lots gardent leur
-        session. Rend True si la session a été oubliée ; ne lève jamais."""
+    def _expire_idle_lot_session(self, spec: dict | None, lot: str) -> bool:
+        """#11073, #11388 : la session active du lot `lot` n'est pas reprise
+        quand son cache a expiré pour un courrier non urgent (même règle et
+        même seuil que la session de rôle, `_role_session_idle`). #11073 le
+        posait pour le lot de découpage permanent d'un projet (une alerte
+        « note périmée » le réveillait après des heures) ; #11388 l'étend à
+        tout lot : une session de lot Opus reprise après plus de 59 min
+        réécrivait 116 à 128 k jetons en cache (3,34 $ la nuit du 28/12),
+        quand le brief du lot porte déjà son diff, ses notes et son fil. Elle
+        est oubliée (fencé par le bail) et le tour ouvre une session neuve sur
+        le brief du lot (`_open_lot_session`). Rend True si la session a été
+        oubliée ; ne lève jamais."""
         session = self.current_session()
         if not session or self.turn_harness() != "claude":
             return False
+        label = "lot #%s session" % lot
         try:
             from . import file_decoupage, work as work_mod
             item = work_mod.get(self.db, int(lot)) if str(lot).isdigit() else None
-            if not file_decoupage.is_sentinel_lot(self.db, item):
-                return False
-        except Exception as exc:  # noqa: BLE001 — sans lecture, la session est reprise
+            if file_decoupage.is_sentinel_lot(self.db, item):
+                label = "split lot #%s session" % lot
+        except Exception as exc:  # noqa: BLE001 — le libellé seul en dépend
             log_async("[%s] lot #%s not checked for a split session (%s)"
                       % (self.name, lot, exc))
-            return False
-        label = "split lot #%s session" % lot
         motif = self._role_session_idle(spec, session, label=label)
         if not motif:
             return False
@@ -5388,8 +5389,8 @@ class AgentWorker(threading.Thread):
         self._open_lot_session(lot)
         log_async("[%s] %s %s not resumed: %s; new session on the lot brief"
                   % (self.name, label, session, motif))
-        self._fil_note("Session %s of split lot #%s not resumed: %s; a new "
-                       "session opens on the lot brief (#11073)." % (session, lot, motif),
+        self._fil_note("Session %s of lot #%s not resumed: %s; a new session "
+                       "opens on the lot brief (#11073, #11388)." % (session, lot, motif),
                        meta={"action": "session-lot-brief", "session": session,
                              "lot": lot, "motif": motif})
         return True
