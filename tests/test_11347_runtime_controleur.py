@@ -364,5 +364,63 @@ class PublicationParLExecuteur(unittest.TestCase):
             self.assertIsNone(process.runner_venv_once(now=1.0))
 
 
+class ExecuteurMuet(unittest.TestCase):
+    """Relecture du gel a8c3a2d26318 : un exécuteur antérieur qui ne publie
+    pas runner.venv (le scénario du 28/12) est en retard, et le lot de dérive
+    s'ouvre, assigné à l'exécutant déclaré (le bureau) ; il se clôt seul
+    quand l'exécuteur relancé publie la release."""
+
+    def report(self, observations, release=None):
+        active, older = RELEASES
+        return cr.build(REAL, [VM], observations, release or active, History(),
+                        now=NOW, releases=older)
+
+    def silent(self, rows=()):
+        adapter = {("ctl", "vm-adapter"): cr.Observation(D40[:12], "tick", NOW)}
+        expected = cr.runner_hosts(adapter, REAL)
+        self.assertEqual({"ctl"}, expected)
+        out = dict(adapter)
+        out.update(cr.runner_observations(rows, REAL, {"vm-1": VM}, now=NOW,
+                                          expected=expected))
+        return out
+
+    def pair(self, report):
+        return next(p for p in report.pairs
+                    if (p.host, p.component) == ("ctl", "runtime-controleur"))
+
+    def test_a_runner_that_never_published_is_behind_and_gets_a_bureau_lot(self):
+        rep = self.report(self.silent())
+        pair = self.pair(rep)
+        self.assertEqual(dc.BEHIND, pair.state)
+        self.assertIn("aucun relevé", pair.detail)
+        plans = cd.assess(rep, BOUNDS, open_lots={}, pilot="pilote",
+                          agents={"bureau": "interne"})
+        plan = next(p for p in plans
+                    if (p.host, p.component) == ("ctl", "runtime-controleur"))
+        self.assertEqual("create", plan.action)
+        self.assertEqual("bureau", plan.assignee)
+
+    def test_a_runner_that_stopped_publishing_misses_the_later_releases(self):
+        rows = [tick(5, "ctl", "bureau", "venv-" + B40[:12], age=4 * HOUR)]
+        pair = self.pair(self.report(self.silent(rows)))
+        self.assertEqual(dc.BEHIND, pair.state)
+        # muet depuis 4 h : seule D (activée il y a 1 h) manque
+        self.assertAlmostEqual(HOUR, pair.age_s, delta=1)
+
+    def test_a_fresh_release_leaves_time_to_publish(self):
+        fresh = cr.Release(D40, NOW - 600, 30, "2.53.0")
+        pair = self.pair(self.report(self.silent(), release=fresh))
+        self.assertEqual(dc.INCONCLUSIVE, pair.state)
+
+    def test_the_lot_closes_once_the_restarted_runner_publishes(self):
+        rep = self.report(self.silent([tick(9, "ctl", "bureau", "venv-" + D40[:12])]))
+        source = cd.source_for("ctl", "runtime-controleur")
+        plans = cd.assess(rep, BOUNDS, open_lots={source: {"id": 7, "state": "build"}},
+                          pilot="pilote", agents={"bureau": "interne"})
+        plan = next(p for p in plans
+                    if (p.host, p.component) == ("ctl", "runtime-controleur"))
+        self.assertEqual("close", plan.action)
+
+
 if __name__ == "__main__":
     unittest.main()
