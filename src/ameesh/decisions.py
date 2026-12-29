@@ -408,6 +408,7 @@ def view_of(row: dict, now: float | None = None) -> dict:
         "needs_signature": bool(d.get("needs_signature")),
         "category": d.get("category"),
         "historical_followup_of": d.get("historical_followup_of"),
+        "historical_evidence": d.get("historical_evidence"),
         "key_provenance": bool(d.get("key_provenance")),
         "supersedes": d.get("supersedes"),
         "supersedes_option": d.get("supersedes_option"),
@@ -916,7 +917,8 @@ def ask(cfg: Config, db, *, requester: str, question: str, options=(), lot: str 
         repair_plan: dict | None = None, key_provenance: bool = False,
         external: dict | None = None, approved_checksums=(),
         approved_option: str | None = None, category: str | None = None,
-        historical_followup_of: int | None = None) -> dict:
+        historical_followup_of: int | None = None,
+        historical_evidence: str | None = None) -> dict:
     """Dépose une demande de décision de `requester` (un agent) ; rend la
     demande (`ameesh-decision/1`) avec `lot_state`. DecisionError si refusée
     (rien n'est déposé).
@@ -1115,8 +1117,12 @@ def ask(cfg: Config, db, *, requester: str, question: str, options=(), lot: str 
         # avant la couverture par un programme (sans catégorie). Voie
         # explicite, réservée au suivi généré par late_external/late_response :
         # la question d'origine garde son régime, même si le lot est couvert
-        # au moment du suivi.
+        # au moment du suivi. Le suivi est lié à la contradiction consignée
+        # (`historical_evidence`, ligne de validation_events) : sa question et
+        # ses options sont celles que cette preuve détermine, une seule fois.
         historical = None
+        if historical_evidence is not None and historical_followup_of is None:
+            raise DecisionError("historical_evidence requires historical_followup_of")
         if historical_followup_of is not None:
             if type(historical_followup_of) is not int or historical_followup_of <= 0:
                 raise DecisionError("historical_followup_of: positive decision id required")
@@ -1128,13 +1134,29 @@ def ask(cfg: Config, db, *, requester: str, question: str, options=(), lot: str 
             if original.get("category") is not None:
                 raise DecisionError(
                     "historical_followup_of only applies to a decision without category")
-            prefixes = (
-                "Conflicting late external evidence for decision #%d:" % original["id"],
-                "Conflicting late response to decision #%d:" % original["id"])
-            if not question.startswith(prefixes):
+            if not isinstance(historical_evidence, str) or not historical_evidence:
+                raise DecisionError(
+                    "historical_followup_of requires the recorded late contradiction "
+                    "(historical_evidence)")
+            store = storage.of(db).decisions
+            try:
+                expected = validations.contradiction_followup(
+                    original, store.validation_event_get(
+                        original["id"], event_key=historical_evidence),
+                    evidence_key=historical_evidence, max_len=MAX_QUESTION)
+            except ValueError as exc:
+                raise DecisionError("historical_followup_of: %s" % exc) from exc
+            if (question != expected["question"]
+                    or list(options or ()) != list(validations.FOLLOWUP_OPTIONS)
+                    or (original.get("needs_signature") and not needs_signature)):
                 raise DecisionError(
                     "historical_followup_of only opens the late contradiction follow-up "
                     "of decision #%d" % original["id"])
+            if store.validation_followup_id(
+                    original["id"], response_key=expected["response_key"]):
+                raise DecisionError(
+                    "historical_followup_of: decision #%d already has this follow-up"
+                    % original["id"])
             historical = int(original["id"])
         # #11408 : signature de programme (signée) ; sur un lot couvert, une
         # question à l'owner porte sa catégorie, sinon elle revient au pilote
@@ -1223,6 +1245,7 @@ def ask(cfg: Config, db, *, requester: str, question: str, options=(), lot: str 
             decision["category"] = asked_category
         if historical is not None:
             decision["historical_followup_of"] = historical
+            decision["historical_evidence"] = historical_evidence
         if key_provenance:
             # #7631 : porte sur la clé owner ou une attestation de provenance
             decision["key_provenance"] = True

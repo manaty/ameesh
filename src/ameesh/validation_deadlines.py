@@ -1081,6 +1081,60 @@ def _sweep_external(cfg, decisions, db, *, now):
     return changed
 
 
+#: the two options of a typed contradiction follow-up
+FOLLOWUP_OPTIONS = ("keep=Keep the recorded decision", "revise=Reconsider the decision")
+
+
+def _external_followup_question(view, spec, url, max_len):
+    return ("Conflicting late external evidence for decision #%s: %s at %s"
+            % (view["id"], external_text(spec), url))[:max_len]
+
+
+def _response_followup_question(view, text, max_len):
+    return ("Conflicting late response to decision #%s: %s" % (view["id"], text))[:max_len]
+
+
+def contradiction_followup(original, event, *, evidence_key, max_len):
+    """#11408: the one follow-up a recorded contradiction determines.
+
+    ``event`` is the private audit row ``evidence_key`` of ``original`` (an
+    answered decision). Returns ``{"question", "response_key"}`` or raises
+    ValueError when the row is not a contradiction of the recorded answer:
+    a late reply that differs from it, or a true external proof of another
+    option than the answered one."""
+    if not event:
+        raise ValueError("no recorded late contradiction for decision #%d" % original["id"])
+    facts = event.get("facts") or {}
+    answer = original.get("answer") or {}
+    kind = event.get("kind")
+    if kind in ("response", "late_response"):
+        text, person = facts.get("text"), event.get("person")
+        if not isinstance(text, str) or not isinstance(person, str):
+            raise ValueError("unreadable late response for decision #%d" % original["id"])
+        digest = hashlib.sha256((person + "\0" + text).encode()).hexdigest()
+        if evidence_key != "response:" + digest:
+            raise ValueError("late response key mismatch for decision #%d" % original["id"])
+        if answer.get("text") == text:
+            raise ValueError("the late response agrees with decision #%d" % original["id"])
+        return {"question": _response_followup_question(original, text, max_len),
+                "response_key": digest}
+    if kind == "external_contradiction":
+        spec = original.get("external")
+        if not isinstance(spec, dict):
+            raise ValueError("decision #%d has no external predicate" % original["id"])
+        digest = external_digest(spec)
+        if (evidence_key != "external_contradiction:" + digest
+                or facts.get("predicate_sha256") != digest
+                or facts.get("result") != "true" or not facts.get("evidence_url")):
+            raise ValueError("external evidence mismatch for decision #%d" % original["id"])
+        if spec.get("option") is None or answer.get("option") == spec.get("option"):
+            raise ValueError("the external evidence agrees with decision #%d" % original["id"])
+        return {"question": _external_followup_question(
+                    original, spec, facts["evidence_url"], max_len),
+                "response_key": "external:" + digest}
+    raise ValueError("no recorded late contradiction for decision #%d" % original["id"])
+
+
 def late_external(cfg, decisions, db, view, *, result, now):
     """A proof observed after closure: journal it, or open one typed follow-up."""
     if not view.get("external"):
@@ -1105,24 +1159,32 @@ def late_external(cfg, decisions, db, view, *, result, now):
         if existing:
             return {"decision": decisions.get(tx, view["id"], now),
                     "followup": existing, "relation": "contradicts", "replayed": True}
+        historical = view.get("category") is None
+        if historical:
+            # #11408 : la contradiction constatée, preuve du suivi historique
+            store.validation_event(
+                view["id"], person=result["actor"] or "external:github",
+                kind="external_contradiction", now=now,
+                facts=_checked_facts(spec, result, digest),
+                event_key="external_contradiction:" + digest)
         try:
             with tx.transaction() as followup_tx:
                 followup = decisions.ask(
                     cfg, followup_tx, requester=view["requester"], lot=str(view["lot"]),
-                    question=("Conflicting late external evidence for decision #%s: "
-                              "%s at %s" % (view["id"], external_text(spec),
-                                            result["url"]))[:decisions.MAX_QUESTION],
-                    options=["keep=Keep the recorded decision",
-                             "revise=Reconsider the decision"],
+                    question=_external_followup_question(
+                        view, spec, result["url"], decisions.MAX_QUESTION),
+                    options=list(FOLLOWUP_OPTIONS),
                     needs_signature=view["needs_signature"],
                     domain=(view.get("validation") or {}).get("domain", "decision"),
                     issue_links=(view.get("validation") or {}).get("links") or (),
                     category=view.get("category"),
                     # #11408 : décision antérieure à la couverture (sans
                     # catégorie) : le suivi reste dû, même si le lot est
-                    # couvert maintenant ; la voie historique est explicite.
-                    historical_followup_of=(
-                        view["id"] if view.get("category") is None else None),
+                    # couvert maintenant ; la voie historique est explicite
+                    # et liée à la contradiction consignée.
+                    historical_followup_of=view["id"] if historical else None,
+                    historical_evidence=(
+                        "external_contradiction:" + digest if historical else None),
                     now=now)
         except decisions.DecisionError:
             store.validation_event(
@@ -1203,18 +1265,22 @@ def late_response(cfg, db, view, *, human, text, option, now):
             with tx.transaction() as followup_tx:
                 followup = decisions.ask(
                     cfg, followup_tx, requester=view["requester"], lot=str(view["lot"]),
-                    question=("Conflicting late response to decision #%s: %s" %
-                              (view["id"], text))[:decisions.MAX_QUESTION],
-                    options=["keep=Keep the recorded decision", "revise=Reconsider the decision"],
+                    question=_response_followup_question(
+                        view, text, decisions.MAX_QUESTION),
+                    options=list(FOLLOWUP_OPTIONS),
                     needs_signature=view["needs_signature"],
                     domain=view["validation"]["domain"],
                     issue_links=view["validation"]["links"],
                     category=view.get("category"),
                     # #11408 : décision antérieure à la couverture (sans
                     # catégorie) : le suivi reste dû, même si le lot est
-                    # couvert maintenant ; la voie historique est explicite.
+                    # couvert maintenant ; la voie historique est explicite
+                    # et liée à la réponse tardive consignée par response().
                     historical_followup_of=(
                         view["id"] if view.get("category") is None else None),
+                    historical_evidence=(
+                        "response:" + response_key
+                        if view.get("category") is None else None),
                     now=now)
         except decisions.DecisionError:
             store.validation_event(

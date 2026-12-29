@@ -504,6 +504,13 @@ class Decisions(interface.Decisions):
             (int(decision_id), person, kind, float(now), json.dumps(facts), event_key))
         return bool(rows)
 
+    def validation_event_get(self, decision_id, *, event_key):
+        rows = self.db.query(
+            "SELECT kind, person, facts FROM validation_events"
+            " WHERE decision_id = %s AND event_key = %s",
+            (int(decision_id), event_key))
+        return dict(rows[0]) if rows else None
+
     def validation_external_pending(self):
         # #9833: pending requests carrying a strict external predicate. The
         # sweep evaluates them through the shared read path, never inside SQL.

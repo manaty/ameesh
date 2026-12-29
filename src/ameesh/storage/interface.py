@@ -5903,6 +5903,12 @@ class Decisions(Domain):
         """
         raise NotImplementedError
 
+    def validation_event_get(self, decision_id: int, *, event_key: str):
+        """#11408: one private audit row (``kind``, ``person``, ``facts``) by
+        its idempotency key, or None. Read under the decision row lock to
+        bind a historical contradiction follow-up to its recorded evidence."""
+        raise NotImplementedError
+
     def validation_external_pending(self) -> list[dict]:
         """#9833: pending decisions carrying an external evidence predicate."""
         raise NotImplementedError

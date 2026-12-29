@@ -366,12 +366,28 @@ class EndToEndTest(_Base):
             decisions.ask(cfg, self.db, requester="orch",
                           lot=str(self.covered["id"]), question="Autre question ?",
                           domain="ready", now=self.now + 65)
-        # la voie historique ne sert pas à contourner la catégorie
+        # la voie historique ne sert pas à contourner la catégorie : sans
+        # contradiction consignée, ni avec une question libre
         with self.assertRaisesRegex(decisions.DecisionError, "late contradiction"):
             decisions.ask(cfg, self.db, requester="orch",
                           lot=str(self.covered["id"]), question="Autre question ?",
                           domain="ready", historical_followup_of=view["id"],
                           now=self.now + 66)
+        evidence = followup["historical_evidence"]
+        self.assertTrue(evidence.startswith("response:"))
+        with self.assertRaisesRegex(decisions.DecisionError, "late contradiction"):
+            decisions.ask(cfg, self.db, requester="orch",
+                          lot=str(self.covered["id"]), question="Autre question ?",
+                          options=list(vd.FOLLOWUP_OPTIONS), domain="ready",
+                          historical_followup_of=view["id"],
+                          historical_evidence=evidence, now=self.now + 66)
+        # la même contradiction ne rouvre pas un second suivi
+        with self.assertRaisesRegex(decisions.DecisionError, "already has"):
+            decisions.ask(cfg, self.db, requester="orch",
+                          lot=str(self.covered["id"]), question=followup["question"],
+                          options=list(vd.FOLLOWUP_OPTIONS), domain="ready",
+                          historical_followup_of=view["id"],
+                          historical_evidence=evidence, now=self.now + 66)
         categorized = decisions.ask(cfg, self.db, requester="orch",
                                     lot=str(self.covered["id"]),
                                     question="Question catégorisée ?",
@@ -412,6 +428,34 @@ class EndToEndTest(_Base):
         self.assertEqual(followup["state"], "pending")
         self.assertIsNone(followup["category"])
         self.assertEqual(followup["historical_followup_of"], view["id"])
+
+    def test_historical_followup_requires_a_recorded_contradiction(self):
+        from ameesh import validation_deadlines as vd
+        cfg = self._ready_cfg()
+        view = decisions.ask(
+            cfg, self.db, requester="orch", lot=str(self.covered["id"]),
+            question="Accepter la spécification ?", options=["a=Accepter", "b=Réviser"],
+            domain="ready", due_ts=self.now + 60, now=self.now)
+        decisions.answer(cfg, self.db, view["id"], "a", human="human:tpm",
+                         channel="cli", now=self.now + 5)
+        self.sign()
+        # aucune réponse tardive ni preuve externe consignée : la question
+        # exacte d'un suivi, une clé forgée, ne suffisent pas
+        import hashlib
+        forged = "response:" + hashlib.sha256(b"human:tpm\0b").hexdigest()
+        for key in (forged, "external_contradiction:" + "0" * 64, "missed:0"):
+            with self.assertRaisesRegex(decisions.DecisionError, "historical_followup_of"):
+                decisions.ask(
+                    cfg, self.db, requester="orch", lot=str(self.covered["id"]),
+                    question="Conflicting late response to decision #%d: b" % view["id"],
+                    options=list(vd.FOLLOWUP_OPTIONS), domain="ready",
+                    historical_followup_of=view["id"], historical_evidence=key,
+                    now=self.now + 10)
+        with self.assertRaisesRegex(decisions.DecisionError, "historical_followup_of"):
+            decisions.ask(
+                cfg, self.db, requester="orch", lot=str(self.covered["id"]),
+                question="Autre question ?", domain="ready",
+                historical_evidence=forged, now=self.now + 10)
 
     def test_late_external_followup_of_a_historical_decision_after_coverage(self):
         from ameesh import storage, validation_deadlines as vd
