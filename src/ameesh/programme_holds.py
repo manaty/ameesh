@@ -138,15 +138,16 @@ def check_hold(cfg, db, item_id, text, *, pilot: bool,
     item = work.get(db, int(item_id))
     if not is_programme_lot(cfg, db, item, now=now):
         return
+    if planned_waits.is_stop_hold(text):
+        return                     # #7775 : l'arrêt d'urgence reste permis
+    # une cause typée ne couvre pas une formulation de vague dans le même motif
+    wave = wave_of(text)
+    if wave is not None:
+        raise work.WorkError(
+            "lot #%s is part of a programme: a %s hold is refused, even after a typed "
+            "cause (canon §17, #11411); %s" % (item_id, wave, GESTURE))
     cause = cause_of(text)
     if cause is None:
-        if planned_waits.is_stop_hold(text):
-            return
-        wave = wave_of(text)
-        if wave is not None:
-            raise work.WorkError(
-                "lot #%s is part of a programme: a %s hold is refused (canon §17, "
-                "#11411); %s" % (item_id, wave, GESTURE))
         if not pilot:
             return                 # règle 1 : la retenue du réveil de l'assigné
         raise work.WorkError(

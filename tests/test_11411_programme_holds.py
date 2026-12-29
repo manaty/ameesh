@@ -86,6 +86,15 @@ class CheckHoldTest(unittest.TestCase):
                         self.assertRaisesRegex(work.WorkError, "dependenc.*twin lot"):
                     self.check(text, pilot=pilot)
 
+    def test_typed_cause_does_not_cover_a_wave(self):
+        for text in ("hold: décision #9 — après le lot 123",
+                     "hold: décision #9 de périmètre vague B",
+                     "hold: dépense #9 ; tranche suivante ensuite"):
+            for pilot in (True, False):
+                with self.subTest(text=text, pilot=pilot), \
+                        self.assertRaisesRegex(work.WorkError, "even after a typed cause"):
+                    self.check(text, pilot=pilot)
+
     def test_pilot_hold_needs_a_typed_cause(self):
         with self.assertRaisesRegex(work.WorkError, "typed cause"):
             self.check("hold: attente owner : périmètre")
