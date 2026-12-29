@@ -20,6 +20,10 @@ le comportement reste celui d'avant.
 Sur un lot couvert, une demande à l'owner porte une catégorie parmi
 `CATEGORIES` ; toute autre question revient au pilote, qui tranche et consigne
 son choix sur le lot (`record`, ligne réservée `pilot-choice:` avec sa preuve).
+Un suivi de contradiction tardive d'une décision demandée avant la couverture
+(decision sans catégorie) garde le régime d'origine : `decisions.ask` le
+dépose par la voie explicite `historical_followup_of`, sans catégorie, même si
+le lot est couvert au moment du suivi.
 
 Un doute vaut non couvert : projet non activé ou réglage illisible, lot sans
 sujet ou hors liste, signature absente, non signée, remplacée, preuve

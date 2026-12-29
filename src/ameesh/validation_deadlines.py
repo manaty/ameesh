@@ -1118,6 +1118,11 @@ def late_external(cfg, decisions, db, view, *, result, now):
                     domain=(view.get("validation") or {}).get("domain", "decision"),
                     issue_links=(view.get("validation") or {}).get("links") or (),
                     category=view.get("category"),
+                    # #11408 : décision antérieure à la couverture (sans
+                    # catégorie) : le suivi reste dû, même si le lot est
+                    # couvert maintenant ; la voie historique est explicite.
+                    historical_followup_of=(
+                        view["id"] if view.get("category") is None else None),
                     now=now)
         except decisions.DecisionError:
             store.validation_event(
@@ -1204,7 +1209,13 @@ def late_response(cfg, db, view, *, human, text, option, now):
                     needs_signature=view["needs_signature"],
                     domain=view["validation"]["domain"],
                     issue_links=view["validation"]["links"],
-                    category=view.get("category"), now=now)
+                    category=view.get("category"),
+                    # #11408 : décision antérieure à la couverture (sans
+                    # catégorie) : le suivi reste dû, même si le lot est
+                    # couvert maintenant ; la voie historique est explicite.
+                    historical_followup_of=(
+                        view["id"] if view.get("category") is None else None),
+                    now=now)
         except decisions.DecisionError:
             store.validation_event(
                 view["id"], person=human, kind="followup_pending", now=now,

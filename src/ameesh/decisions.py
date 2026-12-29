@@ -407,6 +407,7 @@ def view_of(row: dict, now: float | None = None) -> dict:
         "urgent": bool(d.get("urgent")),
         "needs_signature": bool(d.get("needs_signature")),
         "category": d.get("category"),
+        "historical_followup_of": d.get("historical_followup_of"),
         "key_provenance": bool(d.get("key_provenance")),
         "supersedes": d.get("supersedes"),
         "supersedes_option": d.get("supersedes_option"),
@@ -914,7 +915,8 @@ def ask(cfg: Config, db, *, requester: str, question: str, options=(), lot: str 
         supersedes: int | None = None, supersedes_option: str | None = None,
         repair_plan: dict | None = None, key_provenance: bool = False,
         external: dict | None = None, approved_checksums=(),
-        approved_option: str | None = None, category: str | None = None) -> dict:
+        approved_option: str | None = None, category: str | None = None,
+        historical_followup_of: int | None = None) -> dict:
     """Dépose une demande de décision de `requester` (un agent) ; rend la
     demande (`ameesh-decision/1`) avec `lot_state`. DecisionError si refusée
     (rien n'est déposé).
@@ -1109,19 +1111,48 @@ def ask(cfg: Config, db, *, requester: str, question: str, options=(), lot: str 
                 signature_required = True
         except review_provenance_exit.ExitError as exc:
             raise DecisionError(str(exc)) from exc
+        # #11408 : suivi de contradiction tardive d'une décision demandée
+        # avant la couverture par un programme (sans catégorie). Voie
+        # explicite, réservée au suivi généré par late_external/late_response :
+        # la question d'origine garde son régime, même si le lot est couvert
+        # au moment du suivi.
+        historical = None
+        if historical_followup_of is not None:
+            if type(historical_followup_of) is not int or historical_followup_of <= 0:
+                raise DecisionError("historical_followup_of: positive decision id required")
+            original = get(db, historical_followup_of, now)
+            if not original or original["state"] != "answered":
+                raise DecisionError("historical_followup_of requires an answered decision")
+            if int(original.get("lot") or 0) != int(item["id"]):
+                raise DecisionError("historical_followup_of must be on the same work item")
+            if original.get("category") is not None:
+                raise DecisionError(
+                    "historical_followup_of only applies to a decision without category")
+            prefixes = (
+                "Conflicting late external evidence for decision #%d:" % original["id"],
+                "Conflicting late response to decision #%d:" % original["id"])
+            if not question.startswith(prefixes):
+                raise DecisionError(
+                    "historical_followup_of only opens the late contradiction follow-up "
+                    "of decision #%d" % original["id"])
+            historical = int(original["id"])
         # #11408 : signature de programme (signée) ; sur un lot couvert, une
         # question à l'owner porte sa catégorie, sinon elle revient au pilote
         from . import programme
         try:
             asked_category = programme.check_category(category)
+            if historical is not None and asked_category is not None:
+                raise programme.ProgrammeError(
+                    "historical_followup_of: the original decision has no category")
             if programme.validate_request(cfg, question, opts, project, now=now):
                 signature_required = True
             elif programme.enabled(cfg, project):
                 if asked_category is None and (prod_rule or prod_go.parse_op(question)):
                     asked_category = "prod"
-                programme.require_category(
-                    programme.coverage(cfg, db, item, now=now), asked_category,
-                    lot=item["id"])
+                if historical is None:
+                    programme.require_category(
+                        programme.coverage(cfg, db, item, now=now), asked_category,
+                        lot=item["id"])
         except programme.ProgrammeError as exc:
             raise DecisionError(str(exc)) from exc
         try:
@@ -1190,6 +1221,8 @@ def ask(cfg: Config, db, *, requester: str, question: str, options=(), lot: str 
             decision["source_mail"] = int(source_mail)
         if asked_category is not None:
             decision["category"] = asked_category
+        if historical is not None:
+            decision["historical_followup_of"] = historical
         if key_provenance:
             # #7631 : porte sur la clé owner ou une attestation de provenance
             decision["key_provenance"] = True

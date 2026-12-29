@@ -325,3 +325,123 @@ class EndToEndTest(_Base):
         followup = decisions.get(self.db, late["followup"], self.now + 64)
         self.assertEqual(followup["category"], "donnees")
         self.assertEqual(followup["state"], "pending")
+
+    def _ready_cfg(self, **extra):
+        validations = {"owner": "human:owner", "owner_timezone": "UTC",
+                       "domains": {"ready": [
+                           {"human": "human:tpm", "timezone": "Asia/Manila"},
+                           {"human": "human:po", "timezone": "Europe/Paris"}]}}
+        validations.update(extra)
+        return dataclasses.replace(self.cfg, project_planning={"acme": {
+            "programme": True, "validations": validations}})
+
+    def test_late_response_of_a_historical_decision_after_signature(self):
+        from ameesh import validation_deadlines as vd
+        cfg = self._ready_cfg()
+        # demande initiale avant la signature : aucune catégorie
+        view = decisions.ask(
+            cfg, self.db, requester="orch", lot=str(self.covered["id"]),
+            question="Accepter la spécification ?", options=["a=Accepter", "b=Réviser"],
+            domain="ready", due_ts=self.now + 60, now=self.now)
+        self.assertIsNone(view["category"])
+        self.assertFalse(programme.coverage(
+            cfg, self.db, work.get(self.db, self.covered["id"]), now=self.now)["covered"])
+        self.sign()
+        self.assertTrue(programme.coverage(
+            cfg, self.db, work.get(self.db, self.covered["id"]), now=self.now)["covered"])
+        vd.sweep(cfg, self.db, now=self.now + 61)
+        decisions.answer(cfg, self.db, view["id"], "a", human="human:po",
+                         channel="cli", now=self.now + 62)
+        late = decisions.answer(cfg, self.db, view["id"], "b", human="human:tpm",
+                                channel="cli", now=self.now + 63)
+        self.assertEqual(late["relation"], "contradicts")
+        self.assertFalse(late.get("followup_pending"))
+        self.assertIn("followup", late)
+        followup = decisions.get(self.db, late["followup"], self.now + 64)
+        self.assertEqual(followup["state"], "pending")
+        self.assertIsNone(followup["category"])
+        self.assertEqual(followup["historical_followup_of"], view["id"])
+        # une nouvelle question sur le lot couvert exige toujours une catégorie
+        with self.assertRaisesRegex(decisions.DecisionError, "goes to the pilot"):
+            decisions.ask(cfg, self.db, requester="orch",
+                          lot=str(self.covered["id"]), question="Autre question ?",
+                          domain="ready", now=self.now + 65)
+        # la voie historique ne sert pas à contourner la catégorie
+        with self.assertRaisesRegex(decisions.DecisionError, "late contradiction"):
+            decisions.ask(cfg, self.db, requester="orch",
+                          lot=str(self.covered["id"]), question="Autre question ?",
+                          domain="ready", historical_followup_of=view["id"],
+                          now=self.now + 66)
+        categorized = decisions.ask(cfg, self.db, requester="orch",
+                                    lot=str(self.covered["id"]),
+                                    question="Question catégorisée ?",
+                                    options=["a=Oui", "b=Non"], domain="ready",
+                                    category="donnees", due_ts=self.now + 200,
+                                    now=self.now + 67)
+        decisions.answer(cfg, self.db, categorized["id"], "a", human="human:tpm",
+                         channel="cli", now=self.now + 68)
+        with self.assertRaisesRegex(decisions.DecisionError, "without category"):
+            decisions.ask(cfg, self.db, requester="orch",
+                          lot=str(self.covered["id"]),
+                          question="Conflicting late response to decision #%d: b"
+                                   % categorized["id"],
+                          domain="ready", historical_followup_of=categorized["id"],
+                          now=self.now + 69)
+
+    def test_late_response_of_a_historical_decision_after_feature_attach(self):
+        from ameesh import validation_deadlines as vd
+        cfg = self._ready_cfg()
+        self.sign()
+        late_lot = work.add(self.db, title="Profil", app="acme")
+        self.assertFalse(programme.coverage(cfg, self.db, late_lot, now=self.now)["covered"])
+        view = decisions.ask(
+            cfg, self.db, requester="orch", lot=str(late_lot["id"]),
+            question="Accepter la spécification ?", options=["a=Accepter", "b=Réviser"],
+            domain="ready", due_ts=self.now + 60, now=self.now)
+        self.assertIsNone(view["category"])
+        work_subjects.attach(self.db, late_lot["id"], "paiement")
+        self.assertTrue(programme.coverage(
+            cfg, self.db, work.get(self.db, late_lot["id"]), now=self.now)["covered"])
+        vd.sweep(cfg, self.db, now=self.now + 61)
+        decisions.answer(cfg, self.db, view["id"], "a", human="human:po",
+                         channel="cli", now=self.now + 62)
+        late = decisions.answer(cfg, self.db, view["id"], "b", human="human:tpm",
+                                channel="cli", now=self.now + 63)
+        self.assertFalse(late.get("followup_pending"))
+        followup = decisions.get(self.db, late["followup"], self.now + 64)
+        self.assertEqual(followup["state"], "pending")
+        self.assertIsNone(followup["category"])
+        self.assertEqual(followup["historical_followup_of"], view["id"])
+
+    def test_late_external_followup_of_a_historical_decision_after_coverage(self):
+        from ameesh import storage, validation_deadlines as vd
+        cfg = self._ready_cfg(external_evidence={
+            "enabled": True, "repos": ["acme/web"], "shared_logins": [],
+            "domains": {"ready": {"labels": ["ready"], "markers": ["Approved"],
+                                  "identities": {"gh-tpm": "human:tpm"}}}})
+        self.db.execute("UPDATE work_items SET issue_ref = %s WHERE id = %s",
+                        ("acme/web#42", self.covered["id"]))
+        spec = {"connector": "github", "kind": "label", "repo": "acme/web",
+                "issue": 42, "label": "ready", "option": "a"}
+        view = decisions.ask(
+            cfg, self.db, requester="orch", lot=str(self.covered["id"]),
+            question="La preuve est-elle prête ?", options=["a=Approuver", "b=Réviser"],
+            domain="ready", external=spec, due_ts=self.now + 3600, now=self.now)
+        self.assertIsNone(view["category"])
+        decisions.answer(cfg, self.db, view["id"], "b", human="human:tpm",
+                         channel="cli", now=self.now + 5)
+        self.sign()
+        closed = decisions.get(self.db, view["id"], self.now + 6)
+        result = {"true": True, "url": "https://github.com/acme/web/issues/42",
+                  "actor": "external:github:label:gh-tpm", "human": "human:tpm",
+                  "detail": "label `ready`", "payload_digest": "a" * 64}
+        out = vd.late_external(cfg, decisions, self.db, closed,
+                               result=result, now=self.now + 10)
+        self.assertFalse(out.get("followup_pending"))
+        self.assertIn("followup", out)
+        followup = decisions.get(self.db, out["followup"], self.now + 11)
+        self.assertEqual(followup["state"], "pending")
+        self.assertIsNone(followup["category"])
+        self.assertEqual(followup["historical_followup_of"], view["id"])
+        self.assertIsNotNone(storage.of(self.db).decisions.validation_followup_id(
+            view["id"], response_key="external:" + vd.external_digest(closed["external"])))
