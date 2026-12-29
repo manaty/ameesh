@@ -387,6 +387,67 @@ class CiResults(DevDomain, interface.CiResults):
              ORDER BY repo, branch, workflow, concluded_at DESC, run_id DESC
             """ % (FOLLOWS_BASE, RUN_COLUMNS, FOLLOWS_BASE), (json.dumps(sorted(branches)),))
 
+    def green_since(self, repo, branch, since_ts, expected=()) -> dict | None:
+        # #11345 : l'exigence est figée par tête candidate. Une tête H est
+        # verte si chacun de SES workflows y est conclu `success` et si tout
+        # workflow relevé sur la branche avant sa première exécution (quel
+        # qu'en soit le statut) a aussi tourné vert sur H : une absence n'est
+        # jamais une preuve (run pas encore relevé ou filtré par chemins,
+        # indiscernables ici), l'exception tient alors jusqu'à une tête qui
+        # porte la suite entière. `expected` (la suite déclarée que suit le
+        # veilleur) est exigée sur H même sans aucun run relevé. Un workflow
+        # apparu après H ne la disqualifie pas : le vert acquis reste acquis.
+        rows = self.db.query(
+            """
+            WITH runs AS (
+                SELECT r.head_sha, coalesce(r.workflow, '') AS workflow, r.status,
+                       r.run_id, r.concluded_at
+                  FROM ci_runs r
+                 WHERE r.repo = %%s AND r.branch = %%s
+                   AND coalesce(r.event, '') NOT LIKE 'pull_request%%%%'
+                   AND coalesce(r.created_at, r.first_seen_at)
+                       >= to_timestamp(%%s) - make_interval(days => %%s)
+                   AND %s
+            ),
+            latest AS (
+                SELECT DISTINCT ON (head_sha, workflow)
+                       head_sha, workflow, status, run_id, concluded_at
+                  FROM runs
+                 ORDER BY head_sha, workflow, run_id DESC
+            ),
+            heads AS (
+                SELECT head_sha,
+                       (SELECT min(x.run_id) FROM runs x
+                         WHERE x.head_sha = latest.head_sha) AS first_id,
+                       array_agg(workflow) AS names,
+                       max(concluded_at) AS green_at,
+                       (array_agg(run_id ORDER BY concluded_at DESC, run_id DESC))[1]
+                           AS run_id,
+                       (array_agg(workflow ORDER BY concluded_at DESC, run_id DESC))[1]
+                           AS workflow
+                  FROM latest
+                 GROUP BY head_sha
+                HAVING bool_and(status = 'success' AND concluded_at IS NOT NULL)
+                   AND max(concluded_at) > to_timestamp(%%s)
+                   AND array_agg(workflow) @> %%s::text[]
+            )
+            SELECT h.head_sha, h.run_id, h.workflow,
+                   extract(epoch from h.green_at)::float8 AS concluded_ts
+              FROM heads h
+             WHERE NOT EXISTS (
+                   SELECT 1 FROM runs p
+                    WHERE p.run_id < h.first_id
+                      AND NOT (p.workflow = ANY (h.names)))
+             ORDER BY h.green_at, h.head_sha
+             LIMIT 1
+            """ % FOLLOWS_BASE,
+            (str(repo), str(branch), float(since_ts), int(self.GREEN_WINDOW_D),
+             float(since_ts), sorted({str(name) for name in expected or ()})))
+        return dict(rows[0]) if rows else None
+
+    #: #11345 : jours relus avant la déclaration pour nommer la suite attendue
+    GREEN_WINDOW_D = 7
+
     # -- #845 : garde de la CI (runners et file) ---------------------------
     def observe_runners(self, repo, runners) -> None:
         ids = []

@@ -40,6 +40,11 @@ TIMER = 'ameesh-vm-adapter.timer'
 SERVICE = 'ameesh-vm-adapter.service'
 MAX_JSON = 1024 * 1024
 MAX_ARCHIVE = 128 * 1024 * 1024
+# #11363: prune old versioned trees after a successful switch; never remove a
+# version still named by a live process (#11174).
+PROC = Path('/proc')
+VERSION_DIR = re.compile(r'(?:src|venv)-[0-9a-f]{12}\Z')
+LINK_DIR = re.compile(r'venv-[0-9a-f]{12}\Z')
 
 
 class Refused(ValueError):
@@ -238,6 +243,12 @@ def no_downgrade(tag, previous):
 
 
 def point(link, target, work):
+    try:
+        info = Path(target).lstat()
+    except OSError:
+        raise Refused('version target absent or not a directory') from None
+    if not stat.S_ISDIR(info.st_mode):
+        raise Refused('version target absent or not a directory')
     temporary = work / link.name
     temporary.symlink_to(target.name)
     os.replace(temporary, link)
@@ -246,6 +257,215 @@ def point(link, target, work):
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def _ajouter_chemin(chemins, texte):
+    if not texte or not os.path.isabs(texte):
+        return
+    chemin = os.path.normpath(texte)
+    chemins.add(chemin)
+    try:
+        chemins.add(os.path.realpath(chemin))
+    except OSError:
+        pass
+
+
+def _processus(proc=PROC):
+    """Chemins absolus nommés par les processus vivants, ou None si illisible.
+
+    Root lit /proc directement : aucune preuve fournie par un agent n'est lue.
+    Un processus illisible, une cmdline vide de noyau/zombie ou une course de
+    sortie sont traités comme dans #11174 : dans le doute, le ménage s'abstient.
+    """
+    try:
+        entrees = os.listdir(proc)
+    except OSError:
+        return None
+    chemins = set()
+    for pid in entrees:
+        if not pid.isdigit():
+            continue
+        dossier = Path(proc) / pid
+        try:
+            brut = (dossier / 'cmdline').read_bytes()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError:
+            return None
+        if not brut.strip(b'\0'):
+            continue
+        for argument in brut.split(b'\0'):
+            _ajouter_chemin(chemins, os.fsdecode(argument))
+        for nom in ('cwd', 'exe'):
+            try:
+                cible = os.readlink(dossier / nom)
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except OSError:
+                return None
+            if cible.endswith(' (deleted)'):
+                cible = cible[:-len(' (deleted)')]
+            _ajouter_chemin(chemins, cible)
+        try:
+            with open(dossier / 'maps', 'rb') as flux:
+                for ligne in flux:
+                    champs = ligne.rstrip(b'\n').split(None, 5)
+                    if len(champs) < 6:
+                        continue
+                    chemin = champs[5].decode('utf-8', 'surrogateescape').strip()
+                    if chemin.endswith(' (deleted)'):
+                        chemin = chemin[:-len(' (deleted)')]
+                    _ajouter_chemin(chemins, chemin)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError:
+            return None
+    return chemins
+
+
+def _sous(chemin, prefixe):
+    return chemin == prefixe or chemin.startswith(prefixe + os.sep)
+
+
+def _reference_version(chemins, base, suffixe):
+    for genre in ('src', 'venv'):
+        prefixe = os.path.normpath(str(base / (genre + '-' + suffixe)))
+        if any(_sous(chemin, prefixe) for chemin in chemins):
+            return True
+    return False
+
+
+def _reference_lien_stable(chemins, base):
+    for nom in ('venv', 'venv-previous'):
+        prefixe = os.path.normpath(str(base / nom))
+        if any(_sous(chemin, prefixe) for chemin in chemins):
+            return True
+    return False
+
+
+def _cible_valide(base, lien):
+    chemin = base / lien
+    if not chemin.is_symlink():
+        raise Refused('lien de version absent')
+    cible = chemin.resolve(strict=True)
+    if cible.parent != base or not LINK_DIR.fullmatch(cible.name):
+        raise Refused('lien de version hors installation')
+    return cible
+
+
+def _verrou_autre(base):
+    """Prend le verrou de l'autre outil (rattrapage) sans attendre.
+
+    Rend (fd, None) ou (None, probleme) : une installation en cours ou un
+    verrou illisible interdit le ménage.
+    """
+    chemin = base / '.catchup.lock'
+    try:
+        fd = os.open(chemin, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW
+                     | os.O_NONBLOCK, 0o600)
+    except OSError:
+        return None, 'verrou de rattrapage illisible; aucun menage'
+    try:
+        trusted(chemin)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None, 'autre installation en cours; aucun menage'
+    except (OSError, Refused):
+        os.close(fd)
+        return None, 'verrou de rattrapage illisible; aucun menage'
+    return fd, None
+
+
+def _nettoyer(base, proc=PROC):
+    """Retire les versions autres que la courante et la précédente.
+
+    La courante est la cible du lien ``venv``, la précédente celle de
+    ``venv-previous`` ; chacune garde sa paire ``src-<sha12>`` et
+    ``venv-<sha12>``. Un processus vivant qui nomme un lien stable ``venv`` ou
+    ``venv-previous``, ou un /proc illisible, laisse tout en place : on ne peut
+    pas prouver quelle version il sert (#11174). Rend un compte rendu borné ;
+    ne lève pas.
+    """
+    base = Path(base)
+    rapport = {'retires': [], 'conserves': [], 'erreurs': [], 'probleme': None}
+    verrou, probleme = _verrou_autre(base)
+    if probleme:
+        rapport['probleme'] = probleme
+        return rapport
+    try:
+        liens = {}
+        try:
+            for lien in ('venv', 'venv-previous'):
+                chemin = base / lien
+                if lien == 'venv-previous' and not os.path.lexists(chemin):
+                    liens[lien] = None
+                    continue
+                liens[lien] = _cible_valide(base, lien)
+        except (OSError, Refused) as exc:
+            rapport['probleme'] = ('lien de version illisible (%s)'
+                                   % (str(exc) if isinstance(exc, Refused)
+                                      else type(exc).__name__))
+            return rapport
+        gardees = set()
+        for cible in liens.values():
+            if cible is None:
+                continue
+            suffixe = cible.name.split('-', 1)[1]
+            gardees.update(('src-' + suffixe, 'venv-' + suffixe))
+        chemins = _processus(proc)
+        if chemins is None:
+            rapport['probleme'] = 'processus vivants illisibles; aucun menage'
+            return rapport
+        if _reference_lien_stable(chemins, base):
+            rapport['probleme'] = ('lien stable utilise par un processus vivant; '
+                                   'aucun menage')
+            return rapport
+        try:
+            noms = sorted(os.listdir(base))
+        except OSError:
+            rapport['probleme'] = 'contenu de %s illisible; aucun menage' % base
+            return rapport
+        for nom in noms:
+            if not VERSION_DIR.fullmatch(nom) or nom in gardees:
+                continue
+            suffixe = nom.split('-', 1)[1]
+            if _reference_version(chemins, base, suffixe):
+                rapport['conserves'].append(nom)
+                continue
+            chemin = base / nom
+            if not os.path.lexists(chemin):
+                continue
+            try:
+                for lien, attendu in liens.items():
+                    actuel = ((base / lien).resolve(strict=True)
+                              if os.path.lexists(base / lien) else None)
+                    if actuel != attendu:
+                        raise Refused('lien %s change pendant le menage' % lien)
+                trusted(chemin, directory=True)
+                if not stat.S_ISDIR(chemin.lstat().st_mode):
+                    raise Refused('repertoire attendu')
+            except (OSError, Refused):
+                rapport['erreurs'].append(nom)
+                continue
+            try:
+                shutil.rmtree(chemin)
+            except OSError:
+                rapport['erreurs'].append(nom)
+            else:
+                rapport['retires'].append(nom)
+        return rapport
+    finally:
+        os.close(verrou)
+
+
+def menage(base=None, proc=PROC):
+    """Ménage de fin d'installation : ne fait jamais échouer celle-ci."""
+    try:
+        return _nettoyer(BASE if base is None else base, proc)
+    except Exception:
+        return {'retires': [], 'conserves': [], 'erreurs': [],
+                'probleme': 'menage impossible'}
 
 
 def install(tag):
@@ -285,8 +505,13 @@ def install(tag):
                     point(BASE / 'venv-previous', previous, work)
                     point(BASE / 'venv', venv, work)
                 switched = True
-                print('R3 installed %s %s; previous=%s; timer left inactive' %
-                      (tag, sha, previous.name))
+                with phase('cleanup'):
+                    rapport = menage(BASE, PROC)
+                print('R3 installed %s %s; previous=%s; timer left inactive; '
+                      'cleanup removed=%d kept=%d problems=%d' %
+                      (tag, sha, previous.name, len(rapport['retires']),
+                       len(rapport['conserves']), len(rapport['erreurs'])
+                       + (1 if rapport['probleme'] else 0)))
             finally:
                 if not switched:
                     # Do not remove a target if the atomic switch succeeded but

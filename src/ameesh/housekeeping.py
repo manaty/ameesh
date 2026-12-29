@@ -184,6 +184,9 @@ DEFAULT_EVENTS_QUOTA = 64 * MIB      # #2820 : flux events.jsonl d'un agent, ava
 MIN_EVENTS_QUOTA = 1 * MIB
 #: âge minimal d'un fichier évincé (secondes) : jamais un fichier en écriture
 EVICT_MIN_AGE_S = 3600.0
+#: #11371 : âge minimal (secondes) d'un fichier du cache pip utilisateur
+#: purgé (`pip_cache_root`) ; mesh-design, #11362 : 30 jours
+DEFAULT_PIP_CACHE_AGE_S = 30 * 24 * 3600.0
 #: #1665 : inactivité (secondes) d'un worktree orphelin (aucun lot nommé par
 #: sa branche ou son dossier) avant que le ménage ne le retire s'il est
 #: propre et poussé ; owner, 15/10/2026 14:50 (« fais en sorte que les agents
@@ -534,7 +537,7 @@ POLICY_KEYS = ("tmp_root", "cache_root", "tmp_quota", "cache_quota", "tmpfs_aler
                "docker_build_cache_alert", "docker_volumes", "docker_images",
                "docker_volume_idle",
                "events_quota", "former_mesh_keys", "dirty_worktree_after",
-               "dirty_archive_retention")
+               "dirty_archive_retention", "pip_cache_root", "pip_cache_age")
 #: racines refusées : le ménage n'y supprimerait que ses sous-dossiers, mais
 #: un dossier partagé par tout le système n'est pas un dossier GÉRÉ
 FORBIDDEN_ROOTS = ("/", "~", "/tmp", "/var/tmp", "/dev/shm", "/home", "/root")
@@ -620,6 +623,11 @@ class Policy:
     #: #2180: discovery roots derived from Host work_root/work_roots, never
     #: deletion roots. Not a separate housekeeping setting.
     worktree_roots: tuple = ()
+    #: #11371 : cache pip de l'utilisateur (`~/.cache/pip`), purgé des
+    #: fichiers plus vieux que `pip_cache_age` ; racine explicite, jamais
+    #: déduite du HOME : None (non déclaré) = aucune purge
+    pip_cache_root: str | None = None
+    pip_cache_age: float = DEFAULT_PIP_CACHE_AGE_S
     #: provenance de chaque clé déclarée (identifiant du canon)
     origin: dict = field(default_factory=dict, compare=False)
 
@@ -646,7 +654,7 @@ def parse_policy(raw) -> tuple[dict, list[str], list[str]]:
         return {}, ["mapping expected"], []
     parsed: dict = {}
     problems: list[str] = []
-    for key in ("tmp_root", "cache_root"):
+    for key in ("tmp_root", "cache_root", "pip_cache_root"):
         if raw.get(key) is None:
             continue
         problem = _path_problem(raw[key])
@@ -688,7 +696,7 @@ def parse_policy(raw) -> tuple[dict, list[str], list[str]]:
             parsed["shm_alert"] = part
     for key in ("orphan_idle", "deps_idle", "artifact_idle", "artifact_ended_idle",
                 "docker_volume_idle", "dirty_worktree_after", "dirty_archive_retention",
-                "sweep_age"):
+                "sweep_age", "pip_cache_age"):
         if raw.get(key) is None:
             continue
         seconds = parse_idle(raw[key])
@@ -840,7 +848,8 @@ def effective(canons, host: str) -> Policy:
             elif (key in ("orphan_idle", "deps_idle", "artifact_idle",
                           "artifact_ended_idle", "docker_volume_idle",
                           "dirty_worktree_after", "sweep_age",
-                          "dirty_archive_retention") and value > values[key]) or \
+                          "dirty_archive_retention", "pip_cache_age")
+                     and value > values[key]) or \
                     (key in ("orphan_cleanup", "sweep", "deps", "docker_volumes",
                              "docker_images") and value is False
                      and values[key] is not False):
@@ -2304,6 +2313,79 @@ def _removable(path: str, uid: int | None, writable: dict) -> bool:
     if uid is not None and st.st_uid != uid:
         return False
     return _dir_writable(path, writable)
+
+
+def _user_cache_problem(root: str) -> str:
+    """#11371 : contrat de propriété d'un cache utilisateur purgé sans
+    marqueur `.ameesh-menage` : vrai dossier (pas un lien), à notre UID, sans
+    écriture pour le groupe ni les autres. Rend le motif du refus, ou ""."""
+    if not os.path.isabs(root) or os.path.normpath(root) in FORBIDDEN_ROOTS:
+        return "root not absolute or shared by the system"
+    try:
+        st = os.lstat(root)
+    except FileNotFoundError:
+        return "absent"
+    except OSError as exc:
+        return "unreadable (%s)" % (exc.strerror or exc)
+    if not stat.S_ISDIR(st.st_mode):
+        return "not a directory (symbolic link or file)"
+    if st.st_uid != os.getuid():
+        return "owned by uid %d, not by this user" % st.st_uid
+    if st.st_mode & 0o022:
+        return "writable by group or others"
+    return ""
+
+
+def purge_user_cache(root: str, *, min_age: float, now: float | None = None,
+                     dry_run: bool = False, budget: PassBudget | None = None) -> dict:
+    """#11371 : purge les fichiers d'un cache utilisateur jetable (cache pip,
+    adressé par contenu) plus vieux que `min_age`, sous une racine EXPLICITE
+    (`Policy.pip_cache_root`, jamais déduite du HOME : un test qui n'en
+    déclare pas ne touche pas le cache réel de l'hôte).
+
+    La racine suit `_user_cache_problem` (refus : rien n'est lu) ; seuls les
+    fichiers réguliers à notre UID sont candidats, retirés par
+    `_unlink_in_root` (revérification du `stat` du scan, sans sortir de la
+    racine ni de son système de fichiers). Un listage tronqué, une table des
+    montages illisible : rien n'est supprimé. Rend `{root, files, bytes,
+    refused, truncated, failed}` ; `bytes` ne compte que les inodes libérés
+    (prévus en dry-run)."""
+    now = time.time() if now is None else float(now)
+    result = {"root": root, "files": 0, "bytes": 0, "refused": "",
+              "truncated": False, "failed": []}
+    problem = _user_cache_problem(root)
+    if problem:
+        result["refused"] = problem
+        return result
+    mounts = _mount_points(root)
+    if mounts is None:
+        result["refused"] = "mount table unreadable"
+        return result
+    device = os.lstat(root).st_dev
+    state: dict = {}
+    found = list(_files(root, state=state, protect_git=True, device=device,
+                        mounts=mounts, budget=budget, collect_links=False))
+    if state.get("truncated"):
+        result["truncated"] = True
+        return result
+    uid = os.getuid()
+    for path, size, mtime, st in found:
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != uid
+                or now - mtime < min_age):
+            continue
+        if dry_run:
+            freed = st.st_nlink == 1
+        else:
+            try:
+                freed = _unlink_in_root(path, root, expected=st, device=device)
+            except StaleCandidate:
+                continue
+            except OSError:
+                result["failed"].append(path)
+                continue
+        result["files"] += 1
+        result["bytes"] += size if freed else 0
+    return result
 
 
 def evict_lru(directories: list[str], root: str, quota: int, *, now: float | None = None,
@@ -8137,6 +8219,27 @@ def _run_pass(cfg, db, policy: Policy, *, host: str, actor: str, dry_run: bool =
                                "%s freed" % (resources_mod.fmt_value("q", left),
                                              resources_mod.fmt_value("q", target),
                                              resources_mod.fmt_value("q", result["evicted"])))
+    # 2a. #11371 : cache pip de l'utilisateur, racine déclarée seulement
+    if policy.pip_cache_root and not budget.expired():
+        pip_root = _expand(policy.pip_cache_root)
+        purged = purge_user_cache(pip_root, min_age=policy.pip_cache_age, now=now,
+                                  dry_run=dry_run, budget=budget)
+        if purged["refused"]:
+            if purged["refused"] != "absent":
+                skipped.append("pip cache %s kept: %s" % (pip_root, purged["refused"]))
+        elif purged["truncated"]:
+            skipped.append("pip cache: listing truncated, nothing deleted")
+        elif purged["files"]:
+            detail = "%d file(s) older than %s" % (purged["files"],
+                                                   fmt_idle(policy.pip_cache_age))
+            plan.append({"kind": "pip_cache", "path": pip_root, "action": "purge",
+                         "bytes": purged["bytes"], "detail": detail})
+            if not dry_run:
+                entries.append({"kind": "pip_cache", "action": "purged", "path": pip_root,
+                                "bytes": purged["bytes"], "detail": detail})
+        if purged["failed"]:
+            skipped.append("pip cache: %d file(s) could not be deleted"
+                           % len(purged["failed"]))
     budget.check("deps")
     # 2b. #248: node_modules shared per lockfile, entries no worktree links to
     if policy.deps and registered is None:

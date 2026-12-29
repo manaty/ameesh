@@ -457,6 +457,31 @@ class InventoryTest(unittest.TestCase):
         self.assertTrue(entry["ready"], entry["causes"])
         self.assertIsNone(entry["packet_exception"])
 
+    def test_incident_exception_lifted_when_target_green_again(self):
+        """#11345 : `main` redevenu vert après la déclaration `incident` (#11305,
+        vert à 15:01Z) : le lot redevient candidat au paquet suivant."""
+        from ameesh import packet_guard
+        event = self.hold(1, packet_guard.marker("incident", self.tips[1], "cible rouge"),
+                          actor="pilote")
+        green = {"head_sha": "c" * 40, "run_id": 9, "workflow": "tests.yml",
+                 "concluded_ts": event["created_ts"] + 60}
+        self.store.ci.green_since.return_value = green
+        with mock.patch.object(packet_candidates, "_migration_repo",
+                               return_value="owner/produit"), \
+                mock.patch.object(packet_guard, "expected_suite",
+                                  return_value=("tests.yml",)):
+            entry = self.by_id(self.inventory())[1]
+            self.store.ci.green_since.assert_called_with(
+                "owner/produit", "main", event["created_ts"], ("tests.yml",))
+            self.assertTrue(entry["ready"], entry["causes"])
+            self.assertIsNone(entry["packet_exception"])
+            self.assertEqual(entry["packet_exception_lifted"]["run_id"], 9)
+            # cible pas encore verte : l'exception tient, le lot reste hors paquet
+            self.store.ci.green_since.return_value = None
+            entry = self.by_id(self.inventory())[1]
+            self.assertEqual([cause["code"] for cause in entry["causes"]],
+                             ["packet-exception"])
+
     def test_unreadable_packet_exceptions_refuse_the_inventory(self):
         """Une exception invisible ne doit pas faire entrer le lot au paquet."""
         # le premier appel est la lecture des holds de pilote, le second celle

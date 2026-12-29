@@ -2195,6 +2195,38 @@ installer_garde_staging() {  # $1 : sha40 installe (pour la trace)
   esac
 }
 
+# --- plafond du journal systemd sur les hôtes d'agents (#11363) -------------
+# Le drop-in est envoye depuis le poste, comme la garde de staging, dans un
+# dossier prive de root puis execute en root : le code pose ne vient jamais de
+# l'arbre du compte ameesh. Le helper valide, redemarre journald, vide et
+# plafonne les archives ; un drop-in deja identique ne redemarre pas journald.
+envoyer_journald_agents() {
+  local b64
+  [ -r "$ICI/journald-hote.py" ] \
+    || { echo "journald-hote.py introuvable : $ICI/journald-hote.py" >&2; return 1; }
+  b64=$(base64 -w0 "$ICI/journald-hote.py") || return 1
+  ssh_agents "umask 077; rm -rf /root/.cache/ameesh/journald-$$; mkdir -p /root/.cache/ameesh/journald-$$" \
+    || return 1
+  ssh_agents "printf %s '$b64' | base64 -d > /root/.cache/ameesh/journald-$$/installer.py" \
+    || return 1
+}
+installer_journald_agents() {
+  local rc=0
+  etape "plafond journald (#11363) sur $HOTE_AGENTS"
+  if ! envoyer_journald_agents; then
+    ssh_agents "rm -rf /root/.cache/ameesh/journald-$$" || true
+    echo "helper journald non envoye : plafond du journal non pose" >&2
+    return 1
+  fi
+  ssh_agents "python3 -I /root/.cache/ameesh/journald-$$/installer.py" || rc=$?
+  ssh_agents "rm -rf /root/.cache/ameesh/journald-$$" || true
+  if [ "$rc" -ne 0 ]; then
+    echo "plafond journald non pose sur $HOTE_AGENTS (code $rc)" >&2
+    return 1
+  fi
+  echo "plafond journald applique sur $HOTE_AGENTS (SystemMaxUse=1G)"
+}
+
 # --- agent GnuPG des VM d'agents (#3320) -----------------------------------
 # Un hôte d'agents ne tient aucune clé privée : l'agent GnuPG n'y sert à rien
 # et, non dumpable, il retient le ménage des sorties de build (#3195). Après
@@ -2610,6 +2642,13 @@ installer_agents() {
   # 2. migrations du commit passées sur la base commune du mesh
   etape "migrations de ${sha:0:9} passées sur la base du mesh"
   exiger_migrations_agents "$sha" installer
+  # 2 bis. #11363 : plafonner le journal journald sur l'hôte d'agents par le
+  # chemin root existant, avant toute mutation du code : un échec laisse le
+  # code en place et une relance le rejoue (helper idempotent).
+  if ! installer_journald_agents; then
+    echo "plafond journald non pose sur $HOTE_AGENTS : installation refusée avant mutation" >&2
+    exit 1
+  fi
   # 3. relevé avant : sans sha d'avant, le retour serait impossible
   avant=$(installe_agents) || true
   [[ $avant =~ ^[0-9a-fA-F]{7,40}$ ]] || avant=
