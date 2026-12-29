@@ -143,6 +143,19 @@ class WorkDependencies(abc.ABC):
         """
 
     @abc.abstractmethod
+    def chained_after_freeze(self, blocker_id: int, *, chain_apps: Sequence[str],
+                             taker: str) -> list[dict]:
+        """#11417 : the dependents that the freeze of `blocker_id` makes
+        startable for `taker` under the `chained_sublots` setting.
+
+        Each row is an `intake` lot, unassigned or assigned to `taker`, not
+        reserved to an external executor, depending on `blocker_id` in the
+        same feature (`feature_chain.exempt_sql` with `taker`), and whose
+        every other unmerged prerequisite is exempt for `taker` too. Columns:
+        `id`, `title`, `app`, `assignee`, `branch`. Empty without a setting.
+        """
+
+    @abc.abstractmethod
     def lock(self) -> None:
         """Take the schema-wide dependency-graph lock in the current transaction.
 

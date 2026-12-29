@@ -200,3 +200,64 @@ def may_take(item: dict, agent_name: str) -> bool:
     """Un sous-lot réservé (`chain_owner`) n'est pris que par son agent."""
     owner = (item.get("chain_owner") or "").strip()
     return not owner or owner == str(agent_name or "").strip()
+
+
+def stacked_branch(lot: dict, blocker: int) -> str:
+    """La branche du sous-lot : la sienne si elle est déjà déclarée, sinon
+    `lot/<id>-sur-<prérequis>` (le motif `lot/<id>-…` du relevé des
+    branches)."""
+    branch = str(lot.get("branch") or "").strip()
+    return branch or "lot/%d-sur-%d" % (int(lot["id"]), int(blocker))
+
+
+def wake_body(blocker: int, head: str, lot: dict, agent: str) -> str:
+    """Le corps court du réveil : la tête gelée et les commandes à jouer."""
+    ident = int(lot["id"])
+    title = str(lot.get("title") or "").strip()[:60]
+    title = " \"%s\"" % title if title else ""
+    branch = stacked_branch(lot, blocker)
+    take = ("" if str(lot.get("assignee") or "").strip()
+            else "ameesh work assign %d %s, then " % (ident, agent))
+    return ("Chained sub-lot (#11407): lot #%d is frozen at %s; lot #%d%s, same "
+            "feature, can start now for you on top of that head, without waiting "
+            "for review or merge. %sgit switch -c %s %s then ameesh work branch %d %s. "
+            "Its own review covers its delta only; it merges after lot #%d."
+            % (int(blocker), head, ident, title, take, branch, head, ident, branch,
+               int(blocker)))
+
+
+def wake_at_freeze(db, item: dict, head: str) -> list[dict]:
+    """#11417 : au gel de `item`, réveille son agent sur chaque sous-lot de la
+    même fonctionnalité que ce gel rend prenable pour lui.
+
+    Sous réglage seulement (`chained_sublots` du projet) ; un assigné humain
+    ou absent n'est pas réveillé. Un courrier `event` par (sous-lot, tête) —
+    `idempotency_key` : un regel de la même tête ne redépose rien, une tête
+    nouvelle redonne la commande à jour. Au mieux : l'appelant n'en fait
+    jamais un échec du gel. Rend une ligne par courrier (`lot`, `to`,
+    `message_id`)."""
+    from . import mail, storage, work
+    lot = int((item or {}).get("id") or 0)
+    head = str(head or "").strip()
+    agent = str((item or {}).get("assignee") or "").strip()
+    if not lot or not head or not agent or agent.startswith(work.HUMAN_PREFIX) \
+            or agent == work.SYSTEM_SENDER or not _SAFE.match(agent):
+        return []
+    chain = from_config(getattr(db, "cfg", None))
+    app = str((item or {}).get("app") or "").strip().casefold()
+    if chain is None or app not in chain.apps:
+        return []
+    rows = storage.of(db).work_dependencies.chained_after_freeze(
+        lot, chain_apps=list(chain.apps), taker=agent)
+    out: list[dict] = []
+    for row in rows:
+        dependent = int(row["id"])
+        message_id = mail.send(
+            db, work.SYSTEM_SENDER, agent, wake_body(lot, head, row, agent),
+            kind="event", work_item_id=str(dependent),
+            payload={"chained_sublot": {
+                "dependent": dependent, "blocker": lot, "head": head,
+                "branch": stacked_branch(row, lot)}},
+            idempotency_key="chained-sublot:%d:%d:%s" % (dependent, lot, head))
+        out.append({"lot": dependent, "to": agent, "message_id": message_id})
+    return out

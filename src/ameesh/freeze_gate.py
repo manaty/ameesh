@@ -1478,6 +1478,14 @@ def milestone(
             print("warning: staging signature not requested at freeze: %s "
                   "(`ameesh decide ask --lot %s` citing the migration)" % (exc, item_id),
                   file=sys.stderr)
+        # #11417 (§17) : sous `chained_sublots`, le gel réveille le même agent
+        # sur le sous-lot suivant de la fonctionnalité, avec la tête gelée et
+        # la commande de branche empilée. Jamais d'échec du gel pour lui.
+        try:
+            from . import feature_chain
+            feature_chain.wake_at_freeze(db, item, sha.strip())
+        except Exception as exc:  # noqa: BLE001 - le gel est écrit ; la prise reste offerte
+            print("warning: chained sub-lot wake not sent: %s" % exc, file=sys.stderr)
     if carry_repo and outcome is not None:
         # #10579 : la CLI reporte après le gel ; sans `--repo`, elle lit le
         # dépôt où le gel a résolu sa tête (le crochet de désignation a déjà
