@@ -230,8 +230,6 @@ def _check_migration_coverage(db, entry, *, repo, origin_repo, base, target, cfg
 
     #11412 : in timestamp mode no migration is reserved: nothing to cover."""
     from . import migration_reservations, migrations
-    if _stamped(repo, base):
-        return
     slug = migrations.origin_repo(origin_repo)
     layout = (migrations.layout_for(slug, cfg) if slug else None) or (
         migrations.inferred_layout(origin_repo, slug) if slug else None)
@@ -249,7 +247,7 @@ def _check_migration_coverage(db, entry, *, repo, origin_repo, base, target, cfg
     paths = [path for path in entry['files']
              if os.path.dirname(path) == layout.directory.rstrip('/')
              and migration_reservations._NUMBER.fullmatch(os.path.basename(path))]
-    if not paths:
+    if not paths or _stamped(repo, base):
         return
     proc = subprocess.run(
         ['git', '-C', repo, 'diff', '--name-only', '--no-renames', '--diff-filter=A',
