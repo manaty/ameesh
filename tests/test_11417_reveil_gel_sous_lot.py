@@ -7,6 +7,9 @@ Témoins : réveil émis sous réglage, aucun sans réglage, aucun pour une autr
 fonctionnalité."""
 from __future__ import annotations
 
+import os
+import subprocess
+import tempfile
 import unittest
 from unittest import mock
 
@@ -46,7 +49,8 @@ class ReveilAuGelTest(_Chaine):
         self.assertEqual(payload["chained_sublot"],
                          {"dependent": suite["id"], "blocker": base["id"],
                           "head": head, "branch": branch})
-        self.assertIn("git switch -c %s %s" % (branch, head), body)
+        for command in feature_chain.branch_commands(suite, base["id"], head):
+            self.assertIn(command, body)
         self.assertIn("ameesh work branch %d %s" % (suite["id"], branch), body)
         self.assertIn("ameesh work assign %d claude1" % suite["id"], body)
         self.assertNotIn("`", body)
@@ -117,6 +121,60 @@ class ReveilAuGelTest(_Chaine):
         self.db.execute("UPDATE work_items SET assignee = NULL WHERE id = %s",
                         (suite["id"],))
         self.assertEqual(self.frozen(base, agent="human:proprio"), [])
+
+
+class CommandesDeBrancheTest(unittest.TestCase):
+    """Les commandes du réveil jouées dans un vrai clone : branche absente,
+    puis branche déjà présente avec du travail (regel sur une tête nouvelle)."""
+
+    def git(self, *args):
+        return subprocess.run(["git", *args], cwd=self.repo, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def commit(self, name):
+        with open(os.path.join(self.repo, name), "w") as f:
+            f.write(name)
+        self.git("add", name)
+        self.git("commit", "-q", "-m", name)
+        return self.git("rev-parse", "HEAD")
+
+    def play(self, lot, blocker, head):
+        for command in feature_chain.branch_commands(lot, blocker, head):
+            subprocess.run(["sh", "-c", command], cwd=self.repo, check=True,
+                           capture_output=True)
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = tmp.name
+        self.git("init", "-q", "-b", "lot/1")
+        self.git("config", "user.email", "t@example.invalid")
+        self.git("config", "user.name", "t")
+
+    def test_branche_absente_puis_existante(self):
+        lot = {"id": 2}
+        head = self.commit("base")
+        self.play(lot, 1, head)
+        self.assertEqual(self.git("branch", "--show-current"), "lot/2-sur-1")
+        self.assertEqual(self.git("rev-parse", "HEAD"), head)
+        travail = self.commit("travail")
+        # le prérequis est regelé sur une tête nouvelle
+        self.git("switch", "-q", "lot/1")
+        nouvelle = self.commit("correctif")
+        self.play(lot, 1, nouvelle)
+        self.assertEqual(self.git("branch", "--show-current"), "lot/2-sur-1")
+        self.git("merge-base", "--is-ancestor", nouvelle, "HEAD")
+        self.assertEqual(self.git("log", "-1", "--format=%s"), "travail")
+        self.assertNotEqual(self.git("rev-parse", "HEAD"), travail)
+
+    def test_branche_declaree_deja_presente(self):
+        head = self.commit("base")
+        self.git("switch", "-q", "-c", "lot/2-suite")
+        self.commit("travail")
+        self.git("switch", "-q", "lot/1")
+        self.play({"id": 2, "branch": "lot/2-suite"}, 1, head)
+        self.assertEqual(self.git("branch", "--show-current"), "lot/2-suite")
+        self.assertEqual(self.git("log", "-1", "--format=%s"), "travail")
 
 
 if __name__ == "__main__":

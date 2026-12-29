@@ -210,6 +210,17 @@ def stacked_branch(lot: dict, blocker: int) -> str:
     return branch or "lot/%d-sur-%d" % (int(lot["id"]), int(blocker))
 
 
+def branch_commands(lot: dict, blocker: int, head: str) -> list[str]:
+    """Les commandes Git qui posent le sous-lot sur la tête gelée, jouables
+    que la branche existe déjà dans le clone ou non (branche déclarée, regel
+    d'une tête nouvelle) : la branche existante est reprise telle quelle puis
+    rebasée sur la tête, jamais recréée ni réinitialisée — un conflit arrête
+    le rebase sans rien perdre."""
+    branch = stacked_branch(lot, blocker)
+    return ["git switch %s 2>/dev/null || git switch -c %s %s" % (branch, branch, head),
+            "git rebase %s" % head]
+
+
 def wake_body(blocker: int, head: str, lot: dict, agent: str) -> str:
     """Le corps court du réveil : la tête gelée et les commandes à jouer."""
     ident = int(lot["id"])
@@ -218,11 +229,12 @@ def wake_body(blocker: int, head: str, lot: dict, agent: str) -> str:
     branch = stacked_branch(lot, blocker)
     take = ("" if str(lot.get("assignee") or "").strip()
             else "ameesh work assign %d %s, then " % (ident, agent))
+    git = ", then ".join(branch_commands(lot, blocker, head))
     return ("Chained sub-lot (#11407): lot #%d is frozen at %s; lot #%d%s, same "
             "feature, can start now for you on top of that head, without waiting "
-            "for review or merge. %sgit switch -c %s %s then ameesh work branch %d %s. "
+            "for review or merge. %s%s, then ameesh work branch %d %s. "
             "Its own review covers its delta only; it merges after lot #%d."
-            % (int(blocker), head, ident, title, take, branch, head, ident, branch,
+            % (int(blocker), head, ident, title, take, git, ident, branch,
                int(blocker)))
 
 
