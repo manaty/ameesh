@@ -5345,7 +5345,7 @@ def measure(cfg, policy: Policy, budget: PassBudget | None = None) -> dict:
         if not os.path.isdir(root) or os.path.islink(root):
             continue
         state = {}
-        rows = _files(root, state=state, budget=budget, collect_links=False)
+        rows = _files(root, limit=10000, state=state, budget=budget, collect_links=False)
         count, total, oldest = 0, 0, None
         for _path, size, mtime, info in rows:
             if not stat.S_ISREG(info.st_mode):

@@ -24,6 +24,7 @@ class ResidueMeasurements(unittest.TestCase):
                 sessions = housekeeping.measure(cfg, policy)['session_residue']
             self.assertEqual(set(sessions), {'codex', 'dsh'})
             self.assertTrue(all(row['bytes'] > 0 for row in sessions.values()))
+            self.assertTrue(all(row['oldest_mtime'] is not None for row in sessions.values()))
             self.assertTrue(os.path.isfile(path))
 
     def test_all_thread_histories_are_reported(self):
