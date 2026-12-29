@@ -162,7 +162,8 @@ class Gh:
         # #9865 : aucun contenu d'un dépôt privé dans un ticket public ; le
         # refus nomme la référence et rien n'est publié.
         from ...github_publication import refusal
-        refused = refusal(argv, lambda: stdin or "", env=self.env, read=self.run)
+        refused = refusal(argv, lambda: stdin or "", env=self.env, read=self.run,
+                          issue_gh=self.path)
         if refused:
             return 1, "", refused
         limit = self.timeout if timeout is None else float(timeout)
@@ -3490,7 +3491,8 @@ def project_lots(db, gh, project: str, repo: str, *, dry_run: bool = False,
     # #9865 : un dépôt public ne reçoit aucun titre ni référence d'un dépôt
     # privé ; le champ fautif est retenu comme les autres refus (L126).
     from ...github_publication import Index
-    private = Index(env=getattr(gh, "env", None), read=gh.run) if public else None
+    private = Index(env=getattr(gh, "env", None), read=gh.run,
+                    issue_gh=gh.path if isinstance(gh, Gh) else None) if public else None
     guard = make_guard(settings, hosts=[h for h in hosts if h], forge_hosts=forge_hosts,
                        private=private, target=repo)
 

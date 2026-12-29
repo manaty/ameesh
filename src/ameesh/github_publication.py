@@ -426,10 +426,11 @@ def _default_read(env):
 class Index:
     """Visibilité des dépôts et contenu privé connu, avec cache sur disque."""
 
-    def __init__(self, *, env=None, read=None, declared=None, now=None):
+    def __init__(self, *, env=None, read=None, declared=None, now=None, issue_gh=None):
         self.env = dict(os.environ if env is None else env)
         self.read = read or _default_read(self.env)
-        self._custom_read = read is not None
+        self._custom_read = read is not None and issue_gh is None
+        self._issue_gh = issue_gh
         self._issue_reader = None
         doubts = []
         if declared is None:
@@ -604,7 +605,7 @@ class Index:
             if self._issue_reader is None:
                 from . import plan_github
                 self._issue_reader = plan_github.client(
-                    env=self.env, gh=self.env.get("AMEESH_GH_REAL"),
+                    env=self.env, gh=self._issue_gh or self.env.get("AMEESH_GH_REAL"),
                     cache_dir=self.dir, caller="publication-guard")
             known = set(rows)
             for page in range(1, 1001):
@@ -740,14 +741,14 @@ class Index:
         return found
 
 
-def refusal(argv, stdin=None, *, env=None, read=None, index=None, cwd=None):
+def refusal(argv, stdin=None, *, env=None, read=None, index=None, cwd=None, issue_gh=None):
     """Le message de refus d'une commande `gh`, ou None si elle peut partir.
 
     Une cible de visibilité inconnue est publique (#9865)."""
     pub = publication(argv, stdin)
     if pub is None or not (pub.texts or pub.unchecked):
         return None
-    index = index or Index(env=env, read=read)
+    index = index or Index(env=env, read=read, issue_gh=issue_gh)
     target = pub.repo or _cwd_repo(cwd)
     # #10971 : la cible d'abord, hors borne : une cible privée publie sans
     # attendre l'index des titres (qui pouvait épuiser le budget de la lecture)
