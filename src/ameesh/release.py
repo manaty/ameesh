@@ -1299,9 +1299,14 @@ def _packet_watch(cfg, args) -> int:
 
 def _prod_request(cfg, args, *, apply, quiet=False) -> int:
     """#11406 : la demande de prod quotidienne ; dans le tic, jamais bloquante."""
-    from . import prod_request
+    from . import mechanics, prod_request, release_cutoff
     from .db import open_db
     try:
+        if quiet:
+            # dans le tic : aucune lecture de base sans projet réglé
+            doc = mechanics.configured(cfg)
+            if not any(doc.prod_request(name) for name in release_cutoff.projects(cfg)):
+                return 0
         db = open_db(cfg)
         try:
             results = prod_request.run(cfg, db, project=getattr(args, "project", None),
