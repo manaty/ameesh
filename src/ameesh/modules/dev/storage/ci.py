@@ -387,6 +387,51 @@ class CiResults(DevDomain, interface.CiResults):
              ORDER BY repo, branch, workflow, concluded_at DESC, run_id DESC
             """ % (FOLLOWS_BASE, RUN_COLUMNS, FOLLOWS_BASE), (json.dumps(sorted(branches)),))
 
+    def green_since(self, repo, branch, since_ts) -> dict | None:
+        # #11345 : les workflows suivis sont ceux que le veilleur a relevés
+        # sur la branche autour de la déclaration (il ne relève que ceux-là) ;
+        # une tête n'est verte que si chacun y est conclu `success`.
+        rows = self.db.query(
+            """
+            WITH runs AS (
+                SELECT r.head_sha, coalesce(r.workflow, '') AS workflow, r.status,
+                       r.run_id, r.concluded_at
+                  FROM ci_runs r
+                 WHERE r.repo = %%s AND r.branch = %%s
+                   AND coalesce(r.event, '') NOT LIKE 'pull_request%%%%'
+                   AND coalesce(r.created_at, r.first_seen_at)
+                       >= to_timestamp(%%s) - make_interval(days => %%s)
+                   AND %s
+            ),
+            required AS (
+                SELECT coalesce(array_agg(DISTINCT workflow), '{}') AS names FROM runs
+            ),
+            latest AS (
+                SELECT DISTINCT ON (head_sha, workflow)
+                       head_sha, workflow, status, run_id, concluded_at
+                  FROM runs
+                 ORDER BY head_sha, workflow, run_id DESC
+            )
+            SELECT head_sha,
+                   extract(epoch from max(concluded_at))::float8 AS concluded_ts,
+                   (array_agg(run_id ORDER BY concluded_at DESC, run_id DESC))[1] AS run_id,
+                   (array_agg(workflow ORDER BY concluded_at DESC, run_id DESC))[1]
+                       AS workflow
+              FROM latest
+             GROUP BY head_sha
+            HAVING bool_and(status = 'success' AND concluded_at IS NOT NULL)
+               AND array_agg(workflow) @> (SELECT names FROM required)
+               AND max(concluded_at) > to_timestamp(%%s)
+             ORDER BY concluded_ts, head_sha
+             LIMIT 1
+            """ % FOLLOWS_BASE,
+            (str(repo), str(branch), float(since_ts), int(self.GREEN_WINDOW_D),
+             float(since_ts)))
+        return dict(rows[0]) if rows else None
+
+    #: #11345 : jours relus avant la déclaration pour nommer les workflows suivis
+    GREEN_WINDOW_D = 7
+
     # -- #845 : garde de la CI (runners et file) ---------------------------
     def observe_runners(self, repo, runners) -> None:
         ids = []

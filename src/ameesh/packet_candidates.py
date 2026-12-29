@@ -1152,10 +1152,9 @@ def inventory(db, project, *, repo: str, clone, target: str | None = None,
     packet_exceptions: dict[int, list[dict]] = {}
     for event in exception_events:
         packet_exceptions.setdefault(int(event["work_item_id"]), []).append(event)
-    # #11345 : la couleur de la cible, lue une fois, ne sert qu'à lever une
-    # exception `incident` ; illisible, elle ne lève rien (statu quo).
-    green_runs = packet_guard.target_runs(db, _migration_repo(project, repo),
-                                          target_branch)
+    # #11345 : le dépôt de la cible, pour lever une exception `incident`
+    # quand la cible est redevenue verte ; illisible, rien n'est levé.
+    target_repo = _migration_repo(project, repo)
     # #4144 : même vérité que `work show`, y compris les prérequis hors qa.
     # Une panne de lecture ne doit jamais transformer un lot bloqué en prêt.
     try:
@@ -1219,7 +1218,7 @@ def inventory(db, project, *, repo: str, clone, target: str | None = None,
             cfg=cfg, canons=canons, pilot_hold=holds.get(lot),
             hold_override=overrides.get(lot, ""),
             packet_exceptions=packet_exceptions.get(lot, ()),
-            target_runs=green_runs))
+            target_repo=target_repo))
     _apply_remises(db, candidates, {int(row["id"]): row for row in rows}, marks,
                    remises, remise_error, where=where, package_base=package_base,
                    cfg=cfg, canons=canons)
@@ -1516,7 +1515,7 @@ def _candidate(db, row: dict, *, target_branch: str, tips: dict, where: str,
                package_base: str, marks: list[dict], cfg=None,
                canons=None, pilot_hold: dict | None = None,
                hold_override: str = "", packet_exceptions=(),
-               target_runs=None) -> dict:
+               target_repo: str = "") -> dict:
     """Un lot : tête publiée, gel, classe, porte des avis, essai de fusion.
 
     `packet_exceptions` : les événements du journal portant le marqueur
@@ -1632,7 +1631,7 @@ def _candidate(db, row: dict, *, target_branch: str, tips: dict, where: str,
         # #11345 : une exception `incident` tombe quand la cible est redevenue
         # verte après sa déclaration : le lot redevient candidat, il ne reste
         # pas hors de tout paquet jusqu'à un nouveau gel.
-        lift = (packet_guard.lifted(declared, target_runs)
+        lift = (packet_guard.lifted(db, declared, target_repo, target_branch)
                 if declared is not None else None)
         if lift is not None:
             entry["packet_exception_lifted"] = dict(

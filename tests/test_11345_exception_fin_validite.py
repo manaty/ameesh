@@ -5,19 +5,26 @@
 16:22Z hors feu ; l'exception `incident` restait déclarée (`declared_in`
 sans levée) et `packet_candidates` excluait le lot de tout paquet jusqu'à un
 nouveau gel. La veille, #11270 (26 courriers). L'exception `incident` (cible
-rouge, canon §11 bis) ne vaut que tant que la cible est rouge : une exécution
-complète verte de la cible après la déclaration la lève.
+rouge, canon §11 bis) ne vaut que tant que la cible est rouge : une tête de la
+cible entièrement verte après la déclaration la lève, une fois pour toutes.
 """
 from __future__ import annotations
 
+import subprocess
+import tempfile
+import shutil
+import time
 import unittest
 from unittest import mock
 
 from ameesh import packet_guard, storage, work
 
+from .support import PgTestCase
+
 SHA = "a" * 40
-TARGET = "b" * 40
 REPO = "owner/produit"
+GREEN = {"head_sha": "b" * 40, "run_id": 43, "workflow": "contract.yml",
+         "concluded_ts": 2100.0}
 
 
 def _event(kind="incident", ts=1000.0, sha=SHA):
@@ -25,67 +32,66 @@ def _event(kind="incident", ts=1000.0, sha=SHA):
             "created_ts": ts}
 
 
-def _run(status="success", ts=2000.0, workflow="tests.yml", run_id=42):
-    return {"repo": REPO, "branch": "main", "head_sha": TARGET, "status": status,
-            "workflow": workflow, "run_id": run_id, "concluded_ts": ts}
+def _store(green=None, error=None):
+    st = mock.Mock()
+    if error is not None:
+        st.ci.green_since.side_effect = error
+    else:
+        st.ci.green_since.return_value = green
+    return st
 
 
 class LiftedTest(unittest.TestCase):
-    def declaration(self, **kw):
-        return packet_guard.declared_in([_event(**kw)], SHA)
+    def lifted(self, green=GREEN, *, repo=REPO, error=None, **kw):
+        declaration = packet_guard.declared_in([_event(**kw)], SHA)
+        st = _store(green, error)
+        with mock.patch.object(storage, "of", return_value=st):
+            return packet_guard.lifted(object(), declaration, repo, "origin/main"), st
 
     def test_green_target_after_declaration_lifts_incident(self):
-        lift = packet_guard.lifted(self.declaration(), [_run(), _run(
-            workflow="contract.yml", run_id=43, ts=2100.0)])
-        self.assertIsNotNone(lift)
-        self.assertEqual(lift["head_sha"], TARGET)
+        lift, st = self.lifted()
+        st.ci.green_since.assert_called_once_with(REPO, "main", 1000.0)
+        self.assertEqual(lift["head_sha"], "b" * 40)
         self.assertEqual(lift["run_id"], 43)
         self.assertEqual(lift["concluded_ts"], 2100.0)
 
-    def test_green_before_declaration_does_not_lift(self):
-        self.assertIsNone(packet_guard.lifted(self.declaration(ts=3000.0), [_run()]))
+    def test_no_green_or_unreadable_keeps_the_exception(self):
+        self.assertIsNone(self.lifted(None)[0])
+        self.assertIsNone(self.lifted(error=RuntimeError("offline"))[0])
+        self.assertIsNone(self.lifted(repo="")[0])
 
-    def test_one_red_or_unconcluded_workflow_keeps_the_exception(self):
-        for other in (_run(status="failure", workflow="contract.yml"),
-                      dict(_run(workflow="contract.yml"), concluded_ts=None)):
-            with self.subTest(other=other):
-                self.assertIsNone(packet_guard.lifted(self.declaration(),
-                                                      [_run(), other]))
-
-    def test_no_reading_keeps_the_exception(self):
-        self.assertIsNone(packet_guard.lifted(self.declaration(), None))
-        self.assertIsNone(packet_guard.lifted(self.declaration(), []))
-        undated = dict(self.declaration(), created_ts=None)
-        self.assertIsNone(packet_guard.lifted(undated, [_run()]))
+    def test_undated_declaration_keeps_the_exception(self):
+        declaration = dict(packet_guard.declared_in([_event()], SHA), created_ts=None)
+        with mock.patch.object(storage, "of", return_value=_store(GREEN)):
+            self.assertIsNone(packet_guard.lifted(object(), declaration, REPO, "main"))
 
     def test_unblock_never_expires_on_target_color(self):
-        self.assertIsNone(packet_guard.lifted(self.declaration(kind="unblock"), [_run()]))
+        lift, st = self.lifted(kind="unblock")
+        self.assertIsNone(lift)
+        st.ci.green_since.assert_not_called()
 
-    def test_target_runs_reads_only_this_repository(self):
-        st = mock.Mock()
-        st.ci.latest_concluded.return_value = [
-            _run(), dict(_run(), repo="owner/autre", status="failure")]
-        with mock.patch.object(storage, "of", return_value=st):
-            rows = packet_guard.target_runs(object(), "Owner/Produit", "origin/main")
-        st.ci.latest_concluded.assert_called_once_with(["main"])
-        self.assertEqual([row["repo"] for row in rows], [REPO])
-
-    def test_target_runs_unreadable_or_unknown_repo_is_none(self):
-        st = mock.Mock()
-        st.ci.latest_concluded.side_effect = RuntimeError("offline")
-        with mock.patch.object(storage, "of", return_value=st):
-            self.assertIsNone(packet_guard.target_runs(object(), REPO, "main"))
-            self.assertIsNone(packet_guard.target_runs(object(), "", "main"))
+    def test_a_checkout_path_resolves_to_its_github_repository(self):
+        """B ameesh-dev3 : `merge-pr`, `queue add` et le feu passent le chemin
+        du clone ; il doit se résoudre en `owner/repo`, sinon rien n'est levé."""
+        tmp = tempfile.mkdtemp(prefix="ameesh-11345-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        subprocess.run(["git", "init", "-q", tmp], check=True)
+        subprocess.run(["git", "-C", tmp, "remote", "add", "origin",
+                        "git@github.com:Owner/Produit.git"], check=True)
+        self.assertEqual(packet_guard.repo_slug(tmp), REPO)
+        self.assertEqual(packet_guard.repo_slug("Owner/Produit"), REPO)
+        self.assertEqual(packet_guard.repo_slug(""), "")
+        lift, st = self.lifted(repo=tmp)
+        st.ci.green_since.assert_called_once_with(REPO, "main", 1000.0)
+        self.assertIsNotNone(lift)
 
 
 class CheckMergeTest(unittest.TestCase):
     """La garde de fusion relit la même fin de validité : un lot dont
     l'incident est levé ne fusionne plus hors paquet."""
 
-    def check(self, runs, kind="incident"):
-        st = mock.Mock()
-        st.ci.latest_concluded.return_value = runs
-        with mock.patch.object(storage, "of", return_value=st), \
+    def check(self, green, kind="incident"):
+        with mock.patch.object(storage, "of", return_value=_store(green)), \
                 mock.patch.object(work, "events", return_value=[_event(kind=kind)]):
             return packet_guard.check_merge(object(), 7, "auditeur/x", "main", SHA,
                                             repo=REPO)
@@ -93,15 +99,73 @@ class CheckMergeTest(unittest.TestCase):
     def test_lifted_incident_refuses_the_direct_merge(self):
         with self.assertRaisesRegex(packet_guard.PacketGuardError,
                                     "lifted: target green again"):
-            self.check([_run()])
+            self.check(GREEN)
 
     def test_red_target_keeps_the_incident_merge(self):
-        out = self.check([_run(status="failure")])
+        out = self.check(None)
         self.assertTrue(out["allowed"])
         self.assertEqual(out["exception"], "incident")
 
     def test_unblock_stays_allowed_on_green_target(self):
-        self.assertTrue(self.check([_run()], kind="unblock")["allowed"])
+        self.assertTrue(self.check(GREEN, kind="unblock")["allowed"])
+
+
+class GreenSinceTest(PgTestCase):
+    """`ci.green_since` sur la vraie table : B mty-amh-impl-11 / ameesh-dev3."""
+
+    def setUp(self):
+        super().setUp()
+        self.db.execute("DELETE FROM ci_test_failures")
+        self.db.execute("DELETE FROM ci_runs")
+        self.st = storage.of(self.db)
+        self.since = time.time() - 600
+        self.next_id = 1000
+
+    def run_on(self, head, workflow, status=None, *, branch="main", event="push",
+               repo=REPO):
+        self.next_id += 1
+        self.st.ci.open_run(repo, self.next_id, head_sha=head * 40, branch=branch,
+                            event=event, base=branch, work_item_id=None, url=None,
+                            workflow=workflow)
+        if status:
+            self.st.ci.conclude(repo, self.next_id, status)
+        return self.next_id
+
+    def green(self):
+        return self.st.ci.green_since(REPO, "main", self.since)
+
+    def test_one_success_while_another_workflow_runs_is_not_green(self):
+        self.run_on("1", "tests.yml", "failure")
+        self.run_on("1", "contract.yml", "success")
+        self.run_on("2", "contract.yml", "success")
+        self.run_on("2", "tests.yml")  # encore en cours
+        self.assertIsNone(self.green())
+
+    def test_a_missing_followed_workflow_is_not_green(self):
+        self.run_on("1", "tests.yml", "failure")
+        self.run_on("1", "contract.yml", "success")
+        self.run_on("2", "contract.yml", "success")
+        self.assertIsNone(self.green())
+
+    def test_full_green_head_is_kept_after_a_later_red_head(self):
+        self.run_on("1", "tests.yml", "failure")
+        self.run_on("2", "tests.yml", "success")
+        last = self.run_on("2", "contract.yml", "success")
+        self.run_on("3", "tests.yml", "failure")
+        self.run_on("3", "contract.yml", "success")
+        found = self.green()
+        self.assertIsNotNone(found)
+        self.assertEqual(found["head_sha"], "2" * 40)
+        self.assertEqual(found["run_id"], last)
+        self.assertGreater(found["concluded_ts"], self.since)
+
+    def test_green_before_the_declaration_or_elsewhere_does_not_count(self):
+        self.run_on("2", "tests.yml", "success")
+        self.run_on("4", "tests.yml", "success", repo="owner/autre")
+        self.run_on("5", "tests.yml", "success", event="pull_request")
+        self.assertIsNone(self.st.ci.green_since(REPO, "main", time.time() + 60))
+        self.assertIsNone(self.st.ci.green_since("owner/absent", "main", self.since))
+        self.assertEqual(self.green()["head_sha"], "2" * 40)
 
 
 if __name__ == "__main__":

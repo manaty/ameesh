@@ -463,18 +463,19 @@ class InventoryTest(unittest.TestCase):
         from ameesh import packet_guard
         event = self.hold(1, packet_guard.marker("incident", self.tips[1], "cible rouge"),
                           actor="pilote")
-        run = {"repo": "owner/produit", "branch": "main", "head_sha": "c" * 40,
-               "status": "success", "workflow": "tests.yml", "run_id": 9,
-               "concluded_ts": event["created_ts"] + 60}
-        self.store.ci.latest_concluded.return_value = [run]
+        green = {"head_sha": "c" * 40, "run_id": 9, "workflow": "tests.yml",
+                 "concluded_ts": event["created_ts"] + 60}
+        self.store.ci.green_since.return_value = green
         with mock.patch.object(packet_candidates, "_migration_repo",
                                return_value="owner/produit"):
             entry = self.by_id(self.inventory())[1]
+            self.store.ci.green_since.assert_called_with(
+                "owner/produit", "main", event["created_ts"])
             self.assertTrue(entry["ready"], entry["causes"])
             self.assertIsNone(entry["packet_exception"])
             self.assertEqual(entry["packet_exception_lifted"]["run_id"], 9)
-            # cible encore rouge : l'exception tient, le lot reste hors paquet
-            self.store.ci.latest_concluded.return_value = [dict(run, status="failure")]
+            # cible pas encore verte : l'exception tient, le lot reste hors paquet
+            self.store.ci.green_since.return_value = None
             entry = self.by_id(self.inventory())[1]
             self.assertEqual([cause["code"] for cause in entry["causes"]],
                              ["packet-exception"])

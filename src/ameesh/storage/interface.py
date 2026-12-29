@@ -7705,6 +7705,19 @@ class CiResults(Domain):
         sur la branche n'y compte pas (geste d'opérateur, pas l'état fusionné)."""
 
     @abc.abstractmethod
+    def green_since(self, repo: str, branch: str, since_ts: float) -> dict | None:
+        """#11345 : la première tête de `branch` (dépôt `repo`) entièrement
+        verte après `since_ts`, ou None. Sur une même tête, la dernière
+        exécution de chaque workflow suivi doit être conclue `success`, et la
+        dernière de ces conclusions postérieure à `since_ts` ; un workflow en
+        cours, annulé, rouge ou absent (suivi sur la branche dans les
+        `GREEN_WINDOW_D` jours avant `since_ts` ou depuis) écarte la tête. Les
+        exécutions de pull request et les dispatchs d'une suite qui ne suit pas
+        la base ne comptent pas. Rend `{head_sha, run_id, workflow,
+        concluded_ts}` : un vert acquis reste acquis, une tête rouge ultérieure
+        ne l'efface pas."""
+
+    @abc.abstractmethod
     def head_replaced(self, repo: str, branch: str, head_sha: str, run_id: int) -> bool:
         """Vrai si une autre tête de cette branche a été vue après cette
         exécution (une exécution de `run_id` supérieur) : son verdict serait
