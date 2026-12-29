@@ -130,10 +130,14 @@ class TemoinTest(unittest.TestCase):
     def _dans_bwrap(self, source: str, cible: str, script: str) -> subprocess.CompletedProcess:
         bwrap = shutil.which("bwrap")
         if not bwrap:
-            self.skipTest("bwrap absent")
+            self.skipTest("bwrap absent : saut déclaré voulu en CI (bubblewrap "
+                          "et userns non fournis par les runners) ; les témoins "
+                          "de montage sont joués au banc local avec bwrap+userns")
         sonde = _sonde_bwrap(bwrap)
         if sonde.returncode:
-            self.skipTest(f"bwrap sans userns sur ce banc : {sonde.stderr.strip()}")
+            self.skipTest(f"bwrap sans userns sur ce banc : {sonde.stderr.strip()} "
+                          "— saut déclaré voulu en CI ; témoins de montage joués "
+                          "au banc local avec bwrap+userns")
         return subprocess.run(
             [bwrap, "--dev-bind", "/", "/", "--bind", source, cible,
              "/bin/sh", "-c", script, "sh", cible, TEMOIN],

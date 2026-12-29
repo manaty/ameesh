@@ -247,10 +247,16 @@ class DshIntegrationTest(unittest.TestCase):
         import tempfile
         binary = shutil.which('dsh')
         if not binary:
-            self.skipTest('dsh unavailable; fake broker contract is tested separately')
+            self.skipTest('dsh 0.2.1-rc.4 unavailable: declared intended skip in CI '
+                          '(binary not installed on runners); the real provider '
+                          'contract is played on agent hosts carrying dsh, the fake '
+                          'broker contract runs separately')
         version = subprocess.run([binary, '--version'], capture_output=True, text=True, timeout=10)
         if '0.2.1-rc.4' not in version.stdout:
-            self.skipTest('installed dsh composition contract differs from 0.2.1-rc.4')
+            self.skipTest('installed dsh composition contract differs from 0.2.1-rc.4: '
+                          'declared intended skip in CI (runner carries another '
+                          'version); the real contract is played on agent hosts '
+                          'carrying dsh 0.2.1-rc.4')
         raw = config()
         raw['models']['gpt-test']['reasoning_efforts'] = {'off': None, 'high': 'high'}
         route = provider.parse(raw)

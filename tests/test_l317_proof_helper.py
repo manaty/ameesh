@@ -95,10 +95,17 @@ class ProofHelperTest(unittest.TestCase):
         if subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode:
             self.skipTest("test runner has no noninteractive root access")
         account = pwd.getpwnam("nobody")
-        with tempfile.TemporaryDirectory() as folder:
+        # #11367 : un TMPDIR privé de runner (0700) empêche `nobody` de
+        # traverser le dossier du worker ; on prend une base publique
+        # (/tmp ou /var/tmp) quand elle existe, sinon le TMPDIR courant.
+        bases = [d for d in ("/tmp", "/var/tmp")
+                 if Path(d).is_dir() and Path(d).stat().st_mode & 0o001]
+        base = bases[0] if bases else tempfile.gettempdir()
+        with tempfile.TemporaryDirectory(dir=base) as folder:
             Path(folder).chmod(0o755)
             if any(parent.stat().st_mode & 0o001 == 0 for parent in Path(folder).parents):
-                self.skipTest("worker cannot traverse this runner's private temporary directory")
+                self.skipTest("worker cannot traverse this runner's temporary directory "
+                              "(declared intended skip: no publicly traversable base)")
             artifact = Path(folder, "artifact.py")
             artifact.write_text("import os\nprint(os.geteuid(), os.environ.get('PGPASSWORD', 'absent'), os.access(__file__, os.W_OK))\n")
             artifact.chmod(0o644)

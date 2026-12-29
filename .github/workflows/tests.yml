@@ -1058,15 +1058,24 @@ jobs:
       - id: deps
         name: dépendances (pilote psycopg)
         run: &deps_venv |
-          # Les deux besoins du venv : `coverage` pour les témoins de
-          # scripts/map.py (#1257), `yaml` pour la CI pyyaml (#1511).
+          # Les besoins du venv : `coverage` pour les témoins de
+          # scripts/map.py (#1257), `yaml` pour la CI pyyaml (#1511),
+          # `jsonschema` (schéma répondeur #7866), `markdown_it`
+          # (rendu CommonMark du fil) et `patroni` (schéma Patroni #6870,
+          # #11367) : sans eux ces témoins étaient sautés en CI complète.
+          # patroni n'est installé que dans le venv psycopg/fs-class : sa
+          # validation (`patroni.config`) exige un pilote psycopg, absent du
+          # job psql ; les témoins Patroni y portent un saut déclaré voulu.
+          # Le contrôle importe `patroni.config` (et pas seulement `patroni`)
+          # pour couvrir toute la chaîne, `_ctypes` via dateutil comprise
+          # (#11367 : lib-dynload 3.12.15 avec une libpython plus ancienne).
           # #2907 : un cache importable peut encore contenir psycopg 3.1.
-          if .venv-ci/bin/python -c 'import psycopg, cryptography, psutil, coverage, yaml, ruff; raise SystemExit(tuple(map(int, psycopg.__version__.split(".")[:2])) < (3, 2))' >/dev/null 2>&1 && .venv-ci/bin/ruff --version | grep -qx 'ruff 0.14.10'; then
+          if .venv-ci/bin/python -c 'import psycopg, cryptography, psutil, coverage, yaml, jsonschema, markdown_it, patroni.config, ruff; raise SystemExit(tuple(map(int, psycopg.__version__.split(".")[:2])) < (3, 2))' >/dev/null 2>&1 && .venv-ci/bin/ruff --version | grep -qx 'ruff 0.14.10'; then
             echo "venv restauré du cache : valide"
           else
             rm -rf .venv-ci
             python -m venv .venv-ci
-            paquets=('psycopg[binary]>=3.2' 'cryptography>=41' 'psutil>=5.9' 'coverage>=7.10' 'pyyaml>=6' 'ruff==0.14.10')
+            paquets=('psycopg[binary]>=3.2' 'cryptography>=41' 'psutil>=5.9' 'coverage>=7.10' 'pyyaml>=6' 'jsonschema>=4' 'markdown-it-py>=3' 'patroni==4.1.5' 'ruff==0.14.10')
             journal="$RUNNER_TEMP/pip-dependances.log"
             # #7380 : une entrée du cache pip peut être illisible (course de
             # restauration entre les huit runners d'un hôte, supprimée par le
@@ -1105,12 +1114,15 @@ jobs:
             -c "ALTER SYSTEM SET synchronous_commit = off" \
             -c "ALTER SYSTEM SET full_page_writes = off" -c "SELECT pg_reload_conf()"
       - &pgdump17
-        name: pg_dump 17 pour le gabarit (#3752)
+        name: outils PostgreSQL 17 (pg_dump, serveur de banc, PgBouncer) (#3752, #11367)
         # #3752/#3754 : le serveur de la part est postgres:17, le client des
         # runners Ubuntu 24.04 est 16 ; `pg_dump 16` refuse un serveur 17 et le
         # gabarit se replie sur migrate() à chaque classe. Le paquet PGDG est
         # installé une fois par runner (les jobs suivants sautent l'étape) ;
         # les huit jobs d'un hôte se sérialisent sur les verrous apt.
+        # #11367 : les classes PG17 de test_6861/test_6862 (banc initdb/pg_ctl/
+        # pg_basebackup + PgBouncer) étaient masquées en CI faute de binaires
+        # serveur 17 et de PgBouncer ; ils sont installés ici avec le client.
         # #3754 (avis auditeur) : installation de confort, pas un verdict.
         # Sans client 17, tests/gabarit.py se replie sur migrate() ; un sudo à
         # mot de passe, une panne PGDG ou un verrou apt au-delà de 180 s ne
@@ -1118,9 +1130,20 @@ jobs:
         continue-on-error: true
         run: |
           set -euo pipefail
-          if [ -x /usr/lib/postgresql/17/bin/pg_dump ] \
-             || pg_dump --version 2>/dev/null | grep -qE 'pg_dump \(PostgreSQL\) 17\.'; then
-            echo "pg_dump 17 déjà présent"
+          bouncer="$(command -v pgbouncer || true)"
+          if [ -z "$bouncer" ] && [ -x /usr/sbin/pgbouncer ]; then
+            bouncer=/usr/sbin/pgbouncer
+          fi
+          outils_ok=1
+          for b in pg_dump initdb pg_ctl pg_basebackup; do
+            [ -x "/usr/lib/postgresql/17/bin/$b" ] || outils_ok=0
+          done
+          [ -n "$bouncer" ] || outils_ok=0
+          if [ "$outils_ok" = 1 ]; then
+            # #11367 : l'environnement est posé aussi quand les outils sont déjà
+            # là, sinon test_6862 saute en psycopg malgré le binaire présent.
+            echo "AMEESH_TEST_PGBOUNCER=$bouncer" >> "$GITHUB_ENV"
+            echo "outils PostgreSQL 17 et PgBouncer déjà présents"
             exit 0
           fi
           command -v curl >/dev/null || { sudo apt-get update -q; sudo apt-get install -y -q curl; }
@@ -1134,8 +1157,19 @@ jobs:
             sudo apt-get -o DPkg::Lock::Timeout=180 update -q && break
             sleep $((essai * 5))
           done
-          sudo apt-get -o DPkg::Lock::Timeout=180 install -y -q postgresql-client-17
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 install -y -q \
+            postgresql-client-17 postgresql-17 pgbouncer
           /usr/lib/postgresql/17/bin/pg_dump --version
+          for b in initdb pg_ctl pg_basebackup; do
+            [ -x "/usr/lib/postgresql/17/bin/$b" ]
+          done
+          bouncer="$(command -v pgbouncer || true)"
+          if [ -z "$bouncer" ] && [ -x /usr/sbin/pgbouncer ]; then
+            bouncer=/usr/sbin/pgbouncer
+          fi
+          [ -n "$bouncer" ]
+          echo "AMEESH_TEST_PGBOUNCER=$bouncer" >> "$GITHUB_ENV"
+          "$bouncer" --version
       - &git
         name: identité git des tests (dépôts temporaires)
         run: |
@@ -1314,9 +1348,25 @@ jobs:
       # #3616 : test_3536_notify_nexlink exige l'extra `crypto` ; le job psql
       # n'a pas de .venv-ci, et sans cryptography la part 2/16 rougit (run
       # 40235900946). Les parts psycopg l'installent déjà dans leur venv.
+      # #11367 : jsonschema et markdown-it-py lèvent les sauts d'environnement
+      # des témoins de contrat (schéma répondeur, rendu fil) sous les deux
+      # pilotes. patroni n'est pas installé ici : sa validation
+      # (`patroni.config`) exige un pilote psycopg, absent du job psql ; les
+      # témoins Patroni y portent un saut déclaré voulu, joué par les parts
+      # psycopg (patroni==4.1.5 dans leur venv partagé).
+      # #11367 (mesh-design #271207) : le Python de setup-python vit dans le
+      # toolcache partagé des runners ; un pip install y reste d'un run au
+      # suivant et y a déjà cassé l'import de Patroni sur 3.12.15. Les
+      # dépendances du job psql vont dans un venv sous $RUNNER_TEMP, jamais
+      # dans le toolcache.
       # #3581 : le pont JS de ce job utilise node 22, provisionné ci-dessus.
-      - name: dépendances des parts psql (pyyaml, crypto)
-        run: python -m pip install -q 'pyyaml>=6' 'cryptography>=41' 'ruff==0.14.10'
+      - name: dépendances des parts psql (venv du job sous RUNNER_TEMP)
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/psql"
+          "$RUNNER_TEMP/psql/bin/python" -m pip install -q \
+            'pyyaml>=6' 'cryptography>=41' 'jsonschema>=4' \
+            'markdown-it-py>=3' 'ruff==0.14.10'
       - *base
       - *pgdump17
       - *git
@@ -1328,6 +1378,7 @@ jobs:
       # concluante avec ses modules restants, au lieu d'être annulée.
       - name: part ${{ matrix.part }}
         run: >-
+          PATH="$RUNNER_TEMP/psql/bin:$PATH"
           python3 scripts/ci-test-space.py -- python scripts/test-parts.py run --plan "$RUNNER_TEMP/plan.json"
           --part ${{ matrix.part }} --driver psql --flow "$RUNNER_TEMP/flux.jsonl"
           --parallel 2 --echeance "$(( AMEESH_JOB_DEBUT + (AMEESH_PLAFOND_MIN - 3) * 60 ))"
@@ -1861,6 +1912,9 @@ jobs:
     env:
       AMEESH_REQUIRE_DB: "0"
       AMEESH_TEST_N1_REQUIS: "1"
+      # #11367 : les parts ordinaires clonent en profondeur 1 et sautent les
+      # témoins historiques (E-GIT) ; ce job, clone complet + tags, les exige.
+      AMEESH_TEST_HISTORIQUE_REQUIS: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
         with:
@@ -1876,6 +1930,24 @@ jobs:
       - name: préflight de vm.sh contre le CLI de la release précédente
         run: |
           "$RUNNER_TEMP/n1/bin/python" -m unittest -v tests.test_5947_preflight_cli_n_moins_1
+      # #11367 : témoins réels qui exigent l'histoire et des commits hors des
+      # branches courantes : le clone complet du job les fournit (les fetch
+      # par SHA rendent les commits H8 #3781 explicitement disponibles).
+      - name: témoins historiques (clone complet, tags)
+        run: |
+          git fetch --no-tags origin \
+            b6b97f080099fbf035939dfa425fa8ace0b57e41 \
+            43b171323f0ae08fcf327fe7a42384638785528c \
+            5cb7b7fb2d8715c32e7594d33ba220c406e87020 \
+            38736fdad914fd5cb7b7dbbdad153776b7660263 \
+            ee50e13b1f08b0dbcdc0c8bb7f6cb010d0914f54 \
+            c051daf62e265fef8c302f01e2cf4da4b46cdcf5 \
+            ced6320dfa181f75eb68caee306641f14b7ea037 \
+            3f0f641bec21ab308e2b70cd5966f5e8ccc0e20a
+          "$RUNNER_TEMP/n1/bin/python" -m unittest -v \
+            tests.test_3220_b8_2994_reconciliation.CommitSurvivesTest.test_the_real_2614_witness_does_not_survive \
+            tests.test_3781_target_landing_provenance.RealLandingWitnessTest \
+            tests.test_l158_version_level.SurfaceEqualityTest
 
   # L98 T2b (#4408) : le cœur au profil nu (`AMEESH_MODULES=bare`), sans module
   # intégré : registre, modules de projet et frontière L97 (test_generic_core),

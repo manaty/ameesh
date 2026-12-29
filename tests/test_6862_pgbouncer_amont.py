@@ -268,8 +268,8 @@ def _env():
 
 
 @unittest.skipUnless(all((PG_BIN / b).exists() for b in ("initdb", "pg_ctl", "pg_basebackup")),
-                     "binaires serveur PostgreSQL 17 absents")
-@unittest.skipUnless(os.path.exists(PGBOUNCER), "binaire pgbouncer absent")
+                     "binaires serveur PostgreSQL 17 absents (fournis par l'étape CI pgdump17)")
+@unittest.skipUnless(os.path.exists(PGBOUNCER), "binaire pgbouncer absent (fourni par l'étape CI pgdump17)")
 @unittest.skipIf(os.geteuid() == 0, "initdb refuse root")
 class AmontFailoverTest(unittest.TestCase):
     """Primaire tué, secours promu : `amont` repointe le vrai PgBouncer."""
@@ -278,7 +278,8 @@ class AmontFailoverTest(unittest.TestCase):
         try:
             import psycopg  # noqa: F401
         except ImportError:
-            self.skipTest("psycopg absent")
+            self.skipTest("psycopg absent (part psql) : saut déclaré voulu en "
+                          "CI, le témoin réel est joué par les parts psycopg")
         self.recipe = _recipe()
         self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="t6862-pg-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
