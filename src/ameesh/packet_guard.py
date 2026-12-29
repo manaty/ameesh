@@ -270,6 +270,7 @@ def declarations(db, lot) -> list[dict]:
         if parsed is None:
             continue
         parsed["id"] = int(event.get("id") or 0)
+        parsed["created_ts"] = event.get("created_ts")
         out.append(parsed)
     return sorted(out, key=lambda row: row["id"], reverse=True)
 
@@ -300,8 +301,95 @@ def declared_in(events, sha) -> dict | None:
         parsed = _parse(event.get("note") or "")
         if parsed is not None and parsed["sha"] == wanted:
             parsed["id"] = int(event.get("id") or 0)
+            parsed["created_ts"] = event.get("created_ts")
             found = parsed
     return found
+
+
+def repo_slug(repo: str) -> str:
+    """#11345 : la clé `owner/repo` d'un dépôt donné par son slug ou par le
+    chemin de son clone (les voies `merge-pr`, `queue add` et le feu passent un
+    chemin), en minuscules ; "" si elle ne se lit pas."""
+    value = (repo or "").strip()
+    if not value:
+        return ""
+    if not os.path.isdir(value) and _SLUG.fullmatch(value):
+        return value.lower()
+    from . import migrations
+    try:
+        return (migrations.origin_repo(value) or "").strip().lower()
+    except Exception:  # noqa: BLE001 - clone illisible : aucun dépôt
+        return ""
+
+
+def expected_suite(cfg, repo: str) -> tuple[str, ...] | None:
+    """#11345 : la suite attendue sur la cible, celle que suit le veilleur :
+    `github.projects.<projet>.workflows` déclarés pour ce dépôt, sinon (réglages
+    lisibles sans déclaration) le défaut L161 (`ci.WORKFLOWS`). Sans
+    configuration ou réglages illisibles, None : la suite attendue n'est pas
+    connue et l'exception tient (une déclaration invisible ne vaut pas le
+    défaut)."""
+    from . import ci, plan_github
+    if cfg is None:
+        return None
+    try:
+        settings = plan_github.settings_of(cfg)
+        declared = settings.workflows_for(repo)
+    except Exception:  # noqa: BLE001 - réglages illisibles : rien n'est levé
+        return None
+    return tuple(declared) if declared else tuple(ci.WORKFLOWS)
+
+
+def lifted(db, declaration, repo: str, target: str, *, cfg=None) -> dict | None:
+    """#11345 : la fin de validité d'une exception `incident`, ou None.
+
+    L'exception `incident` (canon §11 bis : cible rouge) tombe dès qu'une
+    tête de la cible est **entièrement** verte après sa déclaration
+    (`ci.green_since` : chacun de ses workflows conclu `success`, aucun en
+    cours, et tout workflow relevé avant elle sur la branche présent et vert
+    sur elle, comme la suite attendue `expected_suite` ; une absence n'est
+    jamais une preuve). Le vert acquis reste acquis : une tête
+    rouge ultérieure ne réactive pas l'exception levée. Le lot redevient
+    candidat au paquet suivant ; il ne reste plus hors de tout paquet jusqu'à
+    un nouveau gel (#11305, #11270).
+
+    `unblock` (déblocage de la CI) ne dépend pas de la couleur de la cible :
+    il n'expire jamais ici. Une déclaration sans date, un dépôt inconnu, une
+    configuration absente ou illisible, un relevé absent ou illisible gardent
+    l'exception (aucun vert deviné)."""
+    if not declaration or declaration.get("exception") != "incident":
+        return None
+    try:
+        since = float(declaration.get("created_ts"))
+    except (TypeError, ValueError):
+        return None
+    key, name = repo_slug(repo), branch_of(target)
+    if db is None or not key or not name:
+        return None
+    expected = expected_suite(cfg, key)
+    if not expected:
+        return None
+    from . import storage
+    try:
+        green = storage.of(db).ci.green_since(key, name, since, expected)
+    except Exception:  # noqa: BLE001 - un relevé illisible ne prouve aucun vert
+        return None
+    if not isinstance(green, dict) or green.get("concluded_ts") is None:
+        return None
+    return {"head_sha": str(green.get("head_sha") or ""),
+            "run_id": int(green.get("run_id") or 0),
+            "workflow": str(green.get("workflow") or ""),
+            "concluded_ts": float(green["concluded_ts"]), "declared_ts": since}
+
+
+def lifted_why(declaration, lift) -> str:
+    """Le motif lisible d'une exception `incident` levée par le vert (#11345)."""
+    return ("exception incident declared on %s lifted: target green again at "
+            "head %s (run %s %s) after the declaration — the lot goes through "
+            "the next packet (§11 bis)"
+            % (str((declaration or {}).get("sha") or "?")[:12],
+               (lift.get("head_sha") or "?")[:12], lift.get("workflow") or "?",
+               lift.get("run_id") or "?"))
 
 
 def declare(db, lot, exception: str, reason: str, sha: str, *, actor: str = "") -> dict:
@@ -394,6 +482,14 @@ def check_merge(db, lot, source, target, sha, *, exception: str = "", reason: st
         return {"allowed": True, **declare(db, lot, exception, reason, sha, actor=actor)}
     found = declared(db, lot, sha)
     if found is not None:
+        # #11345 : une exception `incident` relue ne vaut plus quand la cible
+        # est redevenue verte après elle ; le lot passe par le paquet suivant.
+        # Une exception explicite (ci-dessus) est un geste nouveau, daté de
+        # maintenant : elle n'est pas concernée.
+        lift = lifted(db, found, repo, target_name, cfg=cfg)
+        if lift is not None:
+            raise PacketGuardError("%s; %s" % (
+                lifted_why(found, lift), _merge_refusal(source_name, target_name)))
         return {"allowed": True, "exception": found["exception"],
                 "reason": found["reason"], "declared": True, "journaled": True}
     raise PacketGuardError(_merge_refusal(source_name, target_name))
