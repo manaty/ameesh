@@ -99,6 +99,27 @@ class ReveilAuGelTest(_Chaine):
         self.assertIn("reserved to you", body)
         self.assertNotIn("work assign", body)
 
+    def test_regel_donne_l_ancienne_base(self):
+        """Le regel sur une tête nouvelle nomme l'ancienne tête gelée comme
+        base du `rebase --onto` (jalons `frozen` du prérequis)."""
+        from ameesh import storage
+        self.chained("nexlink")
+        self.agent("claude1", team="nexlink")
+        base = self.lot("sous-lot 1")
+        suite = self.lot("sous-lot 2")
+        self.dependency(suite, base)
+        self.frozen(base)
+        ancienne = "%040x" % int(base["id"])
+        nouvelle = "%040x" % (int(base["id"]) + 4096)
+        storage.of(self.db).work.add_milestone(
+            int(base["id"]), "frozen", sha=nouvelle, actor="test", verdict=None, note="")
+        with mock.patch.object(self.db, "cfg", self.cfg, create=True):
+            feature_chain.wake_at_freeze(self.db, work.get(self.db, base["id"]), nouvelle)
+        bodies = [body for _, body, _ in self.wakes()]
+        self.assertEqual(len(bodies), 2)
+        self.assertIn("git rebase --onto %s %s" % (nouvelle, ancienne), bodies[1])
+        self.assertNotIn("git rebase --onto 0", bodies[0])
+
     def test_suite_deja_assignee_garde_sa_branche(self):
         self.chained("nexlink")
         self.agent("claude1", team="nexlink")
@@ -179,10 +200,13 @@ class CommandesDeBrancheTest(unittest.TestCase):
         self.git("commit", "-q", "-m", name)
         return self.git("rev-parse", "HEAD")
 
-    def play(self, lot, blocker, head):
-        for command in feature_chain.branch_commands(lot, blocker, head):
-            subprocess.run(["sh", "-c", command], cwd=self.repo, check=True,
-                           capture_output=True)
+    def play(self, lot, blocker, head, previous=(), check=True):
+        commands = feature_chain.branch_commands(lot, blocker, head, previous)
+        self.assertTrue(commands)
+        for command in commands:
+            done = subprocess.run(["sh", "-c", command], cwd=self.repo, check=check,
+                                  capture_output=True, text=True)
+        return done
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -202,7 +226,7 @@ class CommandesDeBrancheTest(unittest.TestCase):
         # le prérequis est regelé sur une tête nouvelle
         self.git("switch", "-q", "lot/1")
         nouvelle = self.commit("correctif")
-        self.play(lot, 1, nouvelle)
+        self.play(lot, 1, nouvelle, previous=[head])
         self.assertEqual(self.git("branch", "--show-current"), "lot/2-sur-1")
         self.git("merge-base", "--is-ancestor", nouvelle, "HEAD")
         self.assertEqual(self.git("log", "-1", "--format=%s"), "travail")
@@ -216,6 +240,54 @@ class CommandesDeBrancheTest(unittest.TestCase):
         self.play({"id": 2, "branch": "lot/2-suite"}, 1, head)
         self.assertEqual(self.git("branch", "--show-current"), "lot/2-suite")
         self.assertEqual(self.git("log", "-1", "--format=%s"), "travail")
+
+    def test_regel_non_descendant_ne_rejoue_pas_l_ancienne_base(self):
+        """Revues B #272400 et docs-01 (29965a6688f1) : A amendé en B ; seul
+        le travail du sous-lot est transplanté sur B, A n'est pas rejoué."""
+        lot = {"id": 2}
+        self.commit("socle")
+        ancienne = self.commit("defaut")
+        self.play(lot, 1, ancienne)
+        self.commit("travail")
+        self.git("switch", "-q", "lot/1")
+        os.remove(os.path.join(self.repo, "defaut"))
+        with open(os.path.join(self.repo, "corrige"), "w") as f:
+            f.write("corrige")
+        self.git("add", "-A")
+        self.git("commit", "-q", "--amend", "-m", "corrige")
+        nouvelle = self.git("rev-parse", "HEAD")
+        self.assertNotEqual(
+            subprocess.run(["git", "merge-base", "--is-ancestor", ancienne, nouvelle],
+                           cwd=self.repo).returncode, 0)
+        # l'ancienne base est la plus récente des têtes gelées antérieures
+        self.play(lot, 1, nouvelle, previous=["%040x" % 7, ancienne])
+        self.assertEqual(self.git("branch", "--show-current"), "lot/2-sur-1")
+        self.assertEqual(self.git("rev-parse", "HEAD~1"), nouvelle)
+        self.assertEqual(self.git("log", "-1", "--format=%s"), "travail")
+        self.assertFalse(os.path.exists(os.path.join(self.repo, "defaut")))
+        # rejouée, la commande reprend la branche déjà posée sur la tête
+        tip = self.git("rev-parse", "HEAD")
+        self.git("switch", "-q", "lot/1")
+        self.play(lot, 1, nouvelle, previous=[ancienne])
+        self.assertEqual(self.git("rev-parse", "HEAD"), tip)
+
+    def test_base_inconnue_arret_explicite(self):
+        """Branche présente, empilée sur aucun gel connu : arrêt, rien touché."""
+        self.commit("socle")
+        self.git("switch", "-q", "-c", "lot/2-suite")
+        travail = self.commit("travail")
+        self.git("switch", "-q", "lot/1")
+        head = self.commit("autre")
+        done = self.play({"id": 2, "branch": "lot/2-suite"}, 1, head, check=False)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("stop: lot/2-suite is not stacked", done.stderr)
+        self.assertEqual(self.git("branch", "--show-current"), "lot/1")
+        self.assertEqual(self.git("rev-parse", "lot/2-suite"), travail)
+
+    def test_valeurs_douteuses_sans_commande(self):
+        self.assertEqual(feature_chain.branch_commands({"id": 2}, 1, "HEAD"), [])
+        self.assertEqual(feature_chain.branch_commands(
+            {"id": 2, "branch": "x;rm -rf /"}, 1, "%040x" % 1), [])
 
 
 if __name__ == "__main__":
