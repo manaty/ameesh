@@ -1117,6 +1117,7 @@ def late_external(cfg, decisions, db, view, *, result, now):
                     needs_signature=view["needs_signature"],
                     domain=(view.get("validation") or {}).get("domain", "decision"),
                     issue_links=(view.get("validation") or {}).get("links") or (),
+                    category=view.get("category"),
                     now=now)
         except decisions.DecisionError:
             store.validation_event(
@@ -1202,7 +1203,8 @@ def late_response(cfg, db, view, *, human, text, option, now):
                     options=["keep=Keep the recorded decision", "revise=Reconsider the decision"],
                     needs_signature=view["needs_signature"],
                     domain=view["validation"]["domain"],
-                    issue_links=view["validation"]["links"], now=now)
+                    issue_links=view["validation"]["links"],
+                    category=view.get("category"), now=now)
         except decisions.DecisionError:
             store.validation_event(
                 view["id"], person=human, kind="followup_pending", now=now,

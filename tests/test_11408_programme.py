@@ -254,3 +254,74 @@ class EndToEndTest(_Base):
                                  now=self.now + 60)["weeks"]
         choices = [c for w in weeks.values() for c in w["pilot_choices"]]
         self.assertEqual([c["reason"] for c in choices], ["option a"])
+
+    def test_major_go_on_a_covered_lot_uses_the_publication_category(self):
+        from ameesh import release_cutoff, storage
+        self.sign()
+        project = release_cutoff.ProjectRelease(name="acme", repo="/nonexistent")
+        subject = {"slug": "paiement", "lot": self.covered["id"],
+                   "reason": "paiement", "major": 2}
+        with self.assertRaises(release_cutoff.MajorGoPending):
+            release_cutoff.major_go(self.cfg, self.db, project, subject, "2.0.0",
+                                    now=self.now)
+        rows = storage.of(self.db).decisions.pending(limit=20)
+        self.assertEqual(len(rows), 1)
+        view = decisions.view_of(rows[0], self.now)
+        self.assertIn("Coupure acme", view["question"])
+        self.assertEqual(view["category"], "publication")
+        self.assertTrue(view["needs_signature"])
+
+    def test_adoption_owner_question_on_a_covered_lot_uses_the_depense_category(self):
+        from types import SimpleNamespace
+        from ameesh import harness_adoption
+        self.sign()
+        report = SimpleNamespace(
+            harness="deepseek", from_version="0.2.0", to_version="0.2.1",
+            conclusion="better", quality_regression=False, evaluation_lot=1,
+            projected_7d_usd=12.5)
+        decision = harness_adoption.Decision("owner", "higher", "price is higher")
+        view = harness_adoption._ask_owner(
+            self.cfg, self.db, work.get(self.db, self.covered["id"]), report,
+            decision, requester="orch")
+        self.assertEqual(view["category"], "depense")
+
+    def test_repair_plan_carries_its_category_on_a_covered_lot(self):
+        from ameesh import repair_triage
+        self.sign()
+        common = dict(key="plan-1", project="acme", environment="staging",
+                      lot=self.covered["id"], question="Autoriser la réparation ?",
+                      options=(("approve", "Autoriser"), ("refuse", "Refuser")),
+                      approve="approve", signals=("rs1_" + "a" * 32,))
+        with self.assertRaisesRegex(repair_triage.RepairDecisionError, "goes to the pilot"):
+            repair_triage.file_plan_decision(
+                self.cfg, self.db, repair_triage.RepairPlan(**common),
+                requester="orch", now=self.now)
+        plan = repair_triage.RepairPlan(**common, category="donnees")
+        self.assertNotEqual(plan.digest(), repair_triage.RepairPlan(**common).digest())
+        out = repair_triage.file_plan_decision(
+            self.cfg, self.db, plan, requester="orch", now=self.now)
+        self.assertTrue(out["created"])
+        self.assertEqual(out["decision"]["category"], "donnees")
+
+    def test_late_followup_keeps_the_original_category_on_a_covered_lot(self):
+        from ameesh import storage, validation_deadlines as vd
+        self.sign()
+        cfg = dataclasses.replace(self.cfg, project_planning={"acme": {
+            "programme": True,
+            "validations": {"owner": "human:owner", "owner_timezone": "UTC",
+                            "domains": {"ready": [
+                                {"human": "human:tpm", "timezone": "Asia/Manila"},
+                                {"human": "human:po", "timezone": "Europe/Paris"}]}}}})
+        view = decisions.ask(
+            cfg, self.db, requester="orch", lot=str(self.covered["id"]),
+            question="Accepter la spécification ?", options=["a=Accepter", "b=Réviser"],
+            domain="ready", category="donnees", due_ts=self.now + 60, now=self.now)
+        vd.sweep(cfg, self.db, now=self.now + 61)
+        decisions.answer(cfg, self.db, view["id"], "a", human="human:po",
+                         channel="cli", now=self.now + 62)
+        late = decisions.answer(cfg, self.db, view["id"], "b", human="human:tpm",
+                                channel="cli", now=self.now + 63)
+        self.assertEqual(late["relation"], "contradicts")
+        followup = decisions.get(self.db, late["followup"], self.now + 64)
+        self.assertEqual(followup["category"], "donnees")
+        self.assertEqual(followup["state"], "pending")

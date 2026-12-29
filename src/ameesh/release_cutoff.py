@@ -1649,6 +1649,7 @@ def major_go(cfg, db, project: "ProjectRelease", subject: dict, version: str, *,
             cfg, db, requester=work.SYSTEM_SENDER,
             **_major_request_lot(db, project, subject, version),
             needs_signature=True, recommend=MAJOR_GO_OPTION,
+            category="publication",
             why=("la première coupure qui porte un lot du sujet %s ouvre la majeure"
                  % subject["slug"]),
             question=("Coupure %s : elle porte %s. Publier %s (tag v%s, staging) ? "

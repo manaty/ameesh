@@ -48,7 +48,7 @@ class RepairPlanShapeTest(unittest.TestCase):
                 {"why": "without recommendation", "recommend": ""},
                 {"signals": ("not-a-receipt",)}, {"signals": ("rs1_" + "a" * 32,) * 2},
                 {"needs_signature": "yes"}, {"due_ts": float("nan")}, {"due_ts": 0},
-                {"due_ts": 10 ** 1000}):
+                {"due_ts": 10 ** 1000}, {"category": "design"}):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 self.plan(**changes)
 
@@ -60,7 +60,8 @@ class RepairPlanShapeTest(unittest.TestCase):
                         {"options": (("approve", "Autoriser"), ("refuse", "Refuser"))},
                         {"recommend": "", "why": ""}, {"due_ts": 1_800_000_000},
                         {"needs_signature": True},
-                        {"signals": ("rs1_" + "b" * 32,)}):
+                        {"signals": ("rs1_" + "b" * 32,)},
+                        {"category": "donnees"}):
             with self.subTest(changes=changes):
                 self.assertNotEqual(plan.digest(), self.plan(**changes).digest())
         payload = plan.payload()

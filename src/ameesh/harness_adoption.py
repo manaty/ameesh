@@ -1370,7 +1370,8 @@ def _ask_owner(cfg, db, item: dict, report: Report, decision: Decision, *,
             "adopt=adopter sur le mesh (canari puis hôtes), coût projeté %.2f USD"
             % (projected or 0.0),
             "refuse=garder %s" % report.from_version,
-        ], recommend="adopt", why=why, urgent=False, needs_signature=True)
+        ], recommend="adopt", why=why, urgent=False, needs_signature=True,
+        category="depense")
     return view
 
 
