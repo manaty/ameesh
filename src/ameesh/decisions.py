@@ -770,7 +770,8 @@ def bind_approved_checksums(opts: list[dict], approved, *, recommend: str | None
     never on the request as a whole: choosing a refusal option must not approve
     the migration. The target option is `approved_option`, else `recommend`, else
     the sole option; ambiguity is refused."""
-    values = list(approved or ())
+    # #11421: a staging signature is a {logical name: sha256} map, kept whole.
+    values = dict(approved) if isinstance(approved, dict) else list(approved or ())
     if not values:
         return
     target = str(approved_option or recommend or "").strip()
@@ -788,7 +789,8 @@ def bind_approved_checksums(opts: list[dict], approved, *, recommend: str | None
                             % (target, ", ".join(o["key"] for o in opts) or "none"))
     for option in opts:
         if option["key"] == match[0]:
-            option["approved_sha256"] = values[0] if len(values) == 1 else values
+            option["approved_sha256"] = (values if isinstance(values, dict) else
+                                         values[0] if len(values) == 1 else values)
             return
 
 
@@ -841,7 +843,9 @@ def request_text(decision: dict, *, requester: str, owner: str | None,
         approved = []
         for key, value in option.items():
             if isinstance(key, str) and key.lower() in APPROVED_CHECKSUM_FIELDS:
-                values = value if isinstance(value, (list, tuple)) else [value]
+                values = (["%s=%s" % item for item in value.items()]
+                          if isinstance(value, dict) else
+                          value if isinstance(value, (list, tuple)) else [value])
                 approved.extend(str(item) for item in values if item not in (None, ""))
         suffix = ""
         if approved:
