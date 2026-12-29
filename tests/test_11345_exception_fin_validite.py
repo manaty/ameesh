@@ -50,7 +50,7 @@ class LiftedTest(unittest.TestCase):
 
     def test_green_target_after_declaration_lifts_incident(self):
         lift, st = self.lifted()
-        st.ci.green_since.assert_called_once_with(REPO, "main", 1000.0)
+        st.ci.green_since.assert_called_once_with(REPO, "main", 1000.0, ("tests.yml",))
         self.assertEqual(lift["head_sha"], "b" * 40)
         self.assertEqual(lift["run_id"], 43)
         self.assertEqual(lift["concluded_ts"], 2100.0)
@@ -64,6 +64,26 @@ class LiftedTest(unittest.TestCase):
         declaration = dict(packet_guard.declared_in([_event()], SHA), created_ts=None)
         with mock.patch.object(storage, "of", return_value=_store(GREEN)):
             self.assertIsNone(packet_guard.lifted(object(), declaration, REPO, "main"))
+
+    def test_the_expected_suite_is_the_declared_one(self):
+        """B #270937 : la suite attendue est celle que suit le veilleur
+        (`github.projects.<p>.workflows`), sinon le défaut L161."""
+        from ameesh import plan_github
+        settings = mock.Mock()
+        settings.workflows_for.return_value = ("tests.yml", "contract.yml")
+        with mock.patch.object(plan_github, "settings_of", return_value=settings):
+            self.assertEqual(packet_guard.expected_suite(object(), REPO),
+                             ("tests.yml", "contract.yml"))
+            declaration = packet_guard.declared_in([_event()], SHA)
+            st = _store(GREEN)
+            with mock.patch.object(storage, "of", return_value=st):
+                packet_guard.lifted(object(), declaration, REPO, "main", cfg=object())
+            st.ci.green_since.assert_called_once_with(
+                REPO, "main", 1000.0, ("tests.yml", "contract.yml"))
+        self.assertEqual(packet_guard.expected_suite(None, REPO), ("tests.yml",))
+        with mock.patch.object(plan_github, "settings_of",
+                               side_effect=plan_github.SettingsError("x")):
+            self.assertEqual(packet_guard.expected_suite(object(), REPO), ("tests.yml",))
 
     def test_unblock_never_expires_on_target_color(self):
         lift, st = self.lifted(kind="unblock")
@@ -82,7 +102,7 @@ class LiftedTest(unittest.TestCase):
         self.assertEqual(packet_guard.repo_slug("Owner/Produit"), REPO)
         self.assertEqual(packet_guard.repo_slug(""), "")
         lift, st = self.lifted(repo=tmp)
-        st.ci.green_since.assert_called_once_with(REPO, "main", 1000.0)
+        st.ci.green_since.assert_called_once_with(REPO, "main", 1000.0, ("tests.yml",))
         self.assertIsNotNone(lift)
 
 
@@ -183,6 +203,18 @@ class GreenSinceTest(PgTestCase):
         self.run_on("3", "tests.yml", "success")
         self.run_on("3", "contract.yml", "success")
         self.assertEqual(self.green()["head_sha"], "3" * 40)
+
+    def test_an_expected_workflow_never_recorded_is_not_green(self):
+        """B #270937 : contract.yml attendu sans aucun run relevé (ni avant ni
+        sur B) : B, vert sur tests.yml seul, ne prouve pas le retour au vert."""
+        self.run_on("2", "tests.yml", "success")
+        expected = ("tests.yml", "contract.yml")
+        self.assertIsNone(self.st.ci.green_since(REPO, "main", self.since, expected))
+        self.run_on("2", "contract.yml", "success")
+        found = self.st.ci.green_since(REPO, "main", self.since, expected)
+        self.assertEqual(found["head_sha"], "2" * 40)
+        self.assertIsNone(self.st.ci.green_since(REPO, "main", self.since,
+                                                 ("tests.yml", "e2e.yml")))
 
     def test_green_before_the_declaration_or_elsewhere_does_not_count(self):
         self.run_on("2", "tests.yml", "success")

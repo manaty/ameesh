@@ -470,7 +470,7 @@ class InventoryTest(unittest.TestCase):
                                return_value="owner/produit"):
             entry = self.by_id(self.inventory())[1]
             self.store.ci.green_since.assert_called_with(
-                "owner/produit", "main", event["created_ts"])
+                "owner/produit", "main", event["created_ts"], ("tests.yml",))
             self.assertTrue(entry["ready"], entry["causes"])
             self.assertIsNone(entry["packet_exception"])
             self.assertEqual(entry["packet_exception_lifted"]["run_id"], 9)

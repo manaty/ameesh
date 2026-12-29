@@ -7705,15 +7705,17 @@ class CiResults(Domain):
         sur la branche n'y compte pas (geste d'opérateur, pas l'état fusionné)."""
 
     @abc.abstractmethod
-    def green_since(self, repo: str, branch: str, since_ts: float) -> dict | None:
+    def green_since(self, repo: str, branch: str, since_ts: float,
+                    expected: Sequence[str] = ()) -> dict | None:
         """#11345 : la première tête de `branch` (dépôt `repo`) entièrement
         verte après `since_ts`, ou None. L'exigence est figée par tête : sur
         cette tête, la dernière exécution de chacun de ses workflows est
         conclue `success` (aucune en cours, annulée ou rouge), la dernière de
         ces conclusions est postérieure à `since_ts`, et tout workflow relevé
         sur la branche avant sa première exécution (relu jusqu'à
-        `GREEN_WINDOW_D` jours avant `since_ts`) y a aussi tourné vert : une
-        absence n'est jamais une preuve. Un workflow apparu après cette tête
+        `GREEN_WINDOW_D` jours avant `since_ts`) y a aussi tourné vert, comme
+        chaque workflow de `expected` (la suite attendue, exigée même sans
+        aucun run relevé) : une absence n'est jamais une preuve. Un workflow apparu après cette tête
         ne la disqualifie pas. Les exécutions de pull
         request et les dispatchs d'une suite qui ne suit pas la base ne
         comptent pas. Rend `{head_sha, run_id, workflow, concluded_ts}` : un

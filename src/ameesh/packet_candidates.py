@@ -1631,7 +1631,8 @@ def _candidate(db, row: dict, *, target_branch: str, tips: dict, where: str,
         # #11345 : une exception `incident` tombe quand la cible est redevenue
         # verte après sa déclaration : le lot redevient candidat, il ne reste
         # pas hors de tout paquet jusqu'à un nouveau gel.
-        lift = (packet_guard.lifted(db, declared, target_repo, target_branch)
+        lift = (packet_guard.lifted(db, declared, target_repo, target_branch,
+                                   cfg=cfg)
                 if declared is not None else None)
         if lift is not None:
             entry["packet_exception_lifted"] = dict(

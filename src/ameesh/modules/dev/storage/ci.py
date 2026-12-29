@@ -387,15 +387,16 @@ class CiResults(DevDomain, interface.CiResults):
              ORDER BY repo, branch, workflow, concluded_at DESC, run_id DESC
             """ % (FOLLOWS_BASE, RUN_COLUMNS, FOLLOWS_BASE), (json.dumps(sorted(branches)),))
 
-    def green_since(self, repo, branch, since_ts) -> dict | None:
+    def green_since(self, repo, branch, since_ts, expected=()) -> dict | None:
         # #11345 : l'exigence est figée par tête candidate. Une tête H est
         # verte si chacun de SES workflows y est conclu `success` et si tout
         # workflow relevé sur la branche avant sa première exécution (quel
         # qu'en soit le statut) a aussi tourné vert sur H : une absence n'est
         # jamais une preuve (run pas encore relevé ou filtré par chemins,
         # indiscernables ici), l'exception tient alors jusqu'à une tête qui
-        # porte la suite entière. Un workflow apparu après H ne la
-        # disqualifie pas : le vert acquis reste acquis.
+        # porte la suite entière. `expected` (la suite déclarée que suit le
+        # veilleur) est exigée sur H même sans aucun run relevé. Un workflow
+        # apparu après H ne la disqualifie pas : le vert acquis reste acquis.
         rows = self.db.query(
             """
             WITH runs AS (
@@ -428,6 +429,7 @@ class CiResults(DevDomain, interface.CiResults):
                  GROUP BY head_sha
                 HAVING bool_and(status = 'success' AND concluded_at IS NOT NULL)
                    AND max(concluded_at) > to_timestamp(%%s)
+                   AND array_agg(workflow) @> %%s::text[]
             )
             SELECT h.head_sha, h.run_id, h.workflow,
                    extract(epoch from h.green_at)::float8 AS concluded_ts
@@ -440,7 +442,7 @@ class CiResults(DevDomain, interface.CiResults):
              LIMIT 1
             """ % FOLLOWS_BASE,
             (str(repo), str(branch), float(since_ts), int(self.GREEN_WINDOW_D),
-             float(since_ts)))
+             float(since_ts), sorted({str(name) for name in expected or ()})))
         return dict(rows[0]) if rows else None
 
     #: #11345 : jours relus avant la déclaration pour nommer la suite attendue

@@ -322,14 +322,31 @@ def repo_slug(repo: str) -> str:
         return ""
 
 
-def lifted(db, declaration, repo: str, target: str) -> dict | None:
+def expected_suite(cfg, repo: str) -> tuple[str, ...]:
+    """#11345 : la suite attendue sur la cible, celle que suit le veilleur :
+    `github.projects.<projet>.workflows` déclarés pour ce dépôt, sinon le
+    défaut L161 (`ci.WORKFLOWS`). Un dépôt sans ce défaut ni déclaration ne
+    lève jamais son exception (le doute garde)."""
+    from . import ci
+    declared = None
+    try:
+        from . import plan_github
+        settings = plan_github.settings_of(cfg) if cfg is not None else None
+        declared = settings.workflows_for(repo) if settings is not None else None
+    except Exception:  # noqa: BLE001 - réglages illisibles : le défaut L161
+        declared = None
+    return tuple(declared) if declared else tuple(ci.WORKFLOWS)
+
+
+def lifted(db, declaration, repo: str, target: str, *, cfg=None) -> dict | None:
     """#11345 : la fin de validité d'une exception `incident`, ou None.
 
     L'exception `incident` (canon §11 bis : cible rouge) tombe dès qu'une
     tête de la cible est **entièrement** verte après sa déclaration
     (`ci.green_since` : chacun de ses workflows conclu `success`, aucun en
     cours, et tout workflow relevé avant elle sur la branche présent et vert
-    sur elle ; une absence n'est jamais une preuve). Le vert acquis reste acquis : une tête
+    sur elle, comme la suite attendue `expected_suite` ; une absence n'est
+    jamais une preuve). Le vert acquis reste acquis : une tête
     rouge ultérieure ne réactive pas l'exception levée. Le lot redevient
     candidat au paquet suivant ; il ne reste plus hors de tout paquet jusqu'à
     un nouveau gel (#11305, #11270).
@@ -348,7 +365,8 @@ def lifted(db, declaration, repo: str, target: str) -> dict | None:
         return None
     from . import storage
     try:
-        green = storage.of(db).ci.green_since(key, name, since)
+        green = storage.of(db).ci.green_since(key, name, since,
+                                              expected_suite(cfg, key))
     except Exception:  # noqa: BLE001 - un relevé illisible ne prouve aucun vert
         return None
     if not isinstance(green, dict) or green.get("concluded_ts") is None:
@@ -463,7 +481,7 @@ def check_merge(db, lot, source, target, sha, *, exception: str = "", reason: st
         # est redevenue verte après elle ; le lot passe par le paquet suivant.
         # Une exception explicite (ci-dessus) est un geste nouveau, daté de
         # maintenant : elle n'est pas concernée.
-        lift = lifted(db, found, repo, target_name)
+        lift = lifted(db, found, repo, target_name, cfg=cfg)
         if lift is not None:
             raise PacketGuardError("%s; %s" % (
                 lifted_why(found, lift), _merge_refusal(source_name, target_name)))
