@@ -2231,6 +2231,44 @@ def decision_authentic(row, project_name, version, kind):
             and evidence.get("actor") == (row.get("actor") or "") and bool(row.get("actor")))
 
 
+def attested_versions(project, db, versions):
+    """#11406: the cutoffs of `versions` ({version: commit}) released on an
+    authentic staging attestation of that exact commit.
+
+    Released is the close note `_close` wrote on the attestation lot; the
+    attestation is the `write_decision` note of that lot, for the same commit.
+    A retagged version (other commit) or an unverified note is never
+    attested. Returns [{version, sha, lot, event, actor, runs, migrations,
+    attested_ts}]."""
+    from ... import work
+    out = []
+    for version, sha in sorted(versions.items()):
+        for item in work.with_source(db, handoff_source(project.name, version), limit=5):
+            if str(item.get("state") or "") != "closed":
+                continue
+            lot = int(item["id"])
+            released = "Nexlink %s : released" % version
+            if not any(released in str(row.get("note") or "")
+                       for row in work.events_noted(db, lot, "done")):
+                continue
+            proof = None
+            for row in work.events_noted(db, lot, ATTEST_PREFIX):
+                decision = read_decision(project.name, version, row.get("note"))
+                if (decision is None or decision[0] != "attested"
+                        or decision[1].get("sha") != sha
+                        or not decision_authentic(row, project.name, version, "attested")):
+                    continue
+                proof = dict(version=version, sha=sha, lot=lot, event=int(row["id"]),
+                             actor=str(row.get("actor") or ""),
+                             runs=dict(decision[1].get("runs") or {}),
+                             migrations=list(decision[1].get("migrations") or ()),
+                             attested_ts=_event_moment(row))
+            if proof is not None:
+                out.append(proof)
+                break
+    return out
+
+
 def verify_attestation(project, pending, data, *, cfg=None, db=None, attested_at=None):
     """("ok", evidence) | ("wait", why) | ("reject", why), without credential.
 

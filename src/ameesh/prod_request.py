@@ -15,8 +15,11 @@ récent, jamais un créneau supposé).
 """
 from __future__ import annotations
 
+import re
+import subprocess
+import time
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 #: le constat d'un jour, un par projet et par créneau (`object` = DAY_KEY)
@@ -57,6 +60,8 @@ class Candidate:
     sha: str
     lot: int | None = None
     key: tuple = ()
+    #: la preuve d'attestation lue (`attested_versions` du modèle de release)
+    proof: dict = field(default_factory=dict, compare=False)
 
 
 @dataclass(frozen=True)
@@ -119,3 +124,286 @@ def decide(setting, now: float, closed_days, facts: Facts) -> Plan:
                     % (int(same[0]["id"]), newest.version), candidate=newest)
     older = tuple(sorted(int(p["id"]) for p in facts.pending))
     return Plan("ask", day, candidate=newest, supersedes=older)
+
+
+# --------------------------------------------------------------------------
+# lecture des faits et dépôt (la passe réelle)
+# --------------------------------------------------------------------------
+#: titre d'un incident de prod ouvert du projet (« incident prod … »)
+INCIDENT_TITLE = re.compile(r"^\s*incident\s+(?:de\s+)?prod\b", re.I)
+#: la note du bureau qui donne les révisions servies, sur le lot de go
+ROLLBACK_NOTE = re.compile(r"(?:^|\s)(rollback=[^\s.,;][^\s]*)", re.I)
+#: la note qui demande ces révisions, posée une fois sur le lot de go
+ROLLBACK_ASKED = "prod-request: révisions servies demandées"
+
+
+def go_ref(project: str, version: str) -> str:
+    """La clé d'idempotence du lot de go (gabarit du lot manuel #11405)."""
+    return "prod-go-%s-%s" % (project, version)
+
+
+def closed_days(db, project: str, day: str) -> tuple[str, ...]:
+    from . import storage
+    rows = storage.of(db).events.recent_type(EVENT, 3, 5, object=day_key(project, day))
+    return (day,) if rows else ()
+
+
+def pending_requests(db, project: str, now: float) -> tuple[dict, ...]:
+    """Les demandes prod-go/1 en attente du projet : {id, sha, version, requester}."""
+    from . import decisions, prod_go
+    out = []
+    for view in decisions.pending(db, now):
+        if view.get("project") != project:
+            continue
+        try:
+            rule = prod_go.parse(view.get("question"), view.get("options") or ())
+        except prod_go.ProdGoError:
+            continue
+        if rule and rule["project"] == project:
+            out.append({"id": int(view["id"]), "sha": rule["sha"],
+                        "version": rule["version"].removeprefix("release-"),
+                        "requester": view.get("requester"), "lot": view.get("lot")})
+    return tuple(out)
+
+
+def open_incident(db, project: str) -> str | None:
+    from . import work
+    for state in work.OPEN_STATES:
+        for item in work.storage.of(db).work.items(state=state, assignee=None, limit=1000):
+            if (item.get("app") == project and item.get("type") == "bug"
+                    and INCIDENT_TITLE.match(str(item.get("title") or ""))):
+                return "lot #%d : %s" % (int(item["id"]), item.get("title"))
+    return None
+
+
+def candidates(release, provider, db, branch: str) -> tuple[Candidate, ...]:
+    """Les versions attestées en staging dont le commit manque à la prod."""
+    from . import release_cutoff as rc
+    reader = getattr(provider, "attested_versions", None)
+    if reader is None:
+        return ()
+    rc.fetch(release.repo, release.remote, branch, tag_prefix=provider.tag_prefix())
+    prod = "refs/remotes/%s/%s" % (release.remote, branch)
+    ahead = {version: sha for version, sha in provider.release_tags(release).items()
+             if not rc.is_ancestor(release.repo, sha, prod)}
+    out = []
+    for proof in reader(release, db, ahead):
+        out.append(Candidate(proof["version"], proof["sha"], proof["lot"],
+                             key=tuple(provider.version_key(proof["version"])), proof=proof))
+    return tuple(out)
+
+
+def negative_tests(release, candidate: Candidate | None) -> dict:
+    from . import release_cutoff as rc
+    if candidate is None:
+        return {}
+    reading = rc.ci_reading(release, candidate.sha)
+    negative = list(reading.get("negative") or ())
+    return {candidate.version: ", ".join(negative)} if negative else {}
+
+
+def served_revisions(db, lot: int) -> str | None:
+    """La ligne `rollback=` notée sur le lot de go, la plus récente ; jamais supposée."""
+    from . import work
+    found = None
+    for row in work.events_noted(db, lot, ""):
+        note = str(row.get("note") or "")
+        match = ROLLBACK_NOTE.search(note)
+        if (match and not note.startswith(ROLLBACK_ASKED)
+                and (row.get("actor") or work.SYSTEM_SENDER) != work.SYSTEM_SENDER):
+            found = match.group(1)
+    return found
+
+
+def migration_lines(release, provider, sha: str, base: str) -> list[str]:
+    from . import staging_migrations
+    required = provider.migration_requirements(release, sha, base)
+    rows = {}
+    for target, items in sorted(required.items()):
+        for item in items:
+            rows.setdefault(item["name"], (item, []))[1].append(target)
+    lines = []
+    for name, (item, targets) in sorted(rows.items()):
+        sql = subprocess.run(
+            ["git", "-C", release.repo, "show",
+             "%s:supabase/migrations/%s.sql" % (sha, name)],
+            capture_output=True, check=True, timeout=30).stdout.decode("utf-8", "replace")
+        kind = staging_migrations.classify(sql).kind
+        lines.append("- %s (%s) sha256 %s, classe %s"
+                     % (name, "+".join(targets), item["checksum"], kind))
+    return lines
+
+
+def change_lines(release, sha: str, base: str, limit: int = 30) -> tuple[list[str], int]:
+    from . import release_cutoff as rc
+    subjects = rc._out(release.repo, "log", "--first-parent", "--format=%s",
+                       "%s..%s" % (base, sha)).splitlines()
+    packets = [s for s in subjects if s.startswith("Merge #")]
+    shown = packets or subjects
+    lines = ["- %s" % s for s in shown[:limit]]
+    if len(shown) > limit:
+        lines.append("- … %d de plus" % (len(shown) - limit))
+    return lines, len(subjects)
+
+
+def question(project: str, branch: str, candidate: Candidate, *, changes, ahead,
+             migrations, rollback, until: float, supersedes=()) -> str:
+    proof = candidate.proof
+    attested = proof.get("attested_ts")
+    stamp = (datetime.fromtimestamp(attested, timezone.utc).strftime("%d/%m %H:%MZ")
+             if attested else "?")
+    runs = ", ".join("%s run %s" % item for item in sorted((proof.get("runs") or {}).items()))
+    staged = ", ".join("%s:%s:%s…" % (m["target"], m["version"], m["checksum"][:12])
+                       for m in proof.get("migrations") or ()) or "aucune"
+    lines = ["Mise en prod de %s release-%s (%s), %d commits en avance sur %s."
+             % (project, candidate.version, candidate.sha, ahead, branch),
+             "Demande de prod quotidienne (#11406, canon §17), déposée par l'outil.",
+             "", "Ce que la version change :", *(changes or ["- (aucun sujet lisible)"]),
+             "", "Migrations absentes de %s :" % branch, *(migrations or ["- aucune"]),
+             "", "Drapeaux qui restent éteints : aucun relevé outillé ; voir les notes "
+             "de version.",
+             "", "Preuves de staging : attesté par %s le %s (lot #%s, note %s) ; %s ; "
+             "migrations staging %s." % (proof.get("actor") or "?", stamp, candidate.lot,
+                                         proof.get("event"), runs or "?", staged)]
+    if supersedes:
+        lines += ["", "Remplace la demande %s (supersedes)."
+                  % ", ".join("#%d" % i for i in supersedes)]
+    lines += ["",
+              "prod-go/1 project=%s sha=%s version=release-%s deploy=a migrations=%s "
+              "merge=a until=%s" % (project, candidate.sha, candidate.version,
+                                    "a" if migrations else "-",
+                                    datetime.fromtimestamp(until, timezone.utc)
+                                    .strftime("%Y-%m-%dT%H:%M:%SZ")),
+              rollback]
+    return "\n".join(lines)
+
+
+def go_lot(db, release, provider, project: str, candidate: Candidate) -> int:
+    """Le lot « prod <projet> <version> : go owner », créé une fois (clé `go_ref`).
+
+    Réservé à l'exécutant de staging du projet (le bureau), comme le lot
+    d'attestation : l'exécution reste au bureau, la décision à l'owner."""
+    from . import storage, work
+    ref = go_ref(project, candidate.version)
+    existing = work.existing_by_unique_ref(db, ref)
+    if existing is not None:
+        return int(existing["id"])
+    assignee, executor = provider._handoff_holder(db, release.staging_handoff)
+    with db.transaction() as tx:
+        tx.query("SELECT pg_advisory_xact_lock(hashtextextended(lower(%s), 0))", (ref,))
+        existing = work.existing_by_unique_ref(tx, ref)
+        if existing is not None:
+            return int(existing["id"])
+        created = storage.of(tx).work.add(
+            type="evolution", source="release", app=project,
+            title="prod %s %s : go owner" % (project, candidate.version),
+            body="Demande de prod quotidienne (#11406) : go owner de release-%s (%s), "
+                 "attestée en staging au lot #%s. Exécution par le bureau après go signé."
+                 % (candidate.version, candidate.sha, candidate.lot),
+            issue_ref=None, workstream=None, assignee=assignee, budget_usd=None,
+            priority=1, actor=work.SYSTEM_SENDER, unique_ref=ref,
+            note="created by the daily prod request (#11406)",
+            external_executor=executor, footprint=[])
+    return int(created["id"])
+
+
+def record(db, project: str, plan: Plan, **data) -> None:
+    from . import storage
+    storage.of(db).events.record(EVENT, day_key(project, plan.day), project,
+                                 dict(data, day=plan.day, action=plan.action,
+                                      reason=plan.reason, detail=plan.detail,
+                                      line=plan.line(project)))
+
+
+def run_project(cfg, db, release, doc, *, now: float, provider=None) -> dict:
+    """Une passe pour un projet ; renvoie le constat (rien n'est signé ni déployé)."""
+    from . import decisions, prod_go, release_cutoff as rc
+    name = release.name
+    setting = doc.prod_request(name)
+    if setting is None:
+        return {"project": name, "action": "off"}
+    _, day = slot(setting, now)
+    if closed_days(db, name, day):
+        return {"project": name, "action": "done", "day": day}
+    branch = doc.production_branch(name)
+    provider = provider or rc.release_provider(release.model)
+    incident = open_incident(db, name)
+    found = () if incident else candidates(release, provider, db, branch)
+    newest = max(found, key=lambda c: c.key) if found else None
+    facts = Facts(candidates=found, pending=pending_requests(db, name, now),
+                  incident=incident,
+                  negative=negative_tests(release, newest) if newest else {})
+    plan = decide(setting, now, (), facts)
+    if plan.action == "skip":
+        record(db, name, plan, version=plan.candidate.version if plan.candidate else None)
+        return {"project": name, "action": "skip", "day": day, "line": plan.line(name)}
+    candidate = plan.candidate
+    from . import work
+    previous = work.existing_by_unique_ref(db, go_ref(name, candidate.version))
+    if previous is not None and previous.get("state") in work.TERMINAL:
+        # l'owner a déjà répondu pour cette version : rien de nouveau
+        plan = Plan("skip", day, NOTHING_NEW, "lot #%d de %s déjà fermé"
+                    % (int(previous["id"]), candidate.version), candidate=candidate)
+        record(db, name, plan, version=candidate.version, lot=int(previous["id"]))
+        return {"project": name, "action": "skip", "day": day, "line": plan.line(name)}
+    lot = go_lot(db, release, provider, name, candidate)
+    requester = release.report or "orchestrateur"
+    rollback = served_revisions(db, lot)
+    if rollback is None:
+        # garde du lot : la révision de retour arrière n'est jamais supposée
+        from . import mail
+        asked = work.events_noted(db, lot, ROLLBACK_ASKED)
+        if not asked:
+            text = ("%s : noter sur ce lot la ligne rollback=<service>:<révision>,... des "
+                    "révisions servies en prod de %s (lecture Cloud Run) ; la demande "
+                    "de go part dès cette note." % (ROLLBACK_ASKED, name))
+            work.note(db, lot, text, actor=work.SYSTEM_SENDER)
+            mail.send(db, work.SYSTEM_SENDER, release.staging_handoff, text,
+                      work_item_id=str(lot))
+        return {"project": name, "action": "wait-rollback", "day": day, "lot": lot}
+    base = "refs/remotes/%s/%s" % (release.remote, branch)
+    changes, ahead = change_lines(release, candidate.sha, base)
+    until = now + prod_go.max_hours(cfg) * 3600 - 300
+    superseded = []
+    for old in facts.pending:
+        if old.get("requester") == requester:
+            decisions.withdraw(cfg, db, old["id"], requester=requester,
+                               why="remplacée par la demande de %s (#11406)"
+                               % candidate.version, now=now)
+            superseded.append(old["id"])
+        else:
+            from . import mail
+            mail.send(db, work.SYSTEM_SENDER, str(old.get("requester") or requester),
+                      "Demande de prod #%d (%s) remplacée par celle de %s (lot #%d) : "
+                      "la retirer (ameesh decide withdraw %d)."
+                      % (old["id"], old.get("version"), candidate.version, lot, old["id"]),
+                      work_item_id=str(lot))
+    text = question(name, branch, candidate, changes=changes, ahead=ahead,
+                    migrations=migration_lines(release, provider, candidate.sha, base),
+                    rollback=rollback, until=until, supersedes=plan.supersedes)
+    view = decisions.ask(
+        cfg, db, requester=requester, question=text, lot=str(lot),
+        options=("a=go complet : migrations, déploiement et fusion de release-%s"
+                 % candidate.version, "b=pas de prod"),
+        recommend="a", why="version la plus récente attestée en staging",
+        urgent=True, due_ts=until, needs_signature=True, now=now)
+    record(db, name, plan, version=candidate.version, lot=lot, decision=view.get("id"),
+           withdrawn=superseded)
+    return {"project": name, "action": "ask", "day": day, "lot": lot,
+            "decision": view.get("id"), "line": plan.line(name)}
+
+
+def run(cfg, db, *, now: float | None = None) -> list[dict]:
+    """La passe de tous les projets de release du canon ; un projet en erreur
+    n'arrête pas les autres et le dit."""
+    from . import mechanics, release_cutoff as rc
+    now = time.time() if now is None else float(now)
+    doc = mechanics.configured(cfg)
+    out = []
+    for name, release in sorted(rc.projects(cfg).items()):
+        try:
+            out.append(run_project(cfg, db, release, doc, now=now))
+        except Exception as exc:  # noqa: BLE001 — rapporté, rejoué au tour suivant
+            out.append({"project": name, "action": "error",
+                        "error": "%s: %s" % (type(exc).__name__, exc)})
+    return out
