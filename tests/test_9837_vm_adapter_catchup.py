@@ -314,13 +314,15 @@ class FakeInstallTest(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name) / 'opt'
         self.base.mkdir()
+        self.proc = Path(self.temp.name) / 'proc'
+        self.proc.mkdir()
         self.old = self.base / ('venv-' + 'b' * 12)
         self.old.mkdir()
         self.new = self.base / ('venv-' + SHA[:12])
         self.source = self.base / ('src-' + SHA[:12])
         (self.base / 'venv').symlink_to(self.old.name)
         self.original_previous_venv = catchup.previous_venv
-        for name, value in (('BASE', self.base),
+        for name, value in (('BASE', self.base), ('PROC', self.proc),
                             ('RECEIPT', self.base / 'catchup.json'),
                             ('LOCK', self.base / '.catchup.lock'),
                             ('trusted', mock.Mock()),
@@ -367,6 +369,20 @@ class FakeInstallTest(unittest.TestCase):
     def receipt(self):
         return json.loads((self.base / 'catchup.json').read_text())
 
+    def processus(self, pid, args, *, maps=()):
+        dossier = self.proc / str(pid)
+        dossier.mkdir()
+        (dossier / 'cmdline').write_bytes(
+            b''.join(os.fsencode(a) + b'\0' for a in args))
+        (dossier / 'cwd').symlink_to('/')
+        (dossier / 'exe').symlink_to('/usr/bin/python3')
+        (dossier / 'maps').write_text(''.join(
+            '00400000-00401000 r-xp 00000000 08:01 1 %s\n' % chemin
+            for chemin in maps))
+
+    def versions(self, suffixe):
+        return (self.base / ('src-' + suffixe), self.base / ('venv-' + suffixe))
+
     def test_nominal_install_switches_venv_keeps_previous_and_receipt(self):
         self.assertEqual(self.install(), 0)
         self.assertEqual((self.base / 'venv').resolve(), self.new)
@@ -377,6 +393,77 @@ class FakeInstallTest(unittest.TestCase):
         self.assertEqual(self.receipt()['sha'], SHA)
         self.assertFalse(self.receipt()['already'])
         self.assertEqual(self.receipt()['files'], {})
+
+    def test_cleanup_removes_old_versions_and_keeps_current_previous(self):
+        vieux_src, vieux_venv = self.versions('c' * 12)
+        autre_src, autre_venv = self.versions('d' * 12)
+        for path in (vieux_src, vieux_venv, autre_src, autre_venv):
+            path.mkdir()
+        garde = self.base / 'catchup.json'
+        self.assertEqual(self.install(), 0)
+        self.assertEqual(self.receipt()['verdict'], 'ok')
+        self.assertTrue(self.source.is_dir())
+        self.assertTrue(self.new.is_dir())
+        self.assertTrue(self.old.is_dir())
+        self.assertFalse(vieux_src.exists())
+        self.assertFalse(vieux_venv.exists())
+        self.assertFalse(autre_src.exists())
+        self.assertFalse(autre_venv.exists())
+        self.assertEqual(sorted(self.receipt()['menage']['retires']), [
+            'src-' + 'c' * 12, 'src-' + 'd' * 12,
+            'venv-' + 'c' * 12, 'venv-' + 'd' * 12])
+        self.assertTrue(garde.is_file())
+
+    def test_cleanup_keeps_a_version_used_by_a_live_process(self):
+        garde_src, garde_venv = self.versions('c' * 12)
+        libre_src, libre_venv = self.versions('d' * 12)
+        for path in (garde_src, garde_venv, libre_src, libre_venv):
+            path.mkdir()
+        self.processus(51, [str(garde_venv / 'bin/python'), '-I'])
+        self.assertEqual(self.install(), 0)
+        self.assertTrue(garde_src.is_dir())
+        self.assertTrue(garde_venv.is_dir())
+        self.assertFalse(libre_src.exists())
+        self.assertFalse(libre_venv.exists())
+        self.assertIn(garde_venv.name, self.receipt()['menage']['conserves'])
+
+    def test_cleanup_keeps_a_version_mapped_by_a_live_process(self):
+        garde_src, garde_venv = self.versions('c' * 12)
+        libre_src, libre_venv = self.versions('d' * 12)
+        for path in (garde_src, garde_venv, libre_src, libre_venv):
+            path.mkdir()
+        self.processus(52, ['/usr/bin/python3', '-I'], maps=[
+            garde_venv / 'lib/python3.12/site-packages/cryptography.so'])
+        self.assertEqual(self.install(), 0)
+        self.assertTrue(garde_src.is_dir())
+        self.assertTrue(garde_venv.is_dir())
+        self.assertFalse(libre_src.exists())
+        self.assertFalse(libre_venv.exists())
+
+    def test_cleanup_waits_on_stable_link_use_or_unreadable_proc(self):
+        garde_src, garde_venv = self.versions('c' * 12)
+        for path in (garde_src, garde_venv):
+            path.mkdir()
+        self.processus(53, [str(self.base / 'venv/bin/python'), '-I'])
+        self.assertEqual(self.install(), 0)
+        self.assertTrue(garde_src.is_dir())
+        self.assertTrue(garde_venv.is_dir())
+        self.assertIsNotNone(self.receipt()['menage']['probleme'])
+        rapport = catchup.menage_versions(self.base,
+                                          self.base / 'proc-absent')
+        self.assertIsNotNone(rapport['probleme'])
+        self.assertTrue(garde_src.is_dir())
+        self.assertTrue(garde_venv.is_dir())
+
+    def test_cleanup_does_not_run_before_a_successful_switch(self):
+        garde_src, garde_venv = self.versions('c' * 12)
+        for path in (garde_src, garde_venv):
+            path.mkdir()
+        with self.assertRaises(catchup.Refused):
+            self.install(build=mock.Mock(side_effect=catchup.Refused('failed')))
+        self.assertEqual((self.base / 'venv').resolve(), self.old)
+        self.assertTrue(garde_src.is_dir())
+        self.assertTrue(garde_venv.is_dir())
 
     def test_install_files_reads_the_source_path_of_the_repository_layout(self):
         # #9876: the extracted source tree is the repository root, so each

@@ -1,5 +1,7 @@
-# Bureau: render capacity for the target and install a root-owned drop-in.
-# No runtime application is performed by this lot.
+# Bureau: render capacity for a target VM and install a root-owned drop-in.
+# No runtime application is performed by this lot. Agent hosts receive their
+# own 1G drop-in /etc/systemd/journald.conf.d/ameesh-journald.conf from
+# `vm.sh agents installer` (#11363), without overwriting another drop-in.
 [Journal]
 Storage=persistent
 SystemMaxUse=128M

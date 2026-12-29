@@ -48,6 +48,15 @@ if '/root/.cache/ameesh/garde-' in command:
         f.write('garde-staging %s\n'
                 % ('installer' if ' installer ' in command else 'transport'))
     sys.exit(3 if ' installer ' in command else 0)
+# #11363 : le helper journald est envoye depuis le poste vers /root puis
+# execute en root. Le banc journalise le transport et simule l'installation.
+if '/root/.cache/ameesh/journald-' in command:
+    installe = command.startswith('python3 -I /root/.cache/ameesh/journald-')
+    with (state / 'ssh.log').open('a') as f:
+        f.write('journald %s\n' % ('installer' if installe else 'transport'))
+    if installe and (state / 'journald-ko').exists():
+        sys.exit(1)
+    sys.exit(0)
 # Un chemin déjà traduit (rendu par un `mktemp` distant, relu par le script)
 # ne doit pas l'être deux fois : on le met de côté avant le reste.
 command = command.replace(str(vmtmp), '@@VMTMP@@')
@@ -535,6 +544,9 @@ class VmAgentsHarness(unittest.TestCase):
             cible = self.origin / 'deploy/mise-a-jour' / nom
             cible.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(DEPLOY / nom, cible)
+        # #11363 : helper root du plafond journald envoye par le meme poste.
+        shutil.copy2(DEPLOY / 'journald-hote.py',
+                     self.origin / 'deploy/mise-a-jour/journald-hote.py')
         # #8062 : la sentinelle des identifiants est posee par `installer` depuis
         # l'instantane du code cible ; ses unites doivent y etre.
         # #10438 : la reconciliation des composants est posee par le meme
@@ -693,6 +705,29 @@ class VmAgentsInstallTest(VmAgentsHarness):
         self.assertIn('--user enable --now ameesh-credentials.timer', log)
         self.assertIn('--user daemon-reload', log)
         self.assertIn('minuterie des identifiants', p.stdout)
+
+    def test_install_applies_the_journald_cap_before_mutating_the_code(self):
+        # #11363 : le drop-in journald est posé par le chemin root existant,
+        # avant tout checkout/pip ; un hôte déjà à jour garde son plafond.
+        p = self.run_vm('installer', self.target)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        log = (self.state / 'ssh.log').read_text().splitlines()
+        self.assertIn('journald installer', log)
+        self.assertIn('plafond journald applique', p.stdout)
+        self.assertLess(log.index('journald installer'),
+                        next(i for i, ligne in enumerate(log)
+                             if 'checkout -q --detach' in ligne))
+
+    def test_install_refuses_before_mutation_when_journald_install_fails(self):
+        # #11363 : un échec du plafond journald ferme l'installation avant
+        # toute mutation ; rien n'est checkouté ni pipé, la relance rejoue.
+        (self.state / 'journald-ko').write_text('1')
+        p = self.run_vm('installer', self.target)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('plafond journald non pose', p.stderr)
+        self.assertEqual(self.head(self.src), self.old)
+        self.assertFalse((self.parts / ('src-' + self.target[:7])).exists())
+        self.assertEqual(self.pip_calls(), [])
 
     def test_install_installs_and_enables_the_components_reconciler(self):
         # #10438 : la réconciliation des lots de pose est posée par le même

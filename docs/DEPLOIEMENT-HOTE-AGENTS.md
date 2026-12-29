@@ -268,7 +268,16 @@ plutôt que de retomber sur le nom machine.
 `installer` refuse ensuite tant que les migrations du commit visé manquent de
 la base commune du mesh (`poste.sh migrer` d’abord), et refuse un code d’avant
 non traçable (`direct_url.json` du venv ou HEAD du clone). Il ne redémarre
-personne. Il sauvegarde l’état (env et unités, 0600, sous
+personne. Avant toute mutation et par le même chemin root, `installer` pose et
+applique le plafond du journal systemd de l’hôte d’agents (#11363) : il envoie
+`journald-hote.py` depuis le poste, pose le drop-in root
+`/etc/systemd/journald.conf.d/ameesh-journald.conf` (`Storage=persistent`,
+`SystemMaxUse=1G`) sans toucher les autres drop-ins, valide la configuration,
+redémarre `systemd-journald` quand le drop-in change, vide le journal runtime
+(`journalctl --flush`) et ramène les archives au plafond
+(`journalctl --vacuum-size=1G`). Un échec ferme l’installation avant mutation et
+une relance rejoue l’étape, idempotente ; un drop-in déjà identique ne
+redémarre pas journald. Il sauvegarde l’état (env et unités, 0600, sous
 `~/.local/state/ameesh/mise-a-jour`), vérifie ou crée les instantanés exacts
 `src-<sha7>` du code quitté et du commit visé, puis écrit un **journal de
 récupération** (`installation-en-cours`) avant de mettre le clone en détaché

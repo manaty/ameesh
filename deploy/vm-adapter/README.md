@@ -224,7 +224,11 @@ durée.
    jusqu'au contrôle de retour, sans saturer le disque. Le bureau applique la
    configuration en redémarrant `systemd-journald`, puis demande le vidage
    vers le stockage persistant (`journalctl --flush`) avant le premier arrêt
-   réel.
+   réel. Sur les hôtes d'agents (AG1–AG3), le drop-in
+   `/etc/systemd/journald.conf.d/ameesh-journald.conf` (`Storage=persistent`,
+   `SystemMaxUse=1G`, #11363) est posé et appliqué par `vm.sh agents installer`
+   via le chemin root existant, sans écraser un autre drop-in (par exemple
+   `ameesh-vm-adapter.conf` sur AG3).
    Au premier arrêt/réveil autorisé, vérifier **sous le compte VM non root
    réellement utilisé par `previous_boot`** (le `user` de l'accès SSH de la
    `cible.json`, membre du groupe `systemd-journal`, sans root ni `sudo`) que
@@ -526,7 +530,9 @@ membre du groupe `systemd-journal`, sans root ni `sudo`), que
 est lisible. Une lecture root ou `sudo` ne prouve pas ce droit. Sans preuve
 du boot précédent, la santé refuse : un journal volatile ou un simple état
 SSH silencieux ne remplace pas cette preuve.
-Aucun redémarrage de journald ni changement d'une VM n'a lieu dans ce lot.
+Aucun redémarrage de journald ni changement d'une VM burst n'a lieu dans ce
+lot ; sur les hôtes d'agents, `vm.sh agents installer` applique le drop-in
+`ameesh-journald.conf` décrit plus haut (#11363).
 
 Préparation par le **bureau**, hors de ce lot et sur feu distinct du pilote :
 
@@ -595,7 +601,11 @@ Préparation par le **bureau**, hors de ce lot et sur feu distinct du pilote :
    contre la forge l'étiquette et le commit, ou pour une tête non étiquetée
    son appartenance à `main`, refuse toute descente de version et, à version
    égale, tout commit qui ne descend pas de la version installée, installe les
-   fichiers root et le venv cible, démarre une fois l'unité de santé
+   fichiers root et le venv cible, élague les versions `src-<sha12>`/
+   `venv-<sha12>` au-delà de la courante et de la précédente sans jamais
+   retirer une version nommée par un processus vivant (reçu `menage` ;
+   abstention si `/proc` est illisible ou si le lien stable `venv` est nommé
+   par un processus, #11363), démarre une fois l'unité de santé
    `ameesh-vm-health.service` sous `ameesh` et publie
    `/opt/ameesh-vm-adapter/catchup.json` avec le reçu. Sur un hôte sans carte
    root `/etc/ameesh-vm-adapter/health-producer.json` (#11112), aucun
