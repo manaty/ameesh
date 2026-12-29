@@ -32,7 +32,10 @@ un composant prouvé par empreinte (V2, #10436).
 * ``proof`` : la forme de l'identité rendue par la sonde : ``venv-path``
   (``readlink`` : chemin ou nom ``venv-<sha>[-<build>]``), ``version``
   (dernier jeton ``X.Y[.Z]``) ou ``fingerprint`` (``sha256sum`` : premier
-  jeton, 64 hexadécimaux ; le chemin qui suit est ignoré). Un helper root se
+  jeton, 64 hexadécimaux ; le chemin qui suit est ignoré) ou ``process``
+  (#11347 : la ligne de commande du processus **lancé**, MainPID d'une unité ;
+  le premier argument dont un segment est ``venv-<sha>[-<build>]`` donne le
+  commit, un lancement par le lien ``venv`` ne prouve rien). Un helper root se
   prouve par l'empreinte SHA-256 du fichier posé, jamais par un commit : la
   correspondance empreinte → tag de release est faite par l'appelant
   (lecture statique, V2), qui fournit l'empreinte attendue de la release
@@ -49,8 +52,9 @@ un composant prouvé par empreinte (V2, #10436).
   tags de release pour nommer la version d'un helper root ; absent, la
   correspondance est impossible et l'état reste ``non-concluant`` ;
 * ``evidence`` (optionnel, V3) : la preuve partagée du mesh qui observe ce
-  composant hôte par hôte (``attestation``, ``executor-tick`` ou
-  ``adapter-tick``) ; absente, seul le doctor de l'hôte le sonde ;
+  composant hôte par hôte (``attestation``, ``executor-tick``,
+  ``adapter-tick`` ou ``runner-tick``) ; absente, seul le doctor de l'hôte
+  le sonde ;
 * ``requires`` : dépendances déclarées, soit la version minimale d'un autre
   composant (``min_version``), soit une plage de versions acceptées
   (``range``), au moins l'une des deux. Une dépendance vers un composant
@@ -88,12 +92,14 @@ import statistics
 
 SCHEMA = "ameesh-deployed-components/1"
 PLACEMENTS = ("staging", "root", "poste")
-PROOFS = ("venv-path", "version", "fingerprint")
+PROOFS = ("venv-path", "version", "fingerprint", "process")
 #: V3 (#10437) : la preuve partagée du mesh qui observe un composant sur chaque
 #: hôte, sans passer par l'hôte lui-même : l'attestation de staging (commit
 #: actif par hôte), le tick de l'exécutant de staging, le tick du worker de
 #: l'adaptateur VM. Absente, seule la sonde locale de l'hôte (doctor) le voit.
-EVIDENCES = ("attestation", "executor-tick", "adapter-tick")
+#: #11347 : ``runner-tick``, le venv lancé que publie l'exécuteur d'agent
+#: d'un hôte hors de la séquence staging (l'hôte du contrôleur).
+EVIDENCES = ("attestation", "executor-tick", "adapter-tick", "runner-tick")
 
 #: États d'une paire hôte × composant (étude, axe 5).
 UP_TO_DATE = "a-jour"
@@ -119,6 +125,7 @@ OBSERVATION_EVENT = "vmadapter.worker"
 
 _SLUG = re.compile(r"[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*")
 _HEX = re.compile(r"[0-9a-f]{7,40}")
+_VENV_SEGMENT = re.compile(r"venv-([0-9a-f]{7,40})(?:-[^/]*)?")
 _FINGERPRINT = re.compile(r"[0-9a-f]{64}")
 _VERSION = re.compile(r"[0-9]+\.[0-9]+(?:\.[0-9]+)?")
 _RANGE_TOKEN = re.compile(r"(>=|<=|==|>|<)?([0-9]+\.[0-9]+(?:\.[0-9]+)?)")
@@ -205,7 +212,9 @@ def normalize_identity(proof: str, output) -> str | None:
     build ``-<interpreter7>`` (#9685) ; un commit nu (l'identité attendue)
     est accepté tel quel ; ``version`` lit le dernier jeton ;
     ``fingerprint`` lit le premier jeton d'une sortie ``sha256sum`` et ignore
-    le chemin qui le suit. Une valeur vide, un chemin sans nom de venv, un
+    le chemin qui le suit ; ``process`` lit les arguments d'un processus
+    (un par jeton) et rend le commit du premier segment ``venv-<sha>``, ou un
+    commit nu. Une valeur vide, un chemin sans nom de venv, un
     digest de mauvaise longueur ou un jeton illisible rendent ``None``.
     """
     if not isinstance(output, str) or not output.strip():
@@ -224,6 +233,15 @@ def normalize_identity(proof: str, output) -> str | None:
     if proof == "fingerprint":
         token = tokens[0].lower()
         return token if _FINGERPRINT.fullmatch(token) else None
+    if proof == "process":
+        if len(tokens) == 1 and _HEX.fullmatch(tokens[0]):
+            return tokens[0]
+        for token in tokens:
+            for segment in token.split("/"):
+                match = _VENV_SEGMENT.fullmatch(segment)
+                if match:
+                    return match.group(1)
+        return None
     return None
 
 

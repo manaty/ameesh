@@ -50,6 +50,13 @@ l'alerte du tick est conservée. Un lien récent ne masque donc jamais un
 processus resté sur l'ancienne release. Un tick périmé, ou absent, reste
 non concluant, quel que soit le lien : le processus n'est pas relevé.
 
+**Exécuteur du contrôleur** (#11347). L'hôte du contrôleur est hors de la
+séquence staging ; son exécuteur d'agent publie le venv qu'il a lancé
+(``runner.venv``, ``Runner.runner_venv_once``) et ses composants
+``runner-tick`` le lisent (``runner_observations``). Un rattrapage qui
+bascule le lien sans relancer l'unité reste donc en retard, et le lot de
+dérive (#10438) s'ouvre au-delà de la borne de son chemin de pose.
+
 **Source la plus récente** (#10469). Un composant prouvé par l'attestation
 peut n'avoir qu'une attestation ancienne : hôte reporté ou serveur sans
 exécutant, que la dernière attestation ne nomme plus, ou qu'elle nomme avec
@@ -92,7 +99,20 @@ CLASS_BY_KIND = {"agents": "agents", "server": "serveur",
                  "workstation": "poste"}
 
 #: les preuves qui relèvent le venv d'un processus en cours, pas son lien
-PROCESS_EVIDENCE = ("executor-tick", "adapter-tick")
+PROCESS_EVIDENCE = ("executor-tick", "adapter-tick", "runner-tick")
+
+#: #11347 : le venv lancé que publie chaque exécuteur d'agent (``runner.venv``)
+RUNNER_VENV_EVENT = "runner.venv"
+#: republié au plus tard après ce délai, même inchangé (fil des versions, 10 min)
+RUNNER_VENV_REPORT_S = 1800
+#: au-delà, un relevé ne prouve plus ce qui tourne
+RUNNER_VENV_FRESH_S = 3600
+#: un relevé par exécuteur et par demi-heure au plus : de quoi couvrir la
+#: fenêtre de tout le mesh sans perdre celui d'un hôte
+RUNNER_VENV_READ = 5000
+#: fenêtre de lecture des relevés ; un exécuteur jamais vu y est muet depuis
+#: son début (un exécuteur antérieur à #11347 ne publie rien)
+RUNNER_VENV_DAYS = 7
 
 _HEX = re.compile(r"[0-9a-f]{7,40}")
 _SHA = re.compile(r"[0-9a-f]{40}")
@@ -140,6 +160,9 @@ class Observation:
     also: tuple[str, ...] = ()
     reason: str = ""
     alert: str | None = None
+    #: #11347 : un exécuteur attendu qui ne publie plus (ou jamais) son venv
+    #: lancé, depuis cet instant : il ne tourne pas les releases activées après
+    silent_since: float | None = None
     #: #10469 : un rattrapage déclaré, trace sans valeur de preuve
     declared: bool = False
 
@@ -304,6 +327,31 @@ def _missing_since_fingerprint(history: History, source: str, releases,
     return since
 
 
+def _silent_state(observation: Observation, release: Release | None,
+                  releases, *, now: float) -> tuple[str, str, float | None]:
+    """#11347 : un exécuteur attendu, muet depuis ``silent_since``.
+
+    Un exécuteur vivant republie son venv au moins toutes les
+    ``RUNNER_VENV_REPORT_S`` : muet, il ne tourne pas (ou pas encore) le code
+    qui publie, donc aucune release activée depuis. Le retard part de la plus
+    ancienne release activée après le dernier relevé. Une release activée
+    depuis moins de ``RUNNER_VENV_FRESH_S`` laisse à l'exécuteur relancé le
+    temps de publier : la ligne reste non concluante."""
+    if release is None or not _SHA.fullmatch(release.sha or ""):
+        return dc.INCONCLUSIVE, "release active inconnue", None
+    if now - release.activated_at < RUNNER_VENV_FRESH_S:
+        return (dc.INCONCLUSIVE, "%s ; release activée il y a moins d'une "
+                "heure, relevé attendu" % (observation.reason
+                                          or "exécuteur muet"), None)
+    missed = [item for item in (release,) + tuple(releases or ())
+              if item.activated_at >= observation.silent_since]
+    since = min((item.activated_at for item in missed),
+                default=release.activated_at)
+    return (dc.BEHIND, "%s : aucune release activée depuis n'est prouvée "
+            "lancée" % (observation.reason or "exécuteur muet"),
+            max(0.0, now - since))
+
+
 def pair_state(component: dc.Component, observation: Observation | None,
                release: Release | None, history: History, *, now: float,
                dependencies=None, releases=(),
@@ -316,6 +364,8 @@ def pair_state(component: dc.Component, observation: Observation | None,
     pour dater le début du retard."""
     if observation is None:
         return dc.INCONCLUSIVE, "aucune observation", None
+    if observation.identity is None and observation.silent_since is not None:
+        return _silent_state(observation, release, releases, now=now)
     if observation.identity is None and observation.fingerprint is None:
         return (dc.INCONCLUSIVE, observation.reason or "observation sans identité",
                 None)
@@ -868,6 +918,130 @@ def adapter_observations(ticks, registry: dc.Registry, *, sha: str, canon_ref,
     return out
 
 
+def runner_observations(rows, registry: dc.Registry, topology, *,
+                        now: float, expected=()) -> dict:
+    """#11347 : le venv lancé par les exécuteurs d'agent d'un hôte hors de la
+    séquence staging (l'hôte du contrôleur), pour les composants
+    ``runner-tick``.
+
+    Le relevé le plus récent de chaque instance (``runner``, ``hôte:PID``)
+    compte ; toute instance fraîche est gardée, même si une autre sert les
+    mêmes agents. Seule une instance périmée qu'un exécuteur frais, démarré
+    après son dernier relevé, remplace est écartée (``_without_superseded``).
+    Un hôte qui en a plusieurs les garde tous : chaque venv lancé doit contenir la release
+    (``also``), le retard d'un seul suffit. Un relevé périmé ou sans venv
+    lisible rend la ligne non concluante, jamais à jour. Les hôtes de la
+    séquence staging sont prouvés par leur attestation : leurs relevés ne
+    créent aucune ligne ici.
+
+    ``expected`` : les hôtes qui portent ces composants (vus par une autre
+    preuve, le worker de l'adaptateur). Un hôte attendu sans relevé frais est
+    **muet** (``silent_since``) : son exécuteur ne tourne pas le code qui
+    publie (antérieur à #11347, arrêté), jamais « à jour »."""
+    names = [c.name for c in registry.components if c.evidence == "runner-tick"]
+    if not names:
+        return {}
+    newest, started = {}, {}
+    for row in rows or ():
+        data = row.get("data") or {}
+        host, runner = data.get("host"), data.get("runner")
+        if not isinstance(host, str) or not host or host in (topology or {}):
+            continue
+        key = (host, str(runner or ""))
+        if int(row.get("id") or 0) > int((newest.get(key) or {}).get("id") or 0):
+            newest[key] = row
+        started[key] = min(started.get(key, float("inf")),
+                           float(row.get("ts") or 0))
+    by_host = {}
+    for (host, _runner), row in sorted(newest.items()):
+        by_host.setdefault(host, []).append(row)
+    for host, ticks in by_host.items():
+        by_host[host] = _without_superseded(ticks, started, host, now=now)
+    out = {}
+    for host, ticks in by_host.items():
+        latest = max(ticks, key=lambda tick: int(tick.get("id") or 0))
+        commits = [_venv_commit((tick.get("data") or {}).get("running"))
+                   for tick in ticks]
+        identity, also, reason, silent = None, (), "", None
+        if any(now - float(tick.get("ts") or 0) > RUNNER_VENV_FRESH_S
+               for tick in ticks):
+            reason = "relevé d'exécuteur périmé"
+            silent = min(float(tick.get("ts") or 0) for tick in ticks)
+        elif any(commit is None for commit in commits):
+            reason = "venv lancé non relevé"
+        else:
+            identity = _venv_commit((latest.get("data") or {}).get("running"))
+            also = tuple(sorted(set(commits) - {identity}))
+        for name in names:
+            out[(host, name)] = Observation(
+                identity, "relevé exécuteur #%s (%s)" % (
+                    latest.get("id"), (latest.get("data") or {}).get("runner") or "?"),
+                float(latest.get("ts") or 0), also=also, reason=reason,
+                silent_since=silent)
+    for host in sorted(set(expected or ()) - set(by_host)):
+        if host in (topology or {}):
+            continue
+        for name in names:
+            out[(host, name)] = Observation(
+                None, "relevés d'exécuteur (aucun)", None,
+                reason="aucun relevé de l'exécuteur en %d j" % RUNNER_VENV_DAYS,
+                silent_since=now - RUNNER_VENV_DAYS * 86400)
+    return out
+
+
+def _runner_slot(data: dict) -> tuple:
+    """#11347 : les agents qu'un exécuteur sert (``*`` : tous), stables d'un
+    démarrage à l'autre quand ``runner`` (``hôte:PID``) change ; un relevé
+    sans liste d'agents n'est remplacé que par un exécuteur ``*``."""
+    agents = data.get("agents")
+    if isinstance(agents, list):
+        return tuple(sorted(str(name) for name in agents)) or ("*",)
+    return ("runner", str(data.get("runner") or ""))
+
+
+def _without_superseded(ticks, started: dict, host: str, *, now: float) -> list:
+    """#11347 : écarte l'instance arrêtée (aucun relevé dans la fenêtre de
+    fraîcheur, soit au moins deux publications manquées) qu'un exécuteur
+    frais, démarré après son dernier relevé, remplace (mêmes agents ou davantage, ``*`` couvre
+    tout) : une relance qui change la liste d'agents n'est pas un silence.
+    Un exécuteur périmé que rien ne remplace reste attendu, donc muet."""
+    def fresh(tick):
+        return now - float(tick.get("ts") or 0) <= RUNNER_VENV_FRESH_S
+
+    def covers(slot, other):
+        return slot == ("*",) or (other[0] != "runner"
+                                  and other != ("*",) and set(other) <= set(slot))
+
+    live = [tick for tick in ticks if fresh(tick)]
+    kept = []
+    for tick in ticks:
+        data = tick.get("data") or {}
+        if not fresh(tick) and any(
+                covers(_runner_slot(other.get("data") or {}), _runner_slot(data))
+                and started.get((host, str((other.get("data") or {})
+                                           .get("runner") or "")), 0.0)
+                >= float(tick.get("ts") or 0)
+                for other in live):
+            continue
+        kept.append(tick)
+    return kept
+
+
+def runner_hosts(observations: dict, registry: dc.Registry) -> set:
+    """#11347 : les hôtes déjà vus qui portent un composant ``runner-tick``
+    (la classe du contrôleur, vue par le worker de l'adaptateur)."""
+    classes = {cls for c in registry.components if c.evidence == "runner-tick"
+               for cls in c.host_classes}
+    out = set()
+    for host, name in observations:
+        try:
+            if classes & set(registry.get(name).host_classes):
+                out.add(host)
+        except KeyError:
+            continue
+    return out
+
+
 def local_observations(registry: dc.Registry, host_class: str, *, repo=None,
                        probe_host=None) -> dict:
     """Les sondes de V2 sur cet hôte (helpers lus statiquement)."""
@@ -1118,6 +1292,11 @@ def report_from_db(db, cfg, *, now: float | None = None, registry=None,
         out.update(adapter_observations(
             ticks, registry, sha=release.sha if release else "",
             canon_ref=staging_executor.canon_commit(cfg), now=now))
+        out.update(runner_observations(
+            events.recent_type(RUNNER_VENV_EVENT, RUNNER_VENV_DAYS,
+                               RUNNER_VENV_READ),
+            registry, topology, now=now,
+            expected=runner_hosts(out, registry)))
         versions = {}
         for key, observation in out.items():
             if observation.version:

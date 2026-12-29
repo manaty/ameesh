@@ -83,6 +83,31 @@ class ThirdPartyTestAdaptationTest(base.TestOnlyCorrectorTest):
         self.assertNotIn("md", accepted)
 
 
+    def test_unassigned_lot_with_only_a_third_party_adaptation(self):
+        # #11394 (cas #11392) : lot né libre, seule une adaptation de tests
+        # d'un tiers. La lecture a nommé son écrivain (exclu par son nom) :
+        # la porte applique #6103 au lieu de refuser « author (none) ».
+        self.db.execute("UPDATE work_items SET assignee = NULL WHERE id = %s",
+                        (self.lot,))
+        self.repo.git("reset", "--hard", self.base)
+        self.freeze_at(self.adapt(["tests/test_product.py"]))
+        out = self.gate()
+        self.assertTrue(out["ok"], out)
+        self.assertNotIn("(none)", out["why"])
+        self.assertEqual(out["authors"], [])
+        accepted = {row["actor"] for row in out["accepted"]}
+        self.assertIn("dev1", accepted)
+        self.assertNotIn("md", accepted)
+
+    def test_unassigned_lot_with_an_empty_reading_still_refuses(self):
+        # Sans aucun écrivain lu, l'indépendance ne se suppose toujours pas.
+        self.db.execute("UPDATE work_items SET assignee = NULL WHERE id = %s",
+                        (self.lot,))
+        self.freeze_at(self.base)
+        out = self.gate()
+        self.assertFalse(out["ok"], out)
+
+
 # the inherited #3518 cases are run by their own module
 for _name in [name for name in vars(base.TestOnlyCorrectorTest)
               if name.startswith("test_")]:

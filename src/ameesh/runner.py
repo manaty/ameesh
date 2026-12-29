@@ -5012,13 +5012,13 @@ class AgentWorker(threading.Thread):
             if courant == str(lot):
                 if not self.current_session() and not self._forfait_route(lot):
                     return dict(spec, lot_switch_failed=True)   # #11298
-                self._expire_idle_split_session(spec, str(lot))  # #11073
+                self._expire_idle_lot_session(spec, str(lot))  # #11073, #11388
                 return spec
             if not self._forfait_route(lot):
                 return dict(spec, lot_switch_failed=True)       # #11298
             if not self._switch_lot(courant, str(lot)):
                 return dict(spec, lot_switch_failed=True)
-            self._expire_idle_split_session(spec, str(lot))  # #11073
+            self._expire_idle_lot_session(spec, str(lot))  # #11073, #11388
             return spec
         # aucun lot noté : une session qui a déjà tourné ne sera jamais
         # partagée avec un lot ; celle qui va s'ouvrir est celle du lot. Elle
@@ -5043,7 +5043,7 @@ class AgentWorker(threading.Thread):
         if parked:
             if not self._switch_lot("", str(lot)):
                 return dict(spec, lot_switch_failed=True)
-            self._expire_idle_split_session(spec, str(lot))  # #11073
+            self._expire_idle_lot_session(spec, str(lot))  # #11073, #11388
             return spec
         self._open_lot_session(lot)
         return spec
@@ -5338,29 +5338,30 @@ class AgentWorker(threading.Thread):
         return ("last turn %d min ago (threshold %d min): the prompt cache has "
                 "expired and the mail is not urgent" % (silence // 60, seuil // 60))
 
-    def _expire_idle_split_session(self, spec: dict | None, lot: str) -> bool:
-        """#11073 : la session active du lot `lot`, s'il est le lot de
-        découpage permanent d'un projet (`file_decoupage.is_sentinel_lot`),
-        n'est pas reprise quand son cache a expiré pour un courrier non urgent
-        (même règle et même seuil que la session de rôle, `_role_session_idle`) :
-        une alerte « note périmée » la réveillait après des heures, en
-        réécrivant tout son cache pour une réponse d'une ligne. Elle est
-        oubliée (fencé par le bail) et le tour ouvre une session neuve sur le
-        brief du lot (`_open_lot_session`). Les autres lots gardent leur
-        session. Rend True si la session a été oubliée ; ne lève jamais."""
+    def _expire_idle_lot_session(self, spec: dict | None, lot: str) -> bool:
+        """#11073, #11388 : la session active du lot `lot` n'est pas reprise
+        quand son cache a expiré pour un courrier non urgent (même règle et
+        même seuil que la session de rôle, `_role_session_idle`). #11073 le
+        posait pour le lot de découpage permanent d'un projet (une alerte
+        « note périmée » le réveillait après des heures) ; #11388 l'étend à
+        tout lot : une session de lot Opus reprise après plus de 59 min
+        réécrivait 116 à 128 k jetons en cache (3,34 $ la nuit du 28/12),
+        quand le brief du lot porte déjà son diff, ses notes et son fil. Elle
+        est oubliée (fencé par le bail) et le tour ouvre une session neuve sur
+        le brief du lot (`_open_lot_session`). Rend True si la session a été
+        oubliée ; ne lève jamais."""
         session = self.current_session()
         if not session or self.turn_harness() != "claude":
             return False
+        label = "lot #%s session" % lot
         try:
             from . import file_decoupage, work as work_mod
             item = work_mod.get(self.db, int(lot)) if str(lot).isdigit() else None
-            if not file_decoupage.is_sentinel_lot(self.db, item):
-                return False
-        except Exception as exc:  # noqa: BLE001 — sans lecture, la session est reprise
+            if file_decoupage.is_sentinel_lot(self.db, item):
+                label = "split lot #%s session" % lot
+        except Exception as exc:  # noqa: BLE001 — le libellé seul en dépend
             log_async("[%s] lot #%s not checked for a split session (%s)"
                       % (self.name, lot, exc))
-            return False
-        label = "split lot #%s session" % lot
         motif = self._role_session_idle(spec, session, label=label)
         if not motif:
             return False
@@ -5388,8 +5389,8 @@ class AgentWorker(threading.Thread):
         self._open_lot_session(lot)
         log_async("[%s] %s %s not resumed: %s; new session on the lot brief"
                   % (self.name, label, session, motif))
-        self._fil_note("Session %s of split lot #%s not resumed: %s; a new "
-                       "session opens on the lot brief (#11073)." % (session, lot, motif),
+        self._fil_note("Session %s of lot #%s not resumed: %s; a new session "
+                       "opens on the lot brief (#11073, #11388)." % (session, lot, motif),
                        meta={"action": "session-lot-brief", "session": session,
                              "lot": lot, "motif": motif})
         return True
@@ -19159,6 +19160,7 @@ class Runner:
         def boucle() -> None:
             while not self.stop.is_set():
                 self.harness_versions_once()
+                self.runner_venv_once()
                 if self.stop.wait(self.VERSIONS_WAKE_S):
                     return
 
@@ -20790,6 +20792,44 @@ class Runner:
                     db.close()
                 except Exception:
                     pass
+
+    @migrations.writer_tick(on_admission_error=_background_admission_error)
+    def runner_venv_once(self, now: float | None = None) -> dict | None:
+        """#11347 : publie le venv que CE processus a lancé (``runner.venv``),
+        au réveil du fil des versions, s'il a changé ou au plus tard après
+        ``RUNNER_VENV_REPORT_S`` : le rapport des composants y lit l'exécuteur
+        de l'hôte du contrôleur, qu'un lien de venv rattrapé ne prouve pas.
+        Lecture de ``sys.prefix`` seule ; jamais fatal."""
+        if getattr(self, "mediated", False):
+            return None
+        from . import component_report, events as events_journal
+        now = time.time() if now is None else now
+        running = os.path.basename(venv_guard.running_venv().rstrip("/"))
+        # l'identité du processus : un exécuteur sert un ou plusieurs agents
+        data = {"host": self.host, "runner": self.runner_id,
+                "agents": sorted(self.agents_filter or ()), "running": running}
+        last = getattr(self, "_runner_venv_sent", None)
+        if last is not None and last[1] == data \
+                and now - last[0] < component_report.RUNNER_VENV_REPORT_S:
+            return None
+        db = None
+        try:
+            from .scoped_db import ScopedDb
+            db = ScopedDb(self.cfg, family="runner.scoped.runner_venv")
+            events_journal.record(db, component_report.RUNNER_VENV_EVENT,
+                                  "runner-venv:%s:%s" % (self.host, self.runner_id),
+                                  **data)
+        except Exception as exc:  # never fatal for the runner
+            log_async("runner venv: not published (%s)" % type(exc).__name__)
+            return None
+        finally:
+            if db is not None:
+                try:
+                    db.close()
+                except Exception:
+                    pass
+        self._runner_venv_sent = (now, data)
+        return data
 
     @migrations.writer_tick(on_admission_error=_background_admission_error)
     def account_claims_once(self) -> None:
