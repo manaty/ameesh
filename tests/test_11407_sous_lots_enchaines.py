@@ -1,0 +1,201 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""#11407 : une fonctionnalité, un agent — le sous-lot suivant se prend sur un
+prérequis GELÉ (`qa`/`validated`) porté par le même agent, sans attendre avis
+ni fusion, derrière le réglage de projet `chained_sublots`.
+
+Projet sans réglage : aucun changement (#2252, fusion seulement)."""
+from __future__ import annotations
+
+import dataclasses
+import unittest
+
+from ameesh import feature_chain, storage, take_refusals, work
+from ameesh.storage.postgres.work import WorkItems
+
+from .test_4173_empreinte import _Empreintes
+
+
+class _Chaine(_Empreintes):
+    def chained(self, *apps):
+        self.cfg = dataclasses.replace(self.cfg, release={"projects": {
+            app: {"chained_sublots": True} for app in apps}})
+
+    def dependency(self, item, blocker):
+        storage.of(self.db).work_dependencies.add(
+            int(item["id"]), int(blocker["id"]), actor="test")
+
+    def freeze(self, item, agent, *, state="qa"):
+        """Le jalon `frozen` écrit par le stockage, sans la porte du gel (qui
+        interroge la forge), comme les témoins de #7760."""
+        storage.of(self.db).work.add_milestone(
+            int(item["id"]), "frozen", sha="%040x" % int(item["id"]), actor="test",
+            verdict=None, note="")
+        self.db.execute("UPDATE work_items SET assignee = %s, state = %s,"
+                        " started_at = coalesce(started_at, now()),"
+                        " branch = %s WHERE id = %s",
+                        (agent, state, "lot/%d" % item["id"], item["id"]))
+
+    def rest(self, agent):
+        """L'agent a lu le courrier de sa prise et revient au repos."""
+        self.db.execute("UPDATE agent_mailbox SET delivered_at = now()"
+                        " WHERE recipient = %s", (agent,))
+        self.agent(agent, team="nexlink")
+
+    def offered(self):
+        apps = feature_chain.apps_of(self.cfg)
+        return {int(row["id"]): row.get("chain_owner")
+                for row in storage.of(self.db).work.unassigned_lots(10, chain_apps=apps)}
+
+    def guard(self, item, agent):
+        return WorkItems(self.db).assign_capped(
+            item["id"], agent, current=None, note="t", actor="t", max_build=5,
+            ready_only=True, chain_apps=feature_chain.apps_of(self.cfg))
+
+
+class ReglageTest(unittest.TestCase):
+    def test_lecture_du_reglage(self):
+        cfg = type("C", (), {"release": {"projects": {
+            "Nexlink": {"chained_sublots": True}, "ameesh": {"chained_sublots": "oui"},
+            "x'; drop": {"chained_sublots": True}}}})()
+        self.assertEqual(feature_chain.apps_of(cfg), ["nexlink"])
+        self.assertIsNone(feature_chain.apps_of(type("C", (), {"release": {}})()))
+        self.assertIsNone(feature_chain.apps_of(None))
+
+    def test_sql_sans_reglage_et_preneur_douteux(self):
+        self.assertEqual(feature_chain.exempt_sql("i", "b", None), "false")
+        chain = feature_chain.Chain(("nexlink",), taker="a' OR true --")
+        self.assertEqual(feature_chain.exempt_sql("i", "b", chain), "false")
+
+    def test_reservation(self):
+        self.assertTrue(feature_chain.may_take({}, "claude2"))
+        self.assertTrue(feature_chain.may_take({"chain_owner": "claude1"}, "claude1"))
+        self.assertFalse(feature_chain.may_take({"chain_owner": "claude1"}, "claude2"))
+
+
+class PriseTest(_Chaine):
+    def test_sans_reglage_rien_ne_change(self):
+        self.agent("claude1", team="nexlink")
+        base = self.lot("sous-lot 1")
+        suite = self.lot("sous-lot 2", priority=1)
+        self.dependency(suite, base)
+        self.freeze(base, "claude1")
+
+        self.assertNotIn(suite["id"], self.offered())
+        self.assertIsNone(self.guard(suite, "claude1"))
+        self.assertEqual(self.taken(), [])
+        # un autre projet porte le réglage : celui-ci reste inchangé
+        self.chained("ailleurs")
+        self.assertNotIn(suite["id"], self.offered())
+        self.assertEqual(self.taken(), [])
+
+    def test_le_porteur_prend_la_suite_sur_un_prerequis_gele(self):
+        self.chained("nexlink")
+        self.agent("claude2", team="nexlink")
+        self.agent("claude1", team="nexlink")
+        for state in ("qa", "validated"):
+            with self.subTest(state=state):
+                base = self.lot("sous-lot 1 %s" % state)
+                suite = self.lot("sous-lot 2 %s" % state, priority=1)
+                self.dependency(suite, base)
+                self.freeze(base, "claude1", state=state)
+
+                self.assertEqual(self.offered().get(suite["id"]), "claude1")
+                taken = self.take()
+                self.assertEqual([(t["item"]["id"], t["agent"]) for t in taken],
+                                 [(suite["id"], "claude1")])
+                # la fusion reste retenue : la base n'est pas fusionnée
+                edge = storage.of(self.db).work_dependencies.for_items([suite["id"]])[0]
+                self.assertTrue(edge["blocking"])
+                self.rest("claude1")
+                self.db.execute("UPDATE work_items SET state = 'merged',"
+                                " started_at = now() WHERE id = ANY(%s)",
+                                ([base["id"], suite["id"]],))
+
+    def test_aucun_autre_agent_ne_prend_le_sous_lot_reserve(self):
+        self.chained("nexlink")
+        self.agent("claude2", team="nexlink")
+        base = self.lot("sous-lot 1")
+        suite = self.lot("sous-lot 2", priority=1)
+        self.dependency(suite, base)
+        self.freeze(base, "claude1")
+
+        self.assertEqual(self.taken(), [])
+        self.assertIsNone(self.guard(suite, "claude2"))
+        self.assertIsNotNone(self.guard(suite, "claude1"))
+
+    def test_motif_affiche_n_est_plus_le_prerequis(self):
+        self.chained("nexlink")
+        self.agent("claude2", team="nexlink")
+        base = self.lot("sous-lot 1")
+        suite = self.lot("sous-lot 2", priority=1)
+        self.dependency(suite, base)
+        self.freeze(base, "claude1")
+        rows = {int(r["id"]): r for r in take_refusals.explain(
+            self.cfg, self.db, now=self.now, min_age=0)}
+        self.assertNotEqual(rows[suite["id"]]["reason"], "prerequisite")
+
+        self.cfg = dataclasses.replace(self.cfg, release={})
+        rows = {int(r["id"]): r for r in take_refusals.explain(
+            self.cfg, self.db, now=self.now, min_age=0)}
+        self.assertEqual(rows[suite["id"]]["reason"], "prerequisite")
+
+    def test_prerequis_en_cours_ou_deux_porteurs_retiennent(self):
+        self.chained("nexlink")
+        self.agent("claude1", team="nexlink")
+        base = self.lot("sous-lot 1, en cours", assignee="claude1")
+        suite = self.lot("sous-lot 2", priority=1)
+        self.dependency(suite, base)
+        self.db.execute("UPDATE work_items SET state = 'build' WHERE id = %s", (base["id"],))
+        self.assertNotIn(suite["id"], self.offered())
+        self.assertIsNone(self.guard(suite, "claude1"))
+
+        self.freeze(base, "claude1")
+        autre = self.lot("autre base")
+        self.dependency(suite, autre)
+        self.freeze(autre, "claude3")
+        self.assertNotIn(suite["id"], self.offered())
+        self.assertIsNone(self.guard(suite, "claude1"))
+        self.assertIsNone(self.guard(suite, "claude3"))
+
+    def test_porteur_humain_n_enchaine_pas(self):
+        self.chained("nexlink")
+        base = self.lot("sous-lot 1")
+        suite = self.lot("sous-lot 2")
+        self.dependency(suite, base)
+        self.freeze(base, "human:proprio")
+        self.assertNotIn(suite["id"], self.offered())
+
+    def test_empreinte_chevauchee_du_prerequis_gele(self):
+        self.chained("nexlink")
+        self.agent("claude1", team="nexlink")
+        base = self.lot("sous-lot 1")
+        suite = self.lot("sous-lot 2", priority=1)
+        self.footprint(base, "src/ameesh/backlog.py")
+        self.footprint(suite, "src/ameesh")
+        self.dependency(suite, base)
+        self.freeze(base, "claude1")
+
+        self.assertEqual(self.offered().get(suite["id"]), "claude1")
+        self.assertEqual([t["item"]["id"] for t in self.take()], [suite["id"]])
+
+    def test_chaine_de_trois_sous_lots(self):
+        self.chained("nexlink")
+        self.agent("claude1", team="nexlink")
+        self.agent("claude2", team="nexlink")
+        un, deux, trois = (self.lot("sous-lot %d" % i, priority=1) for i in (1, 2, 3))
+        self.dependency(deux, un)
+        self.dependency(trois, deux)
+        self.freeze(un, "claude1")
+
+        self.assertNotIn(trois["id"], self.offered())
+        self.assertEqual([(t["item"]["id"], t["agent"]) for t in self.take()],
+                         [(deux["id"], "claude1")])
+        self.freeze(deux, "claude1")
+        self.rest("claude1")
+        self.assertEqual(self.offered().get(trois["id"]), "claude1")
+        self.assertEqual([(t["item"]["id"], t["agent"]) for t in self.take()],
+                         [(trois["id"], "claude1")])
+
+
+if __name__ == "__main__":
+    unittest.main()

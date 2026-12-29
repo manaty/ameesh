@@ -175,7 +175,10 @@ def report(db, project, *, cfg=None, now=None, can_take=None, phase=True, snapsh
     if snapshots is not None and project in snapshots:
         rows, holds = snapshots[project]
     else:
-        rows = [dict(row) for row in storage.of(db).work.project_plan_rows(project)]
+        # #11407 : le réglage `chained_sublots` du projet, même lecture que la prise
+        from . import feature_chain
+        rows = [dict(row) for row in storage.of(db).work.project_plan_rows(
+            project, **feature_chain.kwargs(cfg))]
         holds = backlog._take_holds(db, rows, cfg=cfg)
         if snapshots is not None:
             snapshots[project] = (rows, holds)
@@ -197,13 +200,15 @@ def assignment_ready(db, item, done, *, cfg=None, now=None, can_take=None):
     """Recheck under the assignment's row lock; our own assignment is ignored."""
     from . import backlog
     project = str(item.get("app") or item.get("lot_team") or "").strip()
-    rows = storage.of(db).work.project_plan_rows(project, assignment_id=int(done["id"]))
+    cfg = cfg or getattr(db, "cfg", None)
+    from . import feature_chain
+    rows = storage.of(db).work.project_plan_rows(project, assignment_id=int(done["id"]),
+                                                 **feature_chain.kwargs(cfg))
     target = next((r for r in rows if int(r["id"]) == int(done["id"])), None)
     if target is None:
         return False
     target["assignee"] = None
     target["returned_to_queue"] = item.get("returned_to_queue", False)
-    cfg = cfg or getattr(db, "cfg", None)
     rule = acceptance_rule(cfg, project)
     holds = backlog._take_holds(db, rows, cfg=cfg)
     from . import work_footprints

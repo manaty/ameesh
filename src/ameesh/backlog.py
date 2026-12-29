@@ -1354,6 +1354,10 @@ def lot_fits(item: dict, agent: dict, *, auditor: bool = False, card=None,
     """
     if auditor and not auditor_may_take(item, agent["name"], card):
         return False
+    # #11407 : un sous-lot enchaîné n'est pris que par l'agent de sa fonctionnalité
+    from . import feature_chain
+    if not feature_chain.may_take(item, agent["name"]):
+        return False
     team = _lot_project(item)
     from . import projects as projects_mod
     if not team or team not in projects_mod.agent_projects(agent):   # L243: membre
@@ -1490,8 +1494,12 @@ def _assign_ready(db, item: dict, assignee: str, note: str, take,
     externe (`external_release_blocked`) — une levée arrivée depuis la
     sélection annule l'attribution, comme un hold."""
     st = storage.of(db)
+    from . import feature_chain
     args = dict(current=None, note=note, actor=SENDER, max_build=cap,
                 take=take, ready_only=True)
+    # #11407 : la garde sous verrou relit l'enchaînement pour CE preneur ; le
+    # mot-clé n'est passé qu'au réglage actif (contrat inchangé sinon).
+    args.update(feature_chain.kwargs(cfg))
     try:
         if not hold_guard or storage.is_remote(db):
             return st.work.assign_capped(int(item["id"]), assignee, **args)
@@ -1802,7 +1810,11 @@ def auto_take(cfg, db, *, now: float | None = None, idle_s: float = DEFAULT_TAKE
     lot_room = 0
     if lot_idle_s > 0 and lot_max_per_hour > 0:
         lot_room = lot_place()
-    lots = st.work.unassigned_lots(None) if lot_room > 0 else []
+    # #11407 : un projet au réglage `chained_sublots` offre aussi le sous-lot
+    # suivant d'une fonctionnalité, réservé à son agent (`chain_owner`).
+    from . import feature_chain
+    lots = (st.work.unassigned_lots(None, **feature_chain.kwargs(cfg))
+            if lot_room > 0 else [])
     # #4174: read the full candidate queue before phase filtering: a lower
     # priority bug beyond the former 200-row window must remain dispatchable.
     # un lot tout juste créé va sans doute être confié : on lui laisse le temps

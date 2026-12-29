@@ -3986,7 +3986,8 @@ class WorkItems(Domain):
                       note: str, actor: str, max_build: int,
                       queued_note: str | None = None,
                       forced_note: str | None = None, take: bool = False,
-                      ready_only: bool = False) -> dict | None:
+                      ready_only: bool = False,
+                      chain_apps: list[str] | None = None) -> dict | None:
         """`assign` sous la limite d'en-cours (§4), en UNE transaction : le
         verrou consultatif de l'agent est pris AVANT le compte de ses lots en
         `build`, si bien que deux prises simultanées du même agent ne peuvent
@@ -3997,7 +3998,10 @@ class WorkItems(Domain):
         `take`, L165 `ready_only`) : la prise automatique vérifie donc le lot
         non démarré, les dépendances et le plafond §4 sous le même verrou.
         `ready_only` accepte un lot `intake` ou un lot `build` RENDU à la file
-        (§4) dont toutes les dépendances sont satisfaites."""
+        (§4) dont toutes les dépendances sont satisfaites.
+
+        #11407 : `chain_apps`, les projets au réglage `chained_sublots` —
+        un prérequis gelé que porte `assignee` y est satisfait pour lui."""
 
     @abc.abstractmethod
     def unassign(self, item_id: int, *, current: str | None, note: str,
@@ -4469,14 +4473,17 @@ class WorkItems(Domain):
         hôtes confondus."""
 
     @abc.abstractmethod
-    def project_plan_rows(self, project: str, *, assignment_id: int | None = None) -> list[dict]:
+    def project_plan_rows(self, project: str, *, assignment_id: int | None = None,
+                          chain_apps: list[str] | None = None) -> list[dict]:
         """#4174: open dispatch readiness (bugs and evolutions, not the L119
         improvement queue), with `footprint_overlap` (#4173); assignment_id
-        limits to target and unassigned bugs."""
+        limits to target and unassigned bugs. #11407: `chain_apps` reads
+        chained sub-lots (`chain_owner`)."""
         raise NotImplementedError
 
     @abc.abstractmethod
-    def unassigned_lots(self, limit: int | None) -> list[dict]:
+    def unassigned_lots(self, limit: int | None,
+                        chain_apps: list[str] | None = None) -> list[dict]:
         """L165 : les lots du projet encore à confier (`intake`, ou `build`
         RENDU à la file par la limite d'en-cours §4 : `RETURNED_NOTE` postérieur
         à la dernière attribution, il garde son état et sa branche —, sans
@@ -4497,7 +4504,11 @@ class WorkItems(Domain):
         #2252 : « finished » veut dire fusionné (`merged`/`promoted`/`closed`) :
         un bloqueur en `qa`, même à verdict favorable, garde une tête qui peut
         encore changer ; la règle est celle de `work show` et de
-        « planned: waiting on lots »."""
+        « planned: waiting on lots ».
+        #11407 : `chain_apps` (projets au réglage `chained_sublots`) rend aussi
+        le sous-lot dont les prérequis non fusionnés sont gelés et portés par
+        UN agent, avec `chain_owner` : lui seul peut le prendre. Sans réglage,
+        `chain_owner` est NULL et rien ne change."""
 
     @abc.abstractmethod
     def review_proposals(self, limit: int, *, proposal_prefix: str,

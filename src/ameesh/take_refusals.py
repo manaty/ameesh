@@ -88,18 +88,21 @@ def _wakeable(row: dict) -> bool:
             and (row.get("mode") or "execute") == "execute")
 
 
-def _unassigned(db) -> list[dict]:
+def _unassigned(db, cfg=None) -> list[dict]:
     """Les lots et paniers sans assigné, avec leur ligne complète.
 
     `unassigned_lots` ne rend que les éléments dont les dépendances et
     l'empreinte sont satisfaites : les éléments bloqués, justement ceux que le
     journal doit nommer, sont relus par `open_lots_activity` puis par
     `work.get`. Un lot `improvement` est un panier : il vient de la file.
+    #11407 : même réglage `chained_sublots` que la prise ; un sous-lot
+    enchaîné y porte son `chain_owner`.
     """
-    from . import storage
+    from . import feature_chain, storage
     st = storage.of(db)
     takeable = {int(item["id"]): dict(item)
-                for item in st.work.unassigned_lots(None) or ()}
+                for item in st.work.unassigned_lots(
+                    None, **feature_chain.kwargs(cfg)) or ()}
     out: list[dict] = []
     seen: set[int] = set()
     for row in st.operations.open_lots_activity(None) or ():
@@ -274,6 +277,11 @@ def _reason(ctx: _Context, item: dict, kind: str, holds, waits, footprint) -> tu
     if ctx.backlog._hold_blocks(item, holds.get(ident), ctx.now):
         return "hold", "hold de pilote encore vivant", [], []
     wait = waits.get(ident)
+    # #11407 : un sous-lot enchaîné (`chain_owner`) n'attend plus la fusion de
+    # ses prérequis gelés : son motif est celui de son seul preneur (occupé,
+    # endormi…), lu par les candidats (`lot_fits`).
+    if wait and wait.get("what") == "dependency" and (item.get("chain_owner") or "").strip():
+        wait = None
     if wait:
         if wait.get("what") == "dependency":
             return ("prerequisite", "attend %s" % ", ".join(
@@ -402,7 +410,7 @@ def explain(cfg, db, *, now: float | None = None, listing: list | None = None,
     st = storage.of(db)
     if listing is None:
         listing = st.operations.listing()
-    entries = _unassigned(db)
+    entries = _unassigned(db, cfg)
     if not entries:
         return []
     ctx = _Context(cfg, db, listing, now)
@@ -1035,7 +1043,7 @@ def wake_human_holds(cfg, db, *, now: float | None = None,
     st = storage.of(db)
     if listing is None:
         listing = st.operations.listing()
-    entries = _unassigned(db)
+    entries = _unassigned(db, cfg)
     if not entries:
         return []
     items = [entry["item"] for entry in entries]
