@@ -381,6 +381,10 @@ class ConfigurationTest(unittest.TestCase):
         fichiers = [str(self.sortie / noeud["nom"] / "patroni.yml")
                     for noeud in self.topologie["noeuds"]]
         resultat = _run([sys.executable, str(VALIDATEUR)] + fichiers)
+        # #11392 : find_spec ne prouve pas que Patroni se charge (toolcache
+        # au _ctypes cassé) ; la sortie 3 du validateur est un non-concluant (§3).
+        if resultat.returncode == 3:
+            self.skipTest(resultat.stderr.strip() or "Patroni non chargeable")
         self.assertEqual(resultat.returncode, 0, resultat.stderr)
 
 
