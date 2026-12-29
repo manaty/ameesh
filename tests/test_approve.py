@@ -928,10 +928,7 @@ class ApproveDuplicateDigestTest(unittest.TestCase):
                             self.REFERENCE_ASSUME_DIGEST)
 
     def test_identique_a_actions_py(self):
-        try:
-            from ameesh import actions
-        except ImportError:
-            self.skipTest("ameesh.actions (lot L5) non fusionné : vecteur de référence seul")
+        from ameesh import actions
         self.assertEqual(actions.ASSUME_DUPLICATE_DOMAIN, duplicate.ASSUME_DUPLICATE_DOMAIN)
         for action in self.samples():
             with self.subTest(action=action["action_id"]):
