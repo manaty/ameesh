@@ -54,7 +54,7 @@ projects: {}
 
 
 def _federation(*, secret_rule=True, batch_reviews=1, tools_class=True,
-                tools_count=True, project=True):
+                tools_count=True, project=True, agents_reviews=2):
     """La politique de base ; les témoins retirent une règle ou en ajoutent."""
     ameesh_rules = ["          - paths:\n              - \"deploy/**\"\n"
                     "            class: sensitive"]
@@ -67,6 +67,13 @@ def _federation(*, secret_rule=True, batch_reviews=1, tools_class=True,
         ameesh_counts.append("          - paths:\n"
                              "              - \"deploy/**/*secret*\"\n"
                              "            reviews: 2")
+    if agents_reviews:
+        ameesh_rules.append("          - paths:\n"
+                            "              - \"agents/**\"\n"
+                            "            class: sensitive")
+        ameesh_counts.append("          - paths:\n"
+                             "              - \"agents/**\"\n"
+                             "            reviews: %d" % agents_reviews)
     if tools_class:
         ameesh_rules.append("          - paths:\n              - \"tools/**\"\n"
                             "            class: sensitive")
@@ -206,6 +213,19 @@ class DetectionTest(unittest.TestCase):
         self.assertEqual((item.before_class, item.after_class),
                          ("sensitive", "light"))
         self.assertEqual((item.before_reviews, item.after_reviews), (1, 1))
+
+    def test_a_lowered_rule_on_a_canon_file_is_a_lowering(self):
+        # #11356 : `agents/**` ne vit que dans le dépôt du canon ; retirer un
+        # avis sur `agents/pilot.md` est une baisse mesurée du lot du canon.
+        head = self._head(_federation(agents_reviews=1))
+        found = self._detect(head)
+        self.assertEqual(found.floor, 2)
+        self.assertEqual([item.path for item in found.lowered],
+                         ["agents/pilot.md"])
+        item = found.lowered[0]
+        self.assertEqual((item.before_class, item.before_reviews,
+                          item.after_class, item.after_reviews),
+                         ("sensitive", 2, "sensitive", 1))
 
     def test_a_neutral_change_keeps_one_review(self):
         head = self._head(_federation() + "# commentaire\n")

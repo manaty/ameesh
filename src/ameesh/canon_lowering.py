@@ -398,6 +398,16 @@ def _scan_files(canon_repo: str, base: str, head: str, project: str,
     lowered = []
     hardened = unchanged = base_unreadable = 0
     tracked = _tracked(repo, commit, deadline)
+    # #11356 : la politique du projet classe aussi les chemins du dépôt du
+    # canon qu'elle nomme ; ils entrent dans la mesure (une règle retirée ou
+    # abaissée sur federation.yaml, agents/**, hotes/**... est une baisse).
+    canon_paths = _tracked(canon_repo, head, deadline)
+    named = set(named_policy_paths(base_loaded, canon_paths))
+    named.update(named_policy_paths(head_loaded, canon_paths))
+    known = set(tracked)
+    extra = tuple(path for path in sorted(named) if path not in known)
+    if extra:
+        tracked = tuple(tracked) + extra
     for index, path in enumerate(tracked):
         if index % CHECK_EVERY == 0:
             _check(deadline, "the files of %s" % (project,))
@@ -441,6 +451,17 @@ def _scan_files(canon_repo: str, base: str, head: str, project: str,
         else:
             unchanged += 1
     return tuple(lowered), hardened, unchanged, base_unreadable, len(tracked)
+
+
+def named_policy_paths(policy: mechanics.Mechanics, paths) -> tuple:
+    """Parmi `paths`, les fichiers qu'une règle explicite de `policy` nomme.
+
+    Les lots du canon sont des lots du projet (app ameesh) : leur politique de
+    revue s'applique aussi aux fichiers suivis du dépôt du canon que ses règles
+    nomment (federation.yaml, processus/**, agents/**, hotes/**, placements/**).
+    Un fichier hors règle garde le défaut du projet et n'est pas remonté."""
+    return tuple(path for path in paths
+                 if policy.review_policy.class_of(path)[1] is not None)
 
 
 def _paused_fallback(loaded, path: str) -> bool:
