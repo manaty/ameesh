@@ -503,6 +503,11 @@ class Config:
     #: tous les comptes du sien tourne, dans l'ordre (un harnais au forfait,
     #: puis un harnais à clé d'API), par rotation avec résumé. Vide : aucun.
     critical_fallback_harnesses: tuple[str, ...] = ("codex", "deepseek")
+    #: #11298 (décision owner #269949 a) : les harnais au forfait qu'un agent
+    #: NON critique payé au jeton emprunte, dans l'ordre, pour une session de
+    #: lot quand leur compte est sous-utilisé (jamais en overage, jamais pour
+    #: une relecture). Vide : aucun emprunt.
+    forfait_first_harnesses: tuple[str, ...] = ("codex", "claude")
     #: rotation de session (L11, #4448) : garde de **taille de session**, la
     #: somme `input_tokens + output_tokens` des tours (`S_hist`), pas une
     #: fenêtre de contexte ni un budget de relecture. La convention de cache
@@ -1422,6 +1427,11 @@ def load(env: dict | None = None, *, register_credentials: bool = True) -> Confi
         or tuple(n.strip() for n in (cfg.critical_fallback_harnesses.split(",")
                                      if isinstance(cfg.critical_fallback_harnesses, str)
                                      else cfg.critical_fallback_harnesses or ())
+                 if str(n).strip()),
+        forfait_first_harnesses=_as_names(pick("AMEESH_FORFAIT_FIRST_HARNESSES"))
+        or tuple(n.strip() for n in (cfg.forfait_first_harnesses.split(",")
+                                     if isinstance(cfg.forfait_first_harnesses, str)
+                                     else cfg.forfait_first_harnesses or ())
                  if str(n).strip()),
         noncritical_hourly_share=_as_share(
             pick("AMEESH_NONCRITICAL_HOURLY_SHARE"),
