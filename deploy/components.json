@@ -65,7 +65,7 @@
     },
     {
       "name": "adapter-catchup",
-      "host_classes": ["agents"],
+      "host_classes": ["agents", "controleur"],
       "placement": "root",
       "executor": "bureau",
       "proof": "fingerprint",
