@@ -1,0 +1,202 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""#11407 — une fonctionnalité, un agent : les sous-lots s'enchaînent.
+
+Constat (Nexlink, 14 → 29/12) : la plupart des attentes de prise disaient
+« prérequis bloquant ouvert » alors que personne n'écrivait ni ne relisait ce
+prérequis. Derrière un réglage de projet, un prérequis GELÉ (`qa` ou
+`validated`) ne retient plus le démarrage du lot qui en dépend, pour le SEUL
+agent qui porte ce prérequis : il enchaîne sur une branche empilée sur la tête
+gelée, sans attendre avis ni fusion. Le sous-lot lui est réservé ; aucun autre
+agent ne le prend tant que la base n'est pas fusionnée.
+
+La règle de fusion ne bouge pas : chaque sous-lot garde ses avis sur son seul
+delta, et rien ne fusionne avant sa base (`not_blocking`).
+
+Réglage : `projects.<projet>.chained_sublots: true` dans le document du canon
+(`processus/mecanique.yaml`), lu par le lecteur strict `mechanics` (revue B de
+ameesh-dev3 : `release.projects` est la configuration d'hôte, refusée par
+`ProjectRelease.from_config`). Un projet sans ce réglage, ou un canon
+illisible, garde le comportement d'avant (#2252 : seule une base fusionnée
+libère) — le doute n'enchaîne pas.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, replace
+
+#: la clé du réglage, dans `projects.<projet>` du document du canon
+SETTING = "chained_sublots"
+#: un nom sûr à écrire en littéral SQL (projet, agent)
+_SAFE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$")
+
+
+@dataclass(frozen=True)
+class Chain:
+    """Les projets où l'enchaînement est actif, et le preneur examiné.
+
+    `taker` None : lecture de la file (le sous-lot est listé avec son
+    `chain_owner`) ; un nom : la garde de prise, qui n'exempte que les
+    prérequis portés par ce preneur."""
+    apps: tuple[str, ...]
+    taker: str | None = None
+
+    def for_taker(self, name: str | None) -> "Chain":
+        return replace(self, taker=(str(name).strip() or None) if name else None)
+
+
+def _literal(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def from_config(cfg) -> Chain | None:
+    """Le réglage lu au canon appliqué (`mechanics.configured`), ou None.
+
+    Aucun projet réglé, pas de configuration, ou un canon illisible : None —
+    la règle d'avant, plus stricte, jamais un enchaînement supposé."""
+    if cfg is None:
+        return None
+    from . import mechanics
+    try:
+        document = mechanics.configured(cfg)
+    except mechanics.MechanicsError:  # canon illisible : on n'enchaîne pas
+        return None
+    return of_document(document)
+
+
+def of_document(document) -> Chain | None:
+    """Les projets du document compilé qui portent `chained_sublots`."""
+    apps = sorted({str(item.name).strip().casefold()
+                   for item in getattr(document, "overrides", ()) or ()
+                   if getattr(item, SETTING, False) is True
+                   and _SAFE.match(str(item.name).strip())})
+    return Chain(tuple(apps)) if apps else None
+
+
+def of_apps(apps) -> Chain | None:
+    """La règle reçue à la frontière du stockage : une liste de projets
+    (JSON, transport médié compris), ou None."""
+    names = sorted({str(app).strip().casefold() for app in apps or ()
+                    if _SAFE.match(str(app).strip())})
+    return Chain(tuple(names)) if names else None
+
+
+def apps_of(cfg) -> list[str] | None:
+    """`from_config` pour la frontière du stockage : la liste, ou None."""
+    chain = from_config(cfg)
+    return list(chain.apps) if chain is not None else None
+
+
+def kwargs(cfg) -> dict:
+    """Les mots-clés de stockage du réglage : `{"chain_apps": [...]}` quand un
+    projet le porte, `{}` sinon — l'appel sans réglage reste celui d'avant."""
+    apps = apps_of(cfg)
+    return {"chain_apps": apps} if apps else {}
+
+
+def kwargs_of(document) -> dict:
+    """`kwargs` sur un document déjà lu (la prise le lit une fois, #5005)."""
+    chain = of_document(document)
+    return {"chain_apps": list(chain.apps)} if chain is not None else {}
+
+
+def resolve(cfg, chain_kw: dict | None) -> dict:
+    """Les mots-clés déjà lus par l'appelant (`{}` : sans réglage), ou, à
+    défaut (None), relus au canon de `cfg`."""
+    return kwargs(cfg) if chain_kw is None else dict(chain_kw)
+
+
+def exempt_sql(dependent: str, blocker: str, chain: Chain | None) -> str:
+    """Prédicat SQL : le prérequis `blocker` du lot `dependent` ne retient pas
+    son démarrage au titre de l'enchaînement. `false` sans réglage.
+
+    Le dépendant déclare la dépendance, son projet porte le réglage, le
+    prérequis est gelé (`qa`/`validated`) et porté par un agent ; sous une
+    garde de prise, cet agent est le preneur. `dependent` et `blocker` sont
+    des alias de `work_items`.
+
+    Revue B de mty-amh-impl-11 (4ffa95ef7) : la dépendance doit relier deux
+    sous-lots de la MÊME fonctionnalité — même projet, et un même lot parent
+    `part_of` (#4167, `work links --kind part_of`) pour les deux. Une
+    dépendance entre fonctionnalités distinctes, ou vers un autre projet,
+    attend la fusion comme avant."""
+    from . import work_lifecycle as lifecycle
+    if chain is None or not chain.apps:
+        return "false"
+    taker = ""
+    if chain.taker is not None:
+        if not _SAFE.match(chain.taker):
+            return "false"
+        taker = " AND btrim(" + blocker + ".assignee) = " + _literal(chain.taker)
+    return ("(lower(btrim(" + dependent + ".app)) IN ("
+            + ", ".join(_literal(app) for app in chain.apps) + ")"
+            " AND " + blocker + ".state IN ('" + lifecycle.QA + "', '" + lifecycle.VALIDATED + "')"
+            " AND coalesce(btrim(" + blocker + ".assignee), '') <> ''"
+            " AND left(btrim(" + blocker + ".assignee), 6) <> 'human:'"
+            + taker +
+            " AND " + frozen_sql(blocker) +
+            " AND lower(btrim(" + blocker + ".app)) = lower(btrim(" + dependent + ".app))"
+            " AND EXISTS (SELECT 1 FROM work_item_dependencies cd"
+            "  WHERE cd.work_item_id = " + dependent + ".id"
+            "    AND cd.blocker_id = " + blocker + ".id)"
+            " AND " + same_feature_sql(dependent, blocker) + ")")
+
+
+def frozen_sql(alias: str) -> str:
+    """Prédicat SQL : le lot `alias` porte un jalon `frozen` à tête non vide.
+
+    Revue B de mty-amh-impl-11 et mty-amh-docs-01 (bb539100171a) : l'état
+    `qa`/`validated` n'est pas une preuve de gel (#6066 : `work move` admet un
+    `qa` sans gel) ; sans tête gelée, il n'y a rien sur quoi empiler."""
+    return ("EXISTS (SELECT 1 FROM work_item_milestones fm"
+            " WHERE fm.work_item_id = " + alias + ".id AND fm.kind = 'frozen'"
+            "   AND coalesce(btrim(fm.sha), '') <> '')")
+
+
+def same_feature_sql(left: str, right: str) -> str:
+    """Prédicat SQL : la preuve commune de fonctionnalité — `left` et `right`
+    sont des parties (`part_of`) d'un même lot parent, ou l'un est une partie
+    de l'autre (le lot découpé en reste le premier sous-lot : ses suites,
+    `--parent-lot`, sont `part_of` de lui)."""
+    return ("(EXISTS (SELECT 1 FROM work_item_links pl"
+            "  JOIN work_item_links pr ON pr.kind = 'part_of'"
+            "   AND pr.other_id = pl.other_id"
+            " WHERE pl.kind = 'part_of'"
+            "   AND pl.work_item_id = " + left + ".id"
+            "   AND pr.work_item_id = " + right + ".id)"
+            " OR EXISTS (SELECT 1 FROM work_item_links pd"
+            " WHERE pd.kind = 'part_of'"
+            "   AND ((pd.work_item_id = " + left + ".id AND pd.other_id = " + right + ".id)"
+            "     OR (pd.work_item_id = " + right + ".id AND pd.other_id = " + left + ".id))))")
+
+
+def owner_sql(dependent: str, chain: Chain | None, not_blocking) -> str:
+    """Expression SQL : l'agent auquel le lot `dependent` est réservé — le
+    porteur de ses prérequis non fusionnés exemptés par l'enchaînement —, ou
+    NULL. `not_blocking(alias)` : le prédicat « fusionné » du noyau."""
+    if chain is None or not chain.apps:
+        return "NULL::text"
+    listing = chain.for_taker(None)
+    return ("(SELECT min(btrim(ob.assignee)) FROM work_item_dependencies od"
+            "  JOIN work_items ob ON ob.id = od.blocker_id"
+            " WHERE od.work_item_id = " + dependent + ".id"
+            "   AND NOT " + not_blocking("ob") +
+            "   AND " + exempt_sql(dependent, "ob", listing) + ")")
+
+
+def owners_count_sql(dependent: str, chain: Chain | None, not_blocking) -> str:
+    """Le nombre de porteurs distincts de ces prérequis : au-delà d'un, la
+    fonctionnalité n'a pas UN agent, et le lot attend comme avant."""
+    if chain is None or not chain.apps:
+        return "0"
+    listing = chain.for_taker(None)
+    return ("(SELECT count(DISTINCT btrim(ob.assignee)) FROM work_item_dependencies od"
+            "  JOIN work_items ob ON ob.id = od.blocker_id"
+            " WHERE od.work_item_id = " + dependent + ".id"
+            "   AND NOT " + not_blocking("ob") +
+            "   AND " + exempt_sql(dependent, "ob", listing) + ")")
+
+
+def may_take(item: dict, agent_name: str) -> bool:
+    """Un sous-lot réservé (`chain_owner`) n'est pris que par son agent."""
+    owner = (item.get("chain_owner") or "").strip()
+    return not owner or owner == str(agent_name or "").strip()

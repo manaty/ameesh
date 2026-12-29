@@ -1605,7 +1605,7 @@ class WorkItems(interface.WorkItems):
 
     def _assign_locked(self, item_id, assignee, *, current, note, actor,
                        queued_note=None, forced_note=None, take=False,
-                       ready_only=False) -> dict | None:
+                       ready_only=False, chain_apps=None) -> dict | None:
         """Corps de `assign`, dans la transaction ouverte (`self.db`) : partagé
         avec `assign_capped`, qui prend en plus le verrou consultatif de
         l'agent et compte ses lots en `build` avant d'appeler ce corps. La
@@ -1613,7 +1613,14 @@ class WorkItems(interface.WorkItems):
         dépendances (L165) et le plafond §4 sous le même verrou.
 
         `ready_only` accepte un lot `intake` ou un lot `build` RENDU à la file
-        (§4, `requeued_sql`) : ce dernier garde son état à l'attribution."""
+        (§4, `requeued_sql`) : ce dernier garde son état à l'attribution.
+
+        #11407 : `chain_apps` (réglage de projet) exempte les prérequis gelés
+        que porte le preneur `assignee` — le sous-lot suivant de SA
+        fonctionnalité ; un autre preneur reste retenu."""
+        from ... import feature_chain
+        chain = feature_chain.of_apps(chain_apps)
+        chain = chain.for_taker(assignee) if chain is not None else None
         if ready_only:
             # Même verrou que les éditions du graphe : une dépendance ne
             # peut apparaître entre le contrôle et l'attribution. Verrouiller
@@ -1647,7 +1654,7 @@ class WorkItems(interface.WorkItems):
             # `unassigned_lots` (une seule règle). Le prédicat nomme les
             # empreintes (table du module `dev`) : il est exécuté par le
             # module, sur sa connexion qualifiée (revue B1 de #7650).
-            if self._dev.start_blocked(item_id):
+            if self._dev.start_blocked(item_id, chain=chain):
                 return None
             ready_state = item["state"]
             exempted = []
@@ -1657,7 +1664,8 @@ class WorkItems(interface.WorkItems):
                 # chevauchement est journalisé sur les deux lots. Le plafond
                 # de lots en vol reste appliqué tel quel (#4818).
                 overlaps = self._footprint_overlaps(item_id, start_on=True,
-                                                    blocking_only=False)
+                                                    blocking_only=False,
+                                                    chain=chain)
                 if any(not row.get("human_wait") for row in overlaps):
                     return None
                 exempted = [row for row in overlaps if row.get("human_wait")]
@@ -1694,7 +1702,8 @@ class WorkItems(interface.WorkItems):
         return row
 
     def _footprint_overlaps(self, item_id, *, free_only=False,
-                            start_on=False, blocking_only=True) -> list[dict]:
+                            start_on=False, blocking_only=True,
+                            chain=None) -> list[dict]:
         """#4173, sous le verrou du graphe : les chevauchements de l'empreinte
         du lot avec celle d'un lot occupant de son dépôt (requête POSTÉRIEURE
         au verrou, comme le contrôle des dépendances). `free_only` : vide si
@@ -1703,7 +1712,8 @@ class WorkItems(interface.WorkItems):
         attente humaine de plus de 24 h ne fait plus retenir."""
         return self._dev._footprint_overlaps(item_id, free_only=free_only,
                                              start_on=start_on,
-                                             blocking_only=blocking_only)
+                                             blocking_only=blocking_only,
+                                             chain=chain)
 
     def _footprint_cap(self, item_id, *, free_only=False):
         """#4818, sous le verrou du graphe : `{cap, in_flight}` si le dépôt du
@@ -1856,7 +1866,7 @@ class WorkItems(interface.WorkItems):
 
     def assign_capped(self, item_id, assignee, *, current, note, actor,
                       max_build, queued_note=None, forced_note=None, take=False,
-                      ready_only=False) -> dict | None:
+                      ready_only=False, chain_apps=None) -> dict | None:
         """`assign` sous la limite d'en-cours (§4), en UNE transaction : le
         verrou consultatif de l'agent est pris AVANT le compte, puis ses lots
         en `build` sont comptés et l'assignation n'est écrite que sous le
@@ -1877,7 +1887,7 @@ class WorkItems(interface.WorkItems):
             return WorkItems(tx)._assign_locked(
                 item_id, assignee, current=current, note=note, actor=actor,
                 queued_note=queued_note, forced_note=forced_note, take=take,
-                ready_only=ready_only)
+                ready_only=ready_only, chain_apps=chain_apps)
 
     def unassign(self, item_id, *, current, note, actor, states=None) -> dict | None:
         """§4 : rend le lot à la file — l'assignation est retirée s'il a encore
@@ -4452,12 +4462,15 @@ class WorkItems(interface.WorkItems):
             "   AND starts_with(note, %s)", (float(seconds), note_prefix))
         return int(rows[0]["n"]) if rows else 0
 
-    def project_plan_rows(self, project, *, assignment_id=None):
+    def project_plan_rows(self, project, *, assignment_id=None, chain_apps=None):
         """#4174: complete open project snapshot, including every waiting lot."""
-        return self._dev.project_plan_rows(project, assignment_id=assignment_id)
+        from ... import feature_chain
+        return self._dev.project_plan_rows(project, assignment_id=assignment_id,
+                                           chain=feature_chain.of_apps(chain_apps))
 
-    def unassigned_lots(self, limit):
-        return self._dev.unassigned_lots(limit)
+    def unassigned_lots(self, limit, chain_apps=None):
+        from ... import feature_chain
+        return self._dev.unassigned_lots(limit, chain=feature_chain.of_apps(chain_apps))
 
     def review_proposals(self, limit, *, proposal_prefix, window_s=21600.0) -> list[dict]:
         """#1677 (c) : les lots en `qa` qui attendent un geste de relecture —

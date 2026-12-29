@@ -1354,6 +1354,10 @@ def lot_fits(item: dict, agent: dict, *, auditor: bool = False, card=None,
     """
     if auditor and not auditor_may_take(item, agent["name"], card):
         return False
+    # #11407 : un sous-lot enchaîné n'est pris que par l'agent de sa fonctionnalité
+    from . import feature_chain
+    if not feature_chain.may_take(item, agent.get("name")):
+        return False
     team = _lot_project(item)
     from . import projects as projects_mod
     if not team or team not in projects_mod.agent_projects(agent):   # L243: membre
@@ -1465,7 +1469,8 @@ class _HoldPlaced(Exception):
 
 def _assign_ready(db, item: dict, assignee: str, note: str, take,
                   cap: int, *, cfg=None, hold_guard: bool = False,
-                  now: float | None = None, plan_can_take=None) -> dict | None:
+                  now: float | None = None, plan_can_take=None,
+                  chain_kw: dict | None = None) -> dict | None:
     """La prise conditionnelle d'un élément prêt (`assign_capped`,
     `ready_only`), ou None s'il a été pris, bloqué, ou si l'agent a atteint
     le plafond §4 entre-temps.
@@ -1490,8 +1495,14 @@ def _assign_ready(db, item: dict, assignee: str, note: str, take,
     externe (`external_release_blocked`) — une levée arrivée depuis la
     sélection annule l'attribution, comme un hold."""
     st = storage.of(db)
+    from . import feature_chain
     args = dict(current=None, note=note, actor=SENDER, max_build=cap,
                 take=take, ready_only=True)
+    # #11407 : la garde sous verrou relit l'enchaînement pour CE preneur ; le
+    # mot-clé n'est passé qu'au réglage actif (contrat inchangé sinon).
+    # `chain_kw` : le réglage déjà lu par le passage (#5005), sinon relu.
+    chain_kw = feature_chain.resolve(cfg, chain_kw)
+    args.update(chain_kw)
     try:
         if not hold_guard or storage.is_remote(db):
             return st.work.assign_capped(int(item["id"]), assignee, **args)
@@ -1505,7 +1516,8 @@ def _assign_ready(db, item: dict, assignee: str, note: str, take,
                         raise _HoldPlaced
                     from . import project_plan
                     if not project_plan.assignment_ready(tx, item, done, cfg=cfg, now=now,
-                                                         can_take=plan_can_take):
+                                                         can_take=plan_can_take,
+                                                         chain_kw=chain_kw):
                         raise _HoldPlaced
             return done
     except _HoldPlaced:
@@ -1802,23 +1814,35 @@ def auto_take(cfg, db, *, now: float | None = None, idle_s: float = DEFAULT_TAKE
     lot_room = 0
     if lot_idle_s > 0 and lot_max_per_hour > 0:
         lot_room = lot_place()
+    # #11407 : un projet au réglage `chained_sublots` offre aussi le sous-lot
+    # suivant d'une fonctionnalité, réservé à son agent (`chain_owner`).
+    from . import feature_chain
+    # #5005 : le réglage est lu au document de la prise, à la première prise
+    # tentée ; d'ici là, la file est lue sans lui et les sous-lots enchaînés
+    # s'y ajoutent ensuite (`chained_lots`).
     lots = st.work.unassigned_lots(None) if lot_room > 0 else []
+    listed = {int(item["id"]) for item in lots}
     # #4174: read the full candidate queue before phase filtering: a lower
     # priority bug beyond the former 200-row window must remain dispatchable.
     # un lot tout juste créé va sans doute être confié : on lui laisse le temps
     today = time.strftime("%Y-%m-%d", time.localtime(now))
-    lots = [item for item in lots
-            if lot_takeable(item, today, now=now)
-            and now - float(item.get("created_ts") or now) >= LOT_MIN_AGE_S]
-    # #8375 : une réservation externe levée (fenêtre de clôture, ou preuve de
-    # livraison) écarte le lot de la prise ; le pilote clôt ou confie.
-    released = external_release_blocked(db, lots, now=now)
-    if released:
-        lots = [item for item in lots if int(item["id"]) not in released]
+
+    def startable(rows) -> list:
+        rows = [item for item in rows
+                if lot_takeable(item, today, now=now)
+                and now - float(item.get("created_ts") or now) >= LOT_MIN_AGE_S]
+        # #8375 : une réservation externe levée (fenêtre de clôture, ou preuve
+        # de livraison) écarte le lot de la prise ; le pilote clôt ou confie.
+        released = external_release_blocked(db, rows, now=now)
+        if released:
+            rows = [item for item in rows if int(item["id"]) not in released]
+        return rows
+
+    lots = startable(lots)
     from . import project_plan
     plan_snapshots = {}
     lots = project_plan.eligible(db, lots, cfg=cfg, now=now, phase=False,
-                                 snapshots=plan_snapshots)
+                                 snapshots=plan_snapshots, chain_kw={})
     room = 0
     if idle_s > 0 and max_per_hour > 0:
         room = int(max_per_hour) - st.work.auto_takes_since(TAKE_WINDOW_S, AUTO_TAKE_NOTE)
@@ -1843,7 +1867,18 @@ def auto_take(cfg, db, *, now: float | None = None, idle_s: float = DEFAULT_TAKE
                     if out_of_reach.get(int(item["id"]), 0) < OUT_OF_REACH_RETURNS]
             queue = [item for item in queue
                      if out_of_reach.get(int(item["id"]), 0) < OUT_OF_REACH_RETURNS]
-    if not lots and not queue:
+    # #11407 : un sous-lot enchaîné n'a de preneur que l'agent dont les lots
+    # attendent les autres (son prérequis gelé, en revue ou à fusionner) ;
+    # sans un tel agent au repos, le passage ne lit ni le canon ni la file
+    # enchaînée (#5005).
+    may_chain = False
+    if lot_room > 0:
+        listing = st.operations.listing() if listing is None else listing
+        may_chain = any(row.get("assigned_lot_id") is not None
+                        and sous_utilisation.free_of_lots(row, waiting_free=True)
+                        and (agents is None or row.get("name") in agents)
+                        for row in listing)
+    if not lots and not queue and not may_chain:
         # #1677 (c) : même sans lot prenable, un lot en qa sans verdict (ou à
         # correction due) peut occuper un agent au repos — la sonde est bon
         # marché, le reste du passage ne se paie que s'il y a de quoi proposer.
@@ -1865,7 +1900,8 @@ def auto_take(cfg, db, *, now: float | None = None, idle_s: float = DEFAULT_TAKE
     if not dry_run and (lots or queue):
         from . import take_refusals
         try:
-            if take_refusals.wake_deadline(cfg, db, now=now, listing=listing):
+            if take_refusals.wake_deadline(cfg, db, now=now, listing=listing,
+                                           chain_kw={}):
                 listing = st.operations.listing()
         except Exception:  # noqa: BLE001 - l'échéance ne fait pas tomber la prise
             pass
@@ -1908,13 +1944,24 @@ def auto_take(cfg, db, *, now: float | None = None, idle_s: float = DEFAULT_TAKE
 
     take_documents = []
 
-    def take_allowed(row) -> bool:
+    def take_document():
         # #5005 : lecture au même point que cap(), à la première prise
         # tentée ; aucun accès pour un passage vide ou un simple avis.
         if not take_documents:
             from . import mechanics
             take_documents.append(mechanics.configured(cfg))
-        document = take_documents[0]
+        return take_documents[0]
+
+    chains: list = []
+
+    def chain_kw() -> dict:
+        """#11407 : le réglage `chained_sublots`, lu au document de la prise."""
+        if not chains:
+            chains.append(feature_chain.kwargs_of(take_document()))
+        return chains[0]
+
+    def take_allowed(row) -> bool:
+        document = take_document()
         from .review_lot import family_of
         return family_of(row.get("harness"), document.families) not in (
             document.auto_take_excluded_families(now))
@@ -1959,7 +2006,7 @@ def auto_take(cfg, db, *, now: float | None = None, idle_s: float = DEFAULT_TAKE
             orchestras = sous_utilisation.orchestrators(cfg, db, listing)
         except Exception:
             orchestras = []
-    if lots:
+    if lots or may_chain:
         # #8384 : la prise automatique (L165) ne confie aucun lot d'équipe à un
         # agent dont l'hôte à adaptateur est dans une fenêtre ouverte ou
         # imminente (#8443 : drainage, retour fermé, retrait automatique dû ;
@@ -1990,19 +2037,37 @@ def auto_take(cfg, db, *, now: float | None = None, idle_s: float = DEFAULT_TAKE
         # garde son périmètre et n'offre jamais ce repli à son orchestrateur —
         # le repli ne vaut que pour les appels centraux (`agents is None`).
         taker_count = len(pool)
-        if lots and agents is None:
+        if (lots or may_chain) and agents is None:
             seen = {row["name"] for row in pool}
             pool += [row for row in candidates(lot_idle_s, skip=(), waiting_free=True)
                      if row["name"] not in seen and takes_team_lot(row)]
         for index, row in enumerate(pool):
             fallback = index >= taker_count
             # #804 : place relue avant chaque prise (compteur partagé)
-            if not lots or len(taken) >= lot_room or lot_place() <= 0:
+            if (not lots and (chains or not may_chain)) \
+                    or len(taken) >= lot_room or lot_place() <= 0:
                 break
             if not within_budget(row):
                 continue
             if not take_allowed(row):
                 continue
+            if not chains and chain_kw():
+                # #11407 : première prise tentée, réglage actif — la file
+                # enchaînée ajoute les sous-lots réservés à leur agent, avec
+                # les mêmes filtres ; le plan est relu sous le réglage.
+                extra = startable([item for item in st.work.unassigned_lots(None, **chain_kw())
+                                   if int(item["id"]) not in listed])
+                if extra:
+                    back = spontaneous_returns(st.work, [item["id"] for item in extra])
+                    extra = [item for item in extra
+                             if back.get(int(item["id"]), 0) < OUT_OF_REACH_RETURNS]
+                plan_snapshots.clear()
+                lots = project_plan.eligible(db, lots + extra, cfg=cfg, now=now, phase=False,
+                                             snapshots=plan_snapshots, chain_kw=chain_kw())
+                dir_notes = _DirNotes(st.work, [item["id"] for item in lots]
+                                               + [item["id"] for item in queue])
+            if not lots:
+                break
             # §4 canon : plafond de lots en build par agent — la prise
             # automatique refuse au-delà (le témoin concurrent est dans
             # le stockage : `assign_capped` recompte sous le verrou de l'agent)
@@ -2030,7 +2095,7 @@ def auto_take(cfg, db, *, now: float | None = None, idle_s: float = DEFAULT_TAKE
 
             agent_lots = project_plan.eligible(db, lots, cfg=cfg, now=now,
                                                can_take=lambda item: plan_can_take(item, note=True),
-                                               snapshots=plan_snapshots)
+                                               snapshots=plan_snapshots, chain_kw=chain_kw())
             for item in agent_lots:
                 if not lot_fits(item, agent, auditor=row["name"] in auditors,
                                 card=auditors.get(row["name"]), others=listing, db=db):
@@ -2067,7 +2132,8 @@ def auto_take(cfg, db, *, now: float | None = None, idle_s: float = DEFAULT_TAKE
                     done = _assign_ready(db, item, check["assignee"], note,
                                          work.takes_rule(check), cap(),
                                          cfg=cfg, hold_guard=True, now=now,
-                                         plan_can_take=plan_can_take)
+                                         plan_can_take=plan_can_take,
+                                         chain_kw=chain_kw())
                 except storage.PendingLot:
                     break                   # le lot reste à l'agent suivant
                 if done is None:
@@ -2203,7 +2269,8 @@ def auto_take(cfg, db, *, now: float | None = None, idle_s: float = DEFAULT_TAKE
             try:
                 done = _assign_ready(db, item, check["assignee"], note,
                                      work.takes_rule(check), cap(),
-                                     cfg=cfg, hold_guard=True, now=now)
+                                     cfg=cfg, hold_guard=True, now=now,
+                                     chain_kw=chain_kw())
             except storage.PendingLot:
                 break                       # #540 : l'élément reste au suivant
             if done is None:

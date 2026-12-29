@@ -88,18 +88,22 @@ def _wakeable(row: dict) -> bool:
             and (row.get("mode") or "execute") == "execute")
 
 
-def _unassigned(db) -> list[dict]:
+def _unassigned(db, cfg=None, chain_kw=None) -> list[dict]:
     """Les lots et paniers sans assigné, avec leur ligne complète.
 
     `unassigned_lots` ne rend que les éléments dont les dépendances et
     l'empreinte sont satisfaites : les éléments bloqués, justement ceux que le
     journal doit nommer, sont relus par `open_lots_activity` puis par
     `work.get`. Un lot `improvement` est un panier : il vient de la file.
+    #11407 : même réglage `chained_sublots` que la prise ; un sous-lot
+    enchaîné y porte son `chain_owner` ; `chain_kw` : le réglage déjà lu par
+    l'appelant (la prise, #5005), sinon relu.
     """
-    from . import storage
+    from . import feature_chain, storage
     st = storage.of(db)
     takeable = {int(item["id"]): dict(item)
-                for item in st.work.unassigned_lots(None) or ()}
+                for item in st.work.unassigned_lots(
+                    None, **feature_chain.resolve(cfg, chain_kw)) or ()}
     out: list[dict] = []
     seen: set[int] = set()
     for row in st.operations.open_lots_activity(None) or ():
@@ -274,6 +278,11 @@ def _reason(ctx: _Context, item: dict, kind: str, holds, waits, footprint) -> tu
     if ctx.backlog._hold_blocks(item, holds.get(ident), ctx.now):
         return "hold", "hold de pilote encore vivant", [], []
     wait = waits.get(ident)
+    # #11407 : un sous-lot enchaîné (`chain_owner`) n'attend plus la fusion de
+    # ses prérequis gelés : son motif est celui de son seul preneur (occupé,
+    # endormi…), lu par les candidats (`lot_fits`).
+    if wait and wait.get("what") == "dependency" and (item.get("chain_owner") or "").strip():
+        wait = None
     if wait:
         if wait.get("what") == "dependency":
             return ("prerequisite", "attend %s" % ", ".join(
@@ -389,7 +398,7 @@ def rest_untakeable(db, items, *, now: float | None = None,
 
 
 def explain(cfg, db, *, now: float | None = None, listing: list | None = None,
-            min_age: float = 0.0) -> list[dict]:
+            min_age: float = 0.0, chain_kw: dict | None = None) -> list[dict]:
     """Les éléments sans assigné, avec le motif du refus de L165.
 
     Rend `[{id, kind, title, state, team, age_s, reason, detail, eligible,
@@ -402,7 +411,7 @@ def explain(cfg, db, *, now: float | None = None, listing: list | None = None,
     st = storage.of(db)
     if listing is None:
         listing = st.operations.listing()
-    entries = _unassigned(db)
+    entries = _unassigned(db, cfg, chain_kw)
     if not entries:
         return []
     ctx = _Context(cfg, db, listing, now)
@@ -952,7 +961,8 @@ def orchestration_names(orchestras) -> list[str]:
 
 
 def wake_deadline(cfg, db, *, now: float | None = None, listing: list | None = None,
-                  min_age: float = TAKE_DEADLINE_S) -> list[dict]:
+                  min_age: float = TAKE_DEADLINE_S,
+                  chain_kw: dict | None = None) -> list[dict]:
     """L'échéance : un élément démarrable sans assigné depuis plus de
     `min_age` alors que des agents éligibles dorment réveille ces agents.
 
@@ -966,7 +976,8 @@ def wake_deadline(cfg, db, *, now: float | None = None, listing: list | None = N
     st = storage.of(db)
     if listing is None:
         listing = st.operations.listing()
-    rows = [row for row in explain(cfg, db, now=now, listing=listing, min_age=min_age)
+    rows = [row for row in explain(cfg, db, now=now, listing=listing, min_age=min_age,
+                                   chain_kw=chain_kw)
             if row["reason"] == "asleep" and row["startable"]]
     out = []
     for row in rows:
@@ -1035,7 +1046,7 @@ def wake_human_holds(cfg, db, *, now: float | None = None,
     st = storage.of(db)
     if listing is None:
         listing = st.operations.listing()
-    entries = _unassigned(db)
+    entries = _unassigned(db, cfg)
     if not entries:
         return []
     items = [entry["item"] for entry in entries]
