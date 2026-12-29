@@ -19161,6 +19161,7 @@ class Runner:
             while not self.stop.is_set():
                 self.harness_versions_once()
                 self.runner_venv_once()
+                self.component_probe_once()
                 if self.stop.wait(self.VERSIONS_WAKE_S):
                     return
 
@@ -20785,6 +20786,31 @@ class Runner:
             return versions_mod.probe_and_record(db, self.host, served)
         except Exception as exc:  # never fatal for the runner
             log_async("harness versions: not read (%s)" % type(exc).__name__)
+            return None
+        finally:
+            if db is not None:
+                try:
+                    db.close()
+                except Exception:
+                    pass
+
+    @migrations.writer_tick(on_admission_error=_background_admission_error)
+    def component_probe_once(self, now: float | None = None) -> bool | None:
+        """#11377 : publie la sonde locale des composants d'un hôte hors de la
+        séquence staging (l'hôte du contrôleur), au réveil du fil des
+        versions ; ``publish_probe`` n'écrit qu'au changement ou au plus tard
+        après ``PROBE_REPORT_S``. Les hôtes de la séquence la publient par
+        leur passage ``--reconcile`` : rien ici. Jamais fatal."""
+        if getattr(self, "mediated", False):
+            return None
+        from . import component_report
+        db = None
+        try:
+            from .scoped_db import ScopedDb
+            db = ScopedDb(self.cfg, family="runner.scoped.component_probe")
+            return component_report.publish_local(db, self.cfg, now=now)
+        except Exception as exc:  # never fatal for the runner
+            log_async("component probe: not published (%s)" % type(exc).__name__)
             return None
         finally:
             if db is not None:

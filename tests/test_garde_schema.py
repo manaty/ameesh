@@ -419,7 +419,7 @@ class BackgroundAdmissionTest(unittest.TestCase):
         names = ('resource_once', 'balance_once', 'harness_versions_once',
                  'housekeeping_once', 'notify_health_once', 'branch_sweep_once',
                  'account_claims_once', 'canon_sync_once', 'host_release_once',
-                 'runner_venv_once')
+                 'runner_venv_once', 'component_probe_once')
         process = object.__new__(runner.Runner)
         process.db = object()
         for name in names:

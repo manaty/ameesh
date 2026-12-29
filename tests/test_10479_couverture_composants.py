@@ -269,6 +269,9 @@ class SondesPubliees(unittest.TestCase):
         text = (ROOT / "src" / "ameesh" / "component_report.py").read_text()
         self.assertIn("publish=args.reconcile and not args.dry_run", text)
         self.assertEqual(1, text.count("publish_probe(events, probe_payload("))
+        # #11377 : seule autre publication, celle d'un hôte hors séquence
+        self.assertEqual(2, text.count("publish_probe("
+                                       ) - text.count("def publish_probe("))
 
 
 if __name__ == "__main__":

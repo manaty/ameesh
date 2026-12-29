@@ -319,6 +319,11 @@ class Registry:
     def names(self) -> tuple[str, ...]:
         return tuple(component.name for component in self.components)
 
+    def host_classes(self) -> frozenset[str]:
+        """#11377 : les classes d'hôtes que nomme au moins un composant."""
+        return frozenset(value for component in self.components
+                         for value in component.host_classes)
+
     def for_host_class(self, host_class: str) -> tuple[Component, ...]:
         return tuple(component for component in self.components
                      if host_class in component.host_classes)

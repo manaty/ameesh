@@ -79,7 +79,9 @@ alike); the insertion emits `pg_notify('ameesh_events', id)`. Types:
   staging.components.probe  the local component probe published by the periodic
                        staging-components pass of a host (#10479, written by
                        `component_report.publish_probe`; read back by the other
-                       hosts of the component report)
+                       hosts of the component report); a host outside the
+                       staging sequence publishes it from its agent executor
+                       (#11377, `component_report.publish_local`)
   runner.venv          the venv an agent executor process was launched from
                        (host, runner, agents, running), republished when it changes or
                        every 30 min (#11347, written by `Runner.runner_venv_once`;
