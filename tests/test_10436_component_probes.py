@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -483,9 +484,16 @@ class RegistryDataSourceTest(unittest.TestCase):
     def test_component_probes_has_no_root_or_mesh_transport(self):
         source = Path(cp.__file__).read_text(encoding="utf-8")
         for marker in ("from . import db", "from .db", "psycopg",
-                       "shell=True", "/proc/", "sudo ", "ssh "):
+                       "shell=True", "/environ", "\"environ\"", "sudo ",
+                       "ssh "):
             with self.subTest(marker=marker):
                 self.assertNotIn(marker, source)
+        # #11347 : la preuve `process` ne lit de /proc que la ligne de
+        # commande du MainPID, jamais son environnement ni sa mémoire
+        self.assertEqual({"cmdline"}, set(re.findall(
+            r'os\.path\.join\(str\(proc_root\), str\(int\(pid\)\), "(\w+)"\)',
+            source)))
+        self.assertEqual(1, source.count("os.path.join(str(proc_root)"))
 
 
 if __name__ == "__main__":

@@ -27,6 +27,14 @@ La sonde d'un composant ``fingerprint`` n'est jamais exécutée non plus : le
 dernier argument de l'argv déclaré donne le chemin du fichier posé, que ce
 module lit directement. Les autres sondes suivent leur argv déclaré.
 
+Preuve ``process`` (#11347) : l'argv déclaré rend le MainPID d'une unité
+utilisateur (``systemctl --user show --property=MainPID --value <unité>``) ;
+ce module lit ensuite ``/proc/<pid>/cmdline``, en lecture seule et bornée.
+L'identité est le venv **lancé**, pas le lien installé : un rattrapage qui
+bascule le lien sans relancer l'unité reste visible en retard. Une unité
+arrêtée (MainPID 0), un processus disparu ou lancé par le lien ``venv`` sont
+``non-concluant``.
+
 Les lignes du doctor sont bornées et ne portent aucune donnée brute d'erreur :
 un diagnostic ne casse jamais le doctor et ne change pas son verdict.
 """
@@ -66,7 +74,11 @@ GIT_ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "LC_ALL": "C",
 HOST_CLASS_BY_KIND = {"agents": "agents", "server": "serveur",
                       "workstation": "poste"}
 #: Classes connues du registre, aussi utilisées comme étiquettes de repli.
-HOST_CLASSES = tuple(sorted(set(HOST_CLASS_BY_KIND.values())))
+#: #11347 : l'hôte du contrôleur est hors de la séquence staging, sans
+#: ``staging.kind`` ; sa fiche le nomme par étiquette.
+HOST_CLASSES = tuple(sorted(set(HOST_CLASS_BY_KIND.values()) | {"controleur"}))
+#: #11347 : la ligne de commande d'un processus est courte ; au-delà, illisible.
+MAX_CMDLINE_BYTES = 64 * 1024
 
 #: Un tag de release : vX.Y.Z, sans zéro de tête (même grammaire que R3).
 RELEASE_TAG = re.compile(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
@@ -130,6 +142,37 @@ def _inconclusive(component: dc.Component, reason: str, **fields) -> ProbeReadin
                         reason=_bounded(reason), **fields)
 
 
+def _probe_output(component: dc.Component, *, run=subprocess.run,
+                  env=None) -> tuple[str | None, str]:
+    """(sortie, raison) de l'argv fixe déclaré : sans shell, borné."""
+    if not component.probe:
+        return None, "sonde absente"
+    if component.proof not in dc.PROOFS:
+        return None, "preuve inconnue"
+    try:
+        result = run(list(component.probe), shell=False,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                     stderr=subprocess.DEVNULL, timeout=PROBE_TIMEOUT_S,
+                     check=False, cwd="/", env=dict(env or PROBE_ENV))
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return None, "sonde en échec (%s)" % type(exc).__name__
+    if result.returncode != 0:
+        return None, "sonde en échec (code %s)" % result.returncode
+    output = result.stdout
+    if output is None:
+        return None, "sonde sans sortie"
+    if isinstance(output, bytes):
+        try:
+            output = output.decode("utf-8")
+        except UnicodeDecodeError:
+            return None, "sortie illisible (encodage)"
+    if not isinstance(output, str):
+        return None, "sortie illisible"
+    if len(output) > MAX_PROBE_OUTPUT:
+        return None, "sortie trop longue (%d octets)" % len(output)
+    return output, ""
+
+
 def run_probe(component: dc.Component, *, run=subprocess.run) -> ProbeReading:
     """Exécute l'argv fixe déclaré et normalise sa sortie selon ``proof``.
 
@@ -138,39 +181,66 @@ def run_probe(component: dc.Component, *, run=subprocess.run) -> ProbeReading:
     ``non-concluant`` : la valeur d'une sonde qui n'a pas répondu n'existe
     pas.
     """
-    if not component.probe:
-        return _inconclusive(component, "sonde absente")
-    if component.proof not in dc.PROOFS:
-        return _inconclusive(component, "preuve inconnue")
-    try:
-        result = run(list(component.probe), shell=False,
-                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                     stderr=subprocess.DEVNULL, timeout=PROBE_TIMEOUT_S,
-                     check=False, cwd="/", env=dict(PROBE_ENV))
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        return _inconclusive(component, "sonde en échec (%s)"
-                            % type(exc).__name__)
-    if result.returncode != 0:
-        return _inconclusive(component, "sonde en échec (code %s)"
-                            % result.returncode)
-    output = result.stdout
+    output, reason = _probe_output(component, run=run)
     if output is None:
-        return _inconclusive(component, "sonde sans sortie")
-    if isinstance(output, bytes):
-        try:
-            output = output.decode("utf-8")
-        except UnicodeDecodeError:
-            return _inconclusive(component, "sortie illisible (encodage)")
-    if not isinstance(output, str):
-        return _inconclusive(component, "sortie illisible")
-    if len(output) > MAX_PROBE_OUTPUT:
-        return _inconclusive(component, "sortie trop longue (%d octets)"
-                            % len(output))
+        return _inconclusive(component, reason)
     identity = dc.normalize_identity(component.proof, output)
     if identity is None:
         return _inconclusive(component, "sortie illisible", output=output)
     return ProbeReading(component.name, component.proof, identity=identity,
                         output=output)
+
+
+def _user_probe_env() -> dict:
+    """L'environnement d'une sonde ``systemctl --user`` : son dossier
+    d'exécution en plus, jamais l'environnement hérité."""
+    env = dict(PROBE_ENV)
+    env["XDG_RUNTIME_DIR"] = "/run/user/%d" % os.getuid()
+    return env
+
+
+def read_cmdline(pid: int, *, proc_root="/proc",
+                 limit: int = MAX_CMDLINE_BYTES) -> tuple[list[str] | None, str]:
+    """(arguments, raison) d'un processus, lus en lecture seule et bornés."""
+    path = os.path.join(str(proc_root), str(int(pid)), "cmdline")
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read(limit + 1)
+    except OSError as exc:
+        return None, "processus illisible (%s)" % type(exc).__name__
+    if not data:
+        return None, "processus sans ligne de commande"
+    if len(data) > limit:
+        return None, "ligne de commande trop longue"
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, "ligne de commande illisible (encodage)"
+    return [arg for arg in text.split("\0") if arg], ""
+
+
+def probe_process(component: dc.Component, *, run=subprocess.run,
+                  proc_root="/proc") -> ProbeReading:
+    """#11347 : le venv lancé par le MainPID que rend la sonde déclarée."""
+    output, reason = _probe_output(component, run=run, env=_user_probe_env())
+    if output is None:
+        return _inconclusive(component, reason)
+    value = output.strip()
+    if not value.isdigit():
+        return _inconclusive(component, "MainPID illisible")
+    pid = int(value)
+    if pid <= 0:
+        return _inconclusive(component, "unité arrêtée (MainPID 0)")
+    args, reason = read_cmdline(pid, proc_root=proc_root)
+    if args is None:
+        return _inconclusive(component, reason)
+    text = "\n".join(args)
+    identity = dc.normalize_identity(component.proof, text)
+    if identity is None:
+        return _inconclusive(component, "processus sans venv-<sha> lancé",
+                             output=text)
+    return ProbeReading(component.name, component.proof, identity=identity,
+                        output=text)
 
 
 def _call_name(node) -> str | None:
@@ -428,13 +498,17 @@ def _installed_path(component: dc.Component) -> str | None:
 
 def probe_component(component: dc.Component, *, repo=None,
                     run=subprocess.run, cache=None,
-                    helper_reader=read_helper) -> ProbeReading:
+                    helper_reader=read_helper,
+                    proc_root="/proc") -> ProbeReading:
     """L'identité observée d'un composant sur cet hôte, ou son doute.
 
     Un composant ``fingerprint`` posé par un geste root est lu statiquement :
     sa sonde (``sha256sum``) n'est pas lancée, le fichier est ouvert en
     lecture seule. Sa version est le tag de release qui porte l'empreinte.
+    Un composant ``process`` est lu sur le processus lancé (#11347).
     """
+    if component.proof == "process":
+        return probe_process(component, run=run, proc_root=proc_root)
     if component.proof == "fingerprint" and component.placement == "root":
         path = _installed_path(component)
         if path is None:
