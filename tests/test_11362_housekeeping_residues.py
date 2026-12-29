@@ -2,6 +2,7 @@
 """User residue measurements must not remove harness-owned databases."""
 import os
 import json
+import stat
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -11,6 +12,36 @@ from ameesh import housekeeping
 
 
 class ResidueMeasurements(unittest.TestCase):
+    def test_many_session_files_produce_bounded_log_data(self):
+        with tempfile.TemporaryDirectory() as home:
+            root = os.path.join(home, '.codex', 'sessions')
+            os.makedirs(root)
+            info = SimpleNamespace(st_mode=stat.S_IFREG)
+            identifiers = [f'{i:08x}-0000-0000-0000-000000000000' for i in range(2000)]
+            bindings = [{'session_id': ident, 'work_item_id': i}
+                        for i, ident in enumerate(identifiers)]
+
+            def files(path, **kwargs):
+                if path == root:
+                    for i, ident in enumerate(identifiers):
+                        yield os.path.join(root, 'rollout-date-' + ident + '.jsonl'), i + 1, 100, info
+
+            cfg = SimpleNamespace(state_dir=os.path.join(home, 'state'))
+            policy = housekeeping.Policy(tmp_root=os.path.join(home, 'tmp'),
+                                         cache_root=os.path.join(home, 'cache'))
+            with mock.patch.dict(os.environ, {'HOME': home}), mock.patch.object(housekeeping, '_files', files):
+                measurement = housekeeping.measure(cfg, policy, session_bindings=bindings)
+            row = measurement['session_residue']['codex']
+            self.assertEqual(row['files'], 2000)
+            self.assertEqual(row['bytes'], sum(range(1, 2001)))
+            self.assertEqual(len(row['entries']), 10)
+            self.assertEqual(row['entries'][0]['bytes'], 2000)
+            self.assertEqual(row['entries_omitted'], 1990)
+            self.assertEqual(len(row['lots']), 20)
+            self.assertEqual(row['lots_omitted'], 1980)
+            # The measurement is inserted into the housekeeping log's data.
+            self.assertLess(len(json.dumps(dict(measurement, orphans=0))), 12000)
+
     def test_rootless_docker_root_is_only_measured(self):
         with tempfile.TemporaryDirectory() as root:
             path = os.path.join(root, 'cache')

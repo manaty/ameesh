@@ -5431,6 +5431,7 @@ def measure(cfg, policy: Policy, budget: PassBudget | None = None,
         rows = _files(root, limit=10000, state=state, budget=budget, collect_links=False)
         count, total, oldest = 0, 0, None
         files = []
+        lot_totals = {}
         for path, size, mtime, info in rows:
             if not stat.S_ISREG(info.st_mode):
                 continue
@@ -5447,12 +5448,21 @@ def measure(cfg, policy: Policy, budget: PassBudget | None = None,
                                   relative[-1])
                 ident = match.group(1) if match else None
             lots = session_lots.get(ident, set())
+            lot = next(iter(lots)) if len(lots) == 1 else None
+            if lot is not None:
+                aggregate = lot_totals.setdefault(lot, {"lot": lot, "bytes": 0, "files": 0})
+                aggregate["bytes"] += size
+                aggregate["files"] += 1
             files.append({"path": path, "bytes": size, "mtime": mtime,
-                          "session_id": ident,
-                          "lot": next(iter(lots)) if len(lots) == 1 else None})
+                          "session_id": ident, "lot": lot})
+            files.sort(key=lambda entry: (-entry["bytes"], entry["path"]))
+            del files[10:]
+        ranked_lots = sorted(lot_totals.values(), key=lambda row: (-row["bytes"], str(row["lot"])))
         sessions[name] = {"path": root, "bytes": total, "files": count,
                           "oldest_mtime": oldest, "partial": bool(state.get("truncated")),
-                          "entries": files}
+                          "entries": files, "entries_omitted": max(0, count - len(files)),
+                          "lots": ranked_lots[:20],
+                          "lots_omitted": max(0, len(ranked_lots) - 20)}
     system = resources_mod.fs_usage(resources_mod.system_tmp())
     fraction = resources_mod.tmpfs_fraction(system)
     shm = resources_mod.tmpfs_usage(resources_mod.system_shm())
@@ -8692,6 +8702,13 @@ def print_report(report: dict) -> None:
                   (name, _fmt(row["bytes"]), row["files"], age, row["path"]))
             if row.get("partial"):
                 print("    inventory incomplete")
+            if row.get("entries_omitted"):
+                print("    %d additional files omitted" % row["entries_omitted"])
+            for lot in row.get("lots", ()):
+                print("    lot %s: at least %s (%d files)" %
+                      (lot["lot"], _fmt(lot["bytes"]), lot["files"]))
+            if row.get("lots_omitted"):
+                print("    %d additional lots omitted" % row["lots_omitted"])
             for entry in row.get("entries", ()):
                 age = fmt_idle(max(0, time.time() - entry["mtime"]))
                 print("    %s (%s; age %s; session %s; lot %s)" %
