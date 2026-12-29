@@ -143,85 +143,42 @@ if __name__ == "__main__":
     unittest.main()
 
 
-# --- porte de staging ----------------------------------------------------------
+# --- porte de staging (canon §17.5) -------------------------------------------
 
 import hashlib  # noqa: E402
 
 from ameesh import staging_migrations as sm  # noqa: E402
 
-MIGRATION = "supabase/migrations/0042_rename.sql"
-RESTORE = "supabase/migrations/0042_rename_restore.sql"
-TEST = "tests/test_0042_restore.py"
-COVERED = {"covered": True, "decision": 9001, "programme": "t1", "feature": "paiement"}
-
-
-def policy(declarations):
-    return dict(sm.load_policy(), declarations=declarations)
+MIGRATION = "supabase/migrations/0042_change.sql"
+RESTORE = "supabase/migrations/0042_change_restore.sql"
 
 
 class StagingGateTest(unittest.TestCase):
-    def gate(self, sql, *, cover=COVERED, declaration=None, files=None):
+    """La signature couvre les migrations additives, que la porte admet déjà
+    sans décision propre ; une migration seulement réversible, ou qui réécrit
+    des données ou retire un droit, garde sa décision propre."""
+
+    def gate(self, sql):
         data = sql.encode()
-        entry = {"checksum": hashlib.sha256(data).hexdigest(), "lot": 77,
-                 "reversible": True, "restore": RESTORE, "restore_test": TEST}
-        entry.update(declaration or {})
-        tree = {RESTORE: b"alter table t rename column b to a;",
-                TEST: ("apply %s then %s and compare the schema"
-                       % (MIGRATION.rsplit("/", 1)[1], RESTORE.rsplit("/", 1)[1])).encode()}
-        tree.update(files or {})
-        seen = []
-
-        def programme_cover(lot):
-            seen.append(lot)
-            return cover
-
-        result = sm.check(MIGRATION, data, policy({MIGRATION: entry}),
-                          read_file=lambda p: tree.get(p, b""),
-                          signed_decision=lambda *a, **k: False,
-                          programme_cover=programme_cover)
-        return result, seen
-
-    def refused(self, sql, pattern, **kw):
-        with self.assertRaisesRegex(sm.Refused, pattern):
-            self.gate(sql, **kw)
-
-    def test_reversible_migration_of_a_covered_lot_passes(self):
-        result, seen = self.gate("alter table t rename column a to b;")
-        self.assertEqual(result.programme["decision"], 9001)
-        self.assertEqual(seen, [77])
-
-    def test_rewritten_data_keeps_the_own_decision(self):
-        self.refused("update t set a = 1;", "not reversible.*rewrites")
-
-    def test_right_removed_on_an_existing_object_keeps_the_own_decision(self):
-        self.refused("revoke select on t from anon;", "not reversible.*rights")
-
-    def test_grant_on_an_existing_object_keeps_the_own_decision(self):
-        self.refused("alter table t rename column a to b; grant select on t to anon;",
-                     "grants on an object not created here")
-
-    def test_lot_outside_the_list_or_past_deadline_is_not_covered(self):
-        for reason in ("lot is not attached to a listed feature",
-                       "no valid signed programme for acme"):
-            with self.subTest(reason):
-                self.refused("alter table t rename column a to b;", "not covered",
-                             cover={"covered": False, "reason": reason})
-
-    def test_declaration_must_prove_the_restore_and_its_test(self):
-        sql = "alter table t rename column a to b;"
-        self.refused(sql, "reversible: true", declaration={"reversible": None})
-        self.refused(sql, "restore.sql required", files={RESTORE: b""})
-        self.refused(sql, "restore_test", files={TEST: b"an unrelated test"})
-
-    def test_without_programme_reader_the_gate_is_unchanged(self):
-        data = b"alter table t rename column a to b;"
-        declared = policy({MIGRATION: {
+        policy = dict(sm.load_policy(), declarations={MIGRATION: {
             "checksum": hashlib.sha256(data).hexdigest(), "lot": 77,
-            "reversible": True, "restore": RESTORE, "restore_test": TEST}})
-        with self.assertRaises(sm.Refused) as caught:
-            sm.check(MIGRATION, data, declared, read_file=lambda p: b"x",
-                     signed_decision=lambda *a, **k: False)
-        self.assertNotIn("programme", str(caught.exception))
+            "restore": RESTORE}})
+        return sm.check(MIGRATION, data, policy,
+                        read_file=lambda p: b"alter table t rename column b to a;",
+                        signed_decision=lambda *a, **k: False)
+
+    def test_additive_migration_needs_no_own_decision(self):
+        self.assertEqual(self.gate("create table t2 (id bigint primary key);").kind,
+                         "additive")
+
+    def test_reversible_only_or_rewriting_or_revoking_keeps_the_own_decision(self):
+        for sql in ("alter table t rename column a to b;",
+                    "alter table t alter column a set not null;",
+                    "update t set a = 1;",
+                    "revoke select on t from anon;"):
+            with self.subTest(sql), self.assertRaisesRegex(
+                    sm.Refused, "signed owner agreement"):
+                self.gate(sql)
 
 
 # --- de bout en bout : demande, signature, couverture, choix du pilote ---------

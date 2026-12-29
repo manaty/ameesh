@@ -140,9 +140,6 @@ class Classification:
     #: #10710: old path of the declaration actually matched through the train
     #: path trace, or None when the declaration is keyed by `path` directly.
     declaration_path: str | None = None
-    #: #11408: the programme signature that admitted a reversible migration
-    #: of a covered lot in place of its own decision, or None.
-    programme: dict | None = None
 
 
 def load_policy(text=None):
@@ -1171,97 +1168,8 @@ def _declaration_for(path, declarations, checksum, renumbered):
     return {}, path
 
 
-# #11408: a reversible migration rewrites or deletes no existing data and
-# neither opens nor removes a right on an existing object. Anything this
-# reading does not understand is a doubt, hence not covered.
-_PROGRAMME_DATA = (
-    (r"\b(?:delete\s+from|update|truncate|merge\s+into|copy)\b", "rewrites or deletes data"),
-    (r"\bon\s+conflict\b.*\bdo\s+update\b", "rewrites data on conflict"),
-    (r"\bdrop\s+(?!(?:index|trigger|constraint)\b)", "drops an object holding data or rights"),
-    (r"\balter\s+column\b.*\b(?:type|using)\b", "rewrites a column"),
-    (r"\b(?:do|call)\b|__staging_do_\d+__", "executes a procedural block"),
-)
-_PROGRAMME_RIGHTS = re.compile(
-    r"\b(?:revoke|alter\s+default\s+privileges|policy|owner\s+to|row\s+level\s+security"
-    r"|security\s+definer|role)\b")
-_PROGRAMME_GRANT = re.compile(r"\s*grant\b.*?\bon\s+(?:table\s+)?([\w.\"]+)\s+to\b")
-
-
-def programme_reversibility(sql):
-    """Why `sql` is not a reversible change for a programme signature
-    (#11408), as a tuple of reasons; empty when every statement is
-    understood as keeping existing data and rights."""
-    try:
-        code = _code(sql, opaque_do=[])
-    except Refused as exc:
-        return ("not analysed: %s" % exc,)
-    reasons = []
-    for statement in (part.strip() for part in code.split(";")):
-        if not statement:
-            continue
-        for pattern, why in _PROGRAMME_DATA:
-            if re.search(pattern, statement):
-                reasons.append("%s: %s" % (why, statement[:80]))
-        if _PROGRAMME_RIGHTS.search(statement):
-            reasons.append("changes rights: %s" % statement[:80])
-        elif re.match(r"\s*grant\b", statement):
-            grant = _PROGRAMME_GRANT.match(statement)
-            if not grant or not _table_created_by_migration(code, grant.group(1)):
-                reasons.append("grants on an object not created here: %s"
-                               % statement[:80])
-    return tuple(reasons)
-
-
-def _repo_file(read_file, path):
-    if not _valid_repo_path(path):
-        return ""
-    try:
-        return read_file(path) or b""
-    except Exception:  # noqa: BLE001 - absent from the frozen tree
-        return b""
-
-
-def _programme_admission(path, data, declaration, lot, programme_cover, read_file):
-    """The programme signature admitting this migration (#11408), or None
-    with the reason. The reviewed declaration says `reversible: true` and
-    names a frozen `*_restore.sql` and a frozen `restore_test` that names
-    both files; the SQL keeps existing data and rights; the carrier lot is
-    covered by a signed programme. Any doubt keeps the own decision."""
-    if programme_cover is None:
-        return None, None
-    if declaration.get("reversible") is not True:
-        return None, "programme: declaration does not state reversible: true"
-    restore, test = declaration.get("restore"), declaration.get("restore_test")
-    if (not isinstance(restore, str) or not restore.endswith("_restore.sql")
-            or not _repo_file(read_file, restore).strip()):
-        return None, "programme: nonempty frozen *_restore.sql required"
-    body = _repo_file(read_file, test) if isinstance(test, str) else b""
-    if isinstance(body, bytes):
-        body = body.decode("utf-8", "replace")
-    if (not body.strip() or PurePosixPath(restore).name not in body
-            or PurePosixPath(path).name not in body):
-        return None, ("programme: frozen restore_test naming the migration and "
-                      "its restore required")
-    try:
-        reasons = programme_reversibility(data.decode("utf-8"))
-    except UnicodeError:
-        reasons = ("SQL is not UTF-8",)
-    if reasons:
-        return None, "programme: not reversible (%s)" % "; ".join(reasons)
-    try:
-        cover = programme_cover(lot)
-    except Exception as exc:  # noqa: BLE001 - coverage unreadable: a doubt
-        return None, "programme: coverage unreadable (%s)" % exc
-    if not isinstance(cover, dict) or cover.get("covered") is not True:
-        return None, "programme: lot #%s not covered (%s)" % (
-            lot, (cover or {}).get("reason") if isinstance(cover, dict) else "no reading")
-    return {"decision": cover.get("decision"), "programme": cover.get("programme"),
-            "feature": cover.get("feature")}, None
-
-
 def check(path, data, policy, *, read_file, signed_decision, proves_new=None,
-          proves_revoke=None, renumbered=None, bind_declaration=None,
-          programme_cover=None):
+          proves_revoke=None, renumbered=None, bind_declaration=None):
     """The frozen policy entry itself is the reviewed migration declaration."""
     try:
         result = classify(data.decode("utf-8"), policy, proves_new=proves_new,
@@ -1305,14 +1213,7 @@ def check(path, data, policy, *, read_file, signed_decision, proves_new=None,
         identifier, option = declaration.get("decision"), declaration.get("approval_option")
         if (type(identifier) is not int or identifier <= 0
                 or not isinstance(option, str) or not option):
-            admitted, why = _programme_admission(path, data, declaration, lot,
-                                                 programme_cover, read_file)
-            if admitted:
-                return Classification(result.kind, result.reasons,
-                                      result.creates_trigger,
-                                      result.declaration_path, admitted)
-            raise Refused(reason + "; signed owner agreement attached to carrier lot "
-                          "required" + ("; " + why if why else ""))
+            raise Refused(reason + "; signed owner agreement attached to carrier lot required")
         verdict = _call_signed_decision(signed_decision, identifier, lot, option,
                                         checksum, frozen_checksum)
         if not verdict:
@@ -2514,7 +2415,7 @@ def _deferral(path, data, policy, signed_decision):
 
 
 def inventory(tree, paths, *, signed_decision, allow_deferrals=False,
-              signed_deferral=None, programme_cover=None):
+              signed_deferral=None):
     policy, rows, refused = tree.policy(), [], False
     renumberings = tree.renumberings()
     renumbered = [(item.old, item.new) for item in renumberings]
@@ -2558,15 +2459,12 @@ def inventory(tree, paths, *, signed_decision, allow_deferrals=False,
                                    proves_new=proves_new,
                                    proves_revoke=proves_revoke,
                                    renumbered=renumbered,
-                                   bind_declaration=bind,
-                                   programme_cover=programme_cover)
+                                   bind_declaration=bind)
             row = dict(path=path, checksum=hashlib.sha256(data).hexdigest(),
                        classification=classification.kind,
                        reasons=list(classification.reasons), allowed=True)
             if classification.declaration_path:
                 row["renumbered_from"] = classification.declaration_path
-            if classification.programme:
-                row["programme"] = dict(classification.programme)
             if path_warnings:
                 row["warnings"] = sorted(path_warnings)
             rows.append(row)
@@ -2622,28 +2520,9 @@ def check_inventory(repo, sha, project, paths, *, cfg=None, connection=None, all
     def signed_deferral(identifier, lot, option, checksum=None):
         return verify(identifier, lot, option, checksum, include_date=True)
 
-    def programme_cover(lot):
-        # #11408: read only for a project that enables programme signatures;
-        # a lot of another project, or any unreadable state, is not covered.
-        nonlocal connection, owned
-        import time
-        from . import config, db, programme, work
-        settings = cfg or config.load(register_credentials=False)
-        if not programme.enabled(settings, project):
-            return {"covered": False, "reason": "project does not enable programme signatures"}
-        if connection is None:
-            connection = db.connect(settings, writer=False)
-            owned = True
-        cover = programme.coverage(settings, connection, work.get(connection, int(lot)),
-                                   now=time.time())
-        if cover.get("project") != project:
-            return {"covered": False, "reason": "lot is not a lot of %s" % project}
-        return cover
-
     try:
         return inventory(GitTree(repo, sha), paths, signed_decision=signed_decision,
-                         allow_deferrals=allow_deferrals, signed_deferral=signed_deferral,
-                         programme_cover=programme_cover)
+                         allow_deferrals=allow_deferrals, signed_deferral=signed_deferral)
     finally:
         if owned and connection is not None:
             connection.close()

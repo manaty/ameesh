@@ -8,8 +8,11 @@ ligne exacte
 
 couvre, jusqu'à `until`, le périmètre des lots rattachés à l'une des
 fonctionnalités nommées (`ameesh work subject`, slug du sujet dans le projet),
-leurs déploiements en staging et leurs migrations additives ou réversibles
-(`staging_migrations`). Elle n'est **jamais** un go de prod (`prod_go`), ne
+leurs déploiements en staging et leurs migrations additives. Canon §17.5
+(manaty/home#388) : la porte de staging (`staging_migrations`) admet déjà une
+migration additive sans décision propre ; une migration seulement réversible
+(NOT NULL ou contrainte validée sur une table existante, colonne renommée)
+n'est pas couverte et garde sa décision propre avec ses sommes. Elle n'est **jamais** un go de prod (`prod_go`), ne
 change aucun avis du §2 et ne s'applique qu'à un projet qui l'active par sa
 configuration (`project_planning.<projet>.programme: true`) : sans réglage,
 le comportement reste celui d'avant.
