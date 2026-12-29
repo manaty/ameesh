@@ -55,10 +55,14 @@ class PsycopgCacheTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="psycopg-cache-") as tmp:
             root = pathlib.Path(tmp)
             # #11367 : le contrôle importe aussi les dépendances de contrat
-            # (jsonschema, markdown_it, patroni) ajoutées au venv partagé.
+            # (jsonschema, markdown_it, patroni.config) ajoutées au venv
+            # partagé ; patroni.config est un paquet, pas un module plat.
             for name in ("cryptography", "psutil", "coverage", "yaml", "ruff",
-                         "jsonschema", "markdown_it", "patroni"):
+                         "jsonschema", "markdown_it"):
                 (root / (name + ".py")).write_text("")
+            (root / "patroni").mkdir()
+            (root / "patroni" / "__init__.py").write_text("")
+            (root / "patroni" / "config.py").write_text("")
             for version, valid in (("3.1.7", False), ("3.2.0", True),
                                    ("3.2.13", True), ("3.10.0", True),
                                    ("4.0.0", True)):

@@ -245,7 +245,8 @@ class ConfigurationTest(unittest.TestCase):
         try:
             from patroni.utils import split_host_port
         except ImportError:
-            self.skipTest("Patroni absent : validation effective impossible")
+            self.skipTest("Patroni absent (part psql) : saut déclaré voulu en CI, "
+                          "témoin joué par les parts psycopg")
         self.assertEqual(self.generer("--tous").returncode, 0)
         ports = self.topologie["ports"]
         for noeud in self.topologie["noeuds"]:
@@ -375,7 +376,11 @@ class ConfigurationTest(unittest.TestCase):
         with self.assertRaisesRegex(module.Erreur, "interdite|incomplète|privée"):
             module.verifier_structure(topologie, secrets, fichiers)
 
-    @unittest.skipUnless(importlib.util.find_spec("patroni"), "module Patroni absent")
+    @unittest.skipUnless(
+        importlib.util.find_spec("patroni")
+        and (importlib.util.find_spec("psycopg") or importlib.util.find_spec("psycopg2")),
+        "module Patroni ou pilote psycopg absent (part psql) : saut déclaré "
+        "voulu en CI, validation Patroni jouée par les parts psycopg")
     def test_valider_modeles_avec_patroni_si_present(self):
         self.assertEqual(self.generer("--tous").returncode, 0)
         fichiers = [str(self.sortie / noeud["nom"] / "patroni.yml")

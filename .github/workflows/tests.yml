@@ -1063,8 +1063,14 @@ jobs:
           # `jsonschema` (schéma répondeur #7866), `markdown_it`
           # (rendu CommonMark du fil) et `patroni` (schéma Patroni #6870,
           # #11367) : sans eux ces témoins étaient sautés en CI complète.
+          # patroni n'est installé que dans le venv psycopg/fs-class : sa
+          # validation (`patroni.config`) exige un pilote psycopg, absent du
+          # job psql ; les témoins Patroni y portent un saut déclaré voulu.
+          # Le contrôle importe `patroni.config` (et pas seulement `patroni`)
+          # pour couvrir toute la chaîne, `_ctypes` via dateutil comprise
+          # (#11367 : lib-dynload 3.12.15 avec une libpython plus ancienne).
           # #2907 : un cache importable peut encore contenir psycopg 3.1.
-          if .venv-ci/bin/python -c 'import psycopg, cryptography, psutil, coverage, yaml, jsonschema, markdown_it, patroni, ruff; raise SystemExit(tuple(map(int, psycopg.__version__.split(".")[:2])) < (3, 2))' >/dev/null 2>&1 && .venv-ci/bin/ruff --version | grep -qx 'ruff 0.14.10'; then
+          if .venv-ci/bin/python -c 'import psycopg, cryptography, psutil, coverage, yaml, jsonschema, markdown_it, patroni.config, ruff; raise SystemExit(tuple(map(int, psycopg.__version__.split(".")[:2])) < (3, 2))' >/dev/null 2>&1 && .venv-ci/bin/ruff --version | grep -qx 'ruff 0.14.10'; then
             echo "venv restauré du cache : valide"
           else
             rm -rf .venv-ci
@@ -1342,12 +1348,15 @@ jobs:
       # #3616 : test_3536_notify_nexlink exige l'extra `crypto` ; le job psql
       # n'a pas de .venv-ci, et sans cryptography la part 2/16 rougit (run
       # 40235900946). Les parts psycopg l'installent déjà dans leur venv.
-      # #11367 : jsonschema, markdown-it-py et patroni lèvent les sauts
-      # d'environnement des témoins de contrat (schéma répondeur, rendu fil,
-      # schéma Patroni) sous le pilote psql comme sous psycopg.
+      # #11367 : jsonschema et markdown-it-py lèvent les sauts d'environnement
+      # des témoins de contrat (schéma répondeur, rendu fil) sous les deux
+      # pilotes. patroni n'est pas installé ici : sa validation
+      # (`patroni.config`) exige un pilote psycopg, absent du job psql ; les
+      # témoins Patroni y portent un saut déclaré voulu, joué par les parts
+      # psycopg (patroni==4.1.5 dans leur venv partagé).
       # #3581 : le pont JS de ce job utilise node 22, provisionné ci-dessus.
       - name: dépendances des parts psql (pyyaml, crypto, contrats)
-        run: python -m pip install -q 'pyyaml>=6' 'cryptography>=41' 'jsonschema>=4' 'markdown-it-py>=3' 'patroni==4.1.5' 'ruff==0.14.10'
+        run: python -m pip install -q 'pyyaml>=6' 'cryptography>=41' 'jsonschema>=4' 'markdown-it-py>=3' 'ruff==0.14.10'
       - *base
       - *pgdump17
       - *git

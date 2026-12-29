@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 try:
     import yaml
@@ -55,6 +56,13 @@ def _env(**extra):
         "LANG": "C.UTF-8",
         "LC_ALL": "C.UTF-8",
     }
+    # #6918 (comme #1938) : le Python de setup-python a besoin de sa propre
+    # libpython ; sans LD_LIBRARY_PATH, sys.executable (3.12.15 du toolcache)
+    # charge celle du système (3.12.3 sur Ubuntu 24.04) et l'import de
+    # patroni.config, qui traverse _ctypes par dateutil, échoue en #11367
+    # (undefined symbol _PyErr_SetLocaleString).
+    if os.environ.get("LD_LIBRARY_PATH"):
+        base["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
     base.update(extra)
     return base
 
@@ -89,6 +97,12 @@ class EtcdHostsTest(unittest.TestCase):
         self.secrets.write_text(SECRETS, encoding="utf-8")
         self.secrets.chmod(0o600)
         self.sortie = self.tmp / "config"
+
+    def test_env_transmet_ld_library_path(self):
+        """#11367 : le Python de setup-python charge sa libpython par
+        LD_LIBRARY_PATH ; l'environnement des sous-processus doit le garder."""
+        with mock.patch.dict(os.environ, {"LD_LIBRARY_PATH": "/outil/lib"}):
+            self.assertEqual(_env()["LD_LIBRARY_PATH"], "/outil/lib")
 
     def generer(self, *options):
         return _run([sys.executable, str(GENERATEUR),
@@ -144,7 +158,11 @@ class EtcdHostsTest(unittest.TestCase):
                  for n in self._ordre(noeud)])
 
     @unittest.skipIf(yaml is None, "PyYAML absent")
-    @unittest.skipUnless(importlib.util.find_spec("patroni"), "module Patroni absent")
+    @unittest.skipUnless(
+        importlib.util.find_spec("patroni")
+        and (importlib.util.find_spec("psycopg") or importlib.util.find_spec("psycopg2")),
+        "module Patroni ou pilote psycopg absent (part psql) : saut déclaré "
+        "voulu en CI, validation Patroni jouée par les parts psycopg")
     def test_patroni_4_accepte_la_configuration_generee(self):
         self.assertEqual(self.generer("--tous").returncode, 0)
         fichiers = [str(self.sortie / n["nom"] / "patroni.yml")
