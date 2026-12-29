@@ -155,6 +155,29 @@ class RoleContractGuardCoverageTest(unittest.TestCase):
         self.assertLess(gardes[0].lineno, min(c.lineno for c in creations),
                         "la garde doit précéder la création de la base jetable")
 
+    def test_rejeu_roles_prend_la_garde_acl_avant_les_roles_figes(self):
+        """#11415 : les contrats rejoués auditent `pg_database`, comme test_l56.
+
+        Sans la garde des ACL PUBLIC, le GRANT CREATE temporaire de
+        RoleExecutorTest sur sa base jetable faisait échouer
+        `role-superviseur.sql` (CI 52523521750, psql 3/12). L'ordre est celui de
+        test_l56 (ACL puis rôles figés), sinon les deux classes s'interbloquent.
+        """
+        classe = self._classe("test_7986_rejeu_roles.py", "RejeuRolesTest")
+        setup = next((noeud for noeud in classe.body
+                      if isinstance(noeud, ast.FunctionDef)
+                      and noeud.name == "setUpClass"), None)
+        self.assertIsNotNone(setup, "RejeuRolesTest.setUpClass introuvable")
+        acl = self._appels(setup, "serialize_role_acl")
+        self.assertEqual(len(acl), 1,
+                         "RejeuRolesTest.setUpClass doit appeler "
+                         "serialize_role_acl(cls) exactement une fois")
+        self.assertEqual([ast.unparse(a) for a in acl[0].args], ["cls"])
+        figes = self._appels(setup, "serialize_module_writers")
+        self.assertEqual(len(figes), 1)
+        self.assertLess(acl[0].lineno, figes[0].lineno,
+                        "la garde des ACL précède celle des rôles figés")
+
     def test_l56_prend_le_verrou_des_roles_figes_sur_la_base_commune(self):
         """#11293 : le contrat exécuteur détruit `ameesh_canon_sync` sous garde."""
         classe = self._classe("test_l56_role_executor.py", "RoleExecutorTest")
