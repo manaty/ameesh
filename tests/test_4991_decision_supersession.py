@@ -52,13 +52,50 @@ class SupersessionTest(fixtures._Base):
         self.assertEqual(len(self.db.query('SELECT * FROM decision_supersessions')), 1)
         self.assertIn('superseded by decision #%d' % new['id'], '\n'.join(decisions.format_view(previous)))
 
-    def test_pending_and_withdrawn_targets_refuse(self):
+    def test_pending_replacement_is_atomic_and_structurally_linked(self):
         old = self.ask()
-        with self.assertRaisesRegex(decisions.DecisionError, 'pending uses withdraw'):
+        new = self.ask(supersedes=old['id'], question='Nouvelle version attestée ?')
+        self.assertEqual((new['state'], new['supersedes'], new['supersedes_option']),
+                         ('pending', old['id'], None))
+        self.assertFalse(new['needs_signature'])
+        previous = decisions.get(self.db, old['id'])
+        self.assertEqual(previous['state'], 'withdrawn')
+        self.assertEqual(previous['withdrawn']['replaced_by'], new['id'])
+        self.assertEqual(previous['withdrawn']['why'],
+                         'superseded by decision #%d' % new['id'])
+        self.assertIsNone(previous['superseded_by'])
+        self.assertEqual(self.db.query('SELECT * FROM decision_supersessions'), [])
+        document = decisions.answer_document(new, 'a', 'a', ALICE)
+        self.assertEqual(document['request']['supersedes'], old['id'])
+        self.assertIsNone(document['request']['supersedes_option'])
+        self.assertIn('replaces withdrawn request #%d' % old['id'],
+                      '\n'.join(decisions.format_view(new)))
+
+    def test_pending_replacement_refuses_foreign_option_and_closed_targets(self):
+        old = self.ask()
+        with self.assertRaisesRegex(decisions.DecisionError, 'without an option'):
             self.replacement(old)
+        with self.assertRaisesRegex(decisions.DecisionError, 'only its requester'):
+            decisions.ask(self.cfg, self.db, requester='dev1', question='Autre demande ?',
+                          options=['a=oui'], lot=str(self.lot['id']),
+                          supersedes=old['id'])
+        self.assertEqual(decisions.get(self.db, old['id'])['state'], 'pending')
         decisions.withdraw(self.cfg, self.db, old['id'], requester='orch')
-        with self.assertRaisesRegex(decisions.DecisionError, 'answered decision'):
+        with self.assertRaisesRegex(decisions.DecisionError, 'pending or answered decision'):
             self.replacement(old)
+
+    def test_pending_replacement_rolls_back_ask_and_withdraw_together(self):
+        old = self.ask()
+        with mock.patch.object(decisions, '_hold_lot',
+                               side_effect=RuntimeError('panne avant commit')):
+            with self.assertRaisesRegex(RuntimeError, 'panne avant commit'):
+                self.ask(supersedes=old['id'], question='Nouvelle version attestée ?')
+        previous = decisions.get(self.db, old['id'])
+        self.assertEqual(previous['state'], 'pending')
+        self.assertIsNone(previous.get('withdrawn'))
+        self.assertEqual([view['id'] for view in decisions.pending(self.db)], [old['id']])
+        self.assertEqual(self.db.query(
+            "SELECT count(*)::int AS n FROM agent_mailbox WHERE kind = 'request'")[0]['n'], 1)
 
     def test_withdrawn_replacement_does_not_replace_old_authority(self):
         old = self.old_answer()

@@ -3,10 +3,11 @@
 
 Une demande à l'heure dite, aucune en double, remplacement d'une demande
 dépassée, rattrapage d'un hôte éteint, chacun des trois motifs d'absence ;
-un projet sans réglage ne change rien. Remplacement et reprise : le retrait
-de l'ancienne demande, le dépôt de la nouvelle et le constat du jour sont
-une seule transaction ; une demande d'un autre demandeur n'est jamais
-doublée, son titulaire est coordonné par courrier idempotent."""
+un projet sans réglage ne change rien. Remplacement et reprise : l'ancienne
+demande est remplacée par `supersedes` (nouvelle décision liée, retrait
+`withdrawn.replaced_by`), le dépôt et le constat du jour sont une seule
+transaction ; une demande d'un autre demandeur n'est jamais doublée, son
+titulaire est coordonné par courrier idempotent."""
 from __future__ import annotations
 
 import copy
@@ -223,6 +224,11 @@ class TestPass(unittest.TestCase):
         decision_id = 900 + len(self.state["asked"])
         match = prod_go.LINE.search(kwargs.get("question") or "")
         if match:
+            old = kwargs.get("supersedes")
+            if old is not None:
+                self.fake_withdraw(cfg, db, old, requester=kwargs.get("requester"),
+                                   why="superseded by decision #%d" % decision_id,
+                                   replaced_by=decision_id)
             self.state["pending"].append({
                 "id": decision_id, "sha": match.group(2),
                 "version": match.group(3).removeprefix("release-"),
@@ -231,7 +237,7 @@ class TestPass(unittest.TestCase):
 
     def fake_withdraw(self, cfg, db, decision_id, **kwargs):
         self.state["withdrawn"].append((db, decision_id, kwargs["requester"],
-                                         kwargs.get("why")))
+                                         kwargs.get("why"), kwargs.get("replaced_by")))
         self.state["pending"] = [
             item for item in self.state["pending"] if int(item["id"]) != int(decision_id)]
 
@@ -266,23 +272,26 @@ class TestPass(unittest.TestCase):
         self.assertEqual((self.db.tx_enters, self.db.commits, self.db.rollbacks),
                          (1, 1, 0))
 
-    def test_newer_version_withdraws_own_open_request_then_asks_once(self):
+    def test_newer_version_supersedes_own_open_request_then_asks_once(self):
         old = {"id": 7, "sha": A.sha, "version": "11fw", "requester": "orchestrateur"}
         self.state["pending"] = [old]
         result = self.run_pass()
         self.assertEqual((result["action"], result["decision"]), ("ask", 901))
-        self.assertEqual([(i, r) for _db, i, r, _w in self.state["withdrawn"]],
-                         [(7, "orchestrateur")])
-        self.assertIs(self.state["withdrawn"][0][0], self.db.tx)
         self.assertEqual(len(self.state["asked"]), 1)
         ask = self.state["asked"][0][1]
-        self.assertIn("Remplace la demande #7 (retirée", ask["question"])
-        self.assertNotIn("supersedes", ask["question"])
+        self.assertEqual(ask["supersedes"], 7)
+        self.assertIn("Remplace la demande #7 (supersedes", ask["question"])
+        self.assertIn("supersedes", ask["question"])
+        # le retrait fait partie du dépôt (ask) et porte le lien structuré
+        self.assertEqual([(i, r, by) for _db, i, r, _w, by in self.state["withdrawn"]],
+                         [(7, "orchestrateur", 901)])
+        self.assertIs(self.state["asked"][0][0], self.db.tx)
         self.assertEqual(self.state["mails"], [])
         recorded = self.state["recorded"][0]
         self.assertEqual(recorded[1],
                          "nexlink 2026-12-29 : demande de prod 11fx, remplace #7")
         self.assertEqual(recorded[2]["withdrawn"], [7])
+        self.assertEqual(recorded[2]["supersedes"], 7)
         # une seule demande reste ouverte : la nouvelle
         self.assertEqual([(p["id"], p["sha"]) for p in self.state["pending"]],
                          [(901, B.sha)])
@@ -294,7 +303,7 @@ class TestPass(unittest.TestCase):
         result = self.run_pass()
         self.assertEqual((result["action"], result["pending"]), ("wait-holder", [8]))
         # notre ancienne demande est retirée ; aucune nouvelle n'est déposée
-        self.assertEqual([i for _db, i, _r, _w in self.state["withdrawn"]], [7])
+        self.assertEqual([i for _db, i, _r, _w, _by in self.state["withdrawn"]], [7])
         self.assertEqual(self.state["asked"], [])
         self.assertEqual(self.state["recorded"], [])
         self.assertEqual([(p["id"], p["requester"]) for p in self.state["pending"]],
@@ -350,10 +359,13 @@ class TestPass(unittest.TestCase):
         self.state["record_error"] = None
         result = self.run_pass()
         self.assertEqual((result["action"], result["decision"]), ("ask", 901))
-        self.assertEqual([i for _db, i, _r, _w in self.state["withdrawn"]], [7])
+        self.assertEqual(self.state["asked"][0][1]["supersedes"], 7)
+        self.assertEqual([(i, by) for _db, i, _r, _w, by in self.state["withdrawn"]],
+                         [(7, 901)])
         self.assertEqual([(p["id"], p["sha"]) for p in self.state["pending"]],
                          [(901, B.sha)])
         self.assertEqual(len(self.state["recorded"]), 1)
+        self.assertEqual(self.state["recorded"][0][2]["supersedes"], 7)
         self.assertEqual((self.db.commits, self.db.rollbacks), (1, 1))
 
     def test_unknown_rollback_is_asked_once_to_the_bureau_never_assumed(self):
@@ -457,7 +469,16 @@ class TestReplacementTransaction(fixtures._Base):
         self.assertEqual([(p["id"], p["sha"], p["version"]) for p in pending],
                          [(result["decision"], B.sha, "11fx")])
         self.assertEqual(pr.closed_days(self.db, "nexlink", result["day"]), (result["day"],))
-        self.assertEqual(decisions.get(self.db, result["decision"])["supersedes"], None)
+        replacement = decisions.get(self.db, result["decision"])
+        self.assertEqual(replacement["supersedes"], self.old["id"])
+        self.assertIsNone(replacement["supersedes_option"])
+        old_view = decisions.get(self.db, self.old["id"])
+        self.assertEqual(old_view["state"], "withdrawn")
+        self.assertEqual(old_view["withdrawn"]["replaced_by"], result["decision"])
+        self.assertEqual(old_view["withdrawn"]["why"],
+                         "superseded by decision #%d" % result["decision"])
+        self.assertIn("replaced by decision #%d" % result["decision"],
+                      "\n".join(decisions.format_view(old_view)))
 
 
 if __name__ == "__main__":

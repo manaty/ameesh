@@ -119,9 +119,10 @@ class SignedExportTest(fixtures._Base):
         with self.assertRaisesRegex(decisions.DecisionError, 'already pending.*#%s' % first['id']):
             self.production()
 
-    def test_ask_rejects_a_second_open_prod_go_for_the_project_even_other_sha(self):
+    def test_second_open_prod_go_supersedes_the_first_with_a_structurally_linked_request(self):
         # #11406 : une seule demande prod-go/1 ouverte par projet, quel que
-        # soit le SHA ; le remplacement passe par le retrait puis un nouveau dépôt
+        # soit le SHA ; le remplacement passe par `supersedes` et le retrait
+        # atomique de la précédente.
         options = ['%s=%s' % (o['key'], o['label']) for o in OPTIONS]
         first = self.production()
         other = question(self.now).replace(SHA, 'b' * 40)
@@ -131,11 +132,28 @@ class SignedExportTest(fixtures._Base):
         rows = self.db.query(
             "SELECT id FROM agent_mailbox WHERE kind = 'request' AND delivered_at IS NULL")
         self.assertEqual([row['id'] for row in rows], [first['id']])
-        decisions.withdraw(self.cfg, self.db, first['id'], requester='orch')
-        second = self.ask(question=other, options=options)
-        self.assertEqual(second['state'], 'pending')
-        self.assertEqual(second['supersedes'], None)
-        self.assertIsNone(decisions.get(self.db, first['id'])['superseded_by'])
+        second = self.ask(question=other, options=options, supersedes=first['id'])
+        self.assertEqual((second['state'], second['supersedes']), ('pending', first['id']))
+        previous = decisions.get(self.db, first['id'])
+        self.assertEqual(previous['state'], 'withdrawn')
+        self.assertEqual(previous['withdrawn']['replaced_by'], second['id'])
+        self.assertIsNone(previous['superseded_by'])
+        self.assertEqual(self.db.query('SELECT * FROM decision_supersessions'), [])
+        rows = self.db.query(
+            "SELECT id FROM agent_mailbox WHERE kind = 'request' AND delivered_at IS NULL")
+        self.assertEqual([row['id'] for row in rows], [second['id']])
+        # aucune autre demande prod-go/1 ouverte ne peut être déposée sans
+        # supersedes ou retrait
+        with self.assertRaisesRegex(decisions.DecisionError,
+                                    'already pending.*#%s' % second['id']):
+            self.ask(question=question(self.now).replace(SHA, 'c' * 40),
+                     options=options)
+        # la réponse signée de la remplaçante reste une autorité prod-go/1
+        # valide ; la demande retirée n'a pas d'événement de supersession signé
+        self.answer(second['id'], 'a', key_path=self.key)
+        prod_go.authorize(self.cfg, self.db, second['id'], project='acme',
+                          sha='b' * 40, operation='release')
+        self.assertEqual(self.db.query('SELECT * FROM decision_supersessions'), [])
 
     def test_go_lot_requires_a_valid_declaration_at_ask(self):
         # #11164 : refusé au dépôt, jamais après la signature (#267347)

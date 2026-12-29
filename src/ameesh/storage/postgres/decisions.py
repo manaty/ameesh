@@ -281,7 +281,7 @@ class Decisions(interface.Decisions):
             old = repository.get(target)
             old_view = decisions.view_of(old) if old else None
             if not old_view or old_view["state"] != "answered":
-                raise decisions.DecisionError("supersedes requires an answered decision; pending uses withdraw")
+                raise decisions.DecisionError("signed supersession requires an answered decision; a pending target is replaced by withdraw")
             decisions.require_current(tx, old_view)
             from ... import prod_go
             try:

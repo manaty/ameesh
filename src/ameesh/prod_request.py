@@ -14,16 +14,16 @@ motif d'absence ; un second passage le même jour ne dépose rien, et un hôte
 récent, jamais un créneau supposé).
 
 Remplacement et reprise : une seule demande prod-go/1 reste ouverte par
-projet. La demande précédente d'un même demandeur est retirée par lui
-(`decisions.withdraw`), puis la nouvelle est déposée et le constat du jour
-écrit dans la même transaction, sous le verrou du projet prod-go/1 : une
-interruption ne laisse ni deux demandes ouvertes, ni un jour clos sans
-demande, ni une demande sans constat. Une demande en attente d'un autre
-demandeur ne peut être retirée que par celui-ci : la passe la lui demande
-(une fois, clé d'idempotence) et ne dépose rien tant qu'elle reste ouverte.
-`decisions.ask(supersedes=...)` reste réservé au remplacement signé d'une
-décision répondue ; le remplacement d'une demande en attente est le retrait
-structuré de celle-ci (`withdrawn`), jamais un simple texte.
+projet. La demande précédente d'un même demandeur est remplacée par
+`decisions.ask(supersedes=<id>)` : le retrait de l'ancienne, le dépôt de la
+nouvelle et le constat du jour sont une seule transaction, sous le verrou du
+projet prod-go/1. Le lien est structuré des deux côtés : la nouvelle décision
+porte `supersedes` vers l'ancienne, dont le retrait porte
+`withdrawn.replaced_by` vers la nouvelle. Une interruption ne laisse ni deux
+demandes ouvertes, ni un jour clos sans demande, ni une demande sans constat.
+Une demande en attente d'un autre demandeur ne peut être retirée que par
+celui-ci : la passe la lui demande (une fois, clé d'idempotence) et ne dépose
+rien tant qu'elle reste ouverte.
 """
 from __future__ import annotations
 
@@ -309,9 +309,9 @@ def question(project: str, branch: str, candidate: Candidate, *, changes, ahead,
                                          proof.get("event"), runs or "?", staged)]
     if replaces:
         if len(replaces) == 1:
-            replaced = "Remplace la demande #%d (retirée" % replaces[0]
+            replaced = "Remplace la demande #%d (supersedes, retrait atomique" % replaces[0]
         else:
-            replaced = "Remplace les demandes %s (retirées" % ", ".join(
+            replaced = "Remplace les demandes %s (retraits atomiques" % ", ".join(
                 "#%d" % i for i in replaces)
         lines += ["", replaced + " ; une seule demande ouverte par projet)."]
     lines += ["",
@@ -448,7 +448,7 @@ def run_project(cfg, db, release, doc, *, now: float, provider=None,
                                and p.get("sha") != candidate.sha),
                               key=lambda p: int(p["id"])):
                 decisions.withdraw(cfg, tx, int(old["id"]), requester=requester,
-                                   why=why, now=now)
+                                   why=why, now=now, replaced_by=int(same[0]["id"]))
                 withdrawn.append(int(old["id"]))
             done = Plan("skip", day, NOTHING_NEW,
                         "demande #%d déjà ouverte pour %s"
@@ -456,17 +456,20 @@ def run_project(cfg, db, release, doc, *, now: float, provider=None,
             record(tx, name, done, version=candidate.version, withdrawn=withdrawn)
             return {"project": name, "action": "skip", "day": day,
                     "line": done.line(name)}
-        own = [p for p in current if p.get("requester") == requester]
+        own = sorted((p for p in current if p.get("requester") == requester),
+                     key=lambda p: int(p["id"]))
         foreign = [p for p in current if p.get("requester") != requester]
-        for old in sorted(own, key=lambda p: int(p["id"])):
-            decisions.withdraw(cfg, tx, int(old["id"]), requester=requester,
-                               why=why, now=now)
-            withdrawn.append(int(old["id"]))
         if foreign:
             # Seul le demandeur titulaire peut retirer sa demande : lui écrire
             # (clé d'idempotence : un seul courrier par demande et version) et
             # ne rien déposer tant qu'elle reste ouverte. Le jour n'est pas
             # clos : le passage suivant, une fois le retrait fait, déposera.
+            # Nos propres demandes d'une autre version sont retirées au passage
+            # (une seule demande ouverte par projet).
+            for old in own:
+                decisions.withdraw(cfg, tx, int(old["id"]), requester=requester,
+                                   why=why, now=now)
+                withdrawn.append(int(old["id"]))
             for old in sorted(foreign, key=lambda p: int(p["id"])):
                 holder = str(old.get("requester") or "")
                 if holder:
@@ -491,18 +494,34 @@ def run_project(cfg, db, release, doc, *, now: float, provider=None,
                     % (name, day, ", ".join("#%d" % i for i in pending_ids), holders))
             return {"project": name, "action": "wait-holder", "day": day,
                     "pending": pending_ids, "withdrawn": withdrawn, "line": line}
-        plan = Plan("ask", day, candidate=candidate, replaces=tuple(withdrawn))
+        # Aucune demande étrangère ouverte : la plus récente des nôtres est
+        # remplacée par la nouvelle via `supersedes` (retrait atomique dans
+        # ask) ; les éventuelles autres, impossibles sous la porte, sont
+        # retirées avant le dépôt dans la même transaction.
+        primary = own[-1] if own else None
+        for old in own[:-1]:
+            decisions.withdraw(cfg, tx, int(old["id"]), requester=requester,
+                               why=why, now=now)
+            withdrawn.append(int(old["id"]))
+        replaced = sorted({*[int(p["id"]) for p in own], *withdrawn})
+        plan = Plan("ask", day, candidate=candidate, replaces=tuple(replaced))
         text = question(name, branch, candidate, changes=changes, ahead=ahead,
                         migrations=migrations, rollback=rollback, until=until,
-                        replaces=tuple(withdrawn))
-        view = decisions.ask(
-            cfg, tx, requester=requester, question=text, lot=str(lot),
+                        replaces=tuple(replaced))
+        ask_kwargs = dict(
+            requester=requester, question=text, lot=str(lot),
             options=("a=go complet : migrations, déploiement et fusion de release-%s"
                      % candidate.version, "b=pas de prod"),
             recommend="a", why="version la plus récente attestée en staging",
             urgent=True, due_ts=until, needs_signature=True, now=now)
-        record(tx, name, plan, version=candidate.version, lot=lot, decision=view.get("id"),
-               withdrawn=withdrawn)
+        if primary is not None:
+            ask_kwargs["supersedes"] = int(primary["id"])
+        view = decisions.ask(cfg, tx, **ask_kwargs)
+        evidence = dict(withdrawn=replaced)
+        if primary is not None:
+            evidence["supersedes"] = int(primary["id"])
+        record(tx, name, plan, version=candidate.version, lot=lot,
+               decision=view.get("id"), **evidence)
         return {"project": name, "action": "ask", "day": day, "lot": lot,
                 "decision": view.get("id"), "line": plan.line(name)}
 
