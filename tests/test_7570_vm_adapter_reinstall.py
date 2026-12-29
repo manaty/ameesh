@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """R3 boundaries and publication on a fake /opt; no root, sudo or network."""
 import datetime as dt
+import fcntl
 import importlib.util
 import io
 import os
@@ -95,12 +96,14 @@ class FakeInstallTest(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name) / 'opt'
         self.base.mkdir()
+        self.proc = Path(self.temp.name) / 'proc'
+        self.proc.mkdir()
         self.old = self.base / ('venv-' + 'b' * 12)
         self.old.mkdir()
         (self.base / 'venv').symlink_to(self.old.name)
         # Only trust ownership is substituted; all paths, files, locks and
         # atomic replaces below are real in this fake /opt.
-        for name, value in [('BASE', self.base),
+        for name, value in [('BASE', self.base), ('PROC', self.proc),
                             ('trusted', mock.Mock()), ('EXPIRES', dt.datetime(2099, 1, 1, tzinfo=dt.timezone.utc))]:
             patch = mock.patch.object(r3, name, value)
             patch.start()
@@ -112,6 +115,20 @@ class FakeInstallTest(unittest.TestCase):
         patch = mock.patch.object(r3, 'read_file', side_effect=read_file)
         patch.start()
         self.addCleanup(patch.stop)
+
+    def processus(self, pid, args, *, maps=()):
+        dossier = self.proc / str(pid)
+        dossier.mkdir()
+        (dossier / 'cmdline').write_bytes(
+            b''.join(os.fsencode(a) + b'\0' for a in args))
+        (dossier / 'cwd').symlink_to('/')
+        (dossier / 'exe').symlink_to('/usr/bin/python3')
+        (dossier / 'maps').write_text(''.join(
+            '00400000-00401000 r-xp 00000000 08:01 1 %s\n' % chemin
+            for chemin in maps))
+
+    def versions(self, suffixe):
+        return (self.base / ('src-' + suffixe), self.base / ('venv-' + suffixe))
 
     @staticmethod
     def extract(sha, git, source, work):
@@ -137,6 +154,107 @@ class FakeInstallTest(unittest.TestCase):
         self.assertEqual((self.base / 'venv-previous').resolve(), self.old)
         self.assertTrue(self.old.is_dir())
         self.assertFalse(list(self.base.glob('.r3-*')))
+
+    def test_cleanup_keeps_current_previous_and_removes_older_versions(self):
+        vieux_src, vieux_venv = self.versions('c' * 12)
+        autre_src, autre_venv = self.versions('d' * 12)
+        for path in (vieux_src, vieux_venv, autre_src, autre_venv):
+            path.mkdir()
+        garde = self.base / 'catchup.json'
+        garde.write_text('{}')
+        etrange = self.base / 'src-pas-un-sha'
+        etrange.mkdir()
+        self.install()
+        self.assertEqual((self.base / 'venv').resolve(),
+                         self.base / ('venv-' + SHA[:12]))
+        self.assertTrue((self.base / ('venv-' + SHA[:12])).is_dir())
+        self.assertTrue((self.base / ('src-' + SHA[:12])).is_dir())
+        self.assertTrue(self.old.is_dir())
+        self.assertFalse(vieux_src.exists())
+        self.assertFalse(vieux_venv.exists())
+        self.assertFalse(autre_src.exists())
+        self.assertFalse(autre_venv.exists())
+        self.assertTrue(garde.is_file())
+        self.assertTrue(etrange.is_dir())
+
+    def test_cleanup_keeps_a_version_named_by_a_live_process(self):
+        garde_src, garde_venv = self.versions('c' * 12)
+        libre_src, libre_venv = self.versions('d' * 12)
+        for path in (garde_src, garde_venv, libre_src, libre_venv):
+            path.mkdir()
+        self.processus(42, [str(garde_venv / 'bin/python'), '-I'])
+        self.install()
+        self.assertTrue(garde_src.is_dir())
+        self.assertTrue(garde_venv.is_dir())
+        self.assertFalse(libre_src.exists())
+        self.assertFalse(libre_venv.exists())
+
+    def test_cleanup_keeps_a_version_mapped_by_a_live_process(self):
+        garde_src, garde_venv = self.versions('c' * 12)
+        libre_src, libre_venv = self.versions('d' * 12)
+        for path in (garde_src, garde_venv, libre_src, libre_venv):
+            path.mkdir()
+        self.processus(43, ['/usr/bin/python3', '-I'], maps=[
+            garde_venv / 'lib/python3.12/site-packages/psycopg.so'])
+        self.install()
+        self.assertTrue(garde_src.is_dir())
+        self.assertTrue(garde_venv.is_dir())
+        self.assertFalse(libre_src.exists())
+        self.assertFalse(libre_venv.exists())
+
+    def test_cleanup_waits_when_a_stable_link_is_used_or_proc_unreadable(self):
+        garde_src, garde_venv = self.versions('c' * 12)
+        for path in (garde_src, garde_venv):
+            path.mkdir()
+        self.processus(44, [str(self.base / 'venv/bin/python'), '-I'])
+        self.assertIsNotNone(r3.menage(self.base, self.proc)['probleme'])
+        self.assertTrue(garde_src.is_dir())
+        self.assertTrue(garde_venv.is_dir())
+        rapport = r3.menage(self.base, self.base / 'proc-absent')
+        self.assertIsNotNone(rapport['probleme'])
+        self.assertTrue(garde_src.is_dir())
+        self.assertTrue(garde_venv.is_dir())
+
+    def test_cleanup_abstains_while_catchup_holds_its_lock(self):
+        garde_src, garde_venv = self.versions('c' * 12)
+        for path in (garde_src, garde_venv):
+            path.mkdir()
+        verrou = (self.base / '.catchup.lock').open('w')
+        self.addCleanup(verrou.close)
+        fcntl.flock(verrou, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.install()
+        self.assertTrue(garde_src.is_dir())
+        self.assertTrue(garde_venv.is_dir())
+        self.assertIn('autre installation',
+                      r3.menage(self.base, self.proc)['probleme'])
+        verrou.close()
+        rapport = r3.menage(self.base, self.proc)
+        self.assertIsNone(rapport['probleme'])
+        self.assertFalse(garde_src.exists())
+        self.assertFalse(garde_venv.exists())
+
+    def test_point_refuses_missing_or_non_directory_target(self):
+        work = Path(self.temp.name) / 'work'
+        work.mkdir()
+        with self.assertRaises(r3.Refused):
+            r3.point(self.base / 'venv',
+                     self.base / ('venv-' + 'e' * 12), work)
+        fichier = self.base / 'fichier'
+        fichier.write_text('x')
+        with self.assertRaises(r3.Refused):
+            r3.point(self.base / 'venv', fichier, work)
+        self.assertEqual((self.base / 'venv').resolve(), self.old)
+        self.assertEqual(list(work.iterdir()), [])
+
+    def test_cleanup_does_not_run_before_a_successful_switch(self):
+        garde_src, garde_venv = self.versions('c' * 12)
+        for path in (garde_src, garde_venv):
+            path.mkdir()
+        with self.assertRaises(r3.Refused):
+            self.install(build=mock.Mock(side_effect=r3.Refused('failed')))
+        self.assertEqual((self.base / 'venv').resolve(), self.old)
+        self.assertTrue(garde_src.is_dir())
+        self.assertTrue(garde_venv.is_dir())
 
     def test_active_timer_refuses_before_fetch(self):
         fetch = mock.Mock()
