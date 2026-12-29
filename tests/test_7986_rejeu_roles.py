@@ -29,7 +29,7 @@ import uuid
 
 from ameesh import db as db_mod, droits_roles, migrations
 
-from .role_acl import serialize_module_writers
+from .role_acl import serialize_module_writers, serialize_role_acl
 from .support import REPO, TEST_DSN, PgTestCase
 
 SQL = os.path.join(REPO, "deploy", "sql")
@@ -222,6 +222,12 @@ class RejeuRolesTest(PgTestCase):
         # d'administration commune (#8481), pas sur la base jetable du worker
         # (#6803) ; `_cleanup` est enregistré après, donc passé avant sa
         # libération (LIFO) et les rôles sont détruits sous le verrou.
+        # #11415 : les contrats rejoués (dont `_contrat-superviseur.sql` §4e)
+        # auditent toutes les bases de `pg_database`, où test_l56 pose des
+        # GRANT ... TO PUBLIC temporaires : la garde des ACL PUBLIC est prise
+        # d'abord, dans le même ordre que test_l56 (ACL puis rôles figés), ce
+        # qui exclut l'interblocage (CI 52523521750, psql 3/12).
+        serialize_role_acl(cls)
         serialize_module_writers(cls)
         cls.database = "t_rejeu_roles_" + uuid.uuid4().hex[:8]
         cls.addClassCleanup(cls._cleanup)
