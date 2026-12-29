@@ -1386,7 +1386,9 @@ def footprint_blockers(db, waiting_lots: list, lots: list, *,
             continue
         for edge in dependencies.get(int(lot["id"]), ()):
             blocker = open_by_id.get(int(edge["blocker_id"])) or {}
+            # même preuve de gel que la garde : un jalon `frozen` à tête
             if (blocker.get("state") in (lifecycle.QA, lifecycle.VALIDATED)
+                    and str(edge.get("blocker_frozen_sha") or "").strip()
                     and str(blocker.get("assignee") or "").strip() == owner):
                 chained.setdefault(int(lot["id"]), set()).add(int(edge["blocker_id"]))
     # #4818 : chemins partagés et plafond de lots en vol de chaque dépôt

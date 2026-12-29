@@ -121,11 +121,23 @@ def exempt_sql(dependent: str, blocker: str, chain: Chain | None) -> str:
             " AND coalesce(btrim(" + blocker + ".assignee), '') <> ''"
             " AND left(btrim(" + blocker + ".assignee), 6) <> 'human:'"
             + taker +
+            " AND " + frozen_sql(blocker) +
             " AND lower(btrim(" + blocker + ".app)) = lower(btrim(" + dependent + ".app))"
             " AND EXISTS (SELECT 1 FROM work_item_dependencies cd"
             "  WHERE cd.work_item_id = " + dependent + ".id"
             "    AND cd.blocker_id = " + blocker + ".id)"
             " AND " + same_feature_sql(dependent, blocker) + ")")
+
+
+def frozen_sql(alias: str) -> str:
+    """Prédicat SQL : le lot `alias` porte un jalon `frozen` à tête non vide.
+
+    Revue B de mty-amh-impl-11 et mty-amh-docs-01 (bb539100171a) : l'état
+    `qa`/`validated` n'est pas une preuve de gel (#6066 : `work move` admet un
+    `qa` sans gel) ; sans tête gelée, il n'y a rien sur quoi empiler."""
+    return ("EXISTS (SELECT 1 FROM work_item_milestones fm"
+            " WHERE fm.work_item_id = " + alias + ".id AND fm.kind = 'frozen'"
+            "   AND coalesce(btrim(fm.sha), '') <> '')")
 
 
 def same_feature_sql(left: str, right: str) -> str:

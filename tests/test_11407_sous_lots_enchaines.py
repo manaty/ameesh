@@ -59,12 +59,14 @@ class _Chaine(_Empreintes):
             self.part_of(item, self._parent)
             self.part_of(blocker, self._parent)
 
-    def freeze(self, item, agent, *, state="qa"):
+    def freeze(self, item, agent, *, state="qa", milestone=True):
         """Le jalon `frozen` écrit par le stockage, sans la porte du gel (qui
-        interroge la forge), comme les témoins de #7760."""
-        storage.of(self.db).work.add_milestone(
-            int(item["id"]), "frozen", sha="%040x" % int(item["id"]), actor="test",
-            verdict=None, note="")
+        interroge la forge), comme les témoins de #7760. `milestone=False` :
+        l'état seul, sans gel (#6066, `work move` vers `qa`)."""
+        if milestone:
+            storage.of(self.db).work.add_milestone(
+                int(item["id"]), "frozen", sha="%040x" % int(item["id"]), actor="test",
+                verdict=None, note="")
         self.db.execute("UPDATE work_items SET assignee = %s, state = %s,"
                         " started_at = coalesce(started_at, now()),"
                         " branch = %s WHERE id = %s",
@@ -276,6 +278,41 @@ class PriseTest(_Chaine):
         self.freeze(base, "claude1")
         self.assertEqual(self.offered().get(suite["id"]), "claude1")
         self.assertEqual([t["item"]["id"] for t in self.take()], [suite["id"]])
+
+    def test_qa_sans_gel_retient(self):
+        """Revue B de mty-amh-impl-11 et mty-amh-docs-01 : un état `qa` sans
+        jalon `frozen` n'offre aucune tête où empiler — liste, garde, plan et
+        motif d'empreinte retiennent comme avant."""
+        from ameesh import project_plan
+        self.chained("nexlink")
+        self.agent("claude1", team="nexlink")
+        self.agent("claude2", team="nexlink")
+        base = self.lot("base en qa sans gel")
+        suite = self.lot("suite", priority=1)
+        self.footprint(base, "src/ameesh/backlog.py")
+        self.footprint(suite, "src/ameesh")
+        self.dependency(suite, base)
+        self.freeze(base, "claude1", milestone=False)
+
+        self.assertNotIn(suite["id"], self.offered())
+        self.assertIsNone(self.guard(suite, "claude1"))
+        rows = {int(r["id"]): r for r in storage.of(self.db).work.project_plan_rows(
+            "nexlink", chain_apps=feature_chain.apps_of(self.cfg))}
+        self.assertIsNone(rows[suite["id"]]["chain_owner"])
+        self.assertIn(base["id"], rows[suite["id"]]["blocking_dependencies"])
+        self.assertTrue(rows[suite["id"]]["footprint_overlap"])
+        report = project_plan.report(self.db, "nexlink", cfg=self.cfg, now=self.now)
+        self.assertNotIn(suite["id"], report["ready"])
+        explained = {int(r["id"]): r for r in take_refusals.explain(
+            self.cfg, self.db, now=self.now, min_age=0)}
+        self.assertIn(explained[suite["id"]]["reason"], ("prerequisite", "footprint"))
+        self.assertEqual(self.taken(), [])
+
+        # le gel arrive : la suite s'enchaîne
+        storage.of(self.db).work.add_milestone(
+            int(base["id"]), "frozen", sha="%040x" % int(base["id"]), actor="test",
+            verdict=None, note="")
+        self.assertEqual(self.offered().get(suite["id"]), "claude1")
 
     def test_porteur_humain_n_enchaine_pas(self):
         self.chained("nexlink")

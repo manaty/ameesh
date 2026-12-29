@@ -285,7 +285,9 @@ failing `work show`; the start guard itself runs under the roles that decide.
 A project that sets `chained_sublots: true` under `projects.<project>` of the
 canon document (`processus/mecanique.yaml`, strict `mechanics` reader: a
 non-boolean value is refused; absent means `false`; an unreadable canon
-chains nothing) lets the agent of a feature chain its sub-lots: a prerequisite that is **frozen** (`qa` or `validated`) and assigned
+chains nothing) lets the agent of a feature chain its sub-lots: a prerequisite that is **frozen** (`qa` or `validated` **and** a
+`frozen` milestone with a head — a `qa` moved without a freeze, #6066, does
+not count) and assigned
 to an agent no longer holds the start of the lot that declares the
 dependency, **for that agent only**, when both lots belong to the **same
 feature**: same project, and `part_of` the same parent lot
