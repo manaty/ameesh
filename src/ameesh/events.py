@@ -80,6 +80,10 @@ alike); the insertion emits `pg_notify('ameesh_events', id)`. Types:
                        staging-components pass of a host (#10479, written by
                        `component_report.publish_probe`; read back by the other
                        hosts of the component report)
+  runner.venv          the venv an agent executor process was launched from
+                       (host, agent, running), republished when it changes or
+                       every 30 min (#11347, written by `Runner.runner_venv_once`;
+                       read by the component report as `runner-tick` evidence)
   git.lock_removed     an orphan git lock removed from a radar clone: path, age,
                        size (no table: written by `resolutions`, #5179)
   mail.export          a v0 mailbox export: actor, boxes, rows, decision requests

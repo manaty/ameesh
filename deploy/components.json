@@ -59,6 +59,7 @@
       "placement": "staging",
       "executor": "bureau",
       "proof": "process",
+      "evidence": "runner-tick",
       "probe": ["/usr/bin/systemctl", "--user", "show", "--property=MainPID", "--value", "ameesh-runner-agent@bureau.service"],
       "requires": []
     },

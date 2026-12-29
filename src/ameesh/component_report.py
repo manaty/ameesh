@@ -50,6 +50,13 @@ l'alerte du tick est conservée. Un lien récent ne masque donc jamais un
 processus resté sur l'ancienne release. Un tick périmé, ou absent, reste
 non concluant, quel que soit le lien : le processus n'est pas relevé.
 
+**Exécuteur du contrôleur** (#11347). L'hôte du contrôleur est hors de la
+séquence staging ; son exécuteur d'agent publie le venv qu'il a lancé
+(``runner.venv``, ``Runner.runner_venv_once``) et ses composants
+``runner-tick`` le lisent (``runner_observations``). Un rattrapage qui
+bascule le lien sans relancer l'unité reste donc en retard, et le lot de
+dérive (#10438) s'ouvre au-delà de la borne de son chemin de pose.
+
 **Source la plus récente** (#10469). Un composant prouvé par l'attestation
 peut n'avoir qu'une attestation ancienne : hôte reporté ou serveur sans
 exécutant, que la dernière attestation ne nomme plus, ou qu'elle nomme avec
@@ -92,7 +99,15 @@ CLASS_BY_KIND = {"agents": "agents", "server": "serveur",
                  "workstation": "poste"}
 
 #: les preuves qui relèvent le venv d'un processus en cours, pas son lien
-PROCESS_EVIDENCE = ("executor-tick", "adapter-tick")
+PROCESS_EVIDENCE = ("executor-tick", "adapter-tick", "runner-tick")
+
+#: #11347 : le venv lancé que publie chaque exécuteur d'agent (``runner.venv``)
+RUNNER_VENV_EVENT = "runner.venv"
+#: republié au plus tard après ce délai, même inchangé (fil des versions, 10 min)
+RUNNER_VENV_REPORT_S = 1800
+#: au-delà, un relevé ne prouve plus ce qui tourne
+RUNNER_VENV_FRESH_S = 3600
+RUNNER_VENV_READ = 200
 
 _HEX = re.compile(r"[0-9a-f]{7,40}")
 _SHA = re.compile(r"[0-9a-f]{40}")
@@ -868,6 +883,55 @@ def adapter_observations(ticks, registry: dc.Registry, *, sha: str, canon_ref,
     return out
 
 
+def runner_observations(rows, registry: dc.Registry, topology, *,
+                        now: float) -> dict:
+    """#11347 : le venv lancé par les exécuteurs d'agent d'un hôte hors de la
+    séquence staging (l'hôte du contrôleur), pour les composants
+    ``runner-tick``.
+
+    Le relevé le plus récent de chaque exécuteur compte ; un hôte qui en a
+    plusieurs les garde tous : chaque venv lancé doit contenir la release
+    (``also``), le retard d'un seul suffit. Un relevé périmé ou sans venv
+    lisible rend la ligne non concluante, jamais à jour. Les hôtes de la
+    séquence staging sont prouvés par leur attestation : leurs relevés ne
+    créent aucune ligne ici."""
+    names = [c.name for c in registry.components if c.evidence == "runner-tick"]
+    if not names:
+        return {}
+    newest = {}
+    for row in rows or ():
+        data = row.get("data") or {}
+        host, agent = data.get("host"), data.get("agent")
+        if not isinstance(host, str) or not host or host in (topology or {}):
+            continue
+        key = (host, str(agent or ""))
+        if int(row.get("id") or 0) > int((newest.get(key) or {}).get("id") or 0):
+            newest[key] = row
+    by_host = {}
+    for (host, _agent), row in sorted(newest.items()):
+        by_host.setdefault(host, []).append(row)
+    out = {}
+    for host, ticks in by_host.items():
+        latest = max(ticks, key=lambda tick: int(tick.get("id") or 0))
+        commits = [_venv_commit((tick.get("data") or {}).get("running"))
+                   for tick in ticks]
+        identity, also, reason = None, (), ""
+        if any(now - float(tick.get("ts") or 0) > RUNNER_VENV_FRESH_S
+               for tick in ticks):
+            reason = "relevé d'exécuteur périmé"
+        elif any(commit is None for commit in commits):
+            reason = "venv lancé non relevé"
+        else:
+            identity = _venv_commit((latest.get("data") or {}).get("running"))
+            also = tuple(sorted(set(commits) - {identity}))
+        for name in names:
+            out[(host, name)] = Observation(
+                identity, "relevé exécuteur #%s (%s)" % (
+                    latest.get("id"), (latest.get("data") or {}).get("agent") or "?"),
+                float(latest.get("ts") or 0), also=also, reason=reason)
+    return out
+
+
 def local_observations(registry: dc.Registry, host_class: str, *, repo=None,
                        probe_host=None) -> dict:
     """Les sondes de V2 sur cet hôte (helpers lus statiquement)."""
@@ -1113,6 +1177,9 @@ def report_from_db(db, cfg, *, now: float | None = None, registry=None,
                               declared=declared_catchups())
         out.update(executor_observations(staging_watch.executor_ticks(db),
                                          registry, now=now))
+        out.update(runner_observations(
+            events.recent_type(RUNNER_VENV_EVENT, 1, RUNNER_VENV_READ),
+            registry, topology, now=now))
         ticks = events.recent_type(vm_adapter.WORKER_TICK_EVENT, 60,
                                    ADAPTER_TICKS, object="vm-adapter:worker")
         out.update(adapter_observations(

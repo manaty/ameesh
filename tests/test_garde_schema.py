@@ -418,7 +418,8 @@ class BackgroundAdmissionTest(unittest.TestCase):
     def test_auxiliary_threads_survive_database_and_compatibility_failures(self):
         names = ('resource_once', 'balance_once', 'harness_versions_once',
                  'housekeeping_once', 'notify_health_once', 'branch_sweep_once',
-                 'account_claims_once', 'canon_sync_once', 'host_release_once')
+                 'account_claims_once', 'canon_sync_once', 'host_release_once',
+                 'runner_venv_once')
         process = object.__new__(runner.Runner)
         process.db = object()
         for name in names:

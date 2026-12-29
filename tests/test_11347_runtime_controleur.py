@@ -222,5 +222,147 @@ esac
         self.assertIn("relancer", body)
 
 
+
+# ---------------------------------------------------------------------------
+# Relecture du gel 65bcb2bd6bde : la preuve partagée et son lot de dérive
+# ---------------------------------------------------------------------------
+
+from unittest import mock
+
+from ameesh import component_drift as cd
+from ameesh import component_report as cr
+from ameesh import mechanics
+from ameesh import runner as runner_mod
+
+A40, B40, D40 = "a" * 40, "b" * 40, "d" * 40
+NOW = 2_000_000_000.0
+HOUR = 3600.0
+
+
+class History(cr.History):
+    """A ← B ← D."""
+    parents = {B40: A40, D40: B40}
+
+    def resolve(self, prefix):
+        hits = [sha for sha in (A40, B40, D40) if sha.startswith(prefix)]
+        return hits[0] if len(hits) == 1 else None
+
+    def descends(self, ancestor, descendant):
+        cursor = descendant
+        while cursor:
+            if cursor == ancestor:
+                return True
+            cursor = self.parents.get(cursor)
+        return False
+
+    def blob_fingerprint(self, sha, path):
+        return None
+
+
+RELEASES = (cr.Release(D40, NOW - HOUR, 30, "2.53.0"),
+            (cr.Release(B40, NOW - 5 * HOUR, 20, "2.52.0"),
+             cr.Release(A40, NOW - 9 * HOUR, 10, "2.51.18")))
+BOUNDS = mechanics.DeployedBounds(staging_missed_releases=1,
+                                  root_age_seconds=24 * HOUR,
+                                  poste_missed_releases=1)
+VM = cr.HostEntry("vm-1", "agents", "agents", True)
+
+
+def tick(ident, host, agent, running, *, age=60.0):
+    return {"id": ident, "ts": NOW - age,
+            "data": {"host": host, "agent": agent, "running": running}}
+
+
+class PreuvePartagee(unittest.TestCase):
+    """Le rapport lit le venv lancé par l'exécuteur du contrôleur."""
+
+    def observe(self, rows):
+        return cr.runner_observations(rows, REAL, {"vm-1": VM}, now=NOW)
+
+    def report(self, rows):
+        release, older = RELEASES
+        return cr.build(REAL, [VM], self.observe(rows), release, History(),
+                        now=NOW, releases=older)
+
+    def pair(self, report, host, component):
+        return next(p for p in report.pairs
+                    if p.host == host and p.component == component)
+
+    def test_registry_declares_the_runner_tick_evidence(self):
+        self.assertEqual("runner-tick", REAL.get("runtime-controleur").evidence)
+        self.assertIn("runner-tick", cr.PROCESS_EVIDENCE)
+
+    def test_a_runner_left_on_an_old_venv_is_behind_and_opens_a_drift_lot(self):
+        rep = self.report([tick(5, "ctl", "bureau", "venv-" + A40[:12])])
+        pair = self.pair(rep, "ctl", "runtime-controleur")
+        self.assertEqual(dc.BEHIND, pair.state)
+        self.assertTrue(pair.required)
+        plans = cd.assess(rep, BOUNDS, open_lots={}, pilot="pilote", agents={})
+        plan = next(p for p in plans
+                    if (p.host, p.component) == ("ctl", "runtime-controleur"))
+        self.assertEqual("create", plan.action)
+        self.assertIn("runtime-controleur", plan.title)
+
+    def test_the_restarted_runner_is_up_to_date(self):
+        rep = self.report([tick(5, "ctl", "bureau", "venv-" + A40[:12], age=900),
+                           tick(9, "ctl", "bureau", "venv-" + D40[:12])])
+        self.assertEqual(dc.UP_TO_DATE,
+                         self.pair(rep, "ctl", "runtime-controleur").state)
+
+    def test_a_stale_or_unreadable_tick_proves_nothing(self):
+        for rows in ([tick(5, "ctl", "bureau", "venv-" + D40[:12],
+                           age=cr.RUNNER_VENV_FRESH_S + 1)],
+                     [tick(5, "ctl", "bureau", "")]):
+            obs = self.observe(rows)[("ctl", "runtime-controleur")]
+            self.assertIsNone(obs.identity)
+            self.assertTrue(obs.reason)
+
+    def test_every_runner_of_the_host_must_contain_the_release(self):
+        rep = self.report([tick(5, "ctl", "bureau", "venv-" + D40[:12]),
+                           tick(6, "ctl", "autre", "venv-" + A40[:12])])
+        self.assertNotEqual(dc.UP_TO_DATE,
+                            self.pair(rep, "ctl", "runtime-controleur").state)
+
+    def test_staging_hosts_get_no_controller_line(self):
+        rep = self.report([tick(5, "vm-1", "dev", "venv-" + A40[:12])])
+        self.assertFalse([p for p in rep.pairs
+                          if p.component == "runtime-controleur"])
+
+
+class PublicationParLExecuteur(unittest.TestCase):
+    def runner(self):
+        process = object.__new__(runner_mod.Runner)
+        process.db = object()
+        process.cfg = SimpleNamespace(host="ctl")
+        process.name = "bureau"
+        return process
+
+    def test_the_runner_publishes_the_venv_it_was_launched_from(self):
+        process = self.runner()
+        with mock.patch.object(runner_mod.migrations, "require_compatible_writer"), \
+                mock.patch("ameesh.scoped_db.ScopedDb"), \
+                mock.patch.object(runner_mod.venv_guard, "running_venv",
+                                  return_value="/b/venv-" + OLD), \
+                mock.patch("ameesh.events.record") as record:
+            sent = process.runner_venv_once(now=100.0)
+            # inchangé : pas de nouvelle écriture avant le délai de republication
+            self.assertIsNone(process.runner_venv_once(now=700.0))
+            self.assertIsNotNone(process.runner_venv_once(
+                now=100.0 + cr.RUNNER_VENV_REPORT_S))
+        self.assertEqual({"host": "ctl", "agent": "bureau",
+                          "running": "venv-" + OLD}, sent)
+        self.assertEqual(2, record.call_count)
+        args, kwargs = record.call_args
+        self.assertEqual(cr.RUNNER_VENV_EVENT, args[1])
+        self.assertEqual("runner-venv:ctl:bureau", args[2])
+        self.assertEqual("venv-" + OLD, kwargs["running"])
+
+    def test_a_publication_failure_never_breaks_the_runner(self):
+        process = self.runner()
+        with mock.patch.object(runner_mod.migrations, "require_compatible_writer"), \
+                mock.patch("ameesh.scoped_db.ScopedDb", side_effect=OSError("x")):
+            self.assertIsNone(process.runner_venv_once(now=1.0))
+
+
 if __name__ == "__main__":
     unittest.main()

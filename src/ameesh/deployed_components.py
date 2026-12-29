@@ -52,8 +52,9 @@ un composant prouvé par empreinte (V2, #10436).
   tags de release pour nommer la version d'un helper root ; absent, la
   correspondance est impossible et l'état reste ``non-concluant`` ;
 * ``evidence`` (optionnel, V3) : la preuve partagée du mesh qui observe ce
-  composant hôte par hôte (``attestation``, ``executor-tick`` ou
-  ``adapter-tick``) ; absente, seul le doctor de l'hôte le sonde ;
+  composant hôte par hôte (``attestation``, ``executor-tick``,
+  ``adapter-tick`` ou ``runner-tick``) ; absente, seul le doctor de l'hôte
+  le sonde ;
 * ``requires`` : dépendances déclarées, soit la version minimale d'un autre
   composant (``min_version``), soit une plage de versions acceptées
   (``range``), au moins l'une des deux. Une dépendance vers un composant
@@ -96,7 +97,9 @@ PROOFS = ("venv-path", "version", "fingerprint", "process")
 #: hôte, sans passer par l'hôte lui-même : l'attestation de staging (commit
 #: actif par hôte), le tick de l'exécutant de staging, le tick du worker de
 #: l'adaptateur VM. Absente, seule la sonde locale de l'hôte (doctor) le voit.
-EVIDENCES = ("attestation", "executor-tick", "adapter-tick")
+#: #11347 : ``runner-tick``, le venv lancé que publie l'exécuteur d'agent
+#: d'un hôte hors de la séquence staging (l'hôte du contrôleur).
+EVIDENCES = ("attestation", "executor-tick", "adapter-tick", "runner-tick")
 
 #: États d'une paire hôte × composant (étude, axe 5).
 UP_TO_DATE = "a-jour"
