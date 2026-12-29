@@ -55,14 +55,20 @@ die() { echo "refusé : $*" >&2; exit 1; }
 # #11414 : exécuteurs actifs de ce venv, relancés sur le venv basculé
 redemarrer_executeurs() {
   [[ $REDEMARRER == 1 ]] || { log "REDEMARRER=0 : exécuteurs non redémarrés"; return 0; }
-  command -v systemctl >/dev/null || return 0
-  local u unites=()
-  while read -r u; do
+  # une lecture systemd en échec arrête la commande : jamais d'installation
+  # annoncée réussie avec l'ancien exécuteur encore en marche
+  command -v systemctl >/dev/null \
+    || die "systemctl introuvable : exécuteurs non redémarrés (REDEMARRER=0 pour basculer seul)"
+  local liste u exec unites=()
+  liste=$(systemctl --user list-units 'ameesh-runner-agent@*.service' --state=active \
+            --plain --no-legend) \
+    || die "systemctl list-units en échec : exécuteurs non redémarrés"
+  while read -r u _; do
     [[ -n $u ]] || continue
-    systemctl --user show -p ExecStart --value "$u" | grep -qF -- "$BASE/venv/" \
-      && unites+=("$u")
-  done < <(systemctl --user list-units 'ameesh-runner-agent@*.service' --state=active \
-             --plain --no-legend 2>/dev/null | awk '{print $1}')
+    exec=$(systemctl --user show -p ExecStart --value "$u") \
+      || die "ExecStart de $u illisible : exécuteurs non redémarrés"
+    if [[ $exec == *"$BASE/venv/"* ]]; then unites+=("$u"); fi
+  done <<<"$liste"
   ((${#unites[@]})) || { log "aucun exécuteur actif sur $BASE/venv"; return 0; }
   log "redémarrage : ${unites[*]}"
   systemctl --user restart "${unites[@]}"
