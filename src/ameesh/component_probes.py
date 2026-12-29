@@ -576,12 +576,14 @@ def component_lines(registry: dc.Registry, host_class: str, *, repo=None,
                                       helper_reader=helper_reader)]
 
 
-def host_class_of(canons, host_name: str) -> str | None:
+def host_class_of(canons, host_name: str, *, classes=()) -> str | None:
     """La classe du registre pour une fiche Host : ``staging.kind`` d'abord.
 
     Les fiches emploient ``agents``/``server``/``workstation`` ; le registre
     de V1 nomme ses classes ``agents``/``serveur``/``poste``. Une fiche sans
-    bloc staging peut se rabattre sur une étiquette de sa fiche.
+    bloc staging peut se rabattre sur une étiquette de sa fiche : une classe
+    connue, ou une de ``classes`` (#11377 : les classes du registre, dont
+    ``controleur`` pour l'hôte du contrôleur, hors de la séquence staging).
     """
     for canon in canons or ():
         try:
@@ -595,7 +597,7 @@ def host_class_of(canons, host_name: str) -> str | None:
         if kind in HOST_CLASS_BY_KIND:
             return HOST_CLASS_BY_KIND[kind]
         for tag in getattr(host, "tags", None) or ():
-            if tag in HOST_CLASSES:
+            if tag in HOST_CLASSES or tag in classes:
                 return tag
     return None
 
@@ -686,9 +688,6 @@ def doctor_lines(cfg, canons=None, *, registry=None, repo=None,
     """
     if canons is None:
         canons = _load_canons(cfg)
-    host_class = host_class_of(canons, getattr(cfg, "host", ""))
-    if host_class is None:
-        return ["non-concluant (classe d'hôte inconnue)"]
     if registry is None:
         path = registry_path()
         if path is None:
@@ -697,6 +696,10 @@ def doctor_lines(cfg, canons=None, *, registry=None, repo=None,
             registry = dc.load_registry(path)
         except (dc.RegistryError, OSError) as exc:
             return ["non-concluant (registre invalide: %s)" % _bounded(exc)]
+    host_class = host_class_of(canons, getattr(cfg, "host", ""),
+                               classes=registry.host_classes())
+    if host_class is None:
+        return ["non-concluant (classe d'hôte inconnue)"]
     if repo is None:
         repo = repository(run=run)
     return component_lines(registry, host_class, repo=repo, run=run, now=now)
