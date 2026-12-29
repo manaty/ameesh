@@ -97,21 +97,29 @@ def footprints_overlap_sql(left: str, right: str) -> str:
             "    AND NOT " + _SHARED.format(app=left + ".app", p="fb") + "))")
 
 
-def start_on_sql(dependent: str, occupant: str = "o") -> str:
+def start_on_sql(dependent: str, occupant: str = "o", chain=None) -> str:
     """#7760 : le couple (dépendant, occupant) est un « démarrage sur » —
     l'occupant est `validated` (gelé, relu, sans bloquant) et le dépendant
     déclare la dépendance. Un tel chevauchement ne retient plus le démarrage ;
     la fusion reste retenue (`not_blocking`), le composeur les prend ensemble.
 
+    #11407 : `chain` (`feature_chain.Chain`) ajoute l'enchaînement des
+    sous-lots — un prérequis gelé porté par le preneur ne retient pas non
+    plus, empreinte chevauchée ou non. None : la règle d'avant.
+
     `dependent` et `occupant` sont des alias de `work_items`."""
-    return ("(" + occupant + ".state = '" + lifecycle.VALIDATED + "' AND EXISTS ("
+    from .... import feature_chain
+    rule = ("(" + occupant + ".state = '" + lifecycle.VALIDATED + "' AND EXISTS ("
             "SELECT 1 FROM work_item_dependencies sd"
             " WHERE sd.work_item_id = " + dependent + ".id"
             "   AND sd.blocker_id = " + occupant + ".id) AND "
             + footprints_overlap_sql(dependent, occupant) + ")")
+    if chain is None:
+        return rule
+    return "(" + rule + " OR " + feature_chain.exempt_sql(dependent, occupant, chain) + ")"
 
 
-def start_blocking(dependent: str, blocker: str = "b") -> str:
+def start_blocking(dependent: str, blocker: str = "b", chain=None) -> str:
     """#7760 : prédicat SQL « ce prérequis retient le DÉMARRAGE du dépendant ».
 
     La règle de fusion ne bouge pas (`not_blocking` : fusionné seulement).
@@ -129,7 +137,7 @@ def start_blocking(dependent: str, blocker: str = "b") -> str:
     # ce module, l'importer au chargement ferait un cycle.
     from ....storage.postgres.work_dependencies import not_blocking
     return ("(NOT " + not_blocking(blocker) + " AND NOT "
-            + start_on_sql(dependent, blocker) + ")")
+            + start_on_sql(dependent, blocker, chain) + ")")
 
 
 def human_wait_expr(alias: str, ids=()) -> str:
@@ -185,7 +193,8 @@ def overlap_rows_sql(alias: str, *, items: str = "work_items",
                      start_on: bool = False,
                      blocking_only: bool = False,
                      human_wait_ids=(),
-                     ignore_dependents: bool = True) -> str:
+                     ignore_dependents: bool = True,
+                     chain=None) -> str:
     """Les paires (chemin du lot `alias`, chemin d'un lot occupant du même
     dépôt) qui se chevauchent — corps de `overlapping` et de la garde.
 
@@ -210,7 +219,7 @@ def overlap_rows_sql(alias: str, *, items: str = "work_items",
     lot ne démarre (cycle dépendance–empreinte). L'affichage
     (`overlapping`) le garde visible et passe False."""
     rows = ("SELECT o.id, o.state, o.assignee, mine.path, theirs.path AS other_path,"
-            "       " + start_on_sql(alias, "o") + " AS start_on,"
+            "       " + start_on_sql(alias, "o", chain) + " AS start_on,"
             "       (SELECT m.sha FROM work_item_milestones m"
             "         WHERE m.work_item_id = o.id AND m.kind = 'frozen'"
             "         ORDER BY m.at DESC, m.id DESC LIMIT 1) AS other_frozen_sha,"
@@ -241,7 +250,7 @@ def overlap_rows_sql(alias: str, *, items: str = "work_items",
         # #8524 : le détenteur qui attend le lot ne le retient pas.
         rows += "   AND NOT " + _depends_on_sql("o.id", alias + ".id", items=items)
     if start_on:
-        rows += "   AND NOT " + start_on_sql(alias, "o")
+        rows += "   AND NOT " + start_on_sql(alias, "o", chain)
     if blocking_only:
         # #7940 : la garde ne retient plus sur une attente humaine de plus de
         # 24 h ; l'affichage (`overlapping`) garde la ligne et son hold.
@@ -253,7 +262,8 @@ def overlap_exists_sql(alias: str, *, items: str = "work_items",
                        start_on: bool = False,
                        blocking_only: bool = False,
                        human_wait_ids=(),
-                       ignore_dependents: bool = True) -> str:
+                       ignore_dependents: bool = True,
+                       chain=None) -> str:
     """Vrai si le lot `alias` chevauche un lot occupant de son dépôt.
 
     `unassigned_lots` (sélection) et `_assign_locked` (sous le verrou du
@@ -266,7 +276,7 @@ def overlap_exists_sql(alias: str, *, items: str = "work_items",
     return "EXISTS (" + overlap_rows_sql(
         alias, items=items, start_on=start_on, blocking_only=blocking_only,
         human_wait_ids=human_wait_ids,
-        ignore_dependents=ignore_dependents) + ")"
+        ignore_dependents=ignore_dependents, chain=chain) + ")"
 
 
 #: #4667 : un véhicule de paquet (`integration/**`) n'a pas de delta propre ;
@@ -320,7 +330,7 @@ def cap_reached_sql(alias: str, *, items: str = "work_items") -> str:
 
 
 def held_sql(alias: str, *, start_on: bool = False,
-             human_wait_ids=(), items: str = "work_items") -> str:
+             human_wait_ids=(), items: str = "work_items", chain=None) -> str:
     """Vrai si la garde retient le lot `alias` : son empreinte chevauche celle
     d'un lot occupant de son dépôt, ou le dépôt a atteint son plafond de lots
     en vol (#4818). Le prédicat commun de la prise, de l'attribution et du
@@ -336,7 +346,8 @@ def held_sql(alias: str, *, start_on: bool = False,
     (#8051, plan mesuré à 193 ms par candidat)."""
     return ("(" + overlap_exists_sql(alias, items=items, start_on=start_on,
                                      blocking_only=True,
-                                     human_wait_ids=human_wait_ids) + " OR "
+                                     human_wait_ids=human_wait_ids,
+                                     chain=chain) + " OR "
             + cap_reached_sql(alias, items=items) + ")")
 
 

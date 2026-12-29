@@ -28,6 +28,33 @@ from ameesh.config import Config
 
 SRC = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src"))
 
+# #11400: the helper imports `ameesh.runner` (a heavy module tree) before it
+# hardens itself; on a loaded CI runner that took more than the former fixed
+# 10 s. The wait is a ceiling, not a pace: the marker ends it as soon as it
+# appears, so a wide ceiling costs nothing when the host is fast.
+READY_TIMEOUT = float(os.environ.get("AMEESH_TEST_5029_READY_TIMEOUT", "90"))
+
+
+def _wait_ready(test: unittest.TestCase, proc: subprocess.Popen, marker: str,
+                what: str) -> None:
+    """Wait for `marker`; on failure, report the helper's stderr and timing."""
+    started = time.monotonic()
+    deadline = started + READY_TIMEOUT
+    while not os.path.exists(marker):
+        if proc.poll() is not None:
+            test.fail("%s exited before hardening (code %s): %s"
+                      % (what, proc.returncode, proc.stderr.read()))
+        if time.monotonic() > deadline:
+            proc.kill()
+            try:
+                _, err = proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                err = "<stderr unavailable>"
+            test.fail("%s did not become undumpable within %.1f s "
+                      "(AMEESH_TEST_5029_READY_TIMEOUT); stderr: %s"
+                      % (what, time.monotonic() - started, err or "<empty>"))
+        time.sleep(0.02)
+
 
 def _env() -> dict:
     env = dict(os.environ)
@@ -49,13 +76,7 @@ class UndumpableWitnessTest(unittest.TestCase):
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.addCleanup(lambda: (proc.kill(), proc.wait(), proc.stdout.close(),
                                  proc.stderr.close()))
-        deadline = time.monotonic() + 10
-        while not os.path.exists(marker):
-            if proc.poll() is not None:
-                self.fail("helper exited before hardening: %s" % proc.stderr.read())
-            if time.monotonic() > deadline:
-                self.fail("helper did not become undumpable in time")
-            time.sleep(0.02)
+        _wait_ready(self, proc, marker, "helper")
         return proc
 
     def _assert_refused(self, pid: int) -> None:
@@ -142,13 +163,7 @@ class UndumpableWitnessTest(unittest.TestCase):
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.addCleanup(lambda: (proc.kill(), proc.wait(), proc.stdout.close(),
                                  proc.stderr.close()))
-        deadline = time.monotonic() + 10
-        while not os.path.exists(marker):
-            if proc.poll() is not None:
-                self.fail("shebang helper exited before hardening: %s" % proc.stderr.read())
-            if time.monotonic() > deadline:
-                self.fail("shebang helper did not become undumpable in time")
-            time.sleep(0.02)
+        _wait_ready(self, proc, marker, "shebang helper")
         self.assertTrue(platform.process._allowed_proc(proc.pid, ("ameesh",)))
         start = platform.start_time(proc.pid)
         table = [{"pid": proc.pid, "start": start, "zombie": False}]

@@ -1846,8 +1846,11 @@ class DevWork(DevDomain):
             "        WHERE ms.kind = 'merged' AND ms.at > to_timestamp(%s))"
             " ORDER BY p.created_at, m.work_item_id", (float(since_ts),))
 
-    def project_plan_rows(self, project, *, assignment_id=None) -> list[dict]:
-        """#4174: complete open project snapshot, including every waiting lot."""
+    def project_plan_rows(self, project, *, assignment_id=None, chain=None) -> list[dict]:
+        """#4174: complete open project snapshot, including every waiting lot.
+
+        #11407: `chain` drops the frozen prerequisites a chained sub-lot may
+        start on from `blocking_dependencies` and names its `chain_owner`."""
         # #6347: scan historical lots once, then reuse the open set for the
         # correlated footprint/capacity guards. Keep every app and improvement:
         # they can occupy a footprint even when absent from the output snapshot.
@@ -1855,6 +1858,12 @@ class DevWork(DevDomain):
         # prise (`planned_waits.human_waits`), pas un motif SQL parallèle.
         from .... import planned_waits
         human_wait_ids = tuple(planned_waits.human_waits(self.db))
+        from .... import feature_chain
+        not_blocking = self._core()._not_blocking
+        listing = chain.for_taker(None) if chain is not None else None
+        # au-delà d'un porteur, aucun prérequis n'est exempté (même règle que
+        # `unassigned_lots`)
+        single = ("(" + feature_chain.owners_count_sql("w", listing, not_blocking) + " <= 1)")
         return self.db.query(
             "WITH plan_open_items AS MATERIALIZED ("
             " SELECT * FROM work_items WHERE state NOT IN " + self._core()._CLOSED + "),"
@@ -1873,8 +1882,12 @@ class DevWork(DevDomain):
             "                nullif(btrim(kp.team), ''), nullif(btrim(w.app), '')) AS lot_team,"
             "       ARRAY(SELECT d.blocker_id FROM work_item_dependencies d"
             "             JOIN work_items b ON b.id = d.blocker_id"
-            "             WHERE d.work_item_id = w.id AND NOT " + self._core()._not_blocking("b") +
+            "             WHERE d.work_item_id = w.id AND NOT " + not_blocking("b") +
+            "               AND NOT (" + single + " AND "
+            + feature_chain.exempt_sql("w", "b", listing) + ")"
             "             ORDER BY d.blocker_id) AS blocking_dependencies,"
+            "       CASE WHEN " + single + " THEN "
+            + feature_chain.owner_sql("w", listing, not_blocking) + " END AS chain_owner,"
             "       ARRAY(SELECT b.id FROM work_item_links l"
             "             JOIN work_items b ON b.id = CASE WHEN l.work_item_id = w.id"
             "                  THEN l.other_id ELSE l.work_item_id END"
@@ -1887,7 +1900,7 @@ class DevWork(DevDomain):
             # lot comme retenu par l'empreinte (même garde que la prise).
             "       (w.state = 'intake' AND " + footprint_overlap_sql(
                 "w", items="plan_open_items", start_on=True, blocking_only=True,
-                human_wait_ids=human_wait_ids) + ")"
+                human_wait_ids=human_wait_ids, chain=listing) + ")"
             "         AS footprint_overlap,"
             # #4818 : plafond de lots en vol du dépôt, et ce qu'il faut au plan
             # pour choisir un ensemble aux empreintes disjointes deux à deux
@@ -2178,7 +2191,8 @@ class DevWork(DevDomain):
             (ids,))
 
     def _footprint_overlaps(self, item_id, *, free_only=False,
-                            start_on=False, blocking_only=True) -> list[dict]:
+                            start_on=False, blocking_only=True,
+                            chain=None) -> list[dict]:
         """#4173, sous le verrou du graphe : les chevauchements de l'empreinte
         du lot avec celle d'un lot occupant de son dépôt (requête POSTÉRIEURE
         au verrou, comme le contrôle des dépendances). `free_only` : vide si
@@ -2195,7 +2209,7 @@ class DevWork(DevDomain):
         guard = (" AND NOT " + footprint_occupying_sql("c")) if free_only else ""
         rows = self.db.query(
             "SELECT DISTINCT x.* FROM work_items c, LATERAL ("
-            + footprint_overlap_rows_sql("c", start_on=start_on)
+            + footprint_overlap_rows_sql("c", start_on=start_on, chain=chain)
             + ") x WHERE c.id = %s" + guard +
             " ORDER BY x.id, x.path", (int(item_id),))
         waits = planned_waits.human_waits(
@@ -2224,18 +2238,20 @@ class DevWork(DevDomain):
             + ") x WHERE c.id = %s" + guard, (int(item_id),))
         return dict(rows[0]) if rows else None
 
-    def start_blocked(self, item_id) -> bool:
+    def start_blocked(self, item_id, chain=None) -> bool:
         """#7760 : une dépendance retient-elle le démarrage du lot ?
 
         Même prédicat que `unassigned_lots` (`start_on` écarté), exécuté sur
         la connexion du module : le SQL des empreintes y est qualifié (revue
         B1 de #7650). Les gardes de prise l'appellent sous le verrou du graphe.
+        #11407 : `chain` porte le preneur ; seul un prérequis gelé qu'il porte
+        est exempté.
         """
         return bool(self.db.query(
             "SELECT 1 FROM work_item_dependencies d"
             " JOIN work_items b ON b.id = d.blocker_id"
             " JOIN work_items i ON i.id = d.work_item_id"
-            " WHERE d.work_item_id = %s AND " + footprint_start_blocking("i", "b")
+            " WHERE d.work_item_id = %s AND " + footprint_start_blocking("i", "b", chain)
             + " LIMIT 1", (int(item_id),)))
 
     def unknown_policy(self, item_id, db=None) -> str:
@@ -2270,7 +2286,7 @@ class DevWork(DevDomain):
         return {(int(row["work_item_id"]), int(row["blocker_id"]))
                 for row in rows}
 
-    def unassigned_lots(self, limit) -> list[dict]:
+    def unassigned_lots(self, limit, chain=None) -> list[dict]:
         # #2252 : seuls les lots dont TOUTES les dépendances sont fusionnées
         # (`merged`/`promoted`/`closed`) sont prenables. La règle est celle de
         # `work show` (`depends … blocking`) et de « planned: waiting on lots » :
@@ -2278,6 +2294,11 @@ class DevWork(DevDomain):
         # #7940 : même attente humaine canonique que la prise, lue une fois.
         from .... import planned_waits
         human_wait_ids = tuple(planned_waits.human_waits(self.db))
+        # #11407 : `chain` (réglage de projet) laisse passer un sous-lot dont
+        # les prérequis gelés ont UN porteur ; il est rendu avec son
+        # `chain_owner`, le seul agent qui peut le prendre.
+        from .... import feature_chain
+        not_blocking = self._core()._not_blocking
         # #8051 : les occupants sont matérialisés UNE fois pour toute la
         # sélection. Sans cette CTE, chaque candidat refaisait le parcours des
         # ~7 500 lots ouverts (plan mesuré : 16 ms par candidat) ; les colonnes
@@ -2295,7 +2316,8 @@ class DevWork(DevDomain):
                "                  AND btrim(b.work_item_id) = w.id::text) AS pending_decision,"
                "       EXISTS (SELECT 1 FROM commitments c"
                "                WHERE c.work_item_id = w.id AND c.kind = 'decision'"
-               "                  AND c.status IN ('proposed', 'open')) AS decision_milestone"
+               "                  AND c.status IN ('proposed', 'open')) AS decision_milestone,"
+               "       " + feature_chain.owner_sql("w", chain, not_blocking) + " AS chain_owner"
                "  FROM (SELECT " + self._core().item_columns(self.db) + ","
                "               to_char(planned_start, 'YYYY-MM-DD') AS planned_start,"
                "               to_char(planned_end, 'YYYY-MM-DD') AS planned_end,"
@@ -2311,7 +2333,8 @@ class DevWork(DevDomain):
                "           AND NOT EXISTS (SELECT 1 FROM work_item_dependencies d"
                "                             JOIN work_items b ON b.id = d.blocker_id"
                "                            WHERE d.work_item_id = work_items.id"
-               "                              AND " + footprint_start_blocking("work_items", "b") + ")"
+               "                              AND " + footprint_start_blocking("work_items", "b", chain) + ")"
+               "           AND " + feature_chain.owners_count_sql("work_items", chain, not_blocking) + " <= 1"
                # #4173 : un lot `intake` dont l'empreinte chevauche celle d'un
                # lot occupant du même dépôt attend sa fusion (un lot `build`
                # rendu à la file occupe déjà la sienne) ; même prédicat que la
@@ -2320,7 +2343,8 @@ class DevWork(DevDomain):
                f"           AND (state <> '{lifecycle.REQUESTED}' OR NOT "
                + footprint_held_sql("work_items", items="open_items",
                                     start_on=True,
-                                    human_wait_ids=human_wait_ids) + ")) w"
+                                    human_wait_ids=human_wait_ids,
+                                    chain=chain) + ")) w"
                "  LEFT JOIN work_packages k ON k.id = w.package_id"
                "  LEFT JOIN work_packages kp ON kp.id = w.package_parent"
                f" ORDER BY coalesce(w.priority, 2), (w.state = '{lifecycle.IN_PROGRESS}') DESC,"

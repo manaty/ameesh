@@ -46,8 +46,12 @@ class SeatHeartbeatTest(unittest.TestCase):
                         if stalled:
                             unblock.wait(1)
                         return False
-                    with SeatHeartbeat(renew=renew, ttl=0.06) as lease:
-                        self.assertTrue(lease.attach(left))
+                    # Attach before the watchdog starts: entering first let a
+                    # loaded runner fail the first renewal (ttl/3 = 20 ms)
+                    # before attach(), which then rightly returned False.
+                    lease = SeatHeartbeat(renew=renew, ttl=0.06)
+                    self.assertTrue(lease.attach(left))
+                    with lease:
                         self.assertEqual(right.recv(1), b'')
                         self.assertTrue(lease.lost.is_set())
                 finally:
