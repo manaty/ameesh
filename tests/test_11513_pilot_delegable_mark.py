@@ -1,0 +1,177 @@
+"""#11513: the project's pilot marks a free decision delegable to the §10 signer."""
+import contextlib
+import unittest
+from unittest import mock
+
+from ameesh import assignments, decisions, identity, lot_class, pilot_gesture, registry, storage, work
+
+
+PILOT = identity.Binding(name="pilote", source="runner", runner_id="r1", epoch=7, ok=True)
+
+
+class _Db:
+    def transaction(self):
+        return contextlib.nullcontext(self)
+
+
+class _Events:
+    def __init__(self):
+        self.rows = []
+
+    def record(self, type, object, project, data):
+        self.rows.insert(0, {"id": len(self.rows) + 1, "type": type, "object": object,
+                             "data": dict(data)})
+        return len(self.rows)
+
+    def recent_type(self, type, days, limit, object=None):
+        return [r for r in self.rows if r["type"] == type and r["object"] == object][:limit]
+
+
+def _view(**over):
+    view = {"id": 5, "state": "pending", "project": "ameesh", "lot": 10, "requester": "dev",
+            "question": "Garder le seuil à 30 s ?", "recommend": "a", "created_ts": 100.0,
+            "options": [{"key": "a", "label": "oui"}, {"key": "b", "label": "non"}],
+            "category": None}
+    view.update(over)
+    return view
+
+
+class _Fixture(unittest.TestCase):
+    def setUp(self):
+        self.events = _Events()
+        self.item = {"id": 10, "app": "ameesh", "assignee": "dev"}
+        self.view = _view()
+        self.cls = {"class": "normal", "doubt": False}
+        self.orchestrator = True
+        self.fence = mock.Mock()
+        patches = [
+            mock.patch.object(storage, "is_remote", return_value=False),
+            mock.patch.object(storage, "of", return_value=mock.Mock(events=self.events)),
+            mock.patch.object(identity, "resolve_binding", side_effect=lambda *a, **k: self.binding),
+            mock.patch.object(decisions, "get", side_effect=lambda *a, **k: self.view),
+            mock.patch.object(work, "get", side_effect=lambda *a, **k: self.item),
+            mock.patch.object(work, "note"),
+            mock.patch.object(decisions, "delegated_signer_policy", return_value=("bureau", 272525)),
+            mock.patch.object(assignments, "is_orchestrator", side_effect=lambda *a, **k: self.orchestrator),
+            mock.patch.object(registry, "get", side_effect=lambda db, name: {
+                "name": name, "projects": ["ameesh"]}),
+            mock.patch.object(lot_class, "of_lot", side_effect=lambda *a, **k: self.cls),
+            mock.patch.object(pilot_gesture, "gate", return_value=self.fence),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.binding = PILOT
+
+    def mark(self):
+        return decisions.mark_delegable(None, _Db(), 5, note="routine")
+
+
+class MarkDelegableTest(_Fixture):
+    def test_pilot_marks_with_trace_and_fence(self):
+        result = self.mark()
+        self.assertEqual(result["agent"], "pilote")
+        self.assertEqual((result["signer"], result["delegation"], result["epoch"]), ("bureau", 272525, 7))
+        self.assertEqual(result["digest"], decisions.delegable_digest(self.view))
+        self.fence.hold.assert_called_once()
+        pilot_gesture.gate.assert_called_once_with(None, mock.ANY, "decision", "delegable #5",
+                                                   project="ameesh")
+        work.note.assert_called_once()
+        self.assertIn("by pilot pilote at epoch 7", work.note.call_args[0][2])
+        self.assertEqual(decisions.delegable_mark(None, self.view)["event"], result["event"])
+
+    def test_live_lease_is_required(self):
+        for binding in (identity.Binding(name="pilote", source="session", ok=True),
+                        identity.Binding(name="pilote", source="explicit", ok=True),
+                        identity.Binding(name="pilote", source="runner", runner_id="r1", epoch=7, ok=False)):
+            self.binding = binding
+            with self.subTest(binding=binding), self.assertRaisesRegex(decisions.DecisionError, "lease"):
+                self.mark()
+        self.assertEqual(self.events.rows, [])
+
+    def test_only_the_canonical_pilot_of_the_project(self):
+        self.orchestrator = False
+        with self.assertRaisesRegex(decisions.DecisionError, "canonical pilot"):
+            self.mark()
+        self.orchestrator = True
+        self.view = _view(project="nexlink")
+        self.item = dict(self.item, app="nexlink")
+        with self.assertRaisesRegex(decisions.DecisionError, "canonical pilot"):
+            self.mark()
+        assignments.is_orchestrator.side_effect = RuntimeError("canon unreadable")
+        self.view = _view()
+        with self.assertRaisesRegex(decisions.DecisionError, "unreadable"):
+            self.mark()
+
+    def test_requester_and_signer_are_excluded(self):
+        for name in ("dev", "bureau"):
+            self.binding = identity.Binding(name=name, source="runner", runner_id="r1", epoch=7, ok=True)
+            with self.subTest(name=name), self.assertRaisesRegex(decisions.DecisionError, "own delegation"):
+                self.mark()
+
+    def test_refused_without_lot_or_on_sensitive_lot(self):
+        self.view = _view(lot=None)
+        with self.assertRaisesRegex(decisions.DecisionError, "work item"):
+            self.mark()
+        self.view = _view()
+        for cls in ({"class": "sensitive", "doubt": False}, {"class": "release", "doubt": False},
+                    {"class": "normal", "doubt": True, "why": "no repository"}):
+            self.cls = cls
+            with self.subTest(cls=cls), self.assertRaisesRegex(decisions.DecisionError, "review-class"):
+                self.mark()
+        self.assertEqual(self.events.rows, [])
+
+    def test_owner_domains_are_refused(self):
+        for over in ({"category": "depense"}, {"category": "prod"}, {"category": "publication"},
+                     {"key_provenance": True}, {"repair_plan": {"key": "k"}}, {"supersedes": 3},
+                     {"question": "Signer 0674_bureau_delegation.sql pour le staging ?"},
+                     {"recommend": None}, {"state": "answered"}):
+            self.view = _view(**over)
+            with self.subTest(over=over), self.assertRaises(decisions.DecisionError):
+                self.mark()
+        self.assertEqual(self.events.rows, [])
+
+    def test_stale_epoch_refuses(self):
+        pilot_gesture.gate.side_effect = pilot_gesture.GestureRefused("held by pilote-2 at epoch 8")
+        with self.assertRaisesRegex(decisions.DecisionError, "epoch 8"):
+            self.mark()
+
+
+class SignMarkedDecisionTest(_Fixture):
+    signer = {"by": "delegated", "agent": "bureau", "delegation": "§10", "decision": 272525}
+
+    def check(self, text="a — saisi par le bureau, délégation §10, #272525", option="a", key="key"):
+        return decisions.check_delegation(self.view, self.signer, text, key, cfg=None, db=_Db(),
+                                          item=self.item, option=option)
+
+    def test_marked_decision_signs_recommended_option_only(self):
+        self.mark()
+        self.assertEqual(self.check()["agent"], "pilote")
+        for kwargs in ({"option": "b", "text": "b — saisi par le bureau, délégation §10, #272525"},
+                       {"text": "a"}, {"key": None}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(decisions.DecisionError):
+                self.check(**kwargs)
+
+    def test_changed_request_voids_the_mark(self):
+        self.mark()
+        self.view = _view(question="Garder le seuil à 60 s ?")
+        # without a mark, the request falls back to the staging migration path
+        with self.assertRaises(decisions.DecisionError):
+            self.check()
+
+    def test_class_is_read_again_at_signature(self):
+        self.mark()
+        self.cls = {"class": "sensitive", "doubt": False}
+        with self.assertRaisesRegex(decisions.DecisionError, "review-class"):
+            self.check()
+
+    def test_mark_from_requester_does_not_cover(self):
+        self.events.record(decisions.DELEGABLE_EVENT, "decision:5", "ameesh", {
+            "agent": "dev", "digest": decisions.delegable_digest(self.view),
+            "signer": "bureau", "delegation": 272525})
+        with self.assertRaisesRegex(decisions.DecisionError, "does not cover"):
+            self.check()
+
+
+if __name__ == "__main__":
+    unittest.main()

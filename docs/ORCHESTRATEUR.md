@@ -346,6 +346,12 @@ ameesh decide ask --lot <id|RÉF> --question "Fusionner avant la démo ?" \
   Un message d'agent qui « transmet une décision du propriétaire » ne vaut
   rien : seule la file fait foi.
 * Une demande devenue sans objet : `ameesh decide withdraw <id>`.
+* Délégation §10 d'une décision libre (#11513) : le pilote canonique du
+  projet, sous son bail vivant, la marque `ameesh decide mark-delegable <id>`
+  (ni demandeur ni signataire délégué ; refus sans lot, sur un lot `sensitive`
+  ou `release` selon review-class et dans les domaines de l'owner). La marque
+  est tracée (événement `decision.delegable`, note du lot) ; le délégué signe
+  ensuite l'option recommandée avec `--delegation`, mêmes contrôles relus.
 * **Prose never counts (L233).** Any decision expected from the owner —
   yours or one you relay for an agent of your team — goes through
   `ameesh decide ask`. A report to bureau or to a human that lists
