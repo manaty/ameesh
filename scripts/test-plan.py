@@ -2623,9 +2623,11 @@ def cpu_model_speeds(models: dict[str, str], fallback: dict[str, float]) -> dict
 
     The relative throughput comes from the measured 7401P/7402P placement
     comparison. Unknown and missing models retain the caller's fallback.
+    #11444 : médiane psql charge_per_s de 23 placements (21-29/12) : 7402P
+    5,0-5,5 (5 placements), 7401P 2,9-4,0, médiane 3,2 : 0,62, pas 0,75.
     """
     result = dict(fallback)
-    speeds = {"7401P": 0.75, "7402P": 1.0}
+    speeds = {"7401P": 0.62, "7402P": 1.0}
     for host in result:
         model = models.get(host, "")
         if not isinstance(model, str):
