@@ -189,7 +189,7 @@ class CpuModelSpeedTest(unittest.TestCase):
                   "ci-3": "AMD EPYC 7401P 24-Core Processor",
                   "ci-4": "unknown"}
         self.assertEqual(plan.cpu_model_speeds(models, fallback),
-                         {"ci-1": 0.75, "ci-2": 1.0, "ci-3": 0.75, "ci-4": 0.9})
+                         {"ci-1": 0.62, "ci-2": 1.0, "ci-3": 0.62, "ci-4": 0.9})
         self.assertEqual(fallback["ci-2"], 0.8)
 
     def test_missing_model_and_unrouted_host(self):
@@ -649,7 +649,7 @@ class MakePlanCalibrationTest(unittest.TestCase):
                 if part["host"] == "ameesh-ci-2":
                     self.assertEqual(part["speed"], 1.0)
                 if part["host"] == "ameesh-ci-3":
-                    self.assertEqual(part["speed"], 0.75)
+                    self.assertEqual(part["speed"], 0.62)
 
     def test_empty_preliminary_plan_does_not_route(self):
         ref = "refs/heads/integration/paquet-cpu"
@@ -680,7 +680,7 @@ class MakePlanCalibrationTest(unittest.TestCase):
                            hosts_measured=measurement, routed_plan=preliminary, cpu_models=changed)
         self.assertFalse(final["routing"]["calibration"]["applied"])
         self.assertEqual(final["routing"]["speeds"],
-                         {"ameesh-ci-1": 1.0, "ameesh-ci-2": 1.0, "ameesh-ci-3": 0.75})
+                         {"ameesh-ci-1": 1.0, "ameesh-ci-2": 1.0, "ameesh-ci-3": 0.62})
         self.assertEqual(set(final["routing"]["speed_origins"].values()), {"cpu_model"})
         restarted = {**models, "ameesh-ci-1": models["ameesh-ci-1"] + "\nnew-boot"}
         final = self._plan("push", ref=ref, hosts_file=plan.HOSTS_FILE,

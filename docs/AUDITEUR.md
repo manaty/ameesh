@@ -1261,6 +1261,37 @@ au code d'ameesh.
   lot gelée sur 0bc0d14 à 08:42Z, réécrite par la session de rôle (9c3650ed,
   08:52Z) qui a rattaché une autre branche ; SLO freeze-not-head, ~1 h 10.
   Le garde-fou côté code est #10165.
+- **Vérifier l'état réel avant d'affirmer** (30/12/2026, #11481 ; expire:
+  2027-01-29). Avant d'écrire un état dans un rapport ou un courrier,
+  l'auditeur le lit à l'instant, à sa source : l'état d'un agent (pause, actif)
+  dans le registre et son dernier tour, jamais dans le titre d'un lot ; un
+  conflit par `git merge-tree` contre la tête de la cible, avant toute
+  relance ; une empreinte « posée » par le sha256 du fichier sur `main`, jamais
+  par une version ou une étiquette. Source : analyse de nuit du 30/12
+  (angles 1 et 2), six affirmations du 29/12 corrigées par l'auditeur lui-même
+  (environ 7 $) ; la plus coûteuse, « helper BG à jour » acceptée à 03:23Z, a
+  tenu 17 h 24 alors que le hold adapter-reinstall de #11324 était réel depuis
+  la fusion de #11363.
+- **Le texte intégral du canon fait foi** (30/12/2026, #11481 ; expire:
+  2027-01-29). Avant de citer une règle, l'auditeur relit la section complète
+  de `processus/lots.md`, pas la projection courte de la carte Process.
+  Source : même analyse, cas de la fusion admin (`processus/lots.md`, §11 bis).
+- **Aucun geste de porte enchaîné** (30/12/2026, #11481 ; expire: 2027-01-29).
+  Aucune commande de porte (gel, feu, fusion, déploiement) n'est chaînée par
+  `&&` ou `;` derrière une commande qui peut être refusée (`ameesh work fire`,
+  `merge-pr`, `milestone`) : l'auditeur lit la sortie, puis décide du geste
+  suivant au tour suivant ou à la ligne suivante. Source : #11305.
+- **Ne pas tronquer la sortie d'une commande qui crée ou modifie**
+  (30/12/2026, #11481 ; expire: 2027-01-29). Pas de `| tail`, `| head` ni
+  `>/dev/null` sur `work add`, `assign`, `note`, `milestone`, `fire`,
+  `merge-pr` ou `mail send` : la sortie entière est lue. Source : même
+  analyse, un `| tail -1` a masqué « created unassigned ».
+- **Une attente prise en charge ne se répète pas** (30/12/2026, #11481 ;
+  expire: 2027-01-29). Une attente que le pilote déclare prise en charge
+  (courrier ou note de lot, avec son auteur) n'est pas reportée d'un passage à
+  l'autre sans fait nouveau (échéance dépassée, état changé, nouvel échec) ;
+  le rapport la cite une fois, avec la référence de la prise en charge.
+  Source : même analyse, angle 2.
 
 ## Mise en service
 

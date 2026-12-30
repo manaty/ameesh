@@ -6,6 +6,7 @@ court non ambigu — un rôle partagé ne réveille plus, #8267)."""
 from __future__ import annotations
 
 from unittest import mock
+import unittest
 
 from ameesh import canon, canon_sync, mail
 
@@ -17,6 +18,23 @@ SECTIONS = ("# Processus de lot\n\n"
             "## §1 Classes\n\n- une règle de classe\n\n"
             "## §2 Fusion\n\n- une règle de fusion\n\n"
             "## §3 Tests\n\n- une règle de test\n")
+
+
+class SectionDeltaTest(unittest.TestCase):
+    def test_longue_projection_sur_une_ligne(self):
+        before = " ".join("mot%d" % n for n in range(1200))
+        after = before.replace("mot600", "nouvelle-règle")
+        delta = canon_sync._section_delta(before, after)
+        self.assertIn("- mot", delta)
+        self.assertIn("mot600", delta)
+        self.assertIn("nouvelle-règle", delta)
+        self.assertNotIn("mot100 ", delta)
+        self.assertLess(len(delta.encode()), 500)
+
+    def test_retrait_et_ajout_sont_visibles(self):
+        delta = canon_sync._section_delta("début ancienne fin", "début nouvelle fin")
+        self.assertIn("- début ancienne fin", delta)
+        self.assertIn("+ début nouvelle fin", delta)
 
 
 
