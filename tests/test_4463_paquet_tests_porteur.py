@@ -60,6 +60,7 @@ class LocalTests:
         self.composition = _composition(lots)
         self.calls: list[tuple[str, int]] = []
         self.walls: list[int | None] = []
+        self.deadlines: list[float | None] = []
         self.lines: list[str] = []
         self.run_fn = run
         self.now = now
@@ -71,9 +72,11 @@ class LocalTests:
         return self.now + seconds
 
     def run(self, parallel=1, which=None, **kwargs):
-        def fake(_worktree, label, modules, *, timeout, heavy=False, wall=None):
+        def fake(_worktree, label, modules, *, timeout, heavy=False, wall=None,
+                 deadline=None):
             self.calls.append((label, timeout))
             self.walls.append(wall)
+            self.deadlines.append(deadline)
             return self.run_fn(label, modules, timeout=timeout)
 
         patchers = [
@@ -230,6 +233,8 @@ class BorneTotaleTest(unittest.TestCase):
                          [360, 420, 480])
         # avec créneau, le temps mural des contrats reste l'échéance totale.
         self.assertTrue(595 <= walls["contrats"] <= 600, walls)
+        # l'échéance absolue est transmise pour borner l'attente du créneau.
+        self.assertEqual(local.deadlines, [local.deadline()] * 4)
 
     def test_serie_directe_garde_sa_borne_entiere(self) -> None:
         # #7740 : la série directe ne prend plus une part de la borne totale ;
@@ -326,12 +331,34 @@ class CreneauxSaturesTest(unittest.TestCase):
                 mock.patch.object(paquet_auto, "project_python", return_value="python3"), \
                 mock.patch.object(paquet_auto, "save_test_log", side_effect=lambda run: run):
             run = paquet_auto.run_tests(self.tmp, "unité #1", ["tests.test_x"],
-                                        timeout=900, heavy=True, wall=1)
+                                        timeout=900, heavy=True, wall=1,
+                                        deadline=start + 30)
         took = time.monotonic() - start
         self.assertGreaterEqual(took, 2)
         self.assertLess(took, 10)
         self.assertTrue(run.inconclusive)
         self.assertIn("attente du créneau exclue", run.output)
+        self.assertEqual(run.not_started, "")
+
+    def test_creneau_jamais_obtenu_rend_not_started_borne(self) -> None:
+        # #11540 : sans créneau avant l'échéance absolue, la série est arrêtée
+        # et dite non lancée (pas un délai d'exécution).
+        heavy = self.tmp / "ameesh"
+        heavy.write_text("#!/bin/sh\ntrap '' TERM\nsleep 60\n")
+        heavy.chmod(heavy.stat().st_mode | stat.S_IEXEC)
+        start = time.monotonic()
+        with mock.patch.object(paquet_auto.shutil, "which", return_value=str(heavy)), \
+                mock.patch.object(paquet_auto, "project_python", return_value="python3"), \
+                mock.patch.object(paquet_auto, "save_test_log", side_effect=lambda run: run):
+            run = paquet_auto.run_tests(self.tmp, "unité #1", ["tests.test_x"],
+                                        timeout=900, heavy=True, wall=30,
+                                        deadline=start + 0.5)
+        took = time.monotonic() - start
+        self.assertTrue(run.inconclusive)
+        self.assertTrue(run.not_started, run)
+        self.assertIsNone(run.deadline_cut)
+        self.assertIn("non lancée", run.output)
+        self.assertLess(took, 5)
 
     def test_run_walled_rend_la_sortie_dans_la_borne(self) -> None:
         proc = paquet_auto.run_walled(["sh", "-c", "echo OK; exit 1"], cwd=self.tmp,

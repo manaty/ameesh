@@ -168,7 +168,7 @@ class ScopeAndBudgetTest(unittest.TestCase):
             return ['tests.test_x']
         def execute(*args, **kwargs):
             self.assertEqual(kwargs, {'timeout': 9, 'heavy': True, 'wall': 9, 'failfast': True,
-                          'offload': False})
+                          'offload': False, 'deadline': 12.0})
             clock[0] += 9
             return auto.TestRun('contrats', ['tests.test_x'], None, 'slot timeout', 9, timed_out=True)
         with mock.patch.object(auto.time, 'monotonic', side_effect=lambda: clock[0]), \

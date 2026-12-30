@@ -128,13 +128,53 @@ class AttenteCreneauTest(unittest.TestCase):
         start = time.monotonic()
         proc = paquet_auto.run_walled(
             ["sh", "-c", script, "sh", str(ready)], cwd=self.tmp,
-            env=dict(os.environ), wall=1, ready_file=ready)
+            env=dict(os.environ), wall=1, ready_file=ready,
+            deadline=start + 10)
         took = time.monotonic() - start
         self.assertIsNotNone(proc)
         self.assertEqual(proc.returncode, 0)
         self.assertIn(b"READY", proc.stdout)
         self.assertGreaterEqual(took, 1.2)
         self.assertLess(took, 5)
+
+    def test_run_walled_borne_l_attente_du_fichier_a_l_echeance(self) -> None:
+        ready = self.tmp / "jamais"
+        start = time.monotonic()
+        with mock.patch.object(paquet_auto, "WALL_GRACE_S", 1):
+            proc = paquet_auto.run_walled(
+                ["sh", "-c", "trap '' TERM; sleep 30"], cwd=self.tmp,
+                env=dict(os.environ), wall=30, ready_file=ready,
+                deadline=start + 0.5)
+        took = time.monotonic() - start
+        self.assertIsNone(proc)
+        self.assertFalse(ready.exists())
+        self.assertGreaterEqual(took, 0.5)
+        self.assertLess(took, 5)
+
+    def test_run_walled_borne_l_attente_sans_echeance_absolue(self) -> None:
+        ready = self.tmp / "jamais"
+        start = time.monotonic()
+        with mock.patch.object(paquet_auto, "WALL_GRACE_S", 1):
+            proc = paquet_auto.run_walled(
+                ["sh", "-c", "sleep 30"], cwd=self.tmp,
+                env=dict(os.environ), wall=1, ready_file=ready)
+        took = time.monotonic() - start
+        self.assertIsNone(proc)
+        self.assertLess(took, 5)
+
+    def test_run_walled_borne_la_lecture_des_sorties(self) -> None:
+        ready = self.tmp / "pret"
+        with mock.patch.object(paquet_auto, "WALLED_OUTPUT_MAX_BYTES", 32):
+            proc = paquet_auto.run_walled(
+                ["sh", "-c", ": > \"$1\"; i=0; while [ $i -lt 100 ]; do "
+                 "printf 0123456789; i=$((i+1)); done; exit 0",
+                 "sh", str(ready)], cwd=self.tmp, env=dict(os.environ),
+                wall=30, ready_file=ready, deadline=time.monotonic() + 30)
+        self.assertIsNotNone(proc)
+        self.assertEqual(proc.returncode, 0)
+        self.assertTrue(proc.stdout.startswith(b"0123456789"))
+        self.assertLess(len(proc.stdout), 100)
+        self.assertIn(b"tronquee", proc.stdout)
 
     def test_run_walled_borne_encore_apres_le_fichier(self) -> None:
         ready = self.tmp / "pret"
@@ -197,17 +237,55 @@ class AttenteCreneauTest(unittest.TestCase):
                 return [sys.executable, str(shell), offload_shell.PREFIX,
                         nonce, json.dumps(result)]
 
+            def cancel(self, *_args, **_kwargs):
+                return True
+
         start = time.monotonic()
         rc, got, job = offload.run_remote(
-            Remote(), ["run"], deadline=time.monotonic() + 0.5,
+            Remote(), ["run"], deadline=start + 2.0,
             wait_budget=0.5, ready_file=str(ready))
         self.assertEqual(job, "j-1")
         self.assertEqual((got or {}).get("outcome"), "done")
         self.assertTrue(ready.is_file())
         self.assertGreaterEqual(time.monotonic() - start, 1.0)
 
+    def test_offload_borne_l_attente_du_start_avant_l_echeance(self) -> None:
+        nonce = "cd" * 16
+        shell = self.tmp / "shell-long.py"
+        shell.write_text(
+            "import sys, time\n"
+            "prefix, nonce = sys.argv[1:3]\n"
+            "sys.stderr.write('%s%s session\\n' % (prefix, nonce))\n"
+            "sys.stderr.write('%s%s job j-1\\n' % (prefix, nonce))\n"
+            "sys.stderr.flush()\n"
+            "time.sleep(30)\n",
+            encoding="utf-8")
+        ready = self.tmp / "jamais"
+
+        class Remote:
+            host = "vm"
+
+            def argv(self, *_words):
+                return [sys.executable, str(shell), offload_shell.PREFIX,
+                        nonce]
+
+            def cancel(self, *_args, **_kwargs):
+                return True
+
+        start = time.monotonic()
+        with mock.patch.object(offload, "RESULT_GRACE_S", 0.2):
+            rc, got, job = offload.run_remote(
+                Remote(), ["run"], deadline=start + 0.3,
+                wait_budget=5.0, ready_file=str(ready))
+        took = time.monotonic() - start
+        self.assertEqual(job, "j-1")
+        self.assertEqual((got or {}).get("outcome"), "timeout")
+        self.assertFalse(ready.exists())
+        self.assertLess(took, 3)
+
     def test_run_tests_offloaded_transmet_ready_file(self) -> None:
         seen = {}
+        deadline = time.monotonic() + 120
 
         def call(_worktree, _host, _script, **kwargs):
             seen.update(kwargs)
@@ -221,9 +299,26 @@ class AttenteCreneauTest(unittest.TestCase):
                 mock.patch.object(paquet_auto, "_offload_call", side_effect=call):
             paquet_auto.run_tests_offloaded(
                 pathlib.Path("."), "unité #1", ["tests.test_a"],
-                host="vm", timeout=300, wall=120)
+                host="vm", timeout=300, wall=120, deadline=deadline)
         self.assertEqual(seen["wall"], 120)
+        self.assertEqual(seen["deadline"], deadline)
         self.assertTrue(seen["ready_file"].endswith("creneau-pret"))
+
+    def test_run_tests_offloaded_non_lance_si_start_absent(self) -> None:
+        deadline = time.monotonic() + 5
+        with mock.patch.object(paquet_auto, "_offload_snapshot",
+                               return_value="f" * 40), \
+                mock.patch.object(paquet_auto, "save_test_log",
+                                  side_effect=lambda run: run), \
+                mock.patch.object(paquet_auto, "_offload_call",
+                                  return_value=(None, "run-incomplete")):
+            run = paquet_auto.run_tests_offloaded(
+                pathlib.Path("."), "unité #1", ["tests.test_a"],
+                host="vm", timeout=300, wall=120, deadline=deadline)
+        self.assertTrue(run.inconclusive)
+        self.assertTrue(run.not_started)
+        self.assertIsNone(run.deadline_cut)
+        self.assertIn("non obtenu", run.output)
 
 
 if __name__ == "__main__":

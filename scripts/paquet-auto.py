@@ -463,6 +463,8 @@ DEFAULT_PARALLEL = 1
 UNIT_SERIES_FLOOR_S = 60
 #: #4271 : code de sortie d'`ameesh heavy` arrêté par sa borne (`heavy.CAPPED_EXIT`)
 HEAVY_CAPPED_EXIT = 124
+#: #11540 : borne de lecture des sorties de `run_walled` (par flux)
+WALLED_OUTPUT_MAX_BYTES = 1 << 20
 #: #4463 : après SIGTERM au temps mural échu, le délai laissé à `ameesh heavy`
 #: pour arrêter sa série : SIGKILL au groupe après `heavy.GROUP_GRACE_S`
 #: (10 s), puis arrêt de ses autres descendants (SIGTERM, SIGKILL 10 s après)
@@ -4573,9 +4575,19 @@ def _group_alive(pgid: int) -> bool:
     return True
 
 
+def _read_walled_output(handle, limit: int) -> bytes:
+    """#11540 : lit au plus `limit` octets d'une sortie temporaire."""
+    handle.seek(0)
+    data = handle.read(limit)
+    if handle.read(1):
+        data += b"\n[... sortie tronquee a la borne de lecture ...]"
+    return data
+
+
 def run_walled(cmd: list[str], *, cwd: Path, env: dict,
                wall: int,
-               ready_file: Path | str | None = None
+               ready_file: Path | str | None = None,
+               deadline: float | None = None
                ) -> subprocess.CompletedProcess | None:
     """#4463 : `cmd` borné en temps mural (attente d'un créneau comprise).
 
@@ -4585,45 +4597,67 @@ def run_walled(cmd: list[str], *, cwd: Path, env: dict,
     SIGKILL et arrête ses autres descendants avant de rendre le créneau. Ce
     qui reste du groupe reçoit SIGKILL au plus `WALL_GRACE_S` après, même si
     le meneur est déjà sorti ; None si la borne a été atteinte. La lecture des
-    sorties reste bornée.
+    sorties reste bornée (`WALLED_OUTPUT_MAX_BYTES` par flux dans la branche
+    `ready_file`).
 
-    #11540 : avec `ready_file`, le temps mural ne court qu'à partir du moment
-    où ce fichier apparaît (`ameesh heavy --ready-file` l'écrit dès qu'il tient
-    un créneau) : l'attente du créneau lourd ne consomme pas la borne de la
-    série. La sortie passe par des fichiers temporaires pour que l'attente ne
-    bloque jamais un tube. Si la commande sort avant le fichier, elle rend
-    simplement son résultat."""
+    #11540 : avec `ready_file`, le temps mural `wall` ne court qu'à partir du
+    moment où ce fichier apparaît (`ameesh heavy --ready-file` l'écrit dès
+    qu'il tient un créneau) : l'attente du créneau lourd ne consomme pas la
+    borne de la série. Cette attente reste bornée par l'échéance absolue
+    `deadline` (horloge monotone) ; sans elle, par `wall` à partir du
+    lancement. Si le fichier n'est pas là avant l'échéance, le groupe est
+    arrêté et None est rendu (série non lancée). La sortie passe par des
+    fichiers temporaires pour que l'attente ne bloque jamais un tube. Si la
+    commande sort avant le fichier, elle rend simplement son résultat."""
     if ready_file is not None:
         ready = Path(ready_file)
+        wait_deadline = (time.monotonic() + wall if deadline is None
+                         else deadline)
+
+        def stop_group(proc: subprocess.Popen) -> None:
+            stop_by = time.monotonic() + WALL_GRACE_S
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(proc.pid, signal.SIGTERM)
+            try:
+                proc.wait(timeout=WALL_GRACE_S)
+                while time.monotonic() < stop_by and _group_alive(proc.pid):
+                    time.sleep(0.1)
+            except subprocess.TimeoutExpired:
+                pass
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=max(1.0, stop_by - time.monotonic()))
+
         with tempfile.TemporaryFile() as out_fh, tempfile.TemporaryFile() as err_fh:
             proc = subprocess.Popen(cmd, cwd=str(cwd), env=env,
                                     stdin=subprocess.DEVNULL,
                                     stdout=out_fh, stderr=err_fh,
                                     start_new_session=True)
             try:
-                while proc.poll() is None and not ready.exists():
-                    time.sleep(0.05)
+                started = False
+                while True:
+                    if ready.exists():
+                        started = True
+                        break
+                    if proc.poll() is not None:
+                        break
+                    remaining = wait_deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    time.sleep(min(0.05, remaining))
+                if not started and proc.poll() is None:
+                    stop_group(proc)
+                    return None
                 try:
                     proc.wait(timeout=wall)
-                    out_fh.seek(0)
-                    err_fh.seek(0)
                     return subprocess.CompletedProcess(
-                        cmd, proc.returncode, out_fh.read(), err_fh.read())
+                        cmd, proc.returncode,
+                        _read_walled_output(out_fh, WALLED_OUTPUT_MAX_BYTES),
+                        _read_walled_output(err_fh, WALLED_OUTPUT_MAX_BYTES))
                 except subprocess.TimeoutExpired:
                     pass
-                stop_by = time.monotonic() + WALL_GRACE_S
-                with contextlib.suppress(ProcessLookupError, PermissionError):
-                    os.killpg(proc.pid, signal.SIGTERM)
-                try:
-                    proc.wait(timeout=WALL_GRACE_S)
-                    while time.monotonic() < stop_by and _group_alive(proc.pid):
-                        time.sleep(0.1)
-                except subprocess.TimeoutExpired:
-                    pass
-                with contextlib.suppress(ProcessLookupError, PermissionError):
-                    os.killpg(proc.pid, signal.SIGKILL)
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    proc.wait(timeout=max(1.0, stop_by - time.monotonic()))
+                stop_group(proc)
                 return None
             finally:
                 if proc.poll() is None:
@@ -4716,7 +4750,8 @@ def probe_engines(result: TestRun, env: dict) -> TestRun:
 def run_tests(worktree: Path, label: str, modules: list[str], *,
               timeout: int, heavy: bool = False,
               wall: int | None = None, failfast: bool = False,
-              offload: bool = True) -> TestRun:
+              offload: bool = True,
+              deadline: float | None = None) -> TestRun:
     """Une série unittest bornée par `timeout` (au-delà : non concluant).
 
     #4271 : avec `heavy`, la série prend un créneau de l'hôte
@@ -4724,12 +4759,15 @@ def run_tests(worktree: Path, label: str, modules: list[str], *,
     est tenue par `heavy`, qui arrête tout le groupe de la série ; l'attente
     d'un créneau a la même borne en plus.
 
-    #4463 : avec `wall` (le temps restant de l'échéance totale), exécution
-    # et attente tiennent dans `wall` secondes (`run_walled`) ; au-delà, la
-    # série est non concluante. #7195 : `timeout` reste le plafond d'exécution
-    # (`ameesh heavy --max-duration`), l'attente du créneau ne le consomme donc
-    # pas. #11540 : l'attente du créneau ne consomme pas non plus `wall` :
-    # `--ready-file` tient `ameesh heavy` d'écrire dès qu'il a son créneau.
+    #4463 : avec `wall` (le temps restant de l'échéance totale), l'exécution
+    de la série est bornée par `wall` secondes (`run_walled`) ; au-delà, la
+    série est non concluante. #7195 : `timeout` reste le plafond d'exécution
+    (`ameesh heavy --max-duration`), l'attente du créneau ne le consomme donc
+    pas. #11540 : l'attente du créneau ne consomme pas non plus `wall` :
+    `--ready-file` tient `ameesh heavy` d'écrire dès qu'il a son créneau ;
+    `deadline` (échéance absolue monotone) borne cette attente, et sans
+    créneau avant l'échéance la série est arrêtée et dite non lancée
+    (`not_started`).
 
     #8437 : une série `heavy` (sauf `offload=False`) est jouée par le guest de
     # l'hôte admis le moins chargé (`offload_host`) ; ici sinon."""
@@ -4744,12 +4782,13 @@ def run_tests(worktree: Path, label: str, modules: list[str], *,
         if host and not guest_excluded(modules):
             result = run_tests_offloaded(worktree, label, modules, host=host,
                                          timeout=timeout, wall=wall,
-                                         failfast=failfast)
+                                         failfast=failfast, deadline=deadline)
             if result is not None:
                 return result
             if wall is not None:
                 wall = int(wall - (time.monotonic() - start))
-                if wall <= 0:
+                if wall <= 0 or (deadline is not None
+                                 and time.monotonic() >= deadline):
                     return save_test_log(TestRun(
                         label=label, modules=list(modules), returncode=None,
                         output="déport refusé, borne totale atteinte avant le "
@@ -4780,17 +4819,27 @@ def run_tests(worktree: Path, label: str, modules: list[str], *,
                 cmd = [*cmd[:1], "--ready-file", str(ready), *cmd[1:]]
         limit = wall if wall is not None else timeout + wait
         try:
+            wait_opts = {"deadline": deadline} if deadline is not None else {}
             if ready is None:
-                proc = run_walled(cmd, cwd=worktree, env=env, wall=limit)
+                proc = run_walled(cmd, cwd=worktree, env=env, wall=limit,
+                                  **wait_opts)
             else:
                 proc = run_walled(cmd, cwd=worktree, env=env, wall=limit,
-                                  ready_file=ready)
+                                  ready_file=ready, **wait_opts)
         except FileNotFoundError:
             return save_test_log(TestRun(
                 label=label, modules=list(modules), returncode=None,
                 output="commande introuvable : %s" % cmd[0],
                 seconds=time.monotonic() - start, timed_out=True))
         if proc is None:
+            if wall is not None and ready is not None and not ready.exists():
+                return save_test_log(TestRun(
+                    label=label, modules=list(modules), returncode=None,
+                    output="borne totale des tests par unité atteinte après "
+                           "%d s : créneau non obtenu avant l'échéance, série "
+                           "non lancée (#4463, #11540)" % wall,
+                    seconds=time.monotonic() - start, timed_out=True,
+                    not_started="créneau non obtenu avant l'échéance globale"))
             if wall is not None:
                 output = ("borne totale des tests par unité atteinte après %d s "
                           "(%s) : série arrêtée (#4463)"
@@ -5002,22 +5051,26 @@ def _offload_snapshot(worktree: Path, files: dict | None = None) -> str:
 
 
 def _offload_call(worktree: Path, host: str, script: str, *, timeout: int,
-                  wall: int, snapshot: str, ready_file: str = ""):
+                  wall: int, snapshot: str, ready_file: str = "",
+                  deadline: float | None = None):
     """Le job sur `host` borné en temps mural : (proc ou None, sort).
 
     #11540 : avec `ready_file`, l'offload l'écrit au `start` du guest et son
-    attente de créneau sort de la borne murale."""
+    attente de créneau sort de la borne murale ; `deadline` (échéance absolue)
+    borne cette attente jusqu'au `start`."""
     from ameesh import prevalidation
     cmd = prevalidation.offload_argv(
         host, script, timeout=max(1, timeout),
         wait_timeout=max(1, wall - OFFLOAD_WALL_GRACE_S), snapshot=snapshot,
         profile=_TOOLING.project, executable=shutil.which("ameesh") or "ameesh",
         ready_file=ready_file)
+    wait_opts = {"deadline": deadline} if deadline is not None else {}
     if ready_file:
         proc = run_walled(cmd, cwd=worktree, env=dict(os.environ), wall=wall,
-                          ready_file=ready_file)
+                          ready_file=ready_file, **wait_opts)
     else:
-        proc = run_walled(cmd, cwd=worktree, env=dict(os.environ), wall=wall)
+        proc = run_walled(cmd, cwd=worktree, env=dict(os.environ), wall=wall,
+                          **wait_opts)
     if proc is None:
         return None, "run-incomplete"
     return proc, prevalidation.classify(proc.returncode, _output(proc))
@@ -5157,15 +5210,27 @@ def offload_series_limit(timeout: int, wall: int) -> int:
 
 def run_tests_offloaded(worktree: Path, label: str, modules: list[str], *,
                         host: str, timeout: int, wall: int | None,
-                        failfast: bool = False) -> TestRun | None:
+                        failfast: bool = False,
+                        deadline: float | None = None) -> TestRun | None:
     """#8437 : la série unittest jouée par le guest de `host`.
 
     None : le job n'a pas été joué (hôte injoignable, porte fermée ou drain),
     l'appelant rejoue la série en local. Une connexion perdue en cours de job
     n'est jamais rejouée (la série tourne peut-être encore) : non concluant.
     #8466 : une série rouge est sondée dans le guest ; un docker/podman cité
-    et prouvé absent ou injoignable là-bas est non concluant, pas un rouge."""
+    et prouvé absent ou injoignable là-bas est non concluant, pas un rouge.
+    #11540 : avec `deadline`, l'attente du créneau et du `start` du guest est
+    bornée par cette échéance absolue ; sans `start` avant l'échéance, la série
+    est arrêtée et dite non lancée (`not_started`). Le temps mural `wall` ne
+    court qu'à partir du `start`."""
     start = time.monotonic()
+    if deadline is not None and time.monotonic() >= deadline:
+        return save_test_log(TestRun(
+            label=label, modules=list(modules), returncode=None,
+            output="échéance globale atteinte avant le déport de la série : "
+                   "non lancée (#4463, #11540)",
+            seconds=time.monotonic() - start, timed_out=True,
+            not_started="échéance globale atteinte avant le déport"))
     try:
         snapshot = _offload_snapshot(worktree)
     except PaquetAutoError as exc:
@@ -5184,17 +5249,29 @@ def run_tests_offloaded(worktree: Path, label: str, modules: list[str], *,
             proc, outcome = _offload_call(
                 worktree, host, script,
                 timeout=offload_series_limit(timeout, bound),
-                wall=bound, snapshot=snapshot, ready_file=ready_file)
+                wall=bound, snapshot=snapshot, ready_file=ready_file,
+                deadline=deadline)
         else:
             proc, outcome = _offload_call(
                 worktree, host, script,
                 timeout=offload_series_limit(timeout, bound),
-                wall=bound, snapshot=snapshot)
+                wall=bound, snapshot=snapshot, deadline=deadline)
     finally:
+        started = bool(ready_file and Path(ready_file).exists())
         if ready_dir is not None:
             ready_dir.cleanup()
     seconds = time.monotonic() - start
     if proc is None:
+        if ready_file and not started:
+            return save_test_log(TestRun(
+                label=label, modules=list(modules), returncode=None,
+                output="borne totale des tests par unité atteinte après %d s "
+                       "sur %s : créneau/start du guest non obtenu avant "
+                       "l'échéance, série non lancée (#4463, #11540)"
+                       % (bound, host),
+                seconds=seconds, timed_out=True,
+                not_started="créneau/start du guest non obtenu avant "
+                            "l'échéance globale"))
         return save_test_log(TestRun(
             label=label, modules=list(modules), returncode=None,
             output="borne totale des tests par unité atteinte après %d s sur %s "
@@ -5202,6 +5279,15 @@ def run_tests_offloaded(worktree: Path, label: str, modules: list[str], *,
                    % (bound, host, "exclue" if ready_file else "comprise"),
             seconds=seconds, timed_out=True,
             deadline_cut=bound if wall is not None else None))
+    if ready_file and not started and proc.returncode == 124:
+        return save_test_log(TestRun(
+            label=label, modules=list(modules), returncode=None,
+            output="déport sur %s : start du guest non tenu avant l'échéance "
+                   "(attente exclue de la borne murale), série non lancée "
+                   "(#4463, #11540)\n%s" % (host, _output(proc)),
+            seconds=seconds, timed_out=True,
+            not_started="créneau/start du guest non obtenu avant "
+                        "l'échéance globale"))
     output = "déport sur %s (#8437)\n%s" % (host, _output(proc))
     if outcome in OFFLOAD_FALLBACK:
         offload_down(host, _tail(_output(proc), 2))
@@ -5708,7 +5794,7 @@ def _local_contract_modules(worktree: Path, modules: list[str], *,
                                           parallel)
             result = run_tests(worktree, "contrats " + module, [module],
                                timeout=share, heavy=True, wall=remaining,
-                               failfast=True, offload=False)
+                               failfast=True, offload=False, deadline=end)
             if share < remaining and result.timed_out \
                     and result.deadline_cut is None:
                 # #7950 : coupé par la part de fin de passe, pas par une
@@ -7880,8 +7966,10 @@ def check_local_tests(worktree: Path, composition: Composition, *,
     est bornée au temps restant ; une série qui n'est pas partie à l'échéance
     est non concluante sans être jouée. L'attente d'un créneau `ameesh heavy`
     ne consomme pas le temps mural de la série (#11540 : `run_tests` arme
-    `run_walled` sur `--ready-file`, écrit dès que le créneau est tenu) : à
-    l'échéance la série est arrêtée, au plus `WALL_GRACE_S` après. #7195 :
+    `run_walled` sur `--ready-file`, écrit dès que le créneau est tenu), mais
+    l'échéance absolue borne cette attente : sans créneau (ou sans `start` du
+    guest) à l'échéance, la série est arrêtée et dite non lancée
+    (`not_started`), au plus `WALL_GRACE_S` après. #7195 :
     pour une série `heavy`, cette attente ne consomme pas non plus sa borne
     d'exécution (`timeout`, passée à `ameesh heavy --max-duration`). #7740 :
     la série directe n'a pas de part
@@ -8071,6 +8159,8 @@ def check_local_tests(worktree: Path, composition: Composition, *,
                         "(non concluant)" % label)
                     return budget_spent(label, modules)
                 walled = {"wall": wall}
+                if slots:
+                    walled["deadline"] = deadline
             log("tests %s : série directe sur son préfixe composé, borne %d s%s"
                 % (label, limit,
                    (" (temps mural %d s, %d unité(s) encore à partir, "
@@ -8104,6 +8194,8 @@ def check_local_tests(worktree: Path, composition: Composition, *,
         if deadline is not None:
             wall = max(1, int(deadline - time.monotonic())) if slots else limit
             walled = {"wall": wall}
+            if slots:
+                walled["deadline"] = deadline
         run = run_tests(worktree, label, modules, timeout=limit, **slots, **walled)
         run.direct = list(modules)
         return run

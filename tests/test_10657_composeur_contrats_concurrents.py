@@ -170,7 +170,8 @@ class ContratsPendantLesSeriesTest(unittest.TestCase):
         composition = auto.Composition(
             units=[auto.Unit(1, "%040x" % 1, "%040x" % 11)], discarded=[], head="e" * 40)
 
-        def fake(_tree, label, modules, *, timeout, heavy=False, wall=None):
+        def fake(_tree, label, modules, *, timeout, heavy=False, wall=None,
+                 deadline=None):
             seen.append(label)
             return auto.TestRun(label, list(modules), 0, "Ran 1 test in 0.1s\n\nOK\n", 0.1)
 

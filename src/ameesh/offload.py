@@ -750,8 +750,10 @@ def run_remote(remote: Remote, words: list[str], *,
     all: a lease that could not be kept must never start a run.
 
     #11540: with `ready_file`, the file is written when the guest announces
-    `start` (slot held, setup done, command about to run) and the client's
-    `wait_timeout` budget starts then, not during the slot/setup wait.
+    `start` (slot held, setup done, command about to run). Before that `start`,
+    the absolute `deadline` (snapshot push, transport, slot, setup) still
+    bounds the wait; once `start` arrives, the client's `wait_budget` starts
+    then, not during the slot/setup wait.
     """
     if guard is not None and getattr(guard, "lost", False):
         return 0, {"outcome": "guard-lost", "job": None,
@@ -884,9 +886,7 @@ def run_remote(remote: Remote, words: list[str], *,
                 guard.cancel_job()
                 proc.send_signal(signal.SIGTERM)
                 return finish(RESULT_GRACE_S)
-            if ready_file and not state.get("started_at"):
-                effective_deadline = None
-            elif ready_file:
+            if ready_file and state.get("started_at"):
                 effective_deadline = state.get("deadline")
             else:
                 effective_deadline = deadline
