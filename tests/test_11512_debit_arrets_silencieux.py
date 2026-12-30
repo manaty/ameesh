@@ -154,8 +154,8 @@ class HoldAnsweredTest(unittest.TestCase):
         return detect(**kw)
 
     def test_mail_from_the_named_agent_on_the_lot(self):
-        mail = {"id": 273106, "sender": "relais-b", "work_item_id": 11458,
-                "at_ts": T - 60 * M}
+        mail = {"id": 273106, "sender": "relais-b", "recipient": "dev-a",
+                "work_item_id": 11458, "at_ts": T - 60 * M}
         rows = self.held("hold: attente réponse de relais-b sur le schéma", mails=[mail])
         self.assertEqual([r["kind"] for r in rows], ["hold_answered"])
         self.assertEqual(rows[0]["who"], "dev-a")
@@ -166,12 +166,15 @@ class HoldAnsweredTest(unittest.TestCase):
     def test_mail_too_recent_before_the_hold_or_from_someone_else_is_silent(self):
         cause = "hold: attente réponse de relais-b"
         for mail in ({"id": 1, "sender": "relais-b", "work_item_id": 11458,
-                      "at_ts": T - 10 * M},
+                      "recipient": "dev-a", "at_ts": T - 10 * M},
+                     # B ameesh-cx2 : adressé à un autre intervenant du lot
+                     {"id": 5, "sender": "relais-b", "recipient": "autre-c",
+                      "work_item_id": 11458, "at_ts": T - 60 * M},
                      {"id": 2, "sender": "relais-b", "work_item_id": 11458,
-                      "at_ts": T - 100 * M},
-                     {"id": 3, "sender": "autre-c", "work_item_id": 11458,
+                      "recipient": "dev-a", "at_ts": T - 100 * M},
+                     {"id": 3, "sender": "autre-c", "work_item_id": 11458, "recipient": "dev-a",
                       "at_ts": T - 60 * M},
-                     {"id": 4, "sender": "dev-a", "work_item_id": 11458,
+                     {"id": 4, "sender": "dev-a", "work_item_id": 11458, "recipient": "dev-a",
                       "at_ts": T - 60 * M}):
             self.assertEqual(self.held(cause, mails=[mail]), [], mail)
 

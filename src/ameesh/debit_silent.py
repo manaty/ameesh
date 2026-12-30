@@ -21,7 +21,7 @@ celui qui le doit ; une ligne fait sortir `--check` 2.
       le pilote le range dans le paquet.
 (b) `hold_answered` — un lot `build` sous le hold de son porteur (l'assigné)
     dont la réponse est arrivée après la pose : courrier sur le lot d'un agent
-    que le hold nomme, décision owner citée (`décision #N`) close, ou lot
+    que le hold nomme, adressé au porteur, décision owner citée (`décision #N`) close, ou lot
     prérequis cité (`#N`) fusionné/livré ; hold non levé `HOLD_ANSWER_S` après
     la réponse — le porteur lève le hold.
 (c) `qa_no_verdict` — un lot `qa` sans aucun verdict sur son dernier gel
@@ -349,7 +349,9 @@ def _answer(hold: Mapping[str, Any], *, ident: int, posed: float, holder: str,
     """La première réponse arrivée après la pose du hold, ou None."""
     cause = str(hold.get("cause") or "")
     found: list[dict] = []
-    # courrier sur le lot d'un agent que le hold nomme (pas le porteur)
+    # courrier sur le lot d'un agent que le hold nomme (pas le porteur),
+    # adressé au porteur : un message à un autre intervenant ne répond pas
+    # à sa demande (B ameesh-cx2)
     lowered = cause.lower()
     named = {key: name for key, name in names.items()
              if key != _norm(holder)
@@ -357,7 +359,8 @@ def _answer(hold: Mapping[str, Any], *, ident: int, posed: float, holder: str,
     for mail in mails:
         sender = _norm(mail.get("sender"))
         at = _ts(mail.get("at_ts"))
-        if sender in named and at is not None and at > posed:
+        if (sender in named and _norm(mail.get("recipient")) == _norm(holder)
+                and at is not None and at > posed):
             found.append({"at_ts": at, "source": "mail",
                           "ref": mail.get("id"), "from": named[sender],
                           "label": "courrier #%s de %s" % (mail.get("id"), named[sender])})
