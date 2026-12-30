@@ -377,6 +377,66 @@ class TrainRunnerTest(PgTestCase):
         self.assertEqual((queue["state"], queue["landing_sha"]),
                          ("landed", plan["head"]))
 
+    def test_failed_member_settlement_is_retried_until_delivered(self):
+        """#11542 : un échec temporaire ou une retenue de `work.deliver` garde
+        le membre dans la file durable ; les passes suivantes le reprennent et
+        le soldent, sans rejouer la fusion."""
+        passage = self.passage()
+        result = passage.step(self.db, self.now)
+        self.assertEqual(result["result"], "ci", result)
+        plan = result["plan"]
+        self.assertEqual(passage.step(self.db, self.now + 1)["result"], "awaiting-fire")
+        runtime = passage.runtime(self.db)
+        with mock.patch.object(work, "corrector", return_value="pilot"):
+            runtime.fires.give(plan, actor="pilot")
+        lot = plan["members"][0]["work_item_id"]
+        real_deliver = work.deliver
+        attempts = []
+
+        def flaky(db, target_lot, **kw):
+            attempts.append(target_lot)
+            if len(attempts) == 1:
+                raise RuntimeError("db temporarily unavailable")
+            if len(attempts) == 2:
+                return {"result": "withheld", "detail": "retention",
+                        "retention": {"what": "hold", "motif": "waiting for pilot"}}
+            return real_deliver(db, target_lot, **kw)
+
+        with mock.patch.object(work, "deliver", side_effect=flaky), \
+                mock.patch.object(train_fire.Fires, "_still_pilot", return_value=True):
+            result = passage.step(self.db, self.now + 2)
+            self.assertEqual(result["result"], "landed", result)
+        self.assertEqual(work.get(self.db, lot)["state"], "qa")
+        state = runtime.load()
+        self.assertEqual([e["lot"] for e in state["settlement_pending"]], [lot])
+        self.assertIn("db temporarily unavailable",
+                      state["settlement_pending"][0]["last_error"])
+        self.assertTrue(any("train member landing record incomplete" in notice
+                            and "db temporarily unavailable" in notice
+                            for notice in self.notices), self.notices)
+        with mock.patch.object(work, "deliver", side_effect=flaky):
+            result, deadline = passage.scheduled_step(self.db, self.now + 3)
+        self.assertIn(result["result"], ("idle", "empty"), result)
+        self.assertLessEqual(deadline, self.now + 3 + train_runner.PASSAGE_RETRY_S)
+        state = runtime.load()
+        self.assertEqual([e["lot"] for e in state["settlement_pending"]], [lot])
+        self.assertIn("closure withheld: waiting for pilot",
+                      state["settlement_pending"][0]["last_error"])
+        with mock.patch.object(work, "deliver", side_effect=flaky):
+            result = passage.step(self.db, self.now + 4)
+        self.assertIn(result["result"], ("idle", "empty"), result)
+        item = work.get(self.db, lot)
+        self.assertIn(item["state"], work.MERGED_STATES, item)
+        merged = [mark for mark in work.milestones(self.db, lot)
+                  if mark["kind"] == "merged" and not mark.get("annulled")]
+        self.assertEqual([mark["sha"] for mark in merged], [plan["head"]])
+        queue = next(row for row in self.ops.queue(None)
+                     if int(row["work_item_id"]) == lot)
+        self.assertEqual((queue["state"], queue["landing_sha"]),
+                         ("landed", plan["head"]))
+        self.assertEqual(runtime.load()["settlement_pending"], [])
+        self.assertEqual(attempts, [lot, lot, lot])
+
     def test_packet_enrollment_keeps_its_generation_through_cutoff_and_fresh_passage(self):
         original = self.ops.queue(None)[0]
         item_id = original["work_item_id"]

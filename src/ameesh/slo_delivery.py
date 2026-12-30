@@ -118,6 +118,7 @@ def merge_observed(cfg, db, row: dict, marks=None, *, overview=None) -> bool:
         return bool(plan_git.probe(
             repo, commit, target, lot=int(row["id"]),
             frozen_at=freeze.get("at_ts"),
-            frozen_absent=plan_git.freeze_absent(freeze.get("note")))["merged"])
+            frozen_absent=plan_git.freeze_absent(freeze.get("note")),
+            frozen_id=freeze.get("id"))["merged"])
     except Exception:  # unreadable evidence does not silence an outstanding alert
         return False

@@ -39,6 +39,7 @@ class Runtime:
         #: #11542 : livraison des membres sur la tête promue (port optionnel,
         #: même contrat secondaire que `migrations` : jamais révocatoire).
         self.settlement = settlement
+        self.settles_members = settlement is not None
         #: #2644 : la prévalidation de la composition, appelée avant toute
         #: publication ; None = pas d'accroche (banc, mode sans train).
         if prevalidation is not None and not callable(prevalidation):
@@ -472,7 +473,6 @@ class Runtime:
                            effect=lambda: self.repository.promote(
                                plan, key=self.ledger.key, epoch=epoch, owner=self.ledger.owner))
         self._migrations_landed(plan)
-        self._members_landed(plan)
 
     def reconcile(self, plan, fire, epoch):
         self._belongs(plan)
@@ -480,7 +480,6 @@ class Runtime:
         receipt = self.fires.reconcile(plan, fire["id"], epoch, target=self.target)
         if receipt is not None:
             self._migrations_landed(plan)
-            self._members_landed(plan)
         return receipt
 
     def _migrations_landed(self, plan):
@@ -494,16 +493,16 @@ class Runtime:
         if errors:
             self.notify("migration landing record incomplete: " + "; ".join(errors), plan)
 
-    def _members_landed(self, plan):
-        """#11542 : livrer chaque membre sur la tête promue ; jamais révocatoire."""
+    def settle_pending(self, entries, *, now=None):
+        """#11542 : une passe de livraison durable des membres non soldés.
+
+        Le moteur garde la file `settlement_pending` dans l'état du train et
+        rappelle ce port à chaque passage (promotion, plan déjà `landed`,
+        échec antérieur). Une exception du port est rendue au moteur sans
+        défaire la promotion."""
         if self.settlement is None:
-            return
-        try:
-            errors = self.settlement.landed(plan, path=self.repository.clone.path)
-        except Exception as exc:  # noqa: BLE001 - the merge fact stays written
-            errors = [str(exc)]
-        if errors:
-            self.notify("train member landing record incomplete: " + "; ".join(errors), plan)
+            return list(entries or ()), []
+        return self.settlement.reconcile(entries, path=self.repository.clone.path, now=now)
 
     def quarantine(self, rows, reason, epoch):
         self._held(epoch)

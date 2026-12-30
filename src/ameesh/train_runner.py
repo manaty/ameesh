@@ -460,6 +460,15 @@ class Passage:
         self._notify_unfindable(db, result)
         self._notify_migration_blocked(db, runtime)
         deadline = now + IDLE_RECHECK_S
+        try:
+            pending = (runtime.load() or {}).get("settlement_pending") or []
+        except Exception:  # noqa: BLE001 - a pending retry bound is best effort
+            pending = []
+        if pending:
+            # #11542 : une livraison de membre non soldée (échec temporaire,
+            # retenue, refus) se reprend sans attendre un événement qui peut
+            # ne jamais venir.
+            deadline = min(deadline, now + PASSAGE_RETRY_S)
         if isinstance(result, dict) and result.get("result") in ("landed", "invalidated",
                                                                  "abandoned"):
             # The service re-passes this passage at once after a terminal
