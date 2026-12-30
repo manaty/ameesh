@@ -54,6 +54,9 @@ migration 0515; ``decide validation-history`` requires the owner's key.
         #7631: the request concerns the owner key or a provenance attestation
         (only form a covers it); never the other way round;
   ameesh decide withdraw <id> [--why "…"] [--json]     the requester withdraws their request;
+  ameesh decide mark-delegable <id> [--note "…"] [--json]
+        #11513: the project's pilot, under its live lease, marks a free decision
+        (lot not sensitive, no owner domain) that the §10 delegate may sign;
   ameesh decide repair-forward <id> [--json]           restore an accidentally forwarded request
         (a copy already withdrawn by its requester is kept: its trace stays);
   ameesh decide show <id> [--json]                     a request, its answer, its proof;
@@ -1837,9 +1840,17 @@ def delegated_answerer(cfg: Config, db) -> tuple[Answerer, dict]:
 
 
 def check_delegation(view: dict, signer: dict, text: str, key_path: str | None,
-                            *, cfg=None, db=None, item=None, option=None) -> None:
-    """Only a re-derived, staging-only additive migration request is eligible."""
+                            *, cfg=None, db=None, item=None, option=None) -> dict | None:
+    """Only a re-derived, staging-only additive migration request is eligible,
+    or (#11513) a free decision the project's pilot marked delegable; returns
+    that mark, None for a migration request."""
     from . import freeze_gate, migration_signature
+    mark = (delegable_mark(db, view) if db is not None and view.get("id") is not None
+            and not migration_signature.cited(view.get("question") or "") else None)
+    if mark is not None:
+        check_free_delegation(cfg, db, view, signer, text, key_path, item=item,
+                              option=option, mark=mark)
+        return mark
     mention = "a — saisi par le %s, délégation §10, #%s" % (signer.get("agent"), signer.get("decision"))
     if not key_path or text != mention or option != "a" or not item or db is None:
         raise DecisionError("delegation requires a signed staging migration request")
@@ -1856,6 +1867,7 @@ def check_delegation(view: dict, signer: dict, text: str, key_path: str | None,
         migration_signature.verify_delegable_request(view, repo, sha, option)
     except migration_signature.SignatureError as exc:
         raise DecisionError(str(exc)) from exc
+    return None
 
 
 def check_delegation_conflict(view: dict, agent: str, item: dict | None) -> None:
@@ -1864,6 +1876,188 @@ def check_delegation_conflict(view: dict, agent: str, item: dict | None) -> None
         raise DecisionError("delegation requires a requester and work item")
     if agent in (view.get("requester"), item.get("assignee")):
         raise DecisionError("delegation refuses the requester's or executor's own decision")
+
+
+#: #11513 : the pilot's trace marking one free decision delegable (§10),
+#: append-only in `ameesh_events`, read back when the delegate signs
+DELEGABLE_EVENT = "decision.delegable"
+#: request fields that keep a decision with the owner whatever its category
+_OWNER_FIELDS = ("key_provenance", "repair_plan", "external", "supersedes",
+                 "historical_followup_of")
+#: structured owner declarations a question may carry (`programme/1`,
+#: `review-exception/1`, `provenance-exit/1`, `prod-go/1`, `prod-op/1`): their
+#: readers grant authority on the signed answer wherever the marker appears, so
+#: any version, anywhere, keeps the decision with the owner (#11513 B)
+_OWNER_DECLARATIONS = ("programme/", "review-exception/", "provenance-exit/",
+                       "prod-go/", "prod-op/")
+#: and any other `name/N` declaration line: doubt keeps it with the owner
+_DECLARATION_LINE_RE = re.compile(r"(?m)^\s*[A-Za-z][A-Za-z0-9_-]*/\d+\b")
+#: #11513 B (options) : owner scopes also ride on options — a key
+#: (`confirm-spend-N`, `publish`, `go`), a label scope (`stable-channel:`,
+#: `release-major:`, `roadmap-verify:`, `roadmap-date:`) or an extra field
+#: (`approved_sha256`). A free delegable decision is therefore an allowlist:
+#: single-letter keys, `{key, label}` only, and no `name-name:` scope marker in
+#: a label or the question
+_FREE_OPTION_KEY_RE = re.compile(r"[a-z]\Z")
+_SCOPE_MARKER_RE = re.compile(r"(?<![\w/-])[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)+:\S")
+
+
+def _free_options(view: dict) -> bool:
+    """The options of a free decision: plain choices, no scope (#11513)."""
+    options = view.get("options") or ()
+    return bool(options) and all(
+        isinstance(o, dict) and set(o) == {"key", "label"}
+        and _FREE_OPTION_KEY_RE.match(str(o.get("key") or ""))
+        and not _SCOPE_MARKER_RE.search(str(o.get("label") or ""))
+        for o in options)
+
+
+def delegable_digest(view: dict) -> str:
+    """What the pilot marks: the request as asked. Any change voids the mark."""
+    document = {"decision": int(view["id"]), "requester": view.get("requester"),
+                "project": view.get("project"), "lot": view.get("lot"),
+                "question": view.get("question"), "options": view.get("options") or [],
+                "recommend": view.get("recommend"),
+                "created": int(float(view.get("created_ts") or 0))}
+    return hashlib.sha256(json.dumps(document, sort_keys=True, ensure_ascii=False)
+                          .encode("utf-8")).hexdigest()
+
+
+def check_free_delegable(cfg, db, view: dict, item: dict | None) -> None:
+    """#11513 : a free decision a delegate may sign — pending, on a lot of its
+    project, with a recommended option, outside the owner's domains (category,
+    production, migration, key, repair, replacement, structured declarations
+    such as programme/1, option scopes: only plain single-letter options),
+    on a lot that
+    review-class does not class sensitive or release. Read at the mark and
+    again at the signature: the lot's class may change in between."""
+    from . import lot_class, migration_signature, prod_go
+    if view.get("state") != "pending":
+        raise DecisionError("delegation covers a pending decision only")
+    if not view.get("lot") or not item:
+        raise DecisionError("delegation requires a decision on a work item")
+    if view.get("project") != item.get("app"):
+        raise DecisionError("delegation refuses unrelated decision authority")
+    keys = [str(o.get("key")) for o in view.get("options") or ()]
+    if not view.get("recommend") or view.get("recommend") not in keys:
+        raise DecisionError("delegation requires a recommended option")
+    question = view.get("question") or ""
+    if (view.get("category") not in (None, "courante")
+            or any(view.get(k) for k in _OWNER_FIELDS)
+            or any(marker in question for marker in _OWNER_DECLARATIONS)
+            or _DECLARATION_LINE_RE.search(question)
+            or _SCOPE_MARKER_RE.search(question) or not _free_options(view)
+            or migration_signature.cited(question)
+            or prod_go.parse(question, view.get("options") or ()) or prod_go.parse_op(question)):
+        raise DecisionError("delegation refuses unrelated decision authority "
+                            "(an owner-reserved domain)")
+    reading = lot_class.of_lot(db, int(item["id"]), cfg=cfg, item=item)
+    if reading.get("doubt") or reading.get("class") not in (lot_class.LIGHT, lot_class.NORMAL):
+        raise DecisionError("delegation refuses lot #%s classed %s by review-class%s"
+                            % (item["id"], reading.get("class") or "?",
+                               " (doubt: %s)" % reading.get("why") if reading.get("doubt") else ""))
+
+
+def require_canonical_pilot(cfg, db, name: str, project: str) -> None:
+    """#11513 : `name` is the project's declared pilot (orchestrator role of
+    its canon, never the history of assigned lots), under its canonical name
+    and member of the decision's project. Read at the mark and again at the
+    signature (#272788): a mark does not survive a change of pilot."""
+    from . import assignments, projects
+    try:
+        # Canonical role only: the alert override (`AMEESH_ALERT_ORCHESTRATORS`)
+        # never makes an agent the project's pilot, and a withdrawn canonical
+        # role is not kept alive by it (#11513).
+        declared = bool(name) and assignments.is_orchestrator(
+            cfg, db, name, history=False, strict=True, declared=())
+        row = registry.get(db, name) or {}
+    except Exception as exc:  # noqa: BLE001 - an unreadable authority refuses
+        raise DecisionError("pilot authority unreadable: %s"
+                            % " ".join(str(exc).split())[:160]) from exc
+    if (not declared or row.get("name") != name or not project
+            or project not in projects.agent_projects(row)):
+        raise DecisionError("only the canonical pilot of project %s marks a decision "
+                            "delegable" % (project or "?"))
+
+
+def delegable_mark(db, view: dict) -> dict | None:
+    """The pilot's latest mark on this exact request, or None."""
+    digest = delegable_digest(view)
+    rows = storage.of(db).events.recent_type(DELEGABLE_EVENT, None, 20,
+                                             object="decision:%d" % int(view["id"]))
+    for row in rows:
+        data = row.get("data")
+        data = json.loads(data) if isinstance(data, str) else (data or {})
+        if data.get("digest") == digest:
+            return dict(data, event=row.get("id"))
+    return None
+
+
+def mark_delegable(cfg: Config, db, decision_id: int, *, note: str | None = None) -> dict:
+    """#11513 : the project's pilot marks one free decision delegable (§10).
+
+    The session is bound to a live runner lease, is the canonical pilot of
+    the decision's project, is neither the requester nor the delegated
+    signer, and an elected pilot is fenced by its lease epoch. The mark is an
+    append-only event bound to the request's digest, noted on the lot; it is
+    no answer: the delegate still signs, under the same checks again.
+    """
+    from . import pilot_gesture
+    if storage.is_remote(db):
+        raise DecisionError("delegation requires a direct transactional session")
+    binding = identity.resolve_binding(cfg, db)
+    if not binding.bound_to_lease or not binding.runner_id or not binding.name:
+        raise DecisionError("marking a decision delegable requires a live runner lease (%s)"
+                            % (binding.reason or binding.describe()))
+    view = get(db, decision_id)
+    if view is None:
+        raise DecisionError("decision #%s not found (ameesh decisions)" % decision_id)
+    project = str(view.get("project") or "")
+    require_canonical_pilot(cfg, db, binding.name, project)
+    role, delegation = delegated_signer_policy(cfg)
+    if binding.name in (view.get("requester"), role):
+        raise DecisionError("the requester or the delegated signer cannot mark their "
+                            "own delegation")
+    item = work.get(db, view["lot"]) if view.get("lot") else None
+    check_free_delegable(cfg, db, view, item)
+    try:
+        fence = pilot_gesture.gate(cfg, db, "decision", "delegable #%d" % view["id"],
+                                   project=project)
+    except pilot_gesture.GestureRefused as exc:
+        raise DecisionError(str(exc)) from exc
+    data = {"agent": binding.name, "decision": int(view["id"]), "lot": view["lot"],
+            "digest": delegable_digest(view), "runner": binding.runner_id,
+            "epoch": binding.epoch, "signer": role, "delegation": delegation,
+            "note": (note or "").strip()[:500] or None}
+    with db.transaction() as tx:
+        if fence is not None:
+            fence.hold(tx)
+        event = storage.of(tx).events.record(DELEGABLE_EVENT, "decision:%d" % view["id"],
+                                             project, data)
+        work.note(tx, int(view["lot"]),
+                  "decision #%d marked delegable to %s (§10, #%s) by pilot %s at epoch %s"
+                  "%s" % (view["id"], role, delegation, binding.name, binding.epoch,
+                          ": %s" % data["note"] if data["note"] else ""),
+                  actor=binding.name)
+    return dict(data, event=event)
+
+
+def check_free_delegation(cfg, db, view: dict, signer: dict, text: str,
+                          key_path: str | None, *, item=None, option=None,
+                          mark: dict) -> None:
+    """#11513 : the delegate signs a marked free decision: the recommended
+    option only, with the owner key, the mark's signer, neither the requester
+    nor the delegate as its author, who is still the project's canonical
+    pilot."""
+    agent = signer.get("agent")
+    mention = "%s — saisi par le %s, délégation §10, #%s" % (option, agent, signer.get("decision"))
+    if not key_path or not option or option != view.get("recommend") or text != mention:
+        raise DecisionError("delegation signs the recommended option with the owner key")
+    if (mark.get("signer") != agent or mark.get("delegation") != signer.get("decision")
+            or mark.get("agent") in (None, "", agent, view.get("requester"))):
+        raise DecisionError("delegation mark does not cover this signer")
+    require_canonical_pilot(cfg, db, mark["agent"], str(view.get("project") or ""))
+    check_free_delegable(cfg, db, view, item)
 
 
 def batch_avatar(cfg: Config, db) -> tuple[str, str]:
@@ -2775,7 +2969,7 @@ def _delegation_mail(cfg: Config, db, view: dict, *, human: str, signer=None, af
     if signer.get("by") != SIGNED_BY_DELEGATED:
         return
     mail.send(db, signer["agent"], human,
-              "Decision #%s, lot #%s: %s (%s). Staging migration signature under delegation #%s."
+              "Decision #%s, lot #%s: %s (%s). Signed under delegation #%s."
               % (view["id"], view.get("lot"), answer.get("text"),
                  answer.get("option"), signer.get("decision")),
               host=cfg.host, kind="notify", payload={"info": True},
@@ -2903,13 +3097,14 @@ def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel:
                             "withdraw it and ask again with the question itself"
                             % (view["id"], view.get("question") or ""))
     standing_signature = False
+    mark = None
     if signer is not None and signer.get("by") == SIGNED_BY_DELEGATED:
         who, expected_signer = delegated_answerer(cfg, db)
         if signer != expected_signer or human != who.human:
             raise DecisionError("delegation identity mismatch")
         item = work.get(db, view["lot"]) if view.get("lot") else None
         check_delegation_conflict(view, signer.get("agent") or "", item)
-        check_delegation(view, signer, text, key_path, cfg=cfg, db=db,
+        mark = check_delegation(view, signer, text, key_path, cfg=cfg, db=db,
                                 item=item, option=option)
     elif signer is not None:
         if not key_path:
@@ -3016,7 +3211,11 @@ def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel:
                 tx, view, actor=human,
                 note="decision #%d answered by %s (%s): %s%s"
                      % (view["id"], human, CHANNEL_LABELS[channel], said(view),
-                        " — staging migration signature delegated to %s (§10, #%s)" % (signer["agent"], signer["decision"])
+                        " — %s delegated to %s (§10, #%s)%s" % (
+                            "signature" if mark else "staging migration signature",
+                            signer["agent"], signer["decision"],
+                            ", marked by pilot %s (event #%s)" % (mark["agent"], mark["event"])
+                            if mark else "")
                         if signer and signer.get("by") == SIGNED_BY_DELEGATED else ""))
             message_id, warning, _sent = _answer_mail(
                 cfg, tx, view, human=human, after=after)
@@ -3628,6 +3827,7 @@ USAGE = ("usage: ameesh decide ask (--lot <id|ref> | --new-lot \"title\") --ques
          "(--grant ID --message AGENT#SEQ | --accord AGENT#SEQ [--accord …]) [--json]\n"
          "        ameesh decide reclassify <id> key-provenance\n"
          "        ameesh decide withdraw <id> [--why \"…\"] [--json]\n"
+         "        ameesh decide mark-delegable <id> [--note \"…\"] [--json]\n"
          "        ameesh decide repair-forward <id> [--json]\n"
          "        ameesh decide show <id> [--json]\n"
          "        ameesh decide export <id> [--json]")
@@ -3787,7 +3987,8 @@ def cmd_answer(cfg: Config, argv: list[str]) -> int:
                              "(the go in the journal, or grant:ID for a standing "
                              "approval of decision-sign; #7684)")
     parser.add_argument("--delegation", action="store_true",
-                        help="sign an eligible staging migration under delegation")
+                        help="sign an eligible staging migration, or a free decision the "
+                             "pilot marked delegable (#11513), under delegation")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     decision_id = _decision_id(args.id)
@@ -3964,6 +4165,30 @@ def cmd_batch(cfg: Config, argv: list[str]) -> int:
     return 0
 
 
+def cmd_mark_delegable(cfg: Config, argv: list[str]) -> int:
+    parser = _parser("ameesh decide mark-delegable")
+    parser.add_argument("id")
+    parser.add_argument("--note", default=None)
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    decision_id = _decision_id(args.id)
+    if decision_id is None:
+        print(USAGE, file=sys.stderr)
+        return 2
+    db = _open(cfg)
+    try:
+        result = mark_delegable(cfg, db, decision_id, note=args.note)
+    finally:
+        db.close()
+    if args.json:
+        _dump(result)
+        return 0
+    print("decision #%d marked delegable to %s (§10, #%s), event #%s; the delegate signs "
+          "the recommended option" % (decision_id, result["signer"], result["delegation"],
+                                      result["event"]))
+    return 0
+
+
 def cmd_withdraw(cfg: Config, argv: list[str]) -> int:
     parser = _parser("ameesh decide withdraw")
     parser.add_argument("id")
@@ -4112,6 +4337,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_ask(cfg, rest)
         if command == "withdraw":
             return cmd_withdraw(cfg, rest)
+        if command == "mark-delegable":
+            return cmd_mark_delegable(cfg, rest)
         if command == "repair-forward":
             return cmd_repair_forward(cfg, rest)
         if command == "export":

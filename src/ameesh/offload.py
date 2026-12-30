@@ -823,6 +823,19 @@ def run_remote(remote: Remote, words: list[str], *,
             proc.kill()
             return proc.wait()
 
+    def await_result(grace: float) -> None:
+        # #11527: an acknowledged cancel makes the shell stop the job and
+        # emit its result on this session; closing it at once lost that
+        # proof and kept the lease until it expired (h-20261230-08). Bounded.
+        end = time.monotonic() + grace
+        while state["result"] is None and time.monotonic() < end:
+            try:
+                proc.wait(timeout=min(0.2, max(0.0, end - time.monotonic())))
+                reader.join(timeout=max(0.0, end - time.monotonic()))
+                return
+            except subprocess.TimeoutExpired:
+                pass
+
     def wait() -> int:
         # the result says how the job ended: a session that lingers after it
         # (a helper holding the stream, a stuck sshd) is closed, bounded
@@ -868,9 +881,12 @@ def run_remote(remote: Remote, words: list[str], *,
                     # le nettoyage garde son propre budget, sous le nôtre
                     cleanup_timeout = min(CALL_TIMEOUT_S, max(1.0, wait_budget))
                     if guard is not None:
-                        guard.cancel_job(timeout=cleanup_timeout)
+                        acknowledged = guard.cancel_job(timeout=cleanup_timeout)
                     else:
-                        remote.cancel(state["job"], timeout=cleanup_timeout)
+                        acknowledged = remote.cancel(state["job"],
+                                                     timeout=cleanup_timeout)
+                    if acknowledged:
+                        await_result(RESULT_GRACE_S)
                 proc.send_signal(signal.SIGTERM)
                 return finish(RESULT_GRACE_S)
 

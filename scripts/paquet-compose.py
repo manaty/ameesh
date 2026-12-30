@@ -57,6 +57,7 @@ poussée et exporter ce qu'il rend.
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import subprocess
 import sys
@@ -72,6 +73,25 @@ TRAILER_RE = re.compile(r"(?im)^[ \t>*-]*ameesh-work[ \t]*:[ \t]*#?(\d+)[ \t]*$"
 SKIP_CI_RE = re.compile(
     r"\[[ \t]*(?:skip[ \t]+ci|ci[ \t]+skip|no[ \t]+ci|skip[ \t]+actions|"
     r"actions[ \t]+skip)[ \t]*\]", re.IGNORECASE)
+
+
+#: #11526 : domaine des adresses de session, celui de `identity.git_identity`
+#: (#834) ; le script reste autonome (bibliothèque standard seule).
+GIT_EMAIL_DOMAIN = "ameesh.invalid"
+
+
+def identity_config() -> list[str]:
+    """#11526 : l'identité explicite des fusions et commits de composition.
+
+    Lancé hors de `ameesh role run`, sans `GIT_COMMITTER_*` ni identité git
+    globale, `git merge` échouait sur « Committer identity unknown ». Les
+    `-c` ne priment pas sur `GIT_AUTHOR_*`/`GIT_COMMITTER_*` : un tour garde
+    l'identité de sa session ; hors tour, le nom d'agent du mesh
+    (`AGENT_MAIL_NAME`), à défaut `ameesh`.
+    """
+    name = os.environ.get("AGENT_MAIL_NAME", "").strip() or "ameesh"
+    return ["-c", "user.name=%s" % name,
+            "-c", "user.email=%s@%s" % (name, GIT_EMAIL_DOMAIN)]
 
 
 class GitError(RuntimeError):
@@ -284,10 +304,11 @@ def compose(args: argparse.Namespace) -> int:
         reject_skip_marker("--body", body)
     reject_skip_marker("le message composé", message)
 
-    proc = git(repo, "merge", "--no-ff", "--no-commit", "--no-edit", source,
-               check=False)
+    proc = git(repo, *identity_config(), "merge", "--no-ff", "--no-commit",
+               "--no-edit", source, check=False)
     if proc.returncode == 0:
-        done = git(repo, "commit", "-F", "-", input_text=message, check=False)
+        done = git(repo, *identity_config(), "commit", "-F", "-",
+                   input_text=message, check=False)
         if done.returncode != 0:
             raise GitError(
                 "git commit: %s" % done.stderr.decode("utf-8", "replace").strip()
