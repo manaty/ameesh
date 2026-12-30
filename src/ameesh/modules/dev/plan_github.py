@@ -1695,8 +1695,8 @@ class _TitleRefusals:
 
     def settle(self, report: dict) -> None:
         """Oublie les lots du dépôt dont le titre passe désormais, puis écrit."""
-        refused = {self._key(r["work_item"]) for r in report["refused"]}
-        for entry in report["issues"]:
+        refused = {self._key(r["work_item"]) for r in report.get("refused", ())}
+        for entry in report.get("issues", ()):
             key = self._key(entry["work_item"])
             if key not in refused and self.data.pop(key, None) is not None:
                 self.changed = True
