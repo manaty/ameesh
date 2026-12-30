@@ -944,6 +944,7 @@ a compatibility window on roadmap links (2.2). See
 - **v2.59.0** (2026-12-30): Commands chain-cost; +6 internal lots.
 - **v2.59.1** (2026-12-30): +2 internal lots.
 - **v2.60.0** (2026-12-30): +2 internal lots.
+- **v2.60.1** (2026-12-30): +1 internal lots.
 <!-- generated releases: end -->
 
 ## In progress
