@@ -127,18 +127,110 @@ def exempt_sql(dependent: str, blocker: str, chain: Chain | None) -> str:
         if not _SAFE.match(chain.taker):
             return "false"
         taker = " AND btrim(" + blocker + ".assignee) = " + _literal(chain.taker)
+    # #11418 : un prérequis gelé RENDU à la file (agent arrêté ou retiré, lots
+    # rendus ensemble) ne réserve plus la fonctionnalité ; le premier preneur
+    # d'un sous-lot la reprend entière (`handover_sql`).
+    held = ("((coalesce(btrim(" + blocker + ".assignee), '') <> ''"
+            " AND left(btrim(" + blocker + ".assignee), 6) <> 'human:'" + taker + ")"
+            " OR (" + blocker + ".assignee IS NULL AND " + returned_sql(blocker) + "))")
     return ("(lower(btrim(" + dependent + ".app)) IN ("
             + ", ".join(_literal(app) for app in chain.apps) + ")"
             " AND " + blocker + ".state IN ('" + lifecycle.QA + "', '" + lifecycle.VALIDATED + "')"
-            " AND coalesce(btrim(" + blocker + ".assignee), '') <> ''"
-            " AND left(btrim(" + blocker + ".assignee), 6) <> 'human:'"
-            + taker +
+            " AND " + held +
             " AND " + frozen_sql(blocker) +
             " AND lower(btrim(" + blocker + ".app)) = lower(btrim(" + dependent + ".app))"
             " AND EXISTS (SELECT 1 FROM work_item_dependencies cd"
             "  WHERE cd.work_item_id = " + dependent + ".id"
             "    AND cd.blocker_id = " + blocker + ".id)"
             " AND " + same_feature_sql(dependent, blocker) + ")")
+
+
+def returned_sql(alias: str) -> str:
+    """Prédicat SQL : le lot `alias` a été RENDU à la file — une note
+    `interface.RETURNED_NOTE` après sa dernière attribution. Même règle que
+    `requeued_sql` du stockage, écrite en littéraux : ce fragment entre dans
+    des requêtes qui ont leurs propres paramètres."""
+    from .storage import interface
+    starts = " OR ".join("starts_with(rd.note, " + _literal(prefix) + ")"
+                         for prefix in interface.ASSIGN_NOTE_PREFIXES)
+    return ("EXISTS (SELECT 1 FROM work_item_events rr"
+            " WHERE rr.work_item_id = " + alias + ".id"
+            "   AND starts_with(rr.note, " + _literal(interface.RETURNED_NOTE) + ")"
+            "   AND rr.id > coalesce((SELECT max(rd.id) FROM work_item_events rd"
+            "                        WHERE rd.work_item_id = " + alias + ".id"
+            "                          AND (" + starts + ")), 0))")
+
+
+def same_unit_sql(left: str, right: str, chain: "Chain | None") -> str:
+    """Prédicat SQL : `left` et `right` sont une même unité aux plafonds du §4
+    (#11418) — deux sous-lots d'une même fonctionnalité au sens du contrat de
+    l'enchaînement (`same_feature_sql`, celui d'`exempt_sql` et de la relève),
+    dans un projet au réglage. `false` sans réglage : chaque lot est son
+    unité, le compte d'avant.
+
+    Revues B de mty-amh-impl-11 et mty-amh-docs-01 (a8a26237f75a) : une clé
+    `part_of` à un niveau divergeait du contrat (hiérarchie imbriquée,
+    plusieurs parents) ; la relation elle-même est lue."""
+    if chain is None or not chain.apps:
+        return "false"
+    apps = ", ".join(_literal(app) for app in chain.apps)
+    return ("(lower(btrim(" + left + ".app)) IN (" + apps + ")"
+            " AND lower(btrim(" + right + ".app)) = lower(btrim(" + left + ".app))"
+            " AND " + same_feature_sql(left, right) + ")")
+
+
+def _closure_sql(members: str, chain: "Chain") -> str:
+    """CTE `ur(root, id)` : `id` est atteint depuis `root` par une suite de
+    `same_unit_sql` entre lots de `members` (sous-requête d'identifiants).
+    La relation est symétrique ; la clôture en fait une partition."""
+    return ("WITH RECURSIVE um AS (SELECT w.* FROM work_items w WHERE w.id IN (" + members + ")),"
+            " ur(root, id) AS (SELECT um.id, um.id FROM um"
+            "  UNION SELECT ur.root, m2.id FROM ur"
+            "   JOIN um m1 ON m1.id = ur.id"
+            "   JOIN um m2 ON m2.id <> m1.id AND " + same_unit_sql("m1", "m2", chain) + ")")
+
+
+def units_sql(members: str, chain: "Chain | None") -> str:
+    """Expression SQL : le nombre d'unités §4 parmi les lots `members`
+    (sous-requête d'identifiants). Sans réglage : le nombre de lots.
+
+    Revues B de mty-amh-impl-11 et mty-amh-docs-01 (35d8f2101153) :
+    `same_unit_sql` n'est pas transitive (A et B d'un parent P, B et C d'un
+    parent Q) ; « pas de lot plus ancien de même unité » comptait une ou deux
+    unités selon l'ordre des identifiants. Une unité est une composante
+    connexe : chaque lot qu'aucun lot de plus petit identifiant n'atteint
+    par la clôture la représente, quel que soit l'ordre."""
+    if chain is None or not chain.apps:
+        return "(SELECT count(*) FROM work_items um WHERE um.id IN (" + members + "))"
+    return ("(" + _closure_sql(members, chain) +
+            " SELECT count(*) FROM um WHERE NOT EXISTS"
+            " (SELECT 1 FROM ur WHERE ur.id = um.id AND ur.root < um.id))")
+
+
+def same_component_sql(left: str, right: str, members: str, chain: "Chain | None") -> str:
+    """Prédicat SQL : les lots d'identifiants `left` et `right` (expressions)
+    sont de la même unité — reliés par la clôture de `same_unit_sql` à
+    travers les lots de `members`, qui doit les contenir. `false` sans
+    réglage."""
+    if chain is None or not chain.apps:
+        return "false"
+    return ("EXISTS (" + _closure_sql(members, chain) +
+            " SELECT 1 FROM ur WHERE ur.root = " + left + " AND ur.id = " + right +
+            " AND ur.root <> ur.id)")
+
+
+def builds_sql(assignee_param: str) -> str:
+    """Sous-requête : les identifiants des lots en `build` de l'agent."""
+    from . import work_lifecycle as lifecycle
+    return ("SELECT ub.id FROM work_items ub WHERE btrim(ub.assignee) = btrim("
+            + assignee_param + ") AND ub.state = '" + lifecycle.IN_PROGRESS + "'")
+
+
+def build_units_sql(assignee_param: str, chain: "Chain | None") -> str:
+    """Expression SQL : le nombre d'unités §4 des lots en `build` de l'agent
+    `assignee_param` (un paramètre `%s`, ou une expression), composantes de
+    `units_sql`. Sans réglage : le nombre de lots."""
+    return units_sql(builds_sql(assignee_param), chain)
 
 
 def frozen_sql(alias: str) -> str:

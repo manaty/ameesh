@@ -1382,14 +1382,18 @@ def footprint_blockers(db, waiting_lots: list, lots: list, *,
     chained: dict = {}
     for lot in waiting_lots:
         owner = str(lot.get("chain_owner") or "").strip()
-        if not owner:
+        # #11418 : relève — le prérequis gelé rendu à la file (sans assigné)
+        # n'est plus réservé ; `chain_handover` vient de la file sous réglage
+        handover = bool(lot.get("chain_handover"))
+        if not owner and not handover:
             continue
         for edge in dependencies.get(int(lot["id"]), ()):
             blocker = open_by_id.get(int(edge["blocker_id"])) or {}
+            holder = str(blocker.get("assignee") or "").strip()
             # même preuve de gel que la garde : un jalon `frozen` à tête
             if (blocker.get("state") in (lifecycle.QA, lifecycle.VALIDATED)
                     and str(edge.get("blocker_frozen_sha") or "").strip()
-                    and str(blocker.get("assignee") or "").strip() == owner):
+                    and ((owner and holder == owner) or (handover and not holder))):
                 chained.setdefault(int(lot["id"]), set()).add(int(edge["blocker_id"]))
     # #4818 : chemins partagés et plafond de lots en vol de chaque dépôt
     from . import work_footprints

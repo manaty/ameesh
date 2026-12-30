@@ -1687,13 +1687,15 @@ class WorkItems(interface.WorkItems):
             lot = self.db.query("SELECT started_at IS NULL AS fresh FROM work_items"
                                 " WHERE id = %s FOR UPDATE", (int(item_id),))
             if lot and lot[0]["fresh"]:
-                behind = self._pending(assignee, int(item_id))
+                behind = self._pending(assignee, int(item_id), chain=chain)
         if behind is not None and take:
             raise interface.PendingLot(behind)
         if behind is not None:
             assignee, note = ((assignee, forced_note.format(lot=behind)) if forced_note
                               else (None, queued_note.format(lot=behind)))
         row = self._reassign(item_id, assignee, current, ready_state, note, actor)
+        if row is not None and ready_only and chain is not None and assignee:
+            self._hand_over_feature(int(item_id), assignee, chain, actor)
         if row is not None and exempted and row.get("assignee"):
             self._warn_human_wait_overlap(item_id, row.get("state") or ready_state,
                                           exempted, actor)
@@ -1780,7 +1782,36 @@ class WorkItems(interface.WorkItems):
             self._event(lot, lot_state or state, note, actor)
         self._event(int(item_id), state, candidate, actor)
 
-    def _pending(self, assignee, item_id) -> int | None:
+    def _hand_over_feature(self, item_id, assignee, chain, actor) -> list[int]:
+        """#11418, dans la transaction de la prise : la fonctionnalité passe
+        entière au preneur. Les autres sous-lots de la fonctionnalité du lot
+        pris (`feature_chain.same_feature_sql`), RENDUS à la file sans assigné
+        (agent arrêté ou retiré : lots rendus ensemble), ouverts et sans
+        exécutant externe, lui sont attribués dans la même écriture — dont un
+        prérequis gelé : la réservation `chain_owner` de ses dépendants passe
+        ainsi au preneur. Un lot de la fonctionnalité jamais attribué reste à
+        la file (le réglage le lui réserve). Rend les lots repris."""
+        from ... import feature_chain
+        rows = self.db.query(
+            "SELECT s.id FROM work_items s, work_items t"
+            " WHERE t.id = %s AND s.id <> t.id AND s.assignee IS NULL"
+            "   AND s.state NOT IN " + _CLOSED +
+            "   AND to_jsonb(s)->>'external_executor' IS NULL"
+            "   AND lower(btrim(s.app)) = lower(btrim(t.app))"
+            "   AND lower(btrim(s.app)) IN ("
+            + ", ".join(feature_chain._literal(app) for app in chain.apps) + ")"
+            "   AND " + feature_chain.same_feature_sql("s", "t") +
+            "   AND " + feature_chain.returned_sql("s") +
+            " ORDER BY s.id FOR NO KEY UPDATE OF s", (int(item_id),))
+        out: list[int] = []
+        for row in rows:
+            note = ("assigned to %s: chained feature handed over whole with lot #%d "
+                    "(#11418, §17: one feature, one agent)" % (assignee, int(item_id)))
+            if self._reassign(int(row["id"]), assignee, None, None, note, actor):
+                out.append(int(row["id"]))
+        return out
+
+    def _pending(self, assignee, item_id, *, chain=None) -> int | None:
         """#540, dans la transaction ouverte et sous le verrou de l'agent : son
         plus ancien lot ouvert qui l'occupe, autre que `item_id`, ou None.
         L165b : n'occupent pas l'agent le lot qui attend un autre (`qa`,
@@ -1788,17 +1819,31 @@ class WorkItems(interface.WorkItems):
         aujourd'hui — le jour local du processus qui attribue, comme
         `operations.listing`. #5161 : un lot en qa à correctif dû n'y entre
         pas — il n'est plus « à démarrer » (#540), il occupe son auteur par
-        `active_lots`."""
+        `active_lots`.
+
+        #11418 : sous réglage (`chain`), un sous-lot de la fonctionnalité du
+        lot `item_id` ne compte pas : la fonctionnalité est UN lot."""
+        from ... import feature_chain
         today = _dt.date.today().isoformat()
         self.db.query(PENDING_LOCK, (assignee,))
+        same = ""
+        if chain is not None and item_id:
+            # revues B (35d8f2101153) : la même unité est la composante
+            # connexe, à travers les lots ouverts de l'agent et `item_id`
+            members = ("SELECT mo.id FROM work_items mo WHERE mo.assignee = %s"
+                       "   AND mo.state NOT IN " + _CLOSED + " UNION SELECT %s::bigint")
+            same = ("   AND NOT " + feature_chain.same_component_sql(
+                "%s::bigint", "work_items.id", members, chain))
         rows = self.db.query(
-            "SELECT id FROM work_items WHERE assignee = %%s AND started_at IS NULL"
-            "   AND type <> 'follow-up'"
-            "   AND state NOT IN %s AND state NOT IN %s"
-            "   AND NOT %s"
-            "   AND id <> %%s ORDER BY id LIMIT 1" % (
-                _CLOSED, _WAITING_ON_OTHERS, _start_defers("work_items", "%s")),
-            (assignee, today, int(item_id or 0)))
+            ("SELECT id FROM work_items WHERE assignee = %%s AND started_at IS NULL"
+             "   AND type <> 'follow-up'"
+             "   AND state NOT IN %s AND state NOT IN %s"
+             "   AND NOT %s"
+             "   AND id <> %%s" % (
+                 _CLOSED, _WAITING_ON_OTHERS, _start_defers("work_items", "%s")))
+            + same + " ORDER BY id LIMIT 1",
+            (assignee, today, int(item_id or 0))
+            + ((assignee, int(item_id), int(item_id)) if same else ()))
         return int(rows[0]["id"]) if rows else None
 
     def _reassign(self, item_id, assignee, current, state, note, actor) -> dict | None:
@@ -1856,12 +1901,19 @@ class WorkItems(interface.WorkItems):
                                         previous_reviewers, rows[0], actor)
         return rows[0]
 
-    def count_builds(self, assignee) -> int:
+    def count_builds(self, assignee, *, chain_apps=None) -> int:
         """§4 canon (owner 14/10/2026) : les lots en `build` de l'agent, tous
-        projets confondus."""
-        rows = self.db.query(
-            "SELECT count(*)::int AS n FROM work_items"
-            f" WHERE assignee = %s AND state = '{lifecycle.IN_PROGRESS}'", (str(assignee),))
+        projets confondus. #11418 : sous réglage (`chain_apps`), les unités —
+        les sous-lots d'une fonctionnalité comptent pour un."""
+        from ... import feature_chain
+        chain = feature_chain.of_apps(chain_apps)
+        if chain is None:
+            rows = self.db.query(
+                "SELECT count(*)::int AS n FROM work_items"
+                f" WHERE assignee = %s AND state = '{lifecycle.IN_PROGRESS}'", (str(assignee),))
+        else:
+            rows = self.db.query("SELECT " + feature_chain.build_units_sql("%s", chain)
+                                 + "::int AS n", (str(assignee),))
         return int(rows[0]["n"]) if rows else 0
 
     def assign_capped(self, item_id, assignee, *, current, note, actor,
@@ -1876,13 +1928,31 @@ class WorkItems(interface.WorkItems):
 
         Reprend les options de `assign` (#540 `take`/`queued_note`/
         `forced_note`, L165 `ready_only`) : le lot non démarré, les dépendances
-        et le plafond §4 sont vérifiés sous le même verrou."""
+        et le plafond §4 sont vérifiés sous le même verrou.
+
+        #11418 : sous réglage (`chain_apps`), les sous-lots d'une
+        fonctionnalité comptent pour UNE unité (`feature_chain.same_unit_sql`)
+        et un sous-lot d'une fonctionnalité déjà comptée n'en ajoute pas."""
+        from ... import feature_chain
+        chain = feature_chain.of_apps(chain_apps)
         with self.db.transaction() as tx:
             tx.query(_WIP_LOCK, (_WIP_LOCK_PREFIX + str(assignee),))
-            rows = tx.query(
-                "SELECT count(*)::int AS n FROM work_items"
-                f" WHERE assignee = %s AND state = '{lifecycle.IN_PROGRESS}'", (str(assignee),))
-            if rows and int(rows[0]["n"]) >= int(max_build):
+            if chain is None:
+                rows = tx.query(
+                    "SELECT count(*)::int AS n, false AS joined FROM work_items"
+                    f" WHERE assignee = %s AND state = '{lifecycle.IN_PROGRESS}'",
+                    (str(assignee),))
+            else:
+                # revues B (35d8f2101153) : `joined` = le lot n'ajoute pas
+                # d'unité aux composantes de ses `build` (il peut en relier)
+                rows = tx.query(
+                    "SELECT n, after <= n AS joined FROM (SELECT "
+                    + feature_chain.build_units_sql("%s", chain) + "::int AS n, "
+                    + feature_chain.units_sql(feature_chain.builds_sql("%s")
+                                              + " UNION SELECT %s::bigint", chain)
+                    + "::int AS after) u",
+                    (str(assignee), str(assignee), int(item_id)))
+            if rows and int(rows[0]["n"]) >= int(max_build) and not rows[0]["joined"]:
                 return None
             return WorkItems(tx)._assign_locked(
                 item_id, assignee, current=current, note=note, actor=actor,

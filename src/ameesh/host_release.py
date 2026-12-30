@@ -1078,7 +1078,8 @@ def startable_unassigned_lots(db, lots, *, now=None, strict=False):
         waiting = sous_utilisation.waiting_project_lots(lots)
         if not waiting:
             return []
-        waits = planned_waits.read(db, waiting, now=now)
+        waits = planned_waits.read(db, waiting, now=now,
+                                   dependencies=_chained_dependencies(db, waiting))
         footprint = sous_utilisation.footprint_blockers(db, waiting, lots)
         startable, _blocked = sous_utilisation.split_startable(waiting, waits,
                                                                footprint)
@@ -1087,6 +1088,37 @@ def startable_unassigned_lots(db, lots, *, now=None, strict=False):
         if strict:
             raise
         return []
+
+
+def _chained_dependencies(db, waiting):
+    """#11418: under `chained_sublots`, the dependency edges of `waiting`
+    with the frozen prerequisites a FREE agent may start on dropped
+    (`blocking` false), or None (the plain read, no setting).
+
+    The queue read under the setting (`unassigned_lots`) is the guard's own
+    rule. A chained sub-lot reserved to its agent (`chain_owner`) stays
+    waiting: a free agent cannot take it, so it must not wake a host. One
+    whose frozen prerequisite was returned to the queue (its agent stopped:
+    `feature_chain` handover) is startable by anyone, and is marked
+    `chain_handover` for the footprint read. An unreadable setting falls back
+    to the plain read (prerequisites wait), never to an empty list."""
+    from . import feature_chain
+    try:
+        chain_kw = feature_chain.kwargs(getattr(db, "cfg", None))
+    except Exception:  # noqa: BLE001 - the plain read is the stricter rule
+        return None
+    if not chain_kw:
+        return None
+    st = storage.of(db)
+    ids = [int(lot["id"]) for lot in waiting]
+    free = {int(row["id"]) for row in st.work.unassigned_lots(None, **chain_kw)
+            if not str(row.get("chain_owner") or "").strip()}
+    for lot in waiting:
+        if int(lot["id"]) in free:
+            lot["chain_handover"] = True
+    return [dict(edge, blocking=False)
+            if edge.get("blocking") and int(edge["work_item_id"]) in free else edge
+            for edge in st.work_dependencies.for_items(ids)]
 
 
 def _free_placed_agent(row):

@@ -267,6 +267,12 @@ env:
   AMEESH_REQUIRE_DB: "1"
   AMEESH_BALANCE_INTERVAL: "0"
   PYTHONPATH: src
+  # #11478 : sur les runners auto-hébergés, le Python de setup-python vit
+  # dans le toolcache partagé ; un pip install hors venv y reste d'un run au
+  # suivant (patroni dans 3.12.15, test_patroni_4 rouge le 29/12). pip refuse
+  # donc toute installation hors d'un venv ; seuls les jobs hébergés (machine
+  # jetable) qui installent dans le Python de setup-python remettent "0".
+  PIP_REQUIRE_VIRTUALENV: "1"
   # #3945 : une part prend au plus vCPU // ce nombre de processus
   # (scripts/test-parts.py, host_cap). Réglable sans PR par la variable du
   # dépôt ; une fourche (ubuntu-24.04, un job par machine) en a un seul.
@@ -1597,6 +1603,7 @@ jobs:
     timeout-minutes: 20
     env:
       AMEESH_REQUIRE_DB: "0"
+      PIP_REQUIRE_VIRTUALENV: "0"  # #11478 : machine hébergée jetable
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
@@ -1874,6 +1881,7 @@ jobs:
       contents: read
     env:
       PYTHONPATH: src
+      PIP_REQUIRE_VIRTUALENV: "0"  # #11478 : machine hébergée jetable
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5

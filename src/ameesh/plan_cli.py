@@ -553,8 +553,10 @@ def _print_project_plan(project: str, out: dict) -> None:
         dates = " · ".join("%s %s" % (label, row[key]) for label, key in
             (("start", "planned_start"), ("end", "planned_end"),
              ("delivery", "planned_delivery")) if row.get(key))
-        print("#%s %s: %s%s" % (row["id"], row["title"],
-              "ready" if row["ready"] else "; ".join(row["waiting"]),
+        reserved = (" (chained sub-lot reserved to %s)" % row["reserved_to"]
+                    if row.get("reserved_to") else "")
+        print("#%s %s: %s%s%s" % (row["id"], row["title"],
+              "ready" if row["ready"] else "; ".join(row["waiting"]), reserved,
               " · " + dates if dates else ""))
         if row["id"] in projected:
             eta = projected[row["id"]]

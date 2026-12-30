@@ -139,7 +139,14 @@ def assign_at_creation(cfg, db, item: Mapping[str, Any], *, actor: str = "",
         cap = work.build_limit(cfg)
     except Exception:  # noqa: BLE001 - plafond illisible : on n'assigne pas
         return None
-    builds = {row["name"]: st.work.count_builds(row["name"]) for row in pool}
+    # #11418 : sous `chained_sublots`, les sous-lots d'une fonctionnalité
+    # comptent pour un (même compte que la prise)
+    from . import feature_chain
+    try:
+        chain_kw = feature_chain.kwargs(cfg)
+    except Exception:  # noqa: BLE001 - réglage illisible : le compte d'avant
+        chain_kw = {}
+    builds = {row["name"]: st.work.count_builds(row["name"], **chain_kw) for row in pool}
     by_account = account_losses(losses)
     for agent in rank(pool, losses=by_account, builds=builds):
         name = agent["name"]

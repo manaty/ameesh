@@ -214,12 +214,12 @@ class LockOrderTest(PgTestCase):
         thread2 = threading.Thread(target=run, args=(assign_call, done2, "t2"), daemon=True)
         thread1 = threading.Thread(target=run, args=(add_call, done1, "t1"), daemon=True)
 
-        def gated_pending(self_, assignee, item_id):
+        def gated_pending(self_, assignee, item_id, **kwargs):
             if threading.current_thread() is thread2:
                 entered.set()
                 if not release.wait(180):
                     raise AssertionError("T2 n'a pas été lâchée")
-            return real_pending(self_, assignee, item_id)
+            return real_pending(self_, assignee, item_id, **kwargs)
 
         with mock.patch.object(pg_work.WorkItems, "_pending", gated_pending):
             thread2.start()

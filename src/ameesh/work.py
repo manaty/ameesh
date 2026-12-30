@@ -4274,8 +4274,11 @@ def _return_lift_hint(item: dict) -> str:
     return ""
 
 
-def count_builds(db: Db, assignee: str) -> int:
-    """§4 : les lots en `build` de l'agent (tous projets)."""
+def count_builds(db: Db, assignee: str, *, chain_apps: list[str] | None = None) -> int:
+    """§4 : les lots en `build` de l'agent (tous projets) ; #11418 :
+    `chain_apps`, les unités (une fonctionnalité compte pour un)."""
+    if chain_apps:
+        return storage.of(db).work.count_builds(assignee, chain_apps=chain_apps)
     return storage.of(db).work.count_builds(assignee)
 
 
