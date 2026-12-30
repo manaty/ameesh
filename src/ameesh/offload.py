@@ -4,8 +4,9 @@ builds) on a lending VM instead of the workstation (lot L159b, mode b1 of the
 L159 study).
 
   ameesh offload run [--host H] [--profile P] [--repo NAME] [--timeout S]
-        [--wait-timeout S] [--snapshot SHA] [--env K=V]... [--fallback local|none]
-        -- <command...>
+        [--wait-timeout S] [--snapshot SHA] [--ready-file PATH]
+        [--prepare-file PATH] [--prepare-timeout S] [--env K=V]...
+        [--fallback local|none] -- <command...>
   ameesh offload status [--host H] [<job>]
   ameesh offload cancel [--host H] <job>
 
@@ -81,12 +82,17 @@ or the operator forces it with a reason. The deferral's cause is kept in
 `guest_drain_requests.reason` (`ameesh host status`) and journaled as
 `host.drain_deferred` when it changes. See `deploy/guest/README.md`.
 
-`--timeout` bounds the guest job from its slot; it does not bound the
-client's wait for a slot, the transport or the snapshot. `--wait-timeout`
-bounds that whole local wait (snapshot construction and push included): at
-the deadline the client asks the VM to cancel the job, closes the session and
-exits 124; the guest shell also cancels a job whose session is gone. No local
-rerun.
+`--timeout` bounds the guest job's command from the `start` of its slot; it
+does not bound the client's wait for a slot, the transport or the snapshot.
+`--wait-timeout` bounds that whole local wait (snapshot construction and push
+included): at the deadline the client asks the VM to cancel the job, closes
+the session and exits 124; the guest shell also cancels a job whose session
+is gone. No local rerun. `--ready-file` (#11540) is written at the guest's
+`start` (slot held, preparation done, command about to run), so the caller
+arms its series bound there. `--prepare-file` / `--prepare-timeout` (#11555)
+mark the guest's `prepare` phase (checkout, dependency cache of the profile,
+before hook) and give that preparation its own wait bound, excluded from the
+series bound; its duration is logged separately.
 
 `AMEESH_OFFLOAD_SSH` replaces the `ssh` command (tests, or extra options).
 The VM side is `ameesh.platform.offload_shell` (forced command of the SSH key).
@@ -729,7 +735,9 @@ def run_remote(remote: Remote, words: list[str], *,
                guard=None,
                job_state: dict | None = None,
                lease_ttl: float = 0.0,
-               ready_file: str = "") -> tuple[int, dict | None, str | None]:
+               ready_file: str = "",
+               prepare_file: str = "",
+               prepare_timeout: float = 0.0) -> tuple[int, dict | None, str | None]:
     """Runs `run …` on the VM: stdout passes through, stderr too except the
     protocol lines. Returns (ssh exit code, result object or None, job id
     or None).
@@ -754,6 +762,12 @@ def run_remote(remote: Remote, words: list[str], *,
     the absolute `deadline` (snapshot push, transport, slot, setup) still
     bounds the wait; once `start` arrives, the client's `wait_budget` starts
     then, not during the slot/setup wait.
+
+    #11555: with `prepare_file`, the file is written when the guest announces
+    `prepare` (slot held, preparation starting: checkout, dependency cache,
+    before hook). With `prepare_timeout`, that preparation phase gets its own
+    wait budget, excluded from the series bound; `start` then starts the
+    command's `wait_budget` as before.
     """
     if guard is not None and getattr(guard, "lost", False):
         return 0, {"outcome": "guard-lost", "job": None,
@@ -813,17 +827,51 @@ def run_remote(remote: Remote, words: list[str], *,
                         guard.state["result_seen"] = True
                 else:
                     _note("result line without a valid MAC, ignored")
+            elif kind == "prepare":
+                state["prepared_at"] = time.monotonic()
+                if prepare_file:
+                    try:
+                        with open(prepare_file, "w", encoding="utf-8") as handle:
+                            handle.write("prepare\n")
+                    except OSError:
+                        pass
+                if deadline is not None and prepare_timeout:
+                    state["deadline"] = (time.monotonic()
+                                         + max(1.0, float(prepare_timeout)))
+                    state["budget_label"] = prepare_timeout
             elif kind == "start":
                 state["started_at"] = time.monotonic()
+                payload = {}
+                try:
+                    payload = json.loads(rest) if rest else {}
+                except ValueError:
+                    payload = {}
+                if isinstance(payload, dict):
+                    prepare_s = payload.get("prepare_s")
+                    setup_s = payload.get("setup_s")
+                    if (isinstance(prepare_s, (int, float))
+                            and not isinstance(prepare_s, bool)):
+                        state["prepare_s"] = float(prepare_s)
+                        state["setup_s"] = float(setup_s) \
+                            if isinstance(setup_s, (int, float)) \
+                            and not isinstance(setup_s, bool) else 0.0
+                        _note("preparation on %s: %.1f s (dependency cache "
+                              "%.1f s), excluded from the series bound"
+                              % (remote.host, state["prepare_s"],
+                                 state["setup_s"]))
                 if ready_file:
                     try:
                         with open(ready_file, "w", encoding="utf-8") as handle:
                             handle.write("start\n")
                     except OSError:
                         pass
-                if deadline is not None:
+                # #11555 (relecture): only a caller that excluded the slot or
+                # the preparation from its bound restarts it at `start`;
+                # without them `--wait-timeout` bounds the whole wait (#2665)
+                if deadline is not None and (ready_file or prepare_timeout):
                     state["deadline"] = (time.monotonic()
                                          + max(1.0, float(wait_budget or 1.0)))
+                    state["budget_label"] = wait_budget
             elif kind == "waiting":
                 _note("all slots of %s are busy, waiting…" % remote.host)
             elif kind == "setup":
@@ -886,10 +934,7 @@ def run_remote(remote: Remote, words: list[str], *,
                 guard.cancel_job()
                 proc.send_signal(signal.SIGTERM)
                 return finish(RESULT_GRACE_S)
-            if ready_file and state.get("started_at"):
-                effective_deadline = state.get("deadline")
-            else:
-                effective_deadline = deadline
+            effective_deadline = state.get("deadline", deadline)
             if effective_deadline is not None and time.monotonic() >= effective_deadline:
                 state["timed_out"] = True
                 # #8553 B de cx2 (#49547): the watchdog counts from the last
@@ -898,10 +943,12 @@ def run_remote(remote: Remote, words: list[str], *,
                 if beat is not None:
                     beat.stop()
                 if state["job"]:
+                    budget_label = state.get("budget_label", wait_budget)
                     _note("no result within %ds: cancelling job %s"
-                          % (int(wait_budget), state["job"]))
+                          % (int(budget_label), state["job"]))
                     # le nettoyage garde son propre budget, sous le nôtre
-                    cleanup_timeout = min(CALL_TIMEOUT_S, max(1.0, wait_budget))
+                    cleanup_timeout = min(CALL_TIMEOUT_S,
+                                          max(1.0, budget_label))
                     if guard is not None:
                         acknowledged = guard.cancel_job(timeout=cleanup_timeout)
                     else:
@@ -940,7 +987,8 @@ def run_remote(remote: Remote, words: list[str], *,
         # reaction to the cancel we just sent: the client's bound expired, so
         # it is a timeout, not a green run that outlived its budget.
         result = {"outcome": "timeout", "job": state["job"],
-                  "reason": "no result within %ds; job cancelled" % int(wait_budget)}
+                  "reason": "no result within %ds; job cancelled"
+                            % int(state.get("budget_label", wait_budget))}
     lost = state.get("guard_lost") or (
         guard is not None and getattr(guard, "lost", False)
         and (result or {}).get("outcome") != "done")
@@ -1037,7 +1085,10 @@ def cmd_run(opts: dict, argv: list[str]) -> int:
                                          wait_budget=opts["wait_timeout"],
                                          guard=admission, job_state=job_state,
                                          lease_ttl=GUEST_WATCHDOG_S,
-                                         ready_file=opts.get("ready_file", ""))
+                                         ready_file=opts.get("ready_file", ""),
+                                         prepare_file=opts.get("prepare_file", ""),
+                                         prepare_timeout=opts.get(
+                                             "prepare_timeout", 0))
             if result is None and job:
                 # no result line: the connection broke (ssh 255) or the shell
                 # is not ours. Ask through the admission, before it hands the
@@ -1106,7 +1157,8 @@ def cmd_cancel(host: str, args: list[str]) -> int:
 def parse(args: list[str]) -> tuple[dict, list[str]]:
     opts = {"host": os.environ.get("AMEESH_OFFLOAD_HOST", ""), "profile": "default",
             "repo": "", "timeout": 0, "wait_timeout": 0, "env": [],
-            "fallback": "local", "snapshot": "", "ready_file": ""}
+            "fallback": "local", "snapshot": "", "ready_file": "",
+            "prepare_file": "", "prepare_timeout": 0}
     rest: list[str] = []
     i = 0
     while i < len(args):
@@ -1115,7 +1167,8 @@ def parse(args: list[str]) -> tuple[dict, list[str]]:
             return opts, rest + args[i + 1:]
         key = arg[2:] if arg.startswith("--") else None
         if key in ("host", "profile", "repo", "timeout", "wait-timeout", "env",
-                   "fallback", "snapshot", "ready-file"):
+                   "fallback", "snapshot", "ready-file", "prepare-file",
+                   "prepare-timeout"):
             if i + 1 >= len(args):
                 raise ValueError("%s needs a value" % arg)
             val = args[i + 1]
@@ -1129,6 +1182,10 @@ def parse(args: list[str]) -> tuple[dict, list[str]]:
                 raise ValueError("--fallback local|none")
             elif key == "ready-file":
                 opts["ready_file"] = val
+            elif key == "prepare-file":
+                opts["prepare_file"] = val
+            elif key == "prepare-timeout":
+                opts["prepare_timeout"] = max(0, int(val))
             else:
                 opts[key] = val
             i += 2

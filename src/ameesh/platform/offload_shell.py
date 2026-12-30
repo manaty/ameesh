@@ -208,6 +208,9 @@ def load_config(path: str) -> dict:
     cfg.setdefault("slots", 3)
     cfg.setdefault("agent_memory_max", "")
     cfg.setdefault("max_job_seconds", 3600)
+    # #11555: preparation (checkout, dependency cache, before hook) has its
+    # own deadline; a missing cache must never consume the command's timeout.
+    cfg.setdefault("max_prepare_seconds", 1800)
     cfg.setdefault("scope", True)
     cfg.setdefault("keep_days", 7)
     cfg.setdefault("gate", {"mode": "none"})
@@ -1589,6 +1592,8 @@ def cmd_run(cfg: dict, args: list[str]) -> int:
     slot_fd = None
     profile: dict | None = None
     sliced = False
+    prepare_started: float | None = None
+    setup_seconds: float | None = None
     work = os.path.join(job_dir, "work")
     try:
         try:
@@ -1597,8 +1602,17 @@ def cmd_run(cfg: dict, args: list[str]) -> int:
             result.update(outcome="cancelled" if str(exc) == "cancelled" else "refused",
                           reason=str(exc))
             return 75 if result["outcome"] == "refused" else 130
-        # one deadline for the whole job, from its slot: setup, hooks, command
-        job.set_limit(min(int(cfg["max_job_seconds"]), req["timeout"] or 10 ** 9))
+        max_job = int(cfg["max_job_seconds"])
+        command_limit = min(max_job, req["timeout"] or 10 ** 9)
+        # #11555: preparation (checkout, dependency cache, before hook) gets
+        # its own deadline and is excluded from the command's timeout. A cache
+        # build must never consume the series bound; its time is recorded on
+        # the `start` event and in the journal (`prepare_s`, `setup_s`).
+        prepare_limit = min(max_job, int(cfg.get("max_prepare_seconds", 1800)))
+        job.set_limit(prepare_limit)
+        prepare_started = time.monotonic()
+        emit("prepare", {"job": job_id, "profile": req["profile"],
+                         "prepare_limit_s": prepare_limit})
         tmp = os.path.join(job_dir, "tmp")
         os.makedirs(tmp, mode=0o700)
         job.executor.grant(tmp)
@@ -1610,7 +1624,9 @@ def cmd_run(cfg: dict, args: list[str]) -> int:
             job.executor.open()
             sliced = True
         profile = load_profile(cfg, req["profile"])
+        setup_started = time.monotonic()
         env["OFFLOAD_CACHE"] = prepare_cache(job, req["profile"], profile, work, env)
+        setup_seconds = time.monotonic() - setup_started
         for key, value in profile["env"].items():
             env[key] = _expand(str(value), env)
         # B1 of the #354 R2 review: the client's `--env` goes to the command
@@ -1638,9 +1654,18 @@ def cmd_run(cfg: dict, args: list[str]) -> int:
         # (#5184: the client's budget expired before `job` was announced).
         if job.check():
             raise Stopped()
-        meta.update(state="running", started_ts=int(time.time()), limit_s=job.limit)
+        # #11555: the command starts its own full deadline; preparation time
+        # is excluded from it and recorded separately.
+        prepare_seconds = time.monotonic() - prepare_started
+        job.set_limit(command_limit)
+        meta.update(state="running", started_ts=int(time.time()), limit_s=job.limit,
+                    prepare_s=round(prepare_seconds, 3),
+                    setup_s=round(setup_seconds, 3))
         _write_meta(meta_path, meta)
-        emit("start", {"job": job_id, "profile": req["profile"], "limit_s": job.limit})
+        emit("start", {"job": job_id, "profile": req["profile"],
+                       "limit_s": job.limit,
+                       "prepare_s": round(prepare_seconds, 3),
+                       "setup_s": round(setup_seconds, 3)})
         rc, _ = job.run("command", req["argv"], cwd, cmd_env)
         result["exit"] = rc
         if job.stop:
@@ -1670,6 +1695,15 @@ def cmd_run(cfg: dict, args: list[str]) -> int:
             job.close()
             if sliced:
                 job.executor.close()
+            if prepare_started is not None:
+                meta.setdefault("prepare_s",
+                                round(time.monotonic() - prepare_started, 3))
+            if setup_seconds is not None:
+                meta.setdefault("setup_s", round(setup_seconds, 3))
+            if "prepare_s" in meta:
+                result.setdefault("prepare_s", meta["prepare_s"])
+            if "setup_s" in meta:
+                result.setdefault("setup_s", meta["setup_s"])
             result["seconds"] = round(time.time() - started, 1)
             # journal and cleanup first: once the result is out, the client
             # may move on (and the session may be gone already)

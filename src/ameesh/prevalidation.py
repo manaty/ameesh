@@ -1263,7 +1263,9 @@ def offload_argv(host: str, command: str, *, timeout: int | None = None,
                  wait_timeout: int | None = None, snapshot: str = "",
                  profile: str = "",
                  executable: str = "ameesh",
-                 ready_file: str = "") -> list[str]:
+                 ready_file: str = "",
+                 prepare_file: str = "",
+                 prepare_timeout: int = 0) -> list[str]:
     """L'appel d'offload, toujours `--fallback none` : pas de repli local.
 
     `--snapshot` fige le contenu envoyé (arbre construit du SHA + plan) ; sans
@@ -1273,7 +1275,10 @@ def offload_argv(host: str, command: str, *, timeout: int | None = None,
     client (slot, transport, push), `--timeout` le job distant à partir de son
     slot (#2665). `ready_file` (#11540) fait écrire au client ce fichier au
     `start` du guest : l'attente du créneau n'entre pas dans la borne murale
-    de l'appelant."""
+    de l'appelant. `prepare_file` / `prepare_timeout` (#11555) font écrire un
+    fichier au `prepare` du guest et donnent à la préparation (checkout, cache
+    de dépendances, hook before) sa propre borne d'attente, hors borne de la
+    série."""
     argv = [executable, "offload", "run", "--host", host]
     if profile:
         argv += ["--profile", str(profile)]
@@ -1286,6 +1291,10 @@ def offload_argv(host: str, command: str, *, timeout: int | None = None,
         argv += ["--snapshot", str(snapshot)]
     if ready_file:
         argv += ["--ready-file", str(ready_file)]
+    if prepare_file:
+        argv += ["--prepare-file", str(prepare_file)]
+    if prepare_timeout:
+        argv += ["--prepare-timeout", str(int(prepare_timeout))]
     return argv + ["--", "bash", "-lc", command]
 
 

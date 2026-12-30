@@ -300,6 +300,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import contextvars
 import fcntl
 import importlib.util
 import json
@@ -1162,6 +1163,10 @@ class TestRun:
     #: #10786 : contrat non lancé, sa durée mesurée dépasse à elle seule la
     #: capacité de la passe (borne × voies) ; la CI complète du paquet le joue.
     over_capacity: bool = False
+    #: #11555 : temps de préparation du guest (checkout, cache de dépendances
+    #: du profil, hook before), exclu de la borne de la série et consigné à
+    #: part ; 0 quand la série n'a pas été déportée ou pas de préparation.
+    prepare_seconds: float = 0.0
 
     @property
     def green(self) -> bool:
@@ -4536,9 +4541,12 @@ def _save_test_log(run: TestRun) -> TestRun:
             path.unlink(missing_ok=True)
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix="series-",
                                      suffix=".log", dir=root, delete=False) as log:
-        log.write("%s\nmodules: %s\nreturncode: %s\nseconds: %.3f\n\n%s"
+        header = ("%s\nmodules: %s\nreturncode: %s\nseconds: %.3f\n"
                   % (run.label, ", ".join(run.modules), run.returncode,
-                     run.seconds, run.output))
+                     run.seconds))
+        if run.prepare_seconds:
+            header += "preparation_seconds: %.3f\n" % run.prepare_seconds
+        log.write("%s\n%s" % (header, run.output))
         if run.log_detail:
             # #11462 : le détail reste au journal, hors de `run.output` que
             # les classements (`failure_kinds`, `unittest_failures`) relisent
@@ -4584,10 +4592,87 @@ def _read_walled_output(handle, limit: int) -> bytes:
     return data
 
 
+class PassDeadline:
+    """#11555 : échéance absolue partagée d'une passe, reportée hors préparation.
+
+    Les préparations des séries déportées peuvent se chevaucher (#4271) : la
+    borne est mise en pause tant qu'au moins une préparation est en cours
+    (union des intervalles), jamais rallongée de la somme des préparations
+    concurrentes. `current()` rend l'échéance absolue courante (horloge
+    monotone), `excluded()` le temps de préparation reporté.
+    """
+
+    def __init__(self, deadline: float | None):
+        self._base = deadline
+        self._lock = threading.Lock()
+        self._preparing = 0
+        self._paused_at: float | None = None
+        self._excluded = 0.0
+
+    def current(self) -> float | None:
+        if self._base is None:
+            return None
+        with self._lock:
+            extra = self._excluded
+            if self._paused_at is not None:
+                extra += max(0.0, time.monotonic() - self._paused_at)
+            return self._base + extra
+
+    def excluded(self) -> float:
+        if self._base is None:
+            return 0.0
+        with self._lock:
+            extra = self._excluded
+            if self._paused_at is not None:
+                extra += max(0.0, time.monotonic() - self._paused_at)
+            return extra
+
+    def prepare_started(self) -> None:
+        if self._base is None:
+            return
+        with self._lock:
+            self._preparing += 1
+            if self._preparing == 1:
+                self._paused_at = time.monotonic()
+
+    def prepare_ended(self) -> None:
+        if self._base is None:
+            return
+        with self._lock:
+            if self._preparing <= 0:
+                return
+            self._preparing -= 1
+            if self._preparing == 0 and self._paused_at is not None:
+                self._excluded += max(0.0, time.monotonic() - self._paused_at)
+                self._paused_at = None
+
+
+#: #11555 : horloge partagée de la passe en cours dans le fil appelant
+#: (`check_local_tests`), lue par `_offload_call` pour relier la préparation
+#: du guest à la borne de la passe sans changer la signature de `run_tests`.
+_PREPARE_CLOCK: contextvars.ContextVar[PassDeadline | None] = (
+    contextvars.ContextVar("ameesh-paquet-prepare-clock", default=None))
+
+
+@contextlib.contextmanager
+def _prepare_clock(clock: PassDeadline | None):
+    if clock is None:
+        yield
+        return
+    token = _PREPARE_CLOCK.set(clock)
+    try:
+        yield
+    finally:
+        _PREPARE_CLOCK.reset(token)
+
+
 def run_walled(cmd: list[str], *, cwd: Path, env: dict,
                wall: int,
                ready_file: Path | str | None = None,
-               deadline: float | None = None
+               deadline: float | None = None,
+               prepare_file: Path | str | None = None,
+               prepare_timeout: float | None = None,
+               prepare_clock: PassDeadline | None = None
                ) -> subprocess.CompletedProcess | None:
     """#4463 : `cmd` borné en temps mural (attente d'un créneau comprise).
 
@@ -4608,11 +4693,29 @@ def run_walled(cmd: list[str], *, cwd: Path, env: dict,
     lancement. Si le fichier n'est pas là avant l'échéance, le groupe est
     arrêté et None est rendu (série non lancée). La sortie passe par des
     fichiers temporaires pour que l'attente ne bloque jamais un tube. Si la
-    commande sort avant le fichier, elle rend simplement son résultat."""
+    commande sort avant le fichier, elle rend simplement son résultat.
+
+    #11555 : avec `prepare_file` (écrit quand le guest annonce `prepare`),
+    l'attente de la préparation (checkout, cache de dépendances, hook before)
+    reçoit sa propre borne `prepare_timeout` à partir de l'apparition du
+    fichier, hors échéance de la série ; `ready_file` arme ensuite `wall`.
+    Avec `prepare_clock`, la préparation est signalée à l'horloge partagée de
+    la passe (début/fin) pour reporter l'échéance des séries suivantes ; les
+    préparations concurrentes y pèsent une seule fois (union)."""
     if ready_file is not None:
         ready = Path(ready_file)
+        prepare = Path(prepare_file) if prepare_file is not None else None
         wait_deadline = (time.monotonic() + wall if deadline is None
                          else deadline)
+        prepare_seen = False
+        prepare_active = False
+
+        def finish_prepare() -> None:
+            nonlocal prepare_active
+            if prepare_active:
+                prepare_active = False
+                if prepare_clock is not None:
+                    prepare_clock.prepare_ended()
 
         def stop_group(proc: subprocess.Popen) -> None:
             stop_by = time.monotonic() + WALL_GRACE_S
@@ -4639,16 +4742,36 @@ def run_walled(cmd: list[str], *, cwd: Path, env: dict,
                 while True:
                     if ready.exists():
                         started = True
+                        finish_prepare()
                         break
                     if proc.poll() is not None:
+                        finish_prepare()
                         break
+                    if (prepare is not None and not prepare_seen
+                            and prepare.exists()):
+                        prepare_seen = True
+                        if prepare_clock is not None:
+                            prepare_clock.prepare_started()
+                            prepare_active = True
+                        if prepare_timeout is not None:
+                            wait_deadline = (time.monotonic()
+                                             + max(1.0, float(prepare_timeout)))
+                    if (deadline is not None and prepare_clock is not None
+                            and not prepare_active):
+                        # une autre préparation peut avoir reporté la borne
+                        # partagée depuis le calcul initial de `deadline`
+                        shared = prepare_clock.current()
+                        if shared is not None:
+                            wait_deadline = shared
                     remaining = wait_deadline - time.monotonic()
                     if remaining <= 0:
                         break
                     time.sleep(min(0.05, remaining))
                 if not started and proc.poll() is None:
                     stop_group(proc)
+                    finish_prepare()
                     return None
+                finish_prepare()
                 try:
                     proc.wait(timeout=wall)
                     return subprocess.CompletedProcess(
@@ -4660,6 +4783,7 @@ def run_walled(cmd: list[str], *, cwd: Path, env: dict,
                 stop_group(proc)
                 return None
             finally:
+                finish_prepare()
                 if proc.poll() is None:
                     with contextlib.suppress(ProcessLookupError, PermissionError):
                         os.killpg(proc.pid, signal.SIGKILL)
@@ -4785,10 +4909,13 @@ def run_tests(worktree: Path, label: str, modules: list[str], *,
                                          failfast=failfast, deadline=deadline)
             if result is not None:
                 return result
+            clock = _PREPARE_CLOCK.get()
+            live_deadline = (clock.current() if clock is not None
+                             else deadline)
             if wall is not None:
                 wall = int(wall - (time.monotonic() - start))
-                if wall <= 0 or (deadline is not None
-                                 and time.monotonic() >= deadline):
+                if wall <= 0 or (live_deadline is not None
+                                 and time.monotonic() >= live_deadline):
                     return save_test_log(TestRun(
                         label=label, modules=list(modules), returncode=None,
                         output="déport refusé, borne totale atteinte avant le "
@@ -4873,6 +5000,13 @@ OFFLOAD_CHOICE_TTL_S = 120.0
 #: marge laissée au client offload sous la borne murale : il annule son job et
 #: rend son résultat avant que `run_walled` n'arrête son groupe
 OFFLOAD_WALL_GRACE_S = 15
+#: #11555 : borne d'attente propre à la préparation du guest (checkout, cache
+#: de dépendances du profil, hook before), hors borne murale de la série. Le
+#: guest garde son plafond (`max_prepare_seconds`, 1800 s par défaut) et le
+#: temps de préparation est consigné à part (`TestRun.prepare_seconds`) ;
+#: `run_walled` l'arme avec `OFFLOAD_WALL_GRACE_S` en plus pour laisser le
+#: client annuler proprement et rendre son résultat.
+OFFLOAD_PREPARE_WAIT_S = 1800
 #: pilote du lanceur de parts sur le guest (son venv porte psycopg)
 OFFLOAD_DRIVER = "psycopg"
 #: plan des contrats ajouté à l'instantané envoyé (jamais à l'arbre composé)
@@ -5052,22 +5186,39 @@ def _offload_snapshot(worktree: Path, files: dict | None = None) -> str:
 
 def _offload_call(worktree: Path, host: str, script: str, *, timeout: int,
                   wall: int, snapshot: str, ready_file: str = "",
-                  deadline: float | None = None):
+                  deadline: float | None = None,
+                  prepare_file: str = ""):
     """Le job sur `host` borné en temps mural : (proc ou None, sort).
 
     #11540 : avec `ready_file`, l'offload l'écrit au `start` du guest et son
     attente de créneau sort de la borne murale ; `deadline` (échéance absolue)
-    borne cette attente jusqu'au `start`."""
+    borne cette attente jusqu'au `start`. #11555 : avec `prepare_file`,
+    l'offload l'écrit au `prepare` du guest et la préparation a sa propre
+    borne (`OFFLOAD_PREPARE_WAIT_S`), hors borne de la série. Côté
+    `run_walled`, la même borne reçoit `OFFLOAD_WALL_GRACE_S` en plus : le
+    client annule proprement à `OFFLOAD_PREPARE_WAIT_S` et rend son résultat
+    avant que le groupe ne soit arrêté (relecture #11555). Dans une passe de
+    tests locaux, `prepare_clock` est l'horloge partagée du fil appelant
+    (`_PREPARE_CLOCK`) : `run_walled` lui signale le début et la fin de la
+    préparation pour reporter l'échéance des séries suivantes."""
     from ameesh import prevalidation
     cmd = prevalidation.offload_argv(
         host, script, timeout=max(1, timeout),
         wait_timeout=max(1, wall - OFFLOAD_WALL_GRACE_S), snapshot=snapshot,
         profile=_TOOLING.project, executable=shutil.which("ameesh") or "ameesh",
-        ready_file=ready_file)
+        ready_file=ready_file, prepare_file=prepare_file,
+        prepare_timeout=OFFLOAD_PREPARE_WAIT_S if prepare_file else 0)
     wait_opts = {"deadline": deadline} if deadline is not None else {}
     if ready_file:
+        prep_opts = ({"prepare_file": prepare_file,
+                      "prepare_timeout": (OFFLOAD_PREPARE_WAIT_S
+                                          + OFFLOAD_WALL_GRACE_S)}
+                     if prepare_file else {})
+        clock = _PREPARE_CLOCK.get()
+        if clock is not None and prepare_file:
+            prep_opts["prepare_clock"] = clock
         proc = run_walled(cmd, cwd=worktree, env=dict(os.environ), wall=wall,
-                          ready_file=ready_file, **wait_opts)
+                          ready_file=ready_file, **prep_opts, **wait_opts)
     else:
         proc = run_walled(cmd, cwd=worktree, env=dict(os.environ), wall=wall,
                           **wait_opts)
@@ -5222,7 +5373,10 @@ def run_tests_offloaded(worktree: Path, label: str, modules: list[str], *,
     #11540 : avec `deadline`, l'attente du créneau et du `start` du guest est
     bornée par cette échéance absolue ; sans `start` avant l'échéance, la série
     est arrêtée et dite non lancée (`not_started`). Le temps mural `wall` ne
-    court qu'à partir du `start`."""
+    court qu'à partir du `start`. #11555 : la préparation du guest (checkout,
+    cache de dépendances du profil, hook before) a sa propre borne d'attente
+    (`prepare_file` / `OFFLOAD_PREPARE_WAIT_S`) et son temps est consigné à
+    part (`prepare_seconds`), hors borne de la série."""
     start = time.monotonic()
     if deadline is not None and time.monotonic() >= deadline:
         return save_test_log(TestRun(
@@ -5240,17 +5394,20 @@ def run_tests_offloaded(worktree: Path, label: str, modules: list[str], *,
     bound = wall if wall is not None else timeout + 60
     ready_dir = None
     ready_file = ""
+    prepare_file = ""
     if wall is not None:
         ready_dir = tempfile.TemporaryDirectory(
             prefix="serie-", dir=str(temporary_parent()))
         ready_file = str(Path(ready_dir.name) / "creneau-pret")
+        prepare_file = str(Path(ready_dir.name) / "preparation-commencee")
+    prepare_seconds = 0.0
     try:
         if ready_file:
             proc, outcome = _offload_call(
                 worktree, host, script,
                 timeout=offload_series_limit(timeout, bound),
                 wall=bound, snapshot=snapshot, ready_file=ready_file,
-                deadline=deadline)
+                prepare_file=prepare_file, deadline=deadline)
         else:
             proc, outcome = _offload_call(
                 worktree, host, script,
@@ -5258,48 +5415,65 @@ def run_tests_offloaded(worktree: Path, label: str, modules: list[str], *,
                 wall=bound, snapshot=snapshot, deadline=deadline)
     finally:
         started = bool(ready_file and Path(ready_file).exists())
+        if prepare_file and Path(prepare_file).exists():
+            try:
+                prepared_at = Path(prepare_file).stat().st_mtime
+                ended_at = (Path(ready_file).stat().st_mtime
+                            if started else time.time())
+                prepare_seconds = max(0.0, ended_at - prepared_at)
+            except OSError:
+                prepare_seconds = 0.0
         if ready_dir is not None:
             ready_dir.cleanup()
     seconds = time.monotonic() - start
+    prep_line = (" — préparation %.1f s hors borne" % prepare_seconds
+                 if prepare_seconds else "")
     if proc is None:
         if ready_file and not started:
             return save_test_log(TestRun(
                 label=label, modules=list(modules), returncode=None,
                 output="borne totale des tests par unité atteinte après %d s "
                        "sur %s : créneau/start du guest non obtenu avant "
-                       "l'échéance, série non lancée (#4463, #11540)"
-                       % (bound, host),
+                       "l'échéance, série non lancée (#4463, #11540)%s"
+                       % (bound, host, prep_line),
                 seconds=seconds, timed_out=True,
                 not_started="créneau/start du guest non obtenu avant "
-                            "l'échéance globale"))
+                            "l'échéance globale",
+                prepare_seconds=prepare_seconds))
         return save_test_log(TestRun(
             label=label, modules=list(modules), returncode=None,
             output="borne totale des tests par unité atteinte après %d s sur %s "
-                   "(déport, attente du créneau %s) : série arrêtée"
-                   % (bound, host, "exclue" if ready_file else "comprise"),
+                   "(déport, attente du créneau %s) : série arrêtée%s"
+                   % (bound, host, "exclue" if ready_file else "comprise",
+                      prep_line),
             seconds=seconds, timed_out=True,
-            deadline_cut=bound if wall is not None else None))
+            deadline_cut=bound if wall is not None else None,
+            prepare_seconds=prepare_seconds))
     if ready_file and not started and proc.returncode == 124:
         return save_test_log(TestRun(
             label=label, modules=list(modules), returncode=None,
             output="déport sur %s : start du guest non tenu avant l'échéance "
                    "(attente exclue de la borne murale), série non lancée "
-                   "(#4463, #11540)\n%s" % (host, _output(proc)),
+                   "(#4463, #11540)%s\n%s"
+                   % (host, prep_line, _output(proc)),
             seconds=seconds, timed_out=True,
             not_started="créneau/start du guest non obtenu avant "
-                        "l'échéance globale"))
-    output = "déport sur %s (#8437)\n%s" % (host, _output(proc))
+                        "l'échéance globale",
+            prepare_seconds=prepare_seconds))
+    output = "déport sur %s (#8437)%s\n%s" % (host, prep_line, _output(proc))
     if outcome in OFFLOAD_FALLBACK:
         offload_down(host, _tail(_output(proc), 2))
         return None
     if outcome == "transport-lost" or proc.returncode in (70, 75, 130):
         return save_test_log(TestRun(
             label=label, modules=list(modules), returncode=None, output=output,
-            seconds=seconds, timed_out=True))
+            seconds=seconds, timed_out=True,
+            prepare_seconds=prepare_seconds))
     return save_test_log(TestRun(
         label=label, modules=list(modules), returncode=proc.returncode,
         output=output, seconds=seconds,
         timed_out=proc.returncode == HEAVY_CAPPED_EXIT,
+        prepare_seconds=prepare_seconds,
         unusable_engines=(offload_unusable_engines(output)
                           if proc.returncode == 1 else frozenset())))
 
@@ -7888,6 +8062,7 @@ def check_local_tests(worktree: Path, composition: Composition, *,
                       legacy_contracts: bool = False,
                       unit_tree=None, owned_on_base=None,
                       series_cache: SeriesCache | None = None,
+                      deadline_clock: PassDeadline | None = None,
                       ) -> tuple[list[TestRun], list[int], list[Removal]]:
     """Exécute les modules des unités puis les contrats.
 
@@ -7987,11 +8162,27 @@ def check_local_tests(worktree: Path, composition: Composition, *,
     #10657 : `contract_pending` (un `Future` de `ContractPass`) est la passe
     de contrats déportée lancée avec les séries ; elle est attendue après
     elles et lue comme `contract_report`.
+
+    #11555 : la préparation d'une série déportée (checkout, cache de
+    dépendances, hook before) sort de la borne de la passe. `deadline_clock`
+    (`PassDeadline`, partagée avec `compose_packet`) est mise en pause pendant
+    la préparation (union des préparations concurrentes) et toutes les
+    lectures de l'échéance — séries suivantes, contrats, rejeux — consultent
+    sa valeur courante (`current()`), pas la deadline initiale expirée.
     """
     contract_run = None
     if contract_report is not None:
         verify_contract_scope(worktree, contract_report)
         contract_run = contract_report.run
+    if deadline_clock is None and deadline is not None:
+        deadline_clock = PassDeadline(deadline)
+    if deadline_clock is not None:
+        deadline = deadline_clock.current()
+
+    def current_deadline() -> float | None:
+        return (deadline_clock.current() if deadline_clock is not None
+                else deadline)
+
     runs: list[TestRun] = []
     red: list[tuple[TestRun, list[dict]]] = []
     own: dict[int, list[dict]] = {}
@@ -8152,15 +8343,16 @@ def check_local_tests(worktree: Path, composition: Composition, *,
             # démarraient jamais (h-20261204-14).
             limit = timeout
             walled = {}
-            if deadline is not None:
-                wall = direct_series_wall(timeout, deadline, pending, reserve)
+            now_deadline = current_deadline()
+            if now_deadline is not None:
+                wall = direct_series_wall(timeout, now_deadline, pending, reserve)
                 if wall is None:
                     log("tests %s : borne totale atteinte, série non jouée "
                         "(non concluant)" % label)
                     return budget_spent(label, modules)
                 walled = {"wall": wall}
                 if slots:
-                    walled["deadline"] = deadline
+                    walled["deadline"] = now_deadline
             log("tests %s : série directe sur son préfixe composé, borne %d s%s"
                 % (label, limit,
                    (" (temps mural %d s, %d unité(s) encore à partir, "
@@ -8172,8 +8364,9 @@ def check_local_tests(worktree: Path, composition: Composition, *,
                 contracts_in_flight=contract_pending is not None
                 and not contract_pending.done())
             log("tests %s : au départ, %s (#10657)" % (label, witness))
-            run = run_tests(tree or worktree, label, modules, timeout=limit,
-                            **slots, **walled)
+            with _prepare_clock(deadline_clock):
+                run = run_tests(tree or worktree, label, modules, timeout=limit,
+                                **slots, **walled)
             run.direct = list(modules)
             run.contention = witness
             return run
@@ -8182,7 +8375,8 @@ def check_local_tests(worktree: Path, composition: Composition, *,
             log("tests %s : borne totale atteinte, série non jouée (non "
                 "concluant)" % label)
             return budget_spent(label, modules)
-        if deadline is not None:
+        now_deadline = current_deadline()
+        if now_deadline is not None:
             log("tests %s : part de %d s sur la borne totale (%d série(s) à "
                 "partir, %d à la fois)" % (label, limit, here,
                                            max(1, parallel)))
@@ -8191,12 +8385,15 @@ def check_local_tests(worktree: Path, composition: Composition, *,
         # qui attend longtemps son créneau garde sa part pour jouer ses
         # tests, la borne restant le temps restant jusqu'à l'échéance.
         walled = {}
-        if deadline is not None:
-            wall = max(1, int(deadline - time.monotonic())) if slots else limit
+        if now_deadline is not None:
+            wall = (max(1, int(now_deadline - time.monotonic()))
+                    if slots else limit)
             walled = {"wall": wall}
             if slots:
-                walled["deadline"] = deadline
-        run = run_tests(worktree, label, modules, timeout=limit, **slots, **walled)
+                walled["deadline"] = now_deadline
+        with _prepare_clock(deadline_clock):
+            run = run_tests(worktree, label, modules, timeout=limit,
+                            **slots, **walled)
         run.direct = list(modules)
         return run
 
@@ -8211,7 +8408,9 @@ def check_local_tests(worktree: Path, composition: Composition, *,
                                pending=pending)
 
     def contract_job():
-        remaining = max(0.1, deadline - time.monotonic()) if deadline is not None else GIT_TIMEOUT
+        now_deadline = current_deadline()
+        remaining = (max(0.1, now_deadline - time.monotonic())
+                     if now_deadline is not None else GIT_TIMEOUT)
         try:
             modules = contract_modules(worktree, base="" if legacy_contracts else base_sha, timeout=remaining)
         except PaquetAutoError as exc:
@@ -8222,7 +8421,8 @@ def check_local_tests(worktree: Path, composition: Composition, *,
                            0.0, timed_out=True)
         if _TOOLING.declared:
             # #6274 : identités opaques, jamais `unittest` ; même borne.
-            limit = series_timeout(timeout, deadline)
+            now_deadline = current_deadline()
+            limit = series_timeout(timeout, now_deadline)
             if limit is None:
                 return budget_spent("contrats", modules)
             return run_declared_contracts(worktree, modules,
@@ -8253,8 +8453,9 @@ def check_local_tests(worktree: Path, composition: Composition, *,
                  else 0}
     remaining_lock = threading.Lock()
     reserve = 0
-    if deadline is not None:
-        total = max(0, int(deadline - time.monotonic()))
+    initial_deadline = current_deadline()
+    if initial_deadline is not None:
+        total = max(0, int(initial_deadline - time.monotonic()))
         reserve = min(300, max(30, total // 5))
         log("tests ciblés : réserve de %d s sur la borne totale pour les "
             "rejeux base/préfixes (#4887)" % reserve)
@@ -8263,7 +8464,8 @@ def check_local_tests(worktree: Path, composition: Composition, *,
         with remaining_lock:
             here = max(1, remaining["left"])
             remaining["left"] = max(0, remaining["left"] - 1)
-        return series_share(timeout, deadline, here, parallel, reserve), here
+        return (series_share(timeout, current_deadline(), here, parallel,
+                             reserve), here)
 
     if slots:
         log("tests ciblés : %d série(s) directe(s) sur leur préfixe, %d à la "
@@ -8322,17 +8524,21 @@ def check_local_tests(worktree: Path, composition: Composition, *,
     if neighbor_red:
         if guard is not None:
             guard()
-        limit = series_timeout(timeout, deadline)
-        if limit is not None and deadline is not None:
+        now_deadline = current_deadline()
+        limit = series_timeout(timeout, now_deadline)
+        if limit is not None and now_deadline is not None:
             # #4887 : garder la moitié du temps restant au rejeu des préfixes,
             # qui attribue le rouge ; un rejeu de base coupé reste non concluant
             # et le rouge est conservé (voir plus bas).
-            left = max(1, int(deadline - time.monotonic()))
+            left = max(1, int(now_deadline - time.monotonic()))
             limit = min(limit, max(30, left // 2))
-        walled = {"wall": limit} if deadline is not None and limit else {}
-        at_base = (None if limit is None else
-                   (on_base or base_failures)(worktree, base_sha, neighbor_red,
-                                              timeout=limit, **walled))
+        walled = {"wall": limit} if now_deadline is not None and limit else {}
+        if limit is None:
+            at_base = None
+        else:
+            with _prepare_clock(deadline_clock):
+                at_base = (on_base or base_failures)(
+                    worktree, base_sha, neighbor_red, timeout=limit, **walled)
         log("tests voisins rouges rejoués sur la base %s : %s"
             % (base_sha[:12] or "?", "non concluant" if at_base is None
                else "%d rouge(s) aussi sur la base" % len(at_base)))
@@ -8407,10 +8613,11 @@ def check_local_tests(worktree: Path, composition: Composition, *,
     else:
         log("tests contrats : vert (%d modules, %d tests)"
             % (len(modules), contract.tests))
-    base_red = _owned_base_red(
-        worktree, red, pending, contract, base_sha=base_sha,
-        skip=unattributed, timeout=timeout, deadline=deadline, guard=guard,
-        log=log, on_base=owned_on_base or base_failure_kinds)
+    with _prepare_clock(deadline_clock):
+        base_red = _owned_base_red(
+            worktree, red, pending, contract, base_sha=base_sha,
+            skip=unattributed, timeout=timeout, deadline=current_deadline(),
+            guard=guard, log=log, on_base=owned_on_base or base_failure_kinds)
     if base_red:
         log("tests ciblés : %d rouge(s) propre(s)/de contrat aussi rouge(s) "
             "sur la base %s, même classe d'échec : rouge(s) de la base, "
@@ -8451,12 +8658,14 @@ def check_local_tests(worktree: Path, composition: Composition, *,
         log("tests voisins : rejeu du rouge sur les préfixes de l'empilement "
             "(%d test(s), %d unité(s))"
             % (len(prefix_red), len(composition.units)))
+        now_deadline = current_deadline()
         bounds = ({"guard": guard} if guard is not None else {}) | (
-            {"deadline": deadline} if deadline is not None else {})
+            {"deadline": now_deadline} if now_deadline is not None else {})
         try:
-            found_by_lot, prefix_why, flaky = (prefix or prefix_failures)(
-                worktree, composition, prefix_red, timeout=timeout, log=log,
-                **bounds)
+            with _prepare_clock(deadline_clock):
+                found_by_lot, prefix_why, flaky = (prefix or prefix_failures)(
+                    worktree, composition, prefix_red, timeout=timeout, log=log,
+                    **bounds)
         except BudgetSpent as spent:
             # #4463 : non concluant (§3) ; la ci-full tranche, rien n'est retiré
             log("tests voisins : préfixes NON CONCLUANTS (%s) — consigné, le "
@@ -8536,13 +8745,15 @@ def check_local_tests(worktree: Path, composition: Composition, *,
         # par la couverture tranchent.
         if guard is not None:
             guard()
+        now_deadline = current_deadline()
         bounds = ({"guard": guard} if guard is not None else {}) | (
-            {"deadline": deadline} if deadline is not None else {})
+            {"deadline": now_deadline} if now_deadline is not None else {})
         try:
-            removals, flaky_designated, designation_why = (
-                confirm or designated_prefix)(
-                    worktree, composition, removals, timeout=timeout,
-                    base=base_sha, log=log, **bounds)
+            with _prepare_clock(deadline_clock):
+                removals, flaky_designated, designation_why = (
+                    confirm or designated_prefix)(
+                        worktree, composition, removals, timeout=timeout,
+                        base=base_sha, log=log, **bounds)
         except BudgetSpent as spent:
             flaky_designated = []
             designation_why = str(spent)
@@ -8617,11 +8828,13 @@ def check_local_tests(worktree: Path, composition: Composition, *,
     if len(removals) > 1:
         if guard is not None:
             guard()
+        now_deadline = current_deadline()
         bounds = ({"guard": guard} if guard is not None else {}) | (
-            {"deadline": deadline} if deadline is not None else {})
-        innocent = (earlier or earlier_red)(
-            worktree, composition, removals, timeout=timeout, log=log,
-            **bounds)
+            {"deadline": now_deadline} if now_deadline is not None else {})
+        with _prepare_clock(deadline_clock):
+            innocent = (earlier or earlier_red)(
+                worktree, composition, removals, timeout=timeout, log=log,
+                **bounds)
         removals = [removal for removal in removals
                     if removal.lot not in innocent]
     if removals:
@@ -9029,8 +9242,11 @@ def _inconclusive_lines(tests: list[TestRun]) -> list[str]:
             continue
         modules = ", ".join(run.modules) or "aucun module"
         spent = ("%.0f s de série" % run.seconds) if run.seconds else ""
+        preparation = ("préparation %.0f s hors borne"
+                       % run.prepare_seconds) if run.prepare_seconds else ""
         tests_run = ("%d test(s) exécuté(s)" % run.tests) if run.tests else ""
-        detail = " ; ".join(part for part in (spent, tests_run) if part)
+        detail = " ; ".join(part for part in (spent, preparation, tests_run)
+                            if part)
         lines.append("- NON CONCLUANT : %s — modules %s — %s%s — extrait : %s%s"
                      % (run.label.replace("#", ""), modules, run.motive(),
                         (" (%s)" % detail) if detail else "",
@@ -11145,12 +11361,15 @@ def compose_packet(args: argparse.Namespace) -> int:
                                 if budget > 0 else None)
             deadline = (series_started + remaining_budget
                         if remaining_budget is not None else None)
+            deadline_clock = PassDeadline(deadline)
+            runs = []
             try:
                 runs, faulty, removals = check_local_tests(
                     worktree, composition, timeout=args.tests_timeout,
                     base_sha=base_sha, guard=tests_guard,
                     parallel=getattr(args, "tests_parallel", DEFAULT_PARALLEL),
-                    deadline=deadline, contract_report=contract_report,
+                    deadline=deadline, deadline_clock=deadline_clock,
+                    contract_report=contract_report,
                     contract_pending=contract_pending,
                     legacy_contracts=publication_policy(args) == "legacy",
                     series_cache=series_cache)
@@ -11172,7 +11391,20 @@ def compose_packet(args: argparse.Namespace) -> int:
                 raise
             finally:
                 if budget > 0:
-                    series_spent += max(0.0, time.monotonic() - series_started)
+                    # #11555 : la préparation du guest (cache de dépendances
+                    # d'un profil) sort de la borne cumulée. L'horloge de la
+                    # passe compte l'union des préparations concurrentes (pas
+                    # la somme des `prepare_seconds`, qui compterait deux
+                    # fois deux séries préparant en même temps) ; repli sur la
+                    # somme si la passe a été remplacée (témoins).
+                    prepared = deadline_clock.excluded()
+                    if prepared <= 0.0:
+                        prepared = sum(
+                            max(0.0, float(getattr(run, "prepare_seconds", 0.0)
+                                           or 0.0))
+                            for run in runs)
+                    series_spent += max(0.0, time.monotonic() - series_started
+                                        - prepared)
             flaky = sorted({name for run in runs
                             for name in getattr(run, "flaky_tests", [])})
             if flaky and not getattr(args, "local", False):
